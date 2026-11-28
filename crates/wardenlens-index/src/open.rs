@@ -91,6 +91,73 @@ impl Sidecars {
     }
 }
 
+/// What identifies one state of the files: for the main file and each sidecar, the device, inode,
+/// length, modification and change times (`None` = absent), and the main file's change counter
+/// (bytes 24..28 of the header). Taken before a judgement and again after it: **any difference
+/// means the files were written or replaced while we read them**, which the presence of the
+/// sidecars alone cannot say (a process can open, commit and close, creating and deleting the
+/// sidecars and checkpointing the main file, between two reads, #260). A live writer growing its
+/// `-wal` also differs; the judgement is then repeated, bounded by [`MAX_CLASSIFY_ATTEMPTS`].
+/// Residual: a write inside the clock's granularity that changes none of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    main: Stamp,
+    counter: Option<[u8; 4]>,
+    sidecars: [Option<Stamp>; 3],
+}
+
+type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn stamp(m: &std::fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
+}
+
+fn identity(m: &std::fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino(), 0, 0, 0, 0, 0)
+}
+
+impl Fingerprint {
+    pub(crate) fn read(path: &Path, file: &PrivateFile) -> Result<Self, IndexError> {
+        let main = stamp(
+            &file
+                .file()
+                .metadata()
+                .map_err(IndexError::io("inspecting index file"))?,
+        );
+        let mut counter = [0u8; 4];
+        let counter = match file.file().read_exact_at(&mut counter, 24) {
+            Ok(()) => Some(counter),
+            Err(_) => None,
+        };
+        let mut sidecars = [None; 3];
+        for (slot, suffix) in sidecars.iter_mut().zip(SUFFIXES) {
+            *slot = match std::fs::symlink_metadata(sidecar_path(path, suffix)) {
+                // The `-shm` is written by every reader (SQLite's reader marks, also by our own
+                // probe): only its identity counts, not its times or length.
+                Ok(m) if suffix == "-shm" => Some(identity(&m)),
+                Ok(m) => Some(stamp(&m)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(IndexError::io("inspecting sidecar")(e)),
+            };
+        }
+        Ok(Self {
+            main,
+            counter,
+            sidecars,
+        })
+    }
+}
+
 /// What the file is, before anything is opened read-write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -559,16 +626,20 @@ pub(crate) fn is_content_verdict(e: &IndexError) -> bool {
 
 /// What a loop that judges the files does with a refusal (`classify`, `open_read_only`): returns
 /// `Err(e)` when the refusal stands and `Ok(())` when the judgement must be repeated.
-/// - The sidecars changed while we judged (`sc` is what the attempt judged): not trusted, the count
-///   restarts (a verdict reached across a change is not one of the consecutive ones).
+/// - The sidecars' presence changed while we judged (`sc` is what the attempt judged): not trusted,
+///   the count restarts (a verdict reached across a change is not one of the consecutive ones).
 /// - Not a content verdict (busy, I/O, ...): stands at once.
-/// - A content verdict: it must repeat [`CONFIRMATIONS`] times in a row, with a short pause
+/// - A content verdict while the [`Fingerprint`] differs from the one taken before the judgement
+///   (a file was written or replaced meanwhile): not trusted either, the count restarts.
+/// - A content verdict on an unchanged fingerprint: it must repeat [`CONFIRMATIONS`] times in a row, with a short pause
 ///   between judgements ([`confirmation_pause`]).
 ///
 /// Shared so that the two opens cannot differ (#260).
 pub(crate) fn settle_refusal(
     path: &Path,
+    file: &PrivateFile,
     sc: Sidecars,
+    fp: Fingerprint,
     e: IndexError,
     confirmed: &mut u32,
 ) -> Result<(), IndexError> {
@@ -578,6 +649,10 @@ pub(crate) fn settle_refusal(
     }
     if !is_content_verdict(&e) {
         return Err(e);
+    }
+    if fp != Fingerprint::read(path, file)? {
+        *confirmed = 0;
+        return Ok(());
     }
     *confirmed = confirmed.saturating_add(1);
     if *confirmed >= CONFIRMATIONS {
@@ -636,11 +711,12 @@ fn same_presence(a: Sidecars, b: Sidecars) -> bool {
 /// [`MAX_CLASSIFY_ATTEMPTS`]) and a verdict on a settled state is the same however it was reached.
 /// Residual (#260): the lock-free `immutable=1` read of the main file can overlap the checkpoint of
 /// a process that has the index open while its `-wal` is zero-length or not yet usable (so the
-/// `-wal` path, which waits on SQLite's own lock, is not taken). The sidecars are then unchanged,
-/// so the refusal is not retried for that reason; a content verdict is instead repeated
-/// ([`CONFIRMATIONS`], [`settle_refusal`]) and reported only if it repeats. Three overlapping
-/// checkpoints inside one `classify` still defeat that; the race-free fix (judge through the
-/// locked [`open_wal_probe`] whenever a `-shm` is present, even with an empty `-wal`) is #262.
+/// `-wal` path, which waits on SQLite's own lock, is not taken). A content verdict is therefore not
+/// trusted if the [`Fingerprint`] of the files changed during the judgement (the count restarts),
+/// and is reported only after [`CONFIRMATIONS`] consecutive judgements on an unchanged
+/// fingerprint ([`settle_refusal`]). What remains: a write that changes no field of the
+/// fingerprint (inside the clock's granularity), repeated three times; the race-free fix (judge
+/// through the locked [`open_wal_probe`] whenever a `-shm` is present) is #262 for this open.
 fn classify(
     path: &Path,
     file: &PrivateFile,
@@ -651,11 +727,12 @@ fn classify(
     for attempt in 0..MAX_CLASSIFY_ATTEMPTS {
         hook(Stage::BeforeRead(attempt));
         let sc = Sidecars::read(path)?;
+        let fp = Fingerprint::read(path, file)?;
         hook(Stage::AfterRead(attempt));
         match classify_once(sc, path, file, migrations) {
             Ok(kind) => return Ok(kind),
             Err(Step::Vanished) => confirmed = 0,
-            Err(Step::Refused(e)) => settle_refusal(path, sc, e, &mut confirmed)?,
+            Err(Step::Refused(e)) => settle_refusal(path, file, sc, fp, e, &mut confirmed)?,
         }
     }
     Err(IndexError::SidecarsChanging)

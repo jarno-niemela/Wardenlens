@@ -48,8 +48,8 @@ use crate::cameras::{self, StoredCamera};
 use crate::error::IndexError;
 use crate::migrate;
 use crate::open::{
-    Sidecars, Stage, Step, check_sidecars, judge_view, open_immutable, open_wal_probe, read_header,
-    settle_refusal, wal_is_usable, wal_verdict,
+    Fingerprint, Sidecars, Stage, Step, check_sidecars, judge_view, open_immutable, open_wal_probe,
+    read_header, settle_refusal, wal_is_usable, wal_verdict,
 };
 use crate::registry::{Held, open_registered_existing};
 use crate::sql::Db;
@@ -153,13 +153,17 @@ pub(crate) fn open_read_only_hooked(
     {
         return Err(IndexError::HardLinkedIndex);
     }
-    // Sidecars change only when a writer closes; judge the state we read, retrying a few times
-    // as `classify` does when they changed under the judgement.
+    // This open holds no `flock`: any process may open, commit and close (creating and deleting the
+    // sidecars and checkpointing the main file) while we read. A verdict reached across such a
+    // change is not trusted (`Fingerprint`), and with a `-shm` present the judgement goes through
+    // the SQLite-locked probe (see `judge`), which sees a consistent snapshot. Remaining gap: with
+    // no `-shm`, a cycle that changes no fingerprint field, three times in a row.
     let mut before_verify = Some(before_verify);
     let mut confirmed = 0_u32;
     for attempt in 0..crate::open::MAX_CLASSIFY_ATTEMPTS {
         hook(Stage::BeforeRead(attempt));
         let sc = Sidecars::read(path)?;
+        let fp = Fingerprint::read(path, file)?;
         hook(Stage::AfterRead(attempt));
         match judge(sc, path, file, migrations) {
             Ok(conn) => {
@@ -171,7 +175,7 @@ pub(crate) fn open_read_only_hooked(
                 return Ok(ReadOnlyIndex { conn, _held: held });
             }
             Err(Step::Vanished) => confirmed = 0,
-            Err(Step::Refused(e)) => settle_refusal(path, sc, e, &mut confirmed)?,
+            Err(Step::Refused(e)) => settle_refusal(path, file, sc, fp, e, &mut confirmed)?,
         }
     }
     Err(IndexError::SidecarsChanging)
@@ -203,6 +207,13 @@ fn judge(
         }
         wal_verdict(path, file, migrations)?;
         open_wal_probe(path, file)?
+    } else if wal_mode && sc.wal.is_some() && sc.shm.is_some() {
+        // A live connection exists (`-wal` and `-shm` both there, the `-wal` empty or not yet
+        // valid): its checkpoint can overlap a lock-free read of the main file, so the view is
+        // taken through SQLite's own locks. Both sidecars exist, so the probe creates no file.
+        let conn = open_wal_probe(path, file)?;
+        judge_view(&conn, migrations)?;
+        conn
     } else {
         let conn = open_immutable(path, file)?;
         judge_view(&conn, migrations)?;

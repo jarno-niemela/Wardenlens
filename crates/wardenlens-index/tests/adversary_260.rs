@@ -3,6 +3,11 @@
 //! writer that keeps the index open and commits in a loop while the main file is checkpointed
 //! over and over.
 //!
+//! **Only `open_commit_close_churn_never_yields_a_damage_verdict` catches the race** (it fails
+//! without the fix); the `smoke_*` tests are load smoke tests that pass even without it at the
+//! iteration counts that fit the gate, and the `#[ignore]`d TRUNCATE tests are the out-of-contract
+//! residual (#262).
+//!
 //! The test binary re-runs itself as the worker (`WL260_MODE` selects the role). Workers start
 //! together on a stdin barrier and run a fixed number of iterations; no sleeps.
 #![allow(
@@ -149,6 +154,9 @@ fn worker() {
                         );
                         if let Err(e) = idx.insert(&rec, Tier::Hot) {
                             println!("INSERT-ERR {e:?}");
+                            if is_content(&e) {
+                                content += 1;
+                            }
                         }
                     }
                     Err(e) => {
@@ -322,7 +330,7 @@ fn run(
 /// (autocheckpoints rewrite the main file under the `-wal`), while short-lived openers (token
 /// create) open and close. No opener may be told the index is damaged.
 #[test]
-fn sustained_writer_with_autocheckpoints_never_yields_a_damage_verdict() {
+fn smoke_sustained_writer_with_autocheckpoints_never_yields_a_damage_verdict() {
     if std::env::var(MODE).is_ok() {
         return;
     }
@@ -332,7 +340,7 @@ fn sustained_writer_with_autocheckpoints_never_yields_a_damage_verdict() {
 
 /// The same with read-only openers (`open_read_only`), which share the retry.
 #[test]
-fn sustained_writer_never_makes_a_read_only_open_report_damage() {
+fn smoke_sustained_writer_never_makes_a_read_only_open_report_damage() {
     if std::env::var(MODE).is_ok() {
         return;
     }
@@ -370,7 +378,7 @@ fn truncate_checkpoint_loop_never_makes_a_read_only_open_report_damage() {
 /// PASSIVE checkpoints in a loop (what autocheckpoint does, but continuously): the `-wal` stays
 /// non-empty, so the `-wal` probe path is attacked.
 #[test]
-fn passive_checkpoint_loop_never_yields_a_damage_verdict() {
+fn smoke_passive_checkpoint_loop_never_yields_a_damage_verdict() {
     if std::env::var(MODE).is_ok() {
         return;
     }

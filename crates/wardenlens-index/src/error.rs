@@ -331,12 +331,13 @@ impl IndexError {
         move |e| Self::Io { op, kind: e.kind() }
     }
 
-    /// True for a failure that may succeed when retried: the database was busy, or an I/O error
+    /// True for a failure that may succeed when retried: the database was busy, the sidecars kept
+    /// changing while it was opened ("try again"), or an I/O error
     /// occurred. A constraint, a duplicate or a bad argument never is.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Busy { .. } => true,
+            Self::Busy { .. } | Self::SidecarsChanging => true,
             Self::Sqlite { code, .. } => matches!(
                 code,
                 Some(ErrorCode::SystemIoFailure | ErrorCode::DiskFull | ErrorCode::OutOfMemory)

@@ -397,18 +397,26 @@ identity and every sidecar are proven by means no sidecar can influence**:
   state settles in a few steps and a verdict on the settled state is the same.
   **A content verdict is confirmed before it is reported (#260).** The `immutable=1` read of the main file takes no lock, so
   it can overlap the checkpoint of a process that has the index open while its `-wal` is zero-length or not yet usable
-  (the `-wal` probe, which waits on SQLite's own lock, is then not taken, and the sidecars' presence is unchanged), and see
-  a half-written page: `Damaged`, `UnexpectedSchema`, `NotAnIndex` and the like for a sound index, which tells the user to
-  restore a backup. So a refusal on the pass-list of content verdicts (`is_content_verdict`: `Damaged`, `UnexpectedSchema`,
-  `WrongApplicationId`, `NotAnIndex`, `InvalidWal`, `ForeignWal`, `InvalidSchemaVersion`, and `Sqlite` with the code
-  corrupt, not-a-database or unknown) is repeated until `CONFIRMATIONS` (3) consecutive judgements agree, with 20 ms and
-  40 ms pauses; the count restarts when the sidecars changed under a judgement, and every judgement spends one of the 8
-  attempts. The same rule (one shared helper, `settle_refusal`) governs `open_read_only`. Real damage is stable and is
-  reported, after the three judgements, with the file untouched. Busy and locked results (every primary and extended
-  code) are `Busy`, transient ("try again"), never damage, and are not content verdicts. Residual: three overlapping
-  checkpoints inside one `classify` still yield a false verdict; an outside client that runs `wal_checkpoint(TRUNCATE)` in
-  a loop (out of contract, as above) reaches it (the `#[ignore]`d tests of `tests/adversary_260.rs`). The race-free fix,
-  judging through the locked probe whenever a `-shm` is present even with an empty `-wal`, is follow-up #262.
+  (the `-wal` probe, which waits on SQLite's own lock, is then not taken), and see a half-written page: `Damaged`,
+  `UnexpectedSchema`, `NotAnIndex` and the like for a sound index, which tells the user to restore a backup. Two rules
+  cover it. (1) A refusal on the pass-list of content verdicts (`is_content_verdict`: `Damaged`, `UnexpectedSchema`,
+  `WrongApplicationId`, `NotAnIndex`, `InvalidWal`, `ForeignWal`, `InvalidSchemaVersion`, and `Sqlite` with the code corrupt,
+  not-a-database or unknown) is repeated until `CONFIRMATIONS` (3) **consecutive** judgements agree, with 20 ms and 40 ms
+  pauses; every judgement spends one of the 8 attempts. (2) The count restarts, and the verdict is not trusted, when the
+  **fingerprint** of the files changed during the judgement: the presence of the sidecars (a process can open, commit and
+  close, creating and deleting them, between two reads, so presence alone looks unchanged) and, per file, device, inode,
+  length, mtime and ctime of the main file and the `-wal`, the main file's change counter, and the identity (not the times,
+  which every reader changes) of the `-shm`. A live writer growing its `-wal` therefore also restarts the count, and a
+  damaged index next to a live writer ends in `SidecarsChanging` ("try again", transient), never in a false `Damaged`.
+  The same helper (`settle_refusal`) governs `open_read_only`, which takes no `flock` and so has the widest window; in
+  addition, when `-wal` and `-shm` both exist (a live connection) it judges through the SQLite-locked probe
+  (`open_wal_probe`, a consistent snapshot, no file created) instead of `immutable=1`. Real damage is stable and is
+  reported, after three judgements, with the file untouched. Busy and locked results (every primary and extended code) are
+  `Busy`, transient, never damage, and are not content verdicts. Residual: a write that changes no field of the fingerprint
+  (inside the clock's granularity), three times in a row; and, for the read-write open and a read-only open with no `-shm`,
+  the lock-free read itself (the race-free fix, judging through the locked probe whenever a `-shm` is present for the
+  read-write open too, is follow-up #262). An outside client that runs `wal_checkpoint(TRUNCATE)` in a loop is out of
+  contract, as above (the `#[ignore]`d tests of `tests/adversary_260.rs`).
   `discard_if_created` unlinks only a file that
   is still the inode this call created (device and inode) **and** still of size 0, under the lock, so a populated index is
   never removed.

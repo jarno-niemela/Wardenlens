@@ -905,6 +905,13 @@ fn every_busy_and_locked_code_is_busy_never_damage() {
     }
 }
 
+/// `SidecarsChanging` says "try again", so it is transient.
+#[test]
+fn sidecars_changing_is_transient() {
+    assert!(IndexError::SidecarsChanging.is_transient());
+    assert!(!IndexError::Damaged.is_transient());
+}
+
 /// The pass-list of content verdicts: what can be a torn read, and nothing operational.
 #[test]
 fn only_content_verdicts_are_confirmed() {
@@ -1050,25 +1057,49 @@ fn a_held_exclusive_lock_is_busy_not_damaged() {
 /// The count is of consecutive judgements: a refusal across a sidecar change restarts it, and a
 /// content verdict on unchanged sidecars counts up to `CONFIRMATIONS` and then stands.
 #[test]
-fn the_confirmation_count_restarts_when_the_sidecars_changed() {
-    use crate::open::{Sidecars, settle_refusal};
+fn the_confirmation_count_restarts_when_the_files_changed() {
+    use crate::open::{Fingerprint, Sidecars, settle_refusal};
     let (f, _good) = closed_index_bytes();
+    let held = crate::registry::open_registered_existing(&f.path).unwrap();
+    let file = held.file().unwrap();
     let before = Sidecars::read(&f.path).unwrap();
+    let fp = Fingerprint::read(&f.path, file).unwrap();
     let mut n = 0_u32;
-    // Unchanged sidecars: counts, then stands on the last.
+    // Unchanged files: counts, then stands on the last.
     for want in 1..CONFIRMATIONS {
-        settle_refusal(&f.path, before, IndexError::Damaged, &mut n).unwrap();
+        settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap();
         assert_eq!(n, want);
     }
-    let e = settle_refusal(&f.path, before, IndexError::Damaged, &mut n).unwrap_err();
+    let e = settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap_err();
     assert!(matches!(e, IndexError::Damaged), "{e:?}");
-    // A sidecar appeared since the attempt read them: the verdict is not trusted, the count restarts.
+    // The main file written meanwhile (same sidecars, even the same length): not trusted, restart.
+    let mut n = CONFIRMATIONS - 1;
+    overwrite_at(&f, 8192, &[1, 2, 3]);
+    settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap();
+    assert_eq!(n, 0);
+    // The change counter alone differs: restart too.
+    let fp2 = Fingerprint::read(&f.path, file).unwrap();
+    let mut n = CONFIRMATIONS - 1;
+    overwrite_at(&f, 24, &[9, 9, 9, 9]);
+    settle_refusal(&f.path, file, before, fp2, IndexError::Damaged, &mut n).unwrap();
+    assert_eq!(n, 0);
+    // A sidecar appeared since the attempt read them: restart.
+    let fp3 = Fingerprint::read(&f.path, file).unwrap();
     let mut n = CONFIRMATIONS - 1;
     write_private(&sidecar(&f, "-wal"), b"");
-    settle_refusal(&f.path, before, IndexError::Damaged, &mut n).unwrap();
+    settle_refusal(&f.path, file, before, fp3, IndexError::Damaged, &mut n).unwrap();
     assert_eq!(n, 0);
     // A non-content refusal stands at once, whatever the count.
     let now = Sidecars::read(&f.path).unwrap();
-    let e = settle_refusal(&f.path, now, IndexError::Busy { op: "x" }, &mut n).unwrap_err();
+    let fp4 = Fingerprint::read(&f.path, file).unwrap();
+    let e = settle_refusal(
+        &f.path,
+        file,
+        now,
+        fp4,
+        IndexError::Busy { op: "x" },
+        &mut n,
+    )
+    .unwrap_err();
     assert!(matches!(e, IndexError::Busy { .. }), "{e:?}");
 }
