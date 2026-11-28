@@ -1525,14 +1525,12 @@ fn the_lazy_fetch_guard_runs_before_any_revision_is_resolved() {
         };
         assert!(text.contains("2.44"), "{text}");
         let calls = std::fs::read_to_string(&log).unwrap();
-        for c in calls.lines() {
-            // (`rev-parse --git-dir` and `config` read no object; resolving a revision does.)
-            assert!(
-                !c.contains("--verify") && !c.contains("cat-file") && !c.contains("rev-list"),
-                "an object-reading call ran before the refusal: {c}"
-            );
-        }
-        assert!(calls.lines().next().unwrap().contains("version"), "{calls}");
+        // EXACTLY the guard's calls, in order, and nothing else: the version, then the
+        // effective configuration. No call that resolves a revision or reads an object.
+        let seq: Vec<&str> = calls.lines().collect();
+        assert_eq!(seq.len(), 2, "{calls}");
+        assert!(seq[0].ends_with(" version"), "{calls}");
+        assert!(seq[1].ends_with(" var -l"), "{calls}");
     }
     // Control: a new enough minimum goes on to resolve the revision (and fails on the
     // missing object), so the log shows it is the guard that stopped the scan above.
