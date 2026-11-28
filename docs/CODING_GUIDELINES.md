@@ -80,6 +80,15 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   comment explaining why the failure is irrelevant.
 - **ERR-5 Error messages** are lowercase, without trailing punctuation, and do
   not leak secrets or full untrusted payloads.
+- **ERR-6 Errors name the observed cause.** A variant and its message name the
+  cause that was observed. When an operation gives up after mixed evidence (for
+  example a damage verdict that was never confirmed), return a variant that says
+  so and tells the operator what to do. Map only specific `io::ErrorKind`s or
+  SQLite codes to a meaning; everything else stays a typed error, never
+  `unwrap_or(false)` or `.is_err()`. One counter and one message per failure
+  kind (#60). Never return an error whose obvious fix destroys data (P3). An
+  untested variant is a finding. Examples: #74, #60, #75, #117, #260 r3
+  (`defect-patterns` P6).
 
 ## 4. Security (`SEC`)
 
@@ -123,6 +132,25 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   entry point (each subcommand, route, error kind, input form), including one
   that matches nothing. Examples: #94, #60, #75 r1-r2, #43 r1-r3, #117 r1-r2
   and r5, #32 r1-r5 (`defect-patterns` P10).
+- **SEC-11 Integrity of a reviewed enforcement file is proven by exact bytes.**
+  To show file B differs from trusted file A only by reviewed changes, pin
+  sha256(A) and sha256(B), or require B == A. Never by a normaliser, a diff
+  filter or an allow-list of added text. Changing a pin needs a review of the
+  full `diff -u`. Every file under `scripts/hooks-staged/` (minus its README
+  and the pin file; the exclusion list lives in the checking code) is
+  byte-identical to its `.githooks/` counterpart or has both sha256 values
+  pinned. A staged file with neither fails, and so does one with no installed
+  counterpart. The installed files in `.githooks/` are the trusted side: they
+  need no pin, but a change to them is a privilege change. The staged
+  pre-commit does not meet this yet (#268 open). A pin for a file not in the
+  set, and a malformed, duplicate or unknown-key pin line, also fail. The
+  enforcement set is: the pinned files, the pin file, and the code that checks
+  them, e.g. `scripts/tests/lib/hook-pairing.sh`,
+  `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs
+  the tooling tests. A change to ANY of these is a privilege change and gets a
+  full `diff -u` review. A design ruling on an enforcement check is checked
+  against this rule before it goes into a brief. Example: #128 r1-r5
+  (`defect-patterns` P12).
 
 ## 5. Testing (`TEST`)
 
@@ -136,17 +164,42 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
 - **TEST-4 Test names state behaviour**: `rejects_path_with_parent_segment`,
   not `test_path_2`. One behaviour per test; arrange/act/assert.
 - **TEST-5 Deterministic.** No real clocks, network or random seeds without
-  injection. No sleeping in tests.
+  injection. No sleeping in tests. Prefer operation counts or an injected or
+  paused clock. A real clock is allowed only as an upper bound, of one of three
+  kinds: (a) a hang guard, a thread plus `recv_timeout`, or
+  `tokio::time::timeout` in async tests, generous (for example 30 s), catching
+  only a hang so the test fails instead of hanging the gate; (b) a cost bound
+  that sits below the smallest plausible regression (state it and measure the
+  mutant) AND above a run under heavy load, measured under same-priority
+  CPU-bound load of at least 4x nproc; the bound is at least 2x the slowest
+  time observed there; state the load, nproc, observed time and bound in the
+  PR. A (b) claim without those four numbers is a finding (#252 broke at 2.75x
+  and #260 r2 at 3.25-4x). (c) an equal-work ratio test, when no absolute
+  bound satisfies (b): equal work per sample, at sizes where the quadratic
+  mutant fails within seconds. Samples alternate between the sizes; take the
+  minimum of at least 5 runs of each; floor the denominator at 1 ms (as in
+  `crates/wardenlens-agentdvr/tests/adversary_252.rs`). A bound raised until
+  it passes lets a partial regression through. On a shared host (for example
+  one running a live test), do not create that load: use (a) or (c), or
+  measure (b) on another host. A real clock never orders events or picks a
+  branch. Example: #252 r1-r3.
 - **TEST-6 Test the edges**: empty, one, max, max+1, unicode, invalid UTF-8,
   negative/zero, duplicate, concurrent.
 - **TEST-7 Doc examples compile and run** (`cargo test` runs doc-tests); they
   are part of the contract.
 - **TEST-8 Every test can fail.** The tests for a behaviour, taken together
   (positive and negative cases), must fail if the code under test returned a
-  constant or echoed its input, so compute expected values independently. A generator must reach the branch it targets. A test of a guard,
-  an ordering or a redaction must fail when that guard is removed or reordered:
-  mutation-check it once by hand and say so in the PR. A test that passes only
-  because of scheduler timing is not deterministic (TEST-5).
+  constant or echoed its input, so compute expected values independently. A
+  generator must reach the branch it targets. A test of a guard, an ordering or
+  a redaction must fail when that guard is removed or reordered. A test that
+  passes only because of scheduler timing is not deterministic (TEST-5).
+  Mutation-check every new branch, loop or guard before DONE. Apply EACH
+  mutant that fits: the pre-fix behaviour; one fewer iteration, retry or
+  confirmation; the condition forced false and forced true; a removed `?`,
+  match arm or early return; two steps swapped. Name the test that kills each one in the PR or
+  report. A mutant nobody kills is a finding. This covers changed conditions
+  on existing guards as well as new ones. Example: #260 r1, where the
+  one-confirmation mutant is the one that matters (#260 r3 too).
 - **TEST-9 Enumerate the whole surface before fixing.** For an invariant over an
   open-ended input space (every path a push publishes, every spelling a scanner
   must find, every input form of a parse type), write the full enumeration and a
@@ -156,8 +209,19 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   new tree is new") is checked in both directions: a new path can sit on an old
   tree (#117 r4). Prefer "walk everything and dedupe" to "skip what looks
   already handled", but only within the SEC-2/SEC-3 bounds: #128's unbounded
-  `seen` set grew with the input. Examples: #117 r1-r5, #43 r2-r4, #32 rw1
-  (`defect-patterns` P11).
+  `seen` set grew with the input. Before a check reads configuration, enumerate
+  every source the consumer honours (env redirects, every config level,
+  includes, worktree config), close the sources you do not want (strip env,
+  null the global and system files) and read the effective view (for example
+  `git var -l`) with exactly the guarded call's env, cwd and command builder.
+  Parse `key=value` output by matching the whole line or the format's real
+  grammar, never by splitting at the first delimiter when the key can contain
+  it. A newline-delimited view is safe only for refuse-on-match; for
+  allow-on-match use a NUL-delimited form (`git config -l -z`). The guard runs
+  before any call it guards. An audit grep for a form (timeouts, clocks) is
+  written by the implementer from the invariant and shown in the PR (#252:
+  `recv_timeout`, `tokio::time::timeout`, `within(..)` were missed). Examples:
+  #117 r1-r5, #43 r2-r4, #32 rw1, #128 r1-r4 (`defect-patterns` P11).
 
 ## 6. Style & documentation (`DOC`)
 
@@ -209,4 +273,6 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
 7. Are tests deterministic, behaviour-named, and covering edges?
 8. Any new dependency — justified and `cargo deny` clean?
 9. Is anything here speculative, dead, or duplicated?
-10. Is every cross-cutting policy at one choke point, by a pass-list or exact match (SEC-10), and is every open-ended invariant backed by an enumerated table test (TEST-9)?
+10. Is every cross-cutting policy at one choke point, by a pass-list or exact match (SEC-10), is a
+    reviewed enforcement file pinned by exact bytes (SEC-11), and is every open-ended invariant
+    backed by an enumerated table test (TEST-9)?
