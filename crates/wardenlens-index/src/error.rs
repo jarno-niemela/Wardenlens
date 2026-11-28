@@ -117,13 +117,20 @@ pub enum IndexError {
         "the -wal file does not belong to this index, or replaying it gives a damaged database; nothing was modified; move it and its -shm out of the directory and keep them until you know whose they are"
     )]
     ForeignWal,
-    /// The sidecars of the index kept appearing or disappearing while it was judged, for every
-    /// one of the bounded attempts: a process holding the index open was closing it as we looked.
-    /// Nothing was modified.
+    /// The index kept changing while it was checked, for every one of the bounded attempts
+    /// (another process is writing or closing it), and no read said it was damaged. Nothing was
+    /// modified. Transient.
     #[error(
-        "the index's -wal and -shm kept changing while it was opened (another process was closing it); nothing was modified; try again"
+        "the index kept changing while it was checked (another process is writing or closing it); nothing was modified; try again"
     )]
     SidecarsChanging,
+    /// Like [`IndexError::SidecarsChanging`], but at least one read of the files looked damaged
+    /// and the changes never let the check settle, so the index is **not verified** and may be
+    /// damaged. Nothing was modified. Transient.
+    #[error(
+        "the index kept changing while it was checked and some reads of it looked damaged, so it could not be verified and may be damaged; nothing was modified; stop the service that writes the index and run again so the index can be checked"
+    )]
+    ChangingWhileUnverified,
     /// [`crate::Index::open_read_only`]: the file has zero length. The read-write open would
     /// format it; the read-only open never writes, so it reports it.
     #[error(
@@ -331,13 +338,13 @@ impl IndexError {
         move |e| Self::Io { op, kind: e.kind() }
     }
 
-    /// True for a failure that may succeed when retried: the database was busy, the sidecars kept
-    /// changing while it was opened ("try again"), or an I/O error
+    /// True for a failure that may succeed when retried: the database was busy, the index kept
+    /// changing while it was checked ("try again"), or an I/O error
     /// occurred. A constraint, a duplicate or a bad argument never is.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Busy { .. } | Self::SidecarsChanging => true,
+            Self::Busy { .. } | Self::SidecarsChanging | Self::ChangingWhileUnverified => true,
             Self::Sqlite { code, .. } => matches!(
                 code,
                 Some(ErrorCode::SystemIoFailure | ErrorCode::DiskFull | ErrorCode::OutOfMemory)

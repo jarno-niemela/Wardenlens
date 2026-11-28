@@ -90,8 +90,11 @@ impl Index {
     /// - [`IndexError::Migration`], [`IndexError::MigrationDidNotAdvance`]: a step failed and was
     ///   rolled back; earlier steps stay committed.
     /// - [`IndexError::PragmaRefused`]: a pragma did not take its value.
-    /// - [`IndexError::SidecarsChanging`]: the sidecars kept changing (a process was closing the
-    ///   index) for every one of the bounded attempts; nothing was modified, try again.
+    /// - [`IndexError::SidecarsChanging`]: the index kept changing while it was checked (another
+    ///   process is writing or closing it) for every one of the bounded attempts; nothing was
+    ///   modified, try again.
+    /// - [`IndexError::ChangingWhileUnverified`]: the same, but some read looked damaged: the
+    ///   index is not verified and may be damaged; stop the writer and run again.
     /// - [`IndexError::AlreadyOpenInProcess`]: this process already has that file open (by any
     ///   name); the first handle is untouched.
     /// - [`IndexError::Busy`]: another opener or writer held the file past the timeout.

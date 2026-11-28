@@ -86,10 +86,10 @@ fn drive(which: Opener, f: &Fixture, hook: impl FnMut(Stage)) -> Result<(), Inde
 }
 
 /// Every judgement crosses a `-shm` change: none is trusted, so neither damage nor success is
-/// reported; the bound ends it in `SidecarsChanging` after exactly `MAX_CLASSIFY_ATTEMPTS`, and the
+/// reported; the bound ends it in `ChangingWhileUnverified` after exactly `MAX_CLASSIFY_ATTEMPTS`, and the
 /// main file is untouched.
 #[test]
-fn stable_damage_with_a_sidecar_changing_under_every_judgement_ends_in_sidecars_changing() {
+fn stable_damage_with_a_sidecar_changing_under_every_judgement_ends_in_changing_while_unverified() {
     for which in [Opener::ReadWrite, Opener::ReadOnly] {
         let (f, bytes) = damaged_index();
         let shm = sidecar(&f, "-shm");
@@ -100,7 +100,7 @@ fn stable_damage_with_a_sidecar_changing_under_every_judgement_ends_in_sidecars_
         })
         .unwrap_err();
         assert!(
-            matches!(err, IndexError::SidecarsChanging),
+            matches!(err, IndexError::ChangingWhileUnverified),
             "{which:?}: {err:?}"
         );
         assert_eq!(judged, MAX_CLASSIFY_ATTEMPTS, "{which:?}");
@@ -109,7 +109,7 @@ fn stable_damage_with_a_sidecar_changing_under_every_judgement_ends_in_sidecars_
 }
 
 /// A change under every other judgement: the count restarts each time and never reaches
-/// `CONFIRMATIONS` (3) inside 8 attempts, so the open ends in `SidecarsChanging`, bounded.
+/// `CONFIRMATIONS` (3) inside 8 attempts, so the open ends in `ChangingWhileUnverified`, bounded.
 #[test]
 fn stable_damage_with_a_sidecar_changing_every_other_judgement_is_bounded() {
     for which in [Opener::ReadWrite, Opener::ReadOnly] {
@@ -123,7 +123,7 @@ fn stable_damage_with_a_sidecar_changing_every_other_judgement_is_bounded() {
         })
         .unwrap_err();
         assert!(
-            matches!(err, IndexError::SidecarsChanging),
+            matches!(err, IndexError::ChangingWhileUnverified),
             "{which:?}: {err:?}"
         );
         assert_eq!(judged, MAX_CLASSIFY_ATTEMPTS, "{which:?}");
@@ -153,7 +153,7 @@ fn stable_damage_after_one_sidecar_change_is_reported_after_the_full_confirmatio
 
 /// A `-wal` that vanishes between the read of the sidecars and its open (`Step::Vanished`)
 /// restarts the count too: two damage verdicts, a vanish, two more, ... never three in a row,
-/// so the bounded loop ends in `SidecarsChanging`. Without the restart the fourth judgement
+/// so the bounded loop ends in `ChangingWhileUnverified`. Without the restart the fourth judgement
 /// would report `Damaged` across a state change.
 #[test]
 fn a_vanished_wal_restarts_the_confirmation_count() {
@@ -173,7 +173,7 @@ fn a_vanished_wal_restarts_the_confirmation_count() {
         })
         .unwrap_err();
         assert!(
-            matches!(err, IndexError::SidecarsChanging),
+            matches!(err, IndexError::ChangingWhileUnverified),
             "{which:?}: {err:?}"
         );
         assert_eq!(judged, MAX_CLASSIFY_ATTEMPTS, "{which:?}");

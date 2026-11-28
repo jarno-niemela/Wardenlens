@@ -21,14 +21,20 @@
 //! - [`IndexError::NeedsRecovery`]: a non-empty valid `-wal` with no `-shm`: opening it, even
 //!   read-only, creates the `-shm`.
 //!
-//! Without a usable `-wal` the main file is read with `immutable=1` (a settled file, no locks at
-//! all). With one (and its `-shm`, a live or crashed writer), a `SQLITE_OPEN_READ_ONLY`
-//! connection replays it in memory with `NO_CKPT_ON_CLOSE`; SQLite then updates the existing
-//! `-shm` (reader marks), which is state of the running writer, not of the index.
+//! Without a usable `-wal` **and without a `-shm`** the main file is read with `immutable=1` (a
+//! settled file, no locks at all). With a valid non-empty `-wal` (and its `-shm`, a live or
+//! crashed writer), or with an empty or not yet valid `-wal` **and** a `-shm` (a live connection
+//! between commits), a `SQLITE_OPEN_READ_ONLY` connection with `NO_CKPT_ON_CLOSE` takes the view
+//! through SQLite's own locks (replaying a `-wal` in memory); SQLite then updates the existing
+//! `-shm` (reader marks), which is state of the running writer, not of the index. That read
+//! **may wait for those locks, up to the busy timeout (5 s), and then reports `Busy`**. It
+//! creates no file: both sidecars are looked at again right before it opens, and the judgement
+//! starts over if either is gone (a close in the instant between that look and SQLite's open can
+//! still leave an empty `-wal` and `-shm`, harmless).
 //!
 //! **No lock is taken, and the result is advisory.** A concurrent writer or a read-write open can
 //! change the file while the reader looks:
-//! - on the `-wal` path SQLite's own locks give each statement a consistent view;
+//! - on the locked paths SQLite's own locks give each statement a consistent view;
 //! - on the **immutable path there are no locks at all**, so a writer that appears meanwhile can
 //!   make a read fail (corruption or an I/O error) or return stale rows; the caller sees a typed
 //!   error or an old answer, never a write;
@@ -48,8 +54,8 @@ use crate::cameras::{self, StoredCamera};
 use crate::error::IndexError;
 use crate::migrate;
 use crate::open::{
-    Fingerprint, Sidecars, Stage, Step, check_sidecars, judge_view, open_immutable, open_wal_probe,
-    read_header, settle_refusal, wal_is_usable, wal_verdict,
+    Confirm, Fingerprint, Sidecars, Stage, Step, check_sidecars, judge_view, open_immutable,
+    open_wal_probe, read_header, settle_refusal, wal_is_usable, wal_verdict,
 };
 use crate::registry::{Held, open_registered_existing};
 use crate::sql::Db;
@@ -159,7 +165,7 @@ pub(crate) fn open_read_only_hooked(
     // the SQLite-locked probe (see `judge`), which sees a consistent snapshot. Remaining gap: with
     // no `-shm`, a cycle that changes no fingerprint field, three times in a row.
     let mut before_verify = Some(before_verify);
-    let mut confirmed = 0_u32;
+    let mut state = Confirm::default();
     for attempt in 0..crate::open::MAX_CLASSIFY_ATTEMPTS {
         hook(Stage::BeforeRead(attempt));
         let sc = Sidecars::read(path)?;
@@ -174,11 +180,11 @@ pub(crate) fn open_read_only_hooked(
                 file.verify_path_unchanged(path)?;
                 return Ok(ReadOnlyIndex { conn, _held: held });
             }
-            Err(Step::Vanished) => confirmed = 0,
-            Err(Step::Refused(e)) => settle_refusal(path, file, sc, fp, e, &mut confirmed)?,
+            Err(Step::Vanished) => state.changed(),
+            Err(Step::Refused(e)) => settle_refusal(path, file, sc, fp, e, &mut state)?,
         }
     }
-    Err(IndexError::SidecarsChanging)
+    Err(state.exhausted())
 }
 
 fn judge(
@@ -210,7 +216,15 @@ fn judge(
     } else if wal_mode && sc.wal.is_some() && sc.shm.is_some() {
         // A live connection exists (`-wal` and `-shm` both there, the `-wal` empty or not yet
         // valid): its checkpoint can overlap a lock-free read of the main file, so the view is
-        // taken through SQLite's own locks. Both sidecars exist, so the probe creates no file.
+        // taken through SQLite's own locks (and may wait for them, up to the busy timeout). The
+        // probe must create no file: SQLite would create a missing `-wal` or `-shm`, so both are
+        // looked at again right before it opens; if either is gone the judgement starts over.
+        // Residual: a close in the instant between that look and SQLite's open leaves an empty
+        // `-wal` and `-shm`, as in the other windows of this open (see the module doc).
+        let now = Sidecars::read(path)?;
+        if now.wal.is_none() || now.shm.is_none() {
+            return Err(Step::Vanished);
+        }
         let conn = open_wal_probe(path, file)?;
         judge_view(&conn, migrations)?;
         conn

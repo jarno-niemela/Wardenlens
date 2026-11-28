@@ -1058,37 +1058,40 @@ fn a_held_exclusive_lock_is_busy_not_damaged() {
 /// content verdict on unchanged sidecars counts up to `CONFIRMATIONS` and then stands.
 #[test]
 fn the_confirmation_count_restarts_when_the_files_changed() {
-    use crate::open::{Fingerprint, Sidecars, settle_refusal};
+    use crate::open::{Confirm, Fingerprint, Sidecars, settle_refusal};
     let (f, _good) = closed_index_bytes();
     let held = crate::registry::open_registered_existing(&f.path).unwrap();
     let file = held.file().unwrap();
     let before = Sidecars::read(&f.path).unwrap();
     let fp = Fingerprint::read(&f.path, file).unwrap();
-    let mut n = 0_u32;
+    let mut n = Confirm::default();
     // Unchanged files: counts, then stands on the last.
     for want in 1..CONFIRMATIONS {
         settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap();
-        assert_eq!(n, want);
+        assert_eq!(n.count, want);
     }
     let e = settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap_err();
     assert!(matches!(e, IndexError::Damaged), "{e:?}");
     // The main file written meanwhile (same sidecars, even the same length): not trusted, restart.
-    let mut n = CONFIRMATIONS - 1;
+    let mut n = Confirm::default();
+    n.count = CONFIRMATIONS - 1;
     overwrite_at(&f, 8192, &[1, 2, 3]);
     settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap();
-    assert_eq!(n, 0);
+    assert_eq!(n.count, 0);
     // The change counter alone differs: restart too.
     let fp2 = Fingerprint::read(&f.path, file).unwrap();
-    let mut n = CONFIRMATIONS - 1;
+    let mut n = Confirm::default();
+    n.count = CONFIRMATIONS - 1;
     overwrite_at(&f, 24, &[9, 9, 9, 9]);
     settle_refusal(&f.path, file, before, fp2, IndexError::Damaged, &mut n).unwrap();
-    assert_eq!(n, 0);
+    assert_eq!(n.count, 0);
     // A sidecar appeared since the attempt read them: restart.
     let fp3 = Fingerprint::read(&f.path, file).unwrap();
-    let mut n = CONFIRMATIONS - 1;
+    let mut n = Confirm::default();
+    n.count = CONFIRMATIONS - 1;
     write_private(&sidecar(&f, "-wal"), b"");
     settle_refusal(&f.path, file, before, fp3, IndexError::Damaged, &mut n).unwrap();
-    assert_eq!(n, 0);
+    assert_eq!(n.count, 0);
     // A non-content refusal stands at once, whatever the count.
     let now = Sidecars::read(&f.path).unwrap();
     let fp4 = Fingerprint::read(&f.path, file).unwrap();
@@ -1102,4 +1105,68 @@ fn the_confirmation_count_restarts_when_the_files_changed() {
     )
     .unwrap_err();
     assert!(matches!(e, IndexError::Busy { .. }), "{e:?}");
+}
+
+/// Both "kept changing" errors: the wording names the real cause, and only the one that follows a
+/// damaged-looking read tells the operator damage is possible and what to do.
+#[test]
+fn the_changing_errors_say_what_is_known() {
+    let plain = IndexError::SidecarsChanging.to_string();
+    assert!(
+        plain.contains("kept changing while it was checked"),
+        "{plain}"
+    );
+    assert!(plain.contains("try again"), "{plain}");
+    assert!(!plain.contains("damaged"), "{plain}");
+    let unverified = IndexError::ChangingWhileUnverified.to_string();
+    assert!(unverified.contains("may be damaged"), "{unverified}");
+    assert!(unverified.contains("stop the service"), "{unverified}");
+    assert!(unverified.contains("run again"), "{unverified}");
+    assert!(IndexError::ChangingWhileUnverified.is_transient());
+}
+
+/// Real damage next to a writer that keeps growing its `-wal` never lets the check settle: the
+/// answer is `ChangingWhileUnverified` (it may be damaged), not the reassuring `SidecarsChanging`
+/// and not a false `Damaged`; a sound index in the same situation is plain `SidecarsChanging`
+/// (or opens). Nothing is modified, for both opens.
+#[test]
+fn damage_next_to_a_growing_wal_is_changing_while_unverified() {
+    use std::io::Write;
+    let grow = |f: &Fixture| {
+        let mut w = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sidecar(f, "-wal"))
+            .unwrap();
+        w.write_all(&[0u8; 64]).unwrap();
+        chmod(&sidecar(f, "-wal"), 0o600);
+    };
+    for read_only in [false, true] {
+        let (f, _good) = closed_index_bytes();
+        overwrite_at(&f, 8192, &[0xff; 64]);
+        let main = std::fs::read(&f.path).unwrap();
+        let hook = |stage: Stage| {
+            if matches!(stage, Stage::AfterRead(_)) {
+                grow(&f);
+            }
+        };
+        let err = if read_only {
+            crate::readonly::open_read_only_hooked(
+                &f.path,
+                crate::migrate::MIGRATIONS,
+                || {},
+                || {},
+                &mut { hook },
+            )
+            .map(drop)
+            .unwrap_err()
+        } else {
+            open_hooked(&f, hook).map(drop).unwrap_err()
+        };
+        assert!(
+            matches!(err, IndexError::ChangingWhileUnverified),
+            "read_only {read_only}: {err:?}"
+        );
+        assert_eq!(std::fs::read(&f.path).unwrap(), main);
+    }
 }

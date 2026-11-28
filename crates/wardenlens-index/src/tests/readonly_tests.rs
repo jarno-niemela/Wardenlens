@@ -373,3 +373,82 @@ fn a_torn_read_that_settles_is_not_damage_for_the_read_only_open_either() {
     assert!(matches!(err, IndexError::NotAnIndex), "{err:?}");
     assert_eq!(judged, CONFIRMATIONS);
 }
+
+// ---- #260: the read-only open judges through the locked probe next to a live connection ------
+
+/// A closed index plus another process's connection kept open after one read: an empty `-wal`
+/// and a `-shm` exist, which is the state that selects the locked-probe branch of `judge`.
+fn live_with_empty_wal(exclusive: bool) -> (Fixture, rusqlite::Connection) {
+    let f = with_camera();
+    let raw = raw(&f.path);
+    if exclusive {
+        // Set before the first read: the connection then keeps the database to itself.
+        raw.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+            .unwrap();
+    }
+    let _: i64 = raw
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .unwrap();
+    let side = |s: &str| {
+        let mut n = f.path.as_os_str().to_owned();
+        n.push(s);
+        std::path::PathBuf::from(n)
+    };
+    assert_eq!(std::fs::metadata(side("-wal")).unwrap().len(), 0);
+    if exclusive {
+        // An exclusive-mode connection keeps its wal-index in memory and has no `-shm` file;
+        // a leftover empty one stands for the file of a writer that has just switched mode.
+        assert!(!side("-shm").exists());
+        let shm = side("-shm");
+        std::fs::write(&shm, b"").unwrap();
+        chmod(&shm, 0o600);
+    }
+    assert!(side("-shm").exists());
+    (f, raw)
+}
+
+/// (a) It opens, reads, and leaves the directory byte-identical, the `-shm` included, creating
+/// no file.
+#[test]
+fn the_read_only_open_next_to_a_live_connection_creates_no_file() {
+    let (f, raw_conn) = live_with_empty_wal(false);
+    let before = snapshot(f.dir.path());
+    let ro = Index::open_read_only(&f.path).unwrap();
+    assert_eq!(ro.list_cameras(&[]).unwrap().len(), 1);
+    drop(ro);
+    assert_eq!(before, snapshot(f.dir.path()), "the directory changed");
+    drop(raw_conn);
+}
+
+/// (b) With the other connection holding the database exclusively the answer is `Busy` after the
+/// timeout: only a read through SQLite's locks can say so (the immutable read ignores every
+/// lock), so this fails if the locked-probe branch of `judge` is removed.
+#[test]
+fn the_read_only_open_next_to_an_exclusive_connection_is_busy_not_damaged() {
+    let (f, raw_conn) = live_with_empty_wal(true);
+    let before = snapshot(f.dir.path());
+    let err = Index::open_read_only(&f.path).map(drop).unwrap_err();
+    assert!(
+        matches!(err, IndexError::Busy { .. }),
+        "a held lock must be Busy: {err:?}"
+    );
+    assert!(err.is_transient());
+    assert_eq!(before, snapshot(f.dir.path()));
+    drop(raw_conn);
+}
+
+/// (c) A damaged page is `Damaged`, through the locked probe too.
+#[test]
+fn a_damaged_page_next_to_a_live_connection_is_damaged_for_the_read_only_open() {
+    use std::os::unix::fs::FileExt;
+    let (f, raw_conn) = live_with_empty_wal(false);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&f.path)
+        .unwrap();
+    file.write_all_at(&[0xff; 64], 8192).unwrap();
+    drop(file);
+    let err = Index::open_read_only(&f.path).map(drop).unwrap_err();
+    assert!(matches!(err, IndexError::Damaged), "(c) {err:?}");
+    drop(raw_conn);
+}

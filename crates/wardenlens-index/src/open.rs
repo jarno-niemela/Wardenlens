@@ -92,43 +92,59 @@ impl Sidecars {
 }
 
 /// What identifies one state of the files: for the main file and each sidecar, the device, inode,
-/// length, modification and change times (`None` = absent), and the main file's change counter
-/// (bytes 24..28 of the header). Taken before a judgement and again after it: **any difference
-/// means the files were written or replaced while we read them**, which the presence of the
-/// sidecars alone cannot say (a process can open, commit and close, creating and deleting the
-/// sidecars and checkpointing the main file, between two reads, #260). A live writer growing its
-/// `-wal` also differs; the judgement is then repeated, bounded by [`MAX_CLASSIFY_ATTEMPTS`].
-/// Residual: a write inside the clock's granularity that changes none of these.
+/// length, modification and change times (`None` = absent); the `-shm` by identity only. Taken
+/// before a judgement and again after it: **any difference means the files were written or
+/// replaced while we read them**, which the presence of the sidecars alone cannot say (a process
+/// can open, commit and close, creating and deleting the sidecars and checkpointing the main file,
+/// between two reads, #260). A live writer growing its `-wal` also differs; the judgement is then
+/// repeated, bounded by [`MAX_CLASSIFY_ATTEMPTS`]. The change counter (header bytes 24..28) is
+/// also read, but in WAL mode SQLite does not move it per commit, so it is no evidence of one.
+/// Residual: a write that changes none of these (inside the clock's granularity of a file system
+/// with coarse timestamps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
-    main: Stamp,
+    main: FileStamp,
     counter: Option<[u8; 4]>,
-    sidecars: [Option<Stamp>; 3],
+    wal: Option<FileStamp>,
+    shm: Option<ShmIdentity>,
+    journal: Option<FileStamp>,
 }
 
-type Stamp = (u64, u64, u64, i64, i64, i64, i64);
-
-fn stamp(m: &std::fs::Metadata) -> Stamp {
-    use std::os::unix::fs::MetadataExt;
-    (
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec(),
-    )
+/// Device, inode, length and times of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
 }
 
-fn identity(m: &std::fs::Metadata) -> Stamp {
-    use std::os::unix::fs::MetadataExt;
-    (m.dev(), m.ino(), 0, 0, 0, 0, 0)
+/// Device and inode of the `-shm`: every reader writes it (SQLite's reader marks, our own probe
+/// too), so its times and length say nothing; only a replaced file does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShmIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileStamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
 }
 
 impl Fingerprint {
     pub(crate) fn read(path: &Path, file: &PrivateFile) -> Result<Self, IndexError> {
-        let main = stamp(
+        use std::os::unix::fs::MetadataExt;
+        let main = FileStamp::of(
             &file
                 .file()
                 .metadata()
@@ -137,23 +153,24 @@ impl Fingerprint {
         let mut counter = [0u8; 4];
         let counter = match file.file().read_exact_at(&mut counter, 24) {
             Ok(()) => Some(counter),
-            Err(_) => None,
+            // A file shorter than the header: no counter (the judgement refuses it itself).
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+            Err(e) => return Err(IndexError::io("reading change counter")(e)),
         };
-        let mut sidecars = [None; 3];
-        for (slot, suffix) in sidecars.iter_mut().zip(SUFFIXES) {
-            *slot = match std::fs::symlink_metadata(sidecar_path(path, suffix)) {
-                // The `-shm` is written by every reader (SQLite's reader marks, also by our own
-                // probe): only its identity counts, not its times or length.
-                Ok(m) if suffix == "-shm" => Some(identity(&m)),
-                Ok(m) => Some(stamp(&m)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(IndexError::io("inspecting sidecar")(e)),
-            };
-        }
+        let look = |suffix: &str| match std::fs::symlink_metadata(sidecar_path(path, suffix)) {
+            Ok(m) => Ok(Some(m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(IndexError::io("inspecting sidecar")(e)),
+        };
         Ok(Self {
             main,
             counter,
-            sidecars,
+            wal: look("-wal")?.as_ref().map(FileStamp::of),
+            shm: look("-shm")?.map(|m| ShmIdentity {
+                dev: m.dev(),
+                ino: m.ino(),
+            }),
+            journal: look("-journal")?.as_ref().map(FileStamp::of),
         })
     }
 }
@@ -641,25 +658,56 @@ pub(crate) fn settle_refusal(
     sc: Sidecars,
     fp: Fingerprint,
     e: IndexError,
-    confirmed: &mut u32,
+    state: &mut Confirm,
 ) -> Result<(), IndexError> {
+    let content = is_content_verdict(&e);
+    // A content verdict was seen, whether or not it is trusted: if the budget runs out, the file
+    // was never verified and the error must say so.
+    state.suspect |= content;
     if !same_presence(sc, Sidecars::read(path)?) {
-        *confirmed = 0;
+        state.count = 0;
         return Ok(());
     }
-    if !is_content_verdict(&e) {
+    if !content {
         return Err(e);
     }
     if fp != Fingerprint::read(path, file)? {
-        *confirmed = 0;
+        state.count = 0;
         return Ok(());
     }
-    *confirmed = confirmed.saturating_add(1);
-    if *confirmed >= CONFIRMATIONS {
+    state.count = state.count.saturating_add(1);
+    if state.count >= CONFIRMATIONS {
         return Err(e);
     }
-    std::thread::sleep(confirmation_pause(*confirmed));
+    std::thread::sleep(confirmation_pause(state.count));
     Ok(())
+}
+
+/// The progress of one loop of judgements (see [`settle_refusal`]).
+#[derive(Debug, Default)]
+pub(crate) struct Confirm {
+    /// Consecutive content verdicts on an unchanged fingerprint.
+    pub(crate) count: u32,
+    /// A content verdict was reached at least once (trusted or not).
+    suspect: bool,
+}
+
+impl Confirm {
+    /// A judgement ended without a verdict because the state changed under it.
+    pub(crate) fn changed(&mut self) {
+        self.count = 0;
+    }
+
+    /// The error when the attempts ran out: if a judgement ever said "damaged" the index was not
+    /// verified and may be damaged ([`IndexError::ChangingWhileUnverified`]); otherwise it only
+    /// kept changing ([`IndexError::SidecarsChanging`]).
+    pub(crate) fn exhausted(&self) -> IndexError {
+        if self.suspect {
+            IndexError::ChangingWhileUnverified
+        } else {
+            IndexError::SidecarsChanging
+        }
+    }
 }
 
 /// The points of `classify` a test can act at (`Index::open_with_hooks`). Production passes a
@@ -723,7 +771,7 @@ fn classify(
     migrations: &[Migration],
     hook: &mut dyn FnMut(Stage),
 ) -> Result<Kind, IndexError> {
-    let mut confirmed = 0_u32;
+    let mut state = Confirm::default();
     for attempt in 0..MAX_CLASSIFY_ATTEMPTS {
         hook(Stage::BeforeRead(attempt));
         let sc = Sidecars::read(path)?;
@@ -731,11 +779,11 @@ fn classify(
         hook(Stage::AfterRead(attempt));
         match classify_once(sc, path, file, migrations) {
             Ok(kind) => return Ok(kind),
-            Err(Step::Vanished) => confirmed = 0,
-            Err(Step::Refused(e)) => settle_refusal(path, file, sc, fp, e, &mut confirmed)?,
+            Err(Step::Vanished) => state.changed(),
+            Err(Step::Refused(e)) => settle_refusal(path, file, sc, fp, e, &mut state)?,
         }
     }
-    Err(IndexError::SidecarsChanging)
+    Err(state.exhausted())
 }
 
 fn classify_once(

@@ -5,6 +5,7 @@ mod adv_145_r2_write;
 mod adv_149;
 mod adv_149_r2;
 mod adv_260_r2;
+mod adv_260_r3;
 mod camera_tests;
 mod cursor_tests;
 mod guard_tests;
