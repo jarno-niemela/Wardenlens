@@ -1,0 +1,14 @@
+# The pin of scripts/tests/lib/hook-pairing.sh (#128). Do not edit by hand.
+#
+# scripts/hooks-staged/pre-push is the installed hook plus added lines and re-worded refusal details. The test compares
+# the NORMALISED positional diff (installed side: every refusal detail replaced by DETAIL; staged side: only the exact
+# details "ref:$idx" and "ref:$idx at $rsha" replaced) with this pin: the diff must be empty (the owner has installed the
+# staged hook) or its sha256 (the diff's - and + lines only, LC_ALL=C) must be the value below. Any other added or
+# changed line, however harmless it looks, fails the test, because shell additions cannot be allow-listed by text (an
+# if-false wrap, a continue, a trap, an alias or an overridden variable disable a refusal without touching one).
+#
+# Changing this value needs a verifier review of the FULL diff. Print it with
+#   scripts/tests/lib/hook-pairing.sh --show
+# and the value to pin with
+#   scripts/tests/lib/hook-pairing.sh --sha
+REVIEWED_DIFF_SHA256=02af884a563d985ad6424b45d534ad6a8d39f98851479c4d8279bcf9dab52a87

@@ -9,7 +9,6 @@
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -124,6 +123,16 @@ pub(super) fn parse_version(out: &[u8]) -> Option<(u32, u32)> {
     let major = nums.next()?.parse().ok()?;
     let minor = nums.next()?.parse().ok()?;
     Some((major, minor))
+}
+
+/// Whether a line of `git var -l` (`key=value`, or `key` alone for a bare boolean) names a
+/// partial-clone marker.
+fn is_partial_clone_key(line: &[u8]) -> bool {
+    let key = line.split(|&b| b == b'=').next().unwrap_or_default();
+    let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+    key == "extensions.partialclone"
+        || (key.starts_with("remote.")
+            && (key.ends_with(".promisor") || key.ends_with(".partialclonefilter")))
 }
 
 /// The git binary to run.
@@ -290,55 +299,17 @@ impl Git {
         if parse_version(&out).is_some_and(|v| v >= min) {
             return Ok(());
         }
-        // Keys that mark a partial clone (git's promisor-remote.c): the extension, a promisor
-        // remote, and the filter a partial clone records for its remote. They are read from the
-        // repository's own config files with `config --file` (includes followed), not with a
-        // plain `git config`: that honours `GIT_CONFIG`, which would point it at another file
-        // while the calls that read objects still see the repository's.
-        let keys = [
-            &["--get", "extensions.partialclone"][..],
-            &[
-                "--get-regexp",
-                r"^remote\..*\.(promisor|partialclonefilter)$",
-            ][..],
-        ];
-        for file in self.config_files()? {
-            for key in keys {
-                let mut a = vec![OsStr::new("config"), OsStr::new("--file"), file.as_os_str()];
-                a.push(OsStr::new("--includes"));
-                a.extend(key.iter().map(OsStr::new));
-                // `config` exits 0 when a key matches and 1 when none does; any other exit (a
-                // config file it cannot read, say) is an error, not "not a partial clone".
-                let (_, code) = self.capture_codes(&a, b"", 1024, &[0, 1])?;
-                if code == 0 {
-                    return Err(GitError::PartialClone);
-                }
-            }
+        // `git var -l` lists the EFFECTIVE configuration, as the object-reading calls will see it:
+        // repository, worktree, global and system files, includes and conditional includes. A
+        // plain `git config` is not used: it honours `GIT_CONFIG`, which would point it at another
+        // file. Any marker of a partial clone (git's promisor-remote.c) refuses: the extension,
+        // a promisor remote, and the filter a partial clone records for its remote. Keys are
+        // printed lower-cased up to the remote's name.
+        let out = self.capture(&args(&["var", "-l"]), b"", MAX_OUTPUT)?;
+        if out.split(|&b| b == b'\n').any(is_partial_clone_key) {
+            return Err(GitError::PartialClone);
         }
         Ok(())
-    }
-
-    /// The repository's own config files that exist: the shared `config` and the worktree's
-    /// `config.worktree`. (`rev-parse --git-dir` reads no object; a relative answer is relative to
-    /// the directory git runs in.)
-    fn config_files(&self) -> Result<Vec<PathBuf>, GitError> {
-        let dir_of = |flag: &str| -> Result<PathBuf, GitError> {
-            let out = self.capture(&args(&["rev-parse", flag]), b"", 4096)?;
-            let line = out.strip_suffix(b"\n").ok_or(GitError::Malformed)?;
-            if line.is_empty() {
-                return Err(GitError::Malformed);
-            }
-            let path = PathBuf::from(OsStr::from_bytes(line));
-            Ok(match &self.dir {
-                Some(d) => d.join(path),
-                None => path,
-            })
-        };
-        let files = [
-            dir_of("--git-common-dir")?.join("config"),
-            dir_of("--git-dir")?.join("config.worktree"),
-        ];
-        Ok(files.into_iter().filter(|f| f.is_file()).collect())
     }
 
     /// `git rev-parse --verify` of a revision to an object id.
@@ -656,6 +627,7 @@ pub(super) fn parse_raw(out: &[u8]) -> Result<Vec<RawEntry>, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
     use std::process::Command;
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -765,10 +737,42 @@ mod tests {
             .unwrap()
             .stdout;
         let gd = PathBuf::from(OsStr::from_bytes(gd.strip_suffix(b"\n").unwrap()));
-        std::fs::write(gd.join("config.worktree"), "[broken\n").unwrap();
+        let mut cfg = std::fs::read(gd.join("config")).unwrap();
+        cfg.extend_from_slice(b"[broken\n");
+        std::fs::write(gd.join("config"), cfg).unwrap();
         assert_eq!(git.guard_lazy_fetch_from((99, 0)), Err(GitError::Failed));
         // Not needed for a git that stops lazy fetching: no config is read at all.
         assert_eq!(git.guard_lazy_fetch_from((0, 0)), Ok(()));
+    }
+
+    #[test]
+    fn a_promisor_set_through_a_gitdir_include_is_seen() {
+        // Written into the file directly: `includeIf` is not something to set with `git config`.
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let gd = dir.path().join(".git");
+        std::fs::write(
+            gd.join("inc.cfg"),
+            "[remote \"origin\"]\n\tpromisor = true\n",
+        )
+        .unwrap();
+        let git = Git::at(dir.path());
+        assert_eq!(git.guard_lazy_fetch_from((99, 0)), Ok(()));
+        let mut cfg = std::fs::read(gd.join("config")).unwrap();
+        cfg.extend_from_slice(b"[includeIf \"gitdir:**\"]\n\tpath = inc.cfg\n");
+        std::fs::write(gd.join("config"), cfg).unwrap();
+        assert_eq!(
+            git.guard_lazy_fetch_from((99, 0)),
+            Err(GitError::PartialClone)
+        );
     }
 
     #[test]
@@ -1116,6 +1120,227 @@ mod adversary_128_r2 {
         // the repository config, see the partial clone, and (on git before 2.44) lazy-fetch.
         assert_eq!(
             Git::with_exe(&exe, &repo).guard_lazy_fetch(),
+            Err(GitError::PartialClone)
+        );
+    }
+}
+
+#[cfg(test)]
+mod adversary_128_r3 {
+    //! Adversarial tests (#128 round 3) of the old-git guard. The guard reads the repository's
+    //! config files with `config --file <f> --includes`, but the object-reading calls read the
+    //! full config: conditional includes (`includeIf "onbranch:"`, `includeIf "hasconfig:"`)
+    //! and the global/system files. A promisor declared there makes an old git lazy-fetch.
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const PROMISOR: &str = "[remote \"origin\"]\n\tpromisor = true\n";
+
+    fn real(dir: &Path, args: &[&str]) -> Vec<u8> {
+        let out = Command::new(Git::locate().exe)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        out.stdout
+    }
+
+    /// A temp dir with a fake git 2.43 (`extra_env` exported before the real git runs) and an
+    /// initialised repository `repo` whose remote `origin` is a local file:// repository `src`
+    /// holding one blob that `repo` does not have. Returns (dir, exe, repo, git dir, blob).
+    fn setup(extra_env: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("old-git");
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then echo 'git version 2.43.0'; exit 0; fi; done\n{extra_env}\nexec '{}' \"$@\"\n",
+            Git::locate().exe.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        real(&src, &["init", "-q"]);
+        std::fs::write(src.join("f"), b"zq-lazy-fetched-blob\n").unwrap();
+        real(&src, &["add", "f"]);
+        real(
+            &src,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ],
+        );
+        real(&src, &["config", "uploadpack.allowFilter", "true"]);
+        real(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let blob = String::from_utf8(real(&src, &["rev-parse", "HEAD:f"])).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        real(&repo, &["init", "-q"]);
+        let url = format!("file://{}", src.display());
+        real(&repo, &["remote", "add", "origin", &url]);
+        let gd = String::from_utf8(real(&repo, &["rev-parse", "--absolute-git-dir"])).unwrap();
+        let gd = PathBuf::from(gd.trim_end());
+        (dir, exe, repo, gd, blob.trim_end().to_owned())
+    }
+
+    fn append(file: &Path, text: &str) {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// What an old git does with the blob: `cat-file -t` WITHOUT `GIT_NO_LAZY_FETCH` (git
+    /// before 2.44 ignores it), so success means the object was fetched from the remote.
+    fn old_git_fetches(exe: &Path, repo: &Path, blob: &str) -> bool {
+        Command::new(exe)
+            .arg("-C")
+            .arg(repo)
+            .args(["cat-file", "-t", blob])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[test]
+    fn control_a_plain_promisor_remote_is_refused_and_does_fetch() {
+        let (_d, exe, repo, gd, blob) =
+            setup("GIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL");
+        append(&gd.join("config"), PROMISOR);
+        assert_eq!(
+            Git::with_exe(&exe, &repo).guard_lazy_fetch(),
+            Err(GitError::PartialClone)
+        );
+        assert!(
+            old_git_fetches(&exe, &repo, &blob),
+            "the promisor makes git fetch"
+        );
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_promisor_set_through_an_onbranch_include() {
+        let (_d, exe, repo, gd, blob) =
+            setup("GIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL");
+        std::fs::write(gd.join("inc.cfg"), PROMISOR).unwrap();
+        append(
+            &gd.join("config"),
+            "[includeIf \"onbranch:**\"]\n\tpath = inc.cfg\n",
+        );
+        let guard = Git::with_exe(&exe, &repo).guard_lazy_fetch();
+        let fetched = old_git_fetches(&exe, &repo, &blob);
+        assert!(
+            fetched,
+            "precondition: the included promisor makes an old git fetch"
+        );
+        assert_eq!(
+            guard,
+            Err(GitError::PartialClone),
+            "guard passed while git lazy-fetches"
+        );
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_promisor_set_through_a_hasconfig_include() {
+        let (_d, exe, repo, gd, blob) =
+            setup("GIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL");
+        std::fs::write(gd.join("inc.cfg"), PROMISOR).unwrap();
+        append(
+            &gd.join("config"),
+            "[includeIf \"hasconfig:remote.*.url:file://**\"]\n\tpath = inc.cfg\n",
+        );
+        let guard = Git::with_exe(&exe, &repo).guard_lazy_fetch();
+        let fetched = old_git_fetches(&exe, &repo, &blob);
+        assert!(
+            fetched,
+            "precondition: the included promisor makes an old git fetch"
+        );
+        assert_eq!(
+            guard,
+            Err(GitError::PartialClone),
+            "guard passed while git lazy-fetches"
+        );
+    }
+
+    #[test]
+    fn an_inherited_git_config_global_does_not_hide_a_promisor_from_an_old_git() {
+        // GIT_CONFIG_GLOBAL is not stripped by Git::command (only GIT_CONFIG*, COUNT/KEY/VALUE,
+        // PARAMETERS are): a global file naming the repository's remote as a promisor makes the
+        // object-reading calls lazy-fetch, while the guard reads only the repository files.
+        let dir = tempfile::tempdir().unwrap();
+        let glob = dir.path().join("global.cfg");
+        std::fs::write(&glob, PROMISOR).unwrap();
+        let env = format!(
+            "GIT_CONFIG_GLOBAL='{}'; export GIT_CONFIG_GLOBAL",
+            glob.display()
+        );
+        let (_d, exe, repo, _gd, blob) = setup(&env);
+        let guard = Git::with_exe(&exe, &repo).guard_lazy_fetch();
+        let fetched = old_git_fetches(&exe, &repo, &blob);
+        assert!(
+            fetched,
+            "precondition: the global promisor makes an old git fetch"
+        );
+        assert_eq!(
+            guard,
+            Err(GitError::PartialClone),
+            "guard passed while git lazy-fetches"
+        );
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_partial_clone_seen_from_a_linked_worktree() {
+        let (d, exe, repo, _gd, _blob) =
+            setup("GIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL");
+        real(
+            &repo,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "b",
+            ],
+        );
+        let wt = d.path().join("wt");
+        real(
+            &repo,
+            &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+        );
+        assert_eq!(Git::with_exe(&exe, &wt).guard_lazy_fetch(), Ok(()));
+        real(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        real(
+            &wt,
+            &["config", "--worktree", "remote.origin.promisor", "true"],
+        );
+        assert_eq!(
+            Git::with_exe(&exe, &wt).guard_lazy_fetch(),
+            Err(GitError::PartialClone)
+        );
+        real(
+            &wt,
+            &["config", "--worktree", "--unset", "remote.origin.promisor"],
+        );
+        real(&repo, &["config", "extensions.partialClone", "origin"]);
+        assert_eq!(
+            Git::with_exe(&exe, &wt).guard_lazy_fetch(),
             Err(GitError::PartialClone)
         );
     }

@@ -15,7 +15,6 @@ expect() { local name=$1; shift; if "$@"; then ok "$name"; else bad "$name"; fi;
 # The shipped check, from the shared helper (no private copy): 0 means "accepted".
 # shellcheck disable=SC1091 # sourced helper
 source "$root/scripts/tests/lib/hook-pairing.sh"
-shipped_removed() { hook_pairing_gap "$installed" "$1"; }
 strict_removed() { hook_pairing_gap "$installed" "$1"; }
 
 mutant() {  # mutant NAME SED_EXPR -> path of the mutated copy
@@ -26,7 +25,7 @@ mutant() {  # mutant NAME SED_EXPR -> path of the mutated copy
 }
 
 # Control: the shipped staged hook is accepted by both forms.
-expect "control: the shipped check accepts the staged hook" test "$(shipped_removed "$staged")" -eq 0
+expect "control: the shipped check accepts the staged hook" test "$(strict_removed "$staged")" -eq 0
 expect "control: the strict check accepts the staged hook" test "$(strict_removed "$staged")" -eq 0
 
 # Mutants that survive every behavioural suite (pre-push.test.sh and pre-push-*.adv.sh against HOOKS=<mutant>):
@@ -41,11 +40,11 @@ m3=$(mutant ff-dropped 's/        refuse "non-fast-forward \/ force push" "ref:\
 for m in "$m1" "$m2" "$m3"; do
   n=$(basename "$m")
   expect "the strict check rejects mutant $n" test "$(strict_removed "$m")" -gt 0
-  expect "the shipped check rejects mutant $n" test "$(shipped_removed "$m")" -gt 0
+  expect "the shipped check rejects mutant $n" test "$(strict_removed "$m")" -gt 0
 done
 
 # A refusal printing the name with braces is rejected too (allow-list, not a denylist of names).
 # shellcheck disable=SC2016 # the sed expressions are literal shell text
 m4=$(mutant braced-name 's/refuse "non-fast-forward \/ force push" "ref:\$idx"/refuse "non-fast-forward \/ force push" "${rref}"/')
-expect "the shipped check rejects a refusal printing \${rref}" test "$(shipped_removed "$m4")" -gt 0
+expect "the shipped check rejects a refusal printing \${rref}" test "$(strict_removed "$m4")" -gt 0
 exit $fail
