@@ -142,13 +142,15 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   pinned. A staged file with neither fails, and so does one with no installed
   counterpart. The installed files in `.githooks/` are the trusted side: they
   need no pin, but a change to them is a privilege change. The staged
-  pre-commit does not meet this yet (#268 open). The enforcement set is: the
-  pinned files, the pin file, and the code that checks them, e.g.
-  `scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh`
-  and the `scripts/gate` line that runs the tooling tests. A change to ANY of
-  these is a privilege change and gets a full `diff -u` review. A design
-  ruling on an enforcement check is checked against this rule before it goes
-  into a brief. Example: #128 r1-r5 (`defect-patterns` P12).
+  pre-commit does not meet this yet (#268 open). A pin for a file not in the
+  set, and a malformed, duplicate or unknown-key pin line, also fail. The
+  enforcement set is: the pinned files, the pin file, and the code that checks
+  them, e.g. `scripts/tests/lib/hook-pairing.sh`,
+  `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs
+  the tooling tests. A change to ANY of these is a privilege change and gets a
+  full `diff -u` review. A design ruling on an enforcement check is checked
+  against this rule before it goes into a brief. Example: #128 r1-r5
+  (`defect-patterns` P12).
 
 ## 5. Testing (`TEST`)
 
@@ -164,18 +166,22 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
 - **TEST-5 Deterministic.** No real clocks, network or random seeds without
   injection. No sleeping in tests. Prefer operation counts or an injected or
   paused clock. A real clock is allowed only as an upper bound, of one of three
-  kinds: (a) a hang guard, a thread plus `recv_timeout`, generous (for example
-  30 s), catching only a hang so the test fails instead of hanging the gate;
-  (b) a cost bound that sits below the smallest plausible regression (state it
-  and measure the mutant) AND above a run under heavy load (at least 4x nproc
-  parallel load); (c) an equal-work ratio test, when no absolute bound
-  satisfies (b) (equal work per sample, at sizes where the quadratic mutant
-  fails within seconds). A bound raised until it passes lets a partial
-  regression through. A kind (b) bound must be measured under heavy load (at
-  least 4x nproc; #252 broke at 2.75x and #260 r2 at 3.25-4x). An absolute
-  bound not measured that way does not qualify as (b). On a shared host (for
-  example one running a live test), do not create that load: use (a) or (c),
-  or measure (b) on another host. A real clock never orders events or picks a
+  kinds: (a) a hang guard, a thread plus `recv_timeout`, or
+  `tokio::time::timeout` in async tests, generous (for example 30 s), catching
+  only a hang so the test fails instead of hanging the gate; (b) a cost bound
+  that sits below the smallest plausible regression (state it and measure the
+  mutant) AND above a run under heavy load, measured under same-priority
+  CPU-bound load of at least 4x nproc; the bound is at least 2x the slowest
+  time observed there; state the load, nproc, observed time and bound in the
+  PR. A (b) claim without those four numbers is a finding (#252 broke at 2.75x
+  and #260 r2 at 3.25-4x). (c) an equal-work ratio test, when no absolute
+  bound satisfies (b): equal work per sample, at sizes where the quadratic
+  mutant fails within seconds. Samples alternate between the sizes; take the
+  minimum of at least 5 runs of each; floor the denominator at 1 ms (as in
+  `crates/wardenlens-agentdvr/tests/adversary_252.rs`). A bound raised until
+  it passes lets a partial regression through. On a shared host (for example
+  one running a live test), do not create that load: use (a) or (c), or
+  measure (b) on another host. A real clock never orders events or picks a
   branch. Example: #252 r1-r3.
 - **TEST-6 Test the edges**: empty, one, max, max+1, unicode, invalid UTF-8,
   negative/zero, duplicate, concurrent.
@@ -190,7 +196,7 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   Mutation-check every new branch, loop or guard before DONE. Apply EACH
   mutant that fits: the pre-fix behaviour; one fewer iteration, retry or
   confirmation; the condition forced false and forced true; a removed `?`,
-  match arm or early return. Name the test that kills each one in the PR or
+  match arm or early return; two steps swapped. Name the test that kills each one in the PR or
   report. A mutant nobody kills is a finding. This covers changed conditions
   on existing guards as well as new ones. Example: #260 r1, where the
   one-confirmation mutant is the one that matters (#260 r3 too).

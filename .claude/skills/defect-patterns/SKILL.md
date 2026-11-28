@@ -22,7 +22,7 @@ Keep it current with `/retro` (the `retro` skill).
 - **Rule.** A mapper must run the sink's own validator. It must never emit a value the
   sink will refuse later.
 - **Rule.** Report the key that actually failed (`password`, not `login`).
-- **Example.** #74 (PR #97) r1-r4: ordinal ids collided across files, a `password` without a `login` vanished, `name` and `display_name` overwrote each other, over-long ids dropped fields. #74 r1-r4: an empty `login` produced a credential `set` refused. #43 (PR #127) r2-r3: NBSP names dropped, names that normalise equal merged silently, and a name `DisplayName` refuses lost its inventory mapping.
+- **Example.** #74 (PR #97) r1-r4: ordinal ids collided across files, a `password` without a `login` vanished, `name` and `display_name` overwrote each other, over-long ids dropped fields. An empty `login` produced a credential `set` refused. #43 (PR #127) r2-r3: NBSP names dropped, names that normalise equal merged silently, and a name `DisplayName` refuses lost its inventory mapping.
 - **Self-test.**
   - A test that enumerates every key of a hostile fixture and asserts each is imported or reported.
   - A cross-source collision test, including a real id that looks like a generated one.
@@ -108,7 +108,7 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
   - #117 (PR #125): r1 address detectors over binary blobs were untested; r2 the multi-ref hook logic was untested; r3 no deletion test.
   - #260 (PR #261) r1, r3: a new read-only confirmation loop and a locked-probe branch each had no test that fails when the branch is removed.
 - **Self-test.**
-  - Mutation-check every new branch, loop or guard before DONE. Apply EACH mutant that fits: the pre-fix behaviour; one fewer iteration, retry or confirmation; the condition forced false and forced true; a removed `?`, match arm or early return. Name the test that kills each one. A mutant nobody kills is a finding. (an implementer DONE step)
+  - Mutation-check every new branch, loop or guard before DONE. Apply EACH mutant that fits: the pre-fix behaviour; one fewer iteration, retry or confirmation; the condition forced false and forced true; a removed `?`, match arm or early return; two steps swapped. Name the test that kills each one. A mutant nobody kills is a finding.
   - For each assertion, ask: "would this fail if the function returned a constant or its own input?"
   - For each proptest, count with a temporary counter how often the target branch is hit, and require more than 0.
 
@@ -166,7 +166,7 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 ## P12. Integrity of a reviewed file proven by a heuristic (SEC-11)
 - **Rule.** SEC-11 is the rule: to show file B differs from trusted file A only by reviewed changes, pin sha256(A) and sha256(B), or require B == A. Never a normaliser, a diff filter or an allow-list of added text. Changing a pin needs a review of the full `diff -u`.
 - **Example.** #128 (PR #256) r1-r5, proving "the staged hook weakens nothing": r1 a `refuse "` relaxation let a removed condition through; r2 a greedy `".*"` regex swallowed code and a line moved into dead code; r3 added lines were unconstrained (`if false`, `continue`, `function refuse`, trap, alias); r4 a hash over only the `-`/`+` lines let blocks move (the controller's brief prescribed it); r5 pinned the raw sha256 of both files; the pre-commit hook was left unpinned (#268).
-- **Rule.** Every file under `scripts/hooks-staged/` (minus its README and the pin file; the exclusion list lives in the checking code) is byte-identical to its `.githooks/` counterpart or has both sha256 values pinned. A staged file with neither fails, and so does one with no installed counterpart. The installed files in `.githooks/` are the trusted side: they need no pin, but a change to them is a privilege change. The staged pre-commit does not meet this yet (#268 open). The enforcement set is: the pinned files, the pin file, and the code that checks them, e.g. `scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs the tooling tests. A change to ANY of these is a privilege change and gets a full `diff -u` review.
+- **Rule.** Every file under `scripts/hooks-staged/` (minus its README and the pin file; the exclusion list lives in the checking code) is byte-identical to its `.githooks/` counterpart or has both sha256 values pinned and matching. A staged file with neither fails, and so does one with no installed counterpart. The installed files in `.githooks/` are the trusted side: they need no pin, but a change to them is a privilege change. The staged pre-commit does not meet this yet (#268 open). A pin for a file not in the set, and a malformed, duplicate or unknown-key pin line, also fail. The enforcement set is: the pinned files, the pin file, and the code that checks them, e.g. `scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs the tooling tests. A change to ANY of these is a privilege change and gets a full `diff -u` review.
 - **Self-test.** A one-byte change, a moved block and an inserted line each fail the check; a staged file with neither a pin nor a byte-identical installed counterpart fails; a change to the checking code triggers the review.
 
 ## P13. Confirming a racy verdict without a fingerprint
@@ -182,11 +182,11 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 5. **P4:** for each parse of untrusted bytes, is there any slicing? Is anything unbounded collected? Does the proptest generate well-formed input with hostile components?
 6. **P5:** for each timeout, is it monotonic? Does a clamp leak into stored state?
 7. **P6 (ERR-6):** is every new error variant tested and named for the observed cause? Is there no `unwrap_or`/`is_err` collapsing an I/O error?
-8. **P7:** for each new branch, loop or guard, is every applicable mutant (pre-fix behaviour, one fewer iteration, retry or confirmation, forced false and true, removed `?`/arm/early return) killed by a named test? Is each assertion independent of the code under test? Do the generators reach the interesting branches? Are boundaries covered at -1, exact and +1?
+8. **P7:** for each new branch, loop or guard, is every applicable mutant (pre-fix behaviour, one fewer iteration, retry or confirmation, forced false and true, removed `?`/arm/early return, two steps swapped) killed by a named test? Is each assertion independent of the code under test? Do the generators reach the interesting branches? Are boundaries covered at -1, exact and +1?
 9. **P10:** for each policy, is it enforced at one choke point, by a pass-list or an exact match, and tested over every entry point? Do two components that must agree share one predicate?
 10. **P11:** for an invariant over an open input space, is the enumeration written and table-tested, and is every skip-optimisation proven in both directions? Are all config and env sources of a decision enumerated?
 11. **P12/P13:** is a reviewed enforcement file proven by pinned sha256, not a filter? Does a retried verdict compare a full fingerprint?
 12. **ARCH-7:** does the diff hardcode anything about one site's cameras (a count, a model mix, an id such as `front-door` used as an identifier, a per-camera stream choice, a host or LAN address, a path)? Site facts come from the registry, config or vault; vendor and model facts live in `cameras/*.toml`; only vendor protocols may be named in code.
 13. Are deviations, assumptions and anything left undone listed in NOTES FOR VERIFIERS?
 
-Last retro: 2026-11-28, PRs #254, #256 and #261 (retro #265). Earlier: 2026-11-25, PRs #71 (rework), #122, #125, #127 (retro #130). P10 recurred and is now SEC-11 (P12) as well; P6 is now ERR-6; P7 and P11 recurred.
+Last retro: 2026-11-28, PRs #254, #256 and #261 (retro #265). Earlier: 2026-11-25, PRs #71 (rework), #122, #125, #127 (retro #130). P10 recurred; P12 is new (proof by heuristic) and is promoted to SEC-11; P6 is now ERR-6; P7 and P11 recurred.
