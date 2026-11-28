@@ -870,3 +870,181 @@ fn a_file_replaced_after_creation_is_not_discarded_by_a_refusal() {
     assert!(matches!(err, IndexError::StraySidecar { .. }), "{err:?}");
     assert!(f.path.exists(), "the file now at the path is not ours");
 }
+
+// ---- #260: busy and locked are never damage; a torn lock-free read is not damage ------------
+
+use crate::open::{CONFIRMATIONS, is_content_verdict};
+
+/// Every SQLite busy and locked result code, primary and extended, is `Busy` (transient), never
+/// `Damaged`, through every mapping the open uses; and none is a content verdict.
+#[test]
+fn every_busy_and_locked_code_is_busy_never_damage() {
+    use rusqlite::ffi;
+    let codes = [
+        ffi::SQLITE_BUSY,
+        ffi::SQLITE_BUSY_RECOVERY,
+        ffi::SQLITE_BUSY_SNAPSHOT,
+        ffi::SQLITE_BUSY_TIMEOUT,
+        ffi::SQLITE_LOCKED,
+        ffi::SQLITE_LOCKED_SHAREDCACHE,
+        ffi::SQLITE_LOCKED_VTAB,
+    ];
+    for code in codes {
+        let e = || rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+        for mapped in [
+            crate::open::corruption_or("probe")(e()),
+            IndexError::sqlite("probe")(e()),
+        ] {
+            assert!(
+                matches!(mapped, IndexError::Busy { .. }),
+                "{code}: {mapped:?}"
+            );
+            assert!(mapped.is_transient(), "{code}");
+            assert!(!is_content_verdict(&mapped), "{code}");
+        }
+    }
+}
+
+/// The pass-list of content verdicts: what can be a torn read, and nothing operational.
+#[test]
+fn only_content_verdicts_are_confirmed() {
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseCorrupt, NotADatabase, Unknown};
+    let sqlite = |code| IndexError::Sqlite { op: "x", code };
+    for e in [
+        IndexError::Damaged,
+        IndexError::UnexpectedSchema,
+        IndexError::NotAnIndex,
+        IndexError::InvalidWal,
+        IndexError::ForeignWal,
+        IndexError::WrongApplicationId { found: 1 },
+        sqlite(Some(DatabaseCorrupt)),
+        sqlite(Some(NotADatabase)),
+        sqlite(Some(Unknown)),
+    ] {
+        assert!(is_content_verdict(&e), "{e:?}");
+    }
+    for e in [
+        IndexError::Busy { op: "x" },
+        IndexError::SidecarsChanging,
+        IndexError::HardLinkedIndex,
+        IndexError::AlreadyOpenInProcess,
+        sqlite(Some(DatabaseBusy)),
+        sqlite(Some(CannotOpen)),
+        sqlite(None),
+    ] {
+        assert!(!is_content_verdict(&e), "{e:?}");
+    }
+}
+
+/// A closed index with rows and the bytes of its main file.
+fn closed_index_bytes() -> (Fixture, Vec<u8>) {
+    let (f, mut idx) = open_new();
+    for k in 0..40 {
+        idx.insert(&rec("c", BASE + k * 10_000, 1000, 10, 1), Tier::Hot)
+            .unwrap();
+    }
+    drop(idx);
+    let bytes = std::fs::read(&f.path).unwrap();
+    (f, bytes)
+}
+
+fn overwrite_at(f: &Fixture, at: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&f.path)
+        .unwrap();
+    file.write_all_at(bytes, at).unwrap();
+}
+
+/// The race of #260: the lock-free read of the main file overlaps the checkpoint of a process
+/// that is closing the index and sees a half-written file. The write settles, so the second
+/// judgement is sound: the open succeeds and loses nothing. Each torn shape is a different
+/// refusal (not a database, a broken page, a schema read of garbage).
+#[test]
+fn a_torn_read_that_settles_is_not_reported_as_damage() {
+    let (f, good) = closed_index_bytes();
+    let shapes: [(&str, u64, Vec<u8>); 3] = [
+        ("header", 0, vec![0x5a; 100]),
+        ("first page body", 100, vec![0xff; 400]),
+        ("a later page", 8192, vec![0xff; 64]),
+    ];
+    for (name, at, junk) in shapes {
+        let mut judged = 0_u32;
+        let opened = open_hooked(&f, |stage| match stage {
+            Stage::BeforeRead(n) => {
+                judged += 1;
+                if n == 1 {
+                    // The checkpoint finished.
+                    overwrite_at(&f, 0, &good);
+                }
+            }
+            Stage::AfterRead(0) => overwrite_at(&f, at, &junk),
+            Stage::AfterRead(_) => {}
+        })
+        .unwrap_or_else(|e| panic!("{name}: a torn read settled but the open said {e:?}"));
+        assert_eq!(row_count(&opened, "c"), 40, "{name}");
+        assert_eq!(judged, 2, "{name}: exactly one repeat");
+        drop(opened);
+        assert_eq!(std::fs::read(&f.path).unwrap(), good, "{name}");
+    }
+}
+
+/// Real damage is stable: it is still reported, after exactly `CONFIRMATIONS` judgements, and
+/// the file is untouched.
+#[test]
+fn stable_damage_is_still_reported_after_the_confirmations() {
+    let (f, _good) = closed_index_bytes();
+    overwrite_at(&f, 8192, &[0xff; 64]);
+    let before = snapshot(f.dir.path());
+    let mut judged = 0_u32;
+    let err = open_hooked(&f, |stage| {
+        if matches!(stage, Stage::BeforeRead(_)) {
+            judged += 1;
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(err, IndexError::Damaged), "{err:?}");
+    assert_eq!(judged, CONFIRMATIONS);
+    assert_eq!(before, snapshot(f.dir.path()));
+    // A file that is not a database at all, too.
+    let g = fixture();
+    write_private(&g.path, &[0x41; 5000]);
+    let err = Index::open(&g.path).unwrap_err();
+    assert!(
+        matches!(err, IndexError::NotAnIndex | IndexError::Damaged),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&g.path).unwrap(), vec![0x41; 5000]);
+}
+
+/// A connection that holds the database exclusively makes the opener wait out the busy timeout
+/// and report `Busy` (transient, "try again"), never `Damaged`, and changes nothing.
+#[test]
+fn a_held_exclusive_lock_is_busy_not_damaged() {
+    let (f, mut idx) = open_new();
+    for k in 0..3 {
+        idx.insert(&rec("c", BASE + k * 10_000, 1000, 10, 1), Tier::Hot)
+            .unwrap();
+    }
+    drop(idx);
+    // Another process in exclusive locking mode: it holds the wal-index; nobody else can read.
+    let holder = raw(&f.path);
+    holder
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+        .unwrap();
+    // The first access in exclusive mode takes the locks and keeps them.
+    let n: i64 = holder
+        .query_row("SELECT count(*) FROM segments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 3);
+    let before = snapshot(f.dir.path());
+    let err = Index::open(&f.path).unwrap_err();
+    assert!(
+        matches!(err, IndexError::Busy { .. }),
+        "a held lock must be Busy, got {err:?}"
+    );
+    assert!(err.is_transient());
+    assert_eq!(before, snapshot(f.dir.path()));
+    drop(holder);
+}

@@ -517,6 +517,43 @@ pub(crate) fn main_unreadable(e: &IndexError) -> bool {
 /// state settles in at most three steps; eight is the margin for the main file changing as well.
 pub(crate) const MAX_CLASSIFY_ATTEMPTS: u32 = 8;
 
+/// How many times in a row a content verdict (see [`is_content_verdict`]) must be reached before
+/// it is reported. The judgement reads the main file (and a `-wal` header) **without a lock**, so
+/// it can overlap a checkpoint or a `-wal` restart of a process that already has the index open
+/// and see a half-written page: a verdict reached on such a read is a race, not damage (#260).
+/// Real damage is stable and is reported on this many consecutive judgements; a race is not.
+pub(crate) const CONFIRMATIONS: u32 = 3;
+
+/// The pause before the judgement is repeated after the `n`th unconfirmed content verdict
+/// (from 1): long enough for a checkpoint of a small index to finish, short enough that a really
+/// damaged file is still reported promptly (`20 ms`, `40 ms`; none after the last).
+pub(crate) fn confirmation_pause(n: u32) -> Duration {
+    Duration::from_millis(20_u64.saturating_mul(u64::from(n)))
+}
+
+/// True for a refusal that says what the **content** of the files is (damaged, not ours, a bad
+/// `-wal`), as opposed to an operational failure (busy, I/O, a path that changed): a verdict that
+/// a lock-free read of files that another process is writing can produce by accident, so it is
+/// repeated before it is reported ([`CONFIRMATIONS`]). A **pass-list**: a new error kind is
+/// reported at once, never silently retried. Busy and locked are never content: they are
+/// [`IndexError::Busy`], which is transient (table-tested over every SQLite busy and locked code).
+pub(crate) fn is_content_verdict(e: &IndexError) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, Unknown};
+    match e {
+        IndexError::Damaged
+        | IndexError::UnexpectedSchema
+        | IndexError::WrongApplicationId { .. }
+        | IndexError::NotAnIndex
+        | IndexError::InvalidWal
+        | IndexError::ForeignWal
+        | IndexError::InvalidSchemaVersion { .. } => true,
+        IndexError::Sqlite { code, .. } => {
+            matches!(code, Some(DatabaseCorrupt | NotADatabase | Unknown))
+        }
+        _ => false,
+    }
+}
+
 /// The points of `classify` a test can act at (`Index::open_with_hooks`). Production passes a
 /// no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,6 +610,7 @@ fn classify(
     migrations: &[Migration],
     hook: &mut dyn FnMut(Stage),
 ) -> Result<Kind, IndexError> {
+    let mut content_verdicts = 0_u32;
     for attempt in 0..MAX_CLASSIFY_ATTEMPTS {
         hook(Stage::BeforeRead(attempt));
         let sc = Sidecars::read(path)?;
@@ -582,7 +620,14 @@ fn classify(
             Err(Step::Vanished) => {}
             Err(Step::Refused(e)) => {
                 if same_presence(sc, Sidecars::read(path)?) {
-                    return Err(e);
+                    if !is_content_verdict(&e) {
+                        return Err(e);
+                    }
+                    content_verdicts = content_verdicts.saturating_add(1);
+                    if content_verdicts >= CONFIRMATIONS {
+                        return Err(e);
+                    }
+                    std::thread::sleep(confirmation_pause(content_verdicts));
                 }
             }
         }

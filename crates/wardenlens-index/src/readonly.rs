@@ -154,6 +154,7 @@ pub(crate) fn open_read_only_hooked(
     // Sidecars change only when a writer closes; judge the state we read, retrying a few times
     // as `classify` does when they changed under the judgement.
     let mut before_verify = Some(before_verify);
+    let mut content_verdicts = 0_u32;
     for _ in 0..crate::open::MAX_CLASSIFY_ATTEMPTS {
         let sc = Sidecars::read(path)?;
         match judge(sc, path, file, migrations) {
@@ -168,7 +169,16 @@ pub(crate) fn open_read_only_hooked(
             Err(Step::Vanished) => {}
             Err(Step::Refused(e)) => {
                 if same_presence(sc, Sidecars::read(path)?) {
-                    return Err(e);
+                    // A content verdict from a lock-free read must repeat before it is reported
+                    // (#260); see `crate::open::CONFIRMATIONS`.
+                    if !crate::open::is_content_verdict(&e) {
+                        return Err(e);
+                    }
+                    content_verdicts = content_verdicts.saturating_add(1);
+                    if content_verdicts >= crate::open::CONFIRMATIONS {
+                        return Err(e);
+                    }
+                    std::thread::sleep(crate::open::confirmation_pause(content_verdicts));
                 }
             }
         }

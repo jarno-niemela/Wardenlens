@@ -172,6 +172,44 @@ fn concurrent_creates_all_succeed_with_distinct_ids() {
     assert_eq!(active, ids);
 }
 
+/// #260: racing creators never tell the user the index is damaged (a busy or half-written
+/// state is not damage), whether they race the creation of the file or an index that other
+/// creators are writing and closing. Every create succeeds and no stderr says "damaged".
+#[test]
+fn concurrent_creates_never_report_the_index_as_damaged() {
+    for round in 0..6 {
+        let site = Site::new();
+        if round % 2 == 1 {
+            // Half of the rounds race a populated index; the others race its creation.
+            drop(Index::open(&site.db()).unwrap());
+        }
+        let children: Vec<_> = (0..12)
+            .map(|i| {
+                site.cmd(&["token", "create", "--name", &format!("r{round}n{i}")])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut ids = Vec::new();
+        for c in children {
+            let out = c.wait_with_output().unwrap();
+            let err = text(&out.stderr);
+            assert!(!err.contains("damaged"), "round {round}: {err}");
+            assert!(out.status.success(), "round {round}: {err}");
+            let t = Token::parse(text(&out.stdout).trim_end()).unwrap();
+            ids.push(t.id().to_string());
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 12, "round {round}");
+        let mut active = site.active_ids();
+        active.sort();
+        assert_eq!(active, ids, "round {round}");
+    }
+}
+
 /// The secret never reaches stderr, the DB or its sidecars, even with the most verbose logging.
 #[test]
 fn verbose_logging_never_shows_the_secret() {
