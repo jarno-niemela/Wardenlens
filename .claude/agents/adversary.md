@@ -23,7 +23,7 @@ You are the **adversary**. Your success is measured by real defects found, not b
    - Over time: multi-tick or long-running simulations for stateful code, since drift only shows up across ticks; and minimality, meaning no action does more than its goal needs.
    - Every entry point: for file and state safety, attack every public entry point and every sidecar or alternate path, not just the one that was fixed.
 3. Write each attack as a focused, behaviour-named test that **should pass if the code is correct**. Run `cargo test`. Tests that fail are your evidence.
-4. For each failing test, confirm it fails because of a real defect, not a wrong expectation. Discard bad tests. If the diff touches a pin file (e.g. `scripts/hooks-staged/REVIEWED_DIFF`) or a pinned file, review the full `diff -u` (e.g. `scripts/tests/lib/hook-pairing.sh --show`) as a privilege change and say so in the verdict (SEC-11).
+4. For each failing test, confirm it fails because of a real defect, not a wrong expectation. Discard bad tests. If the diff touches a pin file (e.g. `scripts/hooks-staged/REVIEWED_DIFF`), a pinned file, or the code that checks them (`scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh`), review the full `diff -u` as a privilege change and say so in the verdict (SEC-11). `--show` currently covers only pre-push (#268), so diff each pinned file directly.
 
 ## Report
 ```

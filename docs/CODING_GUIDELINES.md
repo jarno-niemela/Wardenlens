@@ -136,10 +136,16 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   To show file B differs from trusted file A only by reviewed changes, pin
   sha256(A) and sha256(B), or require B == A. Never by a normaliser, a diff
   filter or an allow-list of added text. Changing a pin needs a review of the
-  full `diff -u`. Every enforcement file in a reviewed set is pinned; an unpinned
-  one fails (a test enumerates the set); a pin file is itself an enforcement
-  file. A design ruling on an enforcement check is checked against this
-  rule before it goes into a brief. Example: #128 r1-r5 (`defect-patterns` P12).
+  full `diff -u`. The reviewed set is listed independently of the pin file:
+  every file under the enforcement directories (e.g. `scripts/hooks-staged/`
+  and `.githooks/`, minus documented exclusions such as the README and the pin
+  file itself). A file there without a pin fails. The enforcement set is: the
+  pinned files, the pin file, and the code that checks them (e.g.
+  `scripts/tests/lib/hook-pairing.sh` and
+  `scripts/tests/hooks-staged.test.sh`). A change to ANY of these is a
+  privilege change and gets a full `diff -u` review. A design ruling on an enforcement check is checked
+  against this rule before it goes into a brief. Example: #128 r1-r5
+  (`defect-patterns` P12).
 
 ## 5. Testing (`TEST`)
 
@@ -154,15 +160,17 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   not `test_path_2`. One behaviour per test; arrange/act/assert.
 - **TEST-5 Deterministic.** No real clocks, network or random seeds without
   injection. No sleeping in tests. Prefer operation counts or an injected or
-  paused clock. A real clock is allowed only as an upper bound, of one of two
+  paused clock. A real clock is allowed only as an upper bound, of one of three
   kinds: (a) a hang guard, a thread plus `recv_timeout`, generous (for example
   30 s), catching only a hang so the test fails instead of hanging the gate;
   (b) a cost bound that sits below the smallest plausible regression (state it
   and measure the mutant) AND above a run under heavy load (measure at about
-  2x nproc parallel load). If no absolute bound satisfies both, use an
-  equal-work ratio test (equal work per sample, at sizes where the quadratic
-  mutant fails within seconds). A bound raised until it passes lets a partial
-  regression through. A real clock never orders events or picks a branch.
+  2x nproc parallel load); (c) an equal-work ratio test, when no absolute bound
+  satisfies (b) (equal work per sample, at sizes where the quadratic mutant
+  fails within seconds). A bound raised until it passes lets a partial
+  regression through. Do not create heavy load on a shared host (for example
+  one running a live test); measure there at normal load and state the margin,
+  or measure elsewhere. A real clock never orders events or picks a branch.
   Example: #252 r1-r3.
 - **TEST-6 Test the edges**: empty, one, max, max+1, unicode, invalid UTF-8,
   negative/zero, duplicate, concurrent.
@@ -170,15 +178,17 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   are part of the contract.
 - **TEST-8 Every test can fail.** The tests for a behaviour, taken together
   (positive and negative cases), must fail if the code under test returned a
-  constant or echoed its input, so compute expected values independently. A generator must reach the branch it targets. A test of a guard,
-  an ordering or a redaction must fail when that guard is removed or reordered:
-  mutation-check it once by hand and say so in the PR. A test that passes only
-  because of scheduler timing is not deterministic (TEST-5). Every new branch
-  or loop gets a mutation check before DONE: mutate to the pre-fix behaviour or
-  the smallest weakening (one fewer iteration or confirmation, the condition
-  forced both ways, `if false` and `if true`, a removed `?` or match arm), and
-  the report names the test that kills each mutant. Example: #260 r1, where the
-  one-confirmation mutant is the one that matters (#260 r3 too).
+  constant or echoed its input, so compute expected values independently. A
+  generator must reach the branch it targets. A test of a guard, an ordering or
+  a redaction must fail when that guard is removed or reordered. A test that
+  passes only because of scheduler timing is not deterministic (TEST-5).
+  Mutation-check every new branch, loop or guard before DONE. Apply EACH
+  mutant that fits: the pre-fix behaviour; one fewer iteration, retry or
+  confirmation; the condition forced false and forced true; a removed `?`,
+  match arm or early return. Name the test that kills each one. A mutant
+  nobody kills is a finding.
+  Example: #260 r1, where the one-confirmation mutant is the one that matters
+  (#260 r3 too).
 - **TEST-9 Enumerate the whole surface before fixing.** For an invariant over an
   open-ended input space (every path a push publishes, every spelling a scanner
   must find, every input form of a parse type), write the full enumeration and a
@@ -190,17 +200,17 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   already handled", but only within the SEC-2/SEC-3 bounds: #128's unbounded
   `seen` set grew with the input. Before a check reads configuration, enumerate
   every source the consumer honours (env redirects, every config level,
-  includes, worktree config), close the sources you do not want (strip env, null
-  the global and system files) and read the effective view (for example
+  includes, worktree config), close the sources you do not want (strip env,
+  null the global and system files) and read the effective view (for example
   `git var -l`) with exactly the guarded call's env, cwd and command builder.
   Parse `key=value` output by matching the whole line or the format's real
   grammar, never by splitting at the first delimiter when the key can contain
   it. A newline-delimited view is safe only for refuse-on-match; for
-  allow-on-match use a NUL-delimited form (`git config -l -z`). The guard runs before any call it guards. An audit grep
-  for a form (timeouts, clocks) is written by the implementer from the invariant
-  and shown in the PR (#252: `recv_timeout`, `tokio::time::timeout`, `within(..)`
-  were missed). Examples: #117 r1-r5, #43 r2-r4, #32 rw1, #128 r1-r4
-  (`defect-patterns` P11).
+  allow-on-match use a NUL-delimited form (`git config -l -z`). The guard runs
+  before any call it guards. An audit grep for a form (timeouts, clocks) is
+  written by the implementer from the invariant and shown in the PR (#252:
+  `recv_timeout`, `tokio::time::timeout`, `within(..)` were missed). Examples:
+  #117 r1-r5, #43 r2-r4, #32 rw1, #128 r1-r4 (`defect-patterns` P11).
 
 ## 6. Style & documentation (`DOC`)
 
