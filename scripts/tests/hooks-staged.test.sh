@@ -21,10 +21,20 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE WARDENLENS_ALLOW_REWRITE WARDENLENS_A
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
 unset HOOK_PIN_FILE   # the pin checks below must read the committed pin file
 
+# The hooks under test: per file, the staged one while it exists, else the installed one (the owner installed it, or deleted
+# the staged copies): every behavioural case below runs against whichever is current, so none depends on the install state.
+hs=$tmp/hooksrc; mkdir -p "$hs"
+for n in pre-commit pre-push; do
+  if [[ -f "$staged/$n" && ! -L "$staged/$n" ]]; then cp "$staged/$n" "$hs/$n"; else cp "$root/.githooks/$n" "$hs/$n"; fi
+done
+if [[ ! -d "$staged" ]]; then echo "note: scripts/hooks-staged is absent: the installed hooks are tested instead"; fi
+staged_present=0; [[ -d "$staged" ]] && staged_present=1
+skip() { ok "$1 (skipped: staged dir absent)"; }
+
 # 1 + 2: nothing weakened (no vault in this HOME, so the scan is skipped and the old behaviour is what is tested).
-check "the staged pre-push passes every pre-push test" env HOOKS="$staged" "$root/scripts/tests/pre-push.test.sh"
+check "the staged pre-push passes every pre-push test" env HOOKS="$hs" "$root/scripts/tests/pre-push.test.sh"
 for adv in "$root"/scripts/tests/adversarial/pre-push-*.adv.sh; do
-  check "the staged pre-push passes $(basename "$adv")" env HOOKS="$staged" "$adv"
+  check "the staged pre-push passes $(basename "$adv")" env HOOKS="$hs" "$adv"
 done
 # The pin check is a helper shared with the adversarial tests (see scripts/tests/lib/hook-pairing.sh).
 # shellcheck disable=SC1091 # sourced helper
@@ -32,10 +42,13 @@ source "$root/scripts/tests/lib/hook-pairing.sh"
 # ONE check for every staged enforcement file (hook_staged_gap, #268, SEC-10/SEC-11): the set is the listing of
 # scripts/hooks-staged/ minus README.md and REVIEWED_DIFF; each file is byte-identical to its installed counterpart or pinned
 # by raw sha256 in REVIEWED_DIFF. Mutants live in copies under $tmp only: $tmp/sd (staged side) and $tmp/inst (installed side).
+# Every mutant is built from the fixture, never from the live files (they may be identical to the installed ones).
+# The fixture (hook_fixture_set) is NON-identical and pinned whatever the install state: $tmp/bsd (staged) and $tmp/binst.
+hook_fixture_set "$tmp/bsd" "$tmp/binst"
 # shellcheck disable=SC2329 # called through `check`
 resetset() {
   rm -rf "$tmp/sd" "$tmp/inst"; mkdir -p "$tmp/sd" "$tmp/inst"
-  cp -a "$staged/." "$tmp/sd/"; cp -a "$root/.githooks/." "$tmp/inst/"
+  cp -a "$tmp/bsd/." "$tmp/sd/"; cp -a "$tmp/binst/." "$tmp/inst/"
 }
 # shellcheck disable=SC2329 # called through `check`
 setgap() { hook_staged_gap "$tmp/sd" "$tmp/inst"; }
@@ -46,15 +59,23 @@ check "every staged file is byte-identical to its installed one or pinned (the r
 copy_set_passes() { resetset; test "$(setgap)" -eq 0; }
 check "control: an unmodified copy of the staged set passes" copy_set_passes
 # shellcheck disable=SC2329 # called through `check`
-list_is() { test "$(hook_staged_list "$staged" | tr '\n' ' ')" = "pre-commit pre-push "; }
-check "the set is the directory listing minus README.md and REVIEWED_DIFF: pre-commit and pre-push" list_is
+list_is() { resetset; : >"$tmp/sd/post-commit"; test "$(hook_staged_list "$tmp/sd" | tr '\n' ' ')" = "post-commit pre-commit pre-push "; }
+check "the set is the directory listing minus README.md and REVIEWED_DIFF" list_is
 # shellcheck disable=SC2329 # called through `check`
-sha_matches_pins() { local out names; out=$("$root/scripts/tests/lib/hook-pairing.sh" --sha 2>/dev/null) || return 1; names=$(cut -d' ' -f1 <<<"$out"); diff <(grep -vE '^(#|$)' "$staged/REVIEWED_DIFF" | grep -F -f <(printf '%s\n' "$names" | sed 's/$/ /') ) <(printf '%s\n' "$out"); }
-check "the pin lines of the non-identical files are exactly the helper's --sha lines" sha_matches_pins
+sha_matches_pins() {
+  local out names
+  out=$("$root/scripts/tests/lib/hook-pairing.sh" --sha 2>/dev/null) || return 1
+  names=$(cut -d' ' -f1 <<<"$out")
+  # only the pin lines of the NON-identical files are expected; an empty --sha expects no line at all (stale pins are ignored)
+  diff <(grep -vE '^(#|$)' "$staged/REVIEWED_DIFF" | awk -v names="$names" 'BEGIN { n = split(names, a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") w[a[i]] = 1 } ($1 in w)') <(printf '%s' "${out:+$out$'\n'}")
+}
+if [[ "$staged_present" -eq 1 ]]; then check "the pin lines of the non-identical files are exactly the helper's --sha lines" sha_matches_pins; else skip "the pin lines match --sha"; fi
+if [[ "$staged_present" -eq 1 ]]; then
 check "--show prints a diff for every pinned file" bash -c "out=\$('$root/scripts/tests/lib/hook-pairing.sh' --show); grep -q '^=== pre-commit\$' <<<\"\$out\" && grep -q '^=== pre-push\$' <<<\"\$out\""
 check "--show NAME prints only that file" bash -c "out=\$('$root/scripts/tests/lib/hook-pairing.sh' --show pre-commit); grep -q '^=== pre-commit\$' <<<\"\$out\" && ! grep -q 'pre-push' <<<\"\$out\""
+else skip "--show prints a diff for every pinned file"; skip "--show NAME prints only that file"; fi
 # shellcheck disable=SC2329 # called through `check`
-ins() { resetset; awk -v t="$1" '{ print } /^refuse\(\) \{/ { print t }' "$staged/pre-push" >"$tmp/sd/pre-push"; test "$(setgap)" -gt 0; }
+ins() { resetset; awk -v t="$1" '{ print } /^refuse\(\) \{/ { print t }' "$tmp/bsd/pre-push" >"$tmp/sd/pre-push"; test "$(setgap)" -gt 0; }
 check "the pinned diff rejects an inserted line that disables a refusal (function keyword)" ins 'function refuse { exit 0; }'
 check "the pinned diff rejects an inserted line that overrides is_zero" ins 'is_zero() { false; }'
 # shellcheck disable=SC2329 # called through `check`
@@ -73,25 +94,25 @@ check "a one-byte change to the installed pre-commit fails the pin" installed_by
 check "a one-byte change to the installed pre-push fails the pin" installed_byte pre-push
 # The staged pre-commit: the case that the old "only adds lines" heuristic passed (#268).
 # shellcheck disable=SC2329 # called through `check`
-pc_exit0() { resetset; { head -n1 "$staged/pre-commit"; echo 'exit 0'; tail -n +2 "$staged/pre-commit"; } >"$tmp/sd/pre-commit"; test "$(setgap)" -gt 0; }
+pc_exit0() { resetset; { head -n1 "$tmp/bsd/pre-commit"; echo 'exit 0'; tail -n +2 "$tmp/bsd/pre-commit"; } >"$tmp/sd/pre-commit"; test "$(setgap)" -gt 0; }
 check "an inserted exit 0 in the staged pre-commit fails" pc_exit0
 # shellcheck disable=SC2329 # called through `check`
-pc_moved() { resetset; awk '/^vault_db=/ { held=$0; next } { print } /^vault_bin=/ { print held }' "$staged/pre-commit" >"$tmp/sd/pre-commit"; ! cmp -s "$tmp/sd/pre-commit" "$staged/pre-commit" && test "$(sort "$tmp/sd/pre-commit" | md5sum)" = "$(sort "$staged/pre-commit" | md5sum)" && test "$(setgap)" -gt 0; }
+pc_moved() { resetset; awk '/^vault_db=/ { held=$0; next } { print } /^vault_bin=/ { print held }' "$tmp/bsd/pre-commit" >"$tmp/sd/pre-commit"; ! cmp -s "$tmp/sd/pre-commit" "$tmp/bsd/pre-commit" && test "$(sort "$tmp/sd/pre-commit" | md5sum)" = "$(sort "$tmp/bsd/pre-commit" | md5sum)" && test "$(setgap)" -gt 0; }
 check "a moved block in the staged pre-commit (same lines, other order) fails" pc_moved
 # shellcheck disable=SC2329 # called through `check`
-pc_trunc() { resetset; head -n -1 "$staged/pre-commit" >"$tmp/sd/pre-commit"; test "$(setgap)" -gt 0; }
+pc_trunc() { resetset; head -n -1 "$tmp/bsd/pre-commit" >"$tmp/sd/pre-commit"; test "$(setgap)" -gt 0; }
 check "a truncated staged pre-commit fails" pc_trunc
 # shellcheck disable=SC2329 # called through `check`
-pc_trunc_byte() { resetset; head -c -1 "$staged/pre-commit" >"$tmp/sd/pre-commit"; test "$(setgap)" -gt 0; }
+pc_trunc_byte() { resetset; head -c -1 "$tmp/bsd/pre-commit" >"$tmp/sd/pre-commit"; test "$(setgap)" -gt 0; }
 check "a staged pre-commit truncated by one byte fails" pc_trunc_byte
 # shellcheck disable=SC2329 # called through `check`
-pc_only_adds() { resetset; sed 's/^set -euo pipefail$/set -euo pipefail\n: added/' "$staged/pre-commit" >"$tmp/sd/pre-commit"; test "$(diff -u "$tmp/inst/pre-commit" "$tmp/sd/pre-commit" | grep '^-' | grep -vc '^---' || true)" -eq 0 && test "$(setgap)" -gt 0; }
+pc_only_adds() { resetset; sed 's/^set -euo pipefail$/set -euo pipefail\n: added/' "$tmp/bsd/pre-commit" >"$tmp/sd/pre-commit"; test "$(diff -u "$tmp/inst/pre-commit" "$tmp/sd/pre-commit" | grep '^-' | grep -vc '^---' || true)" -eq 0 && test "$(setgap)" -gt 0; }
 check "a staged pre-commit that only adds lines to the installed one still fails when unpinned" pc_only_adds
 # shellcheck disable=SC2329 # called through `check`
-pc_trunc_added() { resetset; grep -v 'vault scan found a vault value' "$staged/pre-commit" >"$tmp/sd/pre-commit"; ! cmp -s "$tmp/sd/pre-commit" "$staged/pre-commit" && test "$(setgap)" -gt 0; }
+pc_trunc_added() { resetset; grep -v 'vault scan found a vault value' "$tmp/bsd/pre-commit" >"$tmp/sd/pre-commit"; ! cmp -s "$tmp/sd/pre-commit" "$tmp/bsd/pre-commit" && test "$(setgap)" -gt 0; }
 check "a staged pre-commit truncated inside the added block (the scan failure no longer refuses) fails" pc_trunc_added
 # shellcheck disable=SC2329 # called through `check`
-pc_flip_added() { resetset; sed 's/vault scan found a vault value, or could not run (see above)" >&2; exit 1;/vault scan found a vault value, or could not run (see above)" >\&2; exit 0;/' "$staged/pre-commit" >"$tmp/sd/pre-commit"; ! cmp -s "$tmp/sd/pre-commit" "$staged/pre-commit" && test "$(setgap)" -gt 0; }
+pc_flip_added() { resetset; sed 's/vault scan found a vault value, or could not run (see above)" >&2; exit 1;/vault scan found a vault value, or could not run (see above)" >\&2; exit 0;/' "$tmp/bsd/pre-commit" >"$tmp/sd/pre-commit"; ! cmp -s "$tmp/sd/pre-commit" "$tmp/bsd/pre-commit" && test "$(setgap)" -gt 0; }
 check "a one-byte flip inside the added block (the scan failure exits 0) fails" pc_flip_added
 # Install compatibility (#268 round 2): after the owner installs the staged hooks, nothing may break.
 # shellcheck disable=SC2329 # called through `check`
@@ -122,7 +143,18 @@ malformed_all_identical() { installed_all; printf 'EXEMPT=x\n' >"$tmp/sd/REVIEWE
 check "a malformed pin file fails even when every file is identical" malformed_all_identical
 # shellcheck disable=SC2329 # called through `check`
 unreadable_dir() { resetset; chmod 000 "$tmp/sd"; local g; g=$(setgap); chmod 755 "$tmp/sd"; test "$g" -gt 0; }
-check "an unreadable staged dir fails" unreadable_dir
+# shellcheck disable=SC2329 # called through `check`
+exec_only_dir() { resetset; rm "$tmp/sd/pre-commit" "$tmp/sd/pre-push"; : >"$tmp/sd/REVIEWED_DIFF"; chmod 100 "$tmp/sd"; local g; g=$(setgap); chmod 755 "$tmp/sd"; test "$g" -gt 0; }
+if [[ "$EUID" -eq 0 ]]; then
+  ok "an unreadable staged dir fails (skipped: running as root, permissions do not bind)"
+  ok "an execute-only staged dir with an empty pin file fails (skipped: running as root)"
+else
+  check "an unreadable staged dir fails" unreadable_dir
+  check "an execute-only (--x) staged dir with an empty pin file fails" exec_only_dir
+fi
+# shellcheck disable=SC2329 # called through `check`
+dangling_dir() { resetset; rm -rf "$tmp/sd"; ln -s "$tmp/nonexistent-target" "$tmp/sd"; test "$(setgap)" -gt 0; }
+check "a dangling symlink at the staged dir path fails" dangling_dir
 # The set itself.
 # shellcheck disable=SC2329 # called through `check`
 identical_new() { resetset; printf '#!/bin/sh\nexit 0\n' >"$tmp/sd/post-commit"; cp "$tmp/sd/post-commit" "$tmp/inst/post-commit"; test "$(setgap)" -eq 0; }
@@ -148,7 +180,7 @@ subdir() { resetset; mkdir "$tmp/sd/sub"; test "$(setgap)" -gt 0; }
 check "a subdirectory in the staged dir fails" subdir
 # shellcheck disable=SC2329 # called through `check`
 pin_edit() { resetset; "$@" "$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
-pcs=$(sha256sum <"$staged/pre-commit" | cut -d' ' -f1); pci=$(sha256sum <"$root/.githooks/pre-commit" | cut -d' ' -f1)
+pcs=$(sha256sum <"$tmp/bsd/pre-commit" | cut -d' ' -f1); pci=$(sha256sum <"$tmp/binst/pre-commit" | cut -d' ' -f1)
 # shellcheck disable=SC2329 # called through `check`
 add_line() { printf '%s\n' "$1" >>"$2"; }
 check "a duplicate pin line fails" pin_edit add_line "pre-commit INSTALLED_SHA256=$pci STAGED_SHA256=$pcs"
@@ -160,20 +192,20 @@ check "a pin line with a path in its name fails" pin_edit add_line "../x INSTALL
 check "a pin for a file that is not in the staged dir fails" pin_edit add_line "post-commit INSTALLED_SHA256=$pci STAGED_SHA256=$pcs"
 check "a pin line with trailing space fails" pin_edit add_line "pre-commit INSTALLED_SHA256=$pci STAGED_SHA256=$pcs "
 # shellcheck disable=SC2329 # called through `check`
-pin_swapped() { resetset; printf 'pre-commit INSTALLED_SHA256=%s STAGED_SHA256=%s\n' "$pcs" "$pci" >"$tmp/sd/REVIEWED_DIFF"; grep '^pre-push ' "$staged/REVIEWED_DIFF" >>"$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
+pin_swapped() { resetset; printf 'pre-commit INSTALLED_SHA256=%s STAGED_SHA256=%s\n' "$pcs" "$pci" >"$tmp/sd/REVIEWED_DIFF"; grep '^pre-push ' "$tmp/bsd/REVIEWED_DIFF" >>"$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
 check "swapped INSTALLED and STAGED values fail" pin_swapped
 # shellcheck disable=SC2329 # called through `check`
-pin_for_other_file() { resetset; { grep '^pre-push ' "$staged/REVIEWED_DIFF"; printf 'pre-commit INSTALLED_SHA256=%s STAGED_SHA256=%s\n' "$(sha256sum <"$staged/pre-push" | cut -d' ' -f1)" "$pcs"; } >"$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
+pin_for_other_file() { resetset; { grep '^pre-push ' "$tmp/bsd/REVIEWED_DIFF"; printf 'pre-commit INSTALLED_SHA256=%s STAGED_SHA256=%s\n' "$(sha256sum <"$tmp/bsd/pre-push" | cut -d' ' -f1)" "$pcs"; } >"$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
 check "a pin whose installed value is another file's hash fails" pin_for_other_file
 # shellcheck disable=SC2329 # called through `check`
 pin_file_cannot_exclude() { resetset; printf 'x\n' >"$tmp/sd/REVIEWED_DIFF.bak"; test "$(setgap)" -gt 0; }
 check "a file named like the pin file plus a suffix is in the set and fails" pin_file_cannot_exclude
 # shellcheck disable=SC2329 # called through `check`
-pin_comment_ok() { resetset; { echo '# a comment'; echo; cat "$staged/REVIEWED_DIFF"; } >"$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -eq 0; }
+pin_comment_ok() { resetset; { echo '# a comment'; echo; cat "$tmp/bsd/REVIEWED_DIFF"; } >"$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -eq 0; }
 check "comments and blank lines in the pin file are fine" pin_comment_ok
 # Self-test: every mutant of a security-relevant line is rejected by the same check (mutants live in $tmp only).
 # shellcheck disable=SC2329 # called through `check`
-mut() { resetset; sed -E "$1" "$staged/pre-push" >"$tmp/sd/pre-push"; ! cmp -s "$tmp/sd/pre-push" "$staged/pre-push" || return 1; test "$(setgap)" -gt 0; }
+mut() { resetset; sed -E "$1" "$tmp/bsd/pre-push" >"$tmp/sd/pre-push"; ! cmp -s "$tmp/sd/pre-push" "$tmp/bsd/pre-push" || return 1; test "$(setgap)" -gt 0; }
 # shellcheck disable=SC2016 # the sed expressions are literal shell text
 {
 check "the staged-set check rejects a disabled main condition" mut 's/refs\/heads\/main\|refs\/heads\/master\) refuse/refs\/heads\/main) refuse/'
@@ -192,9 +224,9 @@ check "the staged-set check rejects a detail that prints the update line" mut 's
 check "the staged-set check rejects a detail that prints the local ref" mut 's/(refuse "deleting remote branches requires the user") "ref:\$idx"/\1 "${line%% *}"/'
 check "the staged-set check rejects a detail that prints the remote ref" mut 's/(refuse "non-fast-forward \/ force push") "ref:\$idx"/\1 "${rref}"/'
 }
-check "no WARDENLENS_BIN override in either hook" bash -c "! grep -q 'WARDENLENS_BIN' '$staged/pre-push' '$staged/pre-commit' || ! grep -v '^#' '$staged/pre-push' '$staged/pre-commit' | grep -q 'WARDENLENS_BIN'"
-check "the hooks never consult GITHUB_ACTIONS" bash -c "! grep -v '^#' '$staged/pre-push' '$staged/pre-commit' | grep -q GITHUB_ACTIONS"
-check "the scanner is the fixed installed path" bash -c "grep -q 'vault_bin=\$HOME/.cargo/bin/wardenlens' '$staged/pre-push' && grep -q 'vault_bin=\$HOME/.cargo/bin/wardenlens' '$staged/pre-commit'"
+check "no WARDENLENS_BIN override in either hook" bash -c "! grep -q 'WARDENLENS_BIN' '$hs/pre-push' '$hs/pre-commit' || ! grep -v '^#' '$hs/pre-push' '$hs/pre-commit' | grep -q 'WARDENLENS_BIN'"
+check "the hooks never consult GITHUB_ACTIONS" bash -c "! grep -v '^#' '$hs/pre-push' '$hs/pre-commit' | grep -q GITHUB_ACTIONS"
+check "the scanner is the fixed installed path" bash -c "grep -q 'vault_bin=\$HOME/.cargo/bin/wardenlens' '$hs/pre-push' && grep -q 'vault_bin=\$HOME/.cargo/bin/wardenlens' '$hs/pre-commit'"
 
 # 3: a fake scanner. It records its arguments and the vault variables it can see, prints a hit line, and exits $STUB_EXIT.
 fake() {
@@ -210,7 +242,7 @@ STUB
 db=$HOME/.local/share/wardenlens/dev-vault.db
 
 # A bare remote, a clone with the staged hooks, one pushed branch and one local commit on top.
-mkdir -p "$tmp/hooks"; ln -s "$staged/pre-push" "$tmp/hooks/pre-push"; ln -s "$staged/pre-commit" "$tmp/hooks/pre-commit"
+mkdir -p "$tmp/hooks"; ln -s "$tmp/bsd/pre-push" "$tmp/hooks/pre-push"; ln -s "$tmp/bsd/pre-commit" "$tmp/hooks/pre-commit"
 git init -q --bare -b main "$tmp/remote.git"
 git clone -q "$tmp/remote.git" "$tmp/w" 2>/dev/null
 w=$tmp/w

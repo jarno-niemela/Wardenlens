@@ -34,7 +34,7 @@ done
 if command -v shellcheck >/dev/null; then
   step "shellcheck"
   shellcheck -x scripts/agents scripts/ticket scripts/ticket-audit scripts/verify scripts/gate scripts/labels.sh \
-    scripts/site-id-check scripts/lib/vault.sh scripts/hooks-staged/pre-* scripts/tests/*.sh scripts/tests/adversarial/*.sh \
+    scripts/site-id-check scripts/lib/vault.sh $(compgen -G 'scripts/hooks-staged/pre-*' || true) scripts/tests/*.sh scripts/tests/adversarial/*.sh \
     scripts/docker-selftest docker/entrypoint.sh \
     spikes/s1-cameras/lib.sh spikes/s1-cameras/tests/*.sh .claude/hooks/*.sh .githooks/*
 fi

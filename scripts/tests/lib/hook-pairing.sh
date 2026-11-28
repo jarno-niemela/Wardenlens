@@ -148,6 +148,27 @@ hook_staged_gap() {
   echo "$problems"
 }
 
+# hook_fixture_set SD INST: builds, in the (new, empty) directories SD and INST, a staged set that does NOT depend on the
+# install state of the repository: INST is a copy of the installed hooks directory; SD holds pre-commit and pre-push (the
+# repository's staged file when it exists, else the installed one), README.md, and a REVIEWED_DIFF pinning both. A staged
+# file byte-identical to its installed one is given one forced extra comment line after the shebang (so a truncation of its tail is still a real change), so every fixture pair is NON-identical and
+# pinned. Tests that need a non-identical or pinned pair use this, never the live files, so they hold before an install,
+# after it, and after the staged directory is deleted.
+hook_fixture_set() {
+  local here n src
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+  mkdir -p "$1" "$2"
+  cp -a "$here/.githooks/." "$2/"
+  : >"$1/README.md"; : >"$1/REVIEWED_DIFF"
+  for n in pre-commit pre-push; do
+    src=$here/scripts/hooks-staged/$n
+    [[ -f "$src" && ! -L "$src" ]] || src=$here/.githooks/$n
+    cp "$src" "$1/$n"
+    if cmp -s "$1/$n" "$2/$n"; then sed -i '1a # fixture: forced difference' "$1/$n"; fi
+    printf '%s INSTALLED_SHA256=%s STAGED_SHA256=%s\n' "$n" "$(sha256sum <"$2/$n" | cut -d' ' -f1)" "$(sha256sum <"$1/$n" | cut -d' ' -f1)" >>"$1/REVIEWED_DIFF"
+  done
+}
+
 # hook_diagnostic_count INSTALLED STAGED: the number of normalised problems (never a pass path).
 hook_diagnostic_count() {
   local gone defs_i defs_s

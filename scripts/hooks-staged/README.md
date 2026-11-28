@@ -86,7 +86,11 @@ diff -u .githooks/pre-push scripts/hooks-staged/pre-push
 scripts/gate
 ```
 
-After step 2 nothing breaks whatever you do with these staged copies. Kept: a byte-identical file needs no pin, and its
-pin line is only noted as stale. Deleted (the whole `scripts/hooks-staged/` directory): the check passes when the directory
-is missing. Deleting only some files leaves pins that name absent files, and that fails, so delete the pin lines of a
-deleted file with it. Remove stale pin lines in a later PR.
+After step 2 the gate passes whichever you do with these staged copies, and this is tested (the whole
+`scripts/tests/hooks-staged.test.sh` and every `scripts/tests/adversarial/hooks-staged*.adv.sh` run on a copy of the tree
+with every staged hook installed, and on a copy with the staged directory deleted; both pass). Kept: a byte-identical file
+needs no pin, a pin line for it is only noted as stale on stderr, and the behavioural cases run against the installed hook.
+Deleted (the whole `scripts/hooks-staged/` directory): the check passes when the directory is missing, the cases that read
+staged files are skipped with a note or run against the installed hook, and `scripts/gate` skips the missing staged files.
+Deleting only SOME staged files leaves pins that name absent files, and that fails, so delete the pin lines of a deleted
+file with it. Remove stale pin lines (or the whole directory) in a later PR.

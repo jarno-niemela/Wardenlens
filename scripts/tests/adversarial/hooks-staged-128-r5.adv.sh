@@ -5,20 +5,25 @@
 set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 installed=$root/.githooks/pre-push
-staged=$root/scripts/hooks-staged/pre-push
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+# The staged hook, or the installed one when the staged dir is gone; with a forced extra line when it is byte-identical to the
+# installed one (after an install), so that every case below sees a NON-identical pair whatever the install state.
+mkdir -p "$tmp/fx"; staged=$tmp/fx/pre-push
+if [[ -f "$root/scripts/hooks-staged/pre-push" ]]; then cp "$root/scripts/hooks-staged/pre-push" "$staged"; else cp "$installed" "$staged"; fi
+if cmp -s "$staged" "$installed"; then sed -i '1a # fixture: forced difference' "$staged"; fi
 fail=0
 ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 unset HOOK_PIN_FILE
 # shellcheck disable=SC1091 # sourced helper
 source "$root/scripts/tests/lib/hook-pairing.sh"
-gap() { hook_pairing_gap "$1" "$2" 2>/dev/null; }
+si=$(sha256sum <"$installed" | cut -d' ' -f1); ss=$(sha256sum <"$staged" | cut -d' ' -f1)
+printf 'pre-push INSTALLED_SHA256=%s STAGED_SHA256=%s\n' "$si" "$ss" >"$tmp/pin.fixture"
+gap() { HOOK_PIN_FILE=$tmp/pin.fixture hook_pairing_gap "$1" "$2" 2>/dev/null; }
 pass() { [[ "$(gap "$1" "$2")" -eq 0 ]]; }
 
 if pass "$installed" "$staged"; then ok "control: the pinned pair passes"; else bad "control: the pinned pair passes"; fi
 
-si=$(sha256sum <"$installed" | cut -d' ' -f1); ss=$(sha256sum <"$staged" | cut -d' ' -f1)
 # A mutant that disables every refusal; its sha is what an attacker would like to see accepted.
 { head -n1 "$staged"; echo 'exit 0'; tail -n +2 "$staged"; } >"$tmp/mutant"
 sm=$(sha256sum <"$tmp/mutant" | cut -d' ' -f1)
@@ -70,7 +75,7 @@ if pass "$installed" "$tmp/crlf"; then bad "a CRLF copy of the staged hook is re
 copy=$tmp/copy; mkdir -p "$copy/scripts/hooks-staged" "$copy/scripts/tests/lib" "$copy/.githooks"
 cp "$installed" "$copy/.githooks/pre-push"; cp "$root/.githooks/pre-commit" "$copy/.githooks/pre-commit"
 cp "$root/scripts/tests/lib/hook-pairing.sh" "$copy/scripts/tests/lib/"
-cp "$root/scripts/hooks-staged/"* "$copy/scripts/hooks-staged/"
+cp -a "$root/scripts/hooks-staged/." "$copy/scripts/hooks-staged/" 2>/dev/null || true
 cp "$tmp/mutant" "$copy/scripts/hooks-staged/pre-push"
 printf 'pre-push INSTALLED_SHA256=%s STAGED_SHA256=%s\n' "$si" "$sm" >"$tmp/evil-pin"
 if [[ "$(HOOK_PIN_FILE=$tmp/evil-pin hook_pairing_gap "$copy/.githooks/pre-push" "$copy/scripts/hooks-staged/pre-push")" -eq 0 ]]; then
