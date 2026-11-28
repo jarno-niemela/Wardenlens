@@ -58,7 +58,7 @@ fn a_large_entity_expansion_never_happens() {
 
 #[test]
 fn entity_references_table() {
-    let bad: [&str; 11] = [
+    let bad: [&str; 13] = [
         "&foo;",
         "&amp",
         "&",
@@ -68,6 +68,8 @@ fn entity_references_table() {
         "&#0;",
         "&#x1;",
         "&#xD800;",
+        "&#xFFFE;",
+        "&#xFFFF;",
         "&#1114112;",
         "&#99999999999999999999;",
     ];

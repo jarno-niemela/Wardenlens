@@ -26,8 +26,9 @@ fn valid_doc() -> Vec<u8> {
 }
 
 /// The oracle's well-formedness test, using the parser's own predicate, not a copy (SEC-10).
-/// Only attribute values are checked by the parser (the name here); element text (source, login,
-/// password) is read leniently by design, as the control-character source tests rely on.
+/// Literal characters are checked only in attribute values (the name here); literal characters in
+/// element text (source, login, password) are read leniently by design, as the control-character
+/// source tests rely on. Character references are checked everywhere.
 fn cams_are_xml_text(cams: &[Cam]) -> bool {
     cams.iter()
         .filter_map(|c| c.name.as_ref())
@@ -211,7 +212,10 @@ fn every_noncharacter_agrees_between_parser_and_oracle() {
             );
         } else {
             assert!(oracle_ok);
-            assert!(r.is_ok(), "U+{:04X}: {r:?}", u32::from(ch));
+            let i = r.unwrap_or_else(|e| panic!("U+{:04X}: {e:?}", u32::from(ch)));
+            assert!(i.cameras.is_empty(), "U+{:04X}", u32::from(ch));
+            assert_eq!(i.skipped.len(), 1);
+            assert_eq!(i.skipped[0].reason, crate::SkipReason::NameRefused);
         }
 
         let setters: [fn(&mut Cam, String); 3] = [
@@ -237,4 +241,48 @@ fn pinned_fffe_name_is_malformed_not_a_camera() {
         parse(doc(&[c]).as_bytes()),
         Err(ImportError::Malformed { .. })
     ));
+}
+
+/// Independent boundary table for `is_xml_char`, literal values from XML 1.0 production [2]
+/// (`#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`). Surrogates
+/// (U+D800..=U+DFFF) are not representable in a `char`, so they have no row.
+#[test]
+fn is_xml_char_boundaries() {
+    let rows: [(u32, bool); 18] = [
+        (0x0, false),
+        (0x8, false),
+        (0x9, true),
+        (0xA, true),
+        (0xB, false),
+        (0xC, false),
+        (0xD, true),
+        (0xE, false),
+        (0x1F, false),
+        (0x20, true),
+        (0x7F, true),
+        (0xD7FF, true),
+        (0xE000, true),
+        (0xFFFD, true),
+        (0xFFFE, false),
+        (0xFFFF, false),
+        (0x1_0000, true),
+        (0x10_FFFF, true),
+    ];
+    for (cp, want) in rows {
+        let c = char::from_u32(cp).expect("a scalar value");
+        assert_eq!(is_xml_char(c), want, "U+{cp:04X}");
+    }
+}
+
+/// A raw forbidden control character in a name attribute is malformed.
+#[test]
+fn raw_control_characters_in_a_name_are_malformed() {
+    for ch in ['\u{1}', '\u{b}'] {
+        let c = Cam::new(&format!("a{ch}b"), "rtsp://192.0.2.1/x");
+        let r = parse(doc(&[c]).as_bytes());
+        assert!(
+            matches!(r, Err(ImportError::Malformed { .. })),
+            "{ch:?}: {r:?}"
+        );
+    }
 }
