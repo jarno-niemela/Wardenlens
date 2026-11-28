@@ -42,6 +42,10 @@ pub(super) enum GitError {
     TooMany,
     #[error("a path is longer than the scan limit")]
     PathTooLong,
+    #[error("a partial clone is scanned with a git that cannot stop lazy fetching")]
+    PartialClone,
+    #[error("the stored paths are larger than the scan limit")]
+    PathBytes,
 }
 
 /// An object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
@@ -105,6 +109,33 @@ impl RawEntry {
     }
 }
 
+/// The first git that honours `GIT_NO_LAZY_FETCH` (2.44). An older git ignores the variable, so
+/// in a partial clone it could fetch a missing object over the network and write packs during a
+/// scan; the scan refuses that combination instead ([`Git::guard_lazy_fetch_from`]).
+pub(super) const LAZY_FETCH_MIN: (u32, u32) = (2, 44);
+
+/// `(major, minor)` from the output of `git version` (`git version 2.53.0`, or with a vendor
+/// suffix); `None` when it is not in that form.
+pub(super) fn parse_version(out: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(out).ok()?;
+    let rest = text.trim_end().strip_prefix("git version ")?;
+    let mut nums = rest.split(|c: char| !c.is_ascii_digit());
+    let major = nums.next()?.parse().ok()?;
+    let minor = nums.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Whether a line of `git var -l` (`key=value`, or `key` alone for a bare boolean) names a
+/// partial-clone marker. The WHOLE lower-cased line is matched, never a key cut at the first
+/// `=`: a remote's name may hold `=` (`remote.a=b.promisor=true`). Over-matching (a value that
+/// happens to hold the text) only refuses more.
+fn is_partial_clone_key(line: &[u8]) -> bool {
+    let line = String::from_utf8_lossy(line).to_ascii_lowercase();
+    line.starts_with("extensions.partialclone")
+        || (line.starts_with("remote.")
+            && (line.contains(".promisor") || line.contains(".partialclonefilter")))
+}
+
 /// The git binary to run.
 pub(super) struct Git {
     exe: PathBuf,
@@ -140,6 +171,21 @@ impl Git {
         }
     }
 
+    /// The binary this runs (tests wrap it).
+    #[cfg(test)]
+    pub(super) fn exe_for_test(&self) -> &Path {
+        &self.exe
+    }
+
+    /// A git at `exe` run in `dir` (tests with a wrapper that logs or fakes its version).
+    #[cfg(test)]
+    pub(super) fn with_exe(exe: &Path, dir: &Path) -> Self {
+        Self {
+            exe: exe.to_owned(),
+            dir: Some(dir.to_owned()),
+        }
+    }
+
     /// Spawns `cmd`. In tests the spawn is held under `crate::vault_cmd::spawning`.
     fn spawn(cmd: &mut Command) -> Result<Child, GitError> {
         #[cfg(test)]
@@ -171,11 +217,24 @@ impl Git {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Config injected through the environment would reach every git call (and could hide a
+        // partial clone from the guard's `git config`): none of it is trusted. The default
+        // global and system files ARE still read (user settings such as `safe.directory`
+        // keep working); a repository's own config is what marks a partial clone, and a
+        // redirected global file cannot undo that for the calls that read objects.
+        for (name, _) in std::env::vars_os() {
+            let n = name.to_string_lossy();
+            if n.starts_with("GIT_CONFIG_KEY_") || n.starts_with("GIT_CONFIG_VALUE_") {
+                c.env_remove(&name);
+            }
+        }
+        c.env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS");
         #[cfg(test)]
         c.env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
         c
@@ -184,6 +243,19 @@ impl Git {
     /// Runs git and returns its standard output, at most `limit` bytes; `stdin` is fed from a
     /// second thread so a large input cannot deadlock against the output.
     fn capture(&self, args: &[&OsStr], stdin: &[u8], limit: usize) -> Result<Vec<u8>, GitError> {
+        self.capture_codes(args, stdin, limit, &[0])
+            .map(|(out, _)| out)
+    }
+
+    /// [`Git::capture`] where every exit code in `ok` is a success; also returns the code. Any
+    /// other exit (or death by a signal) is `Failed`.
+    fn capture_codes(
+        &self,
+        args: &[&OsStr],
+        stdin: &[u8],
+        limit: usize,
+        ok: &[i32],
+    ) -> Result<(Vec<u8>, i32), GitError> {
         let mut child = Self::spawn(&mut self.command(args))?;
         let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             kill(&mut child);
@@ -206,12 +278,39 @@ impl Git {
             return Err(GitError::TooLarge);
         }
         read.0.map_err(|_| GitError::Io)?;
-        if !status.success() {
-            return Err(GitError::Failed);
-        }
+        let code = status
+            .code()
+            .filter(|c| ok.contains(c))
+            .ok_or(GitError::Failed)?;
         // A write error with a successful, complete run cannot be told from a lost input.
         read.1?.map_err(|_| GitError::Io)?;
-        Ok(out)
+        Ok((out, code))
+    }
+
+    /// Refuses to go on when git is older than 2.44 (or its version is not understood) and the
+    /// repository is a partial clone: only a git that honours `GIT_NO_LAZY_FETCH` is trusted not
+    /// to fetch or write during a scan. A full repository is fine with any git.
+    #[cfg(test)]
+    pub(super) fn guard_lazy_fetch(&self) -> Result<(), GitError> {
+        self.guard_lazy_fetch_from(LAZY_FETCH_MIN)
+    }
+
+    pub(super) fn guard_lazy_fetch_from(&self, min: (u32, u32)) -> Result<(), GitError> {
+        let out = self.capture(&args(&["version"]), b"", 1024)?;
+        if parse_version(&out).is_some_and(|v| v >= min) {
+            return Ok(());
+        }
+        // `git var -l` prints the EFFECTIVE configuration, the one the object-reading calls below
+        // see (repository, worktree, global and system files, includes and conditional includes),
+        // and it ignores `GIT_CONFIG`; a plain `git config` honours that variable and a scoped one
+        // fails with it set, so neither can be trusted to say what those calls will read. Any
+        // marker of a partial clone (git's promisor-remote.c) refuses: the extension, a promisor
+        // remote, or the filter a partial clone records for its remote.
+        let out = self.capture(&args(&["var", "-l"]), b"", MAX_OUTPUT)?;
+        if out.split(|&b| b == b'\n').any(is_partial_clone_key) {
+            return Err(GitError::PartialClone);
+        }
+        Ok(())
     }
 
     /// `git rev-parse --verify` of a revision to an object id.
@@ -529,6 +628,8 @@ pub(super) fn parse_raw(out: &[u8]) -> Result<Vec<RawEntry>, GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const Z: &str = "0000000000000000000000000000000000000000";
@@ -552,6 +653,170 @@ mod tests {
         };
         assert_eq!(env("GIT_NO_LAZY_FETCH"), Some("1".into()));
         assert_eq!(env("GIT_NO_REPLACE_OBJECTS"), Some("1".into()));
+        // Grafts are ignored by `git push`, so the scan must not read them either (the
+        // end-to-end proof is `a_graft_does_not_hide_content_from_the_scan`).
+        assert_eq!(env("GIT_GRAFT_FILE"), Some("/dev/null".into()));
+    }
+
+    #[test]
+    fn git_versions_are_read_as_major_and_minor() {
+        for (text, want) in [
+            ("git version 2.53.0\n", Some((2, 53))),
+            ("git version 2.39.5 (Apple Git-154)\n", Some((2, 39))),
+            ("git version 2.44.0.windows.1", Some((2, 44))),
+            ("git version 10.0", Some((10, 0))),
+            ("git version 2", None),
+            ("git version x.y", None),
+            ("hg version 2.53.0", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_version(text.as_bytes()), want, "{text:?}");
+        }
+        assert!(parse_version(b"\xff\xfe").is_none());
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_partial_clone_and_only_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        let git = Git::at(dir.path());
+        // A full repository is fine whatever the version, and so is a new enough git.
+        assert_eq!(git.guard_lazy_fetch_from((99, 0)), Ok(()));
+        run(&["config", "extensions.partialclone", "origin"]);
+        assert_eq!(git.guard_lazy_fetch_from((0, 0)), Ok(()));
+        let host = Command::new("git").arg("version").output().unwrap();
+        if parse_version(&host.stdout).is_some_and(|v| v >= LAZY_FETCH_MIN) {
+            assert_eq!(git.guard_lazy_fetch(), Ok(()), "this git is new enough");
+        }
+        // An old git in a partial clone (either marker) is refused.
+        assert_eq!(
+            git.guard_lazy_fetch_from((99, 0)),
+            Err(GitError::PartialClone)
+        );
+        run(&["config", "--unset", "extensions.partialclone"]);
+        assert_eq!(git.guard_lazy_fetch_from((99, 0)), Ok(()));
+        run(&["config", "remote.origin.promisor", "true"]);
+        assert_eq!(
+            git.guard_lazy_fetch_from((99, 0)),
+            Err(GitError::PartialClone)
+        );
+    }
+
+    #[test]
+    fn a_config_file_git_cannot_read_is_an_error_not_a_pass() {
+        // `config.worktree` is not read by the other git calls here, but the guard asks about it:
+        // an exit other than 0 and 1 must not read as "not a partial clone".
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let git = Git::at(dir.path());
+        assert_eq!(git.guard_lazy_fetch_from((99, 0)), Ok(()));
+        let gd = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .unwrap()
+            .stdout;
+        let gd = PathBuf::from(OsStr::from_bytes(gd.strip_suffix(b"\n").unwrap()));
+        let mut cfg = std::fs::read(gd.join("config")).unwrap();
+        cfg.extend_from_slice(b"[broken\n");
+        std::fs::write(gd.join("config"), cfg).unwrap();
+        assert_eq!(git.guard_lazy_fetch_from((99, 0)), Err(GitError::Failed));
+        // Not needed for a git that stops lazy fetching: no config is read at all.
+        assert_eq!(git.guard_lazy_fetch_from((0, 0)), Ok(()));
+    }
+
+    #[test]
+    fn a_promisor_set_through_a_gitdir_include_is_seen() {
+        // Written into the file directly: `includeIf` is not something to set with `git config`.
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let gd = dir.path().join(".git");
+        std::fs::write(
+            gd.join("inc.cfg"),
+            "[remote \"origin\"]\n\tpromisor = true\n",
+        )
+        .unwrap();
+        let git = Git::at(dir.path());
+        assert_eq!(git.guard_lazy_fetch_from((99, 0)), Ok(()));
+        let mut cfg = std::fs::read(gd.join("config")).unwrap();
+        cfg.extend_from_slice(b"[includeIf \"gitdir:**\"]\n\tpath = inc.cfg\n");
+        std::fs::write(gd.join("config"), cfg).unwrap();
+        assert_eq!(
+            git.guard_lazy_fetch_from((99, 0)),
+            Err(GitError::PartialClone)
+        );
+    }
+
+    #[test]
+    fn partial_clone_markers_are_matched_on_the_whole_line() {
+        for (line, want) in [
+            ("remote.origin.promisor=true", true),
+            ("remote.a=b.promisor=true", true),
+            ("remote.a=b.partialclonefilter=blob:none", true),
+            ("remote.my.origin.promisor", true),
+            ("remote.My.Origin.Promisor=true", true),
+            ("extensions.partialclone=origin", true),
+            ("extensions.partialClone=origin", true),
+            ("remote.origin.url=file:///x", false),
+            ("core.bare=false", false),
+            ("promisor.x=y", false),
+            ("", false),
+        ] {
+            assert_eq!(is_partial_clone_key(line.as_bytes()), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_partial_clone_filter_marks_a_promisor_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        for a in [
+            &["init", "-q"][..],
+            &["config", "remote.origin.partialclonefilter", "blob:none"][..],
+        ] {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(a)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        assert_eq!(
+            Git::at(dir.path()).guard_lazy_fetch_from((99, 0)),
+            Err(GitError::PartialClone)
+        );
     }
 
     #[test]
@@ -652,5 +917,539 @@ mod tests {
         let g = Git::locate();
         assert_eq!(g.resolve("--output=x"), Err(GitError::Malformed));
         assert_eq!(g.resolve(""), Err(GitError::Malformed));
+    }
+}
+
+#[cfg(test)]
+mod adversary_128 {
+    //! Adversarial tests (#128) of the old-git guard with a fake old git: a shell wrapper that
+    //! answers `version` as an old (or unparseable) git and runs the real git otherwise.
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    struct Fake {
+        _dir: tempfile::TempDir,
+        repo: PathBuf,
+        exe: PathBuf,
+    }
+
+    fn real_git() -> PathBuf {
+        Git::locate().exe
+    }
+
+    fn fake(version_line: &str) -> Fake {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("old-git");
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then printf '%s\\n' '{version_line}'; exit 0; fi; done\nexec '{}' \"$@\"\n",
+            real_git().display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let f = Fake {
+            _dir: dir,
+            repo,
+            exe,
+        };
+        f.run(&["init", "-q"]);
+        f
+    }
+
+    impl Fake {
+        fn run(&self, args: &[&str]) {
+            let ok = Command::new(real_git())
+                .arg("-C")
+                .arg(&self.repo)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+
+        fn git(&self) -> Git {
+            Git {
+                exe: self.exe.clone(),
+                dir: Some(self.repo.clone()),
+            }
+        }
+    }
+
+    #[test]
+    fn control_the_fake_old_git_passes_a_full_repository() {
+        let f = fake("git version 2.43.0");
+        assert_eq!(f.git().guard_lazy_fetch(), Ok(()));
+    }
+
+    #[test]
+    fn an_old_git_refuses_the_camel_case_spelling_of_extensions_partial_clone() {
+        let f = fake("git version 2.43.0");
+        f.run(&["config", "extensions.partialClone", "origin"]);
+        assert_eq!(f.git().guard_lazy_fetch(), Err(GitError::PartialClone));
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_promisor_remote_with_a_mixed_case_name() {
+        let f = fake("git version 2.39.5 (Apple Git-154)");
+        f.run(&["config", "remote.My.Origin.Promisor", "true"]);
+        assert_eq!(f.git().guard_lazy_fetch(), Err(GitError::PartialClone));
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_partial_clone_set_in_the_worktree_config() {
+        let f = fake("git version 2.43.0");
+        f.run(&["config", "extensions.worktreeConfig", "true"]);
+        f.run(&["config", "--worktree", "extensions.partialclone", "origin"]);
+        assert_eq!(f.git().guard_lazy_fetch(), Err(GitError::PartialClone));
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_partial_clone_set_through_an_included_file() {
+        let f = fake("git version 2.43.0");
+        let inc = f.repo.join("extra.cfg");
+        std::fs::write(&inc, "[remote \"origin\"]\n\tpromisor = true\n").unwrap();
+        f.run(&["config", "include.path", inc.to_str().unwrap()]);
+        assert_eq!(f.git().guard_lazy_fetch(), Err(GitError::PartialClone));
+    }
+
+    #[test]
+    fn an_unparseable_version_refuses_a_partial_clone() {
+        for v in [
+            "git version",
+            "git version  2.53.0",
+            "version 2.53.0",
+            "git version v2.53",
+        ] {
+            let f = fake(v);
+            f.run(&["config", "extensions.partialclone", "origin"]);
+            assert_eq!(
+                f.git().guard_lazy_fetch(),
+                Err(GitError::PartialClone),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_blobless_clone_is_refused_by_an_old_git() {
+        let f = fake("git version 2.43.0");
+        f.run(&[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        f.run(&["config", "uploadpack.allowFilter", "true"]);
+        let clone = f.repo.parent().unwrap().join("clone");
+        let ok = Command::new(real_git())
+            .args(["clone", "-q", "--no-checkout", "--filter=blob:none"])
+            .arg(format!("file://{}", f.repo.display()))
+            .arg(&clone)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let g = Git {
+            exe: f.exe.clone(),
+            dir: Some(clone),
+        };
+        assert_eq!(g.guard_lazy_fetch(), Err(GitError::PartialClone));
+    }
+
+    #[test]
+    fn version_edge_cases_never_read_an_old_git_as_new() {
+        for (text, want) in [
+            ("git version 2.43.99\n", Some((2, 43))),
+            ("git version 2.4.44\n", Some((2, 4))),
+            ("git version 1.44.0\n", Some((1, 44))),
+            ("git version 2.44.0-rc0\n", Some((2, 44))),
+            ("git version 2.99999999999.0\n", None),
+        ] {
+            assert_eq!(parse_version(text.as_bytes()), want, "{text:?}");
+            if let Some(v) = want {
+                assert_eq!(v >= LAZY_FETCH_MIN, v.0 > 2 || (v.0 == 2 && v.1 >= 44));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod adversary_128_r2 {
+    //! Adversarial tests (#128 round 2) of the old-git guard: the environment the scanner
+    //! inherits must not hide a partial clone from the guard while the object-reading calls
+    //! still see it (`GIT_CONFIG` redirects `git config` only).
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    /// A fake git 2.43 that exports `extra_env` and then runs the real git.
+    fn fake(extra_env: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("old-git");
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then echo 'git version 2.43.0'; exit 0; fi; done\n{extra_env}\nexec '{}' \"$@\"\n",
+            Git::locate().exe.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for a in [
+            &["init", "-q"][..],
+            &["config", "extensions.partialclone", "origin"][..],
+        ] {
+            let ok = Command::new(Git::locate().exe)
+                .arg("-C")
+                .arg(&repo)
+                .args(a)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        (dir, exe, repo)
+    }
+
+    #[test]
+    fn control_an_old_git_refuses_the_partial_clone() {
+        let (_d, exe, repo) = fake("");
+        assert_eq!(
+            Git::with_exe(&exe, &repo).guard_lazy_fetch(),
+            Err(GitError::PartialClone)
+        );
+    }
+
+    #[test]
+    fn an_inherited_git_config_variable_does_not_hide_a_partial_clone_from_an_old_git() {
+        let (_d, exe, repo) = fake("GIT_CONFIG=/dev/null; export GIT_CONFIG");
+        // `GIT_CONFIG` redirects only the `git config` command: rev-list and cat-file still read
+        // the repository config, see the partial clone, and (on git before 2.44) lazy-fetch.
+        assert_eq!(
+            Git::with_exe(&exe, &repo).guard_lazy_fetch(),
+            Err(GitError::PartialClone)
+        );
+    }
+}
+
+#[cfg(test)]
+mod adversary_128_r3 {
+    //! Adversarial tests (#128 round 3) of the old-git guard. The guard reads the repository's
+    //! config files with `config --file <f> --includes`, but the object-reading calls read the
+    //! full config: conditional includes (`includeIf "onbranch:"`, `includeIf "hasconfig:"`)
+    //! and the global/system files. A promisor declared there makes an old git lazy-fetch.
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const PROMISOR: &str = "[remote \"origin\"]\n\tpromisor = true\n";
+
+    fn real(dir: &Path, args: &[&str]) -> Vec<u8> {
+        let out = Command::new(Git::locate().exe)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        out.stdout
+    }
+
+    /// A temp dir with a fake git 2.43 (`extra_env` exported before the real git runs) and an
+    /// initialised repository `repo` whose remote `origin` is a local file:// repository `src`
+    /// holding one blob that `repo` does not have. Returns (dir, exe, repo, git dir, blob).
+    fn setup(extra_env: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("old-git");
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then echo 'git version 2.43.0'; exit 0; fi; done\n{extra_env}\nexec '{}' \"$@\"\n",
+            Git::locate().exe.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        real(&src, &["init", "-q"]);
+        std::fs::write(src.join("f"), b"zq-lazy-fetched-blob\n").unwrap();
+        real(&src, &["add", "f"]);
+        real(
+            &src,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ],
+        );
+        real(&src, &["config", "uploadpack.allowFilter", "true"]);
+        real(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let blob = String::from_utf8(real(&src, &["rev-parse", "HEAD:f"])).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        real(&repo, &["init", "-q"]);
+        let url = format!("file://{}", src.display());
+        real(&repo, &["remote", "add", "origin", &url]);
+        let gd = String::from_utf8(real(&repo, &["rev-parse", "--absolute-git-dir"])).unwrap();
+        let gd = PathBuf::from(gd.trim_end());
+        (dir, exe, repo, gd, blob.trim_end().to_owned())
+    }
+
+    fn append(file: &Path, text: &str) {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// What an old git does with the blob: `cat-file -t` WITHOUT `GIT_NO_LAZY_FETCH` (git
+    /// before 2.44 ignores it), so success means the object was fetched from the remote.
+    fn old_git_fetches(exe: &Path, repo: &Path, blob: &str) -> bool {
+        Command::new(exe)
+            .arg("-C")
+            .arg(repo)
+            .args(["cat-file", "-t", blob])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[test]
+    fn control_a_plain_promisor_remote_is_refused_and_does_fetch() {
+        let (_d, exe, repo, gd, blob) =
+            setup("GIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL");
+        append(&gd.join("config"), PROMISOR);
+        assert_eq!(
+            Git::with_exe(&exe, &repo).guard_lazy_fetch(),
+            Err(GitError::PartialClone)
+        );
+        assert!(
+            old_git_fetches(&exe, &repo, &blob),
+            "the promisor makes git fetch"
+        );
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_promisor_set_through_an_onbranch_include() {
+        let (_d, exe, repo, gd, blob) =
+            setup("GIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL");
+        std::fs::write(gd.join("inc.cfg"), PROMISOR).unwrap();
+        append(
+            &gd.join("config"),
+            "[includeIf \"onbranch:**\"]\n\tpath = inc.cfg\n",
+        );
+        let guard = Git::with_exe(&exe, &repo).guard_lazy_fetch();
+        let fetched = old_git_fetches(&exe, &repo, &blob);
+        assert!(
+            fetched,
+            "precondition: the included promisor makes an old git fetch"
+        );
+        assert_eq!(
+            guard,
+            Err(GitError::PartialClone),
+            "guard passed while git lazy-fetches"
+        );
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_promisor_set_through_a_hasconfig_include() {
+        let (_d, exe, repo, gd, blob) =
+            setup("GIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL");
+        std::fs::write(gd.join("inc.cfg"), PROMISOR).unwrap();
+        append(
+            &gd.join("config"),
+            "[includeIf \"hasconfig:remote.*.url:file://**\"]\n\tpath = inc.cfg\n",
+        );
+        let guard = Git::with_exe(&exe, &repo).guard_lazy_fetch();
+        let fetched = old_git_fetches(&exe, &repo, &blob);
+        assert!(
+            fetched,
+            "precondition: the included promisor makes an old git fetch"
+        );
+        assert_eq!(
+            guard,
+            Err(GitError::PartialClone),
+            "guard passed while git lazy-fetches"
+        );
+    }
+
+    #[test]
+    fn an_inherited_git_config_global_does_not_hide_a_promisor_from_an_old_git() {
+        // GIT_CONFIG_GLOBAL is not stripped by Git::command (only GIT_CONFIG*, COUNT/KEY/VALUE,
+        // PARAMETERS are): a global file naming the repository's remote as a promisor makes the
+        // object-reading calls lazy-fetch, while the guard reads only the repository files.
+        let dir = tempfile::tempdir().unwrap();
+        let glob = dir.path().join("global.cfg");
+        std::fs::write(&glob, PROMISOR).unwrap();
+        let env = format!(
+            "GIT_CONFIG_GLOBAL='{}'; export GIT_CONFIG_GLOBAL",
+            glob.display()
+        );
+        let (_d, exe, repo, _gd, blob) = setup(&env);
+        let guard = Git::with_exe(&exe, &repo).guard_lazy_fetch();
+        let fetched = old_git_fetches(&exe, &repo, &blob);
+        assert!(
+            fetched,
+            "precondition: the global promisor makes an old git fetch"
+        );
+        assert_eq!(
+            guard,
+            Err(GitError::PartialClone),
+            "guard passed while git lazy-fetches"
+        );
+    }
+
+    #[test]
+    fn an_old_git_refuses_a_partial_clone_seen_from_a_linked_worktree() {
+        let (d, exe, repo, _gd, _blob) =
+            setup("GIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL");
+        real(
+            &repo,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "b",
+            ],
+        );
+        let wt = d.path().join("wt");
+        real(
+            &repo,
+            &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+        );
+        assert_eq!(Git::with_exe(&exe, &wt).guard_lazy_fetch(), Ok(()));
+        real(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        real(
+            &wt,
+            &["config", "--worktree", "remote.origin.promisor", "true"],
+        );
+        assert_eq!(
+            Git::with_exe(&exe, &wt).guard_lazy_fetch(),
+            Err(GitError::PartialClone)
+        );
+        real(
+            &wt,
+            &["config", "--worktree", "--unset", "remote.origin.promisor"],
+        );
+        real(&repo, &["config", "extensions.partialClone", "origin"]);
+        assert_eq!(
+            Git::with_exe(&exe, &wt).guard_lazy_fetch(),
+            Err(GitError::PartialClone)
+        );
+    }
+}
+
+#[cfg(test)]
+mod adversary_128_r4 {
+    //! Adversarial tests (#128 round 4) of the old-git guard's key match. `git var -l` prints
+    //! `remote.<name>.promisor=<value>`, and a remote's name may contain `=`: splitting the line
+    //! at its FIRST `=` cuts the key inside the name, so `remote.a=b.promisor` reads as
+    //! `remote.a` and the promisor is missed, while an old git lazy-fetches from that remote.
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn real(dir: &Path, args: &[&str]) -> Vec<u8> {
+        let out = Command::new(Git::locate().exe)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        out.stdout
+    }
+
+    #[test]
+    fn a_promisor_remote_whose_name_holds_an_equals_sign_is_refused_by_an_old_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("old-git");
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then echo 'git version 2.43.0'; exit 0; fi; done\nGIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL\nexec '{}' \"$@\"\n",
+            Git::locate().exe.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        real(&src, &["init", "-q"]);
+        std::fs::write(src.join("f"), b"zq-lazy-fetched-blob-r4\n").unwrap();
+        real(&src, &["add", "f"]);
+        real(
+            &src,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ],
+        );
+        real(&src, &["config", "uploadpack.allowFilter", "true"]);
+        real(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let blob = String::from_utf8(real(&src, &["rev-parse", "HEAD:f"])).unwrap();
+        let blob = blob.trim_end().to_owned();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        real(&repo, &["init", "-q"]);
+        let url = format!("file://{}", src.display());
+        real(&repo, &["config", "remote.a=b.url", &url]);
+        real(&repo, &["config", "remote.a=b.promisor", "true"]);
+
+        let guard = Git::with_exe(&exe, &repo).guard_lazy_fetch();
+        // Evidence: an old git (GIT_NO_LAZY_FETCH ignored) fetches the missing blob from "a=b".
+        let fetched = Command::new(&exe)
+            .arg("-C")
+            .arg(&repo)
+            .args(["cat-file", "-t", &blob])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(
+            fetched,
+            "precondition: the promisor remote a=b makes an old git fetch"
+        );
+        assert_eq!(
+            guard,
+            Err(GitError::PartialClone),
+            "guard passed while git lazy-fetches"
+        );
     }
 }
