@@ -1,14 +1,17 @@
-# The pins of scripts/tests/lib/hook-pairing.sh (#128). Do not edit by hand.
+# The pins of scripts/tests/lib/hook-pairing.sh (#128, #268). Do not edit by hand.
 #
-# scripts/hooks-staged/pre-push is the installed hook plus added lines and re-worded refusal details. Shell additions,
-# moved blocks and moved loop headers can disable a refusal without touching an installed line, so no text rule can say
-# what is safe. The test therefore pins RAW BYTES: it passes iff the staged file is byte-identical to the installed one
-# (the owner has installed it: the pins are moot), or sha256(.githooks/pre-push) and sha256(scripts/hooks-staged/pre-push)
-# both equal the values below. Nothing else passes, a one-byte change included.
+# Every file in scripts/hooks-staged/ except README.md and this file is an enforcement hook waiting for the owner to install
+# it into .githooks/. Shell additions, moved blocks and moved loop headers can disable a check without touching an installed
+# line, so no text rule can say what is safe. The test therefore pins RAW BYTES: a staged file F passes iff it is
+# byte-identical to .githooks/F (the owner has installed it: the pin is moot), or the line for F below has both the
+# sha256(.githooks/F) and the sha256(scripts/hooks-staged/F). Nothing else passes, a one-byte change included. The set of
+# files is the directory listing, not this file: an unpinned file, a file with no installed counterpart and a pin for a file
+# that is not there all fail, and so does a malformed, duplicate or unknown-key line. One line per file, sorted by name:
+#   NAME INSTALLED_SHA256=<64 lower-case hex> STAGED_SHA256=<64 lower-case hex>
 #
-# Changing either value needs a verifier review of the FULL output of
-#   scripts/tests/lib/hook-pairing.sh --show      (diff -u, with context, installed vs staged)
-# The values to pin are printed by
+# Changing any value needs a verifier review of the FULL output of
+#   scripts/tests/lib/hook-pairing.sh --show [NAME]   (diff -u, with context, installed vs staged)
+# The lines to pin are printed by
 #   scripts/tests/lib/hook-pairing.sh --sha
-INSTALLED_SHA256=fd4bdbdf70b4011010a78c79666190ef44b716972b9479cde8370dad4db4a9a2
-STAGED_SHA256=2261b430b4a1b246ee28d23317a55e6bf4fe85d21d28d15c8a931db8bcdaf00c
+pre-commit INSTALLED_SHA256=11e3887f9a2e085f441b8c6efbce49263ebc8aef9fac73ab1b1474a3fdd138b5 STAGED_SHA256=e6975c40f37bf7734c1c834b67e5f953b479c60a333903d8db3c7df901a53778
+pre-push INSTALLED_SHA256=fd4bdbdf70b4011010a78c79666190ef44b716972b9479cde8370dad4db4a9a2 STAGED_SHA256=2261b430b4a1b246ee28d23317a55e6bf4fe85d21d28d15c8a931db8bcdaf00c
