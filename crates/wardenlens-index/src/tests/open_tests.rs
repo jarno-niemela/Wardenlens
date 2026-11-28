@@ -917,6 +917,7 @@ fn only_content_verdicts_are_confirmed() {
         IndexError::InvalidWal,
         IndexError::ForeignWal,
         IndexError::WrongApplicationId { found: 1 },
+        IndexError::InvalidSchemaVersion { found: -1 },
         sqlite(Some(DatabaseCorrupt)),
         sqlite(Some(NotADatabase)),
         sqlite(Some(Unknown)),
@@ -1011,10 +1012,7 @@ fn stable_damage_is_still_reported_after_the_confirmations() {
     let g = fixture();
     write_private(&g.path, &[0x41; 5000]);
     let err = Index::open(&g.path).unwrap_err();
-    assert!(
-        matches!(err, IndexError::NotAnIndex | IndexError::Damaged),
-        "{err:?}"
-    );
+    assert!(matches!(err, IndexError::NotAnIndex), "{err:?}");
     assert_eq!(std::fs::read(&g.path).unwrap(), vec![0x41; 5000]);
 }
 
@@ -1047,4 +1045,30 @@ fn a_held_exclusive_lock_is_busy_not_damaged() {
     assert!(err.is_transient());
     assert_eq!(before, snapshot(f.dir.path()));
     drop(holder);
+}
+
+/// The count is of consecutive judgements: a refusal across a sidecar change restarts it, and a
+/// content verdict on unchanged sidecars counts up to `CONFIRMATIONS` and then stands.
+#[test]
+fn the_confirmation_count_restarts_when_the_sidecars_changed() {
+    use crate::open::{Sidecars, settle_refusal};
+    let (f, _good) = closed_index_bytes();
+    let before = Sidecars::read(&f.path).unwrap();
+    let mut n = 0_u32;
+    // Unchanged sidecars: counts, then stands on the last.
+    for want in 1..CONFIRMATIONS {
+        settle_refusal(&f.path, before, IndexError::Damaged, &mut n).unwrap();
+        assert_eq!(n, want);
+    }
+    let e = settle_refusal(&f.path, before, IndexError::Damaged, &mut n).unwrap_err();
+    assert!(matches!(e, IndexError::Damaged), "{e:?}");
+    // A sidecar appeared since the attempt read them: the verdict is not trusted, the count restarts.
+    let mut n = CONFIRMATIONS - 1;
+    write_private(&sidecar(&f, "-wal"), b"");
+    settle_refusal(&f.path, before, IndexError::Damaged, &mut n).unwrap();
+    assert_eq!(n, 0);
+    // A non-content refusal stands at once, whatever the count.
+    let now = Sidecars::read(&f.path).unwrap();
+    let e = settle_refusal(&f.path, now, IndexError::Busy { op: "x" }, &mut n).unwrap_err();
+    assert!(matches!(e, IndexError::Busy { .. }), "{e:?}");
 }

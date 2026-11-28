@@ -517,11 +517,14 @@ pub(crate) fn main_unreadable(e: &IndexError) -> bool {
 /// state settles in at most three steps; eight is the margin for the main file changing as well.
 pub(crate) const MAX_CLASSIFY_ATTEMPTS: u32 = 8;
 
-/// How many times in a row a content verdict (see [`is_content_verdict`]) must be reached before
-/// it is reported. The judgement reads the main file (and a `-wal` header) **without a lock**, so
+/// How many **consecutive** judgements must reach a content verdict (see [`is_content_verdict`])
+/// before it is reported: the count restarts at zero whenever the sidecars changed or vanished
+/// under a judgement ([`settle_refusal`]), and every judgement also spends one of the
+/// [`MAX_CLASSIFY_ATTEMPTS`]. The judgement reads the main file (and a `-wal` header) **without a lock**, so
 /// it can overlap a checkpoint or a `-wal` restart of a process that already has the index open
 /// and see a half-written page: a verdict reached on such a read is a race, not damage (#260).
 /// Real damage is stable and is reported on this many consecutive judgements; a race is not.
+/// Residual: three overlapping checkpoints inside one `classify` (see ADR 0005 section 5).
 pub(crate) const CONFIRMATIONS: u32 = 3;
 
 /// The pause before the judgement is repeated after the `n`th unconfirmed content verdict
@@ -552,6 +555,36 @@ pub(crate) fn is_content_verdict(e: &IndexError) -> bool {
         }
         _ => false,
     }
+}
+
+/// What a loop that judges the files does with a refusal (`classify`, `open_read_only`): returns
+/// `Err(e)` when the refusal stands and `Ok(())` when the judgement must be repeated.
+/// - The sidecars changed while we judged (`sc` is what the attempt judged): not trusted, the count
+///   restarts (a verdict reached across a change is not one of the consecutive ones).
+/// - Not a content verdict (busy, I/O, ...): stands at once.
+/// - A content verdict: it must repeat [`CONFIRMATIONS`] times in a row, with a short pause
+///   between judgements ([`confirmation_pause`]).
+///
+/// Shared so that the two opens cannot differ (#260).
+pub(crate) fn settle_refusal(
+    path: &Path,
+    sc: Sidecars,
+    e: IndexError,
+    confirmed: &mut u32,
+) -> Result<(), IndexError> {
+    if !same_presence(sc, Sidecars::read(path)?) {
+        *confirmed = 0;
+        return Ok(());
+    }
+    if !is_content_verdict(&e) {
+        return Err(e);
+    }
+    *confirmed = confirmed.saturating_add(1);
+    if *confirmed >= CONFIRMATIONS {
+        return Err(e);
+    }
+    std::thread::sleep(confirmation_pause(*confirmed));
+    Ok(())
 }
 
 /// The points of `classify` a test can act at (`Index::open_with_hooks`). Production passes a
@@ -601,35 +634,28 @@ fn same_presence(a: Sidecars, b: Sidecars) -> bool {
 /// opener for as long as it lives and a stuck service would block `token create`; re-classifying
 /// is correct because sidecars only ever disappear while we hold the lock (see
 /// [`MAX_CLASSIFY_ATTEMPTS`]) and a verdict on a settled state is the same however it was reached.
-/// Residual: the lock-free `immutable=1` read of the main file can overlap the checkpoint of a
-/// closer that has not yet deleted the `-wal`; the `-wal` path then waits on SQLite's own lock and
-/// judges the replayed view, and a refusal in that window is retried if the `-wal` is gone by then.
+/// Residual (#260): the lock-free `immutable=1` read of the main file can overlap the checkpoint of
+/// a process that has the index open while its `-wal` is zero-length or not yet usable (so the
+/// `-wal` path, which waits on SQLite's own lock, is not taken). The sidecars are then unchanged,
+/// so the refusal is not retried for that reason; a content verdict is instead repeated
+/// ([`CONFIRMATIONS`], [`settle_refusal`]) and reported only if it repeats. Three overlapping
+/// checkpoints inside one `classify` still defeat that; the race-free fix (judge through the
+/// locked [`open_wal_probe`] whenever a `-shm` is present, even with an empty `-wal`) is #262.
 fn classify(
     path: &Path,
     file: &PrivateFile,
     migrations: &[Migration],
     hook: &mut dyn FnMut(Stage),
 ) -> Result<Kind, IndexError> {
-    let mut content_verdicts = 0_u32;
+    let mut confirmed = 0_u32;
     for attempt in 0..MAX_CLASSIFY_ATTEMPTS {
         hook(Stage::BeforeRead(attempt));
         let sc = Sidecars::read(path)?;
         hook(Stage::AfterRead(attempt));
         match classify_once(sc, path, file, migrations) {
             Ok(kind) => return Ok(kind),
-            Err(Step::Vanished) => {}
-            Err(Step::Refused(e)) => {
-                if same_presence(sc, Sidecars::read(path)?) {
-                    if !is_content_verdict(&e) {
-                        return Err(e);
-                    }
-                    content_verdicts = content_verdicts.saturating_add(1);
-                    if content_verdicts >= CONFIRMATIONS {
-                        return Err(e);
-                    }
-                    std::thread::sleep(confirmation_pause(content_verdicts));
-                }
-            }
+            Err(Step::Vanished) => confirmed = 0,
+            Err(Step::Refused(e)) => settle_refusal(path, sc, e, &mut confirmed)?,
         }
     }
     Err(IndexError::SidecarsChanging)

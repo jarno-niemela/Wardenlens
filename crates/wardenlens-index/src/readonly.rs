@@ -48,8 +48,8 @@ use crate::cameras::{self, StoredCamera};
 use crate::error::IndexError;
 use crate::migrate;
 use crate::open::{
-    Sidecars, Step, check_sidecars, judge_view, open_immutable, open_wal_probe, read_header,
-    wal_is_usable, wal_verdict,
+    Sidecars, Stage, Step, check_sidecars, judge_view, open_immutable, open_wal_probe, read_header,
+    settle_refusal, wal_is_usable, wal_verdict,
 };
 use crate::registry::{Held, open_registered_existing};
 use crate::sql::Db;
@@ -111,10 +111,11 @@ pub(crate) fn open_read_only_with(
     path: &Path,
     migrations: &[migrate::Migration],
 ) -> Result<ReadOnlyIndex, IndexError> {
-    open_read_only_hooked(path, migrations, || {}, || {})
+    open_read_only_hooked(path, migrations, || {}, || {}, &mut |_| {})
 }
 
-/// [`open_read_only_with`] with two hooks for tests (production passes no-ops): `after_open`
+/// [`open_read_only_with`] with three hooks for tests (production passes no-ops): `hook` runs at
+/// the [`Stage`]s of each judgement, as for `classify`; `after_open`
 /// runs once our descriptor is open and registered, before the link count is read; `before_verify`
 /// runs after the connection is open, before the path is compared with the descriptor again.
 /// They stand for a hard link or a swap of the path in those windows (same user, private
@@ -124,6 +125,7 @@ pub(crate) fn open_read_only_hooked(
     migrations: &[migrate::Migration],
     after_open: impl FnOnce(),
     before_verify: impl FnOnce(),
+    hook: &mut dyn FnMut(Stage),
 ) -> Result<ReadOnlyIndex, IndexError> {
     check_parent(crate::parent_of(path))?;
     let held = match open_registered_existing(path) {
@@ -154,9 +156,11 @@ pub(crate) fn open_read_only_hooked(
     // Sidecars change only when a writer closes; judge the state we read, retrying a few times
     // as `classify` does when they changed under the judgement.
     let mut before_verify = Some(before_verify);
-    let mut content_verdicts = 0_u32;
-    for _ in 0..crate::open::MAX_CLASSIFY_ATTEMPTS {
+    let mut confirmed = 0_u32;
+    for attempt in 0..crate::open::MAX_CLASSIFY_ATTEMPTS {
+        hook(Stage::BeforeRead(attempt));
         let sc = Sidecars::read(path)?;
+        hook(Stage::AfterRead(attempt));
         match judge(sc, path, file, migrations) {
             Ok(conn) => {
                 if let Some(hook) = before_verify.take() {
@@ -166,30 +170,11 @@ pub(crate) fn open_read_only_hooked(
                 file.verify_path_unchanged(path)?;
                 return Ok(ReadOnlyIndex { conn, _held: held });
             }
-            Err(Step::Vanished) => {}
-            Err(Step::Refused(e)) => {
-                if same_presence(sc, Sidecars::read(path)?) {
-                    // A content verdict from a lock-free read must repeat before it is reported
-                    // (#260); see `crate::open::CONFIRMATIONS`.
-                    if !crate::open::is_content_verdict(&e) {
-                        return Err(e);
-                    }
-                    content_verdicts = content_verdicts.saturating_add(1);
-                    if content_verdicts >= crate::open::CONFIRMATIONS {
-                        return Err(e);
-                    }
-                    std::thread::sleep(crate::open::confirmation_pause(content_verdicts));
-                }
-            }
+            Err(Step::Vanished) => confirmed = 0,
+            Err(Step::Refused(e)) => settle_refusal(path, sc, e, &mut confirmed)?,
         }
     }
     Err(IndexError::SidecarsChanging)
-}
-
-fn same_presence(a: Sidecars, b: Sidecars) -> bool {
-    a.wal.is_some() == b.wal.is_some()
-        && a.shm.is_some() == b.shm.is_some()
-        && a.journal.is_some() == b.journal.is_some()
 }
 
 fn judge(

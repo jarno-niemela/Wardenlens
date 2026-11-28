@@ -390,11 +390,26 @@ identity and every sidecar are proven by means no sidecar can influence**:
   last connection while an opener classifies, and SQLite then checkpoints and deletes `-wal` and `-shm`. So `classify`
   (open.rs) treats a sidecar that vanishes between its `lstat` and its open (ENOENT), and any refusal after which the
   sidecars' presence differs from what the attempt judged, as "state changed": it reads and judges again under the same
-  lock, at most 8 times, then returns `SidecarsChanging` (nothing modified). A refusal with unchanged sidecars stands.
+  lock, at most 8 times, then returns `SidecarsChanging` (nothing modified). A refusal with unchanged sidecars stands
+  **if it is operational** (busy, I/O, a changed path); a **content verdict** is confirmed first (#260, below).
   Chosen over a shared `flock` held for the life of every connection (which would make a running service block every
   other opener, and is #148's scope): under our lock sidecars can only disappear (every creator is an opener), so the
-  state settles in a few steps and a verdict on the settled state is the same. Residual: the lock-free `immutable=1` read of
-  the main file can overlap a closer's checkpoint before it deletes the `-wal`. `discard_if_created` unlinks only a file that
+  state settles in a few steps and a verdict on the settled state is the same.
+  **A content verdict is confirmed before it is reported (#260).** The `immutable=1` read of the main file takes no lock, so
+  it can overlap the checkpoint of a process that has the index open while its `-wal` is zero-length or not yet usable
+  (the `-wal` probe, which waits on SQLite's own lock, is then not taken, and the sidecars' presence is unchanged), and see
+  a half-written page: `Damaged`, `UnexpectedSchema`, `NotAnIndex` and the like for a sound index, which tells the user to
+  restore a backup. So a refusal on the pass-list of content verdicts (`is_content_verdict`: `Damaged`, `UnexpectedSchema`,
+  `WrongApplicationId`, `NotAnIndex`, `InvalidWal`, `ForeignWal`, `InvalidSchemaVersion`, and `Sqlite` with the code
+  corrupt, not-a-database or unknown) is repeated until `CONFIRMATIONS` (3) consecutive judgements agree, with 20 ms and
+  40 ms pauses; the count restarts when the sidecars changed under a judgement, and every judgement spends one of the 8
+  attempts. The same rule (one shared helper, `settle_refusal`) governs `open_read_only`. Real damage is stable and is
+  reported, after the three judgements, with the file untouched. Busy and locked results (every primary and extended
+  code) are `Busy`, transient ("try again"), never damage, and are not content verdicts. Residual: three overlapping
+  checkpoints inside one `classify` still yield a false verdict; an outside client that runs `wal_checkpoint(TRUNCATE)` in
+  a loop (out of contract, as above) reaches it (the `#[ignore]`d tests of `tests/adversary_260.rs`). The race-free fix,
+  judging through the locked probe whenever a `-shm` is present even with an empty `-wal`, is follow-up #262.
+  `discard_if_created` unlinks only a file that
   is still the inode this call created (device and inode) **and** still of size 0, under the lock, so a populated index is
   never removed.
 - **The read-only open (`Index::open_read_only`, #163).** For a caller that only looks (the dry run of `import agentdvr`); it

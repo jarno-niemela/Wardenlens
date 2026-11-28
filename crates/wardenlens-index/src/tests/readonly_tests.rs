@@ -295,6 +295,7 @@ fn a_hard_link_made_during_the_open_is_refused() {
         MIGRATIONS,
         || std::fs::hard_link(&f.path, &link).unwrap(),
         || {},
+        &mut |_| {},
     )
     .unwrap_err();
     assert!(matches!(err, IndexError::HardLinkedIndex), "{err:?}");
@@ -313,6 +314,7 @@ fn a_path_swapped_during_the_open_is_refused() {
         MIGRATIONS,
         || {},
         || std::fs::rename(&swap, &f.path).unwrap(),
+        &mut |_| {},
     )
     .unwrap_err();
     assert!(
@@ -322,4 +324,52 @@ fn a_path_swapped_during_the_open_is_refused() {
         ),
         "{err:?}"
     );
+}
+
+/// #260 on the read-only open: a torn read of the main file that settles is not damage (the
+/// second judgement is sound), and stable damage is still reported after `CONFIRMATIONS`
+/// judgements. Fails when the confirmation count is 1.
+#[test]
+fn a_torn_read_that_settles_is_not_damage_for_the_read_only_open_either() {
+    use crate::open::{CONFIRMATIONS, Stage};
+    use std::os::unix::fs::FileExt;
+    let f = with_camera();
+    let good = std::fs::read(&f.path).unwrap();
+    let write_at = |at: u64, bytes: &[u8]| {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f.path)
+            .unwrap();
+        file.write_all_at(bytes, at).unwrap();
+    };
+    let mut judged = 0_u32;
+    let opened =
+        crate::readonly::open_read_only_hooked(&f.path, MIGRATIONS, || {}, || {}, &mut |stage| {
+            match stage {
+                Stage::BeforeRead(n) => {
+                    judged += 1;
+                    if n == 1 {
+                        write_at(0, &good);
+                    }
+                }
+                Stage::AfterRead(0) => write_at(0, &[0x5a; 100]),
+                Stage::AfterRead(_) => {}
+            }
+        })
+        .unwrap_or_else(|e| panic!("a torn read settled but the open said {e:?}"));
+    drop(opened);
+    assert_eq!(judged, 2, "exactly one repeat");
+    assert_eq!(std::fs::read(&f.path).unwrap(), good);
+    // Stable damage: reported after exactly `CONFIRMATIONS` judgements.
+    write_at(0, &[0x5a; 100]);
+    let mut judged = 0_u32;
+    let err =
+        crate::readonly::open_read_only_hooked(&f.path, MIGRATIONS, || {}, || {}, &mut |stage| {
+            if matches!(stage, Stage::BeforeRead(_)) {
+                judged += 1;
+            }
+        })
+        .unwrap_err();
+    assert!(matches!(err, IndexError::NotAnIndex), "{err:?}");
+    assert_eq!(judged, CONFIRMATIONS);
 }
