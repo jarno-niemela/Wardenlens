@@ -70,7 +70,7 @@ fn child(parent: Node, name: &str) -> Node {
 }
 
 /// A character XML 1.0 allows (production `Char`).
-fn is_xml_char(c: char) -> bool {
+pub(crate) fn is_xml_char(c: char) -> bool {
     matches!(u32::from(c), 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x1_0000..=0x10_FFFF)
 }
 
