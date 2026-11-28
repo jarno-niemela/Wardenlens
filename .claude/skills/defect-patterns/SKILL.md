@@ -22,13 +22,7 @@ Keep it current with `/retro` (the `retro` skill).
 - **Rule.** A mapper must run the sink's own validator. It must never emit a value the
   sink will refuse later.
 - **Rule.** Report the key that actually failed (`password`, not `login`).
-- **Example.** #74 (PR #97) rounds 1-4:
-  - ordinal ids collided across the JSON and TOML files and within each file;
-  - a `password` without a `login` vanished;
-  - `name` and `display_name` overwrote each other;
-  - over-long ids dropped fields;
-  - an empty `login` produced a credential that `set` refused.
-  - #43 (PR #127): r2 legacy names with NBSP were dropped; r3 names that normalise equal merged silently (first wins), and a JSON name that `DisplayName` refuses lost its inventory mapping.
+- **Example.** #74 (PR #97) r1-r4: ordinal ids collided across files, a `password` without a `login` vanished, `name` and `display_name` overwrote each other, over-long ids dropped fields. An empty `login` produced a credential `set` refused. #43 (PR #127) r2-r3: NBSP names dropped, names that normalise equal merged silently, and a name `DisplayName` refuses lost its inventory mapping.
 - **Self-test.**
   - A test that enumerates every key of a hostile fixture and asserts each is imported or reported.
   - A cross-source collision test, including a real id that looks like a generated one.
@@ -48,11 +42,7 @@ Keep it current with `/retro` (the `retro` skill).
 - **Rule.** Every "never" sentence in the ticket is an invariant, for example "never ENOSPC".
   Check that a fixed hold or budget cannot violate it, for instance through foreign data
   growth.
-- **Example.** #44 (PR #101):
-  - r1: the archive was wiped to chase an unreachable floor;
-  - r2: hot video was deleted past the floor while chasing an unreachable target;
-  - r3: the rolling buffer overshot by one segment each tick and drained;
-  - r4: a fixed budget held hot video at 0 B free.
+- **Example.** #44 (PR #101) r1-r4: the archive wiped for an unreachable floor; hot video deleted past the floor; the rolling buffer drained by one segment per tick; a fixed budget left hot video at 0 B free.
 - **Self-test.**
   - A proptest of **minimality**: without the last delete, the goal would not be met.
   - A proptest that no delete is planned unless the end state meets its floor.
@@ -64,8 +54,8 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 - **Rule.** With a hot `-journal` the main file may be torn (a crash mid-rekey leaves the new keycheck page), so identify a **private rolled-back copy of main file + journal** (#104 r3). It is safe only with: copying through the verified descriptor, a 0700 scratch directory with `create_new` 0600 files, a size cap, removal on every return path, an `O_NOFOLLOW | O_NONBLOCK` journal open, and refusing a journal whose tail holds a super-journal pointer (PR #106, #119).
 - **Rule.** Every open of a path the program discovered (sidecar, walk entry, path named inside a file) uses `O_NOFOLLOW | O_NONBLOCK`, rejects a non-regular `symlink_metadata` first, and re-checks `is_file` on the descriptor. Keep libraries from opening such paths themselves (#104 r3-r4 FIFO hangs). A path the owner names still opens with `O_NONBLOCK`.
 - **Rule.** Separate "foreign" from "mine, mid-write or crashed": wait for a live writer up to the busy timeout, let a proven own file recover, else return a distinct typed error. Never return an error whose obvious fix destroys data (`NotInitialized` invites deleting the journal).
-- **Example.** #74 r3-r5 (PR #97): `create`, then `open`, ran `journal_mode` on a foreign WAL database before refusing it. #104 r1 (PR #106): refusing the vault's own `-journal` broke crash recovery. #104 r2-r4: an immutable probe of a torn main file locked out the old key.
-- **Self-test.** Per entry point: a foreign WAL database, a database with a `meta` table, a leftover `-wal` and a hot `-journal`, each asserting main file, sidecar and directory listing are **byte-identical**; an own vault during a concurrent write and after a crash mid-write and mid-rekey (the crash must leave the new keycheck page in the main file, #104 r2; a crash that touches only `entries` does not test it). **TEST-5:** coordinate the writer with a channel or barrier, never `sleep`. The only real-time element allowed is the code's own bounded `BUSY_TIMEOUT`.
+- **Example.** #74 r3-r5 (PR #97): `journal_mode` ran on a foreign WAL database before refusal. #104 r1-r4 (PR #106): refusing the vault's own `-journal` broke recovery; an immutable probe of a torn main file locked out the old key.
+- **Self-test.** Per entry point: a foreign WAL database, a database with a `meta` table, a leftover `-wal` and a hot `-journal`, each asserting main file, sidecar and directory listing are **byte-identical**; an own vault during a concurrent write and after a crash mid-write and mid-rekey (the crash must leave the new keycheck page in the main file, #104 r2; a crash that touches only `entries` does not test it). **TEST-5:** coordinate the writer with a channel or barrier, never `sleep`. The only real-time elements allowed are the code's own bounded `BUSY_TIMEOUT` and a TEST-5 hang guard.
 
 ## P4. Panics and blow-ups on untrusted bytes
 - **Rule.** A byte-length check followed by `str` slicing (`split_at`, `[a..b]`) panics
@@ -97,28 +87,17 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 - **Self-test.** A proptest over every tick cadence and failure latency, from 1 ms to
   60 s, that asserts liveness: the camera degrades, and retries keep coming.
 
-## P6. Error typing that lies
-- **Rule.** `fallible().unwrap_or(false)` or `.is_err()` turns an I/O error into a
-  semantic answer. Map only specific `io::ErrorKind`s such as `UnexpectedEof`, or
-  SQLite codes such as `SQLITE_NOTADB`, and pass everything else on as a typed error.
-- **Rule.** A variant name must describe the cause. `AlreadyInitialized` for a foreign
-  non-empty file is wrong; it should be `NotEmpty`.
-- **Rule.** A pair of booleans or fields that can represent an impossible state should
-  be one enum (TYPE-1):
-  - `unsatisfiable` with `rolling_buffer`;
-  - `Decision::Append` with `Some(error)`;
-  - `set(.., bool) -> bool`.
+## P6. Error typing that lies (promoted to ERR-6)
+- **Rule.** ERR-6 is the rule: a variant and its message name the observed cause; after mixed evidence return a variant that says so and tells the operator what to do; map only specific `io::ErrorKind`s or SQLite codes; keep one counter and one message per failure kind (#60); never return an error whose obvious fix destroys data (P3). A pair of fields that can represent an impossible state is one enum (TYPE-1).
 - **Example.**
-  - #74 (PR #97) r3-r4: a foreign non-empty file reported as `AlreadyInitialized`; `has_meta(..).unwrap_or(false)`.
-  - #74 (PR #97) r1: `set(.., force_unscannable: bool) -> bool` (TYPE-1).
-  - #44 (PR #101) r1: the `unsatisfiable` / `rolling_buffer` bools. #45 (PR #102) r2: `Decision` with `Option<PushError>` (#105).
-  - #60 (PR #115) r1: store failures shared the auth-failure sampling counter and were logged as "authentication failed". Keep one counter and one message per failure kind.
-  - #75 (PR #122) r1: exit 1 must mean only "hit found"; walk-limit and output errors had to exit 2. #117 (PR #125) r1: a `git ls-files` failure inside a process substitution failed open.
-- **Self-test.** One test per error variant that the new code can return. `grep` each
-  variant in the tests; an untested variant is a finding.
+  - #74 (PR #97) r3-r4: a foreign non-empty file reported as `AlreadyInitialized` (should be `NotEmpty`); `has_meta(..).unwrap_or(false)`. r1: `set(.., bool) -> bool` (TYPE-1).
+  - #44 (PR #101) r1, #45 (PR #102) r2: `unsatisfiable`/`rolling_buffer` bools; `Decision` with `Option<PushError>`.
+  - #60 (PR #115) r1: store failures logged as "authentication failed". #75 (PR #122) r1: walk-limit errors exited 1 ("hit found"). #117 (PR #125) r1: a `git ls-files` failure in a process substitution failed open.
+  - #260 (PR #261) r3: an unconfirmed damage verdict was reported as a plain read failure and could hide damage (a recurrence of this pattern, five times now).
+- **Self-test.** One test per error variant the new code can return; `grep` each variant in the tests; an untested variant is a finding. For an operation that gives up, a test asserts the variant and message say so and name the next step.
 
 ## P7. Tests that cannot fail (promoted to TEST-8)
-- **Rule.** TEST-8 is the rule: compute expected values independently, make generators reach the target branch, mutation-check guards and orderings once, and never depend on timing. Fix or rename tests and doc comments when behaviour changes. Boundaries are exact, -1 and +1 for every cap.
+- **Rule.** TEST-8 is the rule: compute expected values independently, make generators reach the target branch, mutation-check per TEST-8, and never depend on timing. Fix or rename tests and doc comments when behaviour changes. Boundaries are exact, -1 and +1 for every cap.
 - **Example.**
   - #45 (PR #102) r1 reviewer: the "sum of durations" proptest asserted `ended == started + duration`, which is true by construction. In r2: random-u32 RTP never reached the hard maximum.
   - #74 (PR #97) r1: `json_without_login_imports_no_credential` locked in the dropped password.
@@ -127,7 +106,9 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
   - #104 (PR #106) r4: a kept adversary test relied on a writer thread winning a race, and flaked the gate on main (#116).
   - #32 (PR #71) rw1: the encoding test covered only `quirks[0]`, so a mutation dropping other fields survived; 18 tests kept a stale `#[ignore = "follow-up #72"]` (also P8).
   - #117 (PR #125): r1 address detectors over binary blobs were untested; r2 the multi-ref hook logic was untested; r3 no deletion test.
+  - #260 (PR #261) r1, r3: a new read-only confirmation loop and a locked-probe branch each had no test that fails when the branch is removed.
 - **Self-test.**
+  - Mutation-check every new branch, loop or guard before DONE. Apply EACH mutant that fits: the pre-fix behaviour; one fewer iteration, retry or confirmation; the condition forced false and forced true; a removed `?`, match arm or early return; two steps swapped. Name the test that kills each one. A mutant nobody kills is a finding.
   - For each assertion, ask: "would this fail if the function returned a constant or its own input?"
   - For each proptest, count with a temporary counter how often the target branch is hit, and require more than 0.
 
@@ -164,13 +145,7 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 
 ## P10. A rule that must hold everywhere, enforced in only some places (promoted to SEC-10)
 - **Rule.** SEC-10 is the rule: one choke point, a pass-list of known-good forms where the good set can be listed (exact match over every rendering where only the bad values are known, as in the vault scan), every entry point tested, one shared predicate for two components that must agree. A shape heuristic is never the enforcement. It may exist only as a secondary layer behind the choke point: a soft lint (ADR 0006 §7), or defence in depth behind unconditional redaction (the `RtspPath` name check). Never answer a finding by growing the heuristic instead of fixing the choke point. Know how the framework applies a layer: axum's `Router::layer` wraps each route separately, so wrap the finished router as one service.
-- **Example.**
-  - #94 (PR #109) r1-r3: `check-key <path>` skipped a refusal that lived only in `Env::paths()`; clap's echo was fixed per error kind until it became a pass-list. #60 (PR #115) r1: `Router::layer` gave every route its own pool of 64.
-  - #75 (PR #122) r1-r2: printed paths were not neutralised (r1), then the printable check was a denylist that missed `Cf` characters and redaction scanned the id and kind prefix, hiding clean locations (r2).
-  - #117 (PR #125) r1-r2 and r5: hooks printed raw ref names before the scan; an unknown tree mode fell through to "file".
-  - #43 (PR #127) r1-r3: credentials in the `RtspPath` path part (the Xiongmai `/user=…&password=…` form, `;` parameters, a second `?`) were printed by `Camera`'s `Debug`; the name denylist was re-found in r2 and r3 and is still open (#129), while redacting `Debug` and `Display` was the choke point that held.
-  - #43 (PR #127) r1, r3: a duplicate `CameraId` type was never unified (r1); core and vault validators disagreed; the vault's deletions and the scanner's squeeze were two predicates.
-  - #32 (PR #71) r1-r5: a heuristic denylist guard was re-found each round (comments, query strings, quotes, XML, camelCase, CDATA); it became a soft lint over the exact-match scan.
+- **Example.** #94 (PR #109) r1-r3: `check-key <path>` skipped a refusal that lived only in `Env::paths()`; clap's echo became a pass-list. #60 (PR #115) r1: `Router::layer` gave each route its own pool of 64. #75 (PR #122) r1-r2: a printable denylist missed `Cf` characters and redaction scanned the id and kind prefix. #117 (PR #125) r1-r2, r5: hooks printed raw ref names; an unknown tree mode fell through to "file". #43 (PR #127) r1-r3: credentials in the `RtspPath` path part leaked via `Debug` (redacting `Debug` and `Display` was the choke point that held; #129 open); a duplicate `CameraId` type (r1); core and vault validators disagreed. #32 (PR #71) r1-r5: a heuristic denylist guard was re-found each round, until it became a soft lint over the exact-match scan. #43 r3: the vault's deletions and the scanner's squeeze were two predicates.
 - **Self-test.**
   - Loop over **every** entry point (each subcommand, route, method, error kind, input form, including one that matches nothing) and assert the policy holds.
   - For two components, assert `shared_set(a) == shared_set(b)`, or feed one generated input through both.
@@ -178,12 +153,26 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 
 ## P11. An open-ended input space fixed one instance per round (promoted to TEST-9)
 - **Rule.** TEST-9 is the rule: write the full enumeration and a table-driven test before fixing, and check any "skip what is already handled" proof in both directions (within the SEC-2/SEC-3 bounds).
+- **Rule.** TEST-9's config clauses apply: close unwanted sources, read the view with exactly the guarded call's env, cwd and command builder, newline views only for refuse-on-match (use NUL-delimited `git config -l -z` for allow-on-match). The guard runs before any call it guards. An audit grep is written by the implementer from the invariant and shown in the PR.
 - **Example.**
   - #117 (PR #125), one more instance of "every path a push publishes is scanned" per round: r1 replace refs and tree-only pushes; r2 empty directories; r3 names joined across `/`; r4 old subtrees under renamed paths (the claim "every ancestor of a new tree is new" was assumed in one direction); r5 non-canonical modes (`40755`).
   - #43 (PR #127) r2-r4: spellings of a display name, found one at a time (decoded views not squeezed in r2, invisibles in r3, tab separators and boundary forms in r4) until the matrix test written after r4.
   - #32 (PR #71) rw1: TOML escapes the scanner does not decode (`\U` escapes, a line-ending backslash); fixed by refusing every backslash.
   - #75 (PR #122) r1: stored values with whitespace the views do not collapse were missed.
+  - #128 (PR #256) r1-r4: config sources found one per round (guard after `rev-parse`; `GIT_CONFIG` env then `partialclonefilter`; global and system config; `=` inside a remote name split the key).
+  - #252 (PR #254) r2-r3: the audit grep missed `recv_timeout`, `tokio::time::timeout` and `within(..)`.
 - **Self-test.** The table has one row per element of the written enumeration and fails before the fix. Review it for completeness: for each form git, JSON, percent-encoding or Unicode allows, is there a row? For each optimisation, is there a row where the skipped case is the bad one (an old subtree at a new path)?
+
+## P12. Integrity of a reviewed file proven by a heuristic (SEC-11)
+- **Rule.** SEC-11 is the rule: to show file B differs from trusted file A only by reviewed changes, pin sha256(A) and sha256(B), or require B == A. Never a normaliser, a diff filter or an allow-list of added text. Changing a pin needs a review of the full `diff -u`.
+- **Example.** #128 (PR #256) r1-r5, proving "the staged hook weakens nothing": r1 a `refuse "` relaxation let a removed condition through; r2 a greedy `".*"` regex swallowed code and a line moved into dead code; r3 added lines were unconstrained (`if false`, `continue`, `function refuse`, trap, alias); r4 a hash over only the `-`/`+` lines let blocks move (the controller's brief prescribed it); r5 pinned the raw sha256 of both files; the pre-commit hook was left unpinned (#268).
+- **Rule.** Every file under `scripts/hooks-staged/` (minus its README and the pin file; the exclusion list lives in the checking code) is byte-identical to its `.githooks/` counterpart or has both sha256 values pinned and matching. A staged file with neither fails, and so does one with no installed counterpart. The installed files in `.githooks/` are the trusted side: they need no pin, but a change to them is a privilege change. The staged pre-commit does not meet this yet (#268 open). A pin for a file not in the set, and a malformed, duplicate or unknown-key pin line, also fail. The enforcement set is: the pinned files, the pin file, and the code that checks them, e.g. `scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs the tooling tests. A change to ANY of these is a privilege change and gets a full `diff -u` review.
+- **Self-test.** A one-byte change, a moved block and an inserted line each fail the check; a staged file with neither a pin nor a byte-identical installed counterpart fails; a change to the checking code triggers the review.
+
+## P13. Confirming a racy verdict without a fingerprint
+- **Rule.** Retrying a verdict counts only if a real fingerprint is unchanged across the judgement: (dev, ino, size, mtime_ns, ctime_ns) for every file whose content the verdict reads; the presence of every sidecar; identity (dev, ino) only for files every reader writes (the `-shm`, as in the merged #261 design). Presence alone ("the file still exists") cannot see an open-modify-close cycle. Residual to state: a same-size write within the filesystem's timestamp granularity. Prefer the consumer's own lock (SQLite WAL read lock) over retries.
+- **Example.** #260 (PR #261) r2: presence-only change detection; the churn test failed 4 of 6 runs at load 13-16.
+- **Self-test.** A hook that runs a full create-write-delete cycle between two observations must reset the confirmation.
 
 ## Checklist (run before reporting DONE)
 1. **P8:** the ticket has been reread, including amendments, and every criterion maps to a named test.
@@ -192,11 +181,12 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 4. **P3:** for each file touched, is identity proven read-only first? Have all entry points and sidecars been tried? Does own-file recovery still work? Does every open of a foreign path use `O_NOFOLLOW | O_NONBLOCK`?
 5. **P4:** for each parse of untrusted bytes, is there any slicing? Is anything unbounded collected? Does the proptest generate well-formed input with hostile components?
 6. **P5:** for each timeout, is it monotonic? Does a clamp leak into stored state?
-7. **P6:** is every new error variant tested? Is there no `unwrap_or`/`is_err` collapsing an I/O error?
-8. **P7:** is each assertion independent of the code under test? Do the generators reach the interesting branches? Are boundaries covered at -1, exact and +1?
+7. **P6 (ERR-6):** is every new error variant tested and named for the observed cause? Is there no `unwrap_or`/`is_err` collapsing an I/O error?
+8. **P7:** for each new branch, loop or guard, is every applicable mutant (pre-fix behaviour, one fewer iteration, retry or confirmation, forced false and true, removed `?`/arm/early return, two steps swapped) killed by a named test? Is each assertion independent of the code under test? Do the generators reach the interesting branches? Are boundaries covered at -1, exact and +1?
 9. **P10:** for each policy, is it enforced at one choke point, by a pass-list or an exact match, and tested over every entry point? Do two components that must agree share one predicate?
-10. **P11:** for an invariant over an open input space, is the enumeration written and table-tested, and is every skip-optimisation proven in both directions?
-11. **ARCH-7:** does the diff hardcode anything about one site's cameras (a count, a model mix, an id such as `front-door` used as an identifier, a per-camera stream choice, a host or LAN address, a path)? Site facts come from the registry, config or vault; vendor and model facts live in `cameras/*.toml`; only vendor protocols may be named in code.
-12. Are deviations, assumptions and anything left undone listed in NOTES FOR VERIFIERS?
+10. **P11:** for an invariant over an open input space, is the enumeration written and table-tested, and is every skip-optimisation proven in both directions? Are all config and env sources of a decision enumerated?
+11. **P12/P13:** is a reviewed enforcement file proven by pinned sha256, not a filter? Does a retried verdict compare a full fingerprint?
+12. **ARCH-7:** does the diff hardcode anything about one site's cameras (a count, a model mix, an id such as `front-door` used as an identifier, a per-camera stream choice, a host or LAN address, a path)? Site facts come from the registry, config or vault; vendor and model facts live in `cameras/*.toml`; only vendor protocols may be named in code.
+13. Are deviations, assumptions and anything left undone listed in NOTES FOR VERIFIERS?
 
-Last retro: 2026-11-25, PRs #71 (rework), #122, #125, #127 (retro #130). Earlier: 2026-11-24, PRs #93-#119. P10 recurred in all four and is now SEC-10; P11 is new (TEST-9).
+Last retro: 2026-11-28, PRs #254, #256 and #261 (retro #265). Earlier: 2026-11-25, PRs #71 (rework), #122, #125, #127 (retro #130). P10 recurred; P12 is new (proof by heuristic) and is promoted to SEC-11; P6 is now ERR-6; P7 and P11 recurred.
