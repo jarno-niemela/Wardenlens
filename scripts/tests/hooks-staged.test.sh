@@ -48,7 +48,9 @@ check "control: an unmodified copy of the staged set passes" copy_set_passes
 # shellcheck disable=SC2329 # called through `check`
 list_is() { test "$(hook_staged_list "$staged" | tr '\n' ' ')" = "pre-commit pre-push "; }
 check "the set is the directory listing minus README.md and REVIEWED_DIFF: pre-commit and pre-push" list_is
-check "the pin file holds exactly the helper's --sha lines" bash -c "diff <(grep -vE '^(#|\$)' '$staged/REVIEWED_DIFF') <('$root/scripts/tests/lib/hook-pairing.sh' --sha)"
+# shellcheck disable=SC2329 # called through `check`
+sha_matches_pins() { local out names; out=$("$root/scripts/tests/lib/hook-pairing.sh" --sha 2>/dev/null) || return 1; names=$(cut -d' ' -f1 <<<"$out"); diff <(grep -vE '^(#|$)' "$staged/REVIEWED_DIFF" | grep -F -f <(printf '%s\n' "$names" | sed 's/$/ /') ) <(printf '%s\n' "$out"); }
+check "the pin lines of the non-identical files are exactly the helper's --sha lines" sha_matches_pins
 check "--show prints a diff for every pinned file" bash -c "out=\$('$root/scripts/tests/lib/hook-pairing.sh' --show); grep -q '^=== pre-commit\$' <<<\"\$out\" && grep -q '^=== pre-push\$' <<<\"\$out\""
 check "--show NAME prints only that file" bash -c "out=\$('$root/scripts/tests/lib/hook-pairing.sh' --show pre-commit); grep -q '^=== pre-commit\$' <<<\"\$out\" && ! grep -q 'pre-push' <<<\"\$out\""
 # shellcheck disable=SC2329 # called through `check`
@@ -91,6 +93,36 @@ check "a staged pre-commit truncated inside the added block (the scan failure no
 # shellcheck disable=SC2329 # called through `check`
 pc_flip_added() { resetset; sed 's/vault scan found a vault value, or could not run (see above)" >&2; exit 1;/vault scan found a vault value, or could not run (see above)" >\&2; exit 0;/' "$staged/pre-commit" >"$tmp/sd/pre-commit"; ! cmp -s "$tmp/sd/pre-commit" "$staged/pre-commit" && test "$(setgap)" -gt 0; }
 check "a one-byte flip inside the added block (the scan failure exits 0) fails" pc_flip_added
+# Install compatibility (#268 round 2): after the owner installs the staged hooks, nothing may break.
+# shellcheck disable=SC2329 # called through `check`
+installed_all() { resetset; cp "$tmp/sd/pre-push" "$tmp/inst/pre-push"; cp "$tmp/sd/pre-commit" "$tmp/inst/pre-commit"; }
+# shellcheck disable=SC2329 # called through `check`
+after_install_stale() { installed_all; test "$(setgap 2>/dev/null)" -eq 0; }
+check "after install the pins are stale: the check still passes" after_install_stale
+# shellcheck disable=SC2329 # called through `check`
+after_install_noted() { local o; installed_all; o=$(setgap 2>&1 >/dev/null); grep -q 'stale pin for pre-commit' <<<"$o"; }
+check "a stale pin is noted on stderr" after_install_noted
+# shellcheck disable=SC2329 # called through `check`
+staged_dir_deleted() { resetset; rm -rf "$tmp/sd"; test "$(setgap)" -eq 0; }
+check "a deleted staged dir passes" staged_dir_deleted
+# shellcheck disable=SC2329 # called through `check`
+staged_dir_empty_set() { resetset; rm "$tmp/sd/pre-commit" "$tmp/sd/pre-push"; : >"$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -eq 0; }
+check "a staged dir with only the excluded files passes" staged_dir_empty_set
+# shellcheck disable=SC2329 # called through `check`
+staged_symlink() { resetset; rm "$tmp/sd/pre-commit"; ln -s "$tmp/inst/pre-commit" "$tmp/sd/pre-commit"; test "$(setgap)" -gt 0; }
+check "a staged symlink, even to the installed hook, fails" staged_symlink
+# shellcheck disable=SC2329 # called through `check`
+newline_name() { resetset; printf 'x\n' >"$tmp/sd/"$'pre-commit\npre-push'; test "$(setgap)" -gt 0; }
+check "a staged file whose name holds a newline fails" newline_name
+# shellcheck disable=SC2329 # called through `check`
+excluded_not_file() { resetset; rm "$tmp/sd/README.md"; mkdir "$tmp/sd/README.md"; test "$(setgap)" -gt 0; }
+check "README.md that is not a regular file fails" excluded_not_file
+# shellcheck disable=SC2329 # called through `check`
+malformed_all_identical() { installed_all; printf 'EXEMPT=x\n' >"$tmp/sd/REVIEWED_DIFF"; test "$(setgap 2>/dev/null)" -gt 0; }
+check "a malformed pin file fails even when every file is identical" malformed_all_identical
+# shellcheck disable=SC2329 # called through `check`
+unreadable_dir() { resetset; chmod 000 "$tmp/sd"; local g; g=$(setgap); chmod 755 "$tmp/sd"; test "$g" -gt 0; }
+check "an unreadable staged dir fails" unreadable_dir
 # The set itself.
 # shellcheck disable=SC2329 # called through `check`
 identical_new() { resetset; printf '#!/bin/sh\nexit 0\n' >"$tmp/sd/post-commit"; cp "$tmp/sd/post-commit" "$tmp/inst/post-commit"; test "$(setgap)" -eq 0; }

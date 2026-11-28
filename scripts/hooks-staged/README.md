@@ -54,8 +54,9 @@ exclusion list is in the checking code). A file F passes only if it is byte-iden
 `.githooks/F` and of the staged F. An unpinned file, a file with no installed counterpart, a pin for an absent file and a
 malformed, duplicate or unknown-key pin line all fail; so do a moved block, an added line (an inserted `exit 0` included)
 and a one-byte edit. Changing any pin needs a verifier review of the full `scripts/tests/lib/hook-pairing.sh --show [FILE]`
-output (a `diff -u` with context; a hook change is a privilege change); `--sha` prints every line to pin. Once the owner has
-installed a staged hook the files are identical and its pin no longer matters.
+output (a `diff -u` with context; a hook change is a privilege change); `--sha` prints a line to pin for every file that is not byte-identical. Once the owner has
+installed a staged hook the files are identical and its pin is stale: the check still passes (it notes the stale pin on
+stderr). Symlinks, names outside `[A-Za-z0-9._-]` and an excluded name that is not a regular file fail it.
 
 Show the difference with `diff -u .githooks/pre-push scripts/hooks-staged/pre-push` (its only `-` lines are `refuse` calls whose detail changed); the tests
 check the pins (`scripts/tests/hooks-staged.test.sh`) and also run every existing `pre-push.test.sh` case against the staged
@@ -85,6 +86,7 @@ diff -u .githooks/pre-push scripts/hooks-staged/pre-push
 scripts/gate
 ```
 
-After step 2 these staged copies can be deleted, or kept: `scripts/tests/hooks-staged.test.sh` keeps working either
-way (a staged copy that is behind the installed hook fails its pin check, which is the signal to refresh
-it).
+After step 2 nothing breaks whatever you do with these staged copies. Kept: a byte-identical file needs no pin, and its
+pin line is only noted as stale. Deleted (the whole `scripts/hooks-staged/` directory): the check passes when the directory
+is missing. Deleting only some files leaves pins that name absent files, and that fails, so delete the pin lines of a
+deleted file with it. Remove stale pin lines in a later PR.

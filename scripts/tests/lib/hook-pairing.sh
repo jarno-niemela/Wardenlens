@@ -11,8 +11,8 @@
 #   unknown-key pin line all fail. hook_pairing_gap INSTALLED STAGED is the same decision for one pair (pin named by
 #   basename(INSTALLED)); it prints 0 on a pass and a number above 0 otherwise.
 # Changing any pin needs a verifier review of the FULL `scripts/tests/lib/hook-pairing.sh --show [FILE]` output (a `diff -u`
-# with context of installed vs staged; a pre-commit/pre-push change is a privilege change). `--sha` prints every current
-# value in pin format.
+# with context of installed vs staged; a pre-commit/pre-push change is a privilege change). `--sha` prints, in pin format, every
+# file that is NOT byte-identical (the identical ones are noted on stderr: they need no pin).
 #
 # The normalised positional comparison below (installed side: every refusal detail replaced by DETAIL; staged side: only the
 # exact details "ref:$idx" and "ref:$idx at $rsha" replaced; diff of the whole files, any `-` line is a problem; a second
@@ -43,20 +43,37 @@ hook_pin_file() {
 # in the pin file: a pin file cannot exclude a file from the check.
 hook_staged_excluded=(README.md REVIEWED_DIFF)
 
-# hook_staged_list DIR: every entry of DIR (dotfiles, directories and symlinks included) minus the exclusion list, one per
-# line, sorted. Returns 1 if DIR cannot be read. The set comes from the directory, never from the pin file.
+# hook_staged_list DIR: the entries of DIR (dotfiles, directories included) minus the exclusion list, one per line, sorted,
+# and only names matching ^[A-Za-z0-9._-]+$ (so a name can never hold a newline and split into two entries; every other
+# name is counted by hook_staged_bad_entries). Returns 1 if DIR cannot be read. The set comes from the directory, never
+# from the pin file. An empty set is a valid result (status 0).
 hook_staged_list() {
-  local d=$1 e x skip
-  [[ -d "$d" && -r "$d" ]] || return 1
-  (
-    shopt -s dotglob nullglob
-    export LC_ALL=C
-    for e in "$d"/*; do
-      x=${e##*/}; skip=0
-      for ex in "${hook_staged_excluded[@]}"; do [[ "$x" == "$ex" ]] && skip=1; done
-      [[ "$skip" -eq 0 ]] && printf '%s\n' "$x"
-    done
-  )
+  local d=$1
+  [[ -d "$d" && -r "$d" && -x "$d" ]] || return 1
+  local - e x ex skip LC_ALL=C
+  shopt -s dotglob nullglob
+  for e in "$d"/*; do
+    x=${e##*/}; skip=0
+    for ex in "${hook_staged_excluded[@]}"; do if [[ "$x" == "$ex" ]]; then skip=1; fi; done
+    if [[ "$skip" -eq 0 && "$x" =~ ^[A-Za-z0-9._-]+$ ]]; then printf '%s\n' "$x"; fi
+  done
+  return 0
+}
+
+# hook_staged_bad_entries DIR: prints how many entries of DIR cannot be checked and so are problems: a non-excluded entry
+# whose name is not ^[A-Za-z0-9._-]+$, any symlink (a symlink to the installed hook included: the staged set is regular
+# files), and an excluded name (README.md, REVIEWED_DIFF) that is not a regular file.
+hook_staged_bad_entries() {
+  local - e x ex excl n=0 LC_ALL=C
+  shopt -s dotglob nullglob
+  for e in "$1"/*; do
+    x=${e##*/}; excl=0
+    for ex in "${hook_staged_excluded[@]}"; do if [[ "$x" == "$ex" ]]; then excl=1; fi; done
+    if [[ -L "$e" ]]; then n=$((n + 1))
+    elif [[ "$excl" -eq 1 ]]; then if [[ ! -f "$e" ]]; then n=$((n + 1)); fi
+    elif [[ ! "$x" =~ ^[A-Za-z0-9._-]+$ ]]; then n=$((n + 1)); fi
+  done
+  echo "$n"
 }
 
 # hook_pins_parse PINFILE: prints "NAME INSTALLED STAGED" per pin, and returns 0, iff the whole file is well formed. A pin is
@@ -99,24 +116,32 @@ hook_pins_match() { hook_pins_match_in "$(hook_pin_file)" "$1" "$2"; }
 # problems (0 = pass). For every file F listed by hook_staged_list:
 #   - the installed counterpart INSTALLEDDIR/F must be a regular file, else a problem;
 #   - F passes iff it is byte-identical to INSTALLEDDIR/F, or PINFILE pins F and both raw sha256 values match;
-# and every pin in PINFILE must name a listed file (a pin for an absent file is a problem), and PINFILE must parse.
-# Defaults: the repository's scripts/hooks-staged, .githooks and scripts/hooks-staged/REVIEWED_DIFF. HOOK_PIN_FILE is ignored.
+# plus: every entry hook_staged_bad_entries counts; PINFILE must parse (even when every file is identical); every pin must
+# name a listed file. A pin for a file that IS byte-identical to its installed counterpart is STALE: noted on stderr, never
+# a failure, so installing the staged hooks does not break the check. A staged dir that does not exist passes (the owner
+# may delete the staged copies after installing them, pin file included); one that exists but is not a readable directory
+# fails. Defaults: the repository's scripts/hooks-staged, .githooks and scripts/hooks-staged/REVIEWED_DIFF.
+# HOOK_PIN_FILE is ignored.
 hook_staged_gap() {
   local here sd id pf list pins n pi ps f problems=0
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
   sd=${1:-$here/scripts/hooks-staged}; id=${2:-$here/.githooks}; pf=${3:-$sd/REVIEWED_DIFF}
+  if [[ ! -e "$sd" && ! -L "$sd" ]]; then echo 0; return 0; fi
   list=$(hook_staged_list "$sd") || { echo 1; return 0; }
+  problems=$(hook_staged_bad_entries "$sd")
   if pins=$(hook_pins_parse "$pf"); then
     while read -r n pi ps; do
       [[ -z "$n" ]] && continue
-      grep -qxF -- "$n" <<<"$list" || problems=$((problems + 1))
+      if ! grep -qxF -- "$n" <<<"$list"; then problems=$((problems + 1))
+      elif [[ -f "$id/$n" && ! -L "$sd/$n" ]] && cmp -s "$id/$n" "$sd/$n"; then echo "note: stale pin for $n (byte-identical to the installed file; remove it in a later change)" >&2
+      fi
     done <<<"$pins"
   else
     problems=$((problems + 1))
   fi
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
-    if [[ ! -f "$id/$f" ]]; then problems=$((problems + 1)); continue; fi
+    if [[ ! -f "$id/$f" || -L "$sd/$f" ]]; then problems=$((problems + 1)); continue; fi
     if cmp -s "$id/$f" "$sd/$f"; then continue; fi
     hook_pins_match_in "$pf" "$id/$f" "$sd/$f" || problems=$((problems + 1))
   done <<<"$list"
@@ -146,7 +171,7 @@ hook_pairing_why() {
 }
 
 # Run directly: `--show [FILE]` prints `diff -u` (with context) of installed vs staged for every pinned file (or only FILE),
-# `--sha` prints, in pin format, the raw sha256 values of every file in the staged set.
+# `--sha` prints, in pin format, the raw sha256 values of every staged file that is not byte-identical to its installed one.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
   sd=$here/scripts/hooks-staged; id=$here/.githooks
@@ -165,6 +190,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       while IFS= read -r f; do
         [[ -z "$f" ]] && continue
         [[ -f "$id/$f" ]] || { echo "$0: no installed counterpart for $f" >&2; exit 1; }
+        if cmp -s "$id/$f" "$sd/$f"; then echo "$0: $f is byte-identical to the installed one: needs no pin" >&2; continue; fi
         echo "$f INSTALLED_SHA256=$(sha256sum <"$id/$f" | cut -d' ' -f1) STAGED_SHA256=$(sha256sum <"$sd/$f" | cut -d' ' -f1)"
       done <<<"$list" ;;
     *) echo "usage: $0 --show [FILE] | --sha" >&2; exit 2 ;;
