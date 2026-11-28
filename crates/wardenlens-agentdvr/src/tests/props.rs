@@ -4,6 +4,7 @@
 use proptest::prelude::*;
 use secrecy::ExposeSecret;
 
+use crate::document::is_xml_char;
 use crate::{ImportError, parse};
 
 use super::fixtures::{Cam, doc, one};
@@ -22,6 +23,15 @@ fn valid_doc() -> Vec<u8> {
     let mut d = doc(&cams);
     d.insert_str(d.find("<objects").unwrap_or(0), "<!-- c --><?pi x?>");
     d.into_bytes()
+}
+
+/// The oracle's well-formedness test, using the parser's own predicate, not a copy (SEC-10).
+/// Only attribute values are checked by the parser (the name here); element text (source, login,
+/// password) is read leniently by design, as the control-character source tests rely on.
+fn cams_are_xml_text(cams: &[Cam]) -> bool {
+    cams.iter()
+        .filter_map(|c| c.name.as_ref())
+        .all(|s| s.chars().all(is_xml_char))
 }
 
 fn assert_no_leak(r: &Result<crate::Import, ImportError>) {
@@ -102,6 +112,12 @@ proptest! {
         let n = cams.len();
         let r = parse(doc(&cams).as_bytes());
         assert_no_leak(&r);
+        if !cams_are_xml_text(&cams) {
+            // A name with a character XML 1.0 forbids (U+FFFE, U+FFFF; the shared
+            // `is_xml_char`) makes the document malformed, however it is escaped.
+            prop_assert!(matches!(r, Err(ImportError::Malformed { .. })), "{r:?}");
+            return Ok(());
+        }
         match r {
             Ok(i) => {
                 prop_assert_eq!(i.cameras.len() + i.skipped.len(), n);
@@ -157,4 +173,68 @@ proptest! {
         let got = d.credential.as_ref().map(|c| (c.user.clone(), c.password.expose_secret().to_owned()));
         prop_assert_eq!(got, want_cred);
     }
+}
+
+/// Every Unicode noncharacter: U+FDD0..=U+FDEF and U+xFFFE, U+xFFFF of each of the 17 planes.
+fn noncharacters() -> Vec<char> {
+    let mut v: Vec<char> = (0xFDD0u32..=0xFDEF).filter_map(char::from_u32).collect();
+    for plane in 0u32..=16 {
+        v.extend(char::from_u32(plane * 0x1_0000 + 0xFFFE));
+        v.extend(char::from_u32(plane * 0x1_0000 + 0xFFFF));
+    }
+    v
+}
+
+/// TEST-9: the whole class. Exactly U+FFFE and U+FFFF are not XML characters, so a camera name
+/// (an attribute value) holding one is malformed; the other 64 noncharacters are allowed by
+/// XML 1.0 and parse. Element text is lenient by design: all 66 parse there. The oracle
+/// predicate and the parser must agree on every one.
+#[test]
+fn every_noncharacter_agrees_between_parser_and_oracle() {
+    let all = noncharacters();
+    assert_eq!(all.len(), 66);
+    for ch in all {
+        let forbidden = matches!(u32::from(ch), 0xFFFE | 0xFFFF);
+        assert_eq!(is_xml_char(ch), !forbidden, "U+{:04X}", u32::from(ch));
+        let text = format!("a{ch}b");
+
+        let mut named = Cam::new(&text, "rtsp://192.0.2.1/x");
+        named.name = Some(text.clone());
+        let oracle_ok = cams_are_xml_text(std::slice::from_ref(&named));
+        let r = parse(doc(&[named]).as_bytes());
+        if forbidden {
+            assert!(!oracle_ok);
+            assert!(
+                matches!(r, Err(ImportError::Malformed { .. })),
+                "U+{:04X}: {r:?}",
+                u32::from(ch)
+            );
+        } else {
+            assert!(oracle_ok);
+            assert!(r.is_ok(), "U+{:04X}: {r:?}", u32::from(ch));
+        }
+
+        let setters: [fn(&mut Cam, String); 3] = [
+            |c, s| c.source = Some(s),
+            |c, s| c.login = Some(s),
+            |c, s| c.password = Some(s),
+        ];
+        for set in setters {
+            let mut c = Cam::new("Cam", "rtsp://192.0.2.1/x");
+            set(&mut c, text.clone());
+            assert!(cams_are_xml_text(std::slice::from_ref(&c)));
+            let r = parse(doc(&[c]).as_bytes());
+            assert!(r.is_ok(), "text U+{:04X}: {r:?}", u32::from(ch));
+        }
+    }
+}
+
+/// The shrunk failure of #258, pinned.
+#[test]
+fn pinned_fffe_name_is_malformed_not_a_camera() {
+    let c = Cam::new("\u{fffe}", "rtsp://192.0.2.1/x");
+    assert!(matches!(
+        parse(doc(&[c]).as_bytes()),
+        Err(ImportError::Malformed { .. })
+    ));
 }
