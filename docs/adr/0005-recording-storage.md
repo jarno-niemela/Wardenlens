@@ -390,11 +390,40 @@ identity and every sidecar are proven by means no sidecar can influence**:
   last connection while an opener classifies, and SQLite then checkpoints and deletes `-wal` and `-shm`. So `classify`
   (open.rs) treats a sidecar that vanishes between its `lstat` and its open (ENOENT), and any refusal after which the
   sidecars' presence differs from what the attempt judged, as "state changed": it reads and judges again under the same
-  lock, at most 8 times, then returns `SidecarsChanging` (nothing modified). A refusal with unchanged sidecars stands.
+  lock, at most 8 times, then returns `SidecarsChanging` or `ChangingWhileUnverified` (nothing modified). A refusal with unchanged sidecars stands
+  **if it is operational** (busy, I/O, a changed path); a **content verdict** is confirmed first (#260, below).
   Chosen over a shared `flock` held for the life of every connection (which would make a running service block every
   other opener, and is #148's scope): under our lock sidecars can only disappear (every creator is an opener), so the
-  state settles in a few steps and a verdict on the settled state is the same. Residual: the lock-free `immutable=1` read of
-  the main file can overlap a closer's checkpoint before it deletes the `-wal`. `discard_if_created` unlinks only a file that
+  state settles in a few steps and a verdict on the settled state is the same.
+  **A content verdict is confirmed before it is reported (#260).** The `immutable=1` read of the main file takes no lock, so
+  it can overlap the checkpoint of a process that has the index open while its `-wal` is zero-length or not yet usable
+  (the `-wal` probe, which waits on SQLite's own lock, is then not taken), and see a half-written page: `Damaged`,
+  `UnexpectedSchema`, `NotAnIndex` and the like for a sound index, which tells the user to restore a backup. Two rules
+  cover it. (1) A refusal on the pass-list of content verdicts (`is_content_verdict`: `Damaged`, `UnexpectedSchema`,
+  `WrongApplicationId`, `NotAnIndex`, `InvalidWal`, `ForeignWal`, `InvalidSchemaVersion`, and `Sqlite` with the code corrupt,
+  not-a-database or unknown) is repeated until `CONFIRMATIONS` (3) **consecutive** judgements agree, with 20 ms and 40 ms
+  pauses; every judgement spends one of the 8 attempts. (2) The count restarts, and the verdict is not trusted, when the
+  **fingerprint** of the files changed during the judgement: the presence of the sidecars (a process can open, commit and
+  close, creating and deleting them, between two reads, so presence alone looks unchanged) and, per file, device, inode,
+  length, mtime and ctime of the main file and the `-wal`, and the identity (not the times, which every reader changes)
+  of the `-shm`. (The header's change counter is read too but SQLite does not move it per commit in WAL mode, so it is no
+  evidence of one; on a file system with coarse timestamps a write inside one tick is the residual.) A live writer growing its `-wal` therefore also restarts the count. If the attempts run out, the error is
+  `SidecarsChanging` ("kept changing while it was checked, try again") when no read looked damaged, and
+  `ChangingWhileUnverified` (transient; "may be damaged; stop the service that writes the index and run again") when at
+  least one did: a damaged index next to a busy writer is never reported as sound-but-busy, nor as a false `Damaged`.
+  The same helper (`settle_refusal`) governs `open_read_only`, which takes no `flock` and so has the widest window; in
+  addition, when `-wal` and `-shm` both exist (a live connection) it judges through the SQLite-locked probe
+  (`open_wal_probe`, a consistent snapshot) instead of `immutable=1`; that read may wait for SQLite's locks up to the 5 s busy
+  timeout and then reports `Busy`. It creates no file: both sidecars are looked at again right before the probe opens
+  and the judgement starts over if either is gone (a close in the instant between that look and SQLite's open can still
+  leave an empty `-wal` and `-shm`, as in the other windows of this open). Real damage is stable and is
+  reported, after three judgements, with the file untouched. Busy and locked results (every primary and extended code) are
+  `Busy`, transient, never damage, and are not content verdicts. Residual: a write that changes no field of the fingerprint
+  (inside the clock's granularity), three times in a row; and, for the read-write open and a read-only open with no `-shm`,
+  the lock-free read itself (the race-free fix, judging through the locked probe whenever a `-shm` is present for the
+  read-write open too, is follow-up #262). An outside client that runs `wal_checkpoint(TRUNCATE)` in a loop is out of
+  contract, as above (the `#[ignore]`d tests of `tests/adversary_260.rs`).
+  `discard_if_created` unlinks only a file that
   is still the inode this call created (device and inode) **and** still of size 0, under the lock, so a populated index is
   never removed.
 - **The read-only open (`Index::open_read_only`, #163).** For a caller that only looks (the dry run of `import agentdvr`); it
@@ -402,8 +431,11 @@ identity and every sidecar are proven by means no sidecar can influence**:
   takes **no `flock`** and begins no write transaction, and it keeps the checks of the read-write open: the private parent,
   our own `O_NOFOLLOW` descriptor (never created), the owner and mode of the file and every sidecar, the sidecar table, the
   `-wal` header, the schema identity and `integrity_check`, and the same-process registry (a file this process has open is
-  refused with `AlreadyOpenInProcess`, and a refused open releases its entry). **Without a usable `-wal`** the main file is
-  read with `immutable=1`; **with a valid non-empty `-wal` and its `-shm`** (a live or crashed writer) the same `-wal` verdict
+  refused with `AlreadyOpenInProcess`, and a refused open releases its entry). **Without a usable `-wal` and without a
+  `-shm`** the main file is read with `immutable=1`; **with an empty or not yet valid `-wal` and a `-shm`** (a live connection
+  between commits) the view is taken through the same locked probe (#260), which may wait for SQLite's locks up to the 5 s
+  busy timeout and then reports `Busy`, and creates no file (see the confirmation paragraph above for the instant-wide
+  residual); **with a valid non-empty `-wal` and its `-shm`** (a live or crashed writer) the same `-wal` verdict
   as above runs, and a `SQLITE_OPEN_READ_ONLY` connection with `NO_CKPT_ON_CLOSE` replays the `-wal` in memory, so the main
   file and the `-wal` are never changed. **The `-shm` of a live `-wal` may be updated** (SQLite's reader marks), as by any
   reader; it is derived state. States that the read-write open would change first are **reported, not entered**:

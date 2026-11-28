@@ -91,6 +91,90 @@ impl Sidecars {
     }
 }
 
+/// What identifies one state of the files: for the main file and each sidecar, the device, inode,
+/// length, modification and change times (`None` = absent); the `-shm` by identity only. Taken
+/// before a judgement and again after it: **any difference means the files were written or
+/// replaced while we read them**, which the presence of the sidecars alone cannot say (a process
+/// can open, commit and close, creating and deleting the sidecars and checkpointing the main file,
+/// between two reads, #260). A live writer growing its `-wal` also differs; the judgement is then
+/// repeated, bounded by [`MAX_CLASSIFY_ATTEMPTS`]. The change counter (header bytes 24..28) is
+/// also read, but in WAL mode SQLite does not move it per commit, so it is no evidence of one.
+/// Residual: a write that changes none of these (inside the clock's granularity of a file system
+/// with coarse timestamps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    main: FileStamp,
+    counter: Option<[u8; 4]>,
+    wal: Option<FileStamp>,
+    shm: Option<ShmIdentity>,
+    journal: Option<FileStamp>,
+}
+
+/// Device, inode, length and times of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+/// Device and inode of the `-shm`: every reader writes it (SQLite's reader marks, our own probe
+/// too), so its times and length say nothing; only a replaced file does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShmIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileStamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+impl Fingerprint {
+    pub(crate) fn read(path: &Path, file: &PrivateFile) -> Result<Self, IndexError> {
+        use std::os::unix::fs::MetadataExt;
+        let main = FileStamp::of(
+            &file
+                .file()
+                .metadata()
+                .map_err(IndexError::io("inspecting index file"))?,
+        );
+        let mut counter = [0u8; 4];
+        let counter = match file.file().read_exact_at(&mut counter, 24) {
+            Ok(()) => Some(counter),
+            // A file shorter than the header: no counter (the judgement refuses it itself).
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+            Err(e) => return Err(IndexError::io("reading change counter")(e)),
+        };
+        let look = |suffix: &str| match std::fs::symlink_metadata(sidecar_path(path, suffix)) {
+            Ok(m) => Ok(Some(m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(IndexError::io("inspecting sidecar")(e)),
+        };
+        Ok(Self {
+            main,
+            counter,
+            wal: look("-wal")?.as_ref().map(FileStamp::of),
+            shm: look("-shm")?.map(|m| ShmIdentity {
+                dev: m.dev(),
+                ino: m.ino(),
+            }),
+            journal: look("-journal")?.as_ref().map(FileStamp::of),
+        })
+    }
+}
+
 /// What the file is, before anything is opened read-write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -517,6 +601,115 @@ pub(crate) fn main_unreadable(e: &IndexError) -> bool {
 /// state settles in at most three steps; eight is the margin for the main file changing as well.
 pub(crate) const MAX_CLASSIFY_ATTEMPTS: u32 = 8;
 
+/// How many **consecutive** judgements must reach a content verdict (see [`is_content_verdict`])
+/// before it is reported: the count restarts at zero whenever the sidecars changed or vanished
+/// under a judgement ([`settle_refusal`]), and every judgement also spends one of the
+/// [`MAX_CLASSIFY_ATTEMPTS`]. The judgement reads the main file (and a `-wal` header) **without a lock**, so
+/// it can overlap a checkpoint or a `-wal` restart of a process that already has the index open
+/// and see a half-written page: a verdict reached on such a read is a race, not damage (#260).
+/// Real damage is stable and is reported on this many consecutive judgements; a race is not.
+/// Residual: three overlapping checkpoints inside one `classify` (see ADR 0005 section 5).
+pub(crate) const CONFIRMATIONS: u32 = 3;
+
+/// The pause before the judgement is repeated after the `n`th unconfirmed content verdict
+/// (from 1): long enough for a checkpoint of a small index to finish, short enough that a really
+/// damaged file is still reported promptly (`20 ms`, `40 ms`; none after the last).
+pub(crate) fn confirmation_pause(n: u32) -> Duration {
+    Duration::from_millis(20_u64.saturating_mul(u64::from(n)))
+}
+
+/// True for a refusal that says what the **content** of the files is (damaged, not ours, a bad
+/// `-wal`), as opposed to an operational failure (busy, I/O, a path that changed): a verdict that
+/// a lock-free read of files that another process is writing can produce by accident, so it is
+/// repeated before it is reported ([`CONFIRMATIONS`]). A **pass-list**: a new error kind is
+/// reported at once, never silently retried. Busy and locked are never content: they are
+/// [`IndexError::Busy`], which is transient (table-tested over every SQLite busy and locked code).
+pub(crate) fn is_content_verdict(e: &IndexError) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, Unknown};
+    match e {
+        IndexError::Damaged
+        | IndexError::UnexpectedSchema
+        | IndexError::WrongApplicationId { .. }
+        | IndexError::NotAnIndex
+        | IndexError::InvalidWal
+        | IndexError::ForeignWal
+        | IndexError::InvalidSchemaVersion { .. } => true,
+        IndexError::Sqlite { code, .. } => {
+            matches!(code, Some(DatabaseCorrupt | NotADatabase | Unknown))
+        }
+        _ => false,
+    }
+}
+
+/// What a loop that judges the files does with a refusal (`classify`, `open_read_only`): returns
+/// `Err(e)` when the refusal stands and `Ok(())` when the judgement must be repeated.
+/// - The sidecars' presence changed while we judged (`sc` is what the attempt judged): not trusted,
+///   the count restarts (a verdict reached across a change is not one of the consecutive ones).
+/// - Not a content verdict (busy, I/O, ...): stands at once.
+/// - A content verdict while the [`Fingerprint`] differs from the one taken before the judgement
+///   (a file was written or replaced meanwhile): not trusted either, the count restarts.
+/// - A content verdict on an unchanged fingerprint: it must repeat [`CONFIRMATIONS`] times in a row, with a short pause
+///   between judgements ([`confirmation_pause`]).
+///
+/// Shared so that the two opens cannot differ (#260).
+pub(crate) fn settle_refusal(
+    path: &Path,
+    file: &PrivateFile,
+    sc: Sidecars,
+    fp: Fingerprint,
+    e: IndexError,
+    state: &mut Confirm,
+) -> Result<(), IndexError> {
+    let content = is_content_verdict(&e);
+    // A content verdict was seen, whether or not it is trusted: if the budget runs out, the file
+    // was never verified and the error must say so.
+    state.suspect |= content;
+    if !same_presence(sc, Sidecars::read(path)?) {
+        state.count = 0;
+        return Ok(());
+    }
+    if !content {
+        return Err(e);
+    }
+    if fp != Fingerprint::read(path, file)? {
+        state.count = 0;
+        return Ok(());
+    }
+    state.count = state.count.saturating_add(1);
+    if state.count >= CONFIRMATIONS {
+        return Err(e);
+    }
+    std::thread::sleep(confirmation_pause(state.count));
+    Ok(())
+}
+
+/// The progress of one loop of judgements (see [`settle_refusal`]).
+#[derive(Debug, Default)]
+pub(crate) struct Confirm {
+    /// Consecutive content verdicts on an unchanged fingerprint.
+    pub(crate) count: u32,
+    /// A content verdict was reached at least once (trusted or not).
+    suspect: bool,
+}
+
+impl Confirm {
+    /// A judgement ended without a verdict because the state changed under it.
+    pub(crate) fn changed(&mut self) {
+        self.count = 0;
+    }
+
+    /// The error when the attempts ran out: if a judgement ever said "damaged" the index was not
+    /// verified and may be damaged ([`IndexError::ChangingWhileUnverified`]); otherwise it only
+    /// kept changing ([`IndexError::SidecarsChanging`]).
+    pub(crate) fn exhausted(&self) -> IndexError {
+        if self.suspect {
+            IndexError::ChangingWhileUnverified
+        } else {
+            IndexError::SidecarsChanging
+        }
+    }
+}
+
 /// The points of `classify` a test can act at (`Index::open_with_hooks`). Production passes a
 /// no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,30 +757,33 @@ fn same_presence(a: Sidecars, b: Sidecars) -> bool {
 /// opener for as long as it lives and a stuck service would block `token create`; re-classifying
 /// is correct because sidecars only ever disappear while we hold the lock (see
 /// [`MAX_CLASSIFY_ATTEMPTS`]) and a verdict on a settled state is the same however it was reached.
-/// Residual: the lock-free `immutable=1` read of the main file can overlap the checkpoint of a
-/// closer that has not yet deleted the `-wal`; the `-wal` path then waits on SQLite's own lock and
-/// judges the replayed view, and a refusal in that window is retried if the `-wal` is gone by then.
+/// Residual (#260): the lock-free `immutable=1` read of the main file can overlap the checkpoint of
+/// a process that has the index open while its `-wal` is zero-length or not yet usable (so the
+/// `-wal` path, which waits on SQLite's own lock, is not taken). A content verdict is therefore not
+/// trusted if the [`Fingerprint`] of the files changed during the judgement (the count restarts),
+/// and is reported only after [`CONFIRMATIONS`] consecutive judgements on an unchanged
+/// fingerprint ([`settle_refusal`]). What remains: a write that changes no field of the
+/// fingerprint (inside the clock's granularity), repeated three times; the race-free fix (judge
+/// through the locked [`open_wal_probe`] whenever a `-shm` is present) is #262 for this open.
 fn classify(
     path: &Path,
     file: &PrivateFile,
     migrations: &[Migration],
     hook: &mut dyn FnMut(Stage),
 ) -> Result<Kind, IndexError> {
+    let mut state = Confirm::default();
     for attempt in 0..MAX_CLASSIFY_ATTEMPTS {
         hook(Stage::BeforeRead(attempt));
         let sc = Sidecars::read(path)?;
+        let fp = Fingerprint::read(path, file)?;
         hook(Stage::AfterRead(attempt));
         match classify_once(sc, path, file, migrations) {
             Ok(kind) => return Ok(kind),
-            Err(Step::Vanished) => {}
-            Err(Step::Refused(e)) => {
-                if same_presence(sc, Sidecars::read(path)?) {
-                    return Err(e);
-                }
-            }
+            Err(Step::Vanished) => state.changed(),
+            Err(Step::Refused(e)) => settle_refusal(path, file, sc, fp, e, &mut state)?,
         }
     }
-    Err(IndexError::SidecarsChanging)
+    Err(state.exhausted())
 }
 
 fn classify_once(

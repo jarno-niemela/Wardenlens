@@ -295,6 +295,7 @@ fn a_hard_link_made_during_the_open_is_refused() {
         MIGRATIONS,
         || std::fs::hard_link(&f.path, &link).unwrap(),
         || {},
+        &mut |_| {},
     )
     .unwrap_err();
     assert!(matches!(err, IndexError::HardLinkedIndex), "{err:?}");
@@ -313,6 +314,7 @@ fn a_path_swapped_during_the_open_is_refused() {
         MIGRATIONS,
         || {},
         || std::fs::rename(&swap, &f.path).unwrap(),
+        &mut |_| {},
     )
     .unwrap_err();
     assert!(
@@ -322,4 +324,131 @@ fn a_path_swapped_during_the_open_is_refused() {
         ),
         "{err:?}"
     );
+}
+
+/// #260 on the read-only open: a torn read of the main file that settles is not damage (the
+/// second judgement is sound), and stable damage is still reported after `CONFIRMATIONS`
+/// judgements. Fails when the confirmation count is 1.
+#[test]
+fn a_torn_read_that_settles_is_not_damage_for_the_read_only_open_either() {
+    use crate::open::{CONFIRMATIONS, Stage};
+    use std::os::unix::fs::FileExt;
+    let f = with_camera();
+    let good = std::fs::read(&f.path).unwrap();
+    let write_at = |at: u64, bytes: &[u8]| {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f.path)
+            .unwrap();
+        file.write_all_at(bytes, at).unwrap();
+    };
+    let mut judged = 0_u32;
+    let opened =
+        crate::readonly::open_read_only_hooked(&f.path, MIGRATIONS, || {}, || {}, &mut |stage| {
+            match stage {
+                Stage::BeforeRead(n) => {
+                    judged += 1;
+                    if n == 1 {
+                        write_at(0, &good);
+                    }
+                }
+                Stage::AfterRead(0) => write_at(0, &[0x5a; 100]),
+                Stage::AfterRead(_) => {}
+            }
+        })
+        .unwrap_or_else(|e| panic!("a torn read settled but the open said {e:?}"));
+    drop(opened);
+    assert_eq!(judged, 2, "exactly one repeat");
+    assert_eq!(std::fs::read(&f.path).unwrap(), good);
+    // Stable damage: reported after exactly `CONFIRMATIONS` judgements.
+    write_at(0, &[0x5a; 100]);
+    let mut judged = 0_u32;
+    let err =
+        crate::readonly::open_read_only_hooked(&f.path, MIGRATIONS, || {}, || {}, &mut |stage| {
+            if matches!(stage, Stage::BeforeRead(_)) {
+                judged += 1;
+            }
+        })
+        .unwrap_err();
+    assert!(matches!(err, IndexError::NotAnIndex), "{err:?}");
+    assert_eq!(judged, CONFIRMATIONS);
+}
+
+// ---- #260: the read-only open judges through the locked probe next to a live connection ------
+
+/// A closed index plus another process's connection kept open after one read: an empty `-wal`
+/// and a `-shm` exist, which is the state that selects the locked-probe branch of `judge`.
+fn live_with_empty_wal(exclusive: bool) -> (Fixture, rusqlite::Connection) {
+    let f = with_camera();
+    let raw = raw(&f.path);
+    if exclusive {
+        // Set before the first read: the connection then keeps the database to itself.
+        raw.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+            .unwrap();
+    }
+    let _: i64 = raw
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .unwrap();
+    let side = |s: &str| {
+        let mut n = f.path.as_os_str().to_owned();
+        n.push(s);
+        std::path::PathBuf::from(n)
+    };
+    assert_eq!(std::fs::metadata(side("-wal")).unwrap().len(), 0);
+    if exclusive {
+        // An exclusive-mode connection keeps its wal-index in memory and has no `-shm` file;
+        // a leftover empty one stands for the file of a writer that has just switched mode.
+        assert!(!side("-shm").exists());
+        let shm = side("-shm");
+        std::fs::write(&shm, b"").unwrap();
+        chmod(&shm, 0o600);
+    }
+    assert!(side("-shm").exists());
+    (f, raw)
+}
+
+/// (a) It opens, reads, and leaves the directory byte-identical, the `-shm` included, creating
+/// no file.
+#[test]
+fn the_read_only_open_next_to_a_live_connection_creates_no_file() {
+    let (f, raw_conn) = live_with_empty_wal(false);
+    let before = snapshot(f.dir.path());
+    let ro = Index::open_read_only(&f.path).unwrap();
+    assert_eq!(ro.list_cameras(&[]).unwrap().len(), 1);
+    drop(ro);
+    assert_eq!(before, snapshot(f.dir.path()), "the directory changed");
+    drop(raw_conn);
+}
+
+/// (b) With the other connection holding the database exclusively the answer is `Busy` after the
+/// timeout: only a read through SQLite's locks can say so (the immutable read ignores every
+/// lock), so this fails if the locked-probe branch of `judge` is removed.
+#[test]
+fn the_read_only_open_next_to_an_exclusive_connection_is_busy_not_damaged() {
+    let (f, raw_conn) = live_with_empty_wal(true);
+    let before = snapshot(f.dir.path());
+    let err = Index::open_read_only(&f.path).map(drop).unwrap_err();
+    assert!(
+        matches!(err, IndexError::Busy { .. }),
+        "a held lock must be Busy: {err:?}"
+    );
+    assert!(err.is_transient());
+    assert_eq!(before, snapshot(f.dir.path()));
+    drop(raw_conn);
+}
+
+/// (c) A damaged page is `Damaged`, through the locked probe too.
+#[test]
+fn a_damaged_page_next_to_a_live_connection_is_damaged_for_the_read_only_open() {
+    use std::os::unix::fs::FileExt;
+    let (f, raw_conn) = live_with_empty_wal(false);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&f.path)
+        .unwrap();
+    file.write_all_at(&[0xff; 64], 8192).unwrap();
+    drop(file);
+    let err = Index::open_read_only(&f.path).map(drop).unwrap_err();
+    assert!(matches!(err, IndexError::Damaged), "(c) {err:?}");
+    drop(raw_conn);
 }

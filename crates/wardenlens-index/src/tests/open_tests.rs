@@ -870,3 +870,303 @@ fn a_file_replaced_after_creation_is_not_discarded_by_a_refusal() {
     assert!(matches!(err, IndexError::StraySidecar { .. }), "{err:?}");
     assert!(f.path.exists(), "the file now at the path is not ours");
 }
+
+// ---- #260: busy and locked are never damage; a torn lock-free read is not damage ------------
+
+use crate::open::{CONFIRMATIONS, is_content_verdict};
+
+/// Every SQLite busy and locked result code, primary and extended, is `Busy` (transient), never
+/// `Damaged`, through every mapping the open uses; and none is a content verdict.
+#[test]
+fn every_busy_and_locked_code_is_busy_never_damage() {
+    use rusqlite::ffi;
+    let codes = [
+        ffi::SQLITE_BUSY,
+        ffi::SQLITE_BUSY_RECOVERY,
+        ffi::SQLITE_BUSY_SNAPSHOT,
+        ffi::SQLITE_BUSY_TIMEOUT,
+        ffi::SQLITE_LOCKED,
+        ffi::SQLITE_LOCKED_SHAREDCACHE,
+        ffi::SQLITE_LOCKED_VTAB,
+    ];
+    for code in codes {
+        let e = || rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+        for mapped in [
+            crate::open::corruption_or("probe")(e()),
+            IndexError::sqlite("probe")(e()),
+        ] {
+            assert!(
+                matches!(mapped, IndexError::Busy { .. }),
+                "{code}: {mapped:?}"
+            );
+            assert!(mapped.is_transient(), "{code}");
+            assert!(!is_content_verdict(&mapped), "{code}");
+        }
+    }
+}
+
+/// `SidecarsChanging` says "try again", so it is transient.
+#[test]
+fn sidecars_changing_is_transient() {
+    assert!(IndexError::SidecarsChanging.is_transient());
+    assert!(!IndexError::Damaged.is_transient());
+}
+
+/// The pass-list of content verdicts: what can be a torn read, and nothing operational.
+#[test]
+fn only_content_verdicts_are_confirmed() {
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseCorrupt, NotADatabase, Unknown};
+    let sqlite = |code| IndexError::Sqlite { op: "x", code };
+    for e in [
+        IndexError::Damaged,
+        IndexError::UnexpectedSchema,
+        IndexError::NotAnIndex,
+        IndexError::InvalidWal,
+        IndexError::ForeignWal,
+        IndexError::WrongApplicationId { found: 1 },
+        IndexError::InvalidSchemaVersion { found: -1 },
+        sqlite(Some(DatabaseCorrupt)),
+        sqlite(Some(NotADatabase)),
+        sqlite(Some(Unknown)),
+    ] {
+        assert!(is_content_verdict(&e), "{e:?}");
+    }
+    for e in [
+        IndexError::Busy { op: "x" },
+        IndexError::SidecarsChanging,
+        IndexError::HardLinkedIndex,
+        IndexError::AlreadyOpenInProcess,
+        sqlite(Some(DatabaseBusy)),
+        sqlite(Some(CannotOpen)),
+        sqlite(None),
+    ] {
+        assert!(!is_content_verdict(&e), "{e:?}");
+    }
+}
+
+/// A closed index with rows and the bytes of its main file.
+fn closed_index_bytes() -> (Fixture, Vec<u8>) {
+    let (f, mut idx) = open_new();
+    for k in 0..40 {
+        idx.insert(&rec("c", BASE + k * 10_000, 1000, 10, 1), Tier::Hot)
+            .unwrap();
+    }
+    drop(idx);
+    let bytes = std::fs::read(&f.path).unwrap();
+    (f, bytes)
+}
+
+fn overwrite_at(f: &Fixture, at: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&f.path)
+        .unwrap();
+    file.write_all_at(bytes, at).unwrap();
+}
+
+/// The race of #260: the lock-free read of the main file overlaps the checkpoint of a process
+/// that is closing the index and sees a half-written file. The write settles, so the second
+/// judgement is sound: the open succeeds and loses nothing. Each torn shape is a different
+/// refusal (not a database, a broken page, a schema read of garbage).
+#[test]
+fn a_torn_read_that_settles_is_not_reported_as_damage() {
+    let (f, good) = closed_index_bytes();
+    let shapes: [(&str, u64, Vec<u8>); 3] = [
+        ("header", 0, vec![0x5a; 100]),
+        ("first page body", 100, vec![0xff; 400]),
+        ("a later page", 8192, vec![0xff; 64]),
+    ];
+    for (name, at, junk) in shapes {
+        let mut judged = 0_u32;
+        let opened = open_hooked(&f, |stage| match stage {
+            Stage::BeforeRead(n) => {
+                judged += 1;
+                if n == 1 {
+                    // The checkpoint finished.
+                    overwrite_at(&f, 0, &good);
+                }
+            }
+            Stage::AfterRead(0) => overwrite_at(&f, at, &junk),
+            Stage::AfterRead(_) => {}
+        })
+        .unwrap_or_else(|e| panic!("{name}: a torn read settled but the open said {e:?}"));
+        assert_eq!(row_count(&opened, "c"), 40, "{name}");
+        assert_eq!(judged, 2, "{name}: exactly one repeat");
+        drop(opened);
+        assert_eq!(std::fs::read(&f.path).unwrap(), good, "{name}");
+    }
+}
+
+/// Real damage is stable: it is still reported, after exactly `CONFIRMATIONS` judgements, and
+/// the file is untouched.
+#[test]
+fn stable_damage_is_still_reported_after_the_confirmations() {
+    let (f, _good) = closed_index_bytes();
+    overwrite_at(&f, 8192, &[0xff; 64]);
+    let before = snapshot(f.dir.path());
+    let mut judged = 0_u32;
+    let err = open_hooked(&f, |stage| {
+        if matches!(stage, Stage::BeforeRead(_)) {
+            judged += 1;
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(err, IndexError::Damaged), "{err:?}");
+    assert_eq!(judged, CONFIRMATIONS);
+    assert_eq!(before, snapshot(f.dir.path()));
+    // A file that is not a database at all, too.
+    let g = fixture();
+    write_private(&g.path, &[0x41; 5000]);
+    let err = Index::open(&g.path).unwrap_err();
+    assert!(matches!(err, IndexError::NotAnIndex), "{err:?}");
+    assert_eq!(std::fs::read(&g.path).unwrap(), vec![0x41; 5000]);
+}
+
+/// A connection that holds the database exclusively makes the opener wait out the busy timeout
+/// and report `Busy` (transient, "try again"), never `Damaged`, and changes nothing.
+#[test]
+fn a_held_exclusive_lock_is_busy_not_damaged() {
+    let (f, mut idx) = open_new();
+    for k in 0..3 {
+        idx.insert(&rec("c", BASE + k * 10_000, 1000, 10, 1), Tier::Hot)
+            .unwrap();
+    }
+    drop(idx);
+    // Another process in exclusive locking mode: it holds the wal-index; nobody else can read.
+    let holder = raw(&f.path);
+    holder
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+        .unwrap();
+    // The first access in exclusive mode takes the locks and keeps them.
+    let n: i64 = holder
+        .query_row("SELECT count(*) FROM segments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 3);
+    let before = snapshot(f.dir.path());
+    let err = Index::open(&f.path).unwrap_err();
+    assert!(
+        matches!(err, IndexError::Busy { .. }),
+        "a held lock must be Busy, got {err:?}"
+    );
+    assert!(err.is_transient());
+    assert_eq!(before, snapshot(f.dir.path()));
+    drop(holder);
+}
+
+/// The count is of consecutive judgements: a refusal across a sidecar change restarts it, and a
+/// content verdict on unchanged sidecars counts up to `CONFIRMATIONS` and then stands.
+#[test]
+fn the_confirmation_count_restarts_when_the_files_changed() {
+    use crate::open::{Confirm, Fingerprint, Sidecars, settle_refusal};
+    let (f, _good) = closed_index_bytes();
+    let held = crate::registry::open_registered_existing(&f.path).unwrap();
+    let file = held.file().unwrap();
+    let before = Sidecars::read(&f.path).unwrap();
+    let fp = Fingerprint::read(&f.path, file).unwrap();
+    let mut n = Confirm::default();
+    // Unchanged files: counts, then stands on the last.
+    for want in 1..CONFIRMATIONS {
+        settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap();
+        assert_eq!(n.count, want);
+    }
+    let e = settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap_err();
+    assert!(matches!(e, IndexError::Damaged), "{e:?}");
+    // The main file written meanwhile (same sidecars, even the same length): not trusted, restart.
+    let mut n = Confirm::default();
+    n.count = CONFIRMATIONS - 1;
+    overwrite_at(&f, 8192, &[1, 2, 3]);
+    settle_refusal(&f.path, file, before, fp, IndexError::Damaged, &mut n).unwrap();
+    assert_eq!(n.count, 0);
+    // The change counter alone differs: restart too.
+    let fp2 = Fingerprint::read(&f.path, file).unwrap();
+    let mut n = Confirm::default();
+    n.count = CONFIRMATIONS - 1;
+    overwrite_at(&f, 24, &[9, 9, 9, 9]);
+    settle_refusal(&f.path, file, before, fp2, IndexError::Damaged, &mut n).unwrap();
+    assert_eq!(n.count, 0);
+    // A sidecar appeared since the attempt read them: restart.
+    let fp3 = Fingerprint::read(&f.path, file).unwrap();
+    let mut n = Confirm::default();
+    n.count = CONFIRMATIONS - 1;
+    write_private(&sidecar(&f, "-wal"), b"");
+    settle_refusal(&f.path, file, before, fp3, IndexError::Damaged, &mut n).unwrap();
+    assert_eq!(n.count, 0);
+    // A non-content refusal stands at once, whatever the count.
+    let now = Sidecars::read(&f.path).unwrap();
+    let fp4 = Fingerprint::read(&f.path, file).unwrap();
+    let e = settle_refusal(
+        &f.path,
+        file,
+        now,
+        fp4,
+        IndexError::Busy { op: "x" },
+        &mut n,
+    )
+    .unwrap_err();
+    assert!(matches!(e, IndexError::Busy { .. }), "{e:?}");
+}
+
+/// Both "kept changing" errors: the wording names the real cause, and only the one that follows a
+/// damaged-looking read tells the operator damage is possible and what to do.
+#[test]
+fn the_changing_errors_say_what_is_known() {
+    let plain = IndexError::SidecarsChanging.to_string();
+    assert!(
+        plain.contains("kept changing while it was checked"),
+        "{plain}"
+    );
+    assert!(plain.contains("try again"), "{plain}");
+    assert!(!plain.contains("damaged"), "{plain}");
+    let unverified = IndexError::ChangingWhileUnverified.to_string();
+    assert!(unverified.contains("may be damaged"), "{unverified}");
+    assert!(unverified.contains("stop the service"), "{unverified}");
+    assert!(unverified.contains("run again"), "{unverified}");
+    assert!(IndexError::ChangingWhileUnverified.is_transient());
+}
+
+/// Real damage next to a writer that keeps growing its `-wal` never lets the check settle: the
+/// answer is `ChangingWhileUnverified` (it may be damaged), not the reassuring `SidecarsChanging`
+/// and not a false `Damaged`; a sound index in the same situation is plain `SidecarsChanging`
+/// (or opens). Nothing is modified, for both opens.
+#[test]
+fn damage_next_to_a_growing_wal_is_changing_while_unverified() {
+    use std::io::Write;
+    let grow = |f: &Fixture| {
+        let mut w = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sidecar(f, "-wal"))
+            .unwrap();
+        w.write_all(&[0u8; 64]).unwrap();
+        chmod(&sidecar(f, "-wal"), 0o600);
+    };
+    for read_only in [false, true] {
+        let (f, _good) = closed_index_bytes();
+        overwrite_at(&f, 8192, &[0xff; 64]);
+        let main = std::fs::read(&f.path).unwrap();
+        let hook = |stage: Stage| {
+            if matches!(stage, Stage::AfterRead(_)) {
+                grow(&f);
+            }
+        };
+        let err = if read_only {
+            crate::readonly::open_read_only_hooked(
+                &f.path,
+                crate::migrate::MIGRATIONS,
+                || {},
+                || {},
+                &mut { hook },
+            )
+            .map(drop)
+            .unwrap_err()
+        } else {
+            open_hooked(&f, hook).map(drop).unwrap_err()
+        };
+        assert!(
+            matches!(err, IndexError::ChangingWhileUnverified),
+            "read_only {read_only}: {err:?}"
+        );
+        assert_eq!(std::fs::read(&f.path).unwrap(), main);
+    }
+}
