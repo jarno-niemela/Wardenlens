@@ -80,6 +80,13 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   comment explaining why the failure is irrelevant.
 - **ERR-5 Error messages** are lowercase, without trailing punctuation, and do
   not leak secrets or full untrusted payloads.
+- **ERR-6 Errors name the observed cause.** A variant and its message name the
+  cause that was observed. When an operation gives up after mixed evidence (for
+  example a damage verdict that was never confirmed), return a variant that says
+  so and tells the operator what to do. Map only specific `io::ErrorKind`s or
+  SQLite codes to a meaning; everything else stays a typed error, never
+  `unwrap_or(false)` or `.is_err()`. Examples: #74, #60, #75, #117, #260 r3
+  (`defect-patterns` P6).
 
 ## 4. Security (`SEC`)
 
@@ -123,6 +130,12 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   entry point (each subcommand, route, error kind, input form), including one
   that matches nothing. Examples: #94, #60, #75 r1-r2, #43 r1-r3, #117 r1-r2
   and r5, #32 r1-r5 (`defect-patterns` P10).
+- **SEC-11 Integrity of a reviewed enforcement file is proven by exact bytes.**
+  To show file B differs from trusted file A only by reviewed changes, pin
+  sha256(A) and sha256(B), or require B == A. Never by a normaliser, a diff
+  filter or an allow-list of added text. Changing a pin needs a review of the
+  full `diff -u`. A design ruling on an enforcement check is checked against this
+  rule before it goes into a brief. Example: #128 r1-r5 (`defect-patterns` P12).
 
 ## 5. Testing (`TEST`)
 
@@ -136,7 +149,12 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
 - **TEST-4 Test names state behaviour**: `rejects_path_with_parent_segment`,
   not `test_path_2`. One behaviour per test; arrange/act/assert.
 - **TEST-5 Deterministic.** No real clocks, network or random seeds without
-  injection. No sleeping in tests.
+  injection. No sleeping in tests. A wall-clock bound sits below the smallest
+  plausible regression (state it and measure the mutant) and far above a loaded
+  linear run; a bound raised until it passes lets a partial regression through.
+  A ratio test uses equal work per sample and sizes where the quadratic mutant
+  fails within seconds. A guard against a hang uses a thread plus `recv_timeout`,
+  so it fails instead of hanging the gate. Example: #252 r1-r3.
 - **TEST-6 Test the edges**: empty, one, max, max+1, unicode, invalid UTF-8,
   negative/zero, duplicate, concurrent.
 - **TEST-7 Doc examples compile and run** (`cargo test` runs doc-tests); they
@@ -146,7 +164,9 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   constant or echoed its input, so compute expected values independently. A generator must reach the branch it targets. A test of a guard,
   an ordering or a redaction must fail when that guard is removed or reordered:
   mutation-check it once by hand and say so in the PR. A test that passes only
-  because of scheduler timing is not deterministic (TEST-5).
+  because of scheduler timing is not deterministic (TEST-5). Every new branch
+  or loop gets a mutation check (disable it with `if false`) before DONE, and the
+  report names the test that fails (#260 r1, r3).
 - **TEST-9 Enumerate the whole surface before fixing.** For an invariant over an
   open-ended input space (every path a push publishes, every spelling a scanner
   must find, every input form of a parse type), write the full enumeration and a
@@ -156,7 +176,15 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   new tree is new") is checked in both directions: a new path can sit on an old
   tree (#117 r4). Prefer "walk everything and dedupe" to "skip what looks
   already handled", but only within the SEC-2/SEC-3 bounds: #128's unbounded
-  `seen` set grew with the input. Examples: #117 r1-r5, #43 r2-r4, #32 rw1
+  `seen` set grew with the input. Before a check reads configuration, enumerate
+  every source the consumer honours (env redirects, every config level,
+  includes, worktree config) and use the consumer's own effective view (for
+  example `git var -l`); parse `key=value` output by matching the whole line or
+  the format's real grammar, never by splitting at the first delimiter when the
+  key can contain it; the guard runs before any call it guards. An audit grep
+  for a form (timeouts, clocks) is written by the implementer from the invariant
+  and shown in the PR (#252: `recv_timeout`, `tokio::time::timeout`, `within(..)`
+  were missed). Examples: #117 r1-r5, #43 r2-r4, #32 rw1, #128 r1-r4
   (`defect-patterns` P11).
 
 ## 6. Style & documentation (`DOC`)
@@ -209,4 +237,4 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
 7. Are tests deterministic, behaviour-named, and covering edges?
 8. Any new dependency — justified and `cargo deny` clean?
 9. Is anything here speculative, dead, or duplicated?
-10. Is every cross-cutting policy at one choke point, by a pass-list or exact match (SEC-10), and is every open-ended invariant backed by an enumerated table test (TEST-9)?
+10. Is every cross-cutting policy at one choke point, by a pass-list or exact match (SEC-10), is a reviewed enforcement file pinned by exact bytes (SEC-11), and is every open-ended invariant backed by an enumerated table test (TEST-9)?
