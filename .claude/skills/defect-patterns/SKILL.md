@@ -22,7 +22,7 @@ Keep it current with `/retro` (the `retro` skill).
 - **Rule.** A mapper must run the sink's own validator. It must never emit a value the
   sink will refuse later.
 - **Rule.** Report the key that actually failed (`password`, not `login`).
-- **Example.** #74 (PR #97) r1-r4: ordinal ids collided across files, a `password` without a `login` vanished, `name` and `display_name` overwrote each other, over-long ids dropped fields. #43 (PR #127) r2-r3: NBSP names dropped, names that normalise equal merged silently.
+- **Example.** #74 (PR #97) r1-r4: ordinal ids collided across files, a `password` without a `login` vanished, `name` and `display_name` overwrote each other, over-long ids dropped fields. #74 r1: a `login` that `set` refused. #43 (PR #127) r2-r3: NBSP names dropped, names that normalise equal merged silently, and a name `DisplayName` refuses lost its inventory mapping.
 - **Self-test.**
   - A test that enumerates every key of a hostile fixture and asserts each is imported or reported.
   - A cross-source collision test, including a real id that looks like a generated one.
@@ -88,13 +88,13 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
   60 s, that asserts liveness: the camera degrades, and retries keep coming.
 
 ## P6. Error typing that lies (promoted to ERR-6)
-- **Rule.** ERR-6 is the rule: a variant and its message name the observed cause; after mixed evidence return a variant that says so and tells the operator what to do; map only specific `io::ErrorKind`s or SQLite codes. A pair of fields that can represent an impossible state is one enum (TYPE-1).
+- **Rule.** ERR-6 is the rule: a variant and its message name the observed cause; after mixed evidence return a variant that says so and tells the operator what to do; map only specific `io::ErrorKind`s or SQLite codes; keep one counter and one message per failure kind (#60); never return an error whose obvious fix destroys data (P3). A pair of fields that can represent an impossible state is one enum (TYPE-1).
 - **Example.**
   - #74 (PR #97) r3-r4: a foreign non-empty file reported as `AlreadyInitialized`; `has_meta(..).unwrap_or(false)`. r1: `set(.., bool) -> bool` (TYPE-1).
   - #44 (PR #101) r1, #45 (PR #102) r2: `unsatisfiable`/`rolling_buffer` bools; `Decision` with `Option<PushError>`.
   - #60 (PR #115) r1: store failures logged as "authentication failed". #75 (PR #122) r1: walk-limit errors exited 1 ("hit found"). #117 (PR #125) r1: a `git ls-files` failure in a process substitution failed open.
   - #260 (PR #261) r3: an unconfirmed damage verdict was reported as a plain read failure and could hide damage (a recurrence of this pattern, five times now).
-- **Self-test.** One test per error variant the new code can return; `grep` each variant in the tests. For an operation that gives up, a test asserts the variant and message say so and name the next step.
+- **Self-test.** One test per error variant the new code can return; `grep` each variant in the tests; an untested variant is a finding. For an operation that gives up, a test asserts the variant and message say so and name the next step.
 
 ## P7. Tests that cannot fail (promoted to TEST-8)
 - **Rule.** TEST-8 is the rule: compute expected values independently, make generators reach the target branch, mutation-check guards and orderings once, and never depend on timing. Fix or rename tests and doc comments when behaviour changes. Boundaries are exact, -1 and +1 for every cap.
@@ -145,7 +145,7 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 
 ## P10. A rule that must hold everywhere, enforced in only some places (promoted to SEC-10)
 - **Rule.** SEC-10 is the rule: one choke point, a pass-list of known-good forms where the good set can be listed (exact match over every rendering where only the bad values are known, as in the vault scan), every entry point tested, one shared predicate for two components that must agree. A shape heuristic is never the enforcement. It may exist only as a secondary layer behind the choke point: a soft lint (ADR 0006 §7), or defence in depth behind unconditional redaction (the `RtspPath` name check). Never answer a finding by growing the heuristic instead of fixing the choke point. Know how the framework applies a layer: axum's `Router::layer` wraps each route separately, so wrap the finished router as one service.
-- **Example.** #94 (PR #109) r1-r3: a refusal lived only in `Env::paths()`; clap's echo became a pass-list. #60 (PR #115) r1: `Router::layer` gave each route its own pool of 64. #75 (PR #122) r1-r2: a printable denylist missed `Cf` characters. #117 (PR #125) r1-r2, r5: hooks printed raw ref names; an unknown tree mode fell through to "file". #43 (PR #127) r1-r3: credentials in the `RtspPath` path part leaked via `Debug` (redacting `Debug` and `Display` was the choke point that held; #129 open); core and vault validators disagreed. #32 (PR #71) r1-r5: a heuristic denylist guard was re-found each round.
+- **Example.** #94 (PR #109) r1-r3: a refusal lived only in `Env::paths()`; clap's echo became a pass-list. #60 (PR #115) r1: `Router::layer` gave each route its own pool of 64. #75 (PR #122) r1-r2: a printable denylist missed `Cf` characters. #117 (PR #125) r1-r2, r5: hooks printed raw ref names; an unknown tree mode fell through to "file". #43 (PR #127) r1-r3: credentials in the `RtspPath` path part leaked via `Debug` (redacting `Debug` and `Display` was the choke point that held; #129 open); core and vault validators disagreed. #32 (PR #71) r1-r5: a heuristic denylist guard was re-found each round, until it became a soft lint over the exact-match scan. #43 r3: the vault's deletions and the scanner's squeeze were two predicates.
 - **Self-test.**
   - Loop over **every** entry point (each subcommand, route, method, error kind, input form, including one that matches nothing) and assert the policy holds.
   - For two components, assert `shared_set(a) == shared_set(b)`, or feed one generated input through both.
@@ -165,11 +165,12 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 
 ## P12. Integrity of a reviewed file proven by a heuristic (SEC-11)
 - **Rule.** SEC-11 is the rule: to show file B differs from trusted file A only by reviewed changes, pin sha256(A) and sha256(B), or require B == A. Never a normaliser, a diff filter or an allow-list of added text. Changing a pin needs a review of the full `diff -u`.
-- **Example.** #128 (PR #256) r1-r5, proving "the staged hook weakens nothing": r1 a `refuse "` relaxation let a removed condition through; r2 a greedy `".*"` regex swallowed code and a line moved into dead code; r3 added lines were unconstrained (`if false`, `continue`, `function refuse`, trap, alias); r4 a hash over only the `-`/`+` lines let blocks move (the controller's brief prescribed it); r5 pinned the raw sha256 of both files.
-- **Self-test.** A one-byte change, a moved block and an inserted line each fail the check.
+- **Example.** #128 (PR #256) r1-r5, proving "the staged hook weakens nothing": r1 a `refuse "` relaxation let a removed condition through; r2 a greedy `".*"` regex swallowed code and a line moved into dead code; r3 added lines were unconstrained (`if false`, `continue`, `function refuse`, trap, alias); r4 a hash over only the `-`/`+` lines let blocks move (the controller's brief prescribed it); r5 pinned the raw sha256 of both files; the pre-commit hook was left unpinned (#268).
+- **Rule.** Every enforcement file in a reviewed set is pinned, a test enumerates the set, and a pin file (`REVIEWED_DIFF`) is itself an enforcement file: a change to a pin or a pinned file gets a full `diff -u` review as a privilege change.
+- **Self-test.** A one-byte change, a moved block and an inserted line each fail the check; an unpinned file in the set fails.
 
 ## P13. Confirming a racy verdict without a fingerprint
-- **Rule.** Retrying a verdict counts only if a real fingerprint (dev, ino, size, mtime_ns, ctime_ns of every file involved) is unchanged across the judgement. Presence ("the file still exists") cannot see an open-modify-close cycle. Prefer the consumer's own lock (SQLite WAL read lock) over retries.
+- **Rule.** Retrying a verdict counts only if a real fingerprint is unchanged across the judgement: (dev, ino, size, mtime_ns, ctime_ns) for every file whose content the verdict reads; the presence of every sidecar; identity (dev, ino) only for files every reader writes (the `-shm`, as in the merged #261 design). Presence alone ("the file still exists") cannot see an open-modify-close cycle. Residual to state: a same-size write within the filesystem's timestamp granularity. Prefer the consumer's own lock (SQLite WAL read lock) over retries.
 - **Example.** #260 (PR #261) r2: presence-only change detection; the churn test failed 4 of 6 runs at load 13-16.
 - **Self-test.** A hook that runs a full create-write-delete cycle between two observations must reset the confirmation.
 
@@ -184,8 +185,8 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 8. **P7:** is each assertion independent of the code under test? Do the generators reach the interesting branches? Are boundaries covered at -1, exact and +1? Does every new branch or loop have a named test that fails when it is disabled?
 9. **P10:** for each policy, is it enforced at one choke point, by a pass-list or an exact match, and tested over every entry point? Do two components that must agree share one predicate?
 10. **P11:** for an invariant over an open input space, is the enumeration written and table-tested, and is every skip-optimisation proven in both directions? Are all config and env sources of a decision enumerated?
-10a. **P12/P13:** is a reviewed enforcement file proven by pinned sha256, not a filter? Does a retried verdict compare a full fingerprint?
-11. **ARCH-7:** does the diff hardcode anything about one site's cameras (a count, a model mix, an id such as `front-door` used as an identifier, a per-camera stream choice, a host or LAN address, a path)? Site facts come from the registry, config or vault; vendor and model facts live in `cameras/*.toml`; only vendor protocols may be named in code.
-12. Are deviations, assumptions and anything left undone listed in NOTES FOR VERIFIERS?
+11. **P12/P13:** is a reviewed enforcement file proven by pinned sha256, not a filter? Does a retried verdict compare a full fingerprint?
+12. **ARCH-7:** does the diff hardcode anything about one site's cameras (a count, a model mix, an id such as `front-door` used as an identifier, a per-camera stream choice, a host or LAN address, a path)? Site facts come from the registry, config or vault; vendor and model facts live in `cameras/*.toml`; only vendor protocols may be named in code.
+13. Are deviations, assumptions and anything left undone listed in NOTES FOR VERIFIERS?
 
 Last retro: 2026-11-28, PRs #254, #256 and #261 (retro #265). Earlier: 2026-11-25, PRs #71 (rework), #122, #125, #127 (retro #130). P10 recurred and is now SEC-11 (P12) as well; P6 is now ERR-6; P7 and P11 recurred.
