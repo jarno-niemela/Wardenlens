@@ -116,7 +116,9 @@ async fn served_spec() -> Value {
 }
 
 /// Rebuilds `v` with every object's keys in sorted order, so the output does not depend on the
-/// map implementation `serde_json` was compiled with.
+/// map implementation `serde_json` was compiled with. With the default (sorted) map this is an
+/// identity, so an identity mutant is equivalent unless `preserve_order` is enabled somewhere in
+/// the build; `canonical_output_is_hand_sorted` pins the exact sorted text regardless.
 fn canonical(v: &Value) -> Value {
     match v {
         Value::Object(m) => {
@@ -144,59 +146,128 @@ fn snapshot_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/openapi.json")
 }
 
-/// `None` when equal; otherwise a short hint naming the first differing line and the bless
-/// command. It never contains the whole document.
+const WINDOW: usize = 120;
+
+/// Up to `WINDOW` chars of `line` centred on char column `col`, control characters escaped
+/// (a CRLF-only difference shows as `\r`), cut on char boundaries.
+fn window(line: Option<&&str>, col: usize) -> String {
+    let Some(line) = line else {
+        return "<end of file>".to_owned();
+    };
+    let start = col.saturating_sub(WINDOW / 2);
+    let chars: String = line.chars().skip(start).take(WINDOW).collect();
+    let lead = if start > 0 { "..." } else { "" };
+    format!("{lead}{}", chars.escape_debug())
+}
+
+/// `None` when equal; otherwise a short hint naming the first differing line, the window around
+/// the first differing column and the bless command. It never contains the whole document.
 fn diff_hint(committed: &str, actual: &str) -> Option<String> {
     if committed == actual {
         return None;
     }
     let c: Vec<&str> = committed.split('\n').collect();
     let a: Vec<&str> = actual.split('\n').collect();
-    let show = |l: Option<&&str>| {
-        l.map_or_else(
-            || "<end of file>".to_owned(),
-            |l| l.chars().take(120).collect::<String>(),
-        )
-    };
     (0..c.len().max(a.len())).find_map(|i| {
         let (cl, al) = (c.get(i), a.get(i));
         (cl != al).then(|| {
+            let col = match (cl, al) {
+                (Some(x), Some(y)) => x.chars().zip(y.chars()).take_while(|(p, q)| p == q).count(),
+                _ => 0,
+            };
             format!(
-                "docs/openapi.json differs from the served spec at line {}:\n  committed: {}\n  served:    {}\n\
+                "docs/openapi.json differs from the served spec at line {}, column {}:\n  committed: {}\n  served:    {}\n\
                  If the change is intended, run `WARDENLENS_BLESS=1 cargo test -p wardenlens-api --test openapi_snapshot` and commit docs/openapi.json.",
                 i.saturating_add(1),
-                show(cl),
-                show(al)
+                col.saturating_add(1),
+                window(cl, col),
+                window(al, col)
             )
         })
     })
 }
 
-/// Temp file in the same directory, then rename.
+/// `NamedTempFile::new_in` creates the temp file exclusively (no symlink following, unique
+/// name) and removes it on failure; `persist` renames it over `path`.
 fn write_atomic(path: &Path, content: &str) {
+    use std::io::Write as _;
     let dir = path.parent().unwrap();
-    let tmp = dir.join(format!(".openapi.json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, content).unwrap();
-    std::fs::rename(&tmp, path).unwrap();
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).unwrap();
+    tmp.write_all(content.as_bytes()).unwrap();
+    tmp.persist(path).unwrap();
 }
 
 fn bless_requested(var: Option<&std::ffi::OsStr>) -> bool {
     var == Some(std::ffi::OsStr::new("1"))
 }
 
+/// Compares `actual` with the file at `path`. With `bless` the file is rewritten first. Returns
+/// the failure message instead of panicking so the wiring can be tested.
+fn check(path: &Path, actual: &str, bless: bool) -> Result<(), String> {
+    if bless {
+        write_atomic(path, actual);
+    }
+    let committed = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read docs/openapi.json ({e}); run with WARDENLENS_BLESS=1"))?;
+    diff_hint(&committed, actual).map_or(Ok(()), Err)
+}
+
 #[tokio::test]
 async fn committed_spec_matches_served_spec_byte_for_byte() {
     let actual = render(&served_spec().await);
-    let path = snapshot_path();
-    if bless_requested(std::env::var_os("WARDENLENS_BLESS").as_deref()) {
-        write_atomic(&path, &actual);
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!("cannot read docs/openapi.json ({e}); run with WARDENLENS_BLESS=1")
-    });
-    if let Some(hint) = diff_hint(&committed, &actual) {
+    let bless = bless_requested(std::env::var_os("WARDENLENS_BLESS").as_deref());
+    if let Err(hint) = check(&snapshot_path(), &actual, bless) {
         panic!("{hint}");
     }
+}
+
+#[test]
+fn check_without_bless_fails_on_mismatch_and_never_writes() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("openapi.json");
+    std::fs::write(&p, "{\n  \"a\": 1\n}\n").unwrap();
+    let err = check(&p, "{\n  \"a\": 2\n}\n", false).unwrap_err();
+    assert!(
+        err.contains("line 2") && err.contains("WARDENLENS_BLESS=1"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&p).unwrap(), b"{\n  \"a\": 1\n}\n");
+    assert!(check(&d.path().join("missing.json"), "x\n", false).is_err());
+}
+
+#[test]
+fn check_without_bless_accepts_a_matching_file() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("openapi.json");
+    std::fs::write(&p, "same\n").unwrap();
+    assert_eq!(check(&p, "same\n", false), Ok(()));
+    assert!(check(&p, "same", false).is_err());
+}
+
+#[test]
+fn check_with_bless_rewrites_and_succeeds() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("openapi.json");
+    std::fs::write(&p, "old\n").unwrap();
+    assert_eq!(check(&p, "new\n", true), Ok(()));
+    assert_eq!(std::fs::read(&p).unwrap(), b"new\n");
+    // Blessing creates a missing file too.
+    let q = d.path().join("fresh.json");
+    assert_eq!(check(&q, "x\n", true), Ok(()));
+    assert_eq!(std::fs::read(&q).unwrap(), b"x\n");
+}
+
+#[test]
+fn hint_is_centred_escaped_and_bounded() {
+    let prefix = "a".repeat(500);
+    let h = diff_hint(&format!("{prefix}X\r\n"), &format!("{prefix}X\n")).unwrap();
+    assert!(h.contains("column 502"), "{h}");
+    assert!(h.contains("\\r"), "{h}");
+    assert!(h.len() < 800, "{}", h.len());
+    // Multi-byte chars: no panic, cut on char boundaries, bounded.
+    let wide = "\u{10FFFF}".repeat(300);
+    let h = diff_hint(&format!("{wide}x"), &format!("{wide}y")).unwrap();
+    assert!(h.len() < 5000, "{}", h.len());
 }
 
 #[tokio::test]
@@ -255,4 +326,140 @@ fn write_atomic_replaces_the_file_and_leaves_no_temp() {
     write_atomic(&p, "new\n");
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\n");
     assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn canonical_output_is_hand_sorted() {
+    let v: Value = serde_json::from_str(r#"{"b":{"y":1,"x":[{"d":1,"c":2}]},"a":null}"#).unwrap();
+    let expected = "{\n  \"a\": null,\n  \"b\": {\n    \"x\": [\n      {\n        \"c\": 2,\n        \"d\": 1\n      }\n    ],\n    \"y\": 1\n  }\n}\n";
+    assert_eq!(render(&v), expected);
+}
+
+// Adversary tests (#280 r1).
+mod adversary {
+    use super::*;
+
+    /// A change past column 120 of a long line must still be visible in the hint; otherwise
+    /// both sides print the same prefix and the hint points at nothing.
+    #[test]
+    fn hint_shows_a_difference_past_the_truncation_column() {
+        let prefix = "a".repeat(200);
+        let hint = diff_hint(&format!("{prefix}X\n"), &format!("{prefix}Y\n")).unwrap();
+        let committed = hint.lines().find(|l| l.contains("committed:")).unwrap();
+        let served = hint.lines().find(|l| l.contains("served:")).unwrap();
+        assert_ne!(
+            committed.trim_start_matches("  committed:").trim(),
+            served.trim_start_matches("  served:").trim(),
+            "{hint}"
+        );
+    }
+
+    /// The committed spec has lines longer than the truncation column (descriptions).
+    #[test]
+    fn committed_spec_has_lines_longer_than_the_hint_column() {
+        let s = std::fs::read_to_string(snapshot_path()).unwrap();
+        assert!(s.lines().any(|l| l.chars().count() > 120));
+    }
+
+    /// Parsing the served body into a `Value` must be lossless: duplicate keys or lost
+    /// precision would make the snapshot differ from what a client sees. Sorting keys does
+    /// not change the compact length, so equal lengths are the oracle.
+    #[tokio::test]
+    async fn served_body_round_trips_through_value_without_loss() {
+        let (app, auth) = app();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/openapi.json")
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(serde_json::to_vec(&v).unwrap().len(), raw.len());
+        assert_eq!(render(&v), render(&served_spec().await));
+    }
+
+    /// Without a token the spec is not served (the snapshot test asserts 200 with one).
+    #[tokio::test]
+    async fn spec_is_refused_without_a_token() {
+        let (app, _) = app();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Deep nesting: arrays of objects inside objects inside arrays are all sorted, and an
+    /// array's element order is kept.
+    #[test]
+    fn canonical_sorts_every_nested_object_and_keeps_array_order() {
+        let v: Value =
+            serde_json::from_str(r#"[{"z":[{"q":1,"p":[{"n":1,"m":2}]}],"y":0},[3,1,2]]"#).unwrap();
+        let s = render(&v);
+        let pos = |k: &str| s.find(&format!("\"{k}\"")).unwrap();
+        assert!(pos("y") < pos("z") && pos("p") < pos("q") && pos("m") < pos("n"));
+        let compact = serde_json::to_string(&canonical(&v)).unwrap();
+        assert!(compact.ends_with("[3,1,2]]"), "{compact}");
+    }
+
+    /// A pre-existing symlink at the temp name must not redirect the write outside docs/.
+    #[test]
+    fn write_atomic_does_not_follow_a_planted_temp_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let p = d.path().join("openapi.json");
+        std::fs::write(&p, "old").unwrap();
+        let tmp = d
+            .path()
+            .join(format!(".openapi.json.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        let _ = std::panic::catch_unwind(|| write_atomic(&p, "new\n"));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(
+            !std::fs::symlink_metadata(&p)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// A failed rename must not leave the temp file behind in docs/.
+    #[test]
+    fn write_atomic_leaves_no_temp_when_the_rename_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("openapi.json");
+        std::fs::create_dir(&p).unwrap();
+        std::fs::write(p.join("x"), "x").unwrap();
+        let r = std::panic::catch_unwind(|| write_atomic(&p, "new\n"));
+        assert!(r.is_err());
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+    }
+
+    /// Bless with a value that only looks like 1 must not write; checked through `OsStr`
+    /// forms a shell can produce.
+    #[test]
+    fn bless_refuses_lookalikes_and_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        for v in ["1\n", "\u{0661}", "１", "1\0", "+1", "01"] {
+            assert!(!bless_requested(Some(OsStr::new(v))), "{v:?}");
+        }
+        assert!(!bless_requested(Some(OsStr::from_bytes(b"1\xff"))));
+    }
 }
