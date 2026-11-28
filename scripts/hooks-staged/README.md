@@ -47,10 +47,12 @@ ref name or a workflow path that holds a value (the scan refuses as `ref:<index>
 3. lines around the `while read` loop that collect the updates and ref names, then scan every update before the policy
    loop runs (the policy loop is the original loop body, unchanged).
 
-The test pins the whole difference: `scripts/hooks-staged/REVIEWED_DIFF` holds the sha256 of the normalised diff (see the
-comment there), and `scripts/tests/lib/hook-pairing.sh --show` prints it. Any added or changed line that was not reviewed
-fails `scripts/tests/hooks-staged.test.sh`; once the owner has installed the staged hook the files are identical and the
-pin no longer matters.
+The test pins the two files by RAW sha256 (no normalisation): `scripts/hooks-staged/REVIEWED_DIFF` holds the sha256 of the
+installed `.githooks/pre-push` and of the staged `pre-push`, and `scripts/tests/lib/hook-pairing.sh` passes only if the
+staged file is byte-identical to the installed one or both values match. A moved block, an added line or a one-byte edit
+fails it. Changing either pin needs a verifier review of the full `scripts/tests/lib/hook-pairing.sh --show` output (a
+`diff -u` with context); `--sha` prints the values. Once the owner has installed the staged hook the files are identical
+and the pins no longer matter.
 
 Show the difference with `diff -u .githooks/pre-push scripts/hooks-staged/pre-push` (its only `-` lines are `refuse` calls whose detail changed); the tests
 check that (`scripts/tests/hooks-staged.test.sh`) and also run every existing `pre-push.test.sh` case against the staged

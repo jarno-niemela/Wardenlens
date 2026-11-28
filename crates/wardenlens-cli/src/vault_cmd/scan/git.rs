@@ -126,13 +126,14 @@ pub(super) fn parse_version(out: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Whether a line of `git var -l` (`key=value`, or `key` alone for a bare boolean) names a
-/// partial-clone marker.
+/// partial-clone marker. The WHOLE lower-cased line is matched, never a key cut at the first
+/// `=`: a remote's name may hold `=` (`remote.a=b.promisor=true`). Over-matching (a value that
+/// happens to hold the text) only refuses more.
 fn is_partial_clone_key(line: &[u8]) -> bool {
-    let key = line.split(|&b| b == b'=').next().unwrap_or_default();
-    let key = String::from_utf8_lossy(key).to_ascii_lowercase();
-    key == "extensions.partialclone"
-        || (key.starts_with("remote.")
-            && (key.ends_with(".promisor") || key.ends_with(".partialclonefilter")))
+    let line = String::from_utf8_lossy(line).to_ascii_lowercase();
+    line.starts_with("extensions.partialclone")
+        || (line.starts_with("remote.")
+            && (line.contains(".promisor") || line.contains(".partialclonefilter")))
 }
 
 /// The git binary to run.
@@ -299,12 +300,12 @@ impl Git {
         if parse_version(&out).is_some_and(|v| v >= min) {
             return Ok(());
         }
-        // `git var -l` lists the EFFECTIVE configuration, as the object-reading calls will see it:
-        // repository, worktree, global and system files, includes and conditional includes. A
-        // plain `git config` is not used: it honours `GIT_CONFIG`, which would point it at another
-        // file. Any marker of a partial clone (git's promisor-remote.c) refuses: the extension,
-        // a promisor remote, and the filter a partial clone records for its remote. Keys are
-        // printed lower-cased up to the remote's name.
+        // `git var -l` prints the EFFECTIVE configuration, the one the object-reading calls below
+        // see (repository, worktree, global and system files, includes and conditional includes),
+        // and it ignores `GIT_CONFIG`; a plain `git config` honours that variable and a scoped one
+        // fails with it set, so neither can be trusted to say what those calls will read. Any
+        // marker of a partial clone (git's promisor-remote.c) refuses: the extension, a promisor
+        // remote, or the filter a partial clone records for its remote.
         let out = self.capture(&args(&["var", "-l"]), b"", MAX_OUTPUT)?;
         if out.split(|&b| b == b'\n').any(is_partial_clone_key) {
             return Err(GitError::PartialClone);
@@ -773,6 +774,25 @@ mod tests {
             git.guard_lazy_fetch_from((99, 0)),
             Err(GitError::PartialClone)
         );
+    }
+
+    #[test]
+    fn partial_clone_markers_are_matched_on_the_whole_line() {
+        for (line, want) in [
+            ("remote.origin.promisor=true", true),
+            ("remote.a=b.promisor=true", true),
+            ("remote.a=b.partialclonefilter=blob:none", true),
+            ("remote.my.origin.promisor", true),
+            ("remote.My.Origin.Promisor=true", true),
+            ("extensions.partialclone=origin", true),
+            ("extensions.partialClone=origin", true),
+            ("remote.origin.url=file:///x", false),
+            ("core.bare=false", false),
+            ("promisor.x=y", false),
+            ("", false),
+        ] {
+            assert_eq!(is_partial_clone_key(line.as_bytes()), want, "{line:?}");
+        }
     }
 
     #[test]
@@ -1342,6 +1362,94 @@ mod adversary_128_r3 {
         assert_eq!(
             Git::with_exe(&exe, &wt).guard_lazy_fetch(),
             Err(GitError::PartialClone)
+        );
+    }
+}
+
+#[cfg(test)]
+mod adversary_128_r4 {
+    //! Adversarial tests (#128 round 4) of the old-git guard's key match. `git var -l` prints
+    //! `remote.<name>.promisor=<value>`, and a remote's name may contain `=`: splitting the line
+    //! at its FIRST `=` cuts the key inside the name, so `remote.a=b.promisor` reads as
+    //! `remote.a` and the promisor is missed, while an old git lazy-fetches from that remote.
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn real(dir: &Path, args: &[&str]) -> Vec<u8> {
+        let out = Command::new(Git::locate().exe)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        out.stdout
+    }
+
+    #[test]
+    fn a_promisor_remote_whose_name_holds_an_equals_sign_is_refused_by_an_old_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("old-git");
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = version ]; then echo 'git version 2.43.0'; exit 0; fi; done\nGIT_CONFIG_GLOBAL=/dev/null; export GIT_CONFIG_GLOBAL\nexec '{}' \"$@\"\n",
+            Git::locate().exe.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        real(&src, &["init", "-q"]);
+        std::fs::write(src.join("f"), b"zq-lazy-fetched-blob-r4\n").unwrap();
+        real(&src, &["add", "f"]);
+        real(
+            &src,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ],
+        );
+        real(&src, &["config", "uploadpack.allowFilter", "true"]);
+        real(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let blob = String::from_utf8(real(&src, &["rev-parse", "HEAD:f"])).unwrap();
+        let blob = blob.trim_end().to_owned();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        real(&repo, &["init", "-q"]);
+        let url = format!("file://{}", src.display());
+        real(&repo, &["config", "remote.a=b.url", &url]);
+        real(&repo, &["config", "remote.a=b.promisor", "true"]);
+
+        let guard = Git::with_exe(&exe, &repo).guard_lazy_fetch();
+        // Evidence: an old git (GIT_NO_LAZY_FETCH ignored) fetches the missing blob from "a=b".
+        let fetched = Command::new(&exe)
+            .arg("-C")
+            .arg(&repo)
+            .args(["cat-file", "-t", &blob])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(
+            fetched,
+            "precondition: the promisor remote a=b makes an old git fetch"
+        );
+        assert_eq!(
+            guard,
+            Err(GitError::PartialClone),
+            "guard passed while git lazy-fetches"
         );
     }
 }

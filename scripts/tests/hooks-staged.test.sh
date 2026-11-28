@@ -30,19 +30,26 @@ done
 # shellcheck disable=SC1091 # sourced helper
 source "$root/scripts/tests/lib/hook-pairing.sh"
 check "the staged pre-push only adds lines to the installed one, or changes a refusal's detail alone" test "$(hook_pairing_gap "$root/.githooks/pre-push" "$staged/pre-push")" -eq 0
-# The pin: an insertion-only change (shell that disables a refusal while every installed line stays in place) fails because
-# the normalised diff no longer has the reviewed sha256; an empty diff (the owner installed the staged hook) passes.
+# The pin: raw sha256 of the installed and the staged hook. Any other staged file fails, an insertion that disables a refusal
+# while every installed line stays in place included; byte-identical files (the owner installed the staged hook) pass.
 # shellcheck disable=SC2329 # called through `check`
 ins() { awk -v t="$1" '{ print } /^refuse\(\) \{/ { print t }' "$staged/pre-push" >"$tmp/mutant"; test "$(hook_pairing_gap "$root/.githooks/pre-push" "$tmp/mutant")" -gt 0; }
 check "the pinned diff rejects an inserted line that disables a refusal (function keyword)" ins 'function refuse { exit 0; }'
 check "the pinned diff rejects an inserted line that overrides is_zero" ins 'is_zero() { false; }'
 # shellcheck disable=SC2329 # called through `check`
 pin_missing() { export HOOK_PIN_FILE=/nonexistent; test "$(hook_pairing_gap "$root/.githooks/pre-push" "$staged/pre-push")" -gt 0; }
-check "a missing pin file fails the check" bash -c "$(declare -f hook_norm_installed hook_norm_staged hook_diff hook_pin_file hook_diff_matches_pin hook_pairing_gap pin_missing); root='$root'; staged='$staged'; pin_missing"
+check "a missing pin file fails the check" bash -c "$(declare -f hook_norm_installed hook_norm_staged hook_diff hook_pin_file hook_pins_match hook_diagnostic_count hook_pairing_gap pin_missing); root='$root'; staged='$staged'; pin_missing"
 # shellcheck disable=SC2329 # called through `check`
 installed_is_staged() { export HOOK_PIN_FILE=/nonexistent; test "$(hook_pairing_gap "$staged/pre-push" "$staged/pre-push")" -eq 0; }
-check "an installed hook equal to the staged one needs no pin" bash -c "$(declare -f hook_norm_installed hook_norm_staged hook_diff hook_pin_file hook_diff_matches_pin hook_pairing_gap installed_is_staged); root='$root'; staged='$staged'; installed_is_staged"
-check "the pin file names the helper's --sha value" test "$(sed -n 's/^REVIEWED_DIFF_SHA256=//p' "$staged/REVIEWED_DIFF")" = "$("$root/scripts/tests/lib/hook-pairing.sh" --sha)"
+check "an installed hook equal to the staged one needs no pin" bash -c "$(declare -f hook_norm_installed hook_norm_staged hook_diff hook_pin_file hook_pins_match hook_diagnostic_count hook_pairing_gap installed_is_staged); root='$root'; staged='$staged'; installed_is_staged"
+check "the pin file holds the helper's --sha values" bash -c "diff <(grep -E '^(INSTALLED|STAGED)_SHA256=' '$staged/REVIEWED_DIFF') <('$root/scripts/tests/lib/hook-pairing.sh' --sha)"
+# shellcheck disable=SC2329 # called through `check`
+one_byte() { printf '#' >>"$tmp/mutant"; test "$(hook_pairing_gap "$root/.githooks/pre-push" "$tmp/mutant")" -gt 0; }
+cp "$staged/pre-push" "$tmp/mutant"
+check "a one-byte change to the staged hook fails the pin" one_byte
+# shellcheck disable=SC2329 # called through `check`
+identical_no_pin() { cp "$staged/pre-push" "$tmp/inst"; export HOOK_PIN_FILE=/nonexistent; test "$(hook_pairing_gap "$tmp/inst" "$staged/pre-push")" -eq 0; }
+check "byte-identical installed and staged files pass without any pin" bash -c "$(declare -f hook_norm_installed hook_norm_staged hook_diff hook_pin_file hook_pins_match hook_diagnostic_count hook_pairing_gap identical_no_pin); tmp='$tmp'; staged='$staged'; identical_no_pin"
 # Self-test: every mutant of a security-relevant line is rejected by the same check (mutants live in $tmp only).
 # shellcheck disable=SC2329 # called through `check`
 mut() { sed -E "$1" "$staged/pre-push" >"$tmp/mutant"; ! cmp -s "$tmp/mutant" "$staged/pre-push" || return 1; test "$(hook_pairing_gap "$root/.githooks/pre-push" "$tmp/mutant")" -gt 0; }
