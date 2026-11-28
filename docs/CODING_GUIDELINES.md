@@ -136,16 +136,19 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   To show file B differs from trusted file A only by reviewed changes, pin
   sha256(A) and sha256(B), or require B == A. Never by a normaliser, a diff
   filter or an allow-list of added text. Changing a pin needs a review of the
-  full `diff -u`. The reviewed set is listed independently of the pin file:
-  every file under the enforcement directories (e.g. `scripts/hooks-staged/`
-  and `.githooks/`, minus documented exclusions such as the README and the pin
-  file itself). A file there without a pin fails. The enforcement set is: the
-  pinned files, the pin file, and the code that checks them (e.g.
-  `scripts/tests/lib/hook-pairing.sh` and
-  `scripts/tests/hooks-staged.test.sh`). A change to ANY of these is a
-  privilege change and gets a full `diff -u` review. A design ruling on an enforcement check is checked
-  against this rule before it goes into a brief. Example: #128 r1-r5
-  (`defect-patterns` P12).
+  full `diff -u`. Every file under `scripts/hooks-staged/` (minus its README
+  and the pin file; the exclusion list lives in the checking code) is
+  byte-identical to its `.githooks/` counterpart or has both sha256 values
+  pinned. A staged file with neither fails, and so does one with no installed
+  counterpart. The installed files in `.githooks/` are the trusted side: they
+  need no pin, but a change to them is a privilege change. The staged
+  pre-commit does not meet this yet (#268 open). The enforcement set is: the
+  pinned files, the pin file, and the code that checks them, e.g.
+  `scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh`
+  and the `scripts/gate` line that runs the tooling tests. A change to ANY of
+  these is a privilege change and gets a full `diff -u` review. A design
+  ruling on an enforcement check is checked against this rule before it goes
+  into a brief. Example: #128 r1-r5 (`defect-patterns` P12).
 
 ## 5. Testing (`TEST`)
 
@@ -164,14 +167,16 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   kinds: (a) a hang guard, a thread plus `recv_timeout`, generous (for example
   30 s), catching only a hang so the test fails instead of hanging the gate;
   (b) a cost bound that sits below the smallest plausible regression (state it
-  and measure the mutant) AND above a run under heavy load (measure at about
-  2x nproc parallel load); (c) an equal-work ratio test, when no absolute bound
+  and measure the mutant) AND above a run under heavy load (at least 4x nproc
+  parallel load); (c) an equal-work ratio test, when no absolute bound
   satisfies (b) (equal work per sample, at sizes where the quadratic mutant
   fails within seconds). A bound raised until it passes lets a partial
-  regression through. Do not create heavy load on a shared host (for example
-  one running a live test); measure there at normal load and state the margin,
-  or measure elsewhere. A real clock never orders events or picks a branch.
-  Example: #252 r1-r3.
+  regression through. A kind (b) bound must be measured under heavy load (at
+  least 4x nproc; #252 broke at 2.75x and #260 r2 at 3.25-4x). An absolute
+  bound not measured that way does not qualify as (b). On a shared host (for
+  example one running a live test), do not create that load: use (a) or (c),
+  or measure (b) on another host. A real clock never orders events or picks a
+  branch. Example: #252 r1-r3.
 - **TEST-6 Test the edges**: empty, one, max, max+1, unicode, invalid UTF-8,
   negative/zero, duplicate, concurrent.
 - **TEST-7 Doc examples compile and run** (`cargo test` runs doc-tests); they
@@ -185,10 +190,10 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   Mutation-check every new branch, loop or guard before DONE. Apply EACH
   mutant that fits: the pre-fix behaviour; one fewer iteration, retry or
   confirmation; the condition forced false and forced true; a removed `?`,
-  match arm or early return. Name the test that kills each one. A mutant
-  nobody kills is a finding.
-  Example: #260 r1, where the one-confirmation mutant is the one that matters
-  (#260 r3 too).
+  match arm or early return. Name the test that kills each one in the PR or
+  report. A mutant nobody kills is a finding. This covers changed conditions
+  on existing guards as well as new ones. Example: #260 r1, where the
+  one-confirmation mutant is the one that matters (#260 r3 too).
 - **TEST-9 Enumerate the whole surface before fixing.** For an invariant over an
   open-ended input space (every path a push publishes, every spelling a scanner
   must find, every input form of a parse type), write the full enumeration and a
@@ -262,4 +267,6 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
 7. Are tests deterministic, behaviour-named, and covering edges?
 8. Any new dependency — justified and `cargo deny` clean?
 9. Is anything here speculative, dead, or duplicated?
-10. Is every cross-cutting policy at one choke point, by a pass-list or exact match (SEC-10), is a reviewed enforcement file pinned by exact bytes (SEC-11), and is every open-ended invariant backed by an enumerated table test (TEST-9)?
+10. Is every cross-cutting policy at one choke point, by a pass-list or exact match (SEC-10), is a
+    reviewed enforcement file pinned by exact bytes (SEC-11), and is every open-ended invariant
+    backed by an enumerated table test (TEST-9)?

@@ -30,7 +30,7 @@ The binding source is `docs/CODING_GUIDELINES.md` — read the relevant section 
 - Prove identity read-only before any write-capable open, for every entry point and sidecar (P3).
 - No `str` slicing after a byte-length check; use `.get()` (P4). Use a monotonic clock for timeouts (P5).
 - No `unwrap_or(false)` on I/O; one test per error variant (P6). Every test can fail (TEST-8, P7).
-- A reviewed enforcement file is pinned by exact sha256, every file in the set, pin files included (SEC-11, P12). An error names the observed cause; mixed evidence gets its own variant (ERR-6).
+- Every staged enforcement file is pinned or byte-identical (SEC-11); the pin file and the checking code are reviewed as privilege changes. An error names the observed cause; mixed evidence gets its own variant (ERR-6).
 - Open foreign paths with `O_NOFOLLOW | O_NONBLOCK` (P3). Enforce a policy at its one choke point, by a pass-list of known-good forms (exact match where only bad values are known), and test it over every entry point (P10).
 
 **Workflow**
