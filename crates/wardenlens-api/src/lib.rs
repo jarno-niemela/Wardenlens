@@ -34,6 +34,14 @@
 //! Neither limit covers a streamed response body: the recordings download has its own idle
 //! timeout and download cap (see the `recordings` module). The connection cap and header
 //! read timeout belong to the server, not to this router.
+//!
+//! # `OpenAPI` snapshot
+//!
+//! `docs/openapi.json` is a committed snapshot of the served document (pretty-printed, sorted
+//! keys, trailing newline). `tests/openapi_snapshot.rs` compares it byte for byte and fails with
+//! the first differing line. After an intended API change, rewrite it with
+//! `WARDENLENS_BLESS=1 cargo test -p wardenlens-api --test openapi_snapshot` (only the exact
+//! value `1` blesses) and commit the result.
 
 mod auth;
 mod cameras;

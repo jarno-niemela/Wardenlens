@@ -1,0 +1,896 @@
+{
+  "components": {
+    "schemas": {
+      "ArchiveDto": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/TierDto"
+          },
+          {
+            "properties": {
+              "state": {
+                "$ref": "#/components/schemas/ArchiveStateDto",
+                "description": "`available`, `full` (`archive_full`) or `unavailable` (`archive_unavailable`)."
+              },
+              "unavailable_cause": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/UnavailableCauseDto",
+                    "description": "Present exactly when `state` is `unavailable`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "The archive tier and its state."
+      },
+      "ArchiveStateDto": {
+        "description": "State of the archive.",
+        "enum": [
+          "available",
+          "full",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "CameraDto": {
+        "description": "One camera. Carries no credential of any kind. `Debug` hides the host, name and paths.",
+        "properties": {
+          "allow_basic_auth": {
+            "description": "Whether a Basic-only authentication challenge from the camera is answered (the login then\ncrosses the network in base64, which is cleartext). Off unless the operator opted in.",
+            "type": "boolean"
+          },
+          "connection": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionDto",
+                "description": "`null` when no connection is supervised for the camera yet."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "$ref": "#/components/schemas/ModelDto"
+          },
+          "streams": {
+            "$ref": "#/components/schemas/StreamsDto"
+          }
+        },
+        "required": [
+          "id",
+          "display_name",
+          "model",
+          "host",
+          "streams",
+          "allow_basic_auth"
+        ],
+        "type": "object"
+      },
+      "CameraList": {
+        "description": "Response of the list endpoint.",
+        "properties": {
+          "cameras": {
+            "items": {
+              "$ref": "#/components/schemas/CameraDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "cameras"
+        ],
+        "type": "object"
+      },
+      "ConnectionDto": {
+        "description": "Live connection state with the time it was entered.",
+        "properties": {
+          "attempts": {
+            "description": "Failures since the connection was last stable; zero while it streams stably.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FailureKindDto",
+                "description": "Kind of the most recent failure; present only while `state` is `degraded`. Never\nremote error text."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LastFailureDto",
+                "description": "The most recent failed connection attempt, kept after the camera recovers; absent until\none fails."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "since": {
+            "description": "When the camera entered `state`, in UTC Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ConnectionStateDto"
+          }
+        },
+        "required": [
+          "state",
+          "since",
+          "attempts"
+        ],
+        "type": "object"
+      },
+      "ConnectionStateDto": {
+        "description": "Connection state of a camera.",
+        "enum": [
+          "streaming",
+          "connecting",
+          "backoff",
+          "degraded"
+        ],
+        "type": "string"
+      },
+      "ErrorBody": {
+        "description": "Body of every error response.",
+        "properties": {
+          "error": {
+            "description": "Machine-readable error code.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "FailureKindDto": {
+        "description": "Why the last connection attempt failed.",
+        "enum": [
+          "timeout",
+          "refused",
+          "auth",
+          "protocol",
+          "other"
+        ],
+        "type": "string"
+      },
+      "Health": {
+        "description": "Response body of the health endpoint.",
+        "properties": {
+          "status": {
+            "description": "Always `ok` when the service answers.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "LastFailureDto": {
+        "description": "Kind and time of a failed connection attempt. Never remote error text.",
+        "properties": {
+          "at": {
+            "description": "When the failure was handled, in UTC Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FailureKindDto"
+          }
+        },
+        "required": [
+          "kind",
+          "at"
+        ],
+        "type": "object"
+      },
+      "ModelDto": {
+        "description": "Catalogue model of a camera.",
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "vendor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vendor",
+          "model"
+        ],
+        "type": "object"
+      },
+      "SegmentDto": {
+        "description": "One recorded segment.",
+        "properties": {
+          "bytes": {
+            "description": "File size in bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "camera": {
+            "description": "The camera that recorded the segment.",
+            "type": "string"
+          },
+          "duration": {
+            "description": "Media duration in milliseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ended_at": {
+            "description": "End (`started_at + duration`), in UTC Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "description": "The segment id; the file is at `/api/v1/recordings/{id}/file`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_at": {
+            "description": "Start, in UTC Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "tier": {
+            "$ref": "#/components/schemas/TierDto",
+            "description": "The volume the segment was on when listed; it can move later."
+          }
+        },
+        "required": [
+          "id",
+          "camera",
+          "started_at",
+          "ended_at",
+          "duration",
+          "bytes",
+          "tier"
+        ],
+        "type": "object"
+      },
+      "SegmentList": {
+        "description": "One page of segments.",
+        "properties": {
+          "next_cursor": {
+            "description": "Pass it back as `cursor` for the next page; `null` on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "segments": {
+            "description": "Ordered by start time, then id.",
+            "items": {
+              "$ref": "#/components/schemas/SegmentDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "segments"
+        ],
+        "type": "object"
+      },
+      "StorageDto": {
+        "description": "Storage status.",
+        "properties": {
+          "archive": {
+            "$ref": "#/components/schemas/ArchiveDto"
+          },
+          "floor_breaches_total": {
+            "description": "Ticks since start, per volume, that found it under its floor.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hot": {
+            "$ref": "#/components/schemas/TierDto"
+          },
+          "last_error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TickErrorDto",
+                "description": "Kind of the latest tick's failure; `null` when it succeeded. Never error text."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_tick": {
+            "description": "When the latest tick ran, in UTC Unix milliseconds; `null` before the first tick.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "quarantined_total": {
+            "description": "Event counter: files moved into a quarantine since start, whatever the reason.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unverified_total": {
+            "description": "Event counter: times, since start, a segment was left alone because nothing could be\nconcluded about it (the same segment can count again on a later tick).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hot",
+          "archive",
+          "unverified_total",
+          "quarantined_total",
+          "floor_breaches_total"
+        ],
+        "type": "object"
+      },
+      "StreamsDto": {
+        "description": "RTSP paths, structurally redacted, whatever a parameter is called. In the query (after\nthe first `?`) every `name=value` is cut at the next `&` and the value replaced by `***`;\nin the path part, the rest of any `/` segment after an `=` is replaced by `***`. Names and\nplain segments are kept; the real path stays inside the server.",
+        "properties": {
+          "main": {
+            "type": "string"
+          },
+          "sub": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "main"
+        ],
+        "type": "object"
+      },
+      "TickErrorDto": {
+        "description": "Why the latest storage tick failed.",
+        "enum": [
+          "hot_volume",
+          "index",
+          "plan",
+          "other"
+        ],
+        "type": "string"
+      },
+      "TierDto": {
+        "description": "One tier. The space fields, except `min_free_percent`, are `null` when the volume could not be measured.",
+        "properties": {
+          "below_floor": {
+            "description": "Free space is under the floor.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "free_bytes": {
+            "description": "Space available to the service: `f_bavail * f_frsize`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "free_percent": {
+            "description": "`free_bytes * 100 / total_bytes`, rounded down.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_free_percent": {
+            "description": "The configured floor, in percent; present whenever a tick has run, even while the volume\nis not measured.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "newest_segment": {
+            "description": "End time of the newest segment, in UTC Unix milliseconds; `null` for an empty tier.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "oldest_segment": {
+            "description": "End time of the oldest segment, in UTC Unix milliseconds; `null` for an empty tier.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "segments": {
+            "description": "Segment rows on this tier.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_bytes": {
+            "description": "Capacity as the floor arithmetic sees it: `(f_blocks - f_bfree + f_bavail) * f_frsize`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "segments"
+        ],
+        "type": "object"
+      },
+      "UnavailableCauseDto": {
+        "description": "Class of the cause of an unavailable archive. Never a path.",
+        "enum": [
+          "missing",
+          "same_filesystem",
+          "read_only",
+          "no_marker",
+          "move_failures",
+          "unusable",
+          "probe_failed",
+          "other"
+        ],
+        "type": "string"
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Read-only API of the Wardenlens NVR.",
+    "license": {
+      "name": ""
+    },
+    "title": "Wardenlens API",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/cameras": {
+      "get": {
+        "operationId": "list_cameras",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CameraList"
+                }
+              }
+            },
+            "description": "All cameras"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The camera directory is unavailable"
+          }
+        },
+        "summary": "Lists every camera with its live connection state."
+      }
+    },
+    "/api/v1/cameras/{id}": {
+      "get": {
+        "operationId": "get_camera",
+        "parameters": [
+          {
+            "description": "Camera id: a lowercase slug of at most 32 characters",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CameraDto"
+                }
+              }
+            },
+            "description": "The camera"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The id is not a valid camera id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such camera"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The camera directory is unavailable"
+          }
+        },
+        "summary": "One camera with its live connection state."
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "Service is up"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "summary": "Liveness probe. Unauthenticated; carries no version, build or camera data."
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "openapi_json",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3 document"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          }
+        },
+        "summary": "The `OpenAPI` document of this API. Requires a bearer token."
+      }
+    },
+    "/api/v1/recordings": {
+      "get": {
+        "operationId": "list_recordings",
+        "parameters": [
+          {
+            "description": "Camera id.",
+            "in": "query",
+            "name": "camera",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "RFC 3339 start of the range (inclusive); encode `+` as `%2B`.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "RFC 3339 end of the range (exclusive); not before `from`.",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page size, 1 to 1000, default 100; anything else is 400.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque cursor from a previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SegmentList"
+                }
+              }
+            },
+            "description": "A page of segments"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A malformed parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The listing failed"
+          }
+        },
+        "summary": "Lists recorded segments of a camera, optionally within a time range."
+      }
+    },
+    "/api/v1/recordings/{id}/file": {
+      "get": {
+        "operationId": "download_segment",
+        "parameters": [
+          {
+            "description": "Segment id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "items": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The whole segment"
+          },
+          "206": {
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "items": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "One byte range"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A malformed id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such segment"
+          },
+          "416": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The range selects no byte"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The segment could not be read"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The archive is unavailable, or too many downloads are running"
+          }
+        },
+        "summary": "Streams a recorded segment (`video/mp4`), whole or as one byte range."
+      }
+    },
+    "/api/v1/storage": {
+      "get": {
+        "operationId": "get_storage",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageDto"
+                }
+              }
+            },
+            "description": "Storage status"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The storage status is unavailable"
+          }
+        },
+        "summary": "Per-tier usage against the floor, segment counts and the latest storage tick."
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ]
+}
