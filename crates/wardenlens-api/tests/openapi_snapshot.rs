@@ -463,3 +463,110 @@ mod adversary {
         assert!(!bless_requested(Some(OsStr::from_bytes(b"1\xff"))));
     }
 }
+
+// Adversary tests (#280 r2).
+mod adversary_r2 {
+    use super::*;
+
+    /// The window is bounded on the right too: a difference at the start of a very long line
+    /// must not print the rest of the line.
+    #[test]
+    fn hint_is_bounded_when_the_line_continues_past_the_window() {
+        let tail = "b".repeat(10_000);
+        let h = diff_hint(&format!("X{tail}\n"), &format!("Y{tail}\n")).unwrap();
+        assert!(h.contains("column 1"), "{h}");
+        assert!(h.len() < 1_000, "{}", h.len());
+    }
+
+    /// Replacing by rename gives the path a new inode; an in-place rewrite would be torn for a
+    /// concurrent reader. A hard link to the old file keeps the old bytes only after a rename.
+    #[test]
+    fn write_atomic_replaces_by_rename_not_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("openapi.json");
+        std::fs::write(&p, "old\n").unwrap();
+        let link = d.path().join("old-link");
+        std::fs::hard_link(&p, &link).unwrap();
+        write_atomic(&p, "new\n");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\n");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "old\n");
+    }
+
+    const CHILD_DIR: &str = "WARDENLENS_ADV280_CHILD_DIR";
+
+    /// Runs only when re-executed by `write_atomic_temp_is_created_beside_the_target`.
+    #[test]
+    fn write_atomic_child() {
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            write_atomic(&Path::new(&dir).join("openapi.json"), "child\n");
+        }
+    }
+
+    /// The temp file must live in the target's directory, not in `TMPDIR`: docs/ and /tmp are
+    /// often different filesystems, where a rename fails with EXDEV. Re-executes this binary with
+    /// an unusable `TMPDIR`, so only a same-directory temp file can succeed.
+    #[test]
+    fn write_atomic_temp_is_created_beside_the_target() {
+        let d = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "adversary_r2::write_atomic_child",
+                "--test-threads=1",
+            ])
+            .env(CHILD_DIR, d.path())
+            .env("TMPDIR", d.path().join("no-such-dir"))
+            .env_remove("WARDENLENS_BLESS")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("openapi.json")).unwrap(),
+            "child\n"
+        );
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    /// A BOM or other invisible prefix in the committed file is shown escaped, not as an
+    /// identical-looking line.
+    #[test]
+    fn hint_escapes_an_invisible_difference() {
+        let h = diff_hint("\u{feff}{}\n", "{}\n").unwrap();
+        let committed = h.lines().find(|l| l.contains("committed:")).unwrap();
+        assert!(committed.contains("\\u{feff}"), "{h}");
+    }
+
+    /// A committed file that is not UTF-8 is a failure with a message, not a panic.
+    #[test]
+    fn check_reports_a_non_utf8_snapshot() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("openapi.json");
+        std::fs::write(&p, b"{\xff}\n").unwrap();
+        let err = check(&p, "{}\n", false).unwrap_err();
+        assert!(err.contains("WARDENLENS_BLESS=1"), "{err}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"{\xff}\n");
+    }
+
+    /// Only the line count differs: the hint names the first extra line, and past the shorter
+    /// side's end it says so.
+    #[test]
+    fn hint_names_the_first_extra_line() {
+        let h = diff_hint("a\nb\n", "a\nb\nc\n").unwrap();
+        assert!(h.contains("line 3") && h.contains("served:    c"), "{h}");
+        let h = diff_hint("a\nb", "a\nb\nc").unwrap();
+        assert!(h.contains("line 3") && h.contains("<end of file>"), "{h}");
+    }
+
+    /// The committed spec is already in canonical form and has no CR.
+    #[test]
+    fn committed_spec_is_canonical_and_lf_only() {
+        let s = std::fs::read_to_string(snapshot_path()).unwrap();
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(render(&v), s);
+        assert!(!s.contains('\r'));
+    }
+}
