@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-23
 - Ticket: #41 (epic #16)
+- Referred to by ADR 0008 (#274): clips and recaps copy the whole fragments of section 3's segment layout, rebasing `mfhd` and `tfdt` only; the layout must stay readable by that cutter.
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002); no
 addresses or names appear here. Crate facts were observed on 2026-11-23 with `cargo info <crate>`, the crates.io API
