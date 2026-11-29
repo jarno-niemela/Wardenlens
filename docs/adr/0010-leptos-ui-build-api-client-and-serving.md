@@ -40,6 +40,10 @@ files are opened only through `wardenlens-fsutil` `RootDir` (ADR 0005 section 3)
    on anything that leaves localhost." Any non-loopback listener is TLS (in-process rustls, owned by ADR 0009); plain
    HTTP is allowed on loopback only. Effect here: off localhost the UI and API are served over `https` and `wss`, HTTP/2
    is available there, and everything in this ADR that mentions a "LAN" transport means TLS (sections 5 and 8).
+   The requirement covers the HTTP listener only (API, UI, HTTP live, WebSocket upgrades); other protocols are
+   unaffected. WebRTC stays in scope as a planned live transport (spike #341): WebRTC media does not use `connect-src`,
+   and the CSP of section 5 is written for the HTTP and WebSocket transports, so #341 will amend the CSP if it needs
+   a directive (for example for signalling) that the set in section 5 does not cover.
 
 ### Owner approval (2026-11-29)
 
