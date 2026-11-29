@@ -218,7 +218,7 @@ fn keyframes_mode_clamps_the_interval_to_half_to_five_seconds() {
     let k = avcc(0x65, 10);
     let mut dts = 0;
     let mut durs = Vec::new();
-    for gap in [0, 10_000, 45_000, 450_000, 450_001, 2_000_000] {
+    for gap in [0, 10_000, 45_000, 450_000, 450_001, 900_000] {
         dts += gap;
         durs.extend(
             fragments(w.push(&frame(&k, true, dts)).unwrap())
@@ -323,27 +323,138 @@ fn sps_change_on_a_keyframe_switches_at_once_and_unchanged_params_do_not() {
 }
 
 #[test]
-fn params_changed_back_before_the_keyframe_make_no_new_init() {
+fn params_flap_back_before_the_keyframe_still_announces_a_new_epoch_with_init() {
+    for mode in [LiveMode::All, LiveMode::Keyframes] {
+        let mut w = LiveWriter::new(&params(), mode).unwrap();
+        let d = avcc(0x41, 12);
+        let (p1, p2) = (params(), params2());
+        run(&mut w, 2, 2);
+        w.push(&LiveFrame {
+            data: &d,
+            is_sync: false,
+            dts: 2 * T,
+            params: Some(&p2),
+        })
+        .unwrap();
+        w.push(&LiveFrame {
+            data: &d,
+            is_sync: false,
+            dts: 3 * T,
+            params: Some(&p1),
+        })
+        .unwrap();
+        let k = avcc(0x65, 12);
+        let out = w.push(&frame(&k, true, 4 * T)).unwrap();
+        let init_at = out
+            .iter()
+            .position(|o| matches!(o, LiveOutput::Init(_)))
+            .unwrap_or_else(|| panic!("{mode:?}: no Init for the restarted epoch"));
+        assert_eq!(init_at, 0);
+        let LiveOutput::Init(i) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(i.bytes(), w.init().bytes());
+        let next = fragments(w.push(&frame(&d, false, 5 * T)).unwrap());
+        let key_frag = if mode == LiveMode::All {
+            &next
+        } else {
+            &fragments(out)
+        };
+        assert_eq!((key_frag[0].sequence, key_frag[0].tfdt), (1, 0));
+    }
+}
+
+#[test]
+fn every_epoch_after_the_first_gets_an_init_even_with_unchanged_params() {
+    for mode in [LiveMode::All, LiveMode::Keyframes] {
+        let mut w = LiveWriter::new(&params(), mode).unwrap();
+        let k = avcc(0x65, 10);
+        let out = w.push(&frame(&k, true, 0)).unwrap();
+        assert!(
+            !out.iter().any(|o| matches!(o, LiveOutput::Init(_))),
+            "first epoch"
+        );
+        w.end_epoch().unwrap();
+        let out = w.push(&frame(&k, true, 10 * T)).unwrap();
+        assert!(matches!(out[0], LiveOutput::Init(_)), "{mode:?}");
+    }
+}
+
+#[test]
+fn init_is_the_pending_epochs_segment_while_a_change_waits_for_a_keyframe() {
     let mut w = LiveWriter::new(&params(), LiveMode::All).unwrap();
-    let d = avcc(0x41, 12);
-    let (p1, p2) = (params(), params2());
-    run(&mut w, 2, 2);
+    let before = w.init().bytes().to_vec();
+    let (k, d) = (avcc(0x65, 10), avcc(0x41, 10));
+    w.push(&frame(&k, true, 0)).unwrap();
+    let p2 = params2();
     w.push(&LiveFrame {
         data: &d,
         is_sync: false,
-        dts: 2 * T,
+        dts: T,
         params: Some(&p2),
     })
     .unwrap();
+    assert_ne!(w.init().bytes(), before);
+    assert_eq!(
+        w.init().bytes(),
+        wardenlens_mp4::init_segment(&p2).unwrap().bytes()
+    );
+}
+
+#[test]
+fn steps_above_the_media_clock_bound_are_refused_in_both_modes_without_state_change() {
+    let max = wardenlens_core::recording::MAX_STEP_TICKS;
+    assert_eq!(max, 900_000);
+    for mode in [LiveMode::All, LiveMode::Keyframes] {
+        let mut w = LiveWriter::new(&params(), mode).unwrap();
+        let k = avcc(0x65, 10);
+        w.push(&frame(&k, true, 0)).unwrap();
+        let e = w.push(&frame(&k, true, max + 1)).unwrap_err();
+        assert!(
+            matches!(e, Mp4Error::StepTooLarge { ticks, max: m } if ticks == max + 1 && m == max)
+        );
+        let e = w
+            .push(&frame(&avcc(0x41, 10), false, u64::MAX))
+            .unwrap_err();
+        assert!(matches!(e, Mp4Error::StepTooLarge { .. }));
+        // exactly the bound is accepted, and the refused frames left no trace
+        let f = fragments(w.push(&frame(&k, true, max)).unwrap());
+        assert_eq!(f[0].sequence, if mode == LiveMode::All { 1 } else { 2 });
+        if mode == LiveMode::All {
+            assert_eq!(f[0].duration, 900_000);
+        }
+        // recovery: end_epoch, then the next keyframe at any time base starts anew
+        w.end_epoch().unwrap();
+        let out = w.push(&frame(&k, true, 1 << 40)).unwrap();
+        assert!(matches!(out[0], LiveOutput::Init(_)));
+    }
+}
+
+#[test]
+fn a_new_epoch_forgets_the_previous_epochs_last_duration() {
+    let k = avcc(0x65, 10);
+    // after end_epoch
+    let mut w = LiveWriter::new(&params(), LiveMode::All).unwrap();
+    w.push(&frame(&k, true, 0)).unwrap();
+    w.push(&frame(&k, true, 1000)).unwrap(); // emits duration 1000
+    w.end_epoch().unwrap();
+    w.push(&frame(&k, true, 5000)).unwrap();
+    let f = w.end_epoch().unwrap().unwrap();
+    assert_eq!((f.sequence, f.tfdt, f.duration), (1, 0, 3600));
+    // after a parameter change
+    let mut w = LiveWriter::new(&params(), LiveMode::All).unwrap();
+    w.push(&frame(&k, true, 0)).unwrap();
+    w.push(&frame(&k, true, 1000)).unwrap();
+    let p2 = params2();
     w.push(&LiveFrame {
-        data: &d,
-        is_sync: false,
-        dts: 3 * T,
-        params: Some(&p1),
+        data: &k,
+        is_sync: true,
+        dts: 2000,
+        params: Some(&p2),
     })
     .unwrap();
-    let k = avcc(0x65, 12);
-    assert_eq!(w.push(&frame(&k, true, 4 * T)).unwrap(), Vec::new());
+    let f = w.end_epoch().unwrap().unwrap();
+    assert_eq!((f.sequence, f.tfdt, f.duration), (1, 0, 3600));
 }
 
 #[test]
@@ -405,21 +516,6 @@ fn non_key_frames_in_keyframes_mode_still_have_to_increase() {
         w.push(&frame(&p, false, T)),
         Err(Mp4Error::TimeNotIncreasing { .. })
     ));
-}
-
-#[test]
-fn interval_over_32_bits_is_rejected_without_state_change() {
-    let mut w = LiveWriter::new(&params(), LiveMode::All).unwrap();
-    let k = avcc(0x65, 10);
-    w.push(&frame(&k, true, 0)).unwrap();
-    let far = u64::from(u32::MAX) + 1;
-    let e = w.push(&frame(&k, true, far)).unwrap_err();
-    assert!(matches!(e, Mp4Error::IntervalTooLarge { ticks } if ticks == far));
-    let out = fragments(w.push(&frame(&k, true, T)).unwrap());
-    assert_eq!((out[0].sequence, out[0].duration), (1, 3600));
-    // The largest representable interval is accepted.
-    let out = fragments(w.push(&frame(&k, true, T + u64::from(u32::MAX))).unwrap());
-    assert_eq!(out[0].duration, u32::MAX);
 }
 
 #[test]
@@ -520,4 +616,141 @@ fn epochs_starting_at_a_large_dts_count_tfdt_from_their_first_frame() {
     w.push(&frame(&k, true, base)).unwrap();
     let f = fragments(w.push(&frame(&k, true, base + 90_000)).unwrap());
     assert_eq!((f[0].tfdt, f[0].duration), (90_000, 90_000));
+}
+
+mod model {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// (key, step in ticks, params choice 0 none / 1 p1 / 2 p2, `end_epoch` before this frame)
+    fn stream() -> impl Strategy<Value = Vec<(bool, u64, u8, bool)>> {
+        prop::collection::vec(
+            (
+                prop::bool::weighted(0.25),
+                1u64..=900_000,
+                0u8..3,
+                prop::bool::weighted(0.05),
+            ),
+            1..80,
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
+
+        #[test]
+        fn per_epoch_invariants_hold_in_both_modes(
+            frames in stream(),
+            base in 0u64..1_000_000_000,
+        ) {
+            let (p1, p2) = (params(), params2());
+            for mode in [LiveMode::All, LiveMode::Keyframes] {
+                let mut w = LiveWriter::new(&p1, mode).unwrap();
+                let mut out: Vec<LiveOutput> = Vec::new();
+                let mut dts = base;
+                // Model: running epoch, current and pending params (1 or 2), epochs begun.
+                let (mut running, mut cur, mut pending, mut epochs) = (false, 1u8, None::<u8>, 0usize);
+                for (key, step, pc, end) in &frames {
+                    if *end {
+                        out.extend(w.end_epoch().unwrap().map(LiveOutput::Fragment));
+                        running = false;
+                    }
+                    dts += step;
+                    let d = avcc(if *key { 0x65 } else { 0x41 }, 9);
+                    let par = match pc { 1 => Some(&p1), 2 => Some(&p2), _ => None };
+                    out.extend(w.push(&LiveFrame { data: &d, is_sync: *key, dts, params: par }).unwrap());
+                    let changed = *pc != 0 && *pc != pending.unwrap_or(cur);
+                    if running && !changed {
+                        continue;
+                    }
+                    running = false;
+                    if changed {
+                        pending = Some(*pc);
+                    }
+                    if *key {
+                        cur = pending.take().unwrap_or(cur);
+                        running = true;
+                        epochs += 1;
+                    }
+                }
+                out.extend(w.end_epoch().unwrap().map(LiveOutput::Fragment));
+                check_epochs(&out, mode, epochs)?;
+            }
+        }
+    }
+
+    /// Per epoch: sequence 1..n dense, first fragment a keyframe at tfdt 0, `tfdt` contiguous
+    /// (All) or strictly increasing keyframes (Keyframes); an `Init` precedes every epoch after
+    /// the first and appears nowhere else.
+    fn check_epochs(
+        out: &[LiveOutput],
+        mode: LiveMode,
+        epochs: usize,
+    ) -> Result<(), TestCaseError> {
+        let mut prev: Option<&LiveFragment> = None;
+        let (mut inits, mut firsts, mut init_since_first) = (0usize, 0usize, false);
+        for o in out {
+            match o {
+                LiveOutput::Init(_) => {
+                    inits += 1;
+                    init_since_first = true;
+                    prev = None;
+                }
+                LiveOutput::Fragment(f) => {
+                    prop_assert!(f.duration > 0);
+                    if f.sequence == 1 {
+                        firsts += 1;
+                        prop_assert_eq!(f.tfdt, 0);
+                        prop_assert!(f.is_sync, "an epoch starts at a keyframe");
+                        prop_assert!(
+                            firsts == 1 || init_since_first,
+                            "epoch {} has no Init",
+                            firsts
+                        );
+                        init_since_first = false;
+                    } else {
+                        let p =
+                            prev.ok_or_else(|| TestCaseError::fail("fragment outside an epoch"))?;
+                        prop_assert_eq!(f.sequence, p.sequence + 1);
+                        match mode {
+                            LiveMode::All => {
+                                prop_assert_eq!(f.tfdt, p.tfdt + u64::from(p.duration));
+                            }
+                            LiveMode::Keyframes => {
+                                prop_assert!(f.tfdt > p.tfdt);
+                                prop_assert!(f.is_sync);
+                            }
+                        }
+                    }
+                    prev = Some(f);
+                }
+            }
+        }
+        prop_assert_eq!(
+            firsts,
+            epochs,
+            "{:?}: every model epoch yields a first fragment",
+            mode
+        );
+        prop_assert_eq!(
+            inits,
+            epochs.saturating_sub(1),
+            "{:?}: one Init per later epoch",
+            mode
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn a_keyframe_interval_beyond_32_bits_still_clamps_to_five_seconds() {
+    let mut w = LiveWriter::new(&params(), LiveMode::Keyframes).unwrap();
+    let (k, p) = (avcc(0x65, 10), avcc(0x41, 10));
+    w.push(&frame(&k, true, 0)).unwrap();
+    // 4800 steps of the largest allowed size: 4.32e9 ticks, more than u32::MAX.
+    for i in 1..=4800u64 {
+        w.push(&frame(&p, false, i * 900_000)).unwrap();
+    }
+    let f = fragments(w.push(&frame(&k, true, 4801 * 900_000)).unwrap());
+    assert_eq!(f[0].duration, 450_000);
 }

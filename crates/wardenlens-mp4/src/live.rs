@@ -1,17 +1,21 @@
 //! Live fragment writer (ADR 0008 sections 2 and 3): one `moof` + `mdat` per access unit, or
 //! keyframes only for idle tiles. Pure bytes in, bytes out; built on [`Fragment`], no new box code.
 
+use wardenlens_core::recording::MAX_STEP_TICKS;
+
 use crate::error::Mp4Error;
 use crate::fragment::{Fragment, Sample, validate};
 use crate::init::{InitSegment, init_segment};
 use crate::params::H264Params;
 
 /// Duration given to the first keyframes-mode sample, before an interval is known (2 s).
-const KEY_DEFAULT_TICKS: u64 = 180_000;
+const KEY_DEFAULT_TICKS: u32 = 180_000;
 /// Shortest keyframes-mode sample duration (0.5 s).
-const KEY_MIN_TICKS: u64 = 45_000;
+const KEY_MIN_TICKS: u32 = 45_000;
 /// Longest keyframes-mode sample duration (5 s).
-const KEY_MAX_TICKS: u64 = 450_000;
+const KEY_MAX_TICKS: u32 = 450_000;
+const _: () = assert!(KEY_MIN_TICKS <= KEY_DEFAULT_TICKS && KEY_DEFAULT_TICKS <= KEY_MAX_TICKS);
+
 /// Duration repeated when an epoch ends having seen a single frame (25 fps).
 const FALLBACK_TICKS: u32 = 3_600;
 
@@ -81,8 +85,8 @@ pub struct LiveWriter {
     mode: LiveMode,
     params: H264Params,
     init: InitSegment,
-    pending: Option<H264Params>,
     started: bool,
+    ever_started: bool,
     epoch_base: u64,
     sequence: u32,
     held: Option<Held>,
@@ -101,8 +105,8 @@ impl LiveWriter {
             mode,
             init: init_segment(params)?,
             params: params.clone(),
-            pending: None,
             started: false,
+            ever_started: false,
             epoch_base: 0,
             sequence: 0,
             held: None,
@@ -112,7 +116,8 @@ impl LiveWriter {
         })
     }
 
-    /// The init segment of the current (or next, if none is running) epoch.
+    /// The init segment of the current epoch, or of the next one when none is running or a
+    /// parameter change is pending (a change seen but not yet at a keyframe).
     #[must_use]
     pub fn init(&self) -> &InitSegment {
         &self.init
@@ -126,85 +131,100 @@ impl LiveWriter {
 
     /// Offer one frame. On error nothing has changed and the frame is not consumed.
     ///
+    /// `frame.dts` must come from the core `MediaClock`, which keeps steps within
+    /// [`MAX_STEP_TICKS`] and strictly increasing. A frame that breaks that inside a running
+    /// epoch is refused; **the recovery after any time error (and after a sequence error) is
+    /// [`LiveWriter::end_epoch`]**, then the next keyframe starts a new epoch.
+    ///
+    /// Every epoch after the first (including one that restarts with unchanged parameters, or
+    /// after a flap back to the old ones) is announced by [`LiveOutput::Init`] before its first
+    /// fragment, so a consumer never sees `tfdt` or `sequence` go backwards within one init.
+    ///
     /// # Errors
     /// [`Mp4Error::EmptySample`], [`Mp4Error::SampleTooLarge`], [`Mp4Error::InvalidAvcc`] for a
-    /// bad frame; [`Mp4Error::TimeNotIncreasing`], [`Mp4Error::IntervalTooLarge`],
+    /// bad frame; [`Mp4Error::TimeNotIncreasing`], [`Mp4Error::StepTooLarge`],
     /// [`Mp4Error::SequenceExhausted`] or [`Mp4Error::BoxTooLarge`] otherwise.
+    ///
+    /// The frame data is copied when it is held (All mode); the caller's charged buffer is not
+    /// consumed, so a caller that charges memory must count that copy (at most `MAX_SAMPLE_LEN`).
     pub fn push(&mut self, frame: &LiveFrame<'_>) -> Result<Vec<LiveOutput>, Mp4Error> {
         validate(&[Sample {
             data: frame.data,
             duration: 0,
             is_sync: frame.is_sync,
         }])?;
-        let effective = self.pending.as_ref().unwrap_or(&self.params);
-        let changed = frame.params.filter(|p| *p != effective);
+        let changed = frame.params.filter(|p| **p != self.params);
         let mut out = Vec::new();
         if self.started && changed.is_none() {
-            if let Some(prev) = self.last_dts
-                && frame.dts <= prev
-            {
-                return Err(Mp4Error::TimeNotIncreasing {
-                    previous: prev,
-                    dts: frame.dts,
-                });
+            if let Some(prev) = self.last_dts {
+                if frame.dts <= prev {
+                    return Err(Mp4Error::TimeNotIncreasing {
+                        previous: prev,
+                        dts: frame.dts,
+                    });
+                }
+                let ticks = frame.dts.saturating_sub(prev);
+                if ticks > MAX_STEP_TICKS {
+                    return Err(Mp4Error::StepTooLarge {
+                        ticks,
+                        max: MAX_STEP_TICKS,
+                    });
+                }
             }
             let emit = self.continue_fragment(frame)?;
             self.commit(frame, emit, &mut out);
             return Ok(out);
         }
         // The epoch ends (parameter change) or has not started. Everything fallible comes first.
+        let changed_init = match changed {
+            Some(p) => Some((p.clone(), init_segment(p)?)),
+            None => None,
+        };
         let flush = if self.started {
             self.flush_fragment()?
         } else {
             None
         };
-        if !frame.is_sync {
-            // Dropped until a keyframe; a change is remembered for that keyframe.
-            let pending = changed.cloned();
-            if self.started {
-                self.reset_epoch();
-            }
-            if pending.is_some() {
-                self.pending = pending;
-            }
-            out.extend(flush.map(LiveOutput::Fragment));
-            return Ok(out);
-        }
-        let next = changed
-            .or(self.pending.as_ref())
-            .filter(|p| **p != self.params);
-        let new_init = match next {
-            Some(p) => Some((p.clone(), init_segment(p)?)),
-            None => None,
+        let emit = if frame.is_sync {
+            self.begin_fragment(frame)?
+        } else {
+            None
         };
-        let emit = self.begin_fragment(frame)?;
         if self.started {
             self.reset_epoch();
         }
         out.extend(flush.map(LiveOutput::Fragment));
-        if let Some((p, init)) = new_init {
+        if let Some((p, init)) = changed_init {
+            // Taken now, also for a non-keyframe, so that `init()` is the next epoch's segment.
             self.params = p;
-            self.init = init.clone();
-            out.push(LiveOutput::Init(init));
+            self.init = init;
         }
-        self.pending = None;
+        if !frame.is_sync {
+            // Dropped until a keyframe.
+            return Ok(out);
+        }
+        if self.ever_started {
+            out.push(LiveOutput::Init(self.init.clone()));
+        }
+        self.ever_started = true;
         self.started = true;
         self.epoch_base = frame.dts;
         self.commit(frame, emit, &mut out);
         Ok(out)
     }
 
-    /// End the running epoch (source stall, shutdown): flush the held frame with the last
-    /// duration. The next frame must be a keyframe to start a new epoch.
+    /// End the running epoch (source stall, shutdown, or recovery after a time or sequence
+    /// error): flush the held frame with the last duration. The next frame must be a keyframe
+    /// to start a new epoch. The epoch is reset even when the flush fails.
     ///
     /// # Errors
-    /// [`Mp4Error::SequenceExhausted`] or [`Mp4Error::BoxTooLarge`].
+    /// [`Mp4Error::SequenceExhausted`] or [`Mp4Error::BoxTooLarge`] from the flushed fragment.
     pub fn end_epoch(&mut self) -> Result<Option<LiveFragment>, Mp4Error> {
-        let f = self.flush_fragment()?;
+        let f = self.flush_fragment();
         if self.started {
             self.reset_epoch();
         }
-        Ok(f)
+        f
     }
 
     fn reset_epoch(&mut self) {
@@ -212,8 +232,7 @@ impl LiveWriter {
         self.sequence = 0;
         self.held = None;
         self.last_duration = None;
-        self.last_dts = None;
-        self.last_key_dts = None;
+        // `last_dts` and `last_key_dts` are overwritten by the first frame of the next epoch.
     }
 
     fn next_sequence(&self) -> Result<u32, Mp4Error> {
@@ -243,7 +262,7 @@ impl LiveWriter {
             LiveMode::Keyframes => Ok(Some(Self::build(
                 1,
                 0,
-                clamp_key(KEY_DEFAULT_TICKS)?,
+                KEY_DEFAULT_TICKS,
                 frame.data,
                 true,
             )?)),
@@ -255,8 +274,8 @@ impl LiveWriter {
             LiveMode::All => match &self.held {
                 Some(h) => {
                     let ticks = frame.dts.saturating_sub(h.dts);
-                    let dur =
-                        u32::try_from(ticks).map_err(|_| Mp4Error::IntervalTooLarge { ticks })?;
+                    // `push` has already bounded the step by `MAX_STEP_TICKS`, far below `u32::MAX`.
+                    let dur = u32::try_from(ticks).unwrap_or(u32::MAX);
                     Ok(Some(Self::build(
                         self.next_sequence()?,
                         h.dts.saturating_sub(self.epoch_base),
@@ -271,13 +290,13 @@ impl LiveWriter {
                 if !frame.is_sync {
                     return Ok(None);
                 }
-                let ticks = self
-                    .last_key_dts
-                    .map_or(KEY_DEFAULT_TICKS, |k| frame.dts.saturating_sub(k));
+                let ticks = self.last_key_dts.map_or(KEY_DEFAULT_TICKS, |k| {
+                    u32::try_from(frame.dts.saturating_sub(k)).unwrap_or(u32::MAX)
+                });
                 Ok(Some(Self::build(
                     self.next_sequence()?,
                     frame.dts.saturating_sub(self.epoch_base),
-                    clamp_key(ticks)?,
+                    ticks.clamp(KEY_MIN_TICKS, KEY_MAX_TICKS),
                     frame.data,
                     true,
                 )?))
@@ -343,10 +362,6 @@ impl LiveWriter {
     }
 }
 
-fn clamp_key(ticks: u64) -> Result<u32, Mp4Error> {
-    u32::try_from(ticks.clamp(KEY_MIN_TICKS, KEY_MAX_TICKS)).map_err(|_| Mp4Error::BoxTooLarge)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +394,34 @@ mod tests {
             Err(Mp4Error::SequenceExhausted)
         ));
         assert!(matches!(w.end_epoch(), Err(Mp4Error::SequenceExhausted)));
+    }
+
+    #[test]
+    fn end_epoch_resets_even_when_the_flush_fails() {
+        let sps = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];
+        let pps = [0x68, 0xce, 0x38, 0x80];
+        let params = H264Params::new(&sps, &pps).unwrap();
+        let mut w = LiveWriter::new(&params, LiveMode::All).unwrap();
+        let k = [0, 0, 0, 2, 0x65, 0x88];
+        w.push(&LiveFrame {
+            data: &k,
+            is_sync: true,
+            dts: 0,
+            params: None,
+        })
+        .unwrap();
+        w.sequence = u32::MAX;
+        assert!(matches!(w.end_epoch(), Err(Mp4Error::SequenceExhausted)));
+        assert!(!w.started);
+        let out = w
+            .push(&LiveFrame {
+                data: &k,
+                is_sync: true,
+                dts: 5,
+                params: None,
+            })
+            .unwrap();
+        assert!(matches!(out[0], LiveOutput::Init(_)));
+        assert_eq!(w.sequence, 0);
     }
 }

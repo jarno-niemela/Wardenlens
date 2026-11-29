@@ -79,11 +79,13 @@ pub enum Mp4Error {
         /// Offending decode time.
         dts: u64,
     },
-    /// The interval between two live frames does not fit a 32-bit sample duration.
-    #[error("interval of {ticks} ticks between live frames does not fit 32 bits")]
-    IntervalTooLarge {
-        /// The interval in 90 kHz ticks.
+    /// The step between two live frames is larger than the media clock allows.
+    #[error("step of {ticks} ticks between live frames exceeds {max}")]
+    StepTooLarge {
+        /// The step in 90 kHz ticks.
         ticks: u64,
+        /// Largest accepted step.
+        max: u64,
     },
     /// The live fragment sequence number would overflow within one epoch.
     #[error("live fragment sequence number exhausted")]

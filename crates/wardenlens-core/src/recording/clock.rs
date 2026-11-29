@@ -4,7 +4,7 @@
 pub(crate) const TICKS_PER_SECOND: u64 = 90_000;
 
 /// Largest step between two samples, 10 s; also the forward re-base threshold.
-pub(crate) const MAX_STEP_TICKS: u64 = 10 * TICKS_PER_SECOND;
+pub const MAX_STEP_TICKS: u64 = 10 * TICKS_PER_SECOND;
 
 /// A backward step of more than this (about 1 s) is a re-base, less is jitter.
 const BACKWARD_REBASE_TICKS: i64 = 90_000;
