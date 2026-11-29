@@ -272,6 +272,7 @@ Option 2.
 ## Consequences
 
 - Four small adapters behind one `EventSource` trait in a non-core crate (I/O stays out of `wardenlens-core`).
+  *Amended by ADR 0007 (section 2): the trait is `SignalSource` and lives in `wardenlens-core`; the adapters stay in I/O crates.*
 - Adapters must expose connection state and reconnect themselves; flaky hdipc is the test case.
 - Wardenlens needs a per-camera connection budget and its own timestamps.
 
