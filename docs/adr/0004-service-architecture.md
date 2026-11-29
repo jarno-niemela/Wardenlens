@@ -170,8 +170,12 @@ the map is enforced by review of each crate's `Cargo.toml` (a mechanical check i
 `rusqlite`, an MP4 crate and the encryption crate belong to the tickets/ADRs 0005 and 0006 and are not decided here.
 ADR 0006 (proposed) decides the encryption crate and adds a `vault` crate (depends on core and secrets; only `cli` depends on it)
 and narrows `secrets` to key handling and seal/open; `index` never depends on `vault` or `secrets`.
+ADR 0007 (proposed, section 2) adds the `events` crate (depends on core only), the `baichuan` and `dahua` adapter crates and
+the core module `events` (the `SignalSource`, `EventStore`, `EventLister`, `EventFeed` and `EventSubscribe` ports; `index` stays synchronous and `cli` implements the async ports over it); the direction rules above are unchanged.
 
 ### 9. API authentication
+
+*ADR 0007 section 9 (proposed) applies this section to the event WebSocket `GET /api/v1/events/ws`: same principal, no credentials in the URL, `Origin` check for cookie auth, and the accept loop gains `serve_connection_with_upgrades`.*
 
 **Threat model (LAN API).**
 
