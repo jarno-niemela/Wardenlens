@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-23
 - Ticket: #40 (epic #16)
+- Amended by ADR 0008 (#274): the accept loop of section 9 must use `serve_connection_with_upgrades` for WebSocket, long-lived live streams and sockets get their own caps inside the 256 connection permits, and streamed bodies gain live streams as a second owner (ADR 0008 sections 5-6). The login model of section 9 is amended by the login ADR (epic #17), not here.
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002).
 Examples use only `192.0.2.x` (TEST-NET-1) or `*.invalid`. Crate facts below were observed on 2026-11-23 with
