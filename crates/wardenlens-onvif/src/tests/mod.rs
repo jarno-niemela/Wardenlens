@@ -14,5 +14,6 @@ mod leaks;
 mod limits;
 mod parse;
 mod props;
+mod pullpoint;
 mod server;
 mod stream_uri;
