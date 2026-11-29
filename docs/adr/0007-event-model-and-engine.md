@@ -73,12 +73,15 @@ Forces:
 
 ## Decision
 
-Option 1, with the parameters below. The ticket's recommendation is followed except for five named deviations, each
-argued where it occurs: the port is named `SignalSource` (section 2, a name clash); deadlines use the monotonic clock while
-stored times use the wall clock (section 3); expired events are pruned by the events service's writer on its own timer
-instead of by the storage tick (section 8); a data-relative **age rule** is added to the ticket's recording rule (section 8);
-and the **row cap is per camera**, not global (section 8). The ticket's "publish on a bounded broadcast" is kept, with the
-store decoupled from it by a write queue (section 6).
+Option 1, with the parameters below. The ticket's recommendation is followed except for four named deviations, each argued
+where it occurs: the port is named `SignalSource` (section 2, a name clash); deadlines use the monotonic clock while stored
+times use the wall clock (section 3); expired events are pruned by the events service's writer on its own timer instead of by
+the storage tick (section 8); and the **row cap is per camera**, not global (section 8). The ticket's "publish on a bounded
+broadcast" is kept, with the store decoupled from it by a write queue (section 6).
+
+**Supported scale.** Every bound below is sized for the camera registry's own limit, `MAX_CAMERAS` = 1,024
+(`wardenlens-index`, `cameras.rs`), so **8,192 keys** (`camera x kind`), not for the five-camera case. Where a number is
+fine at 64 cameras and not at 1,024, the section says so.
 
 ### 1. What an event is
 
@@ -289,8 +292,22 @@ measured optimum (open risk 3).
 
 State is per key `(camera, kind)`: `active` (sources currently `Active` and not latched), `latched` (sources, rule 5), the
 open event if any (id, `seen` = the stored `sources` union, `started` wall and mono, an optional hold deadline with the wall
-time of the stop that started it), an optional **pending open** (rule 7) and the bucket. Keys number at most `cameras x 8`,
-so the state is bounded by the registry, not by the device.
+time of the stop that started it), up to **4 pending opens** (rule 7) and the bucket. Keys number at most `cameras x 8`
+(8,192 at `MAX_CAMERAS`), so the state is bounded by the registry, not by the device.
+
+**Cost and the deadline index.** The engine does **not** scan the keys per input. It keeps a `BTreeMap` of deadlines keyed
+`(deadline mono, camera, kind)` holding each key's hold deadline, `max_open` deadline and next-token time (the instant its
+bucket next has a token, for a key with a pending open), and a second ordered map of keys by `(camera, kind)` so `Lost`
+reaches the 8 keys of a camera by a range query. Expiry pops the entries at or before `m`: O(log keys) per input plus O(log
+keys) per expired deadline; `Shutdown` is O(keys). A linear scan per input is O(keys) = 8,192 and is **not** acceptable.
+Transitions inside one step are produced in `(deadline, camera, kind)` order (the prototype in the appendix scans keys in
+`(camera, kind)` order for clarity and compares **normalised, sorted** output, so the order is not part of what it checks).
+
+**Step bound.** One step emits at most **8 transitions per key plus 8**: each key has at most 4 pending opens, each of which
+can emit an `Opened` and a `Closed`, and a step that expires a deadline for a key can also close its event (which then
+cannot have pending entries, so the two do not add). At `MAX_CAMERAS` that is 65,544 transitions in the worst, contrived
+step (every key with 4 pending opens and 4 tokens back at once, A4); a realistic step emits a handful. The sizes that depend
+on it are in section 6 and 9.
 
 **Rules** (each is a scenario in the table below; the implementing ticket takes the table as its test list).
 
@@ -319,17 +336,32 @@ so the state is bounded by the registry, not by the device.
 6. **`Lost` from source s on camera c.** For every key of c: clear s from `latched`. If an event of that key is **in its
    hold**, do nothing (the hold completes as `stopped` at the stop's wall time, S4c). Otherwise remove s from `active`, and
    if `active` is now empty and an event is open, close it **at once** as `source_lost` with `ended_at` = the wall time of
-   the `Lost` input (S4). A key with another source still active keeps its event (S4b). `Connected` needs no engine step;
+   the `Lost` input (S4). A key with another source still active keeps its event (S4b). If instead the key has a **pending
+   open** whose source goes away (no stop recorded yet), the pending entry records the `Lost` as its stop and is marked
+   `lost`: when it opens it is closed at once as **`source_lost`** (truncated) at the `Lost` wall time (A3); a pending entry
+   that already has a recorded stop is in its hold, so `Lost` is a no-op there too (A3b). `Connected` needs no engine step;
    the drivers' own change-detection state is reset at both `Lost` and `Connected` (section 7).
 7. **Open rate limit, per `(camera, kind)`.** Opening an event takes a token (burst 10, one token per 10 s of monotonic time,
    refilled lazily from `m`). A kind's bucket is independent of the other kinds', so a busy `motion` cannot starve `person`
-   (S10). With no token the `Active` is **not dropped**: the source enters `active` and a single **pending open** is
-   recorded for the key with the original `Active` arrival (`started_at`) and, if the source goes inactive first, the stop's
-   wall time. When a token is available (checked by the expiry pass) the event is opened with that original `started_at`
-   and, if a stop was recorded, closed at once as `stopped` at the stop's wall time (S10, S13). Pending opens are counted
-   (`events_pending_opens`) and limited to one per key. Only a **new** event costs a token; joining an open or holding one
-   does not. This bounds what a hostile camera can put into the database to 360 events/hour per (camera, kind), on top of
-   the per-camera row cap (section 8).
+   (S10). With no token the `Active` is **not dropped**: the source enters `active` and a **pending open** is recorded for
+   the key. A pending open keeps the **original arrival, wall and mono**: its `started_at` is the wall time of that `Active`,
+   and when it opens, its `max_open` deadline counts from that **mono**, not from the instant a token arrived, so the result
+   does not depend on when the expiry pass ran (A1). It also records the stop (wall and mono) if the source goes inactive
+   before a token is available.
+   - **Which activity an `Active` belongs to.** While pending entries exist and no event is open, an `Active` joins the newest
+     entry only if that entry has no recorded stop (same activity), or its stop is **less than `hold` before** the `Active`
+     (a flap, A2b). With `hold = 0` that is never true, so activities never merge (A2). Otherwise it is a **new activity** and
+     gets **its own pending entry**.
+   - **Queue bound.** At most **4 pending entries per key**. When the queue is full, a further new activity is **coalesced**
+     into the newest entry (its stop is cleared; one event then spans both) and counted (`events_coalesced_opens`). Those
+     numbers are counted, not hidden: coalescing happens only when the bucket is empty and four activities of one kind on
+     one camera are already waiting, i.e. a flood.
+   - **Draining.** Each token opens the oldest entry (original start; if it has a recorded stop, the event opens already in
+     its hold, whose deadline counts from the **stop's mono**, so if that has passed it closes at once as `stopped` at the
+     stop's wall time; if it was `lost`, it closes at once as `source_lost`). Entries drain in order.
+   Pending opens are counted (`events_pending_opens`). Only a **new** event costs a token; joining an open or holding one
+   does not. This bounds what a hostile camera can put into the database to 360 events/hour per (camera, kind), on top of the
+   per-camera row cap (section 8).
 8. **`Shutdown`.** Close every open event as `restart` with `ended_at` = the input's wall time; discard pending opens
    (counted).
 9. **Rejected input.** `ClientDisconnect` as a kind, a camera the service has no source for, and an out-of-range wall time
@@ -362,7 +394,13 @@ last input. The prototype in the appendix asserts every engine row; the `W` rows
 | S13 deferred open | S10 up to mono 9,999, then a tick at 10,000 | 10 motion opens at 9,999; at 10,000 the 11th is `Opened` with its **original** `started_at` (`T0+1,000`) and, its stop having been recorded, `Closed` `stopped` at `T0+1,050` |
 | S12 reconnect | A active 0; A inactive 1,000; `Lost` A 1,500; `Connected`; A active 2,000; A inactive 3,000 | one event, same id, no second `Opened`, no token taken; `Closed` at `T0+3,000` |
 | S14 shutdown | A active 0; `Shutdown` at 500 | `Closed` `restart` `ended_at = T0+500` |
-| P phase table | S1, S1b, S2, S3, S3b, S3c, S4, S4b, S4c, S5, S5b, S6, S7, S10/S13, S12 | **identical normalised output with no ticks and with a tick every 1, 7, 250 and 997 ms** (S8, S8b depend on input order by definition and are excluded) |
+| A1 deferred open | ten `motion` open/close pairs 100 ms apart (hold 0) empty the bucket; A active 1,000 and stays active; token back at 10,000 | the 11th `Opened` has `started_at = T0+1,000` whatever the tick phase, and its `max_open` runs from mono 1,000: `Closed` `max_duration` `ended_at = T0+601,000` (not 610,000) |
+| A2 hold 0, queued activities | the ten pairs; A active 1,000; inactive 1,050; active 1,100; inactive 1,150 (hold 0) | two pending entries, two events: starts `T0+1,000` and `T0+1,100`, ends 1,050 and 1,150 `stopped`, opened by successive tokens (10,000 and 20,000); **never merged** |
+| A2b pending flap | burst 1, hold 5 s; A active 0, inactive 1,000 (opens, closes `stopped` at 1,000); active 7,000 (pending); inactive 7,500; active 9,000; inactive 9,500; active 15,000; inactive 15,500 | 9,000 is within the hold of the stop at 7,500: one event `T0+7,000` to `T0+9,500`; 15,000 is more than a hold after 9,500: a third event `T0+15,000` to `T0+15,500` |
+| A3 lost on pending | the ten pairs; A active 1,000; `Lost` A 2,000 | when a token returns: `Opened` `T0+1,000`, `Closed` `source_lost` `ended_at = T0+2,000` |
+| A3b lost in a pending hold | the ten pairs; A active 1,000; inactive 1,050; `Lost` A 2,000 | `Lost` is a no-op: `Closed` `stopped` `ended_at = T0+1,050` |
+| A4 step bound | 26 cameras x 8 kinds, burst 4, each key with 4 events done and 4 pending entries (hold 0); a tick with all 4 tokens back | one step emits exactly 8 x keys transitions (1,664 for 208 keys), within the bound of 8 x keys + 8 |
+| P phase table | S1, S1b, S2, S3, S3b, S3c, S4, S4b, S4c, S5, S5b, S6, S7, S10/S13, S12, A1, A2, A2b, A3, A3b | **identical normalised output with no ticks and with a tick every 1, 7, 250 and 997 ms** (S8, S8b depend on input order by definition and are excluded) |
 | W1 stalling store | `apply` never returns | WebSocket frame for an `Active` arrives < 500 ms; the intake queue stays empty; `Tick` fires on time |
 | W2 failing store | `apply` returns an error | same; every `Closed` is retried with backoff until the store recovers, then all rows converge |
 | W3 queue coalescing | writer stalled; one id gets `Opened`, 100 `Updated`, `Closed` | one queued entry (the `Closed`), FIFO position of the first; overflow counter 0 |
@@ -410,7 +448,7 @@ drivers --mpsc 1024--> engine task --(same std lock, no await)--> broadcast 1024
 interval (`MissedTickBehavior::Delay`). For each transition it does, in this order and **with no `.await` between**:
 update the shared open-set and `seq` and `broadcast::send` under one `std::sync::Mutex` (held for a few microseconds, never
 across an await; this is the lock `subscribe` takes, so a snapshot is consistent), then `WriteQueue::submit(transition)`,
-a synchronous, non-blocking call. The engine does O(1) work per input, so the intake queue does not fill.
+a synchronous, non-blocking call, **made while the open-set mutex is still held** so that the open-set, the broadcast and the write queue change together (the orphan sweep below relies on it). The engine's work per input is O(log keys) plus its expired deadlines (section 4), so the intake queue does not fill.
 
 **Write queue.** An in-memory map keyed by `EventId` that keeps the latest transition per id plus a FIFO of ids:
 - **Coalescing and order.** A new transition for an id already queued replaces the queued one in place (the transition
@@ -419,27 +457,43 @@ a synchronous, non-blocking call. The engine does O(1) work per input, so the in
 - **Capacity.** A soft limit of **4,096** entries. When it is reached, an `Opened` or `Updated` for a **new** id is dropped
   and counted (`events_write_overflow`); the event's later `Closed` carries the whole event and is an upsert, so the row
   appears at close. A `Closed` is **always accepted**, even above the soft limit, up to a hard ceiling of **65,536** entries
-  (about 20 MB); past that the oldest `Closed` is dropped, counted (`events_lost_closed`) and raised as a health error. The
-  ceiling is not reachable unless the store has been unavailable for hours at the worst-case open rate; it exists because
-  memory must be bounded (SEC-2), and the orphan sweep below repairs the row.
+  (8 per key at `MAX_CAMERAS`; about 20 MB at roughly 300 bytes an entry); past that the oldest `Closed` is dropped, counted
+  (`events_lost_closed`) and raised as a health error.
+- **How fast it fills (stated, not hidden).** The worst-case close rate is the bucket rate, 360 per hour per key. At 64
+  cameras (512 keys) that is 51 per second and the ceiling fills in about **21 minutes** of a dead store; at `MAX_CAMERAS`
+  (8,192 keys) it is 819 per second and the ceiling fills in about **80 seconds** (the soft limit in 5 s). These are
+  contrived worst cases (every key flooding at once); a realistic site produces a few events a minute and the ceiling
+  takes days.
+- **What a drop costs.** **When the ceiling is hit while the store is down, an event can be lost entirely**: a dropped
+  `Closed` whose `Opened` was also dropped by the soft limit never reached the store, so there is no row for the sweep to
+  close. If its `Opened` was written, the sweep closes the row as `abandoned`; if not, the event exists only on the
+  WebSocket it was broadcast on. This is the accepted price of bounded memory, counted in `events_lost_closed`.
 
 **Writer task.** The only caller of `EventStore` (`apply`, `touch`, `sweep_orphans`, `prune`, `recover_open`). It pops the
-oldest entry and calls `apply`; on error it retries the **same entry** with backoff 100 ms, doubling to 30 s, forever for a
-`Closed` and **three times** for an `Opened` or `Updated` (then dropped and counted, the `Closed` will upsert). It refuses a
-transition whose `seq` is not greater than the last `seq` it applied for that id (kept in memory while the id is queued or
-open). It also runs `touch` every 30 s, the orphan sweep every 60 s and the prune every 300 s (section 8), each as its own
-call so none blocks `apply` for long.
+oldest entry and calls `apply`, recording the id as **in flight** until the call returns. On error it classifies the error:
+- **Transient** (the database is busy, an I/O error, the disk is full): retry the **same entry** with backoff 100 ms,
+  doubling to 30 s, **forever** for a `Closed` and **three times** for an `Opened` or `Updated` (then dropped and counted;
+  the `Closed` will upsert).
+- **Permanent** (a constraint failure, a conversion the index refuses, a row outside the schema): **drop the entry, count it
+  (`events_store_permanent_errors`), raise a health error** and move on, because retrying cannot succeed and would block
+  every entry behind it; the orphan sweep closes the row if its `Opened` was written.
+
+It refuses a transition whose `seq` is not greater than the last `seq` it applied for that id (kept in memory while the id
+is queued, in flight or open). It also runs `touch` every 30 s, the orphan sweep every 60 s and the prune every 300 s
+(section 8), each as its own call so none blocks `apply` for long.
 
 **Idempotent, monotonic upsert.** `apply` is `INSERT ... ON CONFLICT(id) DO UPDATE ... WHERE events.ended_at_ms IS NULL`
 (section 8): it ORs `sources`, takes `MAX` of `updated_at_ms`, and **never overwrites a non-NULL `ended_at_ms`**. A stale or
 repeated write (a retry that succeeded twice, an old `Updated` after a `Closed`, a second `Closed`) is therefore a no-op
 (W6), and a retry after a transient fault is safe.
 
-**Orphan sweep.** Every 60 s the writer reads the rows with `ended_at_ms IS NULL AND updated_at_ms < now - 90 s`, drops the
-ids that are open in the engine (read from the shared open-set) or still in the write queue, and closes the rest as
-`abandoned` (`ended_at = min(updated_at, started_at + 3,600,000)`). This is what repairs a row whose `Opened` was written
-but whose `Closed` was lost (W7, W4). The queue check matters: a closed event whose `Closed` is merely waiting must not be
-swept (W7).
+**Orphan sweep.** Every 60 s the writer reads the rows with `ended_at_ms IS NULL AND updated_at_ms < now - 90 s`. It then
+takes the open-set mutex **once** and, in that one acquisition, reads the engine's open ids, the write queue's ids **and the
+in-flight id**, and drops all of them from the candidates; whatever remains is closed as `abandoned` (`ended_at =
+min(updated_at, started_at + 3,600,000)`). Because the engine submits to the queue under the same mutex (above) and the
+in-flight id counts as queued, an event cannot be in none of the three sets while its `Closed` is still on its way to the
+store, so the sweep cannot close a row that is about to be closed properly (W7). This is what repairs a row whose `Opened`
+was written but whose `Closed` was lost (W4).
 
 **Ports and the index.** The index crate has **synchronous** methods (it has no tokio dependency, and its `Index` is one
 `Mutex` shared with the recorders and the storage task). The async ports of section 2 are implemented in
@@ -533,19 +587,21 @@ lock acquisition; at most 10 statements per run and camera). An open event is ne
 1. **Recording rule (the ticket's rule).** Its camera has at least one segment and `ended_at_ms` is before the `started_at_ms`
    of the camera's **oldest remaining segment** (`SELECT MIN(started_at_ms) FROM segments WHERE camera_id = ?`, the first
    entry of `segments_camera_start`). An event whose video is gone from every tier is history without a picture. A camera
-   without segments does not match (`NULL`): a new camera or a stopped recorder does not wipe its events.
-2. **Age rule (an addition to the ticket; deviation).** `ended_at_ms < newest_segment_end - events.max_age`, where
-   `newest_segment_end = SELECT MAX(ended_at_ms) FROM segments WHERE camera_id = ?`. It is **data-relative**: it never reads
-   the wall clock for the cutoff, so a clock that jumps cannot make everything old at once. It is **suspended** while the
-   clock is not plausible (outside 2000 to 2099, ADR 0005 section 2) and while `newest_segment_end > now + 24 h` (data from
-   the future: the clock stepped back). A camera with no segments is not aged out by this rule (it is bounded by rule 3).
-   Residual: a forward step that stays forward is indistinguishable from real elapsed time, and the recordings made after
-   it do advance `newest_segment_end`; the operator's remedy is a larger `max_age`. Default 30 days (1 to 365 days).
-3. **Per-camera row cap (replaces the ticket's global row cap).** If a camera has more than `events.max_rows_per_camera` closed
+   without segments does not match (`NULL`): a new camera or a stopped recorder does not wipe its events. The rule reads
+   the oldest segment's start, which only the storage tick's own deletions move, so a wrong wall clock cannot trigger it.
+2. **Per-camera row cap (replaces the ticket's global row cap).** If a camera has more than `events.max_rows_per_camera` closed
    rows (default **20,000**, 100 to 200,000), the oldest by `(started_at_ms, id)` **of that camera** are deleted. A global cap
    let one flooding camera push every other camera's history out; per camera, the flood stays in its own budget (W8). At the
-   bucket rate (360 per hour per kind, 8 kinds) a flooding camera fills its 20,000 rows in under 7 hours, and nobody
-   else loses a row. The camera list for the pass is `SELECT DISTINCT camera_id FROM events` (a covering index scan).
+   bucket rate (360 per hour per kind, 8 kinds) a flooding camera fills its 20,000 rows in under 7 hours, and nobody else
+   loses a row. The camera list for the pass is `SELECT DISTINCT camera_id FROM events` (a covering index scan). The cap
+   orders by `started_at_ms`, so rows stamped during a **backward clock step** (small `started_at_ms`) are evicted first;
+   accepted, as their times are the least trustworthy.
+3. **Global backstop.** The per-camera cap alone allows `MAX_CAMERAS x 20,000` = 20.48 million rows (about 4 GB at 200
+   bytes) if every camera floods. A constant backstop of **1,000,000 closed rows** (about 200 MB, not configurable)
+   therefore applies last: above it, rows are deleted from **the camera holding the most rows first** (oldest of that
+   camera), until under it. A flooding camera is also the largest, so it pays first; a quiet camera is touched only when
+   every camera is large. There is **no age rule**: nothing in this ADR deletes an event because of the wall clock, so no
+   clock error, forward or backward, can delete history; storage is bounded by rules 1 to 3 alone.
 
 Prune is **not** run by the storage tick (second deviation): the storage task is a blocking thread that owns the segment
 index and `tier` writes and is generic over file and usage ports (`StorageLoop<I, F, U>`), and an event outliving an eviction
@@ -582,14 +638,19 @@ the owner ruling and the UI ADR). Whatever credential is used:
 
 | limit | value |
 |---|---|
-| open event sockets | `api.event_ws_max_connections`, default 16, 1 to 256; the 17th upgrade gets `503` |
-| per principal | 4 sockets per principal (token id or user id); the 5th gets `429`. Bounds what one stolen or looping credential can hold |
+| open event sockets | `api.event_ws_max_connections`, default 16, **1 to 64**; the next upgrade gets **`503` with `Retry-After: 10`** |
+| per principal | 4 sockets per principal; the 5th gets **`429`**. A **principal** is the **token id** for a bearer token and the **user id** for a session (this definition, the 429/503 split and the 1008 rule below are authoritative for every WebSocket in the service; ADR 0008 uses them). Bounds what one stolen or looping credential can hold |
 | inbound | **one number: 125 bytes**, set as both `max_message_size` and `max_frame_size` (125 is the RFC 6455 ceiling for a control frame, so pings and pongs fit and nothing else matters). A larger frame closes with **1009**. Any text or binary data frame, whatever its size, closes with **1008**: the client sends nothing in v1 |
 | outbound message | at most 4 KiB, an **application check** before the send (an event message is about 250 bytes; a larger snapshot is split); not a tungstenite setting |
 | write buffer | `write_buffer_size` 4 KiB and `max_write_buffer_size` 16 KiB, so a stalled peer cannot grow a buffer; each message is sent with `send().await` **one at a time** (never `feed` batches) under a 5 s timeout |
 | ping / pong | server `Ping` every 20 s; no `Pong` within 10 s closes the socket |
-| slow client | a send that does not complete in 5 s closes with **1013** |
+| slow client | a send that does not complete in 5 s: the socket is **dropped without flushing a close frame** (the peer is not reading, so a close frame would only queue behind the stuck data) |
 | lifetime | none beyond the re-validation; **1001** on server shutdown |
+
+**Joint invariant (this ADR and ADR 0008).** The sum of **every WebSocket and live-video class cap** (the event socket's
+`api.event_ws_max_connections` and each class cap ADR 0008 defines) must be **at most 128** of the 256 connection permits,
+validated at config load (the service refuses to start otherwise), so the REST routes always keep at least half of the
+permits. The event socket's own bound of 64 is part of that sum, not an exemption from it.
 
 **Plumbing shared with live video (and nothing else).**
 1. The `ws` feature of axum (section "Owner actions").
@@ -614,7 +675,10 @@ here**; see "Owner actions". Enable `ws` only in `wardenlens-api` with `default-
 defaults of 64 MiB and 16 MiB are not acceptable, SEC-2).
 
 **Messages.** JSON text frames, UTF-8, one object per frame, each with `"v": 1` and a `"type"`. Clients ignore unknown
-`type` values and unknown fields.
+`type` values and unknown fields. The type names **`camera_health`** and **`storage_alert`** are **reserved** on this socket
+(plan: "pushes events, camera health and storage alerts"). Their payloads are defined by a **later ticket** (to be filed by
+`/plan-epic #17` as "event socket: camera health and storage alerts"); until then the server never sends them, and **no other
+ADR may depend on them for correctness**.
 
 ```json
 {"v":1,"type":"hello","epoch":"9f3a6c2e41d07b58","server_time":1764410000123}
@@ -634,16 +698,19 @@ defaults of 64 MiB and 16 MiB are not acceptable, SEC-2).
 `abandoned`. `epoch` is a **per-boot random 64-bit nonce** (16 hex characters from `getrandom`), not a time: two boots can
 never share one, whatever the wall clock did. `server_time` is informational.
 
-**Connect sequence.** `hello`, then `snapshot` (all currently open events, at most `cameras x 8`, split into several
+**Connect sequence.** `hello`, then `snapshot` (all currently open events, at most one per key: 8,192 at `MAX_CAMERAS`, about 2 MB in at most 500 or so messages, split into several
 `snapshot` messages with `"more":true` on all but the last if one would exceed 4 KiB), then `event` messages. A snapshot's
 `seq` is the `seq` of the **last transition already reflected in the open set** (0 if none since boot), so the client
 applies only `event` messages with a larger `seq`. A changed `epoch` on reconnect means `seq` restarted: the client discards
 its state and uses the snapshot, and reads `GET /api/v1/events?from=` for history it missed. Closed events are **not**
 replayed over the socket; history is the REST list's job.
 
-**Lag.** The feed is a `tokio::sync::broadcast` of capacity **1024** transitions. One engine step can emit up to
-`cameras x 8` transitions (a `Shutdown`, or a tick that expires many keys), 512 for 64 cameras, so one burst always fits and
-a subscriber is lagged only by being slow, not by a single step. A slow subscriber gets `RecvError::Lagged(n)` (M1: capacity
+**Lag.** The feed is a `tokio::sync::broadcast` of capacity **4,096** transitions. One step can emit up to 8 x keys + 8
+(section 4), 65,544 at `MAX_CAMERAS`, which does not fit and is not meant to: such a step (every key with four pending opens
+and four tokens back, or a `Shutdown` with every key open) is contrived, and **a burst beyond the capacity turns into a
+`resync` for the subscribers it overruns, by design**; the engine, the write queue and REST are unaffected. Any realistic
+step (a few transitions, or a `Shutdown` with the events actually open) fits many times over, so a subscriber is lagged by
+being slow, not by one step. A slow subscriber gets `RecvError::Lagged(n)` (M1: capacity
 4 and 10 sends gave `Lagged(6)` and then the oldest retained message). The socket task sends **`resync`, which means
 "replace your whole open set with the snapshot that follows; drop any event you hold as open that the snapshot omits"**, then a
 fresh `snapshot` taken together with a new subscription (one `std` lock, no `.await` held across it, section 6), and
@@ -674,12 +741,11 @@ front of a real camera. A camera that exceeds 1.5 s on its own fails R7 for a re
 |---|---|---|
 | `events.hold_secs` | 5 | 0 to 60 |
 | `events.max_open_secs` | 600 | 30 to 3,600 |
-| `events.max_age_secs` | 2,592,000 (30 days) | 86,400 to 31,536,000 |
 | `events.max_rows_per_camera` | 20,000 | 100 to 200,000 |
-| `api.event_ws_max_connections` | 16 | 1 to 256 |
+| `api.event_ws_max_connections` | 16 | 1 to 64 (and the joint sum of section 9 at most 128) |
 
 Unknown keys are refused, as everywhere. The defaults are generic and the engine takes them as a value (ARCH-7); nothing
-depends on the camera count or models. The constants in sections 4, 6 and 9 (tick, bucket, queue sizes, per-principal cap,
+depends on the camera count or models. The constants in sections 4, 6, 8 and 9 (tick, bucket, pending queue, write-queue sizes, global backstop, per-principal cap,
 timeouts) are not configurable in v1.
 
 ### 12. REST (`wardenlens-api`; details belong to the API ticket)
@@ -714,28 +780,38 @@ send with no receivers: Err(SendError(1))
 runs, not investigated. Both are far under the 500 ms in-process target.) One host, one thread: it shows the broadcast is not
 a latency risk; it is not a benchmark. The lag line is what the `resync` rule uses.
 
-**M2. Engine rules.** Appendix B, a std-only prototype of section 4 rules 1 to 8 (no I/O, about 220 lines),
-`rustc --edition 2021 -O engine.rs && ./engine`. It asserts scenarios S1 to S14, **and runs every phase-independent scenario
-under five tick schedules** (no ticks, then a tick every 1, 7, 250 and 997 ms) comparing the normalised output. Output:
+**M2. Engine rules.** Appendix B, a std-only prototype of section 4 rules 1 to 8 (no I/O, about 260 lines),
+`rustc --edition 2021 -O engine.rs && ./engine`. It asserts scenarios S1 to S14 and A1 to A4, **and runs every
+phase-independent scenario (20 of them, including A1 to A3b) under five tick schedules** (no ticks, then a tick every 1, 7,
+250 and 997 ms) comparing the normalised output. Output of the round-3 run (the 20 "phase independent" lines are summarised):
 
 ```
-S1 flap merges: phase independent (periods none/1/7/250/997)
-... (the same line for S1b, S2, S3, S3b, S4, S4b, S4c, S5, S5b, S6, S7, S12, S10/S13, S3c)
 S3c: a latched source's repeated Active does not reopen: ok
+A1: deferred open started at its original arrival, max_open from it (closed at 601,000), at every tick phase
+A2: hold 0 queues two pending entries and opens two events (no merge)
+A2b: pending flap merges inside the hold, a later Active is a new activity
+A3: Lost on a pending open is source_lost; A3b: Lost inside a recorded stop is a no-op (stopped)
+A4: one step emitted 1664 transitions for 208 keys (8 per key; bound 8 x keys + 8)
 S10/S13: 10 opened at once, 11th deferred until a token returned at 10,000 ms, original start kept, person unaffected
 S8 late input is treated as arriving at the last mono: ok
 S8b late Inactive holds from the last mono: ok
 S9 mono near u64::MAX saturates, closes, does not panic: ok
 S14 shutdown closes as restart: ok
+(20 lines "<scenario>: phase independent (periods none/1/7/250/997)": S1, S1b, S2, S3, S3b, S4, S4b, S4c, S5, S5b, S6, S7,
+ S12, S10/S13, S3c, A1, A2, A2b, A3, A3b)
 ```
 
 Mutation check (TEST-8), each mutant applied to the prototype and run; every one failed an assertion: dropping the
 expire-before-apply pass (fails the phase table on S3b); letting a hold ignore the `max_open` deadline (fails S3b); no
 clamp of a stale mono (fails S8b); dropping the latch (fails S3c); letting `Lost` act during a hold (fails S4c); never
-opening a deferred event (fails S10/S13); always opening without a token (fails S10/S13). The prototype is **not** the
-implementation and does not exercise the writer queue, `touch`, the sweep or the store (W1 to W8 are for the implementing
-ticket's tests); it shows the rules are consistent, terminating and independent of tick phase on these sequences. Scenarios
-S3b, S4c, S7, S8b, S10 and the phase table were added after the first review; the first draft's rules failed them.
+opening a deferred event or always opening without a token (fail S10/S13); opening a deferred event with the expiry instant
+as its start mono (fails A1); `Lost` on a pending open recorded as `stopped` (fails A3); a pending flap that ignores the
+hold (fails the A scenarios); never giving a new activity its own pending entry (fails A2); closing a pending entry's stop at
+open time instead of holding it from the stop's mono (fails A2b). The prototype is **not** the implementation and does not
+exercise the writer queue, `touch`, the sweep or the store (W1 to W8 are for the implementing ticket's tests), nor the
+deadline index (it scans keys); it shows the rules are consistent, terminating and independent of tick phase on these
+sequences. Round 3 changed the rules: a pending open now keeps its original mono, up to 4 pending entries per key, a pending
+flap merges only within the hold, and `Lost` on a pending open is `source_lost`; the round-2 prototype failed A1 to A3.
 
 **M3. Schema and queries.** Appendix C, Python `sqlite3` (SQLite 3.46.1), in-memory, the DDL of section 8 and a minimal
 `segments` table with its `segments_camera_start` index. Output (abridged to the facts section 8 uses):
@@ -750,16 +826,15 @@ abandoned then real close: reason 5   (the real close is refused)
 cap plan: SEARCH events USING INDEX events_camera_start (camera_id=?)
 cap 100: flooding camera trimmed by 400; remaining [('cam-x', 100), ('cam-y', 5)]   (quiet camera untouched)
 cameras with rows plan: SCAN events USING COVERING INDEX events_camera_start
-rule 1 removed 1 ; rule 2 removed 1 ; rule 2 with a wall clock 3 days behind the data removed 0 (suspended)
-left [('cam-a', 1, 0), ('cam-a', 1, 1), ('cam-b', 1, 0)]   (an open event and a camera without segments survive)
+rule 1 removed 1   left [('cam-a',closed) x2, ('cam-a',open), ('cam-b',closed)]  (the open event and a camera without segments survive)
+backstop 300: remaining [('cam-x', 250), ('cam-y', 50)]   (the largest camera paid; the small one kept all 50)
 overlap list plan: SEARCH events USING INDEX events_camera_start (camera_id=? AND started_at_ms>? AND started_at_ms<?)
 sweep plan: SCAN events USING INDEX events_open
 ```
 
-Rule 2 removed the event between the two segments that ended more than 30 days before the newest segment, and kept the one
-within 30 days. The prune statements are bounded by `LIMIT` in production (section 8); the probe's rule statements omit it
-for brevity. The real index crate uses `rusqlite` (ADR 0005 section 4), possibly a different SQLite build; the implementing
-ticket re-runs the plan check there. Not measured: prune at 1,000,000 rows (open risk 7).
+The prune statements are bounded by `LIMIT` in production (section 8); the probe's rule 1 statement omits it for brevity.
+The real index crate uses `rusqlite` (ADR 0005 section 4), possibly a different SQLite build; the implementing ticket re-runs
+the plan check there. The earlier age-rule probe was removed with the rule. Not measured: prune at 1,000,000 rows (open risk 7).
 
 **M4. Facts read from the tree** (no command output worth quoting): `Cargo.lock` has `sha1 0.11.0` only; `tungstenite`,
 `tokio-tungstenite`, `utf-8` and `data-encoding` are absent from the lock and from `~/.cargo/registry/src`; the
@@ -828,10 +903,13 @@ wins (ADR 0004 convention). Each row's tests include the TEST-9/P6 items named a
 8. **The WebSocket dependency chain and its licence/advisory status are unmeasured** (M4, Owner actions).
 9. **Event ids are only meaningful within a database and a boot**: restoring an old index backup reuses ids, and an unstored
    `Opened` may reuse an id after a restart. Clients must key on `epoch` and refetch on reconnect (section 9).
-10. **Forward clock step that stays forward** makes older events eligible under the data-relative age rule (section 8 rule 2);
-    the guards cover implausible and backward clocks only.
-11. **Hard ceiling of the write queue** (65,536 entries): reachable only after hours of a dead store; a `Closed` is then lost
-    and the sweep closes the row as `abandoned`. Counted and raised as a health error.
+10. **Hard ceiling of the write queue** (65,536 entries): at `MAX_CAMERAS` and the worst-case close rate it fills in about 80 s
+    of a dead store (about 21 min at 64 cameras; days at a realistic rate). A dropped `Closed` leaves the row to the sweep
+    (`abandoned`), and a dropped `Closed` whose `Opened` was also dropped loses the event entirely (section 6). Counted and
+    raised as a health error.
+11. **Row bound at scale.** The per-camera cap alone is 20.48 million rows at `MAX_CAMERAS`; the 1,000,000-row backstop (section
+    8 rule 3) bounds it at about 200 MB, at the price that a site where every camera is large loses the oldest rows of the
+    largest first. Prune at that size is unmeasured (risk 7).
 
 ## Owner actions
 
@@ -845,6 +923,48 @@ decision, because nothing was installed or downloaded here:
    alternative, a hand-written RFC 6455 codec over hyper's upgrade, is rejected as a security-sensitive parser nobody needs
    to own (masking, fragmentation, length limits). The same approval serves the live-video socket of ADR 0008.
 2. **No tool is needed for the gate**: this ADR adds no wasm, no `wasm-bindgen-cli` and no Chrome dependency.
+
+## Review history (finding to section)
+
+**Round 1** (e6b1a28, verifiers failed it): the engine awaited the store, the row cap was global, hold/latch/`Lost` rules
+contradicted each other, the `updated_at` CHECK broke on a backward step, the bucket dropped events, expiry depended on tick
+phase, the WebSocket was generic, and the async ports sat in the sync index crate. All addressed in round 2.
+
+**Round 2** (96fc336; reviewer PASS, security PASS, adversary BROKEN):
+
+| finding | section |
+|---|---|
+| engine awaits the store; write queue, monotonic upsert, sweep | 6, 8 |
+| `updated_at >= started_at` CHECK vs a backward step | 3, 8 (`MAX`), W5 |
+| max during a hold, latch only for active sources, `Lost` in a hold | 4 rules 4 to 6, S3b, S4c |
+| latch per source; bucket per (camera, kind), deferred open | 4 rules 5, 7, S3, S3c, S10, S13 |
+| tick-phase dependence, hold 0, late input, saturation | 3, 4, S1b, S7, S8, S8b, S9, phase table |
+| per-camera row cap; REST lower bound | 8, 12, W8 |
+| event-only WebSocket route and limits; permit hand-off; `resync`; `epoch` | 9 |
+| core-owned kind codes; sync index, async ports in cli | 1, 2, 6 |
+
+**Round 3** (this revision; adversary BROKEN on the pending open and the age rule, plus the minors of the other two):
+
+| finding | section |
+|---|---|
+| pending open starts with the expiry instant, so start and `max_open` depend on tick phase (A1) | 4 rule 7 (a pending entry keeps its original wall and mono; `max_open` counts from that mono), A1, phase table, appendix B |
+| a later `Active` clears a recorded stop whatever the gap, so `hold = 0` merges (A2) | 4 rule 7 ("which activity"; merge only within `hold` of the stop; up to 4 pending entries per key, then coalesced and counted), A2, A2b |
+| `Lost` on a pending open closes as `stopped` (A3) | 4 rule 6 and rule 7 (`source_lost`, truncated; `Lost` in a recorded stop is a no-op), A3, A3b |
+| step output bound (A4) and the broadcast capacity | 4 "Step bound" (8 x keys + 8), 9 "Lag" (capacity 4,096; a burst beyond it is a `resync` by design), A4 |
+| age rule deletes history after a temporary clock error | **dropped**: 8 (no age rule), 11 (key removed), open risks (risk removed), appendix C (probe removed); deviations list in "Decision" |
+| writer ceiling fills in minutes; a dropped `Closed` plus a dropped `Opened` loses the event | 6 "How fast it fills", "What a drop costs"; risk 10 |
+| retry forever only on transient errors | 6 writer task (transient vs permanent) |
+| orphan sweep race | 6 (submit under the open-set mutex; the sweep reads open set, queue and in-flight id in one acquisition) |
+| supported scale | "Decision" (`MAX_CAMERAS` = 1,024, 8,192 keys); 4 step bound; 6 sizes; 8 global bound |
+| O(1) claim; deadline index | 4 "Cost and the deadline index", 6 |
+| global row bound | 8 rule 3 (backstop 1,000,000 rows, largest camera first), risk 11, appendix C |
+| cap evicts backward-step rows first | 8 rule 2 (one sentence) |
+| 429 vs 503, principal key, 1008 (agreement with ADR 0008) | 9 limits table (principal = token id or user id; per-principal 429; global 503 with `Retry-After: 10`; data frame 1008) |
+| sum of caps vs 256 permits; event socket bound | 9 "Joint invariant" (sum of every WebSocket and live class cap at most 128, validated at config load), 11 (bound 1 to 64) |
+| health and storage message types | 9 "Messages" (`camera_health`, `storage_alert` reserved, defined by a later ticket, no other ADR depends on them) |
+| drop the socket after the 5 s send timeout without a close frame | 9 limits table |
+| Appendix C probe order | appendix C (the suspended probe no longer exists) |
+
 
 ## Appendix: prototype and probe sources (synthetic data only; re-runnable)
 
@@ -898,11 +1018,12 @@ async fn main() {
 ### B. M2: engine prototype (`engine.rs`)
 
 ```rust
-// Throwaway prototype of the ADR 0007 engine rules (round 2). std only, synthetic data. Not production code.
+// Throwaway prototype of the ADR 0007 engine rules (round 3). std only, synthetic data. Not production code.
 use std::collections::BTreeMap;
 const T0: i64 = 1_700_000_000_000; // a valid UnixMs
 const MAXCAP: i64 = 3_600_000;
 const BURST: u64 = 10;
+const MAX_PEND: usize = 4; // pending opens per key
 const REFILL_MS: u64 = 10_000;
 #[derive(Clone, Copy, PartialEq, Debug)] enum St { Active, Inactive }
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)] enum Reason { Stopped = 1, MaxDuration = 2, SourceLost = 3, Restart = 4 }
@@ -911,21 +1032,23 @@ const REFILL_MS: u64 = 10_000;
 #[derive(Clone, PartialEq, Debug, PartialOrd)]
 struct Rec { cam: char, kind: u8, change: &'static str, srcs: u8, start: i64, end: Option<i64>, reason: Option<Reason> }
 struct Open { seen: u8, sw: i64, sm: u64, hold: Option<(u64, i64)> }
-struct Pend { sw: i64, srcs: u8, stop: Option<i64> }
-struct Key { active: u8, latched: u8, ev: Option<Open>, pend: Option<Pend>, tokens: u64, refill_at: u64 }
-struct Eng { keys: BTreeMap<(char, u8), Key>, hold: u64, max: u64, last: u64 }
+// A deferred open keeps its ORIGINAL arrival (wall and mono); `stop` is the recorded stop (wall, mono); `lost` = the stop was a Lost.
+struct Pend { sw: i64, sm: u64, srcs: u8, stop: Option<(i64, u64)>, lost: bool }
+struct Key { active: u8, latched: u8, ev: Option<Open>, pend: Vec<Pend>, tokens: u64, refill_at: u64, burst: u64 }
+struct Eng { keys: BTreeMap<(char, u8), Key>, hold: u64, max: u64, last: u64, burst: u64, coalesced: u64 }
 impl Key {
-    fn new() -> Self { Key { active: 0, latched: 0, ev: None, pend: None, tokens: BURST, refill_at: 0 } }
+    fn new(burst: u64) -> Self { Key { active: 0, latched: 0, ev: None, pend: Vec::new(), tokens: burst, refill_at: 0, burst } }
     fn refill(&mut self, m: u64) {
         let n = m.saturating_sub(self.refill_at) / REFILL_MS;
-        if self.tokens + n >= BURST { self.tokens = BURST; self.refill_at = m; }
+        if self.tokens + n >= self.burst { self.tokens = self.burst; self.refill_at = m; }
         else { self.tokens += n; self.refill_at = self.refill_at.saturating_add(n * REFILL_MS); }
     }
     fn take(&mut self, m: u64) -> bool { self.refill(m); if self.tokens > 0 { self.tokens -= 1; true } else { false } }
 }
 fn clamp(end: i64, start: i64) -> i64 { end.max(start).min(start + MAXCAP) }
 impl Eng {
-    fn new(hold: u64, max: u64) -> Self { Eng { keys: BTreeMap::new(), hold, max, last: 0 } }
+    fn new(hold: u64, max: u64) -> Self { Self::with_burst(hold, max, BURST) }
+    fn with_burst(hold: u64, max: u64, burst: u64) -> Self { Eng { keys: BTreeMap::new(), hold, max, last: 0, burst, coalesced: 0 } }
     fn open(k: &mut Key, id: (char, u8), srcs: u8, sw: i64, sm: u64, out: &mut Vec<Rec>) {
         k.ev = Some(Open { seen: srcs, sw, sm, hold: None });
         out.push(Rec { cam: id.0, kind: id.1, change: "opened", srcs, start: sw, end: None, reason: None });
@@ -936,24 +1059,33 @@ impl Eng {
         }
     }
     fn expire(&mut self, m: u64, out: &mut Vec<Rec>) {
-        let max = self.max;
+        let (max, hold) = (self.max, self.hold);
         for (id, k) in self.keys.iter_mut() {
-            if let Some(e) = &k.ev {
-                let max_due = m >= e.sm.saturating_add(max);
-                match e.hold {
-                    Some((dl, stop)) if m >= dl || max_due => Self::close(k, *id, stop, Reason::Stopped, out), // no latch
-                    None if max_due => {
-                        let end = e.sw + max as i64;
-                        k.latched |= k.active; k.active = 0; // per-source latch, only for sources still active
-                        Self::close(k, *id, end, Reason::MaxDuration, out);
+            loop { // until stable: a deferred open can close at once (its hold already over)
+                let mut progressed = false;
+                if let Some(e) = &k.ev {
+                    let max_due = m >= e.sm.saturating_add(max);
+                    match e.hold {
+                        Some((dl, stop)) if m >= dl || max_due => { Self::close(k, *id, stop, Reason::Stopped, out); progressed = true; } // no latch
+                        None if max_due => {
+                            let end = e.sw + max as i64;
+                            k.latched |= k.active; k.active = 0; // per-source latch, only for sources still active
+                            Self::close(k, *id, end, Reason::MaxDuration, out); progressed = true;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            if k.ev.is_none() && k.pend.is_some() && k.take(m) {
-                let p = k.pend.take().unwrap();
-                Self::open(k, *id, p.srcs, p.sw, m, out);
-                if let Some(stop) = p.stop { Self::close(k, *id, stop, Reason::Stopped, out); }
+                if k.ev.is_none() && !k.pend.is_empty() && k.take(m) {
+                    let p = k.pend.remove(0);
+                    Self::open(k, *id, p.srcs, p.sw, p.sm, out); // started at the ORIGINAL arrival; max_open counts from it
+                    match (p.stop, p.lost) {
+                        (Some((sw, _)), true) => Self::close(k, *id, sw, Reason::SourceLost, out),
+                        (Some((sw, sm)), false) => { if let Some(e) = &mut k.ev { e.hold = Some((sm.saturating_add(hold), sw)); } }
+                        (None, _) => {}
+                    }
+                    progressed = true;
+                }
+                if !progressed { break; }
             }
         }
     }
@@ -961,12 +1093,12 @@ impl Eng {
         let m = mono.max(self.last); // an earlier mono counts as arriving at the last one
         self.last = m;
         self.expire(m, out);
-        let hold = self.hold;
+        let (hold, burst) = (self.hold, self.burst);
         match inp {
             Inp::Sig(c, kind, src, st) => {
                 let bit = 1u8 << src;
                 let id = (c, kind);
-                let k = self.keys.entry(id).or_insert_with(Key::new);
+                let k = self.keys.entry(id).or_insert_with(|| Key::new(burst));
                 match st {
                     St::Active => {
                         if k.latched & bit != 0 { return; }
@@ -974,16 +1106,24 @@ impl Eng {
                         if let Some(e) = &mut k.ev {
                             e.hold = None;
                             if e.seen & bit == 0 { e.seen |= bit; out.push(Rec { cam: c, kind, change: "updated", srcs: e.seen, start: e.sw, end: None, reason: None }); }
-                        } else if let Some(p) = &mut k.pend { p.srcs |= bit; p.stop = None; }
+                        } else if !k.pend.is_empty() {
+                            let full = k.pend.len() >= MAX_PEND;
+                            let last = k.pend.last_mut().unwrap();
+                            let flap = matches!(last.stop, Some((_, sm)) if !last.lost && m.saturating_sub(sm) < hold);
+                            if last.stop.is_none() { last.srcs |= bit; } // same activity
+                            else if flap { last.srcs |= bit; last.stop = None; } // within the hold of the stop
+                            else if !full { k.pend.push(Pend { sw: wall, sm: m, srcs: bit, stop: None, lost: false }); } // a new activity gets its own entry
+                            else { last.srcs |= bit; last.stop = None; last.lost = false; self.coalesced += 1; } // no free entry: coalesced, counted
+                        }
                         else if k.take(m) { Self::open(k, id, bit, wall, m, out); }
-                        else { k.pend = Some(Pend { sw: wall, srcs: bit, stop: None }); }
+                        else { k.pend.push(Pend { sw: wall, sm: m, srcs: bit, stop: None, lost: false }); }
                     }
                     St::Inactive => {
                         if k.latched & bit != 0 { k.latched &= !bit; return; }
                         k.active &= !bit;
                         if k.active == 0 {
                             if let Some(e) = &mut k.ev { if e.hold.is_none() { e.hold = Some((m.saturating_add(hold), wall)); } }
-                            else if let Some(p) = &mut k.pend { p.stop = Some(wall); }
+                            else if let Some(p) = k.pend.last_mut() { if p.stop.is_none() { p.stop = Some((wall, m)); } }
                         }
                     }
                 }
@@ -997,13 +1137,13 @@ impl Eng {
                     k.active &= !bit;
                     if k.active == 0 {
                         if k.ev.is_some() { Self::close(k, *id, wall, Reason::SourceLost, out); }
-                        else if let Some(p) = &mut k.pend { p.stop = Some(wall); }
+                        else if let Some(p) = k.pend.last_mut() { if p.stop.is_none() { p.stop = Some((wall, m)); p.lost = true; } } // Lost on a pending open: source_lost; in a hold it is a no-op
                     }
                 }
             }
             Inp::Tick => {}
             Inp::Shutdown => {
-                for (id, k) in self.keys.iter_mut() { Self::close(k, *id, wall, Reason::Restart, out); k.pend = None; k.active = 0; }
+                for (id, k) in self.keys.iter_mut() { Self::close(k, *id, wall, Reason::Restart, out); k.pend.clear(); k.active = 0; }
             }
         }
         self.expire(m, out); // hold = 0 and deferred opens
@@ -1011,8 +1151,8 @@ impl Eng {
 }
 // A scenario: (mono, wall offset from T0 or None for = mono, input). `period` inserts Ticks.
 type Ev = (u64, Option<i64>, Inp);
-fn run(hold: u64, max: u64, evs: &[Ev], period: Option<u64>, end: u64) -> Vec<Rec> {
-    let mut e = Eng::new(hold, max); let mut out = Vec::new();
+fn run(hold: u64, max: u64, burst: u64, evs: &[Ev], period: Option<u64>, end: u64) -> Vec<Rec> {
+    let mut e = Eng::with_burst(hold, max, burst); let mut out = Vec::new();
     let mut next = period;
     let mut i = 0;
     loop {
@@ -1034,37 +1174,46 @@ use Inp::*; use St::*;
 fn main() {
     let c = 'a';
     let (a, b) = (0u8, 1u8);
-    let mut all: Vec<(&str, u64, u64, Vec<Ev>, u64, bool)> = Vec::new(); // name, hold, max, events, end, phase-independent?
+    let mut all: Vec<(&str, u64, u64, Vec<Ev>, u64, bool, u64)> = Vec::new(); // name, hold, max, events, end, phase-independent?
     let s = |k: u8, src: u8, st: St| Sig(c, k, src, st);
     // S1 flap: stop at 1000, active at 3000 (merges), stop at 4000 -> one event ended 4000.
-    all.push(("S1 flap merges", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (3000, None, s(1, a, Active)), (4000, None, s(1, a, Inactive))], 20_000, true));
+    all.push(("S1 flap merges", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (3000, None, s(1, a, Active)), (4000, None, s(1, a, Inactive))], 20_000, true, BURST));
     // S1b boundary: Active at 8,999 merges, Active at 9,000 (== deadline) is a new event, with no tick between.
-    all.push(("S1b hold boundary", 5000, 600_000, vec![(0, None, s(1, a, Active)), (4000, None, s(1, a, Inactive)), (8999, None, s(1, a, Active)), (9000, None, s(1, a, Inactive)), (14_000, None, s(1, a, Active))], 30_000, true));
-    all.push(("S2 two sources", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, b, Active)), (2000, None, s(1, a, Inactive)), (61_000, None, s(1, b, Inactive))], 100_000, true));
-    all.push(("S3 per-source latch", 5000, 600_000, vec![(0, None, s(1, a, Active)), (600_000, None, Tick), (700_000, None, s(1, b, Active)), (710_000, None, s(1, a, Active)), (720_000, None, s(1, a, Inactive)), (730_000, None, s(1, a, Active))], 800_000, true));
-    all.push(("S3b max during hold", 5000, 600_000, vec![(0, None, s(1, a, Active)), (598_000, None, s(1, a, Inactive)), (602_000, None, s(1, a, Active))], 700_000, true));
-    all.push(("S4 lost closes", 5000, 600_000, vec![(0, None, s(1, a, Active)), (2000, None, Lost(c, a))], 10_000, true));
-    all.push(("S4b lost keeps other source", 5000, 600_000, vec![(0, None, s(1, a, Active)), (0, None, s(1, b, Active)), (2000, None, Lost(c, a))], 10_000, true));
-    all.push(("S4c lost during hold is a no-op", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (2000, None, Lost(c, a))], 10_000, true));
-    all.push(("S5 forward wall step", 5000, 600_000, vec![(0, None, s(1, a, Active)), (10_000, Some(7_200_000), s(1, a, Inactive))], 20_000, true));
-    all.push(("S5b backward wall step", 5000, 600_000, vec![(5000, Some(5000), s(1, a, Active)), (6000, Some(1000), s(1, a, Inactive))], 20_000, true));
-    all.push(("S6 stray stop", 5000, 600_000, vec![(0, None, s(1, a, Inactive))], 10_000, true));
-    all.push(("S7 hold=0 never merges", 0, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (1000, None, s(1, a, Active)), (1001, None, s(1, a, Inactive)), (1002, None, s(1, a, Active))], 10_000, true));
-    all.push(("S12 reconnect inside hold re-joins", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (1500, None, Lost(c, a)), (2000, None, s(1, a, Active)), (3000, None, s(1, a, Inactive))], 20_000, true));
+    all.push(("S1b hold boundary", 5000, 600_000, vec![(0, None, s(1, a, Active)), (4000, None, s(1, a, Inactive)), (8999, None, s(1, a, Active)), (9000, None, s(1, a, Inactive)), (14_000, None, s(1, a, Active))], 30_000, true, BURST));
+    all.push(("S2 two sources", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, b, Active)), (2000, None, s(1, a, Inactive)), (61_000, None, s(1, b, Inactive))], 100_000, true, BURST));
+    all.push(("S3 per-source latch", 5000, 600_000, vec![(0, None, s(1, a, Active)), (600_000, None, Tick), (700_000, None, s(1, b, Active)), (710_000, None, s(1, a, Active)), (720_000, None, s(1, a, Inactive)), (730_000, None, s(1, a, Active))], 800_000, true, BURST));
+    all.push(("S3b max during hold", 5000, 600_000, vec![(0, None, s(1, a, Active)), (598_000, None, s(1, a, Inactive)), (602_000, None, s(1, a, Active))], 700_000, true, BURST));
+    all.push(("S4 lost closes", 5000, 600_000, vec![(0, None, s(1, a, Active)), (2000, None, Lost(c, a))], 10_000, true, BURST));
+    all.push(("S4b lost keeps other source", 5000, 600_000, vec![(0, None, s(1, a, Active)), (0, None, s(1, b, Active)), (2000, None, Lost(c, a))], 10_000, true, BURST));
+    all.push(("S4c lost during hold is a no-op", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (2000, None, Lost(c, a))], 10_000, true, BURST));
+    all.push(("S5 forward wall step", 5000, 600_000, vec![(0, None, s(1, a, Active)), (10_000, Some(7_200_000), s(1, a, Inactive))], 20_000, true, BURST));
+    all.push(("S5b backward wall step", 5000, 600_000, vec![(5000, Some(5000), s(1, a, Active)), (6000, Some(1000), s(1, a, Inactive))], 20_000, true, BURST));
+    all.push(("S6 stray stop", 5000, 600_000, vec![(0, None, s(1, a, Inactive))], 10_000, true, BURST));
+    all.push(("S7 hold=0 never merges", 0, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (1000, None, s(1, a, Active)), (1001, None, s(1, a, Inactive)), (1002, None, s(1, a, Active))], 10_000, true, BURST));
+    all.push(("S12 reconnect inside hold re-joins", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (1500, None, Lost(c, a)), (2000, None, s(1, a, Active)), (3000, None, s(1, a, Inactive))], 20_000, true, BURST));
     // S10: 11 quick motion events exhaust the motion bucket (burst 10); the 11th Active is deferred, not dropped; person has its own bucket.
     let mut ev10: Vec<Ev> = Vec::new();
     for i in 0..11u64 { ev10.push((i * 100, None, s(1, a, Active))); ev10.push((i * 100 + 50, None, s(1, a, Inactive))); }
     ev10.push((1500, None, s(2, a, Active)));
     ev10.sort_by_key(|e| e.0);
-    all.push(("S10/S13 per-kind bucket, deferred open", 0, 600_000, ev10, 20_000, true));
-    all.push(("S3c latched source cannot reopen", 5000, 600_000, vec![(0, None, s(1, a, Active)), (610_000, None, s(1, a, Active))], 650_000, true));
+    all.push(("S10/S13 per-kind bucket, deferred open", 0, 600_000, ev10, 20_000, true, BURST));
+    all.push(("S3c latched source cannot reopen", 5000, 600_000, vec![(0, None, s(1, a, Active)), (610_000, None, s(1, a, Active))], 650_000, true, BURST));
+    // Round 3: deferred opens (adversary A1 to A3). Ten quick events exhaust the bucket (hold 0), then the 11th is deferred.
+    let mut ex: Vec<Ev> = Vec::new();
+    for i in 0..10u64 { ex.push((i * 100, None, s(1, a, Active))); ex.push((i * 100 + 50, None, s(1, a, Inactive))); }
+    let with = |extra: &[Ev]| { let mut v = ex.clone(); v.extend_from_slice(extra); v };
+    all.push(("A1 deferred open keeps original start and max_open", 0, 600_000, with(&[(1000, None, s(1, a, Active))]), 700_000, true, BURST));
+    all.push(("A2 hold 0: activities in a pending queue never merge", 0, 600_000, with(&[(1000, None, s(1, a, Active)), (1050, None, s(1, a, Inactive)), (1100, None, s(1, a, Active)), (1150, None, s(1, a, Inactive))]), 30_000, true, BURST));
+    all.push(("A2b pending flap merges inside the hold, not after", 5000, 600_000, vec![(0, None, s(1, a, Active)), (1000, None, s(1, a, Inactive)), (7000, None, s(1, a, Active)), (7500, None, s(1, a, Inactive)), (9000, None, s(1, a, Active)), (9500, None, s(1, a, Inactive)), (15_000, None, s(1, a, Active)), (15_500, None, s(1, a, Inactive))], 40_000, true, 1));
+    all.push(("A3 Lost on a pending open is source_lost", 0, 600_000, with(&[(1000, None, s(1, a, Active)), (2000, None, Lost(c, a))]), 30_000, true, BURST));
+    all.push(("A3b Lost inside a recorded stop is a no-op", 0, 600_000, with(&[(1000, None, s(1, a, Active)), (1050, None, s(1, a, Inactive)), (2000, None, Lost(c, a))]), 30_000, true, BURST));
     // Phase independence: every scenario under four tick schedules gives the same normalised records.
-    for (name, hold, max, evs, end, indep) in &all {
-        let base = norm(run(*hold, *max, evs, None, *end));
-        if *indep { for p in [1u64, 7, 250, 997] { assert_eq!(base, norm(run(*hold, *max, evs, Some(p), *end)), "{name} differs at tick period {p}"); } }
+    for (name, hold, max, evs, end, indep, burst) in &all {
+        let base = norm(run(*hold, *max, *burst, evs, None, *end));
+        if *indep { for p in [1u64, 7, 250, 997] { assert_eq!(base, norm(run(*hold, *max, *burst, evs, Some(p), *end)), "{name} differs at tick period {p}"); } }
         println!("{name}: phase independent (periods none/1/7/250/997)");
     }
-    let r = |n: usize| { let (_, h, m, e, end, _) = &all[n]; run(*h, *m, e, None, *end) };
+    let r = |n: usize| { let (_, h, m, e, end, _, b) = &all[n]; run(*h, *m, *b, e, None, *end) };
     let v = r(0); assert_eq!(opened(&v), 1); assert_eq!(closed(&v), vec![(4000, Reason::Stopped)]);
     let v = r(1); assert_eq!(opened(&v), 2); assert_eq!(closed(&v), vec![(9000, Reason::Stopped)]);
     let v = r(2); assert_eq!(v.iter().map(|x| (x.change, x.srcs)).collect::<Vec<_>>(), vec![("opened", 1), ("updated", 3), ("closed", 3)]); assert_eq!(closed(&v), vec![(61_000, Reason::Stopped)]);
@@ -1085,9 +1234,28 @@ fn main() {
     let late = v.iter().find(|x| x.kind == 1 && x.change == "opened" && x.start == T0 + 1000).expect("deferred open keeps its original start");
     let _ = late;
     // Before the token returns (end = 9,999) the 11th is still pending, not dropped.
-    let (_, h, m, e, _, _) = &all[13]; let early = run(*h, *m, e, None, 9_999); assert_eq!(early.iter().filter(|x| x.kind == 1 && x.change == "opened").count(), 10);
+    let (_, h, m, e, _, _, b) = &all[13]; let early = run(*h, *m, *b, e, None, 9_999); assert_eq!(early.iter().filter(|x| x.kind == 1 && x.change == "opened").count(), 10);
     let v = r(14); assert_eq!(opened(&v), 1); assert_eq!(closed(&v), vec![(600_000, Reason::MaxDuration)]); // the latch keeps A from reopening
     println!("S3c: a latched source's repeated Active does not reopen: ok");
+    let starts = |v: &[Rec]| v.iter().filter(|x| x.change == "opened").map(|x| x.start - T0).collect::<Vec<_>>();
+    // A1: the deferred open starts at its ORIGINAL arrival (1,000) and max_open counts from it: closed at 601,000, not 610,000.
+    let v = r(15); assert_eq!(opened(&v), 11); assert_eq!(*starts(&v).last().unwrap(), 1000); assert_eq!(closed(&v).last(), Some(&(601_000, Reason::MaxDuration)));
+    println!("A1: deferred open started at its original arrival, max_open from it (closed at 601,000), at every tick phase");
+    // A2: hold 0, two activities queued behind the empty bucket: two events, never merged.
+    let v = r(16); let st = starts(&v); assert_eq!(opened(&v), 12); assert_eq!(&st[10..], &[1000, 1100]); assert_eq!(&closed(&v)[10..], &[(1050, Reason::Stopped), (1150, Reason::Stopped)]);
+    println!("A2: hold 0 queues two pending entries and opens two events (no merge)");
+    // A2b: burst 1, hold 5 s: an Active 1.5 s after the recorded stop merges (7,000..9,500 is one event); one 5.5 s after is a new activity.
+    let v = r(17); assert_eq!(starts(&v), vec![0, 7000, 15_000]); assert_eq!(closed(&v), vec![(1000, Reason::Stopped), (9500, Reason::Stopped), (15_500, Reason::Stopped)]);
+    println!("A2b: pending flap merges inside the hold, a later Active is a new activity");
+    // A3: Lost on a pending open without a recorded stop: source_lost at the Lost wall time.
+    let v = r(18); assert_eq!(*starts(&v).last().unwrap(), 1000); assert_eq!(closed(&v).last(), Some(&(2000, Reason::SourceLost)));
+    let v = r(19); assert_eq!(closed(&v).last(), Some(&(1050, Reason::Stopped)));
+    println!("A3: Lost on a pending open is source_lost; A3b: Lost inside a recorded stop is a no-op (stopped)");
+    // A4: the largest single step. 26 cameras x 8 kinds = 208 keys, each with 4 pending entries behind an empty bucket (burst 4) and 4 tokens back at once.
+    let mut e = Eng::with_burst(0, 600_000, 4); let mut o = Vec::new(); let mut w = 0u64;
+    for cam in 'a'..='z' { for kind in 1..=8u8 { for _ in 0..8 { e.step(Sig(cam, kind, 0, Active), T0 + w as i64, w, &mut o); w += 1; e.step(Sig(cam, kind, 0, Inactive), T0 + w as i64, w, &mut o); w += 1; } } }
+    o.clear(); let keys = 26 * 8; e.step(Tick, T0 + 50_000, 50_000, &mut o);
+    assert!(o.len() <= 8 * keys + 8); assert_eq!(o.len(), 8 * keys); println!("A4: one step emitted {} transitions for {} keys ({} per key; bound 8 x keys + 8)", o.len(), keys, o.len() / keys);
     println!("S10/S13: 10 opened at once, 11th deferred until a token returned at 10,000 ms, original start kept, person unaffected");
     // S8 out-of-order mono: a late input counts as arriving at the last mono.
     let mut e = Eng::new(5000, 600_000); let mut o = Vec::new();
@@ -1177,16 +1345,21 @@ c.execute('DELETE FROM events')
 for cam in ('cam-a',):
     ex('INSERT INTO segments(camera_id,started_at_ms,ended_at_ms) VALUES (?,?,?)', cam, T+100_000_000, T+100_060_000)
     ex('INSERT INTO segments(camera_id,started_at_ms,ended_at_ms) VALUES (?,?,?)', cam, T+4_000_000_000, T+4_000_060_000)
-for st, name in ((T, 'before oldest segment'), (T+100_000_000, 'inside recorded span'), (T+3_000_000_000, 'older than 30 d before newest')): ex(ins, 'cam-a', 1, 1, st, st+1000, 1, st+1000)
+for st, name in ((T, 'before oldest segment'), (T+100_000_000, 'inside recorded span'), (T+3_000_000_000, 'inside the recorded span')): ex(ins, 'cam-a', 1, 1, st, st+1000, 1, st+1000)
 ex(ins, 'cam-a', 1, 1, T+10_000, None, None, T+10_000); ex(ins, 'cam-b', 1, 1, T, T+1000, 1, T+1000)
-MAXAGE = 30*86400*1000; NOW = T + 4_000_100_000
 r1 = 'DELETE FROM events WHERE ended_at_ms IS NOT NULL AND ended_at_ms < (SELECT MIN(s.started_at_ms) FROM segments s WHERE s.camera_id = events.camera_id)'
-r2 = '''DELETE FROM events WHERE ended_at_ms IS NOT NULL AND ended_at_ms < (SELECT MAX(s.ended_at_ms) FROM segments s WHERE s.camera_id = events.camera_id) - :age
- AND (SELECT MAX(s.ended_at_ms) FROM segments s WHERE s.camera_id = events.camera_id) <= :now + 86400000'''
 print('rule 1 removed', c.execute(r1).rowcount, '(closed, before the oldest segment; the open event and cam-b without segments are kept)')
-print('rule 2 removed', c.execute(r2, dict(age=MAXAGE, now=NOW)).rowcount, '(older than newest segment end - 30 d, and not when the newest segment is in the future of wall now)')
-print('rule 2 with a wall clock 3 days behind the data removed', c.execute(r2, dict(age=MAXAGE, now=T)).rowcount, '(suspended)')
 print('left', c.execute('select camera_id, kind, ended_at_ms is null from events order by id').fetchall())
+# global backstop: above BACKSTOP closed rows, delete from the camera holding the most rows first
+c.execute('DELETE FROM events')
+for i in range(400): ex(ins, 'cam-x', 1, 1, T+i*10_000, T+i*10_000+1000, 1, T+i*10_000+1000)
+for i in range(50):  ex(ins, 'cam-y', 2, 1, T+i*10_000, T+i*10_000+1000, 1, T+i*10_000+1000)
+BACKSTOP = 300
+big = '''DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ended_at_ms IS NOT NULL AND camera_id = (SELECT camera_id FROM events WHERE ended_at_ms IS NOT NULL GROUP BY camera_id ORDER BY COUNT(*) DESC, camera_id LIMIT 1) ORDER BY started_at_ms, id LIMIT ?)'''
+while c.execute('select count(*) from events where ended_at_ms is not null').fetchone()[0] > BACKSTOP:
+    over = c.execute('select count(*) from events where ended_at_ms is not null').fetchone()[0] - BACKSTOP
+    ex(big, min(over, 1000))
+print('backstop 300: remaining', c.execute('select camera_id,count(*) from events group by 1 order by 1').fetchall(), '(the largest camera paid; the small one kept all 50)')
 print('overlap list plan (lower bound started_at >= from - 3_600_000):')
 for r in c.execute('EXPLAIN QUERY PLAN SELECT * FROM events WHERE camera_id=? AND started_at_ms >= ? AND started_at_ms < ? AND (ended_at_ms IS NULL OR ended_at_ms > ?) ORDER BY started_at_ms DESC, id DESC LIMIT 100', ('cam-a', T-3_600_000, T+1, T)): print('   ', r[3])
 print('sweep plan:'); [print('   ', r[3]) for r in c.execute('EXPLAIN QUERY PLAN SELECT id FROM events WHERE ended_at_ms IS NULL AND updated_at_ms < ?', (T,))]
