@@ -3,6 +3,8 @@
 - Status: proposed
 - Date: 2026-11-23
 - Ticket: #40 (epic #16)
+- Amended by: ADR 0009 (section 9: sessions and cookies, roles, CSRF and the `Origin` rule, mandatory TLS off loopback, TLS 1.3 and
+  ALPN `h2` + `http/1.1` on the TLS listener, and the principal cache) and ADR 0010 (section 9 serving).
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002).
 Examples use only `192.0.2.x` (TEST-NET-1) or `*.invalid`. Crate facts below were observed on 2026-11-23 with
@@ -401,6 +403,10 @@ Summary of what this ADR fixes (details in sections 1-10):
 | auth | `wl_<id>_<secret>` bearer token, SHA-256 of the decoded secret stored, looked up by id, constant-time comparison; one codec module `wardenlens-api::token` reused by the cli; core's `TokenStore` is plain data access; no roles in v1 |
 | unauthenticated | `GET /api/v1/health` only, body `{"status":"ok"}`, no version |
 | serving and limits | hand-written hyper-util accept loop (not `axum::serve`): `auto::Builder` http1 only, `TokioTimer`, 10 s `header_read_timeout`, idle timeout, graceful shutdown, 256-permit connection semaphore, raised `RLIMIT_NOFILE`; 64 KiB body, `TimeoutLayer`, `ConcurrencyLimit` on in-flight requests, `Authorization` marked sensitive outside `TraceLayer`; streamed bodies are #62's |
+
+> Amended by ADR 0009 (2026-11-29): the `transport` row is superseded (TLS is mandatory on every non-loopback listener, plain HTTP is
+> loopback only, the TLS listener serves `h2` and `http/1.1`); the `auth` row gains roles (`admin`, `viewer`, tokens migrate to
+> `viewer`) and session cookies for the browser UI. The token format and verification above are unchanged.
 
 ## Downstream tickets
 
