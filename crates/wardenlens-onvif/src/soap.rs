@@ -22,6 +22,17 @@ pub(crate) const MAX_TEXT_BYTES: usize = 4096;
 /// Longest `token` attribute that is kept, in bytes.
 const MAX_ATTR_BYTES: usize = 256;
 
+/// The attributes the event parser reads (ADR 0002 section 4), by exact unprefixed name.
+#[derive(Default)]
+pub(crate) struct EventAttrs {
+    pub name: Option<String>,
+    pub value: Option<String>,
+    pub property_operation: Option<String>,
+    pub utc_time: Option<String>,
+    /// One of the four was longer than [`MAX_ATTR_BYTES`] and is not stored.
+    pub too_long: bool,
+}
+
 /// One element of the reply.
 pub(crate) struct Elem {
     /// Local name (prefix removed).
@@ -30,6 +41,10 @@ pub(crate) struct Elem {
     /// The `token` attribute, if any (cut at [`MAX_ATTR_BYTES`] and flagged by `token_too_long`).
     pub token: Option<String>,
     pub token_too_long: bool,
+    /// The event attributes (`Name`, `Value`, `PropertyOperation`, `UtcTime`), each cut at
+    /// [`MAX_ATTR_BYTES`]. The first of a name wins; a duplicate attribute on one element is
+    /// malformed XML and never reaches here.
+    pub event_attrs: EventAttrs,
     /// Direct text and CDATA, concatenated (cut at [`MAX_TEXT_BYTES`]).
     pub text: String,
     pub text_too_long: bool,
@@ -157,6 +172,7 @@ impl Builder {
         }
         let mut token = None;
         let mut token_too_long = false;
+        let mut event_attrs = EventAttrs::default();
         for attr in e.attributes() {
             let attr = attr.map_err(|_| ())?;
             // `<` is never legal in an attribute value, whichever attribute it is.
@@ -168,7 +184,21 @@ impl Builder {
                 if v.len() > MAX_ATTR_BYTES {
                     token_too_long = true;
                 } else {
-                    token = Some(v.into_owned());
+                    token = Some(v.as_ref().to_owned());
+                }
+            }
+            let slot = match attr.key.as_ref() {
+                "Name" => Some(&mut event_attrs.name),
+                "Value" => Some(&mut event_attrs.value),
+                "PropertyOperation" => Some(&mut event_attrs.property_operation),
+                "UtcTime" => Some(&mut event_attrs.utc_time),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                if v.len() > MAX_ATTR_BYTES {
+                    event_attrs.too_long = true;
+                } else {
+                    *slot = Some(v.as_ref().to_owned());
                 }
             }
         }
@@ -178,6 +208,7 @@ impl Builder {
             parent: self.open.last().copied(),
             token,
             token_too_long,
+            event_attrs,
             text: String::new(),
             text_too_long: false,
         });

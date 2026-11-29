@@ -4,6 +4,48 @@
 
 use wardenlens_core::camera::CameraError;
 
+/// Why the address a camera gave for its event subscription was refused. Names the rule, never the
+/// address (SEC-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AddressRefusal {
+    /// Longer than [`crate::pullpoint::MAX_ADDRESS_LEN`], or has a space, control or non-ASCII
+    /// byte outside the host.
+    #[error("it is too long or has a character that is not allowed")]
+    Syntax,
+    /// The scheme is not `http` (for example `https`, `rtsp`, none).
+    #[error("the scheme is not http")]
+    Scheme,
+    /// The authority has userinfo (`user:password@`).
+    #[error("it has userinfo")]
+    Userinfo,
+    /// It has a fragment (`#`).
+    #[error("it has a fragment")]
+    Fragment,
+    /// The host is an IPv6 literal (bracketed, or an authority with more than one `:`).
+    #[error("the host is an IPv6 literal")]
+    Ipv6Literal,
+    /// The host is empty.
+    #[error("the host is empty")]
+    EmptyHost,
+    /// The host is not ASCII, has a percent escape, or has a character a host cannot have.
+    #[error("the host is not plain ASCII")]
+    HostEncoding,
+    /// The host is not the camera's configured host.
+    #[error("the host is not the configured host")]
+    HostMismatch,
+    /// The port is empty after `:`, not digits, or not 1 to 65535.
+    #[error("the port is invalid")]
+    Port,
+    /// The path is refused by the service path rule.
+    #[error("the path is refused")]
+    Path,
+    /// The query is empty, too long, or has a byte outside the query pass-list (`%`, `?`, `/`,
+    /// `@`, space, control, non-ASCII).
+    #[error("the query is refused")]
+    Query,
+}
+
 /// Why an ONVIF call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -78,6 +120,11 @@ pub enum OnvifError {
     /// (a credential parameter, a `%`, a dot segment, ...). The rule is named, the text is not.
     #[error("the stream URI path was refused: {0}")]
     StreamUriPath(CameraError),
+
+    // ---- the event subscription ----
+    /// The subscription reference address was refused before any credential was sent to it.
+    #[error("the subscription address was refused: {0}")]
+    SubscriptionAddress(AddressRefusal),
 
     // ---- the request ----
     /// The user name has a character XML 1.0 cannot carry, so it cannot go into the request.

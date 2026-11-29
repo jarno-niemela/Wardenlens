@@ -55,6 +55,7 @@ pub mod discovery;
 mod error;
 mod model;
 mod parse;
+pub mod pullpoint;
 mod soap;
 pub mod stream_uri;
 mod transport;
@@ -64,7 +65,7 @@ mod wsse;
 mod tests;
 
 pub use client::{DEFAULT_SERVICE_PATH, OnvifClient};
-pub use error::OnvifError;
+pub use error::{AddressRefusal, OnvifError};
 pub use model::{
     DeviceInformation, MAX_DIMENSION, MAX_FIELD_LEN, MAX_TOKEN_LEN, Profile, ProfileToken,
     StreamChoice, VideoEncoding, pick_streams,

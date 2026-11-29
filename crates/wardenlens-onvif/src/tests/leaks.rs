@@ -31,6 +31,7 @@ fn label(e: &OnvifError) -> &'static str {
         OnvifError::StreamUriAuthority => "StreamUriAuthority",
         OnvifError::StreamUriPort => "StreamUriPort",
         OnvifError::StreamUriPath(_) => "StreamUriPath",
+        OnvifError::SubscriptionAddress(_) => "SubscriptionAddress",
         OnvifError::UserNotXmlSafe => "UserNotXmlSafe",
         OnvifError::InvalidServicePath => "InvalidServicePath",
         OnvifError::InvalidToken => "InvalidToken",
@@ -44,9 +45,11 @@ fn label(e: &OnvifError) -> &'static str {
     }
 }
 
-/// Variants that cannot be provoked from a test: the operating system's RNG or clock failing.
-const UNDRIVABLE: [&str; 2] = ["Random", "Clock"];
-const ALL: [&str; 27] = [
+/// Variants that cannot be provoked over the wire: the operating system's RNG or clock failing,
+/// and the subscription address, which no client call checks yet (the pure layer in `pullpoint`
+/// does; its leak test is in `tests/pullpoint.rs`).
+const UNDRIVABLE: [&str; 3] = ["Random", "Clock", "SubscriptionAddress"];
+const ALL: [&str; 28] = [
     "EmptyReply",
     "BodyTooLarge",
     "NotUtf8",
@@ -64,6 +67,7 @@ const ALL: [&str; 27] = [
     "StreamUriAuthority",
     "StreamUriPort",
     "StreamUriPath",
+    "SubscriptionAddress",
     "UserNotXmlSafe",
     "InvalidServicePath",
     "InvalidToken",
@@ -277,7 +281,7 @@ async fn every_error_variant_is_provoked_and_leaks_nothing() {
         .copied()
         .collect();
     assert!(missing.is_empty(), "variants never provoked: {missing:?}");
-    assert_eq!(ALL.len(), 27);
+    assert_eq!(ALL.len(), 28);
 }
 
 #[tokio::test]
