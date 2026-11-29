@@ -212,7 +212,7 @@ pub trait EventFeed {             // one subscriber's view of the live transitio
     fn recv(&mut self) -> impl Future<Output = Result<Transition, FeedError>> + Send;   // FeedError::{Lagged(n), Closed}
 }
 pub trait EventSubscribe { type Feed: EventFeed + Send; fn subscribe(&self) -> Subscription<Self::Feed>; }   // sync, no await
-pub struct Subscription<F> { pub feed: F, pub seq: u64, pub open: Vec<Event> }   // open set and seq are consistent with feed
+pub struct Subscription<F> { pub feed: F, pub seq: u64, pub open: Arc<[Event]> }   // open set and seq are consistent with feed; cloning the Arc is O(1)
 ```
 
 The error types follow ADR 0005's `SegmentListError` pattern (no row data in the text, SEC-6); the implementing ticket
@@ -222,7 +222,8 @@ feed (ADR 0004 section 8, ARCH-3).
 
 `EventSubscribe::subscribe` is a **synchronous** call that returns the receiver, the open-event snapshot and its `seq`
 together under one `std::sync::Mutex` that the engine task also holds, briefly and never across an `.await`, when it
-publishes (section 6), so a snapshot never misses a transition or repeats one (section 9).
+publishes (section 6). The engine swaps in a **new `Arc<[Event]>` open-set snapshot once per step** (built from the keys that
+changed in that step), so `subscribe` clones an `Arc` in O(1) and never copies up to 8,192 events while holding the lock, so a snapshot never misses a transition or repeats one (section 9).
 
 **Crates.** `core` gets module `events` (types, the engine, the ports). The adapters are new or existing I/O crates, each
 created by the ticket that needs it (ADR 0004 section 8): ONVIF PullPoint in the existing `wardenlens-onvif`; Reolink
@@ -259,7 +260,9 @@ not depend on each other).
 - **Stored end times do not depend on the processing instant.** A hold closes at the wall time of the stop that started it;
   a `max_duration` close ends at `started_at + max_open`; a `source_lost` close ends at the wall time of the `Lost` input;
   `Shutdown` at its own wall time.
-- **Clamping.** `ended_at = max(end, started_at)`, then `min(that, started_at + 3,600,000 ms)`. The first bound keeps
+- **Clamping.** `ended_at = max(end, started_at)`, then `min(that, started_at + 3,600,000 ms)`, then `min(that, the largest
+  UnixMs)` (4,102,444,799,999, the end of 2099): **end times saturate, they never overflow or fail `UnixMs::new`** (ERR-1;
+  S15). `updated_at` saturates the same way. The first bound keeps
   `ended >= started` after a backward wall step; the second keeps the stored duration within the CHECK after a forward step
   of hours. The stored duration of an event across a step is wrong by design and bounded; the monotonic deadline still
   closed it on time. `updated_at = max(at.wall, started_at)` wherever it is written (section 6), so a backward step cannot
@@ -308,13 +311,12 @@ time of the stop that started it), up to **4 pending opens** (rule 7) and the bu
 `(deadline mono, camera, kind, type)` with `type` one of `Hold`, `Max`, `Token` (in that order), holding each key's hold
 deadline, `max_open` deadline and next-token time (the instant its bucket next has a token, for a key with a pending open).
 **The type is part of the key**: two deadlines of one key that coincide (S3d) are two entries, and neither overwrites the
-other, so a stuck event is still closed and latched. A second ordered map of keys by `(camera, kind)` lets `Lost` reach the
-8 keys of a camera by a range query. (Earlier drafts keyed by `(deadline, camera, kind)`, where coinciding deadlines
-overwrote each other), and a second ordered map of keys by `(camera, kind)` so `Lost`
-reaches the 8 keys of a camera by a range query. Expiry pops the entries at or before `m`: O(log keys) per input plus O(log
-keys) per expired deadline; `Shutdown` is O(keys). A linear scan per input is O(keys) = 8,192 and is **not** acceptable.
-Transitions inside one step are produced in `(deadline, camera, kind, type)` order (the prototype in the appendix scans keys in
-`(camera, kind)` order for clarity and compares **normalised, sorted** output, so the order is not part of what it checks).
+other, so a stuck event is still closed and latched. (Earlier drafts keyed by `(deadline, camera, kind)`, where coinciding
+deadlines overwrote each other.) A second ordered map of keys by `(camera, kind)` lets `Lost` reach the 8 keys of a camera by
+a range query. Expiry pops the entries at or before `m`: O(log keys) per input plus O(log keys) per expired deadline;
+`Shutdown` is O(keys). A linear scan per input is O(keys) = 8,192 and is **not** acceptable. Transitions inside one step are
+produced in `(deadline, camera, kind, type)` order (the prototype in the appendix scans keys in `(camera, kind)` order for
+clarity and compares **normalised, sorted** output, so the order is not part of what it checks).
 
 **Step bound.** One step emits at most **8 transitions per key plus 8**: each key has at most 4 pending opens, each of which
 can emit an `Opened` and a `Closed`, and a step that expires a deadline for a key can also close its event (which then
@@ -407,6 +409,7 @@ last input. The prototype in the appendix asserts every engine row; the `W` rows
 | S7 hold 0 | hold 0; A active 0; A inactive 1,000; A active 1,000; A inactive 1,001; A active 1,002 | three events; no merging, whatever the tick period |
 | S8 late input | A active 0; A inactive 1,000; tick 7,000; A active with mono 3,000 | the stale mono counts as 7,000: the first event is `Closed` at 1,000, the late `Active` opens a second one |
 | S8b late stop | A active 0; tick 7,000; A inactive with mono 3,000 | the hold starts at 7,000 (deadline 12,000, not 8,000): still open at tick 9,000, `Closed` `stopped` at 12,000 |
+| S15 end-time saturation | A active at wall = the largest `UnixMs` minus 1,000; `max_open` fires | `Closed` `max_duration` with `ended_at` = the largest `UnixMs` (not past it), no panic, no overflow |
 | S9 saturation | A active at mono `u64::MAX - 5`; inactive at `MAX - 4`; tick at `MAX` | closes `stopped`, no panic or wrap |
 | S10 per-kind bucket | hold 0; 11 `motion` open/close pairs 100 ms apart; `person` active 1,500 | 10 `motion` events open at once; the 11th `Active` is **deferred, not dropped**; `person` opens immediately (own bucket) |
 | S13 deferred open | S10 up to mono 9,999, then a tick at 10,000 | 10 motion opens at 9,999; at 10,000 the 11th is `Opened` with its **original** `started_at` (`T0+1,000`) and, its stop having been recorded, `Closed` `stopped` at `T0+1,050` |
@@ -423,19 +426,20 @@ last input. The prototype in the appendix asserts every engine row; the `W` rows
 | G1 long gap | burst 3, hold 0; three quick events, a fourth deferred (drained at its token time 10,000); 100 s of silence; three more events at 100,300 / 100,400 / 100,500 | all three late events open at once (7 opened by 100,600): the gap lost no token |
 | B1 idle credit | burst 2, hold 0; events at 60,000 / 60,100 / 60,200 after a 60 s idle | exactly 2 opened at once, the third when its token is due |
 | F fuzz | 3,000 seeded random sequences: bursts 1 to 10, hold 0/1/5 s, `max_open` 30/60/600 s, 2 cameras, 2 kinds, 2 sources, gaps up to 150 s, `Lost` included; ticks every 7, 250, 997, 3,001 and 150,000 ms, each at two phases | the normalised output equals the no-tick run for all 30,000 runs; and per key: at most one open event, no overlap, `ended >= started`, `ended - started <= max_open`, sources never shrink, every `Opened` gets a `Closed` |
-| P phase table | S1, S1b, S2, S3, S3b, S3c, S3d, S4, S4b, S4c, S5, S5b, S6, S7, S10/S13, S12, A1, A2, A2b, A3, A3b, R1, G1, B1 | **identical normalised output with no ticks and with a tick every 1, 7, 250 and 997 ms** (S8, S8b depend on input order by definition and are excluded) |
-| W1 stalling store | `apply` never returns | WebSocket frame for an `Active` arrives < 500 ms; the intake queue stays empty; `Tick` fires on time |
-| W2 failing store | `apply` returns an error | same; every `Closed` is retried with backoff until the store recovers, then all rows converge |
+| P phase table | S1, S1b, S2, S3, S3b, S3c, S3d, S4, S4b, S4c, S5, S5b, S6, S7, S10/S13, S12, A1, A2, A2b, A3, A3b, R1, G1, B1, S15 | **identical normalised output with no ticks and with a tick every 1, 7, 250 and 997 ms** (S8, S8b depend on input order by definition and are excluded) |
+| W1 stalling store | `apply` never returns, and the token store shares the stalled lock (as `SharedIndex` does today) | WebSocket frame for an `Active` arrives < 500 ms; the intake queue stays empty; `Tick` fires on time; **the same holds for 120 s, past three re-validation periods**: the socket stays open for the first 90 s, then closes with **1011** (never 4401), and frames keep arriving until then |
+| W2 failing store | `apply` returns an error, and the token store errors too | same; every `Closed` is retried with backoff until the store recovers, then all rows converge; **a re-validation error or timeout never closes a socket before the third failed period**, and a store that recovers after one or two failed periods leaves the socket open |
+| W2b definite revoke | the token is revoked (or the session ends) while the store is healthy | the socket closes with **4401** within one period (30 s) and the client shows a login prompt; with a stalled store the same revoke is not seen until the store answers, and the socket stays open meanwhile |
 | W3 queue coalescing | writer stalled; one id gets `Opened`, 100 `Updated`, `Closed` | one queued entry (the `Closed`), FIFO position of the first; overflow counter 0 |
 | W4 queue overflow | writer stalled; 10,000 distinct ids `Opened` | `Opened`/`Updated` of ids beyond the 8,192 soft limit are dropped and counted; their later `Closed` is accepted and upserts the row |
 | W5 backward step in store | event `started_at` T0+50,000; touch at wall T0+10,000 | `updated_at = T0+50,000` (SQL `MAX`); no CHECK failure; row can still be closed |
 | W6 monotonic upsert | row closed; then a stale `Updated`, then a second `Closed` with a later time, then `Closed` over an `abandoned` row | the row keeps its first close; each stale write is a no-op (`WHERE ended_at_ms IS NULL`) |
 | W7 orphan sweep | row open in the DB, absent from the engine and from the queue, `updated_at` older than 90 s | closed as `abandoned` at `min(updated_at, started+3.6M)`; a row whose `Closed` is still queued is **not** swept |
 | W8 flooding camera | camera X writes 500 closed rows, camera Y 5, cap 100 | X keeps its newest 100, Y keeps 5 |
-| W9 backstop | 1,050,000 rows over 1,024 cameras, one with 20,000 | one run, counts read once, largest cameras lowered first, each statement 250 rows, every camera ends at or under the level the plan gave it, total at most 1,000,000; `event_counts` equals `GROUP BY` afterwards |
-| W10 batching | 5,120 applies queued | applied in batches of 256 (one commit each); throughput at least the 819/s flood rate in the store test with `synchronous=FULL` |
-| W11 stuck head | `apply` fails (transient) for 30 s or 10 attempts | `events_store_stuck` health error raised and kept raised; cleared when the head applies or is dropped |
-| W12 start-up | `recover_open` fails, then succeeds | no event is served (503) until it succeeds; no id is guessed |
+| W9 backstop (owner: the index ticket) | 1,050,000 rows over 1,024 cameras, one with 20,000 | one run, counts read once, largest cameras lowered first, each statement 250 rows, every camera ends at or under the level the plan gave it, total at most 1,000,000; `event_counts` equals `GROUP BY` afterwards |
+| W10 batching (owner: the events service ticket) | 5,120 applies queued | applied in batches of 256 (one commit each); throughput at least the 819/s flood rate in the store test with `synchronous=FULL` |
+| W11 stuck head (owner: the events service ticket) | `apply` fails (transient) for 30 s or 10 attempts | `events_store_stuck` health error raised and kept raised; cleared when the head applies or is dropped |
+| W12 start-up (owner: the events service ticket) | `recover_open` or `next_id` fails, then succeeds | no event is served (503) until both succeed; no id is guessed; after 10 failed attempts or 30 s a health error `events_startup_blocked` is raised |
 
 Further tests the implementing ticket must add (TEST-6/8/9): two sources stopping at the same mono; a property test (TEST-9)
 that (the prototype's fuzz row F is a first version of it) for any signal and tick sequence there is at most one open event per key, `ended >= started`, `seq` strictly increases,
@@ -448,7 +452,8 @@ the prototype's scenarios kill).
 The row exists from `Opened` (option 4 rejected). The writer (section 6) refreshes `updated_at` of the open events every
 **30 s** (`touch`, at most `cameras x 8` ids; it publishes nothing). At start-up, **before** any driver starts,
 `recover_open(now)` closes every row with `ended_at_ms IS NULL` as `ended_at = min(updated_at, started_at + 3,600,000)`,
-reason `restart`, so a crash costs at most 30 s of end-time accuracy and no event stays "open" forever. A graceful stop feeds
+reason `restart`, **at most 250 rows per statement, one lock acquisition per statement, until a statement closes fewer than
+250**, so a crash costs at most 30 s of end-time accuracy and no event stays "open" forever. A graceful stop feeds
 `Shutdown` (rule 8) and drains the writer queue before exit (bounded by `limits.grace`). Ids are allocated by the engine
 from a counter seeded at start-up from `sqlite_sequence` (`AUTOINCREMENT` keeps the high-water mark after rows are pruned),
 so ids are not reused across restarts **for events that were stored**. An `Opened` that never reached the store (overflow or
@@ -458,7 +463,8 @@ converts with a checked conversion (ids stay below 2^63) and refuses a row outsi
 
 **Start-up never guesses.** If `recover_open` or `next_id` fails (the store is busy, locked or unreadable), the service
 retries with the writer's backoff and **does not start the engine or serve any event** (the WebSocket and `/events`
-answer `503`) until both succeed. An id seed is never invented: a guess that was too low would reuse an id, one that was too
+answer `503`) until both succeed. After **10 failed attempts or 30 seconds**, whichever comes first, the wait raises the
+health error `events_startup_blocked` (and keeps raising it), so a store that never comes back is loud. An id seed is never invented: a guess that was too low would reuse an id, one that was too
 high would burn the id space.
 
 An event in progress at a restart shows as two events (the `restart` one and a new one at the next `Active`); a camera that
@@ -477,7 +483,9 @@ drivers --mpsc 1024--> engine task --(same std lock, no await)--> broadcast 4,09
 
 **Engine task.** One task owns the `Engine`. It reads the intake `mpsc` (capacity **1024**, fed by one task per
 `(camera, channel)` source; drivers `send().await`, so a full queue pauses that driver, never the video path) and a 250 ms
-interval (`MissedTickBehavior::Delay`). For each transition it does, in this order and **with no `.await` between**:
+interval (`MissedTickBehavior::Delay`) in a **`biased` `tokio::select!` that polls the intake queue first**, so a backlog of
+signals is always processed before the next tick and a tick never starves a driver (every rule is evaluated at its own
+instant anyway, section 3). For each transition it does, in this order and **with no `.await` between**:
 update the shared open-set and `seq` and `broadcast::send` under one `std::sync::Mutex` (held for a few microseconds, never
 across an await; this is the lock `subscribe` takes, so a snapshot is consistent), then `WriteQueue::submit(transition)`,
 a synchronous, non-blocking call, **made while the open-set mutex is still held** so that the open-set, the broadcast and the write queue change together (the orphan sweep below relies on it). The engine's work per input is O(log keys) plus its expired deadlines (section 4), so the intake queue does not fill.
@@ -504,10 +512,14 @@ a synchronous, non-blocking call, **made while the open-set mutex is still held*
 
 **Writer task.** The only caller of `EventStore` (`apply`, `touch`, `sweep_orphans`, `prune`, `recover_open`).
 - **Batching.** It takes up to **256 entries or 50 ms of waiting, whichever comes first**, and applies them in **one
-  transaction** (one `BEGIN`/`COMMIT`, so one fsync with `synchronous=FULL`), recording the ids as **in flight** until the
-  commit returns. Measured (M5, SQLite 3.46.1, WAL, `synchronous=FULL`, ext4 on an SSD, 1.05 million rows): **one
-  transaction per apply 714 to 927 applies/s, which is at or below the 819/s worst-case flood rate and so cannot keep up;
-  batches of 256: about 14,000 applies/s**; batches of 32: 7,000 to 10,000. Batching is required, not an optimisation.
+  transaction** (one `BEGIN`/`COMMIT`, so one fsync with `synchronous=FULL`), recording **all** their ids as **in flight**
+  until the commit returns. Measured (M5, time-ordered rows, SQLite 3.46.1, WAL, `synchronous=FULL`, ext4 on an SSD, 1.05 million
+  rows; three runs with the WAL auto-checkpoint off and two with the default): **one transaction per apply 567 to 1,546
+  applies/s, which straddles the 819/s worst-case flood rate and so cannot be relied on; batches of 256 about 25,000 (off) and
+  15,000 to 16,600 (default auto-checkpoint) applies/s, at least 18 times the flood rate**; batches of 32: 9,900 to 16,300.
+  **Lock hold of one batch** (the shared lock is held from `BEGIN` to `COMMIT`): median 8.9 to 9.6 ms in every run; p99 11.5 to
+  17.4 ms with the checkpoint off and 32.7 to 33.4 ms with the default auto-checkpoint; maximum 13 to 21 ms off and 34 to 39 ms
+  on. Batching is required, not an optimisation.
 - **Errors.** It classifies a failed batch:
   - **Transient** (the database is busy, an I/O error, the disk is full): retry the **same batch** with backoff 100 ms,
     doubling to 30 s, **forever** for a `Closed` and **three times** for an `Opened` or `Updated` (then dropped and counted;
@@ -521,27 +533,31 @@ a synchronous, non-blocking call, **made while the open-set mutex is still held*
 
 It refuses a transition whose `seq` is not greater than the last `seq` it applied for that id (kept in memory while the id
 is queued, in flight or open). It also runs `touch` every 30 s, the orphan sweep every 60 s and the prune every 300 s
-(section 8), each as its own call; **between prune statements the writer applies any waiting batch first**, so prune never
-delays live events.
+(section 8), each as its own call; **between prune statements, and between sweep statements, the writer applies any waiting
+batch first**, and the sweep never runs while a batch is open, so prune and sweep never delay live events by more than one
+statement.
 
 **Idempotent, monotonic upsert.** `apply` is `INSERT ... ON CONFLICT(id) DO UPDATE ... WHERE events.ended_at_ms IS NULL`
 (section 8): it ORs `sources`, takes `MAX` of `updated_at_ms`, and **never overwrites a non-NULL `ended_at_ms`**. A stale or
 repeated write (a retry that succeeded twice, an old `Updated` after a `Closed`, a second `Closed`) is therefore a no-op
 (W6), and a retry after a transient fault is safe.
 
-**Orphan sweep.** Every 60 s the writer reads the rows with `ended_at_ms IS NULL AND updated_at_ms < now - 90 s`. It then
-takes the open-set mutex **once** and, in that one acquisition, reads the engine's open ids, the write queue's ids **and the
-in-flight id**, and drops all of them from the candidates; whatever remains is closed as `abandoned` (`ended_at =
-min(updated_at, started_at + 3,600,000)`). Because the engine submits to the queue under the same mutex (above) and the
-in-flight id counts as queued, an event cannot be in none of the three sets while its `Closed` is still on its way to the
-store, so the sweep cannot close a row that is about to be closed properly (W7). This is what repairs a row whose `Opened`
-was written but whose `Closed` was lost (W4).
+**Orphan sweep.** Every 60 s, **between batches**, the writer reads the rows with `ended_at_ms IS NULL AND updated_at_ms <
+now - 90 s`. It then takes the open-set mutex **once** and, in that one acquisition, reads the engine's open ids, the write
+queue's ids **and the in-flight ids** (a batch has up to 256 of them), and drops all of them from the candidates; whatever
+remains is closed as `abandoned` (`ended_at = min(updated_at, started_at + 3,600,000)`), **at most 250 rows per statement, one
+lock acquisition per statement**. Because the engine submits to the queue under the same mutex (above) and the in-flight ids
+count as queued, an event cannot be in none of the three sets while its `Closed` is still on its way to the store, so the
+sweep cannot close a row that is about to be closed properly (W7). This is what repairs a row whose `Opened` was written but
+whose `Closed` was lost (W4).
 
 **Ports and the index.** The index crate has **synchronous** methods (it has no tokio dependency, and its `Index` is one
 `Mutex` shared with the recorders and the storage task). The async ports of section 2 are implemented in
 `wardenlens-cli::wiring` by `SharedIndex`, which wraps each call in `spawn_blocking`. The consequences, stated here because
-the writer is a new client of that lock: each `apply` is one short transaction, and **each prune statement takes its own lock
-acquisition** (at most 250 rows per statement, section 8), so a recorder's `insert` never waits behind more than one of them. Lock
+the writer is a new client of that lock: each **batch** of up to 256 entries is one transaction holding it for a median of
+9 ms (p99 12 to 17 ms with the checkpoint off, about 33 ms with the default auto-checkpoint, M5), and **each prune or sweep
+statement takes its own lock acquisition** (at most 250 rows per statement, section 8), so a recorder's `insert` never waits
+behind more than one of them. Lock
 contention with the recorder is open risk 6.
 
 Because the broadcast precedes the write, a client that receives `opened` and immediately asks `GET /api/v1/events/{id}` may
@@ -606,15 +622,18 @@ INSERT INTO event_counts SELECT camera_id, COUNT(*) FROM events GROUP BY camera_
 CREATE TRIGGER events_count_ins AFTER INSERT ON events BEGIN
   INSERT INTO event_counts (camera_id, n) VALUES (new.camera_id, 1) ON CONFLICT(camera_id) DO UPDATE SET n = n + 1; END;
 CREATE TRIGGER events_count_del AFTER DELETE ON events BEGIN
-  UPDATE event_counts SET n = n - 1 WHERE camera_id = old.camera_id; END;
+  UPDATE event_counts SET n = MAX(n - 1, 0) WHERE camera_id = old.camera_id; END;
 ```
 
 `event_counts` exists because counting by scanning is too slow to hold the shared lock at scale: `SELECT camera_id, COUNT(*)
-... GROUP BY camera_id` over the covering index took **67 to 77 ms at 1.05 million rows (and about 150 to 180 ms with an
-`ended_at_ms IS NOT NULL` filter, which defeats the covering index)**, against **0.4 ms** for the maintained table (M5). The
-`AFTER INSERT` trigger does not fire for the update branch of the upsert (checked in M5), so only genuinely new rows count.
-The index crate has a test that after any random sequence of upserts and deletes `event_counts` equals `GROUP BY`, and
-`recompute_counts()` runs at start-up only when `SELECT SUM(n)` differs from `SELECT COUNT(*)` (8 ms).
+... GROUP BY camera_id` over the covering index took **68 to 88 ms at 1.05 million time-ordered rows (and 1.75 to 1.86
+seconds with an `ended_at_ms IS NOT NULL` filter, which defeats the covering index)**, against **0.4 ms** for the maintained
+table (M5). The `AFTER INSERT` trigger does not fire for the update branch of the upsert (checked in M5), so only genuinely new
+rows count. **The delete trigger saturates at 0 (`MAX(n - 1, 0)`), so the `CHECK (n >= 0)` can never fail a `DELETE`: a
+drifted count can never block pruning.** Drift is repaired, not trusted: at start-up the index compares `event_counts` with
+`SELECT camera_id, COUNT(*) FROM events GROUP BY camera_id` **per camera** (one scan, about 70 ms, before serving) and
+repairs every camera whose count differs from the `COUNT`; the index crate also has a test that after any random sequence of
+upserts and deletes `event_counts` equals `GROUP BY`.
 
 **Upsert (`apply`), the only writer of event rows.** `:u` is `at.wall`; `MAX(:u, :st)` is what keeps a backward wall step
 from violating the `updated_at >= started_at` CHECK:
@@ -648,7 +667,8 @@ lock acquisition; **at most 250 rows per statement**, chosen so that the shared 
    the oldest segment's start, which only the storage tick's own deletions move, so a wrong wall clock cannot trigger it.
 2. **Per-camera row cap (replaces the ticket's global row cap).** If a camera has more than `events.max_rows_per_camera` rows
    in `event_counts` (default **20,000**, 100 to 200,000), the oldest **closed** rows of that camera by `(started_at_ms, id)`
-   are deleted down to the cap, through the indexed path `events_camera_start`. A global cap let one flooding camera push
+   are deleted down to the cap, through the indexed path `events_camera_start`, with the same `LIMIT 250` statement as rule 3
+   (below), repeated until the camera is at its cap or a statement deletes fewer rows than its `LIMIT`. A global cap let one flooding camera push
    every other camera's history out; per camera, the flood stays in its own budget (W8). At the bucket rate (360 per hour per
    kind, 8 kinds) a flooding camera fills its 20,000 rows in under 7 hours, and nobody else loses a row. The cameras over their
    cap come from `SELECT camera_id FROM event_counts WHERE n > :cap` (0.4 ms). The cap orders by `started_at_ms`, so rows
@@ -666,14 +686,25 @@ lock acquisition; **at most 250 rows per statement**, chosen so that the shared 
    2. execute the cuts **per camera through the indexed path**, `DELETE ... WHERE id IN (SELECT id FROM events WHERE
       camera_id = ? AND ended_at_ms IS NOT NULL ORDER BY started_at_ms, id LIMIT 250)`, each statement its own transaction and
       its own lock acquisition; the writer applies any waiting batch between statements.
-   Measured at **1,056,158 rows over 1,024 cameras** (M5, `synchronous=FULL`, the count trigger active): the run deleted 56,158
-   rows in 1,100 statements in 2.9 s, **19,500 rows/s, 24 times the 819/s worst-case flood rate** (1,000 rows per statement:
-   24,800 rows/s); per statement of 250 rows the **median was 1.8 ms and the p99 11.8 ms**, so the target of at most 50 ms
-   **holds for every statement but the rare slow ones: the maximum was 57 ms (250 rows) and 81 ms (1,000 rows)**, a single
-   commit that coincided with a WAL checkpoint, not a property of the delete (open risk 6 states it). Nothing here
-   depends on a camera being large or small; a flooding camera is also the largest, so it pays first, and a quiet camera is
-   touched only when every camera is large. There is **no age rule**: nothing in this ADR deletes an event because of the
-   wall clock, so no clock error, forward or backward, can delete history; storage is bounded by rules 1 to 3 alone.
+   **One pass per run.** The run reads the counts once, computes the cap quotas (rule 2) and the backstop quotas together, and
+   executes each camera's deletes **once**: a camera's loop **stops as soon as a statement deletes fewer rows than its
+   `LIMIT`** (the camera has nothing older left to delete), so a camera that cannot give up its quota cannot spin, and nothing
+   re-reads the counts within the run; the next run (300 s later) starts again from fresh counts.
+   Measured at **1,056,158 time-ordered rows over 1,024 cameras** (M5): the run deleted 56,158 rows in 1,100 statements at
+   **9,700 to 12,800 rows/s with the WAL auto-checkpoint off and 15,000 to 15,600 with the default, at least 11 times the
+   819/s worst-case flood rate**. **Lock-hold target, restated:** each prune statement's **own work** (the `DELETE`) holds the
+   lock **at most 50 ms: measured maximum 7.2 ms** (median 0.4 to 0.5 ms, p99 0.6 to 2.1 ms); the whole statement including its
+   `COMMIT` is **p99 10.5 to 16.3 ms**. **Excluded from the 50 ms target: the WAL checkpoint and the commit's fsync tail**, which
+   any writer on the shared connection can incur (the recorders included): the slowest whole statement seen was **42.6 to
+   126.1 ms** (three runs with the checkpoint off: 54, 104, 126 ms; two with it on: 43 and 45 ms), and the split in M5 shows it
+   is the `COMMIT`, whose fsync tail on this disk reaches the same size for a one-row commit (maxima 14 to 40 ms). The
+   checkpoint is therefore **not** the main cause of the tail (the checkpoint-off runs were not faster at the maximum); what the
+   checkpoint adds is visible in the writer batches (p99 about 33 ms against 12 to 17 ms) and in the WAL: with the checkpoint
+   off the WAL grew to 82,528 pages (330 MB) in this run. **The checkpoint policy is owned by ADR 0005 and the index ticket**
+   (open risk 6). Nothing here depends on a camera being large or small; a flooding camera is also the largest, so it pays
+   first, and a quiet camera is touched only when every camera is large. There is **no age rule**: nothing in this ADR deletes
+   an event because of the wall clock, so no clock error, forward or backward, can delete history; storage is bounded by rules
+   1 to 3 alone.
    **Interplay of the two caps.** `events.max_rows_per_camera` is validated at config load to its bounds (100 to 200,000, so
    one camera is at most 20 percent of the backstop) and the service logs the effective regime at start-up ("per-camera cap
    governs" or "global backstop governs: cameras x cap > 1,000,000"); there is no setting that disables either.
@@ -717,20 +748,32 @@ is used:
   comparison are defined there, not here): a cookie-authenticated upgrade **requires** an `Origin` in that set; a bearer-token
   client may omit it, and when it sends one it must be in the set. A missing or foreign `Origin` is `403`. Until the session
   mechanism exists only header-token clients can use the route (safe default).
-- The principal is **re-validated every 30 s**; a failure closes the socket with **4401**. `admin` and `viewer` may both read.
+- **The principal is re-validated every 30 s, off the send path.** Re-validation runs on **its own task** (one per socket, or
+  one shared sweeper), **never awaited in the send loop**, with a **5 s timeout** per attempt, so a slow or stalled credential
+  store can delay nothing that is sent. The outcomes:
+  - a **definite negative answer** (the token is revoked, the token has expired, or the session has ended) closes the socket with
+    **4401**, and the UI may show a login prompt;
+  - a **store error or a timeout** is *not* an answer: the socket stays open and the check is retried next period; **after 3
+    consecutive failed periods (90 s) the socket closes with 1011** (server error), and the UI must show "server busy, retrying"
+    and reconnect with backoff, **not** a login prompt.
+  Today the credential lookups (`TokenStore`) go through the **same `Mutex<Index>` as the event writer** (`SharedIndex`), so a
+  stalled index stalls re-validation too: this is why a failed check must not close the socket, and why W1/W2 run past one
+  period with the token store on the stalled lock. The durable fix, **an in-memory principal and revocation cache** that
+  authentication reads without the index lock (refreshed by a path independent of the event writer), belongs to **ADR 0009**
+  (open risk 12). `admin` and `viewer` may both read.
 
 **Limits (event socket only).**
 
 | limit | value |
 |---|---|
 | open event sockets | `api.event_ws_max_connections`, default 16, **1 to 64**; the next upgrade gets **`503` with `Retry-After: 5`** |
-| per principal | 4 sockets per principal; the 5th gets **`429` with `Retry-After: 5`**. A **principal** is the **token id** for a bearer token and the **user id** for a session (this definition, the 429/503 split and the 1008 rule below are authoritative for every WebSocket in the service; ADR 0008 uses them). Bounds what one stolen or looping credential can hold |
+| per principal | 4 sockets per principal; the next one gets **`429` with `Retry-After: 5`**; the cap is **`api.event_ws_per_principal`, default 4, range 1 to 16**. A **principal** is the **token id** for a bearer token and the **user id** for a session (this definition, the 429/503 split and the 1008 rule below are authoritative for every WebSocket in the service; ADR 0008 uses them). Bounds what one stolen or looping credential can hold. **UI guidance:** a browser UI shares **one** event socket across its tabs (a `SharedWorker`, or a `BroadcastChannel` with a leader tab), so tabs do not consume the cap |
 | inbound | **one number: 125 bytes**, set as both `max_message_size` and `max_frame_size` (125 is the RFC 6455 ceiling for a control frame, so pings and pongs fit and nothing else matters). A larger frame closes with **1009**. Any text or binary data frame, whatever its size, closes with **1008**: the client sends nothing in v1 |
 | outbound message | at most 4 KiB, an **application check** before the send (an event message is about 250 bytes; a larger snapshot is split); not a tungstenite setting |
 | write buffer | `write_buffer_size` 4 KiB and `max_write_buffer_size` 16 KiB, so a stalled peer cannot grow a buffer; each message is sent with `send().await` **one at a time** (never `feed` batches) under a 5 s timeout |
 | ping / pong | server `Ping` every 20 s; no `Pong` within 10 s closes the socket |
 | slow client | a send that does not complete in 5 s: the socket is **dropped without flushing a close frame** (the peer is not reading, so a close frame would only queue behind the stuck data) |
-| lifetime | none beyond the re-validation; **1001** on server shutdown |
+| lifetime | none beyond the re-validation (**4401** on a definite revoke, **1011** after 3 failed periods); **1001** on server shutdown |
 
 **Joint invariant (this ADR and ADR 0008).** The sum of the caps of **every class that holds a connection permit for longer
 than a request** (the event socket's `api.event_ws_max_connections`, the video WebSocket, HTTP live, clips and downloads, each
@@ -827,6 +870,12 @@ sources that asserts arrival-to-WebSocket-frame under 500 ms **with a stalling s
 with a full 1,024-item intake queue; and a live check by the adapter tickets that logs notify-minus-detect against a walk in
 front of a real camera. A camera that exceeds 1.5 s on its own fails R7 for a reason this ADR cannot fix (open risk 1).
 
+R7 does not depend on the store's lock: the engine never awaits it (section 6), the writer's batches hold it for a median of
+9 ms and a prune statement's own work for at most 7 ms, and neither the commit's fsync tail nor a WAL checkpoint (which any
+writer can incur, section 8) is on the path from arrival to the WebSocket. Credential re-validation is off the send path with
+a timeout, and a failed check never closes a socket before the third failed period (section 9), so a stalled index cannot end
+the feed within R7's horizon (W1, W2).
+
 ### 11. Config keys (`[events]`, whole seconds like the rest of the file)
 
 | key | default | bounds |
@@ -835,6 +884,7 @@ front of a real camera. A camera that exceeds 1.5 s on its own fails R7 for a re
 | `events.max_open_secs` | 600 | **60** to 3,600 |
 | `events.max_rows_per_camera` | 20,000 | 100 to 200,000 |
 | `api.event_ws_max_connections` | 16 | 1 to 64 (and the joint sum of section 9 at most 128) |
+| `api.event_ws_per_principal` | 4 | 1 to 16 (not above `api.event_ws_max_connections`) |
 
 Unknown keys are refused, as everywhere. The defaults are generic and the engine takes them as a value (ARCH-7); nothing
 depends on the camera count or models. The constants in sections 4, 6, 8 and 9 (tick, bucket, pending queue, write-queue sizes, global backstop, per-principal cap,
@@ -872,19 +922,34 @@ send with no receivers: Err(SendError(1))
 runs, not investigated. Both are far under the 500 ms in-process target.) One host, one thread: it shows the broadcast is not
 a latency risk; it is not a benchmark. The lag line is what the `resync` rule uses.
 
-**M2. Engine rules.** Appendix B, a std-only prototype of section 4 rules 1 to 8 (no I/O, about 330 lines),
+**M2. Engine rules.** Appendix B, a std-only prototype of section 4 rules 1 to 8 (no I/O, about 340 lines),
 `rustc --edition 2021 -O engine.rs && ./engine` (scenarios) and `./engine fuzz` (random sequences). It asserts scenarios S1 to
-S14, A1 to A4, R1, G1, B1 and S3d, **and runs every phase-independent scenario (24 of them) under five tick schedules** (no
-ticks, then a tick every 1, 7, 250 and 997 ms) comparing the normalised output. Output of the round-4 run (the 24 "phase
+S14, S15, A1 to A4, R1, G1, B1 and S3d, **and runs every phase-independent scenario (25 of them) under five tick schedules**
+(no ticks, then a tick every 1, 7, 250 and 997 ms) comparing the normalised output. Output of the round-5 run (the 25 "phase
 independent" lines are summarised):
 
 ```
-S3c: a latched source's repeated Active does not reopen: ok\nA1: deferred open started at its original arrival, max_open from it (closed at 601,000), at every tick phase\nA2: hold 0 queues two pending entries and opens two events (no merge)\nR1: 7 records, equal at every tick phase\nS3d: coinciding hold and max_open deadlines close as stopped, no latch, the next Active opens\nB1: exactly 2 opened at once after a 60 s idle, the third at its token time\nG1: 7 opened by 100,600: the long gap lost no tokens\nA2b: pending flap merges inside the hold, a later Active is a new activity\nA3: Lost on a pending open is source_lost; A3b: Lost inside a recorded stop is a no-op (stopped)\nA4: one step emitted 1664 transitions for 208 keys (8 per key; bound 8 x keys + 8)\nS10/S13: 10 opened at once, 11th deferred until a token returned at 10,000 ms, original start kept, person unaffected\nS8 late input is treated as arriving at the last mono: ok\nS8b late Inactive holds from the last mono: ok\nS9 mono near u64::MAX saturates, closes, does not panic: ok\nS14 shutdown closes as restart: ok
-(24 lines "<scenario>: phase independent (periods none/1/7/250/997)": S1, S1b, S2, S3, S3b, S4, S4b, S4c, S5, S5b, S6, S7,
- S12, S10/S13, S3c, A1, A2, A2b, A3, A3b, R1, G1, S3d, B1)
+S3c: a latched source's repeated Active does not reopen: ok
+A1: deferred open started at its original arrival, max_open from it (closed at 601,000), at every tick phase
+A2: hold 0 queues two pending entries and opens two events (no merge)
+R1: 7 records, equal at every tick phase
+S3d: coinciding hold and max_open deadlines close as stopped, no latch, the next Active opens
+S15: end time saturates at the largest UnixMs (4102444799999), no overflow
+B1: exactly 2 opened at once after a 60 s idle, the third at its token time
+G1: 7 opened by 100,600: the long gap lost no tokens
+A2b: pending flap merges inside the hold, a later Active is a new activity
+A3: Lost on a pending open is source_lost; A3b: Lost inside a recorded stop is a no-op (stopped)
+A4: one step emitted 1664 transitions for 208 keys (8 per key; bound 8 x keys + 8)
+S10/S13: 10 opened at once, 11th deferred until a token returned at 10,000 ms, original start kept, person unaffected
+S8 late input is treated as arriving at the last mono: ok
+S8b late Inactive holds from the last mono: ok
+S9 mono near u64::MAX saturates, closes, does not panic: ok
+S14 shutdown closes as restart: ok
+(25 lines "<scenario>: phase independent (periods none/1/7/250/997)": S1, S1b, S2, S3, S3b, S4, S4b, S4c, S5, S5b, S6, S7,
+ S12, S10/S13, S3c, A1, A2, A2b, A3, A3b, R1, G1, S3d, B1, S15)
 ```
 
-**Random-sequence phase check (round 4).** `./engine fuzz` generates 3,000 seeded sequences (burst 1 to 10 with 1 to 3 most
+**Random-sequence phase check.** `./engine fuzz` generates 3,000 seeded sequences (burst 1 to 10 with 1 to 3 most
 common, hold 0/1/5 s, `max_open` 30/60/600 s, two cameras, two kinds, two sources, gaps from milliseconds to 150 s, `Lost`
 included) and runs each with no ticks and with ticks every 7, 250, 997, 3,001 and 150,000 ms at **two phases each**
 (30,000 tick-schedule runs), requiring the normalised output to equal the no-tick run, and checking the per-key invariants
@@ -906,7 +971,8 @@ always opening without a token (S10/S13); opening a deferred event with the expi
 a pending open recorded as `stopped` (A3); a pending flap that ignores the hold (A scenarios); and, new in round 4: taking a
 deferred token at the processing instant instead of its own (R1, fuzz); a full bucket that keeps its old anchor (B1: idle time
 earns credit); ignoring the hold deadline when picking the next deadline (scenarios and fuzz); the next token due at the
-anchor instead of the anchor plus 10 s (scenarios); the deadline type missing from the order (a panic in S3d and the fuzz).
+anchor instead of the anchor plus 10 s (scenarios); the deadline type missing from the order (a panic in S3d and the fuzz); and, new in round 5, an end time that is not saturated at the
+largest `UnixMs` (S15).
 The prototype is **not** the implementation and does not exercise the writer queue, `touch`, the sweep or the store (W1 to
 W12 are for the implementing ticket's tests), nor the deadline index (it scans keys and evaluates each key's deadlines in
 order); it shows the rules are consistent, terminating and independent of tick phase on these sequences.
@@ -932,7 +998,7 @@ sweep plan: SCAN events USING INDEX events_open
 
 The prune statements are bounded by `LIMIT` in production (section 8); the probe's rule 1 statement omits it for brevity.
 The real index crate uses `rusqlite` (ADR 0005 section 4), possibly a different SQLite build; the implementing ticket re-runs
-the plan check there. The earlier age-rule probe was removed with the rule. Not measured: prune at 1,000,000 rows (open risk 7).
+the plan check there. The earlier age-rule probe was removed with the rule. Prune at 1,000,000 rows is measured in M5.
 
 **M4. Facts read from the tree** (no command output worth quoting): `Cargo.lock` has `sha1 0.11.0` only; `tungstenite`,
 `tokio-tungstenite`, `utf-8` and `data-encoding` are absent from the lock and from `~/.cargo/registry/src`; the
@@ -943,40 +1009,72 @@ the plan check there. The earlier age-rule probe was removed with the rule. Not 
 
 **M5. Backstop prune and writer throughput at scale.** Appendix D, Python `sqlite3` (SQLite 3.46.1), a **file** database on
 the root ext4 filesystem (an SSD: `rotational` = 0; not `/tmp`, which is tmpfs and would make fsync free) in a `mktemp -d`
-directory under `/var/tmp`, removed afterwards; `journal_mode=WAL`, `synchronous=FULL`; the DDL of section 8 with the
-counts table and triggers; synthetic rows only: **1,049,138 rows over 1,024 cameras** (one camera at its 20,000 cap, the others
-1,006), then 7,020 more from the writer test, 1,056,158 in all. `python3 -I bench.py <dir> 1000` (the second argument is the
-rows per delete statement; the 250-row run is `... 250`). Output of the 1,000-row run, with the 250-row result of its own run
-on the last two lines:
+directory under `/var/tmp`, removed afterwards; `journal_mode=WAL`, `synchronous=FULL`; the DDL of section 8 with the counts
+table and triggers; synthetic rows only, **loaded in time order across the cameras** (the production layout: rows of all
+cameras interleave by start time; the round-4 probe loaded camera by camera, which flattered the delete): **1,049,138 rows
+over 1,024 cameras** (one camera at its 20,000 cap, the others 1,006), then 7,020 more from the writer test, 1,056,158 in all.
+`python3 -I bench.py <dir> 250 <wal_autocheckpoint>`; **five runs: three with `wal_autocheckpoint=0` (no automatic
+checkpoint) and two with the SQLite default of 1,000 pages**, each followed by timing a `PRAGMA wal_checkpoint(PASSIVE)`
+separately. Output of one run with the checkpoint off:
 
 ```
-sqlite 3.46.1 | journal_mode=WAL synchronous=FULL | file DB on a real disk (ext4)
-loaded 1049138 rows over 1024 cameras (camera 0 has 20000, the others 1006) in 8.4 s; db 101 MB
+sqlite 3.46.1 | journal_mode=WAL synchronous=FULL wal_autocheckpoint=0 | file DB on a real disk (ext4)
+loaded 1049138 rows over 1024 cameras (camera 0 has 20000, the others 1006) in 9.6 s; db 0 MB
+after load: PASSIVE checkpoint 305 ms (busy=0, wal pages=24751, checkpointed=24751)
 plan:  SCAN events USING COVERING INDEX events_camera_start
-A  counts by GROUP BY over the covering index (no ended filter): median 67.1 ms (n=5)
+A  counts by GROUP BY over the covering index (no ended filter): median 88.2 ms (n=5)
 plan:  SCAN events USING INDEX events_camera_start
-A2 same with the ended filter (the round-3 shape): median 152.8 ms (n=3)
-A3 SELECT COUNT(*) FROM events: median 7.5 ms (n=5)
+A2 same with the ended filter (the round-3 shape): median 1808.3 ms (n=3)
+A3 SELECT COUNT(*) FROM events: median 7.4 ms (n=5)
 B  counts from the maintained table (all cameras): median 0.4 ms (n=5)
-B2 total from the maintained table: median 0.1 ms (n=5)
+B2 total from the maintained table: median 0.0 ms (n=5)
 upsert conflict branch leaves the count alone: 1007 -> 1007
-writer, one transaction per apply (synchronous=FULL): 927 applies/s
-writer, batches of 256 per transaction (synchronous=FULL): 14151 applies/s
-writer, batches of 32: 7118 applies/s
-plan: total 1056158 -> backstop 1000000: delete 56158 rows from 1024 cameras (96.2 ms in memory); largest cut 19030
+writer, one transaction per apply (synchronous=FULL): 1442 applies/s
+writer, batches of 256 per transaction (synchronous=FULL): 26549 applies/s
+  lock hold per 256-entry batch (BEGIN..COMMIT): median 9.3 ms, p99 11.5 ms, max 13.3 ms (n=20)
+after writer test: PASSIVE checkpoint 34 ms (busy=0, wal pages=8352, checkpointed=8352)
+writer, batches of 32: 16302 applies/s
+plan: total 1056158 -> backstop 1000000: delete 56158 rows from 1024 cameras (93.6 ms in memory); largest cut 19030
 delete plan: ['SEARCH events USING INTEGER PRIMARY KEY (rowid=?)', 'LIST SUBQUERY 1', 'SEARCH events USING INDEX events_camera_start (camera_id=?)']
-deleted 56158 rows in 1043 statements, 2.26 s => 24807 rows/s; per statement (1000 rows, incl. commit with synchronous=FULL and the count trigger): median 1.7 ms, p99 8.3 ms, max 81.2 ms
+deleted 56158 rows in 1100 statements, 4.40 s => 12771 rows/s; per statement (250 rows, incl. commit with synchronous=FULL and the count trigger): median 3.3 ms, p99 15.4 ms, max 126.1 ms
+after the backstop run: PASSIVE checkpoint 77 ms (busy=0, wal pages=82528, checkpointed=82528)
+  split: DELETE execution median 0.4 p99 1.4 max 4.2 ms; COMMIT (fsync) median 2.8 p99 14.1 max 122.8 ms
+  fsync floor (1-row commit, same disk): median 0.5 p99 3.3 max 18.0 ms
 counts after: (1024, 1000000) | events: 1000000
 largest cameras after: [('cam-0448', 977), ('cam-0449', 977), ('cam-0450', 977)]
-250-row statements (separate run): deleted 56158 rows in 1100 statements, 2.88 s => 19504 rows/s; median 1.8 ms, p99 11.8 ms, max 56.7 ms
 ```
 
-What it shows: counting by scan is too slow to hold a lock (67 to 77 ms; 150 to 180 ms with the ended filter) and the
-maintained table is not (0.4 ms); one transaction per apply (714 to 927/s over three runs) cannot keep up with the 819/s
-worst-case flood and batches of 256 (14,000/s) can; a backstop run clears 56,158 rows at about 20,000 rows/s with median
-statements of 1.8 ms. Limits: one host and one disk, a single writer connection, no concurrent recorder load (open risk 6);
-the 57 to 81 ms maxima are single commits, probably a WAL auto-checkpoint, not investigated; the Python water-filling plan
-took about 96 ms (in-memory, outside the lock; microseconds expected in Rust, not measured).
+All five runs (A / A2: count by scan without / with the ended filter; per-apply and batched writer rates; lock hold of a
+256-entry batch; the 56,158-row backstop run with 250-row statements; the same split into the `DELETE` execution and the
+`COMMIT`; a one-row commit as the fsync floor; the passive checkpoint's own cost):
+
+| | checkpoint off (3 runs) | default auto-checkpoint (2 runs) |
+|---|---|---|
+| A, count by scan, no filter | 68 to 88 ms | 76 to 88 ms |
+| A2, with the ended filter | 1,749 to 1,858 ms | 1,808 to 1,858 ms |
+| maintained counts table | 0.4 ms | 0.4 ms |
+| writer, one transaction per apply | 567, 1,442, 1,546 applies/s | 594, 1,172 applies/s |
+| writer, batches of 256 | 24,860 to 26,549 applies/s | 15,243 to 16,606 applies/s |
+| lock hold per 256-entry batch | median 8.9 to 9.3, p99 11.5 to 17.4, max 13.3 to 21.0 ms | median 9.5 to 9.6, p99 32.7 to 33.4, max 33.9 to 39.0 ms |
+| backstop run, rows/s | 9,725 to 12,771 | 15,033 to 15,602 |
+| per 250-row statement, whole | median 3.3 to 5.0, p99 11.7 to 16.3, max 54.0 / 103.9 / 126.1 ms | median 2.6, p99 10.5 to 13.0, max 42.6 to 44.8 ms |
+| of which the `DELETE` execution | median 0.4 to 0.5, p99 0.9 to 2.1, **max 4.2 to 7.2 ms** | median 0.4, p99 0.6 to 0.8, max 4.6 ms |
+| of which the `COMMIT` (fsync) | median 2.8 to 4.6, p99 10.6 to 15.8, max 53.6 to 122.8 ms | median 2.1 to 2.2, p99 9.9 to 12.0, max 42.2 to 44.4 ms |
+| fsync floor, a one-row commit | median 0.5, p99 3.3 to 3.6, max 14.1 to 37.7 ms | median 0.5, p99 3.4 to 3.5, max 40.2 to 40.7 ms |
+| `PASSIVE` checkpoint: after the load / after the writer test / after the backstop run | 296 to 318 ms (24,751 pages) / 34 to 51 ms (8,352) / 77 to 82 ms (82,528 pages = 330 MB) | 0 ms / 9 to 15 ms (345) / 3 to 5 ms (281) |
+
+What it shows. Counting by scan is too slow to hold a lock (68 to 88 ms, and 1.7 to 1.9 s with the filter: the time-ordered
+layout makes the filtered scan far worse than the camera-ordered round-4 load, 150 to 180 ms) and the maintained table is not
+(0.4 ms). One transaction per apply (567 to 1,546/s) straddles the 819/s flood rate; batches of 256 (15,000 to 26,500/s) do
+not. A backstop run clears 56,158 rows at 9,700 to 15,600 rows/s, at least 11 times the flood rate. **The `DELETE` itself
+holds the lock at most 7.2 ms; everything above that in a statement is the `COMMIT`, whose tail follows the disk's fsync
+tail** (a one-row commit alone reaches 14 to 40 ms), **not the WAL checkpoint**: the checkpoint-off runs, with no checkpoint in
+any commit, had maxima of 54, 104 and 126 ms, no better than the default runs (43 and 45 ms). The checkpoint costs elsewhere:
+with it on, writer batches have a p99 of about 33 ms against 12 to 17 ms, and with it off the WAL grows to 330 MB in the
+backstop run and a later passive checkpoint takes 77 to 97 ms. Limits: one host and one disk, a single writer connection, no
+concurrent recorder load (open risk 6), five runs; the 104 and 126 ms maxima are fsync stalls that were not investigated
+further; the Python water-filling plan took about 94 to 101 ms (in-memory, outside the lock; microseconds expected in
+Rust, not measured).
 
 ## Downstream tickets
 
@@ -986,14 +1084,14 @@ wins (ADR 0004 convention). Each row's tests include the TEST-9/P6 items named a
 | task (new ticket) | what this ADR fixes for it |
 |---|---|
 | core `events` module | types, `EndReason`, `Engine` with `EnginePolicy`, the section 4 rules and the S/P scenario table as tests, the property test, the ports of section 2; catalogue `EventKind::Animal`, `EventKind::ALL`, `event_code()`/`from_event_code()` as an exhaustive `match` **in core** (the defining crate is not bound by `non_exhaustive`; `ClientDisconnect` has no code) and a table test over `ALL` that code, `as_str` and the CHECK range agree (TEST-9); `[events]` config keys with bounds (section 11) |
-| index: `events` migration and **synchronous** methods | the DDL, CHECKs, `event_counts` table and triggers, and upsert of section 8 (and a test that the counts equal `GROUP BY` after random operations), kind/source/reason code mapping through core's `event_code()`, sync `apply`/`touch`/`recover_open`/`sweep_orphans`/`prune`/`list`/`get`/`next_id` (from `sqlite_sequence`), the three prune rules with one lock acquisition per statement, plan re-check on `rusqlite`; a read-only open of an older index reports `NeedsMigration` as for migration 4. No tokio in the index crate |
+| index: `events` migration and **synchronous** methods | the DDL, CHECKs, `event_counts` table and triggers, and upsert of section 8 (and a test that the counts equal `GROUP BY` after random operations; the start-up per-camera count repair; `recover_open` and the sweep in 250-row statements; scenario W9), kind/source/reason code mapping through core's `event_code()`, sync `apply`/`touch`/`recover_open`/`sweep_orphans`/`prune`/`list`/`get`/`next_id` (from `sqlite_sequence`), the three prune rules with one lock acquisition per statement, plan re-check on `rusqlite`; a read-only open of an older index reports `NeedsMigration` as for migration 4. No tokio in the index crate |
 | cli `SharedIndex` event ports | the async `EventStore` and `EventLister` implementations: `spawn_blocking` around the shared `Mutex<Index>` (section 6) |
 | events service crate | the two tasks and the write queue of section 6 (sizes: intake 1,024 / write soft 8,192 / write hard 65,536 / broadcast 4,096; batching of 256 or 50 ms; coalescing, retry policy, monotonic upsert use, sweep, touch, prune cadence), `recover_open` at start-up, counters and the `latched` health report, `EventFeed`/`EventSubscribe` with a consistent snapshot under one `std` lock; tests W1 to W8 |
 | ONVIF PullPoint source | `SignalSource` for ONVIF per ADR 0002 section 4 (PT5S, host-only pull-point address check) and the section 7 mapping; no sleep between polls; change-detection reset at `Lost` and `Connected` |
 | Baichuan source (`wardenlens-baichuan`) | login plus MSG 31/33 per ADR 0002 section 2, written independently (no neolink code), the section 7 mapping with change detection **reset on reconnect** (the first push after `Connected` re-emits the current level); person/vehicle/animal marked unobserved until #78 |
 | Dahua source (`wardenlens-dahua`) | CGI attach long-poll, digest auth, TCP keepalive and read-idle timeout (heartbeat not honoured), the section 7 mapping |
 | API: `/events` and `/events/ws` | sections 9 and 12; axum `ws` (after owner approval); `serve_connection_with_upgrades`; explicit permit hand-off; self-observed shutdown; the limits table; tests: 16 sockets plus one stuck across graceful shutdown, lag to `resync`, revalidation close 4401, no credentials in the URL, `Origin` check once sessions exist, per-principal cap, an inbound frame over 125 bytes (1009), a data frame (1008), `max_write_buffer_size` with a peer that never reads |
-| cli wiring | sources per camera from the registry (ARCH-7), start the service, `api.event_ws_max_connections`, config validation |
+| cli wiring | sources per camera from the registry (ARCH-7), start the service, `api.event_ws_max_connections` and `api.event_ws_per_principal`, config validation |
 | R7 verification | the two-part acceptance test of section 10, with a stalling and a failing store |
 
 ## Consequences
@@ -1012,7 +1110,7 @@ wins (ADR 0004 convention). Each row's tests include the TEST-9/P6 items named a
   - `updated_at` heartbeats mean a crash loses up to 30 s of end-time accuracy.
   - Events can outlive their video by up to five minutes (rule 1) and, for a camera with no segments, until the row cap.
   - Broadcast-before-store means a 404 for a just-announced id is possible for milliseconds, or longer while the store is down.
-  - A burst of more than 10 opens of one kind per camera is delayed (never dropped) at 6 per minute.
+  - A burst of more than 10 opens of one kind per camera is delayed to 6 per minute; the rate limit defers and never discards an open (the write queue is the only place an event can be lost, section 6).
   - The `SignalSource` name differs from the ticket's `EventSource`; the catalogue's `EventSource` stays the channel type.
 
 ## Open risks and follow-ups
@@ -1029,15 +1127,20 @@ wins (ADR 0004 convention). Each row's tests include the TEST-9/P6 items named a
    events when a `Stop` is lost; not decided here.
 5. **No initial state after a reconnect on Dahua** (and possibly Baichuan): the driver reset makes Baichuan re-emit a level
    it receives, but a channel that sends nothing on reconnect loses activity already in progress until its next edge.
-6. **Lock contention on the shared `Mutex<Index>`.** The writer adds one short transaction per transition, a touch per 30 s, a
-   sweep per 60 s and prune statements per 300 s to a lock the recorders and the storage task already use. Each statement is
-   bounded to 250 rows (median 1.8 ms, p99 11.8 ms, maximum 57 to 81 ms when a commit coincided with a WAL checkpoint, M5), but
-   a recorder `insert` can still wait behind one; M5 measured no concurrent recorder load, so the implementing ticket measures
-   recorder insert latency with the writer running and, if needed, moves events to a second connection (a separate SQLite
-   handle on the same file).
+6. **Lock contention on the shared `Mutex<Index>`, and the checkpoint policy.** The writer adds a batch transaction of up to 256
+   entries (lock held a median of 9 ms), a touch per 30 s, a sweep per 60 s and prune statements per 300 s to a lock the
+   recorders, the storage task and the credential lookups already use. The target is stated per statement: **each prune or sweep
+   statement's own work at most 50 ms (measured maximum 7.2 ms), excluding the WAL checkpoint and the commit's fsync tail,
+   which any writer on the shared connection incurs, the recorders included** (the whole statement had p99 10.5 to 16.3 ms but
+   a maximum of 43 to 126 ms, M5). M5 measured no concurrent recorder load, so the implementing ticket measures recorder insert
+   latency with the writer running and, if needed, moves events to a second connection. **The checkpoint policy is owned by
+   ADR 0005 and the index ticket**, not decided here; this ADR proposes the shape: **`PASSIVE` checkpoints driven from the
+   storage loop, off the hot path** (for example every 30 to 60 s, and after a prune run), with `wal_autocheckpoint` raised or
+   off on the shared connection, because the default auto-checkpoint put the checkpoint inside the committing writer's
+   transaction (writer batches p99 about 33 ms against 12 to 17 ms) and an unchecked WAL grew to 330 MB under the backstop run.
 7. **Prune at 1,000,000 rows** is measured for the backstop delete (M5) but not for the per-camera cap pass at that size
    with all 1,024 cameras over their cap (it is the same statement per camera, so expected to behave alike); the counts table
-   can drift if a trigger is ever bypassed (a test and a start-up `SUM(n) = COUNT(*)` check cover it).
+   can drift if a trigger is ever bypassed (the saturating trigger, a per-camera repair at start-up and a test cover it).
 8. **The WebSocket dependency chain and its licence/advisory status are unmeasured** (M4, Owner actions).
 9. **Event ids are only meaningful within a database and a boot**: restoring an old index backup reuses ids, and an unstored
    `Opened` may reuse an id after a restart. Clients must key on `epoch` and refetch on reconnect (section 9).
@@ -1047,7 +1150,11 @@ wins (ADR 0004 convention). Each row's tests include the TEST-9/P6 items named a
     raised as a health error.
 11. **Row bound at scale.** The per-camera cap alone is 20.48 million rows at `MAX_CAMERAS`; the 1,000,000-row backstop (section
     8 rule 3) bounds it at about 200 MB, at the price that a site where every camera is large loses the oldest rows of the
-    largest first. The backstop run is measured at that size (M5, 19,500 rows/s).
+    largest first. The backstop run is measured at that size (M5, 9,700 to 15,600 rows/s).
+12. **Credential lookups share the index lock.** `TokenStore` reads go through the same `Mutex<Index>` as the writer, so a
+    stalled store also stalls authentication and re-validation. Section 9 keeps the feed alive meanwhile (no close before the
+    third failed period, then 1011), but new connections and revocations wait on the store. The durable fix is an in-memory
+    principal and revocation cache owned by ADR 0009.
 
 ## Owner actions
 
@@ -1104,16 +1211,16 @@ phase, the WebSocket was generic, and the async ports sat in the sync index crat
 | Appendix C probe order | appendix C (the suspended probe no longer exists) |
 
 
-**Round 4** (this revision; security PASS, reviewer BLOCK, adversary BROKEN; the round cap is 5):
+**Round 4** (4ffeaa5; security PASS, reviewer BLOCK, adversary BROKEN; the round cap is 5):
 
 | finding | section |
 |---|---|
 | token bucket depends on tick phase (full bucket anchored at `m`) | 3 (every popped deadline is evaluated at its own instant), 4 rule 7 (anchored token times; a take at a deterministic instant; a full bucket restarts at the take), R1, F fuzz, appendix B; M2 shows the round-3 engine failing the fuzz at seed 987 |
 | bucket tokens lost across a long engine gap | 4 rule 7, G1, B1 (idle time earns no credit), appendix B |
 | coinciding deadlines overwrite each other in the deadline index | 4 "Cost and the deadline index" (the type is part of the key), S3d |
-| backstop DELETE about 1.9 s per 1,000 rows, cannot keep up, holds the lock | 8 schema (`event_counts` table and triggers), 8 rule 3 (counts read once, water-filling in memory, per-camera indexed deletes of 250 rows, writer priority between statements), M5: 19,500 rows/s (24x the flood rate), median 1.8 ms, p99 11.8 ms, maximum 57 to 81 ms (checkpoint), W9 |
+| backstop DELETE about 1.9 s per 1,000 rows, cannot keep up, holds the lock (round-4 figures; restated from the time-ordered run in round 5) | 8 schema (`event_counts` table and triggers), 8 rule 3 (counts read once, water-filling in memory, per-camera indexed deletes of 250 rows, writer priority between statements), M5: 19,500 rows/s (24x the flood rate), median 1.8 ms, p99 11.8 ms, maximum 57 to 81 ms (checkpoint), W9 |
 | backstop vs `events.max_rows_per_camera` interplay | 8 rule 3 ("Interplay of the two caps"), 11 |
-| writer throughput with `synchronous=FULL` | 6 writer task (batches of 256 or 50 ms), M5 (714 to 927/s unbatched vs about 14,000/s batched), W10 |
+| writer throughput with `synchronous=FULL` | 6 writer task (batches of 256 or 50 ms), M5 (round-4 figures 714 to 927/s unbatched vs about 14,000/s batched; restated from the time-ordered run in round 5), W10 |
 | a retried `Closed` is silent | 6 "A stuck head is loud" (10 attempts or 30 s), W11 |
 | start-up when `recover_open` or `next_id` fails | 5 "Start-up never guesses", W12 |
 | the TLS owner ruling is missing; "optional rustls"; "server is http1 only" | "Owner rulings" (the ruling quoted, the UI-login bullet amended), 9 "Transport" (wss on the TLS listener, ws on loopback only, HTTP/1.1 upgrade by ALPN, no RFC 8441) |
@@ -1125,10 +1232,31 @@ phase, the WebSocket was generic, and the async ports sat in the sync index crat
 | stale numbers | 6 diagram (broadcast 4,096), 4 `step()` comment, 4 ordering phrase, downstream row label, soft limit raised to 8,192 (6, W4) |
 | "one camera cannot evict another's" | Consequences (except under the global backstop, where the largest camera pays first) |
 
+**Round 5** (this revision, the last; security PASS, reviewer BLOCK, adversary BROKEN, one major each):
+
+| finding | section |
+|---|---|
+| the 50 ms prune lock-hold target is contradicted by the measured 57 ms maximum, and the cause (the checkpoint) is unmeasured | 8 rule 3 "Lock-hold target, restated", 10, M5, risk 6. Re-measured with the checkpoint off and on, time-ordered rows, the passive checkpoint timed separately: the `DELETE` itself holds the lock at most 7.2 ms; the whole-statement maximum (43 to 126 ms) is the `COMMIT`'s fsync tail, **not** the checkpoint (the checkpoint-off runs were not faster at the maximum). Target restated as the statement's own work at most 50 ms, excluding the checkpoint and the fsync tail |
+| the checkpoint policy | risk 6 (owned by ADR 0005 and the index ticket; proposal: `PASSIVE` checkpoints from the storage loop, off the hot path) |
+| every throughput figure restated from the time-ordered run | 6 writer (batches of 256: 15,000 to 26,500/s; one per apply 567 to 1,546/s), 8 counts and rule 3 (9,700 to 15,600 rows/s), M5 table |
+| batch lock hold stated beside the prune figure | 6 writer and "Ports and the index" (median 9 ms; p99 12 to 17 ms off, about 33 ms default), 10, risk 6 |
+| 30 s re-validation shares the index lock, so a stalled store ends the feed with 4401 | 9 re-validation bullet (own task, never in the send loop, 5 s timeout; 4401 only on a definite revoke, expiry or session end; error or timeout keeps the socket and retries; 1011 after 3 failed periods), limits table, W1, W2, W2b, risk 12 (in-memory principal and revocation cache owned by ADR 0009), 10 |
+| `subscribe` copies the open set | 2 (`Arc<[Event]>` swapped once per step, O(1)) |
+| per-principal cap of 4 | 9 limits table and 11 (`api.event_ws_per_principal`, default 4, range 1 to 16; UI shares one socket across tabs) |
+| sweep wording; sweep timing | 6 orphan sweep (in-flight ids, plural; between batches; 250 rows per statement) |
+| `event_counts` drift and CHECK | 8 (saturating delete trigger; per-camera compare and repair at start-up), risk 7 |
+| end time near 2099 | 3 clamping (saturates at the largest `UnixMs`), S15, appendix B |
+| the service `select!` | 6 (`biased`, intake first) |
+| `recover_open` and the sweep statement size | 5 and 6 (250 rows per statement, one lock per statement) |
+| delete loops | 8 rules 2 and 3 (stop when a statement deletes fewer rows than its `LIMIT`; the `LIMIT 250` form for the cap; one pass per run) |
+| start-up wait is silent | 5 ("Start-up never guesses": health error after 10 attempts or 30 s), W12 |
+| W9 to W12 have no owner | 4 scenario table (owner in each row), downstream rows |
+| editorial: garbled deadline-index text, literal `\n` in M2, stale M3 "not measured", "never dropped" wording | 4 cost paragraph, M2, M3, Consequences |
+
 ## Appendix: prototype and probe sources (synthetic data only; re-runnable)
 
 Re-run in a scratch directory made with `mktemp -d`, then delete it. **A** needs the existing cargo registry cache
-(`cargo run --offline --release`); **B** is `rustc --edition 2021 -O engine.rs && ./engine`; **C** is `python3 -I schema.py`; **D** is `python3 -I bench.py <dir> [rows per delete statement]` with `<dir>` on a real disk (not tmpfs), about 100 MB.
+(`cargo run --offline --release`); **B** is `rustc --edition 2021 -O engine.rs && ./engine`; **C** is `python3 -I schema.py`; **D** is `python3 -I bench.py <dir> [rows per delete statement] [wal_autocheckpoint pages, 0 = off]` with `<dir>` on a real disk (not tmpfs), about 100 MB of data and up to 330 MB of WAL with the checkpoint off.
 The `P` phase-table check lives inside B, the fuzz is `./engine fuzz`. To mutation-check, change one guard at a time (the list in M2) and see an assertion fail.
 
 ### A. M1: broadcast latency and lag
@@ -1177,10 +1305,11 @@ async fn main() {
 ### B. M2: engine prototype (`engine.rs`)
 
 ```rust
-// Throwaway prototype of the ADR 0007 engine rules (round 4). std only, synthetic data. Not production code.
+// Throwaway prototype of the ADR 0007 engine rules (round 5). std only, synthetic data. Not production code.
 use std::collections::BTreeMap;
 const T0: i64 = 1_700_000_000_000; // a valid UnixMs
 const MAXCAP: i64 = 3_600_000;
+const MAX_WALL: i64 = 4_102_444_799_999; // the largest UnixMs (end of 2099)
 const BURST: u64 = 10;
 const MAX_PEND: usize = 4; // pending opens per key
 const REFILL_MS: u64 = 10_000;
@@ -1209,7 +1338,8 @@ impl Key {
     // The instant the next pending open can take a token (tokens are 0 whenever a pending entry exists).
     fn token_at(&self) -> u64 { if self.tokens > 0 { self.refill_at } else { self.refill_at.saturating_add(REFILL_MS) } }
 }
-fn clamp(end: i64, start: i64) -> i64 { end.max(start).min(start + MAXCAP) }
+// ended >= started, duration <= 1 h, and never past the largest UnixMs (ERR-1: saturate, do not overflow or fail UnixMs::new)
+fn clamp(end: i64, start: i64) -> i64 { end.max(start).min(start.saturating_add(MAXCAP)).min(MAX_WALL) }
 impl Eng {
     fn new(hold: u64, max: u64) -> Self { Self::with_burst(hold, max, BURST) }
     fn with_burst(hold: u64, max: u64, burst: u64) -> Self { Eng { keys: BTreeMap::new(), hold, max, last: 0, burst, coalesced: 0 } }
@@ -1344,7 +1474,7 @@ fn closed(v: &[Rec]) -> Vec<(i64, Reason)> { v.iter().filter(|r| r.change == "cl
 fn opened(v: &[Rec]) -> usize { v.iter().filter(|r| r.change == "opened").count() }
 use Inp::*; use St::*;
 
-// ---- random-sequence phase check and invariants (round 4) ----
+// ---- random-sequence phase check and invariants (round 5) ----
 fn rnd(s: &mut u64) -> u64 { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; *s }
 fn gen(seed: u64) -> (u64, u64, u64, Vec<Ev>, u64) {
     let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -1440,6 +1570,8 @@ fn main() {
     all.push(("S3d coinciding hold and max_open deadlines", 5000, 600_000, vec![(0, None, s(1, a, Active)), (595_000, None, s(1, a, Inactive)), (601_000, None, s(1, a, Active))], 700_000, true, BURST));
     // B1: a full bucket earns no credit for idle time: after 60 s idle, burst 2 allows exactly 2 immediate opens.
     all.push(("B1 idle time earns no credit beyond the burst", 0, 600_000, vec![(60_000, None, s(1, a, Active)), (60_050, None, s(1, a, Inactive)), (60_100, None, s(1, a, Active)), (60_150, None, s(1, a, Inactive)), (60_200, None, s(1, a, Active)), (60_250, None, s(1, a, Inactive))], 200_000, true, 2));
+    // S15: the end time saturates at the largest UnixMs (a start 1 s before the end of 2099, max_open fires).
+    all.push(("S15 end time saturates at the largest UnixMs", 5000, 600_000, vec![(0, Some(MAX_WALL - T0 - 1000), s(1, a, Active))], 700_000, true, BURST));
     // Phase independence: every scenario under four tick schedules gives the same normalised records.
     for (name, hold, max, evs, end, indep, burst) in &all {
         let base = norm(run(*hold, *max, *burst, evs, None, *end));
@@ -1484,6 +1616,7 @@ fn main() {
     // G1 at 100,600 (no later input): the deferred open was drained at its own token time 10,000, so the bucket refilled to 3 over the gap and all three late events opened at once.
     let (_, h, m, e, _, _, b) = &all[21]; let early = run(*h, *m, *b, e, None, 100_600); assert_eq!(opened(&early), 7, "G1: tokens lost across the gap");
     let (_, h, m, e, _, _, b) = &all[23]; let early = run(*h, *m, *b, e, None, 60_300); assert_eq!(opened(&early), 2, "B1: idle time earned credit"); assert_eq!(opened(&run(*h, *m, *b, e, None, 200_000)), 3);
+    let v = r(24); assert_eq!(closed(&v), vec![(MAX_WALL - T0, Reason::MaxDuration)]); println!("S15: end time saturates at the largest UnixMs ({}), no overflow", MAX_WALL);
     println!("B1: exactly 2 opened at once after a 60 s idle, the third at its token time");
     println!("G1: 7 opened by 100,600: the long gap lost no tokens");
     println!("A2b: pending flap merges inside the hold, a later Active is a new activity");
@@ -1608,12 +1741,15 @@ print('sweep plan:'); [print('   ', r[3]) for r in c.execute('EXPLAIN QUERY PLAN
 ### D. M5: backstop prune and writer throughput (`bench.py`)
 
 ```python
-# ADR 0007 M5: backstop prune and writer throughput at MAX_CAMERAS scale. Synthetic rows only. Run: python3 -I bench.py <dir>
+# ADR 0007 M5 (round 5): backstop prune and writer throughput at MAX_CAMERAS scale. Synthetic rows only.
+# Run: python3 -I bench.py <dir> [rows per delete statement] [wal_autocheckpoint pages; 0 = off]
+# Rows are loaded in TIME ORDER across cameras (the production layout: rows of all cameras interleave by start time).
 import sqlite3, time, os, sys, statistics
 d = sys.argv[1]; path = os.path.join(d, 'bench.db')
 db = sqlite3.connect(path, isolation_level=None)
-db.execute('PRAGMA journal_mode=WAL'); db.execute('PRAGMA synchronous=FULL')
-print('sqlite', sqlite3.sqlite_version, '| journal_mode=WAL synchronous=FULL | file DB on a real disk (ext4)')
+AUTOCKPT = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+db.execute('PRAGMA journal_mode=WAL'); db.execute('PRAGMA synchronous=FULL'); db.execute(f'PRAGMA wal_autocheckpoint={AUTOCKPT}')
+print('sqlite', sqlite3.sqlite_version, f'| journal_mode=WAL synchronous=FULL wal_autocheckpoint={AUTOCKPT} | file DB on a real disk (ext4)')
 db.executescript('''
 CREATE TABLE events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1635,15 +1771,20 @@ T = 1_700_000_000_000; N = 1_050_000; CAMS = 1024
 cams = ['cam-%04d' % i for i in range(CAMS)]
 t = time.time(); db.execute('BEGIN')
 n0 = 20_000; rest = (N - n0) // (CAMS - 1)
-rows = []; i = 0
+rows = []
 for ci, c in enumerate(cams):
     cnt = n0 if ci == 0 else rest
     for j in range(cnt):
         st = T + (j * CAMS + ci) * 1000
         rows.append((c, 1 + j % 8, 1, st, st + 500, 1, st + 500))
+rows.sort(key=lambda r: r[3])   # time order across cameras, as written in production
 db.executemany('INSERT INTO events(camera_id,kind,sources,started_at_ms,ended_at_ms,end_reason,updated_at_ms) VALUES (?,?,?,?,?,?,?)', rows)
 db.execute('COMMIT'); total = db.execute('select count(*) from events').fetchone()[0]
 print(f'loaded {total} rows over {CAMS} cameras (camera 0 has {n0}, the others {rest}) in {time.time()-t:.1f} s; db {os.path.getsize(path)/1e6:.0f} MB')
+def ckpt(label):
+    t = time.perf_counter(); r = db.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone(); ms = (time.perf_counter() - t) * 1000
+    print(f'{label}: PASSIVE checkpoint {ms:.0f} ms (busy={r[0]}, wal pages={r[1]}, checkpointed={r[2]})')
+ckpt('after load')
 def timeit(label, sql, args=(), n=5):
     ts = []
     for _ in range(n):
@@ -1656,12 +1797,12 @@ timeit('A2 same with the ended filter (the round-3 shape)', 'SELECT camera_id, C
 timeit('A3 SELECT COUNT(*) FROM events', 'SELECT COUNT(*) FROM events')
 # maintained counts table
 db.executescript('''
-CREATE TABLE event_counts (camera_id TEXT PRIMARY KEY, n INTEGER NOT NULL CHECK (n >= 0)) STRICT, WITHOUT ROWID;
+CREATE TABLE event_counts (camera_id TEXT PRIMARY KEY, n INTEGER NOT NULL CHECK (n >= 0)) STRICT, WITHOUT ROWID;  -- the delete trigger saturates at 0, so the CHECK can never fail a delete
 INSERT INTO event_counts SELECT camera_id, COUNT(*) FROM events GROUP BY camera_id;
 CREATE TRIGGER events_count_ins AFTER INSERT ON events BEGIN
   INSERT INTO event_counts(camera_id, n) VALUES (new.camera_id, 1) ON CONFLICT(camera_id) DO UPDATE SET n = n + 1; END;
 CREATE TRIGGER events_count_del AFTER DELETE ON events BEGIN
-  UPDATE event_counts SET n = n - 1 WHERE camera_id = old.camera_id; END;
+  UPDATE event_counts SET n = MAX(n - 1, 0) WHERE camera_id = old.camera_id; END;
 ''')
 timeit('B  counts from the maintained table (all cameras)', 'SELECT camera_id, n FROM event_counts')
 timeit('B2 total from the maintained table', 'SELECT SUM(n) FROM event_counts')
@@ -1688,15 +1829,18 @@ def one_txn_each(k):
     o = ops(k); t = time.perf_counter()
     for x in o: db.execute('BEGIN'); db.execute(UP, x); db.execute('COMMIT')
     return k / (time.perf_counter() - t)
+bt = []
 def batched(k, size):
     o = ops(k); t = time.perf_counter()
     for a in range(0, k, size):
-        db.execute('BEGIN')
+        t1 = time.perf_counter(); db.execute('BEGIN')
         for x in o[a:a + size]: db.execute(UP, x)
-        db.execute('COMMIT')
+        db.execute('COMMIT'); bt.append((time.perf_counter() - t1) * 1000)
     return k / (time.perf_counter() - t)
 print(f'writer, one transaction per apply (synchronous=FULL): {one_txn_each(300):.0f} applies/s')
 print(f'writer, batches of 256 per transaction (synchronous=FULL): {batched(5120, 256):.0f} applies/s')
+bt.sort(); print(f'  lock hold per 256-entry batch (BEGIN..COMMIT): median {statistics.median(bt):.1f} ms, p99 {bt[int(len(bt)*0.99)-1]:.1f} ms, max {bt[-1]:.1f} ms (n={len(bt)})')
+ckpt('after writer test')
 print(f'writer, batches of 32: {batched(1600, 32):.0f} applies/s')
 # backstop plan: water-filling in memory from the counts, then per-camera indexed deletes of at most 1000 rows
 BACK = 1_000_000; STMT = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
@@ -1718,14 +1862,24 @@ cut = plan(counts, total, BACK); t_plan = (time.perf_counter() - t) * 1000
 print(f'plan: total {total} -> backstop {BACK}: delete {sum(cut.values())} rows from {len(cut)} cameras ({t_plan:.1f} ms in memory); largest cut {max(cut.values())}')
 DEL = '''DELETE FROM events WHERE id IN (SELECT id FROM events WHERE camera_id = ? AND ended_at_ms IS NOT NULL ORDER BY started_at_ms, id LIMIT ?)'''
 print('delete plan:', [r[3] for r in db.execute('EXPLAIN QUERY PLAN ' + DEL, ('cam-0000', 1000))])
-stmts = []; t_all = time.perf_counter()
+stmts = []; dexec = []; dcommit = []; t_all = time.perf_counter()
 for c, n in cut.items():
     left = n
     while left > 0:
-        k = min(left, STMT); t = time.perf_counter(); db.execute('BEGIN'); db.execute(DEL, (c, k)); db.execute('COMMIT'); stmts.append((time.perf_counter() - t) * 1000); left -= k
+        k = min(left, STMT); t = time.perf_counter(); db.execute('BEGIN'); db.execute(DEL, (c, k)); t2 = time.perf_counter(); db.execute('COMMIT'); t3 = time.perf_counter()
+        stmts.append((t3 - t) * 1000); dexec.append((t2 - t) * 1000); dcommit.append((t3 - t2) * 1000); left -= k
+        if k < STMT: break   # a statement that deletes fewer rows than its LIMIT ends this camera's loop
 wall = time.perf_counter() - t_all; dels = sum(cut.values())
 stmts.sort()
 print(f'deleted {dels} rows in {len(stmts)} statements, {wall:.2f} s => {dels / wall:.0f} rows/s; per statement ({STMT} rows, incl. commit with synchronous=FULL and the count trigger): median {statistics.median(stmts):.1f} ms, p99 {stmts[int(len(stmts)*0.99)-1]:.1f} ms, max {stmts[-1]:.1f} ms')
+ckpt('after the backstop run')
+def pct(v): v = sorted(v); return f'median {statistics.median(v):.1f} p99 {v[int(len(v)*0.99)-1]:.1f} max {v[-1]:.1f} ms'
+print(f'  split: DELETE execution {pct(dexec)}; COMMIT (fsync) {pct(dcommit)}')
+# raw fsync floor: 1,000 tiny commits to a scratch table on the same disk
+db.execute('CREATE TABLE IF NOT EXISTS fsync_probe (x INTEGER)'); fs = []
+for i in range(1000):
+    t = time.perf_counter(); db.execute('BEGIN'); db.execute('INSERT INTO fsync_probe VALUES (?)', (i,)); db.execute('COMMIT'); fs.append((time.perf_counter() - t) * 1000)
+print(f'  fsync floor (1-row commit, same disk): {pct(fs)}')
 print('counts after:', db.execute('select count(*), sum(n) from event_counts').fetchone(), '| events:', db.execute('select count(*) from events').fetchone()[0])
 print('largest cameras after:', db.execute('select camera_id, n from event_counts order by n desc limit 3').fetchall())
 ```
