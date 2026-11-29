@@ -46,7 +46,7 @@ loopback only. LAN clients use **HTTP/2 over TLS** for HTTP live streaming (ALPN
 the login ADR; a non-loopback bind without TLS is refused at config load (owned by the login ADR's task, not here).
 
 Constraints: no decode or re-encode on any path; recording must never be slowed by a viewer; every limit bounded
-(SEC-2/3); no secret in a URL; `unsafe` forbidden; the host has Chrome 158 for tests but no wasm toolchain.
+(SEC-2/3); no secret in a URL; `unsafe` forbidden; the host has Chrome 158 for tests and no wasm toolchain (the wasm target is ADR 0010's owner action).
 
 ## Options
 
@@ -290,8 +290,8 @@ self-observed shutdown (the task watches the stop token and ends its stream).
   `{"v":1,"type":"init","mime":"video/mp4; codecs=\"avc1.PPCCLL\"","width":W,"height":H,"stream":"main|sub","mode":"all|keyframes"}`,
   then binary message 1 = `ftyp`+`moov`, then one binary message per fragment (message boundary = fragment boundary).
   The end is `{"v":1,"type":"end","reason":"restarted|lagged|source_lost|auth|shutdown"}` then a close. The JSON Schema of
-  these text messages is committed as `docs/live-ws.schema.json` and a test checks it against the Rust types (cross-ADR
-  ruling R4; ADR 0007 does the same for the event socket). The file is not embedded in the api crate (ruling R5).
+  these text messages is committed as `crates/wardenlens-api/live-ws.schema.json` and a test checks it against the Rust types (cross-ADR
+  ruling R4; ADR 0007 does the same for the event socket). The file lives inside the Docker build context, under `crates/` (ruling R5), never under `docs/`.
 - **Permit hand-off (correction).** hyper 1.12's `UpgradeableConnection` resolves at the `101`, so the connection permit of
   ADR 0004 section 9 is **freed at the upgrade**, not when the socket ends (the round-1 text, and ADR 0010's repeat of it,
   were wrong). Therefore the **WebSocket permits (live-stream permit and connection permit) are moved into the
@@ -304,6 +304,8 @@ Every route in this ADR goes through the same auth middleware as every other (SE
 or the session cookie of the login ADR. **A credential in the URL (query or path) is never accepted**; the trace layer
 already redacts `Cookie` and `Authorization`. A bearer-token caller is not a browser with ambient credentials and is
 unaffected by the rules below.
+
+(Cookie `Secure` and HSTS are keyed on the scheme of the browser-facing public origin, never on loopback; ADR 0009 owns this, cross-ADR ruling R6.)
 
 A cookie is attached by the browser to cross-site requests too, and `<video>`, `<img>` and `<a>` GETs carry no `Origin`,
 and `Sec-Fetch-Site` is only sent to secure origins, so on its own it proves nothing. For a **cookie-authenticated**
@@ -564,7 +566,7 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
 - **WebSocket limits**: any client text, binary or **continuation-fragmented** message (many 1-byte fragments that add up
   past 4 KiB, and one 4 KiB + 1 frame) closes `1008`/`1009` without buffering more than 4 KiB; one send at a time (a
   second fragment is not written before the first flush); `init`/`end` messages and close codes match section 5; the
-  video socket never shares a cap with ADR 0007's event socket; shutdown closes `1001`; a stalled client is dropped without a close frame; no pong within 10 s closes `1001`; 60 s without media closes `1001`; `docs/live-ws.schema.json` matches the Rust text-message types.
+  video socket never shares a cap with ADR 0007's event socket; shutdown closes `1001`; a stalled client is dropped without a close frame; no pong within 10 s closes `1001`; 60 s without media closes `1001`; `crates/wardenlens-api/live-ws.schema.json` matches the Rust text-message types.
 - **Classing**: a table test of section 8 including a tailnet address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) classed `Remote` by default and a loopback request from `tailscale serve` classed through `api.trusted_proxies`, loopback peer + `X-Forwarded-For` -> `Remote`, untrusted peer + each
   forwarding header, multiple `X-Forwarded-For` lines joined in order, an all-trusted chain (leftmost), a malformed entry,
   `Forwarded` ignored for the address but `Remote`, IPv6 ULA and link-local `Local`, global IPv6 `Remote`, IPv4-mapped.
@@ -605,14 +607,14 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
 | TLS | in-process rustls, owned by the login ADR (rustls 0.23.46 is locked) | ALPN `h2`, `http/1.1`; this ADR adds no TLS dependency. |
 | Hand-rolled RFC 6455 | rejected | framing, masking, close and fragmentation are a classic bug source. |
 | `wardenlens-live` crate | new, no new external crate | core, mp4, tokio `sync`/`time`. |
-| Browser player | plain JavaScript, no build step | `fetch` + MSE, WebSocket + MSE; no wasm toolchain. |
+| Browser player | **Rust/web-sys code inside the `wardenlens-ui` wasm** (cross-ADR ruling R8): MSE, `fetch` and `WebSocket` through `web-sys`; no separate hand-written JavaScript module and no JS bundling | the web-sys feature list is the player task's; the wasm toolchain and `wasm-bindgen` build are ADR 0010's. The Appendix A harness page and the browser e2e test page may be throwaway JS that **never ships**. |
 
 ## Open risks
 
 1. **Permanent sub-stream session** per camera is not measured (ADR 0002 measured two clients, not a held one). The sub hub
    is on demand; the first task repeats the two-client check with a held sub session on each vendor.
 2. **Safari and iPhone.** Safari's MSE differs (`ManagedMediaSource`; iPhone before 17.1 has no `MediaSource`), and a clip
-   has no `Range`. Not tested; the player must feature-detect and, where MSE is missing, fall back to a keyframes still
+   has no `Range`. Not tested; the Rust/web-sys player must feature-detect (`ManagedMediaSource` versus `MediaSource`) and, where MSE is missing, fall back to a keyframes still
    or a clip `Blob`. **Owning task:** the browser player task (Downstream tasks), which must also decide with ADR 0010
    whether iPhone is supported at all.
 3. **Latency was measured on loopback with plain HTTP/1.1 and `ws`**, synthetic encoder, one client. TLS, h2 and the LAN
@@ -647,7 +649,7 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
    serve`; WebRTC and any TURN/STUN use stay gated by the operating mode (#343, ADR 0014).
 6. **#344 owns the connection-level bounds** (write stall 10 s, h2 idle 30 s, first-`HEADERS` deadline) and the extended
    stuck-connection test; the pre-authentication bound of section 4 is an ADR 0004 section 9 amendment the owner confirms.
-7. No wasm target or `wasm-bindgen-cli` is needed.
+7. The player is wasm code, so the wasm target and `wasm-bindgen` tooling it needs are **ADR 0010's owner action**; this ADR adds none of its own.
 
 ## Downstream tasks
 
@@ -659,10 +661,10 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
 | mp4: live sample fragmenter helper | section 2 (one `Fragment::write` per frame; keyframe-view fragment with its own `mfhd`) |
 | live crate and tee | section 1: window as the only store (hard cap `W`, entry and age bounds), cursors, lag rules, epoch/loss rules, `len + 256` byte-budgeted tee, on-demand sub hub, every config key and range of sections 1, 7 and 10 |
 | api: accept loop, TLS/h2 and HTTP live | `serve_connection_with_upgrades`, h2 parameters, `live` and capabilities routes, caps, pump, CSRF/Origin rules |
-| api: video WebSocket | section 5 limits, permit in the `on_upgrade` task, close codes, recheck, `docs/live-ws.schema.json` and its test (R4) |
+| api: video WebSocket | section 5 limits, permit in the `on_upgrade` task, close codes, recheck, `crates/wardenlens-api/live-ws.schema.json` and its test (R4) |
 | api: clips and recap | section 10 (recap waits for the event store) |
 | **follow-up: recap of the open segment** | read the completed fragments of the open `.part` file (or the hub window) so a just-closed event is available |
-| browser test and player | section 8 policy, section 11 browser test (TLS + h2, `wss`), iPhone/Safari path (risk 2) |
+| browser test and player | the player is Rust/web-sys code in the `wardenlens-ui` wasm (R8): section 8 policy, iPhone/Safari path (risk 2); the section 11 browser e2e (TLS + h2, `wss`) may use a throwaway JS test page that never ships |
 | WebRTC transport (spike #341) | the cursor, the AU slice and the class-wide caps of sections 1 and 7 |
 
 ## Appendix A: measurement harness (inlined, synthetic data only)
@@ -892,4 +894,12 @@ changes, by finding:
 | Origin rule must follow ADR 0009 (security, cross-ADR R1) | section 6 rule 2; R2 in rule 1; R4 schema file in section 5; R5 noted |
 | Config keys and ranges; `SubSessionControl` error type; `LiveSubscription::init` returns the MIME (reviewer) | sections 1 and 7 |
 | Owner ruling: Tailscale is the default remote path and allowed in every mode; WebRTC and TURN gated by the operating mode | Context, Option 5, section 8, Owner actions 5 |
+
+Post-round-3 amendment (cross-ADR rulings updated 2026-11-29):
+
+| ruling | resolved in |
+|---|---|
+| R4/R5: the video socket schema lives at `crates/wardenlens-api/live-ws.schema.json`, not under `docs/` | section 5, Downstream tasks, section 11 |
+| R8: the player is Rust/web-sys inside the `wardenlens-ui` wasm; the e2e page is a throwaway that never ships | Dependencies row, risk 2, Downstream tasks, Owner actions 7, Constraints |
+| R6: cookie `Secure` and HSTS keyed on the browser-facing origin scheme, owned by ADR 0009 | section 6 |
 
