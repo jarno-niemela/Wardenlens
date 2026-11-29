@@ -7,7 +7,7 @@
   clip planner goes into core, so the api crate gains no new dependency edge), section 9 (accept loop,
   connection budget, streamed bodies, `Origin`, and the pre-authentication bound of an HTTP/2 listener), and ADR 0002 "Consequences" (per-camera connection budget). Builds on
   ADR 0005 sections 2, 3 and 9 (segment layout, adoption parser). The login model (sessions, CSRF header, TLS
-  configuration, `api.allowed_origins`) is the login ADR (planned as ADR 0009, not yet written), referred to as
+  configuration, `api.allowed_origins`) is the login ADR, ADR 0009 (`0009-ui-authentication-roles-csrf-and-mandatory-tls.md`, proposed, #275), referred to as
   "the login ADR". ADR 0007 (#273, merged) owns the event model, the event store and the event WebSocket; ADR 0010 (merged) owns the UI build.
 
 Cameras are referred to by their ADR 0005 bitrate class, never by name (ARCH-7). Examples use `192.0.2.x`
