@@ -347,7 +347,10 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   HTTP/1-only `header_read_timeout` does not cover h2, which becomes available off localhost with TLS); the **HTTP/1
   keep-alive idle of 10 s** unchanged; and a **total deadline of 120 s for public asset responses** (8 MiB in 120 s is
   about 560 kbit/s), applied through a deadline handle that the asset handler starts via a request extension; when the total deadline
-  expires on HTTP/2 the accept loop sends `RST_STREAM` for **that stream only** and never closes the connection; the
+  expires, ruling R9 applies: hyper 1.12 stops polling a body while a chunk waits for HTTP/2 stream capacity, so no
+  per-stream reset from the application can be relied on, and the deadline aborts the **whole connection** through
+  #344's per-connection abort handle (`GOAWAY`, then a hard close after 1 s; on HTTP/1 the same handle closes the
+  connection) and the client reconnects; the
   first-HEADERS deadline of ADR 0008 section 4 is part of the same set. Live,
   upgraded and download responses are exempt from the 120 s total but **not** from the write stall. The api crate holds
   none of these timers. The existing recordings `download_idle` has the same body-level gap; it is tracked in its own bug
@@ -665,7 +668,7 @@ any real Leptos behaviour: the wasm target and `wasm-bindgen-cli` are now instal
 | #286 CI (human) | the same target (`--toolchain` form) and `wasm-bindgen-cli` version pinned in the workflow, in place before #284 can merge if CI runs the UI gate step |
 | #287 config | `[ui] assets_dir` as in section 6 |
 | #288 `UiAssets` and headers | sections 4 and 5: caps (per-entry 8 MiB check before summing, `checked_add`), routing table including the **no-UI `404` (with `no-store`) everywhere outside `/api/`**, pass-list from `crates/wardenlens-api/ui-routes.txt` (api-side test of the file and the constant), headers including `Cross-Origin-Resource-Policy` and `media-src blob:`, `Cache-Control: no-store` on every `/api/` response, the hyper-generated `400` boundary test, query-string and `Accept-Encoding` tables (`*`, `x-gzip`, case), health `ui` field and `docs/openapi.json` update, the **slow-reader permit-hold test over a real socket through the accept loop** (depends on #344), the asset handler starting the 120 s deadline handle, `openapi_sha256` comparison warning |
-| #344 accept loop bounds | write stall 10 s, h2 idle 30 s with `GOAWAY`, the first-HEADERS deadline of ADR 0008 section 4, h1 keep-alive idle 10 s, 120 s total (`RST_STREAM` of that stream only on h2) for public asset responses through a request-extension handle; live, upgraded and download responses exempt from the total but not from the write stall (ruling R3) |
+| #344 accept loop bounds | write stall 10 s, h2 idle 30 s with `GOAWAY`, the first-HEADERS deadline of ADR 0008 section 4, h1 keep-alive idle 10 s, 120 s total for public asset responses through a request-extension handle; live, upgraded and download responses exempt from the total but not from the write stall (ruling R3) |
 | #289 loader and Dockerfile | sections 5 (loader) and 6; image path `/usr/local/share/wardenlens/ui`; refused bundle gives health `refused` and `404` outside `/api/` |
 | #297 login | section 7 (one client, CSRF header on every request including `GET`/`HEAD`, path-parameter table; test that the server requires it on unsafe methods and on ADR 0008 section 6's media GETs), section 9 (validated return route) |
 | ADR 0007 section 9 tasks (WebSocket plumbing: `ws` dependency, `serve_connection_with_upgrades`, permit hand-off into the `on_upgrade` task, shutdown) and ADR 0009 | the `Origin` rule of ruling R1 (section 5): foreign-port and foreign-host origins refused, cookie upgrades without `Origin` refused; the committed WebSocket schema files that check 7 reads |
@@ -773,7 +776,7 @@ Round 4.
 | No way to bundle the ADR 0008 JS player | Section 3 "No JavaScript is authored or bundled" (ruling R8: Rust/web-sys player in the wasm; a test refuses hand-written `.js`) |
 | Schema files named under `docs/` (R4 updated) | Section 7 check 7 and the downstream table: "the schema file each owning ADR commits" |
 | Asset read bounded with `take(size + 1)` | Section 5 loader bullet |
-| #344 row: first-HEADERS deadline; RST_STREAM on h2 total deadline | Section 5 connection bounds; downstream table #344 row |
+| #344 row: first-HEADERS deadline; h2 total deadline aborts the connection (R9) | Section 5 connection bounds; downstream table #344 row |
 | `405` only for existing asset, `/`, or pass-listed route while a UI is loaded | Section 5 routing paragraph |
 | Client percent-encodes query values | Section 7 (table rows including `+`) |
 | Step 7c `checked_add` inside bash | Section 2 step 7c: bash checks count and per-file first; the checked sum is `UiAssets::new` |
@@ -796,3 +799,4 @@ Round 5 (this revision; the final round, cap 5).
 | HSTS on the plain loopback listener is harmless | Section 5 headers |
 | Stale "context contains only" wording | Section 5 pass-list bullet |
 | `405` on UI paths is `no-store` | Section 5 routing paragraph |
+| h2 total deadline must not rely on a per-stream `RST_STREAM` (ruling R9, added late in round 5) | Section 5 connection bounds; downstream table #344 row (whole-connection abort handle, `GOAWAY` then hard close after 1 s) |
