@@ -14,7 +14,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use wardenlens_mp4::{Fragment, H264Params, Sample, annexb_to_avcc, init_segment};
+use wardenlens_mp4::{
+    Fragment, H264Params, LiveFrame, LiveMode, LiveOutput, LiveWriter, Sample, annexb_to_avcc,
+    init_segment,
+};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/testsrc.h264");
 const FRAME_TICKS: u32 = 3600; // 25 fps at 90 kHz
@@ -184,4 +187,79 @@ fn muxed_file_decodes_identically_to_the_source_stream() {
         framemd5(Path::new(FIXTURE)),
         "decoded frames differ from the source"
     );
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe; run with --ignored"]
+fn live_fragments_decode_identically_to_the_source_stream() {
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        eprintln!("ffmpeg/ffprobe not found: skipping");
+        return;
+    }
+    let source = std::fs::read(FIXTURE).unwrap();
+    let nals = nal_units(&source);
+    let sps = nals.iter().find(|n| n[0] & 0x1f == 7).unwrap();
+    let pps = nals.iter().find(|n| n[0] & 0x1f == 8).unwrap();
+    let params = H264Params::new(sps, pps).unwrap();
+    let samples: Vec<(Vec<u8>, bool)> = access_units(&nals)
+        .iter()
+        .map(|au| {
+            let key = nal_units(au).iter().any(|n| n[0] & 0x1f == 5);
+            (annexb_to_avcc(au).unwrap(), key)
+        })
+        .collect();
+    assert_eq!(samples.len(), 50);
+
+    let dir = tempfile::tempdir().unwrap();
+    // All mode: every frame, one fragment each; hashes equal the source's.
+    let mut w = LiveWriter::new(&params, LiveMode::All).unwrap();
+    let mut file = w.init().bytes().to_vec();
+    let mut count = 0;
+    for (i, (data, key)) in samples.iter().enumerate() {
+        let frame = LiveFrame {
+            data,
+            is_sync: *key,
+            dts: u64::try_from(i).unwrap() * u64::from(FRAME_TICKS),
+            params: None,
+        };
+        for o in w.push(&frame).unwrap() {
+            if let LiveOutput::Fragment(f) = o {
+                file.extend_from_slice(&f.bytes);
+                count += 1;
+            }
+        }
+    }
+    file.extend_from_slice(&w.end_epoch().unwrap().unwrap().bytes);
+    assert_eq!(count, 49);
+    let mp4 = dir.path().join("live.mp4");
+    std::fs::write(&mp4, &file).unwrap();
+    assert_eq!(
+        framemd5(&mp4),
+        framemd5(Path::new(FIXTURE)),
+        "decoded live frames differ from the source"
+    );
+
+    // Keyframes mode: the two IDR frames decode to the source's frames 0 and 25.
+    let mut w = LiveWriter::new(&params, LiveMode::Keyframes).unwrap();
+    let mut file = w.init().bytes().to_vec();
+    for (i, (data, key)) in samples.iter().enumerate() {
+        let frame = LiveFrame {
+            data,
+            is_sync: *key,
+            dts: u64::try_from(i).unwrap() * u64::from(FRAME_TICKS),
+            params: None,
+        };
+        for o in w.push(&frame).unwrap() {
+            if let LiveOutput::Fragment(f) = o {
+                file.extend_from_slice(&f.bytes);
+            }
+        }
+    }
+    let mp4 = dir.path().join("keys.mp4");
+    std::fs::write(&mp4, &file).unwrap();
+    let want = framemd5(Path::new(FIXTURE));
+    let got = framemd5(&mp4);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0], want[0]);
+    assert_eq!(got[1], want[25]);
 }

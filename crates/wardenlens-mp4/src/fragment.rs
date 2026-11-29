@@ -80,7 +80,7 @@ impl Fragment {
 }
 
 /// Validate every sample and return the total payload size.
-fn validate(samples: &[Sample<'_>]) -> Result<usize, Mp4Error> {
+pub(crate) fn validate(samples: &[Sample<'_>]) -> Result<usize, Mp4Error> {
     if samples.is_empty() {
         return Err(Mp4Error::NoSamples);
     }
