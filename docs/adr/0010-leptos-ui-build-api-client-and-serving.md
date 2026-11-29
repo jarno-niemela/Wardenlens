@@ -21,8 +21,9 @@ what Leptos adds to the supply chain.
 Constraints, all existing: `scripts/gate` must run without network and must not download tools (it runs
 `cargo ... --locked`, and `cargo deny` when installed); the workspace forbids `unsafe` and panics (ERR-1) and denies
 clippy `all`; the API is served by the hand-written HTTP/1 accept loop of ADR 0004 section 9 (`wiring/http.rs`);
-files are opened only through `wardenlens-fsutil` `RootDir` (ADR 0005 section 3); this host has only the
-`x86_64-unknown-linux-gnu` target, no `wasm-bindgen-cli` and Chrome 158 at `/usr/bin/google-chrome`.
+files are opened only through `wardenlens-fsutil` `RootDir` (ADR 0005 section 3); when this spike started this host
+had only the `x86_64-unknown-linux-gnu` target and no `wasm-bindgen-cli`; both have since been installed (Owner
+actions); Chrome 158 is at `/usr/bin/google-chrome`.
 
 ### Owner rulings for epic #17 (2026-11-28, binding, quoted)
 
@@ -34,7 +35,7 @@ files are opened only through `wardenlens-fsutil` `RootDir` (ADR 0005 section 3)
    `'self'`.)
 3. Live video: fMP4 over WebSocket for internet clients, and HTTP streaming on the local network. (Decided in
    ADR 0008, which owns only the video route, framing and limits. The shared WebSocket plumbing is owned by ADR 0007
-   section 9, section 8. Effect here: the CSP admits both transports, section 5.)
+   section 9 (this ADR's section 8). Effect here: the CSP admits both transports, section 5.)
 
 4. **TLS everywhere off localhost (2026-11-29):** "HTTP only with TLS, do not allow plain unprotected HTTP connections
    on anything that leaves localhost." Any non-loopback listener is TLS (in-process rustls, owned by ADR 0009); plain
@@ -152,7 +153,7 @@ typed client checked against `docs/openapi.json`.**
   plain `#[expect]` is unfulfilled on the other target and fails `-D warnings`. The crate declares **no Cargo
   features**, so `--all-features` equals the default build.
 - Dependencies (exact pins in the crate; `default-features = false` wherever the crate allows it):
-  `leptos 0.8.23` with the **`csr` feature only** (wasm32-only target dependency, like `web-sys`); `leptos_router 0.8.17`; `wasm-bindgen =0.2.130` (exact, like
+  `leptos 0.8.23` with the **`csr` feature only** (wasm32-only target dependency, like `web-sys`); `leptos_router 0.8.17` (wasm32-only target dependency too; the pure `routes` module uses no router types, so the host build compiles none of the Leptos crates); `wasm-bindgen =0.2.130` (exact, like
   `rustix`; the CLI version in section 2 equals it); `wasm-bindgen-futures 0.4.80`; `js-sys 0.3.107`;
   `web-sys 0.3.107` with only the feature list the code uses (reviewed in each PR, SEC-8); `serde` and `serde_json`
   (already in the tree). Not enabled, ever: `ssr`, `hydrate`, `islands`, `nonce`, `rand`, `tracing`, `spin`, every
@@ -173,14 +174,14 @@ Steps, in order; each failure prints one line starting `ui-build:` and exits wit
 
 | step | check or action | exit |
 |---|---|---|
-| 0 | `exec 9>target/ui/.lock; flock -n 9` (created if missing): a second concurrent run exits with `ui-build: another build is running`; every `$PWD`, `$HOME` that is empty or `/` aborts | 1 |
+| 0 | `mkdir -p target/ui; exec 9>target/ui/.lock; flock -n 9`: a second concurrent run exits with `ui-build: another build is running`; `$PWD` shorter than 5 characters aborts (`ui-build: refusing a short build directory`); a `$PWD`, `$HOME` or cargo home that **starts with one of the remap targets** (`/wl-build`, `/wl-home`, `/wl-cargo`) aborts, so a remapped path can never contain its own original prefix; a `$HOME` of fewer than 5 characters (`/`, a container user's `/`) skips the `$HOME` parts of steps 3 and 7b with one notice line | 1 |
 | 1 | `d=$(rustc --print target-libdir --target wasm32-unknown-unknown)`; the test is that the **directory `$d` exists and contains a `libstd-*.rlib`** (the command exits 0 even when the target is missing, so the exit code proves nothing); else print `ui-build: the wasm32-unknown-unknown target is missing; run: rustup target add --toolchain 1.100.0 wasm32-unknown-unknown` (the channel read from `rust-toolchain.toml`) | 3 |
 | 2 | `wasm-bindgen --version` must print `wasm-bindgen X` where `X` equals the `version` of the `[[package]] name = "wasm-bindgen"` entry in `Cargo.lock` (parsed with `awk`); a missing tool or a different version prints the exact `cargo install --locked wasm-bindgen-cli --version X` command | 2 |
-| 3 | `CARGO_TARGET_DIR=target/ui-wasm CARGO_ENCODED_RUSTFLAGS=<flags joined by 0x1f> cargo build -p wardenlens-ui --target wasm32-unknown-unknown --release --locked`. The flags are `--remap-path-prefix=$HOME=/home`, then `--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo`, then `--remap-path-prefix=$PWD=/build` (rustc applies the **last** matching mapping, so the most specific prefix comes last; `CARGO_HOME` defaults to `$HOME/.cargo`, so an unset variable never yields an empty prefix, which would match every path). `CARGO_ENCODED_RUSTFLAGS` is used, not `RUSTFLAGS`, so a space in `$PWD` or `$HOME` cannot split a flag. A separate target directory so these flags never invalidate the host build. If a dependency needs a `--cfg` for the wasm backend (for example `getrandom`) it is added to this one list | 1 |
-| 4 | In a fresh `mktemp -d` (so a stale `dist.tmp` or earlier output can never leak in): `wasm-bindgen --target web --no-typescript --out-dir <tmp> --out-name wardenlens_ui target/ui-wasm/wasm32-unknown-unknown/release/wardenlens_ui.wasm` (ES-module glue, no `eval`, no inline code). **The output set is a whitelist**: exactly `wardenlens_ui.js` and `wardenlens_ui_bg.wasm`; any other entry, in particular a `snippets/` directory (which wasm-bindgen writes when a dependency ships JS snippets and which the manifest model cannot serve), fails with `ui-build: unexpected wasm-bindgen output: <names>` | 1 |
+| 3 | `CARGO_TARGET_DIR=target/ui-wasm CARGO_ENCODED_RUSTFLAGS=<flags joined by 0x1f> cargo build -p wardenlens-ui --target wasm32-unknown-unknown --release --locked`. The flags are `--remap-path-prefix=$HOME=/wl-home`, then `--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/wl-cargo`, then `--remap-path-prefix=$PWD=/wl-build` (rustc applies the **last** matching mapping, so the most specific prefix comes last; `CARGO_HOME` defaults to `$HOME/.cargo`, so an unset variable never yields an empty prefix, which would match every path). `CARGO_ENCODED_RUSTFLAGS` is used, not `RUSTFLAGS`, so a space in `$PWD` or `$HOME` cannot split a flag. A separate target directory so these flags never invalidate the host build. If a dependency needs a `--cfg` for the wasm backend (for example `getrandom`) it is added to this one list | 1 |
+| 4 | `rm -rf target/ui/dist.tmp; mkdir target/ui/dist.tmp` (so a stale tree can never leak in; this one directory is the work area of steps 4 to 8): `wasm-bindgen --target web --no-typescript --out-dir target/ui/dist.tmp --out-name wardenlens_ui target/ui-wasm/wasm32-unknown-unknown/release/wardenlens-ui.wasm` (a `[[bin]]` artefact keeps the hyphen of the package name, unlike a library's underscore) (ES-module glue, no `eval`, no inline code). **The output set is a whitelist**: exactly `wardenlens_ui.js` and `wardenlens_ui_bg.wasm`; any other entry, in particular a `snippets/` directory (which wasm-bindgen writes when a dependency ships JS snippets and which the manifest model cannot serve), fails with `ui-build: unexpected wasm-bindgen output: <names>` | 1 |
 | 5 | Name the files by content: `<stem>-<h>.<ext>` where `<h>` is the first 16 lowercase hex digits of the SHA-256 of the file. Order (acyclic): wasm, glue js, css, then `boot.js`, then `index.html`. `boot.js` is generated: `import init from "/assets/<glue name>"; await init({ module_or_path: "/assets/<wasm name>" });` and is hashed after the other two, because it contains their names; `index.html` is rendered from a committed template and contains the names of the css and `boot.js` | 1 |
 | 6 | Pre-compress `js`, `wasm`, `css`, `svg` and `html` files of at least 1024 bytes with `gzip -9 -n`, keeping the `.gz` only when it is smaller | 1 |
-| 7 | Verify, then write `manifest.json` (section 4, including `openapi_sha256` of `docs/openapi.json`): (a) for every `.gz`, `gunzip -c` equals the raw file byte for byte; (b) no file of the bundle contains the strings `$PWD`, `$HOME` or `${CARGO_HOME:-$HOME/.cargo}` (`grep -F -c`, checked on the `.wasm` and `.js`); (c) the caps of section 4 on the built tree (over a cap prints the file and its size, exit 4) | 1 (4 for caps) |
+| 7 | Verify, then write `manifest.json` (section 4, including `openapi_sha256` of `docs/openapi.json`): (a) for every `.gz`, `gunzip -c` equals the raw file byte for byte; (b) no `.wasm` or `.js` file contains the **directory-qualified** strings `"$PWD/"`, `"$HOME/"` or `"${CARGO_HOME:-$HOME/.cargo}/"`, tested with `LC_ALL=C grep -a -F -q -e <string> <file>` (`-a` because `grep` without it stops at a binary file's first NUL and reports "Binary file matches" or nothing, so the check could never fail on a `.wasm`; the trailing `/` and the distinctive remap targets keep `/rustc/<hash>/library/...` and a container `WORKDIR /src` from matching; the Docker UI build stage uses the distinctive `WORKDIR /wardenlens-ui-build`, never `/src`). A tooling test in #283 builds **without** the remap and asserts step 7b fails (TEST-8); (c) the caps of section 4 on the built tree, each file against 8 MiB **before** summing and summed with `checked_add` in the Rust code (over a cap prints the file and its size, exit 4) | 1 (4 for caps) |
 | 8 | The bundle is assembled in `target/ui/dist.tmp`, which step 4 starts by removing if it exists. Replace with: `rm -rf target/ui/dist.old; [ -d target/ui/dist ] && mv target/ui/dist target/ui/dist.old; mv -T target/ui/dist.tmp target/ui/dist; rm -rf target/ui/dist.old` (`mv -T`, so the rename can never nest the new directory inside an existing `dist`). The lock of step 0 serialises runs. A reader (`serve` loads at start-up only) sees at worst a missing directory for a few microseconds, which the loader treats as "UI refused", never a half bundle; a failure in any earlier step leaves the previous `dist` untouched | 1 |
 
 `index.html` references assets by **absolute** path (`/assets/<name>`), because client routes are nested
@@ -240,8 +241,9 @@ measured size. Until then only the hard caps of section 4 apply.
   of build step 6. The loader requires the `.gz` file exactly when `gzip` is present and verifies its `size` and
   `sha256`; it is **not** content-tied to the raw file at load (see section 2, after the table).
 - **Caps (SEC-2), enforced by `UiAssets::new` (pure, api crate) and by the loader before reading:** manifest 64 KiB;
-  at most **64** entries; each file (raw or gzip) at most **8 MiB** (8,388,608 bytes); the sum of every loaded byte
-  (raw plus gzip) at most **32 MiB** (33,554,432 bytes). Over any cap: the bundle is refused (section 6), never
+  at most **64** entries; each file (raw or gzip) at most **8 MiB** (8,388,608 bytes), **checked per entry from the
+  manifest `size` fields before anything is summed or read**; the sum of every loaded byte (raw plus gzip) at most
+  **32 MiB** (33,554,432 bytes), summed with `checked_add` so a hostile manifest cannot overflow it. Over any cap: the bundle is refused (section 6), never
   truncated.
 - Content types come from a fixed server-side table keyed by extension, never from the manifest: `html`
   `text/html; charset=utf-8`; `js` `text/javascript; charset=utf-8`; `wasm` `application/wasm` (required by
@@ -255,7 +257,8 @@ Routing, evaluated on the raw request path (never decoded) **before any `?`**, `
 these paths get `405` with `Allow: GET, HEAD`). A query string is ignored for matching and never echoed: `/assets/x?v=1`
 is the same entry as `/assets/x`, and `/login?next=/live` is the `/login` client route. When no UI is loaded
 (`ui.assets_dir` unset, or the bundle was refused at start-up, section 6) **every path outside `/api/` returns `404`
-with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/health` reports the state (below).
+with the headers below, `/` included**; every `404` outside `/api/` also carries `Cache-Control: no-store`, so a
+cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET /api/v1/health` reports the state (below).
 
 | path | response |
 |---|---|
@@ -265,25 +268,30 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
 | everything else (including `/assets/index.html`, `/index.html`, `..`, `%`-encoded forms, trailing-slash variants, NUL, and every non-`/api/` path when no UI is loaded) | `404` |
 
 - **Client-route pass-list (SEC-10), one source of truth.** The path is `/<root>` or `/<root>/<a>` or
-  `/<root>/<a>/<b>` where `<root>` is a line of the committed file **`docs/ui-routes.txt`** (UTF-8, LF, one lowercase
-  root per line, sorted, no blank lines; initially `archive`, `cameras`, `live`, `login`, `recent`, `settings`), and
+  `/<root>/<a>/<b>` where `<root>` is a line of the committed file **`crates/wardenlens-api/ui-routes.txt`** (UTF-8, LF, one lowercase
+  root per line, sorted, no blank lines, each matching `^[a-z]{1,16}$`, and never `api` or `assets`, which are server
+  prefixes; initially `archive`, `cameras`, `live`, `login`, `recent`, `settings`), and
   each `<a>`, `<b>` matches `^[A-Za-z0-9._~:+-]{1,64}$` (`:` and `+` admit RFC 3339 times) and is not `.` or `..`.
   Anything containing `%`, `\`, a NUL, `//` or a trailing `/` fails. Both crates test against the same file: the api
   crate embeds it with `include_str!` for its constant and a native test asserts the constant equals the file's lines;
-  the UI crate's native test (`CARGO_MANIFEST_DIR/../../docs/ui-routes.txt`) asserts its section table's roots equal
-  the file's lines, so a root added on one side fails a native test, not only the e2e deep-link test of #285. The same
+  the UI crate's native test (`CARGO_MANIFEST_DIR/../wardenlens-api/ui-routes.txt`) asserts its section table's roots equal
+  the file's lines, so a root added on one side fails a native test, not only the e2e deep-link test of #285. The api-side test also checks
+  the file itself: sorted, lowercase, no blank line, root pattern, neither forbidden root. The file lives under `crates/`
+  because the api crate embeds it and the Docker build context contains only `crates/`, `cameras/` and `third_party/`
+  (a file under `docs/` would break the image build). The same
   segment pattern is the only accepted shape of an API path parameter in the client (section 7).
 - The UI paths and assets are **public** (no token, no cookie): they contain no data. This narrows the statement in
   ADR 0004 section 9 "Unauthenticated endpoints" (only health) and "unknown paths require a token": non-`/api/` paths
   never require authentication and unknown ones are `404`. Back-reference added there. The exact ADR 0004 sentences
   narrowed: "Only `GET /api/v1/health` (#60): `200` with the body `{"status":"ok"}`. There is no version, build or camera
-  data in it. Everything else, including `GET /api/v1/openapi.json`, requires a valid token". The UI routes are **not**
+  data in it. [...] Everything else, including `GET /api/v1/openapi.json`, requires a valid token". The UI routes are **not**
   part of the OpenAPI document (they are not API; the OpenAPI snapshot test keeps listing `/api/v1/...` only).
 - **Health reports the UI state.** The health body becomes `{"status":"ok","ui":"served"|"absent"|"refused"}`:
   `absent` = `ui.assets_dir` unset, `refused` = set but the bundle was refused at load, `served` = loaded. A fixed
-  three-value vocabulary, no path or reason; it is the only change to the ADR 0004 health body and #288 updates
+  three-value vocabulary, no path or reason; it is a **deliberate narrowing** of the ADR 0004 statement that the health
+  body carries nothing but `status` (one fixed-vocabulary field, no version or build), and the only change to that body; #288 updates
   `docs/openapi.json` with it.
-- **Content encoding.** If the entry has a `gzip` variant and the request's `Accept-Encoding` lists `gzip` **or `*`**
+- **Content encoding.** If the entry has a `gzip` variant and the request's `Accept-Encoding` lists `gzip` (or `x-gzip`) **or `*`**, tokens compared case-insensitively,
   with a non-zero quality (an explicit `gzip;q=0` wins over `*`), serve the variant with `Content-Encoding: gzip`; every response of an entry that has a variant
   carries `Vary: Accept-Encoding`. `Content-Length` is always set. No `Range`, no `ETag` (hashed names and a tiny
   `index.html`). The `Accept-Encoding` parse is a pure function with a table test.
@@ -293,7 +301,7 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
   needs only the `set-header` feature of the crate already in the tree, no new crate):
 
   ```
-  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Cross-Origin-Opener-Policy: same-origin
@@ -303,7 +311,8 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
 
   `Strict-Transport-Security` is added **only on responses served over TLS** (never on a plain loopback listener, where
   it would be ignored by browsers and would pin `localhost` to https), and carries no `includeSubDomains` or `preload`
-  (a household host name must not pin its siblings). Whether a response was served over TLS is known by the listener
+  (a household host name must not pin its siblings). HSTS is per host, not per port: it also applies to every other
+  port of that host name, which is intended and stated. Whether a response was served over TLS is known by the listener
   (ADR 0009 owns TLS and the flag that tells the layer); behind a TLS-terminating proxy on loopback the proxy sets it.
 
   and, on **every response under `/api/`** (success, error, streamed), `Cache-Control: no-store` (overriding, applied
@@ -312,27 +321,36 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
   request (a malformed request `400`, `414`, `431`, `505`) carry none of these headers: they have empty bodies and are
   not documents, a stated and tested boundary (#288 asserts one such response exactly, so the boundary cannot move
   unnoticed). `Cross-Origin-Resource-Policy` is not in the CSP; it stops other origins embedding our responses.
-- **Public bodies are bounded in time (slowloris).** Public asset bodies (up to 8 MiB, one of the 256 connection
-  permits each) are written with a **per-chunk idle timeout of 10 s** (a chunk is at most 64 KiB; a client that does not
-  accept the next chunk within 10 s is cut) **and a total deadline of 120 s per response** (8 MiB in 120 s is about
-  560 kbit/s, so a slow but live remote client still completes; the deadline is also the bound on one permit). The
-  header read and keep-alive idle bound of 10 s (ADR 0004 section 9) is unchanged. Both numbers are fields of the api
-  crate's limits struct so tests shrink them. Residual, accepted: an attacker with 256 connections can still deny the
-  API by reconnecting, as ADR 0004 section 9 already records; the deadlines only bound each hold to 120 s instead of
-  forever. Test (#288): a client that reads nothing (zero window) and a client that reads one byte per interval are
-  both closed within the idle and total limits (shrunk) and the permit is released (a second client is then accepted
-  while 256 slow ones were holding the cap).
-- **WebSocket `Origin`.** `SameSite=Strict` is per **site**, not per origin: another port or scheme on the same host
-  is same-site and carries the cookie. Every WebSocket upgrade handler must therefore reject (`403`) any `Origin`
-  header that is not the server's own origin (scheme, host and port equal to the request's `Host` under the listener's
-  scheme) and any upgrade without `Origin`. The mechanism belongs to the one auth layer of ADR 0009 and the plumbing of
-  ADR 0007 section 9; this ADR records the requirement and the matching test in the downstream table.
+- **Connection-level time bounds belong to the accept loop (#344), not to this crate (controller ruling R3).** A
+  body-level timeout in the api crate cannot free a permit: hyper stops polling a response body while a flush is pending,
+  so a client with a zero TCP window holds the connection permit (one of 256) forever. The bounds are therefore
+  enforced in `wiring/http.rs` for both HTTP/1 and HTTP/2, owned by #344: a **write stall of 10 s** (a write pending
+  longer fails the connection); an **HTTP/2 idle limit of 30 s** (no open stream for 30 s: `GOAWAY`, then close; the
+  HTTP/1-only `header_read_timeout` does not cover h2, which becomes available off localhost with TLS); the **HTTP/1
+  keep-alive idle of 10 s** unchanged; and a **total deadline of 120 s for public asset responses** (8 MiB in 120 s is
+  about 560 kbit/s), applied through a deadline handle that the asset handler starts via a request extension. Live,
+  upgraded and download responses are exempt from the 120 s total but **not** from the write stall. The api crate holds
+  none of these timers. The existing recordings `download_idle` has the same body-level gap; it is tracked in its own bug
+  ticket, not here. Test (#288, over a real socket through the accept loop, with the limits shrunk): a client that
+  reads nothing and a client that reads one byte per interval are both closed and the permit is released (a further
+  client is accepted while others were holding the cap). Residual, accepted: 256 reconnecting slow clients can still
+  deny the API (ADR 0004 section 9); each hold is bounded.
+- **WebSocket `Origin` (owned by ADR 0009, ruling R1).** `SameSite=Strict` is per **site**, not per origin, so another
+  port or scheme on the same host carries the cookie and the `Origin` header must be checked. ADR 0009 owns the rule and
+  its keys (the allowed set is the configured public origin of each TLS listener plus `api.allowed_origins`, which covers
+  a loopback TLS-terminating proxy); comparison is on (scheme, ASCII-lowercased host, effective port) and never on the
+  request `Host` header alone, because of DNS rebinding. When `Origin` is present it must be in the set;
+  cookie-authenticated WebSocket upgrades require it, bearer clients may omit it. This ADR restates no other rule; the
+  downstream table carries the test (a foreign-port origin on the same host is refused).
 
   Why each CSP part (all checked in "Measurements" unless noted): `'wasm-unsafe-eval'` is required to compile
   WebAssembly and does **not** permit `eval` or `new Function` (both stayed blocked); `connect-src 'self'` admits the
   same-origin API and the same-origin WebSocket, which off localhost is `wss` on the same origin (`'self'` matches the
-  `wss` scheme of the page's own host; M1 measured `ws` on a loopback origin, `wss` was not run, see risk 5); `media-src 'self' blob:` admits `<video src=/api/...>` (LAN HTTP
-  streaming, over https off localhost) and a `MediaSource` object URL (WebSocket fMP4); `img-src blob: data:` admits snapshot blobs; there is no
+  `wss` scheme of the page's own host; M1 measured `ws` on a loopback origin, `wss` was not run, see risk 5); `media-src blob:` admits a `MediaSource` object URL only: the UI never uses `<video src>` or `<img src>` with a
+  cookie-authenticated URL (ADR 0008 forbids cookie media URLs); live video on both transports and recordings are
+  fetched by script (`fetch` or WebSocket) and played through `MediaSource` or `Blob` (controller ruling R2).
+  M1 measured `media-src 'self' blob:`, a superset; the MSE probe used a `blob:` URL, which both admit, and
+  the narrower value was not run separately; `img-src blob: data:` admits snapshot blobs; there is no
   `unsafe-inline` for script or style.
 - **UI rules that the CSP imposes.** (a) Static styling lives in `app-<h>.css`. (b) Dynamic styling is done through the
   CSSOM (`element.style.setProperty`, or CSS custom properties set on the root element), **never** with a `style=`
@@ -387,7 +405,9 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
   `2026-11-29T10:00:00+02:00`. The client caps a response body at 4 MiB (error,
   not truncation), decodes JSON with `serde_json`, and maps `401` to one `Unauthenticated` result the app turns into
   the login redirect (#297). The CSRF header (name and token source defined by ADR 0009) is attached in this one
-  place to every method except `GET` and `HEAD` and never to those (#297 tests the loop over methods).
+  place to **every** request the client makes, `GET` and `HEAD` included (ruling R2): the server requires it on unsafe
+  methods and on the cookie-authenticated media GETs listed in ADR 0008 section 6, and a client that always sends it
+  needs no per-route list. #297 tests the client attaching it on every method and the server requiring it on that set.
 - **Contract test (native, `crates/wardenlens-ui/tests/contract.rs`, task #283).** The spec is read at test time from
   `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/openapi.json")` (not `include_str!` with a relative path,
   which depends on where the file sits). A small resolver handles `$ref` to `#/components/schemas/<name>`, `allOf`
@@ -407,9 +427,12 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
      `required` list and is not nullable;
   6. enums: a response enum must accept every string of the spec's `enum` (spec values are a subset of the client's);
      a request enum may send only values the spec lists (the client's are a subset of the spec's);
-  7. `Ws` ops: their message types are OpenAPI component schemas too (the api crate registers them even though no
-     HTTP route returns them, a requirement on ADR 0007/#313) and are checked by 4 and 5 under the same rule; a `Ws`
-     op without declared message types cannot be added.
+  7. `Ws` ops: the UI's WebSocket message types are validated against **ADR 0007's committed JSON Schema files in
+     `docs/`** (for example `docs/events-ws.schema.json`; ADR 0008's video socket does the same for its text
+     messages), **not** against OpenAPI components (ruling R4). Each message type declares the schema file and the
+     definition name it mirrors; the test loads the file at test time (same resolver rules as above, fail closed) and
+     checks field existence, kinds, `required` and enums as in 4 to 6. A `Ws` op without a declared schema file cannot
+     be added.
   Fabricated-input tests (TEST-8) make each check fail: a made-up path, method, path-param name, query parameter,
   request field, response field, wrong kind, a non-nullable field over a nullable spec property, a response type name
   that differs from the `$ref`, an enum value the spec lacks, an unresolvable `$ref`.
@@ -417,7 +440,8 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
   `target/` and `tests/`), reads every `.rs`, `.html`, `.css` and `.js` file, and fails if the text `"/api/` or
   `/api/v1` occurs in any file other than `src/api/ops.rs` (and the test's own file). It asserts the walk found at
   least the crate's known files (`src/lib.rs`, `src/api/ops.rs`), so an empty or truncated walk cannot pass. It does
-  not depend on a hand-kept file list.
+  not depend on a hand-kept file list. It catches **accidents, not deliberate evasion** (a path built from pieces
+  passes it); the contract test and review are the other layers.
   A change of `docs/openapi.json` (blessed in `wardenlens-api`, #280) that removes or retypes something the UI uses
   fails these tests in the same `cargo test --workspace`, so R1 is enforced by the gate and not by review.
 - WebSocket and streaming endpoints use the same `Op` table (kind `Ws`); the shared WebSocket envelope is ADR 0007
@@ -455,7 +479,7 @@ The UI never stores a credential. Login posts the form to the API and relies on 
 client-route pass-list of section 5** (the same file-driven check, query string dropped), otherwise login lands on
 `/live`, so a crafted `?next=` can never redirect off-site (no open redirect; table-tested in #297). The environment
 badge comes from the session response. Mutating requests
-carry the CSRF header. Everything else (hashing, throttling, roles, TLS, cookie flags) is ADR 0009's.
+carry the CSRF header, as does every other request (section 7). Everything else (hashing, throttling, roles, TLS, cookie flags) is ADR 0009's.
 
 ### 10. Supply chain (SEC-8)
 
@@ -553,8 +577,8 @@ followed non-optional normal dependencies from `leptos` 0.8.23 and compared the 
 (248 packages): 147 crates, 79 not in the lock, two licences outside the allow list (section 10).
 
 **Not measured, and why.** Wasm size, build time, native `cargo test --workspace` time with Leptos in the tree, and
-any real Leptos behaviour: the wasm target, `wasm-bindgen-cli` and the Leptos crates are not installed and installing
-is not allowed. #283 records these numbers in its PR (build time, raw and gzip wasm size, host test time, the real
+any real Leptos behaviour: the wasm target and `wasm-bindgen-cli` are now installed on this host (Owner actions), but the Leptos crates are not in
+`Cargo.lock`, so there is no real UI to build; a hello-world wasm would not represent the size. #283 records these numbers in its PR (build time, raw and gzip wasm size, host test time, the real
 `cargo deny` result).
 
 ## Consequences
@@ -565,24 +589,26 @@ is not allowed. #283 records these numbers in its PR (build time, raw and gzip w
   every `/api/` response is `no-store`; the host `cargo test` never compiles Leptos.
 - Harder: Leptos and at least 79 new crates enter `Cargo.lock` and `cargo deny` (two licence exceptions); the toolchain needs two one-time installs on every developer host, in CI and in the image's UI build
   stage; a UI change needs a rebuild of the bundle and a restart of `serve`; component code is not host-testable (only
-  wasm32 clippy and the e2e cover it); public asset bodies hold a connection permit for up to 120 s.
-- Must now be done: the tasks of "Downstream tasks"; ADR 0007 section 9 changes the accept loop for WebSocket upgrades
+  wasm32 clippy and the e2e cover it); public asset responses hold a connection permit for up to 120 s, enforced in the accept loop (#344).
+- Must now be done: the tasks of "Downstream tasks"; #344 adds the connection-level bounds to the accept loop (before
+  #288's slow-reader test can pass); ADR 0007 section 9 changes the accept loop for WebSocket upgrades
   (ADR 0008 does not); ADR 0009 defines the cookie and CSRF header names the client uses.
 
 ### Downstream tasks and what each takes from this ADR
 
 | task | takes |
 |---|---|
-| #283 crate, `scripts/ui-build`, client skeleton | sections 1, 2, 3, 7; `docs/ui-routes.txt` and the UI-side test of it (section 5); `deny.toml` exceptions (section 10, owner-approved) and the recorded `cargo deny`, `cargo tree -e features` and proc-macro/`build.rs` list (stop and ask on any further licence); the build-step checks (whitelist output, no `snippets/`, gunzip equality, no `$PWD`/`$HOME` strings, `dist` replacement, step 0 lock, step 1 libdir test); the contract test and the directory-walking source scan of section 7; records the unmeasured numbers; the `unsafe`, lint and `style=` checks of "Open risks" |
+| #283 crate, `scripts/ui-build`, client skeleton | sections 1, 2, 3, 7; `crates/wardenlens-api/ui-routes.txt` and the UI-side test of it (section 5); `deny.toml` exceptions (section 10, owner-approved) and the recorded `cargo deny`, `cargo tree -e features` and proc-macro/`build.rs` list (stop and ask on any further licence); the build-step checks (whitelist output, no `snippets/`, gunzip equality, no `$PWD`/`$HOME` strings, `dist` replacement, step 0 lock, step 1 libdir test); the contract test and the directory-walking source scan of section 7; records the unmeasured numbers; the `unsafe`, lint and `style=` checks of "Open risks" |
 | #284 gate | section 2 last paragraph: fail on missing target or tool, offline, clippy for wasm32 |
-| #285 e2e (ADR 0011) | permanent CSP probe (M1); zero `securitypolicyviolation` events; deep-link reload of every root in `docs/ui-routes.txt` returns `index.html`; CSS-only styling rule |
+| #285 e2e (ADR 0011) | permanent CSP probe (M1); zero `securitypolicyviolation` events; deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` returns `index.html`; CSS-only styling rule |
 | #286 CI (human) | the same target (`--toolchain` form) and `wasm-bindgen-cli` version pinned in the workflow, in place before #284 can merge if CI runs the UI gate step |
 | #287 config | `[ui] assets_dir` as in section 6 |
-| #288 `UiAssets` and headers | sections 4 and 5: caps, routing table including the **no-UI `404` everywhere outside `/api/`**, pass-list from `docs/ui-routes.txt` (api-side test), headers including `Cross-Origin-Resource-Policy` on every router response and `Cache-Control: no-store` on every `/api/` response, the hyper-generated `400` boundary test, query-string and `Accept-Encoding: *` tables, health `ui` field and `docs/openapi.json` update, **slow-reader permit-hold test** (zero-window and one-byte-per-interval clients cut by the 10 s idle and 120 s total limits, shrunk in the test, permit released), `openapi_sha256` comparison warning |
+| #288 `UiAssets` and headers | sections 4 and 5: caps (per-entry 8 MiB check before summing, `checked_add`), routing table including the **no-UI `404` (with `no-store`) everywhere outside `/api/`**, pass-list from `crates/wardenlens-api/ui-routes.txt` (api-side test of the file and the constant), headers including `Cross-Origin-Resource-Policy` and `media-src blob:`, `Cache-Control: no-store` on every `/api/` response, the hyper-generated `400` boundary test, query-string and `Accept-Encoding` tables (`*`, `x-gzip`, case), health `ui` field and `docs/openapi.json` update, the **slow-reader permit-hold test over a real socket through the accept loop** (depends on #344), the asset handler starting the 120 s deadline handle, `openapi_sha256` comparison warning |
+| #344 accept loop bounds | write stall 10 s, h2 idle 30 s with `GOAWAY`, h1 keep-alive idle 10 s, 120 s total for public asset responses through a request-extension handle; live, upgraded and download responses exempt from the total but not from the write stall (ruling R3) |
 | #289 loader and Dockerfile | sections 5 (loader) and 6; image path `/usr/local/share/wardenlens/ui`; refused bundle gives health `refused` and `404` outside `/api/` |
-| #297 login | section 7 (one client, CSRF in one place, path-parameter table), section 9 (validated return route) |
-| ADR 0007 section 9 tasks (WebSocket plumbing: `ws` dependency, `serve_connection_with_upgrades`, permit hand-off, shutdown) | section 8: requirement that every upgrade handler rejects a foreign or missing `Origin` (test with a foreign-port origin on the same host) |
-| ADR 0008 video route tasks (#301/#302) | only the route, framing and limits; the CSP of section 5 already admits both transports |
+| #297 login | section 7 (one client, CSRF header on every request including `GET`/`HEAD`, path-parameter table; test that the server requires it on unsafe methods and on ADR 0008 section 6's media GETs), section 9 (validated return route) |
+| ADR 0007 section 9 tasks (WebSocket plumbing: `ws` dependency, `serve_connection_with_upgrades`, permit hand-off into the `on_upgrade` task, shutdown) and ADR 0009 | the `Origin` rule of ruling R1 (section 5): foreign-port and foreign-host origins refused, cookie upgrades without `Origin` refused; WebSocket JSON Schema files in `docs/` that check 7 reads |
+| ADR 0008 video route tasks (#301/#302) | only the route, framing and limits; the CSP of section 5 admits `wss` and blob media only (no cookie media URLs) |
 
 ## Owner actions (one-time setup)
 
@@ -624,11 +650,12 @@ host that builds offline before the #283 change to `rust-toolchain.toml` merges*
    an exact version and the lockfile equality check.
 9. **`index.html` is `200` for any pass-listed client route**, including non-existent camera ids (a soft 404); the UI
    renders its not-found view.
-10. **Shared route list** (`docs/ui-routes.txt`) is read by two native tests and one e2e test; a root added to the file
+10. **Shared route list** (`crates/wardenlens-api/ui-routes.txt`) is read by two native tests and one e2e test; a root added to the file
     without a UI page makes the UI render its not-found view (acceptable), a page without a root fails the UI-side test.
 11. **No hot reload.** UI updates need a restart; acceptable for a compose deployment.
-12. **Slow public readers** are bounded to 120 s per permit, not eliminated (section 5); 256 reconnecting slow clients
-    still deny the API, as ADR 0004 section 9 already accepts for a hostile LAN peer.
+12. **Slow public readers** are bounded by the accept loop (#344: write stall 10 s, h2 idle 30 s, 120 s total for asset
+    responses), not eliminated (section 5); 256 reconnecting slow clients still deny the API, as ADR 0004 section 9
+    already accepts for a hostile peer. Until #344 lands the bound does not exist; #288 depends on it.
 13. **Hyper-generated error responses** (`400`, `414`, `431`, `505`) carry no security headers (section 5); they have
     empty bodies.
 14. **The `.gz` variant is trusted by the build, not re-verified at load** (section 2); acceptable at the trust level of
@@ -637,3 +664,34 @@ host that builds offline before the #283 change to `rust-toolchain.toml` merges*
     those builds to the #70 instance until it is closed.
 
 Proposed follow-up: none beyond the tickets already filed; the Safari check (risk 5) belongs to the WebSocket task.
+
+## Review history
+
+Round 2 (all three verifiers failed it) and round 3 (this revision). "Section" is a section of this ADR.
+
+| finding | where it changed |
+|---|---|
+| Slowloris limits at the body level cannot free the permit (security, adversary: h2 idle holds permits) | Section 5, "Connection-level time bounds": moved to the accept loop (#344), write stall 10 s, h2 idle 30 s with `GOAWAY`, 120 s asset total; downstream table (#288, #344); risk 12 |
+| Step 7b grep cannot fail on a `.wasm`; false positives on `/src` and `/rustc/...` | Section 2 step 7b: `LC_ALL=C grep -a -F -q`, directory-qualified strings, distinctive remap targets, prefix refusal in step 0, `WORKDIR /wardenlens-ui-build`, fabricated no-remap test |
+| `ui-routes.txt` outside the Docker context | Section 5 and every reference: `crates/wardenlens-api/ui-routes.txt` (R5), with the reason |
+| `leptos_router` compiled on the host | Section 1: wasm32-only target dependency; `routes` uses no router types |
+| Origin: three owners, two rules | Section 5 "WebSocket `Origin`": ADR 0009 owns it, (scheme, host, port) comparison, `api.allowed_origins`, DNS rebinding (R1) |
+| CSRF header on media GETs vs "never on GET" | Section 7 and 9: header on every request; CSP `media-src blob:` only, no `<video src>` rationale (R2) |
+| Contract check 7 vs ADR 0007 | Section 7 check 7: validated against ADR 0007's JSON Schema files, not OpenAPI components (R4) |
+| Manifest sizes: per-entry check, `checked_add` | Section 4 caps; step 7c |
+| Step 4 `mktemp` vs step 8 `dist.tmp` | Section 2 steps 4 and 8: one work directory `target/ui/dist.tmp` |
+| `mkdir -p target/ui` before the lock | Section 2 step 0 |
+| `ui-routes.txt` forbids `api` and `assets`, root charset; api-side checks | Section 5 pass-list bullet |
+| `Cache-Control: no-store` on UI 404s | Section 5 routing paragraph |
+| HSTS is per host, not per port | Section 5 headers |
+| `Accept-Encoding` case-insensitive, `x-gzip` | Section 5 content encoding |
+| R1 scan catches accidents, not evasion | Section 7 source scan |
+| Health `ui` field is a deliberate narrowing of ADR 0004 | Section 5 health bullet |
+| Wasm file name keeps the hyphen | Section 2 step 4 |
+| Context and "Not measured" stale (tools installed) | Context constraints; Measurements "Not measured" |
+| ADR 0004 quote omission | Section 5: `[...]` marks it |
+| "section 9, section 8" wording | Context ruling 3 |
+| Finding-to-section table | This appendix |
+
+Round 2 items (the previous revision) are in the git history of this file: contract test links, directory-walking scan,
+single route list, ADR 0007 ownership, no-UI behaviour, build hardening, owner approvals, TLS off localhost.
