@@ -1,7 +1,7 @@
 # 0008. Live video, clips and the live-video WebSocket
 
 - Status: proposed
-- Date: 2026-11-29 (revised round 3)
+- Date: 2026-11-29 (revised round 4)
 - Ticket: #274 (epic #17)
 - Amends: ADR 0004 section 2 (HTTP/2 is now negotiated on the TLS listener), section 8 (a new `wardenlens-live` crate; the
   clip planner goes into core, so the api crate gains no new dependency edge), section 9 (accept loop,
@@ -97,37 +97,53 @@ ingest Frame --(await send)--> recorder (unchanged)
   Lagged, ShuttingDown }`, `SubSessionError { NotConfigured, Unavailable, ShuttingDown }`. Pure types: `Stream { Main, Sub }`,
   `Mode { All, Keyframes }`, `ClientClass { Local, Remote }`, `LiveLimits`, `EndReason`.
 - **Tee that cannot hurt recording and cannot grow without bound.** The cli forwarder **awaits** the send to the
-  recorder channel, then offers the frame to the hub. The contract with the supervisor is unchanged: the **supervisor**
+  recorder channel, then offers a **clone** of the frame to the hub (the recorder consumes the original, so the live copy
+  is a real copy and its bytes are charged below). The contract with the supervisor is unchanged: the **supervisor**
   drops a frame when *its* channel is full (and reports a discontinuity); the **tee never drops a frame the recorder would
   have received**, because the recorder send is awaited first and the live offer happens after it. The hub offer is
-  bounded in **bytes**: `live.tee_bytes` (default **16 MiB** per hub) is a `tokio::sync::Semaphore` whose permits are bytes.
-  Each frame is charged **`len + 256` B** (a fixed per-frame overhead for the queue slot, the `Frame` struct and the
-  `Bytes` header; 256 B is a conservative round number, to be checked by the counting-allocator test). The charge
-  (`try_acquire_many`) travels with the frame through the forwarder channel and the hub's held-back slot and is released
-  **only when the frame's fragment has entered the window** (or is discarded). So the tee budget covers the forwarder
-  channel, the forwarder's frame in hand and the held-back frame together. A frame that cannot be charged is dropped for
-  live and counted as a loss (below). The hub never awaits the recorder; the recorder never awaits the hub.
-  **Oversize frame** means a frame whose charge exceeds `live.tee_bytes`; the range of `tee_bytes` (9 MiB to 128 MiB)
-  makes that unreachable for frames the ingest crate delivers (it already drops frames over `MAX_FRAME_BYTES` = 8 MiB with
-  a discontinuity), so oversize is a defence, handled as a loss.
+  bounded in **bytes**: `live.tee_bytes` (default **24 MiB** per hub, range **17 to 128 MiB**) is a
+  `tokio::sync::Semaphore` whose permits are bytes. Each frame is charged **`len + 256` B** (a per-frame overhead for the
+  queue slot, the `Frame` struct and the `Bytes` header; 256 B is a conservative round number, to be checked by the
+  counting-allocator test). The charge (`try_acquire_many`) travels with the frame through the forwarder channel and the
+  hub's held-back slot. **Release rule:** the hub holds each frame back by one frame (it needs the next frame's time for the
+  duration, section 2); the held-back frame keeps its charge, the **next** frame's charge is acquired on arrival (so two
+  frames are charged at once), and the held-back frame's charge is released when its fragment has entered the window (or is
+  discarded). Hence the **minimum**: `tee_bytes` >= 2 x (`MAX_FRAME_BYTES` + 256) + 1 MiB slack = 17 MiB, otherwise two
+  maximum frames could never be charged together and the tee would freeze; config load refuses a smaller value. The tee
+  budget covers the forwarder channel, the forwarder's clone in hand and the held-back frame. A frame that cannot be
+  charged is dropped for live and counted as a loss (below). The hub never awaits the recorder; the recorder never awaits
+  the hub. **Oversize frame** means a frame whose charge exceeds `live.tee_bytes`; the range makes that unreachable for
+  frames the ingest crate delivers (it already drops frames over `MAX_FRAME_BYTES` = 8 MiB with a discontinuity), so
+  oversize is a defence, handled as a loss.
 - **The retained window is the only store of fragment data.** There is no `broadcast` channel carrying fragments. The hub
-  holds `VecDeque<Entry>` under a mutex plus a `watch` of the newest `seq`; `Entry = { seq, tfdt, is_sync, bytes: Bytes,
-  au_offset, pushed_at: Instant }` where `bytes` is the complete live fragment (`moof`+`mdat`) and `bytes.slice(au_offset..)`
-  is the bare AVCC access unit (zero-copy, for WebRTC). Fragments are `Bytes`: shared, refcounted and not copied per socket
-  (one exception, section 5). A subscriber holds a **cursor** (`next_seq`); a cursor older than the first retained `seq`
-  ends with `lagged`.
-- **Window rule: a hard cap.** `W` = `live.window_bytes` (default **24 MiB**, range **4 to 128 MiB**) is a **hard** cap on
-  the bytes of every retained entry, **including the current GOP and the keyframe-view fragments (section 3)**.
-  **Before every push**, the hub evicts the oldest entries, in whole GOPs (a GOP is useless to a joiner once its keyframe
-  is gone), while *retained bytes + incoming bytes > W*. Time never relaxes this: the check is on bytes at every push,
-  whatever the media clock says (a camera can send timestamps that advance by one tick per frame, or all-intra frames at link
-  rate). If the **current GOP alone** would exceed `W`, the hub ends the epoch (end reason `restarted`) and the next epoch
-  starts at the next keyframe, with no retained data of the old one. A player that sees `restarted` three times within 60 s
-  switches that tile to `mode=keyframes` (the keyframes-only fallback), so a high-bitrate long-GOP camera does not
-  reconnect forever; the effective `W` is reported in `GET /api/v1/live/capabilities` (`live_window_bytes`) so the UI can
-  tell the operator to raise it. Two further bounds apply to every push and are enforced the same way (the current GOP
-  that breaks one also ends the epoch): `live.window_max_entries` (default **4096**, range 256-65536) and a **monotonic
-  age** bound `live.window_max_age_secs` (default **30**, range 5-120): an entry older than that by `Instant` is evicted.
+  holds two deques under one mutex plus a `watch` of the newest seqs: `frames: VecDeque<Entry>` with `Entry = { seq, tfdt,
+  duration, is_sync, bytes: Bytes, au_offset, pushed_at: Instant }` (`bytes` is the complete live fragment, `moof`+`mdat`,
+  and `bytes.slice(au_offset..)` is the bare AVCC access unit, zero-copy, for WebRTC), and **`keys: VecDeque<KeyEntry>`**
+  with `KeyEntry = { key_seq, tfdt, duration, bytes: Bytes, pushed_at }`, the **keyframe view** (section 3) with **its own
+  sequence space** (`key_seq`, which is also its `mfhd` number) and its own cursor type. Fragments are `Bytes`: shared,
+  refcounted and not copied per socket (one exception, section 5). An all-frames subscriber holds a cursor in `seq`, a
+  keyframes subscriber a cursor in `key_seq`; a cursor older than the first retained entry of its own deque ends with `lagged`
+  (lag rule (a), per space). Key views are **built only while at least one keyframes-mode subscriber exists** (a joiner
+  builds the latest one on demand from the retained keyframe entry), so the second copy is not paid when nobody uses it.
+- **Window rule: a hard cap.** `W` = `live.window_bytes` (default **24 MiB**, range **17 to 128 MiB**: at least
+  2 x (`MAX_SAMPLE_LEN` + 108) + 1 MiB slack, so one maximum keyframe and its key view always fit) is a **hard** cap on the
+  bytes of **both deques together**: every retained entry, the current GOP and the key views included. **Before every
+  push**, the hub evicts the oldest entries, in whole GOPs for `frames` (a GOP is useless to a joiner once its keyframe is
+  gone) and oldest-first for `keys`, while *retained bytes + incoming bytes > W*. Time never relaxes this: the check is on
+  bytes at every push, whatever the media clock says (a camera can send timestamps that advance by one tick per frame, or
+  all-intra frames at link rate).
+  - **A GOP overrun ends only the all-frames cursors.** If the **current GOP alone** would exceed `W` (or the entry bound, or
+    the age bound below), the hub ends every **all-frames** subscriber with `restarted`, drops that GOP's `frames` entries,
+    and does **not** end the epoch: the epoch, the init segment and the **keyframe view continue** (each keyframe still
+    produces a `KeyEntry` with the next `key_seq`/`mfhd` and its own `tfdt`), so a keyframes subscriber stays connected
+    across the overrun. All-frames publishing resumes with the next GOP; if that GOP overruns too, so does the cycle, which
+    is why the player rule below exists. A player that sees `restarted` three times within 60 s switches that tile to
+    `mode=keyframes` and stays there; the effective `W` is reported in `GET /api/v1/live/capabilities` (`live_window_bytes`)
+    so the UI can tell the operator to raise it.
+  - Two further bounds apply to every push, handled the same way: `live.window_max_entries` (default **4096**, range
+    256-65536) and a **monotonic age** bound `live.window_max_age_secs` (default **30**, range 5-120): an entry older than
+    that by `Instant` is evicted, and a current GOP older than it is an overrun. **Config coherence** (refused at config load):
+    `window_max_age_secs` > `window_min_ms` + 3.5 s and > `source_stall_secs`.
 - **Window rule: the time target.** `live.window_min_ms` (default **3000**, range 1000-10000) is a **target below the cap,
   never a floor**. GOPs older than the target are evicted even when the cap is not reached: after each keyframe the oldest
   GOP is dropped while the window without it still spans at least `window_min_ms` of media **before** the current GOP
@@ -135,8 +151,8 @@ ingest Frame --(await send)--> recorder (unchanged)
 - **Epoch and loss are different.**
   - *Epoch end* (every subscriber's stream ends, the window is cleared, the next epoch starts at the next keyframe with
     `tfdt` 0 and `mfhd` 1): only an **SPS/PPS or codec change**, a **source stall of more than `live.source_stall_secs`**
-    (default **10 s**, range 3-60, monotonic clock; reason `source_lost`), a current GOP that breaks `W`, the entry bound or
-    the age bound (reason `restarted`), a B slice, or process shutdown. MSE cannot change codec parameters mid-stream, so
+    (default **10 s**, range 3-60, monotonic clock; reason `source_lost`), a dropped frame that carries parameter sets (below), a B slice, or process shutdown (a GOP that breaks `W`, the entry bound or the age bound is **not** an epoch end: it ends only the
+    all-frames cursors, above). MSE cannot change codec parameters mid-stream, so
     a new init segment means a new connection.
   - *Loss* (an RTP-loss `discontinuity` with unchanged parameters, a frame the tee could not charge, an oversize frame):
     the hub **drops frames until the next keyframe** and keeps the epoch. **The last frame published before the loss spans
@@ -144,13 +160,17 @@ ingest Frame --(await send)--> recorder (unchanged)
     in the MSE buffer**; the viewer sees the picture freeze for the dropped interval and then continue, with no reconnect.
     (That frame is held back until the keyframe arrives; during a loss nothing newer exists to show anyway.) A subscriber
     joining during the dropped interval gets the window's valid prefix and then waits for the next keyframe.
+    **A dropped frame that carries parameter sets (`params: Some`) ends the epoch** instead: a lost SPS/PPS change cannot be
+    recovered by waiting for a keyframe, because later frames would be decoded against the old init segment. The next epoch
+    starts at the first keyframe that brings parameters, and viewers rejoin with a new init segment.
   - *Clock.* The live `MediaClock` instance is **never reset within an epoch** (it is a new instance per epoch). The
     recorder's clock differs: it resets at a discontinuity (ADR 0005 section 2). Live `tfdt` therefore keeps counting real
     media time through a loss, and does not equal the recorder's per-segment time.
   - *Client backoff rule.* A client that gets an end or an error reconnects after a jittered backoff of 0.5 s doubling to 8 s;
     the backoff **resets to 0.5 s once a connection has delivered media for at least 10 s**, and not otherwise.
 - **B slices are sticky.** As in the recorder (`HoldReason::BFramesDetected`), a frame that `core::video::contains_b_slice`
-  reports ends the epoch and the hub refuses to publish until the process restarts; PTS = DTS is a precondition.
+  reports ends the epoch and the hub refuses to publish until the process restarts; PTS = DTS is a precondition. New
+  requests for a hub in that state are answered **`422` with the fixed code `b_frames_unsupported`** (not `503`: retrying does not help).
 - **Which hubs run.** The `main` hub is a free tap of the stream the recorder already ingests, always on. The `sub` hub
   needs a second RTSP session per camera (risk 1). It is **on demand**: the first subscriber acquires a `SubLease`, the
   last release starts a `live.sub_linger_secs` timer (default **30 s**, range 5-600). A handler waits at most
@@ -159,14 +179,19 @@ ingest Frame --(await send)--> recorder (unchanged)
   with `Retry-After: 5` (`source_unavailable`). **The main hub follows the same rule** when its camera has no source (the
   recorder's source is down): `503` + `Retry-After: 5` after 8 s. The wait holds a live permit (bounded by 8 s).
 - **Codec.** H.264 only (ADR 0002). HEVC is out of scope: `422 codec_unsupported`.
-- **Join and lag.** A new subscriber gets the init segment, then the window from the **current GOP's keyframe** as one
-  burst, then live fragments. A subscriber is **`lagged`** when (a) its cursor falls off the window, or (b) **after the join
-  burst has completed** (its cursor has reached the head seq that existed at join) the media time between its cursor and
-  the head exceeds **`max(3 s, duration of the current GOP)`**. The join burst itself is **excluded** from (b) and has its own bound:
-  it must drain within `live.join_burst_secs` (default **10 s**, range 2-30) or the stream ends `lagged`. So the 3.5 s GOP
-  join cannot cause a false lag, and a **stale** reader (still inside the window, never falling off, only slower than the
-  stream) is ended in bounded time: a reader taking 90 % of the media rate trails by 0.1 s per second and is ended after
-  about `10 x max(3 s, GOP)` of stream time (35 s for a 3.5 s GOP).
+- **Join and lag.** A new subscriber gets the init segment, then the window from the **current GOP's keyframe** (for a
+  keyframes subscriber, the latest key view), read **entry by entry through its cursor** (the burst is not a pre-built
+  buffer), then live fragments. A subscriber is **`lagged`** when (a) its cursor falls off its deque, or (b) **after the join
+  burst has completed** (its cursor has reached the head seq that existed at join) the **media time still to deliver**,
+  `head.tfdt - (cursor.tfdt + cursor.duration)`, i.e. measured to the end of the fragment in flight, exceeds
+  **`max(3 s, duration of the current GOP)` continuously for `live.lag_persist_secs`** (default **3 s** of monotonic time,
+  range 1-10). The persistence rule means a camera pause that steps the media clock forward at once (a 5 s RTP step) does
+  not mark every viewer lagged: the trail collapses as the cursor catches the new head before the interval elapses. The
+  join burst is **excluded** from (b) and has its own bound: it must drain within `live.join_burst_secs` (default **10 s**,
+  range 2-30) or the stream ends `lagged`. So the 3.5 s GOP join cannot cause a false lag, and a **stale** reader (inside
+  the window, only slower than the stream) is ended in bounded time: a reader taking 90 % of the media rate loses 0.1 s per
+  second, so its trail reaches `max(3 s, GOP)` after `10 x max(3 s, GOP)` of wall time (35 s for a 3.5 s GOP) and it is
+  ended `lagged` `live.lag_persist_secs` later (38 s).
 - **All time bounds use the monotonic clock** (`Instant`/`tokio::time`), never the wall clock, so a stepped host clock cannot
   stall or mass-expire streams.
 
@@ -187,7 +212,7 @@ ingest Frame --(await send)--> recorder (unchanged)
 
 ### 3. Keyframes-only mode (cheap idle tiles)
 
-`mode=keyframes` sends the init segment and only the keyframes. It has **its own fragments**: when a keyframe arrives the
+`mode=keyframes` sends the init segment and only the keyframes. It has **its own fragments** (the `keys` deque of section 1): when a keyframe arrives and a keyframes subscriber exists, the
 hub also builds a keyframe-view fragment (a second `Bytes`, counted in the hard window cap `W`), with its own `mfhd` sequence
 (1, 2, 3, ... per epoch, independent of the all-frames sequence) and its own `tfdt` (the keyframe's). The sample duration
 is the **actual interval to the previous keyframe** measured by the hub (initially 2 s), clamped to 0.5-5 s, so a
@@ -228,21 +253,38 @@ the camera has no sub stream configured** (the response says which in `Wardenlen
     that much in flight), plus `max_send_buf_size` **400 KiB** (hyper 1.12 server default, stated), plus the one-slot pump
     channel, plus the **write-stall bound** (#344, and the pump's own `live.write_timeout_secs`, default **5 s**, range
     1-30, on every send). The memory term is in section 7.
-  - `max_concurrent_streams` **16** (8 tiles, a clip, ordinary requests), `max_frame_size` **32 KiB**,
+  - `max_concurrent_streams` **16** (8 tiles, a clip, ordinary requests; the per-principal live cap of 16 counts streams
+    across all of a principal's connections, and tiles beyond the 15th on one connection queue in the browser), `max_frame_size` **32 KiB**,
     `max_header_list_size` **16 KiB**, `max_pending_accept_reset_streams` **20**, `keep_alive_interval` **20 s** with
     `keep_alive_timeout` **10 s**.
   - *Pre-authentication bound (an ADR 0004 section 9 amendment).* Before authentication a peer can open
     `max_concurrent_streams` streams on each connection, each with up to 16 KiB of headers: at most **256 connections x 16
-    streams x 16 KiB = 64 MiB** of pre-auth header memory, plus the connection state. Requests wait for a `ConcurrencyLimit`
+    streams x 16 KiB** of headers plus the **256 KiB connection receive window** (request bodies) per connection, that is
+    **256 x (16 x 16 KiB + 256 KiB) = 128 MiB** of pre-auth memory, plus the connection state. Requests wait for a `ConcurrencyLimit`
     slot (64 in flight, ADR 0004 section 9) **before** auth runs, so the wait is bounded: **a request that has waited 10 s
     for a slot is answered `503` with `Retry-After: 5`** and its stream freed (`api.slot_wait_secs`, default 10, range 1-60).
+- **First-`HEADERS` deadline:** this ADR requires **10 s** of #344 (a connection that has not sent its first `HEADERS` in 10 s is closed).
 - **A live stream is counted against the live caps, not against connection permits**: one h2 connection holds one of the
   256 permits however many streams it carries.
-- **One owner of the HTTP live permit: the pump task.** The handler returns the response once the head is built and
-  moves the live permit, the subscription and the body's `Sender` into **one pump task**. The pump `select!`s on
-  `Sender::closed()` (the body was dropped: `RST_STREAM`, connection loss, client abort) against the next hub item and the
-  write timeout, so a reset frees the permit **within 1 s even while the camera is stalled** and the pump would otherwise be
-  waiting on the hub. The body holds no permit; there is no second owner to race.
+- **One owner of the HTTP live permit: the pump task; every server deadline aborts the connection (cross-ADR ruling R9).**
+  The handler returns the response once the head is built and moves the live permit, the subscription and the body's
+  `Sender` into **one pump task**. The pump `select!`s on `Sender::closed()` (the body was dropped by the peer or the
+  connection), the next hub item, the write timeout and the idle-media bound.
+  - *Why the pump cannot cut an h2 stream itself.* hyper 1.12 **stops polling a response body while a chunk waits for h2
+    stream capacity**, so neither a body error, nor dropping the `Sender`, nor an application `RST_STREAM` can end a stalled
+    stream, and the chunk (and every fragment it pins) stays in memory until the connection goes away.
+  - *Rule (R9).* On a **write timeout** (`live.write_timeout_secs`), on a **lag end that the peer does not take** within that
+    timeout, and on any other server-side deadline (the same applies to **clip and download** responses over h2), the pump
+    calls **#344's per-connection abort handle** (a request extension): `GOAWAY`, then a hard close **1 s** later; on h1
+    (loopback) the same handle closes the connection. The pump then awaits `Sender::closed()` for at most 1 s and
+    **releases its permit after that**, so the permit and the pinned memory are freed within `write_timeout + 1 s` even
+    while the camera is stalled. Nobody relies on an app-initiated `RST_STREAM`. #344 owns the handle and its test (a
+    zero-window stream that acks pings has its connection closed within deadline + 1 s and its memory freed).
+  - *Cost, stated.* Aborting the connection ends **every** stream on it (the other tiles, other fetches); the client
+    reconnects with the section 1 backoff. A reader that stalls only a clean end (lag) costs the same.
+  - **Idle media.** As for the WebSocket, a live stream that has carried **no media for 60 s** (`live.idle_media_secs`,
+    default 60, range 20-300) ends with a clean EOF.
+  - The body holds no permit; there is no second owner to race.
 - Response `200`, `Content-Type: video/mp4; codecs="..."`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
   `Wardenlens-Live-Stream`, `Wardenlens-Live-Mode`; no `Content-Length`. Body: init segment, then fragments. The reader
   parses `size`+`type` of each box and reassembles (HTTP chunks and h2 DATA frames do not align with fragments); the
@@ -251,7 +293,7 @@ the camera has no sub stream configured** (the response says which in `Wardenlen
 - Every end reason ends the body with a clean EOF (`restarted`, `lagged`, `source_lost`, `auth`, `shutdown`); HTTP cannot
   say why. The client reconnects (section 1 backoff rule) and learns the cause from the **REST camera state**
   (`GET /api/v1/cameras/{id}`), not from the event socket: ADR 0007 only reserves health and storage message names, and
-  this ADR depends on none of them. A write the peer does not take within the write timeout is cut as a truncated body.
+  this ADR depends on none of them. A write the peer does not take within the write timeout is handled by the R9 connection abort above.
 
 ### 5. WebSocket transport (internet): video only
 
@@ -296,7 +338,7 @@ self-observed shutdown (the task watches the stop token and ends its stream).
   ADR 0004 section 9 is **freed at the upgrade**, not when the socket ends (the round-1 text, and ADR 0010's repeat of it,
   were wrong). Therefore the **WebSocket permits (live-stream permit and connection permit) are moved into the
   `on_upgrade` task** and held until it ends; a test (section 11) opens `cap + 1` sockets and asserts the last is refused
-  and that closing one frees exactly one slot. The HTTP live path holds its live permit in the response body.
+  and that closing one frees exactly one slot.
 
 ### 6. Authentication, CSRF and credential lifetime (all media routes)
 
@@ -325,13 +367,17 @@ request:
 3. **When `Sec-Fetch-Site` is present** (any cookie-authenticated request) it must be `same-origin` or `none`; `same-site`
    and `cross-site` are `403` (a page on another port of the same host is same-site, so same-site is refused). The claim
    that browsers send it on every upgrade is **not** relied on: rules 1 and 2 stand alone.
-4. **Order of checks: auth, then origin/CSRF header, then the per-principal cap, then the global cap.** A refused request
+4. **Order of checks: auth, then the transport class (`403 transport_not_allowed`, section 8), then origin/CSRF header, then the per-principal cap, then the global cap.** A refused request
    never holds a permit (the caps are taken last, after every cheap refusal).
 
-**Credential lifetime.** A long-lived response re-validates its credential every **30 s** through the verifier; the check
-is **read-only** (it never touches a sliding expiry or `last_used`); failure ends the stream (`4401` on a WebSocket, a clean
-EOF on HTTP). This applies to live streams, WebSockets, **clip responses and recording downloads** (so a revoked token
-stops a long download within 30 s too; `recordings::download_segment` gains the same recheck in the same task).
+**Credential lifetime (the re-validation follows ADR 0007 r4/r5 exactly, for live streams, WebSockets, clip responses and
+recording downloads).** Every **30 s** a long-lived response re-validates its credential through the verifier, **in its own
+task** (never on the pump, so a slow verifier cannot stall media), with a **5 s timeout** per call. The check is
+**read-only** (no sliding expiry, no `last_used` touch). Only a **definite revoke or expiry** ends the stream (`4401` on a
+WebSocket, a clean EOF on HTTP live, an R9 connection abort or truncated body for a clip or download in flight); a verifier
+**error or timeout** is not a revoke: it is counted, and **three consecutive failures** end the stream with `1011` (WebSocket) or
+an abort (HTTP). A token revoked with `wardenlens token revoke` therefore stops a stream within 30 s, and a download too
+(`recordings::download_segment` gains the same task).
 
 ### 7. Caps, memory and slow clients (relative to ADR 0004's 256 permits)
 
@@ -356,26 +402,30 @@ and the largest legal event bound (64): 32 + 64 + 4 + 8 = 108. (h2 streams do no
 the same sum so the rule stays simple and conservative.) A per-principal value above its total, or a window, tee or other
 value outside the ranges in this ADR, is refused at config load with an error naming the key.
 
-**Memory bound** (no site counts). Let `H` be the number of hubs (at most two per camera), `S` the live streams at the cap
+**Memory bound** (no site counts; a stalled stream's pins are freed within `write_timeout + 1 s` by the R9 abort). Let `H` be the number of hubs (at most two per camera), `S` the live streams at the cap
 (`live.max_streams`), and name every term:
 
 - `W` = `live.window_bytes`, the **hard** window cap (default 24 MiB): every retained entry, the current GOP and the
   keyframe-view fragments included (section 1).
-- `T` = `live.tee_bytes` (default 16 MiB): the forwarder channel, the forwarder's frame in hand **and the held-back frame**,
-  each charged `len + 256` B and held until its fragment is in the window (section 1).
+- `T` = `live.tee_bytes` (default 24 MiB, minimum 17 MiB): the forwarder channel, the forwarder's clone in hand **and the
+  held-back frame**, each charged `len + 256` B and held until its fragment is in the window (section 1).
 - `P` = the **pin term per subscriber**: the bytes a subscriber can keep alive **even after the window evicted them**,
-  because a fragment is a shared `Bytes` and outlives its entry while any clone exists:
-  - **h2:** the pump's fragment in hand (`MAX_SAMPLE_LEN`) + the one-slot channel (`MAX_SAMPLE_LEN`) + one whole chunk
-    inside h2 (`MAX_SAMPLE_LEN`) + `max_send_buf_size` (400 KiB): `P_h2` = 3 x `MAX_SAMPLE_LEN` + 400 KiB, about
-    24.4 MiB.
+  because a fragment is a shared `Bytes` and outlives its entry while any clone exists. Slots, by transport:
+  - **h2:** five slots of at most `MAX_SAMPLE_LEN` each: (1) the pump's fragment in hand, (2) the one-slot channel, (3) the
+    body frame hyper holds while it waits for capacity (**not polled**, R9), (4) the chunk h2 has accepted into the stream's
+    send buffer (whole chunks may exceed `max_send_buf_size` by one chunk), (5) the previous chunk still being flushed:
+    `P_h2` = 5 x `MAX_SAMPLE_LEN` = 40 MiB (the 400 KiB `max_send_buf_size` is inside slot 4's slack). The counting-allocator
+    test reports the slot count it observes; the ADR value is an upper bound.
+  - **h1 (loopback tools, and an h1 client on the TLS listener):** it queues the same way: pump in hand, channel slot, the
+    body frame hyper is writing, the chunk in hyper's write queue: `P_h1` = 4 x `MAX_SAMPLE_LEN` = 32 MiB.
   - **ws:** the pump's fragment in hand (`MAX_SAMPLE_LEN`) + the library's write buffer, a **copy**,
-    `max_write_buffer_size` = `B_ws` = `MAX_SAMPLE_LEN` + 4 KiB: `P_ws` = 2 x `MAX_SAMPLE_LEN` + 4 KiB, about 16 MiB
-    (the two are set to agree in section 5).
-  - `P` = the larger of the two for the transports in use.
+    `max_write_buffer_size` = `B_ws` = `MAX_SAMPLE_LEN` + 4 KiB: `P_ws` = 2 x `MAX_SAMPLE_LEN` + 4 KiB, about 16 MiB (the two
+    are set to agree in section 5).
+  - `P` = the largest of the transports in use (`P_h2` when h2 is on).
 
 `M <= H x (W + T) + S x P`
 
-With `MAX_SAMPLE_LEN` = 8 MiB: `H x 40 MiB + S x 24.4 MiB`, for `S` = 32 about 780 MiB of subscriber pins on top of
+With `MAX_SAMPLE_LEN` = 8 MiB: `H x 48 MiB + S x 40 MiB`, for `S` = 32 about **1.25 GiB** of subscriber pins on top of
 the hubs. This is a **worst case in which every viewer is stalled holding a maximum-size frame**; a normal frame is tens of
 KiB and the steady state of a hub is about *bitrate x (3 s + one GOP)* (section 1), far below `W`. The
 counting-allocator test (section 11) asserts the bound with these named terms, and a test stalls every subscriber
@@ -385,7 +435,8 @@ and checks the pin term. (A site that wants a lower worst case lowers `live.max_
 (after its join burst) trails the head by more than `max(3 s, current GOP)` of media time, or does not drain its join
 burst within `live.join_burst_secs` (section 1); a stale reader is therefore ended in bounded time, not only when it falls
 off the window. The transport write has a **write timeout** (`live.write_timeout_secs`, default 5 s): a fragment the peer
-does not accept in that time drops the connection (a WebSocket **without a close frame**, a truncated HTTP body); #344's
+does not accept in that time ends the connection (a WebSocket is dropped **without a close frame**; on HTTP the pump
+aborts the whole connection through #344's handle, **R9**, because an h2 stream cannot be cut from the app); #344's
 10 s write stall bounds the same at the connection level. **All of these timers use the monotonic clock.**
 
 ### 8. Local or remote: who may use which transport
@@ -396,9 +447,12 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
 - **Peer address.** `ClientClass::Local` when the address is in `live.local_networks`, default **loopback, RFC 1918
   (`10/8`, `172.16/12`, `192.168/16`), IPv6 unique-local `fc00::/7` and link-local (`169.254/16`, `fe80::/10`)**, with
   CGNAT `100.64.0.0/10` not local and a **global IPv6 address `Remote` unless an operator adds its prefix**. **Tailnet
-  peers** (Tailscale ranges `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, the recommended remote path of epic #371, allowed in
-  every operating mode) are classed as decided by **ADR 0015 (#371); the default is `Remote`**, so the CGNAT rule above is
-  that default. A request proxied by the local `tailscaled` (`tailscale serve`) **arrives from loopback** and is classed
+  peers** (the Tailscale IPv4 CGNAT range `100.64.0.0/10` and the Tailscale IPv6 ULA prefix **named in ADR 0015 (#371) and
+  Tailscale's documentation, not repeated here**; the recommended remote path of epic #371, allowed in every operating mode)
+  are classed as decided by **ADR 0015; the default is `Remote`**. **The tailnet prefixes are checked first, before
+  `live.local_networks`**, because the Tailscale IPv6 prefix lies **inside** the unique-local range `fc00::/7` that the local
+  list contains, and would otherwise be classed `Local`. A request proxied by the local `tailscaled` (`tailscale serve`)
+  **arrives from loopback** and is classed
   through `api.trusted_proxies` as ADR 0015 specifies, which the forwarding rules below then apply to. An IPv4-mapped
   IPv6 address is classed by its IPv4 form. The classifier is the pure core function of ADR 0004 section 9, configured by
   the list.
@@ -488,7 +542,7 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   segments, the first fragment starting at or after it; if **both `from` and `to` fall in the same gap**, there is nothing to cut and the answer is `404`. A clip must start on a sync sample: if that fragment's first
   sample is not a sync sample (an early-flushed fragment, ADR 0005 section 2), the start moves forward to the first
   later fragment, in this or a later segment, whose first sample is sync; if none exists in the range the request fails
-  (`ClipError::NoSyncStart`, `422`), never an undecodable clip. **End:** the fragment containing `to`, or for a `to` in a gap
+  (`ClipError::NoSyncStart`, `422`), never an undecodable clip. A `to` in the future is **clamped to now**. **End:** the fragment containing `to`, or for a `to` in a gap
   the **last fragment ending at or before `to`**. So a clip can begin up to one GOP (3.5 s per ADR 0002) before `from` and
   end up to one GOP after `to`, unless the start moved forward; the headers state what was cut.
 - **Pure cutter in core, not in `wardenlens-mp4`.** The `api` crate depends on core ports only (ADR 0004 section 8); making
@@ -508,11 +562,13 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   `core::mp4box::MAX_PAYLOAD_LEN`), with `mvhd.duration` (32-bit) and `mehd.fragment_duration` (64-bit) overwritten by a
   pure `core::clip::patch_init_duration(&mut [u8], ticks)` that locates both fields with the box walk. (The mp4 crate's
   `InitSegment::duration_patch` only works on an init it built itself, so it is not reused; a total over `u32::MAX` ticks
-  is `ClipError::DurationTooLarge`.)
+  is `ClipError::DurationTooLarge`. The `mvhd` timescale must equal the 90 000 of the `mdhd`; the patch writes ticks in the `mvhd`
+  timescale, so any other value is `ClipError::BadTimescale`.)
 - **Fragment table.** `core::mp4box::summarize` returns only a duration and a frame count, so the table needs a new walk
   in `core::mp4box` (`fragment_table`): per `moof` its offset, `moof` length, `mdat` length, `tfdt`, summed `trun`
   durations and whether the first sample's flags mark a sync sample, with the same bounds as the adoption parser (ADR 0005
-  section 9, `MAX_FRAGMENTS`). It skips `mdat` by offset, so a 60 s segment costs about 30 small reads.
+  section 9, `MAX_FRAGMENTS`) and **it stops at the first fragment that starts after `to`**, so a long segment is not walked past the
+  clip. It skips `mdat` by offset, so a 60 s segment costs about 30 small reads.
 - **Race safety.** Planning and copying use **the same open handle** per segment (opened through the `SegmentFiles` port,
   which survives a tier move, ADR 0005 section 8). At most **32** segments are opened for one clip; a range with more is **truncated** at the 32nd segment with `Wardenlens-Clip-Truncated: max_segments` (never an error).
   The executor re-verifies in the **bytes it read**: the `moof` fourcc and length, the `mdat` header and length, and the
@@ -521,17 +577,19 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
 - **Refusals (`ClipError`, one variant per cause, ERR-6).** A segment whose `avcC` or timescale differs from the first
   included segment's **ends the clip there** (`Wardenlens-Clip-Truncated: codec_change`; the clip never splices two codec
   configurations); `NoSyncStart`, a `tfdt` that goes backwards, a segment `core::mp4box` cannot walk, more than
-  `MAX_FRAGMENTS`, `DurationTooLarge`, `Changed` (re-verification failed) are errors.
+  `MAX_FRAGMENTS`, `TooManyFragments` (a clip may include at most `clip.max_fragments`, default **20000**, range 1000-100000, about 300 s at 60 one-frame GOPs per second: `422`), `BadTimescale`, `DurationTooLarge`, `Changed` (re-verification failed) are errors.
 - **Recap.** `GET /api/v1/cameras/{id}/recap` = a clip of the camera's **latest closed event** from **2 s before the
   event's start** to the event's end, capped at `recap.max_secs` (default **30**, range 5-120; the cap cuts the end);
   `404 no_recent_event` if the latest closed event ended more than `recap.window_secs` (default **600**, range 60-3600) ago. The 2x speed
-  is a client `playbackRate`. **The open segment is not indexed** (ADR 0005 section 2: a row is inserted only after the
+  is a client `playbackRate`. A recap whose 2 s pre-roll falls in an **earlier segment with a different codec configuration**
+  starts at the **event's own segment** (no pre-roll); `Wardenlens-Clip-Start-Ms` states the real start. **The open segment is not indexed** (ADR 0005 section 2: a row is inserted only after the
   file is closed), so a range that extends into it is served **up to the end of the last indexed segment** with
   `Wardenlens-Clip-Truncated: open_segment`, and the recap answers **`425 Too Early` with `Retry-After: 5`** when no indexed
-  data covers the event's start yet. **Both only apply when the event (or the requested end) lies within the 120 s segment
-  hard maximum of now**, which is the longest the open segment can hide; for an older range with no indexed data the answer is
+  data covers the event's start yet. **Both only apply when the event (or the requested end) lies within the open-segment bound of now**: the open segment can
+  hide data for at most the **arrival bound of ADR 0005 section 2 rule 3a (twice the configured hard maximum: 240 s with the
+  defaults)**, which is what a stream whose media clock barely advances (a 1-tick RTP cadence) is cut by, not the media length; for an older range with no indexed data the answer is
   `404`, and the `open_segment` header is not set (the data is not in an open segment, it is missing). **Known limitation of v1:** a just-closed event is unavailable, or truncated, for up
-  to the hard segment maximum (120 s with the defaults). Proposed follow-up (below): read the completed fragments of the
+  to that bound (240 s with the defaults). Proposed follow-up (below): read the completed fragments of the
   open `.part` file. The route depends on an event store no ADR defines yet (ADR 0007's event model); this ADR fixes only
   how a recap maps onto the planner, and the clip route does not wait for it. The client fetches a recap once per event
   and loops it from a `Blob` (a 30 s clip of the highest-bitrate stream is about 32 MB).
@@ -549,14 +607,14 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
 - **Transport matrix**: `{http h2, http loopback, ws} x {all, keyframes}` asserting the same init + fragment bytes from one
   hub; keyframes mode has its own `mfhd` sequence and a varying GOP follows the measured interval.
 - **Hub**: (a) a **3.5 s GOP join test**: a subscriber joining at the end of a 3.5 s GOP receives the whole burst and is
-  not marked lagged; (b) **a reader at 90 % of the media rate ends `lagged` within `10 x max(3 s, GOP)` of stream time** (35 s for a 3.5 s GOP), a reader that stops ends `lagged`, and a join burst that does not drain within 10 s ends `lagged`; memory never exceeds the section 7 formula `M <= H x (W + T) + S x P` (measured with a counting allocator, with every subscriber stalled holding a maximum frame to check `P`); (c) **retained bytes <= W after every push**: a stream with a **1-tick RTP cadence**, **all-intra frames at link rate**, and a 1 s-GOP 100 Mbit/s stream; the entry and age bounds; a current GOP over `W` ends the epoch (`restarted`) and three `restarted` within 60 s switches the player to keyframes mode; the tee charges `len + 256`; the held-back frame keeps its permit until it is in the window; (d) **RTP loss**
+  not marked lagged; (b) **a reader at 90 % of the media rate ends `lagged` after `10 x max(3 s, GOP) + live.lag_persist_secs` of wall time** (38 s for a 3.5 s GOP); a **5 s RTP step** (camera pause) lags nobody; the burst is read entry by entry, a reader that stops ends `lagged`, and a join burst that does not drain within 10 s ends `lagged`; memory never exceeds the section 7 formula `M <= H x (W + T) + S x P` (measured with a counting allocator, with every subscriber stalled holding a maximum frame to check `P`); (c) **retained bytes <= W after every push**: a stream with a **1-tick RTP cadence**, **all-intra frames at link rate**, and a 1 s-GOP 100 Mbit/s stream; the entry and age bounds; a current GOP over `W` ends only the all-frames cursors (`restarted`), **a keyframes subscriber stays connected across three oversize GOPs** with its own `mfhd`/`tfdt`, and three `restarted` within 60 s switches the player to keyframes mode; `W` and `tee_bytes` below their minima, and age <= `window_min_ms` + 3.5 s, are refused at config load; a frame dropped by the tee that carries `params` ends the epoch; two maximum frames can be charged together; a B-slice hub answers `422 b_frames_unsupported`; the tee charges `len + 256`; the held-back frame keeps its permit until it is in the window; (d) **RTP loss**
   with unchanged parameters keeps every subscriber connected, drops to the next keyframe and the next fragment is a
   keyframe, the last pre-loss frame spans the gap (no `tfdt` jump) and the live clock is not reset; an SPS change, a 10 s stall, a B slice (sticky) end the epoch; the client backoff resets only after 10 s of
   media; (e) recording keeps writing and its frames are byte-identical with 300 stuck live subscribers and with the tee
   budget exhausted; the forwarder awaits the recorder send.
 - **Caps**: at each limit and limit+1 for every class in section 7, per principal (`429`) and global (`503`), including
   remote per-principal; **the WebSocket permit is held by the upgraded task**: the `cap + 1`th socket is refused and
-  closing one frees one slot; **an h2 `RST_STREAM` frees the live permit within 1 s even while the camera is stalled** (the pump selects on `Sender::closed()`); a main hub with no source answers `503` after 8 s; a refused request (bad CSRF header, bad origin) never
+  closing one frees one slot; **a zero-window h2 peer that still acks pings has its whole connection closed within `write_timeout + 1 s` (the R9 abort through #344's handle), the permit is released and the pinned memory is freed (counting allocator, five `MAX_SAMPLE_LEN` slots); the same for a clip and a download; a client that closes (`RST_STREAM`) frees the permit within 1 s while the camera is stalled; HTTP live ends after 60 s without media;** a main hub with no source answers `503` after 8 s; a refused request (bad CSRF header, bad origin) never
   holds a permit (cap fully used, refusals still `403`, not `429`/`503`); revoking a token frees its slots within one
   recheck; the invariant validation rejects a sum over 128 and an event bound outside 1 to 64.
 - **Cross-site (security)**: cookie + no `Origin` + no CSRF header on every cookie media route -> `403` with no permit
@@ -567,7 +625,7 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   past 4 KiB, and one 4 KiB + 1 frame) closes `1008`/`1009` without buffering more than 4 KiB; one send at a time (a
   second fragment is not written before the first flush); `init`/`end` messages and close codes match section 5; the
   video socket never shares a cap with ADR 0007's event socket; shutdown closes `1001`; a stalled client is dropped without a close frame; no pong within 10 s closes `1001`; 60 s without media closes `1001`; `crates/wardenlens-api/live-ws.schema.json` matches the Rust text-message types.
-- **Classing**: a table test of section 8 including a tailnet address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) classed `Remote` by default and a loopback request from `tailscale serve` classed through `api.trusted_proxies`, loopback peer + `X-Forwarded-For` -> `Remote`, untrusted peer + each
+- **Classing**: a table test of section 8 including a tailnet IPv4 address and a tailnet IPv6 address (inside `fc00::/7`, so the order matters) classed `Remote` by default (ADR 0015) and not `Local` through the ULA entry and a loopback request from `tailscale serve` classed through `api.trusted_proxies`, loopback peer + `X-Forwarded-For` -> `Remote`, untrusted peer + each
   forwarding header, multiple `X-Forwarded-For` lines joined in order, an all-trusted chain (leftmost), a malformed entry,
   `Forwarded` ignored for the address but `Remote`, IPv6 ULA and link-local `Local`, global IPv6 `Remote`, IPv4-mapped.
 - **Query** (P4): `stream=main&stream=sub`, `mode=%00`, a 257-byte query -> `400`; a camera without a sub stream: default
@@ -576,10 +634,10 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   no overlap; `from`/`to` in a gap and **both in the same gap (`404`)**; more than 32 segments (truncated, `max_segments`); an early-flushed non-sync first fragment (start moves forward, or `NoSyncStart`); every
   `mdat` is byte-identical to the source; a file replaced or truncated between plan and copy aborts (`Changed`/short read,
   never padded); the header duration equals the summed ticks (`patch_init_duration` on read bytes); a recap into the open
-  segment is truncated with the header and `425` when nothing is indexed **only if the event ended within 120 s**, else `404`; recheck ends a clip after revocation.
+  segment is truncated with the header and `425` when nothing is indexed **only if the event ended within the open-segment bound (240 s with the defaults)**, else `404`; the recheck runs in its own task with a 5 s timeout, ends a clip only on a definite revoke, and ends it after three consecutive verifier failures (ADR 0007 r4/r5); `to` in the future is clamped; a clip over `clip.max_fragments` is `422`; a non-90 000 `mvhd` timescale is `BadTimescale`.
 - **Browser test**: a headless-Chrome script (`scripts/tests/live-browser.test.sh`) serving synthetic video through the
   real hub over **TLS with h2** (self-signed test certificate, `--ignore-certificate-errors` for the test only) and over
-  `wss`, asserting playback starts, p95 hub-to-glass latency under 1000 ms, **a stalled tile is cut within the write stall plus (Chrome's advertised stream window divided by the bitrate)**, an idle h2 connection gets `GOAWAY` at 30 s and a slow-`HEADERS` connection is closed (#344), a loss gap is skipped and an epoch change
+  `wss`, asserting playback starts, p95 hub-to-glass latency under 1000 ms, **a stalled tile's connection is aborted within `live.write_timeout_secs` + 1 s plus (Chrome's advertised stream window divided by the bitrate), and its other tiles reconnect (R9)**, an idle h2 connection gets `GOAWAY` at 30 s and a slow-`HEADERS` connection is closed (#344), a loss gap is skipped and an epoch change
   recovers. It looks for `$WARDENLENS_CHROME`, then `google-chrome`, then `chromium`; with none found it prints `SKIP: no
   headless browser (set WARDENLENS_REQUIRE_BROWSER=1 to fail)` and exits 0, and it **fails** when
   `WARDENLENS_REQUIRE_BROWSER=1` or `CI=true`; the gate prints the skip in its summary.
@@ -626,8 +684,8 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
    a proxy that strips the headers makes every client look local, so the remote pool does not apply (the total cap does).
    A `tailscale serve` request arrives from loopback and is classed through `api.trusted_proxies` per ADR 0015 (#371).
 6. **The event store is not designed here** (ADR 0007's model): the recap route waits for it.
-7. **Memory** is bounded by the section 7 formula `M <= H x (W + T) + S x P`, not small: `W` + `T` = 40 MiB per hub by default plus
-   up to about 24 MiB pinned per stalled live stream (worst case, every viewer holding a maximum-size frame). A high-bitrate
+7. **Memory** is bounded by the section 7 formula `M <= H x (W + T) + S x P`, not small: `W` + `T` = 48 MiB per hub by default plus
+   up to 40 MiB pinned per stalled live stream (`P_h2`, worst case, every viewer holding a maximum-size frame, freed within `write_timeout + 1 s` by the R9 abort). A high-bitrate
    long-GOP camera can need a larger `live.window_bytes`; capabilities report it and the player falls back to keyframes mode.
 8. **A clip is up to one GOP longer on each side** (or starts later after a non-sync fragment); read the headers.
 9. **The 30 s credential recheck** is a window in which a revoked token can still stream or download.
@@ -902,4 +960,24 @@ Post-round-3 amendment (cross-ADR rulings updated 2026-11-29):
 | R4/R5: the video socket schema lives at `crates/wardenlens-api/live-ws.schema.json`, not under `docs/` | section 5, Downstream tasks, section 11 |
 | R8: the player is Rust/web-sys inside the `wardenlens-ui` wasm; the e2e page is a throwaway that never ships | Dependencies row, risk 2, Downstream tasks, Owner actions 7, Constraints |
 | R6: cookie `Secure` and HSTS keyed on the browser-facing origin scheme, owned by ADR 0009 | section 6 |
+
+Round 3 (PR #340, head f42afc6): security passed with minors, the reviewer and adversary blocked. Round 4 changes:
+
+| finding (source) | resolved in |
+|---|---|
+| hyper stops polling a body while it waits for h2 capacity, so a stalled stream outlives the pump and pins memory; also clips and downloads (reviewer, adversary majors; ruling R9) | section 4 (R9 connection abort through #344's handle, cost stated); section 7; section 11 |
+| `P_h2` is five slots, `P_h1` missing; totals (reviewer, adversary majors) | section 7 (named slots, `P_h1`, M restated, 1.25 GiB at S = 32) |
+| The keyframes fallback is defeated by the epoch end on a GOP overrun; `key_view` slot, own seq space and cursor; minimum W (reviewer, adversary majors) | section 1 (two deques, overrun ends only all-frames cursors, W >= 17 MiB); section 3; section 11 |
+| A parameter change is lost when the tee drops its frame (adversary major) | section 1 loss rule |
+| Tailnet IPv6 falls inside `fc00::/7` (adversary major, security minor) | section 8 (tailnet first, prefix by reference); section 11 |
+| The credential recheck must follow ADR 0007 r4/r5 (adversary major, reviewer minor) | section 6 |
+| Stale section 5 permit sentence (reviewer, adversary, security) | section 5 |
+| Pre-auth bound must include request bodies (security, reviewer, adversary) | section 4 (128 MiB) and ADR 0004 line |
+| Lag rule (b) after a camera pause; trail definition; 90 % reader text (security, reviewer, adversary) | section 1 join and lag (persistence, `head.tfdt - (cursor.tfdt + duration)`, 5 s RTP step test) |
+| Tee freeze: minimum T, held-back release, the clone's charge (adversary) | section 1 tee (T >= 17 MiB) |
+| HTTP live idle-media bound; first-HEADERS value; `max_concurrent_streams` vs the per-principal cap (adversary) | section 4 |
+| `transport_not_allowed` in the check order (adversary) | section 6 rule 4 |
+| Config coherence (age vs window_min and stall) (reviewer) | section 1 |
+| Clips: fragment cap and walk to `to`; `to` in the future; `mvhd` timescale; 425/404 keyed to the arrival bound; recap pre-roll across a codec change (security, reviewer, adversary) | section 10 |
+| B-slice sticky hub answers `422` with a fixed code (adversary) | section 1 |
 

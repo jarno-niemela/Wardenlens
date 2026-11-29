@@ -3,7 +3,7 @@
 - Status: proposed
 - Date: 2026-11-23
 - Ticket: #40 (epic #16)
-- Amended by ADR 0008 (#274): section 2 (HTTP/2 is negotiated on the TLS listener), section 8 (a `wardenlens-live` crate; the clip planner lives in core, so the api crate gains no new edge) and section 9 (an HTTP/2 listener's pre-authentication bound: 16 streams per connection, 64 MiB of headers across 256 connections, a 10 s wait for a concurrency slot; the accept loop uses `serve_connection_with_upgrades`; live streams and sockets get their own caps inside the 256 connection permits; streamed bodies gain live streams and clips as owners; cookie-authenticated media routes need the CSRF header or a strict `Origin`). The login and TLS model of section 9 is amended by the login ADR (epic #17), not here.
+- Amended by ADR 0008 (#274): section 2 (HTTP/2 is negotiated on the TLS listener), section 8 (a `wardenlens-live` crate; the clip planner lives in core, so the api crate gains no new edge) and section 9 (an HTTP/2 listener's pre-authentication bound: 16 streams per connection, 128 MiB of headers and request-body windows across 256 connections, a 10 s wait for a concurrency slot; the accept loop uses `serve_connection_with_upgrades`; live streams and sockets get their own caps inside the 256 connection permits; streamed bodies gain live streams and clips as owners; cookie-authenticated media routes need the CSRF header or a strict `Origin`). The login and TLS model of section 9 is amended by the login ADR (epic #17), not here.
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002).
 Examples use only `192.0.2.x` (TEST-NET-1) or `*.invalid`. Crate facts below were observed on 2026-11-23 with
