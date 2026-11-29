@@ -1,0 +1,492 @@
+# 0010. Leptos UI: build, API client and serving model
+
+- Status: proposed
+- Date: 2026-11-29
+- Ticket: #276 (epic #17)
+
+Cameras are referred to by inventory id only; examples use `192.0.2.x` or `*.invalid` and synthetic names (ARCH-7).
+Facts about crates were read from the crates.io API and `cargo info` on 2026-11-29; facts about the browser come from
+the headless-Chrome run in "Measurements". Anything not measured says so. This ADR points to other ADRs by section
+and does not restate them.
+
+## Context
+
+Epic #17 adds a web UI served by the same binary (plan decision D5: Leptos, Rust compiled to WebAssembly) and the
+requirement R1: **the UI uses only the versioned API**, with no UI-only code path. Several decisions are cross-cutting
+and every UI task (#283, #284, #285, #286, #287, #288, #289, #297 and the page tasks) depends on them: how the UI is
+rendered and built, whether it is a workspace member, how its pure code is tested on the host, where the built files
+live and how `serve` serves them, which security headers apply, how the UI talks to the API so R1 can be checked, and
+what Leptos adds to the supply chain.
+
+Constraints, all existing: `scripts/gate` must run without network and must not download tools (it runs
+`cargo ... --locked`, and `cargo deny` when installed); the workspace forbids `unsafe` and panics (ERR-1) and denies
+clippy `all`; the API is served by the hand-written HTTP/1 accept loop of ADR 0004 section 9 (`wiring/http.rs`);
+files are opened only through `wardenlens-fsutil` `RootDir` (ADR 0005 section 3); this host has only the
+`x86_64-unknown-linux-gnu` target, no `wasm-bindgen-cli` and Chrome 158 at `/usr/bin/google-chrome`.
+
+### Owner rulings for epic #17 (2026-11-28, binding, quoted)
+
+1. UI login amends ADR 0004 section 9: sessions, Argon2id, admin/viewer roles, CSRF, throttling, optional rustls TLS;
+   tokens keep working. (Decided in ADR 0009, #275. This ADR only fixes what the UI needs from it: section 9 below.)
+2. Vendor cloud accounts amend ADR 0002 section 4: any vendor cloud account the user opts into, with a generic
+   vendor-account model and credentials in the vault. (Decided in the vendor-account ADR. Effect here: the browser
+   never contacts a vendor cloud; the server does, so no cloud origin ever enters the CSP, `connect-src` stays
+   `'self'`.)
+3. Live video: fMP4 over WebSocket for internet clients, and HTTP streaming on the local network. (Decided in
+   ADR 0008. Effect here: the CSP admits both transports (section 5), and the accept loop must be able to upgrade
+   (section 8).)
+
+## Options
+
+### A. Rendering mode
+
+1. **CSR (client-side rendering) only** (chosen). The server ships static files and the API; the browser runs the
+   WebAssembly. Pro: the UI is a plain API client by construction (R1), no second rendering stack in the binary that
+   holds the vault and the recorder, no UI-only endpoints. Con: first paint waits for the wasm download and
+   instantiation (a few hundred ms on a LAN; not measured, see risks); no server-side HTML.
+2. SSR plus hydration with `cargo-leptos`. Rejected. Leptos server functions (`#[server]`) are RPC endpoints that
+   exist only for the UI: that is a UI-only code path, which R1 forbids and the OpenAPI contract test cannot see. SSR
+   also puts the Leptos server runtime and a second routing layer inside the process that records video, widens the
+   dependency tree of the binary, and needs the `ssr`/`hydrate` feature split in the build. The only gain is
+   first-paint time, which matters little for a LAN console used after login.
+
+### B. Build tool
+
+1. **`cargo build --target wasm32-unknown-unknown` plus a version-pinned `wasm-bindgen-cli`, driven by one script**
+   (chosen). Pro: no tool is ever downloaded by the build; every tool version is checked against `Cargo.lock`; the
+   script owns hashing and the manifest, which we need anyway. Con: two one-time installs (Owner actions).
+2. `trunk`. Rejected. It downloads `wasm-bindgen` and `wasm-opt` on first use unless they are pre-installed, which
+   breaks "the gate does not download tools", and it would still need our own post-processing for the hashed-name
+   manifest and for the CSP (no inline script; trunk's generated bootstrap is not verified here, because trunk is not
+   installed and installing is not allowed).
+3. `cargo-leptos`. Rejected with A.2 (its value is the SSR build) and it is one more downloaded tool.
+4. A `build.rs` in the server crate that runs the wasm build and embeds the result with `include_bytes!`. Rejected: it
+   would make every native `cargo build`, `clippy` and `test` of the server need the wasm target and `wasm-bindgen-cli`
+   (and a nested cargo that contends for the target-directory lock), rebuild the server for a CSS change, and make the
+   UI impossible to ship as its own image layer.
+5. `wasm-opt` (binaryen) in the pipeline. Not adopted: not installed, another downloaded tool, and the size is
+   unmeasured. The script has no `wasm-opt` step; if the size budget (section 3) is exceeded the first remedy is
+   `opt-level = "s"` in a package profile override.
+
+### C. Where the built files live and how `serve` serves them
+
+1. **A dist directory with content-hashed names and a manifest, read from `ui.assets_dir` once at start-up into memory
+   (size-capped) and served only from that in-memory set** (chosen). Pro: native build independent of the wasm build;
+   the image ships the bundle in its own layer; no filesystem access in the request path (no TOCTOU, no traversal
+   surface: SEC-4); a half-updated directory can never produce a half-new UI (restart to update). Con: UI changes need
+   a restart; the resident cost is the bundle size (capped at 32 MiB, section 4).
+2. Embedded in the binary (`include_bytes!`). Rejected with B.4.
+3. Served from the directory on demand per request. Rejected: reads in the request path, path-resolution attack
+   surface, and a UI update could be seen half-applied.
+
+### D. How the UI calls the API (R1 checkable)
+
+1. **A small hand-written typed client in the UI crate with a single operation table, and a native contract test
+   against the committed `docs/openapi.json`** (chosen, section 7).
+2. A client generated from the OpenAPI document (a generator crate or tool). Rejected: the document is OpenAPI 3.1
+   from utoipa and generator support for 3.1 is uneven; generated code is large (wasm size) and brings a new tool
+   or a new proc-macro tree; and the generated client would still need a hand-written layer for the CSRF header and
+   the 401 redirect (task #297).
+3. Sharing `wardenlens-core` or `wardenlens-api` types with the UI. Rejected: `api` depends on tokio and axum (not
+   wasm targets), and `core` pulls `secrecy` and the config parser; the UI crate depends on no workspace crate, so
+   the vault and secret types can never be linked into the wasm and the API is the only coupling (R1).
+
+### E. Workspace placement and host testing
+
+1. **`crates/wardenlens-ui` is a workspace member; its pure modules compile and test on the host; browser-only code
+   is behind `cfg(target_arch = "wasm32")`** (chosen). Pro: the existing gate steps (fmt, clippy, test, doc, deny)
+   cover it with no new machinery; one `Cargo.lock`. Con: the Leptos tree is in the host build and in `cargo deny`
+   (section 10).
+2. A separate workspace excluded from the root (like `third_party`). Rejected: its own lockfile, `cargo deny` and
+   gate wiring, and the host tests would not run in `cargo test --workspace`.
+3. `wasm-bindgen-test` in a browser. Rejected here: needs a webdriver and a second browser harness. Browser behaviour
+   is covered by the headless-Chrome e2e of ADR 0011 (#285).
+
+### F. Leptos version
+
+1. **Leptos 0.8.23** (chosen): newest stable, MIT, `rust-version` 1.88 (we have 1.100), published 2026-10-31.
+2. Leptos 0.9.0-rc1 (same day). Rejected: a release candidate; 0.8 to 0.9 is its own migration ticket when 0.9 is
+   stable.
+
+## Decision
+
+**Client-side rendered Leptos 0.8 built to WebAssembly by `scripts/ui-build` (cargo plus a `wasm-bindgen-cli` pinned to
+the lockfile), emitted as a flat dist directory of content-hashed files plus `manifest.json`, loaded once from
+`ui.assets_dir` into memory by `serve` and served publicly with a strict CSP and security headers on every response;
+the UI is a workspace crate that depends on no other workspace crate and talks to the API through one hand-written
+typed client checked against `docs/openapi.json`.**
+
+### 1. Crate `wardenlens-ui`
+
+- Location `crates/wardenlens-ui` (the `crates/*` glob makes it a member); `[lints] workspace = true`; depends on **no
+  workspace crate** (no `wardenlens-core`, no `wardenlens-api`).
+- Library plus a one-line binary. `src/lib.rs` holds the pure modules; `src/main.rs` is `fn main() {
+  wardenlens_ui::run() }`. `run()` mounts the app on `wasm32` and is a documented no-op on the host. The binary form
+  makes `wasm-bindgen` run `main` when the module is instantiated, so the crate needs **no `#[wasm_bindgen]`
+  attribute**, which expands to `unsafe` and would break the workspace `unsafe_code = "forbid"` (not verifiable on
+  this host; the first UI task proves it, section "Open risks" 3).
+- Pure, host-tested modules (native `cargo test`): `routes` (section table and path parsing), `layout` (the grid
+  computation of the plan's "Live grid"), `format` (durations, sizes, times), `api::{ops,types,client}` (section 7).
+  Browser-only modules (`web`: fetch transport, `ResizeObserver`, `MediaSource`, `WebSocket`) are
+  `#[cfg(target_arch = "wasm32")]`. Pure code obeys the workspace lints (`as_conversions`, `indexing_slicing`,
+  `arithmetic_side_effects` are `warn` and the gate uses `-D warnings`): layout math uses `f64::from`, `try_from` and
+  checked or saturating operations.
+- Dependencies (exact pins in the crate; `default-features = false` wherever the crate allows it):
+  `leptos 0.8.23` with the **`csr` feature only**; `leptos_router 0.8.17`; `wasm-bindgen =0.2.130` (exact, like
+  `rustix`; the CLI version in section 2 equals it); `wasm-bindgen-futures 0.4.80`; `js-sys 0.3.107`;
+  `web-sys 0.3.107` with only the feature list the code uses (reviewed in each PR, SEC-8); `serde` and `serde_json`
+  (already in the tree). Not enabled, ever: `ssr`, `hydrate`, `islands`, `nonce`, `rand`, `tracing`, `spin`, every
+  `server_fn` codec feature, and `#[server]` functions (A.2). `leptos_meta` is not used (we own `index.html`).
+  No HTTP client crate (`gloo-net`, `reqwest`): the transport is `web_sys` `fetch` behind a trait (section 7).
+- Versions above are the newest stable on 2026-11-29; if the resolver needs a different `wasm-bindgen` for Leptos the
+  PR for #283 changes the pin **and** the CLI version in Owner actions together.
+
+### 2. Build: `scripts/ui-build`
+
+A bash script (shellcheck clean, run by CI's shellcheck without `-x`), run from the repository root. Inputs: none. Output:
+`target/ui/dist/` (inside the ignored `/target`). It never touches the network: it runs with `CARGO_NET_OFFLINE=true`
+exported.
+
+Steps, in order; each failure prints one line starting `ui-build:` and exits with the code shown:
+
+| step | check or action | exit |
+|---|---|---|
+| 1 | `rustc --print target-libdir --target wasm32-unknown-unknown` must exist; else print `ui-build: the wasm32-unknown-unknown target is missing; run: rustup target add wasm32-unknown-unknown` | 3 |
+| 2 | `wasm-bindgen --version` must print `wasm-bindgen X` where `X` equals the `version` of the `[[package]] name = "wasm-bindgen"` entry in `Cargo.lock` (parsed with `awk`); a missing tool or a different version prints the exact `cargo install --locked wasm-bindgen-cli --version X` command | 2 |
+| 3 | `CARGO_TARGET_DIR=target/ui-wasm RUSTFLAGS="--remap-path-prefix=$PWD=/build --remap-path-prefix=$CARGO_HOME=/cargo" cargo build -p wardenlens-ui --target wasm32-unknown-unknown --release --locked` (a separate target directory so the RUSTFLAGS never invalidate the host build; the remap keeps local paths out of the wasm). If a dependency needs a `--cfg` for the wasm backend (for example `getrandom`) it is added to this one RUSTFLAGS line | 1 |
+| 4 | `wasm-bindgen --target web --no-typescript --out-dir <tmp> --out-name wardenlens_ui target/ui-wasm/wasm32-unknown-unknown/release/wardenlens_ui.wasm` (ES-module glue, no `eval`, no inline code) | 1 |
+| 5 | Name the files by content: `<stem>-<h>.<ext>` where `<h>` is the first 16 lowercase hex digits of the SHA-256 of the file. Order (acyclic): wasm, glue js, css, then `boot.js`, then `index.html`. `boot.js` is generated: `import init from "/assets/<glue name>"; await init({ module_or_path: "/assets/<wasm name>" });` and is hashed after the other two, because it contains their names; `index.html` is rendered from a committed template and contains the names of the css and `boot.js` | 1 |
+| 6 | Pre-compress `js`, `wasm`, `css`, `svg` and `html` files of at least 1024 bytes with `gzip -9 -n`, keeping the `.gz` only when it is smaller | 1 |
+| 7 | Write `manifest.json` (section 4), then check the caps of section 4 on the built tree; over a cap prints the file and its size | 4 |
+| 8 | Assemble in `target/ui/dist.tmp` and rename to `target/ui/dist` only when every step passed, so a partial directory is never mistaken for a bundle | 1 |
+
+`index.html` references assets by **absolute** path (`/assets/<name>`), because client routes are nested
+(`/live/<id>`) and the CSP sets `base-uri 'none'`, so `<base>` cannot be used. Pre-compression is done once at build
+time so `serve` needs no compression crate. The tool pin is the lockfile: the `wasm-bindgen` crate and the CLI must be
+the same version (a mismatch is a hard error in `wasm-bindgen` itself, and the script reports it earlier and
+clearer). Bit-for-bit reproducibility across machines is **not** claimed.
+
+The gate (#284) calls `scripts/ui-build`, then `cargo clippy -p wardenlens-ui --target wasm32-unknown-unknown
+--all-features --locked -- -D warnings`, with `CARGO_NET_OFFLINE=true`. **A missing target or tool fails the gate** with
+the messages above; there is no skip switch (a skip would let a broken UI merge, the failure mode ADR-level rules
+elsewhere reject: "fail, never silently skip"). The `wasm32-unknown-unknown` target is listed in `rust-toolchain.toml`
+(#283), **after** the Owner actions are done (see "Owner actions": the ordering is load-bearing).
+
+### 3. Bundle contents and size budget
+
+Files: `index.html`, `boot-<h>.js`, `wardenlens_ui-<h>.js`, `wardenlens_ui_bg-<h>.wasm`, `app-<h>.css`, and static
+icons or fonts, all in one flat directory. No inline script, no inline style, no `style=` attribute, no `on*=`
+attribute, no `javascript:` URL, no `<base>` in `index.html`: a native unit test over the generated `index.html`
+asserts each (#283). The wasm size has **not** been measured (no wasm target or Leptos in the lock on this host, see
+"Measurements"); #283 records the real raw and gzip sizes in its PR and sets the build's warning budget to 1.5 times the
+measured size. Until then only the hard caps of section 4 apply.
+
+### 4. Manifest and caps (the exact schema `UiAssets` and the loader share)
+
+`manifest.json`, UTF-8, at most **65,536 bytes**, strict parse (unknown field, wrong type or duplicate name = error):
+
+```json
+{
+  "schema": 1,
+  "index": "index.html",
+  "files": [
+    { "name": "index.html", "size": 612, "sha256": "<64 lowercase hex>" },
+    { "name": "app-0123456789abcdef.css", "size": 4096, "sha256": "<64 hex>",
+      "gzip": { "size": 900, "sha256": "<64 hex>" } }
+  ]
+}
+```
+
+- `schema` must be `1`. `index` must be the string `index.html` and name exactly one entry.
+- `name`: a flat file name, at most 96 bytes, matching `^[a-z0-9_]+-[0-9a-f]{16}\.(js|wasm|css|svg|png|ico|woff2)$`,
+  except the index entry whose name is exactly `index.html`. No `/`, no `.`-only segment, no upper case, no NUL.
+- For a hashed name the 16 hex digits must equal the first 16 digits of the entry's `sha256` (so `immutable`
+  caching is true by construction). Loading verifies `size` and `sha256` of every file read; a mismatch refuses the
+  whole bundle.
+- `gzip`, when present, describes the file `<name>.gz` in the same directory; present only for the compressible types
+  of build step 6. The loader requires the `.gz` file exactly when `gzip` is present.
+- **Caps (SEC-2), enforced by `UiAssets::new` (pure, api crate) and by the loader before reading:** manifest 64 KiB;
+  at most **64** entries; each file (raw or gzip) at most **8 MiB** (8,388,608 bytes); the sum of every loaded byte
+  (raw plus gzip) at most **32 MiB** (33,554,432 bytes). Over any cap: the bundle is refused (section 6), never
+  truncated.
+- Content types come from a fixed server-side table keyed by extension, never from the manifest: `html`
+  `text/html; charset=utf-8`; `js` `text/javascript; charset=utf-8`; `wasm` `application/wasm` (required by
+  `WebAssembly.instantiateStreaming`; the measured policy relies on it); `css` `text/css; charset=utf-8`; `svg`
+  `image/svg+xml`; `png` `image/png`; `ico` `image/vnd.microsoft.icon`; `woff2` `font/woff2`. An extension not in the
+  table is refused at load.
+
+### 5. Serving rules (task #288) and the loader (task #289)
+
+Routing, evaluated on the raw request path (never decoded), `GET` and `HEAD` only (other methods on these paths get
+`405` with `Allow: GET, HEAD`):
+
+| path | response |
+|---|---|
+| `/api/` prefix (exactly `/api/`, case sensitive) | the existing API, unchanged: bearer token required, unknown API path `401` without a token and `404` with one (ADR 0004 section 9) |
+| `/assets/<name>` where `<name>` is a manifest entry other than the index | `200`, the file; `Cache-Control: public, max-age=31536000, immutable` |
+| `/` and a **client route** | `200`, `index.html`; `Cache-Control: no-store` |
+| everything else (including `/assets/index.html`, `/index.html`, `..`, `%`-encoded forms, trailing-slash variants, NUL) | `404` |
+
+- **Client-route pass-list (SEC-10).** The path is `/<root>` or `/<root>/<a>` or `/<root>/<a>/<b>` where `<root>` is one
+  of `login`, `live`, `recent`, `archive`, `cameras`, `settings`, and each `<a>`, `<b>` matches
+  `^[A-Za-z0-9._~-]{1,64}$` and is not `.` or `..`. Anything containing `%`, `\`, a NUL, `//` or a trailing `/`
+  fails. The root list is a constant in the api crate; the UI's own section table must equal it (the e2e deep-link
+  reload test of #285 fails when they diverge; the two crates cannot share code, section 1).
+- The UI paths and assets are **public** (no token, no cookie): they contain no data. This narrows the statement in
+  ADR 0004 section 9 "Unauthenticated endpoints" (only health) and "unknown paths require a token": non-`/api/` paths
+  never require authentication and unknown ones are `404`. Back-reference added there.
+- **Content encoding.** If the entry has a `gzip` variant and the request's `Accept-Encoding` lists `gzip` with a
+  non-zero quality, serve the variant with `Content-Encoding: gzip`; every response of an entry that has a variant
+  carries `Vary: Accept-Encoding`. `Content-Length` is always set. No `Range`, no `ETag` (hashed names and a tiny
+  `index.html`). The `Accept-Encoding` parse is a pure function with a table test.
+- **Headers on every response** of the router, UI and API alike (200, 3xx, 4xx, 5xx, 408, 413, streamed bodies and the
+  `101` upgrade), applied by one outermost layer with *overriding* semantics so no handler can weaken them (the
+  existing layer order of `lib.rs` is otherwise unchanged; the layer is `tower-http` `SetResponseHeaderLayer`, which
+  needs only the `set-header` feature of the crate already in the tree, no new crate):
+
+  ```
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Cross-Origin-Opener-Policy: same-origin
+  ```
+
+  Why each CSP part (all checked in "Measurements" unless noted): `'wasm-unsafe-eval'` is required to compile
+  WebAssembly and does **not** permit `eval` or `new Function` (both stayed blocked); `connect-src 'self'` admits the
+  same-origin API and the same-origin WebSocket; `media-src 'self' blob:` admits `<video src=/api/...>` (LAN HTTP
+  streaming) and a `MediaSource` object URL (WebSocket fMP4); `img-src blob: data:` admits snapshot blobs; there is no
+  `unsafe-inline` for script or style.
+- **UI rules that the CSP imposes.** (a) Static styling lives in `app-<h>.css`. (b) Dynamic styling is done through the
+  CSSOM (`element.style.setProperty`, or CSS custom properties set on the root element), **never** with a `style=`
+  attribute or `setAttribute("style", ...)`: measured, the attribute form is blocked and ignored. (c) No
+  `eval`/`Function`/string timers. (d) The e2e harness (#285) fails any test during which the page fires a
+  `securitypolicyviolation` event. How Leptos 0.8 emits `style=` and `style:prop=` is **not** verified here (it is not in
+  the lock); rule (d) is the net.
+- **Loader (#289, in `serve`).** Reads `ui.assets_dir` (optional absolute path; section 6) through `RootDir`
+  (`openat2` with `RESOLVE_BENEATH`, no symlinks, regular files only, SEC-4), reads `manifest.json` (cap 64 KiB),
+  validates it as section 4, reads each file with its size capped before reading (SEC-2), verifies size and SHA-256
+  (the `sha2` crate is already a dependency of the api crate; the hashing happens inside `UiAssets::new`, so the cli needs
+  no new dependency), and hands `UiAssets` (immutable, `Bytes`-backed) to the router. Any failure logs **one** error
+  line (a fixed reason code and counts; no path, name or file content from the directory, SEC-6) and `serve` runs
+  **without a UI**: recording and the API never stop. A success logs one info line (entry count, total bytes).
+  The files are served by cloning `Bytes` (no copy per request).
+
+### 6. Configuration and deployment (task #287, #289)
+
+- New section `[ui]`, one key: `assets_dir`, optional absolute canonical path (the path rules of the other keys: no
+  `..`, no `//`, no trailing slash), **must not equal or lie inside either storage root, the database directory or the
+  secrets directory**. Unset means the UI is disabled (one info line at start-up); there is no built-in default path.
+- `docs/config.docker.toml` sets `assets_dir = "/usr/local/share/wardenlens/ui"` and the image carries the bundle
+  there as its own read-only layer (the runtime stage copies the dist directory from a UI build stage, next to
+  `/usr/local/bin/wardenlens`). The UI build stage installs the wasm target and the pinned `wasm-bindgen-cli`
+  (network is available during an image build; the gate is not an image build). The native stage keeps building only
+  `-p wardenlens-cli`, so the image's server build never compiles Leptos.
+- A development run points `ui.assets_dir` at `target/ui/dist`; updating the UI needs a restart of `serve`.
+- `service.environment` (#287) reaches the UI through the session response, not through the bundle, so one bundle
+  serves production and staging.
+
+### 7. API client and the R1 contract test
+
+- `src/api/ops.rs` holds the **single operation table**: `pub const OPS: &[Op]` with `Op { id, method, path }`
+  (path template exactly as in the OpenAPI document, e.g. `/api/v1/cameras/{id}`). A client method takes `&Op`; the
+  string `"/api/` appears **nowhere else** in the crate (a native test scans the crate's sources via `include_str!`
+  and fails on any other occurrence, which is also the R1 guard against a UI-only call).
+- `src/api/types.rs`: response types declared by one declarative macro that expands to the `serde` struct **and** a
+  `const FIELDS: &[Field { name, kind, required }]` from the same tokens, so the declared fields cannot drift from the
+  struct. Each type names the OpenAPI schema it mirrors. `Option<T>` fields are `required: false`.
+- `src/api/client.rs`: `trait Transport { async fn send(&self, req: Request) -> Result<Response, TransportError> }`
+  with a `fetch` implementation (wasm only, same-origin, `credentials: "same-origin"`, no `mode: cors`) and an in-test
+  fake. The client builds URLs from `Op` plus percent-encoded path parameters, caps a response body at 4 MiB (error,
+  not truncation), decodes JSON with `serde_json`, and maps `401` to one `Unauthenticated` result the app turns into
+  the login redirect (#297). The CSRF header (name and token source defined by ADR 0009) is attached in this one
+  place to every method except `GET` and `HEAD` and never to those (#297 tests the loop over methods).
+- **Contract test (native, in `wardenlens-ui`, task #283; the spec is read with `include_str!("../../../docs/openapi.json")`):**
+  1. every `Op` has its `method` on its `path` in `docs/openapi.json` (`paths`), and the document's `operationId`
+     or summary is not used;
+  2. every `Field` of every response type exists in the response schema of the `Op`s that return it, with a
+     compatible JSON kind (`string`, `integer`, `number`, `boolean`, `array`, `object`; nullable allowed only for
+     `Option`), and a non-`Option` field is in the schema's `required` list;
+  3. fabricated inputs fail: a test adds a made-up path to `OPS`, a made-up field and a wrong-kind field and asserts
+     the check reports each (TEST-8);
+  4. the source-scan test above.
+  A change of `docs/openapi.json` (blessed in `wardenlens-api`, #280) that removes or retypes something the UI uses
+  fails this test in the same `cargo test --workspace`, so R1 is enforced by the gate and not by review.
+- WebSocket and streaming endpoints use the same `Op` table (a `Ws` method kind); their message formats are owned by
+  ADR 0008 and #313, not by this ADR.
+
+### 8. Facts the live-video and auth ADRs must carry
+
+- **The accept loop cannot upgrade today.** `wiring/http.rs` calls `serve_connection`; hyper-util 0.1.21
+  (`auto::Builder`) has a separate `serve_connection_with_upgrades`, and an HTTP/1 WebSocket upgrade does not work
+  on the former. The WebSocket route (#313, #301/#302) must switch the loop to `serve_connection_with_upgrades`; its
+  `UpgradeableConnection` implements the `GracefulConnection` trait that `GracefulShutdown::watch` needs (read in the
+  vendored source, not run). An upgraded connection keeps its connection-semaphore permit for as long as it lives
+  (cap 256) and is released from the 64-in-flight and 30 s limits after the `101`, so ADR 0008 must cap WebSocket
+  sessions itself. axum's `ws` feature pulls `tokio-tungstenite`; that is a new dependency decision for ADR 0008.
+- **Cookie scope for the UI** is decided in ADR 0009; the UI assumes only: same origin, an `HttpOnly` session cookie
+  the script cannot read, a session bootstrap `GET /api/v1/session`, and no token or password in web storage (#297).
+- **`SameSite=Strict` and a WebSocket or `<video src>`** carry the cookie because they are same-origin requests.
+- **iPhone Safari** exposes `MediaSource` only as `ManagedMediaSource` on recent iOS versions (not verified here);
+  ADR 0008 must confirm the phone path before the WebSocket transport is declared supported on phones.
+
+### 9. What the UI needs from authentication (interface only)
+
+The UI never stores a credential. Login posts the form to the API and relies on the cookie; `401` anywhere returns to
+`/login` and remembers the requested route; the environment badge comes from the session response. Mutating requests
+carry the CSRF header. Everything else (hashing, throttling, roles, TLS, cookie flags) is ADR 0009's.
+
+### 10. Supply chain (SEC-8)
+
+All new crates are build dependencies of `wardenlens-ui` only; none enters the `wardenlens` binary or the image's
+server build (the Dockerfile builds `-p wardenlens-cli`). Observed 2026-11-29 (crates.io API):
+
+| crate | version | licence | published | owners (crates.io) |
+|---|---|---|---|---|
+| leptos (+ `leptos_macro`, `leptos_dom`, `leptos_server`, `tachys`, `reactive_graph`, `server_fn` ...) | 0.8.23 | MIT | 2026-10-31 | benwis, gbj |
+| leptos_router | 0.8.17 | MIT | 2026-10-05 | benwis, gbj |
+| wasm-bindgen, js-sys, web-sys, wasm-bindgen-futures | 0.2.130, 0.3.107, 0.3.107, 0.4.80 | MIT OR Apache-2.0 | 2026-10-30 | RReverser, daxpedda, guybedford |
+| wasm-bindgen-cli (a tool, not a dependency) | 0.2.130 | MIT OR Apache-2.0 | 2026-10-30 | same |
+
+The transitive tree was walked through the crates.io API (non-optional normal dependencies of `leptos` 0.8.23,
+latest stable of each crate, 2026-11-29): **147 crates, 79 of them not yet in `Cargo.lock`** (an approximation: the
+real resolution, features and target filtering can differ; #283 runs `cargo deny check` and records the real list).
+Licences of the 147: MIT OR Apache-2.0 (87, counting the `/` and reordered spellings), MIT (33), `Unicode-3.0` (13),
+`Zlib` (6), `Unlicense OR MIT` (4), `(MIT OR Apache-2.0) AND Unicode-3.0` (1), `Apache-2.0 OR BSL-1.0` (1), and **two
+that are outside the `deny.toml` allow list**:
+
+| crate | licence | pulled by (required, not optional) |
+|---|---|---|
+| `xxhash-rust` 0.8.21 | `BSL-1.0` (Boost Software Licence, permissive) | `server_fn` 0.8.13 (a required dependency of `leptos` 0.8.23) |
+| `base16` 0.2.1 | `CC0-1.0` (public-domain dedication) | `wasm_split_macros` 0.2.2, via `wasm_split_helpers` (required by `leptos`) |
+
+`cargo deny check` will therefore fail on these two until `deny.toml` is changed. **Decision (owner approval needed,
+Owner actions 4):** do not extend the global `allow` list; add two per-crate entries (`[[licenses.exceptions]]` with
+`name = "xxhash-rust", allow = ["BSL-1.0"]` and `name = "base16", allow = ["CC0-1.0"]`), so a future crate under
+either licence is still refused. The change is made in #283 with the owner's approval recorded. `multiple-versions`
+is `warn` (already warning for `getrandom`); more duplicates are expected and acceptable. The `wasm-bindgen-cli` binary
+is a developer tool: it is not in `Cargo.lock` and not covered by `cargo deny`, so it is installed with `--locked` at
+the exact pinned version and recorded in the CI workflow (#286).
+
+## Measurements
+
+All synthetic. Nothing touched the live NVR, docker, `/srv/wardenlens`, `/etc/wardenlens`, port 8080 or a camera; the
+scratch files were in a uniquely named directory under the session scratchpad and are deleted.
+
+**M1. What the CSP admits and blocks in Chrome 158.0.8127.36 (headless).** A Python 3 standard-library server on
+`127.0.0.1` with an OS-assigned port (33851 in the recorded run) served a page, a module script, a hand-assembled
+8-byte empty WebAssembly module (`\0asm` version 1) with `Content-Type: application/wasm`, a stylesheet and a raw
+RFC 6455 handshake on `/<policy>/ws`, each with the exact header set of section 5 (policy `a`), the same set without
+`'wasm-unsafe-eval'` (policy `b`), and, for a negative control, `connect-src 'none'` (policy `c`). The page contained
+an inline `<script>`. Commands (the profile directory differs per run; `$P` is the printed port):
+
+```
+google-chrome --headless=new --disable-gpu --user-data-dir=<fresh dir> --virtual-time-budget=15000 \
+  --dump-dom http://127.0.0.1:$P/a/        # also /b/, and /a/w.html /b/w.html /c/w.html for the WebSocket-only page
+```
+
+The script wrote its results into the DOM. Results (the same in two full runs; the WebSocket result is from a
+separate page without timers, because a timer-based check under virtual time was flaky and was discarded):
+
+| probe | policy a (section 5 set) | policy b (no `wasm-unsafe-eval`) |
+|---|---|---|
+| inline `<script>` ran | no | no |
+| `fetch` + `WebAssembly.instantiate` | ok | `CompileError` (violation `script-src wasm-eval`) |
+| `WebAssembly.instantiateStreaming` | ok | `CompileError` |
+| `new Function(...)` | `EvalError` (still blocked) | `EvalError` |
+| same-origin `WebSocket` (`ws://host/...`) | open (opens and closes cleanly) | open |
+| `WebSocket` with `connect-src 'none'` (policy c) | never opens | n/a |
+| cross-origin `fetch` | blocked (`connect-src`) | blocked |
+| `MediaSource` + `URL.createObjectURL` to a `<video>` | `sourceopen` fired | same |
+| `<img src=blob:>` | loaded | loaded |
+| `setAttribute("style", "color:red")` | **blocked and ignored** (violation `style-src-attr`) | same |
+| `el.style.color = ...`, `el.style.cssText = ...`, `el.style.setProperty(...)` | applied | applied |
+| linked stylesheet | applied | applied |
+
+`X-Content-Type-Options`, `Referrer-Policy` and `Cross-Origin-Opener-Policy: same-origin` were sent on every response
+and changed none of the results. Limits of this measurement: Chrome only (Firefox and Safari were not run; see risks),
+an empty wasm module (not Leptos output), `ws:` not `wss:`, and the page was not a Leptos app.
+
+**M2. The accept loop does not upgrade.** Read in the vendored sources, not run: `crates/wardenlens-cli/src/wiring/http.rs`
+calls `auto::Builder::serve_connection`; `hyper-util-0.1.21/src/server/conn/auto/mod.rs` defines a separate
+`serve_connection_with_upgrades` (line 264), and `server/graceful.rs` implements `GracefulConnection` for the
+upgradeable connection (line 219).
+
+**M3. Crate facts and the licence walk.** `cargo info leptos` and `cargo info leptos@0.8` (which downloaded the two
+`leptos` crate files into the cargo cache, the only download), then the crates.io HTTP API for versions, licences,
+owners and per-version dependency lists; a throwaway script (standard-library Python, 1.1 s between requests)
+followed non-optional normal dependencies from `leptos` 0.8.23 and compared the names with `Cargo.lock`
+(248 packages): 147 crates, 79 not in the lock, two licences outside the allow list (section 10).
+
+**Not measured, and why.** Wasm size, build time, native `cargo test --workspace` time with Leptos in the tree, and
+any real Leptos behaviour: the wasm target, `wasm-bindgen-cli` and the Leptos crates are not installed and installing
+is not allowed. #283 records these numbers in its PR (build time, raw and gzip wasm size, host test time, the real
+`cargo deny` result).
+
+## Consequences
+
+- Easier: the UI is a replaceable API client, R1 is enforced by a native test in the normal gate; the server stays one
+  rendering-free process; the image ships the UI as an independent layer; a hostile path can never reach the file
+  system (flat manifest names, in-memory set); every response, including errors, carries the CSP.
+- Harder: Leptos and about 79 new crates enter `Cargo.lock`, the host `cargo test` build and `cargo deny` (two licence
+  exceptions); the toolchain needs two one-time installs on every developer host, in CI and in the image's UI build
+  stage; a UI change needs a rebuild of the bundle and a restart of `serve`; the section-table and pass-list
+  duplication between the UI and the API crate is guarded only by the e2e deep-link test.
+- Must now be done: the tasks of "Downstream tasks"; ADR 0008 changes the accept loop; ADR 0009 defines the cookie and
+  CSRF header names the client uses.
+
+### Downstream tasks and what each takes from this ADR
+
+| task | takes |
+|---|---|
+| #283 crate, `scripts/ui-build`, client skeleton | sections 1, 2, 3, 7; `deny.toml` exceptions (section 10, owner-approved); records the unmeasured numbers; the `unsafe`, lint and `style=` checks of "Open risks" |
+| #284 gate | section 2 last paragraph: fail on missing target or tool, offline, clippy for wasm32 |
+| #285 e2e (ADR 0011) | zero `securitypolicyviolation` events; deep-link reload of every UI section returns `index.html`; CSS-only styling rule |
+| #286 CI (human) | the same target and `wasm-bindgen-cli` version pinned in the workflow |
+| #287 config | `[ui] assets_dir` as in section 6 |
+| #288 `UiAssets` and headers | sections 4 and 5 (caps, routing table, pass-list, headers on every route, content-type table, gzip rule); unit and route-table integration tests as the ticket lists |
+| #289 loader and Dockerfile | sections 5 (loader) and 6; image path `/usr/local/share/wardenlens/ui` |
+| #297 login | section 7 (one client, CSRF in one place), section 9 |
+| #301/#302/#313 live and WebSocket | section 8 (upgrade-capable accept loop, session cap) |
+
+## Owner actions (one-time setup; none has been done, nothing was installed)
+
+Order matters. Listing the target in `rust-toolchain.toml` makes rustup (1.29.3 here) try to install it on the next
+`cargo` run in the repository, and offline that fails every cargo command, so **the target must be installed on every
+host and in CI before the #283 change to `rust-toolchain.toml` merges**.
+
+1. On each development host and the NVR build host: `rustup target add wasm32-unknown-unknown` (toolchain 1.100.0).
+2. On each such host: `cargo install --locked wasm-bindgen-cli --version 0.2.130` (builds from crates.io source; the
+   version must equal the `wasm-bindgen` pin in `wardenlens-ui`; `scripts/ui-build` prints this command if it differs).
+3. CI (human-only, #286): the same two steps, versions recorded in the workflow; and the UI build stage of the
+   Dockerfile (#289) does the same inside the image build.
+4. Approve the two `deny.toml` per-crate licence exceptions of section 10 (`xxhash-rust` `BSL-1.0`, `base16`
+   `CC0-1.0`), or tell us to look for a Leptos feature set or version that avoids them.
+5. Chrome is already installed (ADR 0011 uses it); nothing to do.
+
+## Open risks and follow-ups
+
+1. **Leptos is pre-1.0 and 0.9 is at rc1.** Pinned to 0.8; migration is a separate ticket when 0.9 is stable.
+2. **The dependency walk is an approximation.** The two disallowed licences are real for the latest crates at the
+   time; the real resolve may add more. #283 runs `cargo deny` and amends section 10.
+3. **`unsafe_code = "forbid"` and macro output.** The design avoids `#[wasm_bindgen]` (section 1), but whether Leptos'
+   `view!` and `#[component]` output passes `clippy::all = deny` with `-D warnings` is unknown. If a macro trips a lint
+   the remedy is a narrow `#[expect(lint, reason = "...")]` at module level (allowed form), never a weaker workspace lint;
+   if a `forbid(unsafe_code)` conflict appears this ADR is amended before anything else.
+4. **`style=` handling in Leptos** is unverified; the CSP blocks the attribute form (M1). Net: the e2e violation check.
+5. **Safari and Firefox.** `connect-src 'self'` covering `ws:`/`wss:` was measured in Chrome only. If Safari does not
+   match `'self'` for WebSocket, the fix is an explicit `wss://<configured public host>` source taken from config,
+   never from the `Host` header (header injection). To be checked by the first WebSocket task on a Safari device.
+6. **First paint.** A multi-megabyte wasm without `wasm-opt`; gzip (build step 6) helps remote clients. #283 measures;
+   remedies in order: `opt-level = "s"`, then `wasm-opt` as a pinned optional step (new owner action).
+7. **Unauthenticated static UI.** Public by design (no data); it discloses that the host runs Wardenlens and which UI
+   build (hashed names). Accepted, same class as the existing `401` for unknown API paths.
+8. **The wasm-bindgen CLI is a second supply-chain input** outside `cargo deny` (section 10); mitigated by `--locked`,
+   an exact version and the lockfile equality check.
+9. **`index.html` is `200` for any pass-listed client route**, including non-existent camera ids (a soft 404); the UI
+   renders its not-found view.
+10. **Duplicated section list** (UI routes and api pass-list) can diverge; guarded by the #285 deep-link test.
+11. **No hot reload.** UI updates need a restart; acceptable for a compose deployment.
+12. **#70 note** (applies to #288/#289): they change the `serve` runtime the running 48 h gate exercises; do not deploy
+    those builds to the #70 instance until it is closed.
+
+Proposed follow-up: none beyond the tickets already filed; the Safari check (risk 5) belongs to the WebSocket task.

@@ -172,6 +172,10 @@ and narrows `secrets` to key handling and seal/open; `index` never depends on `v
 
 ### 9. API authentication
 
+> Amended by ADR 0010 (section 5): the UI assets and the client routes are public static files outside `/api/`, and every
+> response carries the CSP and security headers. Unknown paths outside `/api/` are `404`, not `401`. Login, sessions,
+> roles and TLS amend this section in ADR 0009.
+
 **Threat model (LAN API).**
 
 - Who is on the LAN: the household (laptops, phones), guests if they share the Wi-Fi, IoT devices, and the five
