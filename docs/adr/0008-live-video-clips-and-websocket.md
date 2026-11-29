@@ -1,4 +1,4 @@
-# 0008. Live video, clips and the WebSocket protocol
+# 0008. Live video, clips and the live-video WebSocket
 
 - Status: proposed
 - Date: 2026-11-29
@@ -18,7 +18,7 @@ implementing task to observe (section 9). The measurement in section 8 used synt
 
 The plan document wants a live grid in the browser at about 1 s latency with no re-encoding (ADR 0003: main streams
 are never decoded), recorded ranges and "motion recaps" cut from the recordings without re-encoding, and a
-WebSocket at `/api/v1/ws` that pushes events, camera health and storage alerts. The ADRs so far fix a read-only API on
+WebSocket that pushes events, camera health and storage alerts (ADR 0007 owns that one, `/api/v1/events/ws`). The ADRs so far fix a read-only API on
 HTTP/1.1 with bearer tokens (ADR 0004), a hand-written accept loop with a 256-permit connection semaphore, 64
 in-flight requests, a 30 s handler timeout, a 64 KiB request body limit, and a body-streaming pattern with an idle
 timeout for downloads (ADR 0004 section 9, `recordings` module). Recordings are fMP4 segments of 10-290 s (60 s
@@ -53,10 +53,9 @@ product, live is a guest); every limit bounded (SEC-2/3); no secret in a URL; pl
 5. **WebRTC** (DTLS/SRTP, ICE, a media stack). Rejected for now: a large new attack surface, needs NAT traversal and
    a TURN story on the internet path, and cameras send H.264 that we would have to re-packetise; the plan keeps it
    "later". Nothing here prevents adding it as a third transport over the same hub.
-6. **One multiplexed WebSocket carrying JSON push and all video** (the plan's single `/api/v1/ws`). Rejected: head-of-line
+6. **One multiplexed WebSocket carrying JSON push and all video** (the plan's single socket). Rejected: head-of-line
    blocking (one slow tile stalls every tile and the alerts), one backpressure domain, a custom stream-multiplex
-   framing, and per-stream caps become impossible to state. Video gets one socket per stream (section 4); `/api/v1/ws`
-   stays text-only. **This refines the plan line "Live video goes as fMP4 over WebSocket" and the owner should see it.**
+   framing, and per-stream caps become impossible to state. Video gets one socket per stream (section 5); the event socket stays ADR 0007's. **This refines the plan line "Live video goes as fMP4 over WebSocket" and the owner should see it.**
 
 ## Decision
 
@@ -136,34 +135,34 @@ fallback is a still snapshot route, which this ADR does not define.
 - Unknown query key, duplicate key, bad value, or a query over 256 bytes: `400`. Unknown camera or no such stream: `404`.
 - The stream ends with a clean chunked EOF for every end reason (`restarted`, `lagged`, `source_lost`, `auth`, `shutdown`);
   HTTP cannot say why. Clients reconnect with jittered backoff 0.5 s doubling to 8 s and learn the cause from the
-  `/api/v1/ws` `health` topic. A lagging or slow client is cut by the write timeout (section 6) as a truncated body
+  event WebSocket's (ADR 0007) camera-health messages. A lagging or slow client is cut by the write timeout (section 6) as a truncated body
   only when the TCP write itself stalls; hub-detected lag is a clean EOF (the client cannot tell and does not need to).
 - The handler is built like the recordings download (ADR 0004 section 9, `recordings` module): it returns once the head is
   built, a pump task owns the permit, a one-slot channel gives backpressure, and `TimeoutLayer`/`ConcurrencyLimit` do not
   cover the body, so the pump has its own write timeout and holds a **live-stream permit** until it ends.
 
-### 5. WebSocket transport (internet) and `/api/v1/ws`
+### 5. WebSocket transport (internet): video only
 
-Two routes, both `GET` with a WebSocket upgrade (HTTP/1.1, RFC 6455), both text-and-binary only as described:
+One route, `GET /api/v1/cameras/{id}/live/ws?stream=&mode=`, a WebSocket upgrade (HTTP/1.1, RFC 6455): binary messages
+carry fMP4, text messages carry JSON control. **It is not the event socket.** ADR 0007 (#273) owns the event WebSocket,
+`/api/v1/events/ws` (JSON only, its own 4 KiB outbound cap, close on any client data frame, its own connection key
+`api.event_ws_max_connections`, per-principal cap 4). This ADR does **not** define a push protocol, topics, an
+envelope for events, or `/api/v1/ws`, and ADR 0007's limits are not reused for video: the video socket has its own
+route, frame and size limits, backpressure and caps below. Only the plumbing is shared: axum's `ws` dependency,
+`serve_connection_with_upgrades` in the accept loop, the hand-off of the connection permit into the socket's task, and
+self-observed shutdown (the task watches the stop token and ends its stream, not a hub-side kick).
 
-| route | frames | purpose |
-|---|---|---|
-| `/api/v1/cameras/{id}/live/ws?stream=&mode=` | binary: fMP4; text: JSON control | one socket per video stream |
-| `/api/v1/ws` | text only (JSON) | push of events, camera health, storage alerts |
-
-Common rules for both:
+Rules for the video socket:
 
 - **Subprotocol.** The client must offer `Sec-WebSocket-Protocol: wardenlens.v1`; the server selects it, otherwise `400`.
-  `wardenlens.v2` would be a breaking change and is negotiated by the same header, so old and new clients coexist.
+  A `wardenlens.v2` would be a breaking change and is negotiated by the same header, so old and new clients coexist.
 - **No compression** (`permessage-deflate` is not offered): H.264 does not compress, it costs CPU, and compression of
   attacker-influenced text next to secrets is the CRIME/BREACH shape we avoid.
-- **Message size limits.** Inbound (client to server): text only, at most **4 KiB** per message and frame; a binary or
-  oversized inbound message closes with `1003`/`1009`. Outbound JSON at most 64 KiB; outbound binary at most
+- **Message size limits.** Inbound (client to server): none are accepted (see "Video socket specifics"); the frame
+  limit is set to 4 KiB so an oversized frame is refused before it is buffered (`1009`). Outbound JSON control messages at most 4 KiB; outbound binary at most
   `MAX_SAMPLE_LEN + 4 KiB` (8 MiB + 4 KiB, the mp4 crate's per-frame cap plus box overhead; the init segment is smaller than 4 KiB).
 - **Keep-alive.** The server sends a WebSocket `ping` every **20 s**. A connection from which nothing (data, ping or
   pong) was received for **50 s** is closed with `1001`. Browsers answer pings automatically.
-- **Inbound rate.** A token bucket of 20 messages/s with a burst of 40 per connection; beyond it the connection closes
-  with `1008`.
 - **Close codes.** `1000` normal end (the `end` message carries the reason), `1001` idle, `1002` protocol error or
   unsupported `v`, `1003` binary inbound, `1008` policy (rate, origin, transport class), `1009` too big, `1011` internal,
   `1013` overload/lag (the client may retry), `4401` credential expired or revoked (the client must log in again).
@@ -191,44 +190,14 @@ rebinding cannot reach the session cookie (scoped to the real host) and gets `40
 re-validates its credential every **30 s** through the same verifier; failure ends it with `4401` (WebSocket) or a clean
 EOF (HTTP). A token revoked with `wardenlens token revoke` therefore stops a running stream within 30 s.
 
-**`/api/v1/ws` envelope.** Every message is one JSON object with `"v":1` and `"type"`. Unknown fields are ignored
-(additive changes do not bump `v`); an unknown `type` from the client gets `error` with `code:"unknown_type"` and the
-connection stays open; an unsupported `v` closes with `1002`.
-
-Server to client:
-
-| `type` | fields | when |
-|---|---|---|
-| `hello` | `server_time_ms`, `boot_id` (16 lowercase hex, random per process), `limits` (`max_inbound_bytes`, `max_subscriptions`, `ping_secs`) | first message, always |
-| `subscribed` | `id`, `topics` | reply to `subscribe` |
-| `unsubscribed` | `id`, `topics` | reply to `unsubscribe` |
-| `event` | `topic`, `seq` (u64, per topic, with `boot_id`), `data` | a pushed fact |
-| `resync` | `topics` | the server dropped messages for these topics: refetch state over REST |
-| `error` | `id` (if the request had one), `code`, no free text | a refused request |
-| `bye` | `reason` | before a server-initiated close |
-
-Client to server: `subscribe` and `unsubscribe` with `{"v":1,"type":"subscribe","id":1,"topics":["health","events:<camera-id>"]}`
-(`id` optional, an integer 0..2^31-1, echoed). Nothing is pushed until the client subscribes.
-
-Topics: `events` and `events:<camera-id>`, `health` and `health:<camera-id>`, `storage`. The `<camera-id>` part is a
-core `CameraId` (validated, never echoed unvalidated). At most **32** topics per connection, a topic string at most 64
-bytes. Payloads reuse the REST DTOs (`data` of `health` is the camera status DTO, of `storage` the storage DTO, of
-`events` the event DTO of the future events epic), so there is one schema; the message types are registered as `utoipa`
-components so the committed `docs/openapi.json` (drift test, #280) covers them. OpenAPI 3.1 cannot describe the socket
-itself, so the sequence above is the contract and a `docs/api/ws.md` may restate it.
-
-**Backpressure.** Per connection one outbound queue of at most **256 messages and 256 KiB**. Health messages are
-coalesced to the latest per camera at most once per second; storage alerts likewise. Overflow drops the queued messages,
-records the affected topics, and sends one `resync` listing them as soon as the socket accepts it. A socket that cannot
-accept a message within `ws.write_timeout` (**10 s**) is closed with `1013`. Pushes are notifications, REST is the
-source of truth: a client that sees a `seq` gap or a `resync` refetches.
-
 **Video socket specifics.** After the upgrade the server sends one text message
 `{"v":1,"type":"init","mime":"video/mp4; codecs=\"avc1.PPCCLL\"","width":W,"height":H,"stream":"main|sub","mode":"all|keyframes"}`,
 then binary message 1 = `ftyp`+`moov`, then one binary message per fragment (message boundary = fragment boundary, so
 the client appends it unchanged). The end is `{"v":1,"type":"end","reason":"restarted|lagged|source_lost|auth|shutdown"}`
-then a close. The only client messages are `ping`-level; any text beyond 4 KiB, or any binary, closes the socket.
-Video sockets carry no push topics.
+then a close. The client sends nothing but control frames (pong, close): **any client text or binary data message closes
+the socket with `1003`**, so the 4 KiB inbound cap above is a backstop, not a protocol. Backpressure is the hub's (section 6:
+256 fragments or 3000 ms, 5 s write timeout), not a per-socket message queue.
+Video sockets carry no push topics; health and events reach the UI through ADR 0007's socket.
 
 ### 6. Caps, budget and slow clients (relative to ADR 0004's 256 permits)
 
@@ -240,14 +209,14 @@ class therefore has its own semaphore, acquired **before** the upgrade or the he
 | class | default total | per credential | note |
 |---|---|---|---|
 | live video streams (HTTP + WS together) | 32 | 16 | of which at most 8 for `remote` clients |
-| `/api/v1/ws` push sockets | 32 | 2 | one tab plus one reconnecting |
+| `/api/v1/events/ws` (ADR 0007) | its own `api.event_ws_max_connections` | its own (4) | **not set here**; counted in the invariant below |
 | clip responses (section 9) | 4 | 2 | |
 | recordings downloads | 8 | (existing) | `recordings::MAX_DOWNLOADS` |
 
 Refusal at a cap is `503` with `Retry-After: 5` and the bare error body (for a WebSocket this happens before the
 upgrade, so the browser sees a failed handshake). **Invariant** (a pure check in core config validation, tested):
-the sum of the totals must not exceed **128**, half of the 256 connection permits, so ordinary requests always have at
-least 128 permits. The defaults sum to 76. "Per credential" is the token id or the session id; a credential that is
+the sum of every class's configured total, including `api.event_ws_max_connections`, must not exceed **128**, half of the 256 connection permits, so ordinary requests always have at
+least 128 permits. The video, clip and download defaults sum to 44, which leaves 84 for ADR 0007's socket before the invariant trips. "Per credential" is the token id or the session id; a credential that is
 revoked frees its slots with its connections (30 s recheck).
 
 **Slow clients.** The hub never waits for a subscriber. A subscriber has a position in the broadcast; if it falls behind
@@ -391,8 +360,9 @@ tests: no `Origin` with a cookie, `Origin` of another host, `null`, two `Origin`
 a token in the query string (ignored, `401`), each refused with no upgrade; a hostile-component test (P4) of the query
 (`stream=main&stream=sub`, `mode=%00`, 257-byte query); a clip test over three segments including a codec change, a
 tfdt rebase check against `core::mp4box::summarize`, and a "bytes of every `mdat` are identical to the source" check;
-an `/api/v1/ws` test for each message type, a 4 KiB+1 text message, a binary message, 41 messages in a second, 33
-subscriptions, and `resync` after a forced queue overflow. **Browser test:** a headless-Chrome script
+a video-socket test that any client text or binary data message closes with `1003`, that a frame over 4 KiB is refused
+before buffering, that the `init`/`end` text messages and close codes match section 5, and that the video socket never
+shares a cap with ADR 0007's event socket (filling one leaves the other usable). **Browser test:** a headless-Chrome script
 (`scripts/tests/live-browser.test.sh`) serving synthetic video through the real hub, asserting playback starts, p95
 hub-to-glass latency under 1000 ms for both transports, and that an epoch change recovers. It looks for
 `$WARDENLENS_CHROME`, then `google-chrome`, then `chromium`; with none found it prints `SKIP: no headless browser
@@ -435,15 +405,15 @@ so the skip is never silent in CI. The gate prints the skip line in its summary.
 4. **`mode=keyframes` playback** (duration clamping, gaps) was designed, not measured.
 5. **Reverse-proxy setups.** A proxy that buffers chunked bodies breaks the HTTP transport (the WebSocket is the answer;
    `Remote` is WebSocket-only for this reason). Without `api.trusted_proxies` the remote pool does not apply.
-6. **The events epic is not designed**: the recap route, the `events` topic payload and `event` DTO are placeholders until
-   it is. This ADR fixes only the mapping and envelope.
+6. **The event store is not designed here**: the recap route depends on it (ADR 0007's event model); this ADR fixes only
+   how a recap maps onto the clip planner.
 7. **Tee memory.** Hubs keep up to 24 MiB each; with five main hubs and the sub hubs that is at most about 240 MiB in the
    worst case, though normally the current GOP (about 4 MB for the biggest stream). It is bounded, not small.
 8. **A clip is up to one GOP longer on each side** than asked, so a privacy-sensitive consumer must read
    `Wardenlens-Clip-Start-Ms`/`End-Ms`.
 9. **The 30 s credential recheck** is a window in which a revoked token can still stream.
-10. **Plan deviation:** the plan says live goes over `/api/v1/ws`; this ADR puts video on per-stream sockets and keeps
-    `/api/v1/ws` text-only (option 6). It also adds a second transport, as ruled.
+10. **Plan deviation:** the plan says live goes over `/api/v1/ws`; this ADR puts video on per-stream sockets at
+    `/live/ws` and leaves pushes to ADR 0007's `/api/v1/events/ws` (option 6). It also adds a second transport, as ruled.
 
 ## Owner actions
 
@@ -452,7 +422,7 @@ so the skip is never silent in CI. The gate prints the skip line in its summary.
 2. **Confirm the gate policy for the browser test**: skip with a visible message when no Chrome/Chromium is found
    locally, fail in CI and when `WARDENLENS_REQUIRE_BROWSER=1`. This host has Chrome 158 at `/usr/bin/google-chrome`; the
    CI image must provide a Chrome (preinstalled on the GitHub-hosted Ubuntu runners; not checked here).
-3. **Decide whether you want the deviation in risk 10** (separate video sockets, text-only `/api/v1/ws`).
+3. **Decide whether you want the deviation in risk 10** (separate video sockets; pushes on ADR 0007's own socket).
 4. No wasm target or `wasm-bindgen-cli` is needed by this ADR.
 
 ## Downstream tasks
@@ -465,6 +435,6 @@ so the skip is never silent in CI. The gate prints the skip line in its summary.
 | mp4: live sample fragmenter helper and `plan_clip` | section 2 (one `Fragment::write` per frame, 108 B) and section 9 (pure planner, `ClipError`, tests) |
 | live crate and tee | hub, epoch, retained window, `broadcast`, on-demand sub hub, `try_send` tee in `serve`, no effect on the recorder |
 | api: accept loop and HTTP live | `serve_connection_with_upgrades`, `live` route, capabilities route, caps, pump, origin/`Sec-Fetch-Site` check |
-| api: WebSocket | `live/ws` and `/api/v1/ws` per sections 5 and 6, close codes, recheck, schema components |
+| api: WebSocket | `live/ws` per sections 5 and 6, close codes, recheck; shares only the `ws` dependency, upgrade-capable accept loop, permit hand-off and shutdown with ADR 0007's task |
 | api: clips and recap | section 9; recap waits for the events epic |
 | browser test and player | section 7 policy, section 10 browser test and gate degrade |
