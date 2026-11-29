@@ -393,7 +393,6 @@ impl<C: MonotonicClock> LiveHub<C> {
                 sub.bytes = sub.bytes.saturating_add(*size);
                 sub.entries.push_back(Entry::Frame(Arc::clone(f), *size));
             }
-            sub.notify.notify_one();
         }
         let id = st.next_id;
         st.next_id = st.next_id.saturating_add(1);

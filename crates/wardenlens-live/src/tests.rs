@@ -572,3 +572,92 @@ fn matrix_every_delivered_gap_is_reported_and_every_resume_is_a_keyframe() {
         }
     }
 }
+
+#[tokio::test]
+async fn close_wakes_a_reader_parked_on_an_empty_queue() {
+    let (h, _) = hub();
+    let mut s = h.subscribe().unwrap();
+    let task = tokio::spawn(async move { s.next().await });
+    tokio::task::yield_now().await;
+    h.close();
+    assert!(matches!(task.await.unwrap(), LiveItem::End));
+}
+
+#[tokio::test]
+async fn publish_alone_wakes_a_reader_parked_on_an_empty_queue() {
+    let (h, _) = hub();
+    let mut s = h.subscribe().unwrap();
+    let task = tokio::spawn(async move { s.next().await });
+    tokio::task::yield_now().await;
+    h.publish(key(0)); // no close: only the publish can wake it
+    assert!(matches!(task.await.unwrap(), LiveItem::Frame(_)));
+}
+
+#[test]
+fn the_byte_cap_is_inclusive_at_the_queue_and_at_the_gop_cache() {
+    // Queue: exactly queue_bytes fits (charge = len + 256 = MIB), one byte more does not.
+    let (h, _) = hub_with(2, 8, MIB);
+    let s = h.subscribe().unwrap();
+    h.publish(frame(true, 0, MIB - 256, None, false));
+    assert_eq!(s.queued(), 1, "exactly the cap fits");
+    assert_eq!(s.skipped_total(), 0);
+    let (h2, _) = hub_with(2, 8, MIB);
+    let s2 = h2.subscribe().unwrap();
+    h2.publish(frame(true, 0, MIB - 255, None, false));
+    assert_eq!(s2.queued(), 0, "one byte over does not");
+    // GOP cache: exactly half the queue bytes is cached, one more is not.
+    let (h3, _) = hub_with(2, 8, MIB);
+    h3.publish(frame(true, 0, MIB / 2 - 256, None, false));
+    let mut j = h3.subscribe().unwrap();
+    assert_eq!(show(&drain(&mut j)), ["K1"]);
+    let (h4, _) = hub_with(2, 8, MIB);
+    h4.publish(frame(true, 0, MIB / 2 - 255, None, false));
+    let mut j4 = h4.subscribe().unwrap();
+    assert!(drain(&mut j4).is_empty());
+}
+
+#[test]
+fn reading_frees_queue_bytes() {
+    let (h, _) = hub_with(2, 8, MIB);
+    let mut s = h.subscribe().unwrap();
+    for i in 0..10u32 {
+        h.publish(frame(i == 0, i, 400 * 1024, None, false));
+        assert!(matches!(s.try_next(), Some(LiveItem::Frame(_))));
+    }
+    assert_eq!(
+        s.skipped_total(),
+        0,
+        "a reader that keeps up is never skipped"
+    );
+}
+
+#[test]
+fn identical_params_after_a_discontinuity_are_not_resent_for_a_live_or_a_joined_reader() {
+    for joined_late in [false, true] {
+        let (h, _) = hub();
+        let mut live = if joined_late {
+            None
+        } else {
+            Some(h.subscribe().unwrap())
+        };
+        h.publish(frame(true, 0, 100, Some(params(1)), false)); // 1
+        let mut s = live.take().unwrap_or_else(|| h.subscribe().unwrap());
+        let _ = drain(&mut s);
+        h.publish(frame(false, 1, 100, Some(params(1)), true)); // 2: a gap, same params
+        h.publish(key(2)); // 3
+        assert_eq!(
+            show(&drain(&mut s)),
+            ["S1", "K3"],
+            "joined_late={joined_late}"
+        );
+    }
+}
+
+#[test]
+fn an_oversize_pps_alone_is_not_cached() {
+    let (h, _) = hub();
+    let bad = H264Params::new(vec![0x67], vec![0; MAX_PARAM_SET_BYTES + 1]);
+    h.publish(frame(true, 0, 100, Some(bad), false));
+    let mut s = h.subscribe().unwrap();
+    assert_eq!(show(&drain(&mut s)), ["K1"]);
+}
