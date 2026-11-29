@@ -140,9 +140,11 @@ typed client checked against `docs/openapi.json`.**
   workspace crate** (no `wardenlens-core`, no `wardenlens-api`).
 - Library plus a one-line binary. `src/lib.rs` holds the pure modules; `src/main.rs` is `fn main() {
   wardenlens_ui::run() }`. `run()` mounts the app on `wasm32` and is a documented no-op on the host. The binary form
-  makes `wasm-bindgen` run `main` when the module is instantiated, so the crate needs **no `#[wasm_bindgen]`
-  attribute**, which expands to `unsafe` and would break the workspace `unsafe_code = "forbid"` (not verifiable on
-  this host; the first UI task proves it, section "Open risks" 3).
+  makes `wasm-bindgen` run `main` when the module is instantiated, so the crate needs no exported
+  `#[wasm_bindgen]` function. `#[wasm_bindgen] extern "C" { ... }` **binding blocks are allowed** for browser APIs that
+  `web-sys` lacks, for example `ManagedMediaSource` (the iPhone Safari live-video path, section 8); they compile under the
+  workspace `unsafe_code = "forbid"` (M5, measured). `#[wasm_bindgen(inline_js = ...)]` and `module = ...` are
+  **banned**: they emit JS snippets, which the manifest model cannot serve and step 4 refuses.
 - Pure, host-tested modules (native `cargo test`): `routes` (section table and path parsing), `layout` (the grid
   computation of the plan's "Live grid"), `format` (durations, sizes, times), `api::{ops,types,client}` (section 7).
   Browser-only modules (`web`: fetch transport, `ResizeObserver`, `MediaSource`, `WebSocket`) are
@@ -175,13 +177,13 @@ Steps, in order; each failure prints one line starting `ui-build:` and exits wit
 | step | check or action | exit |
 |---|---|---|
 | 0 | `mkdir -p target/ui; exec 9>target/ui/.lock; flock -n 9`: a second concurrent run exits with `ui-build: another build is running`; `$PWD` shorter than 5 characters aborts (`ui-build: refusing a short build directory`); a `$PWD`, `$HOME` or cargo home that **starts with one of the remap targets** (`/wl-build`, `/wl-home`, `/wl-cargo`) aborts, so a remapped path can never contain its own original prefix; a `$HOME` of fewer than 5 characters (`/`, a container user's `/`) requires `CARGO_HOME` to be set (else abort: `ui-build: set CARGO_HOME`, because `$HOME/.cargo` would be a short, ambiguous prefix) and skips only the `$HOME` parts of steps 3 and 7b with one notice line | 1 |
-| 1 | `d=$(rustc --print target-libdir --target wasm32-unknown-unknown)`; the test is that the **directory `$d` exists and contains a `libstd-*.rlib`** (the command exits 0 even when the target is missing, so the exit code proves nothing); else print `ui-build: the wasm32-unknown-unknown target is missing; run: rustup target add --toolchain 1.100.0 wasm32-unknown-unknown` (the channel read from `rust-toolchain.toml`). Then the **offline dependency probe**: `cargo metadata --offline --locked --format-version 1 --filter-platform wasm32-unknown-unknown >/dev/null`. The wasm32-only dependencies (`leptos`, `web-sys`, ...) are never fetched by host builds, so without this probe `CARGO_NET_OFFLINE=true` would fail the build step with an opaque "no matching package" error; the probe fails first with `ui-build: the wasm32 dependencies are not in the cargo cache; run: cargo fetch --locked --target wasm32-unknown-unknown` | 3 |
+| 1 | `d=$(rustc --print target-libdir --target wasm32-unknown-unknown)`; the test is that the **directory `$d` exists and contains a `libstd-*.rlib`** (the command exits 0 even when the target is missing, so the exit code proves nothing); else print `ui-build: the wasm32-unknown-unknown target is missing; run: rustup target add --toolchain 1.100.0 wasm32-unknown-unknown` (the channel read from `rust-toolchain.toml`). Then the **offline dependency probe**: `cargo metadata --offline --locked --format-version 1 >/dev/null` (the whole graph, no `--filter-platform`). The wasm32-only dependencies (`leptos`, `web-sys`, ...) are never fetched by host builds, and a fetch restricted to `--target wasm32-unknown-unknown` skips the host-only build-script and proc-macro dependencies the wasm build still needs (M4), so without the probe `CARGO_NET_OFFLINE=true` would fail the build step with an opaque "failed to download" error; the probe fails first with `ui-build: the dependencies are not in the cargo cache; run: cargo fetch --locked` | 3 |
 | 2 | `wasm-bindgen --version` must print `wasm-bindgen X` where `X` equals the `version` of the `[[package]] name = "wasm-bindgen"` entry in `Cargo.lock` (parsed with `awk`); a missing tool or a different version prints the exact `cargo install --locked wasm-bindgen-cli --version X` command | 2 |
 | 3 | `CARGO_TARGET_DIR=target/ui-wasm CARGO_ENCODED_RUSTFLAGS=<flags joined by 0x1f> cargo build -p wardenlens-ui --target wasm32-unknown-unknown --release --locked`. The flags are `--remap-path-prefix=$HOME=/wl-home`, then `--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/wl-cargo`, then `--remap-path-prefix=$PWD=/wl-build` (rustc applies the **last** matching mapping, so the most specific prefix comes last; `CARGO_HOME` defaults to `$HOME/.cargo`, so an unset variable never yields an empty prefix, which would match every path). `CARGO_ENCODED_RUSTFLAGS` is used, not `RUSTFLAGS`, so a space in `$PWD` or `$HOME` cannot split a flag. A separate target directory so these flags never invalidate the host build. If a dependency needs a `--cfg` for the wasm backend (for example `getrandom`) it is added to this one list | 1 |
 | 4 | `rm -rf target/ui/dist.tmp; mkdir target/ui/dist.tmp` (so a stale tree can never leak in; this one directory is the work area of steps 4 to 8): `wasm-bindgen --target web --no-typescript --out-dir target/ui/dist.tmp --out-name wardenlens_ui target/ui-wasm/wasm32-unknown-unknown/release/wardenlens-ui.wasm` (a `[[bin]]` artefact keeps the hyphen of the package name, unlike a library's underscore) (ES-module glue, no `eval`, no inline code). **The output set is a whitelist**: exactly `wardenlens_ui.js` and `wardenlens_ui_bg.wasm`; any other entry, in particular a `snippets/` directory (which wasm-bindgen writes when a dependency ships JS snippets and which the manifest model cannot serve), fails with `ui-build: unexpected wasm-bindgen output: <names>` | 1 |
-| 5 | Name the files by content: `<stem>-<h>.<ext>` where `<h>` is the first 16 lowercase hex digits of the SHA-256 of the file. Order (acyclic): wasm, glue js, css, then `boot.js`, then `index.html`. `boot.js` is generated: `import init from "/assets/<glue name>"; await init({ module_or_path: "/assets/<wasm name>" });` and is hashed after the other two, because it contains their names; `index.html` is rendered from the committed template `crates/wardenlens-ui/index.template.html` (inside `crates/`, so it is in the Docker build context, ruling R7) and contains the names of the css and `boot.js` | 1 |
+| 5 | Name the files by content: `<stem>-<h>.<ext>` where `<h>` is the first 16 lowercase hex digits of the SHA-256 of the file. Order (acyclic): wasm, glue js, css, then `boot.js`, then `index.html`. `boot.js` is generated: `import init from "/assets/<glue name>"; await init({ module_or_path: "/assets/<wasm name>" });` and is hashed after the other two, because it contains their names; the bundle id (section 9) is computed from the other files and written into the rendered `index.html` as `<meta name="wl-bundle" ...>`; `index.html` is rendered from the committed template `crates/wardenlens-ui/index.template.html` (inside `crates/`, so it is in the Docker build context, ruling R7) and contains the names of the css and `boot.js` | 1 |
 | 6 | Pre-compress `js`, `wasm`, `css`, `svg` and `html` files of at least 1024 bytes with `gzip -9 -n`, keeping the `.gz` only when it is smaller | 1 |
-| 7 | Verify, then write `manifest.json` (section 4, including `openapi_sha256` of `docs/openapi.json`): (a) for every `.gz`, `gunzip -c` equals the raw file byte for byte; (b) no `.wasm` or `.js` file contains the **directory-qualified** strings `"$PWD/"`, `"$HOME/"` or `"${CARGO_HOME:-$HOME/.cargo}/"`, tested with `LC_ALL=C grep -a -F -q -e <string> <file>` (`-a` because `grep` without it stops at a binary file's first NUL and reports "Binary file matches" or nothing, so the check could never fail on a `.wasm`; the trailing `/` and the distinctive remap targets keep `/rustc/<hash>/library/...` and a container `WORKDIR /src` from matching; the Docker UI build stage uses the distinctive `WORKDIR /wardenlens-ui-build`, never `/src`). A tooling test in #283 builds **without** the remap and asserts step 7b fails (TEST-8); (c) the caps of section 4 on the built tree in bash: the file count (at most 64) and **each file against 8 MiB first**, and only then the sum, which after those two checks is at most 512 MiB and cannot overflow bash's 64-bit arithmetic; the authoritative `checked_add` sum is Rust code, `UiAssets::new`, at load and in its #288 unit test (over a cap prints the file and its size, exit 4) | 1 (4 for caps) |
+| 7 | Verify, then write `manifest.json` (section 4, including `openapi_sha256` of `docs/openapi.json`): (a) for every `.gz`, `gunzip -c` equals the raw file byte for byte; (b) no `.wasm` or `.js` file contains the **directory-qualified** strings `"$PWD/"`, `"$HOME/"` or `"${CARGO_HOME:-$HOME/.cargo}/"`, tested with `LC_ALL=C grep -a -F -q -e <string> <file>` (`LC_ALL=C` so that bytes that are not valid UTF-8 are not treated as encoding errors, and `-a` so the file is always searched as text: without them the result depends on grep's binary-file heuristics, and a grep that skips or short-circuits binary files would turn the check into a no-op that can never fail on a `.wasm`; the strings are built from `$(pwd -P)` as well as `$PWD`, because cargo and rustc see the physical path when the checkout is reached through a symlink, and the remap of step 3 lists both spellings when they differ; the trailing `/` and the distinctive remap targets keep `/rustc/<hash>/library/...` and a container `WORKDIR /src` from matching; the Docker UI build stage uses the distinctive `WORKDIR /wardenlens-ui-build`, never `/src`). A tooling test in #283 builds **without** the remap and asserts step 7b fails (TEST-8); (c) the caps of section 4 on the built tree in bash: the file count (at most 64) and **each file against 8 MiB first**, and only then the sum, which after those two checks is at most 512 MiB and cannot overflow bash's 64-bit arithmetic; the authoritative `checked_add` sum is Rust code, `UiAssets::new`, at load and in its #288 unit test (over a cap prints the file and its size, exit 4) | 1 (4 for caps) |
 | 8 | The bundle is assembled in `target/ui/dist.tmp`, which step 4 starts by removing if it exists. Replace with: `rm -rf target/ui/dist.old; [ -d target/ui/dist ] && mv target/ui/dist target/ui/dist.old; mv -T target/ui/dist.tmp target/ui/dist; rm -rf target/ui/dist.old` (`mv -T`, so the rename can never nest the new directory inside an existing `dist`). The lock of step 0 serialises runs. A reader (`serve` loads at start-up only) sees at worst a missing directory for a few microseconds, which the loader treats as "UI refused", never a half bundle; a failure in any earlier step leaves the previous `dist` untouched | 1 |
 
 `index.html` references assets by **absolute** path (`/assets/<name>`), because client routes are nested
@@ -264,7 +266,7 @@ includes the media and socket types the player needs; the list is reviewed in th
 Routing, evaluated on the raw request path (never decoded) **before any `?`**, `GET` and `HEAD` only (other methods on
 these paths get `405` with `Allow: GET, HEAD`, but **only** when the path is an existing asset, `/`, or a pass-listed
 client route while a UI is loaded; every other path, and every non-`/api/` path when no UI is loaded, is `404`
-whatever the method). A query string is ignored for matching and never echoed: `/assets/x?v=1`
+whatever the method); a `405` on a UI path also carries `Cache-Control: no-store`. A query string is ignored for matching and never echoed: `/assets/x?v=1`
 is the same entry as `/assets/x`, and `/login?next=/live` is the `/login` client route. When no UI is loaded
 (`ui.assets_dir` unset, or the bundle was refused at start-up, section 6) **every path outside `/api/` returns `404`
 with the headers below, `/` included**; every `404` outside `/api/` also carries `Cache-Control: no-store`, so a
@@ -287,8 +289,8 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   the UI crate's native test (`CARGO_MANIFEST_DIR/../wardenlens-api/ui-routes.txt`) asserts its section table's roots equal
   the file's lines, so a root added on one side fails a native test, not only the e2e deep-link test of #285. The api-side test also checks
   the file itself: sorted, lowercase, no blank line, root pattern, neither forbidden root. The file lives under `crates/`
-  because the api crate embeds it and the Docker build context contains only `crates/`, `cameras/` and `third_party/`
-  (a file under `docs/` would break the image build). The same
+  because the api crate embeds it and the Docker build context admits only `crates/`, `cameras/` and `third_party/` as source
+  directories (ruling R5; a file under `docs/` would break the image build). The same
   segment pattern is the only accepted shape of an API path parameter in the client (section 7).
 - The UI paths and assets are **public** (no token, no cookie): they contain no data. This narrows the statement in
   ADR 0004 section 9 "Unauthenticated endpoints" (only health) and "unknown paths require a token": non-`/api/` paths
@@ -327,7 +329,9 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   `Secure`. On a plain loopback origin (`http://localhost`, no https origin configured) neither is sent. `max-age`
   defaults to **86400** (one day; a household certificate that is rotated or replaced must not lock clients out for a
   year); no `includeSubDomains` and no `preload` (a household host name must not pin its siblings). HSTS is per host,
-  not per port: it also applies to every other port of that host name, which is intended and stated.
+  not per port: it also applies to every other port of that host name, which is intended and stated. HSTS sent on a
+  plain-HTTP loopback response (the proxy case: https origin configured, listener plain) is harmless: browsers ignore
+  `Strict-Transport-Security` received over plain HTTP, and the proxy forwards the header to the https client.
 
   and, on **every response under `/api/`** (success, error, streamed), `Cache-Control: no-store` (overriding, applied
   by the same layer on the API subtree; the UI's own `Cache-Control` of the table above is not touched). "Every response"
@@ -394,9 +398,11 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
 - `docs/config.docker.toml` sets `assets_dir = "/usr/local/share/wardenlens/ui"` and the image carries the bundle
   there as its own read-only layer (the runtime stage copies the dist directory from a UI build stage, next to
   `/usr/local/bin/wardenlens`). The UI build stage has `WORKDIR /wardenlens-ui-build` (never `/src`), installs the wasm
-  target and the pinned `wasm-bindgen-cli`, runs `cargo fetch --locked --target wasm32-unknown-unknown` (network is
+  target and the pinned `wasm-bindgen-cli`, runs plain `cargo fetch --locked` (all targets, ruling R7; network is
   available during an image build; the gate is not an image build) and then `scripts/ui-build`. **Build inputs (ruling
-  R7):** the stage copies only `scripts/ui-build`, `docs/openapi.json`, `crates/`, `rust-toolchain.toml` and `Cargo.*`.
+  R7, amended 2026-11-29):** the stage copies the **same workspace inputs as the builder stage**, `crates/`, `cameras/`,
+  `third_party/` (the root `Cargo.toml` `[patch.crates-io]` points at `third_party/retina`, so every cargo command fails
+  without it, M4), `Cargo.*` and `rust-toolchain.toml`, plus `scripts/ui-build` and `docs/openapi.json`.
   Because `.dockerignore` excludes `docs/` and `scripts/`, it admits exactly those two files with negated patterns
   (`!scripts/ui-build`, `!docs/openapi.json`) and a comment giving the reason; #289 owns both edits. The native stage keeps building only
   `-p wardenlens-cli`, so the image's server build never compiles Leptos.
@@ -490,17 +496,28 @@ This ADR owns neither; it supplies the measurement and the requirements below as
   origin's scheme, not on the listener, so `tailscale serve` in front of a loopback listener works; there is no
   plain-HTTP login off localhost), a session bootstrap `GET /api/v1/session`, and no token or password in web storage (#297).
 - **`SameSite=Strict` is per site**, so it does not replace the `Origin` check above.
-- **iPhone Safari** exposes `MediaSource` only as `ManagedMediaSource` on recent iOS versions (not verified here);
-  ADR 0008 must confirm the phone path before the WebSocket transport is declared supported on phones.
+- **iPhone Safari** exposes `MediaSource` only as `ManagedMediaSource` on recent iOS versions (not verified here). The
+  UI reaches it through a `#[wasm_bindgen] extern "C"` binding block in the wasm (section 1), since `web-sys` may lack
+  it; feature detection picks `MediaSource` or `ManagedMediaSource`. ADR 0008 must confirm the phone path before the
+  WebSocket transport is declared supported on phones.
 
 ### 9. What the UI needs from authentication (interface only)
 
 The UI never stores a credential. Login posts the form to the API and relies on the cookie; `401` anywhere returns to
 `/login` and remembers the requested route; the remembered return route is stored and used **only if it passes the
-client-route pass-list of section 5** (the same file-driven check, query string dropped), otherwise login lands on
-`/live`, so a crafted `?next=` can never redirect off-site (no open redirect; table-tested in #297). The environment
+client-route pass-list of section 5** (the same file-driven check, query string dropped) **and its root is not
+`login`** (a return to the login page would loop), otherwise login lands on `/live`, so a crafted `?next=` can never redirect off-site (no open redirect; table-tested in #297). The environment
 badge comes from the session response. Mutating requests
-carry the CSRF header, as does every other request (section 7). Everything else (hashing, throttling, roles, TLS, cookie flags) is ADR 0009's.
+carry the CSRF header, as does every other request (section 7).
+
+**Stale tab (bundle id).** A tab that stays open across a UI update would run the old wasm against the new API. Every
+bundle has a **bundle id**: the first 16 hex digits of the SHA-256 of the text lines `<name> <sha256>\n` of all manifest
+files except `index.html`, in manifest order (so it does not depend on the index it is written into). Step 5 writes it
+into `index.html` as `<meta name="wl-bundle" content="<id>">`; `UiAssets` computes the same id at load, and the session
+bootstrap response (ADR 0009, #297) carries it as `ui_bundle`. When the client sees a different id it reloads the page
+once; if the page load was itself a reload (`performance` navigation type `reload`) and the id still differs, it shows a
+"reload required" banner instead, so there is never a reload loop and no web storage is used. #288 tests the id
+computation and #297 tests the client rule. Everything else (hashing, throttling, roles, TLS, cookie flags) is ADR 0009's.
 
 ### 10. Supply chain (SEC-8)
 
@@ -592,10 +609,33 @@ calls `auto::Builder::serve_connection`; `hyper-util-0.1.21/src/server/conn/auto
 upgradeable connection (line 219).
 
 **M3. Crate facts and the licence walk.** `cargo info leptos` and `cargo info leptos@0.8` (which downloaded the two
-`leptos` crate files into the cargo cache, the only download), then the crates.io HTTP API for versions, licences,
+`leptos` crate files into the cargo cache, the only download of round 1), then the crates.io HTTP API for versions, licences,
 owners and per-version dependency lists; a throwaway script (standard-library Python, 1.1 s between requests)
 followed non-optional normal dependencies from `leptos` 0.8.23 and compared the names with `Cargo.lock`
 (248 packages): 147 crates, 79 not in the lock, two licences outside the allow list (section 10).
+
+**M4. The Docker UI stage input set (round 5).** In a throwaway directory under the session scratchpad (deleted
+afterwards) the exact stage inputs were copied from the repository: `crates/`, `cameras/`, `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml`, `docs/openapi.json`, and, in the passing case, `third_party/` (`scripts/ui-build` does not exist
+yet). Each run used an empty `CARGO_HOME` inside the scratch directory and no `.git`.
+
+| step (commands, cwd = the copy) | result |
+|---|---|
+| `cargo fetch --locked` **without** `third_party/` | fails at once: `patch location .../third_party/retina does not contain packages matching retina` (the blocker of review round 4) |
+| `cargo fetch --locked` **with** `third_party/` | succeeds; 246 crate files in the empty cargo home |
+| then `CARGO_NET_OFFLINE=true cargo metadata --offline --locked --format-version 1` (the step 1 probe) and the same with `--filter-platform wasm32-unknown-unknown` | both exit 0 |
+| fresh empty cargo home, `cargo fetch --locked --target wasm32-unknown-unknown`, then the host `cargo metadata --offline --locked` | the fetch stores 222 files (24 fewer) and the host probe fails: `failed to download anstyle-wincon v3.0.11` |
+
+So the stage needs `third_party/`, and the fetch must be plain `cargo fetch --locked`: a wasm32-only fetch leaves
+crates that the build still needs. Limits: the lockfile today has no wasm32-only dependencies, so the probe was proven
+for the existing graph, not for Leptos; `cargo fetch` downloaded the crates into the scratch cargo home (the only
+network use of this round, authorised by the brief).
+
+**M5. `#[wasm_bindgen]` under `forbid(unsafe_code)`.** A scratch crate with `#![forbid(unsafe_code)]`, edition 2024,
+`wasm-bindgen =0.2.130` (from the cargo cache, offline) and `#[wasm_bindgen] extern "C" { pub type Probe; #[wasm_bindgen(method, js_name = ping)] fn ping(this: &Probe) -> u32; }` passed `cargo check --offline` on the host and with
+`--target wasm32-unknown-unknown`; adding an exported `#[wasm_bindgen] pub fn hello() -> u32` also passed on both. This
+was `cargo check`, not `clippy -D warnings`, and no Leptos macro was involved. The earlier claim that the attribute
+expands to `unsafe` and breaks the forbid was wrong.
 
 **Not measured, and why.** Wasm size, build time, native `cargo test --workspace` time with Leptos in the tree, and
 any real Leptos behaviour: the wasm target and `wasm-bindgen-cli` are now installed on this host (Owner actions), but the Leptos crates are not in
@@ -645,11 +685,12 @@ host that builds offline before the #283 change to `rust-toolchain.toml` merges*
    on any other development host.
 3. **Pending:** CI (human-only, #286): the same two steps, versions recorded in the workflow; and the UI build stage
    of the Dockerfile (#289) does the same inside the image build.
-6. **Pending, after #283 puts the wasm32 dependencies in `Cargo.lock`:** `cargo fetch --locked --target
-   wasm32-unknown-unknown` on every host that builds the UI offline, in CI (#286) and in the Docker UI stage (#289);
-   repeated whenever a wasm32 dependency changes. `scripts/ui-build` step 1 fails with this command until it is done.
-4. **Approved (2026-11-29):** the two `deny.toml` per-crate licence exceptions of section 10. Nothing to do.
-5. Chrome is already installed (ADR 0011 uses it); nothing to do.
+4. **Pending, after #283 puts the wasm32 dependencies in `Cargo.lock`:** plain `cargo fetch --locked` (all targets, not
+   `--target wasm32-unknown-unknown`, M4) on every host that builds the UI offline, in CI (#286) and in the Docker UI
+   stage (#289); repeated whenever a dependency changes. `scripts/ui-build` step 1 fails with this command until it
+   is done.
+5. **Approved (2026-11-29):** the two `deny.toml` per-crate licence exceptions of section 10. Nothing to do.
+6. Chrome is already installed (ADR 0011 uses it); nothing to do.
 
 ## Open risks and follow-ups
 
@@ -657,11 +698,12 @@ host that builds offline before the #283 change to `rust-toolchain.toml` merges*
 2. **The dependency walk gives lower bounds.** The two disallowed licences are real for the latest crates at the
    time; the real resolve (forced optional dependencies, exact versions) may add crates and licences. #283 records
    the real numbers and stops and asks on any new licence (section 10).
-3. **`unsafe_code = "forbid"` and macro output.** The design avoids `#[wasm_bindgen]` (section 1), but whether Leptos'
+3. **Lints and macro output.** `#[wasm_bindgen]` itself compiles under `forbid(unsafe_code)` (M5), so the earlier
+   worry about it is withdrawn; whether Leptos'
    `view!` and `#[component]` output passes `clippy::all = deny` with `-D warnings` is unknown. If a macro trips a lint
    the remedy is a narrow `#[cfg_attr(target_arch = "wasm32", expect(lint, reason = "..."))]` (section 1), never a
    weaker workspace lint;
-   if a `forbid(unsafe_code)` conflict appears this ADR is amended before anything else.
+   if a `forbid(unsafe_code)` conflict appears with a Leptos macro this ADR is amended before anything else.
 4. **`style=` handling in Leptos** is unverified; the CSP blocks the attribute form (M1). Net: the e2e violation check.
 5. **Safari and Firefox.** `connect-src 'self'` covering `ws:`/`wss:` was measured in Chrome only. If Safari does not
    match `'self'` for WebSocket, the fix is an explicit `wss://<configured public host>` source taken from config,
@@ -691,7 +733,7 @@ Proposed follow-up: none beyond the tickets already filed; the Safari check (ris
 
 ## Review history
 
-Round 2 (all three verifiers failed it) and round 3 (this revision). "Section" is a section of this ADR.
+Round 2 and round 3 (the findings of the verifiers that failed each round). "Section" is a section of this ADR.
 
 | finding | where it changed |
 |---|---|
@@ -720,14 +762,14 @@ Round 2 (all three verifiers failed it) and round 3 (this revision). "Section" i
 Round 2 items (the previous revision) are in the git history of this file: contract test links, directory-walking scan,
 single route list, ADR 0007 ownership, no-UI behaviour, build hardening, owner approvals, TLS off localhost.
 
-Round 4 (this revision; the round cap is 5).
+Round 4.
 
 | finding | where it changed |
 |---|---|
 | HSTS and cookie `Secure` keyed on the listener, breaks `tailscale serve`; "the proxy sets it" (reviewer, adversary) | Section 5 headers (ruling R6: keyed on the browser-facing origin's scheme, `tailscaled` adds no HSTS, `max-age=86400`); section 8 cookie bullet |
 | Section 8 restates a narrower Origin rule | Section 8: a citation of the R1 rule of ADR 0009 only |
 | Docker UI stage cannot see `scripts/` or `docs/` | Section 6 (ruling R7: two negated `.dockerignore` entries, stage inputs, `WORKDIR /wardenlens-ui-build`); template at `crates/wardenlens-ui/index.template.html` (section 2 step 5) |
-| Offline gate fails: wasm32-only deps never fetched | Section 2 step 1 (`cargo metadata --offline --filter-platform` probe with a named fix); Owner action 6; Docker stage runs `cargo fetch` |
+| Offline gate fails: wasm32-only deps never fetched | Section 2 step 1 (offline probe with a named fix; superseded in round 5: plain `cargo fetch --locked`); Owner action 4; Docker stage runs `cargo fetch` |
 | No way to bundle the ADR 0008 JS player | Section 3 "No JavaScript is authored or bundled" (ruling R8: Rust/web-sys player in the wasm; a test refuses hand-written `.js`) |
 | Schema files named under `docs/` (R4 updated) | Section 7 check 7 and the downstream table: "the schema file each owning ADR commits" |
 | Asset read bounded with `take(size + 1)` | Section 5 loader bullet |
@@ -739,3 +781,18 @@ Round 4 (this revision; the round cap is 5).
 | "build dependencies" wording | Section 10 |
 | Dev path must be absolute | Section 6 |
 | Canonical openapi serialiser lives in a test file | Section 4: #288 moves it into library code without panics (#280 follow-up) |
+
+Round 5 (this revision; the final round, cap 5).
+
+| finding | where it changed |
+|---|---|
+| Docker UI stage omits `third_party/`, so the root `[patch]` breaks every cargo command (reviewer blocker, adversary; ruling R7 amended) | Section 6 stage inputs; Measurements M4 (reproduced and proven) |
+| `cargo fetch --target wasm32` skips host-only build dependencies | Section 2 step 1 probe (whole graph) and message; Owner action 4; Docker stage; M4 |
+| `#[wasm_bindgen]` under `forbid(unsafe_code)`; extern blocks allowed; iPhone `ManagedMediaSource` path | Section 1; section 8; risk 3; M5 |
+| Step 7b should use `pwd -P`; wrong `-a` rationale | Section 2 step 7b |
+| Stale open tab | Section 9 "Stale tab (bundle id)"; section 2 step 5 meta tag |
+| Owner-action numbering; review-history header | Owner actions; this appendix |
+| `login` excluded from the return-route pass-list | Section 9 |
+| HSTS on the plain loopback listener is harmless | Section 5 headers |
+| Stale "context contains only" wording | Section 5 pass-list bullet |
+| `405` on UI paths is `no-store` | Section 5 routing paragraph |
