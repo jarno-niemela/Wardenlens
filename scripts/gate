@@ -33,8 +33,9 @@ for t in lib.adv.sh lib-r2.adv.sh cams-r1.adv.sh cams-r2.adv.sh cams-r3.adv.sh c
 done
 if command -v shellcheck >/dev/null; then
   step "shellcheck"
+  # shellcheck disable=SC2046 # the staged hooks have safe names (hook_staged_list); an absent scripts/hooks-staged expands to nothing
   shellcheck -x scripts/agents scripts/ticket scripts/ticket-audit scripts/verify scripts/gate scripts/labels.sh \
-    scripts/site-id-check scripts/lib/vault.sh scripts/hooks-staged/pre-* scripts/tests/*.sh scripts/tests/adversarial/*.sh \
+    scripts/site-id-check scripts/lib/vault.sh $(compgen -G 'scripts/hooks-staged/pre-*' || true) scripts/tests/*.sh scripts/tests/adversarial/*.sh \
     scripts/docker-selftest docker/entrypoint.sh \
     spikes/s1-cameras/lib.sh spikes/s1-cameras/tests/*.sh .claude/hooks/*.sh .githooks/*
 fi
