@@ -47,15 +47,19 @@ ref name or a workflow path that holds a value (the scan refuses as `ref:<index>
 3. lines around the `while read` loop that collect the updates and ref names, then scan every update before the policy
    loop runs (the policy loop is the original loop body, unchanged).
 
-The test pins the two files by RAW sha256 (no normalisation): `scripts/hooks-staged/REVIEWED_DIFF` holds the sha256 of the
-installed `.githooks/pre-push` and of the staged `pre-push`, and `scripts/tests/lib/hook-pairing.sh` passes only if the
-staged file is byte-identical to the installed one or both values match. A moved block, an added line or a one-byte edit
-fails it. Changing either pin needs a verifier review of the full `scripts/tests/lib/hook-pairing.sh --show` output (a
-`diff -u` with context); `--sha` prints the values. Once the owner has installed the staged hook the files are identical
-and the pins no longer matter.
+The test pins EVERY staged file by RAW sha256 (no normalisation, one code path, `hook_staged_gap` in
+`scripts/tests/lib/hook-pairing.sh`). The set is the listing of this directory minus `README.md` and `REVIEWED_DIFF` (the
+exclusion list is in the checking code). A file F passes only if it is byte-identical to `.githooks/F`, or
+`REVIEWED_DIFF` has a line `F INSTALLED_SHA256=<hex> STAGED_SHA256=<hex>` whose values both match the raw sha256 of
+`.githooks/F` and of the staged F. An unpinned file, a file with no installed counterpart, a pin for an absent file and a
+malformed, duplicate or unknown-key pin line all fail; so do a moved block, an added line (an inserted `exit 0` included)
+and a one-byte edit. Changing any pin needs a verifier review of the full `scripts/tests/lib/hook-pairing.sh --show [FILE]`
+output (a `diff -u` with context; a hook change is a privilege change); `--sha` prints a line to pin for every file that is not byte-identical. Once the owner has
+installed a staged hook the files are identical and its pin is stale: the check still passes (it notes the stale pin on
+stderr). Symlinks, names outside `[A-Za-z0-9._-]` and an excluded name that is not a regular file fail it.
 
 Show the difference with `diff -u .githooks/pre-push scripts/hooks-staged/pre-push` (its only `-` lines are `refuse` calls whose detail changed); the tests
-check that (`scripts/tests/hooks-staged.test.sh`) and also run every existing `pre-push.test.sh` case against the staged
+check the pins (`scripts/tests/hooks-staged.test.sh`) and also run every existing `pre-push.test.sh` case against the staged
 file.
 
 ## `pre-commit`: the combined form
@@ -82,6 +86,11 @@ diff -u .githooks/pre-push scripts/hooks-staged/pre-push
 scripts/gate
 ```
 
-After step 2 these staged copies can be deleted, or kept: `scripts/tests/hooks-staged.test.sh` keeps working either
-way (a staged copy that is behind the installed hook fails its "only adds lines" check, which is the signal to refresh
-it).
+After step 2 the gate passes whichever you do with these staged copies, and this is tested (the whole
+`scripts/tests/hooks-staged.test.sh` and every `scripts/tests/adversarial/hooks-staged*.adv.sh` run on a copy of the tree
+with every staged hook installed, and on a copy with the staged directory deleted; both pass). Kept: a byte-identical file
+needs no pin, a pin line for it is only noted as stale on stderr, and the behavioural cases run against the installed hook.
+Deleted (the whole `scripts/hooks-staged/` directory): the check passes when the directory is missing, the cases that read
+staged files are skipped with a note or run against the installed hook, and `scripts/gate` skips the missing staged files.
+Deleting only SOME staged files leaves pins that name absent files, and that fails, so delete the pin lines of a deleted
+file with it. Remove stale pin lines (or the whole directory) in a later PR.

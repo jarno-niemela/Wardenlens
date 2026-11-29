@@ -11,6 +11,7 @@ set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 installed=$root/.githooks/pre-push
 staged=$root/scripts/hooks-staged/pre-push
+[[ -f "$staged" ]] || staged=$installed   # installed, or the staged dir deleted: the installed hook is the base
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   $1"; }
