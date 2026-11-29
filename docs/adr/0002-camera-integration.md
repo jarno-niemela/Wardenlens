@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-22
 - Ticket: #20 (epic #15)
+- Amended by ADR 0008 (#274): "Consequences", the per-camera connection budget, now includes an on-demand sub-stream session for live video (ADR 0008 section 1, open risk 1).
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`);
 addresses and credentials are kept outside the repository. Everything below was measured against the

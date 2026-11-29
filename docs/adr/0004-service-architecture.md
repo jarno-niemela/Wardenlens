@@ -5,6 +5,7 @@
 - Ticket: #40 (epic #16)
 - Amended by: ADR 0009 (section 9: sessions and cookies, roles, CSRF and the `Origin` rule, mandatory TLS off loopback, TLS 1.3 and
   ALPN `h2` + `http/1.1` on the TLS listener, and the principal cache) and ADR 0010 (section 9 serving).
+- Amended by ADR 0008 (#274): section 2 (HTTP/2 is negotiated on the TLS listener), section 8 (a `wardenlens-live` crate; the clip planner lives in core, so the api crate gains no new edge) and section 9 (an HTTP/2 listener's pre-authentication bound: 16 streams per connection, 128 MiB of headers and request-body windows across 256 connections, a 10 s wait for a concurrency slot; the accept loop uses `serve_connection_with_upgrades`; live streams and sockets get their own caps inside the 256 connection permits; streamed bodies gain live streams and clips as owners; the cookie-authenticated media routes need the CSRF header (cross-ADR R2) and `live/ws` needs the Origin rule of ADR 0009 (R1)). The login and TLS model of section 9 is amended by ADR 0009, not here.
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002).
 Examples use only `192.0.2.x` (TEST-NET-1) or `*.invalid`. Crate facts below were observed on 2026-11-23 with
