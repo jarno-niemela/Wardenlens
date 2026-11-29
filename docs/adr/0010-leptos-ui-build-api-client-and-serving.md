@@ -36,6 +36,11 @@ files are opened only through `wardenlens-fsutil` `RootDir` (ADR 0005 section 3)
    ADR 0008, which owns only the video route, framing and limits. The shared WebSocket plumbing is owned by ADR 0007
    section 9, section 8. Effect here: the CSP admits both transports, section 5.)
 
+4. **TLS everywhere off localhost (2026-11-29):** "HTTP only with TLS, do not allow plain unprotected HTTP connections
+   on anything that leaves localhost." Any non-loopback listener is TLS (in-process rustls, owned by ADR 0009); plain
+   HTTP is allowed on loopback only. Effect here: off localhost the UI and API are served over `https` and `wss`, HTTP/2
+   is available there, and everything in this ADR that mentions a "LAN" transport means TLS (sections 5 and 8).
+
 ### Owner approval (2026-11-29)
 
 The owner approved: Leptos 0.8 with client-side rendering; the axum `ws` feature (ADR 0007 section 9); and the two
@@ -289,7 +294,13 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
   Referrer-Policy: no-referrer
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Resource-Policy: same-origin
+  Strict-Transport-Security: max-age=31536000
   ```
+
+  `Strict-Transport-Security` is added **only on responses served over TLS** (never on a plain loopback listener, where
+  it would be ignored by browsers and would pin `localhost` to https), and carries no `includeSubDomains` or `preload`
+  (a household host name must not pin its siblings). Whether a response was served over TLS is known by the listener
+  (ADR 0009 owns TLS and the flag that tells the layer); behind a TLS-terminating proxy on loopback the proxy sets it.
 
   and, on **every response under `/api/`** (success, error, streamed), `Cache-Control: no-store` (overriding, applied
   by the same layer on the API subtree; the UI's own `Cache-Control` of the table above is not touched). "Every response"
@@ -315,8 +326,9 @@ with the headers below, `/` included**; `/api/` is unchanged, and `GET /api/v1/h
 
   Why each CSP part (all checked in "Measurements" unless noted): `'wasm-unsafe-eval'` is required to compile
   WebAssembly and does **not** permit `eval` or `new Function` (both stayed blocked); `connect-src 'self'` admits the
-  same-origin API and the same-origin WebSocket; `media-src 'self' blob:` admits `<video src=/api/...>` (LAN HTTP
-  streaming) and a `MediaSource` object URL (WebSocket fMP4); `img-src blob: data:` admits snapshot blobs; there is no
+  same-origin API and the same-origin WebSocket, which off localhost is `wss` on the same origin (`'self'` matches the
+  `wss` scheme of the page's own host; M1 measured `ws` on a loopback origin, `wss` was not run, see risk 5); `media-src 'self' blob:` admits `<video src=/api/...>` (LAN HTTP
+  streaming, over https off localhost) and a `MediaSource` object URL (WebSocket fMP4); `img-src blob: data:` admits snapshot blobs; there is no
   `unsafe-inline` for script or style.
 - **UI rules that the CSP imposes.** (a) Static styling lives in `app-<h>.css`. (b) Dynamic styling is done through the
   CSSOM (`element.style.setProperty`, or CSS custom properties set on the root element), **never** with a `style=`
@@ -417,10 +429,16 @@ This ADR owns neither; it supplies the measurement and the requirements below as
 - **The accept loop cannot upgrade today (input to ADR 0007).** `wiring/http.rs` calls `serve_connection`; hyper-util
   0.1.21 (`auto::Builder`) has a separate `serve_connection_with_upgrades` (M2), and an HTTP/1 WebSocket upgrade does not
   work on the former; the upgradeable connection implements `GracefulConnection`, so `GracefulShutdown::watch` accepts
-  it (read in the vendored source, not run). Today an upgraded connection would keep its connection-semaphore permit for
-  its whole life and leave the 64-in-flight and 30 s limits after the `101`; how that is capped is ADR 0007's.
+  it (read in the vendored source, not run). hyper 1.12's `UpgradeableConnection` **resolves at the `101` upgrade**, so
+  an upgraded WebSocket does **not** hold its connection-semaphore permit (cap 256) unless the permit is moved into the
+  `on_upgrade` task; that hand-off is ADR 0007 section 9's, and it also decides the cap on WebSocket sessions. After the
+  `101` the session is outside the 64-in-flight and 30 s limits. The accept loop is TLS off localhost (ADR 0009,
+  rustls, HTTP/2 available there), so ADR 0007's upgrade handling must cover the TLS stream and, if HTTP/2 is offered,
+  its WebSocket form (RFC 8441) or refuse it; that choice is theirs.
 - **Requirement on every WebSocket upgrade handler:** reject any `Origin` other than the server's own (section 5).
 - **Cookie scope for the UI** is decided in ADR 0009; the UI assumes only: same origin, an `HttpOnly` session cookie
+  that is `Secure` whenever the listener is not loopback (every non-loopback listener is TLS, so there is no plain-HTTP
+  login off localhost),
   the script cannot read, a session bootstrap `GET /api/v1/session`, and no token or password in web storage (#297).
 - **`SameSite=Strict` is per site**, so it does not replace the `Origin` check above.
 - **iPhone Safari** exposes `MediaSource` only as `ManagedMediaSource` on recent iOS versions (not verified here);
@@ -593,7 +611,7 @@ host that builds offline before the #283 change to `rust-toolchain.toml` merges*
 4. **`style=` handling in Leptos** is unverified; the CSP blocks the attribute form (M1). Net: the e2e violation check.
 5. **Safari and Firefox.** `connect-src 'self'` covering `ws:`/`wss:` was measured in Chrome only. If Safari does not
    match `'self'` for WebSocket, the fix is an explicit `wss://<configured public host>` source taken from config,
-   never from the `Host` header (header injection). To be checked by the first WebSocket task on a Safari device.
+   never from the `Host` header (header injection). `wss` itself was not measured. To be checked by the first WebSocket task on a Safari device.
 6. **First paint.** A multi-megabyte wasm without `wasm-opt`; gzip (build step 6) helps remote clients. #283 measures;
    remedies in order: `opt-level = "s"`, then `wasm-opt` as a pinned optional step (new owner action).
 7. **Unauthenticated static UI.** Public by design (no data); it discloses that the host runs Wardenlens and which UI

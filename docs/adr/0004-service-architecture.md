@@ -175,7 +175,9 @@ and narrows `secrets` to key handling and seal/open; `index` never depends on `v
 > Amended by ADR 0010 (section 5): the UI assets and the client routes are public static files outside `/api/`, and every
 > response of the router carries the CSP and security headers; every `/api/` response is `Cache-Control: no-store`.
 > Unknown paths outside `/api/` are `404`, not `401`. The health body gains one field, `"ui":"served|absent|refused"`.
-> Login, sessions, roles and TLS amend this section in ADR 0009.
+> Owner ruling 2026-11-29: any non-loopback listener must be TLS; plain HTTP is loopback only (ADR 0009 owns it), which
+> supersedes this section's "plain HTTP bound to a private address" decision. Login, sessions, roles and TLS amend this
+> section in ADR 0009.
 
 **Threat model (LAN API).**
 
