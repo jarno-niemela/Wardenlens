@@ -37,9 +37,13 @@ pub enum AddressRefusal {
     /// The port is empty after `:`, not digits, or not 1 to 65535.
     #[error("the port is invalid")]
     Port,
-    /// There is no path, or the path (or a query) is refused by the service path rule.
-    #[error("the path is missing or refused")]
+    /// The path is refused by the service path rule.
+    #[error("the path is refused")]
     Path,
+    /// The query is empty, too long, or has a byte outside the query pass-list (`%`, `?`, `/`,
+    /// `@`, space, control, non-ASCII).
+    #[error("the query is refused")]
+    Query,
 }
 
 /// Why an ONVIF call failed.

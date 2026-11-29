@@ -73,17 +73,54 @@ fn every_request_is_well_formed_xml_with_escaped_user_and_no_password() {
 }
 
 #[test]
-fn security_header_is_fresh_per_request() {
+fn security_header_is_fresh_per_request_for_every_builder() {
     let c = cred();
-    let a = text(&renew_request(Some(&c)).unwrap());
-    let b = text(&renew_request(Some(&c)).unwrap());
-    let nonce = |s: &str| between(s, "Base64Binary\">", "</wsse:Nonce>").to_owned();
-    assert_ne!(nonce(&a), "");
-    assert_ne!(nonce(&a), nonce(&b));
-    assert_ne!(
-        between(&a, "PasswordDigest\">", "<"),
-        between(&b, "PasswordDigest\">", "<")
-    );
+    let builders: [fn(&Credential) -> PullPointRequest; 4] = [
+        |c| create_pull_point_request(Some(c), None).unwrap(),
+        |c| pull_messages_request(Some(c), 5).unwrap(),
+        |c| renew_request(Some(c)).unwrap(),
+        |c| unsubscribe_request(Some(c)).unwrap(),
+    ];
+    for build in builders {
+        let (a, b) = (text(&build(&c)), text(&build(&c)));
+        let nonce = |s: &str| between(s, "Base64Binary\">", "</wsse:Nonce>").to_owned();
+        assert_ne!(nonce(&a), "");
+        assert_ne!(nonce(&a), nonce(&b));
+        let digest = |s: &str| between(s, "PasswordDigest\">", "<").to_owned();
+        assert_ne!(digest(&a), "");
+        assert_ne!(digest(&a), digest(&b));
+    }
+}
+
+#[test]
+fn request_debug_shows_only_action_and_length() {
+    let c = cred();
+    for r in [
+        create_pull_point_request(Some(&c), Some("tns1:A/B")).unwrap(),
+        pull_messages_request(Some(&c), 5).unwrap(),
+        renew_request(Some(&c)).unwrap(),
+        unsubscribe_request(Some(&c)).unwrap(),
+    ] {
+        let t = text(&r);
+        let dbg = format!("{r:?}");
+        for secret in [
+            between(&t, "<wsse:Username>", "<"),
+            between(&t, "Base64Binary\">", "<"),
+            between(&t, "PasswordDigest\">", "<"),
+            between(&t, "<wsu:Created>", "<"),
+        ] {
+            assert_ne!(secret, "");
+            assert!(!dbg.contains(secret), "{dbg}");
+        }
+        assert_eq!(
+            dbg,
+            format!(
+                "PullPointRequest {{ action: {:?}, envelope: <redacted, {} bytes> }}",
+                r.action,
+                r.envelope.len()
+            )
+        );
+    }
 }
 
 #[test]
@@ -145,7 +182,6 @@ fn pull_timeout_is_pt5s_and_limit_is_bounded() {
     assert_eq!(limit(64), "64");
     assert_eq!(limit(65), "64");
     assert_eq!(limit(u16::MAX), "64");
-    assert!(usize::from(DEFAULT_MESSAGE_LIMIT) <= MAX_NOTIFICATIONS);
     assert_eq!(MAX_NOTIFICATIONS, 64);
 }
 
@@ -165,7 +201,7 @@ fn refused(why: R) -> Result<(u16, String), OnvifError> {
 
 #[test]
 fn accepted_addresses() {
-    let rows: [(&str, &str, u16, &str); 9] = [
+    let rows: [(&str, &str, u16, &str); 14] = [
         (
             "http://cam.invalid:2020/event-1",
             "cam.invalid",
@@ -185,10 +221,65 @@ fn accepted_addresses() {
         ("http://192.0.2.7:65535/a", "192.0.2.7", 65535, "/a"),
         ("http://192.0.2.7:00080/a", "192.0.2.7", 80, "/a"),
         ("http://cam.invalid/", "cam.invalid", 80, "/"),
+        ("http://cam.invalid", "cam.invalid", 80, "/"),
+        ("http://cam.invalid:2020", "cam.invalid", 2020, "/"),
+        ("http://cam.invalid?Idx=0", "cam.invalid", 80, "/"),
+        ("http://cam.invalid/e?x=1", "cam.invalid", 80, "/e"),
+        (
+            "http://cam.invalid:80/onvif/Subscription?Idx=00_0",
+            "cam.invalid",
+            80,
+            "/onvif/Subscription",
+        ),
     ];
     for (a, cfg, port, path) in rows {
         assert_eq!(addr(a, cfg), Ok((port, path.to_owned())), "{a}");
     }
+}
+
+#[test]
+fn request_target_joins_path_and_query() {
+    let h = host("cam.invalid");
+    let t = |a: &str| {
+        let p = parse_subscription_address(a, &h).unwrap();
+        (p.request_target(), p.query().map(str::to_owned))
+    };
+    assert_eq!(t("http://cam.invalid/e"), ("/e".to_owned(), None));
+    assert_eq!(t("http://cam.invalid"), ("/".to_owned(), None));
+    assert_eq!(
+        t("http://cam.invalid/e?Idx=0"),
+        ("/e?Idx=0".to_owned(), Some("Idx=0".to_owned()))
+    );
+    assert_eq!(
+        t("http://cam.invalid?Idx=0"),
+        ("/?Idx=0".to_owned(), Some("Idx=0".to_owned()))
+    );
+    // The first `?` splits; every query byte of the pass-list is accepted.
+    let all = "AZaz09._~=&+,;:!$'()*-";
+    assert_eq!(
+        t(&format!("http://cam.invalid/e?{all}")).1.as_deref(),
+        Some(all)
+    );
+    let at = "q".repeat(254);
+    assert_eq!(
+        addr(&format!("http://cam.invalid/?{at}"), "cam.invalid"),
+        Ok((80, "/".to_owned()))
+    );
+    assert!(
+        parse_subscription_address(&format!("http://cam.invalid/a?{}", "q".repeat(253)), &h)
+            .is_ok()
+    );
+    assert!(
+        parse_subscription_address(&format!("http://cam.invalid/a?{}", "q".repeat(254)), &h)
+            .is_err()
+    );
+    assert!(
+        addr(
+            &format!("http://cam.invalid/?{}", "q".repeat(255)),
+            "cam.invalid"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -283,10 +374,43 @@ fn every_refusal_form() {
         ("http://cam.invalid:8 0/e".into(), c, R::Syntax),
         ("http://cam.invalid:8x/e".into(), c, R::Port),
         // path
-        ("http://cam.invalid".into(), c, R::Path),
-        ("http://cam.invalid?x=1".into(), c, R::Path),
-        ("http://cam.invalid:80".into(), c, R::Path),
-        ("http://cam.invalid/e?x=1".into(), c, R::Path),
+        ("http://cam.invalid/e?a%41".into(), c, R::Query),
+        ("http://cam.invalid/e??".into(), c, R::Query),
+        ("http://cam.invalid/e?a?b".into(), c, R::Query),
+        ("http://cam.invalid/e?a/b".into(), c, R::Query),
+        ("http://cam.invalid/e?".into(), c, R::Query),
+        ("http://cam.invalid?".into(), c, R::Query),
+        ("http://cam.invalid/e?a@b".into(), c, R::Query),
+        ("http://cam.invalid/e?a\\b".into(), c, R::Query),
+        ("http://cam.invalid/e?a[b".into(), c, R::Query),
+        ("http://cam.invalid/e?a\"b".into(), c, R::Query),
+        ("http://cam.invalid/e?a<b".into(), c, R::Query),
+        ("http://cam.invalid/e?a|b".into(), c, R::Query),
+        ("http://cam.invalid/e?a{b".into(), c, R::Query),
+        ("http://cam.invalid/e?\u{e4}".into(), c, R::Syntax),
+        ("http://cam.invalid/e? ".into(), c, R::Syntax),
+        ("http://cam.invalid/e?a b".into(), c, R::Syntax),
+        ("http://cam.invalid/e?a\r\nb".into(), c, R::Syntax),
+        (
+            format!(
+                "http://cam.invalid/e?{}",
+                "q".repeat(crate::MAX_SERVICE_PATH_LEN + 1)
+            ),
+            c,
+            R::Query,
+        ),
+        (
+            format!("http://cam.invalid/{}?q", "a".repeat(255)),
+            c,
+            R::Query,
+        ),
+        (
+            format!("http://cam.invalid/{}?q", "a".repeat(256)),
+            c,
+            R::Path,
+        ),
+        ("http://cam.invalid/e?x=1#f".into(), c, R::Fragment),
+        ("http://cam.invalid/e%2f?x=1".into(), c, R::Path),
         ("http://cam.invalid/e%2f".into(), c, R::Path),
         ("http://cam.invalid/../e".into(), c, R::Path),
         ("http://cam.invalid//e".into(), c, R::Path),
@@ -312,7 +436,7 @@ fn refusals_never_echo_the_address() {
         format!("http://{secret}:{secret}@cam.invalid/e"),
         format!("http://{secret}.invalid/e"),
         format!("https://{secret}/e"),
-        format!("http://cam.invalid/{secret}?x"),
+        format!("http://cam.invalid/e?{secret}%"),
         format!("http://cam.invalid:{secret}/e"),
     ] {
         let e = parse_subscription_address(&a, &host("cam.invalid"))
@@ -352,6 +476,21 @@ proptest! {
         let a = format!("http://{h}/p");
         let accepted = parse_subscription_address(&a, &configured).is_ok();
         prop_assert_eq!(accepted, h.eq_ignore_ascii_case(&cfg));
+    }
+
+    /// An accepted query holds only pass-list bytes; the request target never has CR, LF, space,
+    /// `#` or `%`, and has exactly one `?` at most.
+    #[test]
+    fn accepted_query_and_target_are_clean(q in prop_oneof![".{0,40}", "[A-Za-z0-9._~=&+,;:!$'()*-]{1,40}"], p in prop_oneof!["/[a-z/]{0,10}", Just(String::new())]) {
+        let a = format!("http://cam.invalid{p}?{q}");
+        if let Ok(x) = parse_subscription_address(&a, &host("cam.invalid")) {
+            let query = x.query().unwrap_or_default();
+            prop_assert!(!query.is_empty() && query.len() < crate::MAX_SERVICE_PATH_LEN);
+            prop_assert!(query.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~=&+,;:!$'()*-".contains(&b)));
+            let t = x.request_target();
+            prop_assert!(!t.contains(['\r', '\n', ' ', '#', '%']));
+            prop_assert!(t.matches('?').count() <= 1 && t.starts_with('/'));
+        }
     }
 
     #[test]
@@ -583,7 +722,8 @@ fn invalid_notifications_are_skipped_and_counted_not_fatal() {
         note_with(&"a".repeat(MAX_TOPIC_LEN + 1), "", "", ""),
         note_with(MOTION, r#"PropertyOperation="changed""#, "", ""),
         note_with(MOTION, r#"PropertyOperation="Bogus""#, "", ""),
-        note_with(MOTION, r#"UtcTime="yesterday""#, "", ""),
+        note_with(MOTION, &format!(r#"PropertyOperation="{}""#, "C".repeat(257)), "", ""),
+        note_with(MOTION, &format!(r#"UtcTime="{}""#, "2".repeat(257)), "", ""),
         note_with(MOTION, "", r#"<tt:Source><tt:SimpleItem Name="A"/></tt:Source>"#, ""),
         note_with(MOTION, "", r#"<tt:Source><tt:SimpleItem Value="v"/></tt:Source>"#, ""),
         note_with(MOTION, "", &items("Source", &[("", "v")], false), ""),
@@ -679,9 +819,15 @@ fn utc_time_shapes() {
     for (t, ok) in rows {
         let n = note_with(MOTION, &format!(r#"UtcTime="{t}""#), "", "");
         let r = parse_pull_messages_response(pull_reply(&n).as_bytes()).unwrap();
-        assert_eq!(r.notifications.len(), usize::from(ok), "{t:?}");
-        assert_eq!(r.invalid, usize::from(!ok), "{t:?}");
+        // A bad time costs the time, never the event.
+        assert_eq!((r.notifications.len(), r.invalid), (1, 0), "{t:?}");
+        assert_eq!(r.bad_time, usize::from(!ok), "{t:?}");
+        assert_eq!(r.notifications[0].utc_time.is_some(), ok, "{t:?}");
     }
+    // No `UtcTime` attribute is not a bad time.
+    let n = note_with(MOTION, "", "", "");
+    let r = parse_pull_messages_response(pull_reply(&n).as_bytes()).unwrap();
+    assert_eq!((r.notifications.len(), r.bad_time), (1, 0));
 }
 
 #[test]
@@ -768,6 +914,7 @@ proptest! {
         if let Ok(r) = parse_pull_messages_response(pull_reply(&n.repeat(copies)).as_bytes()) {
             prop_assert!(r.notifications.len() <= MAX_NOTIFICATIONS);
             prop_assert_eq!(r.notifications.len() + r.invalid + r.truncated, copies);
+            prop_assert!(r.bad_time <= r.notifications.len());
             for x in &r.notifications {
                 prop_assert!(x.topic.len() <= MAX_TOPIC_LEN && !x.topic.is_empty());
                 prop_assert!(x.topic.bytes().all(|b| b.is_ascii_alphanumeric() || b".:_-/".contains(&b)));

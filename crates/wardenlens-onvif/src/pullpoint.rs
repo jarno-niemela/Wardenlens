@@ -29,7 +29,10 @@
 //! | `http://c%61m.invalid/p`, non-ASCII host, a host character outside `[A-Za-z0-9._-]` | `HostEncoding` |
 //! | another host, a trailing dot, another spelling of the same IPv4 address | `HostMismatch` |
 //! | port empty, `0`, `65536`, not digits, over 5 digits | `Port` |
-//! | no path (`http://host`, `http://host?x`), or a path or query the service path rule refuses (`?`, `%`, `..`) | `Path` |
+//! | no path (`http://host`, `http://host:2020`, `http://host?Idx=0`) | accepted, path `/` |
+//! | `http://host/e?Idx=0` (one query from `[A-Za-z0-9._~=&+,;:!$'()*-]`, path plus query within 256 bytes) | accepted |
+//! | a path the service path rule refuses (`%`, `@`, `..`, `//`) | `Path` |
+//! | a bare `?`, a second `?`, `%`, `/` or `@` in the query, a too long query | `Query` |
 //! | over [`MAX_ADDRESS_LEN`] bytes, a space, control or non-ASCII byte | `Syntax` |
 //!
 //! The configured host is compared as text, not resolved: no DNS lookup is ever made, and an
@@ -68,8 +71,6 @@ pub const SUBSCRIPTION_TERMINATION: &str = "PT60S";
 /// Most notifications one response is read for, and the largest `MessageLimit` ever sent. More in
 /// a response are not read; they are counted in [`PullMessages::truncated`].
 pub const MAX_NOTIFICATIONS: usize = 64;
-/// The `MessageLimit` sent when the caller has no preference.
-pub const DEFAULT_MESSAGE_LIMIT: u16 = 16;
 /// Longest subscription address that is looked at, in bytes.
 pub const MAX_ADDRESS_LEN: usize = 2048;
 /// Most `SimpleItem`s read from one `Source` or one `Data`. A notification with more is invalid.
@@ -82,7 +83,10 @@ pub const MAX_FILTER_LEN: usize = 256;
 pub const MAX_ITEM_NAME_LEN: usize = 128;
 
 /// One request: the SOAP action (also the HTTP `SOAPAction`) and the full envelope.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints the action and the envelope length only: the envelope holds the user name, the
+/// nonce, `Created` and the password digest (SEC-6).
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct PullPointRequest {
     /// The action URI.
@@ -90,6 +94,18 @@ pub struct PullPointRequest {
     /// The envelope, with a fresh WS-Security header when a credential was given. It holds the
     /// user name and a password digest: do not log it.
     pub envelope: Bytes,
+}
+
+impl std::fmt::Debug for PullPointRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PullPointRequest")
+            .field("action", &self.action)
+            .field(
+                "envelope",
+                &format_args!("<redacted, {} bytes>", self.envelope.len()),
+            )
+            .finish()
+    }
 }
 
 fn request(
@@ -198,6 +214,7 @@ pub fn unsubscribe_request(
 pub struct PullPointAddress {
     port: NonZeroU16,
     path: ServicePath,
+    query: Option<String>,
 }
 
 impl PullPointAddress {
@@ -207,15 +224,69 @@ impl PullPointAddress {
         self.port
     }
 
-    /// The path, as the service path rule accepts it.
+    /// The path, as the service path rule accepts it (`/` when the address had none).
     #[must_use]
     pub fn path(&self) -> &str {
         self.path.as_str()
+    }
+
+    /// The query (without the `?`), if the address had one: at least 1 byte, path plus query within [`crate::MAX_SERVICE_PATH_LEN`], from
+    /// `[A-Za-z0-9._~=&+,;:!$'()*-]`.
+    #[must_use]
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
+    /// The HTTP request target: `path` or `path?query`. This is the only form in which the
+    /// transport gets the address; it holds no space, CR, LF, `#` or `%`.
+    #[must_use]
+    pub fn request_target(&self) -> String {
+        match &self.query {
+            Some(q) => format!("{}?{q}", self.path.as_str()),
+            None => self.path.as_str().to_owned(),
+        }
     }
 }
 
 fn refuse(why: AddressRefusal) -> OnvifError {
     OnvifError::SubscriptionAddress(why)
+}
+
+/// The query of a subscription address (see the module table), given the checked `path` it follows.
+fn checked_query(q: &str, path: &ServicePath) -> Result<String, OnvifError> {
+    let ok = !q.is_empty()
+        && q.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'_'
+                        | b'~'
+                        | b'='
+                        | b'&'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'!'
+                        | b'$'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'-'
+                )
+        })
+        && path
+            .as_str()
+            .len()
+            .saturating_add(1)
+            .saturating_add(q.len())
+            <= crate::MAX_SERVICE_PATH_LEN;
+    if ok {
+        Ok(q.to_owned())
+    } else {
+        Err(refuse(AddressRefusal::Query))
+    }
 }
 
 /// Checks the address a camera gave for its subscription against the camera's configured `host`
@@ -277,8 +348,15 @@ pub fn parse_subscription_address(
                 .ok_or(refuse(AddressRefusal::Port))?
         }
     };
-    let path = ServicePath::new(tail).map_err(|_| refuse(AddressRefusal::Path))?;
-    Ok(PullPointAddress { port, path })
+    // The first `?` splits the tail. An empty path (`http://host`, `http://host?q`) is `/`.
+    let (path_text, query) = match tail.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (tail, None),
+    };
+    let path_text = if path_text.is_empty() { "/" } else { path_text };
+    let path = ServicePath::new(path_text).map_err(|_| refuse(AddressRefusal::Path))?;
+    let query = query.map(|q| checked_query(q, &path)).transpose()?;
+    Ok(PullPointAddress { port, path, query })
 }
 
 /// Parses a `CreatePullPointSubscriptionResponse` and checks its `SubscriptionReference/Address`
@@ -299,6 +377,8 @@ pub fn parse_create_pull_point_response(
     let e = doc
         .elem(idx)
         .ok_or(OnvifError::MissingElement { element: "Address" })?;
+    // Defence in depth: an over-long text is not stored at all, so it would read as empty and be
+    // refused anyway (as `Scheme`); the flag makes the refusal name the real cause.
     if e.text_too_long {
         return Err(refuse(AddressRefusal::Syntax));
     }
@@ -424,6 +504,9 @@ pub struct PullMessages {
     pub truncated: usize,
     /// Notifications among the first [`MAX_NOTIFICATIONS`] that were skipped as invalid.
     pub invalid: usize,
+    /// Notifications kept whose `UtcTime` was malformed: they have `utc_time: None`. Event time
+    /// must not depend on the camera clock (ADR 0002), so a bad time costs the time, not the event.
+    pub bad_time: usize,
 }
 
 fn plain_text_ok(s: &str) -> bool {
@@ -462,7 +545,7 @@ fn item_group(doc: &Doc, group: Option<usize>) -> Option<Vec<SimpleItem>> {
     Some(items)
 }
 
-fn notification(doc: &Doc, msg: usize) -> Option<Notification> {
+fn notification(doc: &Doc, msg: usize) -> Option<(Notification, bool)> {
     let topic = doc.elem(doc.child(msg, "Topic")?)?;
     let topic_text = topic.text.trim();
     let topic_ok = !topic.text_too_long
@@ -487,17 +570,18 @@ fn notification(doc: &Doc, msg: usize) -> Option<Notification> {
         Some("Deleted") => Some(PropertyOperation::Deleted),
         Some(_) => return None,
     };
-    let utc_time = match attrs.utc_time.as_deref() {
-        None => None,
-        Some(t) => Some(UtcTime::new(t)?),
-    };
-    Some(Notification {
-        topic: topic_text.to_owned(),
-        property_operation,
-        utc_time,
-        source_items: item_group(doc, doc.child(inner, "Source"))?,
-        data_items: item_group(doc, doc.child(inner, "Data"))?,
-    })
+    let utc_time = attrs.utc_time.as_deref().and_then(UtcTime::new);
+    let bad_time = attrs.utc_time.is_some() && utc_time.is_none();
+    Some((
+        Notification {
+            topic: topic_text.to_owned(),
+            property_operation,
+            utc_time,
+            source_items: item_group(doc, doc.child(inner, "Source"))?,
+            data_items: item_group(doc, doc.child(inner, "Data"))?,
+        },
+        bad_time,
+    ))
 }
 
 /// Parses a `PullMessagesResponse` (see the module documentation for the limits).
@@ -520,7 +604,8 @@ pub fn parse_pull_messages_response(reply: &[u8]) -> Result<PullMessages, OnvifE
     {
         if n >= MAX_NOTIFICATIONS {
             out.truncated = out.truncated.saturating_add(1);
-        } else if let Some(note) = notification(&doc, msg) {
+        } else if let Some((note, bad_time)) = notification(&doc, msg) {
+            out.bad_time = out.bad_time.saturating_add(usize::from(bad_time));
             out.notifications.push(note);
         } else {
             out.invalid = out.invalid.saturating_add(1);
