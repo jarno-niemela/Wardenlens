@@ -174,6 +174,13 @@ the core module `events` (the `SignalSource`, `EventStore`, `EventLister`, `Even
 
 ### 9. API authentication
 
+> Amended by ADR 0010 (section 5): the UI assets and the client routes are public static files outside `/api/`, and every
+> response of the router carries the CSP and security headers; every `/api/` response is `Cache-Control: no-store`.
+> Unknown paths outside `/api/` are `404`, not `401`. The health body gains one field, `"ui":"served|absent|refused"`.
+> Owner ruling 2026-11-29: any non-loopback listener must be TLS; plain HTTP is loopback only (ADR 0009 owns it), which
+> supersedes this section's "plain HTTP bound to a private address" decision. Login, sessions, roles and TLS amend this
+> section in ADR 0009.
+
 *ADR 0007 section 9 (proposed) applies this section to the event WebSocket `GET /api/v1/events/ws`: same principal, no credentials in the URL, `Origin` check for cookie auth, and the accept loop gains `serve_connection_with_upgrades`.*
 
 **Threat model (LAN API).**
