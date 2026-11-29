@@ -173,8 +173,9 @@ and narrows `secrets` to key handling and seal/open; `index` never depends on `v
 ### 9. API authentication
 
 > Amended by ADR 0010 (section 5): the UI assets and the client routes are public static files outside `/api/`, and every
-> response carries the CSP and security headers. Unknown paths outside `/api/` are `404`, not `401`. Login, sessions,
-> roles and TLS amend this section in ADR 0009.
+> response of the router carries the CSP and security headers; every `/api/` response is `Cache-Control: no-store`.
+> Unknown paths outside `/api/` are `404`, not `401`. The health body gains one field, `"ui":"served|absent|refused"`.
+> Login, sessions, roles and TLS amend this section in ADR 0009.
 
 **Threat model (LAN API).**
 
