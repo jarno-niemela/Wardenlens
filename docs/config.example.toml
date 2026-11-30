@@ -15,6 +15,39 @@ allow_unspecified_bind = false
 # 100.64.0.0/10 (VPN overlays such as Tailscale). ISP carrier-grade NAT shares this range with
 # other subscribers, so it is refused unless you opt in.
 allow_cgnat_bind = false
+# TLS (ADR 0009): required unless `listen` is loopback. Set both files or neither, absolute paths.
+# A certificate chain and its private key, both PEM. Opening them is the server's job, not the config check's.
+# tls_cert_file = "/srv/wardenlens/tls/cert.pem"
+# tls_key_file = "/srv/wardenlens/tls/key.pem"
+# Origins a browser may use, at most 16, `scheme://host[:port]` and nothing else (no path, wildcard or
+# trailing slash). `https`, or `http` only for localhost, 127.0.0.1 and [::1]. A non-ASCII host is
+# written in its `xn--` form. Required (non-empty) when `listen` is a wildcard address with TLS.
+# Also name the https address of a TLS proxy in front of a loopback listener.
+# allowed_origins = ["https://nvr.example"]
+# Strict-Transport-Security max-age, seconds, 0-31536000. 0 clears a browser's pin.
+# hsts_max_age_secs = 86400
+# Peers whose X-Forwarded-For is believed, as CIDR networks, at most 64. A network written with bits set
+# below its prefix is read with those bits cleared, and a warning is logged.
+# trusted_proxies = ["127.0.0.1/32"]
+
+[auth]
+# Session lifetimes, seconds. Idle 600-604800, absolute 3600-2592000, idle must not exceed absolute.
+# session_idle_secs = 43200
+# session_absolute_secs = 604800
+
+[ui]
+# Absolute, canonical directory of the web UI bundle. Must not be, or lie inside, a storage root,
+# the database directory or the secrets directory. Unset: no UI is served.
+# assets_dir = "/srv/wardenlens/ui"
+
+[service]
+# "production" or "staging"; shown as a badge in the UI.
+environment = "production"
+
+[live]
+# Networks whose clients may use HTTP live video, at most 64. Unset: loopback, private ranges,
+# fc00::/7 and link-local. Setting the key replaces that list.
+# local_networks = ["192.0.2.0/24"]
 
 [storage]
 # Absolute, canonical paths (no "..", no "//", no trailing slash). The two roots must not be

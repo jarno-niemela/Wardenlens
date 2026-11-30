@@ -27,6 +27,9 @@ fn with_line(section: &str, line: &str) -> String {
     MINIMAL.replacen(&header, &format!("{header}{line}\n"), 1)
 }
 
+/// TLS files and one origin, as `[api]` lines.
+const WITH_TLS: &str = "tls_cert_file = \"/srv/wardenlens/tls/cert.pem\"\ntls_key_file = \"/srv/wardenlens/tls/key.pem\"\nallowed_origins = [\"https://nvr.example\"]";
+
 fn parse(text: &str) -> Result<Config, ConfigError> {
     Config::from_toml_str(text)
 }
@@ -107,7 +110,9 @@ fn listen_is_checked_with_both_flags() {
     let listen = |addr: &str, flags: &str| {
         let text = with(
             "listen = \"127.0.0.1:8080\"",
-            &format!("listen = \"{addr}\"\n{flags}"),
+            // TLS files and an origin keep the mandatory-TLS rule out of this bind-class table;
+            // that rule has its own table in `web_tests`.
+            &format!("listen = \"{addr}\"\n{flags}\n{WITH_TLS}"),
         );
         parse(&text).map(|c| c.listen())
     };

@@ -17,6 +17,13 @@
 //! | `storage.max_actions_per_tick` | 64 | 1-1024 |
 //! | `recording.segment_target_secs` | 60 | 10-290 |
 //! | `database.path`, `secrets.key_file` | required | absolute, canonical, outside both roots |
+//! | `api.tls_cert_file`, `api.tls_key_file` | unset | absolute; both or neither; required unless `api.listen` is loopback |
+//! | `api.allowed_origins` | `[]` | at most 16 `scheme://host[:port]`, see [`AllowedOrigin`]; needed for a wildcard TLS listener |
+//! | `api.hsts_max_age_secs` | 86400 | 0-31536000 |
+//! | `api.trusted_proxies`, `live.local_networks` | `[]`, classifier default | at most 64 `addr/prefix`; odd entries warn, see [`ConfigWarning`] |
+//! | `auth.session_idle_secs`, `auth.session_absolute_secs` | 43200, 604800 | 600-604800, 3600-2592000, idle at most absolute |
+//! | `ui.assets_dir` | unset (no UI) | absolute, canonical, not equal to or inside a root, the database directory or the secrets directory |
+//! | `service.environment` | `production` | `production` or `staging` |
 //!
 //! # Docker
 //! On Docker's default bridge network the process must listen on all container interfaces, so the
@@ -38,10 +45,19 @@
 
 pub mod bind;
 mod error;
+mod origin;
 mod paths;
+mod warning;
+mod web;
 
 #[cfg(test)]
+mod net_tests;
+#[cfg(test)]
+mod origin_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod web_tests;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -52,8 +68,17 @@ use crate::recording::SegmentConfig;
 use crate::storage::{MinFreePercent, Policy};
 use crate::time::DurationMs;
 
+use crate::live::IpNet;
 pub use bind::{BindClass, BindError};
-pub use error::{ConfigError, ConflictKind, ListenProblem, PathProblem};
+pub use error::{ConfigError, ConflictKind, ListenProblem, OriginProblem, PathProblem};
+pub use origin::AllowedOrigin;
+pub use warning::ConfigWarning;
+pub use web::{
+    DEFAULT_HSTS_MAX_AGE_SECS, DEFAULT_SESSION_ABSOLUTE_SECS, DEFAULT_SESSION_IDLE_SECS,
+    Environment, MAX_ALLOWED_ORIGINS, MAX_HSTS_MAX_AGE_SECS, MAX_NETWORK_ENTRIES,
+    MAX_SESSION_ABSOLUTE_SECS, MAX_SESSION_IDLE_SECS, MIN_SESSION_ABSOLUTE_SECS,
+    MIN_SESSION_IDLE_SECS,
+};
 
 /// Largest accepted config, bytes (SEC-2). Checked before parsing.
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
@@ -88,6 +113,7 @@ pub struct Config {
     segment_target_secs: u32,
     database_path: PathBuf,
     key_file: PathBuf,
+    web: web::Web,
 }
 
 impl Config {
@@ -149,6 +175,17 @@ impl Config {
             i64::from(SegmentConfig::MAX_TARGET_SECS),
             i64::from(DEFAULT_SEGMENT_TARGET_SECS),
         )?;
+        let web = web::parse(
+            &root,
+            api,
+            &web::Context {
+                listen,
+                hot_root: &hot_root,
+                archive_root: &archive_root,
+                database_path: &database_path,
+                key_file: &key_file,
+            },
+        )?;
 
         Ok(Self {
             listen,
@@ -163,6 +200,7 @@ impl Config {
             segment_target_secs,
             database_path,
             key_file,
+            web,
         })
     }
 
@@ -220,6 +258,82 @@ impl Config {
         self.max_actions_per_tick
     }
 
+    /// The TLS certificate chain file and private key file, set together or not at all.
+    #[must_use]
+    pub fn tls_files(&self) -> Option<(&Path, &Path)> {
+        self.web
+            .tls
+            .as_ref()
+            .map(|t| (t.cert.as_path(), t.key.as_path()))
+    }
+
+    /// `api.allowed_origins`, validated and normalised, in file order.
+    #[must_use]
+    pub fn allowed_origins(&self) -> &[AllowedOrigin] {
+        &self.web.allowed_origins
+    }
+
+    /// `api.hsts_max_age_secs`.
+    #[must_use]
+    pub const fn hsts_max_age_secs(&self) -> u32 {
+        self.web.hsts_max_age_secs
+    }
+
+    /// `auth.session_idle_secs`; never above [`Self::session_absolute_secs`].
+    #[must_use]
+    pub const fn session_idle_secs(&self) -> u32 {
+        self.web.session_idle_secs
+    }
+
+    /// `auth.session_absolute_secs`.
+    #[must_use]
+    pub const fn session_absolute_secs(&self) -> u32 {
+        self.web.session_absolute_secs
+    }
+
+    /// `ui.assets_dir`; `None` means the UI is disabled.
+    #[must_use]
+    pub fn assets_dir(&self) -> Option<&Path> {
+        self.web.assets_dir.as_deref()
+    }
+
+    /// `service.environment`.
+    #[must_use]
+    pub const fn environment(&self) -> Environment {
+        self.web.environment
+    }
+
+    /// `api.trusted_proxies`; empty by default.
+    #[must_use]
+    pub fn trusted_proxies(&self) -> &[IpNet] {
+        &self.web.trusted_proxies
+    }
+
+    /// `live.local_networks`; the classifier default when the key is absent.
+    #[must_use]
+    pub fn local_networks(&self) -> &[IpNet] {
+        &self.web.local_networks
+    }
+
+    /// Whether the TLS files are set (the listener serves TLS).
+    #[must_use]
+    pub const fn has_tls(&self) -> bool {
+        self.web.tls.is_some()
+    }
+
+    /// ADR 0009 section 8.7: the listener has TLS, or `api.allowed_origins` has an https entry.
+    /// Computed from the config alone, never from a peer address or from loopback-ness.
+    #[must_use]
+    pub fn secure_origin(&self) -> bool {
+        self.has_tls() || self.web.allowed_origins.iter().any(AllowedOrigin::is_https)
+    }
+
+    /// What loaded but probably does not say what the operator meant, for the shell to log.
+    #[must_use]
+    pub fn warnings(&self) -> &[ConfigWarning] {
+        &self.web.warnings
+    }
+
     /// The planner policy: both floors and the hot max age; the emergency reserve keeps its
     /// default.
     #[must_use]
@@ -258,7 +372,17 @@ fn parse_table(text: &str) -> Result<Table, ConfigError> {
 fn sections(root: &Table) -> Result<[&Table; 5], ConfigError> {
     reject_unknown(
         root,
-        &["api", "storage", "recording", "database", "secrets"],
+        &[
+            "api",
+            "storage",
+            "recording",
+            "database",
+            "secrets",
+            "auth",
+            "ui",
+            "service",
+            "live",
+        ],
         "<root>",
     )?;
     let api = section(root, "api")?;
@@ -268,7 +392,16 @@ fn sections(root: &Table) -> Result<[&Table; 5], ConfigError> {
     let secrets = section(root, "secrets")?;
     reject_unknown(
         api,
-        &["listen", "allow_unspecified_bind", "allow_cgnat_bind"],
+        &[
+            "listen",
+            "allow_unspecified_bind",
+            "allow_cgnat_bind",
+            "tls_cert_file",
+            "tls_key_file",
+            "allowed_origins",
+            "hsts_max_age_secs",
+            "trusted_proxies",
+        ],
         "api",
     )?;
     reject_unknown(
