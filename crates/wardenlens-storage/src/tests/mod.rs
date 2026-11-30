@@ -9,6 +9,7 @@ mod adversary_59_r4;
 mod adversary_r5;
 mod cells;
 mod fault;
+mod lookup_420;
 mod loop_tests;
 mod matrix;
 mod reconcile_cells;

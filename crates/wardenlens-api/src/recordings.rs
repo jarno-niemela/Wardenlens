@@ -452,6 +452,20 @@ fn header_value(n: u64) -> Option<HeaderValue> {
     HeaderValue::from_str(&n.to_string()).ok()
 }
 
+/// The answer for a segment that could not be opened. The index that did not answer by its
+/// deadline (ADR 0009 section 7) is `503` with `Retry-After`, as every other index-backed route;
+/// `Io`, a variant added later, and the rest are the same bare 500, no detail.
+fn open_error_response(e: SegmentOpenError) -> Response {
+    match e {
+        SegmentOpenError::NotFound => StatusCode::NOT_FOUND.into_response(),
+        SegmentOpenError::ArchiveUnavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        SegmentOpenError::IndexUnavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "5")]).into_response()
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 /// Streams a recorded segment (`video/mp4`), whole or as one byte range.
 #[utoipa::path(
     get,
@@ -465,7 +479,7 @@ fn header_value(n: u64) -> Option<HeaderValue> {
         (status = 404, description = "No such segment", body = ErrorBody),
         (status = 416, description = "The range selects no byte", body = ErrorBody),
         (status = 500, description = "The segment could not be read", body = ErrorBody),
-        (status = 503, description = "The archive is unavailable, too many downloads are running, or the token store did not answer in time", body = ErrorBody)
+        (status = 503, description = "The archive is unavailable, too many downloads are running, or the token store or the index did not answer in time", body = ErrorBody)
     )
 )]
 pub(crate) async fn download_segment<L, F>(
@@ -496,12 +510,9 @@ where
     .await
     {
         Ok((permit, Ok(opened))) => (permit, opened),
-        Ok((_, Err(SegmentOpenError::NotFound))) => return StatusCode::NOT_FOUND.into_response(),
-        Ok((_, Err(SegmentOpenError::ArchiveUnavailable))) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        // `Io`, a variant added later, or a panicked task: the same bare 500, no detail.
-        Ok((_, Err(_))) | Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Ok((_, Err(e))) => return open_error_response(e),
+        // A panicked task: a bare 500, no detail.
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let len = opened.len();
     let choice = if headers.contains_key(IF_RANGE) {
