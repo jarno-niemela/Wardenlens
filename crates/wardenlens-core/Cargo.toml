@@ -8,6 +8,7 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+bytes = "1.12.2"
 thiserror = { workspace = true }
 secrecy.workspace = true
 serde.workspace = true

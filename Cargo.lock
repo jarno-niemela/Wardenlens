@@ -2179,6 +2179,7 @@ dependencies = [
 name = "wardenlens-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "proptest",
  "secrecy",
  "serde",
