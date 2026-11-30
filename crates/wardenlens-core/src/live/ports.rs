@@ -218,7 +218,7 @@ pub enum LiveItem {
 /// A source of live video: the hub, seen from the api.
 pub trait LiveSource {
     /// The subscription handle this source returns.
-    type Subscription: LiveSubscription;
+    type Subscription: LiveSubscription + Send + 'static;
 
     /// Joins `camera`'s `stream` in `mode`.
     ///

@@ -14,7 +14,7 @@ pub enum NetParseError {
     /// The part before `/` is not an IP address.
     #[error("network address is not an ip address")]
     BadAddress,
-    /// The prefix length is not a plain decimal number of at most three digits.
+    /// The prefix length is not a plain decimal number of one to three digits.
     #[error("network prefix length is not a number")]
     BadPrefix,
     /// The prefix length exceeds the address width (32 or 128).
@@ -67,24 +67,43 @@ fn mask128(v: u128, prefix: u8) -> u128 {
 impl FromStr for IpNet {
     type Err = NetParseError;
 
+    /// Parses `addr/prefix`. A prefix is one to three decimal digits. An IPv4-mapped network
+    /// (`::ffff:a.b.c.d/n` with `n` of at least 96) is stored as the IPv4 network `a.b.c.d/(n - 96)`,
+    /// because the classifier looks every address up by its IPv4 form; a mapped entry with a
+    /// shorter prefix covers more than the mapped range and stays an IPv6 network.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let (addr, prefix) = text.split_once('/').ok_or(NetParseError::NoPrefix)?;
         let addr: IpAddr = addr.parse().map_err(|_| NetParseError::BadAddress)?;
         if prefix.len() > 3 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
             return Err(NetParseError::BadPrefix);
         }
-        let prefix: u8 = prefix.parse().map_err(|_| NetParseError::BadPrefix)?;
-        let (addr, width) = match addr {
-            IpAddr::V4(a) => (IpAddr::V4(Ipv4Addr::from(mask32(u32::from(a), prefix))), 32),
-            IpAddr::V6(a) => (
-                IpAddr::V6(Ipv6Addr::from(mask128(u128::from(a), prefix))),
-                128,
-            ),
-        };
+        // At most three digits: always fits a u16.
+        let prefix: u16 = prefix.parse().map_err(|_| NetParseError::BadPrefix)?;
+        let width: u16 = if addr.is_ipv4() { 32 } else { 128 };
         if prefix > width {
             return Err(NetParseError::PrefixTooLong);
         }
-        Ok(Self { addr, prefix })
+        // `prefix <= 128` here, so the conversion cannot fail.
+        let prefix = u8::try_from(prefix).map_err(|_| NetParseError::PrefixTooLong)?;
+        Ok(match addr {
+            IpAddr::V4(a) => Self::v4(a, prefix),
+            IpAddr::V6(a) => match a.to_ipv4_mapped() {
+                Some(v4) if prefix >= 96 => Self::v4(v4, prefix.saturating_sub(96)),
+                _ => Self {
+                    addr: IpAddr::V6(Ipv6Addr::from(mask128(u128::from(a), prefix))),
+                    prefix,
+                },
+            },
+        })
+    }
+}
+
+impl IpNet {
+    fn v4(a: Ipv4Addr, prefix: u8) -> Self {
+        Self {
+            addr: IpAddr::V4(Ipv4Addr::from(mask32(u32::from(a), prefix))),
+            prefix,
+        }
     }
 }
 

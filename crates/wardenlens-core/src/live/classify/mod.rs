@@ -22,10 +22,16 @@
 //! # The lists
 //! `local_networks` defaults to loopback, RFC 1918, `fc00::/7` and link-local; `100.64.0.0/10` is
 //! deliberately absent (CGNAT is `Remote`), and so is every global IPv6 prefix unless the operator
-//! adds it. `tailnet_networks` is the Tailscale IPv4 and IPv6 prefixes **as decided by ADR 0015**
-//! (#371); core does not repeat them, the caller (the config loader) supplies them. It is empty by
-//! default, in which case a tailnet IPv6 peer would be `Local` through the `fc00::/7` entry, so the
-//! caller must pass the ADR 0015 list whenever a tailnet is in use.
+//! adds it. `tailnet_networks` defaults to the two Tailscale prefixes (the IPv4 CGNAT range and the
+//! documented IPv6 /48), so a tailnet peer is `Remote` by default as ADR 0008 section 8 says; ADR
+//! 0015 (#371) decides the final list and the config can override it. Replacing the list with an
+//! empty one makes a tailnet IPv6 peer `Local` through the `fc00::/7` entry.
+//!
+//! A trusted peer that sends no forwarding header is classed by its own address: it is not
+//! forwarding anything, and a mistake here can only make a client `Local`, which still
+//! authenticates (section 8, "why fail-safe").
+//!
+//! A list entry written as an IPv4-mapped network is stored in its IPv4 form (see [`IpNet`]).
 
 #[cfg(test)]
 mod tests;
@@ -72,6 +78,11 @@ pub struct ClassifierConfig {
     pub trusted_proxies: Vec<IpNet>,
 }
 
+/// The default tailnet prefixes: the Tailscale IPv4 CGNAT range and Tailscale's documented IPv6
+/// unique-local /48. They are vendor network constants, not site data (ARCH-7). ADR 0015 (#371) may
+/// change the list; the config can override it.
+const TAILNET_DEFAULT: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+
 impl Default for ClassifierConfig {
     fn default() -> Self {
         let local = [
@@ -87,7 +98,10 @@ impl Default for ClassifierConfig {
         Self {
             // The literals above are fixed and valid; `filter_map` keeps the code panic-free.
             local_networks: local.iter().filter_map(|s| s.parse().ok()).collect(),
-            tailnet_networks: Vec::new(),
+            tailnet_networks: TAILNET_DEFAULT
+                .iter()
+                .filter_map(|s| s.parse().ok())
+                .collect(),
             trusted_proxies: Vec::new(),
         }
     }
@@ -101,7 +115,8 @@ pub struct ForwardHeaders<'a> {
     /// An `X-Real-IP` header is present.
     pub x_real_ip: bool,
     /// The lines of `X-Forwarded-For`, in order; `None` when the header is absent (a present but
-    /// empty line is `Some(&[""])`, which is malformed).
+    /// empty line is `Some(&[""])`, which is malformed). A line that is not valid UTF-8 must be
+    /// passed as `""`, so that it counts as a malformed entry and the request is `Remote`.
     pub x_forwarded_for: Option<&'a [&'a str]>,
 }
 
@@ -165,7 +180,7 @@ impl ClientClassifier {
             if entries.len() >= MAX_FORWARDED_ENTRIES {
                 return None;
             }
-            entries.push(entry.trim().parse().ok()?);
+            entries.push(entry.trim_matches(is_ows).parse().ok()?);
         }
         entries
             .iter()
@@ -174,6 +189,12 @@ impl ClientClassifier {
             .or_else(|| entries.first())
             .copied()
     }
+}
+
+/// HTTP optional whitespace (RFC 9110): space and tab only. Anything else around an entry,
+/// Unicode spaces and line breaks included, makes the entry malformed.
+const fn is_ows(c: char) -> bool {
+    c == ' ' || c == '\t'
 }
 
 fn unmap(addr: IpAddr) -> IpAddr {

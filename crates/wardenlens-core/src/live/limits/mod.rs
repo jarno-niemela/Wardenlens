@@ -129,10 +129,7 @@ pub fn check_cap_sum(
     clips: u32,
     downloads: u32,
 ) -> Result<u32, LimitsError> {
-    let sum = live_streams
-        .saturating_add(event_sockets)
-        .saturating_add(clips)
-        .saturating_add(downloads);
+    let sum = sum_of(live_streams, event_sockets, clips, downloads);
     if sum > MAX_CAP_SUM {
         Err(LimitsError::CapSumTooLarge {
             sum,
@@ -141,6 +138,14 @@ pub fn check_cap_sum(
     } else {
         Ok(sum)
     }
+}
+
+/// The one sum of the four class totals (saturating, SEC-3).
+const fn sum_of(live_streams: u32, event_sockets: u32, clips: u32, downloads: u32) -> u32 {
+    live_streams
+        .saturating_add(event_sockets)
+        .saturating_add(clips)
+        .saturating_add(downloads)
 }
 
 macro_rules! limits {
@@ -238,10 +243,12 @@ impl LiveLimits {
     /// The sum checked by [`check_cap_sum`] for these limits.
     #[must_use]
     pub fn cap_sum(&self) -> u32 {
-        self.max_streams
-            .saturating_add(self.event_ws_max_connections)
-            .saturating_add(self.clip_max_concurrent)
-            .saturating_add(self.max_downloads)
+        sum_of(
+            self.max_streams,
+            self.event_ws_max_connections,
+            self.clip_max_concurrent,
+            self.max_downloads,
+        )
     }
 
     /// Validates `input`.

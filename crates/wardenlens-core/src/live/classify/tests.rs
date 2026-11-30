@@ -97,7 +97,10 @@ fn peer_address_table() {
 fn tailnet_list_is_checked_before_the_local_list() {
     // Without the tailnet list the ULA entry makes the same address Local: the order is what
     // keeps it Remote.
-    let bare = ClientClassifier::new(ClassifierConfig::default());
+    let bare = ClientClassifier::new(ClassifierConfig {
+        tailnet_networks: vec![],
+        ..ClassifierConfig::default()
+    });
     assert_eq!(plain(&bare, "fd7a:115c:a1e0::1"), ClientClass::Local);
     assert_eq!(
         plain(&with_tailnet(), "fd7a:115c:a1e0::1"),
@@ -211,6 +214,8 @@ fn a_trusted_peer_takes_the_address_from_x_forwarded_for_only() {
         (&["[::1]"], Remote),
         (&["192.168.1.20", ""], Remote),
         // v4-mapped client
+        (&["\u{a0}192.168.1.20"], Remote), // NBSP is not HTTP whitespace
+        (&[" \t192.168.1.20\t "], Local),
         (&["::ffff:192.168.1.20"], Local),
         (&["::ffff:100.64.1.2"], Remote),
         // a trusted entry written as a mapped address is still trusted
@@ -341,8 +346,14 @@ fn ipnet_parses_masks_and_refuses() {
         "10.0.0.0/8/8".parse::<IpNet>(),
         Err(NetParseError::BadPrefix)
     );
+    // Round 2 (named in the brief): three digits above the width are PrefixTooLong, not BadPrefix.
     assert_eq!(
         "10.0.0.0/256".parse::<IpNet>(),
+        Err(NetParseError::PrefixTooLong)
+    );
+    assert_eq!("::/999".parse::<IpNet>(), Err(NetParseError::PrefixTooLong));
+    assert_eq!(
+        "10.0.0.0/1000".parse::<IpNet>(),
         Err(NetParseError::BadPrefix)
     );
     assert_eq!(
@@ -387,12 +398,85 @@ fn default_local_list_is_exactly_the_adr_list() {
             "fe80::/10"
         ]
     );
-    assert_eq!(
-        ClassifierConfig::default().tailnet_networks,
-        Vec::<IpNet>::new()
-    );
+    let tail: Vec<String> = ClassifierConfig::default()
+        .tailnet_networks
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(tail, ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]);
     assert_eq!(
         ClassifierConfig::default().trusted_proxies,
         Vec::<IpNet>::new()
     );
+}
+
+#[test]
+fn the_default_classifier_classes_tailnet_peers_remote() {
+    let c = ClientClassifier::new(ClassifierConfig::default());
+    for a in ["fd7a:115c:a1e0::1", "100.64.0.1", "::ffff:100.64.0.1"] {
+        assert_eq!(plain(&c, a), ClientClass::Remote, "{a}");
+    }
+    // Only the /48 is tailnet, its neighbour in the ULA range stays local.
+    assert_eq!(plain(&c, "fd7a:115c:a1e1::1"), ClientClass::Local);
+}
+
+#[test]
+fn a_mapped_network_is_stored_in_its_ipv4_form() {
+    let n = |s: &str| net(s).to_string();
+    assert_eq!(n("::ffff:10.0.0.0/104"), "10.0.0.0/8");
+    assert_eq!(n("::ffff:127.0.0.1/128"), "127.0.0.1/32");
+    assert_eq!(n("::ffff:0.0.0.0/96"), "0.0.0.0/0");
+    // Below /96 the entry covers more than the mapped range: it stays IPv6.
+    assert_eq!(n("::ffff:0.0.0.0/95"), "::fffe:0:0/95");
+    assert!(net("::ffff:0.0.0.0/95").contains(ip("::fffe:1:1")));
+    assert!(net("::ffff:0.0.0.0/96").contains(ip("203.0.113.1")));
+    assert!(!net("::ffff:0.0.0.0/96").contains(ip("::1")));
+}
+
+#[test]
+fn only_space_and_tab_are_whitespace_around_an_entry() {
+    assert!(is_ows(' ') && is_ows('\t'));
+    for c in [
+        '\u{a0}', '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2003}', '\u{3000}',
+    ] {
+        assert!(!is_ows(c), "{c:?}");
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn from_str_never_panics(s in proptest::prelude::any::<String>()) {
+        let _ = s.parse::<IpNet>();
+    }
+
+    #[test]
+    fn xff_never_panics_on_arbitrary_lines(
+        lines in proptest::collection::vec(proptest::prelude::any::<String>(), 0..6),
+    ) {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let c = proxied();
+        let _ = c.classify(ip("127.0.0.1"), &xff(&refs));
+    }
+
+    #[test]
+    fn display_parse_round_trips(a in proptest::prelude::any::<u128>(), v4 in proptest::prelude::any::<bool>(), p in 0_u8..=128) {
+        let (addr, p) = if v4 {
+            (IpAddr::V4(std::net::Ipv4Addr::from(u32::try_from(a >> 96).unwrap_or(0))), p % 33)
+        } else {
+            (IpAddr::V6(std::net::Ipv6Addr::from(a)), p)
+        };
+        let n: IpNet = format!("{addr}/{p}").parse().expect("valid");
+        let again: IpNet = n.to_string().parse().expect("display parses");
+        proptest::prop_assert_eq!(n, again);
+        // The network contains the address it was built from.
+        proptest::prop_assert!(n.contains(unmap_for_test(addr)));
+    }
+}
+
+/// A mapped address with a long prefix is looked up by its IPv4 form, like the classifier does.
+fn unmap_for_test(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(addr, IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
 }
