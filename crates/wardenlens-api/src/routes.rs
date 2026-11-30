@@ -33,7 +33,8 @@ pub(crate) async fn health() -> Json<Health> {
     path = "/api/v1/openapi.json",
     responses(
         (status = 200, description = "OpenAPI 3 document"),
-        (status = 401, description = "Missing or invalid bearer token", body = crate::error::ErrorBody)
+        (status = 401, description = "Missing or invalid bearer token", body = crate::error::ErrorBody),
+        (status = 503, description = "The token store did not answer within the request's deadline; `Retry-After: 5`", body = crate::error::ErrorBody)
     )
 )]
 pub(crate) async fn openapi_json(Extension(doc): Extension<Arc<OpenApi>>) -> Json<OpenApi> {

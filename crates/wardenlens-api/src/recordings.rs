@@ -179,6 +179,25 @@ fn parse_limit(text: Option<&str>) -> Option<usize> {
     (1..=MAX_LIST_LIMIT).contains(&n).then_some(n)
 }
 
+/// Why a listing is refused: a bare status, or `503` with `Retry-After` (the index did not answer
+/// within the request's deadline, ADR 0009 section 7).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ListError {
+    Status(StatusCode),
+    Unavailable,
+}
+
+impl IntoResponse for ListError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(s) => s.into_response(),
+            Self::Unavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "5")]).into_response()
+            }
+        }
+    }
+}
+
 /// Lists recorded segments of a camera, optionally within a time range.
 #[utoipa::path(
     get,
@@ -194,18 +213,19 @@ fn parse_limit(text: Option<&str>) -> Option<usize> {
         (status = 200, description = "A page of segments", body = SegmentList),
         (status = 400, description = "A malformed parameter", body = ErrorBody),
         (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
-        (status = 500, description = "The listing failed", body = ErrorBody)
+        (status = 500, description = "The listing failed", body = ErrorBody),
+        (status = 503, description = "The index could not be reached within the request's deadline; `Retry-After: 5`", body = ErrorBody)
     )
 )]
 pub(crate) async fn list_recordings<L, F>(
     State(ports): State<Arc<RecordingPorts<L, F>>>,
     Query(q): Query<ListQuery>,
-) -> Result<Json<SegmentList>, StatusCode>
+) -> Result<Json<SegmentList>, ListError>
 where
     L: SegmentLister + Send + Sync + 'static,
     F: Send + Sync + 'static,
 {
-    let bad = StatusCode::BAD_REQUEST;
+    let bad = ListError::Status(StatusCode::BAD_REQUEST);
     let camera = CameraId::new(q.camera.as_deref().ok_or(bad)?).map_err(|_| bad)?;
     let from = match q.from.as_deref() {
         Some(t) => rfc3339::parse(t).ok_or(bad)?,
@@ -230,7 +250,8 @@ where
         .await
         .map_err(|e| match e {
             SegmentListError::InvalidCursor => bad,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
+            SegmentListError::Unavailable => ListError::Unavailable,
+            _ => ListError::Status(StatusCode::INTERNAL_SERVER_ERROR),
         })?;
     Ok(Json(SegmentList {
         segments: page.items.iter().map(segment_dto).collect(),
@@ -444,7 +465,7 @@ fn header_value(n: u64) -> Option<HeaderValue> {
         (status = 404, description = "No such segment", body = ErrorBody),
         (status = 416, description = "The range selects no byte", body = ErrorBody),
         (status = 500, description = "The segment could not be read", body = ErrorBody),
-        (status = 503, description = "The archive is unavailable, or too many downloads are running", body = ErrorBody)
+        (status = 503, description = "The archive is unavailable, too many downloads are running, or the token store did not answer in time", body = ErrorBody)
     )
 )]
 pub(crate) async fn download_segment<L, F>(

@@ -30,6 +30,8 @@ use crate::token::Token;
 struct FakeStore {
     records: Mutex<HashMap<String, TokenRecord>>,
     fail: bool,
+    /// The store did not answer within the request's deadline.
+    unavailable: bool,
 }
 
 impl FakeStore {
@@ -49,13 +51,15 @@ impl TokenStore for FakeStore {
         &self,
         id: &TokenId,
     ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
-        let out = if self.fail {
-            Err(TokenStoreError)
+        let out = if self.unavailable {
+            Err(TokenStoreError::Unavailable)
+        } else if self.fail {
+            Err(TokenStoreError::Failed)
         } else {
             self.records
                 .lock()
                 .map(|m| m.get(id.as_str()).cloned())
-                .map_err(|_| TokenStoreError)
+                .map_err(|_| TokenStoreError::Failed)
         };
         std::future::ready(out)
     }
@@ -373,6 +377,23 @@ async fn wrong_method_is_json_405() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(body_string(resp).await, r#"{"error":"method_not_allowed"}"#);
+}
+
+#[tokio::test]
+async fn a_store_that_does_not_answer_in_time_is_503_with_retry_after() {
+    let store = FakeStore {
+        unavailable: true,
+        ..FakeStore::default()
+    };
+    let (app, token) = app_with(store);
+    let auth = format!("Bearer {}", token.expose());
+    let resp = app
+        .oneshot(get_req("/api/v1/openapi.json", Some(&auth)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
+    assert_eq!(body_string(resp).await, r#"{"error":"unavailable"}"#);
 }
 
 #[tokio::test]
