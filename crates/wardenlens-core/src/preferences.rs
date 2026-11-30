@@ -90,14 +90,72 @@ pub struct UiPreferences {
     recap_speed: u8,
 }
 
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// The wire shape: a map only (a positional sequence is refused), unknown and duplicate keys
+/// refused, a missing key its default.
 struct RawPreferences {
     grid_max: u8,
     tile_min_width: u16,
     tile_min_height: u16,
     recent_motion_minutes: u16,
     recap_speed: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum Field {
+    GridMax,
+    TileMinWidth,
+    TileMinHeight,
+    RecentMotionMinutes,
+    RecapSpeed,
+}
+
+struct RawVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RawVisitor {
+    type Value = RawPreferences;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map of preferences")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> Result<RawPreferences, A::Error> {
+        use serde::de::Error;
+        let mut raw = RawPreferences::default();
+        let mut seen = [false; 5];
+        while let Some(field) = map.next_key::<Field>()? {
+            let slot = match field {
+                Field::GridMax => 0,
+                Field::TileMinWidth => 1,
+                Field::TileMinHeight => 2,
+                Field::RecentMotionMinutes => 3,
+                Field::RecapSpeed => 4,
+            };
+            if seen.get(slot).copied().unwrap_or(true) {
+                return Err(A::Error::custom("duplicate preference"));
+            }
+            if let Some(flag) = seen.get_mut(slot) {
+                *flag = true;
+            }
+            match field {
+                Field::GridMax => raw.grid_max = map.next_value()?,
+                Field::TileMinWidth => raw.tile_min_width = map.next_value()?,
+                Field::TileMinHeight => raw.tile_min_height = map.next_value()?,
+                Field::RecentMotionMinutes => raw.recent_motion_minutes = map.next_value()?,
+                Field::RecapSpeed => raw.recap_speed = map.next_value()?,
+            }
+        }
+        Ok(raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawPreferences {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(RawVisitor)
+    }
 }
 
 impl Default for RawPreferences {

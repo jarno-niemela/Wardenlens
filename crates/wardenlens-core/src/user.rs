@@ -226,7 +226,7 @@ impl std::error::Error for InvalidPasswordHash {}
 /// An opaque PHC string (`$argon2id$v=19$...`). Core only checks its shape (1 to 256 printable
 /// ASCII bytes starting with `$`); parsing and verifying it is `wardenlens-api` (#292). Neither
 /// `Debug` nor `Display` shows the content (SEC-6); the one way out is [`Self::expose`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PasswordHash(String);
 
 impl PasswordHash {
@@ -267,7 +267,7 @@ impl fmt::Display for PasswordHash {
 }
 
 /// One row of the `users` table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct UserRecord {
     /// The row id.
     pub id: UserId,
@@ -288,7 +288,7 @@ pub struct UserRecord {
 }
 
 /// Who a request acts as (ADR 0009 section 1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Principal {
     /// A browser session.
     Session {

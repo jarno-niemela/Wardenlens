@@ -96,7 +96,7 @@ pub enum ChangeOutcome {
 }
 
 /// A user to create. The password is already hashed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct NewUser {
     /// The login name.
     pub name: Username,

@@ -324,12 +324,14 @@ impl Throttle {
     }
 
     /// The admission peek: reserves and records nothing. Refuses when a non-loopback peer key is
-    /// already at its hard limit; the loopback key is soft and is never refused here.
+    /// already at its hard limit; the loopback key is soft and is never refused here. It runs the
+    /// reservation expiry first (hence `&mut self`), so it counts exactly what `try_reserve` would.
     ///
     /// # Errors
     /// [`Refused`] for [`Scope::Peer`] with the time the oldest counted failure leaves.
-    pub fn peek_peer(&self, now: Timestamp, key: PeerKey) -> Result<(), Refused> {
+    pub fn peek_peer(&mut self, now: Timestamp, key: PeerKey) -> Result<(), Refused> {
         let now = now.as_unix_millis();
+        self.expire(now);
         if key == PeerKey::Loopback {
             return Ok(());
         }

@@ -1018,3 +1018,54 @@ fn the_tailnet_prefix_is_the_classifiers_default() {
         assert!(matches!(Peer::new(IpAddr::V6(a)).key(), PeerKey::V6Full(_)));
     }
 }
+
+/// ADR 0009 numbers, pinned literally so a change shows in review.
+#[test]
+fn throttle_caps_are_the_adr_numbers() {
+    assert_eq!(RESERVATION_TTL_MS, 30_000);
+    assert_eq!(MAX_KEYS, 4096);
+    assert_eq!(MAX_RESERVATIONS, 1024);
+    assert_eq!(MAX_NAME_KEY_BYTES, 64);
+    assert_eq!(WINDOW_MS, 900_000);
+    assert_eq!(
+        (PAIR_LIMIT, USERNAME_SOFT_LIMIT, USERNAME_CEILING),
+        (5, 20, 100)
+    );
+    assert_eq!((PEER_LIMIT, GLOBAL_SOFT_LIMIT), (20, 60));
+}
+
+/// `clear_name` runs the expiry: a leaked reservation past its TTL is gone right after it.
+#[test]
+fn clear_name_expires_leaked_reservations() {
+    let mut t = Throttle::new();
+    let _leaked = t
+        .try_reserve(ts(T0), &nk("alice"), &ip("192.0.2.1"))
+        .unwrap();
+    t.clear_name(ts(T0 + RESERVATION_TTL_MS - 1), &nk("bob"));
+    assert_eq!(t.reservations_in_flight(), 1);
+    t.clear_name(ts(T0 + RESERVATION_TTL_MS), &nk("bob"));
+    assert_eq!(t.reservations_in_flight(), 0);
+}
+
+/// The peek and `try_reserve` count the same attempts: 19 failures plus one leaked reservation
+/// is the limit until the reservation's TTL, and not after it, for both.
+#[test]
+fn the_peek_and_try_reserve_agree_around_a_leaked_reservations_expiry() {
+    let p = ip("192.0.2.10");
+    for dt in [
+        RESERVATION_TTL_MS - 1,
+        RESERVATION_TTL_MS,
+        RESERVATION_TTL_MS + 1,
+    ] {
+        let mut t = Throttle::new();
+        for i in 0..19 {
+            t.record_peer_failure(ts(T0 + i), p.key());
+        }
+        let _leaked = t.try_reserve(ts(T0 + 19), &nk("x"), &p).unwrap();
+        let now = T0 + 19 + dt;
+        let peek = t.peek_peer(ts(now), p.key());
+        let reserve = t.try_reserve(ts(now), &nk("fresh"), &p).map(|_| ());
+        assert_eq!(peek.is_err(), reserve.is_err(), "dt {dt}");
+        assert_eq!(peek.is_err(), dt < RESERVATION_TTL_MS, "dt {dt}");
+    }
+}

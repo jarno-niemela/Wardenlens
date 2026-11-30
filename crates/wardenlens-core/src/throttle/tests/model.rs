@@ -297,6 +297,19 @@ fn heavy_op() -> impl Strategy<Value = Op> {
     ]
 }
 
+/// Charges, leaked reservations, time and peeks on one peer key: this is the regime where a peek
+/// that forgets the reservation expiry disagrees with `try_reserve` (19 failures and one leaked
+/// reservation sit exactly at the limit until the 30 s expiry).
+fn peek_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        8 => Just(Op::PeerFail(0)),
+        4 => (0..USERS.len()).prop_map(|u| Op::Reserve(u, 0)),
+        1 => any::<usize>().prop_map(Op::Release),
+        3 => (0..DT.len()).prop_map(Op::Advance),
+        6 => Just(Op::Peek(0)),
+    ]
+}
+
 /// Runs `ops` against the throttle and the model, asserting agreement after every step.
 fn run(nu: usize, np: usize, ops: &[Op], with_clear_and_charge: bool) {
     let (user, peer_at) = (|u: usize| USERS[u % nu], |p: usize| peer_str(p % np));
@@ -416,17 +429,19 @@ fn run(nu: usize, np: usize, ops: &[Op], with_clear_and_charge: bool) {
             | Op::Clear(_) => {}
         }
         m.expire(now);
-        t.expire(now);
         // The full sweep is the slow part: every fiftieth step and the last (decisions are checked every step).
         if step % 50 == 49 || step + 1 == ops.len() {
-            check_invariants(&t, &m, now, nu, np);
+            check_invariants(&mut t, &m, now, nu, np);
         }
     }
 }
 
 /// Invariant (a): a hard scope's count never exceeds its limit by more than the failures recorded
 /// late (after an expiry, or as a charge). Plus: the maintained counters equal the model's.
-fn check_invariants(t: &Throttle, m: &Model, now: i64, nu: usize, np: usize) {
+fn check_invariants(t: &mut Throttle, m: &Model, now: i64, nu: usize, np: usize) {
+    // The counters are compared after the same expiry the operations apply; the decisions above
+    // are made on a throttle nothing has expired for.
+    t.expire(now);
     for u in USERS.iter().take(nu).copied() {
         let n = nk(u);
         let (c_t, c_p) = m.scope(now, |f| f.in_ceil && f.name == u, |r| r.name == u);
@@ -518,6 +533,19 @@ proptest! {
         ops in proptest::collection::vec(heavy_op(), 300..900),
     ) {
         run(nu, np, &ops, true);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// The admission peek agrees with the model (and so with `try_reserve`) after reservations
+    /// leaked past their expiry: the oracle expires on its own, the throttle only inside its calls.
+    #[test]
+    fn the_peek_matches_the_model_around_leaked_reservations(
+        ops in proptest::collection::vec(peek_op(), 10..120),
+    ) {
+        run(6, 1, &ops, true);
     }
 }
 

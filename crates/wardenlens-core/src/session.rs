@@ -47,8 +47,9 @@ impl fmt::Display for InvalidSessionId {
 impl std::error::Error for InvalidSessionId {}
 
 /// A session id: 32 random bytes, the cookie value. A secret: `Debug` shows nothing of it and
-/// there is no `Display`. The store only ever sees its [`SessionDigest`].
-#[derive(Clone, PartialEq, Eq)]
+/// there is no `Display`. The store only ever sees its [`SessionDigest`]. No `PartialEq` (SEC-7):
+/// compare with [`Self::ct_eq`].
+#[derive(Clone)]
 pub struct SessionId([u8; SESSION_ID_BYTES]);
 
 impl SessionId {
@@ -96,6 +97,13 @@ impl SessionId {
         Ok(Self(out))
     }
 
+    /// Constant-time equality (no early exit on the first differing byte). An adapter holding a
+    /// stored value of the same kind should use this or `subtle`, never a short-circuit compare.
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        ct_eq_32(&self.0, &other.0)
+    }
+
     /// The id's bytes, for hashing.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; SESSION_ID_BYTES] {
@@ -124,6 +132,10 @@ impl SessionId {
     }
 }
 
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn sextet(v: u32) -> u8 {
     let i = usize::try_from(v & 63).unwrap_or(0);
     ALPHABET.get(i).copied().unwrap_or(b'A')
@@ -136,8 +148,9 @@ impl fmt::Debug for SessionId {
 }
 
 /// `sha256(session id bytes)`: all the store keeps. Not the credential, but a secret in logs
-/// (SEC-6): `Debug` redacts it and there is no `Display`.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// (SEC-6): `Debug` redacts it and there is no `Display`. No `PartialEq` or `Hash` (SEC-7):
+/// compare with [`Self::ct_eq`]; an adapter that needs a map key uses [`Self::as_bytes`].
+#[derive(Clone)]
 pub struct SessionDigest([u8; 32]);
 
 impl SessionDigest {
@@ -145,6 +158,12 @@ impl SessionDigest {
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+
+    /// Constant-time equality (no early exit on the first differing byte).
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        ct_eq_32(&self.0, &other.0)
     }
 
     /// The bytes, for the store.
@@ -252,7 +271,7 @@ pub enum SessionState {
 }
 
 /// One row of the `sessions` table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SessionRecord {
     /// `sha256` of the session id.
     pub digest: SessionDigest,
@@ -318,7 +337,7 @@ pub enum InsertOutcome {
 }
 
 /// A login's session insert, conditioned on the user still being the one that was verified.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct LoginInsert {
     /// The session to insert.
     pub session: SessionRecord,

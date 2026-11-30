@@ -19,7 +19,8 @@ fn defaults_are_the_plan_values() {
     assert_eq!(d.recent_motion_minutes(), 10);
     assert_eq!(d.recap_speed(), 2);
     assert_eq!(UiPreferences::new(8, 320, 180, 10, 2), Ok(d));
-    // The empty document (the column default `'{}'`) is the defaults.
+    // The empty document is the defaults. (The stored column is JSON, `'{}'` by default, ADR 0009
+    // section 2.7; core has no JSON parser, so this parses the same shape as TOML.)
     assert_eq!(parse(""), Ok(d));
 }
 
@@ -164,4 +165,17 @@ fn partial_documents_take_defaults_for_the_rest() {
 #[test]
 fn stored_size_bound_is_the_schema_check() {
     assert_eq!(PREFERENCES_MAX_BYTES, 2048);
+}
+
+/// Only the documented map shape is accepted: a positional sequence is refused.
+#[test]
+fn a_positional_sequence_is_refused() {
+    let seq = toml::Value::Array([8, 320, 180, 10, 2].map(toml::Value::from).to_vec());
+    assert!(seq.try_into::<UiPreferences>().is_err());
+    let seq = toml::Value::Array(Vec::new());
+    assert!(seq.try_into::<UiPreferences>().is_err());
+    assert!(
+        parse("grid_max = 4\ngrid_max = 5").is_err(),
+        "a duplicate key"
+    );
 }

@@ -49,7 +49,7 @@ fn session_id_round_trips() {
         let id = SessionId::from_bytes(b);
         let text = id.expose_cookie_value();
         assert_eq!(text.len(), SESSION_ID_CHARS);
-        assert_eq!(SessionId::parse(&text), Ok(id), "seed {seed}");
+        assert!(SessionId::parse(&text).unwrap().ct_eq(&id), "seed {seed}");
     }
 }
 
@@ -65,7 +65,7 @@ fn session_id_parse_table() {
         (format!("{}=", "A".repeat(42)), E::NotBase64Url),
         (format!("{}+", "A".repeat(42)), E::NotBase64Url),
         (format!("{}/", "A".repeat(42)), E::NotBase64Url),
-        (format!("{}\u{e9}", "A".repeat(41)), E::WrongLength), // 2 bytes: 42 + 1 bytes = 43? see below
+        (format!("{}\u{e9}", "A".repeat(41)), E::NotBase64Url), // 41 + 2 bytes = 43 bytes
         (format!("{} ", "A".repeat(42)), E::NotBase64Url),
         (format!("{}\n", "A".repeat(42)), E::NotBase64Url),
         // Last character 'B' = 000001: trailing bits non-zero.
@@ -74,13 +74,7 @@ fn session_id_parse_table() {
         (format!("{}D", "A".repeat(42)), E::NonCanonical),
     ];
     for (s, want) in cases {
-        // The multibyte case is 41 + 2 bytes = 43 bytes, so it is a character error, not a length error.
-        let want = if s.contains('\u{e9}') {
-            E::NotBase64Url
-        } else {
-            want
-        };
-        assert_eq!(SessionId::parse(&s), Err(want), "{s:?}");
+        assert_eq!(SessionId::parse(&s).err(), Some(want), "{s:?}");
     }
     // The four canonical last characters (low two bits zero): A, E, I, M ... all accepted.
     for last in [
@@ -239,4 +233,18 @@ fn caps_are_the_adr_numbers() {
     assert_eq!(MAX_SESSIONS_PER_USER, 8);
     assert_eq!(MAX_SESSIONS, 512);
     assert_eq!(SESSION_ID_CHARS, 43);
+}
+
+#[test]
+fn ct_eq_compares_every_byte() {
+    let a = SessionDigest::from_bytes([5; 32]);
+    assert!(a.ct_eq(&SessionDigest::from_bytes([5; 32])));
+    for i in 0..32 {
+        let mut b = [5u8; 32];
+        b[i] = 6;
+        assert!(!a.ct_eq(&SessionDigest::from_bytes(b)), "byte {i}");
+    }
+    let id = SessionId::from_bytes([9; 32]);
+    assert!(id.ct_eq(&SessionId::from_bytes([9; 32])));
+    assert!(!id.ct_eq(&SessionId::from_bytes([8; 32])));
 }

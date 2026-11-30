@@ -148,7 +148,7 @@ fn password_hash_shape_table() {
         ("$a\u{e9}", E::NotPhc),
         ("$a\u{0}", E::NotPhc),
     ] {
-        assert_eq!(PasswordHash::new(s), Err(want), "{s:?}");
+        assert_eq!(PasswordHash::new(s).err(), Some(want), "{s:?}");
     }
     for e in [E::Empty, E::TooLong, E::NotPhc] {
         assert_ne!(e.to_string(), "");
