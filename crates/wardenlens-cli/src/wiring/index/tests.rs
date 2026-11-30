@@ -618,7 +618,7 @@ impl Served {
         let mut buf = Vec::new();
         tokio::time::timeout(HANG, s.read_to_end(&mut buf))
             .await
-            .unwrap()
+            .expect("hang guard: the route did not answer")
             .unwrap();
         let text = String::from_utf8_lossy(&buf).to_lowercase();
         let status = text.split(' ').nth(1).unwrap().parse().unwrap();
@@ -654,7 +654,12 @@ async fn the_recordings_route_answers_503_at_the_deadline_with_retry_after() {
         let id = *fx.token.id();
         move |i| i.find_token(&id)
     });
-    let record = record.await.unwrap().unwrap().unwrap();
+    let record = tokio::time::timeout(HANG, record)
+        .await
+        .expect("hang guard: the healthy lookup did not answer")
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let router = wardenlens_api::router(
         Arc::new(FixedStore(*fx.token.id(), record)),
         Directory::new(Vec::new()),
@@ -737,38 +742,108 @@ fn code_only(text: &str) -> String {
         .collect()
 }
 
-/// The rules for `wiring/index.rs` itself.
-fn check_index_source(path: &str, text: &str) {
-    let before_tests = text;
-    let start = before_tests
-        .find("impl SegmentIndex for SharedIndex")
-        .unwrap();
-    let end = before_tests[start..].find("\nimpl SegmentLister").unwrap() + start;
-    for (at, _) in before_tests.match_indices("lock_background()") {
-        let line = before_tests[..at].lines().last().unwrap_or("");
-        let in_impl = (start..end).contains(&at);
-        let defines = line.trim_start().starts_with("fn ") || line.contains("fn lock_background");
-        let doc = before_tests[..at]
-            .lines()
-            .last()
-            .is_some_and(|l| l.trim_start().starts_with("//"));
+/// The index just past the `}` that closes the `{` at `open` (code without white space).
+fn block_end(code: &str, open: usize) -> usize {
+    let mut depth = 0_usize;
+    for (i, c) in code.bytes().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced braces");
+}
+
+/// Every item-level `impl` block of `code` as (header, body), by brace matching.
+fn impl_blocks(code: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("impl") {
+        // An item starts after a `}`, `;`, `]` or at the top; `-> impl Trait` does not.
+        let item = at == 0 || matches!(code.as_bytes()[at - 1], b'}' | b';' | b']');
+        let Some(open) = code[at..].find('{').map(|o| o + at) else {
+            continue;
+        };
+        if item {
+            out.push((&code[at..open], &code[open..block_end(code, open)]));
+        }
+    }
+    out
+}
+
+/// What no `wiring/` source may contain, whoever it is (`code` is without white space). `home`
+/// is the timed-lock module, which defines `lock_until` and `try_lock`.
+fn check_banned(path: &str, code: &str, home: bool, index_rs: bool) {
+    for needle in [
+        "Mutex::lock",
+        "::lock(",
+        "block_in_place",
+        "spawn_blocking::",
+        "spawn_blocking as",
+    ] {
         assert!(
-            in_impl || defines || doc,
-            "{path}: a bare lock outside the background impl: {line}"
+            !code.contains(needle),
+            "{path}: `{needle}` is banned in wiring/"
         );
     }
-    // The request-path impls go through the helper.
-    let lister = &before_tests[end..];
     assert!(
-        !lister.contains("lock_background"),
-        "{path}: the request path takes the bare lock"
+        home || !code.contains("try_lock"),
+        "{path}: `try_lock` outside the timed-lock module"
     );
     assert!(
-        lister.contains(".read("),
-        "{path}: the request path does not use the helper"
+        home || index_rs || !code.contains("lock_until("),
+        "{path}: `lock_until(` outside the timed-lock module and the helper"
     );
+}
+
+/// The rules for `wiring/index.rs` itself, by structure rather than by position.
+fn check_index_source(path: &str, text: &str) {
     // Whitespace-free code, so a call split over lines (`idx\n.lock()`) is still seen.
     let code = code_only(text);
+    check_banned(path, &code, false, true);
+    let blocks = impl_blocks(&code);
+    // The bare background lock appears in `impl SegmentIndex for SharedIndex` and in its own
+    // definition, nowhere else, in whatever order the impls stand.
+    let mut elsewhere = code.clone();
+    let mut background_impls = 0;
+    for (header, body) in &blocks {
+        if *header == "implSegmentIndexforSharedIndex" {
+            background_impls += 1;
+            elsewhere = elsewhere.replace(body, "");
+        }
+    }
+    assert_eq!(background_impls, 1, "{path}: the background impl");
+    assert_eq!(
+        elsewhere.matches("lock_background").count(),
+        1,
+        "{path}: `lock_background` outside the background impl, other than its definition"
+    );
+    assert_eq!(elsewhere.matches("fnlock_background(").count(), 1, "{path}");
+    // Every request-path port impl goes through the helper, wherever it sits.
+    let mut ports = 0;
+    for (header, body) in &blocks {
+        if header.starts_with("implTokenStore") || header.starts_with("implSegmentLister") {
+            ports += 1;
+            assert!(
+                body.contains(".read("),
+                "{path}: `{header}` does not use the helper"
+            );
+            assert!(
+                !body.contains("lock_background"),
+                "{path}: `{header}` takes the bare lock"
+            );
+            assert!(
+                !body.contains(".index"),
+                "{path}: `{header}` touches the mutex"
+            );
+        }
+    }
+    assert_eq!(ports, 2, "{path}: the port impls were found");
     // `.lock()`: exactly once, the bare background lock itself, whatever the receiver.
     assert_eq!(
         code.matches(".lock()").count(),
@@ -786,18 +861,19 @@ fn check_index_source(path: &str, text: &str) {
             .is_some_and(|f| at - f < 80),
         "{path}: the one `.lock()` is not inside lock_background"
     );
-    // The one blocking closure is the helper's.
+    // The one blocking closure and the one timed lock are the helper's.
     assert_eq!(
-        code.matches("spawn_blocking(").count(),
+        code.matches("spawn_blocking").count(),
         1,
         "{path}: spawn_blocking"
     );
-    let sb = code.find("spawn_blocking(").unwrap();
+    assert_eq!(code.matches("lock_until(").count(), 1, "{path}: lock_until");
+    let read = code.find("asyncfnread<").expect("the helper `read`");
+    let open = read + code[read..].find('{').unwrap();
+    let helper = &code[open..block_end(&code, open)];
     assert!(
-        code[..sb]
-            .rfind("asyncfnread<")
-            .is_some_and(|f| sb - f < 1500),
-        "{path}: the one spawn_blocking is not inside `read`"
+        helper.contains("spawn_blocking(") && helper.contains("lock_until("),
+        "{path}: the blocking closure and the timed lock are not inside `read`"
     );
 }
 
@@ -815,11 +891,12 @@ fn a_bare_lock_on_the_shared_index_appears_only_in_the_sanctioned_places() {
             seen_index = true;
             check_index_source(path, text);
         } else {
+            let code = code_only(text);
             assert!(
-                !text.contains("lock_background"),
+                !code.contains("lock_background"),
                 "{path} calls the background lock"
             );
-            let code = code_only(text);
+            check_banned(path, &code, path.ends_with("index/timed.rs"), false);
             for (at, _) in code.match_indices(".lock()") {
                 let receiver = code[..at]
                     .chars()
@@ -843,3 +920,5 @@ fn a_bare_lock_on_the_shared_index_appears_only_in_the_sanctioned_places() {
     reason = "the adversary's regression test is kept byte for byte"
 )]
 mod adversary_410;
+
+mod adversary_410_r2;
