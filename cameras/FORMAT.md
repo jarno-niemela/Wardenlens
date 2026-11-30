@@ -46,7 +46,7 @@ a site. Those live only in the encrypted vault (ADR 0006). Three layers apply:
 | `firmware` | list of `"major.minor"` | tested families only, no patch level |
 | `[[streams]]` | `role` (`main`/`sub`), `codec` (`h264`/`h265`), `width`, `height`, optional `fps`, `gop` (frames) | measured values |
 | `[[protocols]]` | `kind` (`rtsp`/`onvif`/`baichuan`/`dahua_cgi`/`tapo_https`), optional `port`, `paths` | paths: start with `/`, no `://` |
-| `[[events]]` | `kind` (`motion`/`person`/`vehicle`/`intrusion`/`line_cross`/`tamper`/`smart_event`/`client_disconnect`), `source` (`onvif`/`baichuan`/`cgi`), `status` (`observed`/`advertised`) | `advertised` = documented or offered by the camera, not yet seen live |
+| `[[events]]` | `kind` (`motion`/`person`/`vehicle`/`animal`/`intrusion`/`line_cross`/`tamper`/`smart_event`/`client_disconnect`), `source` (`onvif`/`baichuan`/`cgi`), `status` (`observed`/`advertised`) | `advertised` = documented or offered by the camera, not yet seen live |
 | `configurable` | list (`service_ports`) | what the optimizer may change |
 | `quirks` | list of strings | known behaviour that adapters must handle |
 | `[[evidence]]` | `reference`, optional `section` | **at least one required, reference not blank**: ADR, spike result, issue or PR |
