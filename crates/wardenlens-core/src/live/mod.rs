@@ -1,6 +1,6 @@
 //! Live video ports, limits and the client classifier (ADR 0008 sections 1 and 4-8). Pure: no I/O.
 //!
-//! - [`ports`]: `LiveSource`, `LiveSubscription`, `SubSessionControl` and their data and error types.
+//! - `ports` (private, re-exported below): `LiveSource`, `LiveSubscription`, `SubSessionControl` and their data and error types.
 //! - [`limits`]: [`LiveLimits`], every default and bound, and the cap-sum invariant.
 //! - [`classify`]: [`ClientClassifier`], the local-or-remote rule.
 
