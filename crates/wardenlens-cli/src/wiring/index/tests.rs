@@ -674,7 +674,10 @@ async fn the_recordings_route_answers_503_at_the_deadline_with_retry_after() {
     let (status, response) = served.get("/api/v1/recordings?camera=cam-a", &secret).await;
     assert_eq!(status, 503, "{response}");
     assert!(response.contains("retry-after: 5"), "{response}");
-    assert!(response.contains("unavailable"), "{response}");
+    assert!(
+        response.contains(r#"{"error":"unavailable"}"#),
+        "{response}"
+    );
     drop(held);
     served.stop().await;
     assert_eq!(fx.outstanding(), 0);
@@ -726,6 +729,78 @@ fn wiring_sources(dir: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// The source without comment lines and without any white space.
+fn code_only(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+        .collect()
+}
+
+/// The rules for `wiring/index.rs` itself.
+fn check_index_source(path: &str, text: &str) {
+    let before_tests = text;
+    let start = before_tests
+        .find("impl SegmentIndex for SharedIndex")
+        .unwrap();
+    let end = before_tests[start..].find("\nimpl SegmentLister").unwrap() + start;
+    for (at, _) in before_tests.match_indices("lock_background()") {
+        let line = before_tests[..at].lines().last().unwrap_or("");
+        let in_impl = (start..end).contains(&at);
+        let defines = line.trim_start().starts_with("fn ") || line.contains("fn lock_background");
+        let doc = before_tests[..at]
+            .lines()
+            .last()
+            .is_some_and(|l| l.trim_start().starts_with("//"));
+        assert!(
+            in_impl || defines || doc,
+            "{path}: a bare lock outside the background impl: {line}"
+        );
+    }
+    // The request-path impls go through the helper.
+    let lister = &before_tests[end..];
+    assert!(
+        !lister.contains("lock_background"),
+        "{path}: the request path takes the bare lock"
+    );
+    assert!(
+        lister.contains(".read("),
+        "{path}: the request path does not use the helper"
+    );
+    // Whitespace-free code, so a call split over lines (`idx\n.lock()`) is still seen.
+    let code = code_only(text);
+    // `.lock()`: exactly once, the bare background lock itself, whatever the receiver.
+    assert_eq!(
+        code.matches(".lock()").count(),
+        1,
+        "{path}: a second `.lock()`"
+    );
+    let at = code.find(".lock()").unwrap();
+    assert!(
+        code[..at].ends_with("self.index"),
+        "{path}: the one `.lock()` is not on self.index"
+    );
+    assert!(
+        code[..at]
+            .rfind("fnlock_background(")
+            .is_some_and(|f| at - f < 80),
+        "{path}: the one `.lock()` is not inside lock_background"
+    );
+    // The one blocking closure is the helper's.
+    assert_eq!(
+        code.matches("spawn_blocking(").count(),
+        1,
+        "{path}: spawn_blocking"
+    );
+    let sb = code.find("spawn_blocking(").unwrap();
+    assert!(
+        code[..sb]
+            .rfind("asyncfnread<")
+            .is_some_and(|f| sb - f < 1500),
+        "{path}: the one spawn_blocking is not inside `read`"
+    );
+}
+
 #[test]
 fn a_bare_lock_on_the_shared_index_appears_only_in_the_sanctioned_places() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wiring");
@@ -738,51 +813,33 @@ fn a_bare_lock_on_the_shared_index_appears_only_in_the_sanctioned_places() {
         // The bare lock is `lock_background`; its callers are the SegmentIndex impl only.
         if is_index {
             seen_index = true;
-            let before_tests = text.as_str();
-            let start = before_tests
-                .find("impl SegmentIndex for SharedIndex")
-                .unwrap();
-            let end = before_tests[start..].find("\nimpl SegmentLister").unwrap() + start;
-            for (at, _) in before_tests.match_indices("lock_background()") {
-                let line = before_tests[..at].lines().last().unwrap_or("");
-                let in_impl = (start..end).contains(&at);
-                let defines =
-                    line.trim_start().starts_with("fn ") || line.contains("fn lock_background");
-                let doc = before_tests[..at]
-                    .lines()
-                    .last()
-                    .is_some_and(|l| l.trim_start().starts_with("//"));
-                assert!(
-                    in_impl || defines || doc,
-                    "{path}: a bare lock outside the background impl: {line}"
-                );
-            }
-            // The request-path impls go through the helper.
-            let lister = &before_tests[end..];
-            assert!(
-                !lister.contains("lock_background"),
-                "{path}: the request path takes the bare lock"
-            );
-            assert!(
-                lister.contains(".read("),
-                "{path}: the request path does not use the helper"
-            );
-            // `.lock()` on the index mutex: exactly one place, the bare background lock itself.
-            let locks = before_tests.matches("self.index.lock()").count();
-            assert_eq!(locks, 1, "{path}");
+            check_index_source(path, text);
         } else {
             assert!(
                 !text.contains("lock_background"),
                 "{path} calls the background lock"
             );
-            for line in text.lines() {
-                let l = line.to_lowercase();
+            let code = code_only(text);
+            for (at, _) in code.match_indices(".lock()") {
+                let receiver = code[..at]
+                    .chars()
+                    .rev()
+                    .take(40)
+                    .collect::<String>()
+                    .to_lowercase();
                 assert!(
-                    !(line.contains(".lock()") && l.contains("index")),
-                    "{path}: a lock on something named index: {line}"
+                    !receiver.contains("xedni"),
+                    "{path}: a lock on something named index: {}",
+                    &code[at.saturating_sub(40)..at + 7]
                 );
             }
         }
     }
     assert!(seen_index);
 }
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the adversary's regression test is kept byte for byte"
+)]
+mod adversary_410;

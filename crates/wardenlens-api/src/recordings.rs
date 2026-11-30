@@ -465,7 +465,7 @@ fn header_value(n: u64) -> Option<HeaderValue> {
         (status = 404, description = "No such segment", body = ErrorBody),
         (status = 416, description = "The range selects no byte", body = ErrorBody),
         (status = 500, description = "The segment could not be read", body = ErrorBody),
-        (status = 503, description = "The archive is unavailable, or too many downloads are running", body = ErrorBody)
+        (status = 503, description = "The archive is unavailable, too many downloads are running, or the token store did not answer in time", body = ErrorBody)
     )
 )]
 pub(crate) async fn download_segment<L, F>(

@@ -105,7 +105,10 @@ pub enum TokenStoreError {
 
 impl fmt::Display for TokenStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("token store unavailable")
+        f.write_str(match self {
+            Self::Unavailable => "token store did not answer in time",
+            _ => "token store failed",
+        })
     }
 }
 

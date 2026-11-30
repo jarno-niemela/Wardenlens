@@ -43,6 +43,8 @@ pub trait SegmentLister {
     ///
     /// # Errors
     /// [`SegmentListError::InvalidCursor`] for a cursor the implementation refuses,
+    /// [`SegmentListError::Unavailable`] when the request's deadline passed before a lookup
+    /// permit or the index lock was free (the API answers `503`),
     /// [`SegmentListError::Failed`] for anything else.
     fn list(
         &self,
