@@ -14,12 +14,19 @@
 //! * No lock is held across an `.await` (SEC-9): the state is a `std::sync::Mutex` taken only in
 //!   synchronous sections, and a `tokio::sync::Notify` per subscriber wakes the reader.
 //!
+//! **Interim structure.** Each subscriber owns a bounded queue of `Arc<Frame>`. ADR 0008 section 1 specifies
+//! instead one shared retained window `W` with per-subscriber cursors, epochs, a `lagged` end and a keyframe
+//! view. That is ticket #403 (with the core live ports in #402) and replaces this queue; the public surface
+//! here (`publish`, `subscribe`, `next`, the caps) is what #403 keeps. Items are [`HubItem`]s: `Params`
+//! always precedes the first frame that uses them, for a joiner, a resumed reader and a reader that is keeping
+//! up. Dropping the last [`LiveHub`] handle closes the hub.
+//!
 //! Muxing to fMP4 (#298) and the HTTP and WebSocket adapters (#301) are not here.
 
 mod hub;
 mod limits;
 
-pub use hub::{LiveError, LiveFrame, LiveHub, LiveItem, Subscription};
+pub use hub::{HubError, HubItem, LiveFrame, LiveHub, Subscription};
 pub use limits::{FRAME_OVERHEAD_BYTES, LimitsError, LiveLimits, MAX_PARAM_SET_BYTES};
 
 #[cfg(test)]

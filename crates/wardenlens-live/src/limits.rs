@@ -22,27 +22,31 @@ pub struct LiveLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LimitsError {
-    /// `max_subscribers` is outside 1..=256.
-    #[error("max_subscribers {0} is outside 1..=256")]
+    /// `max_subscribers` is outside 1..=64 (ADR 0008 section 7: `live.max_streams` is 1-64).
+    #[error("max_subscribers {0} is outside 1..=64")]
     Subscribers(usize),
     /// `queue_frames` is outside 4..=4096.
     #[error("queue_frames {0} is outside 4..=4096")]
     QueueFrames(usize),
-    /// `queue_bytes` is outside 1 MiB..=128 MiB.
-    #[error("queue_bytes {0} is outside 1 MiB..=128 MiB")]
+    /// `queue_bytes` is outside 18 MiB..=128 MiB (ADR 0008 section 1: `live.window_bytes` is 18-128 MiB).
+    #[error("queue_bytes {0} is outside 18 MiB..=128 MiB")]
     QueueBytes(usize),
 }
 
 impl LiveLimits {
-    /// Most subscribers one hub accepts.
-    pub const MAX_SUBSCRIBERS: usize = 256;
+    /// Most subscribers one hub accepts (ADR 0008 section 7: `live.max_streams` is 1-64).
+    pub const MAX_SUBSCRIBERS: usize = 64;
     /// Largest `queue_frames`.
     pub const MAX_QUEUE_FRAMES: usize = 4096;
     /// Smallest `queue_frames` (the GOP cache is half of it, and must hold a frame).
     pub const MIN_QUEUE_FRAMES: usize = 4;
     /// Smallest `queue_bytes`.
-    pub const MIN_QUEUE_BYTES: usize = MIB;
-    /// Largest `queue_bytes`.
+    ///
+    /// ADR 0008 section 1 gives `live.window_bytes` the range 18-128 MiB: at least two maximum samples plus
+    /// 1 MiB, rounded up to 18 MiB, so one maximum keyframe always fits. The same floor applies here, so
+    /// a normal keyframe is never undeliverable.
+    pub const MIN_QUEUE_BYTES: usize = 18 * MIB;
+    /// Largest `queue_bytes` (ADR 0008 section 1).
     pub const MAX_QUEUE_BYTES: usize = 128 * MIB;
 
     /// Validated limits.

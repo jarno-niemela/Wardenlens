@@ -14,7 +14,7 @@ use crate::limits::{FRAME_OVERHEAD_BYTES, LiveLimits, MAX_PARAM_SET_BYTES};
 /// Why a subscription was refused. One variant per cause (ERR-6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum LiveError {
+pub enum HubError {
     /// The hub already has its maximum number of subscribers.
     #[error("the stream already has its maximum of {max} subscribers")]
     TooManySubscribers {
@@ -58,7 +58,7 @@ impl LiveFrame {
 /// What a subscriber reads, in order.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum LiveItem {
+pub enum HubItem {
     /// The SPS/PPS in force. Delivered before the first keyframe and again whenever they changed while the
     /// subscriber was not reading (a skip).
     Params(Arc<H264Params>),
@@ -93,13 +93,22 @@ struct SubState {
     notify: Arc<Notify>,
 }
 
+/// One frame of the cached GOP. `params_before` is set on the keyframe (the parameters it was encoded with)
+/// and on any later frame that changed them, so a joiner gets the same `Params`-before-frame order a live
+/// reader got.
+struct GopEntry {
+    frame: Arc<LiveFrame>,
+    size: usize,
+    params_before: Option<Arc<H264Params>>,
+}
+
 struct State {
     closed: bool,
     seq: u64,
     params: Option<Arc<H264Params>>,
     params_version: u64,
     /// The current GOP (keyframe first) when it is whole and within its cap.
-    gop: Vec<(Arc<LiveFrame>, usize)>,
+    gop: Vec<GopEntry>,
     gop_bytes: usize,
     gop_valid: bool,
     subs: BTreeMap<u64, SubState>,
@@ -113,15 +122,15 @@ impl State {
         &mut self,
         live: &Arc<LiveFrame>,
         size: usize,
-        key: bool,
-        discontinuity: bool,
+        params_before: Option<Arc<H264Params>>,
+        breaks_gop: bool,
         limits: &LiveLimits,
     ) {
-        if key {
+        if live.frame.is_keyframe {
             self.gop.clear();
             self.gop_bytes = 0;
             self.gop_valid = true;
-        } else if discontinuity {
+        } else if breaks_gop {
             self.gop_valid = false;
         }
         if !self.gop_valid {
@@ -137,7 +146,11 @@ impl State {
             return;
         }
         self.gop_bytes = new_bytes;
-        self.gop.push((Arc::clone(live), size));
+        self.gop.push(GopEntry {
+            frame: Arc::clone(live),
+            size,
+            params_before,
+        });
     }
 }
 
@@ -206,28 +219,39 @@ impl SubState {
                 return;
             }
         }
+        if size > limits.queue_bytes() {
+            // It can never fit, so dropping what is queued would help nobody: skip just this frame, and
+            // wait for the next keyframe (what follows it cannot be decoded). This counts as having started.
+            self.started = true;
+            self.waiting = true;
+            self.note_skipped(1);
+            return;
+        }
         if !self.can_hold(size, limits) {
+            // An empty queue always holds one frame (`size` is within the cap and `queue_frames` >= 4).
             self.reset();
             self.waiting = true;
-            if !key || !self.can_hold(size, limits) {
+            if !key {
                 self.note_skipped(1);
                 return;
             }
         }
         if self.waiting {
-            // Resume (or first start): tell the reader what it missed, resend changed params, then the keyframe.
+            // Resume (or first start): tell the reader what it missed.
             self.waiting = false;
             self.started = true;
             if self.pending_skip > 0 {
                 self.entries.push_back(Entry::Skipped(self.pending_skip));
                 self.pending_skip = 0;
             }
-            if let Some(p) = params
-                && self.sent_params_version != version
-            {
-                self.entries.push_back(Entry::Params(Arc::clone(p)));
-                self.sent_params_version = version;
-            }
+        }
+        // `Params` precedes the first frame that uses them: after a resume, and also for a reader that is
+        // keeping up when a frame changed them.
+        if let Some(p) = params
+            && self.sent_params_version != version
+        {
+            self.entries.push_back(Entry::Params(Arc::clone(p)));
+            self.sent_params_version = version;
         }
         self.bytes = self.bytes.saturating_add(size);
         self.entries.push_back(Entry::Frame(Arc::clone(live), size));
@@ -242,6 +266,14 @@ struct Inner {
 }
 
 impl Inner {
+    fn close(&self) {
+        let mut st = self.lock();
+        st.closed = true;
+        for sub in st.subs.values() {
+            sub.notify.notify_one();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // A poisoned lock only means another thread panicked in a short, allocation-only section; the state
         // is plain data and still consistent enough to serve (ERR-1: never propagate a panic).
@@ -249,14 +281,36 @@ impl Inner {
     }
 }
 
-fn charge(frame: &Frame) -> usize {
-    frame.data.len().saturating_add(FRAME_OVERHEAD_BYTES)
+/// The bytes a frame is charged against a queue: its data, the parameter sets it carries and the fixed
+/// per-frame overhead.
+pub(crate) fn charge(frame: &Frame) -> usize {
+    let params = frame
+        .params
+        .as_ref()
+        .map_or(0, |p| p.sps.len().saturating_add(p.pps.len()));
+    frame
+        .data
+        .len()
+        .saturating_add(params)
+        .saturating_add(FRAME_OVERHEAD_BYTES)
 }
 
 /// The fan-out hub of one camera stream. Cloning gives another handle to the same hub.
+///
+/// Dropping the last handle closes the hub (the source is gone), so no subscriber waits forever.
 pub struct LiveHub<C> {
     inner: Arc<Inner>,
     clock: Arc<C>,
+    /// Shared by every handle; closes the hub when the last one drops. Subscriptions do not hold it.
+    producers: Arc<CloseOnDrop>,
+}
+
+struct CloseOnDrop(Arc<Inner>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 impl<C> Clone for LiveHub<C> {
@@ -264,6 +318,7 @@ impl<C> Clone for LiveHub<C> {
         Self {
             inner: Arc::clone(&self.inner),
             clock: Arc::clone(&self.clock),
+            producers: Arc::clone(&self.producers),
         }
     }
 }
@@ -272,23 +327,25 @@ impl<C: MonotonicClock> LiveHub<C> {
     /// A hub with no subscribers and no frames.
     #[must_use]
     pub fn new(camera: CameraId, role: StreamRole, limits: LiveLimits, clock: C) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                camera,
-                role,
-                limits,
-                state: Mutex::new(State {
-                    closed: false,
-                    seq: 0,
-                    params: None,
-                    params_version: 0,
-                    gop: Vec::new(),
-                    gop_bytes: 0,
-                    gop_valid: false,
-                    subs: BTreeMap::new(),
-                    next_id: 0,
-                }),
+        let inner = Arc::new(Inner {
+            camera,
+            role,
+            limits,
+            state: Mutex::new(State {
+                closed: false,
+                seq: 0,
+                params: None,
+                params_version: 0,
+                gop: Vec::new(),
+                gop_bytes: 0,
+                gop_valid: false,
+                subs: BTreeMap::new(),
+                next_id: 0,
             }),
+        });
+        Self {
+            producers: Arc::new(CloseOnDrop(Arc::clone(&inner))),
+            inner,
             clock: Arc::new(clock),
         }
     }
@@ -325,31 +382,52 @@ impl<C: MonotonicClock> LiveHub<C> {
 
     /// Offers one frame to every subscriber. Never waits for a subscriber and never fails: a subscriber with
     /// no room skips to its next keyframe. A published frame after [`LiveHub::close`] is ignored.
-    pub fn publish(&self, frame: Frame) {
-        let at = self.clock.now();
+    pub fn publish(&self, mut frame: Frame) {
         let limits = self.inner.limits;
         let mut st = self.inner.lock();
         if st.closed {
             return;
         }
+        // Read under the lock, so the stamp never goes backwards along `seq` even with several handles.
+        let at = self.clock.now();
         st.seq = st.seq.saturating_add(1);
-        let size = charge(&frame);
         let key = frame.is_keyframe;
         let discontinuity = frame.discontinuity;
-        if let Some(p) = &frame.params
-            && p.sps.len() <= MAX_PARAM_SET_BYTES
-            && p.pps.len() <= MAX_PARAM_SET_BYTES
-            && st.params.as_deref() != Some(p)
-        {
-            st.params = Some(Arc::new(p.clone()));
-            st.params_version = st.params_version.saturating_add(1);
+        let mut params_changed = false;
+        let mut params_rejected = false;
+        if let Some(p) = &frame.params {
+            if p.sps.len() <= MAX_PARAM_SET_BYTES && p.pps.len() <= MAX_PARAM_SET_BYTES {
+                if st.params.as_deref() != Some(p) {
+                    st.params = Some(Arc::new(p.clone()));
+                    st.params_version = st.params_version.saturating_add(1);
+                    params_changed = true;
+                }
+            } else {
+                // Hostile or broken: strip them (so they are neither stored nor queued) and forget the old
+                // ones, which no longer describe the stream.
+                frame.params = None;
+                st.params = None;
+                params_rejected = true;
+            }
         }
+        let size = charge(&frame);
         let live = Arc::new(LiveFrame {
             seq: st.seq,
             at,
             frame,
         });
-        st.cache_gop(&live, size, key, discontinuity, &limits);
+        let params_before = if key || params_changed {
+            st.params.clone()
+        } else {
+            None
+        };
+        st.cache_gop(
+            &live,
+            size,
+            params_before,
+            discontinuity || params_rejected,
+            &limits,
+        );
         let params = st.params.clone();
         let version = st.params_version;
         for sub in st.subs.values_mut() {
@@ -360,39 +438,36 @@ impl<C: MonotonicClock> LiveHub<C> {
 
     /// Ends every subscription once its queue is drained, and refuses new ones.
     pub fn close(&self) {
-        let mut st = self.inner.lock();
-        st.closed = true;
-        for sub in st.subs.values() {
-            sub.notify.notify_one();
-        }
+        self.inner.close();
     }
 
     /// A new subscriber. It first receives the cached parameters and the current GOP (starting at its
     /// keyframe); with no whole GOP cached yet it waits for the next keyframe.
     ///
     /// # Errors
-    /// [`LiveError::TooManySubscribers`] at the cap, [`LiveError::Closed`] after [`LiveHub::close`].
-    pub fn subscribe(&self) -> Result<Subscription, LiveError> {
+    /// [`HubError::TooManySubscribers`] at the cap, [`HubError::Closed`] after [`LiveHub::close`].
+    pub fn subscribe(&self) -> Result<Subscription, HubError> {
         let mut st = self.inner.lock();
         if st.closed {
-            return Err(LiveError::Closed);
+            return Err(HubError::Closed);
         }
         let max = self.inner.limits.max_subscribers();
         if st.subs.len() >= max {
-            return Err(LiveError::TooManySubscribers { max });
+            return Err(HubError::TooManySubscribers { max });
         }
         let mut sub = SubState::new();
         if st.gop_valid && !st.gop.is_empty() {
             sub.waiting = false;
             sub.started = true;
-            if let Some(p) = &st.params {
-                sub.entries.push_back(Entry::Params(Arc::clone(p)));
-                sub.sent_params_version = st.params_version;
+            for g in &st.gop {
+                if let Some(p) = &g.params_before {
+                    sub.entries.push_back(Entry::Params(Arc::clone(p)));
+                }
+                sub.bytes = sub.bytes.saturating_add(g.size);
+                sub.entries
+                    .push_back(Entry::Frame(Arc::clone(&g.frame), g.size));
             }
-            for (f, size) in &st.gop {
-                sub.bytes = sub.bytes.saturating_add(*size);
-                sub.entries.push_back(Entry::Frame(Arc::clone(f), *size));
-            }
+            sub.sent_params_version = st.params_version;
         }
         let id = st.next_id;
         st.next_id = st.next_id.saturating_add(1);
@@ -415,7 +490,7 @@ pub struct Subscription {
 
 impl Subscription {
     /// The next item, waiting for one. Cancel-safe: dropping the future loses nothing.
-    pub async fn next(&mut self) -> LiveItem {
+    pub async fn next(&mut self) -> HubItem {
         loop {
             if let Some(item) = self.try_next() {
                 return item;
@@ -425,20 +500,20 @@ impl Subscription {
     }
 
     /// The next item if one is ready.
-    pub fn try_next(&mut self) -> Option<LiveItem> {
+    pub fn try_next(&mut self) -> Option<HubItem> {
         let mut st = self.inner.lock();
         let closed = st.closed;
         let Some(sub) = st.subs.get_mut(&self.id) else {
-            return Some(LiveItem::End);
+            return Some(HubItem::End);
         };
         match sub.entries.pop_front() {
-            Some(Entry::Params(p)) => Some(LiveItem::Params(p)),
-            Some(Entry::Skipped(frames)) => Some(LiveItem::Skipped { frames }),
+            Some(Entry::Params(p)) => Some(HubItem::Params(p)),
+            Some(Entry::Skipped(frames)) => Some(HubItem::Skipped { frames }),
             Some(Entry::Frame(f, size)) => {
                 sub.bytes = sub.bytes.saturating_sub(size);
-                Some(LiveItem::Frame(f))
+                Some(HubItem::Frame(f))
             }
-            None => closed.then_some(LiveItem::End),
+            None => closed.then_some(HubItem::End),
         }
     }
 
