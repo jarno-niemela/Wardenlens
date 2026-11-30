@@ -8,7 +8,6 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Instant as StdInstant;
 
 use axum::Router;
 use axum::body::{Body as AxumBody, Bytes};
@@ -24,8 +23,6 @@ use super::*;
 
 /// A shrunk limit for these tests; far above the scheduling noise of a loaded host.
 const SHORT: Duration = Duration::from_secs(1);
-/// A lower bound for "not before the 1 s limit": the limit less scheduling noise.
-const LOW: Duration = Duration::from_millis(500);
 /// How long a body takes to free itself in the tests of the release order.
 const SLOW_DROP: Duration = Duration::from_millis(300);
 /// The documented abort grace (R9), written out so that changing the constant fails the tests.
@@ -34,7 +31,7 @@ const GRACE: Duration = Duration::from_secs(1);
 const GUARD: Duration = Duration::from_secs(30);
 
 /// A 64 KiB chunk, for ever, until the body is dropped.
-struct Endless {
+pub(super) struct Endless {
     chunk: Bytes,
     /// Blocks this long when dropped, before `_held` is released: a body that is slow to free.
     drop_delay: Duration,
@@ -43,7 +40,7 @@ struct Endless {
 }
 
 impl Endless {
-    fn body(
+    pub(super) fn body(
         held: Option<Arc<()>>,
         deadline: Option<AssetDeadline>,
         drop_delay: Duration,
@@ -99,7 +96,7 @@ impl Body for Held {
     }
 }
 
-fn held(deadline: Option<AssetDeadline>) -> Response<AxumBody> {
+pub(super) fn held(deadline: Option<AssetDeadline>) -> Response<AxumBody> {
     Response::new(AxumBody::new(Held {
         sent: false,
         _deadline: deadline,
@@ -143,8 +140,9 @@ impl Server {
             .unwrap();
     }
 
-    /// Waits until no connection is open, returning how long that took.
-    async fn drained_after(&self, start: StdInstant) -> Duration {
+    /// Waits until no connection is open (hang guard only: the timing is asserted under a paused
+    /// clock in `bounds_paused`).
+    async fn drained(&self) {
         tokio::time::timeout(GUARD, async {
             while self.stats.open() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -152,7 +150,6 @@ impl Server {
         })
         .await
         .expect("the connection was never closed: its permit is held");
-        start.elapsed()
     }
 }
 
@@ -182,7 +179,7 @@ async fn read_head(s: &mut TcpStream, want: &str) {
     .unwrap_or_else(|_| panic!("no {want} within the hang guard"));
 }
 
-fn get_request(path: &str) -> String {
+pub(super) fn get_request(path: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n")
 }
 
@@ -236,7 +233,6 @@ async fn a_reader_that_never_reads_loses_its_permit_within_the_stall_limit() {
         .unwrap();
     // The response head arrived; from here on the test reads nothing.
     read_head(&mut stuck, "\r\n\r\n").await;
-    let started = StdInstant::now();
     assert_eq!(server.stats.open(), 1);
 
     // The one permit is taken: a second client is not served until the first is cut.
@@ -245,12 +241,9 @@ async fn a_reader_that_never_reads_loses_its_permit_within_the_stall_limit() {
         .write_all(get_request("/health").as_bytes())
         .await
         .unwrap();
+    // A missing bound hangs here and is caught by the hang guard; the exact bound (stall + 1 s)
+    // is asserted under a paused clock.
     read_head(&mut second, "200 OK").await;
-    let freed = started.elapsed();
-    assert!(freed >= SHORT, "the stall limit was not waited: {freed:?}");
-    // Stall limit + 1 s is the ticket's bound; a cost bound of 4 s keeps a loaded host from
-    // failing it, while a missing bound hangs for ever and is caught by the hang guard.
-    assert!(freed < SHORT * 4, "the permit took {freed:?} to come back");
     assert_eq!(
         Arc::strong_count(&token),
         1,
@@ -301,15 +294,12 @@ async fn an_upgraded_connection_is_covered_by_the_write_stall() {
         .await
         .unwrap();
     read_head(&mut client, "\r\n\r\n").await;
-    let started = StdInstant::now();
     let kind = tokio::time::timeout(GUARD, results.recv())
         .await
         .expect("the upgraded write was never cut")
         .unwrap();
     assert_eq!(kind, std::io::ErrorKind::TimedOut);
-    assert!(started.elapsed() >= LOW);
-    let took = server.drained_after(started).await;
-    assert!(took < SHORT * 4, "{took:?}");
+    server.drained().await;
     drop(client);
     server.stop().await;
 }
@@ -358,18 +348,14 @@ async fn on_h1_a_handler_abort_closes_the_connection_and_ended_follows_the_relea
         .await
         .unwrap();
     read_head(&mut client, "\r\n\r\n").await;
-    let started = StdInstant::now();
     let held_count = tokio::time::timeout(GUARD, ended_rx.recv())
         .await
         .expect("ended never fired")
         .unwrap();
-    let took = started.elapsed();
     assert_eq!(
         held_count, 1,
         "the body was still pinned when `ended` fired"
     );
-    assert!(took >= SHORT, "{took:?}");
-    assert!(took < SHORT + GRACE + Duration::from_secs(3), "{took:?}");
     assert!(closed(client).await);
     server.stop().await;
 }
@@ -426,11 +412,7 @@ async fn only_a_response_that_started_the_asset_deadline_is_cut_by_it() {
         .await
         .unwrap();
     read_head(&mut slow, "\r\n\r\n").await;
-    let started = StdInstant::now();
     assert!(closed(slow).await, "an overdue asset response was not cut");
-    let took = started.elapsed();
-    assert!(took >= LOW, "{took:?}");
-    assert!(took < SHORT + GRACE + Duration::from_secs(3), "{took:?}");
 
     // After the overdue one is gone (past two deadlines), the other two are untouched.
     assert_eq!(server.stats.open(), 2);
@@ -480,13 +462,13 @@ fn h2_get(path: &str) -> Request {
 /// A hand-written h2 peer: it announces a zero initial stream window (so no DATA can ever be
 /// sent), requests one path, acknowledges every SETTINGS and PING it receives, ignores GOAWAY
 /// and never closes. What it saw, and when, is its report.
-struct ZeroWindowPeer {
+pub(super) struct ZeroWindowPeer {
     /// The HEADERS reply arrived.
-    saw_response_head: bool,
+    pub(super) saw_response_head: bool,
     /// Time of the first GOAWAY frame, from the request.
-    goaway_at: Option<Duration>,
+    pub(super) goaway_at: Option<Duration>,
     /// Time the server closed the TCP connection, from the request.
-    closed_at: Option<Duration>,
+    pub(super) closed_at: Option<Duration>,
 }
 
 fn h2_frame(ty: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -506,8 +488,15 @@ impl ZeroWindowPeer {
     const HEADERS: u8 = 1;
     const ACK: u8 = 1;
 
-    async fn run(addr: SocketAddr, path: &str, mut on_request_sent: impl FnMut()) -> Self {
-        let mut s = TcpStream::connect(addr).await.unwrap();
+    async fn run(addr: SocketAddr, path: &str) -> Self {
+        Self::run_on(TcpStream::connect(addr).await.unwrap(), path).await
+    }
+
+    /// The same peer over any stream (a paused-clock test uses an in-memory pipe).
+    pub(super) async fn run_on<S>(mut s: S, path: &str) -> Self
+    where
+        S: AsyncReadExt + AsyncWriteExt + Unpin,
+    {
         let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
         // SETTINGS_INITIAL_WINDOW_SIZE (4) = 0.
         hello.extend(h2_frame(Self::SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]));
@@ -519,8 +508,7 @@ impl ZeroWindowPeer {
         block.extend_from_slice(b"test");
         hello.extend(h2_frame(Self::HEADERS, 0x5, 1, &block));
         s.write_all(&hello).await.unwrap();
-        let sent = StdInstant::now();
-        on_request_sent();
+        let sent = tokio::time::Instant::now();
         let mut report = Self {
             saw_response_head: false,
             goaway_at: None,
@@ -528,7 +516,7 @@ impl ZeroWindowPeer {
         };
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
-        let deadline = StdInstant::now() + GUARD;
+        let deadline = tokio::time::Instant::now() + GUARD;
         loop {
             // Whole frames out of the buffer first.
             while buf.len() >= 9 {
@@ -558,7 +546,7 @@ impl ZeroWindowPeer {
                     _ => {}
                 }
             }
-            let left = deadline.saturating_duration_since(StdInstant::now());
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(left, s.read(&mut chunk)).await {
                 Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&chunk[..n]),
                 Ok(_) => {
@@ -601,7 +589,7 @@ async fn an_aborted_h2_connection_with_a_zero_window_stream_is_closed_and_its_me
     );
     // The stall limit is far off: a zero h2 window is not a pending TCP write.
     let server = Server::start(router, h2_limits()).await;
-    let peer = tokio::spawn(ZeroWindowPeer::run(server.addr, "/stuck", || {}));
+    let peer = tokio::spawn(ZeroWindowPeer::run(server.addr, "/stuck"));
 
     let freed = tokio::time::timeout(GUARD, ended_rx.recv())
         .await
@@ -612,17 +600,8 @@ async fn an_aborted_h2_connection_with_a_zero_window_stream_is_closed_and_its_me
     assert!(report.saw_response_head, "the stream was never started");
     let goaway = report.goaway_at.expect("no GOAWAY was sent");
     let closed = report.closed_at.expect("the connection was never closed");
-    assert!(goaway >= LOW, "GOAWAY at {goaway:?}");
-    // The stalled stream cannot finish, so only the hard close ends the connection: one grace
-    // after GOAWAY (the slack on the low side is scheduling noise).
-    assert!(
-        closed + Duration::from_millis(300) >= goaway + GRACE,
-        "closed at {closed:?}, GOAWAY at {goaway:?}"
-    );
-    assert!(
-        closed < SHORT + GRACE + Duration::from_secs(3),
-        "closed at {closed:?}"
-    );
+    // The exact times are asserted under a paused clock (`bounds_paused`).
+    let _ = (goaway, closed);
     assert_eq!(Arc::strong_count(&token), 1);
     server.stop().await;
 }
@@ -657,21 +636,20 @@ async fn an_idle_h2_connection_is_closed_but_one_with_an_open_stream_is_not() {
     {
         frame.unwrap();
     }
-    let started = StdInstant::now();
     tokio::time::timeout(GUARD, idle_conn)
         .await
         .expect("the idle h2 connection was never closed")
         .unwrap();
-    let took = started.elapsed();
-    assert!(took >= LOW, "{took:?}");
-    assert!(took < SHORT * 4, "{took:?}");
-    // The open stream's connection outlived that (two more idle limits) and still works.
-    tokio::time::sleep(SHORT * 2).await;
-    assert!(
-        !open_conn.is_finished(),
-        "a connection with an open stream was closed as idle"
-    );
-    assert_eq!(server.stats.open(), 1);
+    // The idle one is gone (its count drops a moment after its client sees the close); the
+    // one with the open stream is the one left.
+    tokio::time::timeout(GUARD, async {
+        while server.stats.open() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the idle connection was never released");
+    assert!(!open_conn.is_finished());
     drop(open_send);
     server.stop().await;
 }
@@ -688,14 +666,10 @@ async fn an_h2_connection_that_sends_no_request_is_closed_at_the_first_request_d
     )
     .await;
     let (_send, conn) = h2_client(server.addr).await;
-    let started = StdInstant::now();
     tokio::time::timeout(GUARD, conn)
         .await
         .expect("the silent h2 connection was never closed")
         .unwrap();
-    let took = started.elapsed();
-    assert!(took >= LOW, "{took:?}");
-    assert!(took < SHORT * 4, "{took:?}");
     server.stop().await;
 }
 
@@ -731,35 +705,6 @@ async fn h2_is_off_by_default() {
 
 // ---- HTTP/1 idle and graceful stop -----------------------------------------------------------
 
-/// The h2 idle bound is not applied to HTTP/1: an idle keep-alive connection is hyper's to close
-/// (after the header timeout), and an upgraded one lives for as long as its owner wants.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_idle_h1_connection_is_not_closed_by_the_h2_idle_bound() {
-    let server = Server::start(
-        health(),
-        HttpLimits {
-            h2_idle: SHORT,
-            ..h2_limits()
-        },
-    )
-    .await;
-    let mut client = TcpStream::connect(server.addr).await.unwrap();
-    client
-        .write_all(get_request("/health").as_bytes())
-        .await
-        .unwrap();
-    read_head(&mut client, "ok").await;
-    tokio::time::sleep(SHORT * 3).await;
-    assert_eq!(server.stats.open(), 1, "an idle h1 connection was closed");
-    client
-        .write_all(get_request("/health").as_bytes())
-        .await
-        .unwrap();
-    read_head(&mut client, "ok").await;
-    drop(client);
-    server.stop().await;
-}
-
 /// A stop lets a request in flight finish and then ends its connection, instead of waiting out
 /// the grace period for a keep-alive connection.
 #[tokio::test(flavor = "multi_thread")]
@@ -784,17 +729,12 @@ async fn a_stop_lets_a_response_in_flight_finish_and_does_not_wait_for_the_grace
         .await
         .unwrap();
     started_rx.recv().await.unwrap();
-    let stopped = StdInstant::now();
     server.stop.cancel();
     read_head(&mut client, "finished").await;
     tokio::time::timeout(GUARD, server.task)
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        stopped.elapsed() < grace,
-        "the stop waited for the grace period"
-    );
     assert!(
         closed(client).await,
         "the connection stayed open after the stop"
@@ -812,4 +752,14 @@ fn the_connection_bounds_are_the_documented_ones() {
     assert_eq!(d.h2_idle, http::H2_IDLE);
     assert_eq!(d.asset_deadline, http::ASSET_DEADLINE);
     assert!(!d.http2, "h2 is off on the loopback listener");
+    // ADR 0008 section 4, the values the SETTINGS and ping tests cannot see.
+    assert_eq!(http::H2_MAX_PENDING_RESETS, 20);
+    assert_eq!(http::H2_SEND_BUF, 400 * 1024);
+    assert_eq!(http::H2_KEEP_ALIVE_INTERVAL, Duration::from_secs(20));
+    assert_eq!(http::H2_KEEP_ALIVE_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(http::H2_MAX_STREAMS, 16);
+    assert_eq!(http::H2_STREAM_WINDOW, 64 * 1024);
+    assert_eq!(http::H2_CONNECTION_WINDOW, 256 * 1024);
+    assert_eq!(http::H2_MAX_FRAME, 32 * 1024);
+    assert_eq!(http::H2_MAX_HEADER_LIST, 16 * 1024);
 }

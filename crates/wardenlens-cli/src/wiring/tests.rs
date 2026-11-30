@@ -36,9 +36,11 @@ use super::*;
 
 mod accept;
 mod adversary;
+mod adversary_344;
 mod adversary_r2;
 mod adversary_r3;
 mod bounds;
+mod bounds_paused;
 mod round2;
 mod storage;
 

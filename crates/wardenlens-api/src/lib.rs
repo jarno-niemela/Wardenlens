@@ -81,7 +81,9 @@ use wardenlens_core::token_store::TokenStore;
 
 use crate::auth::{AuthState, require_token};
 use crate::cameras::CameraPorts;
-pub use crate::connection::{AssetDeadline, ConnectionControl, ConnectionEnd, connection_control};
+pub use crate::connection::{
+    AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
+};
 use crate::error::error_response;
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 

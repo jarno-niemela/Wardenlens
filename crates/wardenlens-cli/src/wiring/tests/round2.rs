@@ -242,6 +242,8 @@ struct Flaky {
 }
 
 impl Accept for Flaky {
+    type Stream = TcpStream;
+
     async fn accept(&mut self) -> std::io::Result<TcpStream> {
         self.seen.fetch_add(1, Ordering::SeqCst);
         if self.failures.load(Ordering::SeqCst) > 0 {

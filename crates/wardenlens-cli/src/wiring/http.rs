@@ -1,9 +1,10 @@
 //! The API's accept loop (ADR 0004 section 9): hand-written on `hyper-util`, not `axum::serve`.
 //!
-//! * `auto::Builder::serve_connection_with_upgrades` (`http1_only` unless `HttpLimits::http2` is
-//!   set, which the TLS listener of ADR 0008 will do), a `TokioTimer` (without one hyper's
-//!   timeouts do not run) and a `header_read_timeout`. hyper's HTTP/1 server has no separate
-//!   idle setting: that timeout also ends an idle keep-alive connection.
+//! * hyper's HTTP/1 connection with upgrades, or, when `HttpLimits::http2` is set (the TLS
+//!   listener of ADR 0008), `auto::Builder::serve_connection_with_upgrades` with the ADR 0008
+//!   section 4 h2 parameters; a `TokioTimer` (without one hyper's timeouts do not run) and a
+//!   `header_read_timeout`. hyper's HTTP/1 server has no separate idle setting: that timeout also
+//!   ends an idle keep-alive connection.
 //! * A semaphore caps open connections. The permit is acquired **before** `accept`, so excess
 //!   connections wait in the kernel backlog and cost no descriptor here. Accept errors (`EMFILE`,
 //!   `ECONNABORTED`, ...) are logged and backed off; they never end the loop.
@@ -17,8 +18,17 @@
 //!   - the **abort handle** (`wardenlens_api::ConnectionControl`, a request extension): `GOAWAY`,
 //!     then a hard close after [`ABORT_GRACE`]; also the way a public asset response gets its
 //!     total deadline (`asset_deadline`).
-//! * Graceful shutdown: on stop the listener is dropped, open connections are asked to finish
-//!   (`GOAWAY` on h2) and are waited for up to a grace period, then dropped.
+//! * **The connection's guard lives in the IO wrapper** (`stall::StallIo`): the permit, the open
+//!   count and the control handle's server half are dropped when the *socket* is, whoever owns
+//!   it. After an HTTP/1 upgrade hyper's connection ends at the `101` but the upgraded socket
+//!   keeps its permit, and `ConnectionControl::abort` still fails its I/O after [`ABORT_GRACE`]
+//!   (`Kill`). The connection task lingers until then. The ws ticket takes only the live-stream
+//!   permit.
+//! * Graceful shutdown: on stop the listener is dropped and open connections are asked to finish
+//!   (`GOAWAY` on h2) for up to a grace period. After it every connection task is told to tear
+//!   down **in order**: stream tasks aborted and joined (a pump's body freed), the connection
+//!   dropped, the socket and guard released, `ended` fired. `serve` returns only when they are
+//!   done.
 
 mod exec;
 mod stall;
@@ -34,14 +44,15 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use std::future::Future;
 use std::pin::{Pin, pin};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-use wardenlens_api::connection_control;
+use wardenlens_api::{AbortSignal, ConnectionControl, ConnectionEnd, connection_control};
 use wardenlens_ingest::CancelToken;
 
-use self::exec::TaskSet;
-use self::stall::StallIo;
+use self::exec::{SharedTasks, TaskSet};
+use self::stall::{Kill, StallIo};
 use self::track::{Tracking, idle, tracker};
 
 /// Open connections allowed at once (ADR 0004). A hostile LAN peer can fill them and deny the
@@ -123,14 +134,20 @@ impl ConnectionStats {
 /// Where connections come from. [`TcpListener`] in production; a test wraps one to inject accept
 /// errors.
 pub(crate) trait Accept: Send + 'static {
+    /// What a connection is: a `TcpStream` in production, an in-memory pipe in a paused-clock
+    /// test.
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
     /// The next connection.
     ///
     /// # Errors
     /// The `accept` failure (`EMFILE`, `ECONNABORTED`, ...); the loop logs it and carries on.
-    fn accept(&mut self) -> impl Future<Output = std::io::Result<TcpStream>> + Send;
+    fn accept(&mut self) -> impl Future<Output = std::io::Result<Self::Stream>> + Send;
 }
 
 impl Accept for TcpListener {
+    type Stream = TcpStream;
+
     async fn accept(&mut self) -> std::io::Result<TcpStream> {
         TcpListener::accept(self)
             .await
@@ -154,6 +171,18 @@ impl Drop for Counted {
     }
 }
 
+/// Everything that must live exactly as long as the socket: it is a field of the IO wrapper.
+struct Guard {
+    _counted: Counted,
+    _permit: OwnedSemaphorePermit,
+    /// Dropped last: `ended` fires once the permit and the count are released too.
+    _end: ConnectionEnd,
+}
+
+/// Up to this long, after the grace, the connection tasks have to tear down in order; a task
+/// stuck beyond it is aborted without being waited for.
+const TEARDOWN: Duration = Duration::from_secs(5);
+
 /// Serves `router` on `listener` until `stop` is cancelled, then drains.
 pub(crate) async fn serve<L: Accept>(
     mut listener: L,
@@ -164,8 +193,9 @@ pub(crate) async fn serve<L: Accept>(
 ) {
     let permits = Arc::new(Semaphore::new(limits.max_connections));
     let drain = CancelToken::new();
-    let tasks = TaskSet::default();
-    let builder = Arc::new(Protocols::new(&limits));
+    let force = CancelToken::new();
+    let mut tasks = TaskSet::default();
+    let protocols = Arc::new(Protocols::new(&limits));
     loop {
         let permit = tokio::select! {
             biased;
@@ -190,34 +220,32 @@ pub(crate) async fn serve<L: Accept>(
             }
         };
         let counted = Counted::new(&stats);
-        let connection = Connection {
-            builder: Arc::clone(&builder),
-            router: router.clone(),
+        let connection = Connection::new(
+            Arc::clone(&protocols),
+            router.clone(),
             limits,
-            drain: drain.clone(),
-        };
-        tasks.spawn(async move {
-            // The permit is released when the connection closes, however it ends.
-            let _permit = permit;
-            let _counted = counted;
-            connection.run(stream).await;
-        });
+            drain.clone(),
+            force.clone(),
+        );
+        // The permit and the count belong to the socket (the guard in its IO wrapper).
+        tasks.spawn(connection.run(stream, permit, counted));
     }
     drop(listener);
     drain.cancel();
-    if tokio::time::timeout(limits.grace, tasks.join_all())
-        .await
-        .is_err()
-    {
-        tracing::warn!("open API connections did not finish in time; dropping them");
+    if !tasks.join_within(limits.grace).await {
+        tracing::warn!("open API connections did not finish in time; tearing them down");
+        force.cancel();
+        if !tasks.join_within(TEARDOWN).await {
+            tracing::warn!("API connection tasks did not tear down in time; aborting them");
+        }
     }
-    // Whatever is left is aborted, which closes those sockets.
+    // Whatever is left (nothing, unless a task is stuck) is aborted and joined.
     tasks.shutdown().await;
 }
 
-type Io = TokioIo<StallIo<TcpStream>>;
-type H1Conn = http1::UpgradeableConnection<Io, Tracking>;
-type AutoConn = auto::UpgradeableConnection<'static, Io, Tracking, TaskSet>;
+type Io<S> = TokioIo<StallIo<S, Guard>>;
+type H1Conn<S> = http1::UpgradeableConnection<Io<S>, Tracking>;
+type AutoConn<S> = auto::UpgradeableConnection<'static, Io<S>, Tracking, SharedTasks>;
 
 /// The protocol machinery, configured once.
 ///
@@ -242,7 +270,10 @@ impl Protocols {
         }
     }
 
-    fn serve(&self, io: Io, service: Tracking, exec: TaskSet) -> Conn {
+    fn serve<S>(&self, io: Io<S>, service: Tracking, exec: SharedTasks) -> Conn<S>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         match self {
             Self::H1(b) => Conn::H1(Box::pin(b.serve_connection(io, service).with_upgrades())),
             Self::Auto(limits) => {
@@ -251,7 +282,23 @@ impl Protocols {
                     .timer(TokioTimer::new())
                     .header_read_timeout(limits.header_read_timeout);
                 // Without a timer hyper's h2 timeouts do not run.
-                auto.http2().timer(TokioTimer::new());
+                //
+                // The parameters are ADR 0008 section 4 ("h2 parameters"), exactly. Receive
+                // windows are small because the server receives almost nothing; 16 streams is
+                // fixed, not configurable; `max_send_buf_size` is hyper's own default (400 KiB),
+                // stated there.
+                auto.http2()
+                    .timer(TokioTimer::new())
+                    .initial_stream_window_size(H2_STREAM_WINDOW)
+                    .initial_connection_window_size(H2_CONNECTION_WINDOW)
+                    .adaptive_window(false)
+                    .max_concurrent_streams(H2_MAX_STREAMS)
+                    .max_frame_size(H2_MAX_FRAME)
+                    .max_header_list_size(H2_MAX_HEADER_LIST)
+                    .max_pending_accept_reset_streams(H2_MAX_PENDING_RESETS)
+                    .max_send_buf_size(H2_SEND_BUF)
+                    .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
+                    .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT);
                 Conn::Auto(Box::pin(
                     auto.serve_connection_with_upgrades(io, service)
                         .into_owned(),
@@ -261,13 +308,35 @@ impl Protocols {
     }
 }
 
+/// ADR 0008 section 4: `initial_stream_window_size` 64 KiB.
+pub(crate) const H2_STREAM_WINDOW: u32 = 64 * 1024;
+/// ADR 0008 section 4: `initial_connection_window_size` 256 KiB.
+pub(crate) const H2_CONNECTION_WINDOW: u32 = 256 * 1024;
+/// ADR 0008 section 4: `max_concurrent_streams` 16, fixed.
+pub(crate) const H2_MAX_STREAMS: u32 = 16;
+/// ADR 0008 section 4: `max_frame_size` 32 KiB.
+pub(crate) const H2_MAX_FRAME: u32 = 32 * 1024;
+/// ADR 0008 section 4: `max_header_list_size` 16 KiB.
+pub(crate) const H2_MAX_HEADER_LIST: u32 = 16 * 1024;
+/// ADR 0008 section 4: `max_pending_accept_reset_streams` 20.
+pub(crate) const H2_MAX_PENDING_RESETS: usize = 20;
+/// ADR 0008 section 4: `max_send_buf_size` 400 KiB (hyper 1.12's default, stated).
+pub(crate) const H2_SEND_BUF: usize = 400 * 1024;
+/// ADR 0008 section 4: `keep_alive_interval` 20 s.
+pub(crate) const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+/// ADR 0008 section 4: `keep_alive_timeout` 10 s.
+pub(crate) const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// One served connection, whichever protocol machinery runs it.
-enum Conn {
-    H1(Pin<Box<H1Conn>>),
-    Auto(Pin<Box<AutoConn>>),
+enum Conn<S> {
+    H1(Pin<Box<H1Conn<S>>>),
+    Auto(Pin<Box<AutoConn<S>>>),
 }
 
-impl Conn {
+impl<S> Conn<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     /// Resolves when the connection has ended; the error is text (the two error types differ).
     async fn finished(&mut self) -> Result<(), String> {
         match self {
@@ -287,62 +356,133 @@ impl Conn {
 
 /// What one connection task needs.
 struct Connection {
-    builder: Arc<Protocols>,
+    protocols: Arc<Protocols>,
     router: Router,
     limits: HttpLimits,
+    /// Cancelled when the service stops: end gracefully.
     drain: CancelToken,
+    /// Cancelled when the grace ran out: tear down now.
+    force: CancelToken,
+}
+
+/// A deadline that never comes when there is none.
+async fn at(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 impl Connection {
-    /// Serves `stream` until it ends: by itself, by the idle bounds, by a handler's abort, or by a
-    /// stop. A stop and an abort first ask for a graceful end (`GOAWAY` on h2); an abort and an
-    /// idle close then force the close after [`ABORT_GRACE`].
-    async fn run(self, stream: TcpStream) {
+    fn new(
+        protocols: Arc<Protocols>,
+        router: Router,
+        limits: HttpLimits,
+        drain: CancelToken,
+        force: CancelToken,
+    ) -> Self {
+        Self {
+            protocols,
+            router,
+            limits,
+            drain,
+            force,
+        }
+    }
+
+    /// Serves `stream` until it ends: by itself, by the idle bounds, by a handler's abort, or by
+    /// a stop. A stop and an abort first ask for a graceful end (`GOAWAY` on h2); an abort and an
+    /// idle close then force the close after [`ABORT_GRACE`]. Then the teardown runs in order.
+    /// After an HTTP/1 upgrade the task lingers while the upgraded socket lives, so that an
+    /// abort or a forced stop can still fail its I/O.
+    async fn run<S>(self, stream: S, permit: OwnedSemaphorePermit, counted: Counted)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let limits = self.limits;
-        let (control, mut end) = connection_control(limits.asset_deadline);
+        let (control, end) = connection_control(limits.asset_deadline);
+        let mut abort = end.signal();
         let (activity, watcher) = tracker();
-        let io = TokioIo::new(StallIo::new(stream, limits.write_stall));
-        let service = Tracking::new(self.router, control, activity);
-        let exec = TaskSet::default();
-        let mut conn = self.builder.serve(io, service, exec.clone());
+        let kill = Arc::new(Kill::default());
+        let guard = Guard {
+            _counted: counted,
+            _permit: permit,
+            _end: end,
+        };
+        let io = TokioIo::new(StallIo::with_guard(
+            stream,
+            limits.write_stall,
+            Arc::clone(&kill),
+            guard,
+        ));
+        let service = Tracking::new(self.router.clone(), control.clone(), activity);
+        let exec = SharedTasks::new();
+        let mut conn = self.protocols.serve(io, service, exec.clone());
         let mut idle = pin!(idle(watcher, limits.header_read_timeout, limits.h2_idle));
         let mut closing = false;
         let mut draining = false;
         let mut force_close_at: Option<Instant> = None;
         let result = loop {
-            let forced = async {
-                match force_close_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            };
             tokio::select! {
                 r = conn.finished() => break r,
                 why = async {
                     tokio::select! {
-                        () = end.aborted() => "aborted by a handler",
+                        () = abort.aborted() => "aborted by a handler",
                         () = &mut idle => "idle",
                     }
                 }, if !closing => {
                     tracing::debug!(why, "closing an API connection");
                     closing = true;
-                    force_close_at = Some(Instant::now().checked_add(ABORT_GRACE).unwrap_or_else(Instant::now));
+                    force_close_at = Instant::now().checked_add(ABORT_GRACE);
                     conn.graceful();
                 }
                 () = self.drain.cancelled(), if !draining => {
                     draining = true;
                     conn.graceful();
                 }
-                () = forced => break Err("closed after the abort grace".to_owned()),
+                () = at(force_close_at) => break Err("closed after the abort grace".to_owned()),
+                () = self.force.cancelled() => break Err("torn down after the stop grace".to_owned()),
             }
         };
         if let Err(e) = result {
             tracing::debug!(error = %e, "API connection ended with an error");
         }
-        // The socket first, then every stream task and what it owns (a pump's body), then the
-        // signal that the connection is gone.
-        drop(conn);
+        // In order: the stream tasks first (what they own, a pump's body, is freed), then the
+        // connection (its socket and, with it, the guard and the `ended` signal).
         exec.shutdown().await;
-        drop(end);
+        drop(conn);
+        self.linger(&control, abort, force_close_at, &kill).await;
+    }
+
+    /// After an upgrade hyper's connection is gone but the socket lives on in the upgraded IO.
+    /// Waits until that socket is dropped (`ended`), failing its I/O when the connection is
+    /// aborted (after [`ABORT_GRACE`]) or the stop forces a teardown. Returns at once when the
+    /// socket was closed with the connection.
+    async fn linger(
+        &self,
+        control: &ConnectionControl,
+        mut abort: AbortSignal,
+        mut kill_at: Option<Instant>,
+        kill: &Kill,
+    ) {
+        let mut killed = false;
+        let mut ended = pin!(control.ended());
+        loop {
+            tokio::select! {
+                () = &mut ended => return,
+                () = abort.aborted(), if kill_at.is_none() && !killed => {
+                    kill_at = Instant::now().checked_add(ABORT_GRACE);
+                }
+                () = at(kill_at), if kill_at.is_some() => {
+                    kill.kill();
+                    kill_at = None;
+                    killed = true;
+                }
+                () = self.force.cancelled() => {
+                    kill.kill();
+                    return;
+                }
+            }
+        }
     }
 }

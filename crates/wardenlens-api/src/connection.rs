@@ -13,7 +13,12 @@
 //!   ([`ConnectionControl::start_asset_deadline`]). Live, upgraded and download responses never
 //!   start it.
 //!
-//! The server half, [`ConnectionEnd`], is held by the accept loop only.
+//! The server half, [`ConnectionEnd`], is held by the accept loop only, **inside the connection's
+//! IO wrapper**: it is dropped when the socket is, whoever owns the socket then. That is why
+//! `ended` means "the socket is closed", also for an HTTP/1 connection that was upgraded (a
+//! WebSocket): hyper's connection ends at the `101`, but the socket, the connection permit and
+//! this handle live on in the upgraded IO, and [`ConnectionControl::abort`] still reaches it (the
+//! accept loop fails the upgraded socket's I/O one second after the abort).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +40,7 @@ pub fn connection_control(asset_deadline: Duration) -> (ConnectionControl, Conne
             asset_deadline,
         },
         ConnectionEnd {
-            abort: abort_rx,
+            abort: AbortSignal(abort_rx),
             _ended: ended_tx,
         },
     )
@@ -51,12 +56,15 @@ pub struct ConnectionControl {
 
 impl ConnectionControl {
     /// Asks the accept loop to abort this connection: `GOAWAY`, then a hard close after one
-    /// second. Idempotent; it never blocks.
+    /// second (HTTP/1: the connection is closed; an upgraded socket's I/O fails and it is shut
+    /// down after one second). Idempotent; it never blocks.
     pub fn abort(&self) {
         self.abort.send_replace(true);
     }
 
-    /// Resolves once the connection task has ended and its socket is closed.
+    /// Resolves once the socket is closed and every stream task of the connection is gone, so
+    /// what they owned (a pump's body) is freed. After an upgrade it resolves when the upgraded
+    /// socket is dropped, not at the `101`.
     pub async fn ended(&self) {
         let mut ended = self.ended.clone();
         // The value never changes: `changed` fails when the server half is dropped.
@@ -97,7 +105,7 @@ pub struct AssetDeadline {
 /// The accept loop's half. Dropping it tells every [`ConnectionControl::ended`] waiter.
 #[derive(Debug)]
 pub struct ConnectionEnd {
-    abort: watch::Receiver<bool>,
+    abort: AbortSignal,
     _ended: watch::Sender<()>,
 }
 
@@ -105,11 +113,29 @@ impl ConnectionEnd {
     /// Resolves when a handler has called [`ConnectionControl::abort`]. Pending forever when
     /// every handle is gone and none aborted.
     pub async fn aborted(&mut self) {
+        self.abort.aborted().await;
+    }
+
+    /// A separate view of the abort request, for the task that outlives an upgrade.
+    #[must_use]
+    pub fn signal(&self) -> AbortSignal {
+        self.abort.clone()
+    }
+}
+
+/// A view of a connection's abort request; cheap to clone.
+#[derive(Debug, Clone)]
+pub struct AbortSignal(watch::Receiver<bool>);
+
+impl AbortSignal {
+    /// Resolves when a handler has called [`ConnectionControl::abort`]; the request is sticky.
+    /// Pending forever when every handle is gone and none aborted.
+    pub async fn aborted(&mut self) {
         loop {
-            if *self.abort.borrow_and_update() {
+            if *self.0.borrow_and_update() {
                 return;
             }
-            if self.abort.changed().await.is_err() {
+            if self.0.changed().await.is_err() {
                 std::future::pending::<()>().await;
             }
         }
@@ -183,6 +209,26 @@ mod tests {
         let (_control, mut end) = connection_control(LIMIT);
         let woke = tokio::time::timeout(LIMIT * 3, end.aborted()).await;
         assert!(woke.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_outlives_the_server_half_and_still_sees_the_abort() {
+        let (control, end) = connection_control(LIMIT);
+        let mut signal = end.signal();
+        let wait = Duration::from_secs(3600);
+        assert!(
+            tokio::time::timeout(wait, signal.aborted()).await.is_err(),
+            "a signal fired without an abort"
+        );
+        drop(end);
+        control.abort();
+        tokio::time::timeout(wait, signal.aborted())
+            .await
+            .expect("the abort did not reach the signal");
+        // Sticky.
+        tokio::time::timeout(wait, signal.aborted())
+            .await
+            .expect("the signal is not sticky");
     }
 
     #[test]
