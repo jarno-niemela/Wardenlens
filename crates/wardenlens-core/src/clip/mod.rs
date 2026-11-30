@@ -30,11 +30,20 @@
 //!
 //! # Rebase
 //!
-//! `new_tfdt` of the first included fragment of the clip is 0; within a segment it keeps the
-//! spacing of the source (`tfdt - first included tfdt`); the first included fragment of the next
-//! segment starts where the previous included fragment ended. For gap-free segments this is the
-//! ADR's formula (sum of the earlier durations). The total is the end of the last fragment and
-//! must fit the 32-bit `mvhd` duration ([`ClipError::DurationTooLarge`]).
+//! Each fragment is re-based onto the end of the fragment before it: `new_tfdt` is 0 for the first
+//! fragment of the clip and `previous new_tfdt + previous duration` for every other, whatever the
+//! source `tfdt` was. Fragments therefore abut with no overlap and no hole (a hole in a source
+//! segment, or a wall-clock gap between segments, is not represented; the wall-time headers
+//! carry it), and the total is the sum of the fragments' durations. It must fit the 32-bit `mvhd`
+//! duration ([`ClipError::DurationTooLarge`]).
+//!
+//! # Order
+//!
+//! Segments must be in time order. A fragment that would start (in wall time, rounded down to a
+//! millisecond) before the end of the fragment selected just ahead of it (also rounded down, so
+//! sub-millisecond rounding between segments is not an overlap) is refused as
+//! [`ClipError::OutOfOrder`]: that covers an out-of-order list, an overlap and a segment listed
+//! twice.
 
 mod apply;
 mod error;

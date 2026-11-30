@@ -636,8 +636,14 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   and `clip.max_fragments` come from `core::live::ClipLimits`); the header step is `{ segment, init_len, total_ticks }` because
   `patch_init_duration` finds the two fields itself; `core::clip::apply_plan` is the pure in-memory executor (reading files
   stays with the caller). `core::mp4box::fragment_table(source, stop_at_ticks)` also returns the `avcC` bytes, the timescale and
-  the init length. `ClipError` adds `OutOfOrder` (segments not in time order), `EmptyRange`, `SpanTooLong`, `NoFragments`,
-  `NoSegments`, `TooLarge` and `MissingSegment`.
+  the init length, and refuses a fragment whose `trun` sample data (data offset plus sample sizes) does not lie inside the
+  `mdat` that follows its `moof` (`SampleDataOutsideMdat`; ADR 0005 section 9). **Rebase:** every fragment is re-based onto the
+  end of the previous fragment of the clip (`new_tfdt` is 0, then previous `new_tfdt` + previous duration), so a hole in a
+  source segment is dropped and the total duration is exactly the sum of the fragment durations. **Order:** a fragment that
+  starts (wall time, rounded down to a millisecond) before the previous selected fragment's end (also rounded down) is
+  `ClipError::OutOfOrder`, which covers an out-of-order list, an overlap and a segment listed twice. `ClipError` adds
+  `OutOfOrder`, `EmptyRange`, `SpanTooLong`, `NoFragments`, `NoSegments`, `TooLarge`, `MissingSegment` and `BadInit` (the init
+  segment cannot be patched, carrying the box-walk error).
 - **Rebase formula (correct form).** For fragment `j` of included segment `s`:
   `new_tfdt_j = tfdt_j - tfdt(first included fragment of s) + sum of duration_ticks of all included fragments of earlier
   segments`, and `new_mfhd_seq` counts 1, 2, ... over the clip. A start in the middle of a segment therefore gets **`tfdt`

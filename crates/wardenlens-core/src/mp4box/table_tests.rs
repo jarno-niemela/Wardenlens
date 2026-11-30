@@ -133,44 +133,194 @@ fn sync_of(bytes: &[u8]) -> bool {
     table(bytes, None).unwrap().fragments[0].first_sample_sync
 }
 
+/// A `tfhd` (default-base-is-moof) with the given extra flags and their fields, in spec order.
+fn tfhd_with(flags: u32, fields: &[u32]) -> Vec<u8> {
+    let mut p = (0x02_0000u32 | flags).to_be_bytes().to_vec();
+    p.extend_from_slice(&1u32.to_be_bytes());
+    for f in fields {
+        p.extend_from_slice(&f.to_be_bytes());
+    }
+    mk_box(b"tfhd", &p)
+}
+
+const SYNC_FLAGS: u32 = 0x0200_0000;
+const NON_SYNC_FLAGS: u32 = 0x0101_0000;
+const DUR: u32 = 3000;
+
 #[test]
 fn sync_flag_sources_and_the_unknown_case() {
-    let dur = 3000u32.to_be_bytes();
-    let sync_flags = 0x0200_0000u32.to_be_bytes();
-    let non_sync = 0x0101_0000u32.to_be_bytes();
-    // trun first-sample-flags (0x4), data_offset (0x1), per-sample duration (0x100).
-    let first = |f: [u8; 4]| {
-        let rest = [&0u32.to_be_bytes()[..], &f[..], &dur[..]].concat();
-        single(&[tfhd(0x02_0000), tfdt(true, 0), trun_raw(0x105, 1, &rest)])
+    // trun first-sample-flags (0x4) with per-sample duration and size (0x300): no data offset, so
+    // the sample data starts at the mdat payload.
+    let first = |f: u32| {
+        let rest = [f, DUR, 10].map(u32::to_be_bytes).concat();
+        single(&[tfhd(0x02_0000), tfdt(true, 0), trun_raw(0x304, 1, &rest)])
     };
-    assert!(sync_of(&first(sync_flags)));
-    assert!(!sync_of(&first(non_sync)));
-    // per-sample flags (0x400) with duration and size: the first sample's own flags.
-    let per = |f: [u8; 4]| {
-        let rest = [&dur[..], &10u32.to_be_bytes()[..], &f[..]].concat();
+    assert!(sync_of(&first(SYNC_FLAGS)));
+    assert!(!sync_of(&first(NON_SYNC_FLAGS)));
+    // Per-sample flags (0x400) with duration and size: the first sample's own flags.
+    let per = |f: u32| {
+        let rest = [DUR, 10, f].map(u32::to_be_bytes).concat();
         single(&[tfhd(0x02_0000), tfdt(true, 0), trun_raw(0x700, 1, &rest)])
     };
-    assert!(sync_of(&per(sync_flags)));
-    assert!(!sync_of(&per(non_sync)));
-    // tfhd default_sample_flags (0x20) when the trun has none.
-    let with_default = |f: [u8; 4]| {
-        let mut p = (0x02_0000u32 | 0x20 | 0x08).to_be_bytes().to_vec();
-        p.extend_from_slice(&1u32.to_be_bytes());
-        p.extend_from_slice(&dur); // default duration
-        p.extend_from_slice(&f); // default flags
-        single(&[mk_box(b"tfhd", &p), tfdt(true, 0), trun_raw(0, 1, &[])])
+    assert!(sync_of(&per(SYNC_FLAGS)));
+    assert!(!sync_of(&per(NON_SYNC_FLAGS)));
+    // tfhd default_sample_flags (0x20) when the trun has none (default duration 0x08, size 0x10).
+    let with_default = |f: u32| {
+        single(&[
+            tfhd_with(0x08 | 0x10 | 0x20, &[DUR, 10, f]),
+            tfdt(true, 0),
+            trun_raw(0, 1, &[]),
+        ])
     };
-    assert!(sync_of(&with_default(sync_flags)));
-    assert!(!sync_of(&with_default(non_sync)));
+    assert!(sync_of(&with_default(SYNC_FLAGS)));
+    assert!(!sync_of(&with_default(NON_SYNC_FLAGS)));
+    // The same with a sample description index (0x02) and a default size (0x10) ahead of the
+    // default flags: each field must be skipped to reach the flags.
+    let skipping = |f: u32| {
+        single(&[
+            tfhd_with(0x02 | 0x10 | 0x20, &[1, 10, f]),
+            tfdt(true, 0),
+            trun_raw(0x100, 1, &DUR.to_be_bytes()),
+        ])
+    };
+    assert!(sync_of(&skipping(SYNC_FLAGS)));
+    assert!(!sync_of(&skipping(NON_SYNC_FLAGS)));
+    // Two truns: only the first sample of the first run decides (a later sync run does not
+    // rescue a non-sync start), in both orders.
+    let two = |a: u32, b: u32| {
+        let run = |f: u32| trun_raw(0x304, 1, &[f, DUR, 5].map(u32::to_be_bytes).concat());
+        single(&[tfhd(0x02_0000), tfdt(true, 0), run(a), run(b)])
+    };
+    assert!(!sync_of(&two(NON_SYNC_FLAGS, SYNC_FLAGS)));
+    assert!(sync_of(&two(SYNC_FLAGS, NON_SYNC_FLAGS)));
+    // A leading empty run is skipped: the first run that has a sample decides.
+    let empty_first = |f: u32| {
+        let run = trun_raw(0x304, 1, &[f, DUR, 10].map(u32::to_be_bytes).concat());
+        single(&[tfhd(0x02_0000), tfdt(true, 0), trun_raw(0, 0, &[]), run])
+    };
+    assert!(sync_of(&empty_first(SYNC_FLAGS)));
+    assert!(!sync_of(&empty_first(NON_SYNC_FLAGS)));
     // No flags anywhere: undeterminable, so not sync (a clip must never start on a guess).
-    let none = single(&[tfhd(0x02_0000 | 0x08), tfdt(true, 0), trun_raw(0, 1, &[])]);
-    // tfhd above sets 0x08 without a default duration field: build a correct one.
-    let mut p = (0x02_0000u32 | 0x08).to_be_bytes().to_vec();
-    p.extend_from_slice(&1u32.to_be_bytes());
-    p.extend_from_slice(&dur);
-    let none_ok = single(&[mk_box(b"tfhd", &p), tfdt(true, 0), trun_raw(0, 1, &[])]);
-    assert!(table(&none, None).is_err(), "truncated tfhd is refused");
-    assert!(!sync_of(&none_ok));
+    let none = single(&[
+        tfhd_with(0x08 | 0x10, &[DUR, 10]),
+        tfdt(true, 0),
+        trun_raw(0, 1, &[]),
+    ]);
+    assert!(!sync_of(&none));
+    // A tfhd that promises a default flags field it does not carry is refused.
+    let short = single(&[
+        mk_box(b"tfhd", &[0x00, 0x02, 0x00, 0x20, 0, 0, 0, 1]),
+        tfdt(true, 0),
+        trun_raw(0, 1, &[]),
+    ]);
+    assert_eq!(table(&short, None), Err(Mp4BoxError::TruncatedBox("tfhd")));
+}
+
+#[test]
+fn sample_data_must_lie_inside_the_following_mdat() {
+    // `single` has a 10-byte mdat payload; moof length is from the table.
+    // Built by hand: `fixture::moof` would overwrite the data offsets under test.
+    let raw_moof = |children: &[Vec<u8>]| {
+        mk_box(
+            b"moof",
+            &[mfhd(1), mk_box(b"traf", &children.concat())].concat(),
+        )
+    };
+    let moof_len = |children: &[Vec<u8>]| u32::try_from(raw_moof(children).len()).unwrap();
+    let kids = |trun: Vec<u8>| vec![tfhd(0x02_0000), tfdt(true, 0), trun];
+    let with_offset = |off: i32, size: u32| {
+        // flags 0x301: data offset, duration, size.
+        let body = [off.to_be_bytes(), DUR.to_be_bytes(), size.to_be_bytes()].concat();
+        let mut p = 0x0000_0301u32.to_be_bytes().to_vec();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&body);
+        kids(mk_box(b"trun", &p))
+    };
+    let at = |off: i32, size: u32| {
+        let k = with_offset(off, size);
+        let m = moof_len(&k);
+        let mut bytes = init(AVCC, 90_000, 90_000);
+        bytes.extend_from_slice(&raw_moof(&k));
+        bytes.extend_from_slice(&mk_box(b"mdat", &[0; 10]));
+        (m, table(&bytes, None))
+    };
+    let (m, _) = at(0, 10);
+    let start = i32::try_from(m).unwrap() + 8;
+    // Exactly the whole payload, and the last byte of it.
+    assert!(at(start, 10).1.is_ok());
+    assert!(at(start + 9, 1).1.is_ok());
+    // One byte past the end, and a start one byte past the end.
+    assert_eq!(at(start, 11).1, Err(Mp4BoxError::SampleDataOutsideMdat));
+    assert_eq!(at(start + 10, 1).1, Err(Mp4BoxError::SampleDataOutsideMdat));
+    assert_eq!(at(start + 1, 10).1, Err(Mp4BoxError::SampleDataOutsideMdat));
+    // Before the mdat payload (inside the moof), negative, and a size that would wrap.
+    assert_eq!(at(start - 1, 1).1, Err(Mp4BoxError::SampleDataOutsideMdat));
+    assert_eq!(at(0, 1).1, Err(Mp4BoxError::SampleDataOutsideMdat));
+    assert_eq!(at(-1, 1).1, Err(Mp4BoxError::SampleDataOutsideMdat));
+    assert_eq!(at(i32::MIN, 1).1, Err(Mp4BoxError::SampleDataOutsideMdat));
+    assert_eq!(
+        at(start, u32::MAX).1,
+        Err(Mp4BoxError::SampleDataOutsideMdat)
+    );
+}
+
+#[test]
+fn later_runs_continue_where_the_previous_run_ended() {
+    let run = |size: u32| trun_raw(0x300, 1, &[DUR, size].map(u32::to_be_bytes).concat());
+    let build = |a: u32, b: u32| single(&[tfhd(0x02_0000), tfdt(true, 0), run(a), run(b)]);
+    assert!(table(&build(4, 6), None).is_ok());
+    assert_eq!(
+        table(&build(4, 7), None),
+        Err(Mp4BoxError::SampleDataOutsideMdat)
+    );
+    assert_eq!(
+        table(&build(11, 0), None),
+        Err(Mp4BoxError::SampleDataOutsideMdat)
+    );
+    // Two samples of the default size: 2 x 5 fits, 2 x 6 does not.
+    let default = |size: u32| {
+        single(&[
+            tfhd_with(0x10, &[size]),
+            tfdt(true, 0),
+            trun_raw(0x100, 2, &[DUR, DUR].map(u32::to_be_bytes).concat()),
+        ])
+    };
+    assert!(table(&default(5), None).is_ok());
+    assert_eq!(
+        table(&default(6), None),
+        Err(Mp4BoxError::SampleDataOutsideMdat)
+    );
+    assert_eq!(
+        table(&default(u32::MAX), None),
+        Err(Mp4BoxError::SampleDataOutsideMdat)
+    );
+    // No per-sample sizes and no default: the extent is unknowable, so refused by name.
+    let unknown = single(&[
+        tfhd(0x02_0000),
+        tfdt(true, 0),
+        trun_raw(0x100, 1, &DUR.to_be_bytes()),
+    ]);
+    assert_eq!(table(&unknown, None), Err(Mp4BoxError::MissingSampleSize));
+    // A zero-sample run has no extent at all.
+    let empty = single(&[tfhd(0x02_0000), tfdt(true, 0), trun_raw(0, 0, &[])]);
+    assert!(table(&empty, None).is_ok());
+}
+
+#[test]
+fn a_four_byte_mfhd_body_is_a_truncated_mfhd() {
+    let m = mk_box(
+        b"moof",
+        &[
+            mk_box(b"mfhd", &[0; 4]),
+            mk_box(
+                b"traf",
+                &[tfhd(0x02_0000), tfdt(true, 0), trun(&[KEY])].concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let bytes = [init(AVCC, 90_000, 90_000), m, mk_box(b"mdat", &[0; 10])].concat();
+    assert_eq!(table(&bytes, None), Err(Mp4BoxError::TruncatedBox("mfhd")));
 }
 
 #[test]
@@ -366,7 +516,7 @@ fn fragment_count_is_capped_at_the_parser_cap() {
     let frag = |seq: u32| {
         [
             moof(seq, &[tfhd(0x02_0000), tfdt(true, 0), trun(&[KEY])]),
-            mk_box(b"mdat", &[0; 1]),
+            mk_box(b"mdat", &[0; 10]),
         ]
         .concat()
     };

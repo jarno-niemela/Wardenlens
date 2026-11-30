@@ -95,10 +95,20 @@ pub(crate) fn mfhd(seq: u32) -> Vec<u8> {
 }
 
 pub(crate) fn moof(seq: u32, traf_children: &[Vec<u8>]) -> Vec<u8> {
-    mk_box(
+    let mut m = mk_box(
         b"moof",
         &[mfhd(seq), mk_box(b"traf", &traf_children.concat())].concat(),
-    )
+    );
+    // Point the first `trun`'s data offset (if it has one) at the byte after the following mdat
+    // header, as the writer does.
+    let data_offset = u32::try_from(m.len() + 8).unwrap().to_be_bytes();
+    if let Some(p) = m.windows(4).position(|w| w == b"trun") {
+        let flags = u32::from_be_bytes(m[p + 4..p + 8].try_into().unwrap());
+        if flags & 1 != 0 {
+            m[p + 12..p + 16].copy_from_slice(&data_offset);
+        }
+    }
+    m
 }
 
 /// A standard fragment: `moof` (`mfhd`, `traf` with `tfhd`, `tfdt` v1, `trun`) then an `mdat`
@@ -115,7 +125,7 @@ pub(crate) fn segment(avcc: &[u8], frags: &[(u64, Vec<Sample>)]) -> Vec<u8> {
     let mut out = init(avcc, 90_000, 90_000);
     for (i, (base, samples)) in frags.iter().enumerate() {
         let n = u32::try_from(i + 1).unwrap();
-        out.extend_from_slice(&fragment(n, *base, samples, u8::try_from(n).unwrap()));
+        out.extend_from_slice(&fragment(n, *base, samples, u8::try_from(n % 251).unwrap()));
     }
     out
 }

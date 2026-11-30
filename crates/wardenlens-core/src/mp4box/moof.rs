@@ -12,7 +12,7 @@ pub(super) const TRUN_FIRST_SAMPLE_FLAGS: u32 = 0x004;
 pub(super) const TRUN_SAMPLE_DURATION: u32 = 0x100;
 pub(super) const TRUN_SAMPLE_SIZE: u32 = 0x200;
 pub(super) const TRUN_SAMPLE_FLAGS: u32 = 0x400;
-const TRUN_SAMPLE_CTO: u32 = 0x800;
+pub(super) const TRUN_SAMPLE_CTO: u32 = 0x800;
 
 /// Frames and duration ticks of one fragment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

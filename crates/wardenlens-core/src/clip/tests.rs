@@ -472,29 +472,68 @@ fn an_output_above_the_cap_is_refused_before_any_allocation() {
         plan_clip(&[huge], r, &l),
         Err(ClipError::TooLarge { .. })
     ));
+    // A length that overflows u64 is certainly over the cap, and is reported as such.
     let max = declared(2, u64::MAX / 2 + 1, u64::MAX / 2 + 1);
-    assert!(plan_clip(&[max], r, &l).is_err());
+    assert_eq!(
+        plan_clip(&[max], r, &l),
+        Err(ClipError::TooLarge {
+            bytes: u64::MAX,
+            max: 16 * MIB
+        })
+    );
 }
 
 #[test]
 fn apply_refuses_an_over_cap_plan_before_touching_the_segments() {
-    let l = ClipLimits::new(300, 16 * MIB, 20_000).unwrap();
+    let wide = ClipLimits::new(300, 32 * MIB, 20_000).unwrap();
+    let narrow = ClipLimits::new(300, 16 * MIB, 20_000).unwrap();
     let r = ClipRange {
         from_ms: T0,
         to_ms: T0 + 1000,
     };
-    let big = declared(1, 100, 15 * MIB);
-    let p = plan_clip(&[big], r, &l).unwrap();
-    // The same plan under a tighter limit is refused, and no segment bytes were needed for it.
-    let tight = ClipLimits::new(300, 16 * MIB, 20_000).unwrap();
-    assert!(apply_plan(&p, &tight, &[]).is_err());
-    let mut over = p.clone();
+    // A 20 MiB clip is legal under the wide limit and above the narrow one.
+    let p = plan_clip(&[declared(1, 100, 20 * MIB)], r, &wide).unwrap();
+    assert_eq!(p.output_len(), 1000 + 100 + 20 * MIB);
+    // `apply_plan` is given no segment bytes at all: only a check before any lookup or allocation
+    // can answer `TooLarge` (a lookup would say `MissingSegment`).
+    assert_eq!(
+        apply_plan(&p, &narrow, &[]),
+        Err(ClipError::TooLarge {
+            bytes: 1000 + 100 + 20 * MIB,
+            max: 16 * MIB
+        })
+    );
+    // At exactly the cap the size check passes and the missing bytes are what fail.
+    let exact = ClipLimits::new(300, 16 * MIB, 20_000).unwrap();
+    let at_cap = plan_clip(&[declared(1, 100, 16 * MIB - 1100)], r, &exact).unwrap();
+    assert_eq!(at_cap.output_len(), 16 * MIB);
+    assert_eq!(
+        apply_plan(&at_cap, &exact, &[]),
+        Err(ClipError::MissingSegment { segment: 0 })
+    );
+    let mut over = at_cap.clone();
     over.output_len = 16 * MIB + 1;
     assert_eq!(
-        apply_plan(&over, &l, &[]),
+        apply_plan(&over, &exact, &[]),
         Err(ClipError::TooLarge {
             bytes: 16 * MIB + 1,
             max: 16 * MIB
+        })
+    );
+}
+
+#[test]
+fn apply_reports_an_overflowing_fragment_length_as_too_large() {
+    let l = ClipLimits::default();
+    let a = seg_bytes(AVCC_A, 1);
+    let mut p = plan(&[frag(&a, T0)], T0, T0 + 1000).unwrap();
+    p.copies[0].entry.moof_len = u64::MAX;
+    p.copies[0].entry.mdat_len = 1;
+    assert_eq!(
+        apply_plan(&p, &l, &[&a]),
+        Err(ClipError::TooLarge {
+            bytes: u64::MAX,
+            max: l.max_bytes()
         })
     );
 }
@@ -546,7 +585,77 @@ fn the_fragment_cap_boundary() {
     );
 }
 
-// --- Range and plan errors ---
+/// 1000 one-millisecond fragments cut for real: the executor accepts exactly the cap and the
+/// planner refuses one more.
+#[test]
+fn the_fragment_cap_boundary_holds_for_the_executor_too() {
+    let frag_n = |n: u64| {
+        let frags: Vec<(u64, Vec<Sample>)> =
+            (0..n).map(|i| (i * 90, vec![(90, 10, true)])).collect();
+        fixture::segment(AVCC_A, &frags)
+    };
+    let r = ClipRange {
+        from_ms: T0,
+        to_ms: T0 + 5000,
+    };
+    let at_cap = ClipLimits::new(300, 512 * MIB, 1000).unwrap();
+    let bytes = frag_n(1000);
+    let p = plan_clip(&[frag(&bytes, T0)], r, &at_cap).unwrap();
+    assert_eq!(p.copies().len(), 1000);
+    // Exactly at the limit is not refused for its count.
+    let out = apply_plan(&p, &at_cap, &[&bytes]).unwrap();
+    assert_eq!(summarize(&mut SliceSource(&out)).unwrap().frame_count, 1000);
+    // One fewer allowed fragment refuses the same plan, and the planner refuses 1001 under 1000.
+    let below = ClipLimits::new(300, 512 * MIB, 1000).unwrap();
+    let more = frag_n(1001);
+    assert_eq!(
+        plan_clip(&[frag(&more, T0)], r, &below),
+        Err(ClipError::TooManyFragments { max: 1000 })
+    );
+    let mut p1001 = p.clone();
+    p1001.copies.push(p.copies[0]);
+    assert_eq!(
+        apply_plan(&p1001, &below, &[&bytes]),
+        Err(ClipError::TooManyFragments { max: 1000 })
+    );
+}
+
+/// A codec change between two segments that share a configuration (A, B, A): the clip ends at B
+/// and never resumes in the second A.
+#[test]
+fn a_codec_change_never_resumes_the_first_codec() {
+    let a = seg_bytes(AVCC_A, 2);
+    let b = seg_bytes(AVCC_B, 2);
+    let segs = [frag(&a, T0), frag(&b, T0 + 2000), frag(&a, T0 + 4000)];
+    let p = plan(&segs, T0, T0 + 6000).unwrap();
+    assert_eq!(picked(&p), vec![(0, 0), (0, S)]);
+    assert_eq!(p.truncated(), Some(Truncation::CodecChange));
+    assert_eq!(p.segment_map().len(), 1);
+}
+
+/// The end of a fragment rounds up and its start rounds down (ADR 0008 section 10).
+#[test]
+fn a_fractional_millisecond_end_rounds_up() {
+    // One fragment of 90 001 ticks = 1000.011 ms, then one starting at 90 001.
+    let mut s = declared(2, 100, 10);
+    s.table.fragments[0].duration_ticks = 90_001;
+    s.table.fragments[1].tfdt = 90_001;
+    let r = |from, to| ClipRange {
+        from_ms: from,
+        to_ms: to,
+    };
+    let p = plan_clip(&[s.clone()], r(T0, T0 + 1000), &limits()).unwrap();
+    assert_eq!(p.copies().len(), 1);
+    assert_eq!(p.end_ms(), T0 + 1001, "the end rounds up");
+    // `from` at the rounded-down end still falls inside the fragment (it ends at 1001).
+    let p = plan_clip(&[s.clone()], r(T0 + 1000, T0 + 1001), &limits()).unwrap();
+    assert_eq!(picked(&p), vec![(0, 0), (0, 90_001)]);
+    assert_eq!(p.start_ms(), T0);
+    // `from` at the rounded-up end is past the first fragment.
+    let p = plan_clip(&[s], r(T0 + 1001, T0 + 1002), &limits()).unwrap();
+    assert_eq!(picked(&p), vec![(0, 90_001)]);
+    assert_eq!(p.start_ms(), T0 + 1000, "the start rounds down");
+}
 
 #[test]
 fn argument_errors() {
@@ -612,77 +721,119 @@ fn a_tfdt_that_goes_backwards_is_refused() {
 
 #[test]
 fn segments_out_of_time_order_are_refused() {
-    let a = seg_bytes(AVCC_A, 2);
+    let a = seg_bytes(AVCC_A, 2); // a segment of two 1 s fragments: [s, s + 2 s)
     let b = seg_bytes(AVCC_A, 2);
-    // B claims to start 1 s before A: its first fragment starts before A's last selected one.
+    // B starts exactly where A ends: fine. One ms earlier overlaps A's last fragment.
+    let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 7000)];
+    assert!(plan(&segs, T0, T0 + 20_000).is_ok());
+    let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 6999)];
+    assert_eq!(
+        plan(&segs, T0, T0 + 20_000),
+        Err(ClipError::OutOfOrder { segment: 1 })
+    );
+    // B listed before A in time but after it in the list.
     let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 4000)];
-    assert_eq!(
-        plan(&segs, T0, T0 + 20_000),
-        Err(ClipError::OutOfOrder { segment: 1 })
-    );
-    // Starting exactly where the previous selected fragment started is allowed (equal, not before).
-    // (A's last fragment starts at T0 + 6000.)
-    let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 6000)];
-    assert!(plan(&segs, T0, T0 + 20_000).is_ok());
-    let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 5999)];
-    assert_eq!(
-        plan(&segs, T0, T0 + 20_000),
-        Err(ClipError::OutOfOrder { segment: 1 })
-    );
-    let one = seg_bytes(AVCC_A, 1);
-    let segs = [frag(&one, T0 + 5000), frag(&one, T0 + 5000)];
-    assert!(plan(&segs, T0, T0 + 20_000).is_ok());
-    let segs = [frag(&one, T0 + 5000), frag(&one, T0 + 4999)];
     assert_eq!(
         plan(&segs, T0, T0 + 20_000),
         Err(ClipError::OutOfOrder { segment: 1 })
     );
     // A segment out of order that the clip never reaches is not an error.
-    let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 4000)];
     assert!(plan(&segs, T0 + 5000, T0 + 6000).is_ok());
 }
 
 #[test]
-fn a_forward_gap_inside_a_segment_is_kept_in_the_rebase() {
+fn the_same_segment_twice_is_refused_not_duplicated() {
+    let a = seg_bytes(AVCC_A, 2);
+    let segs = [frag(&a, T0), frag(&a, T0)];
+    assert_eq!(
+        plan(&segs, T0, T0 + 4000),
+        Err(ClipError::OutOfOrder { segment: 1 })
+    );
+}
+
+#[test]
+fn a_sub_millisecond_boundary_between_segments_is_not_an_overlap() {
+    // One fragment of 90 001 ticks (1000.011 ms): its end rounds up to 1001 ms and down to 1000.
+    let mut a = declared(1, 100, 10);
+    a.table.fragments[0].duration_ticks = 90_001;
+    let b = |at| {
+        let mut s = declared(1, 100, 10);
+        s.started_at_ms = at;
+        s
+    };
+    let r = ClipRange {
+        from_ms: T0,
+        to_ms: T0 + 5000,
+    };
+    // The next segment starting at the rounded-down end (T0 + 1000) is contiguous.
+    let p = plan_clip(&[a.clone(), b(T0 + 1000)], r, &limits()).unwrap();
+    assert_eq!(p.copies().len(), 2);
+    // One ms earlier it overlaps.
+    assert_eq!(
+        plan_clip(&[a, b(T0 + 999)], r, &limits()),
+        Err(ClipError::OutOfOrder { segment: 1 })
+    );
+}
+
+#[test]
+fn a_forward_gap_inside_a_segment_does_not_inflate_the_clip() {
     let a = seg_bytes(AVCC_A, 4);
     let mut s = frag(&a, T0);
     // Fragment 2 and 3 move 1 s later: a 1 s hole in the source timeline.
     s.table.fragments[2].tfdt += S;
     s.table.fragments[3].tfdt += S;
     let p = plan(&[s], T0, T0 + 5000).unwrap();
+    // Each fragment abuts the one before it; the hole is dropped.
     assert_eq!(
         p.copies().iter().map(|c| c.new_tfdt).collect::<Vec<_>>(),
-        vec![0, S, 3 * S, 4 * S]
+        vec![0, S, 2 * S, 3 * S]
     );
-    assert_eq!(p.header().total_ticks, 5 * S);
+    assert_eq!(p.header().total_ticks, 4 * S);
+    assert_eq!(
+        p.copies()
+            .iter()
+            .map(|c| c.entry.duration_ticks)
+            .sum::<u64>(),
+        p.header().total_ticks
+    );
 }
 
 #[test]
 fn durations_that_do_not_fit_are_duration_too_large() {
-    // The clip's total must fit the 32-bit mvhd duration (about 13.2 hours at 90 kHz).
-    let mut a = declared(1, 100, 10);
-    a.table.fragments[0].duration_ticks = u64::from(u32::MAX);
-    let mut b = declared(1, 100, 10);
-    b.started_at_ms = T0 + 500;
-    b.table.fragments[0].duration_ticks = 1;
-    let l = ClipLimits::default();
-    // Alone, A ends at exactly u32::MAX ticks: fine.
+    // The clip's total must fit the 32-bit mvhd duration (about 13.2 hours at 90 kHz). Only the
+    // last fragment can be that long: every earlier one ends before the next starts.
+    let max = u64::from(u32::MAX);
+    let two = |first: u64, second: u64| {
+        let mut s = declared(2, 100, 10);
+        s.table.fragments[0].duration_ticks = first;
+        s.table.fragments[1].tfdt = first;
+        s.table.fragments[1].duration_ticks = second;
+        s
+    };
     let r = ClipRange {
         from_ms: T0,
         to_ms: T0 + 1000,
     };
+    let l = ClipLimits::default();
+    // 90 ticks (1 ms) then a fragment that ends exactly at u32::MAX: fits.
     assert_eq!(
-        plan_clip(&[a.clone()], r, &l).unwrap().header().total_ticks,
-        u64::from(u32::MAX)
+        plan_clip(&[two(90, max - 90)], r, &l)
+            .unwrap()
+            .header()
+            .total_ticks,
+        max
     );
-    // B follows A at u32::MAX and ends at u32::MAX + 1: one tick too many.
+    // One tick more does not.
     assert_eq!(
-        plan_clip(&[a.clone(), b.clone()], r, &l),
+        plan_clip(&[two(90, max - 89)], r, &l),
         Err(ClipError::DurationTooLarge)
     );
-    // Without that last tick it fits again.
-    a.table.fragments[0].duration_ticks -= 1;
-    assert!(plan_clip(&[a, b], r, &l).is_ok());
+    // A single fragment is the same.
+    let mut one = declared(1, 100, 10);
+    one.table.fragments[0].duration_ticks = max;
+    assert!(plan_clip(&[one.clone()], r, &l).is_ok());
+    one.table.fragments[0].duration_ticks = max + 1;
+    assert_eq!(plan_clip(&[one], r, &l), Err(ClipError::DurationTooLarge));
     // tfdt arithmetic that overflows u64.
     let mut o = declared(1, 100, 10);
     o.table.fragments[0].tfdt = u64::MAX;

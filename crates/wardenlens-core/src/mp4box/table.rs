@@ -13,10 +13,11 @@ use super::error::Mp4BoxError;
 use super::header::{BoxHeader, HEADER_LEN, parse_header};
 use super::moof::{
     TFHD_BASE_DATA_OFFSET, TFHD_DEFAULT_DURATION, TFHD_SAMPLE_DESC_INDEX, TRUN_DATA_OFFSET,
-    TRUN_FIRST_SAMPLE_FLAGS, TRUN_SAMPLE_DURATION, TRUN_SAMPLE_FLAGS, TRUN_SAMPLE_SIZE, parse_trun,
+    TRUN_FIRST_SAMPLE_FLAGS, TRUN_SAMPLE_CTO, TRUN_SAMPLE_DURATION, TRUN_SAMPLE_FLAGS,
+    TRUN_SAMPLE_SIZE, parse_trun,
 };
 use super::source::ByteSource;
-use super::tree::{Children, Reader, find_path};
+use super::tree::{Children, Reader, find_path, u32_at};
 use super::walk::{
     MAX_FILE_LEN, MAX_FRAGMENTS, MAX_PAYLOAD_LEN, MAX_TOP_LEVEL_BOXES, parse_mdhd_timescale,
     read_payload,
@@ -227,7 +228,7 @@ impl TableWalk {
             return Err(Mp4BoxError::TooManyFragments);
         }
         let payload = read_payload(source, offset, header)?;
-        let m = parse_moof_table(&payload)?;
+        let m = parse_moof_table(&payload, header.size(), mdat_len)?;
         if let (Some(first), Some(stop)) = (self.first_tfdt, stop_at_ticks)
             && m.tfdt.saturating_sub(first) >= stop
         {
@@ -305,7 +306,11 @@ fn offset_u32(parts: &[usize]) -> Result<u32, Mp4BoxError> {
     u32::try_from(sum).map_err(|_| Mp4BoxError::Overflow)
 }
 
-fn parse_moof_table(payload: &[u8]) -> Result<MoofTable, Mp4BoxError> {
+fn parse_moof_table(
+    payload: &[u8],
+    moof_len: u64,
+    mdat_len: u64,
+) -> Result<MoofTable, Mp4BoxError> {
     let moof_head = usize::try_from(HEADER_LEN).map_err(|_| Mp4BoxError::Overflow)?;
     let mut seq_offset = None;
     let mut traf = None;
@@ -340,7 +345,7 @@ fn parse_moof_table(payload: &[u8]) -> Result<MoofTable, Mp4BoxError> {
     }
     let seq_offset = seq_offset.ok_or(Mp4BoxError::MissingBox("mfhd"))?;
     let (traf_body, traf_body_at) = traf.ok_or(Mp4BoxError::MissingBox("traf"))?;
-    let t = parse_traf_table(traf_body, traf_body_at)?;
+    let t = parse_traf_table(traf_body, traf_body_at, moof_len, mdat_len)?;
     Ok(MoofTable {
         seq_offset,
         tfdt: t.tfdt,
@@ -361,7 +366,12 @@ struct TrafTable {
     first_sample_sync: bool,
 }
 
-fn parse_traf_table(traf: &[u8], traf_body_at: usize) -> Result<TrafTable, Mp4BoxError> {
+fn parse_traf_table(
+    traf: &[u8],
+    traf_body_at: usize,
+    moof_len: u64,
+    mdat_len: u64,
+) -> Result<TrafTable, Mp4BoxError> {
     let mut tfhd = None;
     let mut tfdt = None;
     let mut children = Children::new(traf);
@@ -391,14 +401,35 @@ fn parse_traf_table(traf: &[u8], traf_body_at: usize) -> Result<TrafTable, Mp4Bo
     let mut frames = 0u64;
     let mut ticks = 0u64;
     let mut first_flags: Option<Option<u32>> = None;
+    // Sample data must lie in the mdat payload that follows the moof (ADR 0005 section 9): the
+    // first run starts at its start unless it says otherwise, each later run where the last ended.
+    let data_lo = moof_len
+        .checked_add(HEADER_LEN)
+        .ok_or(Mp4BoxError::Overflow)?;
+    let data_hi = moof_len
+        .checked_add(mdat_len)
+        .ok_or(Mp4BoxError::Overflow)?;
+    let mut cursor = data_lo;
     let mut children = Children::new(traf);
     while let Some(child) = children.next_child()? {
         if &child.header.fourcc() != b"trun" {
             continue;
         }
-        let stats = parse_trun(child.body, tfhd.default_duration)?;
+        let stats = parse_trun(child.body, tfhd.duration)?;
+        let (data_offset, run_len) = trun_extent(child.body, tfhd.size)?;
+        let start = match data_offset {
+            Some(o) => u64::try_from(o).map_err(|_| Mp4BoxError::SampleDataOutsideMdat)?,
+            None => cursor,
+        };
+        let end = start
+            .checked_add(run_len)
+            .ok_or(Mp4BoxError::SampleDataOutsideMdat)?;
+        if start < data_lo || end > data_hi {
+            return Err(Mp4BoxError::SampleDataOutsideMdat);
+        }
+        cursor = end;
         if first_flags.is_none() && stats.frames > 0 {
-            first_flags = Some(trun_first_flags(child.body, tfhd.default_flags)?);
+            first_flags = Some(trun_first_flags(child.body, tfhd.flags)?);
         }
         frames = frames
             .checked_add(stats.frames)
@@ -419,8 +450,9 @@ fn parse_traf_table(traf: &[u8], traf_body_at: usize) -> Result<TrafTable, Mp4Bo
 }
 
 struct TfhdTable {
-    default_duration: Option<u32>,
-    default_flags: Option<u32>,
+    duration: Option<u32>,
+    size: Option<u32>,
+    flags: Option<u32>,
 }
 
 fn parse_tfhd_table(payload: &[u8]) -> Result<TfhdTable, Mp4BoxError> {
@@ -439,17 +471,20 @@ fn parse_tfhd_table(payload: &[u8]) -> Result<TfhdTable, Mp4BoxError> {
     } else {
         None
     };
-    if flags & TFHD_DEFAULT_SIZE != 0 {
-        r.skip(4)?;
-    }
+    let default_size = if flags & TFHD_DEFAULT_SIZE != 0 {
+        Some(r.u32()?)
+    } else {
+        None
+    };
     let default_flags = if flags & TFHD_DEFAULT_FLAGS != 0 {
         Some(r.u32()?)
     } else {
         None
     };
     Ok(TfhdTable {
-        default_duration,
-        default_flags,
+        duration: default_duration,
+        size: default_size,
+        flags: default_flags,
     })
 }
 
@@ -465,6 +500,67 @@ fn parse_tfdt(payload: &[u8]) -> Result<(u64, bool), Mp4BoxError> {
         }
         _ => Err(Mp4BoxError::InvalidField("tfdt")),
     }
+}
+
+/// A `trun`'s data offset (relative to the `moof`, if it has one) and the total size of its
+/// samples, from the per-sample sizes or else the `tfhd` default. Bounded by the `trun` payload.
+fn trun_extent(
+    payload: &[u8],
+    default_size: Option<u32>,
+) -> Result<(Option<i32>, u64), Mp4BoxError> {
+    let mut r = Reader::new(payload, "trun");
+    let flags = r.u32()? & 0x00ff_ffff;
+    let count = u64::from(r.u32()?);
+    let data_offset = if flags & TRUN_DATA_OFFSET != 0 {
+        Some(i32::from_be_bytes(r.u32()?.to_be_bytes()))
+    } else {
+        None
+    };
+    if flags & TRUN_FIRST_SAMPLE_FLAGS != 0 {
+        r.skip(4)?;
+    }
+    if count == 0 {
+        return Ok((data_offset, 0));
+    }
+    if flags & TRUN_SAMPLE_SIZE == 0 {
+        let size = default_size.ok_or(Mp4BoxError::MissingSampleSize)?;
+        let total = count
+            .checked_mul(u64::from(size))
+            .ok_or(Mp4BoxError::SampleDataOutsideMdat)?;
+        return Ok((data_offset, total));
+    }
+    let present = [
+        TRUN_SAMPLE_DURATION,
+        TRUN_SAMPLE_SIZE,
+        TRUN_SAMPLE_FLAGS,
+        TRUN_SAMPLE_CTO,
+    ];
+    let entry_size = present
+        .iter()
+        .filter(|f| flags & **f != 0)
+        .count()
+        .checked_mul(4)
+        .ok_or(Mp4BoxError::Overflow)?;
+    // The size field follows the duration field, if there is one.
+    let size_at = if flags & TRUN_SAMPLE_DURATION != 0 {
+        4
+    } else {
+        0
+    };
+    let mut total = 0u64;
+    let mut seen = 0u64;
+    for entry in r.rest().chunks_exact(entry_size) {
+        if seen >= count {
+            break;
+        }
+        total = total
+            .checked_add(u64::from(u32_at(entry, size_at, "trun")?))
+            .ok_or(Mp4BoxError::SampleDataOutsideMdat)?;
+        seen = seen.checked_add(1).ok_or(Mp4BoxError::Overflow)?;
+    }
+    // `parse_trun` has already checked that `count` entries fit the payload (`SampleTableTooLarge`),
+    // so `seen == count` here.
+    Ok((data_offset, total))
 }
 
 /// The flags word of the first sample of a `trun` with at least one sample, if one is given.

@@ -56,7 +56,7 @@ pub struct CopyStep {
     pub entry: FragmentEntry,
     /// The new `mfhd` sequence number, counting 1, 2, ... over the clip.
     pub new_mfhd_seq: u32,
-    /// The new `tfdt`.
+    /// The new `tfdt`: the end of the previous fragment of the clip (0 for the first).
     pub new_tfdt: u64,
 }
 
@@ -172,8 +172,8 @@ pub fn fragment_wall_ms(
 /// # Errors
 /// [`ClipError::NoSegments`], [`ClipError::EmptyRange`], [`ClipError::SpanTooLong`],
 /// [`ClipError::NoFragments`], [`ClipError::NoSyncStart`], [`ClipError::TfdtBackwards`],
-/// [`ClipError::TooManyFragments`], [`ClipError::TooLarge`], [`ClipError::BadTimescale`] and
-/// [`ClipError::DurationTooLarge`].
+/// [`ClipError::OutOfOrder`], [`ClipError::TooManyFragments`], [`ClipError::TooLarge`],
+/// [`ClipError::BadTimescale`] and [`ClipError::DurationTooLarge`].
 pub fn plan_clip(
     segments: &[SegmentFragments],
     range: ClipRange,
@@ -211,7 +211,7 @@ pub fn plan_clip(
         next_tfdt: 0,
         start_ms: 0,
         end_ms: 0,
-        last_start_ms: i64::MIN,
+        last_end_floor_ms: None,
         segment_map: Vec::new(),
         truncated: None,
     };
@@ -226,8 +226,8 @@ pub fn plan_clip(
 struct Builder<'a> {
     range: ClipRange,
     limits: &'a ClipLimits,
-    /// Segment index, `avcC` and timescale of the first included segment.
-    config: Option<(usize, &'a [u8], u32)>,
+    /// `avcC` and timescale of the first included segment.
+    config: Option<(&'a [u8], u32)>,
     included: usize,
     saw_overlap: bool,
     header: Option<HeaderStep>,
@@ -236,8 +236,9 @@ struct Builder<'a> {
     next_tfdt: u64,
     start_ms: i64,
     end_ms: i64,
-    /// Wall start of the last selected fragment.
-    last_start_ms: i64,
+    /// Wall end of the last selected fragment, rounded **down** (its start-style rounding), so a
+    /// segment that starts within the rounding of the previous end is not mistaken for an overlap.
+    last_end_floor_ms: Option<i64>,
     segment_map: Vec<SegmentMapEntry>,
     truncated: Option<Truncation>,
 }
@@ -259,7 +260,7 @@ impl<'a> Builder<'a> {
         let Some(first) = table.fragments.first() else {
             return Ok(Flow::Continue);
         };
-        if let Some((_, avcc, timescale)) = self.config
+        if let Some((avcc, timescale)) = self.config
             && (avcc != table.avcc.as_slice() || timescale != table.timescale)
         {
             // The clip ends here; it is truncated only if this segment would have contributed.
@@ -269,8 +270,7 @@ impl<'a> Builder<'a> {
             return Ok(Flow::Stop);
         }
         let mut prev_end: Option<u64> = None;
-        // The first included fragment's source `tfdt` and its new `tfdt`, for this segment.
-        let mut base: Option<(u64, u64)> = None;
+        let mut segment_included = false;
         for f in &table.fragments {
             if let Some(end) = prev_end
                 && f.tfdt < end
@@ -307,7 +307,7 @@ impl<'a> Builder<'a> {
                         timescale: table.timescale,
                     });
                 }
-                self.config = Some((index, table.avcc.as_slice(), table.timescale));
+                self.config = Some((table.avcc.as_slice(), table.timescale));
                 self.bytes = table.init_len;
                 self.start_ms = start_ms;
                 self.header = Some(HeaderStep {
@@ -316,23 +316,26 @@ impl<'a> Builder<'a> {
                     total_ticks: 0,
                 });
             }
-            if start_ms < self.last_start_ms {
+            let end_floor_ms =
+                fragment_wall_ms(seg.started_at_ms, end_delta, table.timescale, false)?;
+            // A fragment may not start before the one ahead of it ended: that is a repeated or
+            // overlapping segment (within a segment the `tfdt` check above covers it).
+            if self.last_end_floor_ms.is_some_and(|end| start_ms < end) {
                 return Err(ClipError::OutOfOrder { segment: index });
             }
-            if base.is_none() {
+            if !segment_included {
                 if self.included >= MAX_CLIP_SEGMENTS {
                     self.truncated = Some(Truncation::MaxSegments);
                     return Ok(Flow::Stop);
                 }
                 self.included = self.included.saturating_add(1);
-                base = Some((f.tfdt, self.next_tfdt));
+                segment_included = true;
                 self.segment_map.push(SegmentMapEntry {
                     media_offset_ms: media_offset_ms(self.next_tfdt)?,
                     wall_ms: start_ms,
                 });
             }
-            let (src_first, new_first) = base.ok_or(ClipError::DurationTooLarge)?;
-            self.select(index, f, src_first, new_first, start_ms, end_ms)?;
+            self.select(index, f, end_floor_ms, end_ms)?;
         }
         Ok(Flow::Continue)
     }
@@ -341,49 +344,40 @@ impl<'a> Builder<'a> {
         &mut self,
         segment: usize,
         f: &FragmentEntry,
-        src_first: u64,
-        new_first: u64,
-        start_ms: i64,
+        end_floor_ms: i64,
         end_ms: i64,
     ) -> Result<(), ClipError> {
         let max_fragments = self.limits.max_fragments();
-        if u64::try_from(self.copies.len()).map_err(|_| ClipError::DurationTooLarge)?
-            >= u64::from(max_fragments)
-        {
+        let count = u64::try_from(self.copies.len()).unwrap_or(u64::MAX);
+        if count >= u64::from(max_fragments) {
             return Err(ClipError::TooManyFragments { max: max_fragments });
         }
         let max_bytes = self.limits.max_bytes();
-        let len = f.total_len().map_err(|_| ClipError::DurationTooLarge)?;
+        let too_large = |bytes| ClipError::TooLarge {
+            bytes,
+            max: max_bytes,
+        };
+        // A length that overflows is certainly above the cap.
+        let len = f.total_len().map_err(|_| too_large(u64::MAX))?;
         self.bytes = match self.bytes.checked_add(len) {
             Some(n) if n <= max_bytes => n,
-            Some(n) => {
-                return Err(ClipError::TooLarge {
-                    bytes: n,
-                    max: max_bytes,
-                });
-            }
-            None => {
-                return Err(ClipError::TooLarge {
-                    bytes: u64::MAX,
-                    max: max_bytes,
-                });
-            }
+            Some(n) => return Err(too_large(n)),
+            None => return Err(too_large(u64::MAX)),
         };
-        let new_tfdt = f
-            .tfdt
-            .checked_sub(src_first)
-            .and_then(|d| d.checked_add(new_first))
-            .ok_or(ClipError::DurationTooLarge)?;
+        // Each fragment is re-based onto the end of the one before it, so the clip has no holes
+        // and its duration is the sum of the fragments' durations.
+        let new_tfdt = self.next_tfdt;
         let new_end = new_tfdt
             .checked_add(f.duration_ticks)
             .ok_or(ClipError::DurationTooLarge)?;
         if u32::try_from(new_end).is_err() {
             return Err(ClipError::DurationTooLarge);
         }
+        // `count < max_fragments <= 100000`, so this cannot fail; the error says what it would mean.
         let seq = u32::try_from(self.copies.len())
             .ok()
             .and_then(|n| n.checked_add(1))
-            .ok_or(ClipError::DurationTooLarge)?;
+            .ok_or(ClipError::TooManyFragments { max: max_fragments })?;
         self.copies.push(CopyStep {
             segment,
             entry: *f,
@@ -392,7 +386,7 @@ impl<'a> Builder<'a> {
         });
         self.next_tfdt = new_end;
         self.end_ms = end_ms;
-        self.last_start_ms = start_ms;
+        self.last_end_floor_ms = Some(end_floor_ms);
         Ok(())
     }
 

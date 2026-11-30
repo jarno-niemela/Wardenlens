@@ -82,12 +82,14 @@ pub fn apply_plan(
         });
     }
     let max_fragments = limits.max_fragments();
-    if u64::try_from(plan.copies.len()).map_err(|_| ClipError::DurationTooLarge)?
-        > u64::from(max_fragments)
-    {
+    if u64::try_from(plan.copies.len()).map_or(true, |n| n > u64::from(max_fragments)) {
         return Err(ClipError::TooManyFragments { max: max_fragments });
     }
-    let capacity = usize::try_from(plan.output_len).map_err(|_| ClipError::DurationTooLarge)?;
+    // The size passed the cap above, so it fits any usize the cap allows; if not, it is too large.
+    let capacity = usize::try_from(plan.output_len).map_err(|_| ClipError::TooLarge {
+        bytes: plan.output_len,
+        max: limits.max_bytes(),
+    })?;
     let mut out: Vec<u8> = Vec::with_capacity(capacity);
     let h = &plan.header;
     let init = take(segments, h.segment, 0, h.init_len, "init segment")?;
@@ -95,7 +97,11 @@ pub fn apply_plan(
     patch_init_duration(&mut out, h.total_ticks)?;
     for step in &plan.copies {
         let e = &step.entry;
-        let total = e.total_len().map_err(|_| ClipError::DurationTooLarge)?;
+        // A length that overflows is certainly above the cap.
+        let total = e.total_len().map_err(|_| ClipError::TooLarge {
+            bytes: u64::MAX,
+            max: limits.max_bytes(),
+        })?;
         let frag = take(segments, step.segment, e.offset, total, "fragment")?;
         let changed = |what| ClipError::Changed {
             segment: step.segment,
