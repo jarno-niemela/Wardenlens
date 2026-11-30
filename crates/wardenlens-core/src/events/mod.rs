@@ -20,6 +20,7 @@ mod engine_rules;
 mod filter;
 mod model;
 mod ports;
+mod retention;
 mod signal;
 
 #[cfg(test)]
@@ -45,6 +46,12 @@ mod ports_tests;
     clippy::arithmetic_side_effects,
     reason = "test arithmetic on small bounded values"
 )]
+mod retention_tests;
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on small bounded values"
+)]
 mod signal_tests;
 
 pub use crate::catalogue::{EventKind, EventSource};
@@ -65,4 +72,5 @@ pub use ports::{
     MAX_ROWS_PER_CAMERA, MIN_ROWS_PER_CAMERA, PrunePolicy, PrunePolicyError, PruneReport,
     Subscription,
 };
+pub use retention::backstop_cuts;
 pub use signal::{Arrival, RawSignal, SignalSource, SignalState, SourceError, SourceItem};

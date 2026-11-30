@@ -14,6 +14,8 @@ wardenlens-core = { workspace = true }
 wardenlens-fsutil = { path = "../wardenlens-fsutil" }
 
 [dev-dependencies]
+# `trace` only for the tests that count the statements and transactions a call begins.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "trace"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 rustix = { workspace = true }
