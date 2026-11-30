@@ -19,6 +19,8 @@ pub const DEFAULT_EVENT_LIMIT: usize = 100;
 pub const MAX_CURSOR_BYTES: usize = 256;
 
 /// Why a filter, limit, kind name or cursor was refused. All are client errors; none echoes the input.
+///
+/// ADR 0007 section 8 ("List query") and section 12.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EventFilterError {
@@ -51,6 +53,8 @@ pub enum EventFilterError {
 /// # Errors
 /// [`EventFilterError::UnknownKind`] for any other text, however long or whatever it contains;
 /// [`EventFilterError::NotAnEventKind`] for `client_disconnect`.
+///
+/// ADR 0007 section 8 ("List query") and section 12.
 pub fn parse_event_kind(name: &str) -> Result<EventKind, EventFilterError> {
     let kind = EventKind::from_name(name).ok_or(EventFilterError::UnknownKind)?;
     check_kind(kind)
@@ -66,8 +70,16 @@ fn check_kind(kind: EventKind) -> Result<EventKind, EventFilterError> {
 }
 
 /// Which events a listing selects: an optional camera, a set of kinds (empty means every kind) and
-/// an optional range. `from` and `to` select events overlapping `[from, to)`: an event overlaps when
-/// it starts before `to` and has not ended before `from`; an open event has no end.
+/// an optional range. `from` and `to` select events overlapping `[from, to)`: the range is half-open,
+/// but an event's end is inclusive. An event overlaps when it starts strictly before `to` and its
+/// end is not before `from` (`ended_at >= from`); an open event has no end and overlaps everything
+/// after its start.
+///
+/// `from == to` is accepted. The range `[x, x)` is empty, but the end of an event is inclusive, so it
+/// selects the closed events with `started_at < x <= ended_at` and the open events with
+/// `started_at < x`; an event starting exactly at `x` is not selected (`started_at < to` fails).
+///
+/// ADR 0007 section 8 ("List query") and section 12.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EventFilter {
     camera: Option<CameraId>,
@@ -83,6 +95,8 @@ impl EventFilter {
     /// [`EventFilterError::InvertedRange`] when `from > to` (`from == to` is accepted and selects the
     /// events spanning that instant), [`EventFilterError::NotAnEventKind`] for a kind without an event
     /// code, [`EventFilterError::DuplicateKind`] for a repeated kind.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     pub fn new(
         camera: Option<CameraId>,
         kinds: &[EventKind],
@@ -112,31 +126,46 @@ impl EventFilter {
     }
 
     /// The camera, when the filter names one.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub fn camera(&self) -> Option<&CameraId> {
         self.camera.as_ref()
     }
 
     /// The selected kinds in order, no duplicates; empty means every kind.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub fn kinds(&self) -> &[EventKind] {
         &self.kinds
     }
 
     /// Start of the range.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub fn from(&self) -> Option<UnixMs> {
         self.from
     }
 
     /// End of the range (exclusive for an event's start).
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub fn to(&self) -> Option<UnixMs> {
         self.to
     }
 
-    /// Whether `event` is selected. The reference semantics every [`EventLister`](super::EventLister)
-    /// implements (an SQL adapter states the same rule in its `WHERE`).
+    /// Whether `event` is selected: the reference semantics of the filter, used by the in-memory fake.
+    ///
+    /// The SQL of ADR 0007 section 8 adds the lower bound `started_at >= from - 3,600,000 ms` so the
+    /// query stays on the `events_camera_start` index. That bound is sound for **closed** rows only
+    /// (a closed event lasts at most [`MAX_EVENT_DURATION_MS`](super::MAX_EVENT_DURATION_MS)). An
+    /// **open** event may have started any time before `from`, so the SQL must list open rows without
+    /// that bound. The SQL adapter is task #312's; this method does not apply the bound.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub fn matches(&self, event: &Event) -> bool {
         self.camera.as_ref().is_none_or(|c| c == event.camera())
@@ -149,6 +178,8 @@ impl EventFilter {
 }
 
 /// A page size, 1 to [`MAX_EVENT_LIMIT`].
+///
+/// ADR 0007 section 8 ("List query") and section 12.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventLimit(usize);
 
@@ -158,6 +189,8 @@ impl EventLimit {
     /// # Errors
     /// [`EventFilterError::LimitZero`] for 0, [`EventFilterError::LimitTooLarge`] above
     /// [`MAX_EVENT_LIMIT`]. Never clamps.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     pub fn new(n: usize) -> Result<Self, EventFilterError> {
         match n {
             0 => Err(EventFilterError::LimitZero),
@@ -167,6 +200,8 @@ impl EventLimit {
     }
 
     /// The page size.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub const fn get(self) -> usize {
         self.0
@@ -184,6 +219,8 @@ impl Default for EventLimit {
 /// A client gets it from [`EventPage::next`] and hands it back unchanged. It is bound to the filter
 /// that issued it: the implementation refuses a malformed or foreign cursor with
 /// [`EventListError::InvalidCursor`](super::EventListError::InvalidCursor).
+///
+/// ADR 0007 section 8 ("List query") and section 12.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventCursor(String);
 
@@ -192,6 +229,8 @@ impl EventCursor {
     ///
     /// # Errors
     /// [`EventFilterError::CursorTooLong`] over [`MAX_CURSOR_BYTES`].
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     pub fn from_token(token: String) -> Result<Self, EventFilterError> {
         if token.len() > MAX_CURSOR_BYTES {
             Err(EventFilterError::CursorTooLong)
@@ -201,6 +240,8 @@ impl EventCursor {
     }
 
     /// The token text.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub fn as_token(&self) -> &str {
         &self.0
@@ -208,6 +249,8 @@ impl EventCursor {
 }
 
 /// One page of a listing, newest first.
+///
+/// ADR 0007 section 8 ("List query") and section 12.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EventPage {
@@ -219,6 +262,8 @@ pub struct EventPage {
 
 impl EventPage {
     /// Builds a page.
+    ///
+    /// ADR 0007 section 8 ("List query") and section 12.
     #[must_use]
     pub fn new(items: Vec<Event>, next: Option<EventCursor>) -> Self {
         Self { items, next }

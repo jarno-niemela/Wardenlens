@@ -179,6 +179,8 @@ pub struct Protocol {
 }
 
 /// What an event is about.
+///
+/// ADR 0007 section 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -219,6 +221,8 @@ impl EventKind {
     ];
 
     /// Stable lowercase name, as used in the TOML files.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -236,6 +240,8 @@ impl EventKind {
 
     /// The kind whose [`as_str`](Self::as_str) spelling is exactly `name`; `None` for anything else
     /// (a pass-list: no case folding, no trimming).
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == name)
@@ -261,6 +267,8 @@ impl EventKind {
     }
 
     /// The kind stored under `code`; `None` for a code no kind owns (0, 9 and above).
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn from_event_code(code: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.event_code() == Some(code))
@@ -269,6 +277,8 @@ impl EventKind {
     /// True for a kind that may be stored and reported as an event: exactly the kinds with an
     /// [event code](Self::event_code). The one predicate the events module, the API's `?kind=`
     /// validation and the catalogue test share (SEC-10).
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn is_event_kind(self) -> bool {
         self.event_code().is_some()
@@ -292,6 +302,8 @@ impl EventKind {
 }
 
 /// Channel an event arrives on.
+///
+/// ADR 0007 section 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -306,15 +318,29 @@ pub enum EventSource {
 
 impl EventSource {
     /// Every channel.
+    ///
+    /// ADR 0007 section 1.
     pub const ALL: [Self; 3] = [Self::Onvif, Self::Baichuan, Self::Cgi];
 
     /// Stable lowercase name, as used in the TOML files.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Onvif => "onvif",
             Self::Baichuan => "baichuan",
             Self::Cgi => "cgi",
+        }
+    }
+
+    /// Position in [`ALL`](Self::ALL); an exhaustive `match`, so a variant missing from `ALL` fails a test.
+    #[cfg(test)]
+    const fn ordinal(self) -> usize {
+        match self {
+            Self::Onvif => 0,
+            Self::Baichuan => 1,
+            Self::Cgi => 2,
         }
     }
 
@@ -505,6 +531,14 @@ support = "community"
         assert_eq!(EventKind::ALL.len(), 9);
         for (i, k) in EventKind::ALL.iter().enumerate() {
             assert_eq!(k.ordinal(), i, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn event_source_all_is_complete_and_in_ordinal_order() {
+        assert_eq!(EventSource::ALL.len(), 3);
+        for (i, s) in EventSource::ALL.iter().enumerate() {
+            assert_eq!(s.ordinal(), i, "{s:?}");
         }
     }
 

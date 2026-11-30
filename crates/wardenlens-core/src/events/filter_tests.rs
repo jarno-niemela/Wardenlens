@@ -213,3 +213,51 @@ fn camera_and_kind_selection() {
         "sorted, so equal filters compare equal"
     );
 }
+
+#[test]
+fn from_equal_to_selects_events_spanning_the_instant_but_not_one_starting_at_it() {
+    // Documented on `EventFilter`: [x, x) is empty but an event's end is inclusive, so a closed
+    // event with started < x <= ended and an open one with started < x are selected; one starting at
+    // exactly x is not (`started_at < to` fails), nor is one that ended before x.
+    let f = EventFilter::new(None, &[], Some(t(100)), Some(t(100))).unwrap();
+    let table = [
+        (
+            ev(1, "cam-a", EventKind::Motion, 50, Some(150)),
+            true,
+            "closed, spans x",
+        ),
+        (
+            ev(2, "cam-a", EventKind::Motion, 50, Some(100)),
+            true,
+            "closed, ends exactly at x",
+        ),
+        (
+            ev(3, "cam-a", EventKind::Motion, 50, Some(99)),
+            false,
+            "closed, ended before x",
+        ),
+        (
+            ev(4, "cam-a", EventKind::Motion, 50, None),
+            true,
+            "open, started before x",
+        ),
+        (
+            ev(5, "cam-a", EventKind::Motion, 99, None),
+            true,
+            "open, started 1 ms before x",
+        ),
+        (
+            ev(6, "cam-a", EventKind::Motion, 100, None),
+            false,
+            "open, starts exactly at x",
+        ),
+        (
+            ev(7, "cam-a", EventKind::Motion, 100, Some(150)),
+            false,
+            "closed, starts exactly at x",
+        ),
+    ];
+    for (e, want, why) in table {
+        assert_eq!(f.matches(&e), want, "{why}");
+    }
+}

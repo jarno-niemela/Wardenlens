@@ -332,3 +332,12 @@ fn into_parts_round_trips() {
     let e = Event::new(parts(EventEnd::Open)).unwrap();
     assert_eq!(Event::new(e.clone().into_parts()), Ok(e));
 }
+
+#[test]
+fn end_reason_all_is_complete_and_in_ordinal_order() {
+    // `ordinal` is an exhaustive match: a new reason must get a position, and `ALL` must hold it there.
+    assert_eq!(EndReason::ALL.len(), 5);
+    for (i, r) in EndReason::ALL.iter().enumerate() {
+        assert_eq!(r.ordinal(), i, "{r:?}");
+    }
+}

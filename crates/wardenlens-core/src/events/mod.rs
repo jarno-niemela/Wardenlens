@@ -1,4 +1,5 @@
-//! The event model and its ports (ADR 0007 sections 1, 2 and 8). Pure: no I/O, no runtime (ARCH-1).
+//! The event model and its ports (ADR 0007 sections 1, 2, 8 and 12: the model, the ports, storage
+//! and retention, and the REST list parameters the filter validates). Pure: no I/O, no runtime (ARCH-1).
 //!
 //! - `model`: [`Event`], [`EventId`], [`EventSources`], [`EndReason`], [`Transition`].
 //! - `signal`: what a driver hands the engine: [`RawSignal`], [`SourceItem`] and the [`SignalSource`] port.

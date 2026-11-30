@@ -19,6 +19,8 @@ impl EventId {
     /// # Errors
     /// [`EventError::IdOutOfRange`] for 0 (`AUTOINCREMENT` starts at 1) and for a value above
     /// `i64::MAX`.
+    ///
+    /// ADR 0007 section 1.
     pub fn new(n: u64) -> Result<Self, EventError> {
         if n == 0 || i64::try_from(n).is_err() {
             Err(EventError::IdOutOfRange)
@@ -28,18 +30,24 @@ impl EventId {
     }
 
     /// The id as a number.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
 
     /// The id as the stored `INTEGER`; `None` only for a value `new` would have refused.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn as_i64(self) -> Option<i64> {
         i64::try_from(self.0).ok()
     }
 
     /// The id from a stored `INTEGER`; `None` for 0 and negatives.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn from_i64(n: i64) -> Option<Self> {
         u64::try_from(n).ok().and_then(|n| Self::new(n).ok())
@@ -53,15 +61,21 @@ pub struct EventSources(u8);
 
 impl EventSources {
     /// The empty set (not a valid event's set; the start of a union).
+    ///
+    /// ADR 0007 section 1.
     pub const EMPTY: Self = Self(0);
 
     /// The set holding only `source`.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn of(source: EventSource) -> Self {
         Self(source.source_bit())
     }
 
     /// The set stored as `bits`; `None` for 0 and for any bit no channel owns.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn from_bits(bits: u8) -> Option<Self> {
         let known = EventSource::ALL
@@ -71,36 +85,48 @@ impl EventSources {
     }
 
     /// The stored bitmask.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
     /// True when `source` is in the set.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn contains(self, source: EventSource) -> bool {
         self.0 & source.source_bit() != 0
     }
 
     /// This set plus `source`.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn with(self, source: EventSource) -> Self {
         Self(self.0 | source.source_bit())
     }
 
     /// The union of two sets.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
     /// True for the empty set.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
     /// The channels in the set, in [`EventSource::ALL`] order.
+    ///
+    /// ADR 0007 section 1.
     pub fn iter(self) -> impl Iterator<Item = EventSource> {
         EventSource::ALL
             .into_iter()
@@ -126,6 +152,8 @@ pub enum EndReason {
 
 impl EndReason {
     /// Every reason, in code order.
+    ///
+    /// ADR 0007 section 1.
     pub const ALL: [Self; 5] = [
         Self::Stopped,
         Self::MaxDuration,
@@ -135,6 +163,8 @@ impl EndReason {
     ];
 
     /// The stored code, 1 to 5.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -147,6 +177,8 @@ impl EndReason {
     }
 
     /// The reason stored under `code`; `None` for 0 and 6 and above.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
@@ -159,7 +191,21 @@ impl EndReason {
         }
     }
 
+    /// Position in [`ALL`](Self::ALL); an exhaustive `match`, so a variant missing from `ALL` fails a test.
+    #[cfg(test)]
+    pub(super) const fn ordinal(self) -> usize {
+        match self {
+            Self::Stopped => 0,
+            Self::MaxDuration => 1,
+            Self::SourceLost => 2,
+            Self::Restart => 3,
+            Self::Abandoned => 4,
+        }
+    }
+
     /// The lowercase name used in the REST and WebSocket JSON.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -172,6 +218,8 @@ impl EndReason {
     }
 
     /// True when the event's `ended_at` is not the end of the activity: everything but `Stopped`.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub const fn truncated(self) -> bool {
         !matches!(self, Self::Stopped)
@@ -207,6 +255,8 @@ pub enum EventEnd {
 }
 
 /// The fields of an [`Event`], for [`Event::new`].
+///
+/// ADR 0007 section 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventParts {
     /// Event id.
@@ -278,54 +328,72 @@ impl Event {
     }
 
     /// The id.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn id(&self) -> EventId {
         self.id
     }
 
     /// The camera.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn camera(&self) -> &CameraId {
         &self.camera
     }
 
     /// The kind.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn kind(&self) -> EventKind {
         self.kind
     }
 
     /// Every channel that was active at any time in the event.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn sources(&self) -> EventSources {
         self.sources
     }
 
     /// Wall-clock arrival of the first active signal.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn started_at(&self) -> UnixMs {
         self.started_at
     }
 
     /// Last write or heartbeat.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn updated_at(&self) -> UnixMs {
         self.updated_at
     }
 
     /// Open or closed.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn end(&self) -> EventEnd {
         self.end
     }
 
     /// True while the event has no end.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn is_open(&self) -> bool {
         matches!(self.end, EventEnd::Open)
     }
 
     /// The end instant; `None` while open.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn ended_at(&self) -> Option<UnixMs> {
         match self.end {
@@ -335,6 +403,8 @@ impl Event {
     }
 
     /// Why it ended; `None` while open.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn end_reason(&self) -> Option<EndReason> {
         match self.end {
@@ -346,12 +416,16 @@ impl Event {
     /// True for a closed event whose reason is not `Stopped`: "it lasted at least this long", so
     /// `ended_at` is not the end of the activity. Derived, never stored; an open event is not
     /// truncated.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn truncated(&self) -> bool {
         self.end_reason().is_some_and(EndReason::truncated)
     }
 
     /// The parts of this event, for building a changed copy through [`Event::new`].
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn into_parts(self) -> EventParts {
         EventParts {
@@ -367,6 +441,8 @@ impl Event {
 }
 
 /// Why [`EventId::new`] or [`Event::new`] refused its input. Names the failed rule, never the value.
+///
+/// ADR 0007 section 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EventError {
@@ -391,6 +467,8 @@ pub enum EventError {
 }
 
 /// What a [`Transition`] did to its event.
+///
+/// ADR 0007 section 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Change {

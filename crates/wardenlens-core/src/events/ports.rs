@@ -12,11 +12,15 @@ use super::model::{Event, EventId, Transition};
 /// Fewest rows a camera may be allowed (ADR 0007 section 8: `events.max_rows_per_camera`).
 pub const MIN_ROWS_PER_CAMERA: u32 = 100;
 /// Most rows a camera may be allowed: one camera is at most 20 percent of [`BACKSTOP_ROWS`].
+///
+/// ADR 0007 section 8 (retention rule 2).
 pub const MAX_ROWS_PER_CAMERA: u32 = 200_000;
 /// The global backstop on stored events; a constant, not configurable (ADR 0007 section 8 rule 3).
 pub const BACKSTOP_ROWS: u64 = 1_000_000;
 
 /// Why a [`PrunePolicy`] was refused.
+///
+/// ADR 0007 section 8 (retention).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PrunePolicyError {
@@ -37,6 +41,8 @@ impl PrunePolicy {
     /// # Errors
     /// [`PrunePolicyError::RowCapOutOfRange`] outside [`MIN_ROWS_PER_CAMERA`] to
     /// [`MAX_ROWS_PER_CAMERA`].
+    ///
+    /// ADR 0007 section 8 (retention rule 2).
     pub fn new(max_rows_per_camera: u32) -> Result<Self, PrunePolicyError> {
         if (MIN_ROWS_PER_CAMERA..=MAX_ROWS_PER_CAMERA).contains(&max_rows_per_camera) {
             Ok(Self {
@@ -48,6 +54,8 @@ impl PrunePolicy {
     }
 
     /// The per-camera row cap.
+    ///
+    /// ADR 0007 section 8 (retention rule 2).
     #[must_use]
     pub const fn max_rows_per_camera(self) -> u32 {
         self.max_rows_per_camera
@@ -64,6 +72,8 @@ impl Default for PrunePolicy {
 }
 
 /// How many rows one prune run deleted, by rule.
+///
+/// ADR 0007 section 8 (retention).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct PruneReport {
@@ -134,6 +144,8 @@ pub trait EventStore {
 }
 
 /// Why a listing failed. Carries no row data (SEC-6).
+///
+/// ADR 0007 sections 2 and 8 ("List query").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EventListError {
@@ -187,6 +199,8 @@ pub enum FeedError {
 }
 
 /// One subscriber's view of the live transitions.
+///
+/// ADR 0007 section 2.
 pub trait EventFeed {
     /// Waits for the next transition.
     ///
@@ -208,6 +222,8 @@ pub struct Subscription<F> {
 }
 
 /// A service a client can subscribe to. Synchronous: no `.await`, so it can take the open-set lock.
+///
+/// ADR 0007 section 2.
 pub trait EventSubscribe {
     /// The feed type.
     type Feed: EventFeed + Send;

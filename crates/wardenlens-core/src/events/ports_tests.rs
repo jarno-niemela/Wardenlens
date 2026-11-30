@@ -604,3 +604,65 @@ fn subscription_snapshot_precedes_the_feed() {
     );
     assert_eq!(block_on(sub.feed.recv()), Err(FeedError::Closed));
 }
+
+// ---- adversary #307 r1: stable cursor under random inserts, closes and prunes between pages ----
+
+mod adversary_307 {
+    use super::*;
+    use proptest::prelude::{ProptestConfig, prop_assert, prop_assert_eq, proptest};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn walk_sees_every_original_event_once_in_strict_order(
+            starts in proptest::collection::vec(0i64..12, 0..25),
+            page in 1usize..6,
+            inserts in proptest::collection::vec((0i64..14, proptest::bool::ANY), 0..10),
+            closes in proptest::collection::vec(0usize..25, 0..10),
+        ) {
+            let fake = Fake::default();
+            for (i, s) in starts.iter().enumerate() {
+                fake.put(open_event(u64::try_from(i).unwrap() + 1, "cam-a", EventKind::Motion, *s));
+            }
+            let original: Vec<u64> = (1..=u64::try_from(starts.len()).unwrap()).collect();
+            let mut seen: Vec<(i64, u64)> = Vec::new();
+            let mut cursor: Option<EventCursor> = None;
+            let mut step = 0usize;
+            let mut next_new = 1000u64;
+            loop {
+                let p = block_on(fake.list(&any(), lim(page), cursor.as_ref())).unwrap();
+                prop_assert!(p.items.len() <= page);
+                for e in &p.items {
+                    seen.push((e.started_at().as_i64(), e.id().get()));
+                }
+                // Mutate between pages.
+                if let Some((s, other_cam)) = inserts.get(step) {
+                    next_new += 1;
+                    fake.put(open_event(next_new, if *other_cam { "cam-b" } else { "cam-a" }, EventKind::Person, *s));
+                }
+                if let Some(c) = closes.get(step) {
+                    let target = u64::try_from(*c).unwrap() + 1;
+                    if let Some(e) = fake.rows().get(&id(target)).cloned()
+                        && e.is_open()
+                    {
+                        let mut p2 = e.into_parts();
+                        p2.end = EventEnd::Closed { at: p2.started_at, reason: EndReason::Stopped };
+                        fake.put(Event::new(p2).unwrap());
+                    }
+                }
+                step += 1;
+                prop_assert!(step < 200, "walk terminates");
+                match p.next {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            for w in seen.windows(2) {
+                prop_assert!(w[0] > w[1], "strictly descending, no repeats: {:?}", w);
+            }
+            for n in original {
+                prop_assert_eq!(seen.iter().filter(|(_, i)| *i == n).count(), 1, "event {} seen once", n);
+            }
+        }
+    }
+}

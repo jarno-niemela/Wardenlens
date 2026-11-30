@@ -17,6 +17,8 @@ pub struct Arrival {
 }
 
 /// The state a signal reports.
+///
+/// ADR 0007 section 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SignalState {
@@ -50,6 +52,8 @@ pub struct RawSignal {
 
 impl RawSignal {
     /// Builds a signal.
+    ///
+    /// ADR 0007 section 2.
     #[must_use]
     pub fn new(
         camera: CameraId,
@@ -69,6 +73,8 @@ impl RawSignal {
 }
 
 /// What [`SignalSource::next`] yields.
+///
+/// ADR 0007 section 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SourceItem {
@@ -96,6 +102,8 @@ pub enum SourceItem {
 
 /// A permanent failure of a source: drivers reconnect themselves, so they return an error only when
 /// retrying cannot help. Names the observed cause and carries no credential, host or payload (SEC-6).
+///
+/// ADR 0007 section 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SourceError {
