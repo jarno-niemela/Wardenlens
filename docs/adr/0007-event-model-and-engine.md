@@ -462,7 +462,7 @@ last input. The prototype in the appendix asserts every engine row; the `W` rows
 | B1 idle credit | burst 2, hold 0; events at 60,000 / 60,100 / 60,200 after a 60 s idle | exactly 2 opened at once, the third when its token is due |
 | F fuzz | 3,000 seeded random sequences: bursts 1 to 10, hold 0/1/5 s, `max_open` 30/60/600 s, 2 cameras, 2 kinds, 2 sources, gaps up to 150 s, `Lost` included; ticks every 7, 250, 997, 3,001 and 150,000 ms, each at two phases | the normalised output equals the no-tick run for all 30,000 runs; and per key: at most one open event, no overlap, `ended >= started`, `ended - started <= max_open`, sources never shrink, every `Opened` gets a `Closed` |
 | P phase table | S1, S1b, S2, S3, S3b, S3c, S3d, S4, S4b, S4c, S5, S5b, S6, S7, S10/S13, S12, A1, A2, A2b, A3, A3b, R1, G1, B1, S15 | **identical normalised output with no ticks and with a tick every 1, 7, 250 and 997 ms** (S8, S8b depend on input order by definition and are excluded) |
-| W1 stalling store | `apply` never returns, and the token store shares the stalled lock (as `SharedIndex` does today; **form A**); **the stall starts right after a successful re-validation of each socket** | WebSocket frame for an `Active` arrives < 500 ms; the intake queue stays empty; `Tick` fires on time; **the same holds for 120 s, past three re-validation periods**: **per socket, relative to its own last successful check `L`, the socket closes with 1011 (never 4401) between `L + 90 s` and `L + 95 s`** (about 60 to 95 s after the stall), and frames keep arriving until then; **outstanding blocking lookups never exceed 16 lookup permits plus the sockets open at any time since the stall began, so at most 32 with its 16 sockets, over the whole 120 s, including after the sockets have closed with 1011** (the blocking-thread count is asserted, with 16 sockets and a flood of upgrade and REST attempts during the stall: each attempt is a `try_acquire` on the one lookup semaphore, the 17th outstanding and later ones answer **503 with `Retry-After: 5` at once**, and the others answer 503 within their 2 s timeout; the permit is released only when the blocking call returns, which the test checks by releasing the stall and seeing the count fall to 0; a socket is never held open until its lookup returns). **Form B (ADR 0009 section 7, the snapshot is the credential source):** the test **stalls the snapshot refresher explicitly** (its store reads block; a stalled index lock alone does not stall a form-B refresher that has its own reader), the re-validation reads the snapshot and the sockets stay open for the whole 120 s (the snapshot is stale, not too stale); 1011 follows only once the snapshot is too stale (300 s after its last refresh) and then **within 90 s of that mark** (the first failed period within 30 s, the third 60 s later; a snapshot read fails at once, so there is no 5 s timeout in form B) |
+| W1 stalling store | `apply` never returns, and the token store shares the stalled lock (as `SharedIndex` does today; **form A**); **the stall starts right after a successful re-validation of each socket** | WebSocket frame for an `Active` arrives < 500 ms; the intake queue stays empty; `Tick` fires on time; **the same holds for 120 s, past three re-validation periods**: **per socket, relative to its own last successful check `L`, the socket closes with 1011 (never 4401) between `L + 90 s` and `L + 95 s`** (about 60 to 95 s after the stall), and frames keep arriving until then; **outstanding blocking lookups never exceed 16 lookup permits plus the sockets open at any time since the stall began, so at most 32 with its 16 sockets, over the whole 120 s, including after the sockets have closed with 1011** (an **instrumented outstanding-lookup count** is asserted, not the runtime's thread count, with 16 sockets and a flood of upgrade and REST attempts during the stall: each attempt takes a permit with `acquire` inside its 2 s deadline, so the first 16 start a blocking lookup and every other attempt **waits, and answers `503` with `Retry-After: 5` when its 2 s deadline passes**; **before the stall, a healthy lookup that waits 126 ms behind a held lock still succeeds** (no early `503`); the permit is released only when the blocking call returns, which the test checks by releasing the stall and seeing the count fall to 0; a socket is never held open until its lookup returns). **Form B (ADR 0009 section 7, the snapshot is the credential source):** the test **stalls the snapshot refresher explicitly** (its store reads block; a stalled index lock alone does not stall a form-B refresher that has its own reader, **unless ADR 0009's shared-lock fallback is in use, in which case the index stall alone suffices**), the re-validation reads the snapshot and the sockets stay open for the whole 120 s (the snapshot is stale, not too stale); 1011 follows only once the snapshot is too stale (300 s after its last refresh) and then **within 90 s of that mark** (the first failed period within 30 s, the third 60 s later; a snapshot read fails at once, so there is no 5 s timeout in form B) |
 | W2 failing store | `apply` returns an error, and the token store errors too | same; every `Closed` is retried with backoff until the store recovers, then all rows converge; **a re-validation error or timeout never closes a socket before the third failed period**, and a store that recovers after one or two failed periods leaves the socket open (form A; in form B a store error does not fail a period until the snapshot is too stale) |
 | W2b definite revoke | the token is revoked (or the session ends) while the store is healthy | the socket closes with **4401** within one period (30 s) and, in form B, one refresher reload (normally under 2 s: ADR 0009 section 7 rule 1) and the client shows a login prompt; with a stalled store (form A) the same revoke is not seen until the store answers, and the socket stays open meanwhile, at most until the 1011 at `L + 95 s`; **in form B with the refresher stalled the revoke takes up to 300 s for new requests and up to about 390 s for an open socket, which closes with 1011 and not 4401** (300 s until the snapshot is too stale, then at most 90 s for the three failed periods; ADR 0009 section 7 rule 4, accepted there as its open risk 7) |
 | W13 mid-step subscribe | a step emits several transitions (appendix B: hold 0, `max_open` 5,000, burst 1; a tick at 12,000 closes motion by `max_open`, opens the deferred person and closes it again), and a subscriber tries to take the lock before each transition and after the last | with the whole-step lock none is served inside the step (each blocks until it ends); **every subscriber's snapshot plus the events with a larger `seq` equals the engine's open set**, under every tick schedule (none, 1, 7, 250, 997 ms) for the 25 phase-independent scenarios and for the 3,000 fuzz sequences; every snapshot also equals the log folded to its own `seq`, and each subscriber is re-checked after every later step; the round-5 design (per-transition lock, per-step swap), a lazy snapshot whose dirty flag is never set, and one whose flag is not set by an `Updated` (source B joins motion at 3 ms) all fail it (appendix B) |
@@ -815,9 +815,12 @@ is used:
   - a **store error, a timeout or a skipped period** is *not* an answer: the socket stays open and the check is retried next
     period; **after 3 consecutive failed periods the socket closes with 1011** (server error), and the UI must show "server
     busy, retrying" and reconnect with backoff, **not** a login prompt. A success resets the count. **When the 1011 lands**
-    (amendment #390, rounds 2 and 3): re-validation ticks are **fixed-rate**: a `tokio::time::interval(30 s)` per socket (or per
-    sweeper entry) with **`MissedTickBehavior::Skip`**, never "sleep 30 s after the check", and the check runs in its own spawned
-    task so a slow check never delays a tick. **`L` is the tick instant at which the socket's last successful check started.**
+    (amendment #390, rounds 2 and 3): re-validation ticks are **fixed-rate**: a `tokio::time::interval_at(open + 30 s, 30 s)` per socket (or per
+    sweeper entry), where `open` is the instant the upgrade completed, with **`MissedTickBehavior::Skip`**, never "sleep 30 s after
+    the check" and never a plain `interval` (whose first tick is immediate and would double the upgrade's own lookup), and the check
+    runs in its own spawned task so a slow check never delays a tick. **`L` is the tick instant at which the socket's last
+    successful check started; for a socket with no successful re-validation yet, `L` is the start of the upgrade's own credential
+    lookup** (the lookup that admitted it counts as the last successful check).
     The periods are 30 s apart, so the first
     failed period is the tick at `L + 30 s`, the third at `L + 90 s`, **plus up to 5 s if that third attempt itself times out**:
     **the close lands at `L + 90 s` to `L + 95 s`**. Measured **from the stall** (which began after `L` and before `L + 30 s`)
@@ -826,22 +829,32 @@ is used:
     socket, relative to that socket's own last successful check**, starting the stall right after one.
   - **The credential lookup on the request path** (the authentication of the upgrade before the handshake, and of every REST
     request) has a **timeout of 2 s** (the deadline of ADR 0009 section 7, "Timeouts") and answers **`503` with
-    `Retry-After: 5`**, never a hung connection, never `401` (it is not an answer), and holds no connection permit (the order
-    above). **In form A (below) the lookup is a blocking call, and a timeout abandons the wait but not the thread.** So **one
-    semaphore of 16 "lookup permits" covers every form-A credential lookup on the request path** (the REST routes, this
-    socket's upgrade and, by reference, the ADR 0008 video socket's and clip/download authentication; a "lookup permit" is not a
-    "connection permit", the 256-permit accept-loop semaphore of section 9 "Plumbing"): a request takes a lookup permit with
-    `try_acquire` **before** it starts the blocking call and, if none is free, answers `503` with `Retry-After: 5` at once;
-    **the permit is released inside the blocking closure**, when the lookup actually returns, and never when the awaiting
-    future times out or is dropped (otherwise a stall leaks one thread per attempt without bound). This also bounds the REST
-    lookups, which would otherwise stay unbounded until ADR 0009 section 7.
-    **The bound on outstanding blocking lookups** is **16 plus the sockets that have been open at any time since the stall
-    began**, so **at most 16 + `api.event_ws_max_connections`** (at most 80), whatever the attack rate. The second term is there
-    because each socket's re-validation lookup is outside the lookup permits (one outstanding per socket, above) **and an
-    abandoned one outlives the socket**: the 1011 close at `L + 90` to `L + 95 s` does not wait for it, and **a socket must never be
-    held open until its lookup returns** (that would turn a stalled store into a socket that never closes, and the 1011 rule
-    would not hold). W1, with its 16 sockets, asserts the count **at most 32 over the whole 120 s** and that it **falls to 0 when
-    the stall is released**. In form B the lookup is a snapshot read and needs no permit.
+    `Retry-After: 5`** only when that deadline passes, never a hung connection, never `401` (it is not an answer), and **holds no
+    socket-cap permit** (the order above). **In form A (below) the lookup is a blocking call, and a timeout abandons the wait but
+    not the thread.** So **one semaphore of 16 "lookup permits" covers every form-A credential lookup on the request path** (the
+    REST routes, this socket's upgrade and, by reference, the ADR 0008 video socket's and clip/download authentication; a "lookup
+    permit" is not a "connection permit", the 256-permit accept-loop semaphore of section 9 "Plumbing"): a request takes a lookup
+    permit with **`acquire` inside the same 2 s deadline** (`timeout(2 s, acquire_owned())`) **before** it starts the blocking
+    call. A healthy lookup that merely waits behind a normal lock hold (9 to 126 ms, M5) therefore **waits and succeeds**; **it is
+    not refused** (an earlier round used `try_acquire` and a `503` at once, which would have refused healthy traffic). The request
+    answers `503` with `Retry-After: 5` **only when the 2 s deadline passes** without a permit or an answer.
+    **The permit is moved into the blocking closure and released inside it**, when the lookup actually returns, and never when
+    the awaiting future times out or is dropped (otherwise a stall leaks one thread per attempt without bound), so the permits
+    bound the blocking threads at 16 whatever the deadline does. This also bounds the REST lookups, which would otherwise stay
+    unbounded until ADR 0009 section 7.
+    **The bound on outstanding blocking lookups, for the event socket**, is **16 plus the event sockets that have been open at any
+    time since the stall began**, so **at most 16 + `api.event_ws_max_connections`** (at most 80). The premise: **no new socket
+    opens during a form-A index stall, because its own upgrade lookup stalls**, so the sockets counted are those open when the
+    stall began. The second term is there because each socket's re-validation lookup is outside the lookup permits (one
+    outstanding per socket, above) **and an abandoned one outlives the socket**: the 1011 close at `L + 90` to `L + 95 s` does not
+    wait for it, and **a socket must never be held open until its lookup returns** (that would turn a stalled store into a socket
+    that never closes, and the 1011 rule would not hold). **The process-wide bound** also counts the re-validations of ADR 0008's
+    long-lived responses, which follow this section exactly: **16 plus the long-lived responses of every ADR 0008 section 7 class
+    open since the stall began, at most 16 + 128 = 144** (the joint invariant of this section caps that sum at 128, the event
+    sockets included). W1, with its 16 sockets, asserts an **instrumented outstanding-lookup count** (a counter incremented when
+    the blocking closure starts and decremented when it returns; **not** the runtime's thread count, which also holds the writer's
+    stalled `apply` and lingering idle threads) **at most 32 over the whole 120 s** and that it **falls to 0 when the stall is
+    released**. In form B the lookup is a snapshot read and needs no permit.
   **Where re-validation reads (ADR 0009 section 7).** Today (**form A**) the credential lookups (`TokenStore`) go through the
   **same `Mutex<Index>` as the event writer** (`SharedIndex`), so a stalled index stalls re-validation too: this is why a failed
   check must not close the socket, and why W1/W2 run past one period with the token store on the stalled lock. **ADR 0009
@@ -861,7 +874,7 @@ is used:
 | limit | value |
 |---|---|
 | open event sockets | `api.event_ws_max_connections`, default 16, **1 to 64**; the next upgrade gets **`503` with `Retry-After: 5`** |
-| per principal | 4 sockets per principal; the next one gets **`429` with `Retry-After: 5`**; the cap is **`api.event_ws_per_principal`, default 4, range 1 to 16, and it is clamped to `api.event_ws_max_connections` at config load with a log line at `warn`** (a per-principal cap above the global cap could never be reached; section 11). A **principal** is the **token id** for a bearer token and the **user id** for a session (this definition, the 429/503 split and the 1008 rule below are authoritative for every WebSocket in the service; ADR 0008 uses them). Bounds what one stolen or looping credential can hold. **UI guidance:** a browser UI shares **one** event socket across its tabs (a `SharedWorker`, or a `BroadcastChannel` with a leader tab), so tabs do not consume the cap |
+| per principal | 4 sockets per principal; the next one gets **`429` with `Retry-After: 5`**; the cap is **`api.event_ws_per_principal`, default `min(4, api.event_ws_max_connections)`, range 1 to 16, and a value above `api.event_ws_max_connections` is refused at config load** (a per-principal cap above the global cap could never be reached; it is refused, as ADR 0008 section 7 refuses an inconsistent cap, not clamped; the `min` default means a small `api.event_ws_max_connections` alone never trips it and needs no warning; section 11). A **principal** is the **token id** for a bearer token and the **user id** for a session (this definition, the 429/503 split and the 1008 rule below are authoritative for every WebSocket in the service; ADR 0008 uses them). Bounds what one stolen or looping credential can hold. **UI guidance:** a browser UI shares **one** event socket across its tabs (a `SharedWorker`, or a `BroadcastChannel` with a leader tab), so tabs do not consume the cap |
 | inbound | **one number: 125 bytes**, set as both `max_message_size` and `max_frame_size` (125 is the RFC 6455 ceiling for a control frame, so pings and pongs fit and nothing else matters). A larger frame closes with **1009**. Any text or binary data frame, whatever its size, closes with **1008**: the client sends nothing in v1 |
 | outbound message | at most 4 KiB, an **application check** before the send (an event message is about 250 bytes; a larger snapshot is split); not a tungstenite setting |
 | write buffer | `write_buffer_size` 4 KiB and `max_write_buffer_size` 16 KiB, so a stalled peer cannot grow a buffer; each message is sent with `send().await` **one at a time** (never `feed` batches) under a 5 s timeout |
@@ -983,7 +996,7 @@ horizon (W1, W2).
 | `events.max_open_secs` | 600 | **60** to 3,600 |
 | `events.max_rows_per_camera` | 20,000 | 100 to 200,000 |
 | `api.event_ws_max_connections` | 16 | 1 to 64 (and the joint sum of section 9 at most 128) |
-| `api.event_ws_per_principal` | 4 | 1 to 16; **clamped to `api.event_ws_max_connections`** at load, with a `warn` log naming both values |
+| `api.event_ws_per_principal` | `min(4, api.event_ws_max_connections)` | 1 to 16; **a value above `api.event_ws_max_connections` is refused at config load** (the error names both keys and values) |
 
 Unknown keys are refused, as everywhere. The defaults are generic and the engine takes them as a value (ARCH-7); nothing
 depends on the camera count or models. The constants in sections 4, 6, 8 and 9 (tick, bucket, pending queue, write-queue sizes, global backstop, per-principal cap,
@@ -1252,7 +1265,7 @@ wins (ADR 0004 convention). Each row's tests include the TEST-9/P6 items named a
 | ONVIF PullPoint source | `SignalSource` for ONVIF per ADR 0002 section 4 (PT5S, host-only pull-point address check) and the section 7 mapping; no sleep between polls; change-detection reset at `Lost` and `Connected` |
 | Baichuan source (`wardenlens-baichuan`) | login plus MSG 31/33 per ADR 0002 section 2, written independently (no neolink code), the section 7 mapping with change detection **reset on reconnect** (the first push after `Connected` re-emits the current level); person/vehicle/animal marked unobserved until #78 |
 | Dahua source (`wardenlens-dahua`) | CGI attach long-poll, digest auth, TCP keepalive and read-idle timeout (heartbeat not honoured), the section 7 mapping |
-| API: `/events` and `/events/ws` | sections 9 and 12; axum `ws` (after owner approval); `serve_connection_with_upgrades`; explicit permit hand-off; self-observed shutdown; the limits table; tests: 16 sockets plus one stuck across graceful shutdown, lag to `resync`, revalidation close 4401, **the 1011 close at the third failed period (`L + 90` to `L + 95 s` per socket, W1), the single outstanding re-validation per socket and the one 16-permit lookup semaphore for every form-A credential lookup (REST and upgrade) with the outstanding-lookup count at most 16 + the sockets open since the stall (W1), the credential lookup timeout and the exhausted-semaphore 503**, the per-principal cap clamped to the global cap with a log, no credentials in the URL, `Origin` check once sessions exist, per-principal cap, an inbound frame over 125 bytes (1009), a data frame (1008), `max_write_buffer_size` with a peer that never reads |
+| API: `/events` and `/events/ws` | sections 9 and 12; axum `ws` (after owner approval); `serve_connection_with_upgrades`; explicit permit hand-off; self-observed shutdown; the limits table; tests: 16 sockets plus one stuck across graceful shutdown, lag to `resync`, revalidation close 4401, **the 1011 close at the third failed period (`L + 90` to `L + 95 s` per socket, W1), the single outstanding re-validation per socket and the one 16-permit lookup semaphore for every form-A credential lookup (REST and upgrade) with the outstanding-lookup count at most 16 + the sockets open since the stall (W1), the credential lookup timeout and the exhausted-semaphore 503**, the per-principal cap above the global cap refused at config load (and the `min(4, max)` default accepted for every global cap from 1 to 64), no credentials in the URL, `Origin` check once sessions exist, per-principal cap, an inbound frame over 125 bytes (1009), a data frame (1008), `max_write_buffer_size` with a peer that never reads |
 | cli wiring | sources per camera from the registry (ARCH-7), start the service, `api.event_ws_max_connections` and `api.event_ws_per_principal`, config validation |
 | R7 verification | the two-part acceptance test of section 10, with a stalling and a failing store |
 
@@ -1317,9 +1330,9 @@ cost every writer pays, and the checkpoint-off runs were worse, not equal (amend
 12. **Credential lookups share the index lock (until ADR 0009 section 7 lands).** `TokenStore` reads go through the same
     `Mutex<Index>` as the writer, so a stalled store also stalls authentication and re-validation. Section 9 keeps the feed
     alive meanwhile (no close before the third failed period, then 1011 at `L + 90` to `L + 95 s` after each socket's last
-    successful check, about 60 to 95 s after the stall), but new connections and revocations wait on the store (a request answers `503` after its 2 s timeout, or at once when the one semaphore of 16 lookup permits is exhausted; the
-    outstanding blocking lookups stay at most 16 + `api.event_ws_max_connections`, because an abandoned re-validation lookup
-    outlives its socket). The durable fix is ADR 0009 section
+    successful check, about 60 to 95 s after the stall), but new connections and revocations wait on the store (a request waits for one of the 16 lookup permits inside its 2 s deadline and answers `503` only when the deadline passes; the
+    outstanding blocking lookups stay at most 16 + `api.event_ws_max_connections` for the event socket and 16 + 128 = 144
+    process-wide with ADR 0008's long-lived responses, because an abandoned re-validation lookup outlives its socket). The durable fix is ADR 0009 section
     7's in-memory principal and revocation snapshot; with it, **a revocation takes up to 300 s for new requests and up to about
     390 s for an open socket (closed with 1011, not 4401) while the refresher is stalled** (ADR 0009 section 7 rule 4 and its
     open risk 7 give the 300 s; the three failed periods add at most 90 s), and a store stall fails re-validation only once the
@@ -1434,7 +1447,7 @@ decision is unchanged, only the items below):
 | minor: the 1011 close lands at about 95 s, not 90 s | 9 re-validation bullet, limits table, W1 (**the "never before 90 s" bound was wrong; corrected in round 2 below**) |
 | minor: at most one outstanding re-validation per socket (skip and count a period); upgrade lookup timeout answers 503; W1 asserts the blocking-thread count | 9 re-validation bullet, W1 |
 | minor: a shared sweeper must check concurrently, or one task per socket | 9 re-validation bullet |
-| minor: clamp `api.event_ws_per_principal` to `api.event_ws_max_connections` and log | 9 limits table, 11 |
+| minor: clamp `api.event_ws_per_principal` to `api.event_ws_max_connections` and log | 9 limits table, 11 (**replaced in round 4 by a config-load refusal**) |
 | minor: the API row lists the 1011 and single-in-flight tests | Downstream, API row |
 | minor: the start-up count repair compares first, or runs before the recorders start | 8 (round 1 put it in the open and migrate step; **replaced in round 2 by an explicit call from `serve`**; the `SUM(n)` pre-check is rejected: it misses compensating drift), downstream index row |
 | minor: rule 3's "no per-run budget" contradicts "one pass per run" | 8 rule 3 ("no fixed total statement budget": the quotas of one pass bound the run) |
@@ -1453,7 +1466,7 @@ decision is unchanged, only the items below):
 | major: in form B an open socket's revocation window is about 390 s, not 300 s (ADR 0009 section 7 rule 4 and risk 7): 300 s for new requests, then three failed periods, and the socket closes with 1011, not 4401 | 9 "Where re-validation reads" (b), W2b, W1 form B (1011 within 90 s of the snapshot going too stale), risk 12 (accepted risk), the round-1 history row |
 | major: the 1011 "never before 90 s" lower bound is false; the real window is 60 to 95 s from the stall | 9 re-validation bullet ("When the 1011 lands": `L + 90` to `L + 95 s` after the socket's last successful check `L`, about 60 to 95 s from the stall, about 90 s under a stall right after a check), limits table, W1 (asserted per socket relative to `L`, the stall starting right after a check), risk 12 |
 | major: the count repair inside `Index::open` would also run in CLI processes | 8 (an explicit start-up call from `serve`, before the recorders, storage, writer and auth refresher spawn, in one `BEGIN IMMEDIATE` transaction; CLI opens never run it), downstream index row (with a test) |
-| major: form-A upgrade lookups that time out leak blocking threads without bound | 9 upgrade-lookup bullet (a semaphore of 16, `try_acquire`, 503 at once when exhausted, the permit released inside the blocking closure), W1 (**the bound "16 plus one per open socket" was false, corrected in round 3 below**), risk 12 |
+| major: form-A upgrade lookups that time out leak blocking threads without bound | 9 upgrade-lookup bullet (a semaphore of 16, the permit released inside the blocking closure; **the `try_acquire` and "503 at once" were replaced by `acquire` inside the 2 s deadline in round 4**), W1 (**the bound "16 plus one per open socket" was false, corrected in round 3 below**), risk 12 |
 | minor: assert each snapshot equals the log folded to its own `seq` | appendix B (`register`, `fold_to`), M2 |
 | minor: the fuzz checks each subscriber after every later step, not only at the end | appendix B (`svc_run`: incremental per-step check against the engine's open set), M2 |
 | minor: the "dirty not set on `Updated`" mutant as a fourth W13 mode | appendix B (`Mode::NewNoDirtyOnUpdate`; W13 gains an `Updated`), M2, W13 row |
@@ -1475,6 +1488,21 @@ decision is unchanged, only the items below):
 | minor: one semaphore for every form-A credential lookup on the request path (REST, the event socket upgrade, and by reference the ADR 0008 video socket); the terms "lookup permit" and "connection permit"; the REST lookups are bounded too (security r2 note) | 9 "The credential lookup on the request path", risk 12, downstream API row. ADR 0008's own form-A text should cite it (a follow-up; ADR 0008 is not edited here) |
 | minor: count repair on `SQLITE_BUSY` logs a warning and continues, with a test; it runs before the HTTP listener and the #59 start-up reconciliation too | 8 count repair, downstream index row |
 | minor: fuzz time stated as "under a minute" | appendix intro |
+
+**Amendment #390, round 4** (PR #397 round 3: security PASS, reviewer BLOCK, adversary BROKEN, one major each; every number reproduced):
+
+| finding | section |
+|---|---|
+| major (reviewer): "at most 80" was presented as process-wide but ignores ADR 0008's re-validations, which follow section 9 exactly; the 80 is scoped to the event socket and the process-wide bound is 16 + the long-lived responses of every ADR 0008 section 7 class open since the stall began, at most 16 + 128 = 144; W1 stays at most 32 | 9 "The bound on outstanding blocking lookups", risk 12 |
+| major (adversary, from the round-2 ruling): a 16-permit `try_acquire` refuses healthy REST traffic during a normal 9 to 126 ms lock hold; the permit is taken with `acquire` inside the existing 2 s deadline and the request answers `503` only when the deadline passes, for REST and upgrades alike; the permit is still released inside the blocking closure, so the thread bound stays 16 | 9 "The credential lookup on the request path", W1 (a healthy 126 ms wait still succeeds), risk 12, downstream API row, the round-2 row |
+| minor: the premise "no new socket opens during a form-A stall, because its own upgrade lookup stalls" in one clause | 9 (the bound) |
+| minor: W1 asserts an instrumented outstanding-lookup count, not the runtime thread count | 9, W1 |
+| minor: `L` for a socket with no successful re-validation: `interval_at(open + 30 s)` with `L` = the upgrade lookup's start; no doubled first lookup | 9 "When the 1011 lands" |
+| minor: terminology: "holds no socket-cap permit" where that is meant | 9 |
+| minor: clamp vs refuse: refuse `api.event_ws_per_principal` above `api.event_ws_max_connections` at config load, as ADR 0008 section 7 does; the default is `min(4, max)` so small caps give no warning | 9 limits table, 11, downstream API row, the round-1 row |
+| minor: W1 form B "unless ADR 0009's shared-lock fallback is in use" | W1 |
+| minor: merge main (ADR 0009) before gating | done (the branch merges `origin/main`) |
+| security minors, not this ADR: ADR 0009 form-B auth-path writes leave abandoned threads unbounded (#404); the process-wide ADR 0008 figure (#396) | cited here, owned there |
 
 ## Appendix: prototype and probe sources (synthetic data only; re-runnable)
 
