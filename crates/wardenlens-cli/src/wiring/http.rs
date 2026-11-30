@@ -186,9 +186,13 @@ struct Guard {
 }
 
 /// What the connection task keeps alive together, in **drop order** (fields drop in declaration
-/// order): hyper's connection first (its socket and the response bodies it owns), then the task's
-/// handle of the guard. The order holds on every path, including when the task is aborted
-/// mid-await at a stuck teardown and its locals are dropped.
+/// order): hyper's connection first (its socket and the response bodies of h1 it owns), then the
+/// task's handle of the guard. That order holds on every path, including a task aborted
+/// mid-await. **Order against `exec`:** on the normal path the stream tasks of h2 (which own the
+/// response bodies there) are aborted and joined first (`exec.shutdown()`), then `live` drops;
+/// so the guard is released after the bodies on h1 and h2 alike. The one exception is the path
+/// stuck past `TEARDOWN`, where the task is aborted mid-await: the connection still drops before
+/// the guard handle, but nothing is promised about the h2 stream bodies.
 struct Live<S> {
     conn: Conn<S>,
     _release: Arc<Release>,
@@ -455,13 +459,7 @@ impl Connection {
             _permit: permit,
             _end: end,
         });
-        // A kill (a handler's abort, a stop, or the write stall) also releases the guard.
         let forced = Arc::downgrade(&release);
-        cell.set_on_kill(Box::new(move || {
-            if let Some(release) = forced.upgrade() {
-                release.force();
-            }
-        }));
         let io = TokioIo::new(StallIo::with_guard(
             Arc::clone(&cell),
             limits.write_stall,
@@ -509,6 +507,15 @@ impl Connection {
         // wrapper's handle (hyper's, or an upgraded owner's) is the only strong one: the guard
         // goes with the socket (or by force, through the cell's kill hook).
         drop(live);
+        // Only now does a kill also release the guard (an upgraded owner that keeps the socket):
+        // a kill inside hyper's poll (the write stall) must not release ahead of the response
+        // body, so on the hyper paths the release is the two-handle order above, nothing else.
+        // A kill that already happened runs the hook at once.
+        cell.set_on_kill(Box::new(move || {
+            if let Some(release) = forced.upgrade() {
+                release.force();
+            }
+        }));
         self.linger(&control, abort, force_close_at, &cell).await;
     }
 

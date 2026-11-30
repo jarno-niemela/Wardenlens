@@ -68,8 +68,22 @@ impl<T> SocketCell<T> {
     }
 
     /// What a kill also does, once: the connection task sets it to force the guard's release.
+    /// It is set only after hyper's connection is gone (an upgraded owner is then the only user
+    /// of the socket), so a kill inside hyper's poll never releases ahead of the response body.
+    /// A kill that already happened runs the hook at once.
     pub(super) fn set_on_kill(&self, hook: OnKill) {
         *locked(&self.on_kill) = Some(hook);
+        // Re-check after storing: a kill that ran in between saw no hook.
+        if self.is_killed() {
+            self.run_hook();
+        }
+    }
+
+    fn run_hook(&self) {
+        let hook = locked(&self.on_kill).take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Closes the socket now (it is dropped), runs the release hook, fails the owner's I/O from
@@ -77,10 +91,7 @@ impl<T> SocketCell<T> {
     pub(super) fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
         self.close();
-        let hook = locked(&self.on_kill).take();
-        if let Some(hook) = hook {
-            hook();
-        }
+        self.run_hook();
         for slot in [&self.read, &self.write] {
             let waker = locked(slot).take();
             if let Some(w) = waker {
@@ -475,6 +486,40 @@ mod tests {
         let mut rest = Vec::new();
         peer.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, [0u8; 8], "the peer saw more than what was written");
+    }
+
+    /// A hook set after a kill already happened (a stall between the `101` and the linger) runs
+    /// at once, and once.
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_set_after_a_kill_runs_at_once_and_only_once() {
+        use std::sync::atomic::AtomicUsize;
+        let (a, _peer) = tokio::io::duplex(8);
+        let cell = SocketCell::new(a);
+        cell.kill();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&runs);
+        cell.set_on_kill(Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the late hook did not run");
+        cell.kill();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A hook set before any kill does not run until one happens.
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_set_before_a_kill_waits_for_it() {
+        use std::sync::atomic::AtomicUsize;
+        let (a, _peer) = tokio::io::duplex(8);
+        let cell = SocketCell::new(a);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&runs);
+        cell.set_on_kill(Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        cell.kill();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     /// A shutdown that fails with `ConnectionAborted` for any reason but a kill is passed on.
