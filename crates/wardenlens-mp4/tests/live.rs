@@ -176,7 +176,8 @@ fn all_mode_starts_at_a_keyframe() {
     assert_eq!(w.push(&frame(&p, false, 0)).unwrap(), Vec::new());
     assert_eq!(w.push(&frame(&p, false, T)).unwrap(), Vec::new());
     let k = avcc(0x65, 10);
-    assert_eq!(w.push(&frame(&k, true, 2 * T)).unwrap(), Vec::new());
+    let first = w.push(&frame(&k, true, 2 * T)).unwrap();
+    assert_eq!(first, vec![LiveOutput::Init(w.init().clone())]);
     let out = fragments(w.push(&frame(&p, false, 3 * T)).unwrap());
     assert_eq!((out[0].sequence, out[0].tfdt, out[0].is_sync), (1, 0, true));
 }
@@ -305,7 +306,11 @@ fn sps_change_on_a_keyframe_switches_at_once_and_unchanged_params_do_not() {
             params: Some(&same),
         })
         .unwrap();
-    assert!(out.is_empty(), "identical params are not a change");
+    assert_eq!(
+        out,
+        vec![LiveOutput::Init(w.init().clone())],
+        "identical params are not a change: only the first epoch's Init"
+    );
     let p2 = params2();
     let out = w
         .push(&LiveFrame {
@@ -365,14 +370,20 @@ fn params_flap_back_before_the_keyframe_still_announces_a_new_epoch_with_init() 
 }
 
 #[test]
-fn every_epoch_after_the_first_gets_an_init_even_with_unchanged_params() {
+fn every_epoch_gets_an_init_even_with_unchanged_params() {
     for mode in [LiveMode::All, LiveMode::Keyframes] {
         let mut w = LiveWriter::new(&params(), mode).unwrap();
         let k = avcc(0x65, 10);
         let out = w.push(&frame(&k, true, 0)).unwrap();
         assert!(
-            !out.iter().any(|o| matches!(o, LiveOutput::Init(_))),
-            "first epoch"
+            matches!(out[0], LiveOutput::Init(_)),
+            "{mode:?}: first epoch"
+        );
+        assert_eq!(
+            out.iter()
+                .filter(|o| matches!(o, LiveOutput::Init(_)))
+                .count(),
+            1
         );
         w.end_epoch().unwrap();
         let out = w.push(&frame(&k, true, 10 * T)).unwrap();
@@ -537,12 +548,18 @@ fn bad_frames_are_rejected_before_any_state_change() {
         params: Some(&p2),
     });
     let k = avcc(0x65, 10);
-    assert!(
-        w.push(&frame(&k, true, 0)).unwrap().is_empty(),
-        "no init: params unchanged"
+    let out = w.push(&frame(&k, true, 0)).unwrap();
+    assert_eq!(out.len(), 1);
+    let LiveOutput::Init(init) = &out[0] else {
+        panic!("expected the first epoch's Init")
+    };
+    assert_eq!(
+        init.bytes(),
+        wardenlens_mp4::init_segment(&params()).unwrap().bytes(),
+        "the rejected frame's params were not recorded"
     );
-    let f = fragments(w.push(&frame(&k, true, T)).unwrap());
-    assert_eq!(f[0].sequence, 1);
+    let next = fragments(w.push(&frame(&k, true, T)).unwrap());
+    assert_eq!(next[0].sequence, 1);
 }
 
 #[test]
@@ -650,6 +667,7 @@ mod model {
                 let mut dts = base;
                 // Model: running epoch, current and pending params (1 or 2), epochs begun.
                 let (mut running, mut cur, mut pending, mut epochs) = (false, 1u8, None::<u8>, 0usize);
+                let mut expected: Vec<u8> = Vec::new();
                 for (key, step, pc, end) in &frames {
                     if *end {
                         out.extend(w.end_epoch().unwrap().map(LiveOutput::Fragment));
@@ -671,17 +689,29 @@ mod model {
                         cur = pending.take().unwrap_or(cur);
                         running = true;
                         epochs += 1;
+                        expected.push(cur);
                     }
                 }
                 out.extend(w.end_epoch().unwrap().map(LiveOutput::Fragment));
                 check_epochs(&out, mode, epochs)?;
+                let got: Vec<Vec<u8>> = out
+                    .iter()
+                    .filter_map(|o| match o {
+                        LiveOutput::Init(i) => Some(i.bytes().to_vec()),
+                        LiveOutput::Fragment(_) => None,
+                    })
+                    .collect();
+                let want: Vec<Vec<u8>> = expected
+                    .iter()
+                    .map(|c| wardenlens_mp4::init_segment(if *c == 1 { &p1 } else { &p2 }).unwrap().bytes().to_vec())
+                    .collect();
+                prop_assert_eq!(got, want, "{:?}: each Init is the epoch's params", mode);
             }
         }
     }
 
     /// Per epoch: sequence 1..n dense, first fragment a keyframe at tfdt 0, `tfdt` contiguous
-    /// (All) or strictly increasing keyframes (Keyframes); an `Init` precedes every epoch after
-    /// the first and appears nowhere else.
+    /// (All) or strictly increasing keyframes (Keyframes); an `Init` precedes every epoch and appears nowhere else.
     fn check_epochs(
         out: &[LiveOutput],
         mode: LiveMode,
@@ -702,11 +732,7 @@ mod model {
                         firsts += 1;
                         prop_assert_eq!(f.tfdt, 0);
                         prop_assert!(f.is_sync, "an epoch starts at a keyframe");
-                        prop_assert!(
-                            firsts == 1 || init_since_first,
-                            "epoch {} has no Init",
-                            firsts
-                        );
+                        prop_assert!(init_since_first, "epoch {} has no Init", firsts);
                         init_since_first = false;
                     } else {
                         let p =
@@ -734,8 +760,8 @@ mod model {
         );
         prop_assert_eq!(
             inits,
-            epochs.saturating_sub(1),
-            "{:?}: one Init per later epoch",
+            epochs,
+            "{:?}: one Init per epoch, the first included",
             mode
         );
         Ok(())
@@ -753,4 +779,33 @@ fn a_keyframe_interval_beyond_32_bits_still_clamps_to_five_seconds() {
     }
     let f = fragments(w.push(&frame(&k, true, 4801 * 900_000)).unwrap());
     assert_eq!(f[0].duration, 450_000);
+}
+
+#[test]
+fn the_first_epoch_announces_the_params_of_its_keyframe_not_those_of_new() {
+    for mode in [LiveMode::All, LiveMode::Keyframes] {
+        let (p1, p2) = (params(), params2());
+        let mut w = LiveWriter::new(&p1, mode).unwrap();
+        let (k, d) = (avcc(0x65, 10), avcc(0x41, 10));
+        let mut out = w
+            .push(&LiveFrame {
+                data: &k,
+                is_sync: true,
+                dts: 0,
+                params: Some(&p2),
+            })
+            .unwrap();
+        out.extend(w.push(&frame(&d, false, T)).unwrap());
+        let LiveOutput::Init(init) = &out[0] else {
+            panic!("{mode:?}: Init must come first")
+        };
+        assert_eq!(
+            init.bytes(),
+            wardenlens_mp4::init_segment(&p2).unwrap().bytes()
+        );
+        let LiveOutput::Fragment(frag) = &out[1] else {
+            panic!("{mode:?}: fragment follows")
+        };
+        assert_eq!((frag.sequence, frag.tfdt), (1, 0));
+    }
 }

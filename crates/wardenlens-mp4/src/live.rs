@@ -61,8 +61,8 @@ pub struct LiveFragment {
 /// What [`LiveWriter::push`] produced, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveOutput {
-    /// A new epoch with changed parameters began: this is its init segment. Fragments after it
-    /// belong to the new epoch; those before it to the old one.
+    /// A new epoch began (every epoch, including the first): its init segment. Fragments after
+    /// it belong to the new epoch; those before it to the old one.
     Init(InitSegment),
     /// A finished fragment.
     Fragment(LiveFragment),
@@ -86,7 +86,6 @@ pub struct LiveWriter {
     params: H264Params,
     init: InitSegment,
     started: bool,
-    ever_started: bool,
     epoch_base: u64,
     sequence: u32,
     held: Option<Held>,
@@ -106,7 +105,6 @@ impl LiveWriter {
             init: init_segment(params)?,
             params: params.clone(),
             started: false,
-            ever_started: false,
             epoch_base: 0,
             sequence: 0,
             held: None,
@@ -116,8 +114,9 @@ impl LiveWriter {
         })
     }
 
-    /// The init segment of the current epoch, or of the next one when none is running or a
-    /// parameter change is pending (a change seen but not yet at a keyframe).
+    /// A convenience accessor: the init segment of the current epoch, or of the next one when
+    /// none is running or a parameter change is pending (a change seen but not yet at a
+    /// keyframe). Consumers follow the stream by [`LiveOutput::Init`], never by this.
     #[must_use]
     pub fn init(&self) -> &InitSegment {
         &self.init
@@ -136,9 +135,12 @@ impl LiveWriter {
     /// epoch is refused; **the recovery after any time error (and after a sequence error) is
     /// [`LiveWriter::end_epoch`]**, then the next keyframe starts a new epoch.
     ///
-    /// Every epoch after the first (including one that restarts with unchanged parameters, or
-    /// after a flap back to the old ones) is announced by [`LiveOutput::Init`] before its first
+    /// Every epoch, the first included (also one that restarts with unchanged parameters, or
+    /// after a flap back to the old ones), is announced by [`LiveOutput::Init`] before its first
     /// fragment, so a consumer never sees `tfdt` or `sequence` go backwards within one init.
+    ///
+    /// A rejected frame does not consume its `params`: the caller carries them forward on a
+    /// later frame (after `end_epoch` where the error calls for it).
     ///
     /// # Errors
     /// [`Mp4Error::EmptySample`], [`Mp4Error::SampleTooLarge`], [`Mp4Error::InvalidAvcc`] for a
@@ -203,10 +205,7 @@ impl LiveWriter {
             // Dropped until a keyframe.
             return Ok(out);
         }
-        if self.ever_started {
-            out.push(LiveOutput::Init(self.init.clone()));
-        }
-        self.ever_started = true;
+        out.push(LiveOutput::Init(self.init.clone()));
         self.started = true;
         self.epoch_base = frame.dts;
         self.commit(frame, emit, &mut out);

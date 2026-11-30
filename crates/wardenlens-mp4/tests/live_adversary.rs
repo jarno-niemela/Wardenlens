@@ -140,18 +140,19 @@ fn one_huge_dts_jump_does_not_wedge_all_mode_forever() {
         Err(Mp4Error::StepTooLarge { .. })
     ));
     w.end_epoch().unwrap();
-    let mut ok = false;
-    for i in 1..=300 {
-        // The source keeps going at the new time base, including keyframes.
-        if w.push(&fr(&k, i % 50 == 0, far + i * T, None)).is_ok() {
-            ok = true;
-            break;
-        }
+    // The source keeps going at the new time base; frames before the keyframe are dropped.
+    for i in 1..50 {
+        assert_eq!(
+            w.push(&fr(&p, false, far + i * T, None)).unwrap(),
+            Vec::new()
+        );
     }
-    assert!(
-        ok,
-        "after end_epoch the next keyframe at the new time base must resume"
-    );
+    // The keyframe at i = 50 starts the epoch: Init first, then the seq-1 fragment at tfdt 0.
+    let out = w.push(&fr(&k, true, far + 50 * T, None)).unwrap();
+    assert!(matches!(out.as_slice(), [LiveOutput::Init(_)]));
+    let out = w.push(&fr(&p, false, far + 51 * T, None)).unwrap();
+    let f = frags(&out);
+    assert_eq!((f[0].sequence, f[0].tfdt), (1, 0));
 }
 
 #[test]
