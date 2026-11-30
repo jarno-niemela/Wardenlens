@@ -5,10 +5,10 @@
 //! with [`Subscription::next`].
 //!
 //! * A subscriber that cannot keep up is **moved to the next keyframe**: its queue is dropped, the frames
-//!   it missed are counted ([`LiveItem::Skipped`], [`Subscription::skipped_total`]) and it resumes at the next
+//!   it missed are counted ([`HubItem::Skipped`], [`Subscription::skipped_total`]) and it resumes at the next
 //!   keyframe. It never delays the producer or another subscriber.
 //! * The latest SPS/PPS and the current GOP (keyframe plus the frames after it) are kept, so a new
-//!   subscriber receives [`LiveItem::Params`] and then a keyframe first and can decode at once.
+//!   subscriber receives [`HubItem::Params`] and then a keyframe first and can decode at once.
 //! * Subscriber counts, queue lengths and queue bytes are capped by [`LiveLimits`] (SEC-2); frame data is an
 //!   `Arc`, shared between subscribers and never copied per subscriber.
 //! * No lock is held across an `.await` (SEC-9): the state is a `std::sync::Mutex` taken only in
