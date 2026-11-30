@@ -984,6 +984,11 @@ fn failure_instants_per_key_are_bounded_even_when_the_caller_floods() {
         .get(&p.key())
         .map_or(0, |c| c.failures_in_window(T0 + 10_000));
     assert_eq!(kept, PEER_LIMIT + MAX_OVERSHOOT);
+    // The instants kept are the newest: once the first 9,900 have aged out, 100 of the last 276
+    // are still counted and the peer is refused (the oldest 276 would all have aged out).
+    let later = T0 + 9_999 + WINDOW_MS - 100;
+    assert!(t.peek_peer(ts(later), p.key()).is_err());
+    assert_eq!(t.peer_count(later, p.key()), 100);
 }
 
 #[test]

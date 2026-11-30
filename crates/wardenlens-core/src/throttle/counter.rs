@@ -40,9 +40,8 @@ impl Counter {
     }
 
     /// Adds a failure at `now`, keeping at most `limit + MAX_OVERSHOOT` instants (the oldest go
-    /// first), so memory stays bounded whatever a caller does.
+    /// first, which is also what has aged out), so memory stays bounded whatever a caller does.
     pub(super) fn push_failure(&mut self, now: i64, limit: usize) {
-        self.failures.retain(|t| in_window(*t, now));
         self.failures.push(now);
         let cap = limit.saturating_add(MAX_OVERSHOOT);
         while self.failures.len() > cap {
