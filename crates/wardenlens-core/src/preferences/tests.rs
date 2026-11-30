@@ -174,8 +174,22 @@ fn a_positional_sequence_is_refused() {
     assert!(seq.try_into::<UiPreferences>().is_err());
     let seq = toml::Value::Array(Vec::new());
     assert!(seq.try_into::<UiPreferences>().is_err());
-    assert!(
-        parse("grid_max = 4\ngrid_max = 5").is_err(),
-        "a duplicate key"
+    // (The TOML parser itself refuses a duplicate key; the visitor's own guard is the next test.)
+    assert!(parse("grid_max = 4\ngrid_max = 5").is_err(), "parser only");
+}
+
+/// The stored form is JSON, whose parsers pass duplicate keys through: the visitor is the guard.
+#[test]
+fn a_duplicate_key_is_refused_by_the_visitor() {
+    use serde::Deserialize;
+    use serde::de::value::{Error as VErr, MapDeserializer};
+    let dup =
+        MapDeserializer::<_, VErr>::new(vec![("grid_max", 4u8), ("grid_max", 5u8)].into_iter());
+    assert!(UiPreferences::deserialize(dup).is_err());
+    let dup_far = MapDeserializer::<_, VErr>::new(
+        vec![("grid_max", 4u8), ("recap_speed", 2u8), ("grid_max", 4u8)].into_iter(),
     );
+    assert!(UiPreferences::deserialize(dup_far).is_err());
+    let ok = MapDeserializer::<_, VErr>::new(vec![("grid_max", 4u8)].into_iter());
+    assert_eq!(UiPreferences::deserialize(ok).map(|p| p.grid_max()), Ok(4));
 }

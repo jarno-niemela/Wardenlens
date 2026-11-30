@@ -133,7 +133,9 @@ impl SessionId {
 }
 
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    // Keeps the optimiser from turning the fold back into an early-exit compare.
+    std::hint::black_box(diff) == 0
 }
 
 fn sextet(v: u32) -> u8 {
