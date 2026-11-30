@@ -6,7 +6,6 @@
 
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use axum::Router;
@@ -673,33 +672,85 @@ async fn an_h2_connection_that_sends_no_request_is_closed_at_the_first_request_d
     server.stop().await;
 }
 
-/// The loopback listener stays HTTP/1: an h2 preface gets no h2 service (ADR 0008).
+/// The loopback listener stays HTTP/1 (ADR 0008): an h2 preface gets an HTTP/1 answer or a close,
+/// never an h2 SETTINGS frame.
 #[tokio::test(flavor = "multi_thread")]
 async fn h2_is_off_by_default() {
     let server = Server::start(health(), limits()).await;
-    let tcp = TcpStream::connect(server.addr).await.unwrap();
-    let answered = AtomicBool::new(false);
-    let handshake = hyper::client::conn::http2::handshake::<_, _, AxumBody>(
-        TokioExecutor::new(),
-        TokioIo::new(tcp),
+    let mut tcp = TcpStream::connect(server.addr).await.unwrap();
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    hello.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    tcp.write_all(&hello).await.unwrap();
+    // Until the server closes, or the hang guard.
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), tcp.read_to_end(&mut reply)).await;
+    let is_h2_settings = reply.len() >= 9 && reply[3] == 4 && reply[0] == 0 && reply[1] == 0;
+    assert!(
+        !is_h2_settings,
+        "an h2 SETTINGS frame came back on an http1-only listener: {reply:?}"
+    );
+    assert!(
+        reply.is_empty() || reply.starts_with(b"HTTP/1."),
+        "not an HTTP/1 answer: {reply:?}"
+    );
+    server.stop().await;
+}
+
+/// The reviewer's probe, on h1: `ended` must not fire before the response body is freed, seen from
+/// a waiter on another OS thread (hyper drops its socket before the body, so the guard must be
+/// released by the connection task after both).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_h1_ended_fires_only_after_the_response_body_is_freed() {
+    let token = Arc::new(());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let weak = Arc::downgrade(&token);
+    let router = Router::new().route(
+        "/stuck",
+        get(move |Extension(c): Extension<ConnectionControl>| {
+            let held = weak.upgrade();
+            let weak = weak.clone();
+            let tx = tx.clone();
+            async move {
+                // The waiter lives on its own OS thread and runtime: no scheduler luck.
+                let waiter = c.clone();
+                std::thread::spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(waiter.ended());
+                        let _ = tx.send(weak.strong_count());
+                    }
+                });
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    c.abort();
+                });
+                Response::new(Endless::body(held, None, SLOW_DROP))
+            }
+        }),
+    );
+    let server = Server::start(
+        router,
+        HttpLimits {
+            write_stall: GUARD,
+            ..limits()
+        },
     )
     .await;
-    if let Ok((mut send, conn)) = handshake {
-        let task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let ok = tokio::time::timeout(Duration::from_secs(3), async {
-            send.ready().await.is_ok() && send.send_request(h2_get("/health")).await.is_ok()
-        })
+    let mut client = TcpStream::connect(server.addr).await.unwrap();
+    client
+        .write_all(get_request("/stuck").as_bytes())
         .await
-        .unwrap_or(false);
-        answered.store(ok, Ordering::Relaxed);
-        task.abort();
-    }
-    assert!(
-        !answered.load(Ordering::Relaxed),
-        "an h2 request was served on an http1-only listener"
-    );
+        .unwrap();
+    let mut b = [0u8; 16];
+    let _ = client.read(&mut b).await.unwrap();
+    let count = tokio::time::timeout(GUARD, rx.recv())
+        .await
+        .expect("ended never fired")
+        .unwrap();
+    assert_eq!(count, 1, "the body was still alive when `ended` fired");
+    drop(client);
     server.stop().await;
 }
 

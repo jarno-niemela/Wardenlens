@@ -18,24 +18,28 @@
 //!   - the **abort handle** (`wardenlens_api::ConnectionControl`, a request extension): `GOAWAY`,
 //!     then a hard close after [`ABORT_GRACE`]; also the way a public asset response gets its
 //!     total deadline (`asset_deadline`).
-//! * **The connection's guard lives in the IO wrapper** (`stall::StallIo`): the permit, the open
-//!   count and the control handle's server half are dropped when the *socket* is, whoever owns
-//!   it. After an HTTP/1 upgrade hyper's connection ends at the `101` but the upgraded socket
-//!   keeps its permit, and `ConnectionControl::abort` still fails its I/O after [`ABORT_GRACE`]
-//!   (`Kill`). The connection task lingers until then. The ws ticket takes only the live-stream
+//! * **The connection's guard is a release object with two handles** (`Release`): the IO
+//!   wrapper's (`stall::StallIo`) and the connection task's. The permit, the open count and the
+//!   control handle's server half are released when the last goes: after the socket is closed
+//!   *and* after hyper's connection and its response body are dropped (hyper drops its socket
+//!   before the body, so the wrapper's handle alone would release too early). After an HTTP/1
+//!   upgrade hyper's connection ends at the `101` but the upgraded socket keeps the guard, and
+//!   `ConnectionControl::abort` still ends it: after [`ABORT_GRACE`] the task closes the socket
+//!   itself (`stall::Kill` drops it, whether or not the owner polls it) and releases the guard by
+//!   force. Upgraded sockets ignore the graceful drain. The ws ticket takes only the live-stream
 //!   permit.
 //! * Graceful shutdown: on stop the listener is dropped and open connections are asked to finish
 //!   (`GOAWAY` on h2) for up to a grace period. After it every connection task is told to tear
 //!   down **in order**: stream tasks aborted and joined (a pump's body freed), the connection
-//!   dropped, the socket and guard released, `ended` fired. `serve` returns only when they are
-//!   done.
+//!   dropped, the socket and guard released, `ended` fired (an upgraded socket is closed and its
+//!   guard released by force). `serve` returns only when every connection's guard is released.
 
 mod exec;
 mod stall;
 mod track;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use axum::Router;
@@ -52,7 +56,7 @@ use wardenlens_api::{AbortSignal, ConnectionControl, ConnectionEnd, connection_c
 use wardenlens_ingest::CancelToken;
 
 use self::exec::{SharedTasks, TaskSet};
-use self::stall::{Kill, StallIo};
+use self::stall::{Kill, StallIo, locked};
 use self::track::{Tracking, idle, tracker};
 
 /// Open connections allowed at once (ADR 0004). A hostile LAN peer can fill them and deny the
@@ -179,6 +183,30 @@ struct Guard {
     _end: ConnectionEnd,
 }
 
+/// The connection's guard, released exactly once: when the last handle to it is dropped, or by
+/// force. Two handles exist on the normal path: the IO wrapper's (it goes when hyper, or an
+/// upgraded owner, drops the socket) and the connection task's (it goes after hyper's
+/// connection, with the response body it owns, is dropped). So the release (permit, open count,
+/// `ended`) always follows the socket's close *and* the body's drop, whatever order hyper drops
+/// its fields in.
+struct Release {
+    guard: Mutex<Option<Guard>>,
+}
+
+impl Release {
+    fn new(guard: Guard) -> Arc<Self> {
+        Arc::new(Self {
+            guard: Mutex::new(Some(guard)),
+        })
+    }
+
+    /// Releases the guard now; later drops are no-ops.
+    fn force(&self) {
+        let guard = locked(&self.guard).take();
+        drop(guard);
+    }
+}
+
 /// Up to this long, after the grace, the connection tasks have to tear down in order; a task
 /// stuck beyond it is aborted without being waited for.
 const TEARDOWN: Duration = Duration::from_secs(5);
@@ -243,7 +271,7 @@ pub(crate) async fn serve<L: Accept>(
     tasks.shutdown().await;
 }
 
-type Io<S> = TokioIo<StallIo<S, Guard>>;
+type Io<S> = TokioIo<StallIo<S, Arc<Release>>>;
 type H1Conn<S> = http1::UpgradeableConnection<Io<S>, Tracking>;
 type AutoConn<S> = auto::UpgradeableConnection<'static, Io<S>, Tracking, SharedTasks>;
 
@@ -403,17 +431,16 @@ impl Connection {
         let (control, end) = connection_control(limits.asset_deadline);
         let mut abort = end.signal();
         let (activity, watcher) = tracker();
-        let kill = Arc::new(Kill::default());
-        let guard = Guard {
+        let kill = Kill::new(stream);
+        let release = Release::new(Guard {
             _counted: counted,
             _permit: permit,
             _end: end,
-        };
+        });
         let io = TokioIo::new(StallIo::with_guard(
-            stream,
-            limits.write_stall,
             Arc::clone(&kill),
-            guard,
+            limits.write_stall,
+            Arc::clone(&release),
         ));
         let service = Tracking::new(self.router.clone(), control.clone(), activity);
         let exec = SharedTasks::new();
@@ -451,35 +478,52 @@ impl Connection {
         // connection (its socket and, with it, the guard and the `ended` signal).
         exec.shutdown().await;
         drop(conn);
-        self.linger(&control, abort, force_close_at, &kill).await;
+        // From here the wrapper's handle (hyper's, or an upgraded owner's) is the only strong
+        // one: the guard goes with the socket. This task keeps a weak one, to force the release.
+        let weak = Arc::downgrade(&release);
+        drop(release);
+        self.linger(&control, abort, force_close_at, &kill, &weak)
+            .await;
+    }
+
+    /// Closes the socket and releases the guard by force.
+    fn cut<S>(kill: &Kill<S>, release: &Weak<Release>) {
+        kill.kill();
+        if let Some(release) = release.upgrade() {
+            release.force();
+        }
     }
 
     /// After an upgrade hyper's connection is gone but the socket lives on in the upgraded IO.
-    /// Waits until that socket is dropped (`ended`), failing its I/O when the connection is
-    /// aborted (after [`ABORT_GRACE`]) or the stop forces a teardown. Returns at once when the
-    /// socket was closed with the connection.
-    async fn linger(
+    /// Waits until the guard is released (the owner dropped the socket: `ended`). When the
+    /// connection is aborted, [`ABORT_GRACE`] later the socket is closed and the guard released
+    /// by force, whether or not the owner polls it; a stop that ran out of grace does the same at
+    /// once. Returns at once when the socket was closed with the connection. Upgraded sockets
+    /// ignore the graceful drain: only an abort or a forced stop ends them early.
+    async fn linger<S>(
         &self,
         control: &ConnectionControl,
         mut abort: AbortSignal,
         mut kill_at: Option<Instant>,
-        kill: &Kill,
+        kill: &Kill<S>,
+        release: &Weak<Release>,
     ) {
-        let mut killed = false;
         let mut ended = pin!(control.ended());
         loop {
             tokio::select! {
                 () = &mut ended => return,
-                () = abort.aborted(), if kill_at.is_none() && !killed => {
+                () = abort.aborted(), if kill_at.is_none() => {
                     kill_at = Instant::now().checked_add(ABORT_GRACE);
                 }
                 () = at(kill_at), if kill_at.is_some() => {
-                    kill.kill();
-                    kill_at = None;
-                    killed = true;
+                    // The abort grace is over: close the socket, whether or not its owner is
+                    // polling it, and release the guard (permit, count, `ended`). What the owner
+                    // itself holds is the owner's to free.
+                    Self::cut(kill, release);
+                    return;
                 }
                 () = self.force.cancelled() => {
-                    kill.kill();
+                    Self::cut(kill, release);
                     return;
                 }
             }

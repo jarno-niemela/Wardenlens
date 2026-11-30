@@ -37,6 +37,7 @@ use super::*;
 mod accept;
 mod adversary;
 mod adversary_344;
+mod adversary_344_r2;
 mod adversary_r2;
 mod adversary_r3;
 mod bounds;

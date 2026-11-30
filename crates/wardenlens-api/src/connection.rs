@@ -14,11 +14,17 @@
 //!   start it.
 //!
 //! The server half, [`ConnectionEnd`], is held by the accept loop only, **inside the connection's
-//! IO wrapper**: it is dropped when the socket is, whoever owns the socket then. That is why
-//! `ended` means "the socket is closed", also for an HTTP/1 connection that was upgraded (a
-//! WebSocket): hyper's connection ends at the `101`, but the socket, the connection permit and
-//! this handle live on in the upgraded IO, and [`ConnectionControl::abort`] still reaches it (the
-//! accept loop fails the upgraded socket's I/O one second after the abort).
+//! release object**, which also holds the permit and the open count. It is released when the last
+//! of two handles goes: the IO wrapper's (hyper's, or after an upgrade the upgraded owner's), so
+//! after the socket is closed, and the connection task's, so after hyper's connection and the
+//! response body it owns are dropped. That is why `ended` means "the socket is closed and the
+//! response bodies are freed", also for an HTTP/1 connection that was upgraded (a WebSocket):
+//! hyper's connection ends at the `101`, but the socket, the connection permit and this handle
+//! live on in the upgraded IO. [`ConnectionControl::abort`] still reaches it: one second after the
+//! abort the accept loop **closes the socket itself** (whether or not its owner polls it) and
+//! releases the guard by force, so `ended` fires and the permit comes back. After such a forced
+//! release, what the upgrade owner itself holds (its own buffers, its live-stream permit) is the
+//! owner's to free; its next I/O call fails with `ConnectionAborted`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,15 +62,17 @@ pub struct ConnectionControl {
 
 impl ConnectionControl {
     /// Asks the accept loop to abort this connection: `GOAWAY`, then a hard close after one
-    /// second (HTTP/1: the connection is closed; an upgraded socket's I/O fails and it is shut
-    /// down after one second). Idempotent; it never blocks.
+    /// second (HTTP/1: the connection is closed; an upgraded socket is closed by the accept loop
+    /// after one second, even if its owner never polls it). Idempotent; it never blocks.
     pub fn abort(&self) {
         self.abort.send_replace(true);
     }
 
-    /// Resolves once the socket is closed and every stream task of the connection is gone, so
-    /// what they owned (a pump's body) is freed. After an upgrade it resolves when the upgraded
-    /// socket is dropped, not at the `101`.
+    /// Resolves once the socket is closed and every stream task and response body of the
+    /// connection is gone, so what they owned (a pump's body) is freed. After an upgrade it
+    /// resolves when the upgraded socket is dropped (or force-closed by an abort or a stop), not
+    /// at the `101`. After a *forced* release of an upgraded socket the owner's own memory is the
+    /// owner's responsibility.
     pub async fn ended(&self) {
         let mut ended = self.ended.clone();
         // The value never changes: `changed` fails when the server half is dropped.
