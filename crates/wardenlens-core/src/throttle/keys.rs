@@ -3,6 +3,8 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 
+use crate::live::classify::tailnet_v6;
+
 /// The most bytes of a submitted name that make up its key.
 pub const MAX_NAME_KEY_BYTES: usize = 64;
 
@@ -54,11 +56,6 @@ pub enum PeerKey {
     V6Full([u8; 16]),
 }
 
-/// The first 48 bits of Tailscale's IPv6 range, `fd7a:115c:a1e0::/48`. ADR 0015 owns and must
-/// verify that the coordination server assigns tailnet addresses and a node cannot rotate
-/// through them; until it does, the exception only ever makes the key finer for those peers.
-const TAILNET_V6_PREFIX: [u8; 6] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
-
 /// A peer address as the throttle sees it: canonical (an IPv4-mapped IPv6 address is its IPv4
 /// form, the scope id is ignored) with the key derived from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,10 +95,10 @@ impl Peer {
 
 fn v6_key(v6: Ipv6Addr) -> PeerKey {
     let o = v6.octets();
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = o;
-    if [b0, b1, b2, b3, b4, b5] == TAILNET_V6_PREFIX {
-        PeerKey::V6Full(o)
-    } else {
-        PeerKey::V6Net([b0, b1, b2, b3, b4, b5, b6, b7])
+    // Inside the Tailscale prefix (the classifier's shared definition) the key is the full address.
+    if tailnet_v6().is_some_and(|net| net.contains(IpAddr::V6(v6))) {
+        return PeerKey::V6Full(o);
     }
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = o;
+    PeerKey::V6Net([b0, b1, b2, b3, b4, b5, b6, b7])
 }

@@ -995,3 +995,26 @@ fn failure_instants_per_key_are_bounded_even_when_the_caller_floods() {
 fn ipv6_literals_in_tests_parse_as_expected() {
     assert!("fd7a:115c:a1e0::1".parse::<Ipv6Addr>().is_ok());
 }
+
+/// SEC-10: the throttle's tailnet prefix is the classifier's default one, not a second copy.
+#[test]
+fn the_tailnet_prefix_is_the_classifiers_default() {
+    use crate::live::classify::ClassifierConfig;
+    let v6: Vec<_> = ClassifierConfig::default()
+        .tailnet_networks
+        .into_iter()
+        .filter(|n| {
+            n.contains(IpAddr::V6(Ipv6Addr::new(
+                0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1,
+            )))
+        })
+        .collect();
+    assert_eq!(v6.len(), 1);
+    assert_eq!(Some(v6[0]), crate::live::classify::tailnet_v6());
+    // Every address of every default IPv6 tailnet prefix is keyed on the full address.
+    for last in [0u16, 1, 0xffff] {
+        let a = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0xffff, 0, 0, 0, last);
+        assert!(v6[0].contains(IpAddr::V6(a)));
+        assert!(matches!(Peer::new(IpAddr::V6(a)).key(), PeerKey::V6Full(_)));
+    }
+}
