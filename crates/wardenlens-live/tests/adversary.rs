@@ -1,0 +1,388 @@
+//! Adversary tests for the live hub (PR #401, ticket #299). Public API only; no sleeps, no real clock
+//! (TEST-5). Threads are coordinated with channels; the only real time is a generous hang guard.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    clippy::manual_is_multiple_of,
+    reason = "an integration test: unwrap and plain arithmetic are the assertions, and the clippy.toml test allowances only cover unit tests"
+)]
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use wardenlens_core::camera::CameraId;
+use wardenlens_core::catalogue::StreamRole;
+use wardenlens_core::time::{MonoMs, MonotonicClock, Timestamp};
+use wardenlens_core::video::{Frame, H264Params};
+use wardenlens_live::{HubItem, LiveHub, LiveLimits, Subscription};
+
+const MIB: usize = 1024 * 1024;
+/// The smallest legal `queue_bytes` since round 2 (ADR 0008 section 1: 18 MiB); inputs below only.
+const Q: usize = 18 * MIB;
+/// The largest frame ingest delivers (`wardenlens_ingest::frame::MAX_FRAME_BYTES`, ADR 0008 section 1).
+const INGEST_MAX_FRAME_BYTES: usize = 8 * MIB;
+
+struct StepClock(AtomicU64);
+
+impl MonotonicClock for StepClock {
+    fn now(&self) -> MonoMs {
+        MonoMs::from_millis(self.0.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+}
+
+fn params(tag: u8) -> H264Params {
+    H264Params::new(vec![0x67, tag], vec![0x68, tag])
+}
+
+fn frame(key: bool, len: usize, p: Option<H264Params>, disc: bool) -> Frame {
+    Frame::new(
+        vec![0u8; len],
+        key,
+        0,
+        Timestamp::from_unix_millis(0),
+        p,
+        disc,
+    )
+}
+
+fn hub_with(subs: usize, frames: usize, bytes: usize) -> LiveHub<StepClock> {
+    LiveHub::new(
+        CameraId::new("cam-adv").unwrap(),
+        StreamRole::Main,
+        LiveLimits::new(subs, frames, bytes).unwrap(),
+        StepClock(AtomicU64::new(0)),
+    )
+}
+
+fn drain(sub: &mut Subscription) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(item) = sub.try_next() {
+        let end = matches!(item, HubItem::End);
+        out.push(match item {
+            HubItem::Params(p) => format!("P{}", p.sps.get(1).copied().unwrap_or(0)),
+            HubItem::Skipped { frames } => format!("S{frames}"),
+            HubItem::Frame(f) => format!(
+                "{}{}",
+                if f.frame().is_keyframe { "K" } else { "d" },
+                f.seq()
+            ),
+            HubItem::End => "E".to_owned(),
+            _ => "?".to_owned(),
+        });
+        if end {
+            break;
+        }
+    }
+    out
+}
+
+// ---- producer gone ----
+
+/// When every `LiveHub` handle is dropped (the source task ended or failed without calling `close`), no frame
+/// can ever arrive again; a subscriber must learn that (`End`), not wait forever holding its slot and the
+/// transport's live permit. `HubError::Closed` documents "shutdown or the source is gone".
+#[test]
+fn dropping_every_hub_handle_ends_the_subscribers() {
+    let h = hub_with(4, 8, Q);
+    let mut sub = h.subscribe().unwrap();
+    h.publish(frame(true, 100, None, false));
+    drop(h);
+    assert_eq!(drain(&mut sub), vec!["K1", "E"]);
+}
+
+// ---- limits against the frames ingest delivers ----
+
+/// ADR 0008 section 1: the window range starts at 18 MiB "so one maximum keyframe ... always fit[s]". A
+/// per-subscriber byte cap below one maximum ingest frame (8 MiB + 256) makes such a keyframe undeliverable
+/// to every subscriber forever; the limits must refuse it.
+#[test]
+fn limits_refuse_a_queue_byte_cap_that_cannot_hold_one_maximum_ingest_frame() {
+    let too_small = INGEST_MAX_FRAME_BYTES; // + 256 overhead does not fit
+    assert!(
+        LiveLimits::new(16, 256, too_small).is_err(),
+        "queue_bytes {too_small} cannot hold one maximum ingest frame"
+    );
+    assert!(LiveLimits::new(16, 256, MIB).is_err());
+}
+
+/// Behavioural form of the same defect: with a legal `LiveLimits` (1 MiB), a camera that sends 2 MiB
+/// keyframes (well inside ingest's 8 MiB) is never shown to any viewer, and a GOP joiner gets nothing.
+#[test]
+fn a_keyframe_ingest_can_deliver_reaches_a_subscriber_under_legal_limits() {
+    let h = hub_with(4, 8, Q);
+    let mut sub = h.subscribe().unwrap();
+    for _ in 0..3 {
+        h.publish(frame(true, 2 * MIB, None, false));
+        h.publish(frame(false, 100, None, false));
+    }
+    let items = drain(&mut sub);
+    assert!(
+        items.iter().any(|s| s.starts_with('K')),
+        "no keyframe was ever delivered: {items:?}"
+    );
+}
+
+/// P2 minimality: a frame that cannot fit even an empty queue cannot be helped by dropping the queue, yet the
+/// hub drops the reader's already-queued, decodable frames before giving up on it.
+#[test]
+fn an_undeliverable_frame_does_not_discard_already_queued_frames() {
+    let h = hub_with(4, 8, Q);
+    let mut sub = h.subscribe().unwrap();
+    h.publish(frame(true, 100, None, false)); // 1
+    h.publish(frame(false, 100, None, false)); // 2
+    h.publish(frame(false, Q, None, false)); // 3: can never fit
+    h.publish(frame(true, 100, None, false)); // 4
+    let items = drain(&mut sub);
+    assert_eq!(items, vec!["K1", "d2", "S1", "K4"]);
+}
+
+// ---- params of the cached GOP ----
+
+/// A GOP joiner must be able to decode its first keyframe: the `Params` it gets first are the ones that
+/// keyframe was encoded with. A later delta that carries new params (a camera that sends SPS/PPS ahead of a
+/// non-IDR slice) must not make the joiner receive params that do not match the cached keyframe.
+#[test]
+fn a_gop_joiner_gets_the_params_of_its_keyframe_not_newer_ones() {
+    let h = hub_with(4, 8, Q);
+    h.publish(frame(true, 100, Some(params(1)), false));
+    h.publish(frame(false, 100, Some(params(2)), false));
+    let mut joiner = h.subscribe().unwrap();
+    let items = drain(&mut joiner);
+    assert_eq!(items.first().map(String::as_str), Some("P1"), "{items:?}");
+}
+
+// ---- ordering of seq and the monotonic stamp with two producer handles ----
+
+/// A clock whose first reading blocks until the test releases it.
+struct GateClock {
+    n: AtomicU64,
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl MonotonicClock for GateClock {
+    fn now(&self) -> MonoMs {
+        let v = self.n.fetch_add(1, Ordering::SeqCst) + 1;
+        if v == 1 {
+            let _ = self.entered.lock().unwrap().send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        }
+        MonoMs::from_millis(v)
+    }
+}
+
+/// `LiveHub` is `Clone` ("another handle to the same hub"), so two handles can publish. The stamp is read
+/// before the lock, so a later `seq` can carry an earlier `at`: `at` must not go backwards along `seq`.
+#[test]
+fn the_monotonic_stamp_never_goes_backwards_along_seq() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let h = LiveHub::new(
+        CameraId::new("cam-adv").unwrap(),
+        StreamRole::Main,
+        LiveLimits::new(4, 8, Q).unwrap(),
+        GateClock {
+            n: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        },
+    );
+    let mut sub = h.subscribe().unwrap();
+    let h2 = h.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let t = std::thread::spawn(move || {
+        h2.publish(frame(true, 100, None, false));
+        let _ = done_tx.send(());
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first publisher reached the clock");
+    h.publish(frame(true, 100, None, false));
+    release_tx.send(()).unwrap();
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first publisher finished");
+    t.join().unwrap();
+    let mut stamps = Vec::new();
+    while let Some(item) = sub.try_next() {
+        if let HubItem::Frame(f) = item {
+            stamps.push((f.seq(), f.at().as_millis()));
+        }
+    }
+    assert_eq!(stamps.len(), 2);
+    assert!(
+        stamps.windows(2).all(|w| w[0].1 <= w[1].1),
+        "(seq, at) = {stamps:?}"
+    );
+}
+
+// ---- hostile floods: bounds hold ----
+
+#[test]
+fn a_params_flood_and_a_discontinuity_flood_keep_a_stalled_queue_bounded() {
+    let h = hub_with(4, 4, Q);
+    let stalled = h.subscribe().unwrap();
+    let mut reader = h.subscribe().unwrap();
+    for i in 0..10_000u32 {
+        let tag = u8::try_from(i % 251).unwrap();
+        let key = i % 3 == 0;
+        h.publish(frame(key, 200, Some(params(tag)), i % 2 == 1));
+        assert!(
+            stalled.queued() <= 4 + 2,
+            "stalled queue {}",
+            stalled.queued()
+        );
+        assert!(reader.queued() <= 4 + 2);
+        if i % 7 == 0 {
+            let _ = drain(&mut reader);
+        }
+    }
+    // Every frame is either still queued or counted as skipped: nothing is lost silently.
+    let queued = stalled.queued() as u64;
+    assert!(stalled.skipped_total() + queued >= 10_000 - 6);
+}
+
+// ---- churn simulation with joiners, params and a naive oracle ----
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+struct Reader {
+    sub: Subscription,
+    last: Option<u64>,
+    reported: u64,
+    params_seen: bool,
+}
+
+/// Subscribers join and leave mid-stream, params change on keyframes, frames have gaps and big sizes. For
+/// every reader: seqs strictly increase, every gap equals the skips reported since the previous frame, the
+/// first frame and every frame after a gap are keyframes, and Params arrive before the first keyframe
+/// whenever the hub has params. `skipped_total` equals the reported skips plus at most the pending ones.
+#[test]
+fn churn_simulation_keeps_every_reader_consistent() {
+    for seed in 1..30u64 {
+        let h = hub_with(6, 6, Q);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut readers: Vec<Reader> = Vec::new();
+        let mut have_params = false;
+        for step in 0..1500 {
+            let r = rng.next();
+            match r % 10 {
+                0 if readers.len() < 6 => readers.push(Reader {
+                    sub: h.subscribe().unwrap(),
+                    last: None,
+                    reported: 0,
+                    params_seen: false,
+                }),
+                1 if !readers.is_empty() => {
+                    let i = (rng.next() as usize) % readers.len();
+                    readers.swap_remove(i);
+                }
+                _ => {
+                    let k = rng.next();
+                    let key = k % 5 == 0;
+                    let p = (key && k % 3 == 0).then(|| params(u8::try_from(step % 200).unwrap()));
+                    have_params |= p.is_some();
+                    let len = if k % 17 == 0 { 400 * 1024 } else { 100 };
+                    h.publish(frame(key, len, p, !key && k % 23 == 0));
+                }
+            }
+            let n = readers.len();
+            for (i, rd) in readers.iter_mut().enumerate() {
+                let take = if i == 0 {
+                    0
+                } else {
+                    (rng.next() % 6) as usize * (i % n + 1)
+                };
+                for _ in 0..take {
+                    let Some(item) = rd.sub.try_next() else { break };
+                    match item {
+                        HubItem::Params(_) => rd.params_seen = true,
+                        HubItem::Skipped { frames } => {
+                            assert!(frames > 0, "empty skip marker");
+                            rd.reported += frames;
+                        }
+                        HubItem::Frame(f) => {
+                            let seq = f.seq();
+                            match rd.last {
+                                None => {
+                                    assert!(f.frame().is_keyframe, "seed {seed}: first is key");
+                                    if have_params {
+                                        assert!(rd.params_seen, "seed {seed}: params first");
+                                    }
+                                }
+                                Some(prev) => {
+                                    assert!(seq > prev);
+                                    assert_eq!(
+                                        seq - prev - 1,
+                                        rd.reported,
+                                        "seed {seed} step {step}"
+                                    );
+                                    if seq - prev > 1 {
+                                        assert!(f.frame().is_keyframe);
+                                    }
+                                }
+                            }
+                            rd.reported = 0;
+                            rd.last = Some(seq);
+                        }
+                        HubItem::End => panic!("End on an open hub"),
+                        _ => {}
+                    }
+                }
+                assert!(rd.sub.queued() <= 6 + 2);
+            }
+            assert_eq!(h.subscriber_count(), readers.len());
+        }
+    }
+}
+
+// ---- type-level: usable from a spawned task ----
+
+fn assert_send<T: Send>(_: &T) {}
+fn assert_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn subscription_and_its_next_future_are_send() {
+    assert_send_sync::<Subscription>();
+    assert_send_sync::<LiveHub<StepClock>>();
+    let h = hub_with(1, 4, Q);
+    let mut sub = h.subscribe().unwrap();
+    let fut = sub.next();
+    assert_send(&fut);
+}
+
+// ---- the cap: exact boundary under churn ----
+
+#[test]
+fn the_cap_is_exact_and_slots_are_reusable_many_times() {
+    let h = hub_with(3, 4, Q);
+    for _ in 0..100 {
+        let a = h.subscribe().unwrap();
+        let b = h.subscribe().unwrap();
+        let c = h.subscribe().unwrap();
+        assert!(h.subscribe().is_err());
+        drop(b);
+        let d = h.subscribe().unwrap();
+        assert!(h.subscribe().is_err());
+        drop((a, c, d));
+        assert_eq!(h.subscriber_count(), 0);
+    }
+}

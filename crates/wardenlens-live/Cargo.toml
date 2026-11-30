@@ -1,0 +1,21 @@
+[package]
+name = "wardenlens-live"
+description = "Per-camera live frame fan-out hub: one producer, many bounded subscribers (ADR 0008 section 1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+# ADR 0008 section 1 and ticket #299: `live -> core` (and tokio `sync`) only. No dependency on the recorder,
+# ingest or api crates. Muxing (#298) and serving (#301) are separate tasks.
+[dependencies]
+wardenlens-core.workspace = true
+thiserror = { workspace = true }
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "sync"] }
+
+[lints]
+workspace = true

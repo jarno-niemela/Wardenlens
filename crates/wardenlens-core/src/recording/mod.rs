@@ -9,7 +9,7 @@ mod path;
 mod segmenter;
 
 pub use crate::camera::CameraId;
-pub use clock::MediaClock;
+pub use clock::{MAX_STEP_TICKS, MediaClock};
 pub(crate) use path::civil_from_days;
 pub use path::{RecordingError, RelPath};
 pub use segmenter::{
