@@ -852,7 +852,7 @@ is used:
     long-lived responses, which follow this section exactly: **16 plus the long-lived responses of every ADR 0008 section 7 class
     open since the stall began, at most 16 + 128 = 144** (the joint invariant of this section caps that sum at 128, the event
     sockets included). W1, with its 16 sockets, asserts an **instrumented outstanding-lookup count** (a counter incremented when
-    the blocking closure starts and decremented when it returns; **this counter also counts the auth-write closures and the request-path route closures of ADR 0009 section 7 (rules 1 and 4), which share the 16 permits**; **not** the runtime's thread count, which also holds the writer's
+    the blocking closure starts and decremented when it returns; **this counter also counts the auth-write closures of ADR 0009 section 7 rule 1 and, once #410 lands, the request-path route closures of rule 4, which share the 16 permits**; **not** the runtime's thread count, which also holds the writer's
     stalled `apply` and lingering idle threads) **at most 32 over the whole 120 s** and that it **falls to 0 when the stall is
     released**. In form B the lookup is a snapshot read and needs no permit.
   **Where re-validation reads (ADR 0009 section 7).** Today (**form A**) the credential lookups (`TokenStore`) go through the

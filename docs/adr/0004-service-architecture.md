@@ -270,7 +270,7 @@ module for `token create`; no other crate hashes or compares tokens, so the form
 exactly one implementation. Core's `TokenStore` is **plain data access** and knows nothing about hashing:
 `find(&TokenId) -> Option<TokenRecord { digest: [u8; 32], revoked }>` and nothing else (the API's verifier depends on
 this lookup only). Token management is a second core trait, `TokenAdmin`: `insert`, `list`, `revoke` and
-`touch_last_used`. The index implements both with SQL only.
+`touch_last_used`. The index implements both with SQL only. (Amended by ADR 0009 section 7, #404: `touch_last_used` is replaced by a batched flusher method; no request calls it.)
 
 **Generation and storage.** Tokens are created only locally by the operator with `wardenlens token create --name
 <label>` (#65), which prints the token **once** on stdout. The index stores `{id, name, digest = sha256(decoded secret
