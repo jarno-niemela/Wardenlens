@@ -104,12 +104,19 @@ impl Index {
     /// `f` panics, so no other caller of the shared handle ever sees the short value.
     ///
     /// # Errors
-    /// [`IndexError::Sqlite`] when the timeout cannot be set; `f` is then not run.
+    /// [`IndexError::PragmaRefused`] when `timeout` is more than SQLite's `int` milliseconds
+    /// (`i32::MAX`; the setter would panic on it); [`IndexError::Sqlite`] when the current value
+    /// cannot be read or the new one cannot be set. `f` is then not run.
     pub fn with_busy_timeout<R>(
         &mut self,
         timeout: Duration,
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, IndexError> {
+        if i32::try_from(timeout.as_millis()).is_err() {
+            return Err(IndexError::PragmaRefused {
+                pragma: "busy_timeout",
+            });
+        }
         let previous = self.current_busy_timeout()?;
         self.conn
             .set_busy_timeout(timeout)

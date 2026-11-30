@@ -1044,6 +1044,18 @@ fn check_cell_source(path: &str, text: &str) {
     );
 }
 
+/// True when `code` (without white space) has a statement other than a `use` that ends with the
+/// type name `Storage` (a `type Opener = ...Storage;` alias).
+fn storage_type_alias(code: &str) -> bool {
+    code.match_indices("Storage;").any(|(at, _)| {
+        let word_start =
+            at == 0 || !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let stmt = code[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+        let head = &code[stmt..at];
+        word_start && !head.starts_with("use") && !head.starts_with("pubuse")
+    })
+}
+
 /// The rules for every other wiring source (`code` is [`code_only`] of it).
 fn check_other_source(path: &str, code: &str) {
     assert!(
@@ -1053,10 +1065,21 @@ fn check_other_source(path: &str, code: &str) {
     check_banned(path, code, false, false);
     // `Storage::open` and `open_with` build a `StorageFiles` that reads rows through the
     // background handle's bare lock; the service uses `open_on`, which requires a lookup.
-    assert!(
-        !code.contains("Storage::open(") && !code.contains("Storage::open_with("),
-        "{path}: a request-path `StorageFiles` without a lookup"
-    );
+    // These are `test-support`-only in `wardenlens-storage`, so the type system keeps them out of a
+    // production build; the text scan is the backstop, including the spellings that hide the call.
+    for needle in [
+        "Storage::open(",
+        "Storage::open_with(",
+        "::open::<",
+        "::open_with::<",
+        "Storageas",
+    ] {
+        assert!(
+            !code.contains(needle),
+            "{path}: `{needle}`: a request-path `StorageFiles` without a lookup"
+        );
+    }
+    assert!(!storage_type_alias(code), "{path}: an alias of `Storage`");
     // The background handle is named only where it is built and handed to the recorders and the
     // storage loop (`wiring/mod.rs`).
     assert!(
@@ -1114,3 +1137,5 @@ mod adversary_420;
     reason = "the adversary's regression test is kept byte for byte"
 )]
 mod adversary_420_r2;
+
+mod adversary_420_r3;

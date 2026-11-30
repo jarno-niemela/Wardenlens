@@ -252,6 +252,12 @@ async fn a_write_waits_for_a_permit_for_two_seconds_not_two_and_a_half() {
     }
     assert!(!write.is_finished(), "1 ms before 2 s it still waits");
     tokio::time::advance(MS).await;
+    // Checked before awaiting: paused time auto-advances inside `write.await` and would hide a
+    // permit wait that is longer than 2 s.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(write.is_finished(), "at 2 s it has given up");
     let r = write.await.unwrap();
     assert_eq!(r.err(), Some(RequestError::Unavailable));
     assert_eq!(fx.peak(), 0, "no closure started without a permit");

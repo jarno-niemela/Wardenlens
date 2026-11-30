@@ -225,8 +225,13 @@ impl Storage {
     /// Open the hot root (refusing to start when it is unusable) and build the loop on the real
     /// file system.
     ///
+    /// Not available to a production build (`test-support` only): its [`StorageFiles`] reads rows
+    /// through the loop's own bare lock, which the request path must never use (#420). The
+    /// service builds with [`open_on`](Self::open_on), which requires a lookup.
+    ///
     /// # Errors
     /// [`StorageError::HotRoot`], [`StorageError::NoActions`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open<I, U>(
         cfg: StorageConfig,
         index: I,
@@ -244,6 +249,7 @@ impl Storage {
     ///
     /// # Errors
     /// As [`open`](Self::open).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_with<I, U, F>(
         cfg: StorageConfig,
         index: I,
@@ -262,7 +268,7 @@ impl Storage {
         Ok((looper, files))
     }
 
-    /// As [`open`](Self::open) on a hot root that the caller has already opened, so that the
+    /// Builds the loop on a hot root that the caller has already opened, so that the
     /// caller (the service) opens the hot root once and shares it with its recorders.
     /// `cfg.hot_root` is then not read.
     ///

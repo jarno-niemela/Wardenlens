@@ -215,6 +215,7 @@ impl<I> Clone for StorageFiles<I> {
 }
 
 impl<I: SegmentIndex> StorageFiles<I> {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new(index: SharedIndex<I>, hot: Arc<RootDir>, archive: Arc<ArchiveSlot>) -> Self {
         Self {
             opener: Opener {
