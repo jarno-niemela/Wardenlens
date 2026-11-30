@@ -71,6 +71,25 @@ pub enum Mp4Error {
         /// The duration that was requested.
         ticks: u64,
     },
+    /// A live frame's decode time is not after the previous frame's.
+    #[error("live frame time {dts} is not after the previous time {previous}")]
+    TimeNotIncreasing {
+        /// Previous frame's decode time, 90 kHz ticks.
+        previous: u64,
+        /// Offending decode time.
+        dts: u64,
+    },
+    /// The step between two live frames is larger than the media clock allows.
+    #[error("step of {ticks} ticks between live frames exceeds {max}")]
+    StepTooLarge {
+        /// The step in 90 kHz ticks.
+        ticks: u64,
+        /// Largest accepted step.
+        max: u64,
+    },
+    /// The live fragment sequence number would overflow within one epoch.
+    #[error("live fragment sequence number exhausted")]
+    SequenceExhausted,
     /// The underlying writer failed.
     #[error("write failed")]
     Io(#[from] std::io::Error),
