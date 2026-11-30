@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-29
 - Ticket: #275 (epic #17)
+- Amended by: #404 (login admission charge, store-step bounds, timed lock, rehash, blocking-thread bound; Appendix C, "Amendment #404" rounds 1 to 5)
 - Amends: ADR 0004 section 9 (API authentication, "no roles in v1", "no cookies", "no TLS in v1", the bind rules). ADR 0002 is not
   amended (it records camera protocols and says nothing about the API's own authentication); the back-reference is in ADR 0004 only.
 - Owns: cross-ADR rulings R1 (the `Origin` rule and its keys), R6 (`Secure` and HSTS) and the CSRF header of R2. ADR 0007, 0008 and
@@ -119,18 +120,22 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
      until their next login rehashes them. This is accepted (the throttle bounds probing, the window exists only after a
      parameter change) and stated here.
    - **Rehash on login:** a successful login whose stored parameters differ from the current constants rewrites the hash
-     (best effort; failure is logged and ignored).
+     (best effort: **a failure, a lock timeout or a busy store is logged and ignored, the login still succeeds** and the job continues
+   to the session insert, section 5.2; the next login retries).
    - **Concurrency:** verifications run on the blocking pool behind a **weighted** semaphore of **2 units of 64 MiB** (at most
      128 MiB at once). A verification takes `ceil(m / 64 MiB)` units: 1 for the current parameters, up to 2 for the largest
      stored legacy parameters the bounds allow, so the memory bound holds whatever the index contains. A request waits for
      its units at most **2 s**, and **at most 4 logins may wait beyond the 2 units**: a fifth waiter answers at once
      `503 unavailable` with `Retry-After: 5` and takes no hash. **The login admission of section 5.1** (8 login slots taken
-     before the body is read, a 2 s body deadline, one login request in flight per peer key) bounds the login flood **before** it reaches
+     before the body is read, a 2 s body deadline, one login request in flight per peer key, and a charge of one peer-scope failure
+     for every admitted login that never reaches a verification) bounds the login flood **before** it reaches
      this queue; the residual, **8 of the 64 in-flight request slots of ADR 0004 section 9, each for a bounded time**, is stated
      there. A wait that times out is also `503`. The throttle **reserves before** the permit, so a flood of failures is stopped by
      the throttle, not by this queue.
-   - **Rehash** (above) runs **inside the same blocking job while it still holds its units**, never as a separate later task, so
-     it cannot add concurrent hashes.
+   - **Rehash** (above) runs **inside the same blocking job**, never as a separate later task: its hash computation runs while the
+     job still holds its units, so it cannot add concurrent hashes. **The units are released as soon as the last hash of the job
+     is computed, before the first store step** (the timed lock wait, the busy timeout, the writes of section 5.2), so a wedged
+     index never pins hash units.
    - The password is held in a `SecretString` (secrecy 0.10.3, already in the workspace) and the Argon2 memory is zeroised (the
      `argon2` crate's `zeroize` feature); neither appears in `Debug` or trace output (SEC-6).
 5. **Equal-cost failures.** An unknown user, a name that does not parse, a disabled user, a wrong password and a password over
@@ -199,17 +204,17 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
 4. **Expiry** (both checked at every request and by the cache): **idle 12 h** (`auth.session_idle_secs` = 43200, range 600 to
    604800) and **absolute 7 days** (`auth.session_absolute_secs` = 604800, range 3600 to 2592000; idle must not exceed absolute,
    refused at config load). Whichever comes first ends the session, at the exact millisecond (`now >= limit` is expired).
-   `last_seen` is advanced by authenticated REST requests (not by the 30 s re-validations of long-lived responses, which are
-   read-only per ADR 0007 section 9 and ADR 0008 section 6) and **persisted at most once per 60 s per session**, off the request
+   `last_seen` is advanced in memory by authenticated REST requests (not by the 30 s re-validations of long-lived responses, which are
+   read-only per ADR 0007 section 9 and ADR 0008 section 6) and **persisted at most once per 60 s per session** by **one background flusher** (section 7), off the request
    path; a lost write only makes expiry earlier, never later. The UI's periodic REST calls keep a wall display alive; an open
    socket alone does not.
 5. **Fixation and rotation.** Login always mints a fresh id and CSRF token; a session cookie sent with the login request is
-   revoked **if it is the single valid cookie of that name**; with duplicates (section 3.3) none is revoked. `Public` routes
+   revoked **if it is the single valid cookie of that name**, **inside the login's own insert transaction** (5.2: the same transaction inserts the new session and deletes the presented one, never a separate store call); with duplicates (section 3.3) none is revoked. `Public` routes
    (health, login) **ignore credentials entirely**: an expired, revoked or malformed cookie on a login is never a `401` and never
    clears anything. **At most 8 sessions per user** (the oldest is deleted when a ninth is created) and 512 in total.
 6. **End of a session:** `DELETE /api/v1/session` (logout; deletes the row, answers `204` and the same cookie with `Max-Age=0`);
    `user passwd` / `user disable`; expiry; a user deleted. An expired or revoked session presented on a request gets `401` **and**
-   the clearing `Set-Cookie`. Expired rows are pruned by an explicit `prune_expired(now)` call on a 1 h timer and at login.
+   the clearing `Set-Cookie`. Expired rows are pruned by an explicit `prune_expired(now)`: **once an hour as a step of the flusher's closure** (section 7; no timer of its own) and inside the login's insert transaction (5.2).
 7. **Cache-Control and logging.** Every `/api/` response is `no-store` (ADR 0010). The request-side
    `SetSensitiveRequestHeadersLayer` already marks `Authorization`, `Cookie` and `Proxy-Authorization` (`lib.rs`, #118). #293
    adds `X-Wardenlens-Csrf` to that list and a **response-side** `SetSensitiveResponseHeadersLayer` for `Set-Cookie`, outside
@@ -270,7 +275,14 @@ bug (a plain listener on a LAN address) fail closed instead of issuing a cookie 
 ### 5. Login admission and throttle (pure policy in core, `now` is an input)
 
 **5.1 Admission (before the body is read).** The login route is `Public`, so the layer matches it first and ignores
-credentials (section 6.1). Before the request body is read it takes **two guards together**: one of **8 login slots** (a
+credentials (section 6.1). **Checked from the request head alone, before admission (a refusal here holds no slot, no per-key
+guard and charges nothing, because it costs the server no more than the head parse):** the `Origin` rule of 4.2
+(`403 origin_not_allowed`), `insecure_transport` (`403`), `Content-Type: application/json` (`415`) and `Content-Length`
+(required and a decimal number, otherwise `400 bad_request`; a declared length over **4096** is `413 payload_too_large`, so a
+body past 4 KiB cannot be trickled after admission; the body read still enforces 4096 bytes as a second line and a breach is
+`413`). **A snapshot that is too stale (not refreshed for 300 s, section 7 rule 4) is `503 unavailable` (`Retry-After: 5`) before
+admission as well, uncharged and holding no slot**: the login reads the user from the snapshot (5.2), so it has nothing
+trustworthy to read. Only a head that passes these takes admission. Before the request body is read it takes **two guards together**: one of **8 login slots** (a
 counter: at most 8 login requests are in flight at once) and **one in-flight-login-requests count for its peer key** (an
 atomic per-key counter, **at most 1** per key, the key of 5.3; loopback has its own single key). **This counter is not the
 throttle's "pending attempts"** of 5.2 (which counts reservations and exists only after the body is parsed); it is a separate
@@ -281,31 +293,97 @@ the 408 failure below bite: without it a key whose slow bodies have exhausted it
 keep holding a slot for 2 s per request, and it also covers a body that completes at about 1.9 s only to be refused. The body must
 arrive within **2 s of the request head**; a body that does not is `408`, the guards are freed and **one failure is recorded in the peer
 scope of 5.3 only** (no username is known). The slot and the per-key count cover the body read, the throttle, the hash queue, the
-hash, the rehash and the session insert; **once verification starts, the slot guard, the per-key guard and the hash permit
-all move into the blocking job** (5.2) and are released when it ends, whatever the client does. **Beyond any limit the answer is immediate and takes no hash: `429 too_many_attempts` (the admission peek of the peer scope),
+hash, the rehash and the session insert; **at the spawn of the blocking job the slot guard, the per-key guard, the hash permit
+and the reservation move into it** (5.2); **the hash permit is released after the job's last hash, before its store steps
+(2.4), and the other three when the job ends**, whatever the client does.
+
+**The unverified-login charge (the admission is a drop guard).** The slot, the per-key guard and a `charge` flag are one value,
+`LoginAdmission`, created at admission **armed** and holding the throttle's clock. **When it is dropped armed it records one
+failure in the peer scope of 5.3 only** (`record_peer_failure(now, peer_key)`; no username is involved; the loopback key is
+soft, so it records there too) **and only then releases the per-key guard and the slot**, so the next request from that key
+already sees the charge (a test, below). It is **disarmed in exactly three ways**: (a) **the job is spawned** (verification starts there): the guard moves into
+the blocking job (5.2), which owns the outcome from then on (a wrong password's `commit_failure` already counts in the peer
+scope, so there is never a double charge); (b) the login ends in a **server-side `503`** after admission (the hash queue is full,
+or the 2 s wait for hash units timed out: **both are uncharged**; a store error happens inside the job, already disarmed, and is
+released, never charged, 5.2); (c) **the admission peek's own `429`** (below). **Every other end is charged**, because it held a slot and never reached a verification:
+`408`; `400` (malformed body, unknown or missing key, not UTF-8) however late in the 2 s it is answered; a `413` from the
+read limit; **a `429` from `try_reserve` after the body (the pair scope, the username ceiling or any other scope)**; and **a
+client reset or close at any point before the job is spawned**, the wait for hash units included (the reservation is then
+released and the guard charges). The admission peek's own `429` is answered with the guard **disarmed** (the guards are released
+at once), so it charges nothing: that refusal costs the server no slot time. **The `408` failure of this section is the guard's
+charge, not a second record**: a `408` adds exactly one peer failure, and the #292 test asserts the count is exactly n after n
+attempts. **Drop order:** the `Reservation` has its own drop-release (it removes its pending count, 5.2) and is dropped
+**before** the admission, so the charge is recorded with the reservation already gone, and only then the per-key guard and the
+slot are freed (a dropped future therefore never leaves a pending count behind and never double counts). This is what makes "each key can
+hold a slot for 20 x its hold time per window" true for **every** way of occupying a slot without a password check.
+`Origin`, `Content-Type` and `Content-Length` are checked **before** admission (above) so that a cheap refusal never takes a
+slot at all. **Beyond any limit the answer is immediate and takes no hash: `429 too_many_attempts` (the admission peek of the peer scope),
 or `503 unavailable` with `Retry-After: 5` (no slot, the key already has a request in flight, a full hash queue of section
 2.4).** This is a different limit from the ADR 0004 section 9 `ConcurrencyLimit` of 64, whose permit is
 taken before authentication.
 
 **Residual, stated honestly.**
-- A login flood can hold **at most 8 of the 64 in-flight slots**, each for at most the body deadline (2 s) + the hash wait (2 s) +
-  a hash (0.2 s at the current parameters; about **1.4 s** for a stored legacy hash at the largest bounds of section 2.4) + the
-  rehash (0.2 s plus its 2 s store timeout) + the session insert's 2 s timeout, **about 9.6 s at the very worst**; an API request
-  is never starved by it.
-- **Slow bodies and aliases.** Each peer key can hold only one slot, so holding all 8 takes 8 distinct keys, and each 408 costs its
-  key one of its 20 failures per 15 minutes. A sustained denial (every slot busy for the whole window) therefore needs on the order
-  of 180 distinct IPv4 addresses or IPv6 /64s: **with the admission peek each key can hold a slot for at most 20 x 2 s = 40 s per
-  15-minute window** before it is answered `429` without a slot, so holding all 8 slots for 900 s needs 8 x 900 / 40 = 180 keys. **Any LAN host that can claim
+- A login flood can hold **at most 8 of the 64 in-flight slots**; an API request is never starved by it. **The hold time of one
+  slot, with the numbers** (every step has its own bound; the sum is the worst case):
+
+  | step | bound |
+  |---|---|
+  | body read | 2 s from the head |
+  | wait for hash units (queue of 2 running + 4 waiting) | ceiling 2 s; units are held only while hashing (released before any store step, 2.4), so at the current parameters a waiter waits at most 2 rounds of 0.2 s = 0.4 s |
+  | verification | 0.2 s at the current parameters; about 1.4 s for a stored legacy hash at the largest bounds of section 2.4 |
+  | new hash for the rehash (legacy hash only) | 0.2 s at the current parameters, computed while the job still holds its units |
+  | rehash step (legacy hash only) | timed lock wait 2 s + auth-path `busy_timeout` 0.5 s = **2.5 s** (5.2) |
+  | session insert step | timed lock wait 2 s + 0.5 s = **2.5 s** |
+
+  - **Worst case, legacy hash with a rehash: 2 + 2 + 1.4 + 0.2 + 2.5 + 2.5 = 10.6 s** (the store steps are charged their lock wait and the 0.5 s auth-path busy timeout of 5.2, not ADR 0005's 5 s).
+  - Current parameters (no rehash): 2 + 2 + 0.2 + 2.5 = 6.7 s. **The job itself** (verify, rehash, insert, from the spawn) is at
+    most 1.4 + 0.2 + 2.5 + 2.5 = **6.6 s**; the request future's 10 s deadline on it (5.2) is a backstop above that.
+- **Slow bodies, resets, malformed bodies and aliases.** Each peer key can hold only one slot, so holding all 8 takes 8 distinct
+  keys. **Every** admitted login that ends without a verification, not only a `408`, costs its key one of its 20 failures per
+  15 minutes (the unverified-login charge above), and a verified wrong password costs one as well. **With the admission peek, a
+  key can therefore start at most 20 slot-holding logins per window**, and then is answered `429` without a slot.
+  **Arithmetic, as a formula of the measured hash median h** (0.2 s here; #292 records its own median, 2.4, and **restates this
+  paragraph with the measured number**, since the Rust crate may be slower). An unverified login holds a slot at most **2 s** (a body
+  finished at 1.95 s then refused `400`, a reset at 1.95 s, a post-body `429`: all answered at once after the body); a verified wrong
+  password at most 2 s body + 2 rounds of h in the queue + its own hash h = **2 + 3h s**, the larger of the two (h = 0.2 s: 2.6 s). A key
+  therefore supplies at most 20 x (2 + 3h) s of slot time per 15-minute window. A sustained denial needs all 8 slots busy for 900 s =
+  7,200 slot-seconds, so it needs **keys = 7,200 / (20 x (2 + 3h)) = 360 / (2 + 3h)** distinct IPv4 addresses or IPv6 /64s, each used
+  at full tilt with no gaps: **h = 0.2 s gives 138.5 (about 135 to 140); h = 0.4 s gives 112.5; h = 0.6 s, the top of the accepted
+  band, gives 94.7.**
+  **The legacy floor, after a parameter raise only.** While stored hashes with the older, largest parameters remain (L = 1.4 s each,
+  both units, so one legacy verification at a time) an attacker can keep the hash queue saturated with **charged** legacy
+  verifications: a window holds 900 / L = 643 of them, which costs 643 / 20 = 32.2 keys (and 643 / 100 = 6.4, so 7 legacy usernames,
+  for the username ceiling; with L = 1.1 s it is 41 keys). A saturated queue answers every further login with a queue-full or
+  hash-wait-timeout `503`, which is **uncharged**, and those logins each hold a slot for up to 4 s (2 s body + 2 s wait) from keys
+  that never fill their 20, so about 3 more keys hold the other 3 slots (a saturated queue holds 5: one legacy job running, 4 waiting). **The floor in that scenario is about 35 to 48 keys** (900 / L / 20 = 32 to 45 charged-saturation keys for L = 1.4 s down to 1.0 s, plus the 3), **assuming h is about 0.2 s**, until
+  those users log in (the rehash) or `user passwd` replaces their hashes. **The two `503`s stay uncharged on purpose**: charging them
+  would let a server-side stall (a full queue, a slow host) charge honest users' peer keys. With current-parameter hashes saturating
+  the queue costs 900 / (h / 2) = 9,000 verifications = 90 / h = 450 keys at h = 0.2 s (150 at 0.6 s, still above the formula's 94.7), so the formula governs there.
+  **A holder of a valid account needs only 8 addresses:** a login with a **correct** password is never charged, and it holds its
+  slot for the body read (up to 2 s, the client controls it) + the hash (0.2 s) + the insert, so about 2.2 s or more per login,
+  repeated without limit (each success also creates a session, evicted at 8 per user, 3.5). That is a denial by an authenticated
+  account, not by an outsider, and **the recovery is `wardenlens user disable <name>`** on the host (it deletes that user's
+  sessions and the next snapshot refuses the account; there is no automatic bound). **Any LAN host that can claim
   many addresses (for example IPv4 aliases in its subnet, a /24 has 254) can still deny NEW browser logins to everybody**;
   existing sessions, bearer tokens and the host CLI are unaffected. This is stated as an accepted residual (Consequences, Owner
   action 6).
+- **Docker bridge.** **Whether peers behind a Docker bridge share one key depends on how their traffic reaches the container, and
+  this ADR does not assume a case; #329 must OBSERVE which one applies to the deployed compose, from an IPv4 and an IPv6 client, and
+  record it in `docs/deploy.md`.** Docker's default iptables DNAT for a published IPv4 port keeps the LAN peer's own address, so
+  peers then have their own keys. **Every LAN client arrives from the one bridge-gateway address** when the traffic is relayed
+  instead: through `docker-proxy` (host-originated and loopback traffic, an IPv6 client of a bridge without IPv6, a setup with
+  `iptables: false`), through rootless Docker's built-in port driver, or as a container's hairpin to a published port. That key is
+  **non-loopback**, so it is **hard-limited** (20 failures per 15 minutes, the admission peek) and **allows one login request in
+  flight**, for all those clients together: one LAN user's failed logins or one slow login refuses the others (`429` for up to 15
+  minutes, `503` for a few seconds). It is why section 8.8 offers only (a) TLS or (b) `network_mode: host`, where the real peer
+  address is seen; `api.trusted_proxies` must not list the bridge gateway (risk 9: only an authenticated proxy may replace the key).
 - **One request per key.** One login in flight per peer key can block benign concurrent logins that share a key (a family on one
   IPv6 /64 logging in at the same moment: the second gets `503`, retries in 5 s); see trade-off (a) of 5.3.
 - **Behind `tailscale serve` without `api.trusted_proxies`, every tailnet peer shares the one loopback key**, and the host's own
   browser shares it too (a loopback client), so one tailnet attacker running one login at a time can make **new** logins answer
   `503` for most of the time for everybody on that key, **the host browser included**. Existing sessions and bearer tokens are
   unaffected. **Recovery paths that do not depend on the browser login:** the CLI on the host (`wardenlens token create --role
-  admin` for a bearer token, `wardenlens user passwd <name>` which also clears that name's counters, 5.3) and sessions already
+  admin` for a bearer token, `wardenlens user passwd <name>` which also clears that name's counters but not the peer key, 5.3) and sessions already
   open. **ADR 0015 must configure `api.trusted_proxies` (risk 9) and is the named owner of that fix.**
 - A real user can therefore be refused (`503` or `429`) during an attack; the design bounds the damage, it does not make the login
   un-deniable.
@@ -315,35 +393,90 @@ failed: `try_reserve(now, name_key, peer_key) -> Reservation | Refused { retry_a
 scope **before** the hash permit is requested; then exactly one of `commit_failure(r, now)` (the pending attempt becomes a
 failure in the window), `commit_success(r)` (clears the **pair** and the **username-wide soft** counters of that name, **not** the hard ceiling count of
 5.3) or `release(r)` (**only**
-when verification never started: the queue was full, the 2 s wait timed out, the client went away while waiting; and, **after a correct password, when the server itself timed out** in the rehash or the insert, see below: a correct password is never counted as a failure). **Pending
+when verification never started: the queue was full, the 2 s wait timed out, the client went away while waiting; and, **after a correct password, when the server itself failed** in the session insert (lock timeout or `SQLITE_BUSY`, see below). **A server-side failure is never a counted failure.** (`release` removes the reservation's pending count only. The unverified-login charge of 5.1 is separate and is recorded by the admission guard: a client that goes away while waiting for units has its reservation released **and** is charged one peer-scope failure; a server-side `503` is neither charged nor counted.) **Pending
 attempts count toward every limit** exactly like failures.
 
 **Cancellation (the verification owns its outcome).** Once the hash units are granted, the `OwnedSemaphorePermit` **and** the
-`Reservation` (and the slot and per-key guards of 5.1) are **moved into the blocking job**. **The job's order is: verify; rehash
-if the stored parameters are old (section 2.4); insert the session conditionally (below); then `commit_success` if a row was
+`Reservation` (and the slot and per-key guards of 5.1) are **moved into the blocking job**. **The job's order is: verify; compute
+the new hash if the stored parameters are old (section 2.4); release the hash permit; rehash write; insert the session conditionally (below); then `commit_success` if a row was
 inserted and `commit_failure` for a wrong password or a conditional insert that inserted zero rows**, itself, whatever the client does (a dropped connection or a cancelled request future
-cannot release the units early, so no more than 2 hashes ever run at once, and cannot skip the record). If the client has gone,
+cannot release the units early (the job releases them itself after its last hash), so no more than 2 hashes ever run at once, and cannot skip the record). If the client has gone,
 the inserted session is an **orphan**: it never reaches a client, **counts toward the 8-per-user eviction** and is pruned at its
 expiry (accepted).
-The request future only awaits the job's result. A reservation that is neither committed nor released is released by a 30 s
+**Guard ownership (one owner at a time, no overlap).** *Before the spawn* the request future owns the `LoginAdmission`
+(armed: a drop charges, 5.1) and the `Reservation`, **which has its own drop-release** (the pending count is removed when it
+is dropped unresolved) and is dropped **before** the admission, so a reset during the wait for units releases the reservation first
+and the admission then charges exactly one peer failure. *At the spawn* the admission is disarmed and **all four guards (the slot,
+the per-key guard, the hash permit and the reservation) move into the job and are held only by it**; the permit is released after the
+job's last hash and before its store steps (2.4), the other three when the job ends, whatever the client or the request future
+does. *After the spawn* the request future owns **no guard**: it holds only the
+job's result channel and awaits it for at most **10 s from the spawn** (the job itself is bounded at 6.6 s, 5.1: **the backstop must exceed the job bound by at least 3 s** (6.6 + 3.4 = 10 s); #292 restates it from its
+measured h and L as job bound = L + h + 2 x 2.5 s, and the PR records it; it is a backstop for a starved blocking pool). When that deadline expires, or the client has gone, the future answers `503 unavailable`
+(`Retry-After: 5`) or is dropped, **and the slot is not freed by it**: the job keeps the slot until it ends. A job that completes after the deadline leaves an orphan session if it inserted one (accepted, above). Tests
+(#292): a request future dropped after the spawn leaves the slot held until the job ends (a ninth login gets `503` meanwhile); a
+job stalled on a test latch past 10 s of virtual time gets the `503` answer while its slot is still held; **a reset during the hash wait raises the peer count by exactly 1 and leaves nothing pending**; the hash permit is free again while the job waits on a held index lock.
+A reservation that is neither committed nor released is released by a 30 s
 expiry (a leaked task cannot hold a slot; the expiry **logs a warning**, because only a bug reaches it), and **a `commit_failure`
 that arrives after that expiry still records the failure**. Failures are counted in memory in a sliding window of **15 minutes**.
 
-**The session insert is conditional and runs inside the job.** After a correct password (and the rehash, if any) the job inserts
-the session **in one transaction conditioned on `users.password_hash` still being the hash the job itself leaves in place (the
-new hash if the rehash succeeded, otherwise the verified one) and the user not being disabled** (`INSERT ... SELECT ... WHERE
-EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND disabled = 0)`, together with the eviction of a ninth session of
-section 3.5). Zero rows inserted is the same `401`, and the attempt is counted with `commit_failure`. Without this a `user passwd`
-or `user disable` that commits between the verification and the insert would be followed by a session that outlives the change.
-The rehash is likewise `UPDATE ... WHERE password_hash = <the verified old value>`, so a concurrent `passwd` is never overwritten
-by the rehash. **Timeouts inside the job.** The job holds the shared `Mutex<Index>` while it writes, so its store steps use a **timed
-lock acquisition** (a `try_lock` loop with a 2 s deadline; the std mutex has no timed lock), never an unbounded wait, so a wedged
-index cannot pin the hash units past 2 s per step. **A rehash that times out answers `503 unavailable` (`Retry-After: 5`), and
-the reservation is released** (the password was correct: it is not a failure). **An insert that times out answers `503`, the
-reservation is released, and a row that is written late is an orphan** (accepted, as above). The request future additionally
-puts a deadline on its await of the job and frees the slot guard when that expires, while the job keeps its own guards until it
-ends. Test (#292): **after a parameter raise, a login whose hash is rehashed still gets its session** (the insert
-compares against the new hash), and a `passwd` through a second handle between verify and insert gives `401` and no row.
+**The session insert is conditional and runs inside the job.** The pair `(password_hash, password_changed_at_ms)` comes from the
+**snapshot** of section 7, read by the request future before it asks for units, **with no store call** (the units are sized from that
+snapshot hash before the spawn, 2.4). **Consequence, stated:** after `user passwd`, until the next refresh (normally under 2 s,
+section 7; at most 300 s, because a snapshot older than that refuses the login with `503` before admission, 5.1) a login with the **new** password verifies against the old hash and fails, and one
+with the **old** password verifies but the insert (which reads the database) inserts zero rows: both are `401` and counted. The
+refresh's clear (5.3) removes the name's counters, but not the peer scope's. After a correct password (and the rehash, if any) it inserts the
+session **in one transaction conditioned on `users.password_changed_at_ms` still being the value it read, and the user not being
+disabled** (`INSERT ... SELECT ... WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_changed_at_ms = ? AND disabled =
+0)`, together with the eviction of a ninth session of section 3.5, `prune_expired(now)` and the revoke of the presented session of 3.5: **all in the one insert transaction, and the eviction and the revoke are skipped when the insert affects zero rows**, never a separate store call of the job). **The condition is on `password_changed_at_ms`, not on
+`password_hash`**, because a rehash rewrites the hash and does not bump the timestamp (5.3): a second device's concurrent
+rehash after a parameter raise must not turn a correct password into `401` plus `commit_failure`. For the condition to mean
+"the password was not changed", **`user passwd` sets `password_changed_at_ms = max(now_ms, old + 1)`** (strictly greater, so
+a change in the same millisecond is still seen; #294) and `user disable` and `delete` change `disabled` or remove the row.
+Zero rows inserted is the same `401`, and the attempt is counted with `commit_failure`. Without this a `user passwd` or `user
+disable` that commits between the verification and the insert would be followed by a session that outlives the change.
+**Narrowed claim:** a correct password is counted as a failure **only** when a real change raced the login, that is
+`user passwd`, `user disable` or `user delete` committed between the verify and the insert (the typed password is then no
+longer valid for that account); a server-side timeout, `SQLITE_BUSY`, a lost rehash race or a rehash failure **never** is.
+**Rehash.** The rehash is `UPDATE ... SET password_hash = <new> WHERE id = ? AND password_hash = <the verified old value>`, so a
+concurrent `passwd` is never overwritten. **It is best effort and never changes the answer** (this settles section 2.4 against
+this section): zero rows updated (a second device already rehashed, or `passwd` ran), a lock timeout, `SQLITE_BUSY` or any
+store error are **logged and ignored**, and the job **continues to the insert** against whatever hash is in place; the next
+login retries the rehash.
+
+**The timed lock (a helper in `wardenlens-cli`'s `SharedIndex`, used by every authentication store call).** The job holds the
+shared `Mutex<Index>` while it writes, so each store step takes the lock with `lock_until` and never with a bare `lock()`:
+- **Loop.** `try_lock`; on success return the guard; on `Poisoned` return `into_inner()` (a poisoned lock is still usable, because
+  every index call is one statement or transaction: the same rule and the same code as `SharedIndex::lock`); on `WouldBlock`
+  compare the clock with the deadline, return `LockTimeout` if the deadline is **reached (`now >= deadline`)**, otherwise sleep and retry.
+- **Backoff:** 1 ms, doubling to a **cap of 10 ms** (1, 2, 4, 8, 10, 10, ... ms), and the last sleep is cut to the time left, so the
+  loop never overshoots the deadline by a sleep. (`std` has no timed lock.)
+- **Deadline:** **2 s**, computed **once** at entry as `monotonic_now + 2 s` from a **monotonic** clock (never the wall clock `now_ms`
+  of the throttle, which can jump), not extended per iteration.
+- **Injected clock and sleeper:** the helper takes a `MonotonicClock { now() }` and a `Sleeper { sleep(d) }` (production:
+  `Instant` and `thread::sleep`, running on the blocking pool), so the timeout branch is tested under TEST-5 without real waiting:
+  with the lock held by the test and a fake clock that advances by each requested sleep, the helper returns `LockTimeout` after
+  the exact sleep sequence above summing to 2 s, and the `503` branch follows.
+- **What 2 s bounds: only the wait for the lock.** It does not bound the statement that follows; that is the busy timeout below.
+- Tests (#292): the `LockTimeout` branch and the exact sleep sequence; a poisoned mutex is recovered through `into_inner` and the
+  step proceeds; a lock released at 1.9 s of fake time is taken; **a clock exactly at the deadline (`now == deadline`) is `LockTimeout`, one tick before it is another try**; the deadline is not extended by retries.
+
+**The store step bound: a short busy timeout on the auth write path.** Once the job holds the lock, a statement can still wait for
+the **SQLite writer lock** held by a CLI process (`user passwd`, `token create`), up to the connection's `busy_timeout` (ADR 0005
+section 5: 5000 ms). The auth write path therefore sets **`busy_timeout = 500 ms`** (a scoped setter on the index handle,
+applied after the lock is taken and **restored to 5000 ms by a drop guard before the lock is released**, so no other caller of the
+shared handle ever sees 500). **ADR 0005's 5000 ms stays the default; this is a back-reference line #291 records there, not a
+change to ADR 0005.** Each step is **one transaction opened `BEGIN IMMEDIATE`**, so it waits for the writer lock **once**:
+**one store step is at most 2 s (lock wait) + 0.5 s (busy timeout) = 2.5 s**, plus the disk time of the write itself, which is
+not bounded here (as for every writer). **How a store error resolves:** **any** store error (busy, I/O, constraint, schema; typed, naming its cause, ERR-6) in the
+**insert** step answers **`503 unavailable` (`Retry-After: 5`) and `release(r)`, never `commit_failure`** (nothing was written, the
+password was correct; zero rows inserted is **not** an error, it is the `401` above); in the rehash step it is logged and ignored (above). A lock timeout in the insert step resolves the same
+way. **A row that is written late (after the request future's 10 s answer) is an orphan** (accepted, as above).
+Tests (#292): **after a parameter raise, a login whose hash is rehashed still gets its session**; **two devices after a parameter
+raise**: both verify against the old hash, the first rehashes, the second's rehash updates zero rows and **both logins get a session,
+no `401`, no `commit_failure`**; a `passwd` through a second handle between verify and insert gives `401`, no row and one
+`commit_failure`; a rehash that fails (lock timeout, busy, a failing store seam) still ends in a `200` with a session, the old hash
+unchanged; an insert that hits `SQLITE_BUSY` (a second connection holding the writer lock) gives `503` and **no** counted
+failure, and the reservation is released; the busy timeout is 500 ms during the step and 5000 ms after it.
 
 **5.3 Scopes and keys.**
 
@@ -351,7 +484,7 @@ compares against the new hash), and a `passwd` through a second handle between v
 |---|---|---|---|
 | **(username, peer) pair** | **5** | hard | the lowercased submitted name truncated to 64 bytes (whether or not the user exists, so a `429` is not an existence oracle) and the **full canonical address** of the peer |
 | **username-wide** | **20 soft; 100 hard ceiling** | soft, then hard | the name alone |
-| **peer** | **20** | hard (soft for loopback) | IPv4: the full address; **IPv6: the /64, for every peer, local or remote, except peers inside the Tailscale IPv6 prefix, which are keyed on the full address**; loopback is one key and is soft. A 408 body timeout records one failure here (5.1) |
+| **peer** | **20** | hard (soft for loopback) | IPv4: the full address; **IPv6: the /64, for every peer, local or remote, except peers inside the Tailscale IPv6 prefix, which are keyed on the full address**; loopback is one key and is soft. Every admitted login that ends without a verification (a 408, a late 400, a reset, a post-body 429) records one failure here, peer scope only (5.1) |
 | **all logins** | **60** | soft | one global bucket |
 
 **Tailnet exception.** A peer whose canonical address is inside the Tailscale IPv6 prefix (named by reference to ADR 0015 and
@@ -398,9 +531,9 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
   the attacker is already on the LAN. (a') One login in flight per peer key can block benign concurrent logins from one household /64 (the second gets a `503` and
   retries in 5 s). (b) An attacker who can cause 100 failures per 15 minutes for a username **locks that
   username out**, the real user included; sessions, tokens and other usernames keep working, and the owner recovers with
-  `wardenlens user passwd <name>` on the host (which clears the counters, above) or a restart; the attacker can lock it again.
+  `wardenlens user passwd <name>` on the host (which clears **that name's** counters, above, **not a filled peer key**) or a restart; the attacker can lock it again.
   **A browser login on the host is not a recovery path** (it shares the loopback key and the rest of the throttle). (b') Any LAN
-  host with many addresses can deny new browser logins to everybody (5.1). (c) During an attack that overflows a soft
+  host with many addresses can deny new browser logins to everybody (5.1); **an account holder needs only 8 addresses** (correct logins are never charged; recovery `wardenlens user disable <name>`). (b'') **A peer key that fills its 20 failures gets no new browser login for any username for up to 15 minutes.** Because the unverified-login charge also counts a user's **own** refused retries (a `429` from the pair scope after the body is charged to the peer key, 5.1), a person who mistypes 5 times and retries 15 more times fills their own peer key: from then on **every username** is refused at admission from that key (`429`, the oldest failure ageing out gives the `Retry-After`), **everyone sharing the key included** (an IPv6 /64, a Docker bridge-gateway key). **The loopback key is soft and never peeked**, so behind `tailscale serve` a full loopback key refuses only requests whose pair is dirty (5.3), not every username. **`wardenlens user passwd <name>` clears the name's counters and does not clear a peer key**; recovery is **at most 15 minutes, or a service restart** (the throttle is in memory). The charge is kept because without it the post-body pair `429` would hold slots for free (scenario B of #404). A CLI peer-unlock would need a channel into the running process and is **not built**; it is a possible future ticket (open risks). (c) During an attack that overflows a soft
   scope, a real user who has already mistyped once in the window is refused on the retry until it ages out.
 - Memory is bounded: at most 4096 keys per map (pair, username, peer), each holding at most its limit of timestamps plus its
   pending count. When a map is full the entry evicted is chosen **among keys with nothing pending, the one whose newest failure
@@ -424,13 +557,13 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
     `live.local_networks` entry) shares its /64 bucket with another LAN host, and **address rotation inside one /64 is bounded at 20**;
     two IPv4 addresses have separate buckets; a leaked reservation's late `commit_failure` still records and logs; **a peer inside the Tailscale IPv6 prefix is keyed on its full address** (two tailnet peers
     never share a bucket) while two other addresses of one /64 do; **`commit_success` does not reduce the hard ceiling count**; a
-    408 records one failure in the peer scope only; a boundary test at the exact millisecond a failure ages out.
+    408 records one failure in the peer scope only; **`record_peer_failure(now, peer_key)` adds one failure to the peer scope and to no other (pair, username, global), for a loopback key too (soft)**, and is part of the proptest model; a boundary test at the exact millisecond a failure ages out.
   - (#292) **Wiring tests:** concurrent wrong-password logins for one name from many peers run at most 5 verifications per pair
     (counted through the seam) and the rest are `429`; **N logins whose clients disconnect after the hash has started** still give
     at most 5 counted verifications, **at most 2 hashing at once** and each a recorded failure; **a second concurrent attempt from
     the same peer key is an immediate `503`** with no hash; **9 simultaneous logins from 9 distinct peers** (8 slots) answer the ninth at once with `503`;
     **64 slow-body logins from distinct peers** (a head, then nothing) are freed by the 2 s body deadline, each records one
-    failure in its peer scope, and **an authenticated `GET` completes meanwhile**; **8 slow bodies from one IPv4 address: 7 get an
+    failure in its peer scope, and **an authenticated `GET` completes meanwhile**; **the unverified-login charge, one IPv4 address and 21 sequential attempts in each of three cases: (1) near-2 s `400` bodies** (the body `{"username":"x","password":"y","z":0}`, last byte at 1.95 s of virtual time, an unknown key, so `400`); **(2) post-body pair `429`s** (attempts 1 to 5 are wrong passwords for `x`, which fill the pair (x, address); attempts 6 to 20 are slow bodies for `x`, each answered `429` by `try_reserve` after the body); **(3) mid-body resets** (a head, part of the body, then an RST at 1.95 s). **In each case the peer count rises by exactly one per attempt (20 after 20; this kills a double charge and a missing charge), the 21st attempt is `429` at admission before its body is read with no slot held, and another address is still admitted.** Further cases: a server-side `503` (queue full, hash-unit wait timed out) charges nothing; a correct password charges nothing; `403 origin_not_allowed`, `415`, `insecure_transport` and a `Content-Length` over 4096 (`413`) or missing (`400`) are refused **before admission**, hold no slot and charge nothing; the charge is recorded **before** the per-key guard is released (the next request from that key sees it); the admission peek's own `429` charges nothing; **8 slow bodies from one IPv4 address: 7 get an
     immediate `503` and a different address is still admitted**; **after 20 slow-body `408`s from one IPv4 address in the window,
     the 21st request from it is refused with `429` before its body is read (no slot held), and another address is still admitted**
     (and a body that would complete at about 1.9 s is refused the same way once the key is at its limit); the per-key in-flight counter is released with the slot and is
@@ -448,8 +581,9 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
 **6.1 Order of checks** for every request (a refusal never holds a permit and never reaches the handler):
 
 0. **Public routes are matched first**: if the (method, path) is a `Public` row (health, login) the request skips authentication and
-   ignores every credential header (section 3.5); the login route then takes its admission (section 5.1) **before reading the body**: the 8 slots, the per-key in-flight guard, then the
-**peek of the non-loopback hard peer bucket (`429 too_many_attempts` when it is at its limit)**;
+   ignores every credential header (section 3.5); the login route then runs the **pre-admission head checks** of section 5.1
+   (`Origin`, `insecure_transport`, `Content-Type`, `Content-Length`, and a too-stale snapshot's `503`; each refusal holds no slot and charges nothing) and takes its admission (section 5.1) **before reading the body**: the 8 slots, the per-key in-flight guard, then the
+**peek of the non-loopback hard peer bucket (`429 too_many_attempts` when it is at its limit)**; from then on an admitted login that ends without reaching password verification is **charged one peer-scope failure** by the admission's drop guard (5.1);
 1. header shape: `Authorization` at most 128 bytes, `Cookie` fields at most 4096 bytes in total (section 3.3);
 2. **authenticate** from the in-memory snapshot (section 7): a bearer token (ADR 0004 verification, with the dummy-digest path) or
    the session cookie; `401 unauthorized` on none, bad, expired, revoked or disabled;
@@ -502,7 +636,7 @@ lookup, the `Origin` check, the CSRF compare or the cookie-or-bearer exclusivity
 
 | status | code | when | extra |
 |---|---|---|---|
-| 400 | `bad_request` | malformed body, wrong `Content-Type` shape | |
+| 400 | `bad_request` | malformed body, wrong `Content-Type` shape, a login `Content-Length` missing or not a number (before admission) | |
 | 401 | `unauthorized` | no, bad, expired, revoked or disabled credential; every login failure | `WWW-Authenticate: Bearer`; an invalid session also clears the cookie |
 | 403 | `forbidden` | role too low; matched route without a table row; session-only route with a token | |
 | 404 | `not_found` | unknown path under `/api/`, after authentication | |
@@ -510,11 +644,11 @@ lookup, the `Origin` check, the CSRF compare or the cookie-or-bearer exclusivity
 | 403 | `origin_not_allowed` | `Origin` not in the set, `null`, malformed, duplicated, or required and absent | |
 | 403 | `csrf_failed` | CSRF header missing or wrong; `Sec-Fetch-Site` `same-site` or `cross-site` | |
 | 403 | `insecure_transport` | login on a plain connection from a non-loopback peer | |
-| 413 | `payload_too_large` | login body over 4 KiB | |
+| 413 | `payload_too_large` | login body over 4 KiB (a declared `Content-Length` over 4096 is refused before admission; the read limit is the second line) | |
 | 415 | `unsupported_media_type` | login without `Content-Type: application/json` | |
-| 429 | `too_many_attempts` | throttle (section 5); **also the admission peek of 5.1** (the peer key is at its hard limit, answered before the body is read) | `Retry-After` |
+| 429 | `too_many_attempts` | throttle (section 5); **also the admission peek of 5.1** (the peer key is at its hard limit, answered before the body is read); a `try_reserve` refusal after the body (charged by the admission guard, 5.1) | `Retry-After` |
 | 408 | `request_timeout` | login body not complete within 2 s of the head | |
-| 503 | `unavailable` | a store call or the auth step exceeded its timeout; the snapshot is older than 300 s; **a login refused by admission**: no login slot (8), a login request is already in flight for the peer key, the hash queue (2 running + 4 waiting) is full, or no hash units within 2 s | `Retry-After: 5` |
+| 503 | `unavailable` | a store call or the auth step exceeded its timeout (a write: lock wait 2 s plus 0.5 s busy timeout; a lookup or an upgrade: 2 s, section 7) or hit `SQLITE_BUSY` (section 5.2: released, never counted); the snapshot is older than 300 s (**a login gets it before admission, uncharged**); **a login refused by admission**: no login slot (8), a login request is already in flight for the peer key, the hash queue (2 running + 4 waiting) is full, or no hash units within 2 s | `Retry-After: 5` |
 
 **6.4 Session bootstrap.** `POST /api/v1/session` (login, `200` plus the cookie) and `GET /api/v1/session` return the same body:
 
@@ -544,7 +678,7 @@ index stalls authentication, new connections and the 30 s re-validations. The CL
 runs in **another process** and writes the same file, so an in-process notification cannot carry a revocation to the server.
 
 **Design.** An immutable `AuthSnapshot` (all tokens, all users, all live sessions; at most 10,000 + 64 + 512 small rows) held
-behind `RwLock<Arc<AuthSnapshot>>` (the lock is held only to clone the `Arc`). **A request never touches the index**: the verdict
+behind `RwLock<Arc<AuthSnapshot>>` (the lock is held only to clone the `Arc`). **The authentication verdict never touches the index** (the logout delete and the preferences `PUT` are writes under the permits of section 7 rule 1, not part of the verdict): the verdict
 is a pure function of the snapshot, the request and `now` (core; the lookup logic, the expiry rule and the principal key are
 pure). Unknown ids in a fresh snapshot are `401` without a store call.
 
@@ -561,7 +695,7 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
   1. A change made by the **CLI** (`token revoke`, `user disable`, `user passwd`, `user role`, `token create`, `user add`) becomes
      visible within the poll interval plus one reload, **normally under 2 s**. A newly created token or user can therefore
      answer `401` for up to that long (documented in `docs/deploy.md`).
-  2. A change made **by the API itself** (login adds a session, logout removes one) is written to the index with a **2 s timeout**
+  2. A change made **by the API itself** (login adds a session, logout removes one) is written to the index with a **2.5 s timeout** (2 s timed lock wait + the 0.5 s busy timeout of 5.2)
      and then applied to the snapshot at once (write-through), so the acting client sees it immediately; a timeout answers `503`.
      **Write-through race:** a refresh whose read transaction began before the write committed must not erase it. The write
      returns the `auth_generation` value `g` it produced (read in the same transaction); the snapshot keeps each write-through
@@ -570,12 +704,12 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
      that read before a login's write must still contain that login's session. The `last_seen` advance of a session is kept in the
      same overlay as a **max-merge** (`max(loaded, overlay)`), applied **only to sessions present in the newly loaded snapshot** (a
      session the load removed stays removed; a refresh that read before the in-memory advance must not move it back), so idle expiry is never shortened by a
-     reload; the persisted copy lags by at most the 60 s write interval plus one 30 s forced reload, so **after a restart a session
-     may expire up to about 90 s early**, never late.
+     reload; the persisted copy lags by at most the 60 s flusher interval plus one flush duration (chunks of 2.5 s write steps, section 7 rule 2) plus one 30 s forced reload, so **after a restart a session
+     may expire up to about 90 s early plus one flush duration**, never late.
   3. Expiry is evaluated at request time from the stored millisecond timestamps, never from a timer.
   4. **Staleness.** A snapshot not refreshed for **60 s** is *stale*: requests are still answered from it (a store outage must not
      log everybody out), the age is exported in the health error list of ADR 0007's pattern and logged; at **300 s** it is *too
-     stale* and every authenticated request answers `503 unavailable` (never `401`, so the UI shows "server busy", not a login
+     stale* and every authenticated request answers `503 unavailable`, **and so does every login, before admission (uncharged, 5.1)**, (never `401`, so the UI shows "server busy", not a login
      prompt). A stale snapshot never resurrects an entry a later load removed. **Stated bounds:** if the refresher stalls (the
      store is wedged, or the fallback below blocks on the shared lock), a **revocation takes effect for new requests within 300 s**
      (until the snapshot is too stale and everything answers `503`), and **for an open socket within up to 390 s**: the snapshot
@@ -589,13 +723,76 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
   5. The ADR 0007 section 9 / ADR 0008 section 6 **30 s re-validation** reads the snapshot: *definite negative* (token revoked,
      session ended or expired, user disabled) closes with 4401; a too-stale snapshot or a failed read is an *error*, not a
      negative, and counts toward the 3 failed periods (1011).
-- **Timeouts.** Every await on the store in an authentication path (login insert, logout delete, `last_seen` write, rehash) has a
-  **2 s timeout** and answers `503 unavailable` with `Retry-After: 5`. The whole authentication step of a **WebSocket upgrade**
-  has a **2 s deadline** as well, so a wedged cache or lock answers `503` before the upgrade, never a hung connection, and holds
-  no permit (the order of ADR 0007 section 9).
+- **Timeouts (two figures, not one).** **A write step on the authentication path** (the login's rehash and insert, the logout
+  delete, the preferences `PUT`, the flusher's batch) has a **2.5 s** budget made of the **2 s timed lock wait** (the helper of 5.2, injected clock) and the
+  **0.5 s `busy_timeout` of the auth write path** (ADR 0005 section 5's 5000 ms stays the default for every other caller; #291 records
+  the back-reference line there). **A credential lookup and the authentication step of a WebSocket upgrade have the 2 s deadline** that
+  ADR 0007 section 9 cites ("Timeouts"): they read the snapshot and need no store step. A timeout answers `503 unavailable` with
+  `Retry-After: 5` (a `SQLITE_BUSY` is the same `503`, never a counted failure). The rehash is best effort and answers nothing (5.2).
+  A wedged cache or lock answers `503` before an upgrade, never a hung connection, and holds no permit (the order of ADR 0007
+  section 9).
+- **Blocking-thread bound (the "form B" of #397: a request future that times out or is dropped abandons a `spawn_blocking`
+  closure, which runs on to its own deadline).** A dropped request frees its ConcurrencyLimit slot at once but not its closure, so the
+  bound cannot be "64 + 1". It is made by permits, **rules 1 to 3 for the authentication path and rule 4 for every other route**:
+  1. **Every store closure the authenticated request path starts outside the login jobs takes one of ADR 0007 section 9's 16 lookup
+     permits.** The writers, all named: **the logout delete** and **the preferences `PUT`**, which **rule 1 owns** (each with the write deadline **D = 2.5 s from
+     the request start**, where *start* is the moment the request reaches the handler). `GET /api/v1/me/preferences` reads
+     `users.preferences` from the **index** (the snapshot does not carry it), so it is a rule 4 route owned by #410. The permit is taken as `timeout(D, acquire_owned())` **inside the request's own deadline**, **moved into the
+     closure and released when the closure returns**, never when the future times out or is dropped. **The closure's timed-lock
+     deadline is `start + D - 0.5 s` (that is, start + 2 s), plus the 0.5 s busy timeout**, so a permit wait that has used the
+     time leaves the closure a lock wait already past (`LockTimeout`, `503` at once) and it never outlives D except for the disk
+     time of the write. These writes and the form-A lookups share the same 16. **Not request writes, and therefore not here:** the
+     login-time revoke of a presented session (folded into the login's insert transaction, 3.5, 5.2), rehash and insert (the login
+     jobs), `prune_expired` (a step of the flusher), `last_seen` and the bearer token's `last_used_at_ms` (the flusher, rule 2).
+  2. **ONE background flusher task persists `last_seen` and `last_used_at_ms`; no request spawns a closure for either, and no request
+     ever calls `touch_last_used`** (ADR 0004 section 9's "at most once per minute per token" is now met in memory, and the write is
+     the flusher's; ADR 0004 carries a back-reference line). A request marks its session or token **dirty in memory, and only after authentication succeeded** (a wrong secret never keeps a
+     token's `last_used_at_ms` current); a bearer token is marked at most once per minute by an **in-memory per-token gate**, which
+     needs no store call; the gate map is bounded by the token cap and **pruned with the snapshot**. The flusher runs every **60 s**,
+     **keeps at most one closure in flight** (chunks of 500 rows inside it, **not measured: #293 measures and restates the size** (ADR 0007 uses 250 and 256), each taking the timed lock afresh, each a 2.5 s write
+     step), and also runs `prune_expired(now)` once an hour in that same closure. Its statements are, for sessions (the column is `NOT NULL`, so a scalar `max` is safe) **`UPDATE sessions SET last_seen_ms =
+     max(last_seen_ms, ?2) WHERE digest = ?1`**, and for tokens, whose `last_used_at_ms` is **nullable** (ADR 0005) and where a scalar
+     `max(NULL, x)` is `NULL` and would never write a never-used token, the **NULL-safe form keyed by the token `id`**:
+     **`UPDATE api_tokens SET last_used_at_ms = CASE WHEN last_used_at_ms IS NULL OR last_used_at_ms < ?2 THEN ?2 ELSE last_used_at_ms
+     END WHERE id = ?1`**; **never an upsert**, so a session deleted meanwhile (logout, `user passwd`, `user disable`, `user delete`)
+     is not resurrected (the update matches zero rows). A **revoked token stays a row** (revoke is `UPDATE ... revoked = 1`, rows are
+     never deleted) and the flusher writes only `last_used_at_ms`, never `revoked`. **An id leaves the dirty set when its session or token
+     leaves the snapshot.** A failed or timed-out flush leaves the ids dirty for the next run. **The dirty set is bounded at 512
+     sessions + 10,000 tokens** (the caps of the snapshot, below).
+  3. **The bound on the request-path index closures and the authentication closures: 16 (the permits: auth writes, and form-A lookups) + 8 (login jobs) + 1
+     (the snapshot refresher: it awaits its reload with no timeout and has at most one closure in flight) + 1 (the flusher, which
+     carries `prune_expired`) = 26 blocking threads** in form B. The 8 login jobs are all there can ever be, **including jobs past
+     their 10 s backstop**, because a job holds its login slot until it ends and there are only 8 slots (5.2). **Which bound applies
+     to which form:** in **form A** (the credential lookup is a blocking `TokenStore` call, today) ADR 0007 section 9's bound applies
+     to the lookups and the writes together: 16 plus the long-lived responses open since the stall began, **at most 16 + 128 = 144**,
+     with the 8 login jobs and the flusher on top; in **form B** (the snapshot, this section) lookups are snapshot reads with no
+     closure and the 16 permits cover the request-path writes only, so the figure is 26. **Not counted in the 26:** the other blocking users of the process (downloads, recorders, the storage tick and ADR 0007's event writer), which have their own bounds in their ADRs.
+  4. **Every index closure a request starts on any other route takes the same 16 permits plus the timed lock and answers `503` at its
+     deadline** (a read route's deadline is the 2 s of the lookups): the routes that call the index through a bare `lock()` today
+     (the segment listing of `wiring/index.rs`, `GET /api/v1/me/preferences`, and any ADR 0007 / 0008 / 0012 route that reads the
+     index) are brought under the same two rules. **Only with rule 4 is 26 the bound for the request-path index closures whatever
+     the route.** **Today's routes do not do this; it is owned by #410 (filed, p1, blocked by #404).** **Until #410 lands no wedge
+     is needed for the damage:** any holder of one credential (a viewer session or a bearer token) can loop request-then-close on an
+     index route; every request leaves a closure queued on the `Mutex<Index>`, and closures arrive faster than the lock serves them
+     (a prototype passed 512 at 200 requests per second with a 20 ms lock hold). **A single credential holder can therefore take down the
+     whole service, the authentication path included, with two consequences:** (1) the full blocking pool starves the authentication
+     path's own 26 closures (the pool queue is first in, first out), so the refresher stops, the snapshot ages, and within 300 s every
+     authenticated request answers `503`; (2) login jobs stall in the pool queue while holding their hash units (and their slots), so
+     logins answer `503` too (open risk 11).
+  5. **Instrumented count, not the thread count:** a counter incremented when an auth-write closure starts and decremented when it
+     returns (the idiom of ADR 0007 W1, whose counter includes these closures and the route closures of rule 4).
 - **Tests (#293, #291):** a revocation through a second handle is `401` within 2 s of virtual time; with the index lock held by
-  the test, requests are still answered from the snapshot; a snapshot made too stale answers `503`; a store call over its timeout
-  answers `503`; a removed entry stays removed after a stale snapshot is swapped back in.
+  the test, requests are still answered from the snapshot; a snapshot made too stale answers `503`, **a login included, before
+  admission (no slot, no charge)**; a store call over its timeout answers `503`; a removed entry stays removed after a stale snapshot
+  is swapped back in. **Cancelled-request test (#293):** with the index lock held by the test and a fake clock, **N = 300 connections each send a logout
+  or a preferences `PUT` and are closed at once** (the request futures are dropped, so their 64-slot permits are free again); assert
+  the **instrumented count of outstanding auth-write closures is at most 16 throughout and 0 after the lock is released and the clock
+  passes the deadlines**, that **`GET`s answered from the snapshot during the wedge return `200`** (`GET /api/v1/session` with a
+  cookie, and `GET /api/v1/openapi.json` with a bearer token, which touches `last_used_at_ms` **in memory only**: the counter stays at
+  0 for them), and that **the flusher has at most 1 closure outstanding** (the dirty sessions and tokens are kept and flushed after the
+  release). A second case cancels right after the spawn at a rate above 64 per 2.5 s. **Flusher test:** a session logged out, then a
+  flush: the row stays absent (the `max()` update, no upsert), and the id has left the dirty set; **a revoked token stays in the snapshot, is flushed, and stays revoked (`revoked = 1` unchanged); a token whose `last_used_at_ms` is NULL is used once, flushed, and the column is then non-NULL (the `CASE` form), and a second use inside the minute is gated in memory; a request with a wrong secret marks nothing dirty.** **Rule 4
+  (with #410):** the same loop against a route that reads the index (the segment listing) keeps the count at most 16.
 
 ### 8. TLS
 
@@ -708,7 +905,9 @@ https origin.
   loopback only" container serve plain HTTP: the process cannot verify the publish, and the owner ruled out plain HTTP off
   localhost. The migration is either (a) mount the certificate and key as compose secrets and set `api.tls_cert_file`,
   `api.tls_key_file` and `api.allowed_origins` (the LAN path), or (b) `network_mode: host` with `api.listen = "127.0.0.1:<port>"` behind
-  `tailscale serve` (the remote path). **The live deployment of #70 must be migrated by the owner before any build with this rule
+  `tailscale serve` (the remote path). **Peers that reach a bridge-network container through `docker-proxy` all share one
+  bridge-gateway peer key**, which is non-loopback and therefore hard-limited with one login request in flight for the whole LAN
+  (section 5.1, Docker bridge; whether LAN peers keep their own addresses depends on Docker's NAT mode, stated there); that is a reason to prefer (b), where the real peer address is seen. **The live deployment of #70 must be migrated by the owner before any build with this rule
   is deployed to it** (Owner actions); #287/#295 must not be deployed there meanwhile.
 - **The container health probe** (`wardenlens health`, ADR 0004 section 9) reads the config and, when the listener has TLS,
   speaks TLS to its own loopback address (the literal IP, so rustls sends **no SNI**; the server has one certificate and
@@ -780,21 +979,26 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
     ceiling of 100 failures per username per 15 minutes**. Accepted trade-offs with the numbers: (a) online guessing is bounded at
     about **9,600 guesses per day per username**; (b) an attacker who reaches 100 failures per 15 minutes **locks that username**,
     the real user included (sessions, tokens and other usernames keep working; the owner recovers with `wardenlens user passwd <name>`
-    or a restart, and the attacker can lock it again; a host browser login is not a recovery path); (c) a compromised
+    or a restart, and the attacker can lock it again; a host browser login is not a recovery path); (b2) **a peer key that fills its 20
+    failures, its own mistyped passwords and refused retries included, gets no new browser login for any username for up to 15 minutes**,
+    everyone sharing that key too (an IPv6 /64, a Docker bridge-gateway key; not the soft loopback key, which is never peeked); `user passwd` does not clear it,
+    recovery is at most 15 minutes or a restart (section 5.3 (b'')); (c) a compromised
     device inside the household's own /64 can lock IPv6 logins from that /64 for 15 minutes at a time (renewable; IPv4, loopback,
     sessions and tokens still work, and that attacker is already on the LAN); (d) a flood of fresh names or addresses is limited by
     the login admission and the hash permits (`503`), not refused as such, and a real user may get a `503` or `429` during an attack;
     (e) **any LAN host that can claim many addresses (IPv4 aliases in its subnet) can still deny new browser logins to everybody**,
-    one slow body per address (about 180 addresses sustain it, because the admission peek caps each key at 40 s of slot time per
-    window; section 5.1); existing sessions, bearer tokens and the host CLI
+    one slot-holding login per address (360 / (2 + 3h) addresses sustain it, about 135 to 140 at h = 0.2 s; **a holder of a valid account needs only 8**, because a correct
+    login is never charged, and is stopped by `wardenlens user disable <name>`; every admitted login that ends without a verification costs
+    its key one of 20 failures, so a key supplies at most 20 x (2 + 3h) s of slot time per window and 360 / (2 + 3h) keys are needed: 138.5 at
+    h = 0.2 s, 94.7 at 0.6 s; after a parameter raise about 35 to 48 keys with legacy hashes; section 5.1); existing sessions, bearer tokens and the host CLI
     (`wardenlens token create --role admin`, `user passwd`) are unaffected; (f) one login in flight per key can block benign
     concurrent household logins on one IPv6 /64; (g) a peer inside the Tailscale IPv6 prefix is keyed on its **full address** (section
     5.3), so a node inside the tailnet that could obtain many tailnet addresses (ADR 0015 verifies it cannot) would get many buckets.
     Behind a proxy whose peer key collapses (ADR 0015 not yet configured) see risk 5.
   - A revocation can take up to 300 s (new requests) or 390 s (an open socket) when the refresher is stalled (section 7); otherwise about 2 s.
   - A login flood can occupy at most **8 of the 64** in-flight request slots (login admission, section 5.1), each for at most the
-    body deadline (2 s) + the hash wait (2 s) + the hash + the rehash and insert timeouts, **about 9.6 s at the very worst (section
-    5.1)**, and is otherwise answered `503`.
+    body deadline (2 s) + the hash wait (2 s) + the hash + the rehash and insert steps (2.5 s each: 2 s lock wait + 0.5 s busy
+    timeout), **about 10.6 s at the very worst (section 5.1)**, and is otherwise answered `503`.
   - HTTP/2 on the TLS listener enlarges the accept loop's attack surface (R3, R9 and #344 cover the bounds).
   - Tokens still never expire (ADR 0004); a session does.
 - To do: the tasks of the table below; ADR 0004's back-reference; `docs/deploy.md` recipe and migration steps.
@@ -817,9 +1021,12 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    because it shares the loopback key; existing sessions and bearer tokens are unaffected, and the recovery paths are the CLI,
    `wardenlens token create --role admin` and `wardenlens user passwd <name>`). Both stay until ADR 0015 configures `api.trusted_proxies`. The other accepted
    trade-offs are in Consequences: the hard ceiling of 100 failures per username (about 9,600 guesses per day per username, and a
-   username lock for an attacker who can cause them, recoverable with `user passwd`) and the /64 lock for IPv6 logins from a compromised
-   device in the household's own /64. **Aliases:** any LAN host that can claim about 180 addresses can sustain a denial of new
-   browser logins for everybody with slow bodies (section 5.1); a 408 costs its key one failure but there is no per-host bound.
+   username lock for an attacker who can cause them, recoverable with `user passwd`), **and the peer-key fill: a key whose 20 failures
+   are used up (a user's own typos and refused retries included) refuses every username from it for up to 15 minutes; `user passwd`
+   does not clear it; recovery is at most 15 minutes or a restart. Possible future ticket: a CLI peer-unlock (it needs a channel into
+   the running process, so it is not built here)** and the /64 lock for IPv6 logins from a compromised
+   device in the household's own /64. **Aliases:** any LAN host that can claim **360 / (2 + 3h) addresses (h the measured hash median: about 135 to 140 at 0.2 s, about 95 at 0.6 s; about 35 to 48 with legacy hashes after a parameter raise, section 5.1)** (a valid-account holder, 8) can sustain a denial of new
+   browser logins for everybody with slow, malformed or reset logins (section 5.1); each such login costs its key one failure, but there is no per-host bound. **Docker bridge:** peers behind `docker-proxy` share one hard-limited gateway key (sections 5.1 and 8.8).
 6. **No common-password list**; length 12 and Argon2id are the only defence against a weak password. A follow-up may embed a
    small denylist.
 7. **Role and session facts live in the snapshot**, so a role change by the CLI applies within the poll bound, not instantly; a
@@ -844,6 +1051,14 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    tailnet interface**, including against a forged on-link route or a route advertised by another node: the key is by address
    alone, so a prefix address reachable by another path would let a LAN host pick its own buckets.
 10. **WebRTC** (spike #341) signals over this listener and so inherits sections 4 and 6; it adds no rule here.
+11. **Request-path index closures outside the authentication path are not yet bounded** (section 7 rule 4). **No index wedge is
+    needed**: any holder of one credential (a viewer session or a bearer token) can loop request-then-close on a route that calls the
+    index through a bare `lock()` inside `spawn_blocking` (the segment listing, `GET /api/v1/me/preferences`), and closures queue
+    faster than the lock serves them (a prototype passed 512 at 200 requests per second with a 20 ms hold). **Until #410 lands one
+    credential holder can take down the whole service, the authentication path included:** (1) the full blocking pool starves the
+    authentication path's closures, so the refresher stops and within 300 s everything answers `503`; (2) login jobs stall in the pool
+    queue holding their hash units and slots, so logins answer `503`. Owned by **#410** (p1, blocked by #404); the 26-thread bound of
+    section 7 covers the request-path index and authentication closures only once rule 4 is implemented.
 
 ## Owner actions
 
@@ -882,9 +1097,9 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
 6. **Confirm the throttle trade-offs of section 5.3** (hard ceiling of 100 failures per username per 15 minutes, about 9,600
    guesses a day per username, and the username lock it permits; the /64 peer bucket for every IPv6 peer; the denial of new
    logins behind a collapsed proxy key until ADR 0015 configures `api.trusted_proxies`; **any LAN host with many addresses can deny
-   new browser logins to everybody** (about 180 addresses sustain it), **tailnet IPv6 peers are keyed on their full address (so the
+   new browser logins to everybody** (**360 / (2 + 3h) addresses sustain it: about 135 to 140 at h = 0.2 s, about 95 at 0.6 s, and about 35 to 48 with legacy hashes after a parameter raise**, section 5.1; **an account holder needs only 8, recovery `user disable <name>`**), **a peer key that fills its 20 failures with its own typos and refused retries (a post-body pair `429` or a username-ceiling `429` after the body is charged to it, 5.1) refuses every username from that key, everyone sharing it included, for up to 15 minutes, and `user passwd` does not clear it (recovery: at most 15 minutes or a restart; please confirm this explicitly)**, **tailnet IPv6 peers are keyed on their full address (so the
    tailnet's address assignment, which ADR 0015 verifies, bounds the buckets a node can obtain)**, and the host's own browser login is not a recovery path:
-   recovery is the CLI (`token create --role admin`, `user passwd <name>`) and sessions already open).
+   recovery is the CLI (`token create --role admin`, `user passwd <name>`, which clears that name's counters but not a filled peer key) and sessions already open).
 7. **HSTS is per host name and covers every port of it** (a LAN host name pinned by `https://nvr.example:<port>` is pinned for
    every other service on that name); `docs/deploy.md` says so next to the recipe.
 
@@ -896,14 +1111,15 @@ and must be corrected there.**
 | ticket | what this ADR fixes for it |
 |---|---|
 | #287 core config keys | section 8.2: `api.tls_cert_file`, `api.tls_key_file`, `api.allowed_origins`, `api.hsts_max_age_secs`, `auth.session_idle_secs`, `auth.session_absolute_secs` (plus ADR 0010's `ui.assets_dir`, `service.environment`); the non-loopback-needs-TLS refusal, the wildcard-needs-origins refusal, idle <= absolute; the `secure_origin` truth table of section 8.7 as a literal table test; origin-entry grammar |
-| #290 core domain | `Role`, `Username` (section 2.2), `Principal` and its key, session expiry at the exact ms, the **throttle policy** (section 5, **including the tailnet full-address key, the admission peek of the hard peer bucket, the clear on `password_changed_at_ms`/`disabled`/`role` only (timestamps removed, pending kept) in the proptest model**; section 5: reserve/commit API, hard (username, peer) pair 5, soft username-wide 20, loopback-peer-soft 20, soft global 60 per 15 min, soft refusal = over the limit AND the pair dirty, username-wide soft 20 + hard ceiling 100, pair on the full canonical address, peer bucket on the /64 for every IPv6 peer (not the ADR 0008 class), eviction rule, `Retry-After` as the minimum of two clocks, in-flight proptest with invariants (a) and (b) and every named case of section 5.3), the PHC newtype with redacting `Debug`, the **pure snapshot verdict** (section 7), the `Origin` normaliser and comparison (section 4.2, table tests), `secure_origin` |
-| #291 index | section 2.7 DDL and migration (existing tokens to `viewer`), `auth_keys` and the `auth_generation` row with its triggers (not `data_version`), `PRAGMA foreign_keys = ON` on every connection and the user-delete cascade test, the second read-only handle (risk 2), `prune_expired(now)`, the `EXPLAIN QUERY PLAN` and schema assertions |
-| #292 api codec and routes | Argon2id parameters and bounds (2.4), dummy verification (also for an out-of-bounds stored hash), 2-unit weighted semaphore, throttle reserve/commit wiring with the permit and the reservation moved into the blocking job, the 20-concurrent, cancelled-after-start and queue-full tests (section 5), the 4-waiter login queue (2.4), the 8-slot login admission before the body read, the 2 s body deadline and the one-pending-per-peer rule (5.1), the conditional session insert and its race test (5.2), 9-simultaneous and 64-slow-body wiring tests, CSRF token as HMAC with the per-install key (3.2, literal test vector), cookie exactly as 3.3 (get_all crumbs, no clearing header on a duplicate), bootstrap body 6.4, login rules (Origin required, JSON only, 4 KiB, `insecure_transport`), error codes 6.3, throttle wiring and the log line, `password`/`Cookie` never in trace |
-| #293 auth layer | order 6.1, route table 6.2 and its loop test (HEAD inherits, 405 with `Allow`, 404 after auth), the cache consumer and 2 s deadlines (section 7), CSRF/Origin/`Sec-Fetch-Site` (section 4), clearing the cookie, the mutation checks, adding `X-Wardenlens-Csrf` to the request sensitive list and a response-side layer for `Set-Cookie` (`Cookie` is already marked), the write-through overlay with the `last_seen` max-merge (section 7), `Public` routes matched before authentication, the login admission taken before the body (5.1) |
-| #294 cli users | `user add/list/passwd/disable/delete/role`, `auth rotate-csrf-key`, first admin only here, stdin/TTY passwords, `token create --role`, deletion of sessions |
+| #290 core domain | `Role`, `Username` (section 2.2), `Principal` and its key, **`record_peer_failure` (the unverified-login charge, 5.1)**, session expiry at the exact ms, the **throttle policy** (section 5, **including the tailnet full-address key, the admission peek of the hard peer bucket, the clear on `password_changed_at_ms`/`disabled`/`role` only (timestamps removed, pending kept) in the proptest model**; section 5: reserve/commit API, hard (username, peer) pair 5, soft username-wide 20, loopback-peer-soft 20, soft global 60 per 15 min, soft refusal = over the limit AND the pair dirty, username-wide soft 20 + hard ceiling 100, pair on the full canonical address, peer bucket on the /64 for every IPv6 peer (not the ADR 0008 class), eviction rule, `Retry-After` as the minimum of two clocks, in-flight proptest with invariants (a) and (b) and every named case of section 5.3), the PHC newtype with redacting `Debug`, the **pure snapshot verdict** (section 7), the `Origin` normaliser and comparison (section 4.2, table tests), `secure_origin` |
+| #291 index | section 2.7 DDL and migration (existing tokens to `viewer`), **a scoped `busy_timeout` setter restored by a drop guard (5.2; the ADR 0005 back-reference line)**, `auth_keys` and the `auth_generation` row with its triggers (not `data_version`), `PRAGMA foreign_keys = ON` on every connection and the user-delete cascade test, the second read-only handle (risk 2), `prune_expired(now)`, the `EXPLAIN QUERY PLAN` and schema assertions |
+| #292 api codec and routes | Argon2id parameters and bounds (2.4), dummy verification (also for an out-of-bounds stored hash), 2-unit weighted semaphore, throttle reserve/commit wiring with the permit and the reservation moved into the blocking job, the 20-concurrent, cancelled-after-start and queue-full tests (section 5), the 4-waiter login queue (2.4), the 8-slot login admission before the body read with its pre-admission head checks, the 2 s body deadline, the **one-login-in-flight-per-peer-key counter**, **the admission peek of the hard peer bucket, the `408` peer failure and the unverified-login charge by the `LoginAdmission` drop guard** (5.1) with its 21-attempt tests, guard ownership and the 10 s request-future deadline (**restated from the measured h and L, 5.2**), the **timed lock helper with an injected clock and sleeper**, **the residual restated with the measured hash median h and the measured legacy time L (5.1 formula)**, the **0.5 s auth-path busy timeout**, the **`password_changed_at_ms`-conditional session insert**, the two-device rehash test and the best-effort rehash (5.2), 9-simultaneous and 64-slow-body wiring tests, CSRF token as HMAC with the per-install key (3.2, literal test vector), cookie exactly as 3.3 (get_all crumbs, no clearing header on a duplicate), bootstrap body 6.4, login rules (Origin required, JSON only, 4 KiB, `insecure_transport`), error codes 6.3, throttle wiring and the log line, `password`/`Cookie` never in trace |
+| #293 auth layer | **the auth-write permits shared with ADR 0007's 16, the `last_seen` flusher, the 26-thread authentication-path bound, the flusher (sessions 512 + tokens 10,000, scalar `max` session and NULL-safe `CASE` token updates keyed by id, `prune_expired` hourly, no `touch_last_used` on a request) and the 300-connection cancelled-request and flusher tests (section 7), the 503 for a too-stale snapshot before login admission**, order 6.1, route table 6.2 and its loop test (HEAD inherits, 405 with `Allow`, 404 after auth), the cache consumer and 2 s deadlines (section 7), CSRF/Origin/`Sec-Fetch-Site` (section 4), clearing the cookie, the mutation checks, adding `X-Wardenlens-Csrf` to the request sensitive list and a response-side layer for `Set-Cookie` (`Cookie` is already marked), the write-through overlay with the `last_seen` max-merge (section 7), `Public` routes matched before authentication, the login admission taken before the body (5.1): **the pre-admission head checks, the admission peek, the `408` peer failure and the unverified-login charge** (the layer owns the order, the guard is #292's), and the 2.5 s store timeouts (section 7) |
+| #294 cli users | `user add/list/passwd/disable/delete/role` (**`passwd` sets `password_changed_at_ms = max(now_ms, old + 1)`**, 5.2), `auth rotate-csrf-key`, first admin only here, stdin/TTY passwords, `token create --role`, deletion of sessions |
 | #295 TLS listener | sections 8.1 to 8.6: loading and caps, key mode check, TLS 1.3 only, **ALPN `h2` + `http/1.1`**, handshake timeout, reload (`SIGHUP` and 60 s `fstat` fingerprint), final-component symlinks refused, health-probe TLS (no SNI, ALPN `http/1.1`, no verification), `rcgen` tests with `default-features = false` + `ring`, **criterion: `deny.toml` `[bans]` denies `aws-lc-rs` and `aws-lc-sys`**, HSTS default 86400 never sent for local hosts; shares #344's connection bounds |
-| #297 UI login | the CSRF header on **every** request, the bootstrap body, `ui_bundle`, no web storage, return-route rule (ADR 0010 section 9) |
-| #329 deploy | no port number is decided here; both projects follow section 8.1, mount their own certificate and key, and use distinct cookie names (3.3); the recipe and migration steps in `docs/deploy.md` |
+| #297 UI login | **the UI honours the `Retry-After` of a login `429` (peer key or username ceiling) and `503`**; the CSRF header on **every** request, the bootstrap body, `ui_bundle`, no web storage, return-route rule (ADR 0010 section 9) |
+| #410 request-path index closures | section 7 rule 4: every request-path index closure (any route: the segment listing, `GET /api/v1/me/preferences` and the other index-reading routes; **the preferences `PUT` is section 7 rule 1's, #293**) takes the 16 lookup permits of ADR 0007 section 9 plus the timed lock of 5.2 and answers `503` at its deadline; the instrumented count of ADR 0007 W1 includes them; the rule 4 test of section 7; makes 26 the bound for the request-path index closures (risk 11) |
+| #329 deploy | **`docs/deploy.md` records what #329 OBSERVED on the deployed compose, from an IPv4 and an IPv6 client: whether default DNAT keeps LAN peers' own addresses or the traffic is relayed (`docker-proxy`, `iptables: false`, rootless built-in port driver, hairpin) so that peers share the bridge-gateway key (5.1)**; no port number is decided here; both projects follow section 8.1, mount their own certificate and key, and use distinct cookie names (3.3); the recipe and migration steps in `docs/deploy.md` |
 | #387 | the reload of section 8.6 is what a `tailscale cert` renewal needs |
 | #383 | the loopback plain listener behind a fake TLS proxy: table row 3 of section 8.7 |
 | ADR 0007 tasks (#313), ADR 0008 tasks (#304, #302) | the `Origin` rule 4.2, principal keys, the cache-backed re-validation of section 7, the `403`/`429`/`503` vocabulary; no WebSocket accepts a credential in the URL |
@@ -1124,3 +1340,78 @@ fn main() {
 | the job holds `Mutex<Index>`, so its 2 s timeouts need a timed lock (adversary, reviewer) | timed `try_lock` loop with a 2 s deadline; a rehash timeout is `503` and releases the reservation; an insert timeout is `503` with a late row an orphan; a correct password is never counted as a failure; the request future also deadlines its await | 5.2 |
 | tailnet prefix addresses must arrive only over the tailnet interface (security, adversary) | ADR 0015 obligation in risk 9 (forged on-link route, advertised routes) | risk 9 |
 | the round-5 risk 9 and #290-row additions had not been applied (found while merging round 6) | applied now | risk 9, Downstream |
+
+### Amendment #404 (after the owner-authorised round 6; reviewer BLOCK, security BLOCK, adversary BROKEN on one major)
+
+| item (ticket #404, verifier) | resolution | section |
+|---|---|---|
+| unverified logins cost nothing: `400` at about 1.95 s, `413`, a post-body pair or username `429`, a client RST during the body read record no failure, so 8 addresses hold every login slot and the "about 180" residual is false (reviewer, security, adversary; scenarios A, B, C) | the slot, the per-key guard and a charge flag are one drop guard, `LoginAdmission`, armed at admission; dropped armed it records one peer-scope failure (`record_peer_failure`, peer scope only) **before** releasing the per-key guard and the slot; disarmed only when verification starts (it moves into the job) or on a server-side `503`; `Origin`, `insecure_transport`, `Content-Type` and `Content-Length` are checked before admission and charge nothing; the admission peek's own `429` charges nothing. Where the guard is disarmed differs from the ticket's literal "unless `try_reserve` was reached" in one place: a `try_reserve` refusal (scenario B) must charge, so the disarm point is the spawn of the job, not the call | 5.1, 6.1, 6.3 |
+| the ~180-address residual (all of 5.1, Consequences (e), risk 5, Owner action 6) | restated with the arithmetic: at most 20 x 2.6 s = 52 s of slot time per key per window, 8 x 900 / 52 = 138.5, **about 140 addresses**; each figure is stated in 5.1 and the other places point to it | 5.1, Consequences, risk 5, Owner actions |
+| #292 tests for the charge (reviewer, security) | one IPv4 address and 21 attempts in each of three cases (near-2 s `400`, post-body pair `429`, mid-body reset): the peer count rises by one per attempt, the 21st gets `429` at admission before the body and another address is admitted; also server-side `503`, correct password, pre-admission refusals charge nothing, and the charge precedes the guard release | 5.3 tests |
+| store-step bound: the job holding `Mutex<Index>` can still wait `busy_timeout` 5 s (security, adversary) | the auth write path sets `busy_timeout = 500 ms` (scoped, restored by a drop guard; ADR 0005's 5000 ms stays the default, a back-reference line recorded by #291); a step is one `BEGIN IMMEDIATE` transaction: 2 s lock wait + 0.5 s = 2.5 s; "about 9.6 s" corrected to **10.4 s** (2 + 2 + 1.4 + 2.5 + 2.5) in 5.1, Consequences; the "2 s" of section 7 corrected to 2.5 s; `SQLITE_BUSY` in the insert is `503` plus `release`, never `commit_failure` | 5.1, 5.2, 7, 6.3, Consequences |
+| guard ownership contradicts: 5.1 moves the slot guard into the job, 5.2 frees it at the request future's deadline (reviewer, security) | one owner at a time: before the spawn the request future owns the admission and the reservation; at the spawn all four guards move into the job; the request future owns none and awaits the job for at most 10 s (the job is bounded at 6.4 s); the deadline answers `503` and never frees the slot; tests | 5.2 |
+| timed lock under-specified (reviewer, security) | `lock_until`: `try_lock`, backoff 1 ms doubling to a 10 ms cap, last sleep cut to the time left, one 2 s monotonic deadline set at entry, poison recovered with `into_inner` as `SharedIndex::lock`, injected `MonotonicClock` and `Sleeper` so the `503` branch is a TEST-5 test; "only the lock wait is bounded at 2 s" | 5.2 |
+| rehash race: the insert conditioned on `password_hash` makes a concurrent rehash from a second device a `401` plus `commit_failure` for a correct password (adversary) | the insert is conditioned on `password_changed_at_ms` (and not disabled); `user passwd` sets `max(now, old + 1)`; the claim narrowed: a correct password is counted as a failure only when `passwd`, `disable` or `delete` raced the login; two-device test after a parameter raise | 5.2, Downstream (#294) |
+| rehash failure: 2.4 "logged and ignored" against 5.2 `503` (security) | settled as best effort: a failure, a lock timeout, busy or zero rows is logged and ignored and the job continues to the insert; the old rehash `503` is removed | 2.4, 5.2, 7 |
+| "one-pending-per-peer" in the #292 row (reviewer) | the in-flight wording, with the admission peek, the `408` peer failure and the unverified-login charge listed in #292 and #293 (and `record_peer_failure` in #290) | Downstream |
+| Docker bridge (ticket) | peers through `docker-proxy` share one bridge-gateway key, non-loopback, hard-limited, one login in flight for the whole LAN; cross-referenced both ways | 5.1, 8.8, risk 5 |
+
+### Amendment #404, round 2 (security PASS, reviewer PASS, adversary BROKEN on one major)
+
+| finding (verifier) | resolution | section |
+|---|---|---|
+| refused retries (post-body pair `429`s) are charged to the user's own peer key, which then refuses every username from it, shared keys (a /64, the Docker bridge) included, and `user passwd` does not clear it (adversary, major) | the charge is kept (scenario B needs it) and the cost is stated: a peer key that fills its 20 failures refuses every username for up to 15 minutes; the recovery claim corrected to "at most 15 minutes or a restart", `user passwd` clears only the name's counters; trade-off (b''), Consequences (b2), risk 5, Owner action 6 asks the owner to confirm; no CLI peer-unlock (needs a cross-process channel), a possible future ticket in risk 5 | 5.3, Consequences, risk 5, Owner actions |
+| the user-row read (reviewer, security, adversary) | the pair `(password_hash, password_changed_at_ms)` comes from the snapshot with no store call; units are sized from it before the spawn; the stale-snapshot consequence after `user passwd` and its bound (normally under 2 s, 300 s on a stalled refresher) stated; `prune_expired` is inside the insert transaction | 5.2 |
+| `Reservation` drop-release order (adversary) | the reservation has its own drop-release and is dropped before the admission, which then charges and frees the key; test: a reset during the hash wait gives exactly +1 peer failure and nothing pending | 5.1, 5.2 |
+| timed lock edge (adversary) | `LockTimeout` when `now >= deadline`; test with the fake clock exactly at the deadline | 5.2 |
+| account-holder denial (reviewer, adversary) | a correct login is never charged, so a valid account holder needs only 8 addresses; recovery `user disable`; stated beside (e) and Owner action 6 | 5.1, Consequences, Owner actions |
+| the residual figure (adversary, security) | "about 135 to 140"; uncharged queue-full and wait-timeout `503`s stated; the floor from the ceilings alone, 7,200 / (20 x 5.4 s) = about 67 | 5.1 |
+| the hash permit held through store waits (reviewer) | the units are released after the job's last hash (the rehash's new hash included) and before the first store step; the 0.4 s wait restated; test | 2.4, 5.1, 5.2 |
+| any store error in the insert (reviewer) | any store error is `503` plus `release`; zero rows stays `401` | 5.2 |
+| "disarmed in exactly two ways" (reviewer, adversary) | three: spawn, server-side `503`, the peek's own `429`; the `408` failure is the guard's charge, the test asserts exactly n | 5.1 |
+| #397 r3 minors (security, adversary): the form-B store writes abandon blocking threads | an abandoned closure ends at its own lock deadline, so the path's blocking threads are at most 64 + 1; a #293 thread-count test | 7, Downstream |
+| Docker DNAT (security) | default iptables DNAT keeps LAN peers' addresses; only host-originated traffic and `iptables: false` use the gateway; `docs/deploy.md` (#329) says so | 5.1, 8.8, Downstream |
+
+### Amendment #404, round 3 (security BLOCK, reviewer BLOCK, adversary BROKEN on one major)
+
+| finding (verifier) | resolution | section |
+|---|---|---|
+| the form-B "64 + 1" blocking-thread bound is false: a dropped request frees its slot but its `spawn_blocking` closure runs on (300 and 328 live closures measured), and `last_seen` writes are off the request path (security, reviewer, adversary) | auth-path writes outside login jobs share ADR 0007's 16 lookup permits (acquire inside the deadline, released in the closure); one background `last_seen` flusher every 60 s with at most one closure; bound restated 16 + 8 + 1 + 1 = 26 (form B) and 16 + 128 for form A; a 300-connection cancelled-request test with an instrumented count | 3.4, 7, Downstream |
+| a too-stale snapshot and login (security, reviewer, adversary) | login answers `503` before admission, uncharged, holding no slot; the 300 s bound of the stale-password window now holds | 5.1, 5.2, 6.1, 6.3, 7 |
+| the floor is not "about 67" (reviewer, adversary) | the residual is a formula, keys = 360 / (2 + 3h) (138.5, 112.5, 94.7 for h = 0.2, 0.4, 0.6 s); the legacy floor after a parameter raise is about 32 to 40 keys; the queue-full and wait-timeout `503`s stay uncharged and why (a server stall must not charge honest users); #292 restates with measured h and L | 5.1, Consequences, Downstream |
+| the rehash new hash missing from the hold table (reviewer) | job 1.4 + 0.2 + 2.5 + 2.5 = 6.6 s, worst case 2 + 2 + 6.6 = 10.6 s | 5.1, 5.2, Consequences |
+| Docker cases (security, reviewer, adversary) | led with the condition; default DNAT, `docker-proxy` (host-originated, IPv6 client of a bridge without IPv6, `iptables: false`), rootless built-in port driver, container hairpin; #329 observes which applies from an IPv4 and an IPv6 client | 5.1, Downstream |
+| "collapsed proxy key" in (b'') and (b2) (adversary) | removed; the loopback key is soft and never peeked, so a full loopback key refuses only dirty pairs; the ceiling `429` named in Owner action 6; #297 honours `Retry-After` | 5.3, Consequences, Owner actions, Downstream |
+| 5.1 leftovers (adversary) | the hash permit is released after the last hash, "at the spawn" replaces "once verification starts" | 5.1 |
+| 2 s against 2.5 s (adversary) | 2.5 s for write steps, 2 s for lookups and upgrades; one-line change and a history row in ADR 0007 section 9 | 7, ADR 0007 |
+
+### Amendment #404, round 4 (security PASS, reviewer BLOCK, adversary BROKEN)
+
+| finding (verifier) | resolution | section |
+|---|---|---|
+| "process-wide 26" is false: request-path routes (the segment listing, the preferences `PUT`) use a bare `lock()` (reviewer, security) | the 26 narrowed to the authentication path; rule 4: every request-path index closure takes the 16 permits plus the timed lock and answers `503` at its deadline, owned by #410 (p1, blocked by #404); risk 11 and a Downstream row; today's routes stated not to do it | 7 rules 3 and 4, risk 11, Downstream |
+| the bearer `last_used_at_ms` touch is an unplaced auth-path write (adversary) | in the flusher with an in-memory per-token once-per-minute gate; dirty set 512 sessions + 10,000 tokens; no request calls `touch_last_used`; ADR 0004 back-reference line; bearer GETs stay `200` in the #293 test | 7 rule 2, tests, ADR 0004 |
+| unnamed writers (security) | named in rule 1: logout delete and preferences `PUT` take the permit; revoke folded into the login insert transaction; `prune_expired` inside the flusher; the refresher awaits with no timeout, one closure in flight | 3.5, 3.6, 5.2, 7 |
+| closure deadline from the request deadline; the logout deadline (security, reviewer) | D = 2.5 s from the request start; the closure's lock deadline is `min(start + 2 s, D - 0.5 s)` | 7 rule 1 |
+| flusher statements (reviewer) | `max()` updates, never an upsert; ids leave the dirty set with the snapshot; test: logout then flush, the row stays absent | 7 rule 2, tests |
+| the #329 row still said "state" DNAT; Owner action 6 and risk 5 still said only 135 to 140 (reviewer, security) | #329 OBSERVES and records; the formula 360 / (2 + 3h) and the legacy 32 to 45 in Consequences (e), risk 5 and Owner action 6 | 5.1, risk 5, Owner actions, Downstream |
+| legacy floor (reviewer, adversary) | 3 other slots, 32 to 45 keys (L = 1.4 to 1.0 s); the 450-keys note is 90 / h | 5.1, Consequences |
+| 5.1 wording and the backstop (reviewer, adversary) | "the job is spawned" replaces "verification starts"; the 10 s backstop must exceed the job bound by 3 s and #292 restates it from measured h and L | 5.1, 5.2, Downstream |
+| the snapshot GET route and ADR 0007 W1 (reviewer) | `GET /api/v1/session` (cookie) and `GET /api/v1/openapi.json` (bearer) named; W1's counter counts the auth writes and the route closures | 7 tests, ADR 0007 |
+
+### Amendment #404, round 5 (security PASS, reviewer BLOCK, adversary BROKEN)
+
+| finding (verifier) | resolution | section |
+|---|---|---|
+| `max(last_used_at_ms, ?)` is `NULL` for a never-used token, so it is never written (reviewer) | the NULL-safe `CASE WHEN ... IS NULL OR ... < ?2 THEN ?2 ELSE ... END WHERE id = ?1` keyed by the token `id`; sessions keep the scalar `max` (the column is `NOT NULL`); test: a NULL token used once, flushed, non-NULL; back-reference lines in ADR 0005 and ADR 0004 (`touch_last_used` replaced by a batched flusher method) | 7 rule 2, tests, ADR 0005, ADR 0004 |
+| risk 11 and rule 4 understate #410: no wedge is needed and one credential holder can take down the service (adversary) | the wedge precondition dropped; both consequences named (the refresher stops and everything is `503` within 300 s; login jobs stall holding hash units and slots) | 7 rule 4, risk 11 |
+| the revoked-token test is wrong, a revoked token stays a row (adversary) | revoke is `revoked = 1`; the flusher writes only `last_used_at_ms`; test: flushed and still revoked | 7 rule 2, tests |
+| the 26 scope (adversary) | the bound on request-path index and authentication closures; downloads, recorders, the storage tick and ADR 0007's writer named as outside it | 7 rule 3 |
+| preferences owner and the GET source (reviewer, adversary, security) | the `PUT` is rule 1's (#293) and is in the Timeouts write-step list; `GET /me/preferences` reads the index (rule 4, #410); the #410 row drops the `PUT` | 7, Downstream |
+| the lock deadline (reviewer, adversary) | `start + D - 0.5 s` (start + 2 s), start defined | 7 rule 1 |
+| dirty only after authentication; the gate map bounded and pruned (security) | stated | 7 rule 2 |
+| 5.2 revoke on zero rows (adversary) | the eviction and the revoke are skipped when the insert affects zero rows | 5.2 |
+| the 500-row chunks are unmeasured (adversary) | stated; #293 measures and restates (ADR 0007 uses 250 and 256) | 7 rule 2 |
+| the legacy floor: 35 to 48, assuming h about 0.2 s (reviewer, adversary) | stated at every occurrence | 5.1, Consequences, risk 5, Owner actions |
+| the verdict wording, the flush lag, the comma, the header (reviewer, security) | "the authentication verdict never touches the index"; the lag is 60 s plus one flush duration; "rounds 1 to 5" | 7, 5.2, header |
+| ADR 0007 "once #410 lands" (security, adversary) | W1's counter and the history row say so | ADR 0007 |
