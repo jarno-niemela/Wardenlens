@@ -70,7 +70,7 @@ impl FromStr for IpNet {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let (addr, prefix) = text.split_once('/').ok_or(NetParseError::NoPrefix)?;
         let addr: IpAddr = addr.parse().map_err(|_| NetParseError::BadAddress)?;
-        if prefix.is_empty() || prefix.len() > 3 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        if prefix.len() > 3 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
             return Err(NetParseError::BadPrefix);
         }
         let prefix: u8 = prefix.parse().map_err(|_| NetParseError::BadPrefix)?;
