@@ -8,6 +8,8 @@ mod adv_260_r2;
 mod adv_260_r3;
 mod camera_tests;
 mod cursor_tests;
+mod event_list_tests;
+mod event_tests;
 mod guard_tests;
 mod hygiene;
 mod matrix_tests;

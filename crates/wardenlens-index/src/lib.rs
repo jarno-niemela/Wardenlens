@@ -17,9 +17,11 @@
 mod cameras;
 mod cursor;
 mod error;
+mod events;
 mod migrate;
 mod open;
 mod ops;
+mod prune;
 mod readonly;
 mod registry;
 mod rows;
@@ -35,6 +37,7 @@ use wardenlens_fsutil::FileLock;
 
 pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
 pub use error::{CursorFault, IndexError};
+pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS};
 pub use open::BUSY_TIMEOUT;
 pub use readonly::ReadOnlyIndex;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
