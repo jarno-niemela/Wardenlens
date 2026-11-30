@@ -34,6 +34,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: include_str!("../migrations/004_camera_basic_auth.sql"),
     },
+    Migration {
+        version: 5,
+        sql: include_str!("../migrations/005_events.sql"),
+    },
 ];
 
 /// The newest version `migrations` reaches.

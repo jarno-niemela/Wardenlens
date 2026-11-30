@@ -116,7 +116,15 @@ pub trait EventStore {
     /// The implementation's storage failure.
     fn recover_open(&self, now: UnixMs) -> impl Future<Output = Result<u64, Self::Error>> + Send;
 
-    /// Orphan sweep: closes every open row not in `keep` as `abandoned` and returns how many.
+    /// Orphan sweep: closes every open row not in `keep` as `abandoned` and returns how many. Only a
+    /// **stale** row is closed: one whose `updated_at` is before `now - 90 s` (the writer touches
+    /// every open event every 30 s, so a live open event is never that old). The window is what makes
+    /// the sweep safe against the race with a row whose `Opened` was just written: such a row is
+    /// fresh, so it is not a candidate even if the caller's `keep` was read an instant too early.
+    /// `keep` is every id the engine holds open plus every id in the write queue plus the in-flight
+    /// ids, however many (the queue alone holds up to 65,536); an implementation must accept any
+    /// length, and a caller must not trim it (a row whose `Closed` is still queued would be closed
+    /// `abandoned`, and the real close then refused).
     ///
     /// # Errors
     /// The implementation's storage failure.
