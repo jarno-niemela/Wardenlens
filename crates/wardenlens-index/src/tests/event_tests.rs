@@ -734,16 +734,24 @@ fn the_sweep_with_everything_kept_or_nothing_stale_writes_nothing() {
 }
 
 #[test]
-fn the_sweep_keep_list_is_bounded() {
+fn the_sweep_keep_list_has_no_bound_and_a_kept_row_beyond_the_engine_size_survives() {
+    // The ADR's keep is the open ids plus every queued id plus the in-flight ids: more than
+    // MAX_ENGINE_KEYS is legitimate, and trimming it is the W7 race.
     let (_f, mut idx) = open_new();
-    let keep: Vec<EventId> = (1..=MAX_ENGINE_KEYS as u64 + 1).map(eid).collect();
-    let err = idx.sweep_orphan_events(&keep, ms(T)).unwrap_err();
-    assert!(
-        matches!(err, IndexError::InvalidRecord { field: "keep" }),
-        "{err:?}"
+    let n_rows = i64::try_from(MAX_ENGINE_KEYS).unwrap() + 100;
+    bulk(&idx, "cam1", T, 10, n_rows, true);
+    let keep: Vec<EventId> = (1..=u64::try_from(n_rows).unwrap()).map(eid).collect();
+    assert_eq!(
+        idx.sweep_orphan_events(&keep, ms(T + 10_000_000)).unwrap(),
+        0
     );
-    idx.sweep_orphan_events(&keep[..MAX_ENGINE_KEYS], ms(T))
-        .unwrap();
+    assert_eq!(open_count(&idx), n_rows);
+    // Only the last row is left out of keep: it alone is swept.
+    assert_eq!(
+        idx.sweep_orphan_events(&keep[..keep.len() - 1], ms(T + 10_000_000))
+            .unwrap(),
+        1
+    );
 }
 
 // ---- next_id ----------------------------------------------------------------------------------

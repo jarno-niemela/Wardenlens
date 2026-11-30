@@ -41,8 +41,9 @@ use wardenlens_fsutil::FileLock;
 
 pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
 pub use error::{CursorFault, IndexError};
-pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS};
+pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
 pub use open::BUSY_TIMEOUT;
+pub use prune::{PrunePlan, PruneRun};
 pub use readonly::ReadOnlyIndex;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
 

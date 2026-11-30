@@ -262,7 +262,7 @@ fn rule_3_lowers_the_largest_cameras_first_oldest_rows_first() {
     bulk(&idx, "cam-a", T, 10, 300, false);
     bulk(&idx, "cam-b", T, 10, 100, false);
     bulk(&idx, "cam-c", T, 10, 50, false);
-    let r = idx.prune_with_backstop(policy(1000), 300).unwrap();
+    let r = idx.prune_with_backstop(policy(1000), 300).unwrap().report;
     assert_eq!((r.recording_rule, r.camera_cap, r.backstop), (0, 0, 150));
     assert_eq!(all_ids(&idx, "cam-a").len(), 150);
     assert_eq!(all_ids(&idx, "cam-b").len(), 100);
@@ -277,7 +277,7 @@ fn rules_2_and_3_share_one_read_of_the_counts() {
     bulk(&idx, "cam-a", T, 10, 500, false);
     bulk(&idx, "cam-b", T, 10, 300, false);
     // Cap 300 takes 200 from cam-a; then 300 + 300 = 600 against a backstop of 500 takes 50 each.
-    let r = idx.prune_with_backstop(policy(300), 500).unwrap();
+    let r = idx.prune_with_backstop(policy(300), 500).unwrap().report;
     assert_eq!((r.camera_cap, r.backstop), (200, 100));
     assert_eq!(all_ids(&idx, "cam-a").len(), 250);
     assert_eq!(all_ids(&idx, "cam-b").len(), 250);
@@ -289,12 +289,12 @@ fn rule_3_never_takes_an_open_row_and_a_total_at_the_limit_takes_nothing() {
     bulk(&idx, "cam-a", T, 10, 200, true);
     bulk(&idx, "cam-b", T, 10, 100, false);
     assert_eq!(
-        idx.prune_with_backstop(policy(1000), 300).unwrap(),
+        idx.prune_with_backstop(policy(1000), 300).unwrap().report,
         PruneReport::default()
     );
     // One over: the largest (all open, nothing to give) is cut, so nothing goes at all.
     bulk(&idx, "cam-b", T + 5_000_000, 10, 1, false);
-    let r = idx.prune_with_backstop(policy(1000), 300).unwrap();
+    let r = idx.prune_with_backstop(policy(1000), 300).unwrap().report;
     assert_eq!(r.backstop, 0, "cam-a's quota is open rows only");
     assert_eq!(open_ids(&idx, "cam-a").len(), 200);
 }
@@ -317,7 +317,10 @@ fn w9_one_run_lowers_the_largest_first_and_every_camera_ends_at_its_planned_leve
     let total: u64 = sizes.iter().sum();
     let backstop = total - 2_000;
     let g = generation(&idx);
-    let r = idx.prune_with_backstop(policy(200_000), backstop).unwrap();
+    let r = idx
+        .prune_with_backstop(policy(200_000), backstop)
+        .unwrap()
+        .report;
     assert_eq!(r.backstop, 2_000);
     assert_eq!(r.camera_cap + r.recording_rule, 0);
     // Every camera ends at the level the plan gave it; the small ones are untouched.
@@ -502,4 +505,304 @@ fn a_busy_cameras_list_is_correct_at_scale() {
             .iter()
             .all(|e| e.end_reason() == Some(EndReason::Stopped))
     );
+}
+
+// ---- the plan of every events statement (PERF-1) ----------------------------------------------
+
+/// Every events statement, with the index its plan must name and the plan text it must never have.
+/// Production never runs ANALYZE, so the planner's choice is not left to statistics.
+#[test]
+fn every_events_statement_names_its_index_and_never_walks_the_primary_key_range() {
+    let (_f, idx) = populated();
+    let t: &dyn rusqlite::ToSql = &"cam1";
+    let i: &dyn rusqlite::ToSql = &1_i64;
+    let table: Vec<(&str, sql::ReadSql, Vec<&dyn rusqlite::ToSql>, &str)> = vec![
+        (
+            "STALE_OPEN_EVENTS",
+            sql::STALE_OPEN_EVENTS,
+            vec![i, i, i],
+            "events_open",
+        ),
+        (
+            "CLOSE_OPEN_EVENTS",
+            sql::CLOSE_OPEN_EVENTS.into(),
+            vec![i, i],
+            "events_open",
+        ),
+        (
+            "CLOSE_STALE_EVENT",
+            sql::CLOSE_STALE_EVENT.into(),
+            vec![i, i, i],
+            "INTEGER PRIMARY KEY (rowid=?)",
+        ),
+        (
+            "TOUCH_EVENT",
+            sql::TOUCH_EVENT.into(),
+            vec![i, i],
+            "INTEGER PRIMARY KEY (rowid=?)",
+        ),
+        (
+            "GET_EVENT",
+            sql::GET_EVENT,
+            vec![i],
+            "INTEGER PRIMARY KEY (rowid=?)",
+        ),
+        (
+            "LIST_EVENTS_CAMERA",
+            sql::LIST_EVENTS_CAMERA,
+            vec![t, i, i, i, i, i, i, i],
+            "events_camera_start",
+        ),
+        (
+            "LIST_EVENTS_ALL",
+            sql::LIST_EVENTS_ALL,
+            vec![i, i, i, i, i, i, i],
+            "events_start",
+        ),
+        (
+            "PRUNE_BEFORE_SEGMENT",
+            sql::PRUNE_BEFORE_SEGMENT.into(),
+            vec![t, i, i],
+            "events_camera_start",
+        ),
+        (
+            "PRUNE_OLDEST_CLOSED",
+            sql::PRUNE_OLDEST_CLOSED.into(),
+            vec![t, i],
+            "events_camera_start",
+        ),
+        (
+            "OLDEST_SEGMENT_START",
+            sql::OLDEST_SEGMENT_START,
+            vec![t],
+            "segments_camera_start",
+        ),
+        ("EVENT_COUNTS", sql::EVENT_COUNTS, vec![i], "event_counts"),
+    ];
+    for (name, stmt, args, index) in table {
+        let p = plan(&idx, stmt, &args);
+        assert!(
+            p.iter().any(|l| l.contains(index)),
+            "{name} must name {index}: {p:?}"
+        );
+        no_table_scan(&p);
+    }
+    // The sweep's candidate read specifically: the walk of the primary-key range is what it must
+    // never be (56 ms at a million rows on every sweep), and `no_table_scan` cannot see it.
+    let p = plan(&idx, sql::STALE_OPEN_EVENTS, &[i, i, i]);
+    assert!(
+        !p.iter()
+            .any(|l| l.contains("INTEGER PRIMARY KEY (rowid>?)")),
+        "{p:?}"
+    );
+}
+
+// ---- the step API (one statement, one transaction, one lock acquisition) ------------------------
+
+fn mixed() -> (Fixture, Index) {
+    let (f, mut idx) = open_new();
+    seg(&mut idx, "cam-a", T + 100_000_000);
+    bulk(&idx, "cam-a", T, 10, 300, false); // rule 1 takes these (ended before the segment)
+    bulk(&idx, "cam-a", T + 200_000_000, 10, 450, false);
+    bulk(&idx, "cam-b", T, 10, 700, false);
+    bulk(&idx, "cam-c", T, 10, 120, false);
+    (f, idx)
+}
+
+fn remaining(idx: &Index) -> Vec<(i64, i64)> {
+    let mut s = idx
+        .conn
+        .prepare("SELECT id, ended_at_ms IS NULL FROM events ORDER BY id")
+        .unwrap();
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_step_is_exactly_one_write_transaction_of_at_most_250_rows() {
+    let (_f, mut idx) = mixed();
+    let mut plan = idx.prune_plan(&policy(300)).unwrap();
+    let mut steps = 0;
+    loop {
+        let g = generation(&idx);
+        let Some(r) = idx.prune_step(&mut plan).unwrap() else {
+            assert_eq!(generation(&idx), g, "the final step writes nothing");
+            break;
+        };
+        let d = r.recording_rule + r.camera_cap + r.backstop;
+        assert!(d > 0 && d <= 250, "{r:?}");
+        assert_eq!(generation(&idx) - g, 1, "step {steps}: one transaction");
+        assert_eq!(
+            [r.recording_rule, r.camera_cap, r.backstop]
+                .iter()
+                .filter(|x| **x > 0)
+                .count(),
+            1
+        );
+        steps += 1;
+    }
+    // rule 1: 300 (250 + 50); cap 300: cam-a 450 -> 150 (one), cam-b 700 -> 400 (250 + 150).
+    assert_eq!(steps, 2 + 1 + 2);
+    assert!(
+        idx.prune_step(&mut plan).unwrap().is_none(),
+        "done stays done"
+    );
+}
+
+#[test]
+fn running_the_steps_to_the_end_equals_the_whole_run() {
+    for (cap, backstop) in [
+        (300u32, 1_000_000u64),
+        (300, 900),
+        (100, 400),
+        (20_000, 500),
+    ] {
+        let (_f1, mut whole) = mixed();
+        let (_f2, mut stepped) = mixed();
+        let want = whole.prune_with_backstop(policy(cap), backstop).unwrap();
+        let mut plan = stepped
+            .prune_plan_with_backstop(policy(cap), backstop)
+            .unwrap();
+        let mut got = PruneReport::default();
+        while let Some(r) = stepped.prune_step(&mut plan).unwrap() {
+            got.recording_rule += r.recording_rule;
+            got.camera_cap += r.camera_cap;
+            got.backstop += r.backstop;
+        }
+        assert_eq!(got, want.report, "cap {cap} backstop {backstop}");
+        assert_eq!(remaining(&whole), remaining(&stepped));
+        assert_eq!(counts(&stepped), group_by(&stepped));
+    }
+}
+
+#[test]
+fn a_plan_survives_inserts_between_steps_and_never_deletes_more_than_its_quota() {
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 700, false); // cap 100: quota 600 (250, 250, 100)
+    let mut plan = idx.prune_plan(&policy(100)).unwrap();
+    let first = idx.prune_step(&mut plan).unwrap().unwrap();
+    assert_eq!(first.camera_cap, 250);
+    // The recorder and the writer keep going between steps: 400 newer rows and one open row.
+    bulk(&idx, "cam1", T + 500_000_000, 10, 400, false);
+    idx.apply_event(&tr(open(9_999, "cam1", T + 900_000_000)))
+        .unwrap();
+    let mut deleted = first.camera_cap;
+    while let Some(r) = idx.prune_step(&mut plan).unwrap() {
+        deleted += r.camera_cap;
+    }
+    assert_eq!(
+        deleted, 600,
+        "exactly the quota of the counts read at the plan"
+    );
+    assert_eq!(n_rows(&idx), 700 + 400 + 1 - 600);
+    // The rows that went are the oldest 600 originals; the new ones all remain.
+    let ids = all_ids(&idx, "cam1");
+    assert_eq!(ids[0], 601);
+    assert!(ids.contains(&9_999));
+    assert_eq!(counts(&idx), group_by(&idx));
+}
+
+#[test]
+fn a_camera_whose_older_rows_vanish_between_steps_stops_at_its_first_short_statement() {
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 700, false);
+    let mut plan = idx.prune_plan(&policy(100)).unwrap();
+    idx.prune_step(&mut plan).unwrap().unwrap();
+    // Another process deletes most of the camera (all but 40 rows), so the next statement is short.
+    idx.conn
+        .execute("DELETE FROM events WHERE id > 290 AND id <= 700", [])
+        .unwrap();
+    let mut rest = 0;
+    while let Some(r) = idx.prune_step(&mut plan).unwrap() {
+        rest += r.camera_cap;
+    }
+    assert_eq!(rest, 40, "what was left, then the loop stopped");
+    assert_eq!(n_rows(&idx), 0);
+}
+
+#[test]
+fn the_sweep_steps_are_one_transaction_each_and_recheck_staleness() {
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 300, true);
+    let now = T + 10_000_000;
+    let keep = [eid(1)];
+    let mut plan = Index::sweep_plan(&keep, ms(now));
+    let g = generation(&idx);
+    assert_eq!(
+        idx.sweep_step(&mut plan).unwrap(),
+        Some(249),
+        "250 candidates, 1 kept"
+    );
+    assert_eq!(generation(&idx) - g, 1);
+    // Between steps the writer heartbeats a row of the next batch: it is no longer stale.
+    idx.touch_events(&[eid(260)], ms(now)).unwrap();
+    let g = generation(&idx);
+    assert_eq!(
+        idx.sweep_step(&mut plan).unwrap(),
+        Some(49),
+        "50 candidates, 1 now fresh"
+    );
+    assert_eq!(generation(&idx) - g, 1);
+    assert_eq!(idx.sweep_step(&mut plan).unwrap(), None);
+    assert_eq!(idx.sweep_step(&mut plan).unwrap(), None);
+    assert_eq!(open_ids(&idx, "cam1"), [1, 260]);
+}
+
+#[test]
+fn a_sweep_step_over_only_kept_rows_writes_nothing() {
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 3, true);
+    let keep = [eid(1), eid(2), eid(3)];
+    let mut plan = Index::sweep_plan(&keep, ms(T + 10_000_000));
+    let g = generation(&idx);
+    assert_eq!(idx.sweep_step(&mut plan).unwrap(), Some(0));
+    assert_eq!(generation(&idx), g);
+}
+
+#[test]
+fn recovery_steps_close_250_rows_in_one_transaction_each() {
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 600, true);
+    for (want, txs) in [(250u64, 1i64), (250, 1), (100, 1), (0, 0)] {
+        let g = generation(&idx);
+        assert_eq!(idx.recover_open_step().unwrap(), want);
+        assert_eq!(generation(&idx) - g, txs);
+    }
+}
+
+// ---- the counts read (minor 3) -----------------------------------------------------------------
+
+#[test]
+fn the_counts_read_skips_empty_cameras_and_reports_when_it_is_cut_short() {
+    use crate::events::MAX_COUNT_ROWS;
+    let (_f, mut idx) = open_new();
+    let fill = |idx: &Index, n: usize| {
+        idx.conn.execute("DELETE FROM event_counts", []).unwrap();
+        idx.conn
+            .execute(
+                "WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i + 1 < ?1) \
+                 INSERT INTO event_counts SELECT 'c' || i, 1 FROM s",
+                [i64::try_from(n).unwrap()],
+            )
+            .unwrap();
+    };
+    // Exactly the limit: not truncated. One more: truncated, and said so.
+    fill(&idx, MAX_COUNT_ROWS);
+    let run = idx.prune_events_run(&policy(100), ms(T)).unwrap();
+    assert!(!run.counts_truncated);
+    fill(&idx, MAX_COUNT_ROWS + 1);
+    let run = idx.prune_events_run(&policy(100), ms(T)).unwrap();
+    assert!(run.counts_truncated);
+    assert!(idx.prune_plan(&policy(100)).unwrap().counts_truncated());
+    // A camera whose counter fell to 0 is not read at all (it would only fill the limit).
+    idx.conn.execute("DELETE FROM event_counts", []).unwrap();
+    idx.conn
+        .execute(
+            "INSERT INTO event_counts VALUES ('gone', 0), ('here', 3)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(idx.event_counts().unwrap().0, vec![("here".to_owned(), 3)]);
 }

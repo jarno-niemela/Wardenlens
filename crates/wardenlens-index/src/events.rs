@@ -34,13 +34,22 @@ pub const EVENT_BATCH_ROWS: usize = 250;
 /// milliseconds (ADR 0007 section 6, W7: the writer touches an open event every 30 s).
 pub const SWEEP_STALE_MS: i64 = 90_000;
 
-/// Most ids one [`Index::touch_events`] or [`Index::sweep_orphan_events`] call takes: the engine
-/// holds at most [`MAX_ENGINE_KEYS`] open events, so more is a caller bug, not a workload.
+/// Most ids one [`Index::touch_events`] call takes: the engine holds at most [`MAX_ENGINE_KEYS`]
+/// open events, so more is a caller bug, not a workload. The sweep's `keep` has no such bound.
 pub const MAX_EVENT_IDS: usize = MAX_ENGINE_KEYS;
 
 /// Most counter rows one retention run reads: a bound on the cameras with history (registered
 /// cameras are at most [`crate::MAX_CAMERAS`]; removed cameras keep their rows).
-const MAX_COUNT_ROWS: usize = 65_536;
+pub(crate) const MAX_COUNT_ROWS: usize = 65_536;
+
+/// The state of one orphan sweep between [`Index::sweep_step`] calls.
+#[derive(Debug, Clone)]
+pub struct SweepPlan {
+    keep: HashSet<i64>,
+    cutoff: i64,
+    after: i64,
+    done: bool,
+}
 
 /// What [`Index::repair_event_counts`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,17 +234,17 @@ impl Index {
     }
 
     /// Start-up recovery: closes every open row as `restart` at `min(updated_at, started_at +
-    /// 3,600,000)` and returns how many, at most [`EVENT_BATCH_ROWS`] rows per statement and one
-    /// transaction (one lock acquisition) per statement, until a statement closes fewer. `now` is
-    /// not used: a crash costs at most the heartbeat interval of end-time accuracy, and a close
-    /// never depends on the wall clock.
+    /// 3,600,000)` and returns how many: [`Index::recover_open_step`] until a step closes fewer than
+    /// [`EVENT_BATCH_ROWS`]. `now` is not used: a crash costs at most the heartbeat interval of
+    /// end-time accuracy, and a close never depends on the wall clock. A caller that must not hold
+    /// the index for the whole run calls the step instead.
     ///
     /// # Errors
     /// [`IndexError::Busy`], [`IndexError::Sqlite`]. Rows closed before the failure stay closed.
     pub fn recover_open_events(&mut self, _now: UnixMs) -> Result<u64, IndexError> {
         let mut total = 0u64;
         loop {
-            let n = self.close_batch(EndReason::Restart)?;
+            let n = self.recover_open_step()?;
             total = total.saturating_add(n);
             if n < to_u64(EVENT_BATCH_ROWS) {
                 return Ok(total);
@@ -243,12 +252,18 @@ impl Index {
         }
     }
 
-    fn close_batch(&mut self, reason: EndReason) -> Result<u64, IndexError> {
+    /// One step of recovery: **one** write transaction (one lock acquisition) that closes at most
+    /// [`EVENT_BATCH_ROWS`] open rows as `restart`, and how many it closed. Fewer than
+    /// [`EVENT_BATCH_ROWS`] (0 included) means no open row is left; 0 writes nothing.
+    ///
+    /// # Errors
+    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
+    pub fn recover_open_step(&mut self) -> Result<u64, IndexError> {
         let closed = sql::write_tx_opt(&mut self.conn, "recover open events", |w| {
             let n = w
                 .write(
                     sql::CLOSE_OPEN_EVENTS,
-                    params![reason.code(), to_i64(EVENT_BATCH_ROWS)],
+                    params![EndReason::Restart.code(), to_i64(EVENT_BATCH_ROWS)],
                 )
                 .map_err(map_write("recover open events"))?;
             // Nothing to close: roll back, so no frame and no generation bump.
@@ -259,55 +274,81 @@ impl Index {
 
     /// Orphan sweep: closes every open row that is not in `keep` and has not been updated for
     /// [`SWEEP_STALE_MS`] before `now`, as `abandoned`, at `min(updated_at, started_at +
-    /// 3,600,000)`, and returns how many. At most [`EVENT_BATCH_ROWS`] rows per transaction. A row
-    /// in `keep`, a row updated within the stale window and a closed row are never touched.
+    /// 3,600,000)`, and returns how many: [`Index::sweep_plan`] and [`Index::sweep_step`] to the
+    /// end. A row in `keep`, a row updated within the stale window and a closed row are never
+    /// touched. `keep` may have any length (it only builds a set): the ADR's keep is the engine's
+    /// open ids plus every queued id plus the in-flight ids, up to 65,536 and more, and the caller
+    /// must pass all of them (a trimmed `keep` is the W7 race).
     ///
     /// # Errors
-    /// [`IndexError::InvalidRecord`] for more than [`MAX_EVENT_IDS`] ids in `keep`,
     /// [`IndexError::Busy`], [`IndexError::Sqlite`]. Rows closed before the failure stay closed.
     pub fn sweep_orphan_events(
         &mut self,
         keep: &[EventId],
         now: UnixMs,
     ) -> Result<u64, IndexError> {
-        if keep.len() > MAX_EVENT_IDS {
-            return Err(invalid("keep"));
-        }
-        let keep: HashSet<i64> = keep.iter().filter_map(|i| i.as_i64()).collect();
-        let cutoff = now.as_i64().saturating_sub(SWEEP_STALE_MS);
-        let mut after = 0i64;
+        let mut plan = Self::sweep_plan(keep, now);
         let mut total = 0u64;
-        loop {
-            let candidates = self.stale_open_ids(cutoff, after)?;
-            let Some(last) = candidates.last().copied() else {
-                return Ok(total);
-            };
-            let doomed: Vec<i64> = candidates
-                .iter()
-                .copied()
-                .filter(|id| !keep.contains(id))
-                .collect();
-            if !doomed.is_empty() {
-                let closed = sql::write_tx(&mut self.conn, "sweep orphan events", |w| {
-                    let mut n = 0u64;
-                    for id in &doomed {
-                        let c = w
-                            .write(
-                                sql::CLOSE_STALE_EVENT,
-                                params![id, cutoff, EndReason::Abandoned.code()],
-                            )
-                            .map_err(map_write("sweep orphan events"))?;
-                        n = n.saturating_add(to_u64(c));
-                    }
-                    Ok(n)
-                })?;
-                total = total.saturating_add(closed);
-            }
-            if candidates.len() < EVENT_BATCH_ROWS {
-                return Ok(total);
-            }
-            after = last;
+        while let Some(n) = self.sweep_step(&mut plan)? {
+            total = total.saturating_add(n);
         }
+        Ok(total)
+    }
+
+    /// The plan of one orphan sweep: the ids to keep and the staleness cut-off, fixed now. No I/O.
+    #[must_use]
+    pub fn sweep_plan(keep: &[EventId], now: UnixMs) -> SweepPlan {
+        SweepPlan {
+            keep: keep.iter().filter_map(|i| i.as_i64()).collect(),
+            cutoff: now.as_i64().saturating_sub(SWEEP_STALE_MS),
+            after: 0,
+            done: false,
+        }
+    }
+
+    /// One step of the sweep: reads the next batch of at most [`EVENT_BATCH_ROWS`] stale open rows
+    /// and closes those not in the plan's `keep` as `abandoned` in **one** write transaction (none
+    /// when the batch has nothing to close). Returns how many it closed, or `None` when the plan is
+    /// done. Rows applied, closed or touched between steps are safe: each close re-checks that the
+    /// row is still open and still stale.
+    ///
+    /// # Errors
+    /// [`IndexError::Busy`], [`IndexError::Sqlite`]. The plan did not advance; call again.
+    pub fn sweep_step(&mut self, plan: &mut SweepPlan) -> Result<Option<u64>, IndexError> {
+        if plan.done {
+            return Ok(None);
+        }
+        let candidates = self.stale_open_ids(plan.cutoff, plan.after)?;
+        let Some(last) = candidates.last().copied() else {
+            plan.done = true;
+            return Ok(None);
+        };
+        let doomed: Vec<i64> = candidates
+            .iter()
+            .copied()
+            .filter(|id| !plan.keep.contains(id))
+            .collect();
+        let mut closed = 0u64;
+        if !doomed.is_empty() {
+            closed = sql::write_tx(&mut self.conn, "sweep orphan events", |w| {
+                let mut n = 0u64;
+                for id in &doomed {
+                    let c = w
+                        .write(
+                            sql::CLOSE_STALE_EVENT,
+                            params![id, plan.cutoff, EndReason::Abandoned.code()],
+                        )
+                        .map_err(map_write("sweep orphan events"))?;
+                    n = n.saturating_add(to_u64(c));
+                }
+                Ok(n)
+            })?;
+        }
+        if candidates.len() < EVENT_BATCH_ROWS {
+            plan.done = true;
+        }
+        plan.after = last;
+        Ok(Some(closed))
     }
 
     fn stale_open_ids(&self, cutoff: i64, after: i64) -> Result<Vec<i64>, IndexError> {
@@ -481,11 +522,14 @@ impl Index {
         }
     }
 
-    /// Every camera with a counter row and its count, by camera id, at most [`MAX_COUNT_ROWS`].
-    pub(crate) fn event_counts(&self) -> Result<Vec<(String, u64)>, IndexError> {
+    /// Every camera with events (`n > 0`) and its count, by camera id, at most [`MAX_COUNT_ROWS`];
+    /// the flag is true when there were more (those cameras are not pruned in this run).
+    pub(crate) fn event_counts(&self) -> Result<(Vec<(String, u64)>, bool), IndexError> {
         let op = || IndexError::sqlite("read event counts");
         let mut stmt = sql::prepare(&self.conn, sql::EVENT_COUNTS).map_err(op())?;
-        let mut rows = stmt.query([to_i64(MAX_COUNT_ROWS)]).map_err(op())?;
+        let mut rows = stmt
+            .query([to_i64(MAX_COUNT_ROWS.saturating_add(1))])
+            .map_err(op())?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(op())? {
             let camera = match row.get_ref(0) {
@@ -498,7 +542,9 @@ impl Index {
             };
             out.push((camera.as_str().to_owned(), count_col(row, 1)?));
         }
-        Ok(out)
+        let truncated = out.len() > MAX_COUNT_ROWS;
+        out.truncate(MAX_COUNT_ROWS);
+        Ok((out, truncated))
     }
 
     /// The start of the camera's oldest segment, or `None` for a camera without segments.

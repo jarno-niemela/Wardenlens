@@ -186,13 +186,13 @@ pub(crate) const TOUCH_EVENT: &str = "UPDATE events SET updated_at_ms = MAX(upda
 /// `min(updated_at, started_at + 3,600,000)`.
 pub(crate) const CLOSE_OPEN_EVENTS: &str = "UPDATE events SET \
     ended_at_ms = MIN(updated_at_ms, started_at_ms + 3600000), end_reason = ?1 \
-    WHERE id IN (SELECT id FROM events WHERE ended_at_ms IS NULL LIMIT ?2)";
+    WHERE id IN (SELECT id FROM events INDEXED BY events_open WHERE ended_at_ms IS NULL LIMIT ?2)";
 
 /// ?1 the cut-off (`updated_at_ms` below it), ?2 the id to continue after, ?3 the row count. The
 /// open rows not updated since the cut-off, by id.
 pub(crate) const STALE_OPEN_EVENTS: ReadSql = ReadSql(
-    "SELECT id FROM events WHERE ended_at_ms IS NULL AND updated_at_ms < ?1 AND id > ?2 \
-    ORDER BY id LIMIT ?3",
+    "SELECT id FROM events INDEXED BY events_open WHERE ended_at_ms IS NULL \
+    AND updated_at_ms < ?1 AND id > ?2 ORDER BY id LIMIT ?3",
 );
 
 /// ?1 id, ?2 the cut-off, ?3 end reason code. The same close as [`CLOSE_OPEN_EVENTS`], for one row
@@ -240,9 +240,9 @@ pub(crate) const LIST_EVENTS_ALL: ReadSql = ReadSql(
     ORDER BY started_at_ms DESC, id DESC LIMIT ?7",
 );
 
-/// ?1 the row count. Every camera with a counter row and its count.
+/// ?1 the row count. Every camera with events and its count.
 pub(crate) const EVENT_COUNTS: ReadSql =
-    ReadSql("SELECT camera_id, n FROM event_counts ORDER BY camera_id LIMIT ?1");
+    ReadSql("SELECT camera_id, n FROM event_counts WHERE n > 0 ORDER BY camera_id LIMIT ?1");
 
 pub(crate) const OLDEST_SEGMENT_START: ReadSql =
     ReadSql("SELECT MIN(started_at_ms) FROM segments WHERE camera_id = ?1");
