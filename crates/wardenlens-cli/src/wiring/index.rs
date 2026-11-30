@@ -9,15 +9,20 @@
 //! the API ([`SegmentLister`], [`TokenStore`]), which run on the blocking pool because SQLite
 //! blocks (ADR 0005 section 4). Errors reach the API without detail (SEC-6).
 //!
-//! **Two kinds of caller, two kinds of lock (#410).** The background tasks (the recorders, the
-//! storage tick, the downloads' segment open through `StorageFiles`, which has its own cap) call
-//! [`SegmentIndex`], which waits on the bare lock (`IndexCell::lock_background`). **Every
-//! request-path index closure** goes through the one helper `IndexCell::read`: one of
-//! ADR 0007 section 9's 16 lookup permits, taken with `acquire` inside the request's own 2 s
-//! deadline, moved into the closure and released inside it; then the timed lock (ADR 0009 section
-//! 5.2) against the absolute deadline; then the work. A request that closes at once therefore
-//! leaves at most 16 closures, never one per request (ADR 0009 section 7 rule 4). A test greps
-//! this directory for a bare lock outside those two places.
+//! **Two kinds of caller, two types (#410, #420).** [`handles`] builds both from one
+//! `Arc<IndexCell>`. [`BackgroundIndex`] is the only type that implements [`SegmentIndex`]: the
+//! recorders, the storage tick, the mover and the reconciliation hold it, and each call waits on
+//! the bare lock (`IndexCell::lock_background`). [`SharedIndex`] is what the API gets. It does
+//! **not** implement `SegmentIndex` and cannot name the bare lock, so request code cannot take it
+//! from a `spawn_blocking` either (a test pins this at compile time). **Every request-path index
+//! access** goes through `IndexCell`'s helpers: one of ADR 0007 section 9's 16 lookup permits
+//! (an unauthenticated caller only one of its 12, the other 4 are reserved), taken inside the
+//! request's own deadline, moved into the closure and released inside it; then the timed lock
+//! (ADR 0009 section 5.2) against the absolute deadline; then the work, under the scoped
+//! busy timeout. A request that closes at once therefore leaves at most 16 closures, never one
+//! per request (ADR 0009 section 7 rule 4). The downloads' segment row reaches the same helper
+//! through `SegmentLookup` (a blocking read on the download's own thread, which
+//! `MAX_DOWNLOADS` caps). A test scans this directory for what the types do not cover.
 
 use std::sync::Arc;
 
@@ -30,8 +35,9 @@ use wardenlens_core::storage::{
 use wardenlens_core::time::{Timestamp, UnixMs};
 use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};
 use wardenlens_index::{Index, IndexError};
+use wardenlens_storage::{LookupError, SegmentLookup};
 
-use self::cell::{IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};
+use self::cell::{Caller, IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};
 
 mod cell;
 
@@ -50,9 +56,9 @@ pub(crate) enum RequestError {
     Failed,
 }
 
-/// The index behind its cell, cloneable. It holds nothing that can lock: the mutex is private to
-/// [`cell`], reached only through `IndexCell::read` (request path) and
-/// `IndexCell::lock_background` (the `SegmentIndex` impl below).
+/// The request-path handle, cloneable. It holds nothing that can lock: the mutex is private to
+/// [`cell`], and this type reaches it only through the permit and timed-lock helpers. It does not
+/// implement [`SegmentIndex`].
 #[derive(Clone)]
 pub(crate) struct SharedIndex {
     cell: Arc<IndexCell>,
@@ -64,22 +70,41 @@ impl std::fmt::Debug for SharedIndex {
     }
 }
 
+/// The background handle (the recorders, the storage tick, the mover, the reconciliation),
+/// cloneable. The one implementor of [`SegmentIndex`]; every call takes the bare lock.
+#[derive(Clone)]
+pub(crate) struct BackgroundIndex {
+    cell: Arc<IndexCell>,
+}
+
+impl std::fmt::Debug for BackgroundIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackgroundIndex { .. }")
+    }
+}
+
+/// The one index of the process as its two handles, built from the same cell.
+pub(crate) fn handles(index: Index) -> (SharedIndex, BackgroundIndex) {
+    with_timing(index, Arc::new(RealClock::new()), Arc::new(ThreadSleeper))
+}
+
+fn with_timing(
+    index: Index,
+    clock: Arc<dyn MonotonicClock>,
+    sleeper: Arc<dyn Sleeper>,
+) -> (SharedIndex, BackgroundIndex) {
+    let cell = Arc::new(IndexCell::new(index, clock, sleeper));
+    (
+        SharedIndex {
+            cell: Arc::clone(&cell),
+        },
+        BackgroundIndex { cell },
+    )
+}
+
 impl SharedIndex {
-    pub(crate) fn new(index: Index) -> Self {
-        Self::with_timing(index, Arc::new(RealClock::new()), Arc::new(ThreadSleeper))
-    }
-
-    fn with_timing(
-        index: Index,
-        clock: Arc<dyn MonotonicClock>,
-        sleeper: Arc<dyn Sleeper>,
-    ) -> Self {
-        Self {
-            cell: Arc::new(IndexCell::new(index, clock, sleeper)),
-        }
-    }
-
-    /// The one helper of every request-path index closure (SEC-10): see [`IndexCell::read`].
+    /// The one helper of every request-path index closure of an authenticated caller (SEC-10): see
+    /// [`IndexCell::read`].
     ///
     /// # Errors
     /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
@@ -88,11 +113,56 @@ impl SharedIndex {
         R: Send + 'static,
         F: FnOnce(&Index) -> R + Send + 'static,
     {
-        self.cell.read(work).await
+        self.cell.read(Caller::Authenticated, work).await
+    }
+
+    /// The read of the authentication lookup itself, before the caller is known: it can never
+    /// take the 4 permits reserved for authenticated callers.
+    ///
+    /// # Errors
+    /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
+    pub(crate) async fn read_preauth<R, F>(&self, work: F) -> Result<R, RequestError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Index) -> R + Send + 'static,
+    {
+        self.cell.read(Caller::PreAuth, work).await
+    }
+
+    /// The request-path write (ADR 0009 section 7): see [`IndexCell::write`].
+    ///
+    /// # Errors
+    /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no route writes yet: the preferences PUT and logout, #293"
+        )
+    )]
+    pub(crate) async fn write<R, F>(&self, work: F) -> Result<R, RequestError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Index) -> R + Send + 'static,
+    {
+        self.cell.write(work).await
     }
 }
 
-impl SegmentIndex for SharedIndex {
+/// The downloads' segment row (`StorageFiles::open_segment` calls it on its blocking thread).
+impl SegmentLookup for SharedIndex {
+    fn get(&self, id: SegmentId) -> Result<Option<IndexedSegment>, LookupError> {
+        self.cell
+            .read_blocking(|index| index.get(id))
+            .map_err(|e| match e {
+                RequestError::Unavailable => LookupError::Unavailable,
+                RequestError::Failed => LookupError::Failed,
+            })?
+            .map_err(|_| LookupError::Failed)
+    }
+}
+
+impl SegmentIndex for BackgroundIndex {
     type Error = IndexError;
 
     fn insert(&mut self, record: &SegmentRecord, tier: Tier) -> Result<SegmentId, IndexError> {
@@ -174,7 +244,7 @@ impl SegmentLister for SharedIndex {
 impl TokenStore for SharedIndex {
     async fn find(&self, id: &TokenId) -> Result<Option<TokenRecord>, TokenStoreError> {
         let id = *id;
-        self.read(move |index| index.find_token(&id))
+        self.read_preauth(move |index| index.find_token(&id))
             .await
             .map_err(|e| match e {
                 RequestError::Unavailable => TokenStoreError::Unavailable,

@@ -8,7 +8,8 @@
 //! would run two storage loops on the same files, ADR 0005 section 7). `Index::open`'s own
 //! `flock` serialises only openers and is released after the open; `token` and `import` therefore
 //! run beside a live `serve` and serialise with it only through that open. There is exactly one
-//! [`Index`] per process: it is shared behind [`SharedIndex`].
+//! [`Index`] per process: it is shared behind [`BackgroundIndex`] (the recorders and the storage
+//! loop) and [`SharedIndex`] (the API).
 //!
 //! **Start-up order** (ADR 0005, the #68 row): the hot root is opened once and locked, the
 //! storage loop is built on that handle, the start-up reconciliation probes both volumes and runs
@@ -66,7 +67,7 @@ use wardenlens_storage::{
 };
 
 pub(crate) use self::http::{Accept, ConnectionStats, HttpLimits};
-use self::index::SharedIndex;
+use self::index::{BackgroundIndex, SharedIndex};
 pub(crate) use self::limits::raise_nofile_limit;
 use self::status::{Directory, Links, Snapshots, track_link};
 use self::storage_task::Wake;
@@ -243,8 +244,8 @@ impl Drop for AbortOnDrop {
 
 /// What start-up built before the recorders start.
 struct Prepared<U> {
-    looper: StorageLoop<SharedIndex, wardenlens_storage::RealFs, U>,
-    files: StorageFiles<SharedIndex>,
+    looper: StorageLoop<BackgroundIndex, wardenlens_storage::RealFs, U>,
+    files: StorageFiles<BackgroundIndex>,
     /// The hot root, opened once; the storage loop has its own descriptor of the same directory.
     hot: Arc<RootDir>,
     /// Held until the service has stopped.
@@ -257,12 +258,14 @@ struct Prepared<U> {
 /// pool.
 async fn prepare<U: VolumeUsage + Send + 'static>(
     config: &Config,
-    index: &SharedIndex,
+    index: &BackgroundIndex,
+    request: &SharedIndex,
     usage: U,
     tuning: &Tuning,
 ) -> Result<Prepared<U>, ServeError> {
     let cfg = storage_config(config, tuning);
     let index = index.clone();
+    let request = request.clone();
     tokio::task::spawn_blocking(move || {
         let hot_error = |e| ServeError::Storage(StorageError::HotRoot(e));
         let hot = RootDir::open(&cfg.hot_root).map_err(hot_error)?;
@@ -270,6 +273,9 @@ async fn prepare<U: VolumeUsage + Send + 'static>(
         let shared = hot.try_clone().map_err(hot_error)?;
         let (mut looper, files) =
             Storage::open_on(hot, cfg, index, usage).map_err(ServeError::Storage)?;
+        // The downloads read their segment row through the request-path handle (permits, timed
+        // lock, a deadline), never through the background handle the loop uses (#420).
+        let files = files.with_lookup(Arc::new(request));
         let reconciled = looper.reconcile_startup().map_err(ServeError::Reconcile)?;
         Ok(Prepared {
             looper,
@@ -311,7 +317,7 @@ where
             stop.cancel();
         }
     }));
-    let index = SharedIndex::new(index);
+    let (index, background) = index::handles(index);
     let segment = SegmentConfig::new(config.segment_target_secs(), MAX_SEGMENT_BYTES)
         .map_err(ServeError::Segment)?;
     let recorder_config = tuning.recorder.with_segment(segment);
@@ -322,7 +328,7 @@ where
             tracing::info!("stopped during start-up; nothing was started");
             return Ok(Stopped::Abandoned);
         }
-        p = prepare(config, &index, usage, &tuning) => p?,
+        p = prepare(config, &background, &index, usage, &tuning) => p?,
     };
     let Prepared {
         looper,
@@ -343,7 +349,7 @@ where
         cameras,
         &Shared {
             hot,
-            index: index.clone(),
+            index: background,
             config: recorder_config,
             supervisor: tuning.supervisor,
             cancel: cancel.clone(),
@@ -525,7 +531,7 @@ fn storage_config(config: &Config, tuning: &Tuning) -> StorageConfig {
 /// What every camera's tasks share.
 struct Shared<'a> {
     hot: Arc<RootDir>,
-    index: SharedIndex,
+    index: BackgroundIndex,
     config: RecorderConfig,
     supervisor: SupervisorConfig,
     cancel: CancelToken,

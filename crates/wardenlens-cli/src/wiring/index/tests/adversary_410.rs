@@ -55,11 +55,7 @@ async fn a_panicking_closure_returns_its_permit_and_the_poisoned_lock_still_serv
 async fn the_permit_wait_answers_unavailable_exactly_at_the_deadline() {
     let fx = Fixture::new(spin);
     let mut permits: Vec<_> = (0..ADR_PERMITS)
-        .map(|_| {
-            Arc::clone(&fx.index.cell.permits())
-                .try_acquire_owned()
-                .unwrap()
-        })
+        .map(|_| fx.index.cell.permits().try_acquire_owned().unwrap())
         .collect();
     let index = fx.index.clone();
     let request = tokio::spawn(async move { list_once(&index).await });
@@ -90,11 +86,7 @@ async fn the_permit_wait_answers_unavailable_exactly_at_the_deadline() {
 async fn one_free_permit_serves_a_request_that_needs_both_the_lookup_and_the_listing() {
     let fx = Fixture::new(spin);
     let _taken: Vec<_> = (0..ADR_PERMITS - 1)
-        .map(|_| {
-            Arc::clone(&fx.index.cell.permits())
-                .try_acquire_owned()
-                .unwrap()
-        })
+        .map(|_| fx.index.cell.permits().try_acquire_owned().unwrap())
         .collect();
     let served = serve(index_router(&fx)).await;
     let (status, response) = served
@@ -146,11 +138,13 @@ async fn three_hundred_closed_connections_on_the_recordings_route_leave_at_most_
         drop(s);
         assert!(fx.outstanding() <= ADR_PERMITS, "{}", fx.outstanding());
     }
-    until("16 closures wait for the lock", || {
-        fx.outstanding() == ADR_PERMITS
+    // The authentication lookup is the pre-auth caller (#420: 4 of the 16 are reserved for
+    // authenticated reads), so with the lock wedged it fills its 12 and no more.
+    until("12 lookups wait for the lock", || {
+        fx.outstanding() == ADR_PREAUTH_PERMITS
     })
     .await;
-    assert_eq!(fx.peak(), ADR_PERMITS);
+    assert_eq!(fx.peak(), ADR_PREAUTH_PERMITS);
     drop(held);
     until("the closures end", || fx.outstanding() == 0).await;
     until("the permits return", || fx.free_permits() == ADR_PERMITS).await;
