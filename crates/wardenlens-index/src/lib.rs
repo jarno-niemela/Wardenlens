@@ -28,6 +28,7 @@ mod tokens;
 
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::registry::Held;
 use crate::sql::Db;
@@ -66,7 +67,48 @@ pub(crate) fn parent_of(path: &Path) -> &Path {
     }
 }
 
+/// Restores the default busy timeout when dropped (also when the scoped closure panics).
+struct BusyScope<'a>(&'a mut Index);
+
+impl Drop for BusyScope<'_> {
+    fn drop(&mut self) {
+        // The setter only stores the timeout in the open connection; it has nothing to report.
+        let _ = self.0.conn.set_busy_timeout(BUSY_TIMEOUT);
+    }
+}
+
 impl Index {
+    /// The busy timeout of the connection right now (5 s unless inside
+    /// [`with_busy_timeout`](Self::with_busy_timeout)).
+    ///
+    /// # Errors
+    /// [`IndexError::Sqlite`].
+    pub fn busy_timeout(&self) -> Result<Duration, IndexError> {
+        let ms: i64 = sql::query_row(&self.conn, sql::GET_BUSY, [], |r| r.get(0))
+            .map_err(IndexError::sqlite("busy timeout"))?;
+        Ok(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+    }
+
+    /// Runs `f` with the connection's busy timeout set to `timeout` (ADR 0009 section 5.2: 0.5 s
+    /// on the request path), and restores [`BUSY_TIMEOUT`] before returning, also when `f`
+    /// panics, so no other caller of the shared handle ever sees the short value.
+    ///
+    /// # Errors
+    /// [`IndexError::Sqlite`] when the timeout cannot be set; `f` is then not run.
+    pub fn with_busy_timeout<R>(
+        &mut self,
+        timeout: Duration,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, IndexError> {
+        self.conn
+            .set_busy_timeout(timeout)
+            .map_err(IndexError::sqlite("busy timeout"))?;
+        let scope = BusyScope(self);
+        let out = f(&mut *scope.0);
+        drop(scope);
+        Ok(out)
+    }
+
     /// Opens the index at `path`, creating it (mode `0600`) when the file is missing or empty,
     /// and migrates it to the schema of this build.
     ///
