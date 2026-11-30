@@ -179,7 +179,9 @@ pub struct Protocol {
 }
 
 /// What an event is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+///
+/// ADR 0007 section 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EventKind {
@@ -189,6 +191,8 @@ pub enum EventKind {
     Person,
     /// A vehicle was detected.
     Vehicle,
+    /// An animal was detected (Reolink `dog_cat`; no catalogue entry uses it until observed, ADR 0007 section 1).
+    Animal,
     /// Intrusion rule fired.
     Intrusion,
     /// Line-crossing rule fired.
@@ -202,13 +206,30 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Every variant, in stable-code order with `ClientDisconnect` last. A table test proves it is
+    /// complete (ADR 0007 section 1, TEST-9).
+    pub const ALL: [Self; 9] = [
+        Self::Motion,
+        Self::Person,
+        Self::Vehicle,
+        Self::Animal,
+        Self::Intrusion,
+        Self::LineCross,
+        Self::Tamper,
+        Self::SmartEvent,
+        Self::ClientDisconnect,
+    ];
+
     /// Stable lowercase name, as used in the TOML files.
+    ///
+    /// ADR 0007 section 1.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Motion => "motion",
             Self::Person => "person",
             Self::Vehicle => "vehicle",
+            Self::Animal => "animal",
             Self::Intrusion => "intrusion",
             Self::LineCross => "line_cross",
             Self::Tamper => "tamper",
@@ -216,10 +237,74 @@ impl EventKind {
             Self::ClientDisconnect => "client_disconnect",
         }
     }
+
+    /// The kind whose [`as_str`](Self::as_str) spelling is exactly `name`; `None` for anything else
+    /// (a pass-list: no case folding, no trimming).
+    ///
+    /// ADR 0007 section 1.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == name)
+    }
+
+    /// The stored code of an event kind (ADR 0007 section 1): 1 `motion`, 2 `person`, 3 `vehicle`,
+    /// 4 `animal`, 5 `intrusion`, 6 `line_cross`, 7 `tamper`, 8 `smart_event`. `None` for
+    /// `ClientDisconnect`, a client-presence signal that is never stored as an event. An
+    /// exhaustive `match`: a new variant does not compile until it gets a code or `None`.
+    #[must_use]
+    pub const fn event_code(self) -> Option<u8> {
+        match self {
+            Self::Motion => Some(1),
+            Self::Person => Some(2),
+            Self::Vehicle => Some(3),
+            Self::Animal => Some(4),
+            Self::Intrusion => Some(5),
+            Self::LineCross => Some(6),
+            Self::Tamper => Some(7),
+            Self::SmartEvent => Some(8),
+            Self::ClientDisconnect => None,
+        }
+    }
+
+    /// The kind stored under `code`; `None` for a code no kind owns (0, 9 and above).
+    ///
+    /// ADR 0007 section 1.
+    #[must_use]
+    pub fn from_event_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.event_code() == Some(code))
+    }
+
+    /// True for a kind that may be stored and reported as an event: exactly the kinds with an
+    /// [event code](Self::event_code). The one predicate the events module, the API's `?kind=`
+    /// validation and the catalogue test share (SEC-10).
+    ///
+    /// ADR 0007 section 1.
+    #[must_use]
+    pub const fn is_event_kind(self) -> bool {
+        self.event_code().is_some()
+    }
+
+    /// Position in [`ALL`](Self::ALL); an exhaustive `match` so a variant missing from `ALL` fails a test.
+    #[cfg(test)]
+    const fn ordinal(self) -> usize {
+        match self {
+            Self::Motion => 0,
+            Self::Person => 1,
+            Self::Vehicle => 2,
+            Self::Animal => 3,
+            Self::Intrusion => 4,
+            Self::LineCross => 5,
+            Self::Tamper => 6,
+            Self::SmartEvent => 7,
+            Self::ClientDisconnect => 8,
+        }
+    }
 }
 
 /// Channel an event arrives on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+///
+/// ADR 0007 section 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EventSource {
@@ -229,6 +314,46 @@ pub enum EventSource {
     Baichuan,
     /// Vendor CGI long-poll.
     Cgi,
+}
+
+impl EventSource {
+    /// Every channel.
+    ///
+    /// ADR 0007 section 1.
+    pub const ALL: [Self; 3] = [Self::Onvif, Self::Baichuan, Self::Cgi];
+
+    /// Stable lowercase name, as used in the TOML files.
+    ///
+    /// ADR 0007 section 1.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Onvif => "onvif",
+            Self::Baichuan => "baichuan",
+            Self::Cgi => "cgi",
+        }
+    }
+
+    /// Position in [`ALL`](Self::ALL); an exhaustive `match`, so a variant missing from `ALL` fails a test.
+    #[cfg(test)]
+    const fn ordinal(self) -> usize {
+        match self {
+            Self::Onvif => 0,
+            Self::Baichuan => 1,
+            Self::Cgi => 2,
+        }
+    }
+
+    /// The channel's bit in the stored `sources` mask (ADR 0007 section 1): `onvif` 1,
+    /// `baichuan` 2, `cgi` 4; 8 is reserved for the Phase 3 analysis source. An exhaustive `match`.
+    #[must_use]
+    pub const fn source_bit(self) -> u8 {
+        match self {
+            Self::Onvif => 1,
+            Self::Baichuan => 2,
+            Self::Cgi => 4,
+        }
+    }
 }
 
 /// How firmly an event is known to work.
@@ -399,6 +524,23 @@ vendor = "Acme"
 model = "Cam 1"
 support = "community"
 "#;
+
+    #[test]
+    fn event_kind_all_is_complete_and_in_ordinal_order() {
+        // `ordinal` is an exhaustive match: a new variant must get a position, and `ALL` must hold it there.
+        assert_eq!(EventKind::ALL.len(), 9);
+        for (i, k) in EventKind::ALL.iter().enumerate() {
+            assert_eq!(k.ordinal(), i, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn event_source_all_is_complete_and_in_ordinal_order() {
+        assert_eq!(EventSource::ALL.len(), 3);
+        for (i, s) in EventSource::ALL.iter().enumerate() {
+            assert_eq!(s.ordinal(), i, "{s:?}");
+        }
+    }
 
     #[test]
     fn parses_minimal_entry() {
