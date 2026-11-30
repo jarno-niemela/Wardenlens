@@ -321,6 +321,10 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   Strict-Transport-Security: max-age=86400
   ```
 
+  > Amended by ADR 0009 section 8.7: the HSTS value and when it is sent are owned there. The default `max-age` is the 86400 shown
+  > above, but it is configurable (`api.hsts_max_age_secs`, 0 to 31536000) and the header is **never sent when the request's host is
+  > `localhost`, a `*.localhost` name or a loopback literal**; this fixed line defers to ADR 0009.
+
   `Strict-Transport-Security` and the cookie `Secure` flag are keyed on the **scheme of the browser-facing public origin,
   not on the listener** (ruling R6, owned by ADR 0009): they apply when an `https` origin is configured (an `https`
   entry in the public origins or `api.allowed_origins`) or the listener itself is TLS, and never merely because the
