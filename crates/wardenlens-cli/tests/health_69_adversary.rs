@@ -37,8 +37,12 @@ impl Cfg {
             fs::create_dir_all(&p).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        // A wildcard listener is non-loopback, so config load demands TLS files and (for a wildcard)
+        // an allowed origin (ADR 0009 section 8). Only config load reads them here; the health
+        // probe itself stays plain HTTP until the TLS listener task.
         let flag = if allow_unspecified {
-            "allow_unspecified_bind = true\n"
+            "allow_unspecified_bind = true\ntls_cert_file = \"/srv/wardenlens/tls/cert.pem\"\n\
+             tls_key_file = \"/srv/wardenlens/tls/key.pem\"\nallowed_origins = [\"https://nvr.example\"]\n"
         } else {
             ""
         };

@@ -13,7 +13,7 @@ mod ports_tests;
 
 pub use classify::{
     ClassifierConfig, ClientClass, ClientClassifier, ForwardHeaders, IpNet, MAX_FORWARDED_ENTRIES,
-    NetParseError,
+    NetNotes, NetParseError,
 };
 pub use limits::{LimitsError, LiveLimits, LiveLimitsInput, MAX_CAP_SUM, check_cap_sum};
 pub use ports::{

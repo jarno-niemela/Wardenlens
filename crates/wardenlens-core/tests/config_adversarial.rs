@@ -24,9 +24,13 @@ path = "/srv/wardenlens/state/index.db"
 key_file = "/srv/wardenlens/state/secrets.key"
 "#;
 
+/// The bind matrix tests the LAN-only classes, not the mandatory-TLS rule (ADR 0009 section 8.1),
+/// so every listener here has TLS files and an origin: a wildcard TLS listener needs one.
 fn listen_cfg(listen: &str, unspec: bool, cgnat: bool) -> String {
     format!(
         "[api]\nlisten = \"{listen}\"\nallow_unspecified_bind = {unspec}\nallow_cgnat_bind = {cgnat}\n\
+         tls_cert_file = \"/srv/wardenlens/tls/cert.pem\"\ntls_key_file = \"/srv/wardenlens/tls/key.pem\"\n\
+         allowed_origins = [\"https://nvr.example\"]\n\
          [storage]\nhot_root = \"/srv/wardenlens/hot\"\narchive_root = \"/srv/wardenlens/archive\"\n\
          [database]\npath = \"/srv/wardenlens/state/index.db\"\n\
          [secrets]\nkey_file = \"/srv/wardenlens/state/secrets.key\"\n"
