@@ -518,6 +518,11 @@ fn code_only_reads_every_shape_of_raw_string() {
         ("r#\"a \" b\"#; x()", "\"\";x()"),
         ("r##\"a \"# b\"##; x()", "\"\";x()"),
         ("br\"\\\"; x()", "b\"\";x()"),
+        ("cr\"\\\"; lock_background()", "c\"\";lock_background()"),
+        ("cr#\"a\"#; x()", "c\"\";x()"),
+        // `abr"x"` is the identifier `abr` and a string, not a raw string.
+        ("abr\"x\"; y()", "abr\"\";y()"),
+        ("acr\"x\"; y()", "acr\"\";y()"),
         ("r\"lock_background()\"; x()", "\"\";x()"),
         // Not raw strings: a raw identifier, and identifiers that end in `r`.
         ("r#try(); x()", "r#try();x()"),
@@ -576,4 +581,118 @@ fn another_wiring_file_naming_the_background_handle_or_including_a_file_is_rejec
     assert!(scan("wiring/http.rs", "include!(\"x.rs\");"));
     assert!(scan("wiring/http.rs", "include! {\"x.rs\"}"));
     assert!(!scan("wiring/mod.rs", "fn f(i: BackgroundIndex) {}"));
+    assert!(scan(
+        "wiring/mod.rs",
+        "fn f() { Storage::open(cfg, i, u); }"
+    ));
+    assert!(scan(
+        "wiring/mod.rs",
+        "fn f() { Storage::open_with(cfg, i, u, w); }"
+    ));
+    assert!(!scan(
+        "wiring/mod.rs",
+        "fn f() { Storage::open_on(h, cfg, i, u, l); }"
+    ));
+}
+
+// ---- a permit that arrives after the lock deadline (ADR 0009 section 7 rule 1) ----
+
+/// A write waits for a permit up to 2.5 s but its lock deadline is 2 s: a permit that arrives at
+/// or after 2 s (both clocks) with the lock free answers `Unavailable` and the work never runs;
+/// one that arrives at 1.999 s is served. `work` runs are counted.
+#[tokio::test(start_paused = true)]
+async fn a_write_whose_permit_arrives_at_or_after_its_lock_deadline_does_not_run() {
+    for (at_ms, served) in [(1999_u64, true), (2000, false), (2400, false)] {
+        let fx = Fixture::new(spin);
+        let mut permits: Vec<_> = (0..ADR_PERMITS)
+            .map(|_| fx.index.cell.permits().try_acquire_owned().unwrap())
+            .collect();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (index, count) = (fx.index.clone(), Arc::clone(&runs));
+        let write = tokio::spawn(async move {
+            index
+                .write(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                })
+                .await
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let waited = Duration::from_millis(at_ms);
+        tokio::time::advance(waited).await;
+        fx.clock.advance(waited);
+        drop(permits.pop());
+        let r = write.await.unwrap();
+        assert_eq!(r.is_ok(), served, "at {at_ms} ms: {r:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), usize::from(served), "{at_ms}");
+        assert_eq!(fx.outstanding(), 0);
+    }
+}
+
+/// The same for a read: its permit wait (tokio) can end in time while the lock deadline on the
+/// injected clock has passed; the work then does not run. At 1.999 s it is served.
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_permit_arrives_at_or_after_its_lock_deadline_does_not_run() {
+    for (at_ms, served) in [(1999_u64, true), (2000, false), (2400, false)] {
+        let fx = Fixture::new(spin);
+        let mut permits: Vec<_> = (0..ADR_PERMITS)
+            .map(|_| fx.index.cell.permits().try_acquire_owned().unwrap())
+            .collect();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (index, count) = (fx.index.clone(), Arc::clone(&runs));
+        let read = tokio::spawn(async move {
+            index
+                .read(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                })
+                .await
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // The permit wait itself is still inside its 2 s; only the injected clock has run on.
+        tokio::time::advance(Duration::from_millis(at_ms.min(1999))).await;
+        fx.clock.advance(Duration::from_millis(at_ms));
+        drop(permits.pop());
+        let r = read.await.unwrap();
+        assert_eq!(r.is_ok(), served, "at {at_ms} ms: {r:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), usize::from(served), "{at_ms}");
+        assert_eq!(fx.outstanding(), 0);
+    }
+}
+
+/// A download's lookup gets its permit on the same poll that the clock reaches the deadline: the
+/// permit poll succeeds before it looks at the clock, so the lock step must refuse.
+#[tokio::test]
+async fn a_lookup_whose_permit_arrives_at_or_after_the_deadline_is_unavailable() {
+    for (at_ms, served) in [(1999_u64, true), (2000, false), (2400, false)] {
+        let held: Arc<Mutex<Vec<tokio::sync::OwnedSemaphorePermit>>> = Arc::default();
+        let release = Arc::clone(&held);
+        let fx = Fixture::new(move |clock| {
+            let clock = Arc::clone(clock);
+            Arc::new(StepSleeper::with(&Arc::clone(&clock), move |_| {
+                // On the first sleep: the clock jumps to `at_ms` and a permit comes free.
+                if !release.lock().unwrap().is_empty() {
+                    clock.set(Duration::from_millis(at_ms));
+                    release.lock().unwrap().pop();
+                }
+            }))
+        });
+        {
+            let mut h = held.lock().unwrap();
+            for _ in 0..ADR_PERMITS {
+                h.push(fx.index.cell.permits().try_acquire_owned().unwrap());
+            }
+        }
+        let r = blocking_get(&fx.index, SegmentId::new(1)).await;
+        let want = if served {
+            Ok(None)
+        } else {
+            Err(LookupError::Unavailable)
+        };
+        assert_eq!(r, want, "at {at_ms} ms");
+        assert_eq!(fx.outstanding(), 0);
+        assert_eq!(fx.free_permits(), ADR_PERMITS - held.lock().unwrap().len());
+    }
 }

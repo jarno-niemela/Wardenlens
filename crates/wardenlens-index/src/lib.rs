@@ -83,6 +83,7 @@ impl Index {
     ///
     /// # Errors
     /// [`IndexError::Sqlite`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn busy_timeout(&self) -> Result<Duration, IndexError> {
         let ms: i64 = sql::query_row(&self.conn, sql::GET_BUSY, [], |r| r.get(0))
             .map_err(IndexError::sqlite("busy timeout"))?;

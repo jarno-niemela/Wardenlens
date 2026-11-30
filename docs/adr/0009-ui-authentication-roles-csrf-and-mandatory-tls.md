@@ -3,7 +3,7 @@
 - Status: proposed
 - Date: 2026-11-29
 - Ticket: #275 (epic #17)
-- Amended by: #404 (login admission charge, store-step bounds, timed lock, rehash, blocking-thread bound; Appendix C, "Amendment #404" rounds 1 to 5)
+- Amended by: #420 (request-path busy timeout, pre-auth reserve, download deadline), #404 (login admission charge, store-step bounds, timed lock, rehash, blocking-thread bound; Appendix C, "Amendment #404" rounds 1 to 5)
 - Amends: ADR 0004 section 9 (API authentication, "no roles in v1", "no cookies", "no TLS in v1", the bind rules). ADR 0002 is not
   amended (it records camera protocols and says nothing about the API's own authentication); the back-reference is in ADR 0004 only.
 - Owns: cross-ADR rulings R1 (the `Origin` rule and its keys), R6 (`Secure` and HSTS) and the CSRF header of R2. ADR 0007, 0008 and
@@ -793,6 +793,8 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
   release). A second case cancels right after the spawn at a rate above 64 per 2.5 s. **Flusher test:** a session logged out, then a
   flush: the row stays absent (the `max()` update, no upsert), and the id has left the dirty set; **a revoked token stays in the snapshot, is flushed, and stays revoked (`revoked = 1` unchanged); a token whose `last_used_at_ms` is NULL is used once, flushed, and the column is then non-NULL (the `CASE` form), and a second use inside the minute is gated in memory; a request with a wrong secret marks nothing dirty.** **Rule 4
   (with #410):** the same loop against a route that reads the index (the segment listing) keeps the count at most 16.
+
+> **Amendment #420 (marked; it restates no figure above).** (1) **Request-path reads also run under the scoped 0.5 s `busy_timeout`**, restored before the lock is released, so a statement that holds the lock cannot keep every other caller out for ADR 0005's 5 s; a read is at most its 2 s of permit and lock wait plus 0.5 s. (2) **Pre-authentication reserve:** of the 16 lookup permits, **4 are reserved for authenticated callers**; the bearer lookup (the only unauthenticated index read) takes one of 12 pre-auth permits first and then one of the 16, so a flood of unknown tokens holds at most 12 (form B). (3) **Downloads:** a download's segment row (and its one re-read after `ENOENT`) goes through the same permits and timed lock **under one absolute 2 s deadline per download**, waits fairly (FIFO) against the asynchronous readers, and answers `503` with `Retry-After: 5` at the deadline. (4) **A closure whose permit arrives after its lock deadline does not run** (`Unavailable`): the timed lock tries once before it reads the clock, so the deadline is checked first.
 
 ### 8. TLS
 

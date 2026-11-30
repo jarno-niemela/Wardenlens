@@ -62,7 +62,7 @@ use wardenlens_recorder::{
     ChannelSource, HoldReason, HotStore, Recorder, RecorderConfig, RecorderHealth, RecorderState,
 };
 use wardenlens_storage::{
-    Reconciled, Storage, StorageConfig, StorageError, StorageFiles, StorageLoop, TickError,
+    Reconciled, RequestFiles, Storage, StorageConfig, StorageError, StorageLoop, TickError,
     VolumeUsage,
 };
 
@@ -245,7 +245,7 @@ impl Drop for AbortOnDrop {
 /// What start-up built before the recorders start.
 struct Prepared<U> {
     looper: StorageLoop<BackgroundIndex, wardenlens_storage::RealFs, U>,
-    files: StorageFiles<BackgroundIndex>,
+    files: RequestFiles,
     /// The hot root, opened once; the storage loop has its own descriptor of the same directory.
     hot: Arc<RootDir>,
     /// Held until the service has stopped.
@@ -271,11 +271,11 @@ async fn prepare<U: VolumeUsage + Send + 'static>(
         let hot = RootDir::open(&cfg.hot_root).map_err(hot_error)?;
         let lock = lock::lock_hot_root(&hot)?;
         let shared = hot.try_clone().map_err(hot_error)?;
-        let (mut looper, files) =
-            Storage::open_on(hot, cfg, index, usage).map_err(ServeError::Storage)?;
         // The downloads read their segment row through the request-path handle (permits, timed
-        // lock, a deadline), never through the background handle the loop uses (#420).
-        let files = files.with_lookup(Arc::new(request));
+        // lock, a deadline), never through the background handle the loop uses: `open_on`
+        // cannot be called without a lookup (#420).
+        let (mut looper, files) = Storage::open_on(hot, cfg, index, usage, Arc::new(request))
+            .map_err(ServeError::Storage)?;
         let reconciled = looper.reconcile_startup().map_err(ServeError::Reconcile)?;
         Ok(Prepared {
             looper,

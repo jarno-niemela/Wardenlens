@@ -759,13 +759,13 @@ fn wiring_sources(dir: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// True when the `r` at `at` begins a token: nothing identifier-like before it, or only the `b`
-/// of `br"..."` that itself begins one.
+/// True when the `r` at `at` begins a token: nothing identifier-like before it, or only the `b` or
+/// `c` of `br"..."` / `cr"..."` that itself begins one.
 fn token_start(c: &[char], at: usize) -> bool {
     let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
     match at.checked_sub(1).map(|p| c[p]) {
         None => true,
-        Some('b') => at == 1 || !ident(c[at - 2]),
+        Some('b' | 'c') => at == 1 || !ident(c[at - 2]),
         Some(p) => !ident(p),
     }
 }
@@ -1048,6 +1048,12 @@ fn check_other_source(path: &str, code: &str) {
         "{path} calls the background lock"
     );
     check_banned(path, code, false, false);
+    // `Storage::open` and `open_with` build a `StorageFiles` that reads rows through the
+    // background handle's bare lock; the service uses `open_on`, which requires a lookup.
+    assert!(
+        !code.contains("Storage::open(") && !code.contains("Storage::open_with("),
+        "{path}: a request-path `StorageFiles` without a lookup"
+    );
     // The background handle is named only where it is built and handed to the recorders and the
     // storage loop (`wiring/mod.rs`).
     assert!(
@@ -1097,3 +1103,5 @@ mod adversary_410_r2;
 mod adversary_410_r4;
 
 mod ticket_420;
+
+mod adversary_420;

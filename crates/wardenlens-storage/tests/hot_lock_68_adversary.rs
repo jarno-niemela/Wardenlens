@@ -5,6 +5,7 @@
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use wardenlens_core::storage::{MinFreePercent, Policy};
 use wardenlens_core::time::{DurationMs, Timestamp};
@@ -103,6 +104,20 @@ fn the_hot_lock_file_survives_reconciliation_and_ticks_byte_identical() {
     );
 }
 
+/// The request-path row source `open_on` now requires (#420); these tests never download.
+#[derive(Debug)]
+struct NoRows;
+
+impl wardenlens_storage::SegmentLookup for NoRows {
+    fn get(
+        &self,
+        _: wardenlens_core::storage::SegmentId,
+    ) -> Result<Option<wardenlens_core::storage::IndexedSegment>, wardenlens_storage::LookupError>
+    {
+        Ok(None)
+    }
+}
+
 /// `open_on` must use the handle, not `cfg.hot_root`: a config path that does not exist does not
 /// matter, and the walk sees the handle's directory.
 #[test]
@@ -116,6 +131,7 @@ fn open_on_uses_the_handed_root_not_the_config_path() {
         w.cfg(w.idx.join("no-such-hot-root")),
         index,
         StatvfsUsage,
+        Arc::new(NoRows),
     )
     .unwrap();
     let r = lp.reconcile_startup().unwrap().report;
@@ -136,6 +152,7 @@ fn open_on_zero_actions_per_tick_is_refused() {
         w.cfg(w.hot.clone()).with_max_actions_per_tick(0),
         index,
         StatvfsUsage,
+        Arc::new(NoRows),
     );
     assert!(matches!(r, Err(StorageError::NoActions)));
 }

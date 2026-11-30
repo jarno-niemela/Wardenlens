@@ -152,8 +152,10 @@ impl SharedIndex {
 /// The downloads' segment row (`StorageFiles::open_segment` calls it on its blocking thread).
 impl SegmentLookup for SharedIndex {
     fn get(&self, id: SegmentId) -> Result<Option<IndexedSegment>, LookupError> {
+        // One deadline per `open_segment`, shared by its re-read after `ENOENT`.
+        let deadline = wardenlens_storage::scoped_budget(|| self.cell.read_deadline());
         self.cell
-            .read_blocking(|index| index.get(id))
+            .read_blocking_until(deadline, |index| index.get(id))
             .map_err(|e| match e {
                 RequestError::Unavailable => LookupError::Unavailable,
                 RequestError::Failed => LookupError::Failed,

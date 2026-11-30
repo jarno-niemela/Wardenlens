@@ -15,7 +15,7 @@ use wardenlens_fsutil::RootDir;
 use crate::config::StorageConfig;
 use crate::error::{StorageError, TickError};
 use crate::evict::{self, Candidate};
-use crate::files::StorageFiles;
+use crate::files::{RequestFiles, SegmentLookup, StorageFiles};
 use crate::fs::{ArchiveSlot, Fs, RealFs};
 use crate::index::SharedIndex;
 use crate::mover::{Mover, Outcome, Skip};
@@ -256,7 +256,10 @@ impl Storage {
         F: Fs,
     {
         let hot = RootDir::open(&cfg.hot_root).map_err(StorageError::HotRoot)?;
-        Self::open_on_with(hot, cfg, index, usage, wrap)
+        let index = SharedIndex::new(index);
+        let (looper, hot, slot) = Self::build(hot, cfg, index.clone(), usage, wrap)?;
+        let files = StorageFiles::new(index, hot, slot);
+        Ok((looper, files))
     }
 
     /// As [`open`](Self::open) on a hot root that the caller has already opened, so that the
@@ -270,23 +273,29 @@ impl Storage {
         cfg: StorageConfig,
         index: I,
         usage: U,
-    ) -> Result<Built<I, RealFs, U>, StorageError>
+        lookup: Arc<dyn SegmentLookup>,
+    ) -> Result<(StorageLoop<I, RealFs, U>, RequestFiles), StorageError>
     where
         I: SegmentIndex,
         U: VolumeUsage,
     {
-        Self::open_on_with(hot, cfg, index, usage, |fs| fs)
+        let (looper, hot, slot) = Self::build(hot, cfg, SharedIndex::new(index), usage, |fs| fs)?;
+        Ok((looper, RequestFiles::new(lookup, hot, slot)))
     }
 
-    /// As [`open_on`](Self::open_on), with `wrap` applied to the real file system (private: only
-    /// `open_with` needs it).
-    fn open_on_with<I, U, F>(
+    /// The loop and the two handles that the file ports share, with `wrap` applied to the real
+    /// file system.
+    #[expect(
+        clippy::type_complexity,
+        reason = "private: the loop and the two shared handles, split by the two public callers"
+    )]
+    fn build<I, U, F>(
         hot: RootDir,
         cfg: StorageConfig,
-        index: I,
+        index: SharedIndex<I>,
         usage: U,
         wrap: impl FnOnce(RealFs) -> F,
-    ) -> Result<Built<I, F, U>, StorageError>
+    ) -> Result<(StorageLoop<I, F, U>, Arc<RootDir>, Arc<ArchiveSlot>), StorageError>
     where
         I: SegmentIndex,
         U: VolumeUsage,
@@ -297,8 +306,8 @@ impl Storage {
         }
         let hot = Arc::new(hot);
         let slot = Arc::new(ArchiveSlot::default());
-        let index = SharedIndex::new(index);
-        let files = StorageFiles::new(index.clone(), Arc::clone(&hot), Arc::clone(&slot));
+        let shared_hot = Arc::clone(&hot);
+        let shared_slot = Arc::clone(&slot);
         let probe = Probe::new(
             Arc::clone(&hot),
             &cfg.archive_root,
@@ -332,7 +341,7 @@ impl Storage {
             quarantine_count,
             rows: (TierRows::default(), TierRows::default()),
         };
-        Ok((looper, files))
+        Ok((looper, shared_hot, shared_slot))
     }
 }
 

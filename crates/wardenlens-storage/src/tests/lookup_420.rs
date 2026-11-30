@@ -37,11 +37,18 @@ impl SegmentLookup for Scripted {
     }
 }
 
-fn files_with(env: &Env, lookup: &Arc<Scripted>) -> crate::StorageFiles<super::support::TestIndex> {
-    let (mut lp, files) =
-        Storage::open_with(env.cfg(), env.index.clone(), env.usage.clone(), |r| r).unwrap();
+fn files_with(env: &Env, lookup: &Arc<Scripted>) -> crate::RequestFiles {
+    let hot = wardenlens_fsutil::RootDir::open(&env.hot).unwrap();
+    let (mut lp, files) = Storage::open_on(
+        hot,
+        env.cfg(),
+        env.index.clone(),
+        env.usage.clone(),
+        Arc::clone(lookup) as Arc<dyn SegmentLookup>,
+    )
+    .unwrap();
     lp.tick(now()).unwrap();
-    files.with_lookup(Arc::clone(lookup) as Arc<dyn SegmentLookup>)
+    files
 }
 
 /// One test per `LookupError` variant and per answer: unavailable is its own open error (the
@@ -95,4 +102,84 @@ fn the_re_read_after_enoent_uses_the_lookup() {
         SegmentOpenError::IndexUnavailable
     );
     assert_eq!(lookup.calls(), 2, "one read and one re-read, no loop");
+}
+
+/// The budget of one `open_segment` is shared by its two row reads (the re-read after `ENOENT`),
+/// and the next `open_segment` starts a new one.
+#[test]
+fn the_re_read_shares_the_budget_of_its_open_and_the_next_open_starts_a_new_one() {
+    #[derive(Debug)]
+    struct Budgeted {
+        row: IndexedSegment,
+        budgets: Mutex<Vec<u32>>,
+        next: Mutex<u32>,
+    }
+    impl SegmentLookup for Budgeted {
+        fn get(&self, _: SegmentId) -> Result<Option<IndexedSegment>, LookupError> {
+            let b = crate::scoped_budget(|| {
+                let mut n = self.next.lock().unwrap();
+                *n += 1;
+                *n
+            });
+            self.budgets.lock().unwrap().push(b);
+            Ok(Some(self.row.clone()))
+        }
+    }
+    let env = Env::new();
+    // A row whose file is missing: every open is ENOENT and reads the row twice.
+    let id = env.row("cam-1", 0, 300, Tier::Hot);
+    let row = env.index.get(id).unwrap().unwrap();
+    let probe = Arc::new(Budgeted {
+        row,
+        budgets: Mutex::new(Vec::new()),
+        next: Mutex::new(0),
+    });
+    let files = files_with(&env, &Scripted::new(Vec::new()))
+        .with_lookup(Arc::clone(&probe) as Arc<dyn SegmentLookup>);
+    for _ in 0..2 {
+        assert_eq!(
+            files.open_segment(id).unwrap_err(),
+            SegmentOpenError::NotFound
+        );
+    }
+    assert_eq!(*probe.budgets.lock().unwrap(), [1, 1, 2, 2]);
+}
+
+/// Outside an open every call is fresh; inside a scope the first value is kept, a budget of
+/// another type is not mistaken for it, and a nested scope neither sees nor clobbers the outer.
+#[test]
+fn the_scope_keeps_the_first_budget_per_type_and_restores_the_outer_one() {
+    use crate::files::LookupScope;
+    assert_eq!(crate::scoped_budget(|| 7_u64), 7);
+    assert_eq!(crate::scoped_budget(|| 8_u64), 8);
+    {
+        let _outer = LookupScope::enter();
+        assert_eq!(crate::scoped_budget(|| 1_u64), 1);
+        assert_eq!(crate::scoped_budget(|| 2_u64), 1, "kept");
+        assert_eq!(crate::scoped_budget(|| 3_i8), 3, "another type is fresh");
+        {
+            let _inner = LookupScope::enter();
+            assert_eq!(
+                crate::scoped_budget(|| 4_u64),
+                4,
+                "a nested scope starts empty"
+            );
+            assert_eq!(crate::scoped_budget(|| 5_u64), 4);
+        }
+        assert_eq!(
+            crate::scoped_budget(|| 6_u64),
+            1,
+            "the outer budget is back"
+        );
+    }
+    assert_eq!(crate::scoped_budget(|| 9_u64), 9, "no scope again");
+    // An inner scope that ends restores "inside a scope, nothing stored", not "no scope".
+    let _outer = LookupScope::enter();
+    drop(LookupScope::enter());
+    assert_eq!(crate::scoped_budget(|| 10_u64), 10);
+    assert_eq!(
+        crate::scoped_budget(|| 11_u64),
+        10,
+        "still inside the outer scope"
+    );
 }

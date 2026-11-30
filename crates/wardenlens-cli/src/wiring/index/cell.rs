@@ -10,10 +10,12 @@
 //! **absolute** deadline (follow-up #418: a closure that starts late gets no fresh budget); the
 //! clock and the sleeper are injected, so the timeout branch is tested without real waiting.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wardenlens_index::Index;
 
 use super::RequestError;
@@ -136,36 +138,27 @@ impl IndexCell {
         .map_err(|_| RequestError::Unavailable)?
     }
 
-    /// As [`acquire`](Self::acquire) for a caller that is already on a blocking thread (a
-    /// download's segment row): polls on the injected clock until `deadline`.
-    fn acquire_blocking(
-        &self,
-        caller: Caller,
-        deadline: Duration,
-    ) -> Result<Permits, RequestError> {
-        let attempt = || {
-            let pre = match caller {
-                Caller::PreAuth => match Arc::clone(&self.preauth).try_acquire_owned() {
-                    Ok(p) => Some(p),
-                    Err(TryAcquireError::NoPermits) => return None,
-                    Err(TryAcquireError::Closed) => return Some(Err(RequestError::Failed)),
-                },
-                Caller::Authenticated => None,
-            };
-            match Arc::clone(&self.permits).try_acquire_owned() {
-                Ok(main) => Some(Ok(Permits {
-                    _pre: pre,
-                    _main: main,
-                })),
-                Err(TryAcquireError::NoPermits) => None,
-                Err(TryAcquireError::Closed) => Some(Err(RequestError::Failed)),
-            }
-        };
+    /// As [`acquire`](Self::acquire) for an authenticated caller that is already on a blocking
+    /// thread (a download's segment row), until `deadline` on the injected clock. It waits
+    /// **fairly**: one `acquire_owned` future is queued once, in tokio's FIFO, and polled between
+    /// the backoff sleeps (a noop waker: this thread sleeps, nothing wakes it), so a download that
+    /// began waiting is served before the asynchronous readers that queued after it, instead of
+    /// being passed over by every later one as a `try_acquire` poll would be.
+    fn acquire_blocking(&self, deadline: Duration) -> Result<Permits, RequestError> {
+        let mut waiting = Box::pin(Arc::clone(&self.permits).acquire_owned());
+        let mut cx = Context::from_waker(Waker::noop());
         wait_until(
             deadline,
             self.clock.as_ref(),
             self.sleeper.as_ref(),
-            attempt,
+            || match waiting.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(main)) => Some(Ok(Permits {
+                    _pre: None,
+                    _main: main,
+                })),
+                Poll::Ready(Err(_)) => Some(Err(RequestError::Failed)),
+                Poll::Pending => None,
+            },
         )
         .map_err(|_| RequestError::Unavailable)?
     }
@@ -192,10 +185,12 @@ impl IndexCell {
     }
 
     /// The write variant (ADR 0009 section 7, rule 1): the same permits (an authenticated
-    /// caller), a permit wait of at most [`WRITE_DEADLINE`] and a lock wait that ends
-    /// [`SCOPED_BUSY_TIMEOUT`] before it, so permit wait, lock wait and statement stay inside
-    /// 2.5 s from the start. The statement runs under the scoped 0.5 s busy timeout, restored
-    /// before the lock is released.
+    /// caller), a permit wait of at most [`WRITE_DEADLINE`] and a lock deadline
+    /// [`SCOPED_BUSY_TIMEOUT`] before it (`start + 2 s`). A closure that gets its permit after
+    /// that deadline answers `Unavailable` without running (`locked`), so a statement starts
+    /// only before `start + 2 s` and, under the 0.5 s busy timeout, ends by `start + 2.5 s`
+    /// except for the disk time of the write itself. The busy timeout is restored before the lock
+    /// is released.
     ///
     /// # Errors
     /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
@@ -242,23 +237,33 @@ impl IndexCell {
             .map_err(|_| RequestError::Failed)?
     }
 
+    /// The deadline of a read that starts now: absolute, on the injected clock.
+    pub(super) fn read_deadline(&self) -> Duration {
+        self.clock.now().saturating_add(READ_DEADLINE)
+    }
+
     /// A read from a blocking thread that is already bounded elsewhere (a download's segment
     /// row; `MAX_DOWNLOADS` caps those threads): the same permits, lock deadline and busy
-    /// timeout as [`read`](Self::read), polled on the injected clock, with no extra thread.
+    /// timeout as [`read`](Self::read), on the injected clock, with no extra thread. The caller
+    /// passes the **absolute** `deadline` (from [`read_deadline`](Self::read_deadline)), so a
+    /// second read of the same download (the re-read after `ENOENT`) spends what the first left.
     ///
     /// # Errors
     /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
-    pub(super) fn read_blocking<R>(
+    pub(super) fn read_blocking_until<R>(
         &self,
+        deadline: Duration,
         work: impl FnOnce(&Index) -> R,
     ) -> Result<R, RequestError> {
-        let deadline = self.clock.now().saturating_add(READ_DEADLINE);
-        let permits = self.acquire_blocking(Caller::Authenticated, deadline)?;
+        let permits = self.acquire_blocking(deadline)?;
         self.locked(permits, deadline, move |i| work(i))
     }
 
     /// Holding `permits`: the timed lock until `deadline`, then `work` under the scoped busy
-    /// timeout. The permits drop last, after the count falls and the lock is released.
+    /// timeout. A deadline that has already passed answers `Unavailable` **before the first lock
+    /// attempt** (the timed lock tries once before it looks at the clock, so a permit that
+    /// arrived late would otherwise still take a free lock and run past the deadline). The
+    /// permits drop last, after the count falls and the lock is released.
     fn locked<R>(
         &self,
         permits: Permits,
@@ -269,6 +274,9 @@ impl IndexCell {
         let _permits = permits;
         #[cfg(test)]
         let _count = self.outstanding.enter();
+        if self.clock.now() >= deadline {
+            return Err(RequestError::Unavailable);
+        }
         let mut guard = lock_until(
             &self.mutex,
             deadline,
