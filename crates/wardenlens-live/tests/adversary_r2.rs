@@ -22,8 +22,8 @@ use wardenlens_core::catalogue::StreamRole;
 use wardenlens_core::time::{MonoMs, MonotonicClock, Timestamp};
 use wardenlens_core::video::{Frame, H264Params};
 use wardenlens_live::{
-    FRAME_OVERHEAD_BYTES, HubItem, LiveFrame, LiveHub, LiveLimits, MAX_PARAM_SET_BYTES,
-    Subscription,
+    FRAME_OVERHEAD_BYTES, HubItem, LiveFrame, LiveHub, LiveLimits, LiveLimitsInput,
+    MAX_PARAM_SET_BYTES, Subscription,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -37,11 +37,26 @@ impl MonotonicClock for StepClock {
     }
 }
 
+/// The legal limits for `subs` subscribers and a window of `bytes`. `_frames` was #299's per-subscriber queue
+/// length; ADR 0008's entry bound is `window_max_entries` (at least 256), left at its default here.
+fn limits(subs: usize, _frames: usize, bytes: usize) -> LiveLimits {
+    let subs = u32::try_from(subs).unwrap();
+    LiveLimits::new(LiveLimitsInput {
+        max_streams: subs,
+        max_streams_per_principal: subs.min(16),
+        remote_streams: subs.min(8),
+        remote_streams_per_principal: subs.min(4),
+        window_bytes: bytes as u64,
+        ..LiveLimitsInput::default()
+    })
+    .unwrap()
+}
+
 fn hub_with(subs: usize, frames: usize, bytes: usize) -> LiveHub<StepClock> {
     LiveHub::new(
         CameraId::new("cam-adv2").unwrap(),
         StreamRole::Main,
-        LiveLimits::new(subs, frames, bytes).unwrap(),
+        limits(subs, frames, bytes),
         StepClock(AtomicU64::new(0)),
     )
 }
@@ -89,15 +104,16 @@ fn dropping_the_last_handle_wakes_a_reader_parked_in_next() {
         let out = rt.block_on(async move {
             let mut seen = Vec::new();
             loop {
-                // Signal once the queue is empty, so the drop happens while (or before) we park.
-                if sub.queued() == 0 {
+                // Signal once both items were read (changed in #403: there is no `queued()`), so the drop
+                // happens while (or before) we park.
+                if seen.len() == 2 {
                     let _ = parked_tx.send(());
                 }
                 match sub.next().await {
                     HubItem::Params(_) => seen.push("P".to_owned()),
                     HubItem::Frame(f) => seen.push(format!("F{}", f.seq())),
                     HubItem::Skipped { frames } => seen.push(format!("S{frames}")),
-                    HubItem::End => {
+                    HubItem::End(_) => {
                         seen.push("E".to_owned());
                         break;
                     }
@@ -126,6 +142,7 @@ struct Reader {
     last: Option<u64>,
     reported: u64,
     cur: Option<Arc<H264Params>>,
+    dead: bool,
 }
 
 fn rejected_params() -> H264Params {
@@ -156,6 +173,7 @@ fn every_delivered_frame_is_decodable_with_the_params_the_reader_last_received()
                     last: None,
                     reported: 0,
                     cur: None,
+                    dead: false,
                 }),
                 1 if !readers.is_empty() => {
                     let i = (rng.next() as usize) % readers.len();
@@ -245,11 +263,16 @@ fn every_delivered_frame_is_decodable_with_the_params_the_reader_last_received()
                             rd.reported = 0;
                             rd.last = Some(s);
                         }
-                        HubItem::End => panic!("End on an open hub"),
+                        // Changed in #403: a params change or a rejected parameter set ends the epoch.
+                        HubItem::End(_) => {
+                            rd.dead = true;
+                            break;
+                        }
                         _ => {}
                     }
                 }
             }
+            readers.retain(|r| !r.dead);
         }
     }
 }
@@ -265,18 +288,18 @@ fn charge(f: &LiveFrame) -> usize {
     f.frame().data.len() + p + FRAME_OVERHEAD_BYTES
 }
 
-/// `LiveLimits::new` documents: "the memory of a hub is bounded by the largest queue plus one frame per
-/// subscriber, not by their sum". Allow the GOP cache (half a queue) on top. At a random stop point, every
-/// frame still held by any queue (plus the GOP, read through a joiner) must fit that bound.
+/// ADR 0008 section 1: the window is the only store, hard-capped at `W`, so the distinct frames any set of
+/// readers can read at one moment fit in `W` (changed in #403 from #299's "largest queue plus the GOP cache
+/// plus one frame per subscriber"). At a random stop point, every frame readable through any subscriber and
+/// a joiner must fit `W`.
 #[test]
-fn frames_retained_across_all_queues_stay_within_the_documented_hub_bound() {
+fn frames_retained_across_all_readers_stay_within_the_window_cap() {
     const SUBS: usize = 5;
     for seed in 1..25u64 {
         let h = hub_with(SUBS + 1, 64, Q);
         let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let mut subs: Vec<Subscription> = Vec::new();
         let stop = 50 + (rng.next() % 300) as usize;
-        let mut max_charge = 0usize;
         for _ in 0..stop {
             let r = rng.next();
             match r % 10 {
@@ -289,7 +312,6 @@ fn frames_retained_across_all_queues_stay_within_the_documented_hub_bound() {
                     let key = (r >> 8) % 6 == 0;
                     let disc = (r >> 16) % 25 == 0;
                     let len = MIB / 2 + ((r >> 24) as usize % (3 * MIB));
-                    max_charge = max_charge.max(len + FRAME_OVERHEAD_BYTES);
                     h.publish(frame(key, len, None, disc));
                 }
             }
@@ -303,14 +325,19 @@ fn frames_retained_across_all_queues_stay_within_the_documented_hub_bound() {
         let mut held: BTreeMap<u64, usize> = BTreeMap::new();
         let mut joiner = h.subscribe().unwrap();
         for s in subs.iter_mut().chain(std::iter::once(&mut joiner)) {
+            // `End` repeats forever (a reader off the window ends `Lagged`, changed in #403), so stop at it.
             while let Some(item) = s.try_next() {
-                if let HubItem::Frame(f) = item {
-                    held.insert(f.seq(), charge(&f));
+                match item {
+                    HubItem::Frame(f) => {
+                        held.insert(f.seq(), charge(&f));
+                    }
+                    HubItem::End(_) => break,
+                    _ => {}
                 }
             }
         }
         let total: usize = held.values().sum();
-        let bound = Q + Q / 2 + (SUBS + 1) * max_charge;
+        let bound = Q;
         assert!(
             total <= bound,
             "seed {seed}: {total} bytes of distinct frames held, bound {bound}"

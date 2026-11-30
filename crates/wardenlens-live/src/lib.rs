@@ -1,33 +1,50 @@
-//! The live frame fan-out hub (ADR 0008 section 1, ticket #299).
+//! The live frame fan-out hub (ADR 0008 section 1, tickets #299 and #403).
 //!
-//! One [`LiveHub`] per camera and stream role: **one producer** offers timestamped frames with
-//! [`LiveHub::publish`] (synchronous, never waits, never fails) and **many bounded subscribers** read them
-//! with [`Subscription::next`].
+//! One hub per camera and stream role: **one producer** ([`LiveHub`]) offers timestamped frames with
+//! [`LiveHub::publish`] (synchronous, never waits, never fails) and **many subscribers** read them through
+//! cursors with [`Subscription::next`].
 //!
-//! * A subscriber that cannot keep up is **moved to the next keyframe**: its queue is dropped, the frames
-//!   it missed are counted ([`HubItem::Skipped`], [`Subscription::skipped_total`]) and it resumes at the next
-//!   keyframe. It never delays the producer or another subscriber.
-//! * The latest SPS/PPS and the current GOP (keyframe plus the frames after it) are kept, so a new
-//!   subscriber receives [`HubItem::Params`] and then a keyframe first and can decode at once.
-//! * Subscriber counts, queue lengths and queue bytes are capped by [`LiveLimits`] (SEC-2); frame data is an
-//!   `Arc`, shared between subscribers and never copied per subscriber.
-//! * No lock is held across an `.await` (SEC-9): the state is a `std::sync::Mutex` taken only in
-//!   synchronous sections, and a `tokio::sync::Notify` per subscriber wakes the reader.
+//! # The shared window
+//! The retained window is **the only store**: one deque of frames under one mutex, hard-capped by
+//! `live.window_bytes` (`W`), `live.window_max_entries` and a monotonic age `live.window_max_age_secs`. A
+//! subscriber is a cursor (a few integers); no channel or per-subscriber queue holds frames, so memory is
+//! bounded by `W` plus one parameter set whatever the subscriber count. Eviction is in whole GOPs, before
+//! every push, on bytes whatever the media clock says. After each keyframe GOPs older than the time target
+//! `live.window_min_ms` are dropped (a target below the cap, never a floor).
 //!
-//! **Interim structure.** Each subscriber owns a bounded queue of `Arc<Frame>`. ADR 0008 section 1 specifies
-//! instead one shared retained window `W` with per-subscriber cursors, epochs, a `lagged` end and a keyframe
-//! view. That is ticket #403 (with the core live ports in #402) and replaces this queue; the public surface
-//! here (`publish`, `subscribe`, `next`, the caps) is what #403 keeps. Items are [`HubItem`]s: `Params`
-//! always precedes the first frame that uses them, for a joiner, a resumed reader and a reader that is keeping
-//! up. Dropping the last [`LiveHub`] handle closes the hub.
+//! # Lag
+//! A subscriber ends `Lagged` when (a) its cursor falls off the window, or (b) after its join burst, the
+//! media time still to deliver exceeds `max(3 s, current GOP)` continuously for `live.lag_persist_secs`
+//! (the ADR's "persistence" rule: a clock step that the cursor catches up with before the interval elapses
+//! lags nobody), or it does not drain its join burst within `live.join_burst_secs`. Boundaries: the burst
+//! bound is exceeded strictly after `join_burst_secs`; the persistence bound is met at `lag_persist_secs`.
+//! The timer rules run on every publish and in [`HubHandle::tick`], not on reads.
 //!
-//! Muxing to fMP4 (#298) and the HTTP and WebSocket adapters (#301) are not here.
+//! # Epochs and loss
+//! A parameter change, a source stall longer than `live.source_stall_secs` (`SourceLost`) and a rejected
+//! (oversize) parameter set end the **epoch**: every subscriber ends, the window is cleared, the next epoch
+//! starts at the next keyframe. The parameter sets are kept across every epoch end except a parameter
+//! change. A **loss** (a discontinuity on a delta frame, an oversize frame) drops frames until the next
+//! keyframe and keeps the epoch; subscribers see the hole as [`HubItem::Skipped`]. A **GOP overrun** (the
+//! current GOP alone breaks a bound) ends every subscriber `Restarted` and clears the window but keeps the
+//! epoch and its clock.
+//!
+//! # Handles
+//! [`LiveHub`] is the producer: dropping the last clone closes the hub (`SourceLost`). [`HubHandle`] only
+//! subscribes and does not keep it open. No lock is held across an `.await` (SEC-9).
+//!
+//! # Not here yet
+//! Muxing to fMP4 (the #298 writer, two per stream), the byte-budgeted tee, the on-demand sub-stream hub and
+//! the core `LiveSource` implementation are the rest of ticket #403 and follow this change; the HTTP and
+//! WebSocket adapters are #301. The window currently holds frames, not fragments.
 
 mod hub;
 mod limits;
+mod window;
 
-pub use hub::{HubError, HubItem, LiveFrame, LiveHub, Subscription};
-pub use limits::{FRAME_OVERHEAD_BYTES, LimitsError, LiveLimits, MAX_PARAM_SET_BYTES};
+pub use hub::{HubError, HubHandle, HubItem, LiveFrame, LiveHub, Subscription};
+pub use limits::{FRAME_OVERHEAD_BYTES, MAX_PARAM_SET_BYTES};
+pub use wardenlens_core::live::{LimitsError, LiveEndReason, LiveLimits, LiveLimitsInput};
 
 #[cfg(test)]
 mod tests;
