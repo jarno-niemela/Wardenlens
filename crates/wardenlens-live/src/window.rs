@@ -459,17 +459,28 @@ impl State {
             }
             self.writers = made;
         }
+        let wanted = self.wants_views();
+        if !wanted {
+            self.views.clear();
+        }
         let ran = match (self.writers.as_mut(), self.mp4_params.as_ref()) {
             (Some(w), Some(p)) => {
                 // The parameters travel with every frame the hub offers: a frame the writer rejects does not
                 // consume them (#407 (b)), so the next frame carries them forward.
                 // The key writer goes first: it only borrows, the all-frames writer takes the buffer.
-                let key_view = w.key.push(&LiveFrame {
-                    data: &data,
-                    is_sync: key,
-                    dts,
-                    params: Some(p),
-                });
+                // Key views are built only while a keyframes subscriber exists, and the key writer then starts
+                // its epoch (`mfhd` 1) at the first keyframe it is fed: it is reset while nobody wants views.
+                let key_view = if wanted {
+                    w.key.push(&LiveFrame {
+                        data: &data,
+                        is_sync: key,
+                        dts,
+                        params: Some(p),
+                    })
+                } else {
+                    let _ = w.key.end_epoch();
+                    Ok(Vec::new())
+                };
                 match key_view {
                     Ok(k) => w
                         .all
@@ -540,6 +551,7 @@ impl State {
                 self.push_frame(f, at, caps);
             }
         } else {
+            // `make_room` dropped the views it could before it gave up, so the held frame fits `W`.
             self.overrun();
         }
         if self.wants_views() {
@@ -643,20 +655,23 @@ impl State {
             }
             self.evict_front_gop();
         }
-        while !self.frames.entries.is_empty()
-            && (self.used_bytes().saturating_add(size) > caps.window_bytes
-                || self.frames.entries.len() >= caps.max_entries)
-        {
+        loop {
+            let over_bytes = self.used_bytes().saturating_add(size) > caps.window_bytes;
+            let over_entries =
+                !self.frames.entries.is_empty() && self.frames.entries.len() >= caps.max_entries;
+            if !over_bytes && !over_entries {
+                return true;
+            }
             if evictable(self) {
                 self.evict_front_gop();
-            } else if self.frames.entries.len() < caps.max_entries && self.views.pop_front() {
-                // The current GOP takes precedence over the key views (ADR 0008 section 1): only the bytes
-                // can be relieved by dropping the oldest view (a keyframes reader that kept up has read it).
+            } else if over_bytes && self.views.pop_front() {
+                // The current GOP takes precedence over the key views (ADR 0008 section 1): before it is
+                // declared an overrun, the oldest view goes (also with an empty window: the held frame and
+                // the views must fit `W`). Dropping a view cannot relieve the entry bound.
             } else {
                 return false;
             }
         }
-        true
     }
 
     /// After a keyframe: drop the oldest GOP while the window without it still spans `window_min_ms` of

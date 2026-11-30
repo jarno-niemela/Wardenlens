@@ -1544,6 +1544,7 @@ fn matrix_window_and_cursor_invariants_hold_for_arbitrary_interleavings() {
             }
             let mut st = vec![R::default(); 3];
             let (mut n, mut ms, mut tag) = (0u32, 0u64, 0u8);
+            let mut lost = std::collections::BTreeSet::new();
             for _ in 0..500 {
                 let r = rng.next();
                 for _ in 0..=(r % 6) {
@@ -1556,7 +1557,22 @@ fn matrix_window_and_cursor_invariants_hold_for_arbitrary_interleavings() {
                     });
                     n += 1;
                     ms += 40 + (k % 3) * 20;
-                    at(&h, &c, ms, frame(k % 8 == 0, n * 3600, len, p, k % 15 == 1));
+                    // The payload carries the publish index, so a delivered access unit can be traced back.
+                    let (key, disc) = (k % 8 == 0, k % 15 == 1);
+                    let mut data = avcc(key, len);
+                    data[6..14].copy_from_slice(&u64::from(n).to_be_bytes());
+                    if disc && !key {
+                        lost.insert(u64::from(n));
+                    }
+                    let f = Frame::new(
+                        data,
+                        key,
+                        n * 3600,
+                        Timestamp::from_unix_millis(0),
+                        Some(p.unwrap_or_else(|| params(1))),
+                        disc,
+                    );
+                    at(&h, &c, ms, f);
                     assert!(h.retained_bytes() <= W);
                     assert!(h.retained_entries() <= entries as usize);
                 }
@@ -1569,6 +1585,11 @@ fn matrix_window_and_cursor_invariants_hold_for_arbitrary_interleavings() {
                         match item {
                             HubItem::Fragment(f) => {
                                 fragments += 1;
+                                let tagged = u64::from_be_bytes(f.au()[6..14].try_into().unwrap());
+                                assert!(
+                                    !lost.contains(&tagged),
+                                    "seed {seed}: a delta with a discontinuity was delivered"
+                                );
                                 match r.last {
                                     Some((seq, tfdt, dur)) => {
                                         if i < 2 {

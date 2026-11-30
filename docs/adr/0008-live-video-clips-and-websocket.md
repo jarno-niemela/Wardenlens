@@ -206,6 +206,17 @@ ingest Frame --(await send)--> recorder (unchanged)
 - **All time bounds use the monotonic clock** (`Instant`/`tokio::time`), never the wall clock, so a stepped host clock cannot
   stall or mass-expire streams.
 
+> **Implementation note (#411, `wardenlens-live`).** Three rules the text above leaves open, as built:
+> (1) **A keyframes joiner takes the latest existing key view** (it does not wait a GOP after an overrun):
+> the key deque survives an overrun by design, so its newest entry is valid, and waiting would only delay a
+> still. (2) **Key views make room before an overrun.** Under the hard cap `W` the current GOP wins over the
+> key views: before the hub declares a GOP overrun (also with an empty all-frames window, and after an
+> overrun, for the held frame) it drops the oldest key views, so `retained <= W` holds after every push;
+> a keyframes reader that did not keep up then ends `lagged`. A view is built only after the GOP's own room
+> is settled. (3) **The key writer is fed only while a keyframes subscriber exists** and is reset (views
+> cleared) when none does, so the first view a keyframes subscriber receives is `mfhd` 1 with `tfdt` 0 and the
+> default 2 s duration (section 3); the all-frames `mfhd` and `tfdt` are a separate space.
+
 ### 2. Fragmenting live: one fragment per access unit
 
 - A live fragment holds **one sample**: `moof` (mfhd, traf: tfhd, tfdt v1, trun, one sample) + `mdat`, written by the

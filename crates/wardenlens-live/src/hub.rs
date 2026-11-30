@@ -434,7 +434,9 @@ impl<C: MonotonicClock + Send + Sync + 'static> LiveSource for HubHandle<C> {
                     });
                 }
                 // The per-hub bound is the api's `429`/`503` business; to a joiner it is "try later".
-                Err(_) => return Err(LiveError::SourceUnavailable),
+                Err(HubError::TooManySubscribers { .. }) => {
+                    return Err(LiveError::SourceUnavailable);
+                }
             }
         }
     }

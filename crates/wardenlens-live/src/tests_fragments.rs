@@ -19,11 +19,12 @@ use wardenlens_core::time::{MonoMs, MonotonicClock, Timestamp};
 use wardenlens_core::video::Frame;
 use wardenlens_mp4::{Fragment, H264Params as Mp4Params, Sample, init_segment};
 
+use crate::tests::Hub;
 use crate::tests::{
     FakeClock, MIB, MS, at, avcc, bare, drain, frame, hub, hub_with, key, limits, params, pf, seen,
     show, tfdts,
 };
-use crate::{HubError, HubItem, LiveHub, run_ticks};
+use crate::{HubError, HubItem, LiveHub, Subscription, run_ticks};
 
 fn mp4_params() -> Mp4Params {
     let p = params(1);
@@ -154,11 +155,7 @@ fn the_key_view_has_its_own_sequence_and_follows_the_measured_interval() {
         .collect();
     assert_eq!(
         got,
-        [
-            (2, 270_000, 270_000),
-            (3, 288_000, 45_000),
-            (4, 1_080_000, 450_000)
-        ]
+        [(1, 0, 180_000), (2, 18_000, 45_000), (3, 810_000, 450_000)]
     );
     assert!(views.iter().all(|f| f.is_sync()));
     // The all-frames space is independent of the key view's.
@@ -213,7 +210,7 @@ fn a_keyframes_subscriber_stays_connected_across_three_oversize_gops() {
         );
     }
     let s: Vec<u64> = seqs.iter().map(|x| x.0).collect();
-    assert_eq!(s, [2, 3, 4], "its own mfhd goes on");
+    assert_eq!(s, [1, 2, 3], "its own mfhd starts at 1 and goes on");
     assert!(seqs.windows(2).all(|w| w[0].1 < w[1].1), "tfdt rises");
 }
 
@@ -443,7 +440,7 @@ async fn the_subscription_yields_fragments_then_the_end_reason() {
     let LiveItem::Fragment(f) = LiveSubscription::next(&mut sub).await else {
         panic!("a key view")
     };
-    assert_eq!((f.seq, f.tfdt, f.is_sync), (2, 270_000, true));
+    assert_eq!((f.seq, f.tfdt, f.is_sync), (1, 0, true));
     h.close();
     assert_eq!(
         LiveSubscription::next(&mut sub).await,
@@ -728,7 +725,7 @@ fn a_keyframes_joiner_starts_at_the_latest_view() {
         at(&h, &c, u64::from(n) * 1000, key(n * 90_000));
     }
     let mut late = h.subscribe_mode(Mode::Keyframes).unwrap();
-    assert_eq!(seen(&mut late), ["K4"]);
+    assert_eq!(seen(&mut late), ["K3"]);
 }
 
 /// `W` stays a hard cap even if the window cannot hold the fragment and the frame the writer holds (not
@@ -757,4 +754,89 @@ fn a_fragment_and_held_frame_that_cannot_fit_even_an_empty_window_are_an_overrun
     assert_eq!(st.retained_entries(), 0, "the fragment was not stored");
     assert!(st.used_bytes() <= 2000, "{}", st.used_bytes());
     assert_eq!(st.epoch(), 0);
+}
+
+// ---- W is a hard cap after EVERY push, under key-view pressure (round 2) ----
+
+/// A small deterministic generator.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33).checked_rem(n).unwrap_or(0)
+    }
+}
+
+/// `retained_bytes() <= W` after every publish, with a keyframes reader that keeps up, one that ended
+/// `lagged` and was not dropped, and none; views that hold most of `W` (20 one-second GOPs of a 1 MiB
+/// keyframe), then, at the entry bound (256) and with an empty window after an overrun, large keyframes and
+/// deltas (up to 8 MiB) in random order. The current GOP takes precedence over the key views (ADR 0008
+/// section 1): views make room before an overrun, and an overrun never leaves the held frame on top of views
+/// over `W`.
+#[test]
+fn retained_bytes_never_exceed_w_after_any_publish_under_key_view_pressure() {
+    for seed in 1..=8u64 {
+        for reader in 0..3u8 {
+            let (h, c) = hub_with(limits(|i| i.window_max_entries = 256));
+            let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            at(&h, &c, 1000, frame(true, 0, 1024, None, false));
+            // 0: keeps up, 1: never reads (ends lagged, stays undropped), 2: none.
+            let mut k = (reader < 2).then(|| h.subscribe_mode(Mode::Keyframes).unwrap());
+            let mut rtp = 0u32;
+            let mut step = |h: &Hub, key: bool, len: usize, k: &mut Option<Subscription>| {
+                rtp = rtp.wrapping_add(9000);
+                at(h, &c, 1000, frame(key, rtp, len, None, false));
+                if let (0, Some(k)) = (reader, k.as_mut()) {
+                    let _ = drain(k);
+                }
+            };
+            for _ in 0..20u32 {
+                step(&h, true, MIB, &mut k);
+                for _ in 1..10 {
+                    step(&h, false, 1024, &mut k);
+                }
+            }
+            for round in 0..6u32 {
+                // A run of small deltas up to (and sometimes just past) the entry bound, then large frames.
+                let run = 245 + usize::try_from(rng.below(25)).unwrap();
+                step(&h, round % 2 == 0, 1024, &mut k);
+                for _ in 0..run {
+                    step(&h, false, 1024, &mut k);
+                }
+                for _ in 0..6 {
+                    let key = rng.below(3) == 0;
+                    let len = 4 * MIB + usize::try_from(rng.below(4 * MIB as u64 - 4096)).unwrap();
+                    step(&h, key, len, &mut k);
+                    assert!(
+                        h.retained_bytes() <= crate::tests::W,
+                        "seed {seed} reader {reader} round {round}: {} bytes (views {}, entries {})",
+                        h.retained_bytes(),
+                        h.retained_views(),
+                        h.retained_entries()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A keyframes subscription that ended (`lagged`) but was not dropped no longer wants views: they are freed at
+/// the next publish, not held against `W` until the server drops it.
+#[test]
+fn the_views_of_an_ended_keyframes_subscription_are_freed_at_the_next_publish() {
+    let (h, c) = hub_with(limits(|i| i.window_max_entries = 256));
+    at(&h, &c, 0, key(0));
+    let mut k = h.subscribe_mode(Mode::Keyframes).unwrap();
+    for n in 1..=300u32 {
+        at(&h, &c, u64::from(n), key(n * 3600));
+    }
+    assert!(h.retained_views() > 0);
+    assert_eq!(seen(&mut k).last().map(String::as_str), Some("E:lagged"));
+    at(&h, &c, 400, pf(301 * 3600));
+    assert_eq!(h.retained_views(), 0);
+    assert_eq!(h.subscriber_count(), 1, "still not dropped");
 }
