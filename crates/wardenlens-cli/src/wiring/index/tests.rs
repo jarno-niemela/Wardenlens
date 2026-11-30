@@ -308,6 +308,7 @@ impl Fixture {
             digest: token.secret().digest(),
             name: TokenName::new("test").unwrap(),
             created_at: UnixMs::new(1_700_000_000_000).unwrap(),
+            role: wardenlens_core::user::Role::Viewer,
         })
         .unwrap();
         let clock = Arc::new(FakeClock::default());

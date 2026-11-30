@@ -135,16 +135,16 @@ pub(crate) const TOKEN_EXISTS: ReadSql = ReadSql("SELECT count(*) FROM api_token
 
 pub(crate) const TOKEN_COUNT: ReadSql = ReadSql("SELECT count(*) FROM api_tokens");
 
-/// ?1 id, ?2 digest, ?3 name, ?4 created at.
+/// ?1 id, ?2 digest, ?3 name, ?4 created at, ?5 role code.
 pub(crate) const INSERT_TOKEN: &str = "INSERT INTO api_tokens \
-    (id, digest, name, created_at_ms) VALUES (?1, ?2, ?3, ?4)";
+    (id, digest, name, created_at_ms, role) VALUES (?1, ?2, ?3, ?4, ?5)";
 
 pub(crate) const FIND_TOKEN: ReadSql =
-    ReadSql("SELECT digest, revoked FROM api_tokens WHERE id = ?1");
+    ReadSql("SELECT digest, revoked, role FROM api_tokens WHERE id = ?1");
 
 /// ?1 the row count to fetch. `rowid` is insertion order.
 pub(crate) const LIST_TOKENS: ReadSql = ReadSql(
-    "SELECT id, name, created_at_ms, last_used_at_ms, revoked FROM api_tokens \
+    "SELECT id, name, created_at_ms, last_used_at_ms, revoked, role FROM api_tokens \
     ORDER BY rowid LIMIT ?1",
 );
 
@@ -162,6 +162,91 @@ pub(crate) const TOKEN_TOUCH_DUE: ReadSql = ReadSql(
     "SELECT count(*) FROM api_tokens \
     WHERE id = ?1 AND (last_used_at_ms IS NULL OR last_used_at_ms <= ?2)",
 );
+
+// The users and sessions (ticket #291, ADR 0009 section 2.7). Plain data access: the password hash
+// is stored and returned as text, a session by its digest; nothing here hashes or compares a
+// secret. The user column list is repeated in `LIST_USERS` and `FIND_USER` on purpose, in the
+// order `auth::decode_user` reads it.
+
+pub(crate) const USER_COUNT: ReadSql = ReadSql("SELECT count(*) FROM users");
+
+/// ?1 name.
+pub(crate) const USER_NAME_EXISTS: ReadSql = ReadSql("SELECT count(*) FROM users WHERE name = ?1");
+
+/// ?1 the row count to fetch.
+pub(crate) const LIST_USERS: ReadSql = ReadSql(
+    "SELECT id, name, role, password_hash, disabled, created_at_ms, password_changed_at_ms, \
+    preferences FROM users ORDER BY id LIMIT ?1",
+);
+
+/// ?1 id.
+pub(crate) const FIND_USER: ReadSql = ReadSql(
+    "SELECT id, name, role, password_hash, disabled, created_at_ms, password_changed_at_ms, \
+    preferences FROM users WHERE id = ?1",
+);
+
+/// ?1 name, ?2 role code, ?3 hash, ?4 now (creation and first password change). The
+/// preferences take the column default.
+pub(crate) const INSERT_USER: &str = "INSERT INTO users \
+    (name, role, password_hash, created_at_ms, password_changed_at_ms) \
+    VALUES (?1, ?2, ?3, ?4, ?4)";
+
+/// ?1 id, ?2 the preferences document.
+pub(crate) const SET_PREFERENCES: &str = "UPDATE users SET preferences = ?2 WHERE id = ?1";
+
+/// ?1 name, ?2 hash, ?3 now. `MAX(?3, old + 1)`: strictly greater, so a change in the same
+/// millisecond is still seen.
+pub(crate) const SET_PASSWORD: &str = "UPDATE users SET password_hash = ?2, \
+    password_changed_at_ms = MAX(?3, password_changed_at_ms + 1) WHERE name = ?1";
+
+/// ?1 name, ?2 role code.
+pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE name = ?1";
+
+/// ?1 name.
+pub(crate) const DISABLE_USER: &str = "UPDATE users SET disabled = 1 WHERE name = ?1";
+
+/// ?1 name.
+pub(crate) const DELETE_USER: &str = "DELETE FROM users WHERE name = ?1";
+
+/// ?1 name. Explicit, so it does not depend on `foreign_keys` (ADR 0009 section 2.6).
+pub(crate) const DELETE_SESSIONS_OF_USER: &str =
+    "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE name = ?1)";
+
+/// ?1 digest.
+pub(crate) const FIND_SESSION: ReadSql = ReadSql(
+    "SELECT user_id, created_at_ms, last_seen_ms, expires_at_ms FROM sessions WHERE digest = ?1",
+);
+
+/// ?1 digest, ?2 user id, ?3 created, ?4 last seen, ?5 expires, ?6 the `password_changed_at` the
+/// login verified. Zero rows when the user changed or is gone.
+pub(crate) const INSERT_SESSION_FOR_LOGIN: &str = "INSERT INTO sessions \
+    (digest, user_id, created_at_ms, last_seen_ms, expires_at_ms) \
+    SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS \
+    (SELECT 1 FROM users WHERE id = ?2 AND password_changed_at_ms = ?6 AND disabled = 0)";
+
+/// ?1 digest.
+pub(crate) const DELETE_SESSION: &str = "DELETE FROM sessions WHERE digest = ?1";
+
+/// ?1 the presented digest, ?2 the new digest (never deleted by its own login).
+pub(crate) const REVOKE_PRESENTED: &str = "DELETE FROM sessions WHERE digest = ?1 AND digest <> ?2";
+
+/// ?1 now, ?2 the latest `last_seen` that is idle-expired (`now - idle`). `now >= limit` is
+/// expired for both limits.
+pub(crate) const PRUNE_EXPIRED: &str =
+    "DELETE FROM sessions WHERE expires_at_ms <= ?1 OR last_seen_ms <= ?2";
+
+/// ?1 user id, ?2 how many of the user's newest sessions stay (`rowid` is insertion order).
+pub(crate) const EVICT_USER_SESSIONS: &str = "DELETE FROM sessions WHERE user_id = ?1 AND \
+    digest IN (SELECT digest FROM sessions WHERE user_id = ?1 ORDER BY rowid DESC \
+    LIMIT -1 OFFSET ?2)";
+
+/// ?1 how many sessions stay in all.
+pub(crate) const EVICT_ALL_SESSIONS: &str = "DELETE FROM sessions WHERE digest IN \
+    (SELECT digest FROM sessions ORDER BY rowid DESC LIMIT -1 OFFSET ?1)";
+
+/// ?1 digest, ?2 the seen time. Never moves backwards; a missing session is not recreated.
+pub(crate) const FLUSH_LAST_SEEN: &str =
+    "UPDATE sessions SET last_seen_ms = MAX(last_seen_ms, ?2) WHERE digest = ?1";
 
 // The events (ticket #312, ADR 0007 section 8). The column list is repeated in `GET_EVENT` and the
 // two `LIST_EVENTS` on purpose, in the order `events::decode_event` reads it.

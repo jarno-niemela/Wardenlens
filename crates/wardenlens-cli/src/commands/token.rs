@@ -33,6 +33,7 @@ use wardenlens_core::time::UnixMs;
 use wardenlens_core::token_store::{
     InvalidTokenId, InvalidTokenName, NewToken, RevokeOutcome, TokenId, TokenName, TokenSummary,
 };
+use wardenlens_core::user::Role;
 use wardenlens_index::{Index, IndexError};
 use zeroize::Zeroizing;
 
@@ -217,6 +218,8 @@ fn store_new_token(
             digest: token.secret().digest(),
             name: name.clone(),
             created_at,
+            // `token create --role` is #294; until then a new token is a viewer.
+            role: Role::Viewer,
         };
         match index.insert_token(&record) {
             Ok(()) => return Ok(token),

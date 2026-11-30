@@ -12,12 +12,17 @@
 //! in `events` (apply, touch, recovery, the orphan sweep, list, get, the start-up count repair) and
 //! its retention in `prune`; the cli wraps them in the async core ports.
 //!
+//! The users, sessions, `auth_keys` and `auth_generation` tables and the token role of ADR 0009
+//! section 2.7 (migration 6) are in `auth` and `tokens`: plain data access, no secret is hashed or
+//! compared here. [`TokenIndex`] implements the core token, user and session ports.
+//!
 //! The API is synchronous. Async callers wrap it in `spawn_blocking`. One process owns the file
 //! (ADR 0005 section 7: an exclusive lock held by the cli).
 //!
 //! Every SQL statement is a `&'static str` in `sql`; values travel only as bound parameters.
 //! Errors carry no path and no row data (SEC-6).
 
+mod auth;
 mod cameras;
 mod cursor;
 mod error;

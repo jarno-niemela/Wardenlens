@@ -26,6 +26,7 @@ use wardenlens_core::camera::{
 };
 use wardenlens_core::storage::{StorageSnapshot, StorageStatus, StorageStatusError};
 use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};
+use wardenlens_core::user::Role;
 
 #[derive(Default)]
 struct Store(Mutex<HashMap<String, TokenRecord>>);
@@ -82,6 +83,7 @@ fn app() -> (Router, String) {
         TokenRecord {
             digest: token.secret().digest(),
             revoked: false,
+            role: Role::Viewer,
         },
     );
     (

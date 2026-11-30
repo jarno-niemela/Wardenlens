@@ -261,6 +261,7 @@ fn a_full_table_is_reported_as_full_and_prints_nothing() {
                     digest: t.secret().digest(),
                     name: TokenName::new(&format!("n{i}")).unwrap(),
                     created_at: UnixMs::new(1_700_000_000_000).unwrap(),
+                    role: wardenlens_core::user::Role::Viewer,
                 })
                 .unwrap();
         }

@@ -120,7 +120,8 @@ fn make_v1(f: &Fx) {
     let c = raw(&f.path);
     c.execute_batch(
         "DROP TABLE api_tokens; DROP TABLE cameras; DROP TABLE event_counts; \
-         DROP TABLE events; PRAGMA user_version = 1;",
+         DROP TABLE events; DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; \
+         DROP TABLE auth_generation; PRAGMA user_version = 1;",
     )
     .unwrap();
     drop(c);
@@ -147,7 +148,7 @@ fn a_version_1_index_migrates_to_2_keeping_segments_which_are_then_orphans() {
     let v: i64 = raw(&f.path)
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 5);
+    assert_eq!(v, 6);
 }
 
 #[test]
