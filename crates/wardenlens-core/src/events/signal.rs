@@ -1,0 +1,130 @@
+//! What a driver hands the engine, and the port a driver implements (ADR 0007 section 2).
+
+use std::future::Future;
+
+use crate::camera::CameraId;
+use crate::catalogue::{EventKind, EventSource};
+use crate::time::{MonoMs, UnixMs};
+
+/// When a driver read a message (ADR 0007 section 3): both clocks, stamped immediately after the
+/// read that completed it. Wall time is stored; monotonic time drives every deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arrival {
+    /// Wall-clock arrival, proven inside 2000 to 2099.
+    pub wall: UnixMs,
+    /// Monotonic arrival.
+    pub mono: MonoMs,
+}
+
+/// The state a signal reports.
+///
+/// ADR 0007 section 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SignalState {
+    /// The activity started or is ongoing.
+    Active,
+    /// The activity stopped.
+    Inactive,
+    /// `Active` and `Inactive` at the same instant.
+    Pulse,
+}
+
+/// One activity message from one channel of one camera.
+///
+/// `kind` should never be `client_disconnect`, which is a client-presence signal and not an event
+/// kind; the type does not forbid it because the engine rejects it with a counted drop (ADR 0007
+/// section 1), so a buggy driver is observable instead of unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RawSignal {
+    /// The camera.
+    pub camera: CameraId,
+    /// What kind of activity.
+    pub kind: EventKind,
+    /// The channel it arrived on.
+    pub source: EventSource,
+    /// Active, inactive or a pulse.
+    pub state: SignalState,
+    /// When it arrived.
+    pub at: Arrival,
+}
+
+impl RawSignal {
+    /// Builds a signal.
+    ///
+    /// ADR 0007 section 2.
+    #[must_use]
+    pub fn new(
+        camera: CameraId,
+        kind: EventKind,
+        source: EventSource,
+        state: SignalState,
+        at: Arrival,
+    ) -> Self {
+        Self {
+            camera,
+            kind,
+            source,
+            state,
+            at,
+        }
+    }
+}
+
+/// What [`SignalSource::next`] yields.
+///
+/// ADR 0007 section 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SourceItem {
+    /// An activity message.
+    Signal(RawSignal),
+    /// The subscription is live again; the camera's initial state messages follow as signals.
+    Connected {
+        /// The camera.
+        camera: CameraId,
+        /// The channel.
+        source: EventSource,
+        /// When it came up.
+        at: Arrival,
+    },
+    /// The connection failed, emitted at the first failure: a `Stop` may have been missed.
+    Lost {
+        /// The camera.
+        camera: CameraId,
+        /// The channel.
+        source: EventSource,
+        /// When it failed.
+        at: Arrival,
+    },
+}
+
+/// A permanent failure of a source: drivers reconnect themselves, so they return an error only when
+/// retrying cannot help. Names the observed cause and carries no credential, host or payload (SEC-6).
+///
+/// ADR 0007 section 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SourceError {
+    /// The camera refused the credentials.
+    #[error("source credentials were refused")]
+    CredentialsRefused,
+    /// The camera does not offer this channel.
+    #[error("source channel is not supported by the camera")]
+    NotSupported,
+    /// The source was shut down on purpose; no more items will come.
+    #[error("source was closed")]
+    Closed,
+}
+
+/// One `(camera, channel)` source of activity messages (ADR 0007 section 2). The name is
+/// `SignalSource`, not `EventSource`, because that is the channel enum.
+pub trait SignalSource {
+    /// Waits for the next item. Drivers reconnect themselves, so this returns `Err` only for a
+    /// permanent failure.
+    ///
+    /// # Errors
+    /// [`SourceError`] naming the permanent cause.
+    fn next(&mut self) -> impl Future<Output = Result<SourceItem, SourceError>> + Send;
+}
