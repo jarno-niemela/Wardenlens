@@ -127,6 +127,16 @@ pub(super) fn bulk(idx: &Index, camera: &str, start: i64, step: i64, n: i64, ope
         .unwrap();
 }
 
+fn open_count(idx: &Index) -> i64 {
+    idx.conn
+        .query_row(
+            "SELECT count(*) FROM events WHERE ended_at_ms IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
 fn ids_of(idx: &Index, sql_text: &str) -> Vec<i64> {
     let mut s = idx.conn.prepare(sql_text).unwrap();
     s.query_map([], |r| r.get(0))
@@ -693,6 +703,20 @@ fn the_sweep_walks_every_batch_and_keeps_the_kept_rows_across_batches() {
         "SELECT id FROM events WHERE ended_at_ms IS NULL ORDER BY id",
     );
     assert_eq!(open_ids, vec![1, 250, 251, 600]);
+}
+
+#[test]
+fn the_sweep_moves_past_a_full_batch_of_kept_rows() {
+    // 300 kept stale rows (more than one batch) in front of 5 that are not kept: the keyset must
+    // advance past the kept ones, or the sweep would read the same 250 forever.
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 305, true);
+    let keep: Vec<EventId> = (1..=300u64).map(eid).collect();
+    assert_eq!(
+        idx.sweep_orphan_events(&keep, ms(T + 10_000_000)).unwrap(),
+        5
+    );
+    assert_eq!(open_count(&idx), 300);
 }
 
 #[test]

@@ -8,6 +8,10 @@
 //! `PRAGMA user_version`; an older file is migrated step by step, a newer one is refused and left
 //! untouched. [`Index`] implements the core port [`wardenlens_core::storage::SegmentIndex`].
 //!
+//! The events table of ADR 0007 section 8 (migration 5) has its synchronous store and lister methods
+//! in `events` (apply, touch, recovery, the orphan sweep, list, get, the start-up count repair) and
+//! its retention in `prune`; the cli wraps them in the async core ports.
+//!
 //! The API is synchronous. Async callers wrap it in `spawn_blocking`. One process owns the file
 //! (ADR 0005 section 7: an exclusive lock held by the cli).
 //!
