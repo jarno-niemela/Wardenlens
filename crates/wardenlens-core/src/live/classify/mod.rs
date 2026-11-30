@@ -40,7 +40,7 @@ mod net;
 
 use std::net::IpAddr;
 
-pub use net::{IpNet, NetParseError};
+pub use net::{IpNet, NetNotes, NetParseError};
 
 /// How many `X-Forwarded-For` entries are examined before the request is classed `Remote`
 /// (SEC-2: no work proportional to an untrusted header).
