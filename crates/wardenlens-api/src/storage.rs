@@ -195,6 +195,7 @@ pub(crate) fn storage_dto(s: &StorageSnapshot) -> StorageDto {
     responses(
         (status = 200, description = "Storage status", body = StorageDto),
         (status = 401, description = "Missing or invalid bearer token", body = ErrorBody),
+        (status = 503, description = "The token store did not answer within the request's deadline; `Retry-After: 5`", body = ErrorBody),
         (status = 500, description = "The storage status is unavailable", body = ErrorBody)
     )
 )]

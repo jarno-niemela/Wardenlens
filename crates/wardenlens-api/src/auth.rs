@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
-use wardenlens_core::token_store::TokenStore;
+use wardenlens_core::token_store::{TokenStore, TokenStoreError};
 
 use crate::error::error_response;
 use crate::token::{MAX_TOKEN_LEN, Token};
@@ -59,6 +59,8 @@ enum Failure {
     Unauthorized,
     /// The token store failed; reported as an internal error without detail.
     Store,
+    /// The store did not answer within the request's deadline: `503`, retry later.
+    Unavailable,
 }
 
 async fn check<S: TokenStore>(
@@ -70,7 +72,10 @@ async fn check<S: TokenStore>(
         .and_then(|t| Token::parse(t).ok())
         .ok_or(Failure::Unauthorized)?;
     *parsed_id = Some(token.id().to_string());
-    let record = store.find(token.id()).await.map_err(|_| Failure::Store)?;
+    let record = store.find(token.id()).await.map_err(|e| match e {
+        TokenStoreError::Unavailable => Failure::Unavailable,
+        _ => Failure::Store,
+    })?;
     if token.verify(record.as_ref()) {
         Ok(())
     } else {
@@ -98,6 +103,12 @@ where
             let mut resp = error_response(StatusCode::UNAUTHORIZED);
             resp.headers_mut()
                 .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            resp
+        }
+        Err(Failure::Unavailable) => {
+            let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE);
+            resp.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("5"));
             resp
         }
         Err(Failure::Store) => {

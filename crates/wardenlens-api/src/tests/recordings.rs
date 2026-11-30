@@ -449,6 +449,20 @@ async fn list_maps_port_errors() {
     }
 }
 
+#[tokio::test]
+async fn an_unavailable_index_is_503_with_retry_after() {
+    let e = env_with(
+        FakeLister {
+            result: Some(Err(SegmentListError::Unavailable)),
+            ..FakeLister::default()
+        },
+        LIMITS,
+    );
+    let resp = e.get("/api/v1/recordings?camera=cam-1", None).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(header_str(resp.headers(), header::RETRY_AFTER), Some("5"));
+}
+
 // ---- download: ids and errors ----------------------------------------------------------------
 
 #[tokio::test]
