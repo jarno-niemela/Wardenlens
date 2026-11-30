@@ -386,17 +386,18 @@ impl Engine {
             if d > m {
                 break;
             }
+            // Pop unconditionally and re-derive the key's own deadline: a stale entry can then neither
+            // fire early nor loop (ERR-1); `sync` re-registers whatever the key now waits for.
+            self.deadlines.pop_first();
             let Some(k) = self
                 .keys
                 .get_mut(&camera)
                 .and_then(|kinds| kinds.get_mut(&kind))
             else {
-                self.deadlines.remove(&(d, camera, kind));
                 continue;
             };
-            // The index entry is the key's own earliest deadline (`sync` runs after every change).
-            if let Some((due_at, due)) = k.due(max_open) {
-                debug_assert_eq!(due_at, d, "deadline index out of sync with its key");
+            k.scheduled = None;
+            if let Some((due_at, due)) = k.due(max_open).filter(|(due_at, _)| *due_at <= m) {
                 let who = Who {
                     camera: &camera,
                     kind,

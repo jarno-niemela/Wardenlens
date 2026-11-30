@@ -201,6 +201,9 @@ proptest! {
     /// The same signals interleaved differently across cameras give the same per-camera result:
     /// inputs that arrive at the same monotonic instant on different cameras are reordered (each
     /// camera's own order is kept), and every camera's records equal a run of that camera alone.
+    /// Only reorders that preserve monotonic order are valid interleavings: an input that arrives
+    /// after a later mono is clamped to the engine clock by design (S8), so such a reorder changes
+    /// the input itself, not just the interleaving.
     #[test]
     fn interleaving_across_cameras_does_not_change_a_cameras_result(
         c in arb_any(3, true),

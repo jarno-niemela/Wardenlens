@@ -1105,6 +1105,13 @@ fn pending_queue_is_capped_at_four_and_further_activities_are_coalesced() {
         .map(|t| t.event.started_at().as_i64() - T0)
         .collect();
     assert_eq!(starts, vec![100, 200, 300, 400]);
+    // the coalesced entry's stop was cleared and re-recorded by the last Inactive (650), so it ends there
+    let ends: Vec<i64> = out
+        .iter()
+        .filter(|t| t.change == Change::Closed)
+        .map(|t| t.event.ended_at().unwrap().as_i64() - T0)
+        .collect();
+    assert_eq!(ends, vec![150, 250, 350, 650]);
 }
 
 #[test]
@@ -1474,6 +1481,20 @@ fn the_bucket_opens_exactly_when_the_adr_says_not_earlier() {
     assert_eq!(opens(&run_to(60_300)), 2, "idle time earned no credit");
     assert_eq!(opens(&run_to(69_999)), 2);
     assert_eq!(opens(&run_to(70_000)), 3);
+    // The anchor restarts at the deferred take's own instant: burst 1, hold 0; A pending from 20 (stop 30)
+    // opens at its token (10,000), so an Active at exactly 20,000 opens at once (a take at 10,001 would
+    // defer it to 20,001).
+    let deferred_take = vec![
+        at(0, act(A)),
+        at(10, ina(A)),
+        at(20, act(A)),
+        at(30, ina(A)),
+        at(20_000, act(A)),
+    ];
+    assert_eq!(
+        opens(&run(policy(0, 600_000, 1), &deferred_take, None, 20_000)),
+        3
+    );
     // G1: the long gap lost no token, so all three late events open at once (7 by 100,600).
     let g1 = scenarios()
         .into_iter()
