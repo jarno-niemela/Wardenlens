@@ -132,6 +132,13 @@ impl LiveWriter {
         self.mode
     }
 
+    /// The buffer capacity of the frame held back (All mode), 0 when none is held: what a caller that
+    /// charges memory must count for the writer's copy of the frame (at most `MAX_SAMPLE_LEN` of data).
+    #[must_use]
+    pub fn held_capacity(&self) -> usize {
+        self.held.as_ref().map_or(0, |h| h.data.capacity())
+    }
+
     /// Offer one frame. On error nothing has changed and the frame is not consumed.
     ///
     /// `frame.dts` must come from the core `MediaClock` (strictly increasing), and must be
@@ -156,8 +163,46 @@ impl LiveWriter {
     /// [`Mp4Error::SequenceExhausted`] or [`Mp4Error::BoxTooLarge`] otherwise.
     ///
     /// The frame data is copied when it is held (All mode); the caller's charged buffer is not
-    /// consumed, so a caller that charges memory must count that copy (at most `MAX_SAMPLE_LEN`).
+    /// consumed, so a caller that charges memory must count that copy (at most `MAX_SAMPLE_LEN`),
+    /// or use [`LiveWriter::push_owned`], which takes the buffer instead.
     pub fn push(&mut self, frame: &LiveFrame<'_>) -> Result<Vec<LiveOutput>, Mp4Error> {
+        let out = self.push_inner(frame)?;
+        if let Some(h) = self.held.as_mut().filter(|h| h.data.is_empty()) {
+            h.data = frame.data.to_vec();
+        }
+        Ok(out)
+    }
+
+    /// [`LiveWriter::push`] for a caller that hands over its buffer: the held frame (All mode) **is** that
+    /// buffer, so a caller that charges memory counts it once. The same contract otherwise; on an error the
+    /// buffer is dropped (the frame is not held), and the caller's parameter sets are not consumed.
+    ///
+    /// # Errors
+    /// As [`LiveWriter::push`].
+    pub fn push_owned(
+        &mut self,
+        data: Vec<u8>,
+        is_sync: bool,
+        dts: u64,
+        params: Option<&H264Params>,
+    ) -> Result<Vec<LiveOutput>, Mp4Error> {
+        let frame = LiveFrame {
+            data: &data,
+            is_sync,
+            dts,
+            params,
+        };
+        let out = self.push_inner(&frame)?;
+        if let Some(h) = self.held.as_mut().filter(|h| h.data.is_empty()) {
+            h.data = data;
+        }
+        Ok(out)
+    }
+
+    /// The shared body. In `All` mode the accepted frame is recorded as held with an **empty** buffer
+    /// that the caller fills right after (it chooses between copying and taking the buffer); `validate`
+    /// has refused an empty frame, so an empty held buffer always means "to be filled".
+    fn push_inner(&mut self, frame: &LiveFrame<'_>) -> Result<Vec<LiveOutput>, Mp4Error> {
         validate(&[Sample {
             data: frame.data,
             duration: 0,
@@ -333,7 +378,7 @@ impl LiveWriter {
         match self.mode {
             LiveMode::All => {
                 self.held = Some(Held {
-                    data: frame.data.to_vec(),
+                    data: Vec::new(),
                     dts: frame.dts,
                     is_sync: frame.is_sync,
                 });
@@ -407,6 +452,83 @@ mod tests {
             Err(Mp4Error::SequenceExhausted)
         ));
         assert!(matches!(w.end_epoch(), Err(Mp4Error::SequenceExhausted)));
+    }
+
+    #[test]
+    fn push_owned_holds_the_callers_buffer_and_matches_push() {
+        let sps = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];
+        let pps = [0x68, 0xce, 0x38, 0x80];
+        let params = H264Params::new(&sps, &pps).unwrap();
+        let k = vec![0, 0, 0, 2, 0x65, 0x88];
+        let d = vec![0, 0, 0, 2, 0x41, 0x9a];
+        let mut a = LiveWriter::new(&params, LiveMode::All).unwrap();
+        let mut b = LiveWriter::new(&params, LiveMode::All).unwrap();
+        let mut keep = Vec::new();
+        for (i, (data, sync)) in [(k.clone(), true), (d.clone(), false), (d, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let dts = u64::try_from(i).unwrap() * 3600;
+            let via_ref = a
+                .push(&LiveFrame {
+                    data: &data,
+                    is_sync: sync,
+                    dts,
+                    params: None,
+                })
+                .unwrap();
+            let ptr = data.as_ptr();
+            let via_own = b.push_owned(data, sync, dts, None).unwrap();
+            assert_eq!(via_ref, via_own, "frame {i}");
+            // The held frame is the very buffer handed over: no second copy.
+            assert_eq!(b.held.as_ref().map(|h| h.data.as_ptr()), Some(ptr));
+            assert_ne!(a.held.as_ref().map(|h| h.data.as_ptr()), Some(ptr));
+            keep.push(via_own);
+        }
+    }
+
+    #[test]
+    fn held_capacity_is_the_held_buffer_and_zero_when_none_is_held() {
+        let sps = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];
+        let pps = [0x68, 0xce, 0x38, 0x80];
+        let params = H264Params::new(&sps, &pps).unwrap();
+        let make = || {
+            let mut data = Vec::with_capacity(500);
+            data.extend_from_slice(&[0, 0, 0, 2, 0x65, 0x88]);
+            data
+        };
+        let data = make();
+        let cap = data.capacity();
+        assert!(cap >= 500);
+        let mut all = LiveWriter::new(&params, LiveMode::All).unwrap();
+        assert_eq!(all.held_capacity(), 0);
+        all.push_owned(data, true, 0, None).unwrap();
+        assert_eq!(all.held_capacity(), cap);
+        all.end_epoch().unwrap();
+        assert_eq!(all.held_capacity(), 0);
+        let mut key = LiveWriter::new(&params, LiveMode::Keyframes).unwrap();
+        key.push_owned(make(), true, 0, None).unwrap();
+        assert_eq!(key.held_capacity(), 0, "keyframes mode holds nothing");
+    }
+
+    #[test]
+    fn push_owned_drops_the_buffer_and_changes_nothing_on_error() {
+        let sps = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];
+        let pps = [0x68, 0xce, 0x38, 0x80];
+        let params = H264Params::new(&sps, &pps).unwrap();
+        let mut w = LiveWriter::new(&params, LiveMode::All).unwrap();
+        let k = vec![0, 0, 0, 2, 0x65, 0x88];
+        w.push_owned(k.clone(), true, 100, None).unwrap();
+        let held = w.held.as_ref().map(|h| (h.dts, h.data.clone()));
+        assert!(matches!(
+            w.push_owned(k.clone(), true, 100, None),
+            Err(Mp4Error::TimeNotIncreasing { .. })
+        ));
+        assert!(matches!(
+            w.push_owned(Vec::new(), true, 200, None),
+            Err(Mp4Error::EmptySample)
+        ));
+        assert_eq!(w.held.as_ref().map(|h| (h.dts, h.data.clone())), held);
     }
 
     #[test]
