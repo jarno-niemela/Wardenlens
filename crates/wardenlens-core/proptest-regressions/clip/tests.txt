@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 02e2cc01b81c8c22b6fc61d31bc8bf144eb4630fb02071629381eeb8f1431ca7 # shrinks to started = [1000000000000], frags = [[(0, 57331, 0, 0, false)]], from_off = 0, span = 1, ts = 90000
+cc 80ee2a76a3173d7faeb5be22f9733d860c1504a63142c458d8582278e2a46a54 # shrinks to segs = [(16273, [[(373, 1, false), (15816, 1, false)], [(89231, 1, false)], [(41082, 1, false), (61701, 1, false)], [(83788, 1, false), (99960, 1, false)], [(85222, 1, false), (45311, 1, false), (67737, 1, false)]])], a = 7331, len = 8943
+cc b3b00af5281e5265120250899714d5209249916cc4e22323f3738eae06063258 # shrinks to started = [1000000000000], frags = [[(0, 1604701, 0, 0, true)], [(0, 1, 0, 0, false)]], from_off = 0, span = 1, ts = 90000
+cc 9c8146b623992c2fa46cb591d3d0dbc4e764e8e15d25f0ff7a8d21ccd2f092d8 # shrinks to segs = [(12442, [[(39883, 1, false), (17171, 1, false)], [(81907, 1, true), (75330, 1, false)]]), (0, [[(1, 1, false)]])], a = 0, len = 14825

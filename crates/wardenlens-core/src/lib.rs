@@ -7,6 +7,7 @@
 pub mod auth_store;
 pub mod camera;
 pub mod catalogue;
+pub mod clip;
 pub mod config;
 pub mod connection;
 pub mod entry;

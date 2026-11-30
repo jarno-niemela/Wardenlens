@@ -631,6 +631,13 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   bytes, the timescale, `started_at_ms`, and the fragment table `(offset, moof_len, total_len, tfdt, duration_ticks,
   first_sample_sync)`; it returns `Header { init_bytes_range, mvhd_offset, mehd_offset, total_ticks }` then
   `Copy { segment, offset, len, new_mfhd_seq, new_tfdt, expect }` entries. `expect` carries what the executor re-verifies.
+  *As built (#306):* the signature is `plan_clip(segments, ClipRange { from_ms, to_ms }, &ClipLimits)` (the range is half-open,
+  so a `to` exactly on a fragment boundary does not include the next fragment; the caps `clip.max_span_secs`, `clip.max_bytes`
+  and `clip.max_fragments` come from `core::live::ClipLimits`); the header step is `{ segment, init_len, total_ticks }` because
+  `patch_init_duration` finds the two fields itself; `core::clip::apply_plan` is the pure in-memory executor (reading files
+  stays with the caller). `core::mp4box::fragment_table(source, stop_at_ticks)` also returns the `avcC` bytes, the timescale and
+  the init length. `ClipError` adds `OutOfOrder` (segments not in time order), `EmptyRange`, `SpanTooLong`, `NoFragments`,
+  `NoSegments`, `TooLarge` and `MissingSegment`.
 - **Rebase formula (correct form).** For fragment `j` of included segment `s`:
   `new_tfdt_j = tfdt_j - tfdt(first included fragment of s) + sum of duration_ticks of all included fragments of earlier
   segments`, and `new_mfhd_seq` counts 1, 2, ... over the clip. A start in the middle of a segment therefore gets **`tfdt`

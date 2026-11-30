@@ -234,7 +234,7 @@ fn ticks_to_ms_ceil(ticks: u64, timescale: u32) -> Result<u64, Mp4BoxError> {
 }
 
 /// Read a capped payload (after the 8-byte header) into memory.
-fn read_payload<S: ByteSource>(
+pub(super) fn read_payload<S: ByteSource>(
     source: &mut S,
     offset: u64,
     header: &BoxHeader,
@@ -252,7 +252,7 @@ fn read_payload<S: ByteSource>(
 }
 
 /// `mdhd` version 0: 4 creation, 4 modification, then timescale; version 1 uses 8-byte times.
-fn parse_mdhd_timescale(payload: &[u8]) -> Result<u32, Mp4BoxError> {
+pub(super) fn parse_mdhd_timescale(payload: &[u8]) -> Result<u32, Mp4BoxError> {
     let mut r = Reader::new(payload, "mdhd");
     let version = r.u32()? >> 24;
     match version {

@@ -3,15 +3,15 @@
 use super::error::Mp4BoxError;
 use super::tree::{Children, Reader, find_path, u32_at};
 
-const TFHD_DEFAULT_DURATION: u32 = 0x08;
-const TFHD_BASE_DATA_OFFSET: u32 = 0x01;
-const TFHD_SAMPLE_DESC_INDEX: u32 = 0x02;
+pub(super) const TFHD_DEFAULT_DURATION: u32 = 0x08;
+pub(super) const TFHD_BASE_DATA_OFFSET: u32 = 0x01;
+pub(super) const TFHD_SAMPLE_DESC_INDEX: u32 = 0x02;
 
-const TRUN_DATA_OFFSET: u32 = 0x001;
-const TRUN_FIRST_SAMPLE_FLAGS: u32 = 0x004;
-const TRUN_SAMPLE_DURATION: u32 = 0x100;
-const TRUN_SAMPLE_SIZE: u32 = 0x200;
-const TRUN_SAMPLE_FLAGS: u32 = 0x400;
+pub(super) const TRUN_DATA_OFFSET: u32 = 0x001;
+pub(super) const TRUN_FIRST_SAMPLE_FLAGS: u32 = 0x004;
+pub(super) const TRUN_SAMPLE_DURATION: u32 = 0x100;
+pub(super) const TRUN_SAMPLE_SIZE: u32 = 0x200;
+pub(super) const TRUN_SAMPLE_FLAGS: u32 = 0x400;
 const TRUN_SAMPLE_CTO: u32 = 0x800;
 
 /// Frames and duration ticks of one fragment.
@@ -75,7 +75,10 @@ fn parse_tfhd(payload: &[u8]) -> Result<Option<u32>, Mp4BoxError> {
     Ok(None)
 }
 
-fn parse_trun(payload: &[u8], default_duration: Option<u32>) -> Result<FragmentStats, Mp4BoxError> {
+pub(super) fn parse_trun(
+    payload: &[u8],
+    default_duration: Option<u32>,
+) -> Result<FragmentStats, Mp4BoxError> {
     let mut r = Reader::new(payload, "trun");
     let flags = r.u32()? & 0x00ff_ffff;
     let sample_count = u64::from(r.u32()?);
