@@ -1,0 +1,58 @@
+//! The event model and its ports (ADR 0007 sections 1, 2 and 8). Pure: no I/O, no runtime (ARCH-1).
+//!
+//! - `model`: [`Event`], [`EventId`], [`EventSources`], [`EndReason`], [`Transition`].
+//! - `signal`: what a driver hands the engine: [`RawSignal`], [`SourceItem`] and the [`SignalSource`] port.
+//! - `filter`: the validated list query: [`EventFilter`], [`EventLimit`], [`EventCursor`], [`EventPage`].
+//! - `ports`: [`EventStore`] (writes), [`EventLister`] (reads), [`EventFeed`] and [`EventSubscribe`] (live).
+//!
+//! The kind and channel enums are the catalogue's ([`EventKind`], [`EventSource`]): ADR 0007 section 1
+//! keeps one enum for what a camera sends and what Wardenlens stores. The ADR's port for a driver is
+//! named [`SignalSource`], not `EventSource`, because that name is the channel enum (section 2).
+//!
+//! The engine (task #311) and the SQL (task #312) are not here.
+
+mod filter;
+mod model;
+mod ports;
+mod signal;
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on small bounded values"
+)]
+mod filter_tests;
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on small bounded values"
+)]
+mod model_tests;
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on small bounded values"
+)]
+mod ports_tests;
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on small bounded values"
+)]
+mod signal_tests;
+
+pub use crate::catalogue::{EventKind, EventSource};
+pub use filter::{
+    DEFAULT_EVENT_LIMIT, EventCursor, EventFilter, EventFilterError, EventLimit, EventPage,
+    MAX_CURSOR_BYTES, MAX_EVENT_LIMIT, parse_event_kind,
+};
+pub use model::{
+    Change, EndReason, Event, EventEnd, EventError, EventId, EventParts, EventSources,
+    MAX_EVENT_DURATION_MS, Transition,
+};
+pub use ports::{
+    BACKSTOP_ROWS, EventFeed, EventListError, EventLister, EventStore, EventSubscribe, FeedError,
+    MAX_ROWS_PER_CAMERA, MIN_ROWS_PER_CAMERA, PrunePolicy, PrunePolicyError, PruneReport,
+    Subscription,
+};
+pub use signal::{Arrival, RawSignal, SignalSource, SignalState, SourceError, SourceItem};
