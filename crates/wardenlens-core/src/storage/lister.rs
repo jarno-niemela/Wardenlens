@@ -29,6 +29,10 @@ pub enum SegmentListError {
     /// server error.
     #[error("segment listing failed")]
     Failed,
+    /// The index could not be reached before the request's deadline (no lookup permit, or the
+    /// lock stayed held). A transient condition: the API answers `503` (ADR 0009 section 7).
+    #[error("the index is unavailable")]
+    Unavailable,
 }
 
 /// Read access to the segment listing.

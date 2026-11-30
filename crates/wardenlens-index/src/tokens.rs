@@ -270,7 +270,10 @@ impl TokenStore for TokenIndex {
         &self,
         id: &TokenId,
     ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
-        std::future::ready(self.with(|i| i.find_token(id)).map_err(|_| TokenStoreError))
+        std::future::ready(
+            self.with(|i| i.find_token(id))
+                .map_err(|_| TokenStoreError::Failed),
+        )
     }
 }
 
@@ -279,12 +282,15 @@ impl TokenAdmin for TokenIndex {
         std::future::ready(self.with(|i| i.insert_token(token)).map_err(|e| match e {
             IndexError::TokenIdTaken => InsertError::IdTaken,
             IndexError::TooManyTokens { .. } => InsertError::Full,
-            _ => InsertError::Store(TokenStoreError),
+            _ => InsertError::Store(TokenStoreError::Failed),
         }))
     }
 
     fn list(&self) -> impl Future<Output = Result<Vec<TokenSummary>, TokenStoreError>> + Send {
-        std::future::ready(self.with(|i| i.list_tokens()).map_err(|_| TokenStoreError))
+        std::future::ready(
+            self.with(|i| i.list_tokens())
+                .map_err(|_| TokenStoreError::Failed),
+        )
     }
 
     fn revoke(
@@ -293,7 +299,7 @@ impl TokenAdmin for TokenIndex {
     ) -> impl Future<Output = Result<RevokeOutcome, TokenStoreError>> + Send {
         std::future::ready(
             self.with(|i| i.revoke_token(id))
-                .map_err(|_| TokenStoreError),
+                .map_err(|_| TokenStoreError::Failed),
         )
     }
 
@@ -304,7 +310,7 @@ impl TokenAdmin for TokenIndex {
     ) -> impl Future<Output = Result<bool, TokenStoreError>> + Send {
         std::future::ready(
             self.with(|i| i.touch_token(id, now))
-                .map_err(|_| TokenStoreError),
+                .map_err(|_| TokenStoreError::Failed),
         )
     }
 }

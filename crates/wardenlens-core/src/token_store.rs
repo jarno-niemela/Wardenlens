@@ -91,9 +91,17 @@ impl fmt::Debug for TokenRecord {
     }
 }
 
-/// The store failed; the cause is deliberately not carried to callers.
+/// The store failed; the cause is deliberately not carried to callers, except whether it was a
+/// timeout (the caller answers `503`, not `500`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TokenStoreError;
+#[non_exhaustive]
+pub enum TokenStoreError {
+    /// The store failed.
+    Failed,
+    /// The store could not be reached before the request's deadline (no lookup permit, or the
+    /// lock stayed held): transient, ADR 0009 section 7.
+    Unavailable,
+}
 
 impl fmt::Display for TokenStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

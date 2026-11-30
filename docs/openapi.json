@@ -733,6 +733,16 @@
               }
             },
             "description": "The listing failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The index could not be reached within the request's deadline; `Retry-After: 5`"
           }
         },
         "summary": "Lists recorded segments of a camera, optionally within a time range."
