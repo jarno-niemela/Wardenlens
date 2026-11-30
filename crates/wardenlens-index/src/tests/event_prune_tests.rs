@@ -2,14 +2,14 @@
 //! statements (invariant 6).
 
 use wardenlens_core::events::{
-    BACKSTOP_ROWS, EndReason, EventFilter, EventKind, EventLimit, PrunePolicy, PruneReport,
-    backstop_cuts,
+    BACKSTOP_ROWS, EndReason, EventFilter, EventId, EventKind, EventLimit, PrunePolicy,
+    PruneReport, backstop_cuts,
 };
 use wardenlens_core::storage::{SegmentIndex, Tier};
 
 use super::event_tests::*;
 use super::*;
-use crate::{EVENT_BATCH_ROWS, sql};
+use crate::{EVENT_BATCH_ROWS, STEP_READS, sql};
 
 fn policy(cap: u32) -> PrunePolicy {
     PrunePolicy::new(cap).unwrap()
@@ -457,7 +457,7 @@ fn the_retention_statements_walk_the_camera_start_index() {
     for (stmt, args) in [
         (
             sql::PRUNE_BEFORE_SEGMENT,
-            vec![&"cam1" as &dyn rusqlite::ToSql, &1_i64, &250_i64],
+            vec![&"cam1" as &dyn rusqlite::ToSql, &250_i64],
         ),
         (sql::PRUNE_OLDEST_CLOSED, vec![&"cam1", &250_i64]),
     ] {
@@ -470,7 +470,7 @@ fn the_retention_statements_walk_the_camera_start_index() {
         );
         no_table_scan(&p);
     }
-    let p = plan(&idx, sql::EVENT_COUNTS, &[&100_i64]);
+    let p = plan(&idx, sql::EVENT_COUNTS, &[&100_i64, &""]);
     assert!(
         p.iter().all(|l| !l.contains("events ")),
         "the counts are read from event_counts: {p:?}"
@@ -562,7 +562,7 @@ fn every_events_statement_names_its_index_and_never_walks_the_primary_key_range(
         (
             "PRUNE_BEFORE_SEGMENT",
             sql::PRUNE_BEFORE_SEGMENT.into(),
-            vec![t, i, i],
+            vec![t, i],
             "events_camera_start",
         ),
         (
@@ -572,12 +572,36 @@ fn every_events_statement_names_its_index_and_never_walks_the_primary_key_range(
             "events_camera_start",
         ),
         (
-            "OLDEST_SEGMENT_START",
-            sql::OLDEST_SEGMENT_START,
+            "EVENTS_BEFORE_SEGMENT",
+            sql::EVENTS_BEFORE_SEGMENT,
             vec![t],
             "segments_camera_start",
         ),
-        ("EVENT_COUNTS", sql::EVENT_COUNTS, vec![i], "event_counts"),
+        (
+            "EVENTS_BEFORE_SEGMENT (events)",
+            sql::EVENTS_BEFORE_SEGMENT,
+            vec![t],
+            "events_camera_start",
+        ),
+        (
+            "PRUNE_BEFORE_SEGMENT (segments)",
+            sql::PRUNE_BEFORE_SEGMENT.into(),
+            vec![t, i],
+            "segments_camera_start",
+        ),
+        ("ANY_OPEN_EVENT", sql::ANY_OPEN_EVENT, vec![], "events_open"),
+        (
+            "LIVE_EVENT_COUNT",
+            sql::LIVE_EVENT_COUNT,
+            vec![t],
+            "PRIMARY KEY (camera_id=?)",
+        ),
+        (
+            "EVENT_COUNTS",
+            sql::EVENT_COUNTS,
+            vec![i, t],
+            "event_counts",
+        ),
     ];
     for (name, stmt, args, index) in table {
         let p = plan(&idx, stmt, &args);
@@ -705,7 +729,7 @@ fn a_plan_survives_inserts_between_steps_and_never_deletes_more_than_its_quota()
 }
 
 #[test]
-fn a_camera_whose_older_rows_vanish_between_steps_stops_at_its_first_short_statement() {
+fn a_camera_whose_rows_vanish_between_steps_is_never_cut_below_its_cap() {
     let (_f, mut idx) = open_new();
     bulk(&idx, "cam1", T, 10, 700, false);
     let mut plan = idx.prune_plan(&policy(100)).unwrap();
@@ -718,8 +742,9 @@ fn a_camera_whose_older_rows_vanish_between_steps_stops_at_its_first_short_state
     while let Some(r) = idx.prune_step(&mut plan).unwrap() {
         rest += r.camera_cap;
     }
-    assert_eq!(rest, 40, "what was left, then the loop stopped");
-    assert_eq!(n_rows(&idx), 0);
+    // 40 rows left is below the cap of 100: the live count is the floor, nothing more goes.
+    assert_eq!(rest, 0);
+    assert_eq!(n_rows(&idx), 40);
 }
 
 #[test]
@@ -772,10 +797,28 @@ fn recovery_steps_close_250_rows_in_one_transaction_each() {
     }
 }
 
-// ---- the counts read (minor 3) -----------------------------------------------------------------
+// ---- the counts read -----------------------------------------------------------------------------
 
 #[test]
-fn the_counts_read_skips_empty_cameras_and_reports_when_it_is_cut_short() {
+fn the_counts_read_skips_empty_cameras() {
+    let (_f, idx) = open_new();
+    idx.conn
+        .execute(
+            "INSERT INTO event_counts VALUES ('gone', 0), ('here', 3)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        idx.event_counts("").unwrap().0,
+        vec![("here".to_owned(), 3)]
+    );
+    assert_eq!(idx.event_counts("here").unwrap().0, vec![]);
+}
+
+/// More cameras than one read holds: the run says so, and the next run resumes after the last
+/// camera read, so the camera past the limit is pruned by it (and the run after starts over).
+#[test]
+fn a_truncated_read_is_reported_and_the_next_run_resumes_after_it() {
     use crate::events::MAX_COUNT_ROWS;
     let (_f, mut idx) = open_new();
     let fill = |idx: &Index, n: usize| {
@@ -788,21 +831,256 @@ fn the_counts_read_skips_empty_cameras_and_reports_when_it_is_cut_short() {
             )
             .unwrap();
     };
-    // Exactly the limit: not truncated. One more: truncated, and said so.
+    // Exactly the limit: not truncated.
     fill(&idx, MAX_COUNT_ROWS);
-    let run = idx.prune_events_run(&policy(100), ms(T)).unwrap();
-    assert!(!run.counts_truncated);
-    fill(&idx, MAX_COUNT_ROWS + 1);
+    assert!(
+        !idx.prune_events_run(&policy(100), ms(T))
+            .unwrap()
+            .counts_truncated
+    );
+    // One camera more (the last by id, with real rows over its cap): truncated, and said so.
+    fill(&idx, MAX_COUNT_ROWS + 5);
+    bulk(&idx, "zlast", T, 10, 300, false);
     let run = idx.prune_events_run(&policy(100), ms(T)).unwrap();
     assert!(run.counts_truncated);
-    assert!(idx.prune_plan(&policy(100)).unwrap().counts_truncated());
-    // A camera whose counter fell to 0 is not read at all (it would only fill the limit).
-    idx.conn.execute("DELETE FROM event_counts", []).unwrap();
+    assert_eq!(
+        run.report,
+        PruneReport::default(),
+        "zlast was past the limit"
+    );
+    assert_eq!(all_ids(&idx, "zlast").len(), 300);
+    // The next run starts after the last camera read, reaches it and is not truncated.
+    let run = idx.prune_events_run(&policy(100), ms(T)).unwrap();
+    assert!(!run.counts_truncated);
+    assert_eq!(run.report.camera_cap, 200);
+    assert_eq!(all_ids(&idx, "zlast").len(), 100);
+    // And the one after starts over from the first camera.
+    let plan = idx.prune_plan(&policy(100)).unwrap();
+    assert!(plan.counts_truncated());
+}
+
+// ---- what a step begins, counted at the driver (rolled-back transactions included) ---------------
+
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use std::sync::{Arc, Mutex};
+
+/// Every top-level statement the connection starts from now on, in order (trigger bodies, which the
+/// driver reports as `-- ...` comments, are left out).
+fn trace(idx: &mut Index) -> Arc<Mutex<Vec<String>>> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
     idx.conn
-        .execute(
-            "INSERT INTO event_counts VALUES ('gone', 0), ('here', 3)",
-            [],
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |e: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, text) = e
+                    && !text.starts_with("--")
+                {
+                    sink.lock().unwrap().push(text.to_owned());
+                }
+            }),
         )
         .unwrap();
-    assert_eq!(idx.event_counts().unwrap().0, vec![("here".to_owned(), 3)]);
+    log
+}
+
+/// (transactions begun, rollbacks, statements) since the last call.
+fn drain_log(log: &Arc<Mutex<Vec<String>>>) -> (usize, usize, usize) {
+    let v = std::mem::take(&mut *log.lock().unwrap());
+    let begins = v.iter().filter(|t| t.starts_with("BEGIN")).count();
+    let rollbacks = v.iter().filter(|t| t.starts_with("ROLLBACK")).count();
+    (begins, rollbacks, v.len())
+}
+
+#[test]
+fn the_tracer_sees_begin_rollback_and_commit() {
+    // The counting below is only worth something if the tracer really reports them.
+    let (_f, mut idx) = open_new();
+    let log = trace(&mut idx);
+    idx.apply_event(&tr(open(1, "c", T))).unwrap();
+    let (begins, rollbacks, _) = drain_log(&log);
+    assert_eq!((begins, rollbacks), (1, 0));
+    // A recovery of nothing used to begin and roll back; the guard makes it a read.
+    idx.recover_open_step().unwrap();
+    idx.recover_open_step().unwrap();
+    let (begins, rollbacks, stmts) = drain_log(&log);
+    assert_eq!(
+        (begins, rollbacks, stmts),
+        (1, 0, 6),
+        "read, begin, close, bump, commit, read"
+    );
+    idx.touch_events(&[], ms(T)).unwrap();
+    // A write that finds nothing, through the raw helper, is a begin and a rollback.
+    idx.delete_batch(sql::PRUNE_OLDEST_CLOSED, "nobody", 5)
+        .unwrap();
+    let (begins, rollbacks, _) = drain_log(&log);
+    assert_eq!((begins, rollbacks), (1, 1));
+}
+
+/// 300 cameras with nothing to prune (half of them with segments that cover their events): no call
+/// begins a transaction, none is rolled back, and a call is bounded by the read budget.
+#[test]
+fn a_prune_step_over_many_cameras_with_nothing_to_prune_begins_no_transaction() {
+    let (_f, mut idx) = open_new();
+    for i in 0..300 {
+        let c = format!("cam-{i:03}");
+        bulk(&idx, &c, T + 1_000_000, 10, 5, false);
+        if i % 2 == 0 {
+            seg(&mut idx, &c, T); // the segment starts before the events: rule 1 has nothing
+        }
+    }
+    let log = trace(&mut idx);
+    let mut plan = idx.prune_plan(&policy(100)).unwrap();
+    drain_log(&log);
+    let mut calls = 0;
+    while let Some(r) = idx.prune_step(&mut plan).unwrap() {
+        calls += 1;
+        assert_eq!(r, PruneReport::default());
+        let (begins, rollbacks, stmts) = drain_log(&log);
+        assert_eq!((begins, rollbacks), (0, 0), "call {calls}");
+        assert!(stmts <= STEP_READS, "call {calls}: {stmts} statements");
+        assert!(calls < 100);
+    }
+    // 300 cameras at up to 64 per call: at least 5 calls, each bounded; the final one says done.
+    assert!(calls >= 300 / STEP_READS, "{calls}");
+    assert_eq!(n_rows(&idx), 1500);
+}
+
+/// Over cameras that do have rows to delete: a call begins at most one transaction and none is
+/// rolled back; the read guard stands in front of every delete.
+#[test]
+fn a_prune_step_begins_at_most_one_transaction_and_rolls_none_back() {
+    let (_f, mut idx) = open_new();
+    for i in 0..40 {
+        let c = format!("cam-{i:03}");
+        if i % 4 == 0 {
+            seg(&mut idx, &c, T + 100_000_000);
+            bulk(&idx, &c, T, 10, 300, false); // rule 1: all of them
+        } else if i % 4 == 1 {
+            bulk(&idx, &c, T, 10, 130, false); // over the cap of 100
+        } else {
+            bulk(&idx, &c, T, 10, 20, false); // nothing
+        }
+    }
+    let log = trace(&mut idx);
+    let mut plan = idx
+        .prune_plan_with_backstop(policy(100), 1_000_000)
+        .unwrap();
+    drain_log(&log);
+    let (mut writes, mut calls) = (0, 0);
+    while let Some(r) = idx.prune_step(&mut plan).unwrap() {
+        calls += 1;
+        let (begins, rollbacks, stmts) = drain_log(&log);
+        assert!(
+            begins <= 1 && rollbacks == 0,
+            "call {calls}: {begins} {rollbacks}"
+        );
+        assert!(stmts <= STEP_READS + 2, "call {calls}: {stmts}");
+        let deleted = r.recording_rule + r.camera_cap + r.backstop;
+        assert_eq!(
+            begins == 1,
+            deleted > 0,
+            "call {calls}: a transaction iff rows went"
+        );
+        writes += begins;
+    }
+    // 10 cameras x (250 + 50) + 10 cameras x 30.
+    assert_eq!(writes, 10 * 2 + 10);
+}
+
+#[test]
+fn sweep_and_recovery_steps_begin_a_transaction_only_to_close_rows() {
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 300, true);
+    let log = trace(&mut idx);
+    let now = T + 10_000_000;
+    // Every stale row kept: candidate reads only.
+    let keep: Vec<EventId> = (1..=300u64).map(eid).collect();
+    let mut plan = Index::sweep_plan(&keep, ms(now));
+    while idx.sweep_step(&mut plan).unwrap().is_some() {
+        let (begins, rollbacks, stmts) = drain_log(&log);
+        assert_eq!((begins, rollbacks, stmts), (0, 0, 1));
+    }
+    drain_log(&log);
+    // Nothing kept: one transaction per step that closes, never a rollback.
+    let mut plan = Index::sweep_plan(&[], ms(now));
+    let mut tx = 0;
+    while idx.sweep_step(&mut plan).unwrap().is_some() {
+        let (begins, rollbacks, stmts) = drain_log(&log);
+        assert!(
+            begins <= 1 && rollbacks == 0 && stmts <= 4 + EVENT_BATCH_ROWS,
+            "{begins} {rollbacks} {stmts}"
+        );
+        tx += begins;
+    }
+    drain_log(&log);
+    assert_eq!(tx, 2, "250 + 50");
+    // Recovery: nothing open now, so no transaction at all; with rows open, one per step.
+    assert_eq!(idx.recover_open_step().unwrap(), 0);
+    assert_eq!(drain_log(&log), (0, 0, 1));
+    bulk(&idx, "cam2", T, 10, 260, true);
+    drain_log(&log);
+    for want in [250u64, 10, 0] {
+        assert_eq!(idx.recover_open_step().unwrap(), want);
+        let (begins, rollbacks, _) = drain_log(&log);
+        assert_eq!((begins, rollbacks), (usize::from(want > 0), 0));
+    }
+}
+
+/// The close statement re-checks staleness itself (`updated_at < cutoff`): a candidate touched after
+/// the candidate read, before the close, is not closed. Tested at the statement, because a step
+/// reads and closes under one `&mut` and nothing can interleave inside it.
+#[test]
+fn the_close_statement_skips_a_candidate_touched_after_it_was_read() {
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 2, true); // ids 1 and 2, updated at T + 1000
+    let cutoff = T + 5_000;
+    idx.touch_events(&[eid(2)], ms(T + 6_000)).unwrap(); // fresh again: not stale at the cutoff
+    let close = |id: i64| {
+        idx.conn
+            .execute(
+                sql::CLOSE_STALE_EVENT,
+                rusqlite::params![id, cutoff, EndReason::Abandoned.code()],
+            )
+            .unwrap()
+    };
+    assert_eq!(close(2), 0, "touched since: not closed");
+    assert_eq!(close(1), 1, "still stale: closed");
+    assert_eq!(close(1), 0, "already closed: not closed again");
+}
+
+/// Two plans stepped in turn (a timer that starts a run while the last is still stepping): the live
+/// count is the floor, so the camera is never cut below its cap.
+#[test]
+fn two_plans_stepped_in_turn_never_cut_a_camera_below_its_cap() {
+    let (_f, mut idx) = open_new();
+    bulk(&idx, "cam1", T, 10, 1000, false);
+    let mut p1 = idx.prune_plan(&policy(500)).unwrap();
+    let mut p2 = idx.prune_plan(&policy(500)).unwrap();
+    let (mut d1, mut d2) = (false, false);
+    for _ in 0..1000 {
+        d1 = d1 || idx.prune_step(&mut p1).unwrap().is_none();
+        d2 = d2 || idx.prune_step(&mut p2).unwrap().is_none();
+        if d1 && d2 {
+            break;
+        }
+    }
+    assert!(d1 && d2);
+    assert_eq!(n_rows(&idx), 500);
+}
+
+/// A segment that appears mid-run is honoured: the bound is read in every delete.
+#[test]
+fn rule_1_reads_the_oldest_segment_in_every_statement() {
+    let (_f, mut idx) = open_new();
+    seg(&mut idx, "cam1", T + 100_000_000);
+    bulk(&idx, "cam1", T, 10, 600, false);
+    let mut plan = idx.prune_plan(&policy(200_000)).unwrap();
+    assert_eq!(
+        idx.prune_step(&mut plan).unwrap().unwrap().recording_rule,
+        250
+    );
+    seg(&mut idx, "cam1", T); // an older segment now covers every event
+    while idx.prune_step(&mut plan).unwrap().is_some() {}
+    assert_eq!(n_rows(&idx), 350);
 }

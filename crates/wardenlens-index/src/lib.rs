@@ -43,13 +43,16 @@ pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
 pub use error::{CursorFault, IndexError};
 pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
 pub use open::BUSY_TIMEOUT;
-pub use prune::{PrunePlan, PruneRun};
+pub use prune::{PrunePlan, PruneRun, STEP_READS};
 pub use readonly::ReadOnlyIndex;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
 
 /// An open index. Holds the connection and, until it is dropped, the descriptor whose identity
 /// was checked at open (so the inode cannot be recycled under the comparison).
 pub struct Index {
+    // Where the next retention run continues when the last one could not read every camera (a
+    // plain field: no descriptor, so its drop order does not matter).
+    prune_after: std::cell::Cell<Option<String>>,
     // Field order is the drop order: the connection closes first, then the descriptors. Closing
     // any descriptor of the main file drops the process's POSIX locks on it, including SQLite's
     // WAL shared lock, so none of them may close while the connection is live.
@@ -140,6 +143,7 @@ impl Index {
     ) -> Result<Self, IndexError> {
         let opened = open::open(path, migrations, between, lock_wait, hook)?;
         Ok(Self {
+            prune_after: std::cell::Cell::new(None),
             conn: opened.conn,
             _lock: opened.lock,
             _held: opened.held,
@@ -160,6 +164,7 @@ pub(crate) struct Foreign {
 impl Index {
     pub(crate) fn into_foreign(self) -> Foreign {
         let Self {
+            prune_after: _,
             conn,
             _lock: lock,
             _held: held,

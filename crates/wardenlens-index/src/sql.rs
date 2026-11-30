@@ -240,18 +240,38 @@ pub(crate) const LIST_EVENTS_ALL: ReadSql = ReadSql(
     ORDER BY started_at_ms DESC, id DESC LIMIT ?7",
 );
 
-/// ?1 the row count. Every camera with events and its count.
-pub(crate) const EVENT_COUNTS: ReadSql =
-    ReadSql("SELECT camera_id, n FROM event_counts WHERE n > 0 ORDER BY camera_id LIMIT ?1");
+/// ?1 the row count, ?2 the camera id to continue after (`''` for the start: no id is empty).
+/// Every camera with events after it, by camera id, and its count.
+pub(crate) const EVENT_COUNTS: ReadSql = ReadSql(
+    "SELECT camera_id, n FROM event_counts WHERE n > 0 AND camera_id > ?2 \
+    ORDER BY camera_id LIMIT ?1",
+);
 
-pub(crate) const OLDEST_SEGMENT_START: ReadSql =
-    ReadSql("SELECT MIN(started_at_ms) FROM segments WHERE camera_id = ?1");
+/// ?1 camera. The live count of one camera (a primary-key lookup); no row means 0.
+pub(crate) const LIVE_EVENT_COUNT: ReadSql =
+    ReadSql("SELECT n FROM event_counts WHERE camera_id = ?1");
 
-/// Retention rule 1. ?1 camera, ?2 the start of the camera's oldest segment, ?3 the row count.
-/// Closed rows that ended before it (`ended < ?2` is false for an open row).
+/// ?1 camera. 1 when a closed event of the camera ended before its oldest segment starts (the
+/// camera's segments are read here, per statement: 0 for a camera without segments).
+pub(crate) const EVENTS_BEFORE_SEGMENT: ReadSql = ReadSql(
+    "SELECT EXISTS (SELECT 1 FROM events WHERE camera_id = ?1 \
+    AND started_at_ms < (SELECT MIN(started_at_ms) FROM segments WHERE camera_id = ?1) \
+    AND ended_at_ms < (SELECT MIN(started_at_ms) FROM segments WHERE camera_id = ?1))",
+);
+
+/// 1 when any event is open.
+pub(crate) const ANY_OPEN_EVENT: ReadSql = ReadSql(
+    "SELECT EXISTS (SELECT 1 FROM events INDEXED BY events_open WHERE ended_at_ms IS NULL)",
+);
+
+/// Retention rule 1. ?1 camera, ?2 the row count. Closed rows that ended before the camera's oldest
+/// segment starts, read in this statement (`ended < NULL` is false: a camera without segments is
+/// not matched, and an open row never is).
 pub(crate) const PRUNE_BEFORE_SEGMENT: &str = "DELETE FROM events WHERE id IN \
-    (SELECT id FROM events WHERE camera_id = ?1 AND started_at_ms < ?2 AND ended_at_ms < ?2 \
-    ORDER BY started_at_ms, id LIMIT ?3)";
+    (SELECT id FROM events WHERE camera_id = ?1 \
+    AND started_at_ms < (SELECT MIN(started_at_ms) FROM segments WHERE camera_id = ?1) \
+    AND ended_at_ms < (SELECT MIN(started_at_ms) FROM segments WHERE camera_id = ?1) \
+    ORDER BY started_at_ms, id LIMIT ?2)";
 
 /// Retention rules 2 and 3. ?1 camera, ?2 the row count: the oldest closed rows of the camera.
 pub(crate) const PRUNE_OLDEST_CLOSED: &str = "DELETE FROM events WHERE id IN \
@@ -590,5 +610,13 @@ impl std::ops::Deref for Db {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         &self.0
+    }
+}
+
+/// Tests only: mutable raw access (to install a statement trace).
+#[cfg(test)]
+impl std::ops::DerefMut for Db {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.0
     }
 }

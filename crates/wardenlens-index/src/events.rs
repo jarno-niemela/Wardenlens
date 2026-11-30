@@ -259,6 +259,10 @@ impl Index {
     /// # Errors
     /// [`IndexError::Busy`], [`IndexError::Sqlite`].
     pub fn recover_open_step(&mut self) -> Result<u64, IndexError> {
+        // A read first: with nothing open no transaction is begun (and none rolled back).
+        if !self.exists(sql::ANY_OPEN_EVENT, None)? {
+            return Ok(0);
+        }
         let closed = sql::write_tx_opt(&mut self.conn, "recover open events", |w| {
             let n = w
                 .write(
@@ -522,13 +526,16 @@ impl Index {
         }
     }
 
-    /// Every camera with events (`n > 0`) and its count, by camera id, at most [`MAX_COUNT_ROWS`];
-    /// the flag is true when there were more (those cameras are not pruned in this run).
-    pub(crate) fn event_counts(&self) -> Result<(Vec<(String, u64)>, bool), IndexError> {
+    /// Every camera with events (`n > 0`) after `after` and its count, by camera id, at most
+    /// [`MAX_COUNT_ROWS`]; the flag is true when there were more.
+    pub(crate) fn event_counts(
+        &self,
+        after: &str,
+    ) -> Result<(Vec<(String, u64)>, bool), IndexError> {
         let op = || IndexError::sqlite("read event counts");
         let mut stmt = sql::prepare(&self.conn, sql::EVENT_COUNTS).map_err(op())?;
         let mut rows = stmt
-            .query([to_i64(MAX_COUNT_ROWS.saturating_add(1))])
+            .query(params![to_i64(MAX_COUNT_ROWS.saturating_add(1)), after])
             .map_err(op())?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(op())? {
@@ -547,34 +554,45 @@ impl Index {
         Ok((out, truncated))
     }
 
-    /// The start of the camera's oldest segment, or `None` for a camera without segments.
-    pub(crate) fn oldest_segment_start(&self, camera: &str) -> Result<Option<i64>, IndexError> {
-        sql::query_row(&self.conn, sql::OLDEST_SEGMENT_START, [camera], |r| {
-            Ok(match r.get_ref(0)? {
-                ValueRef::Null => Some(None),
-                ValueRef::Integer(i) => Some(Some(i)),
-                _ => None,
-            })
-        })
-        .map_err(IndexError::sqlite("oldest segment start"))?
-        .ok_or(corrupt(0, "started_at_ms"))
+    /// The live `event_counts` row of one camera (0 when it has none): a primary-key lookup.
+    pub(crate) fn live_event_count(&self, camera: &str) -> Result<u64, IndexError> {
+        let op = || IndexError::sqlite("read event count");
+        let mut stmt = sql::prepare(&self.conn, sql::LIVE_EVENT_COUNT).map_err(op())?;
+        let mut rows = stmt.query([camera]).map_err(op())?;
+        match rows.next().map_err(op())? {
+            Some(row) => count_col(row, 0),
+            None => Ok(0),
+        }
     }
 
-    /// Deletes up to `limit` rows by `stmt` in their own transaction; returns how many went.
+    /// A one-row `SELECT EXISTS (...)` read: whether it found something.
+    pub(crate) fn exists(
+        &self,
+        stmt: sql::ReadSql,
+        camera: Option<&str>,
+    ) -> Result<bool, IndexError> {
+        let op = IndexError::sqlite("check events");
+        let v: i64 = match camera {
+            Some(c) => sql::query_row(&self.conn, stmt, [c], |r| r.get(0)),
+            None => sql::query_row(&self.conn, stmt, [], |r| r.get(0)),
+        }
+        .map_err(op)?;
+        Ok(v != 0)
+    }
+
+    /// Deletes up to `limit` rows by `stmt` (`?1` camera, `?2` limit) in their own transaction;
+    /// returns how many went. Callers check with a read first, so a transaction that deletes
+    /// nothing (rolled back) is a lost race, not the normal case.
     pub(crate) fn delete_batch(
         &mut self,
         stmt: &'static str,
         camera: &str,
-        bound: Option<i64>,
         limit: usize,
     ) -> Result<usize, IndexError> {
         let n = sql::write_tx_opt(&mut self.conn, "prune events", |w| {
-            let n = match bound {
-                Some(b) => w.write(stmt, params![camera, b, to_i64(limit)]),
-                None => w.write(stmt, params![camera, to_i64(limit)]),
-            }
-            .map_err(IndexError::sqlite("prune events"))?;
-            // Nothing deleted: roll back, so an empty statement leaves no frame.
+            let n = w
+                .write(stmt, params![camera, to_i64(limit)])
+                .map_err(IndexError::sqlite("prune events"))?;
             Ok((n > 0).then_some(n))
         })?;
         Ok(n.unwrap_or(0))
