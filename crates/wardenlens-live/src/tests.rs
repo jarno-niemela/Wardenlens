@@ -566,78 +566,101 @@ fn tick_frame(h: &Hub, c: &FakeClock, i: u32) {
     );
 }
 
-#[test]
-fn lag_persistence_ends_a_reader_exactly_lag_persist_secs_after_the_trail_passed_the_threshold() {
-    let (h, c) = lag_hub();
-    let mut s = h.subscribe().unwrap();
-    for i in 0..=30 {
-        tick_frame(&h, &c, i);
-    }
-    // Frame 30: the trail is 3.0 s, equal to the threshold, not over it.
-    // Frame 31 (3100 ms): the trail is 3.1 s, over; the clock starts here. 3 s later is 6100 ms.
-    for i in 31..=60 {
-        tick_frame(&h, &c, i);
-    }
-    assert!(
-        !matches!(s.try_next(), Some(HubItem::End(_))),
-        "at 6000 ms: 2.9 s of persistence"
-    );
-    // The `try_next` above consumed one item; read it all before checking lag again is unnecessary: the
-    // reader is still behind. Publish frame 61 at 6100 ms (3.0 s).
-    tick_frame(&h, &c, 61);
-    let tail = seen(&mut s);
-    assert_eq!(
-        tail.last().map(String::as_str),
-        Some("E:lagged"),
-        "{tail:?}"
-    );
+/// The last item of what is left to read, without any read before it (a read moves the cursor and the trail).
+fn last_item(s: &mut Subscription) -> Option<String> {
+    seen(s).pop()
 }
 
+/// The reader never reads. Frame 31 (3100 ms) is the first with a trail over 3 s, so the persistence clock
+/// starts at 3100 ms and is met at exactly 6100 ms: not lagged at 6099, lagged at 6100 (each its own hub, so
+/// nothing is read before the check).
+#[test]
+fn lag_persistence_is_met_exactly_lag_persist_secs_after_the_trail_passed_the_threshold() {
+    for (check_ms, lagged) in [(6099u64, false), (6100, true)] {
+        let (h, c) = lag_hub();
+        let mut s = h.subscribe().unwrap();
+        for i in 0..=60 {
+            tick_frame(&h, &c, i); // up to 6000 ms
+        }
+        c.set(check_ms);
+        h.tick();
+        let last = last_item(&mut s);
+        assert_eq!(
+            last.as_deref() == Some("E:lagged"),
+            lagged,
+            "at {check_ms} ms: {last:?}"
+        );
+    }
+}
+
+/// A trail of exactly the threshold never lags however long it lasts (9 s here, inside the stall bound);
+/// one tick over lags after exactly the persistence. No read happens before any check.
 #[test]
 fn a_trail_exactly_at_the_threshold_never_lags_and_one_tick_over_lags_after_the_persistence() {
+    // Frame 30 at 3000 ms is the head: the trail is 3.0 s, equal to the threshold.
     let (h, c) = lag_hub();
     let mut s = h.subscribe().unwrap();
     for i in 0..=30 {
         tick_frame(&h, &c, i);
     }
-    // Frame 30 at 3000 ms: the trail is 3.0 s, equal to the threshold. 9 s later (inside the stall bound)
-    // the timers still see nothing over it.
     c.set(12_000);
     h.tick();
-    assert!(
-        matches!(s.try_next(), Some(HubItem::Frame(_))),
-        "not lagged at the threshold"
-    );
-    // One more frame, one tick later: over the threshold from 12 000 ms.
-    at(
-        &h,
-        &c,
-        12_000,
-        frame(false, 30 * 9000 + 1, 100, None, false),
-    );
-    c.set(14_999);
-    h.tick();
-    assert!(
-        !matches!(drain(&mut s).last(), Some(HubItem::End(_))),
-        "2.999 s over"
-    );
-    let (h, c) = lag_hub();
-    let mut s = h.subscribe().unwrap();
-    for i in 0..=30 {
-        tick_frame(&h, &c, i);
+    assert_ne!(last_item(&mut s).as_deref(), Some("E:lagged"));
+
+    // One tick over, from 12 000 ms: not lagged at 14 999, lagged at 15 000.
+    for (check_ms, lagged) in [(14_999u64, false), (15_000, true)] {
+        let (h, c) = lag_hub();
+        let mut s = h.subscribe().unwrap();
+        for i in 0..=30 {
+            tick_frame(&h, &c, i);
+        }
+        at(
+            &h,
+            &c,
+            12_000,
+            frame(false, 30 * 9000 + 1, 100, None, false),
+        );
+        c.set(check_ms);
+        h.tick();
+        assert_eq!(
+            last_item(&mut s).as_deref() == Some("E:lagged"),
+            lagged,
+            "at {check_ms} ms"
+        );
     }
-    at(
-        &h,
-        &c,
-        12_000,
-        frame(false, 30 * 9000 + 1, 100, None, false),
-    );
-    c.set(15_000);
-    h.tick();
-    assert_eq!(
-        drain(&mut s).last().map(|i| show(std::slice::from_ref(i))),
-        Some(vec!["E:lagged".to_owned()])
-    );
+}
+
+/// The join burst is exempt from rule (b): a joiner whose trail passes `max(3 s, GOP)` while it has not
+/// drained its burst is not lagged by the persistence rule, only by the burst bound (10 s from the join).
+/// 500 ms frames, 2 s GOPs: the joiner starts at the first keyframe and its trail passes 3 s at 3.5 s; the
+/// persistence (3 s) would end it at 6.5 s.
+#[test]
+fn the_join_burst_is_exempt_from_the_persistence_rule_and_ends_only_at_the_burst_bound() {
+    let l = limits(|i| i.window_min_ms = 10_000);
+    for (end_ms, lagged) in [(9500u64, false), (10_000, false), (10_001, true)] {
+        let (h, c) = hub_with(l);
+        let frames = |upto: u64| {
+            let mut t = 0u64;
+            while t <= upto {
+                let i = u32::try_from(t / 500).unwrap();
+                at(&h, &c, t, frame(i % 4 == 0, i * 45_000, 100, None, false));
+                t += 500;
+            }
+        };
+        frames(0);
+        let mut s = h.subscribe().unwrap(); // joined at 0 ms, burst: the keyframe
+        frames(9500);
+        if end_ms > 9500 {
+            c.set(end_ms);
+            h.tick();
+        }
+        let last = last_item(&mut s);
+        assert_eq!(
+            last.as_deref() == Some("E:lagged"),
+            lagged,
+            "at {end_ms} ms: {last:?}"
+        );
+    }
 }
 
 #[test]
@@ -717,6 +740,39 @@ fn the_lag_threshold_is_the_longer_of_three_seconds_and_the_gop() {
     }
     // Every read above would have returned `End` had the reader lagged.
     assert_eq!(read, 31);
+}
+
+/// The epoch's clock starts at its first keyframe: deltas dropped before it do not count.
+#[test]
+fn deltas_dropped_before_the_first_keyframe_do_not_move_the_epoch_clock() {
+    let (h, c) = hub();
+    let mut s = h.subscribe().unwrap();
+    at(&h, &c, 0, pf(1000));
+    at(&h, &c, 40, pf(4600));
+    at(&h, &c, 80, key(8200));
+    at(&h, &c, 120, pf(11_800));
+    let d: Vec<u64> = drain(&mut s)
+        .iter()
+        .filter_map(|i| match i {
+            HubItem::Frame(f) => Some(f.dts()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(d, [0, 3600]);
+    // A params delta that ends the epoch, then a keyframe: that keyframe is time 0.
+    let (h, c) = hub();
+    at(&h, &c, 0, frame(true, 0, 100, Some(params(1)), false));
+    at(&h, &c, 40, frame(false, 3600, 100, Some(params(2)), false));
+    let mut t = h.subscribe().unwrap();
+    at(&h, &c, 80, key(7200));
+    let HubItem::Frame(f) = drain(&mut t)
+        .into_iter()
+        .find(|i| matches!(i, HubItem::Frame(_)))
+        .unwrap()
+    else {
+        panic!("frame")
+    };
+    assert_eq!(f.dts(), 0);
 }
 
 /// The epoch's media clock: 0 at its first frame, counting through a loss, restarted by an epoch end.
@@ -915,6 +971,52 @@ fn a_subscriber_joining_during_a_stall_is_not_ended_by_the_next_frame() {
     let mut late = h.subscribe().unwrap();
     at(&h, &c, 12_000, key(1_000_000));
     assert_eq!(seen(&mut late), ["P1", "K2"]);
+}
+
+/// A join after the stall bound is an event of the hub: the joiner is not served the dead epoch.
+#[test]
+fn a_join_after_the_stall_bound_is_not_served_the_dead_epoch() {
+    let (h, c) = hub();
+    at(&h, &c, 0, frame(true, 0, 100, Some(params(1)), false));
+    c.set(10_000);
+    let mut ok = h.subscribe().unwrap(); // 10.000 s: still inside the bound
+    assert_eq!(seen(&mut ok), ["P1", "K1"]);
+    c.set(10_001);
+    let mut late = h.subscribe().unwrap();
+    assert_eq!(h.epoch(), 1);
+    at(&h, &c, 10_500, key(900_000));
+    assert_eq!(seen(&mut late), ["P1", "K2"]);
+}
+
+/// `W` is a hard cap on the parameter sets too: a set whose buffer capacity is charged above `W` is rejected
+/// like an oversize one (the epoch ends, nothing is stored).
+#[test]
+fn a_parameter_set_charged_above_w_is_rejected_and_one_exactly_at_w_is_kept() {
+    // The set is charged `capacity + FRAME_OVERHEAD_BYTES`; the keyframe (0 bytes) another overhead.
+    let spare = |charge: usize| {
+        let mut sps = Vec::with_capacity(charge - FRAME_OVERHEAD_BYTES);
+        sps.extend_from_slice(&[0x67, 1]);
+        H264Params::new(sps, Vec::new())
+    };
+    let (h, c) = hub();
+    at(
+        &h,
+        &c,
+        0,
+        frame(true, 0, 0, Some(spare(W - FRAME_OVERHEAD_BYTES)), false),
+    );
+    assert_eq!(h.retained_bytes(), W, "set and frame charge exactly W");
+    // Exactly W for the set alone: kept (the keyframe no longer fits and is dropped as oversize).
+    let (h, c) = hub();
+    at(&h, &c, 0, frame(true, 0, 0, Some(spare(W)), false));
+    assert_eq!((h.epoch(), h.retained_bytes()), (0, W));
+    // One byte more: rejected, the epoch ends, nothing is stored.
+    let (h, c) = hub();
+    let mut s = h.subscribe().unwrap();
+    at(&h, &c, 0, frame(true, 0, 100, Some(spare(W + 1)), false));
+    assert_eq!(h.epoch(), 1);
+    assert_eq!(h.retained_bytes(), 0);
+    assert_eq!(seen(&mut s), ["E:restarted"]);
 }
 
 #[test]

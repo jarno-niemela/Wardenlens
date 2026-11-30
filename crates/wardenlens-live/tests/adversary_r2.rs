@@ -22,7 +22,7 @@ use wardenlens_core::catalogue::StreamRole;
 use wardenlens_core::time::{MonoMs, MonotonicClock, Timestamp};
 use wardenlens_core::video::{Frame, H264Params};
 use wardenlens_live::{
-    FRAME_OVERHEAD_BYTES, HubItem, LiveFrame, LiveHub, LiveLimits, LiveLimitsInput,
+    FRAME_OVERHEAD_BYTES, HubItem, LiveEndReason, LiveFrame, LiveHub, LiveLimits, LiveLimitsInput,
     MAX_PARAM_SET_BYTES, Subscription,
 };
 
@@ -113,8 +113,8 @@ fn dropping_the_last_handle_wakes_a_reader_parked_in_next() {
                     HubItem::Params(_) => seen.push("P".to_owned()),
                     HubItem::Frame(f) => seen.push(format!("F{}", f.seq())),
                     HubItem::Skipped { frames } => seen.push(format!("S{frames}")),
-                    HubItem::End(_) => {
-                        seen.push("E".to_owned());
+                    HubItem::End(r) => {
+                        seen.push(format!("E:{}", r.as_str()));
                         break;
                     }
                     _ => seen.push("?".to_owned()),
@@ -132,7 +132,7 @@ fn dropping_the_last_handle_wakes_a_reader_parked_in_next() {
         .recv_timeout(Duration::from_secs(30))
         .expect("a parked reader must wake with End when the last handle drops");
     t.join().unwrap();
-    assert_eq!(seen, vec!["P", "F1", "E"]);
+    assert_eq!(seen, vec!["P", "F1", "E:source_lost"]);
 }
 
 // ---- a randomised oracle for params, gaps and discontinuities ----
@@ -264,7 +264,11 @@ fn every_delivered_frame_is_decodable_with_the_params_the_reader_last_received()
                             rd.last = Some(s);
                         }
                         // Changed in #403: a params change or a rejected parameter set ends the epoch.
-                        HubItem::End(_) => {
+                        HubItem::End(r) => {
+                            assert!(
+                                matches!(r, LiveEndReason::Restarted | LiveEndReason::Lagged),
+                                "seed {seed}: an open hub with a steady clock ended a reader with {r:?}"
+                            );
                             rd.dead = true;
                             break;
                         }

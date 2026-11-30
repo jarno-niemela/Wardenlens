@@ -21,7 +21,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::catalogue::StreamRole;
 use wardenlens_core::time::{MonoMs, MonotonicClock, Timestamp};
 use wardenlens_core::video::{Frame, H264Params};
-use wardenlens_live::{HubItem, LiveHub, LiveLimits, LiveLimitsInput, Subscription};
+use wardenlens_live::{HubItem, LiveEndReason, LiveHub, LiveLimits, LiveLimitsInput, Subscription};
 
 const MIB: usize = 1024 * 1024;
 /// The smallest legal `live.window_bytes` (ADR 0008 section 1: 18 MiB, core's range floor).
@@ -88,7 +88,7 @@ fn drain(sub: &mut Subscription) -> Vec<String> {
                 if f.frame().is_keyframe { "K" } else { "d" },
                 f.seq()
             ),
-            HubItem::End(_) => "E".to_owned(),
+            HubItem::End(r) => format!("E:{}", r.as_str()),
             _ => "?".to_owned(),
         });
         if end {
@@ -109,7 +109,7 @@ fn dropping_every_hub_handle_ends_the_subscribers() {
     let mut sub = h.subscribe().unwrap();
     h.publish(frame(true, 100, None, false));
     drop(h);
-    assert_eq!(drain(&mut sub), vec!["K1", "E"]);
+    assert_eq!(drain(&mut sub), vec!["K1", "E:source_lost"]);
 }
 
 // ---- limits against the frames ingest delivers ----
@@ -268,6 +268,9 @@ fn a_params_flood_and_a_discontinuity_flood_keep_the_window_bounded() {
     let h = hub_with(4, 4, Q);
     let mut stalled = h.subscribe().unwrap();
     let mut reader = h.subscribe().unwrap();
+    // The active reader's accounting: nothing is lost silently. Every gap between two delivered frames is
+    // reported by exactly one `Skipped`, and every end is a `Restarted` (every frame changes the params).
+    let (mut last, mut reported, mut ends, mut frames_seen) = (None::<u64>, 0u64, 0u32, 0u32);
     for i in 0..10_000u32 {
         let tag = u8::try_from(i % 251).unwrap();
         let key = i % 3 == 0;
@@ -275,10 +278,32 @@ fn a_params_flood_and_a_discontinuity_flood_keep_the_window_bounded() {
         assert!(h.retained_bytes() <= Q, "window {}", h.retained_bytes());
         assert!(h.retained_entries() <= 4096);
         if i % 7 == 0 {
-            let _ = drain(&mut reader);
+            while let Some(item) = reader.try_next() {
+                match item {
+                    HubItem::Skipped { frames } => reported += frames,
+                    HubItem::Frame(f) => {
+                        frames_seen += 1;
+                        if let Some(prev) = last {
+                            assert_eq!(f.seq() - prev - 1, reported, "a gap was not reported");
+                        }
+                        reported = 0;
+                        last = Some(f.seq());
+                    }
+                    HubItem::End(r) => {
+                        assert_eq!(r, LiveEndReason::Restarted, "a params flood ends the epoch");
+                        ends += 1;
+                        reader = h.subscribe().unwrap();
+                        last = None;
+                        reported = 0;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
-    assert_eq!(drain(&mut stalled).last(), Some(&"E".to_owned()));
+    assert!(ends > 0 && frames_seen > 0, "the flood reached both paths");
+    assert_eq!(drain(&mut stalled).last(), Some(&"E:restarted".to_owned()));
 }
 
 // ---- churn simulation with joiners, params and a naive oracle ----
@@ -380,7 +405,11 @@ fn churn_simulation_keeps_every_reader_consistent() {
                         }
                         // Changed in #403: a params change on a keyframe ends the epoch (every reader
                         // ends), and a reader off the window ends `Lagged`.
-                        HubItem::End(_) => {
+                        HubItem::End(r) => {
+                            assert!(
+                                matches!(r, LiveEndReason::Restarted | LiveEndReason::Lagged),
+                                "seed {seed}: an open hub with a steady clock ended a reader with {r:?}"
+                            );
                             rd.dead = true;
                             break;
                         }

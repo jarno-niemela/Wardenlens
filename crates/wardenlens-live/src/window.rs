@@ -50,6 +50,8 @@ pub(crate) struct State {
     /// Counts epoch ends (and starts at 0).
     epoch: u64,
     clock: MediaClock,
+    /// The epoch's first keyframe was seen: the clock runs.
+    clock_started: bool,
     /// Dropping frames until a keyframe: before the first one, after a loss, after an overrun or epoch end.
     waiting_key: bool,
     entries: VecDeque<Entry>,
@@ -74,13 +76,15 @@ pub(crate) enum JoinError {
     Closed,
 }
 
+fn params_charge(p: &H264Params) -> usize {
+    p.sps
+        .capacity()
+        .saturating_add(p.pps.capacity())
+        .saturating_add(FRAME_OVERHEAD_BYTES)
+}
+
 fn charge_params(p: Option<&Arc<H264Params>>) -> usize {
-    p.map_or(0, |p| {
-        p.sps
-            .capacity()
-            .saturating_add(p.pps.capacity())
-            .saturating_add(FRAME_OVERHEAD_BYTES)
-    })
+    p.map_or(0, |p| params_charge(p))
 }
 
 /// The bytes a frame is charged against the window: its buffer **capacity** (what is really held) plus the
@@ -97,6 +101,7 @@ impl State {
             params: None,
             epoch: 0,
             clock: MediaClock::default(),
+            clock_started: false,
             waiting_key: true,
             entries: VecDeque::new(),
             base_ord: 0,
@@ -171,6 +176,7 @@ impl State {
         self.end_all(reason);
         self.clear_window();
         self.clock = MediaClock::default();
+        self.clock_started = false;
         self.epoch = self.epoch.saturating_add(1);
     }
 
@@ -191,11 +197,17 @@ impl State {
 
     // ---- publishing ----
 
-    /// One frame arrives. See the module documentation of the crate for the rules this applies.
-    pub(crate) fn publish(&mut self, mut frame: Frame, at: MonoMs, caps: &Caps) {
+    /// One frame arrives. See the module documentation of the crate for the rules this applies. The timer
+    /// rules run on **every** publish, also for a frame that is dropped (a loss, an overrun, rejected params).
+    pub(crate) fn publish(&mut self, frame: Frame, at: MonoMs, caps: &Caps) {
         if self.closed.is_some() {
             return;
         }
+        self.accept(frame, at, caps);
+        self.evaluate(at, caps);
+    }
+
+    fn accept(&mut self, mut frame: Frame, at: MonoMs, caps: &Caps) {
         if let Some(prev) = self.last_at
             && !self.stalled
             && at.as_millis().saturating_sub(prev.as_millis()) > caps.stall_ms
@@ -209,9 +221,12 @@ impl State {
 
         let incoming = frame.params.take();
         if let Some(p) = &incoming
-            && (p.sps.len() > MAX_PARAM_SET_BYTES || p.pps.len() > MAX_PARAM_SET_BYTES)
+            && (p.sps.len() > MAX_PARAM_SET_BYTES
+                || p.pps.len() > MAX_PARAM_SET_BYTES
+                || params_charge(p) > caps.window_bytes)
         {
-            // Hostile or broken: the frame is not stored, the old parameters no longer describe the stream.
+            // Hostile or broken (a buffer capacity counts too: `W` is a hard cap): the frame is not stored,
+            // the old parameters no longer describe the stream.
             self.end_epoch(LiveEndReason::Restarted);
             self.params = None;
             return;
@@ -227,9 +242,17 @@ impl State {
             self.params = Some(Arc::new(p));
         }
 
-        // The clock counts every frame, dropped ones too: media time keeps running through a loss.
-        let dts = self.clock.push(frame.rtp_ts_90k);
         let key = frame.is_keyframe;
+        // The clock counts every frame of a running epoch, dropped ones too: media time keeps running
+        // through a loss. It starts at the epoch's first keyframe, so that frame is time 0.
+        if key {
+            self.clock_started = true;
+        }
+        let dts = if self.clock_started {
+            self.clock.push(frame.rtp_ts_90k)
+        } else {
+            0
+        };
         if key {
             self.waiting_key = false;
         } else if self.waiting_key {
@@ -265,7 +288,6 @@ impl State {
         if key {
             self.apply_time_target(caps);
         }
-        self.evaluate(at, caps);
         for c in self.subs.values() {
             c.notify.notify_one();
         }
@@ -415,6 +437,15 @@ impl State {
         }
         if self.subs.len() >= caps.max_subscribers {
             return Err(JoinError::Full(caps.max_subscribers));
+        }
+        // A join is an event of the hub too: if the source has been silent past the stall bound, that epoch
+        // is dead; end it now, so the joiner is neither served it nor cut by a stall it never saw.
+        if let Some(prev) = self.last_at
+            && !self.stalled
+            && now.as_millis().saturating_sub(prev.as_millis()) > caps.stall_ms
+        {
+            self.end_epoch(LiveEndReason::SourceLost);
+            self.stalled = true;
         }
         let next = self.next_ord();
         // The current GOP's keyframe, or the next frame (which is then a keyframe: the hub drops deltas
