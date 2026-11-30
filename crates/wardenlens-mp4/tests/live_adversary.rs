@@ -126,8 +126,8 @@ fn init_reports_the_next_epochs_segment_after_a_pending_change() {
 }
 
 /// A single hostile timestamp jump of more than 2^32 ticks (13.25 h) must not wedge the
-/// writer. Ruling: both modes refuse a step above `MAX_STEP_TICKS` with `StepTooLarge` and no
-/// state change; recovery is `end_epoch`, after which the next keyframe resumes.
+/// writer. Ruling: a non-key frame beyond `MAX_GAP_TICKS` is refused with `StepTooLarge` and no
+/// state change (a keyframe there would start a new epoch); after `end_epoch` the next keyframe resumes.
 #[test]
 fn one_huge_dts_jump_does_not_wedge_all_mode_forever() {
     let mut w = LiveWriter::new(&p1(), LiveMode::All).unwrap();
@@ -201,7 +201,7 @@ fn a_cap_sized_keyframe_fits_the_adr_outbound_bound_in_both_modes() {
 
 #[test]
 fn keyframes_clamp_boundaries_are_exact() {
-    // Steps above MAX_STEP_TICKS are refused (StepTooLarge) before the clamp is reached.
+    // Gaps up to MAX_GAP_TICKS keep the epoch and are clamped to 5 s.
     let k = avcc(0x65, 10);
     for (gap, want) in [
         (1u64, 45_000u32),

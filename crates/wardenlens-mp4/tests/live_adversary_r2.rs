@@ -1,5 +1,5 @@
 //! Round-2 adversary tests for the live writer (PR #398, ticket #298): the params-vs-time check
-//! ordering, `ever_started`, and the writer fed by the real `MediaClock`.
+//! ordering, the first-epoch `Init`, and the writer fed by the real `MediaClock`.
 
 #![expect(
     clippy::unwrap_used,
@@ -10,9 +10,10 @@
 )]
 
 use proptest::prelude::*;
-use wardenlens_core::recording::{MAX_STEP_TICKS, MediaClock};
+use wardenlens_core::recording::MediaClock;
 use wardenlens_mp4::{
-    H264Params, LiveFragment, LiveFrame, LiveMode, LiveOutput, LiveWriter, Mp4Error, init_segment,
+    H264Params, LiveFragment, LiveFrame, LiveMode, LiveOutput, LiveWriter, MAX_GAP_TICKS, Mp4Error,
+    init_segment,
 };
 
 const SPS: [u8; 24] = [
@@ -85,9 +86,9 @@ fn a_params_keyframe_with_hostile_dts_starts_a_clean_epoch_and_rebases_the_step_
                 matches!(out.last(), Some(o) if matches!(o, LiveOutput::Init(_)) || mode == LiveMode::Keyframes)
             );
             // The step check now uses the hostile base.
-            if hostile < u64::MAX - MAX_STEP_TICKS {
+            if hostile < u64::MAX - MAX_GAP_TICKS {
                 let e = w
-                    .push(&fr(&p, false, hostile + MAX_STEP_TICKS + 1, None))
+                    .push(&fr(&p, false, hostile + MAX_GAP_TICKS + 1, None))
                     .unwrap_err();
                 assert!(
                     matches!(e, Mp4Error::StepTooLarge { .. }),

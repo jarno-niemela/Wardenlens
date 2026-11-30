@@ -213,7 +213,7 @@ fn live_fragments_decode_identically_to_the_source_stream() {
     let dir = tempfile::tempdir().unwrap();
     // All mode: every frame, one fragment each; hashes equal the source's.
     let mut w = LiveWriter::new(&params, LiveMode::All).unwrap();
-    let mut file = w.init().bytes().to_vec();
+    let mut file = Vec::new();
     let mut count = 0;
     for (i, (data, key)) in samples.iter().enumerate() {
         let frame = LiveFrame {
@@ -223,9 +223,12 @@ fn live_fragments_decode_identically_to_the_source_stream() {
             params: None,
         };
         for o in w.push(&frame).unwrap() {
-            if let LiveOutput::Fragment(f) = o {
-                file.extend_from_slice(&f.bytes);
-                count += 1;
+            match o {
+                LiveOutput::Init(init) => file.extend_from_slice(init.bytes()),
+                LiveOutput::Fragment(f) => {
+                    file.extend_from_slice(&f.bytes);
+                    count += 1;
+                }
             }
         }
     }
@@ -241,7 +244,7 @@ fn live_fragments_decode_identically_to_the_source_stream() {
 
     // Keyframes mode: the two IDR frames decode to the source's frames 0 and 25.
     let mut w = LiveWriter::new(&params, LiveMode::Keyframes).unwrap();
-    let mut file = w.init().bytes().to_vec();
+    let mut file = Vec::new();
     for (i, (data, key)) in samples.iter().enumerate() {
         let frame = LiveFrame {
             data,
@@ -250,8 +253,9 @@ fn live_fragments_decode_identically_to_the_source_stream() {
             params: None,
         };
         for o in w.push(&frame).unwrap() {
-            if let LiveOutput::Fragment(f) = o {
-                file.extend_from_slice(&f.bytes);
+            match o {
+                LiveOutput::Init(init) => file.extend_from_slice(init.bytes()),
+                LiveOutput::Fragment(f) => file.extend_from_slice(&f.bytes),
             }
         }
     }

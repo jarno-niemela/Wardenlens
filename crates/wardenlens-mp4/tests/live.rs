@@ -10,7 +10,8 @@
 
 use wardenlens_core::mp4box::{SliceSource, summarize};
 use wardenlens_mp4::{
-    H264Params, LiveFragment, LiveFrame, LiveMode, LiveOutput, LiveWriter, MAX_SAMPLE_LEN, Mp4Error,
+    H264Params, LiveFragment, LiveFrame, LiveMode, LiveOutput, LiveWriter, MAX_GAP_TICKS,
+    MAX_SAMPLE_LEN, Mp4Error,
 };
 
 const SPS: [u8; 24] = [
@@ -413,32 +414,108 @@ fn init_is_the_pending_epochs_segment_while_a_change_waits_for_a_keyframe() {
 }
 
 #[test]
-fn steps_above_the_media_clock_bound_are_refused_in_both_modes_without_state_change() {
-    let max = wardenlens_core::recording::MAX_STEP_TICKS;
-    assert_eq!(max, 900_000);
+fn gap_rule_boundaries_in_both_modes() {
+    let gap = MAX_GAP_TICKS;
+    assert_eq!(gap, 10_800_000);
+    let (k, p) = (avcc(0x65, 10), avcc(0x41, 10));
+    for mode in [LiveMode::All, LiveMode::Keyframes] {
+        // A keyframe exactly MAX_GAP later keeps the epoch: no Init, seq 1 then 2.
+        let mut w = LiveWriter::new(&params(), mode).unwrap();
+        w.push(&frame(&k, true, 0)).unwrap();
+        let out = w.push(&frame(&k, true, gap)).unwrap();
+        assert!(
+            !out.iter().any(|o| matches!(o, LiveOutput::Init(_))),
+            "{mode:?}"
+        );
+        let f = fragments(out);
+        if mode == LiveMode::All {
+            // the held frame spans the gap
+            assert_eq!(
+                (f[0].sequence, f[0].tfdt, u64::from(f[0].duration)),
+                (1, 0, gap)
+            );
+        } else {
+            assert_eq!((f[0].sequence, f[0].tfdt, f[0].duration), (2, gap, 450_000));
+        }
+        // A non-key frame exactly MAX_GAP later is accepted too.
+        let mut w = LiveWriter::new(&params(), mode).unwrap();
+        w.push(&frame(&k, true, 0)).unwrap();
+        w.push(&frame(&p, false, gap)).unwrap();
+    }
+}
+
+#[test]
+fn a_keyframe_beyond_the_gap_starts_a_new_epoch_with_init_and_no_error() {
     for mode in [LiveMode::All, LiveMode::Keyframes] {
         let mut w = LiveWriter::new(&params(), mode).unwrap();
-        let k = avcc(0x65, 10);
-        w.push(&frame(&k, true, 0)).unwrap();
-        let e = w.push(&frame(&k, true, max + 1)).unwrap_err();
-        assert!(
-            matches!(e, Mp4Error::StepTooLarge { ticks, max: m } if ticks == max + 1 && m == max)
-        );
-        let e = w
-            .push(&frame(&avcc(0x41, 10), false, u64::MAX))
-            .unwrap_err();
-        assert!(matches!(e, Mp4Error::StepTooLarge { .. }));
-        // exactly the bound is accepted, and the refused frames left no trace
-        let f = fragments(w.push(&frame(&k, true, max)).unwrap());
-        assert_eq!(f[0].sequence, if mode == LiveMode::All { 1 } else { 2 });
+        let (k, p) = (avcc(0x65, 10), avcc(0x41, 10));
+        w.push(&frame(&k, true, 1000)).unwrap();
+        w.push(&frame(&p, false, 1000 + T)).unwrap();
+        let far = 1000 + T + MAX_GAP_TICKS + 1;
+        let out = w.push(&frame(&k, true, far)).unwrap();
+        let init_at = out
+            .iter()
+            .position(|o| matches!(o, LiveOutput::Init(_)))
+            .unwrap();
+        let before = fragments(out[..init_at].to_vec());
+        let after = fragments(out[init_at..].to_vec());
         if mode == LiveMode::All {
-            assert_eq!(f[0].duration, 900_000);
+            // old epoch flushed with the last duration, before the Init
+            assert_eq!(before.len(), 1);
+            assert_eq!(
+                (before[0].sequence, before[0].tfdt, before[0].duration),
+                (2, T, 3600)
+            );
+            assert!(after.is_empty(), "the new first frame is held");
+            let f = w.end_epoch().unwrap().unwrap();
+            assert_eq!((f.sequence, f.tfdt, f.duration), (1, 0, 3600));
+        } else {
+            assert_eq!(before, Vec::new());
+            assert_eq!((after[0].sequence, after[0].tfdt), (1, 0));
         }
-        // recovery: end_epoch, then the next keyframe at any time base starts anew
-        w.end_epoch().unwrap();
-        let out = w.push(&frame(&k, true, 1 << 40)).unwrap();
-        assert!(matches!(out[0], LiveOutput::Init(_)));
+        // and the writer keeps working with no end_epoch in between
+        let mut w = LiveWriter::new(&params(), mode).unwrap();
+        w.push(&frame(&k, true, 0)).unwrap();
+        w.push(&frame(&k, true, MAX_GAP_TICKS + 1)).unwrap();
+        w.push(&frame(&p, false, MAX_GAP_TICKS + 1 + T)).unwrap();
     }
+}
+
+#[test]
+fn a_non_key_frame_beyond_the_gap_is_refused_without_state_change() {
+    for mode in [LiveMode::All, LiveMode::Keyframes] {
+        let mut w = LiveWriter::new(&params(), mode).unwrap();
+        let (k, p) = (avcc(0x65, 10), avcc(0x41, 10));
+        w.push(&frame(&k, true, 0)).unwrap();
+        let far = MAX_GAP_TICKS + 1;
+        for dts in [far, u64::MAX] {
+            let e = w.push(&frame(&p, false, dts)).unwrap_err();
+            assert!(matches!(e, Mp4Error::StepTooLarge { ticks, max }
+                if ticks == dts && max == MAX_GAP_TICKS));
+        }
+        // the refusal left no trace: the epoch continues from the last accepted frame
+        let f = fragments(w.push(&frame(&p, false, T)).unwrap());
+        if mode == LiveMode::All {
+            assert_eq!((f[0].sequence, f[0].tfdt, f[0].duration), (1, 0, 3600));
+        } else {
+            assert_eq!(f, Vec::new());
+        }
+        // a keyframe after the refused loss starts a new epoch with an Init
+        let out = w.push(&frame(&k, true, far + T)).unwrap();
+        assert!(out.iter().any(|o| matches!(o, LiveOutput::Init(_))));
+    }
+}
+
+#[test]
+fn keyframes_mode_keeps_the_epoch_over_a_long_loss_and_clamps_the_duration() {
+    let mut w = LiveWriter::new(&params(), LiveMode::Keyframes).unwrap();
+    let k = avcc(0x65, 10);
+    w.push(&frame(&k, true, 0)).unwrap();
+    let f = fragments(w.push(&frame(&k, true, 15 * 90_000)).unwrap());
+    assert_eq!(
+        (f[0].sequence, f[0].tfdt, f[0].duration),
+        (2, 15 * 90_000, 450_000)
+    );
 }
 
 #[test]
@@ -644,7 +721,7 @@ mod model {
         prop::collection::vec(
             (
                 prop::bool::weighted(0.25),
-                1u64..=900_000,
+                prop_oneof![9 => 1u64..=900_000, 1 => 1u64..=MAX_GAP_TICKS + 900_000],
                 0u8..3,
                 prop::bool::weighted(0.05),
             ),
@@ -668,17 +745,26 @@ mod model {
                 // Model: running epoch, current and pending params (1 or 2), epochs begun.
                 let (mut running, mut cur, mut pending, mut epochs) = (false, 1u8, None::<u8>, 0usize);
                 let mut expected: Vec<u8> = Vec::new();
+                let mut last: Option<u64> = None;
                 for (key, step, pc, end) in &frames {
                     if *end {
                         out.extend(w.end_epoch().unwrap().map(LiveOutput::Fragment));
                         running = false;
+                        last = None;
                     }
                     dts += step;
                     let d = avcc(if *key { 0x65 } else { 0x41 }, 9);
                     let par = match pc { 1 => Some(&p1), 2 => Some(&p2), _ => None };
-                    out.extend(w.push(&LiveFrame { data: &d, is_sync: *key, dts, params: par }).unwrap());
                     let changed = *pc != 0 && *pc != pending.unwrap_or(cur);
-                    if running && !changed {
+                    let res = w.push(&LiveFrame { data: &d, is_sync: *key, dts, params: par });
+                    let big = last.is_some_and(|l| dts - l > MAX_GAP_TICKS);
+                    if running && !changed && big && !*key {
+                        prop_assert!(matches!(res, Err(Mp4Error::StepTooLarge { ticks: _, max: _ })), "expected StepTooLarge");
+                        continue;
+                    }
+                    out.extend(res.unwrap());
+                    last = Some(dts);
+                    if running && !changed && !(big && *key) {
                         continue;
                     }
                     running = false;

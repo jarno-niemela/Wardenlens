@@ -37,6 +37,6 @@ pub use annexb::annexb_to_avcc;
 pub use error::Mp4Error;
 pub use fragment::{Fragment, MAX_SAMPLE_LEN, MAX_SAMPLES_PER_FRAGMENT, Sample};
 pub use init::{DurationPatch, InitSegment, TIMESCALE, init_segment};
-pub use live::{LiveFragment, LiveFrame, LiveMode, LiveOutput, LiveWriter};
+pub use live::{LiveFragment, LiveFrame, LiveMode, LiveOutput, LiveWriter, MAX_GAP_TICKS};
 pub use params::{H264Params, MAX_PPS_LEN};
 pub use sps::{MAX_SPS_LEN, SpsInfo, parse_sps};

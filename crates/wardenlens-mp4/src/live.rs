@@ -1,12 +1,16 @@
 //! Live fragment writer (ADR 0008 sections 2 and 3): one `moof` + `mdat` per access unit, or
 //! keyframes only for idle tiles. Pure bytes in, bytes out; built on [`Fragment`], no new box code.
 
-use wardenlens_core::recording::MAX_STEP_TICKS;
-
 use crate::error::Mp4Error;
 use crate::fragment::{Fragment, Sample, validate};
 use crate::init::{InitSegment, init_segment};
 use crate::params::H264Params;
+
+/// Largest gap, in 90 kHz ticks, between two accepted frames that keeps an epoch: 120 s, the upper
+/// bound of `live.window_max_age_secs` in ADR 0008 section 1. After a loss the next keyframe may
+/// arrive up to one GOP later and the held frame spans the gap; a GOP older than the window age is
+/// an overrun anyway.
+pub const MAX_GAP_TICKS: u64 = 120 * 90_000;
 
 /// Duration given to the first keyframes-mode sample, before an interval is known (2 s).
 const KEY_DEFAULT_TICKS: u32 = 180_000;
@@ -130,10 +134,14 @@ impl LiveWriter {
 
     /// Offer one frame. On error nothing has changed and the frame is not consumed.
     ///
-    /// `frame.dts` must come from the core `MediaClock`, which keeps steps within
-    /// [`MAX_STEP_TICKS`] and strictly increasing. A frame that breaks that inside a running
-    /// epoch is refused; **the recovery after any time error (and after a sequence error) is
-    /// [`LiveWriter::end_epoch`]**, then the next keyframe starts a new epoch.
+    /// `frame.dts` must come from the core `MediaClock` (strictly increasing), and must be
+    /// strictly increasing from the last accepted frame inside a running epoch
+    /// ([`Mp4Error::TimeNotIncreasing`]). Frames the caller drops after a loss leave a gap: a gap
+    /// of at most [`MAX_GAP_TICKS`] keeps the epoch (ADR 0008 section 1, *Loss*) and the held
+    /// frame spans it. A **keyframe** beyond that gap ends the epoch (the held frame is flushed)
+    /// and starts a new one with an [`LiveOutput::Init`], with no error. A **non-key** frame
+    /// beyond it is refused with [`Mp4Error::StepTooLarge`] and nothing changes: treat it as a
+    /// loss. Recovery after a sequence error is [`LiveWriter::end_epoch`].
     ///
     /// Every epoch, the first included (also one that restarts with unchanged parameters, or
     /// after a flap back to the old ones), is announced by [`LiveOutput::Init`] before its first
@@ -157,6 +165,7 @@ impl LiveWriter {
         }])?;
         let changed = frame.params.filter(|p| **p != self.params);
         let mut out = Vec::new();
+        let mut gap_restart = false;
         if self.started && changed.is_none() {
             if let Some(prev) = self.last_dts {
                 if frame.dts <= prev {
@@ -166,18 +175,23 @@ impl LiveWriter {
                     });
                 }
                 let ticks = frame.dts.saturating_sub(prev);
-                if ticks > MAX_STEP_TICKS {
-                    return Err(Mp4Error::StepTooLarge {
-                        ticks,
-                        max: MAX_STEP_TICKS,
-                    });
+                if ticks > MAX_GAP_TICKS {
+                    if !frame.is_sync {
+                        return Err(Mp4Error::StepTooLarge {
+                            ticks,
+                            max: MAX_GAP_TICKS,
+                        });
+                    }
+                    gap_restart = true;
                 }
             }
-            let emit = self.continue_fragment(frame)?;
-            self.commit(frame, emit, &mut out);
-            return Ok(out);
+            if !gap_restart {
+                let emit = self.continue_fragment(frame)?;
+                self.commit(frame, emit, &mut out);
+                return Ok(out);
+            }
         }
-        // The epoch ends (parameter change) or has not started. Everything fallible comes first.
+        // The epoch ends (parameter change, keyframe beyond the gap) or has not started. Everything fallible comes first.
         let changed_init = match changed {
             Some(p) => Some((p.clone(), init_segment(p)?)),
             None => None,
@@ -273,7 +287,7 @@ impl LiveWriter {
             LiveMode::All => match &self.held {
                 Some(h) => {
                     let ticks = frame.dts.saturating_sub(h.dts);
-                    // `push` has already bounded the step by `MAX_STEP_TICKS`, far below `u32::MAX`.
+                    // `push` has already bounded the gap by `MAX_GAP_TICKS`, far below `u32::MAX`.
                     let dur = u32::try_from(ticks).unwrap_or(u32::MAX);
                     Ok(Some(Self::build(
                         self.next_sequence()?,
