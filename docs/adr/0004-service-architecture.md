@@ -292,7 +292,7 @@ parsing (SEC-2), parses `wl_<id>_<secret>` as above, calls `TokenStore::find(&id
 token is revoked, the same hash and comparison run against a fixed dummy digest so the response time does not reveal
 which ids exist. Every failure returns the same `401` with `WWW-Authenticate: Bearer` and an empty-detail body; the log
 line records the peer address and, when parsed, the token id. `last_used_at` is updated at most once per minute per
-token to avoid write amplification.
+token to avoid write amplification. (Amended by ADR 0009 section 7, #404: `last_used_at` is now written by the one background flusher, from an in-memory once-per-minute gate; no request calls `touch_last_used`.)
 
 **Unauthenticated endpoints.** Only `GET /api/v1/health` (#60): `200` with the body `{"status":"ok"}`. There is no
 version, build or camera data in it. The compose healthcheck (#69) calls it through a `wardenlens health` subcommand
