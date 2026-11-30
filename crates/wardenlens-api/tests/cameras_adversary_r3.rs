@@ -36,7 +36,7 @@ impl TokenStore for Store {
             .0
             .lock()
             .map(|m| m.get(id.as_str()).cloned())
-            .map_err(|_| TokenStoreError);
+            .map_err(|_| TokenStoreError::Failed);
         std::future::ready(out)
     }
 }

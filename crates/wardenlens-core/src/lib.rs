@@ -4,6 +4,7 @@
 //! threads. Adapters (CLI, network, storage) live in their own crates and
 //! depend on this one, never the other way round.
 
+pub mod auth_store;
 pub mod camera;
 pub mod catalogue;
 pub mod config;
@@ -12,11 +13,15 @@ pub mod entry;
 pub mod events;
 pub mod live;
 pub mod mp4box;
+pub mod preferences;
 pub mod recording;
+pub mod session;
 pub mod storage;
 pub mod text;
+pub mod throttle;
 pub mod time;
 pub mod token_store;
+pub mod user;
 pub mod video;
 
 /// Crate version, taken from `Cargo.toml` at compile time.

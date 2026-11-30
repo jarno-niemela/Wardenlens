@@ -525,6 +525,16 @@
               }
             },
             "description": "The camera directory is unavailable"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The token store did not answer within the request's deadline; `Retry-After: 5`"
           }
         },
         "summary": "Lists every camera with its live connection state."
@@ -594,6 +604,16 @@
               }
             },
             "description": "The camera directory is unavailable"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The token store did not answer within the request's deadline; `Retry-After: 5`"
           }
         },
         "summary": "One camera with its live connection state."
@@ -636,6 +656,16 @@
               }
             },
             "description": "Missing or invalid bearer token"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The token store did not answer within the request's deadline; `Retry-After: 5`"
           }
         },
         "summary": "The `OpenAPI` document of this API. Requires a bearer token."
@@ -733,6 +763,16 @@
               }
             },
             "description": "The listing failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The index could not be reached within the request's deadline; `Retry-After: 5`"
           }
         },
         "summary": "Lists recorded segments of a camera, optionally within a time range."
@@ -843,7 +883,7 @@
                 }
               }
             },
-            "description": "The archive is unavailable, or too many downloads are running"
+            "description": "The archive is unavailable, too many downloads are running, or the token store did not answer in time"
           }
         },
         "summary": "Streams a recorded segment (`video/mp4`), whole or as one byte range."
@@ -882,6 +922,16 @@
               }
             },
             "description": "The storage status is unavailable"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The token store did not answer within the request's deadline; `Retry-After: 5`"
           }
         },
         "summary": "Per-tier usage against the floor, segment counts and the latest storage tick."

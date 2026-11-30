@@ -495,7 +495,7 @@ fn the_adapter_maps_a_full_table_and_a_poisoned_lock() {
         let _ = s.with(|_| -> Result<(), IndexError> { panic!("poison the lock") });
     })
     .join();
-    let e = TokenStoreError;
+    let e = TokenStoreError::Failed;
     assert_eq!(ready(store.find(&id("bbbbbbbb"))), Err(e));
     assert_eq!(ready(store.list()), Err(e));
     assert_eq!(ready(store.revoke(&id("bbbbbbbb"))), Err(e));

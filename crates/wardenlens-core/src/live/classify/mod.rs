@@ -81,7 +81,17 @@ pub struct ClassifierConfig {
 /// The default tailnet prefixes: the Tailscale IPv4 CGNAT range and Tailscale's documented IPv6
 /// unique-local /48. They are vendor network constants, not site data (ARCH-7). ADR 0015 (#371) may
 /// change the list; the config can override it.
-const TAILNET_DEFAULT: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+const TAILNET_DEFAULT: [&str; 2] = ["100.64.0.0/10", TAILNET_V6_TEXT];
+
+/// The Tailscale IPv6 prefix: the one definition, shared by the classifier's default list and the
+/// login throttle (ADR 0009 section 5.3, SEC-10).
+pub(crate) const TAILNET_V6_TEXT: &str = "fd7a:115c:a1e0::/48";
+
+/// [`TAILNET_V6_TEXT`] parsed once.
+pub(crate) fn tailnet_v6() -> Option<IpNet> {
+    static NET: std::sync::OnceLock<Option<IpNet>> = std::sync::OnceLock::new();
+    *NET.get_or_init(|| TAILNET_V6_TEXT.parse().ok())
+}
 
 impl Default for ClassifierConfig {
     fn default() -> Self {

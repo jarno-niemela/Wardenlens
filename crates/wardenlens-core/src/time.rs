@@ -115,6 +115,9 @@ impl MonoMs {
 pub struct UnixMs(i64);
 
 impl UnixMs {
+    /// The largest instant: 2099-12-31T23:59:59.999Z. Event end times saturate here (ADR 0007 section 3).
+    pub const MAX: Self = Self(MAX_WALL_CLOCK_MS);
+
     /// A bounded instant from Unix milliseconds.
     ///
     /// # Errors
@@ -253,6 +256,13 @@ mod tests {
             UnixMs::try_from(Timestamp::from_unix_millis(4_102_444_799_999)).map(UnixMs::as_i64),
             Ok(4_102_444_799_999)
         );
+    }
+
+    #[test]
+    fn unix_ms_max_is_the_largest_accepted_instant() {
+        assert_eq!(UnixMs::MAX.as_i64(), 4_102_444_799_999);
+        assert_eq!(UnixMs::new(UnixMs::MAX.as_i64()), Ok(UnixMs::MAX));
+        assert!(UnixMs::new(UnixMs::MAX.as_i64() + 1).is_err());
     }
 
     #[test]
