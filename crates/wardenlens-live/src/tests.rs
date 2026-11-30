@@ -805,3 +805,36 @@ fn an_undeliverable_frame_keeps_what_is_already_queued() {
     h.publish(key(4)); // 5
     assert_eq!(show(&drain(&mut s)), ["K1", "d2", "S2", "K5"]);
 }
+
+/// A clock that replays a script, so a later reading can be earlier than a previous one.
+struct ScriptClock(std::sync::Mutex<std::collections::VecDeque<u64>>);
+
+impl MonotonicClock for ScriptClock {
+    fn now(&self) -> MonoMs {
+        let v = self.0.lock().unwrap().pop_front().unwrap_or(0);
+        MonoMs::from_millis(v)
+    }
+}
+
+#[test]
+fn a_later_seq_that_read_an_earlier_clock_value_gets_the_last_stamp() {
+    let limits = LiveLimits::new(2, 8, Q).unwrap();
+    let clock = ScriptClock(std::sync::Mutex::new([10, 5, 20, 19].into()));
+    let h = LiveHub::new(
+        CameraId::new("cam-a").unwrap(),
+        StreamRole::Sub,
+        limits,
+        clock,
+    );
+    let mut s = h.subscribe().unwrap();
+    for i in 0..4 {
+        h.publish(frame(i == 0, i, 100, None, false));
+    }
+    let stamps: Vec<u64> = std::iter::from_fn(|| s.try_next())
+        .filter_map(|i| match i {
+            HubItem::Frame(f) => Some(f.at().as_millis()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stamps, [10, 10, 20, 20]);
+}

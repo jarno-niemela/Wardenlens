@@ -113,6 +113,8 @@ struct State {
     gop_valid: bool,
     subs: BTreeMap<u64, SubState>,
     next_id: u64,
+    /// The latest stamp handed out (see `publish`).
+    last_at: MonoMs,
 }
 
 impl State {
@@ -341,6 +343,7 @@ impl<C: MonotonicClock> LiveHub<C> {
                 gop_valid: false,
                 subs: BTreeMap::new(),
                 next_id: 0,
+                last_at: MonoMs::from_millis(0),
             }),
         });
         Self {
@@ -384,12 +387,16 @@ impl<C: MonotonicClock> LiveHub<C> {
     /// no room skips to its next keyframe. A published frame after [`LiveHub::close`] is ignored.
     pub fn publish(&self, mut frame: Frame) {
         let limits = self.inner.limits;
+        // Read outside the lock: the clock is caller-supplied code and must not run under the hub mutex.
+        let read = self.clock.now();
         let mut st = self.inner.lock();
         if st.closed {
             return;
         }
-        // Read under the lock, so the stamp never goes backwards along `seq` even with several handles.
-        let at = self.clock.now();
+        // With several handles a later `seq` can have read an earlier time: clamp, so the stamp never goes
+        // backwards along `seq`.
+        let at = read.max(st.last_at);
+        st.last_at = at;
         st.seq = st.seq.saturating_add(1);
         let key = frame.is_keyframe;
         let discontinuity = frame.discontinuity;
