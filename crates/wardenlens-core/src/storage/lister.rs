@@ -29,6 +29,10 @@ pub enum SegmentListError {
     /// server error.
     #[error("segment listing failed")]
     Failed,
+    /// The index could not be reached before the request's deadline (no lookup permit, or the
+    /// lock stayed held). A transient condition: the API answers `503` (ADR 0009 section 7).
+    #[error("the index is unavailable")]
+    Unavailable,
 }
 
 /// Read access to the segment listing.
@@ -39,6 +43,8 @@ pub trait SegmentLister {
     ///
     /// # Errors
     /// [`SegmentListError::InvalidCursor`] for a cursor the implementation refuses,
+    /// [`SegmentListError::Unavailable`] when the request's deadline passed before a lookup
+    /// permit or the index lock was free (the API answers `503`),
     /// [`SegmentListError::Failed`] for anything else.
     fn list(
         &self,
