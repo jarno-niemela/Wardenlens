@@ -9,6 +9,7 @@ pub mod catalogue;
 pub mod config;
 pub mod connection;
 pub mod entry;
+pub mod live;
 pub mod mp4box;
 pub mod recording;
 pub mod storage;
