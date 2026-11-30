@@ -154,7 +154,12 @@ pub(crate) fn load(path: &Path) -> Result<Config, ConfigFileError> {
     let text = String::from_utf8(bytes).map_err(|_| ConfigFileError::NotUtf8 {
         path: path.to_path_buf(),
     })?;
-    Config::from_toml_str(&text).map_err(ConfigFileError::Invalid)
+    let config = Config::from_toml_str(&text).map_err(ConfigFileError::Invalid)?;
+    // Config parsing is pure and returns its warnings as values; logging them is the shell's job.
+    for warning in config.warnings() {
+        tracing::warn!("{warning}");
+    }
+    Ok(config)
 }
 
 /// Advisory: a directory that anyone may write to (and that has no sticky bit) lets another
@@ -236,5 +241,71 @@ mod tests {
             ConfigFileError::Output(std::io::Error::other("x")).exit_code(),
             2
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut v) = self.0.lock() {
+                v.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for Capture {
+        type Writer = Self;
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// Loads `extra_api` appended to a minimal loopback config and returns the log text.
+    fn logged_for(extra_api: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wardenlens.toml");
+        let text = format!(
+            "[api]\nlisten = \"127.0.0.1:8080\"\n{extra_api}\n[storage]\nhot_root = \"/srv/wardenlens/hot\"\n\
+             archive_root = \"/srv/wardenlens/archive\"\n[database]\npath = \"/srv/wardenlens/state/index.db\"\n\
+             [secrets]\nkey_file = \"/srv/wardenlens/state/secrets.key\"\n"
+        );
+        std::fs::write(&file, text).unwrap();
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            load(&file).unwrap();
+        });
+        let bytes = capture.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn load_logs_each_config_warning_and_nothing_else_for_a_clean_config() {
+        let log = logged_for("trusted_proxies = [\"192.0.2.5/24\", \"198.51.100.0/24\", \"::/0\"]");
+        assert!(log.contains("WARN"), "{log}");
+        assert!(
+            log.contains("api.trusted_proxies entry 1 has bits set below its prefix"),
+            "{log}"
+        );
+        assert!(
+            log.contains("api.trusted_proxies entry 3 covers the ipv4-mapped range"),
+            "{log}"
+        );
+        assert!(!log.contains("entry 2"), "{log}");
+        assert!(
+            !log.contains("192.0.2.5"),
+            "the entry text is not logged: {log}"
+        );
+        let clean = logged_for("trusted_proxies = [\"198.51.100.0/24\"]");
+        assert!(!clean.contains("bits set"), "{clean}");
+        assert!(!clean.contains("ipv4-mapped"), "{clean}");
     }
 }

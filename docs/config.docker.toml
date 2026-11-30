@@ -5,6 +5,12 @@
 [api]
 listen = "0.0.0.0:8080"
 allow_unspecified_bind = true
+# TLS is mandatory off loopback (ADR 0009); there is no key to turn it off. Both files or neither.
+# Synthetic in-container paths: mount a real certificate chain and key there (docs/deploy.md).
+tls_cert_file = "/run/secrets/wardenlens_tls_cert"
+tls_key_file = "/run/secrets/wardenlens_tls_key"
+# A wildcard TLS listener needs at least one origin: the https name browsers use.
+allowed_origins = ["https://nvr.example"]
 
 [storage]
 hot_root = "/srv/wardenlens/hot"
@@ -16,3 +22,10 @@ path = "/var/lib/wardenlens/index.db"
 [secrets]
 # The compose secret (outside the work tree on the host). Must equal WARDENLENS_VAULT_KEY_FILE in compose.yaml.
 key_file = "/run/secrets/wardenlens_vault_key"
+
+[ui]
+# The UI bundle is a read-only layer of the image.
+assets_dir = "/usr/local/share/wardenlens/ui"
+
+[service]
+environment = "production"

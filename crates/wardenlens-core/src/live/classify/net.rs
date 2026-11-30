@@ -72,6 +72,30 @@ impl FromStr for IpNet {
     /// because the classifier looks every address up by its IPv4 form; a mapped entry with a
     /// shorter prefix covers more than the mapped range and stays an IPv6 network.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse_noting(text).map(|(net, _)| net)
+    }
+}
+
+/// What parsing an entry hid in the stored form (see [`IpNet::parse_noting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NetNotes {
+    /// The address as written has bits set below the prefix, which the stored network cleared.
+    /// For an IPv4-mapped entry stored in its IPv4 form the bits are those of the IPv4 part.
+    pub host_bits_set: bool,
+    /// The stored IPv6 network contains `::ffff:0:0`, the IPv4-mapped range. The classifier maps
+    /// a mapped peer to its IPv4 form before the lookup, so such an entry never matches an IPv4
+    /// peer.
+    pub covers_mapped_range: bool,
+}
+
+impl IpNet {
+    /// Parses like [`FromStr`] and also reports what the stored form hides, so a caller can warn
+    /// about an entry that does not say what the operator probably meant.
+    ///
+    /// # Errors
+    /// [`NetParseError`], one variant per cause.
+    pub fn parse_noting(text: &str) -> Result<(Self, NetNotes), NetParseError> {
         let (addr, prefix) = text.split_once('/').ok_or(NetParseError::NoPrefix)?;
         let addr: IpAddr = addr.parse().map_err(|_| NetParseError::BadAddress)?;
         if prefix.len() > 3 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
@@ -85,17 +109,35 @@ impl FromStr for IpNet {
         }
         // `prefix <= 128` here, so the conversion cannot fail.
         let prefix = u8::try_from(prefix).map_err(|_| NetParseError::PrefixTooLong)?;
-        Ok(match addr {
-            IpAddr::V4(a) => Self::v4(a, prefix),
+        let (net, host_bits_set) = match addr {
+            IpAddr::V4(a) => (Self::v4(a, prefix), has_host_bits_v4(a, prefix)),
             IpAddr::V6(a) => match a.to_ipv4_mapped() {
-                Some(v4) if prefix >= 96 => Self::v4(v4, prefix.saturating_sub(96)),
-                _ => Self {
-                    addr: IpAddr::V6(Ipv6Addr::from(mask128(u128::from(a), prefix))),
-                    prefix,
-                },
+                Some(v4) if prefix >= 96 => {
+                    let p = prefix.saturating_sub(96);
+                    (Self::v4(v4, p), has_host_bits_v4(v4, p))
+                }
+                _ => (
+                    Self {
+                        addr: IpAddr::V6(Ipv6Addr::from(mask128(u128::from(a), prefix))),
+                        prefix,
+                    },
+                    mask128(u128::from(a), prefix) != u128::from(a),
+                ),
             },
-        })
+        };
+        let covers_mapped_range = net.contains(IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()));
+        Ok((
+            net,
+            NetNotes {
+                host_bits_set,
+                covers_mapped_range,
+            },
+        ))
     }
+}
+
+fn has_host_bits_v4(a: Ipv4Addr, prefix: u8) -> bool {
+    mask32(u32::from(a), prefix) != u32::from(a)
 }
 
 impl IpNet {
