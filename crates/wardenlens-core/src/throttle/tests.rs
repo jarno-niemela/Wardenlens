@@ -1069,3 +1069,19 @@ fn the_peek_and_try_reserve_agree_around_a_leaked_reservations_expiry() {
         assert_eq!(peek.is_err(), dt < RESERVATION_TTL_MS, "dt {dt}");
     }
 }
+
+/// A reservation of another throttle (same id, other keys) resolves nothing here and decrements
+/// nothing: the pending count of the throttle's own entry stays until it is resolved or expires.
+#[test]
+fn a_foreign_reservation_is_late_and_removes_nothing() {
+    let (mut a, mut b) = (Throttle::new(), Throttle::new());
+    let (pa, pb) = (ip("192.0.2.1"), ip("192.0.2.2"));
+    let own = a.try_reserve(ts(T0), &nk("alice"), &pa).unwrap();
+    let foreign = b.try_reserve(ts(T0), &nk("bob"), &pb).unwrap();
+    assert_eq!(a.release(foreign, ts(T0 + 1)), Commit::Late);
+    assert_eq!(a.reservations_in_flight(), 1);
+    assert_eq!(a.pair_count(T0 + 1, &nk("alice"), &pa), 1);
+    assert_eq!(a.peer_count(T0 + 1, pa.key()), 1);
+    assert_eq!(a.release(own, ts(T0 + 2)), Commit::InTime);
+    assert_eq!(a.peer_count(T0 + 2, pa.key()), 0);
+}

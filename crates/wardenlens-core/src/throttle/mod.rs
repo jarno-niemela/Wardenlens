@@ -428,7 +428,9 @@ impl Throttle {
         }
     }
 
-    /// Removes the reservation's pending count if it is still held.
+    /// Removes the reservation's pending count if it is still held. The count removed is the one
+    /// the stored entry added, never the passed fields: a reservation of another throttle (same
+    /// id, other keys) matches nothing, is `Late`, and removes nothing.
     fn resolve(
         &mut self,
         id: u64,
@@ -437,11 +439,19 @@ impl Throttle {
         peer: PeerKey,
         now: i64,
     ) -> Commit {
-        if self.live.remove(&id).is_some() {
-            self.unpend(name, addr, peer, now);
-            Commit::InTime
-        } else {
-            Commit::Late
+        let ours = self
+            .live
+            .get(&id)
+            .is_some_and(|l| l.name == *name && l.addr == addr && l.peer == peer);
+        if !ours {
+            return Commit::Late;
+        }
+        match self.live.remove(&id) {
+            Some(l) => {
+                self.unpend(&l.name, l.addr, l.peer, now);
+                Commit::InTime
+            }
+            None => Commit::Late,
         }
     }
 
