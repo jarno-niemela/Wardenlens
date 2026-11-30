@@ -11,18 +11,15 @@
 //!
 //! **Two kinds of caller, two kinds of lock (#410).** The background tasks (the recorders, the
 //! storage tick, the downloads' segment open through `StorageFiles`, which has its own cap) call
-//! [`SegmentIndex`], which waits on the bare lock ([`SharedIndex::lock_background`]). **Every
-//! request-path index closure** goes through the one helper [`SharedIndex::read`]: one of
+//! [`SegmentIndex`], which waits on the bare lock (`IndexCell::lock_background`). **Every
+//! request-path index closure** goes through the one helper `IndexCell::read`: one of
 //! ADR 0007 section 9's 16 lookup permits, taken with `acquire` inside the request's own 2 s
 //! deadline, moved into the closure and released inside it; then the timed lock (ADR 0009 section
 //! 5.2) against the absolute deadline; then the work. A request that closes at once therefore
 //! leaves at most 16 closures, never one per request (ADR 0009 section 7 rule 4). A test greps
 //! this directory for a bare lock outside those two places.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
-
-use tokio::sync::Semaphore;
+use std::sync::Arc;
 
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::recording::SegmentRecord;
@@ -34,17 +31,15 @@ use wardenlens_core::time::{Timestamp, UnixMs};
 use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};
 use wardenlens_index::{Index, IndexError};
 
-use self::timed::{MonotonicClock, RealClock, Sleeper, ThreadSleeper, lock_until};
+use self::cell::{IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};
 
-mod timed;
+mod cell;
 
 #[cfg(test)]
 mod tests;
 
-/// ADR 0007 section 9: the lookup permits shared by every request-path index closure.
-pub(crate) const LOOKUP_PERMITS: usize = 16;
-/// ADR 0009 section 7: the deadline of a read or a lookup (permit wait plus lock wait).
-const READ_DEADLINE: Duration = Duration::from_secs(2);
+#[cfg(test)]
+use self::cell::{LockTimeout, lock_until};
 
 /// A request-path index call that did not produce an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,22 +50,12 @@ pub(crate) enum RequestError {
     Failed,
 }
 
-/// What every request-path closure shares: the permits, the clock and the sleeper.
-#[derive(Clone)]
-struct Lookups {
-    permits: Arc<Semaphore>,
-    clock: Arc<dyn MonotonicClock>,
-    sleeper: Arc<dyn Sleeper>,
-    /// Closures started and not yet returned (the instrumented count of ADR 0007 W1).
-    #[cfg(test)]
-    outstanding: Arc<tests::Gauge>,
-}
-
-/// The index behind a lock, cloneable.
+/// The index behind its cell, cloneable. It holds nothing that can lock: the mutex is private to
+/// [`cell`], reached only through `IndexCell::read` (request path) and
+/// `IndexCell::lock_background` (the `SegmentIndex` impl below).
 #[derive(Clone)]
 pub(crate) struct SharedIndex {
-    index: Arc<Mutex<Index>>,
-    lookups: Lookups,
+    cell: Arc<IndexCell>,
 }
 
 impl std::fmt::Debug for SharedIndex {
@@ -90,32 +75,11 @@ impl SharedIndex {
         sleeper: Arc<dyn Sleeper>,
     ) -> Self {
         Self {
-            index: Arc::new(Mutex::new(index)),
-            lookups: Lookups {
-                permits: Arc::new(Semaphore::new(LOOKUP_PERMITS)),
-                clock,
-                sleeper,
-                #[cfg(test)]
-                outstanding: Arc::default(),
-            },
+            cell: Arc::new(IndexCell::new(index, clock, sleeper)),
         }
     }
 
-    /// The bare lock, for the background tasks only (the recorders and the storage tick through
-    /// [`SegmentIndex`]; the downloads' segment open has its own cap). Never call it from a
-    /// request-path closure: use [`SharedIndex::read`].
-    ///
-    /// Every call is one statement or transaction: a panic elsewhere cannot leave half a row
-    /// behind, so a poisoned lock is still usable (the storage crate holds the same rule).
-    fn lock_background(&self) -> MutexGuard<'_, Index> {
-        self.index.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The one helper of every request-path index closure (SEC-10): a lookup permit inside the
-    /// request's own deadline, the timed lock against the same absolute deadline, then `work`.
-    /// The permit moves into the blocking closure and is released there, when the closure
-    /// returns, never when this future is dropped, so closing a request leaves a closure that
-    /// is still counted against the 16.
+    /// The one helper of every request-path index closure (SEC-10): see [`IndexCell::read`].
     ///
     /// # Errors
     /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
@@ -124,31 +88,7 @@ impl SharedIndex {
         R: Send + 'static,
         F: FnOnce(&Index) -> R + Send + 'static,
     {
-        let lookups = self.lookups.clone();
-        // Absolute, taken before the permit wait: a closure that starts late gets no new budget.
-        let deadline = lookups.clock.now().saturating_add(READ_DEADLINE);
-        let permit =
-            tokio::time::timeout(READ_DEADLINE, Arc::clone(&lookups.permits).acquire_owned())
-                .await
-                .map_err(|_| RequestError::Unavailable)?
-                .map_err(|_| RequestError::Failed)?;
-        let index = Arc::clone(&self.index);
-        tokio::task::spawn_blocking(move || {
-            // Declared first, dropped last: the count falls before the permit is released.
-            let _permit = permit;
-            #[cfg(test)]
-            let _count = lookups.outstanding.enter();
-            let guard = lock_until(
-                &index,
-                deadline,
-                lookups.clock.as_ref(),
-                lookups.sleeper.as_ref(),
-            )
-            .map_err(|_| RequestError::Unavailable)?;
-            Ok(work(&guard))
-        })
-        .await
-        .map_err(|_| RequestError::Failed)?
+        self.cell.read(work).await
     }
 }
 
@@ -156,11 +96,11 @@ impl SegmentIndex for SharedIndex {
     type Error = IndexError;
 
     fn insert(&mut self, record: &SegmentRecord, tier: Tier) -> Result<SegmentId, IndexError> {
-        self.lock_background().insert(record, tier)
+        self.cell.lock_background().insert(record, tier)
     }
 
     fn get(&self, id: SegmentId) -> Result<Option<IndexedSegment>, IndexError> {
-        self.lock_background().get(id)
+        self.cell.lock_background().get(id)
     }
 
     fn list(
@@ -171,15 +111,17 @@ impl SegmentIndex for SharedIndex {
         limit: usize,
         cursor: Option<&SegmentCursor>,
     ) -> Result<SegmentPage, IndexError> {
-        self.lock_background().list(camera, from, to, limit, cursor)
+        self.cell
+            .lock_background()
+            .list(camera, from, to, limit, cursor)
     }
 
     fn set_tier(&mut self, id: SegmentId, tier: Tier) -> Result<(), IndexError> {
-        self.lock_background().set_tier(id, tier)
+        self.cell.lock_background().set_tier(id, tier)
     }
 
     fn delete(&mut self, id: SegmentId) -> Result<(), IndexError> {
-        self.lock_background().delete(id)
+        self.cell.lock_background().delete(id)
     }
 
     fn oldest(
@@ -188,19 +130,19 @@ impl SegmentIndex for SharedIndex {
         after: Option<(Timestamp, SegmentId)>,
         n: usize,
     ) -> Result<Vec<StoredSegment>, IndexError> {
-        self.lock_background().oldest(tier, after, n)
+        self.cell.lock_background().oldest(tier, after, n)
     }
 
     fn newest(&self, tier: Tier) -> Result<Option<StoredSegment>, IndexError> {
-        self.lock_background().newest(tier)
+        self.cell.lock_background().newest(tier)
     }
 
     fn bytes_by_tier(&self) -> Result<TierTotals, IndexError> {
-        self.lock_background().bytes_by_tier()
+        self.cell.lock_background().bytes_by_tier()
     }
 
     fn latest_started_at(&self, camera: &CameraId) -> Result<Option<UnixMs>, IndexError> {
-        self.lock_background().latest_started_at(camera)
+        self.cell.lock_background().latest_started_at(camera)
     }
 }
 

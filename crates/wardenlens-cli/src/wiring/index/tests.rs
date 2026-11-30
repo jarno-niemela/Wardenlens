@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use wardenlens_api::token::Token;
@@ -30,7 +30,6 @@ use wardenlens_core::time::UnixMs;
 use wardenlens_core::token_store::{NewToken, TokenId, TokenName, TokenRecord};
 use wardenlens_ingest::CancelToken;
 
-use super::timed::LockTimeout;
 use super::*;
 use crate::wiring::status::{Directory, Links};
 use crate::wiring::{ConnectionStats, HttpLimits};
@@ -135,6 +134,13 @@ struct SpinSleeper;
 impl Sleeper for SpinSleeper {
     fn sleep(&self, _: Duration) {
         std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// Test-only delegate, so the tests can wedge the index; the mutex itself stays private to `cell`.
+impl SharedIndex {
+    fn lock_background(&self) -> std::sync::MutexGuard<'_, Index> {
+        self.cell.lock_background()
     }
 }
 
@@ -318,19 +324,15 @@ impl Fixture {
     }
 
     fn outstanding(&self) -> usize {
-        self.index
-            .lookups
-            .outstanding
-            .current
-            .load(Ordering::SeqCst)
+        self.index.cell.outstanding().current.load(Ordering::SeqCst)
     }
 
     fn peak(&self) -> usize {
-        self.index.lookups.outstanding.peak.load(Ordering::SeqCst)
+        self.index.cell.outstanding().peak.load(Ordering::SeqCst)
     }
 
     fn free_permits(&self) -> usize {
-        self.index.lookups.permits.available_permits()
+        self.index.cell.permits().available_permits()
     }
 }
 
@@ -441,9 +443,9 @@ async fn arrivals_faster_than_the_lock_hold_leave_at_most_16_closures() {
                 .await;
         });
         // The request arrives: its closure starts, or all 16 permits are taken and it waits.
-        let before = fx.index.lookups.outstanding.total.load(Ordering::SeqCst);
+        let before = fx.index.cell.outstanding().total.load(Ordering::SeqCst);
         until("the request reaches its closure or the permit wait", || {
-            fx.index.lookups.outstanding.total.load(Ordering::SeqCst) > before
+            fx.index.cell.outstanding().total.load(Ordering::SeqCst) > before
                 || fx.free_permits() == 0
         })
         .await;
@@ -520,7 +522,7 @@ async fn no_permit_within_the_deadline_is_unavailable() {
     let fx = Fixture::new(spin);
     let permits: Vec<_> = (0..ADR_PERMITS)
         .map(|_| {
-            Arc::clone(&fx.index.lookups.permits)
+            Arc::clone(&fx.index.cell.permits())
                 .try_acquire_owned()
                 .unwrap()
         })
@@ -540,7 +542,7 @@ async fn a_late_closure_gets_no_fresh_lock_budget() {
     let held = fx.index.lock_background();
     let mut permits: Vec<_> = (0..ADR_PERMITS)
         .map(|_| {
-            Arc::clone(&fx.index.lookups.permits)
+            Arc::clone(&fx.index.cell.permits())
                 .try_acquire_owned()
                 .unwrap()
         })
@@ -608,18 +610,32 @@ async fn serve(router: axum::Router) -> Served {
 }
 
 impl Served {
-    /// `GET path` with the bearer token: the status line's code and the lower-cased head.
+    /// `GET path` with the bearer token: the status line's code and the lower-cased head. The
+    /// request runs on a plain thread with kernel socket timeouts, so a regression that blocks
+    /// the runtime's workers still fails after `HANG` of real time instead of hanging the gate.
     async fn get(&self, path: &str, token: &str) -> (u16, String) {
-        let mut s = TcpStream::connect(self.addr).await.unwrap();
+        use std::io::{Read, Write};
+        let addr = self.addr;
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         );
-        s.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        tokio::time::timeout(HANG, s.read_to_end(&mut buf))
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let run = || -> std::io::Result<Vec<u8>> {
+                let mut s = std::net::TcpStream::connect_timeout(&addr, HANG)?;
+                s.set_read_timeout(Some(HANG))?;
+                s.set_write_timeout(Some(HANG))?;
+                s.write_all(req.as_bytes())?;
+                let mut buf = Vec::new();
+                s.read_to_end(&mut buf)?;
+                Ok(buf)
+            };
+            let _ = tx.send(run());
+        });
+        let buf = rx
             .await
-            .expect("hang guard: the route did not answer")
-            .unwrap();
+            .expect("the watchdog thread ended")
+            .expect("hang guard: the route did not answer");
         let text = String::from_utf8_lossy(&buf).to_lowercase();
         let status = text.split(' ').nth(1).unwrap().parse().unwrap();
         (status, text)
@@ -734,12 +750,74 @@ fn wiring_sources(dir: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// The source without comment lines and without any white space.
+/// The source without comments (line, and nested block comments) and without any white space.
+/// String and character literals are reduced to `""` and `''`, so a `//`, a brace or a banned word
+/// inside one is neither a comment nor code.
 fn code_only(text: &str) -> String {
-    text.lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
-        .collect()
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        match (c[i], c.get(i + 1).copied()) {
+            ('/', Some('/')) => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ('/', Some('*')) => {
+                let mut depth = 0_usize;
+                while i < c.len() {
+                    match (c[i], c.get(i + 1).copied()) {
+                        ('/', Some('*')) => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        ('*', Some('/')) => {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            ('"', _) => {
+                // The contents are dropped (a brace or a banned word in a string is not code).
+                out.push_str("\"\"");
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            // A character literal (`'"'`, `'\\''`); a lifetime has no closing quote after one char.
+            // An escaped character literal: `'\n'`, `'\''`, `'\"'`, `'\u{1F600}'`.
+            ('\'', Some('\\')) => {
+                let mut j = i + 3;
+                while j < c.len() && c[j] != '\'' {
+                    j += 1;
+                }
+                out.push_str("''");
+                i = j + 1;
+            }
+            ('\'', Some(n)) if n != '\\' && c.get(i + 2) == Some(&'\'') => {
+                out.push_str("''");
+                i += 3;
+            }
+            (ch, _) => {
+                if !ch.is_whitespace() {
+                    out.push(ch);
+                }
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// The index just past the `}` that closes the `{` at `open` (code without white space).
@@ -801,30 +879,45 @@ fn check_banned(path: &str, code: &str, home: bool, index_rs: bool) {
     );
 }
 
-/// The rules for `wiring/index.rs` itself, by structure rather than by position.
-fn check_index_source(path: &str, text: &str) {
-    // Whitespace-free code, so a call split over lines (`idx\n.lock()`) is still seen.
-    let code = code_only(text);
-    check_banned(path, &code, false, true);
-    let blocks = impl_blocks(&code);
-    // The bare background lock appears in `impl SegmentIndex for SharedIndex` and in its own
-    // definition, nowhere else, in whatever order the impls stand.
-    let mut elsewhere = code.clone();
-    let mut background_impls = 0;
-    for (header, body) in &blocks {
-        if *header == "implSegmentIndexforSharedIndex" {
-            background_impls += 1;
-            elsewhere = elsewhere.replace(body, "");
+/// `code` without the body of every `impl SegmentIndex for SharedIndex` block (the one home of
+/// the background lock's callers).
+fn without_background_impls(code: &str) -> String {
+    let mut rest = code.to_owned();
+    for (header, body) in impl_blocks(code) {
+        if header == "implSegmentIndexforSharedIndex" {
+            rest = rest.replace(body, "");
         }
     }
-    assert_eq!(background_impls, 1, "{path}: the background impl");
+    rest
+}
+
+/// The rules for `wiring/index.rs`: the mutex is private to `cell`, so what is left to check is
+/// that nothing here names it, and that the port impls use the helper wherever they sit.
+fn check_index_source(path: &str, text: &str) {
+    let code = code_only(text);
+    check_banned(path, &code, false, false);
     assert_eq!(
-        elsewhere.matches("lock_background").count(),
-        1,
-        "{path}: `lock_background` outside the background impl, other than its definition"
+        without_background_impls(&code)
+            .matches("lock_background")
+            .count(),
+        0,
+        "{path}: `lock_background` outside `impl SegmentIndex for SharedIndex`"
     );
-    assert_eq!(elsewhere.matches("fnlock_background(").count(), 1, "{path}");
-    // Every request-path port impl goes through the helper, wherever it sits.
+    for needle in [".lock()", "spawn_blocking", "lock_until(", "Mutex<Index>"] {
+        assert!(
+            !code.contains(needle),
+            "{path}: `{needle}` belongs in cell.rs"
+        );
+    }
+    let blocks = impl_blocks(&code);
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|(h, _)| *h == "implSegmentIndexforSharedIndex")
+            .count(),
+        1,
+        "{path}: the background impl"
+    );
     let mut ports = 0;
     for (header, body) in &blocks {
         if header.starts_with("implTokenStore") || header.starts_with("implSegmentLister") {
@@ -837,44 +930,39 @@ fn check_index_source(path: &str, text: &str) {
                 !body.contains("lock_background"),
                 "{path}: `{header}` takes the bare lock"
             );
-            assert!(
-                !body.contains(".index"),
-                "{path}: `{header}` touches the mutex"
-            );
         }
     }
     assert_eq!(ports, 2, "{path}: the port impls were found");
-    // `.lock()`: exactly once, the bare background lock itself, whatever the receiver.
-    assert_eq!(
-        code.matches(".lock()").count(),
-        1,
-        "{path}: a second `.lock()`"
-    );
-    let at = code.find(".lock()").unwrap();
-    assert!(
-        code[..at].ends_with("self.index"),
-        "{path}: the one `.lock()` is not on self.index"
-    );
-    assert!(
-        code[..at]
-            .rfind("fnlock_background(")
-            .is_some_and(|f| at - f < 80),
-        "{path}: the one `.lock()` is not inside lock_background"
-    );
-    // The one blocking closure and the one timed lock are the helper's.
-    assert_eq!(
-        code.matches("spawn_blocking").count(),
-        1,
-        "{path}: spawn_blocking"
-    );
-    assert_eq!(code.matches("lock_until(").count(), 1, "{path}: lock_until");
-    let read = code.find("asyncfnread<").expect("the helper `read`");
-    let open = read + code[read..].find('{').unwrap();
-    let helper = &code[open..block_end(&code, open)];
-    assert!(
-        helper.contains("spawn_blocking(") && helper.contains("lock_until("),
-        "{path}: the blocking closure and the timed lock are not inside `read`"
-    );
+}
+
+/// The rules for `wiring/index/cell.rs`, the one home of the mutex: no child modules (a child
+/// could read its private fields), and each of the lock, the `try_lock` of the timed wait and the
+/// blocking closure exactly once, at its sanctioned site.
+fn check_cell_source(path: &str, text: &str) {
+    let code = code_only(text);
+    check_banned(path, &code, true, true);
+    for (at, _) in code.match_indices("mod") {
+        let item = at == 0
+            || code[..at].ends_with([';', '{', '}', ']', ')'])
+            || code[..at].ends_with("pub");
+        let named = code[at + 3..].starts_with(|c: char| c.is_alphabetic() || c == '_');
+        assert!(!(item && named), "{path}: cell declares a module");
+    }
+    let inside = |needle: &str, home: &str| {
+        assert_eq!(code.matches(needle).count(), 1, "{path}: `{needle}` count");
+        let at = code.find(needle).unwrap();
+        let start = code.find(home).unwrap_or_else(|| panic!("{path}: {home}"));
+        let open = start + code[start..].find('{').unwrap();
+        assert!(
+            (open..block_end(&code, open)).contains(&at),
+            "{path}: `{needle}` is not inside `{home}`"
+        );
+    };
+    inside(".lock", "fnlock_background(");
+    inside("try_lock", "fnlock_until<");
+    inside("spawn_blocking", "asyncfnread<");
+    inside("lock_until(", "asyncfnread<");
+    assert_eq!(code.matches("fnlock_background(").count(), 1, "{path}");
 }
 
 #[test]
@@ -883,35 +971,31 @@ fn a_bare_lock_on_the_shared_index_appears_only_in_the_sanctioned_places() {
     let mut files = Vec::new();
     wiring_sources(&root, &mut files);
     assert!(files.len() > 5, "the scan found the sources");
-    let mut seen_index = false;
+    let (mut seen_index, mut seen_cell) = (false, false);
     for (path, text) in &files {
-        let is_index = path.ends_with("wiring/index.rs");
-        // The bare lock is `lock_background`; its callers are the SegmentIndex impl only.
-        if is_index {
+        let code = code_only(text);
+        if path.ends_with("wiring/index.rs") {
             seen_index = true;
             check_index_source(path, text);
+        } else if path.ends_with("wiring/index/cell.rs") {
+            seen_cell = true;
+            check_cell_source(path, text);
         } else {
-            let code = code_only(text);
             assert!(
                 !code.contains("lock_background"),
                 "{path} calls the background lock"
             );
-            check_banned(path, &code, path.ends_with("index/timed.rs"), false);
-            for (at, _) in code.match_indices(".lock()") {
-                let receiver = code[..at]
-                    .chars()
-                    .rev()
-                    .take(40)
-                    .collect::<String>()
-                    .to_lowercase();
-                assert!(
-                    !receiver.contains("xedni"),
-                    "{path}: a lock on something named index: {}",
-                    &code[at.saturating_sub(40)..at + 7]
-                );
-            }
+            check_banned(path, &code, false, false);
+        }
+        // The mutex type is named only where it lives.
+        if !path.ends_with("wiring/index/cell.rs") {
+            assert!(
+                !code.contains("Mutex<Index>"),
+                "{path}: `Mutex<Index>` outside cell.rs"
+            );
         }
     }
+    assert!(seen_cell);
     assert!(seen_index);
 }
 

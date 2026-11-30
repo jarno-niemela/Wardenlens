@@ -35,7 +35,7 @@ async fn a_panicking_closure_returns_its_permit_and_the_poisoned_lock_still_serv
     assert_eq!(r.err(), Some(RequestError::Failed));
     until("the permit returns", || fx.free_permits() == ADR_PERMITS).await;
     assert_eq!(fx.outstanding(), 0);
-    assert!(fx.index.index.is_poisoned(), "the panic poisoned the lock");
+    assert!(fx.index.cell.is_poisoned(), "the panic poisoned the lock");
     assert!(
         list_once(&fx.index).await.is_ok(),
         "the request path recovers"
@@ -56,7 +56,7 @@ async fn the_permit_wait_answers_unavailable_exactly_at_the_deadline() {
     let fx = Fixture::new(spin);
     let mut permits: Vec<_> = (0..ADR_PERMITS)
         .map(|_| {
-            Arc::clone(&fx.index.lookups.permits)
+            Arc::clone(&fx.index.cell.permits())
                 .try_acquire_owned()
                 .unwrap()
         })
@@ -91,7 +91,7 @@ async fn one_free_permit_serves_a_request_that_needs_both_the_lookup_and_the_lis
     let fx = Fixture::new(spin);
     let _taken: Vec<_> = (0..ADR_PERMITS - 1)
         .map(|_| {
-            Arc::clone(&fx.index.lookups.permits)
+            Arc::clone(&fx.index.cell.permits())
                 .try_acquire_owned()
                 .unwrap()
         })
