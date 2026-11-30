@@ -828,7 +828,7 @@ is used:
     a check**. There is no lower bound of 90 s from the stall (the round-1 text said so, wrongly). W1 asserts the window **per
     socket, relative to that socket's own last successful check**, starting the stall right after one.
   - **The credential lookup on the request path** (the authentication of the upgrade before the handshake, and of every REST
-    request) has a **timeout of 2 s** (the deadline of ADR 0009 section 7, "Timeouts") and answers **`503` with
+    request) has a **timeout of 2 s** (the lookup and upgrade deadline of ADR 0009 section 7, "Timeouts"; ADR 0009's 2.5 s is for write steps, and auth-path writes share these 16 lookup permits, #404) and answers **`503` with
     `Retry-After: 5`** only when that deadline passes, never a hung connection, never `401` (it is not an answer), and **holds no
     socket-cap permit** (the order above). **In form A (below) the lookup is a blocking call, and a timeout abandons the wait but
     not the thread.** So **one semaphore of 16 "lookup permits" covers every form-A credential lookup on the request path** (the
@@ -1458,6 +1458,7 @@ decision is unchanged, only the items below):
 | owner action: axum `ws` approved 2026-11-29 | Owner actions |
 | ADR 0009 section 7 and risk 7 (PR #392): re-validation reads the in-memory snapshot; revocation up to 300 s while the refresher is stalled (**for an open socket about 390 s, corrected in round 2 below**); a store stall no longer fails re-validation until the snapshot is more than 300 s stale | 9 "Where re-validation reads", W1 and W2b (forms A and B; 1011 rule applies to cache or store unavailability as ADR 0009 defines it; the 1011 lands at about 95 s), risk 12 |
 | every events-engine task carries `Blocked by: #390` | Downstream tickets (preamble) |
+| ADR 0009 amendment #404 (round 3): its "Timeouts" has two figures, 2 s for lookups and upgrades and 2.5 s for write steps; the form-B auth-path writes (logout delete and the like) take these 16 lookup permits, so the bound stays 16 + 128 for form A and 16 + 8 login jobs + 2 for form B | 9 lookup bullet |
 
 **Amendment #390, round 2** (PR #397 round 1: security BLOCK, reviewer BLOCK, adversary BROKEN; the prototype and M6 and M7 reproduced):
 
