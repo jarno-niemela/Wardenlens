@@ -10,8 +10,13 @@
 //! keeps one enum for what a camera sends and what Wardenlens stores. The ADR's port for a driver is
 //! named [`SignalSource`], not `EventSource`, because that name is the channel enum (section 2).
 //!
-//! The engine (task #311) and the SQL (task #312) are not here.
+//! - `engine`: the pure state machine ([`Engine`], [`EngineInput`], [`EnginePolicy`]) of section 4.
+//!
+//! The SQL (task #312) and the service around the engine are not here.
 
+mod engine;
+mod engine_key;
+mod engine_rules;
 mod filter;
 mod model;
 mod ports;
@@ -43,6 +48,10 @@ mod ports_tests;
 mod signal_tests;
 
 pub use crate::catalogue::{EventKind, EventSource};
+pub use engine::{
+    Engine, EngineCounters, EngineInput, EnginePolicy, EnginePolicyError, MAX_ENGINE_KEYS,
+    MAX_HOLD_MS, MAX_MAX_OPEN_MS, MIN_MAX_OPEN_MS, OpenEventView,
+};
 pub use filter::{
     DEFAULT_EVENT_LIMIT, EventCursor, EventFilter, EventFilterError, EventLimit, EventPage,
     MAX_CURSOR_BYTES, MAX_EVENT_LIMIT, parse_event_kind,

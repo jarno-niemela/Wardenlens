@@ -347,7 +347,11 @@ time of the stop that started it), up to **4 pending opens** (rule 7) and the bu
 deadline, `max_open` deadline and next-token time (the instant its bucket next has a token, for a key with a pending open).
 **The type is part of the key**: two deadlines of one key that coincide (S3d) are two entries, and neither overwrites the
 other, so a stuck event is still closed and latched. (Earlier drafts keyed by `(deadline, camera, kind)`, where coinciding
-deadlines overwrote each other.) A second ordered map of keys by `(camera, kind)` lets `Lost` reach the 8 keys of a camera by
+deadlines overwrote each other.) *Implementation note (#311):* the core engine keeps **one** entry per key, at the key's
+earliest deadline, and names the type from the key's own state when the entry is popped (`Hold` before `Max` before `Token`
+on a tie); after each handled deadline the entry is recomputed, so the second of two coinciding deadlines is reached in the
+same expiry pass and nothing can be overwritten. The observable order, `(deadline, camera, kind)`, is the same. A second
+ordered map of keys by `(camera, kind)` lets `Lost` reach the 8 keys of a camera by
 a range query. Expiry pops the entries at or before `m`: O(log keys) per input plus O(log keys) per expired deadline;
 `Shutdown` is O(keys). A linear scan per input is O(keys) = 8,192 and is **not** acceptable. Transitions inside one step are
 produced in `(deadline, camera, kind, type)` order (the prototype in the appendix scans keys in `(camera, kind)` order for
