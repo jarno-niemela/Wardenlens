@@ -921,6 +921,9 @@ fn check_banned(path: &str, code: &str, home: bool, index_rs: bool) {
         // `include!` pulls another file into this scope, where it is scanned only as a plain file
         // (it would see `cell`'s private fields if it sits in `cell`).
         "include!",
+        // The type that reads rows through the background handle's bare lock: `Storage::open`
+        // builds it, and an alias of `Storage` would hide that call, not this name.
+        "StorageFiles",
     ] {
         assert!(
             !code.contains(needle),
@@ -1105,3 +1108,9 @@ mod adversary_410_r4;
 mod ticket_420;
 
 mod adversary_420;
+
+#[expect(
+    clippy::collapsible_if,
+    reason = "the adversary's regression test is kept byte for byte"
+)]
+mod adversary_420_r2;

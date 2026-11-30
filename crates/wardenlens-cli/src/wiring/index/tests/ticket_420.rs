@@ -235,9 +235,10 @@ async fn a_write_waits_until_the_lock_deadline_and_not_before() {
     drop(held);
 }
 
-/// A write waits for a permit up to 2.5 s (paused tokio time), a read up to 2 s.
+/// A write waits for a permit up to its 2 s lock deadline, not 2.5 s: a permit that comes later
+/// would be refused anyway (paused tokio time).
 #[tokio::test(start_paused = true)]
-async fn a_write_waits_for_a_permit_for_two_and_a_half_seconds() {
+async fn a_write_waits_for_a_permit_for_two_seconds_not_two_and_a_half() {
     let fx = Fixture::new(spin);
     let _permits: Vec<_> = (0..ADR_PERMITS)
         .map(|_| fx.index.cell.permits().try_acquire_owned().unwrap())
@@ -245,11 +246,11 @@ async fn a_write_waits_for_a_permit_for_two_and_a_half_seconds() {
     let index = fx.index.clone();
     let write = tokio::spawn(async move { index.write(|_| ()).await });
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_millis(2499)).await;
+    tokio::time::advance(Duration::from_millis(1999)).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
-    assert!(!write.is_finished(), "1 ms before 2.5 s it still waits");
+    assert!(!write.is_finished(), "1 ms before 2 s it still waits");
     tokio::time::advance(MS).await;
     let r = write.await.unwrap();
     assert_eq!(r.err(), Some(RequestError::Unavailable));
@@ -593,6 +594,13 @@ fn another_wiring_file_naming_the_background_handle_or_including_a_file_is_rejec
         "wiring/mod.rs",
         "fn f() { Storage::open_on(h, cfg, i, u, l); }"
     ));
+    // An alias of `Storage` hides the call but not the type of its result.
+    assert!(scan(
+        "wiring/mod.rs",
+        "fn f(x: wardenlens_storage::StorageFiles<I>) {}"
+    ));
+    assert!(scan("wiring/http.rs", "type F = StorageFiles<I>;"));
+    assert!(!scan("wiring/mod.rs", "fn f(x: RequestFiles) {}"));
 }
 
 // ---- a permit that arrives after the lock deadline (ADR 0009 section 7 rule 1) ----
@@ -694,5 +702,45 @@ async fn a_lookup_whose_permit_arrives_at_or_after_the_deadline_is_unavailable()
         assert_eq!(r, want, "at {at_ms} ms");
         assert_eq!(fx.outstanding(), 0);
         assert_eq!(fx.free_permits(), ADR_PERMITS - held.lock().unwrap().len());
+    }
+}
+
+// ---- the clock is read after every sleep, before the next attempt ----
+
+/// A sleeper that lands the fake clock at `land` whatever it was asked to sleep, and records
+/// nothing else.
+struct LandAt {
+    clock: Arc<FakeClock>,
+    land: Duration,
+}
+
+impl Sleeper for LandAt {
+    fn sleep(&self, _: Duration) {
+        self.clock.set(self.land);
+    }
+}
+
+/// `wait_until`: the attempt after a sleep that ends at or past the deadline is not made (a
+/// value that came free meanwhile is not taken); one that ends a tick before it is.
+#[test]
+fn wait_until_makes_no_attempt_after_a_sleep_that_ends_at_or_past_the_deadline() {
+    let deadline = Duration::from_secs(2);
+    for (land, taken) in [
+        (Duration::from_millis(1999), true),
+        (deadline, false),
+        (Duration::from_millis(2400), false),
+    ] {
+        let clock = Arc::new(FakeClock::default());
+        let sleeper = LandAt {
+            clock: Arc::clone(&clock),
+            land,
+        };
+        let calls = AtomicUsize::new(0);
+        // Free from the second attempt on, i.e. "freed during the sleep".
+        let r = cell::wait_until(deadline, clock.as_ref(), &sleeper, || {
+            (calls.fetch_add(1, Ordering::SeqCst) >= 1).then_some(())
+        });
+        assert_eq!(r.is_ok(), taken, "landing at {land:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), if taken { 2 } else { 1 });
     }
 }

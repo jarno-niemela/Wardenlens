@@ -31,7 +31,8 @@ pub(super) const AUTH_RESERVE: usize = 4;
 pub(super) const PREAUTH_PERMITS: usize = LOOKUP_PERMITS - AUTH_RESERVE;
 /// ADR 0009 section 7: the deadline of a read or a lookup (permit wait plus lock wait).
 pub(super) const READ_DEADLINE: Duration = Duration::from_secs(2);
-/// ADR 0009 section 7: the deadline of a write (permit wait, lock wait and busy timeout).
+/// ADR 0009 section 7: the deadline of a write (permit wait and lock wait end
+/// [`SCOPED_BUSY_TIMEOUT`] before it, the statement's busy timeout ends it).
 #[cfg_attr(
     not(test),
     expect(
@@ -144,6 +145,11 @@ impl IndexCell {
     /// the backoff sleeps (a noop waker: this thread sleeps, nothing wakes it), so a download that
     /// began waiting is served before the asynchronous readers that queued after it, instead of
     /// being passed over by every later one as a `try_acquire` poll would be.
+    ///
+    /// Cost of the noop waker: a permit assigned to the queued future while this thread sleeps
+    /// is taken only at the next poll, so it can sit idle for up to one backoff interval
+    /// ([`MAX_BACKOFF`], 10 ms). A permit assigned during the last sleep is dropped, and so
+    /// given back, with the future when that sleep ends at the deadline (`wait_until`).
     fn acquire_blocking(&self, deadline: Duration) -> Result<Permits, RequestError> {
         let mut waiting = Box::pin(Arc::clone(&self.permits).acquire_owned());
         let mut cx = Context::from_waker(Waker::noop());
@@ -180,17 +186,16 @@ impl IndexCell {
         R: Send + 'static,
         F: FnOnce(&Index) -> R + Send + 'static,
     {
-        self.run(caller, READ_DEADLINE, READ_DEADLINE, move |i| work(i))
-            .await
+        self.run(caller, READ_DEADLINE, move |i| work(i)).await
     }
 
     /// The write variant (ADR 0009 section 7, rule 1): the same permits (an authenticated
-    /// caller), a permit wait of at most [`WRITE_DEADLINE`] and a lock deadline
-    /// [`SCOPED_BUSY_TIMEOUT`] before it (`start + 2 s`). A closure that gets its permit after
-    /// that deadline answers `Unavailable` without running (`locked`), so a statement starts
-    /// only before `start + 2 s` and, under the 0.5 s busy timeout, ends by `start + 2.5 s`
-    /// except for the disk time of the write itself. The busy timeout is restored before the lock
-    /// is released.
+    /// caller); the permit wait and the lock deadline are both [`SCOPED_BUSY_TIMEOUT`] short of
+    /// the [`WRITE_DEADLINE`] (`start + 2 s`). A closure whose permit or lock comes at or after
+    /// that deadline answers `Unavailable` without running (`locked`, `wait_until`), so a
+    /// statement starts only before `start + 2 s` and, under the 0.5 s busy timeout, ends by
+    /// `start + 2.5 s` except for the disk time of the write itself. The busy timeout is
+    /// restored before the lock is released.
     ///
     /// # Errors
     /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
@@ -206,22 +211,18 @@ impl IndexCell {
         R: Send + 'static,
         F: FnOnce(&mut Index) -> R + Send + 'static,
     {
-        self.run(
-            Caller::Authenticated,
-            WRITE_DEADLINE,
-            WRITE_DEADLINE.saturating_sub(SCOPED_BUSY_TIMEOUT),
-            work,
-        )
-        .await
+        // A permit that comes after the lock deadline is refused in `locked`, so the permit wait
+        // is capped at the lock deadline too: no closure is started only to be refused.
+        let wait = WRITE_DEADLINE.saturating_sub(SCOPED_BUSY_TIMEOUT);
+        self.run(Caller::Authenticated, wait, work).await
     }
 
-    /// `permit_wait` bounds the permit wait; the lock deadline is `lock_wait` from now, taken
-    /// before the permit wait.
+    /// `wait` bounds the permit wait; the lock deadline is `wait` from now, taken before the
+    /// permit wait.
     async fn run<R, F>(
         self: &Arc<Self>,
         caller: Caller,
-        permit_wait: Duration,
-        lock_wait: Duration,
+        wait: Duration,
         work: F,
     ) -> Result<R, RequestError>
     where
@@ -229,8 +230,8 @@ impl IndexCell {
         F: FnOnce(&mut Index) -> R + Send + 'static,
     {
         // Absolute, taken before the permit wait: a closure that starts late gets no new budget.
-        let deadline = self.clock.now().saturating_add(lock_wait);
-        let permits = self.acquire(caller, permit_wait).await?;
+        let deadline = self.clock.now().saturating_add(wait);
+        let permits = self.acquire(caller, wait).await?;
         let cell = Arc::clone(self);
         tokio::task::spawn_blocking(move || cell.locked(permits, deadline, work))
             .await
@@ -358,7 +359,12 @@ pub(super) struct LockTimeout;
 /// Runs `attempt` until it gives a value or `clock` reaches `deadline` (`now >= deadline`, so a
 /// clock exactly at the deadline is a timeout and one tick before it is another try). The sleeps
 /// follow the backoff of ADR 0009 section 5.2 and the last one is cut to the time left, so the
-/// wait never overshoots by a sleep.
+/// wait never overshoots by a sleep it controls. **The clock is read again after every sleep,
+/// before the next attempt**: a sleep that ends at or past the deadline (a `thread::sleep` that
+/// overshoots on a loaded host, or the cut sleep that lands exactly on it) is a timeout even if
+/// the lock or permit came free meanwhile; whatever was assigned to a queued attempt is dropped
+/// with it. The first attempt is made at once; a caller that must not start work at an already
+/// passed deadline checks the clock first (`IndexCell::locked`).
 pub(super) fn wait_until<T>(
     deadline: Duration,
     clock: &dyn MonotonicClock,
@@ -375,6 +381,9 @@ pub(super) fn wait_until<T>(
             return Err(LockTimeout);
         }
         sleeper.sleep(backoff.min(deadline.saturating_sub(now)));
+        if clock.now() >= deadline {
+            return Err(LockTimeout);
+        }
         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
     }
 }

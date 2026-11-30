@@ -1196,3 +1196,36 @@ fn the_scoped_busy_timeout_is_restored_when_the_closure_panics() {
     assert!(r.is_err());
     assert_eq!(idx.busy_timeout().unwrap(), crate::BUSY_TIMEOUT);
 }
+
+/// A nested scope restores the enclosing scope's value, not the default, and the outer one then
+/// restores the default; a panic in the inner one leaves the outer value in force.
+#[test]
+fn a_nested_scoped_busy_timeout_restores_the_enclosing_value() {
+    let (_f, mut idx) = open_new();
+    let (a, b) = (Duration::from_millis(500), Duration::from_millis(100));
+    let seen = idx
+        .with_busy_timeout(a, |i| {
+            let inner = i
+                .with_busy_timeout(b, |j| j.busy_timeout().unwrap())
+                .unwrap();
+            (inner, i.busy_timeout().unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        (b, a),
+        "inside the inner, then back to the outer's value"
+    );
+    assert_eq!(idx.busy_timeout().unwrap(), crate::BUSY_TIMEOUT);
+    let after_panic = idx
+        .with_busy_timeout(a, |i| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = i.with_busy_timeout(b, |_| -> () { panic!("inner panics") });
+            }));
+            assert!(r.is_err());
+            i.busy_timeout().unwrap()
+        })
+        .unwrap();
+    assert_eq!(after_panic, a);
+    assert_eq!(idx.busy_timeout().unwrap(), crate::BUSY_TIMEOUT);
+}
