@@ -8,6 +8,10 @@
 //! `PRAGMA user_version`; an older file is migrated step by step, a newer one is refused and left
 //! untouched. [`Index`] implements the core port [`wardenlens_core::storage::SegmentIndex`].
 //!
+//! The events table of ADR 0007 section 8 (migration 5) has its synchronous store and lister methods
+//! in `events` (apply, touch, recovery, the orphan sweep, list, get, the start-up count repair) and
+//! its retention in `prune`; the cli wraps them in the async core ports.
+//!
 //! The API is synchronous. Async callers wrap it in `spawn_blocking`. One process owns the file
 //! (ADR 0005 section 7: an exclusive lock held by the cli).
 //!
@@ -17,9 +21,11 @@
 mod cameras;
 mod cursor;
 mod error;
+mod events;
 mod migrate;
 mod open;
 mod ops;
+mod prune;
 mod readonly;
 mod registry;
 mod rows;
@@ -36,13 +42,18 @@ use wardenlens_fsutil::FileLock;
 
 pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
 pub use error::{CursorFault, IndexError};
+pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
 pub use open::BUSY_TIMEOUT;
+pub use prune::{PrunePlan, PruneRun, STEP_READS};
 pub use readonly::ReadOnlyIndex;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
 
 /// An open index. Holds the connection and, until it is dropped, the descriptor whose identity
 /// was checked at open (so the inode cannot be recycled under the comparison).
 pub struct Index {
+    // Where the next retention run continues when the last one could not read every camera (a
+    // plain field: no descriptor, so its drop order does not matter).
+    prune_after: std::cell::Cell<Option<String>>,
     // Field order is the drop order: the connection closes first, then the descriptors. Closing
     // any descriptor of the main file drops the process's POSIX locks on it, including SQLite's
     // WAL shared lock, so none of them may close while the connection is live.
@@ -195,6 +206,7 @@ impl Index {
     ) -> Result<Self, IndexError> {
         let opened = open::open(path, migrations, between, lock_wait, hook)?;
         Ok(Self {
+            prune_after: std::cell::Cell::new(None),
             conn: opened.conn,
             _lock: opened.lock,
             _held: opened.held,
@@ -215,6 +227,7 @@ pub(crate) struct Foreign {
 impl Index {
     pub(crate) fn into_foreign(self) -> Foreign {
         let Self {
+            prune_after: _,
             conn,
             _lock: lock,
             _held: held,
