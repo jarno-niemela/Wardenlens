@@ -25,7 +25,7 @@
 //!   before the body, so the wrapper's handle alone would release too early). After an HTTP/1
 //!   upgrade hyper's connection ends at the `101` but the upgraded socket keeps the guard, and
 //!   `ConnectionControl::abort` still ends it: after [`ABORT_GRACE`] the task closes the socket
-//!   itself (`stall::Kill` drops it, whether or not the owner polls it) and releases the guard by
+//!   itself (`stall::SocketCell` drops it, whether or not the owner polls it) and releases the guard by
 //!   force. Upgraded sockets ignore the graceful drain. The ws ticket takes only the live-stream
 //!   permit.
 //! * Graceful shutdown: on stop the listener is dropped and open connections are asked to finish
@@ -39,7 +39,7 @@ mod stall;
 mod track;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -56,7 +56,7 @@ use wardenlens_api::{AbortSignal, ConnectionControl, ConnectionEnd, connection_c
 use wardenlens_ingest::CancelToken;
 
 use self::exec::{SharedTasks, TaskSet};
-use self::stall::{Kill, StallIo, locked};
+use self::stall::{SocketCell, StallIo, locked};
 use self::track::{Tracking, idle, tracker};
 
 /// Open connections allowed at once (ADR 0004). A hostile LAN peer can fill them and deny the
@@ -175,12 +175,23 @@ impl Drop for Counted {
     }
 }
 
-/// Everything that must live exactly as long as the socket: it is a field of the IO wrapper.
+/// What the connection holds on to until the socket is gone: the open count, the permit and the
+/// control handle's server half. It sits in a [`Release`], shared by the IO wrapper and the
+/// connection task.
 struct Guard {
     _counted: Counted,
     _permit: OwnedSemaphorePermit,
     /// Dropped last: `ended` fires once the permit and the count are released too.
     _end: ConnectionEnd,
+}
+
+/// What the connection task keeps alive together, in **drop order** (fields drop in declaration
+/// order): hyper's connection first (its socket and the response bodies it owns), then the task's
+/// handle of the guard. The order holds on every path, including when the task is aborted
+/// mid-await at a stuck teardown and its locals are dropped.
+struct Live<S> {
+    conn: Conn<S>,
+    _release: Arc<Release>,
 }
 
 /// The connection's guard, released exactly once: when the last handle to it is dropped, or by
@@ -255,7 +266,7 @@ pub(crate) async fn serve<L: Accept>(
             drain.clone(),
             force.clone(),
         );
-        // The permit and the count belong to the socket (the guard in its IO wrapper).
+        // The permit and the count belong to the socket (the guard, shared by its IO wrapper and the connection task).
         tasks.spawn(connection.run(stream, permit, counted));
     }
     drop(listener);
@@ -393,6 +404,13 @@ struct Connection {
     force: CancelToken,
 }
 
+/// The instant [`ABORT_GRACE`] from now. An instant too far ahead to represent is "now": fail
+/// closed, never wait for ever (and never busy-loop on a missing deadline).
+fn after_grace() -> Instant {
+    let now = Instant::now();
+    now.checked_add(ABORT_GRACE).unwrap_or(now)
+}
+
 /// A deadline that never comes when there is none.
 async fn at(deadline: Option<Instant>) {
     match deadline {
@@ -431,27 +449,37 @@ impl Connection {
         let (control, end) = connection_control(limits.asset_deadline);
         let mut abort = end.signal();
         let (activity, watcher) = tracker();
-        let kill = Kill::new(stream);
+        let cell = SocketCell::new(stream);
         let release = Release::new(Guard {
             _counted: counted,
             _permit: permit,
             _end: end,
         });
+        // A kill (a handler's abort, a stop, or the write stall) also releases the guard.
+        let forced = Arc::downgrade(&release);
+        cell.set_on_kill(Box::new(move || {
+            if let Some(release) = forced.upgrade() {
+                release.force();
+            }
+        }));
         let io = TokioIo::new(StallIo::with_guard(
-            Arc::clone(&kill),
+            Arc::clone(&cell),
             limits.write_stall,
             Arc::clone(&release),
         ));
         let service = Tracking::new(self.router.clone(), control.clone(), activity);
         let exec = SharedTasks::new();
-        let mut conn = self.protocols.serve(io, service, exec.clone());
+        let mut live = Live {
+            conn: self.protocols.serve(io, service, exec.clone()),
+            _release: release,
+        };
         let mut idle = pin!(idle(watcher, limits.header_read_timeout, limits.h2_idle));
         let mut closing = false;
         let mut draining = false;
         let mut force_close_at: Option<Instant> = None;
         let result = loop {
             tokio::select! {
-                r = conn.finished() => break r,
+                r = live.conn.finished() => break r,
                 why = async {
                     tokio::select! {
                         () = abort.aborted() => "aborted by a handler",
@@ -460,12 +488,12 @@ impl Connection {
                 }, if !closing => {
                     tracing::debug!(why, "closing an API connection");
                     closing = true;
-                    force_close_at = Instant::now().checked_add(ABORT_GRACE);
-                    conn.graceful();
+                    force_close_at = Some(after_grace());
+                    live.conn.graceful();
                 }
                 () = self.drain.cancelled(), if !draining => {
                     draining = true;
-                    conn.graceful();
+                    live.conn.graceful();
                 }
                 () = at(force_close_at) => break Err("closed after the abort grace".to_owned()),
                 () = self.force.cancelled() => break Err("torn down after the stop grace".to_owned()),
@@ -477,21 +505,11 @@ impl Connection {
         // In order: the stream tasks first (what they own, a pump's body, is freed), then the
         // connection (its socket and, with it, the guard and the `ended` signal).
         exec.shutdown().await;
-        drop(conn);
-        // From here the wrapper's handle (hyper's, or an upgraded owner's) is the only strong
-        // one: the guard goes with the socket. This task keeps a weak one, to force the release.
-        let weak = Arc::downgrade(&release);
-        drop(release);
-        self.linger(&control, abort, force_close_at, &kill, &weak)
-            .await;
-    }
-
-    /// Closes the socket and releases the guard by force.
-    fn cut<S>(kill: &Kill<S>, release: &Weak<Release>) {
-        kill.kill();
-        if let Some(release) = release.upgrade() {
-            release.force();
-        }
+        // `Live` drops the connection, then this task's handle of the guard. From there the
+        // wrapper's handle (hyper's, or an upgraded owner's) is the only strong one: the guard
+        // goes with the socket (or by force, through the cell's kill hook).
+        drop(live);
+        self.linger(&control, abort, force_close_at, &cell).await;
     }
 
     /// After an upgrade hyper's connection is gone but the socket lives on in the upgraded IO.
@@ -505,28 +523,43 @@ impl Connection {
         control: &ConnectionControl,
         mut abort: AbortSignal,
         mut kill_at: Option<Instant>,
-        kill: &Kill<S>,
-        release: &Weak<Release>,
+        cell: &SocketCell<S>,
     ) {
         let mut ended = pin!(control.ended());
         loop {
             tokio::select! {
                 () = &mut ended => return,
                 () = abort.aborted(), if kill_at.is_none() => {
-                    kill_at = Instant::now().checked_add(ABORT_GRACE);
+                    kill_at = Some(after_grace());
                 }
                 () = at(kill_at), if kill_at.is_some() => {
                     // The abort grace is over: close the socket, whether or not its owner is
                     // polling it, and release the guard (permit, count, `ended`). What the owner
                     // itself holds is the owner's to free.
-                    Self::cut(kill, release);
+                    cell.kill();
                     return;
                 }
                 () = self.force.cancelled() => {
-                    Self::cut(kill, release);
+                    cell.kill();
                     return;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_abort_deadline_is_exactly_one_grace_ahead() {
+        let now = Instant::now();
+        assert_eq!(after_grace().duration_since(now), ABORT_GRACE);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(
+            after_grace().duration_since(now),
+            Duration::from_secs(7) + ABORT_GRACE
+        );
     }
 }

@@ -9,7 +9,7 @@
 //!   take bytes. The timer runs from the first `Pending` and is cleared only by real write
 //!   progress (a write that accepted bytes) or by an error; a `flush` or `shutdown` that
 //!   completes while a write is still waiting clears nothing.
-//! * **Kill.** The socket lives in a [`Kill`] cell shared with the connection task. [`Kill::kill`]
+//! * **Kill.** The socket lives in a [`SocketCell`] shared with the connection task. [`SocketCell::kill`]
 //!   *drops the socket* (a hard close: the peer sees the end of the stream whether or not the
 //!   owner ever polls it again), fails every later call with `ConnectionAborted` and wakes the
 //!   tasks waiting in the wrapper. This works whoever owns the wrapper: hyper, or the task that
@@ -38,30 +38,49 @@ pub(super) fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// What a kill also does: release the connection's guard (set by the connection task).
+type OnKill = Box<dyn FnOnce() + Send>;
+
+/// The old name of [`SocketCell`], kept for the adversary's tests, which use it.
+#[cfg(test)]
+pub(super) type Kill<T> = SocketCell<T>;
+
 /// The socket of one connection, shared between its [`StallIo`] and the connection task, with a
-/// kill switch.
-pub(super) struct Kill<T> {
+/// kill switch. A kill is **terminal**: it drops the socket, runs the release hook and fails every
+/// later call with `ConnectionAborted`.
+pub(super) struct SocketCell<T> {
     inner: Mutex<Option<T>>,
     killed: AtomicBool,
     read: Mutex<Option<Waker>>,
     write: Mutex<Option<Waker>>,
+    on_kill: Mutex<Option<OnKill>>,
 }
 
-impl<T> Kill<T> {
+impl<T> SocketCell<T> {
     pub(super) fn new(inner: T) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Some(inner)),
             killed: AtomicBool::new(false),
             read: Mutex::new(None),
             write: Mutex::new(None),
+            on_kill: Mutex::new(None),
         })
     }
 
-    /// Closes the socket now (it is dropped), fails the owner's I/O from now on and wakes the
-    /// tasks waiting in the wrapper. Idempotent.
+    /// What a kill also does, once: the connection task sets it to force the guard's release.
+    pub(super) fn set_on_kill(&self, hook: OnKill) {
+        *locked(&self.on_kill) = Some(hook);
+    }
+
+    /// Closes the socket now (it is dropped), runs the release hook, fails the owner's I/O from
+    /// now on and wakes the tasks waiting in the wrapper. Idempotent: the hook runs once.
     pub(super) fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
         self.close();
+        let hook = locked(&self.on_kill).take();
+        if let Some(hook) = hook {
+            hook();
+        }
         for slot in [&self.read, &self.write] {
             let waker = locked(slot).take();
             if let Some(w) = waker {
@@ -92,7 +111,7 @@ impl<T> Kill<T> {
 
 /// The socket with a stall limit on its write side, a kill switch and a guard handle.
 pub(super) struct StallIo<T, G = ()> {
-    kill: Arc<Kill<T>>,
+    kill: Arc<SocketCell<T>>,
     limit: Duration,
     /// Running while a write-side call is pending.
     stalled: Option<Pin<Box<Sleep>>>,
@@ -106,12 +125,12 @@ pub(super) struct StallIo<T, G = ()> {
 impl<T> StallIo<T> {
     #[cfg(test)]
     pub(super) fn new(inner: T, limit: Duration) -> Self {
-        Self::with_guard(Kill::new(inner), limit, ())
+        Self::with_guard(SocketCell::new(inner), limit, ())
     }
 }
 
 impl<T, G> StallIo<T, G> {
-    pub(super) fn with_guard(kill: Arc<Kill<T>>, limit: Duration, guard: G) -> Self {
+    pub(super) fn with_guard(kill: Arc<SocketCell<T>>, limit: Duration, guard: G) -> Self {
         Self {
             kill,
             limit,
@@ -175,7 +194,7 @@ impl<T: Unpin, G: Unpin> StallIo<T, G> {
         if call == Call::Write {
             self.write_waiting = true;
         }
-        Kill::<T>::park(&self.kill.write, cx);
+        SocketCell::<T>::park(&self.kill.write, cx);
         let limit = self.limit;
         let timer = self
             .stalled
@@ -183,6 +202,10 @@ impl<T: Unpin, G: Unpin> StallIo<T, G> {
         if timer.as_mut().poll(cx).is_ready() {
             self.stalled = None;
             self.write_waiting = false;
+            // A stall is terminal on every connection (plain, upgraded, h2): the socket is
+            // closed and the guard released now, so an owner that keeps the wrapper cannot keep
+            // the permit, and every later call fails with `ConnectionAborted`.
+            self.kill.kill();
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "the peer did not take written bytes within the stall limit",
@@ -203,7 +226,7 @@ impl<T: Unpin, G: Unpin> StallIo<T, G> {
             return Poll::Ready(Err(killed_error()));
         };
         let out = self.guard(cx, call, polled, progress);
-        // Killed between the poll and the waker registration: do not sleep through it.
+        // Killed (also by this wrapper's own stall) between the poll and the waker registration: do not sleep through it.
         if out.is_pending() && self.kill.is_killed() {
             return Poll::Ready(Err(killed_error()));
         }
@@ -221,7 +244,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin, G: Unpin> AsyncRead for StallIo<T, G> {
             return Poll::Ready(Err(killed_error()));
         };
         if polled.is_pending() {
-            Kill::<T>::park(&self.kill.read, cx);
+            SocketCell::<T>::park(&self.kill.read, cx);
             // Killed in between: do not sleep through the wake-up that already happened.
             if self.kill.is_killed() {
                 return Poll::Ready(Err(killed_error()));
@@ -264,7 +287,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin, G: Unpin> AsyncWrite for StallIo<T, G> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.write_side(cx, Call::Other, AsyncWrite::poll_shutdown, |()| true) {
             // Already killed: the socket is closed, which is what the caller asked for.
-            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionAborted => {
+            Poll::Ready(Err(e))
+                if self.kill.is_killed() && e.kind() == io::ErrorKind::ConnectionAborted =>
+            {
                 Poll::Ready(Ok(()))
             }
             other => other,
@@ -402,11 +427,91 @@ mod tests {
             .expect("the stall limit never fired on flush")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        let err = tokio::time::timeout(LIMIT * 2, io.shutdown())
+        // The stall is terminal: the next call fails at once, it does not start a new timer.
+        let err = tokio::time::timeout(Duration::from_millis(1), io.flush())
+            .await
+            .expect("a flush after the stall waited again")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        let mut other = StallIo::new(Stuck, LIMIT);
+        let err = tokio::time::timeout(LIMIT * 2, other.shutdown())
             .await
             .expect("the stall limit never fired on shutdown")
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A write stall is terminal and releases the guard: the hook runs once, the socket is
+    /// closed (the peer sees the end), and every later call fails with `ConnectionAborted`
+    /// (`shutdown` is `Ok`: the socket is closed, as asked).
+    #[tokio::test(start_paused = true)]
+    async fn a_write_stall_kills_the_socket_runs_the_hook_and_fails_every_later_call() {
+        use std::sync::atomic::AtomicUsize;
+        let (a, mut peer) = tokio::io::duplex(8);
+        let cell = SocketCell::new(a);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&runs);
+        cell.set_on_kill(Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let mut io = StallIo::with_guard(Arc::clone(&cell), LIMIT, ());
+        fill(&mut io).await;
+        let err = io.write_all(&[1u8]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the stall did not release");
+        for _ in 0..2 {
+            assert_eq!(
+                io.write(&[1u8]).await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+            assert_eq!(
+                io.read(&mut [0u8; 1]).await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+        }
+        io.shutdown().await.unwrap();
+        cell.kill();
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the hook ran twice");
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, [0u8; 8], "the peer saw more than what was written");
+    }
+
+    /// A shutdown that fails with `ConnectionAborted` for any reason but a kill is passed on.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_aborted_from_the_socket_itself_is_not_mapped_to_ok_by_shutdown() {
+        struct Aborts;
+        impl AsyncRead for Aborts {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for Aborts {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                b: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(b.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "peer",
+                )))
+            }
+        }
+        let mut io = StallIo::new(Aborts, LIMIT);
+        let err = io.shutdown().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(err.to_string(), "peer");
     }
 
     /// A sink whose `write` never completes and whose `flush` always does.
@@ -487,7 +592,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_killed_stream_fails_every_call_with_connection_aborted() {
         let (a, peer) = tokio::io::duplex(8);
-        let kill = Kill::new(a);
+        let kill = SocketCell::new(a);
         let mut io = StallIo::with_guard(std::sync::Arc::clone(&kill), LIMIT, ());
         kill.kill();
         let mut b = [0u8; 1];
@@ -518,7 +623,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_kill_wakes_a_pending_read_and_a_pending_write() {
         let (a, _peer) = tokio::io::duplex(8);
-        let kill = Kill::new(a);
+        let kill = SocketCell::new(a);
         let mut io =
             StallIo::with_guard(std::sync::Arc::clone(&kill), Duration::from_secs(3600), ());
         fill(&mut io).await;
@@ -580,7 +685,7 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         // The connection task keeps its own handle of the cell: the socket still closes when
         // the wrapper goes, before the guard handle.
-        let cell = Kill::new(Sock {
+        let cell = SocketCell::new(Sock {
             _note: Note("socket", Arc::clone(&order)),
         });
         let io = StallIo::with_guard(Arc::clone(&cell), LIMIT, Note("guard", Arc::clone(&order)));
@@ -594,7 +699,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_kill_closes_the_socket_without_any_poll_by_the_owner() {
         let (a, mut peer) = tokio::io::duplex(8);
-        let kill = Kill::new(a);
+        let kill = SocketCell::new(a);
         let mut io = StallIo::with_guard(Arc::clone(&kill), LIMIT, ());
         kill.kill();
         let mut rest = Vec::new();
@@ -608,5 +713,74 @@ mod tests {
         );
         // Idempotent.
         kill.kill();
+    }
+
+    /// Adversary r3: a kill racing polls from other threads (read half and write half on their
+    /// own tasks, a multi-thread runtime) never panics or deadlocks, and each side ends with an
+    /// error or EOF once killed.
+    #[test]
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "the adversary's test is kept verbatim; only this exemption was added"
+    )]
+    fn a_kill_racing_polls_on_other_threads_neither_panics_nor_deadlocks() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                for _ in 0..200 {
+                    let (a, mut peer) = tokio::io::duplex(64);
+                    let kill = Kill::new(a);
+                    let io = StallIo::with_guard(Arc::clone(&kill), LIMIT, ());
+                    let (mut r, mut w) = tokio::io::split(io);
+                    let echo = tokio::spawn(async move {
+                        let mut b = [0u8; 64];
+                        loop {
+                            match peer.read(&mut b).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if peer.write_all(&b[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let reader = tokio::spawn(async move {
+                        let mut b = [0u8; 64];
+                        loop {
+                            match r.read(&mut b).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    });
+                    let writer = tokio::spawn(async move {
+                        loop {
+                            if w.write_all(&[9u8; 17]).await.is_err() {
+                                break;
+                            }
+                            if w.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    tokio::task::yield_now().await;
+                    let k = Arc::clone(&kill);
+                    tokio::task::spawn_blocking(move || k.kill()).await.unwrap();
+                    reader.await.unwrap();
+                    writer.await.unwrap();
+                    echo.await.unwrap();
+                }
+            });
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a kill racing polls deadlocked or hung");
     }
 }
