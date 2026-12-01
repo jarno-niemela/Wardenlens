@@ -215,7 +215,9 @@ ingest Frame --(await send)--> recorder (unchanged)
 > a keyframes reader that did not keep up then ends `lagged`. A view is built only after the GOP's own room
 > is settled. (3) **The key writer is fed only while a keyframes subscriber exists** and is reset (views
 > cleared) when none does, so the first view a keyframes subscriber receives is `mfhd` 1 with `tfdt` 0 and the
-> default 2 s duration (section 3); the all-frames `mfhd` and `tfdt` are a separate space.
+> default 2 s duration (section 3); the all-frames `mfhd` and `tfdt` are a separate space. **A view's `tfdt` is
+> relative to the key writer's own epoch** (0 at the first keyframe it is fed), which overrides section 3's "the
+> keyframe's"; a view that is not built gives its `mfhd` number back, so a reader sees 1, 2, 3 without a hole.
 
 ### 2. Fragmenting live: one fragment per access unit
 

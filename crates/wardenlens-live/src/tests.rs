@@ -1540,6 +1540,7 @@ fn matrix_window_and_cursor_invariants_hold_for_arbitrary_interleavings() {
             #[derive(Default, Clone)]
             struct R {
                 last: Option<(u64, u64, u32)>,
+                last_tag: Option<u64>,
                 ended: bool,
             }
             let mut st = vec![R::default(); 3];
@@ -1590,6 +1591,13 @@ fn matrix_window_and_cursor_invariants_hold_for_arbitrary_interleavings() {
                                     !lost.contains(&tagged),
                                     "seed {seed}: a delta with a discontinuity was delivered"
                                 );
+                                // A loss between the previous fragment and this one: this one is a keyframe.
+                                if let Some(prev) = r.last_tag
+                                    && lost.range(prev + 1..tagged).next().is_some()
+                                {
+                                    assert!(f.is_sync(), "seed {seed}: a delta follows a loss");
+                                }
+                                r.last_tag = Some(tagged);
                                 match r.last {
                                     Some((seq, tfdt, dur)) => {
                                         if i < 2 {

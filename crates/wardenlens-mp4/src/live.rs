@@ -132,6 +132,13 @@ impl LiveWriter {
         self.mode
     }
 
+    /// Takes back the sequence number of the fragment the last [`LiveWriter::push`] emitted, for a caller that
+    /// discarded it (a `Keyframes` writer whose view was not built), so the numbers its consumers see stay
+    /// 1, 2, 3 without a hole. Valid only right after a push that emitted a fragment; it never goes below 0.
+    pub fn release_last_sequence(&mut self) {
+        self.sequence = self.sequence.saturating_sub(1);
+    }
+
     /// The buffer capacity of the frame held back (All mode), 0 when none is held: what a caller that
     /// charges memory must count for the writer's copy of the frame (at most `MAX_SAMPLE_LEN` of data).
     #[must_use]
@@ -485,6 +492,29 @@ mod tests {
             assert_ne!(a.held.as_ref().map(|h| h.data.as_ptr()), Some(ptr));
             keep.push(via_own);
         }
+    }
+
+    #[test]
+    fn a_released_sequence_number_is_used_again_without_a_hole() {
+        let sps = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];
+        let pps = [0x68, 0xce, 0x38, 0x80];
+        let params = H264Params::new(&sps, &pps).unwrap();
+        let mut w = LiveWriter::new(&params, LiveMode::Keyframes).unwrap();
+        let k = [0, 0, 0, 2, 0x65, 0x88];
+        let seq = |w: &mut LiveWriter, dts| {
+            let out = w.push_owned(k.to_vec(), true, dts, None).unwrap();
+            out.iter().find_map(|o| match o {
+                LiveOutput::Fragment(f) => Some(f.sequence),
+                LiveOutput::Init(_) => None,
+            })
+        };
+        assert_eq!(seq(&mut w, 0), Some(1));
+        w.release_last_sequence(); // the first view was discarded
+        assert_eq!(seq(&mut w, 90_000), Some(1));
+        assert_eq!(seq(&mut w, 180_000), Some(2));
+        let mut fresh = LiveWriter::new(&params, LiveMode::Keyframes).unwrap();
+        fresh.release_last_sequence();
+        assert_eq!(seq(&mut fresh, 0), Some(1), "never below zero");
     }
 
     #[test]

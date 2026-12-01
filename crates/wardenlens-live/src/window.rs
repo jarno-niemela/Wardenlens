@@ -551,13 +551,19 @@ impl State {
                 self.push_frame(f, at, caps);
             }
         } else {
-            // `make_room` dropped the views it could before it gave up, so the held frame fits `W`.
+            // The views survive an overrun (they only give way for what the held frame needs). This also
+            // covers the max-age path of `make_room`, which gives up without touching the views.
             self.overrun();
+            self.trim_views(caps);
         }
         if self.wants_views() {
             for o in views {
-                if let LiveOutput::Fragment(f) = o {
-                    self.push_view(f, at, caps);
+                if let LiveOutput::Fragment(f) = o
+                    && !self.push_view(f, at, caps)
+                    && let Some(w) = self.writers.as_mut()
+                {
+                    // Not built: its mfhd number is given back, so the numbers readers see have no hole.
+                    w.key.release_last_sequence();
                 }
             }
         }
@@ -588,13 +594,18 @@ impl State {
         }
     }
 
+    /// After an overrun: the oldest views go until the views, the held frame and the parameter sets fit `W`.
+    fn trim_views(&mut self, caps: &Caps) {
+        while self.used_bytes() > caps.window_bytes && self.views.pop_front() {}
+    }
+
     fn wants_views(&self) -> bool {
         self.subs.values().any(|c| c.keyframes && c.ended.is_none())
     }
 
     /// Stores a key view. It never evicts the current GOP: older views go first, then older GOPs; a view that
     /// still does not fit is not built (keyframes subscribers wait for the next one).
-    fn push_view(&mut self, f: LiveFragment, at: MonoMs, caps: &Caps) {
+    fn push_view(&mut self, f: LiveFragment, at: MonoMs, caps: &Caps) -> bool {
         let size = buffer_charge(f.bytes.capacity());
         while self.views.entries.len() >= caps.max_entries && self.views.pop_front() {}
         while self.used_bytes().saturating_add(size) > caps.window_bytes {
@@ -605,7 +616,7 @@ impl State {
                 self.evict_front_gop();
                 continue;
             }
-            return;
+            return false;
         }
         self.views.push(Entry {
             frag: Arc::new(HubFragment::new(f, at)),
@@ -614,6 +625,7 @@ impl State {
         for c in self.subs.values().filter(|c| c.keyframes) {
             c.notify.notify_one();
         }
+        true
     }
 
     fn evict_old_views(&mut self, now: MonoMs, caps: &Caps) {
@@ -664,10 +676,18 @@ impl State {
             }
             if evictable(self) {
                 self.evict_front_gop();
-            } else if over_bytes && self.views.pop_front() {
-                // The current GOP takes precedence over the key views (ADR 0008 section 1): before it is
-                // declared an overrun, the oldest view goes (also with an empty window: the held frame and
-                // the views must fit `W`). Dropping a view cannot relieve the entry bound.
+            } else if over_bytes
+                && self
+                    .used_bytes()
+                    .saturating_sub(self.views.bytes)
+                    .saturating_add(size)
+                    <= caps.window_bytes
+                && self.views.pop_front()
+            {
+                // The current GOP takes precedence over the key views (ADR 0008 section 1): when dropping
+                // views is what lets it fit, the oldest go (also with an empty window). When it would not
+                // fit even without them, the overrun is declared first and the views survive it. Dropping a
+                // view cannot relieve the entry bound.
             } else {
                 return false;
             }
@@ -827,6 +847,11 @@ impl State {
         // Key views are built only while a keyframes subscriber exists: the last one leaving frees them.
         if !self.subs.values().any(|c| c.keyframes) {
             self.views.clear();
+            // The next keyframes subscriber starts a fresh key epoch (`mfhd` 1), also if it joins before
+            // the next publish; `feed` does the same for a subscription that ended but was not dropped.
+            if let Some(w) = self.writers.as_mut() {
+                let _ = w.key.end_epoch();
+            }
         }
     }
 

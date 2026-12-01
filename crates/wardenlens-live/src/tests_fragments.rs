@@ -2,6 +2,7 @@
 //! stickiness and the periodic tick. Same fixtures as `tests.rs`; fake clocks only (TEST-5).
 
 #![expect(
+    clippy::arithmetic_side_effects,
     clippy::as_conversions,
     clippy::many_single_char_names,
     reason = "test fixtures: short names for hubs, clocks and readers, and counters as indices"
@@ -839,4 +840,123 @@ fn the_views_of_an_ended_keyframes_subscription_are_freed_at_the_next_publish() 
     at(&h, &c, 400, pf(301 * 3600));
     assert_eq!(h.retained_views(), 0);
     assert_eq!(h.subscriber_count(), 1, "still not dropped");
+}
+
+// ---- the key writer's reset (round 3) ----
+
+/// 25 fps, 2 s GOPs, default limits. A keyframes session (dropped, or ended `lagged` and not dropped) ends,
+/// 160 s pass with no keyframes subscriber, then a new session joins **mid-GOP**. The key writer must have been
+/// reset: otherwise its stale last time makes the first delta it is fed a `StepTooLarge` (more than 120 s), which
+/// is a loss for the whole stream, and every all-frames reader loses frames until the next keyframe.
+fn key_session_after_a_long_gap(drop_first_session: bool) {
+    let (h, c) = hub();
+    at(&h, &c, 0, key(0));
+    let mut first = Some(h.subscribe_mode(Mode::Keyframes).unwrap());
+    let mut all = h.subscribe().unwrap();
+    let mut frames = 1u32;
+    let mut got = 0u32;
+    let mut second = None;
+    let pull = |all: &mut Subscription, got: &mut u32| {
+        for item in drain(all) {
+            match item {
+                HubItem::Fragment(_) => *got += 1,
+                HubItem::End(r) => panic!("the all-frames reader ended: {r:?}"),
+            }
+        }
+    };
+    // Four GOPs with the first session (read promptly), then 160 s without a keyframes subscriber.
+    let total = 100 + 4000 + 25 + 150;
+    while frames < total {
+        let n = frames;
+        let k = n.is_multiple_of(50);
+        at(
+            &h,
+            &c,
+            u64::from(n) * 40,
+            frame(k, n * 3600, 1000, None, false),
+        );
+        frames += 1;
+        if n == 100 {
+            if drop_first_session {
+                drop(first.take());
+            } // else: it never reads again and ends `lagged`, undropped
+        } else if n < 100
+            && let Some(f) = first.as_mut()
+        {
+            let _ = drain(f);
+        }
+        if n == 100 + 4000 + 25 {
+            // Mid-GOP (25 frames after a keyframe).
+            second = Some(h.subscribe_mode(Mode::Keyframes).unwrap());
+        }
+        pull(&mut all, &mut got);
+    }
+    assert_eq!(
+        got,
+        frames - 1,
+        "the all-frames reader got every frame (the last is held back)"
+    );
+    let views = fragments(&drain(&mut second.unwrap()));
+    assert_eq!(
+        views.first().map(|f| (f.seq(), f.tfdt(), f.is_sync())),
+        Some((1, 0, true)),
+        "the second session starts at K1 @ 0"
+    );
+    drop(first);
+}
+
+#[test]
+fn a_keyframes_join_mid_gop_after_the_first_session_was_dropped_costs_no_frame() {
+    key_session_after_a_long_gap(true);
+}
+
+#[test]
+fn a_keyframes_join_mid_gop_after_the_first_session_ended_undropped_costs_no_frame() {
+    key_session_after_a_long_gap(false);
+}
+
+/// Minor 3: when the overrun is unavoidable even without views, it is declared first and the views survive it
+/// (ADR 0008 section 1: the key view continues across an overrun); they only give way for what the held frame
+/// needs.
+#[test]
+fn an_unavoidable_overrun_keeps_the_key_views() {
+    let (h, c) = hub();
+    at(&h, &c, 0, key(0));
+    let mut k = h.subscribe_mode(Mode::Keyframes).unwrap();
+    let mut a = h.subscribe().unwrap();
+    for g in 1..=6u32 {
+        at(
+            &h,
+            &c,
+            u64::from(g) * 1000,
+            frame(true, g * 90_000, 1024, None, false),
+        );
+        let _ = drain(&mut k);
+    }
+    let rtp = 7 * 90_000;
+    at(&h, &c, 7000, frame(true, rtp, MIB, None, false));
+    at(&h, &c, 7040, frame(false, rtp + 3600, 6 * MIB, None, false));
+    at(&h, &c, 7080, frame(false, rtp + 7200, 6 * MIB, None, false));
+    let views = h.retained_views();
+    assert_eq!(views, 7);
+    assert!(h.retained_entries() > 0);
+    // 1 + 6 + 6 MiB of fragments and a 6 MiB held frame cannot fit `W`, views or not.
+    at(
+        &h,
+        &c,
+        7120,
+        frame(false, rtp + 10_800, 6 * MIB, None, false),
+    );
+    assert_eq!(h.retained_entries(), 0, "an overrun");
+    assert_eq!(h.retained_views(), views, "the views survived it");
+    assert!(h.retained_bytes() <= crate::tests::W);
+    assert_eq!(seen(&mut a).last().map(String::as_str), Some("E:restarted"));
+    assert_eq!(end_of_keys(&mut k), None, "the keyframes reader stays");
+}
+
+fn end_of_keys(k: &mut Subscription) -> Option<LiveEndReason> {
+    drain(k).iter().find_map(|i| match i {
+        HubItem::End(r) => Some(*r),
+        _ => None,
+    })
 }
