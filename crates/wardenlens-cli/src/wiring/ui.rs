@@ -9,12 +9,14 @@
 //! (no path, no name, no byte from the directory, SEC-6) and the service runs without a UI:
 //! recording and the API never stop.
 
+use std::future::Future;
 use std::io::Read as _;
 use std::path::Path;
 
 use axum::body::Bytes;
 use wardenlens_api::{MAX_MANIFEST_BYTES, UiAssets, UiAssetsError, UiFile};
 use wardenlens_fsutil::RootDir;
+use wardenlens_ingest::CancelToken;
 
 /// The manifest file name inside `ui.assets_dir`.
 const MANIFEST: &str = "manifest.json";
@@ -81,6 +83,15 @@ fn invalid_code(e: &UiAssetsError) -> &'static str {
     }
 }
 
+/// Reads at most `size + 1` bytes from `reader`: one byte past `size` is enough for the caller
+/// to see that the source is longer than its manifest entry, and nothing more is ever asked of
+/// a source that is longer (a huge or endless file).
+fn read_capped(reader: impl std::io::Read, size: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take(size.saturating_add(1)).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// Reads the regular file `name` (one flat component) under `root`. At most `size + 1` bytes are
 /// ever read, so a file longer than its entry arrives one byte too long and `UiAssets::new`
 /// refuses it (`SizeMismatch`), never truncated.
@@ -88,12 +99,7 @@ fn read_exact_size(root: &RootDir, name: &str, size: u64) -> Result<Bytes, UiLoa
     let opened = root
         .open_read(&[name])
         .map_err(|_| UiLoadError::FileUnreadable)?;
-    let mut buf = Vec::new();
-    opened
-        .file
-        .take(size.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|_| UiLoadError::FileUnreadable)?;
+    let buf = read_capped(opened.file, size).map_err(|_| UiLoadError::FileUnreadable)?;
     Ok(Bytes::from(buf))
 }
 
@@ -107,13 +113,7 @@ pub(super) fn load(dir: &Path) -> Result<(UiAssets, Summary), UiLoadError> {
         // One byte over the cap is read, so `UiAssets::plan` sees an over-long manifest and
         // refuses it; never more than that is read.
         let cap = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
-        let mut buf = Vec::new();
-        opened
-            .file
-            .take(cap.saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|_| UiLoadError::ManifestUnreadable)?;
-        buf
+        read_capped(opened.file, cap).map_err(|_| UiLoadError::ManifestUnreadable)?
     };
     // Caps, names and digests are checked here, from the manifest alone, before any other file
     // is opened. Every size is at most `MAX_FILE_BYTES` and the sum is within the total cap.
@@ -143,6 +143,22 @@ pub(super) fn load(dir: &Path) -> Result<(UiAssets, Summary), UiLoadError> {
     let assets =
         UiAssets::new(&manifest, files).map_err(|e| UiLoadError::Invalid(invalid_code(&e)))?;
     Ok((assets, summary))
+}
+
+/// Races `load` against the stop signal, so a load that stalls (a hung mount) can never delay
+/// shutdown. When the signal wins the service runs without a UI until it stops.
+pub(super) async fn load_unless_stopped(
+    stop: &CancelToken,
+    load: impl Future<Output = Option<UiAssets>>,
+) -> Option<UiAssets> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {
+            tracing::info!("stopped during the UI bundle load");
+            None
+        }
+        loaded = load => loaded,
+    }
 }
 
 /// The bundle for `serve`: `None` when `ui.assets_dir` is unset or the bundle was refused. Logs

@@ -250,47 +250,60 @@ fn the_error_text_never_carries_a_path_or_a_name() {
     assert!(!shown.contains(dir.path().to_str().unwrap()), "{shown}");
 }
 
+/// A log writer shared by the tests that read what the loader logged.
+#[derive(Clone, Default)]
+pub(in crate::wiring) struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Capture {
+    /// Everything written so far.
+    pub(in crate::wiring) fn text(&self) -> String {
+        let bytes = self.0.lock().map_or_else(|_| Vec::new(), |v| v.clone());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// A subscriber that writes here, without colours.
+    pub(in crate::wiring) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+        tracing_subscriber::fmt()
+            .with_writer(self.clone())
+            .with_ansi(false)
+            .finish()
+    }
+}
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut v) = self.0.lock() {
+            v.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Capture {
+    type Writer = Self;
+    fn make_writer(&self) -> Self {
+        self.clone()
+    }
+}
+
+mod adversary_289;
+
 mod logging {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
-
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if let Ok(mut v) = self.0.lock() {
-                v.extend_from_slice(buf);
-            }
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl tracing_subscriber::fmt::MakeWriter<'_> for Capture {
-        type Writer = Self;
-        fn make_writer(&self) -> Self {
-            self.clone()
-        }
-    }
 
     fn logged(dir: Option<&Path>) -> (bool, String) {
         let capture = Capture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
+        let subscriber = capture.subscriber();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         let loaded = tracing::subscriber::with_default(subscriber, || {
             runtime.block_on(load_for_serve(dir)).is_some()
         });
-        let bytes = capture.0.lock().unwrap().clone();
-        (loaded, String::from_utf8(bytes).unwrap())
+        (loaded, capture.text())
     }
 
     #[test]
@@ -341,4 +354,89 @@ mod logging {
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(!log.contains("ERROR"), "{log}");
     }
+}
+
+/// A source that never ends and counts every byte it hands out.
+struct Endless(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl std::io::Read for Endless {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        buf.fill(b'x');
+        self.0.fetch_add(
+            u64::try_from(buf.len()).unwrap(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn read_capped_asks_for_at_most_one_byte_past_the_size() {
+    for size in [0u64, 1, 10, 4096, 100_000] {
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let got = read_capped(Endless(served.clone()), size).unwrap();
+        assert_eq!(
+            u64::try_from(got.len()).unwrap(),
+            size + 1,
+            "one past the size, so the caller can refuse it"
+        );
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            size + 1,
+            "size {size}: nothing was requested past size + 1"
+        );
+    }
+    // A shorter source is returned whole.
+    assert_eq!(read_capped(&b"abc"[..], 10).unwrap(), b"abc");
+}
+
+#[test]
+fn a_fifo_entry_is_refused_without_hanging() {
+    let dir = bundle();
+    let name = js_name();
+    fs::remove_file(dir.path().join(&name)).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(dir.path().join(&name))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = dir.path().to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tx.send(load(&path).map(|_| "").unwrap_err().code()).ok();
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the loader hung on a FIFO");
+    assert_eq!(got, "file_unreadable");
+}
+
+#[tokio::test]
+async fn a_stop_signal_wins_over_a_load_that_never_finishes() {
+    let stop = CancelToken::new();
+    let canceller = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        canceller.cancel();
+    });
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        load_unless_stopped(&stop, std::future::pending()),
+    )
+    .await
+    .expect("a stalled load delayed the stop signal");
+    assert!(got.is_none());
+}
+
+#[tokio::test]
+async fn a_load_that_finishes_before_any_stop_is_returned() {
+    let dir = bundle();
+    let stop = CancelToken::new();
+    let got = load_unless_stopped(&stop, load_for_serve(Some(dir.path()))).await;
+    assert!(
+        got.is_some(),
+        "the bundle must be served when nothing stops it"
+    );
 }

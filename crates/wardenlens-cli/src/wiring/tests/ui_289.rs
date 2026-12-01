@@ -1,38 +1,19 @@
 //! The UI bundle through the real accept loop (#289): `GET /` serves the synthetic bundle, and a
 //! refused or missing bundle never stops the API or the recording.
 
-use std::os::unix::fs::symlink;
-use std::sync::{Arc, Mutex};
-
-use super::ui::tests::{INDEX, JS, bundle, js_name};
+use super::ui::tests::{Capture, INDEX, JS, bundle, js_name};
 use super::*;
+use std::os::unix::fs::symlink;
 
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Capture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Ok(mut v) = self.0.lock() {
-            v.extend_from_slice(buf);
-        }
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl tracing_subscriber::fmt::MakeWriter<'_> for Capture {
-    type Writer = Self;
-    fn make_writer(&self) -> Self {
-        self.clone()
-    }
-}
+/// Tests that read the log hold this: tracing caches per call site whether anyone listens, and
+/// two tests that log the same call site concurrently, one with a scoped subscriber and one
+/// without, can see each other's cache.
+static LOGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The log lines about the UI bundle only (the other tasks log too).
 fn ui_lines(c: &Capture) -> Vec<String> {
-    let text = String::from_utf8(c.0.lock().unwrap().clone()).unwrap();
-    text.lines()
+    c.text()
+        .lines()
         .filter(|l| l.contains("UI bundle") || l.contains("assets_dir"))
         .map(str::to_owned)
         .collect()
@@ -64,13 +45,9 @@ async fn started(site: &Site) -> Running_ {
 
 #[tokio::test(flavor = "current_thread")]
 async fn get_root_returns_the_bundle_index_through_the_accept_loop() {
+    let _serial = LOGS.lock().await;
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let _guard = tracing::subscriber::set_default(capture.subscriber());
     let ui = bundle();
     let site = Site::with_ui(Some(ui.path()));
     let svc = started(&site).await;
@@ -108,13 +85,9 @@ async fn get_root_returns_the_bundle_index_through_the_accept_loop() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_symlinked_entry_is_refused_logged_without_the_path_and_the_api_answers() {
+    let _serial = LOGS.lock().await;
     let capture = Capture::default();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let _guard = tracing::subscriber::set_default(capture.subscriber());
     let ui = bundle();
     let elsewhere = tempfile::tempdir().unwrap();
     fs::write(elsewhere.path().join("planted"), JS).unwrap();
@@ -139,7 +112,7 @@ async fn a_symlinked_entry_is_refused_logged_without_the_path_and_the_api_answer
         lines[0].contains("ERROR") && lines[0].contains("file_unreadable"),
         "{lines:?}"
     );
-    let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let text = capture.text();
     for hidden in [
         elsewhere.path().to_str().unwrap(),
         ui.path().to_str().unwrap(),
@@ -154,6 +127,7 @@ async fn a_symlinked_entry_is_refused_logged_without_the_path_and_the_api_answer
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_dotdot_manifest_entry_is_refused_and_the_api_answers() {
+    let _serial = LOGS.lock().await;
     let ui = bundle();
     let mut m: serde_json::Value =
         serde_json::from_slice(&fs::read(ui.path().join("manifest.json")).unwrap()).unwrap();
@@ -173,6 +147,7 @@ async fn a_dotdot_manifest_entry_is_refused_and_the_api_answers() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_missing_assets_dir_starts_the_service_and_health_answers() {
+    let _serial = LOGS.lock().await;
     let parent = tempfile::tempdir().unwrap();
     let site = Site::with_ui(Some(&parent.path().join("absent")));
     let svc = started(&site).await;
@@ -186,6 +161,7 @@ async fn a_missing_assets_dir_starts_the_service_and_health_answers() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn recording_continues_when_the_bundle_is_refused() {
+    let _serial = LOGS.lock().await;
     let (tx, rx) = mpsc::unbounded_channel();
     let parent = tempfile::tempdir().unwrap();
     let site = Site::with_ui(Some(&parent.path().join("absent")));
@@ -208,4 +184,28 @@ async fn recording_continues_when_the_bundle_is_refused() {
     .await;
     let (_, result) = svc.shutdown().await;
     result.unwrap();
+}
+
+/// A load that never finishes must not delay the stop signal (injected stall, no real mount).
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_bundle_load_does_not_delay_shutdown() {
+    let _serial = LOGS.lock().await;
+    let site = Site::new();
+    let svc = site
+        .start(
+            vec![CameraInput {
+                camera: camera("cam-ok", "192.0.2.10"),
+                source: Fake::Fails,
+            }],
+            Tuning {
+                stall_ui_load: true,
+                ..quick()
+            },
+        )
+        .await;
+    // Let the service reach the stalled load: the recorders start first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (took, result) = svc.shutdown().await;
+    assert_eq!(result.unwrap(), Stopped::Clean);
+    assert!(took < Duration::from_secs(10), "stopped in {took:?}");
 }
