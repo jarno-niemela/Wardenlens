@@ -353,11 +353,14 @@ fn topics_are_matched_by_namespace_not_by_prefix() {
                 false,
             ),
             (
-                "more declarations than kept: nothing resolves through them",
+                // Ruled change (round 3): this row asserted that an element with more than 16
+                // declarations resolves nothing, which dropped every real Tapo event (27
+                // declarations on the Envelope). Any number up to the document limit resolves.
+                "17 declarations on the topic element, tns1 the last: it resolves",
                 format!("tns1:{M}"),
                 many,
                 String::new(),
-                false,
+                true,
             ),
         ];
         for (name, topic, on_topic, on_note, mapped) in rows {

@@ -173,15 +173,17 @@ fn renews_exactly_when_the_interval_has_passed_and_not_before() {
         let mut r = rig().await;
         let pulls: Vec<Reply> = (0..4).map(|_| pull(&[motion("true")])).collect();
         r.queue(vec![create_good()], pulls, vec![renewed(), renewed()]);
-        r.item().await; // Connected at MONO0: renewal due at MONO0 + 30 s
-        r.set(WALL0, MONO0 + 29_999);
+        // Connected at MONO0: the renewal is due at MONO0 + 30 s, and goes out as soon as less
+        // than the 1 s a pull needs is left (MIN_PULL): not at 29_000, at 29_001.
         r.item().await;
-        r.set(WALL0, MONO0 + 30_000);
+        r.set(WALL0, MONO0 + 29_000);
         r.item().await;
-        // The renewal at MONO0 + 30 s moved the due time to MONO0 + 60 s.
-        r.set(WALL0, MONO0 + 59_999);
+        r.set(WALL0, MONO0 + 29_001);
         r.item().await;
-        r.set(WALL0, MONO0 + 60_000);
+        // The renewal sent at MONO0 + 29_001 moved the due time to MONO0 + 59_001.
+        r.set(WALL0, MONO0 + 58_001);
+        r.item().await;
+        r.set(WALL0, MONO0 + 58_002);
         r.item().await;
         assert_eq!(
             r.actions(),

@@ -167,10 +167,27 @@ pub fn pull_messages_request(
     credential: Option<&Credential>,
     limit: u16,
 ) -> Result<PullPointRequest, OnvifError> {
+    pull_messages_request_timeout(credential, limit, MAX_PULL_TIMEOUT_SECS)
+}
+
+/// The longest `PullMessages` timeout this crate asks for, in seconds ([`PULL_TIMEOUT`]).
+pub const MAX_PULL_TIMEOUT_SECS: u64 = 5;
+
+/// [`pull_messages_request`] with a timeout of `timeout_secs` whole seconds, raised to 1 and cut
+/// at [`MAX_PULL_TIMEOUT_SECS`].
+///
+/// # Errors
+/// `UserNotXmlSafe`, `Random` or `Clock` from the security header.
+pub fn pull_messages_request_timeout(
+    credential: Option<&Credential>,
+    limit: u16,
+    timeout_secs: u64,
+) -> Result<PullPointRequest, OnvifError> {
     let max = u16::try_from(MAX_NOTIFICATIONS).unwrap_or(u16::MAX);
     let limit = limit.clamp(1, max);
+    let timeout = timeout_secs.clamp(1, MAX_PULL_TIMEOUT_SECS);
     let body = format!(
-        "<tev:PullMessages xmlns:tev=\"{NS_EVENTS}\"><tev:Timeout>{PULL_TIMEOUT}</tev:Timeout>\
+        "<tev:PullMessages xmlns:tev=\"{NS_EVENTS}\"><tev:Timeout>PT{timeout}S</tev:Timeout>\
          <tev:MessageLimit>{limit}</tev:MessageLimit></tev:PullMessages>"
     );
     request(credential, ACTION_PULL, &body)

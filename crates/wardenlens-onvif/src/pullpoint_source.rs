@@ -14,6 +14,12 @@
 //!    of every renew reply, both on the camera's clock, see `pullpoint_lifetime`), never over
 //!    [`RENEW_AFTER`] (30 s) and never under [`MIN_RENEW_AFTER`] (1 s). A missing, unparseable,
 //!    non-positive or absurd (over 24 h) grant means [`RENEW_AFTER`], half of the 60 s asked for.
+//!    A renew reply without `CurrentTime` (optional) is read against the camera clock learned
+//!    from the last reply that had one, and a reply that gives no usable grant keeps the last
+//!    grant, so a short grant is never stretched to the 30 s fallback. A pull is asked for only as
+//!    many whole seconds (at most 5, at least 1) as end before the renewal is due, with the HTTP
+//!    deadline cut to that plus 2 s; when less than [`MIN_PULL`] (1 s) is left the renewal goes
+//!    first, so it is never late by a whole long poll.
 //!    A renewal sends no `Lost`: the subscription never stopped.
 //! 4. After **any failure** (an unreachable camera, a closed connection, an empty or malformed
 //!    reply, a renew fault, a refused address) yield `Lost` once, if `Connected` had been yielded,
@@ -23,7 +29,7 @@
 //! An empty `PullMessagesResponse` (no notification inside it) is the normal answer to a pull
 //! that timed out and is not a failure; an empty HTTP body (a Tapo does that for `PT10S`) is.
 //! A camera that answers a pull with nothing at once would make the loop a busy loop, so
-//! [`EARLY_EMPTY_LIMIT`] (5) empty replies in a row that each came back in under
+//! [`EARLY_EMPTY_LIMIT`] (5) replies in a row that produced no signal (empty, or only unknown or invalid notifications) and that each came back in under
 //! [`EARLY_EMPTY_MS`] (1 s) of monotonic time are followed by one pause of [`EMPTY_PAUSE`] (1 s),
 //! and the count starts again. A camera that long-polls as asked, or sends notifications, never
 //! pauses: there is no sleep between its pulls (ADR 0007 section 7, R7). The pause adds at most 1 s
@@ -88,13 +94,15 @@ use crate::OnvifClient;
 use crate::OnvifError;
 use crate::pullpoint::{
     ACTION_PULL, ACTION_RENEW, MAX_NOTIFICATIONS, PullMessages, parse_pull_messages_response,
-    parse_renew_response, pull_messages_request, renew_request,
+    parse_renew_response, pull_messages_request_timeout, renew_request,
 };
-use crate::pullpoint_exchange::{Live, classify, create, exchange, renew_interval};
-pub use crate::pullpoint_exchange::{MIN_RENEW_AFTER, RENEW_AFTER};
-use crate::pullpoint_lifetime::granted_lifetime;
+use crate::pullpoint_exchange::{Live, classify, create, exchange};
+pub use crate::pullpoint_exchange::{MIN_PULL, MIN_RENEW_AFTER, RENEW_AFTER};
+use crate::pullpoint_lifetime::camera_times;
 use crate::pullpoint_topics::{Mapped, map};
 
+/// The `PullMessages` timeout in seconds when no renewal is near (`PT5S`, ADR 0002).
+const FULL_PULL_SECS: u64 = 5;
 /// An empty reply that came back in under this many milliseconds of monotonic time is "early".
 pub const EARLY_EMPTY_MS: u64 = 1_000;
 /// Early empty replies in a row after which the loop pauses once.
@@ -283,23 +291,24 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
         let Some(live) = self.live.as_ref() else {
             return;
         };
-        let (port, target, renew_due) = (live.port, live.target.clone(), live.renew_due);
+        let (port, target) = (live.port, live.target.clone());
         let started = self.mono.now();
         let credential = self.client.credential();
-        if started >= renew_due {
+        if live.renew_first(started) {
             let renewed = exchange(
                 &self.client,
                 port,
                 &target,
                 ACTION_RENEW,
+                None,
                 || renew_request(credential),
-                |r| parse_renew_response(r).map(|()| granted_lifetime(r, "RenewResponse")),
+                |r| parse_renew_response(r).map(|()| camera_times(r, "RenewResponse")),
             )
             .await;
             match renewed {
-                Ok(granted) => {
+                Ok(times) => {
                     if let Some(l) = self.live.as_mut() {
-                        l.renew_due = started.saturating_add(renew_interval(granted));
+                        l.take_reply(started, times);
                     }
                 }
                 Err(e) => self.fail(&e),
@@ -307,20 +316,27 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
             return;
         }
         let limit = u16::try_from(MAX_NOTIFICATIONS).unwrap_or(u16::MAX);
+        // The camera holds a pull for its timeout. Asking for less than the full 5 s when the
+        // renewal is near keeps the renewal from being late by a whole poll (never under 1 s).
+        let secs = live.pull_secs(started, FULL_PULL_SECS);
+        let deadline = (secs < FULL_PULL_SECS).then(|| Duration::from_secs(secs.saturating_add(2)));
         let pulled = exchange(
             &self.client,
             port,
             &target,
             ACTION_PULL,
-            || pull_messages_request(credential, limit),
+            deadline,
+            || pull_messages_request_timeout(credential, limit, secs),
             parse_pull_messages_response,
         )
         .await;
         match pulled {
             Ok(messages) => {
                 self.auth_refusals = 0;
+                let queued = self.pending.len();
                 self.accept(&messages);
-                if self.note_empty(&messages, started) {
+                let produced = self.pending.len() > queued;
+                if self.note_empty(produced, started) {
                     tokio::time::sleep(Duration::from_millis(EMPTY_PAUSE.as_millis())).await;
                 }
             }
@@ -328,17 +344,16 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
         }
     }
 
-    /// Counts an empty reply that came back early; true when the pause is due (the count restarts).
-    fn note_empty(&mut self, messages: &PullMessages, started: MonoMs) -> bool {
-        let empty =
-            messages.notifications.is_empty() && messages.invalid == 0 && messages.truncated == 0;
+    /// Counts a reply that came back early and produced no signal (empty, or only unknown,
+    /// invalid or surplus notifications); true when the pause is due (the count restarts).
+    fn note_empty(&mut self, produced: bool, started: MonoMs) -> bool {
         let early = self
             .mono
             .now()
             .saturating_duration_since(started)
             .as_millis()
             < EARLY_EMPTY_MS;
-        if !(empty && early) {
+        if produced || !early {
             self.early_empties = 0;
             return false;
         }

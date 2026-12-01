@@ -3,7 +3,7 @@
 //! One pass over quick-xml events, no recursion: the element stack is a counter and the tree is a
 //! flat `Vec` of at most [`MAX_ELEMENTS`] entries nested at most [`MAX_DEPTH`] deep. DOCTYPE is
 //! refused, so no entity is ever defined; the five predefined entities and character references
-//! are resolved here, nothing else, so nothing can expand. Namespace prefixes are stripped and
+//! are resolved here, nothing else, so nothing can expand. Element names are kept without their prefix; the `xmlns` declarations are kept (at most 256 per reply) so a topic prefix can be resolved to its URI, and
 //! namespace URIs are not checked: the camera is only trusted to the extent that every value
 //! read from the tree is validated afterwards (SEC-2).
 //!
@@ -33,9 +33,11 @@ pub(crate) struct EventAttrs {
     pub too_long: bool,
 }
 
-/// Most namespace declarations kept per element. An element with more is flagged and no prefix
-/// resolves through it (SEC-2: bounded, and never guessed).
-const MAX_NS_PER_ELEM: usize = 16;
+/// Most namespace declarations a whole reply may have. A real gSOAP envelope declares 27 (the
+/// Tapo captures in `spikes/`); 256 is far above any camera and, with [`MAX_NS_URI_BYTES`], the
+/// body and element limits, bounds the memory they take (SEC-2). A reply over it is refused
+/// (`OnvifError::TooManyNamespaces`), never silently read with some prefixes unresolved.
+pub(crate) const MAX_NS_DECLARATIONS: usize = 256;
 /// Longest namespace URI kept, in bytes. A longer one is stored as empty: it still shadows an
 /// outer binding of the same prefix and equals no URI this crate looks for.
 const MAX_NS_URI_BYTES: usize = 256;
@@ -45,8 +47,6 @@ pub(crate) struct Elem {
     /// The `xmlns` and `xmlns:prefix` declarations on this element as `(prefix, uri)`; the
     /// default namespace has the prefix `""`.
     pub ns: Vec<(String, String)>,
-    /// More than [`MAX_NS_PER_ELEM`] declarations: the rest were not stored.
-    pub ns_overflow: bool,
     /// Local name (prefix removed).
     pub name: String,
     pub parent: Option<usize>,
@@ -107,16 +107,13 @@ impl Doc {
 
     /// The namespace URI the in-scope declarations bind `prefix` to at `idx` (`""` is the default
     /// namespace), looking at `idx` and then its ancestors. `None` when the prefix is not
-    /// declared, or an element on the way had more declarations than were kept.
+    /// declared.
     pub(crate) fn resolve_prefix(&self, idx: usize, prefix: &str) -> Option<&str> {
         let mut at = Some(idx);
         while let Some(i) = at {
             let e = self.elem(i)?;
             if let Some((_, uri)) = e.ns.iter().find(|(p, _)| p == prefix) {
                 return Some(uri.as_str());
-            }
-            if e.ns_overflow {
-                return None;
             }
             at = e.parent;
         }
@@ -187,6 +184,8 @@ struct Builder {
     /// Indices of the open elements, innermost last.
     open: Vec<usize>,
     root_done: bool,
+    /// Namespace declarations seen so far in the whole reply.
+    ns_total: usize,
 }
 
 impl Builder {
@@ -204,7 +203,6 @@ impl Builder {
         let mut token_too_long = false;
         let mut event_attrs = EventAttrs::default();
         let mut ns: Vec<(String, String)> = Vec::new();
-        let mut ns_overflow = false;
         for attr in e.attributes() {
             let attr = attr.map_err(|_| ())?;
             // `<` is never legal in an attribute value, whichever attribute it is.
@@ -219,16 +217,16 @@ impl Builder {
                 key.strip_prefix("xmlns:")
             };
             if let Some(prefix) = declared {
-                if ns.len() >= MAX_NS_PER_ELEM {
-                    ns_overflow = true;
-                } else {
-                    let uri = if v.len() > MAX_NS_URI_BYTES {
-                        String::new()
-                    } else {
-                        v.as_ref().to_owned()
-                    };
-                    ns.push((prefix.to_owned(), uri));
+                self.ns_total = self.ns_total.saturating_add(1);
+                if self.ns_total > MAX_NS_DECLARATIONS {
+                    return Ok(Err(OnvifError::TooManyNamespaces));
                 }
+                let uri = if v.len() > MAX_NS_URI_BYTES {
+                    String::new()
+                } else {
+                    v.as_ref().to_owned()
+                };
+                ns.push((prefix.to_owned(), uri));
             }
             if attr.key.as_ref() == "token" {
                 if v.len() > MAX_ATTR_BYTES {
@@ -255,7 +253,6 @@ impl Builder {
         let name = e.local_name();
         self.elems.push(Elem {
             ns,
-            ns_overflow,
             name: name.as_ref().to_owned(),
             parent: self.open.last().copied(),
             token,
@@ -307,6 +304,7 @@ fn read(text: &str) -> Result<Doc, OnvifError> {
         elems: Vec::new(),
         open: Vec::new(),
         root_done: false,
+        ns_total: 0,
     };
     let mut at_start = true;
     loop {

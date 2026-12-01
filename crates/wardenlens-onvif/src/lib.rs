@@ -79,7 +79,7 @@ pub use model::{
 };
 pub use parse::{parse_device_information, parse_profiles, parse_stream_uri};
 pub use pullpoint_source::{
-    AUTH_REFUSALS_LIMIT, EARLY_EMPTY_LIMIT, EARLY_EMPTY_MS, EMPTY_PAUSE, MIN_RENEW_AFTER,
+    AUTH_REFUSALS_LIMIT, EARLY_EMPTY_LIMIT, EARLY_EMPTY_MS, EMPTY_PAUSE, MIN_PULL, MIN_RENEW_AFTER,
     PullPointCounters, PullPointSource, RENEW_AFTER,
 };
 pub use stream_uri::{MAX_STREAM_URI_LEN, StreamEndpoint, reduce_stream_uri};
