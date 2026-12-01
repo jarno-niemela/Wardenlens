@@ -789,6 +789,16 @@
             },
             "description": "No valid session"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`origin_not_allowed` or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)"
+          },
           "503": {
             "content": {
               "application/json": {
@@ -888,7 +898,7 @@
                 }
               }
             },
-            "description": "A value is out of range (`invalid_preferences`)"
+            "description": "A value is out of range, not an integer that fits `i64`, or JSON `null` (`invalid_preferences`)"
           },
           "503": {
             "content": {
@@ -1225,6 +1235,16 @@
               }
             },
             "description": "No valid session; an ended session also clears the cookie"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`origin_not_allowed` (an `Origin` that is not allowed) or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)"
           },
           "503": {
             "content": {

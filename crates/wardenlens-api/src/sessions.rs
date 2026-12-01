@@ -12,6 +12,7 @@
 //! client reset, the timed lock and 0.5 s busy timeout in the wiring crate, and the stale-snapshot
 //! `503`.
 
+mod job;
 mod login;
 mod prefs;
 mod session;
@@ -53,6 +54,13 @@ const MAX_HASH_WAITERS: usize = 4;
 /// Longest wait for hash units.
 const HASH_WAIT: Duration = Duration::from_secs(2);
 /// Deadline of one store step (2 s lock wait plus 0.5 s busy timeout, ADR 0009 section 5.2).
+///
+/// **What this does not bound.** It is an async `timeout` around the port's future. The current
+/// adapter, `TokenIndex`, runs its work synchronously inside that future (it is `ready(..)`
+/// of a blocking call), so the timeout can only fire between awaits and does **not** bound a
+/// stalled index call: that bound is the timed lock and the 0.5 s busy timeout of the wiring
+/// crate, tracked by #446. Until then a wedged index holds the job (and its reservation, slot and
+/// the request's 10 s answer is the only thing that ends for the client).
 const STORE_STEP: Duration = Duration::from_millis(2_500);
 /// How long the request future waits for the job after the spawn (restated in the PR notes).
 pub(crate) const JOB_DEADLINE: Duration = Duration::from_secs(10);
@@ -102,15 +110,24 @@ pub(crate) struct SessionService<U, S> {
     cookie: &'static str,
     failures_seen: AtomicU64,
     refusals_seen: AtomicU64,
+    flush_failures_seen: AtomicU64,
 }
 
-/// Why the service could not be made.
+/// Why the service could not be made. Each variant names the observed cause (ERR-6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionSetupError;
+pub enum SessionSetupError {
+    /// The OS random source failed.
+    Random,
+    /// The Argon2 hasher could not make the start-up dummy hash.
+    Hasher,
+}
 
 impl std::fmt::Display for SessionSetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the random source or the password hasher failed at start-up")
+        f.write_str(match self {
+            Self::Random => "the random source failed at start-up",
+            Self::Hasher => "the password hasher failed at start-up",
+        })
     }
 }
 
@@ -125,7 +142,7 @@ impl<U, S> SessionService<U, S> {
         codec: Arc<PasswordCodec>,
     ) -> Result<Self, SessionSetupError> {
         let mut key = [0u8; 32];
-        getrandom::fill(&mut key).map_err(|_| SessionSetupError)?;
+        getrandom::fill(&mut key).map_err(|_| SessionSetupError::Random)?;
         let staging = matches!(cfg.environment, Environment::Staging);
         Ok(Self {
             cookie: cookie_name(cfg.secure_origin, staging),
@@ -140,6 +157,7 @@ impl<U, S> SessionService<U, S> {
             log_key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             failures_seen: AtomicU64::new(0),
             refusals_seen: AtomicU64::new(0),
+            flush_failures_seen: AtomicU64::new(0),
         })
     }
 
@@ -162,6 +180,11 @@ impl<U, S> SessionService<U, S> {
     /// True for the first of every [`LOG_EVERY`] failures.
     pub(crate) fn sample_failure(&self) -> bool {
         sampled(&self.failures_seen)
+    }
+
+    /// True for the first of every [`LOG_EVERY`] refusals.
+    pub(crate) fn sample_flush_failure(&self) -> bool {
+        sampled(&self.flush_failures_seen)
     }
 
     /// True for the first of every [`LOG_EVERY`] refusals.
@@ -249,6 +272,20 @@ pub(crate) fn bootstrap_response(body: Bootstrap, cookie: Option<String>) -> Res
         resp.headers_mut().append(SET_COOKIE, c);
     }
     resp
+}
+
+/// Whether the request has exactly one `Content-Type` header and it is `application/json`
+/// (parameters such as `charset` are allowed).
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
+    let mut it = headers.get_all(axum::http::header::CONTENT_TYPE).iter();
+    let (Some(v), None) = (it.next(), it.next()) else {
+        return false;
+    };
+    let Ok(text) = v.to_str() else {
+        return false;
+    };
+    let essence = text.split(';').next().unwrap_or_default().trim();
+    essence.eq_ignore_ascii_case("application/json")
 }
 
 /// An early refusal. Boxed so that a `Result` carrying one stays small.

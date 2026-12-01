@@ -9,33 +9,28 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use super::SessionUsers;
 use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::CONTENT_LENGTH;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use secrecy::SecretString;
 use serde::Deserialize;
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use utoipa::ToSchema;
-use wardenlens_core::auth_store::{ChangeOutcome, SessionStore};
-use wardenlens_core::session::{
-    InsertOutcome, LoginInsert, SessionDigest, SessionId, SessionRecord,
-};
-use wardenlens_core::throttle::{Commit, NameKey, Peer, Refused, Reservation, Scope};
+use wardenlens_core::auth_store::SessionStore;
+use wardenlens_core::throttle::{NameKey, Peer, Refused, Scope};
 use wardenlens_core::time::Timestamp;
 use wardenlens_core::user::{UserRecord, Username};
 
+use super::job::{self, Job, Outcome, Resolution};
 use super::{
-    BODY_DEADLINE, Bootstrap, HASH_WAIT, JOB_DEADLINE, MAX_HASH_WAITERS, MAX_LOGIN_BODY, Refusal,
-    STORE_STEP, SessionService, bootstrap_response, too_many, unavailable,
+    BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, Refusal, SessionService, bootstrap_response, is_json,
+    too_many, unavailable,
 };
 use crate::error::{ErrorBody, coded_response, error_response};
-use crate::password::Verdict;
-use crate::session_codec::{digest, new_session_id, read_session_cookie};
+use crate::session_codec::{digest, read_session_cookie};
 
 /// The login request body. `deny_unknown_fields`: no other key is ever interpreted, and a missing
 /// one is a `400`. It has no `Debug`; the password is wrapped the moment it is parsed.
@@ -52,47 +47,10 @@ pub(crate) struct LoginRequest {
     password: String,
 }
 
-/// Why a login ended without a session. Each is the same wire answer where the ADR says so.
-enum Outcome {
-    Granted(Box<Granted>),
-    /// A wrong or unknown credential, a disabled user, or a user changed since the verify.
-    Unauthorized,
-    /// A server-side failure or a full queue: never a counted failure.
-    Unavailable,
-}
-
-struct Granted {
-    id: SessionId,
-    user: UserRecord,
-    record: SessionRecord,
-}
-
-/// What the spawned task owns.
-struct Job {
-    reservation: Reservation,
-    user: Option<UserRecord>,
-    password: SecretString,
-    revoke: Option<SessionDigest>,
-    name_digest: String,
-    peer: IpAddr,
-}
-
 fn peer_ip(req: &Request) -> Option<IpAddr> {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip())
-}
-
-fn is_json(headers: &HeaderMap) -> bool {
-    let mut it = headers.get_all(CONTENT_TYPE).iter();
-    let (Some(v), None) = (it.next(), it.next()) else {
-        return false;
-    };
-    let Ok(text) = v.to_str() else {
-        return false;
-    };
-    let essence = text.split(';').next().unwrap_or_default().trim();
-    essence.eq_ignore_ascii_case("application/json")
 }
 
 /// The declared length: required, a decimal number, one header.
@@ -143,7 +101,7 @@ where
         Ok(())
     }
 
-    fn now(&self) -> Timestamp {
+    pub(super) fn now(&self) -> Timestamp {
         self.clock.now()
     }
 
@@ -188,167 +146,6 @@ where
             tracing::error!(cause = %e, "login could not read the users");
         })?;
         Ok(all.into_iter().find(|u| u.name.as_str() == name.as_str()))
-    }
-
-    /// Takes `units` hash units: at once, or waiting at most 2 s with at most 4 others waiting.
-    async fn acquire_units(&self, units: u32) -> Option<OwnedSemaphorePermit> {
-        if let Ok(p) = Arc::clone(&self.units).try_acquire_many_owned(units) {
-            return Some(p);
-        }
-        if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_HASH_WAITERS {
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
-            return None;
-        }
-        let waited =
-            tokio::time::timeout(HASH_WAIT, Arc::clone(&self.units).acquire_many_owned(units))
-                .await;
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
-        waited.ok()?.ok()
-    }
-
-    fn commit(&self, r: Reservation, how: Resolution) {
-        let now = self.now();
-        let mut t = self.throttle();
-        let commit = match how {
-            Resolution::Failure => t.commit_failure(r, now),
-            Resolution::Success => t.commit_success(r, now),
-            Resolution::Release => t.release(r, now),
-        };
-        if commit == Commit::Late {
-            tracing::warn!("a login reservation expired before its outcome");
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Resolution {
-    Failure,
-    Success,
-    Release,
-}
-
-/// The task that owns a login's outcome (ADR 0009 section 5.2, "cancellation").
-async fn run_login<U, S>(svc: Arc<SessionService<U, S>>, job: Job) -> Outcome
-where
-    U: SessionUsers + Send + Sync + 'static,
-    S: SessionStore + Send + Sync + 'static,
-{
-    let Job {
-        reservation,
-        user,
-        password,
-        revoke,
-        name_digest,
-        peer,
-    } = job;
-    // A disabled user is verified against the dummy like an unknown one.
-    let usable = user.as_ref().filter(|u| !u.disabled);
-    let stored = usable.map(|u| u.password_hash.clone());
-    let Some(permit) = svc
-        .acquire_units(svc.codec.units_for(stored.as_ref()))
-        .await
-    else {
-        svc.commit(reservation, Resolution::Release);
-        return Outcome::Unavailable;
-    };
-    let codec = Arc::clone(&svc.codec);
-    let old = stored.clone();
-    let verdict = tokio::task::spawn_blocking(move || {
-        let v = codec.verify(old.as_ref(), &password);
-        // The units go back after the last hash, before any store step.
-        drop(permit);
-        v
-    })
-    .await;
-    let Ok(verdict) = verdict else {
-        svc.commit(reservation, Resolution::Release);
-        return Outcome::Unavailable;
-    };
-    let (Verdict::Match { rehash }, Some(user), Some(old)) = (verdict, usable, stored) else {
-        svc.commit(reservation, Resolution::Failure);
-        if svc.sample_failure() {
-            tracing::warn!(%peer, %name_digest, "login failed (sampled)");
-        }
-        return Outcome::Unauthorized;
-    };
-    if let Some(new) = rehash {
-        rehash_best_effort(&svc, user, &old, &new).await;
-    }
-    insert_session(&svc, reservation, user.clone(), revoke, &name_digest, peer).await
-}
-
-/// The rehash never changes the answer: any failure is logged and ignored (section 5.2).
-async fn rehash_best_effort<U, S>(
-    svc: &SessionService<U, S>,
-    user: &UserRecord,
-    old: &wardenlens_core::user::PasswordHash,
-    new: &wardenlens_core::user::PasswordHash,
-) where
-    U: SessionUsers + Send + Sync + 'static,
-    S: SessionStore + Send + Sync + 'static,
-{
-    match tokio::time::timeout(STORE_STEP, svc.users.rehash_password(&user.name, old, new)).await {
-        Ok(Ok(ChangeOutcome::Changed)) => tracing::info!("password hash upgraded on login"),
-        Ok(Ok(ChangeOutcome::NotFound)) => tracing::info!("rehash skipped: the hash had changed"),
-        Ok(Err(e)) => tracing::warn!(cause = %e, "rehash on login failed; ignored"),
-        Err(_) => tracing::warn!("rehash on login timed out; ignored"),
-    }
-}
-
-async fn insert_session<U, S>(
-    svc: &SessionService<U, S>,
-    reservation: Reservation,
-    user: UserRecord,
-    revoke: Option<SessionDigest>,
-    name_digest: &str,
-    peer: IpAddr,
-) -> Outcome
-where
-    U: SessionUsers + Send + Sync + 'static,
-    S: SessionStore + Send + Sync + 'static,
-{
-    let now = svc.now();
-    let started = new_session_id()
-        .ok()
-        .zip(wardenlens_core::time::UnixMs::new(now.as_unix_millis()).ok());
-    let Some((id, at)) = started else {
-        svc.commit(reservation, Resolution::Release);
-        return Outcome::Unavailable;
-    };
-    let Ok(record) = SessionRecord::start(digest(&id), user.id, at, &svc.cfg.limits) else {
-        svc.commit(reservation, Resolution::Release);
-        return Outcome::Unavailable;
-    };
-    let login = LoginInsert {
-        session: record.clone(),
-        expected_password_changed_at: user.password_changed_at,
-        revoke,
-    };
-    let inserted = tokio::time::timeout(
-        STORE_STEP,
-        svc.sessions.insert_for_login(&login, at, &svc.cfg.limits),
-    )
-    .await;
-    match inserted {
-        Ok(Ok(InsertOutcome::Inserted)) => {
-            svc.commit(reservation, Resolution::Success);
-            tracing::info!(%peer, %name_digest, "login succeeded");
-            Outcome::Granted(Box::new(Granted { id, user, record }))
-        }
-        Ok(Ok(InsertOutcome::UserChanged)) => {
-            svc.commit(reservation, Resolution::Failure);
-            Outcome::Unauthorized
-        }
-        Ok(Err(e)) => {
-            tracing::error!(cause = %e, "login could not store the session");
-            svc.commit(reservation, Resolution::Release);
-            Outcome::Unavailable
-        }
-        Err(_) => {
-            tracing::error!("login session insert timed out");
-            svc.commit(reservation, Resolution::Release);
-            Outcome::Unavailable
-        }
     }
 }
 
@@ -419,9 +216,7 @@ where
     let lowered = username.to_ascii_lowercase();
     let name_key = NameKey::from_submitted(&lowered);
     let name_digest = svc.name_digest(name_key.as_str());
-    let Ok(user) = svc.find_user(&lowered).await else {
-        return unavailable();
-    };
+    // Reserve before the user scan, so a flood cannot make every attempt pay for the store first.
     let reserved = svc.throttle().try_reserve(svc.now(), &name_key, &peer);
     let reservation = match reserved {
         Ok(r) => r,
@@ -432,6 +227,11 @@ where
             return svc.refused(r, peer_addr, Some(&name_digest));
         }
     };
+    let Ok(user) = svc.find_user(&lowered).await else {
+        // The store failed, not the client: released, never a counted failure.
+        svc.commit(reservation, Resolution::Release);
+        return unavailable();
+    };
     let job = Job {
         reservation,
         user,
@@ -440,17 +240,7 @@ where
         name_digest,
         peer: peer_addr,
     };
-    let (tx, rx) = oneshot::channel();
-    let task_svc = Arc::clone(&svc);
-    tokio::spawn(async move {
-        let outcome = run_login(task_svc, job).await;
-        // The client may have gone; the outcome is already recorded.
-        let _ = tx.send(outcome);
-    });
-    match tokio::time::timeout(JOB_DEADLINE, rx).await {
-        Ok(Ok(outcome)) => respond(&svc, outcome),
-        _ => unavailable(),
-    }
+    respond(&svc, job::run(&svc, job).await)
 }
 
 fn respond<U, S>(svc: &SessionService<U, S>, outcome: Outcome) -> Response {

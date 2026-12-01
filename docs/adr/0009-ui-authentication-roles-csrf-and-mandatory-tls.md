@@ -350,6 +350,12 @@ taken before authentication.
   7,200 slot-seconds, so it needs **keys = 7,200 / (20 x (2 + 3h)) = 360 / (2 + 3h)** distinct IPv4 addresses or IPv6 /64s, each used
   at full tilt with no gaps: **h = 0.2 s gives 138.5 (about 135 to 140); h = 0.4 s gives 112.5; h = 0.6 s, the top of the accepted
   band, gives 94.7.**
+  **Measured in #292 (Rust `argon2` 0.5.3, `opt-level = 3`, this host, 10 runs):** h = **0.16 s** (154 to 192 ms over two runs;
+  median about 157 to 170 ms), inside the 100 to 600 ms band. Restated with it: a verified wrong password holds a slot at most
+  2 + 3h = **2.48 s**, a key supplies 20 x 2.48 = 49.6 s of slot time per window, and the sustained denial needs
+  360 / 2.48 = **about 145 distinct addresses** (h = 0.2 s above gave 138.5). The legacy verification at the largest bounds
+  (m = 131,072 KiB, t = 10, p = 4) measured **L = 0.95 s** for the verification alone (1.10 s with the rehash hash): the legacy
+  floor is 900 / 0.95 / 20 = 47 charged-saturation keys plus the 3 slot-holders, **about 50** (about 44 at L = 1.1 s).
   **The legacy floor, after a parameter raise only.** While stored hashes with the older, largest parameters remain (L = 1.4 s each,
   both units, so one legacy verification at a time) an attacker can keep the hash queue saturated with **charged** legacy
   verifications: a window holds 900 / L = 643 of them, which costs 643 / 20 = 32.2 keys (and 643 / 100 = 6.4, so 7 legacy usernames,
@@ -410,8 +416,10 @@ and the admission then charges exactly one peer failure. *At the spawn* the admi
 the per-key guard, the hash permit and the reservation) move into the job and are held only by it**; the permit is released after the
 job's last hash and before its store steps (2.4), the other three when the job ends, whatever the client or the request future
 does. *After the spawn* the request future owns **no guard**: it holds only the
-job's result channel and awaits it for at most **10 s from the spawn** (the job itself is bounded at 6.6 s, 5.1: **the backstop must exceed the job bound by at least 3 s** (6.6 + 3.4 = 10 s); #292 restates it from its
-measured h and L as job bound = L + h + 2 x 2.5 s, and the PR records it; it is a backstop for a starved blocking pool). When that deadline expires, or the client has gone, the future answers `503 unavailable`
+job's result channel and awaits it for at most **10 s from the grant of the hash units** (the wait for the units is the task's own,
+at most 2 s, and has its own uncharged `503`, so it is **outside** the backstop; the job proper is bounded at 6.6 s with the
+estimates above and at **L + h + 2 x 2.5 = 0.95 + 0.16 + 5 = 6.1 s** as measured in #292, so the backstop exceeds it by 3.9 s,
+more than the required 3 s; it is a backstop for a starved blocking pool). When that deadline expires, or the client has gone, the future answers `503 unavailable`
 (`Retry-After: 5`) or is dropped, **and the slot is not freed by it**: the job keeps the slot until it ends. A job that completes after the deadline leaves an orphan session if it inserted one (accepted, above). Tests
 (#292): a request future dropped after the spawn leaves the slot held until the job ends (a ninth login gets `503` meanwhile); a
 job stalled on a test latch past 10 s of virtual time gets the `503` answer while its slot is still held; **a reset during the hash wait raises the peer count by exactly 1 and leaves nothing pending**; the hash permit is free again while the job waits on a held index lock.
@@ -1417,3 +1425,12 @@ fn main() {
 | the legacy floor: 35 to 48, assuming h about 0.2 s (reviewer, adversary) | stated at every occurrence | 5.1, Consequences, risk 5, Owner actions |
 | the verdict wording, the flush lag, the comma, the header (reviewer, security) | "the authentication verdict never touches the index"; the lag is 60 s plus one flush duration; "rounds 1 to 5" | 7, 5.2, header |
 | ADR 0007 "once #410 lands" (security, adversary) | W1's counter and the history row say so | ADR 0007 |
+
+### Amendment #292 (measured Argon2id cost; verifier round 2)
+
+| finding | resolution | section |
+|---|---|---|
+| h and L were estimates (the Rust crate was not measured) | measured with `argon2` 0.5.3: h = 0.16 s, legacy L = 0.95 s (1.10 s with the rehash hash); 5.1 restated: 2 + 3h = 2.48 s per verified wrong password, about 145 addresses for a sustained denial, legacy floor about 50 | 2.4, 5.1 |
+| the 10 s backstop counted the unit wait, so the real job bound was about 2 + L + h + 5 = 8.1 s, under the 3 s margin (reviewer) | the backstop starts when the units are granted; the unit wait keeps its own 2 s bound and `503`; job bound L + h + 5 = 6.1 s | 5.1, 5.2 |
+| a stored PHC string with no hash part, no salt or a salt under 8 bytes made the verification return at once, a timing oracle (adversary) | such a string is unusable (typed `BadSalt` / `BadHashLength`) and goes to the dummy; any other verification error also runs the dummy; the counter counts only a hash that ran | 2.4, 2.5 |
+| the async store-step timeout does not bound the synchronous `TokenIndex` adapter (reviewer) | stated on the constant: the real bound is the timed lock and busy timeout of the wiring crate (#446) | 5.2 |

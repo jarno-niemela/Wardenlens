@@ -26,6 +26,10 @@ pub(crate) const LANES: u32 = 1;
 const OUTPUT_LEN: usize = 32;
 /// Bytes of the random salt.
 const SALT_LEN: usize = 16;
+/// Shortest stored salt a verification accepts (Argon2's own minimum).
+const MIN_SALT_BYTES: usize = 8;
+/// Room to decode any stored salt a PHC string can hold.
+const SALT_BUF: usize = 64;
 
 /// Largest stored memory cost a verification accepts, KiB (128 MiB).
 pub(crate) const MAX_STORED_MEMORY_KIB: u32 = 131_072;
@@ -56,6 +60,11 @@ pub(crate) enum PasswordError {
     WrongVersion,
     /// The stored memory, passes or lanes are above the bounds of ADR 0009 section 2.4.
     OutOfBounds,
+    /// The stored salt is missing or shorter than [`MIN_SALT_BYTES`]: Argon2 would refuse it
+    /// before doing any work.
+    BadSalt,
+    /// The stored hash part is missing or not [`OUTPUT_LEN`] bytes.
+    BadHashLength,
 }
 
 impl fmt::Display for PasswordError {
@@ -68,6 +77,8 @@ impl fmt::Display for PasswordError {
             Self::WrongAlgorithm => "the stored hash is not argon2id",
             Self::WrongVersion => "the stored hash is not argon2 version 0x13",
             Self::OutOfBounds => "the stored hash parameters are above the accepted bounds",
+            Self::BadSalt => "the stored hash has no salt or a salt under 8 bytes",
+            Self::BadHashLength => "the stored hash part is missing or not 32 bytes",
         })
     }
 }
@@ -113,6 +124,7 @@ fn stored_cost_of(phc: &Phc<'_>) -> Result<Cost, PasswordError> {
     if phc.version != Some(0x13) {
         return Err(PasswordError::WrongVersion);
     }
+    check_shape(phc)?;
     let p = Params::try_from(phc).map_err(|_| PasswordError::Unparsable)?;
     let cost = Cost {
         memory_kib: p.m_cost(),
@@ -126,6 +138,24 @@ fn stored_cost_of(phc: &Phc<'_>) -> Result<Cost, PasswordError> {
         return Err(PasswordError::OutOfBounds);
     }
     Ok(cost)
+}
+
+/// A hash that Argon2 would refuse before doing any work (no salt, a short salt, no hash part)
+/// must not reach a verification: it would return at once and tell an attacker that this user's
+/// stored hash is the broken one (ADR 0009 section 2.5, equal-cost failures).
+fn check_shape(phc: &Phc<'_>) -> Result<(), PasswordError> {
+    let mut buf = [0u8; SALT_BUF];
+    let salt_ok = phc
+        .salt
+        .and_then(|s| s.decode_b64(&mut buf).ok().map(<[u8]>::len))
+        .is_some_and(|n| n >= MIN_SALT_BYTES);
+    if !salt_ok {
+        return Err(PasswordError::BadSalt);
+    }
+    if phc.hash.map(|h| h.len()) != Some(OUTPUT_LEN) {
+        return Err(PasswordError::BadHashLength);
+    }
+    Ok(())
 }
 
 /// What a verification decided.
@@ -179,11 +209,26 @@ impl PasswordCodec {
         })
     }
 
-    /// One Argon2id verification, counted by the same call that does the work, so a path that
-    /// skipped the hash would also skip the count (the seam of ADR 0009 section 2.5).
-    fn verify_counted(&self, stored: &str, password: &[u8]) -> bool {
-        self.verifications.fetch_add(1, Ordering::SeqCst);
-        verify_text(stored, password)
+    /// One Argon2id verification, counted **after** the hash actually ran: a verification that
+    /// Argon2 refused before doing any work is not counted, so a skipped hash cannot count (the
+    /// seam of ADR 0009 section 2.5).
+    fn verify_counted(&self, stored: &str, password: &[u8]) -> Check {
+        let check = verify_text(stored, password);
+        if check != Check::Unverifiable {
+            self.verifications.fetch_add(1, Ordering::SeqCst);
+        }
+        check
+    }
+
+    /// Verifies against a stored string whose cost has been bounded. Any error other than a plain
+    /// mismatch (the string could not be verified at all) also runs the dummy, so the answer
+    /// costs one full verification whatever is wrong with the stored hash.
+    pub(crate) fn verify_bounded(&self, stored: &str, password: &[u8]) -> Check {
+        let check = self.verify_counted(stored, password);
+        if check == Check::Unverifiable {
+            let _ = self.verify_counted(&self.dummy, password);
+        }
+        check
     }
 
     /// Verifications run so far (test seam).
@@ -234,7 +279,7 @@ impl PasswordCodec {
             let _ = self.verify_counted(&self.dummy, capped);
             return Verdict::NoMatch;
         };
-        if !self.verify_counted(hash.expose(), bytes) {
+        if self.verify_bounded(hash.expose(), bytes) != Check::Match {
             return Verdict::NoMatch;
         }
         let rehash = if cost == self.current {
@@ -273,14 +318,32 @@ fn hash_at(cost: Cost, password: &[u8]) -> Result<String, PasswordError> {
         .map_err(|_| PasswordError::Hash)
 }
 
-/// Verifies against a PHC string; the comparison inside the crate is constant time. Any failure,
-/// including an unparsable string, is `false`.
-fn verify_text(stored: &str, password: &[u8]) -> bool {
+/// What one attempt to verify found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// The password is the stored one.
+    Match,
+    /// Argon2 ran and the password is not the stored one.
+    Mismatch,
+    /// Argon2 refused the stored string before doing any work.
+    Unverifiable,
+}
+
+/// Verifies against a PHC string; the comparison inside the crate is constant time.
+fn verify_text(stored: &str, password: &[u8]) -> Check {
     let Ok(phc) = Phc::new(stored) else {
-        return false;
+        return Check::Unverifiable;
     };
+    // The crate answers "mismatch" at once for a missing hash part: that is not a verification.
+    if check_shape(&phc).is_err() {
+        return Check::Unverifiable;
+    }
     // The parameters come from the string itself, which the caller has bounded.
-    Argon2::default().verify_password(password, &phc).is_ok()
+    match Argon2::default().verify_password(password, &phc) {
+        Ok(()) => Check::Match,
+        Err(argon2::password_hash::Error::Password) => Check::Mismatch,
+        Err(_) => Check::Unverifiable,
+    }
 }
 
 #[cfg(test)]

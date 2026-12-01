@@ -73,6 +73,9 @@ fn a_right_password_matches_and_a_wrong_one_does_not() {
 }
 
 /// Every failure case costs exactly one verification (ADR 0009 section 2.5), counted by the seam.
+const SALT10: &str = "c2FsdHNhbHRzYWx0";
+const HASH32: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
 type Case<'a> = (&'a str, Option<&'a PasswordHash>, String);
 
 #[test]
@@ -80,11 +83,11 @@ fn every_failure_case_runs_exactly_one_verification() {
     let c = codec();
     let h = stored(&c, "correct horse battery");
     let huge_m = PasswordHash::new(
-        "$argon2id$v=19$m=999999,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g",
+        "$argon2id$v=19$m=999999,t=3,p=1$c2FsdHNhbHRzYWx0$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
     )
     .unwrap();
     let md5 = PasswordHash::new(
-        "$argon2i$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g",
+        "$argon2i$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
     )
     .unwrap();
     let garbage = PasswordHash::new("$not-a-hash$").unwrap();
@@ -138,7 +141,9 @@ fn a_password_of_exactly_the_cap_is_still_verified() {
 #[test]
 fn stored_bounds_table() {
     let ok = |m: u32, t: u32, p: u32| {
-        format!("$argon2id$v=19$m={m},t={t},p={p}$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g")
+        format!(
+            "$argon2id$v=19$m={m},t={t},p={p}$c2FsdHNhbHRzYWx0$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        )
     };
     let cost = |m, t, p| {
         Ok(Cost {
@@ -154,15 +159,15 @@ fn stored_bounds_table() {
         (ok(65_536, 11, 1), Err(PasswordError::OutOfBounds)),
         (ok(65_536, 3, 5), Err(PasswordError::OutOfBounds)),
         (
-            "$argon2i$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g".to_owned(),
+            "$argon2i$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
             Err(PasswordError::WrongAlgorithm),
         ),
         (
-            "$argon2d$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g".to_owned(),
+            "$argon2d$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
             Err(PasswordError::WrongAlgorithm),
         ),
         (
-            "$argon2id$v=16$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g".to_owned(),
+            "$argon2id$v=16$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
             Err(PasswordError::WrongVersion),
         ),
         (
@@ -170,6 +175,32 @@ fn stored_bounds_table() {
             Err(PasswordError::Unparsable),
         ),
         ("plain".to_owned(), Err(PasswordError::Unparsable)),
+        // No salt, no hash part, a 6-byte and a 7-byte salt (refused), an 8-byte salt (the least
+        // accepted), a 16-byte hash part.
+        (
+            "$argon2id$v=19$m=65536,t=3,p=1".to_owned(),
+            Err(PasswordError::BadSalt),
+        ),
+        (
+            format!("$argon2id$v=19$m=65536,t=3,p=1${SALT10}"),
+            Err(PasswordError::BadHashLength),
+        ),
+        (
+            format!("$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNh${HASH32}"),
+            Err(PasswordError::BadSalt),
+        ),
+        (
+            format!("$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbA${HASH32}"),
+            Err(PasswordError::BadSalt),
+        ),
+        (
+            format!("$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ${HASH32}"),
+            cost(65_536, 3, 1),
+        ),
+        (
+            format!("$argon2id$v=19$m=65536,t=3,p=1${SALT10}$AAECAwQFBgcICQoLDA0ODw"),
+            Err(PasswordError::BadHashLength),
+        ),
     ] {
         assert_eq!(stored_cost(&text), want, "{text}");
     }
@@ -180,7 +211,7 @@ fn units_follow_the_stored_memory() {
     let c = codec();
     let h = |m: u32| {
         PasswordHash::new(&format!(
-            "$argon2id$v=19$m={m},t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g"
+            "$argon2id$v=19$m={m},t=3,p=1$c2FsdHNhbHRzYWx0$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
         ))
         .unwrap()
     };
@@ -262,5 +293,54 @@ fn measure_argon2id_median() {
     {
         eprintln!("verify ms (sorted): {times:?}");
         eprintln!("legacy (m=131072,t=10,p=4) verify incl. rehash ms (sorted): {legacy_times:?}");
+    }
+}
+
+/// ADR 0009 section 2.5: a stored string Argon2 refuses before any work (here a 4-byte salt
+/// that `stored_cost` is not asked about) still costs one full verification: the dummy runs.
+#[test]
+fn an_unverifiable_string_runs_the_dummy_and_counts_exactly_one() {
+    let c = codec();
+    for (label, stored) in [
+        (
+            "short salt",
+            format!("$argon2id$v=19$m=64,t=1,p=1$c2FsdA${HASH32}"),
+        ),
+        (
+            "no hash part",
+            format!("$argon2id$v=19$m=64,t=1,p=1${SALT10}"),
+        ),
+        ("no salt", "$argon2id$v=19$m=64,t=1,p=1".to_owned()),
+        ("garbage", "not a phc string".to_owned()),
+    ] {
+        let before = c.verifications();
+        assert_eq!(
+            c.verify_bounded(&stored, b"x"),
+            Check::Unverifiable,
+            "{label}"
+        );
+        assert_eq!(c.verifications(), before + 1, "{label}: exactly the dummy");
+    }
+    // A plain mismatch is one verification and no dummy on top.
+    let h = stored(&c, "correct horse battery");
+    let before = c.verifications();
+    assert_eq!(c.verify_bounded(h.expose(), b"wrong"), Check::Mismatch);
+    assert_eq!(c.verifications(), before + 1);
+}
+
+/// The unusable strings of the table reach `verify` and cost one verification each, through the
+/// whole path (the bounds refuse them, so the dummy runs).
+#[test]
+fn unverifiable_stored_hashes_cost_one_verification_through_verify() {
+    let c = codec();
+    for stored in [
+        format!("$argon2id$v=19$m=64,t=1,p=1$c2FsdA${HASH32}"),
+        format!("$argon2id$v=19$m=64,t=1,p=1${SALT10}"),
+        "$argon2id$v=19$m=64,t=1,p=1".to_owned(),
+    ] {
+        let h = PasswordHash::new(&stored).unwrap();
+        let before = c.verifications();
+        assert!(matches!(c.verify(Some(&h), &secret("x")), Verdict::NoMatch));
+        assert_eq!(c.verifications(), before + 1, "{stored}");
     }
 }

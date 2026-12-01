@@ -42,12 +42,19 @@ const PW: &str = "synthetic-pass-12";
 const LAN: &str = "192.0.2.10:50000";
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a test fake with one failure switch per store call"
+)]
 struct Db {
     users: Vec<UserRecord>,
     sessions: Vec<SessionRecord>,
     rehashes: u32,
     fail_insert: bool,
     fail_list: bool,
+    lists: u32,
+    fail_rehash: bool,
+    fail_flush: bool,
     user_changed: bool,
 }
 
@@ -56,6 +63,8 @@ struct Fake {
     db: Arc<Mutex<Db>>,
     /// When set, `insert_for_login` waits for it (a stalled store).
     latch: Option<Arc<Notify>>,
+    /// When set, `rehash_password` waits for it (a stalled store).
+    rehash_latch: Option<Arc<Notify>>,
 }
 
 impl Fake {
@@ -88,6 +97,7 @@ impl Fake {
 impl UserStore for Fake {
     async fn list(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
         self.with(|d| {
+            d.lists = d.lists.saturating_add(1);
             if d.fail_list {
                 Err(AuthStoreError::Unavailable)
             } else {
@@ -138,6 +148,12 @@ impl UserAdmin for Fake {
         old: &PasswordHash,
         new: &PasswordHash,
     ) -> Result<ChangeOutcome, AuthStoreError> {
+        if let Some(latch) = &self.rehash_latch {
+            latch.notified().await;
+        }
+        if self.with(|d| d.fail_rehash) {
+            return Err(AuthStoreError::Busy);
+        }
         Ok(self.with(|d| {
             let hit = d.users.iter_mut().find(|u| {
                 u.name.as_str() == name.as_str() && u.password_hash.expose() == old.expose()
@@ -210,6 +226,9 @@ impl SessionStore for Fake {
         &self,
         seen: &[(SessionDigest, UnixMs)],
     ) -> Result<(), AuthStoreError> {
+        if self.with(|db| db.fail_flush) {
+            return Err(AuthStoreError::Busy);
+        }
         self.with(|db| {
             for (d, at) in seen {
                 if let Some(s) = db.sessions.iter_mut().find(|s| s.digest.ct_eq(d)) {
@@ -961,13 +980,33 @@ async fn a_user_changed_between_verify_and_insert_is_a_401_a_failure_and_no_sess
 }
 
 #[tokio::test]
-async fn a_user_store_failure_is_a_503_before_any_reservation() {
+async fn a_user_store_failure_is_a_503_with_the_reservation_released_and_nothing_counted() {
     let h = harness();
     h.fake.with(|d| d.fail_list = true);
     let resp = send(&h, login_req("alice", PW)).await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(h.svc.throttle().reservations_in_flight(), 0);
+    assert_eq!(resp.headers()[RETRY_AFTER], "5");
+    assert_eq!(h.svc.throttle().reservations_in_flight(), 0, "released");
+    assert_eq!(h.fake.with(|d| d.lists), 1, "the scan was attempted");
     assert_eq!(h.codec.verifications(), 0);
+    h.fake.with(|d| d.fail_list = false);
+    for i in 0..5 {
+        let r = send(&h, login_req("alice", "wrong-password-1")).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{i}: not counted");
+    }
+}
+
+/// The throttle is consulted before the user scan: a refused attempt costs no store read.
+#[tokio::test]
+async fn a_throttled_attempt_does_not_scan_the_users() {
+    let h = harness();
+    for _ in 0..5 {
+        send(&h, login_req("alice", "wrong-password-1")).await;
+    }
+    let before = h.fake.with(|d| d.lists);
+    let resp = send(&h, login_req("alice", "wrong-password-1")).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(h.fake.with(|d| d.lists), before, "no list() for a 429");
 }
 
 fn latched() -> (Harness, Arc<Notify>) {
@@ -1183,17 +1222,61 @@ async fn a_login_after_a_parameter_raise_rehashes_and_still_gets_its_session() {
 }
 
 #[tokio::test]
-async fn a_failed_rehash_does_not_change_the_answer() {
+async fn a_rehash_that_fails_at_the_store_is_logged_and_the_login_still_succeeds() {
     let h = harness();
     let old_hash = old_cost_hash();
-    h.fake.with(|d| d.users[0].password_hash = old_hash.clone());
-    // The stored hash changes under the job (a second device rehashed first): the rehash's
-    // WHERE matches nothing, and the login still succeeds.
-    let other = old_cost_hash();
-    h.fake.with(|d| d.users[0].password_hash = other);
-    let l = log_in(&h, "alice").await;
-    assert_eq!(l.cookie_value.len(), 43);
+    h.fake.with(|d| {
+        d.users[0].password_hash = old_hash.clone();
+        d.fail_rehash = true;
+    });
+    let resp = send(&h, login_req("alice", PW)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(h.fake.sessions(), 1);
+    assert_eq!(h.fake.with(|d| d.rehashes), 0, "nothing was rewritten");
+    assert_eq!(
+        h.fake
+            .with(|d| d.users[0].password_hash.expose().to_owned()),
+        old_hash.expose(),
+        "the old hash is unchanged"
+    );
+    // Not a counted failure: five wrong passwords are still all 401.
+    for i in 0..5 {
+        let r = send(&h, login_req("alice", "wrong-password-1")).await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{i}");
+    }
+    // The next login retries the rehash.
+    h.fake.with(|d| d.fail_rehash = false);
+    assert_eq!(
+        send(&h, login_req("alice", PW).peer("192.0.2.50:1"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(h.fake.with(|d| d.rehashes), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_rehash_is_abandoned_at_the_store_step_bound_and_the_login_proceeds() {
+    let latch = Arc::new(Notify::new());
+    let fake = Fake {
+        rehash_latch: Some(latch),
+        ..Fake::default()
+    };
+    let h = harness_with(fake.clone(), config(true, true, Environment::Production));
+    let old_hash = old_cost_hash();
+    fake.add_user(1, "alice", &old_hash, Role::Viewer);
+    let start = tokio::time::Instant::now();
+    let resp = send(&h, login_req("alice", PW)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(2_500), "{took:?}");
+    assert!(took < Duration::from_millis(3_000), "{took:?}");
+    assert_eq!(
+        fake.sessions(),
+        1,
+        "the insert ran after the abandoned rehash"
+    );
+    assert_eq!(fake.with(|d| d.rehashes), 0);
 }
 
 #[tokio::test]
@@ -1206,7 +1289,11 @@ async fn concurrent_logins_with_an_old_hash_all_get_a_session_and_no_failure() {
     );
     assert_eq!(a.status(), StatusCode::OK);
     assert_eq!(b.status(), StatusCode::OK);
-    assert!(h.fake.with(|d| d.rehashes) >= 1);
+    assert_eq!(
+        h.fake.with(|d| d.rehashes),
+        1,
+        "the second device updates zero rows"
+    );
     assert_eq!(h.fake.sessions(), 2);
 }
 
@@ -1224,23 +1311,44 @@ async fn a_login_revokes_the_single_valid_presented_cookie_and_not_duplicates() 
         h.fake
             .with(|d| d.sessions.iter().all(|s| !s.digest.ct_eq(&old_digest)))
     );
-    // Presented twice (cookie tossing): none is revoked.
-    let kept = h.fake.with(|d| d.sessions[0].digest.clone());
-    let both = format!(
-        "{COOKIE_NAME}={0}; {COOKIE_NAME}={0}",
-        SessionId::from_bytes([3; 32]).expose_cookie_value()
-    );
-    let _ = both;
-    let dup = format!(
-        "{COOKIE_NAME}=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA; {COOKIE_NAME}=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    );
-    let r = login_req("alice", PW).h("cookie", dup);
-    assert_eq!(send(&h, r).await.status(), StatusCode::OK);
+    // Presented twice (cookie tossing): none is revoked. Use the REAL cookie value of the session
+    // that is stored now, once as two pairs of one field and once as two fields.
+    let current = h.fake.with(|d| d.sessions[0].clone());
+    // The stored row only has the digest; log in again to hold a cookie value we know.
+    let real = log_in(&h, "alice").await;
     assert_eq!(h.fake.sessions(), 2);
-    assert!(
+    let twice_in_one_field = format!("{COOKIE_NAME}={0}; {COOKIE_NAME}={0}", real.cookie_value);
+    let r = login_req("alice", PW)
+        .peer("192.0.2.31:1")
+        .h("cookie", twice_in_one_field);
+    assert_eq!(send(&h, r).await.status(), StatusCode::OK);
+    let real_digest = digest(&SessionId::parse(&real.cookie_value).unwrap());
+    let stored = |d: &SessionDigest| {
         h.fake
-            .with(|d| d.sessions.iter().any(|s| s.digest.ct_eq(&kept)))
+            .with(|db| db.sessions.iter().any(|s| s.digest.ct_eq(d)))
+    };
+    assert!(
+        stored(&real_digest),
+        "one field, two pairs: nothing revoked"
     );
+    assert!(
+        stored(&current.digest),
+        "the other session is untouched too"
+    );
+    assert_eq!(h.fake.sessions(), 3);
+    let r = login_req("alice", PW)
+        .peer("192.0.2.32:1")
+        .h("cookie", format!("{COOKIE_NAME}={}", real.cookie_value))
+        .h("cookie", format!("{COOKIE_NAME}={}", real.cookie_value));
+    assert_eq!(send(&h, r).await.status(), StatusCode::OK);
+    assert!(stored(&real_digest), "two fields: nothing revoked");
+    assert_eq!(h.fake.sessions(), 4);
+    // Control: the same cookie presented once IS revoked (the check above is not vacuous).
+    let r = login_req("alice", PW)
+        .peer("192.0.2.33:1")
+        .h("cookie", format!("{COOKIE_NAME}={}", real.cookie_value));
+    assert_eq!(send(&h, r).await.status(), StatusCode::OK);
+    assert!(!stored(&real_digest), "presented once: revoked");
 }
 
 #[tokio::test]
@@ -1423,6 +1531,13 @@ async fn logout_needs_origin_and_csrf_then_deletes_the_row_and_clears_the_cookie
         (
             "cross-site",
             unsafe_headers(del(), &l).h("sec-fetch-site", "cross-site"),
+            "csrf_failed",
+        ),
+        (
+            "two Sec-Fetch-Site headers",
+            unsafe_headers(del(), &l)
+                .h("sec-fetch-site", "same-origin")
+                .h("sec-fetch-site", "same-origin"),
             "csrf_failed",
         ),
     ];
@@ -1719,4 +1834,284 @@ async fn non_api_paths_are_not_session_routes() {
         let resp = app.clone().oneshot(r).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
     }
+}
+
+/// The read-limit 413 is charged to the peer (ADR 0009 section 5.1): one lying-length 413, then 19
+/// charged 400s, then the 21st request is the admission peek's 429. Kills a missing charge on the
+/// 413 path and a double charge.
+#[tokio::test]
+async fn a_413_from_the_read_limit_is_charged_to_the_peer_exactly_once() {
+    let h = harness();
+    let big = format!(
+        r#"{{"username":"alice","password":"{}"}}"#,
+        "p".repeat(5000)
+    );
+    let mut r = req(Method::POST, "/api/v1/session")
+        .h("origin", ORIGIN_OK)
+        .h("content-type", "application/json")
+        .h("content-length", "100");
+    r.body = big.into_bytes();
+    assert_eq!(send(&h, r).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for i in 0..19 {
+        let r = req(Method::POST, "/api/v1/session")
+            .h("origin", ORIGIN_OK)
+            .json(r#"{"x":1}"#);
+        assert_eq!(send(&h, r).await.status(), StatusCode::BAD_REQUEST, "{i}");
+    }
+    assert_eq!(
+        send(&h, login_req("alice", PW)).await.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "1 + 19 = 20 charges: the 21st is refused at admission"
+    );
+}
+
+// ---- GET checks, touch ordering, flush errors -------------------------------------------------
+
+#[tokio::test]
+async fn cookie_gets_check_origin_and_fetch_site_when_present_and_need_neither() {
+    let h = harness();
+    let l = log_in(&h, "alice").await;
+    for uri in ["/api/v1/session", "/api/v1/me/preferences"] {
+        let get = || with_session(req(Method::GET, uri), &l);
+        assert_eq!(
+            send(&h, get()).await.status(),
+            StatusCode::OK,
+            "{uri}: no headers"
+        );
+        for (k, v, want) in [
+            ("origin", ORIGIN_OK, StatusCode::OK),
+            ("origin", "HTTPS://NVR.example:443", StatusCode::OK),
+            ("sec-fetch-site", "same-origin", StatusCode::OK),
+            ("sec-fetch-site", "none", StatusCode::OK),
+            ("origin", "https://evil.example", StatusCode::FORBIDDEN),
+            ("origin", "null", StatusCode::FORBIDDEN),
+            ("sec-fetch-site", "same-site", StatusCode::FORBIDDEN),
+            ("sec-fetch-site", "cross-site", StatusCode::FORBIDDEN),
+        ] {
+            let resp = send(&h, get().h(k, v)).await;
+            assert_eq!(resp.status(), want, "{uri} {k}: {v}");
+        }
+        let two = get().h("origin", ORIGIN_OK).h("origin", ORIGIN_OK);
+        assert_eq!(
+            send(&h, two).await.status(),
+            StatusCode::FORBIDDEN,
+            "{uri}: two Origins"
+        );
+        let two = get()
+            .h("sec-fetch-site", "none")
+            .h("sec-fetch-site", "none");
+        assert_eq!(
+            send(&h, two).await.status(),
+            StatusCode::FORBIDDEN,
+            "{uri}: two Sec-Fetch-Site"
+        );
+    }
+}
+
+fn last_seen(h: &Harness) -> i64 {
+    h.fake.with(|d| d.sessions[0].last_seen.as_i64())
+}
+
+#[tokio::test]
+async fn last_seen_moves_only_after_the_request_passed_its_checks() {
+    let h = harness();
+    let l = log_in(&h, "alice").await;
+    assert_eq!(last_seen(&h), T0);
+    h.clock.0.store(T0 + 120_000, Ordering::SeqCst);
+    // Refused requests do not keep the session alive.
+    let bad_csrf = with_session(req(Method::DELETE, "/api/v1/session"), &l).h("origin", ORIGIN_OK);
+    assert_eq!(send(&h, bad_csrf).await.status(), StatusCode::FORBIDDEN);
+    let bad_put = with_session(req(Method::PUT, "/api/v1/me/preferences"), &l)
+        .h("origin", ORIGIN_OK)
+        .json("{}");
+    assert_eq!(send(&h, bad_put).await.status(), StatusCode::FORBIDDEN);
+    let bad_get = with_session(req(Method::GET, "/api/v1/session"), &l).h("origin", "null");
+    assert_eq!(send(&h, bad_get).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(last_seen(&h), T0, "no refused request touched last_seen");
+    // A good one does.
+    let ok = with_session(req(Method::GET, "/api/v1/session"), &l);
+    assert_eq!(send(&h, ok).await.status(), StatusCode::OK);
+    assert_eq!(last_seen(&h), T0 + 120_000);
+}
+
+#[tokio::test]
+async fn a_failed_last_seen_write_is_a_logged_warning_with_the_cause_and_not_an_error() {
+    crate::tests::capture();
+    let h = harness();
+    let l = log_in(&h, "alice").await;
+    h.fake.with(|d| d.fail_flush = true);
+    h.clock.0.store(T0 + 120_000, Ordering::SeqCst);
+    let resp = send(&h, with_session(req(Method::GET, "/api/v1/session"), &l)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "a lost write only makes expiry earlier"
+    );
+    let out = crate::tests::captured();
+    let line = out
+        .lines()
+        .find(|l| l.contains("could not write last_seen through"))
+        .unwrap_or_else(|| panic!("no warning: {out}"));
+    assert!(
+        line.contains("auth store busy"),
+        "the cause is named: {line}"
+    );
+}
+
+// ---- preferences: types and headers -----------------------------------------------------------
+
+#[tokio::test]
+async fn preferences_numbers_that_are_not_i64_and_null_are_422_and_other_types_400() {
+    let h = harness();
+    let l = log_in(&h, "alice").await;
+    let put =
+        |body: &str| unsafe_headers(req(Method::PUT, "/api/v1/me/preferences"), &l).json(body);
+    for (body, want) in [
+        (
+            r#"{"grid_max":9223372036854775807}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            r#"{"grid_max":9223372036854775808}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            r#"{"grid_max":18446744073709551616}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            r#"{"grid_max":-9223372036854775809}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (r#"{"grid_max":1e300}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"grid_max":4.5}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"grid_max":null}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            r#"{"recap_speed":null,"grid_max":4}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (r#"{"grid_max":"4"}"#, StatusCode::BAD_REQUEST),
+        (r#"{"grid_max":true}"#, StatusCode::BAD_REQUEST),
+        (r#"{"grid_max":[4]}"#, StatusCode::BAD_REQUEST),
+        (r#"{"grid_max":{"a":1}}"#, StatusCode::BAD_REQUEST),
+        (r#"{"grid_max":4}"#, StatusCode::OK),
+    ] {
+        assert_eq!(send(&h, put(body)).await.status(), want, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn preferences_need_exactly_one_json_content_type() {
+    let h = harness();
+    let l = log_in(&h, "alice").await;
+    let base = || unsafe_headers(req(Method::PUT, "/api/v1/me/preferences"), &l);
+    let mut two = base().json("{}");
+    two.headers
+        .push(("content-type", "application/json".to_owned()));
+    assert_eq!(
+        send(&h, two).await.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let mut mixed = base().json("{}");
+    mixed
+        .headers
+        .push(("content-type", "text/plain".to_owned()));
+    assert_eq!(
+        send(&h, mixed).await.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(send(&h, base().json("{}")).await.status(), StatusCode::OK);
+}
+
+// ---- the 10 s backstop starts after the hash units are granted --------------------------------
+
+#[test]
+fn the_backstop_does_not_include_the_wait_for_hash_units() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let h = harness();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = gate.recv();
+        });
+        tokio::task::yield_now().await;
+        let held = h.svc.units.clone().try_acquire_many_owned(2).unwrap();
+        let app = h.app.clone();
+        let r = login_req("alice", PW).build();
+        let request = tokio::spawn(async move { app.oneshot(r).await.unwrap() });
+        // The login waits 1.5 s for units, gets them, then its job starves on the blocking pool.
+        for _ in 0..15 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        drop(held);
+        // Counted from the grant at 1.5 s, the answer is due at 11.5 s, not at 10 s.
+        for _ in 0..95 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        tokio::task::yield_now().await;
+        assert!(
+            !request.is_finished(),
+            "10.9 s after the request, 9.4 s after the grant"
+        );
+        for _ in 0..15 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        let resp = request.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+    });
+}
+
+#[test]
+fn setup_errors_name_their_cause() {
+    assert_ne!(
+        super::SessionSetupError::Random.to_string(),
+        super::SessionSetupError::Hasher.to_string()
+    );
+    assert!(
+        super::SessionSetupError::Random
+            .to_string()
+            .contains("random")
+    );
+    assert!(
+        super::SessionSetupError::Hasher
+            .to_string()
+            .contains("hasher")
+    );
+}
+
+/// The CSRF token and every credential header stay out of the trace output of the whole stack.
+#[tokio::test]
+async fn the_csrf_header_is_redacted_in_trace_output_through_the_full_stack() {
+    crate::tests::capture();
+    let h = harness();
+    let l = log_in(&h, "alice").await;
+    let app = crate::tests::router_with_extra(crate::Extra {
+        limits: crate::LIMITS,
+        ui: None,
+        sessions: Some(super::routes_shared(h.svc.clone())),
+    });
+    let mut r = unsafe_headers(req(Method::DELETE, "/api/v1/session"), &l)
+        .h("x-control", "visible-marker-292")
+        .build();
+    r.extensions_mut()
+        .insert(ConnectInfo("192.0.2.10:1".parse::<SocketAddr>().unwrap()));
+    let resp = app.oneshot(r).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let out = crate::tests::captured();
+    assert!(
+        out.contains("visible-marker-292"),
+        "headers are traced: {out}"
+    );
+    assert!(!out.contains(&l.csrf), "the CSRF token leaked");
+    assert!(!out.contains(&l.cookie_value), "the session id leaked");
 }

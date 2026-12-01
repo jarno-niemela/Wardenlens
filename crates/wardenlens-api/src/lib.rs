@@ -73,10 +73,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Extension, Request};
-use axum::http::StatusCode;
 use axum::http::header::{
     AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, PROXY_AUTHORIZATION,
 };
+use axum::http::{HeaderName, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use tokio::sync::Semaphore;
@@ -207,6 +207,8 @@ fn with_layers(router: Router, limits: Limits) -> Router {
             AUTHORIZATION,
             COOKIE,
             PROXY_AUTHORIZATION,
+            // The CSRF token of a session (ADR 0009 section 3.7).
+            HeaderName::from_static("x-wardenlens-csrf"),
         ]))
         .layer(trace::layer())
         .layer(middleware::from_fn(json_errors))
@@ -434,7 +436,7 @@ where
     U: SessionUsers + Send + Sync + 'static,
     SS: SessionStore + Send + Sync + 'static,
 {
-    let codec = password::PasswordCodec::new().map_err(|_| SessionSetupError)?;
+    let codec = password::PasswordCodec::new().map_err(|_| SessionSetupError::Hasher)?;
     let service = sessions::SessionService::new(
         sessions.users,
         sessions.sessions,

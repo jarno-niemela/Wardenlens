@@ -29,6 +29,8 @@ pub(super) struct Authed {
     pub(super) id: SessionId,
     pub(super) session: SessionRecord,
     pub(super) user: UserRecord,
+    /// The instant the request was authenticated at.
+    pub(super) now: UnixMs,
 }
 
 impl<U, S> SessionService<U, S>
@@ -52,7 +54,7 @@ where
             tracing::error!(cause = %e, "session lookup failed");
             Box::new(unavailable())
         })?;
-        let mut session = found.ok_or_else(ended)?;
+        let session = found.ok_or_else(ended)?;
         let now =
             UnixMs::new(self.clock.now().as_unix_millis()).map_err(|_| Box::new(unavailable()))?;
         if session.state(now, &self.cfg.limits) != SessionState::Active {
@@ -63,21 +65,59 @@ where
             Box::new(unavailable())
         })?;
         let user = user.filter(|u| !u.disabled).ok_or_else(ended)?;
-        self.touch(&mut session, now).await;
-        Ok(Authed { id, session, user })
+        Ok(Authed {
+            id,
+            session,
+            user,
+            now,
+        })
     }
 
     /// Advances `last_seen` and writes it through at most once a minute per session (#293's
-    /// flusher replaces this). A failed write only makes expiry earlier, never later.
-    async fn touch(&self, session: &mut SessionRecord, now: UnixMs) {
-        let stale = now.as_i64().saturating_sub(session.last_seen.as_i64()) >= LAST_SEEN_WRITE_MS;
-        if stale {
-            session.touch(now);
-            let _ = self
-                .sessions
-                .flush_last_seen(&[(session.digest.clone(), now)])
-                .await;
+    /// flusher replaces this). Called only **after** the request has passed its checks, so a
+    /// refused request (a failed CSRF or Origin check) never keeps a session alive. A failed write
+    /// only makes expiry earlier, never later; it is logged, sampled.
+    pub(super) async fn touch(&self, a: &mut Authed) {
+        let stale =
+            a.now.as_i64().saturating_sub(a.session.last_seen.as_i64()) >= LAST_SEEN_WRITE_MS;
+        if !stale {
+            return;
         }
+        a.session.touch(a.now);
+        let seen = [(a.session.digest.clone(), a.now)];
+        if let Err(e) = self.sessions.flush_last_seen(&seen).await
+            && self.sample_flush_failure()
+        {
+            tracing::warn!(cause = %e, "could not write last_seen through (sampled)");
+        }
+    }
+
+    /// The checks of a cookie `GET` (ADR 0009 section 4.2): `Sec-Fetch-Site`, when present, must
+    /// be `same-origin` or `none`, and `Origin`, when present, must be in the allowed set. Neither
+    /// is required, and no CSRF header is (a `GET` of the bootstrap or of the preferences).
+    pub(super) fn check_safe(&self, headers: &HeaderMap) -> Result<(), Refusal> {
+        Self::check_fetch_site(headers)?;
+        if headers.contains_key(axum::http::header::ORIGIN) && !self.origin_allowed(headers) {
+            return Err(Box::new(coded_response(
+                StatusCode::FORBIDDEN,
+                "origin_not_allowed",
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_fetch_site(headers: &HeaderMap) -> Result<(), Refusal> {
+        let mut sites = headers.get_all(SEC_FETCH_SITE).iter();
+        if let Some(site) = sites.next() {
+            let single = sites.next().is_none();
+            if !(single && matches!(site.as_bytes(), b"same-origin" | b"none")) {
+                return Err(Box::new(coded_response(
+                    StatusCode::FORBIDDEN,
+                    "csrf_failed",
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The checks of an unsafe cookie-authenticated request, in the order of section 6.1 step 5:
@@ -85,13 +125,7 @@ where
     /// then the CSRF header.
     pub(super) fn check_unsafe(&self, headers: &HeaderMap, id: &SessionId) -> Result<(), Refusal> {
         let csrf_failed = || Box::new(coded_response(StatusCode::FORBIDDEN, "csrf_failed"));
-        let mut sites = headers.get_all(SEC_FETCH_SITE).iter();
-        if let Some(site) = sites.next() {
-            let single = sites.next().is_none();
-            if !(single && matches!(site.as_bytes(), b"same-origin" | b"none")) {
-                return Err(csrf_failed());
-            }
-        }
+        Self::check_fetch_site(headers)?;
         if !self.origin_allowed(headers) {
             return Err(Box::new(coded_response(
                 StatusCode::FORBIDDEN,
@@ -114,6 +148,7 @@ where
     responses(
         (status = 200, description = "The session bootstrap", body = super::Bootstrap),
         (status = 401, description = "No valid session; an ended session also clears the cookie", body = ErrorBody),
+        (status = 403, description = "`origin_not_allowed` (an `Origin` that is not allowed) or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)", body = ErrorBody),
         (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
     ),
     security(("session_cookie" = []))
@@ -126,13 +161,16 @@ where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    match svc.authenticate(req.headers()).await {
-        Ok(a) => {
-            let body = svc.bootstrap(&a.user, &a.id, &a.session);
-            bootstrap_response(body, None)
-        }
-        Err(resp) => *resp,
+    let mut a = match svc.authenticate(req.headers()).await {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    };
+    if let Err(resp) = svc.check_safe(req.headers()) {
+        return *resp;
     }
+    svc.touch(&mut a).await;
+    let body = svc.bootstrap(&a.user, &a.id, &a.session);
+    bootstrap_response(body, None)
 }
 
 /// Ends the caller's session.
@@ -162,6 +200,7 @@ where
     if let Err(resp) = svc.check_unsafe(req.headers(), &a.id) {
         return *resp;
     }
+    // No `touch`: the row is being deleted.
     if let Err(e) = svc.sessions.delete(&a.session.digest).await {
         tracing::error!(cause = %e, "logout could not delete the session");
         return unavailable();

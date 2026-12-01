@@ -7,14 +7,13 @@ use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse as _, Response};
 use serde::Serialize;
 use utoipa::ToSchema;
 use wardenlens_core::auth_store::{ChangeOutcome, SessionStore};
 use wardenlens_core::preferences::{PREFERENCES_MAX_BYTES, UiPreferences};
 
-use super::{SessionService, no_store, unauthorized, unavailable};
+use super::{SessionService, is_json, no_store, unauthorized, unavailable};
 use crate::error::{ErrorBody, coded_response, error_response};
 
 /// A user's UI preferences. Every field is optional on `PUT` (a missing one is its default) and
@@ -58,6 +57,7 @@ fn json_prefs(p: UiPreferences) -> Response {
     responses(
         (status = 200, description = "The preferences", body = Preferences),
         (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "`origin_not_allowed` or `csrf_failed` (a `Sec-Fetch-Site` that is not `same-origin` or `none`)", body = ErrorBody),
         (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
     ),
     security(("session_cookie" = []))
@@ -70,10 +70,15 @@ where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    match svc.authenticate(req.headers()).await {
-        Ok(a) => json_prefs(a.user.preferences),
-        Err(resp) => *resp,
+    let mut a = match svc.authenticate(req.headers()).await {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    };
+    if let Err(resp) = svc.check_safe(req.headers()) {
+        return *resp;
     }
+    svc.touch(&mut a).await;
+    json_prefs(a.user.preferences)
 }
 
 /// Replaces the caller's preferences.
@@ -88,7 +93,7 @@ where
         (status = 403, description = "`csrf_failed` or `origin_not_allowed`", body = ErrorBody),
         (status = 413, description = "Body over 2 KiB", body = ErrorBody),
         (status = 415, description = "Not `application/json`", body = ErrorBody),
-        (status = 422, description = "A value is out of range (`invalid_preferences`)", body = ErrorBody),
+        (status = 422, description = "A value is out of range, not an integer that fits `i64`, or JSON `null` (`invalid_preferences`)", body = ErrorBody),
         (status = 503, description = "Unavailable; `Retry-After: 5`", body = ErrorBody)
     ),
     security(("session_cookie" = []))
@@ -101,23 +106,15 @@ where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    let a = match svc.authenticate(req.headers()).await {
+    let mut a = match svc.authenticate(req.headers()).await {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
     if let Err(resp) = svc.check_unsafe(req.headers(), &a.id) {
         return *resp;
     }
-    let json = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
-                .next()
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
-        });
-    if !json {
+    svc.touch(&mut a).await;
+    if !is_json(req.headers()) {
         return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     let Ok(bytes) = to_bytes(req.into_body(), PREFERENCES_MAX_BYTES).await else {
@@ -146,33 +143,83 @@ where
     }
 }
 
-/// The request shape: every key optional (a missing one is its default), numbers wide enough to
-/// hold any value a client may send so that "out of range" is `422` and not a parse error.
+/// One value of the request: absent (its default), an integer, a number that is not an `i64`
+/// (a float, or an integer beyond `i64`: out of range, `422`) or JSON `null` (refused, `422`: a
+/// client must omit a key to get its default). A string, a boolean, an array or an object is a
+/// parse error, `400`.
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Absent,
+    Int(i64),
+    OutOfRange,
+    Null,
+}
+
+impl<'de> serde::Deserialize<'de> for Slot {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = Slot;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a number")
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Slot, E> {
+                Ok(Slot::Int(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Slot, E> {
+                Ok(i64::try_from(v).map_or(Slot::OutOfRange, Slot::Int))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Slot, E> {
+                Ok(Slot::OutOfRange)
+            }
+            fn visit_unit<E>(self) -> Result<Slot, E> {
+                Ok(Slot::Null)
+            }
+            fn visit_none<E>(self) -> Result<Slot, E> {
+                Ok(Slot::Null)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The request shape: every key optional (a missing one is its default), numbers read wide enough
+/// that "out of range" is `422` and not a parse error.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire {
-    grid_max: Option<i64>,
-    tile_min_width: Option<i64>,
-    tile_min_height: Option<i64>,
-    recent_motion_minutes: Option<i64>,
-    recap_speed: Option<i64>,
+    #[serde(default)]
+    grid_max: Slot,
+    #[serde(default)]
+    tile_min_width: Slot,
+    #[serde(default)]
+    tile_min_height: Slot,
+    #[serde(default)]
+    recent_motion_minutes: Slot,
+    #[serde(default)]
+    recap_speed: Slot,
 }
 
 impl Wire {
-    /// `None` when a value does not fit its field or core refuses it.
+    /// `None` when a value does not fit its field, is `null`, or core refuses it.
     fn validate(&self) -> Option<UiPreferences> {
         let d = UiPreferences::default();
         UiPreferences::new(
-            narrow(self.grid_max, d.grid_max())?,
-            narrow(self.tile_min_width, d.tile_min_width())?,
-            narrow(self.tile_min_height, d.tile_min_height())?,
-            narrow(self.recent_motion_minutes, d.recent_motion_minutes())?,
-            narrow(self.recap_speed, d.recap_speed())?,
+            narrow(&self.grid_max, d.grid_max())?,
+            narrow(&self.tile_min_width, d.tile_min_width())?,
+            narrow(&self.tile_min_height, d.tile_min_height())?,
+            narrow(&self.recent_motion_minutes, d.recent_motion_minutes())?,
+            narrow(&self.recap_speed, d.recap_speed())?,
         )
         .ok()
     }
 }
 
-fn narrow<T: TryFrom<i64>>(given: Option<i64>, default: T) -> Option<T> {
-    given.map_or(Some(default), |v| T::try_from(v).ok())
+fn narrow<T: TryFrom<i64>>(given: &Slot, default: T) -> Option<T> {
+    match given {
+        Slot::Absent => Some(default),
+        Slot::Int(v) => T::try_from(*v).ok(),
+        Slot::OutOfRange | Slot::Null => None,
+    }
 }
