@@ -8,9 +8,13 @@
 //! 2. **Pull** with the [`PULL_TIMEOUT`](crate::pullpoint::PULL_TIMEOUT) of 5 s, one request after
 //!    another with no sleep in between (R7), mapping each notification with
 //!    the topic table (`pullpoint_topics`) and yielding it as a [`RawSignal`] stamped on arrival.
-//! 3. **Renew** when [`RENEW_AFTER`] of monotonic time has passed since the subscription was
-//!    created or last renewed (the subscription lives 60 s), before the next pull. A renewal sends no
-//!    `Lost`: the camera's `Initialized` messages re-establish state only after a re-creation.
+//! 3. **Renew** before the next pull once the renewal interval has passed on the monotonic clock,
+//!    counted from the request that created or last renewed the subscription. The interval is half
+//!    of the lifetime the camera **granted** (`TerminationTime - CurrentTime` of the creation and
+//!    of every renew reply, both on the camera's clock, see `pullpoint_lifetime`), never over
+//!    [`RENEW_AFTER`] (30 s) and never under [`MIN_RENEW_AFTER`] (1 s). A missing, unparseable,
+//!    non-positive or absurd (over 24 h) grant means [`RENEW_AFTER`], half of the 60 s asked for.
+//!    A renewal sends no `Lost`: the subscription never stopped.
 //! 4. After **any failure** (an unreachable camera, a closed connection, an empty or malformed
 //!    reply, a renew fault, a refused address) yield `Lost` once, if `Connected` had been yielded,
 //!    wait for the delay core's connection state chose (`Backoff`, later `Degraded`) and create a
@@ -18,12 +22,27 @@
 //!
 //! An empty `PullMessagesResponse` (no notification inside it) is the normal answer to a pull
 //! that timed out and is not a failure; an empty HTTP body (a Tapo does that for `PT10S`) is.
+//! A camera that answers a pull with nothing at once would make the loop a busy loop, so
+//! [`EARLY_EMPTY_LIMIT`] (5) empty replies in a row that each came back in under
+//! [`EARLY_EMPTY_MS`] (1 s) of monotonic time are followed by one pause of [`EMPTY_PAUSE`] (1 s),
+//! and the count starts again. A camera that long-polls as asked, or sends notifications, never
+//! pauses: there is no sleep between its pulls (ADR 0007 section 7, R7). The pause adds at most 1 s
+//! to the latency of a notification, only after 5 empty replies, and only for a misbehaving camera.
+//!
+//! # No change detection
+//!
+//! The source keeps no per-topic last value: each notification is mapped on its own and yielded
+//! as it comes (`Initialized` and `Changed` alike). ADR 0007 section 7 requires a driver that
+//! suppresses unchanged levels to reset that state at `Lost` and `Connected`; this one suppresses
+//! nothing, so there is nothing to reset, and the engine's own rule (a repeated `Active` is a
+//! refresh, an `Inactive` with nothing open is ignored) deals with repeats. After a re-creation
+//! the camera sends `Initialized` for every property, which re-establishes the state.
 //!
 //! # Time
 //!
 //! The wall clock only stamps (`Arrival::wall`); every deadline is on the injected
-//! [`MonotonicClock`]. The wait for a retry is a `tokio` sleep of the remaining monotonic time, so
-//! a test with a paused `tokio` clock does not wait. A signal is stamped once per response,
+//! [`MonotonicClock`]. The wait for a retry (and the pause above) is a `tokio` sleep of the
+//! remaining time, so a test with a paused `tokio` clock does not wait. A signal is stamped once per response,
 //! right after the body was read. A wall clock outside 2000 to 2099 (ADR 0005) drops the signals
 //! of that response and counts them in [`PullPointCounters::unstamped_signals`]; `Connected` and
 //! `Lost` are stamped with the nearest bound instead, so a state change is never lost.
@@ -39,15 +58,17 @@
 //! # Permanent failures
 //!
 //! [`AUTH_REFUSALS_LIMIT`] failures in a row that name the credentials (HTTP 401, SOAP
-//! `NotAuthorized`) end the source with [`SourceError::CredentialsRefused`], after the pending
-//! `Lost`. One stray refusal does not: flaky cameras exist. Every other failure is retried for
+//! `NotAuthorized`), on a creation, a pull or a renewal, end the source with
+//! [`SourceError::CredentialsRefused`], after the pending `Lost`. One stray refusal does not:
+//! flaky cameras exist. The count starts again at a **successful pull** (a creation alone proves
+//! nothing: a camera may accept it and refuse every pull) and at any failure that is not a refusal. Every other failure is retried for
 //! good. A request that cannot be built (a user name XML cannot carry, no random source or clock)
 //! is retried too, with the same backoff and no connection opened: it shows as `Degraded`.
 //!
 //! # Credentials
 //!
-//! Only in the WS-Security digest of each request, built by the crate's one builder (see
-//! [`crate::wsse`]) and wiped after use. `Debug` of the source prints the state only.
+//! Only in the WS-Security digest of each request, built by the crate's one builder (`wsse`)
+//! and wiped after use. `Debug` of the source prints the state only.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -66,16 +87,20 @@ use wardenlens_core::time::{Clock, DurationMs, MonoMs, MonotonicClock, UnixMs};
 use crate::OnvifClient;
 use crate::OnvifError;
 use crate::pullpoint::{
-    MAX_NOTIFICATIONS, PullMessages, PullPointAddress, PullPointRequest, create_pull_point_request,
-    parse_create_pull_point_response, parse_pull_messages_response, parse_renew_response,
-    pull_messages_request, renew_request,
+    ACTION_PULL, ACTION_RENEW, MAX_NOTIFICATIONS, PullMessages, parse_pull_messages_response,
+    parse_renew_response, pull_messages_request, renew_request,
 };
+use crate::pullpoint_exchange::{Live, classify, create, exchange, renew_interval};
+pub use crate::pullpoint_exchange::{MIN_RENEW_AFTER, RENEW_AFTER};
+use crate::pullpoint_lifetime::granted_lifetime;
 use crate::pullpoint_topics::{Mapped, map};
-use crate::transport::{Request1, post_with_attempts};
 
-/// Monotonic time after which a subscription is renewed: half of its 60 s life, so a renewal that
-/// is slow or has to be repeated still lands in time.
-pub const RENEW_AFTER: DurationMs = DurationMs::from_secs(30);
+/// An empty reply that came back in under this many milliseconds of monotonic time is "early".
+pub const EARLY_EMPTY_MS: u64 = 1_000;
+/// Early empty replies in a row after which the loop pauses once.
+pub const EARLY_EMPTY_LIMIT: u32 = 5;
+/// The pause after [`EARLY_EMPTY_LIMIT`] early empty replies.
+pub const EMPTY_PAUSE: DurationMs = DurationMs::from_secs(1);
 /// Consecutive failures naming the credentials after which the source ends.
 pub const AUTH_REFUSALS_LIMIT: u32 = 3;
 
@@ -97,13 +122,6 @@ pub struct PullPointCounters {
     pub refused_addresses: u64,
 }
 
-/// A live subscription.
-struct Live {
-    port: u16,
-    target: String,
-    renew_due: MonoMs,
-}
-
 /// The ONVIF `PullPoint` source of one camera. See the module documentation.
 pub struct PullPointSource<W, M, J> {
     client: OnvifClient,
@@ -117,6 +135,8 @@ pub struct PullPointSource<W, M, J> {
     /// `Connected` was yielded and no `Lost` since.
     announced: bool,
     auth_refusals: u32,
+    /// Empty pull replies in a row that came back early.
+    early_empties: u32,
     pending: VecDeque<SourceItem>,
     fatal: Option<SourceError>,
     counters: PullPointCounters,
@@ -148,6 +168,7 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
             live: None,
             announced: false,
             auth_refusals: 0,
+            early_empties: 0,
             pending: VecDeque::new(),
             fatal: None,
             counters: PullPointCounters::default(),
@@ -179,7 +200,7 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
         let wall = match UnixMs::try_from(self.wall.now()) {
             Ok(w) => w,
             Err(wardenlens_core::time::WallClockError::TooLate(_)) => UnixMs::MAX,
-            Err(_) => UnixMs::new(946_684_800_000).unwrap_or(UnixMs::MAX),
+            Err(_) => UnixMs::MIN,
         };
         Arrival {
             wall,
@@ -227,6 +248,7 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
             self.counters.refused_addresses = self.counters.refused_addresses.saturating_add(1);
         }
         self.live = None;
+        self.early_empties = 0;
         let at = self.clamped_arrival();
         if self.announced {
             self.announced = false;
@@ -243,7 +265,6 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
         self.wait_for_retry().await;
         match create(&self.client, self.mono.now()).await {
             Ok(live) => {
-                self.auth_refusals = 0;
                 self.live = Some(live);
                 self.announced = true;
                 let at = self.clamped_arrival();
@@ -263,15 +284,22 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
             return;
         };
         let (port, target, renew_due) = (live.port, live.target.clone(), live.renew_due);
-        if self.mono.now() >= renew_due {
-            let renewed = match renew_request(self.client.credential()) {
-                Ok(r) => exchange(&self.client, port, &target, &r, parse_renew_response).await,
-                Err(e) => Err(e),
-            };
+        let started = self.mono.now();
+        let credential = self.client.credential();
+        if started >= renew_due {
+            let renewed = exchange(
+                &self.client,
+                port,
+                &target,
+                ACTION_RENEW,
+                || renew_request(credential),
+                |r| parse_renew_response(r).map(|()| granted_lifetime(r, "RenewResponse")),
+            )
+            .await;
             match renewed {
-                Ok(()) => {
+                Ok(granted) => {
                     if let Some(l) = self.live.as_mut() {
-                        l.renew_due = self.mono.now().saturating_add(RENEW_AFTER);
+                        l.renew_due = started.saturating_add(renew_interval(granted));
                     }
                 }
                 Err(e) => self.fail(&e),
@@ -279,23 +307,47 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
             return;
         }
         let limit = u16::try_from(MAX_NOTIFICATIONS).unwrap_or(u16::MAX);
-        let pulled = match pull_messages_request(self.client.credential(), limit) {
-            Ok(r) => {
-                exchange(
-                    &self.client,
-                    port,
-                    &target,
-                    &r,
-                    parse_pull_messages_response,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
+        let pulled = exchange(
+            &self.client,
+            port,
+            &target,
+            ACTION_PULL,
+            || pull_messages_request(credential, limit),
+            parse_pull_messages_response,
+        )
+        .await;
         match pulled {
-            Ok(messages) => self.accept(&messages),
+            Ok(messages) => {
+                self.auth_refusals = 0;
+                self.accept(&messages);
+                if self.note_empty(&messages, started) {
+                    tokio::time::sleep(Duration::from_millis(EMPTY_PAUSE.as_millis())).await;
+                }
+            }
             Err(e) => self.fail(&e),
         }
+    }
+
+    /// Counts an empty reply that came back early; true when the pause is due (the count restarts).
+    fn note_empty(&mut self, messages: &PullMessages, started: MonoMs) -> bool {
+        let empty =
+            messages.notifications.is_empty() && messages.invalid == 0 && messages.truncated == 0;
+        let early = self
+            .mono
+            .now()
+            .saturating_duration_since(started)
+            .as_millis()
+            < EARLY_EMPTY_MS;
+        if !(empty && early) {
+            self.early_empties = 0;
+            return false;
+        }
+        self.early_empties = self.early_empties.saturating_add(1);
+        if self.early_empties >= EARLY_EMPTY_LIMIT {
+            self.early_empties = 0;
+            return true;
+        }
+        false
     }
 
     /// Queues the signals of one response, all with the arrival of its last byte.
@@ -337,71 +389,12 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
     }
 }
 
-/// One request to the configured host. A single attempt: the source's loop owns the retry.
-async fn exchange<T>(
-    client: &OnvifClient,
-    port: u16,
-    path: &str,
-    request: &PullPointRequest,
-    parse: impl FnOnce(&[u8]) -> Result<T, OnvifError>,
-) -> Result<T, OnvifError> {
-    let envelope = request.envelope.clone();
-    let build = || Ok(envelope.clone());
-    let req = Request1 {
-        host: client.host(),
-        port,
-        path,
-        action: request.action,
-        body: &build,
-    };
-    let (status, reply) = post_with_attempts(&req, client.config(), 1).await?;
-    match parse(&reply) {
-        Ok(v) if (200..300).contains(&status) => Ok(v),
-        Err(e @ (OnvifError::SoapFault | OnvifError::NotAuthorized)) => Err(e),
-        Err(e) if (200..300).contains(&status) => Err(e),
-        _ => Err(OnvifError::HttpStatus { status }),
-    }
-}
-
-/// `CreatePullPointSubscription` and the checked address of the new subscription.
-async fn create(client: &OnvifClient, now: MonoMs) -> Result<Live, OnvifError> {
-    let request = create_pull_point_request(client.credential(), None)?;
-    let address: PullPointAddress = exchange(
-        client,
-        client.port().get(),
-        client.events_path(),
-        &request,
-        |r| parse_create_pull_point_response(r, client.host()),
-    )
-    .await?;
-    Ok(Live {
-        port: address.port().get(),
-        target: address.request_target(),
-        renew_due: now.saturating_add(RENEW_AFTER),
-    })
-}
-
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 fn bump(counter: &mut u64) {
     *counter = counter.saturating_add(1);
-}
-
-/// What kind of failure `e` is, for core's connection state.
-fn classify(e: &OnvifError) -> FailureKind {
-    match e {
-        OnvifError::Unauthorized | OnvifError::NotAuthorized => FailureKind::Auth,
-        OnvifError::Timeout => FailureKind::Timeout,
-        OnvifError::Unreachable { .. } | OnvifError::Transport => FailureKind::Refused,
-        OnvifError::UserNotXmlSafe
-        | OnvifError::Random
-        | OnvifError::Clock
-        | OnvifError::InvalidServicePath
-        | OnvifError::InvalidToken => FailureKind::Other,
-        _ => FailureKind::Protocol,
-    }
 }
 
 impl<W, M, J> SignalSource for PullPointSource<W, M, J>

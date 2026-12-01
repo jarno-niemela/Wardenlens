@@ -59,6 +59,8 @@ mod error;
 mod model;
 mod parse;
 pub mod pullpoint;
+mod pullpoint_exchange;
+mod pullpoint_lifetime;
 mod pullpoint_source;
 mod pullpoint_topics;
 mod soap;
@@ -76,7 +78,10 @@ pub use model::{
     StreamChoice, VideoEncoding, pick_streams,
 };
 pub use parse::{parse_device_information, parse_profiles, parse_stream_uri};
-pub use pullpoint_source::{AUTH_REFUSALS_LIMIT, PullPointCounters, PullPointSource, RENEW_AFTER};
+pub use pullpoint_source::{
+    AUTH_REFUSALS_LIMIT, EARLY_EMPTY_LIMIT, EARLY_EMPTY_MS, EMPTY_PAUSE, MIN_RENEW_AFTER,
+    PullPointCounters, PullPointSource, RENEW_AFTER,
+};
 pub use stream_uri::{MAX_STREAM_URI_LEN, StreamEndpoint, reduce_stream_uri};
 pub use transport::ClientConfig;
 

@@ -33,8 +33,20 @@ pub(crate) struct EventAttrs {
     pub too_long: bool,
 }
 
+/// Most namespace declarations kept per element. An element with more is flagged and no prefix
+/// resolves through it (SEC-2: bounded, and never guessed).
+const MAX_NS_PER_ELEM: usize = 16;
+/// Longest namespace URI kept, in bytes. A longer one is stored as empty: it still shadows an
+/// outer binding of the same prefix and equals no URI this crate looks for.
+const MAX_NS_URI_BYTES: usize = 256;
+
 /// One element of the reply.
 pub(crate) struct Elem {
+    /// The `xmlns` and `xmlns:prefix` declarations on this element as `(prefix, uri)`; the
+    /// default namespace has the prefix `""`.
+    pub ns: Vec<(String, String)>,
+    /// More than [`MAX_NS_PER_ELEM`] declarations: the rest were not stored.
+    pub ns_overflow: bool,
     /// Local name (prefix removed).
     pub name: String,
     pub parent: Option<usize>,
@@ -91,6 +103,24 @@ impl Doc {
     pub(crate) fn child(&self, idx: usize, name: &str) -> Option<usize> {
         self.children(idx)
             .find(|i| self.elem(*i).is_some_and(|e| e.name == name))
+    }
+
+    /// The namespace URI the in-scope declarations bind `prefix` to at `idx` (`""` is the default
+    /// namespace), looking at `idx` and then its ancestors. `None` when the prefix is not
+    /// declared, or an element on the way had more declarations than were kept.
+    pub(crate) fn resolve_prefix(&self, idx: usize, prefix: &str) -> Option<&str> {
+        let mut at = Some(idx);
+        while let Some(i) = at {
+            let e = self.elem(i)?;
+            if let Some((_, uri)) = e.ns.iter().find(|(p, _)| p == prefix) {
+                return Some(uri.as_str());
+            }
+            if e.ns_overflow {
+                return None;
+            }
+            at = e.parent;
+        }
+        None
     }
 
     /// The first child of `idx` found by following `names` one level at a time.
@@ -173,6 +203,8 @@ impl Builder {
         let mut token = None;
         let mut token_too_long = false;
         let mut event_attrs = EventAttrs::default();
+        let mut ns: Vec<(String, String)> = Vec::new();
+        let mut ns_overflow = false;
         for attr in e.attributes() {
             let attr = attr.map_err(|_| ())?;
             // `<` is never legal in an attribute value, whichever attribute it is.
@@ -180,6 +212,24 @@ impl Builder {
                 return Err(());
             }
             let v = value_of(&attr)?;
+            let key = attr.key.as_ref();
+            let declared = if key == "xmlns" {
+                Some("")
+            } else {
+                key.strip_prefix("xmlns:")
+            };
+            if let Some(prefix) = declared {
+                if ns.len() >= MAX_NS_PER_ELEM {
+                    ns_overflow = true;
+                } else {
+                    let uri = if v.len() > MAX_NS_URI_BYTES {
+                        String::new()
+                    } else {
+                        v.as_ref().to_owned()
+                    };
+                    ns.push((prefix.to_owned(), uri));
+                }
+            }
             if attr.key.as_ref() == "token" {
                 if v.len() > MAX_ATTR_BYTES {
                     token_too_long = true;
@@ -204,6 +254,8 @@ impl Builder {
         }
         let name = e.local_name();
         self.elems.push(Elem {
+            ns,
+            ns_overflow,
             name: name.as_ref().to_owned(),
             parent: self.open.last().copied(),
             token,

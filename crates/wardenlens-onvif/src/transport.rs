@@ -66,7 +66,7 @@ impl Default for ClientConfig {
 
 /// Jitter from the operating system's random source. A failing source gives 0: jitter only
 /// spreads retries and is not security-relevant.
-pub(crate) struct OsJitter;
+struct OsJitter;
 
 impl JitterSource for OsJitter {
     fn next_u64(&mut self) -> u64 {

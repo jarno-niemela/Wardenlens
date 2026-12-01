@@ -115,6 +115,9 @@ impl MonoMs {
 pub struct UnixMs(i64);
 
 impl UnixMs {
+    /// The smallest instant: 2000-01-01T00:00:00.000Z.
+    pub const MIN: Self = Self(MIN_WALL_CLOCK_MS);
+
     /// The largest instant: 2099-12-31T23:59:59.999Z. Event end times saturate here (ADR 0007 section 3).
     pub const MAX: Self = Self(MAX_WALL_CLOCK_MS);
 
@@ -244,6 +247,13 @@ mod tests {
         assert_eq!(c.now().as_unix_millis(), 1_700_000_000_000);
         c.0.set(5);
         assert_eq!(c.now().as_unix_millis(), 5);
+    }
+
+    #[test]
+    fn unix_ms_min_is_the_smallest_accepted_instant() {
+        assert_eq!(UnixMs::MIN.as_i64(), 946_684_800_000);
+        assert_eq!(UnixMs::new(UnixMs::MIN.as_i64()), Ok(UnixMs::MIN));
+        assert!(UnixMs::new(UnixMs::MIN.as_i64() - 1).is_err());
     }
 
     #[test]

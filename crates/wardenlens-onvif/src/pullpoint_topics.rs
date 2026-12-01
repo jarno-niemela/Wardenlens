@@ -1,5 +1,10 @@
 //! The ONVIF topic to `EventKind` mapping (ADR 0002 section 4, ADR 0007 section 7). Pure.
 //!
+//! A topic is a `QName`: the prefix (`tns1` by convention) is the camera's choice, so the topic is
+//! matched by **namespace**. The prefix must resolve, through the `xmlns` declarations in scope at
+//! the topic element, to `http://www.onvif.org/ver10/topics`; any other namespace, or a prefix
+//! that is not declared, is an unknown topic. In the table `tns1:` stands for that binding.
+//!
 //! | topic | `Data` item | kind |
 //! |---|---|---|
 //! | `tns1:RuleEngine/CellMotionDetector/Motion` | `IsMotion` | `motion` (observed) |
@@ -18,7 +23,9 @@ use wardenlens_core::events::{EventKind, SignalState};
 
 use crate::pullpoint::{Notification, PropertyOperation};
 
-const RULE_ENGINE: &str = "tns1:RuleEngine/";
+const RULE_ENGINE: &str = "RuleEngine/";
+/// The namespace of the ONVIF topic set.
+const TOPICS_NAMESPACE: &str = "http://www.onvif.org/ver10/topics";
 
 /// What one notification is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +41,12 @@ pub(crate) enum Mapped {
 }
 
 /// The kind and the `Data` item name of a topic, or `None` for an unknown topic.
-fn row(topic: &str) -> Option<(EventKind, &'static str)> {
-    let rest = topic.strip_prefix(RULE_ENGINE)?;
+fn row(n: &Notification) -> Option<(EventKind, &'static str)> {
+    if n.topic_namespace.as_deref() != Some(TOPICS_NAMESPACE) {
+        return None;
+    }
+    let local = n.topic.split_once(':').map_or(n.topic.as_str(), |(_, l)| l);
+    let rest = local.strip_prefix(RULE_ENGINE)?;
     let (group, leaf) = rest.split_once('/')?;
     match (group, leaf) {
         ("CellMotionDetector", "Motion") => Some((EventKind::Motion, "IsMotion")),
@@ -50,7 +61,7 @@ fn row(topic: &str) -> Option<(EventKind, &'static str)> {
 
 /// Maps one parsed notification.
 pub(crate) fn map(n: &Notification) -> Mapped {
-    let Some((kind, item)) = row(&n.topic) else {
+    let Some((kind, item)) = row(n) else {
         return Mapped::Unknown;
     };
     if n.property_operation == Some(PropertyOperation::Deleted) {
