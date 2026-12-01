@@ -129,15 +129,21 @@ async fn path_variants_of_health_need_token() {
     for p in [
         "/api/v1/health/",
         "/api/v1//health",
-        "/API/V1/HEALTH",
         "/api/v1/health%2f",
         "/api/v1/./health/../openapi.json",
-        "/",
         "/api/v2/health",
     ] {
         let resp = app.clone().oneshot(get_req(p, None)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{p}");
         assert_eq!(body_string(resp).await, UNAUTHORIZED_BODY, "{p}");
+    }
+    // ADR 0010 section 5 narrows "unknown paths need a token": the `/api/` prefix is exactly
+    // that and case sensitive, so these are public UI-side paths with no UI loaded: 404, and
+    // never the health body.
+    for p in ["/API/V1/HEALTH", "/"] {
+        let resp = app.clone().oneshot(get_req(p, None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{p}");
+        assert_ne!(body_string(resp).await, r#"{"status":"ok"}"#, "{p}");
     }
 }
 

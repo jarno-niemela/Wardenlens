@@ -44,6 +44,7 @@ fn tok(i: &str, b: u8) -> NewToken {
         digest: [b; 32],
         name: TokenName::new("n").unwrap(),
         created_at: at(T0),
+        role: wardenlens_core::user::Role::Viewer,
     }
 }
 
@@ -56,7 +57,9 @@ fn a_version_2_index_migrates_to_3_and_keeps_its_rows() {
         let c = Connection::open(&f.path).unwrap();
         c.execute_batch(
             "DROP TABLE api_tokens; ALTER TABLE cameras DROP COLUMN allow_basic_auth; \
-             DROP TABLE event_counts; DROP TABLE events; PRAGMA user_version = 2; \
+             DROP TABLE event_counts; DROP TABLE events; \
+             DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; DROP TABLE auth_generation; \
+             PRAGMA user_version = 2; \
              INSERT INTO cameras VALUES ('cam1', 'm', 554, '/a', NULL, 1, 1);",
         )
         .unwrap();
@@ -73,7 +76,7 @@ fn a_version_2_index_migrates_to_3_and_keeps_its_rows() {
     let v: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 5);
+    assert_eq!(v, 6);
     let cams: i64 = c
         .query_row("SELECT count(*) FROM cameras", [], |r| r.get(0))
         .unwrap();

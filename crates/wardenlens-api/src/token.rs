@@ -145,6 +145,7 @@ impl Token {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wardenlens_core::user::Role;
 
     const SECRET_43: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -222,11 +223,13 @@ mod tests {
         let rec = TokenRecord {
             digest: t.secret().digest(),
             revoked: false,
+            role: Role::Viewer,
         };
         assert!(t.verify(Some(&rec)));
         let other = TokenRecord {
             digest: [1; 32],
             revoked: false,
+            role: Role::Viewer,
         };
         assert!(!t.verify(Some(&other)));
     }
@@ -237,6 +240,7 @@ mod tests {
         let rec = TokenRecord {
             digest: t.secret().digest(),
             revoked: true,
+            role: Role::Viewer,
         };
         assert!(!t.verify(Some(&rec)));
         assert!(!t.verify(None));

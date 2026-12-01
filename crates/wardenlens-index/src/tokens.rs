@@ -30,6 +30,7 @@ use wardenlens_core::token_store::{
     InsertError, MAX_TOKENS, NewToken, RevokeOutcome, TokenAdmin, TokenId, TokenName, TokenRecord,
     TokenStore, TokenStoreError, TokenSummary,
 };
+use wardenlens_core::user::Role;
 
 use crate::error::IndexError;
 use crate::{Index, sql};
@@ -55,6 +56,10 @@ fn revoked_col(row: &rusqlite::Row<'_>, idx: usize) -> Result<bool, IndexError> 
         1 => Ok(true),
         _ => Err(corrupt("revoked")),
     }
+}
+
+fn role_col(row: &rusqlite::Row<'_>, idx: usize) -> Result<Role, IndexError> {
+    Role::from_code(int_col(row, idx, "role")?).map_err(|_| corrupt("role"))
 }
 
 fn time_col(
@@ -110,7 +115,8 @@ impl Index {
                     id,
                     token.digest.as_slice(),
                     token.name.as_str(),
-                    token.created_at.as_i64()
+                    token.created_at.as_i64(),
+                    token.role.code()
                 ],
             )
             .map_err(|e| match e.sqlite_error_code() {
@@ -145,6 +151,7 @@ impl Index {
         Ok(Some(TokenRecord {
             digest,
             revoked: revoked_col(row, 1)?,
+            role: role_col(row, 2)?,
         }))
     }
 
@@ -173,6 +180,7 @@ impl Index {
                 created_at: time_col(row, 2, "created_at_ms")?,
                 last_used_at,
                 revoked: revoked_col(row, 4)?,
+                role: role_col(row, 5)?,
             });
         }
         Ok(out)

@@ -89,6 +89,7 @@ fn app(snap: StorageSnapshot) -> (Router, String, String, Arc<AtomicUsize>) {
             TokenRecord {
                 digest: t.secret().digest(),
                 revoked: r,
+                role: wardenlens_core::user::Role::Viewer,
             },
         );
     }
@@ -176,7 +177,15 @@ async fn no_form_of_the_storage_route_reaches_the_port_without_a_valid_token() {
         for m in &methods {
             for a in auths {
                 let (code, _) = send(&app, m.clone(), p, a).await;
-                assert_eq!(code, StatusCode::UNAUTHORIZED, "{m} {p} {a:?}");
+                // ADR 0010 section 5: only the exact, case-sensitive `/api/` prefix is the
+                // authenticated API; any other spelling is a public UI-side path (404). Either
+                // way the port is never read.
+                let want = if p.starts_with("/api/") {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                assert_eq!(code, want, "{m} {p} {a:?}");
             }
         }
     }
