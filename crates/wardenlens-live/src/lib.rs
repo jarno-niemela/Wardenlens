@@ -71,7 +71,7 @@ pub use hub::{
     HubError, HubFragment, HubHandle, HubItem, LiveHub, Subscription, TICK_INTERVAL, run_ticks,
 };
 pub use limits::{FRAME_OVERHEAD_BYTES, MAX_PARAM_SET_BYTES};
-pub use tee::{LiveTee, ProducerTasks, TeeReceiver, spawn_producer, tee};
+pub use tee::{LiveTee, ProducerTasks, Staged, TeeReceiver, spawn_producer, tee};
 pub use wardenlens_core::live::{LimitsError, LiveEndReason, LiveLimits, LiveLimitsInput};
 
 #[cfg(test)]

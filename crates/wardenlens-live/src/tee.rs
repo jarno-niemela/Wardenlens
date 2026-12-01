@@ -29,9 +29,10 @@ struct Charged {
     charge: OwnedSemaphorePermit,
 }
 
-/// A charged copy that was staged but not yet handed to the pump. Dropping it releases the charge.
+/// A charged copy that was staged but not yet handed to the pump. Dropping it releases the charge. Part of the
+/// lower-level API that [`LiveTee::offer`] is built on ([`LiveTee::stage`] then [`LiveTee::deliver`]).
 #[must_use = "a staged frame is lost unless it is passed to `LiveTee::deliver`"]
-pub(crate) struct Staged(Charged);
+pub struct Staged(Charged);
 
 /// The producer end of the tee: owned by the recorder's frame source, one per hub. Not `Clone`.
 pub struct LiveTee {
@@ -71,10 +72,9 @@ pub fn tee(limits: &LiveLimits) -> (LiveTee, TeeReceiver) {
 }
 
 impl Staged {
-    /// The charged copy.
-    #[cfg(test)]
+    /// The charged copy (what the pump will publish).
     #[must_use]
-    pub(crate) const fn frame(&self) -> &Frame {
+    pub const fn frame(&self) -> &Frame {
         &self.0.frame
     }
 }
@@ -95,8 +95,9 @@ impl LiveTee {
         }
     }
 
-    /// The charge and the copy of [`LiveTee::offer`], without the hand-over.
-    pub(crate) fn stage(&mut self, frame: &Frame) -> Option<Staged> {
+    /// The lower-level half of [`LiveTee::offer`]: the charge and the copy, without the hand-over. Public for
+    /// callers that must inspect the copy before handing it on; `offer` is `stage` then `deliver`.
+    pub fn stage(&mut self, frame: &Frame) -> Option<Staged> {
         let cost = frame.data.len().saturating_add(FRAME_OVERHEAD_BYTES);
         let charge = u32::try_from(cost)
             .ok()
@@ -121,9 +122,9 @@ impl LiveTee {
         }))
     }
 
-    /// Hands a staged copy to the pump. Never waits. If the pump cannot take it (it ended), the copy is a
+    /// The lower-level half of [`LiveTee::offer`]: hands a staged copy to the pump. Never waits. If the pump cannot take it (it ended), the copy is a
     /// loss and its parameter sets and discontinuity are owed to the next one.
-    pub(crate) fn deliver(&mut self, staged: Staged) {
+    pub fn deliver(&mut self, staged: Staged) {
         if let Err(e) = self.tx.try_send(staged.0) {
             let charged = match e {
                 mpsc::error::TrySendError::Full(c) | mpsc::error::TrySendError::Closed(c) => c,
