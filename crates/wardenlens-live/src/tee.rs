@@ -29,8 +29,13 @@ struct Charged {
     charge: OwnedSemaphorePermit,
 }
 
-/// A charged copy that was staged but not yet handed to the pump. Dropping it releases the charge. Part of the
-/// lower-level API that [`LiveTee::offer`] is built on ([`LiveTee::stage`] then [`LiveTee::deliver`]).
+/// A charged copy that was staged but not yet handed to the pump. Part of the lower-level API that
+/// [`LiveTee::offer`] is built on ([`LiveTee::stage`] then [`LiveTee::deliver`]).
+///
+/// **Contract:** the owed parameter sets and the pending discontinuity moved into this copy when it was
+/// staged. Dropping a `Staged` without delivering it releases its charge but **consumes** them: the next frame
+/// is not flagged and does not get the params. The caller must therefore `deliver` every `Staged`; `offer`
+/// always does.
 #[must_use = "a staged frame is lost unless it is passed to `LiveTee::deliver`"]
 pub struct Staged(Charged);
 
@@ -97,6 +102,9 @@ impl LiveTee {
 
     /// The lower-level half of [`LiveTee::offer`]: the charge and the copy, without the hand-over. Public for
     /// callers that must inspect the copy before handing it on; `offer` is `stage` then `deliver`.
+    ///
+    /// The owed parameter sets and the pending discontinuity move **into the returned copy**; if it is dropped
+    /// undelivered they are gone (see [`Staged`]), so deliver every `Staged`.
     pub fn stage(&mut self, frame: &Frame) -> Option<Staged> {
         let cost = frame.data.len().saturating_add(FRAME_OVERHEAD_BYTES);
         let charge = u32::try_from(cost)
