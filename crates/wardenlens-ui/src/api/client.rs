@@ -150,16 +150,16 @@ fn check_query_value(
     kind: QueryKind,
     value: &str,
 ) -> Result<(), ApiError> {
+    // 1 to 18 ASCII digits fit an i64 (and a u32) without parsing.
+    let digits_ok = |d: &str| (1..=18).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit());
     let (ok, expected) = match kind {
         QueryKind::String => (true, "string"),
-        // Optional minus sign and 1 to 18 ASCII digits: fits an i64 without parsing.
         QueryKind::Integer => (
-            {
-                let digits = value.strip_prefix('-').unwrap_or(value);
-                (1..=18).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-            },
+            digits_ok(value.strip_prefix('-').unwrap_or(value)),
             "integer",
         ),
+        QueryKind::Unsigned => (digits_ok(value), "unsigned integer"),
+        QueryKind::Enum(values) => (values.contains(&value), "one of the declared values"),
         QueryKind::Boolean => (value == "true" || value == "false", "boolean"),
     };
     if ok {
@@ -319,7 +319,15 @@ impl<T: Transport> Client<T> {
             return Err(ApiError::TooLarge);
         }
         match response.status {
-            200..=299 => serde_json::from_slice(&response.body).map_err(|_| ApiError::Decode),
+            200..=299 => {
+                // An operation with no JSON success body (for example a 204) accepts an empty body.
+                let bytes: &[u8] = if op.response.is_none() && response.body.is_empty() {
+                    b"null"
+                } else {
+                    &response.body
+                };
+                serde_json::from_slice(bytes).map_err(|_| ApiError::Decode)
+            }
             401 => Err(ApiError::Unauthenticated),
             other => Err(ApiError::Status(other)),
         }
@@ -513,23 +521,37 @@ mod tests {
             "--1",
             "1234567890123456789",
             "١٢",
+            "-5",
+            "-0",
         ] {
             assert_eq!(
                 build_url(&LIST_RECORDINGS, &[], &[("camera", "c"), ("limit", bad)]),
                 Err(ApiError::InvalidQueryValue {
                     op: "list_recordings",
                     name: "limit",
-                    expected: "integer"
+                    expected: "unsigned integer"
                 }),
                 "{bad:?}"
             );
         }
-        for good in ["0", "5", "-5", "100", "123456789012345678"] {
+        for good in ["0", "5", "100", "123456789012345678"] {
             assert!(
                 build_url(&LIST_RECORDINGS, &[], &[("camera", "c"), ("limit", good)]).is_ok(),
                 "{good}"
             );
         }
+        // A signed integer parameter takes a leading minus, an unsigned one does not.
+        let signed = Op {
+            query: &[crate::api::ops::QueryParam {
+                name: "n",
+                kind: QueryKind::Integer,
+                required: false,
+            }],
+            ..HEALTH
+        };
+        assert!(build_url(&signed, &[], &[("n", "-5")]).is_ok());
+        assert!(build_url(&signed, &[], &[("n", "--5")]).is_err());
+        assert!(build_url(&signed, &[], &[("n", "-")]).is_err());
         assert!(build_url(&FLAG, &[], &[("f", "true")]).is_ok());
         assert!(build_url(&FLAG, &[], &[("f", "false")]).is_ok());
         for bad in ["", "True", "1", "yes"] {
@@ -544,6 +566,55 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_enum_query_value_must_be_one_of_the_declared_values() {
+        let op = Op {
+            query: &[crate::api::ops::QueryParam {
+                name: "m",
+                kind: QueryKind::Enum(&["a", "b"]),
+                required: false,
+            }],
+            ..HEALTH
+        };
+        assert!(build_url(&op, &[], &[("m", "a")]).is_ok());
+        for bad in ["", "A", "c", "a&m=b", "ab"] {
+            assert!(
+                matches!(
+                    build_url(&op, &[], &[("m", bad)]),
+                    Err(ApiError::InvalidQueryValue { name: "m", .. })
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operation_without_a_response_type_accepts_an_empty_success_body() {
+        let none = Op {
+            response: None,
+            ..HEALTH
+        };
+        for status in [200, 204] {
+            let fake = Fake::ok(status, "");
+            assert_eq!(
+                block_on(Client::new(&fake).call::<(), ()>(&none, &[], &[], None)),
+                Ok(()),
+                "{status}"
+            );
+        }
+        // An operation WITH a response type still needs a body, and an error status is still an error.
+        let fake = Fake::ok(204, "");
+        assert_eq!(
+            block_on(Client::new(&fake).get::<Health>(&HEALTH, &[], &[])),
+            Err(ApiError::Decode)
+        );
+        let fake = Fake::ok(500, "");
+        assert_eq!(
+            block_on(Client::new(&fake).call::<(), ()>(&none, &[], &[], None)),
+            Err(ApiError::Status(500))
+        );
     }
 
     #[test]

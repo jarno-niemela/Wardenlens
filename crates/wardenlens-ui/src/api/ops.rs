@@ -44,8 +44,12 @@ pub enum OpKind {
 pub enum QueryKind {
     /// A string.
     String,
-    /// An integer.
+    /// An integer, negative values allowed.
     Integer,
+    /// An integer that is never negative: a leading `-` is refused before a URL exists.
+    Unsigned,
+    /// A string restricted to these values (the contract test checks them against the spec's `enum`).
+    Enum(&'static [&'static str]),
     /// A boolean.
     Boolean,
 }
@@ -137,7 +141,7 @@ pub const LIST_RECORDINGS: Op = Op {
         },
         QueryParam {
             name: "limit",
-            kind: QueryKind::Integer,
+            kind: QueryKind::Unsigned,
             required: false,
         },
         QueryParam {

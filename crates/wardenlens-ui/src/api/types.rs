@@ -23,6 +23,9 @@ pub enum Kind {
     Object,
     /// A string restricted to these values.
     Enum(&'static [&'static str]),
+    /// Only used as [`Field::items`]: the items are `Option<T>`, so a `null` item decodes. The wrapped kind is the
+    /// kind of `T`.
+    Nullable(&'static Kind),
 }
 
 /// One declared field of an API type.
@@ -92,7 +95,11 @@ impl ApiField for bool {
 impl<T: ApiField> ApiField for Vec<T> {
     const KIND: Kind = Kind::Array;
     const REFERENCE: Option<&'static str> = T::REFERENCE;
-    const ITEMS: Option<Kind> = Some(T::KIND);
+    const ITEMS: Option<Kind> = Some(if T::REQUIRED {
+        T::KIND
+    } else {
+        Kind::Nullable(&T::KIND)
+    });
 }
 impl<T: ApiField> ApiField for Option<T> {
     const KIND: Kind = T::KIND;

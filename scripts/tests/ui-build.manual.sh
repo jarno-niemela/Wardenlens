@@ -88,12 +88,33 @@ run_case "HOME shorter than 5 without CARGO_HOME" 1 "set CARGO_HOME" HOME=/h CAR
 run_case "HOME starting with a remap target" 1 "remap target" HOME=/wl-home-x CARGO_HOME=/opt/c
 mkdir -p target/ui
 (
-  exec 8>target/ui/.lock
+  [[ ! -L target/ui/.lock ]] || exit 1
+  exec 8>>target/ui/.lock
   flock -n 8 || exit 1
   fail=0
   run_case "a concurrent run" 1 "another build is running" "PATH=$PATH"
   exit "$fail"
 ) || fail=1
+
+# Step 0: a symlinked target, target/ui or lock is refused, and the link's destination is not written
+mkdir -p "$tmp/sym" || exit 1
+for what in target target/ui target/ui/.lock; do
+  r=$tmp/sym/$(tr / _ <<<"$what")
+  rm -rf -- "$r"; mkdir -p "$r/scripts" "$r/dest" || exit 1
+  cp scripts/ui-build "$r/scripts/ui-build"; cp rust-toolchain.toml "$r/"
+  git -C "$r" init -q
+  case $what in
+    target) ln -s "$r/dest" "$r/target" ;;
+    target/ui) mkdir "$r/target" && ln -s "$r/dest" "$r/target/ui" ;;
+    *) mkdir -p "$r/target/ui" && printf 'precious\n' >"$r/dest/f" && ln -s "$r/dest/f" "$r/target/ui/.lock" ;;
+  esac
+  rc=0
+  out=$(cd "$r" && env HOME="$sandbox/home" CARGO_HOME="$sandbox/cargo" "PATH=$PATH" bash scripts/ui-build 2>&1) || rc=$?
+  extra=$(find "$r/dest" -mindepth 1 ! -name f | wc -l)
+  if [[ $rc -eq 1 && $out == *"$what is a symlink"* && $extra -eq 0 ]] \
+    && { [[ $what != target/ui/.lock ]] || [[ $(<"$r/dest/f") == precious ]]; }; then echo "ok   symlinked $what is refused"
+  else echo "FAIL symlinked $what (exit $rc): $(tail -n 2 <<<"$out")"; fail=1; fi
+done
 
 # Step 1: a missing target (the libdir does not exist)
 bin "$tmp/b1"

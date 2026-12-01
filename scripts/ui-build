@@ -39,9 +39,15 @@ for p in "$pwd_logical" "$pwd_physical" "$home" "$cargo_home"; do
     [[ $p != "$t"* ]] || fail "a path starts with the remap target $t: $p"
   done
 done
+# Never build through a link: a symlinked target, target/ui or lock would send writes elsewhere.
+no_links() { for d in target target/ui target/ui/.lock; do [[ ! -L $d ]] || fail "$d is a symlink; refusing to build through it"; done; }
+no_links
 mkdir -p target/ui
-[[ ! -L target/ui/.lock ]] || fail "target/ui/.lock is a symlink; refusing to open it"
+no_links
 exec 9>>target/ui/.lock # append: never truncates
+# The check above and the open are two steps: verify after opening that fd 9 is a regular file and the path is no link.
+[[ -f /proc/self/fd/9 ]] || fail "target/ui/.lock is not a regular file; refusing to build"
+no_links
 flock -n 9 || fail "another build is running"
 
 # The caps are ADR 0010 section 4's; the overrides exist only so the tooling test can reach the failure paths.
