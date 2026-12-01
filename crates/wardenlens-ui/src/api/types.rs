@@ -4,7 +4,7 @@
 //! built from the same tokens, so the declared fields cannot drift from the struct. Whether a field is required
 //! follows from its Rust type: `Option<T>` is optional.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The JSON kind of a field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub enum Kind {
     String,
     /// An integer.
     Integer,
+    /// An unsigned integer of at most this many bits (`u8`, `u16`, `u32`, `u64`).
+    Unsigned(u8),
     /// A number that is not necessarily an integer.
     Number,
     /// A boolean.
@@ -75,6 +77,11 @@ pub trait ApiField {
     const REFERENCE: Option<&'static str> = None;
     /// The item kind when the type is an array (see [`Field::items`]).
     const ITEMS: Option<Kind> = None;
+    /// `true` when serialising the value must leave the property out (`None` of an `Option`). Every field of an
+    /// `api_type!` type is skipped through this, so an optional request field is never sent as `null`.
+    fn is_absent(&self) -> bool {
+        false
+    }
 }
 
 impl ApiField for String {
@@ -83,11 +90,17 @@ impl ApiField for String {
 impl ApiField for i64 {
     const KIND: Kind = Kind::Integer;
 }
+impl ApiField for u8 {
+    const KIND: Kind = Kind::Unsigned(8);
+}
+impl ApiField for u16 {
+    const KIND: Kind = Kind::Unsigned(16);
+}
 impl ApiField for u32 {
-    const KIND: Kind = Kind::Integer;
+    const KIND: Kind = Kind::Unsigned(32);
 }
 impl ApiField for u64 {
-    const KIND: Kind = Kind::Integer;
+    const KIND: Kind = Kind::Unsigned(64);
 }
 impl ApiField for bool {
     const KIND: Kind = Kind::Boolean;
@@ -106,15 +119,18 @@ impl<T: ApiField> ApiField for Option<T> {
     const REQUIRED: bool = false;
     const REFERENCE: Option<&'static str> = T::REFERENCE;
     const ITEMS: Option<Kind> = T::ITEMS;
+    fn is_absent(&self) -> bool {
+        self.is_none()
+    }
 }
 
 /// Declares a response type.
 macro_rules! api_type {
     ($(#[$meta:meta])* $name:ident = $schema:literal { $($(#[$fmeta:meta])* $field:ident : $ty:ty),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
         pub struct $name {
-            $($(#[$fmeta])* pub $field: $ty,)+
+            $($(#[$fmeta])* #[serde(skip_serializing_if = "ApiField::is_absent")] pub $field: $ty,)+
         }
         impl ApiType for $name {
             const SCHEMA: &'static str = $schema;
@@ -139,7 +155,7 @@ macro_rules! api_type {
 macro_rules! api_enum {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $wire:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
         pub enum $name {
             $($(#[$vmeta])* #[serde(rename = $wire)] $variant,)+
         }

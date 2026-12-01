@@ -40,10 +40,12 @@ for p in "$pwd_logical" "$pwd_physical" "$home" "$cargo_home"; do
   done
 done
 # Never build through a link: a symlinked target, target/ui or lock would send writes elsewhere.
-no_links() { for d in target target/ui target/ui/.lock; do [[ ! -L $d ]] || fail "$d is a symlink; refusing to build through it"; done; }
+no_links() { for d in target target/ui target/ui-wasm target/ui/.lock; do [[ ! -L $d ]] || fail "$d is a symlink; refusing to build through it"; done; }
 no_links
 mkdir -p target/ui
 no_links
+# A FIFO or device at the lock path would block (or worse) in the open below: only a regular file, or none, is opened.
+[[ ! -e target/ui/.lock || -f target/ui/.lock ]] || fail "target/ui/.lock is not a regular file; refusing to open it"
 exec 9>>target/ui/.lock # append: never truncates
 # The check above and the open are two steps: verify after opening that fd 9 is a regular file and the path is no link.
 [[ -f /proc/self/fd/9 ]] || fail "target/ui/.lock is not a regular file; refusing to build"

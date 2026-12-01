@@ -64,8 +64,7 @@ struct Resolved {
     enums: Option<BTreeSet<String>>,
     items: Option<Value>,
     minimum: Option<f64>,
-    /// No type, no properties, no enum and not `null`: the schema accepts any value.
-    unconstrained: bool,
+    format: Option<String>,
 }
 
 fn load_spec() -> Value {
@@ -96,6 +95,9 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
             .pointer(&format!("/components/schemas/{name}"))
             .ok_or_else(|| format!("unresolvable $ref to {name:?}"))?;
         out = resolve(spec, target, depth + 1)?;
+    }
+    if let Some(f) = obj.get("format") {
+        out.format = Some(f.as_str().ok_or("`format` is not a string")?.to_owned());
     }
     if let Some(m) = obj.get("minimum") {
         out.minimum = Some(m.as_f64().ok_or("`minimum` is not a number")?);
@@ -160,47 +162,88 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
                 out.props.entry(k).or_insert(v);
             }
             out.required.extend(b.required);
-            if out.items.is_none() {
-                out.items = b.items;
-            }
-            if let Some(e) = b.enums {
-                out.enums.get_or_insert_with(BTreeSet::new).extend(e);
-            }
+            absorb_scalars(&mut out, b.items, b.minimum, b.format);
+            // allOf: every branch holds, so the allowed values are the INTERSECTION of the enums.
+            out.enums = match (out.enums.take(), b.enums) {
+                (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+                (a, b) => a.or(b),
+            };
         }
     }
     for key in ["oneOf", "anyOf"] {
         if let Some(any) = obj.get(key) {
-            let mut required: Option<BTreeSet<String>> = None;
-            for branch in any.as_array().ok_or("`oneOf`/`anyOf` is not an array")? {
-                let b = resolve(spec, branch, depth + 1)?;
-                if b.unconstrained {
-                    return Err("a oneOf/anyOf branch without a type accepts any value".into());
+            // Fail closed on a union: merging branches widens the accepted values in ways no single client type can
+            // follow. The only shape allowed is ONE non-null branch plus an optional exact null branch.
+            let branches: Vec<&Value> = any
+                .as_array()
+                .ok_or("`oneOf`/`anyOf` is not an array")?
+                .iter()
+                .collect();
+            let non_null: Vec<&&Value> = branches.iter().filter(|b| !is_null_branch(b)).collect();
+            if non_null.len() < branches.len() {
+                out.nullable = true;
+            }
+            match non_null.as_slice() {
+                [] => {}
+                [only] => {
+                    let b = resolve(spec, only, depth + 1)?;
+                    out.nullable |= b.nullable;
+                    out.kinds.extend(b.kinds);
+                    for (k, v) in b.props {
+                        out.props.entry(k).or_insert(v);
+                    }
+                    out.required.extend(b.required);
+                    absorb_scalars(&mut out, b.items, b.minimum, b.format);
+                    if b.enums.is_some() {
+                        out.enums = b.enums;
+                    }
                 }
-                out.nullable |= b.nullable;
-                if b.kinds.is_empty() {
-                    continue; // the `null` branch
-                }
-                out.kinds.extend(b.kinds);
-                if out.items.is_none() {
-                    out.items = b.items;
-                }
-                for (k, v) in b.props {
-                    out.props.entry(k).or_insert(v);
-                }
-                required = Some(match required {
-                    None => b.required,
-                    Some(r) => r.intersection(&b.required).cloned().collect(),
-                });
-                if let Some(e) = b.enums {
-                    out.enums.get_or_insert_with(BTreeSet::new).extend(e);
+                _ => {
+                    return Err(format!(
+                        "a {key} with {} non-null branches is not supported (only one non-null branch plus null)",
+                        non_null.len()
+                    ));
                 }
             }
-            out.required.extend(required.unwrap_or_default());
         }
     }
-    out.unconstrained =
-        out.kinds.is_empty() && !out.nullable && out.enums.is_none() && out.props.is_empty();
     Ok(out)
+}
+
+/// Takes `items`, `minimum` and `format` from a nested schema when this one has none.
+fn absorb_scalars(
+    out: &mut Resolved,
+    items: Option<Value>,
+    minimum: Option<f64>,
+    format: Option<String>,
+) {
+    if out.items.is_none() {
+        out.items = items;
+    }
+    if out.minimum.is_none() {
+        out.minimum = minimum;
+    }
+    if out.format.is_none() {
+        out.format = format;
+    }
+}
+
+/// A branch is the null branch ONLY if it is exactly `{"type": "null"}` or `{"enum": [null]}` (a description is
+/// allowed). A branch with only an `enum`, only a `$ref` or no type at all is a non-null branch.
+fn is_null_branch(branch: &Value) -> bool {
+    let Some(obj) = branch.as_object() else {
+        return false;
+    };
+    if !obj
+        .keys()
+        .all(|k| ["type", "enum", "description"].contains(&k.as_str()))
+    {
+        return false;
+    }
+    let type_null = obj.get("type") == Some(&json!("null"));
+    let enum_null = obj.get("enum") == Some(&json!([null]));
+    (type_null && !obj.contains_key("enum"))
+        || (enum_null && (type_null || !obj.contains_key("type")))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -216,7 +259,7 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
     }
     let decodes = |spec_kind: &str| match kind {
         Kind::String | Kind::Enum(_) => spec_kind == "string",
-        Kind::Integer => spec_kind == "integer",
+        Kind::Integer | Kind::Unsigned(_) => spec_kind == "integer",
         Kind::Number => spec_kind == "number" || spec_kind == "integer",
         Kind::Boolean => spec_kind == "boolean",
         Kind::Array => spec_kind == "array",
@@ -228,7 +271,7 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
         Direction::Request => {
             let sendable: &[&str] = match kind {
                 Kind::String | Kind::Enum(_) => &["string"],
-                Kind::Integer => &["integer", "number"],
+                Kind::Integer | Kind::Unsigned(_) => &["integer", "number"],
                 Kind::Number => &["number"],
                 Kind::Boolean => &["boolean"],
                 Kind::Array => &["array"],
@@ -243,6 +286,22 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
             "kind {kind:?} does not fit the spec kinds {:?} ({dir:?})",
             p.kinds
         ));
+    }
+    if let (Kind::Unsigned(bits), Direction::Response) = (kind, dir) {
+        // The spec must not admit a value an unsigned type of this width cannot hold: a minimum of 0 or more, and an
+        // `int32` (up to u32) or `int32`/`int64` (u64) format.
+        if !p.minimum.is_some_and(|m| m >= 0.0) {
+            return Err(format!(
+                "u{bits} over a spec integer with no `minimum` of 0 or more"
+            ));
+        }
+        let holds = matches!(
+            (bits, p.format.as_deref()),
+            (..=32, Some("int32")) | (64, Some("int32" | "int64"))
+        );
+        if !holds {
+            return Err(format!("u{bits} over the spec format {:?}", p.format));
+        }
     }
     match (kind, dir, &p.enums) {
         (Kind::Enum(values), Direction::Response, Some(spec)) => {
@@ -356,10 +415,8 @@ fn check_fields(
         } else {
             (p.clone(), prop.clone())
         };
-        // A direct `$ref` must name the nested type, as exact_ref does for a response body.
-        if let (Some(inner), Some(r)) =
-            (f.reference, nested_raw.get("$ref").and_then(Value::as_str))
-        {
+        // A `$ref` (direct, or the one non-null branch of a nullable oneOf/anyOf) must name the nested type.
+        if let (Some(inner), Some(r)) = (f.reference, effective_ref(&nested_raw)) {
             let got = schema_ref_name(r)?;
             if got != inner {
                 return Err(format!(
@@ -378,14 +435,40 @@ fn check_fields(
     }
     if dir == Direction::Request {
         for req in &r.required {
-            if !fields.iter().any(|f| f.name == req) {
-                return Err(format!(
-                    "{name}: the spec requires {req:?}, which the client type lacks"
-                ));
+            match fields.iter().find(|f| f.name == req) {
+                None => {
+                    return Err(format!(
+                        "{name}: the spec requires {req:?}, which the client type lacks"
+                    ));
+                }
+                // An `Option` field may be left out, which the spec refuses for a required property.
+                Some(f) if !f.required => {
+                    return Err(format!(
+                        "{name}.{req}: the spec requires it, but the client field is optional"
+                    ));
+                }
+                Some(_) => {}
             }
         }
     }
     Ok(())
+}
+
+/// The `$ref` of a schema, looking through the nullable shape: a direct `$ref`, or the single non-null branch of a
+/// `oneOf`/`anyOf` that is a `$ref`.
+fn effective_ref(raw: &Value) -> Option<&str> {
+    if let Some(r) = raw.get("$ref").and_then(Value::as_str) {
+        return Some(r);
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(branches) = raw.get(key).and_then(Value::as_array) {
+            let mut non_null = branches.iter().filter(|b| !is_null_branch(b));
+            if let (Some(only), None) = (non_null.next(), non_null.next()) {
+                return only.get("$ref").and_then(Value::as_str);
+            }
+        }
+    }
+    None
 }
 
 fn exact_ref(schema: Option<&Value>, name: &str, what: &str) -> Res {
@@ -595,6 +678,18 @@ fn check_op(spec: &Value, types: &[TypeInfo], op: &Op) -> Res {
     } else {
         return Err(format!("{}: no single success response in the spec", op.id));
     };
+    if op.response.is_some() {
+        // Every other documented 2xx must carry the same JSON body: a bodiless 204 beside the 200 would be answered
+        // with a decode error.
+        for other in success.iter().filter(|k| k.as_str() != code) {
+            let body = responses[other.as_str()].pointer("/content/application~1json/schema");
+            exact_ref(
+                body,
+                op.response.unwrap_or_default(),
+                &format!("{} response {other}", op.id),
+            )?;
+        }
+    }
     let json = responses[code].pointer("/content/application~1json/schema");
     match op.response {
         Some(name) => {
@@ -1189,28 +1284,28 @@ fn every_kind_is_checked_against_the_spec_type() {
 }
 
 #[test]
-fn oneof_required_is_the_intersection_of_the_branches() {
+fn a_oneof_with_two_object_branches_is_refused_and_one_branch_keeps_its_required() {
+    // RULED CHANGE (r4): oneOf/anyOf branches are no longer merged (so `required` is no longer intersected); more than
+    // one non-null branch fails closed, and a single non-null branch is resolved on its own.
     let branch = |required: Value| {
         json!({"type": "object", "required": required, "properties": {
             "id": {"type": "string"}, "size": {"type": "integer"},
             "note": {"type": ["string", "null"]}, "mode": {"$ref": "#/components/schemas/Mode"}}})
     };
     let mut spec = fab_spec();
-    // `id` is required in both branches: the non-Option client field passes.
-    spec["components"]["schemas"]["Thing"] = json!({"oneOf": [branch(json!(["id", "size", "mode"])), branch(json!(["id", "size", "mode"]))]});
-    check_op(&spec, FAB_TYPES, &GOOD_GET).expect("required in every branch");
-    // `id` is required in only one branch: it is not required, so the client may not treat it as always present.
+    for key in ["oneOf", "anyOf"] {
+        spec["components"]["schemas"]["Thing"] =
+            json!({key: [branch(json!(["id", "size", "mode"])), branch(json!(["size", "mode"]))]});
+        expect_fail(&spec, FAB_TYPES, &GOOD_GET, "non-null branches");
+        spec["components"]["schemas"]["Thing"] = json!({key: [branch(json!(["id", "size", "mode"])), branch(json!(["id", "size", "mode"]))]});
+        expect_fail(&spec, FAB_TYPES, &GOOD_GET, "non-null branches");
+    }
+    // One branch plus null: its own `required` decides.
     spec["components"]["schemas"]["Thing"] =
-        json!({"oneOf": [branch(json!(["id", "size", "mode"])), branch(json!(["size", "mode"]))]});
-    expect_fail(
-        &spec,
-        FAB_TYPES,
-        &GOOD_GET,
-        "Thing.id is required in the client but optional",
-    );
-    // The same with anyOf.
+        json!({"oneOf": [branch(json!(["id", "size", "mode"])), {"type": "null"}]});
+    check_op(&spec, FAB_TYPES, &GOOD_GET).expect("one branch with id required");
     spec["components"]["schemas"]["Thing"] =
-        json!({"anyOf": [branch(json!(["id", "size", "mode"])), branch(json!(["size", "mode"]))]});
+        json!({"oneOf": [branch(json!(["size", "mode"])), {"type": "null"}]});
     expect_fail(
         &spec,
         FAB_TYPES,
@@ -1561,10 +1656,21 @@ fn a_response_kind_must_decode_every_kind_the_spec_allows() {
     )
     .expect("opt");
     // A number client decodes integers and numbers; an integer client does not decode a number.
+    // RULED CHANGE (r4): a union of two non-null branches is refused, even when the client could decode both.
+    assert!(
+        field_check(
+            Kind::Number,
+            true,
+            json!({"oneOf": [{"type": "integer"}, {"type": "number"}]}),
+            Direction::Response,
+        )
+        .expect_err("union")
+        .contains("non-null branches")
+    );
     field_check(
         Kind::Number,
         true,
-        json!({"oneOf": [{"type": "integer"}, {"type": "number"}]}),
+        json!({"type": ["integer", "number"]}),
         Direction::Response,
     )
     .expect("number");
@@ -1697,15 +1803,44 @@ fn the_types_declare_nullable_items_for_vec_of_option() {
 }
 
 #[test]
-fn an_unconstrained_oneof_branch_is_not_null() {
-    let spec = prop_spec(&json!({"oneOf": [{"type": "integer"}, {}]}));
+fn only_an_exact_null_branch_counts_as_null() {
+    // RULED CHANGE (r4): the old guard "a branch without a type accepts any value" is replaced by the union rule:
+    // `{}` is a non-null branch, so two of them (or one beside a typed branch) are refused.
+    let two = prop_spec(&json!({"oneOf": [{"type": "integer"}, {}]}));
     let fields = [Field::new("x", Kind::Integer, true)];
     assert!(
-        check_type(&spec, &[], "T", &fields, Direction::Response)
-            .expect_err("any")
-            .contains("accepts any value")
+        check_type(&two, &[], "T", &fields, Direction::Response)
+            .expect_err("two")
+            .contains("non-null branches")
     );
-    // The real null branch still works, and so does a branch that is only a description-less `type: null`.
+    // A lone `{}` plus null: no kind at all, so no client kind fits.
+    assert!(
+        field_check(
+            Kind::Integer,
+            false,
+            json!({"oneOf": [{}, {"type": "null"}]}),
+            Direction::Response
+        )
+        .is_err()
+    );
+    // Branches that are only an enum, only a $ref or only a description are NOT null branches.
+    for not_null in [
+        json!({"enum": ["unknown"]}),
+        json!({"$ref": "#/components/schemas/Mode"}),
+        json!({"description": "x"}),
+    ] {
+        assert!(!is_null_branch(&not_null), "{not_null}");
+    }
+    // Exactly `{type: null}`, with or without a description, or `{enum: [null]}`, is null.
+    for null in [
+        json!({"type": "null"}),
+        json!({"type": "null", "description": "d"}),
+        json!({"enum": [null]}),
+    ] {
+        assert!(is_null_branch(&null), "{null}");
+    }
+    assert!(!is_null_branch(&json!({"type": "null", "enum": ["a"]})));
+    assert!(!is_null_branch(&json!({"type": "null", "minimum": 1})));
     field_check(
         Kind::Integer,
         false,
@@ -1713,6 +1848,13 @@ fn an_unconstrained_oneof_branch_is_not_null() {
         Direction::Response,
     )
     .expect("null branch");
+    field_check(
+        Kind::Integer,
+        false,
+        json!({"anyOf": [{"enum": [null]}, {"type": "integer"}]}),
+        Direction::Response,
+    )
+    .expect("enum null branch, either order");
 }
 
 #[test]
@@ -1894,4 +2036,306 @@ fn adv2_a_string_query_over_a_spec_enum_query_fails() {
     spec["paths"]["/api/v1/things/{id}"]["get"]["parameters"][1]["schema"] =
         json!({"type": "string", "enum": ["x", "y"]});
     expect_fail(&spec, FAB_TYPES, &GOOD_GET, "query q");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 4 (#283): union rule, unsigned width and sign, required request fields, allOf enums, bodiless 2xx.
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn unsigned_response_fields_need_a_nonnegative_minimum_and_a_format_that_fits() {
+    let int = |extra: Value| {
+        let mut v = json!({"type": "integer"});
+        for (k, x) in extra.as_object().expect("object") {
+            v[k] = x.clone();
+        }
+        v
+    };
+    // (bits, spec, fits)
+    let table = [
+        (32, int(json!({"format": "int32", "minimum": 0})), true),
+        (16, int(json!({"format": "int32", "minimum": 0})), true),
+        (8, int(json!({"format": "int32", "minimum": 0})), true),
+        (64, int(json!({"format": "int64", "minimum": 0})), true),
+        (64, int(json!({"format": "int32", "minimum": 0})), true),
+        (32, int(json!({"format": "int64", "minimum": 0})), false),
+        (16, int(json!({"format": "int64", "minimum": 0})), false),
+        (32, int(json!({"format": "int32"})), false),
+        (32, int(json!({"format": "int32", "minimum": -1})), false),
+        (64, int(json!({"format": "int64"})), false),
+        (64, int(json!({"minimum": 0})), false),
+        (32, int(json!({"minimum": 0})), false),
+        (
+            64,
+            json!({"type": ["integer", "null"], "format": "int64", "minimum": 0}),
+            false,
+        ),
+    ];
+    for (bits, schema, fits) in table {
+        // the last row is nullable, so a non-Option field fails for nullability too
+        let r = field_check(
+            Kind::Unsigned(bits),
+            true,
+            schema.clone(),
+            Direction::Response,
+        );
+        assert_eq!(r.is_ok(), fits, "u{bits} over {schema}: {r:?}");
+    }
+    // A nullable property is fine for an Option and still needs the bounds.
+    field_check(
+        Kind::Unsigned(64),
+        false,
+        json!({"type": ["integer", "null"], "format": "int64", "minimum": 0}),
+        Direction::Response,
+    )
+    .expect("option");
+}
+
+#[test]
+fn a_request_unsigned_can_be_sent_to_any_integer_property() {
+    for schema in [
+        json!({"type": "integer"}),
+        json!({"type": "integer", "format": "int64"}),
+        json!({"type": "number"}),
+    ] {
+        field_check(Kind::Unsigned(32), true, schema.clone(), Direction::Request)
+            .expect("sendable");
+    }
+    assert!(
+        field_check(
+            Kind::Unsigned(32),
+            true,
+            json!({"type": "string"}),
+            Direction::Request
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn every_spec_required_request_property_must_be_a_required_client_field() {
+    let spec = prop_spec(&json!({"type": "string"}));
+    let fields = [Field::new("x", Kind::String, true)];
+    check_type(&spec, &[], "T", &fields, Direction::Request).expect("required field");
+    let fields = [Field::new("x", Kind::String, false)];
+    assert!(
+        check_type(&spec, &[], "T", &fields, Direction::Request)
+            .expect_err("optional")
+            .contains("optional")
+    );
+    // An optional field over an optional spec property is fine.
+    let mut spec = prop_spec(&json!({"type": "string"}));
+    spec["components"]["schemas"]["T"]["required"] = json!([]);
+    check_type(&spec, &[], "T", &fields, Direction::Request).expect("optional over optional");
+}
+
+#[test]
+fn optional_fields_are_omitted_when_serialised_never_sent_as_null() {
+    use wardenlens_ui::api::types::{StreamsDto, TierDto};
+    let streams = serde_json::to_value(StreamsDto {
+        main: "m".into(),
+        sub: None,
+    })
+    .expect("serialises");
+    assert_eq!(streams, json!({"main": "m"}));
+    let tier = serde_json::to_value(TierDto {
+        segments: 1,
+        free_bytes: None,
+        free_percent: Some(5),
+        total_bytes: None,
+        min_free_percent: None,
+        below_floor: None,
+        newest_segment: None,
+        oldest_segment: None,
+    })
+    .expect("serialises");
+    assert_eq!(tier, json!({"segments": 1, "free_percent": 5}));
+}
+
+#[test]
+fn allof_enums_intersect_for_a_response_too() {
+    let schema = json!({"allOf": [
+        {"type": "string", "enum": ["a", "b"]},
+        {"type": "string", "enum": ["b", "c"]}
+    ]});
+    // Only "b" is valid, so a client enum that decodes "b" suffices for a response and one that may send "a" fails.
+    field_check(
+        Kind::Enum(&["b"]),
+        true,
+        schema.clone(),
+        Direction::Response,
+    )
+    .expect("covers the intersection");
+    assert!(
+        field_check(
+            Kind::Enum(&["a"]),
+            true,
+            schema.clone(),
+            Direction::Response
+        )
+        .is_err()
+    );
+    field_check(Kind::Enum(&["b"]), true, schema.clone(), Direction::Request)
+        .expect("sends only b");
+    assert!(field_check(Kind::Enum(&["a", "b"]), true, schema, Direction::Request).is_err());
+}
+
+#[test]
+fn a_bodiless_or_differently_typed_2xx_beside_the_200_fails_when_the_op_needs_a_body() {
+    let ok_body = json!({"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Thing"}}}});
+    let other = json!({"content": {"application/json": {"schema": {"$ref": "#/components/schemas/NewThing"}}}});
+    let mut spec = fab_spec();
+    for (extra, fails) in [
+        (json!({"description": "no content"}), true),
+        (other, true),
+        (ok_body, false),
+    ] {
+        spec["paths"]["/api/v1/things/{id}"]["get"]["responses"] = json!({
+            "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Thing"}}}},
+            "204": extra
+        });
+        assert_eq!(check_op(&spec, FAB_TYPES, &GOOD_GET).is_err(), fails);
+    }
+    // An op with no response type does not care.
+    let mut spec = fab_spec();
+    spec["paths"]["/api/v1/things/{id}"]["post"]["responses"] =
+        json!({"200": {"description": "x"}, "204": {"description": "y"}});
+    check_op(&spec, FAB_TYPES, &GOOD_POST).expect("no response type");
+}
+
+#[test]
+fn a_nullable_oneof_ref_is_compared_by_name_for_array_items_too() {
+    let mut spec = nested_spec();
+    spec["components"]["schemas"]["Other"] = spec["components"]["schemas"]["Sub"].clone();
+    spec["components"]["schemas"]["Parent"]["properties"]["subs"]["items"] =
+        json!({"anyOf": [{"$ref": "#/components/schemas/Other"}]});
+    assert!(
+        nested(&spec, NESTED_TYPES)
+            .expect_err("name")
+            .contains("the spec names \"Other\"")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Adversary r3 (#283): branch shapes the round-3 SUBSET check still widens. Each spec below admits a body the client
+// type cannot decode, so the contract check must fail.
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn adv3_a_oneof_branch_that_is_only_an_enum_is_not_a_null_branch() {
+    // `{"enum": [...]}` without `type` is a string branch in OpenAPI 3.1, not the null branch: "unknown" is valid.
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["SegmentDto"]["properties"]["bytes"] = json!({
+        "oneOf": [{"type": "integer", "minimum": 0}, {"enum": ["unknown"]}]
+    });
+    assert!(
+        check_op(&spec, TYPES, &op_by_id("list_recordings")).is_err(),
+        "SegmentDto.bytes may now be the string \"unknown\", but the client decodes u64"
+    );
+}
+
+#[test]
+fn adv3_a_free_string_branch_beside_an_enum_branch_fails_for_a_response_enum() {
+    // ConnectionDto.error_kind is Option<FailureKind>; the spec now also admits any string.
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["ConnectionDto"]["properties"]["error_kind"] = json!({
+        "oneOf": [
+            {"$ref": "#/components/schemas/FailureKindDto"},
+            {"type": "string"},
+            {"type": "null"}
+        ]
+    });
+    assert!(
+        check_op(&spec, TYPES, &op_by_id("get_camera")).is_err(),
+        "error_kind may now be any string, but the client decodes only the FailureKind values"
+    );
+}
+
+#[test]
+fn adv3_the_free_string_drift_is_a_real_runtime_failure() {
+    let body = json!({"state": "streaming", "since": 1, "attempts": 0, "error_kind": "brand-new"});
+    assert!(serde_json::from_value::<wardenlens_ui::api::types::ConnectionDto>(body).is_err());
+}
+
+#[test]
+fn adv3_oneof_object_branches_that_type_a_property_differently_fail() {
+    // Both branches require `x`, but the second makes it a string: {"x": "s"} is valid, an i64 cannot decode it.
+    let spec = json!({"components": {"schemas": {"T": {"oneOf": [
+        {"type": "object", "required": ["x"], "properties": {"x": {"type": "integer"}}},
+        {"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}}
+    ]}}}});
+    let fields = [Field::new("x", Kind::Integer, true)];
+    assert!(check_type(&spec, &[], "T", &fields, Direction::Response).is_err());
+}
+
+#[test]
+fn adv3_oneof_array_branches_with_different_items_fail() {
+    let fields = [Field {
+        name: "x",
+        kind: Kind::Array,
+        required: true,
+        reference: None,
+        items: Some(Kind::Integer),
+    }];
+    let spec = prop_spec(&json!({"oneOf": [
+        {"type": "array", "items": {"type": "integer"}},
+        {"type": "array", "items": {"type": "string"}}
+    ]}));
+    assert!(check_type(&spec, &[], "T", &fields, Direction::Response).is_err());
+}
+
+#[test]
+fn adv3_allof_enums_intersect_for_a_request() {
+    // allOf means BOTH constraints hold: only "b" is valid, so a client that may send "a" must fail.
+    let schema = json!({"allOf": [
+        {"type": "string", "enum": ["a", "b"]},
+        {"type": "string", "enum": ["b"]}
+    ]});
+    assert!(field_check(Kind::Enum(&["a", "b"]), true, schema, Direction::Request).is_err());
+}
+
+#[test]
+fn adv3_an_optional_request_field_over_a_spec_required_property_fails() {
+    // `x` is required by the spec; the client field is an Option and may leave it out (None), which the spec refuses.
+    assert!(
+        field_check(
+            Kind::String,
+            false,
+            json!({"type": "string"}),
+            Direction::Request
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn adv3_a_u32_field_over_an_unbounded_int64_property_fails() {
+    // ConnectionDto.attempts is u32 in the client. The spec retypes it to an int64 with no minimum: -1 and 2^32 are
+    // valid bodies the client cannot decode (ADR 0010 section 7: a retype of something the UI uses must fail).
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["ConnectionDto"]["properties"]["attempts"] =
+        json!({"type": "integer", "format": "int64"});
+    assert!(check_op(&spec, TYPES, &op_by_id("get_camera")).is_err());
+    let body = json!({"state": "streaming", "since": 1, "attempts": -1});
+    assert!(serde_json::from_value::<wardenlens_ui::api::types::ConnectionDto>(body).is_err());
+}
+
+#[test]
+fn adv3_a_documented_204_beside_the_200_fails_for_an_op_that_needs_a_body() {
+    // The client decodes the 200 body; a 204 the spec also documents is an empty body it answers with Decode.
+    let mut spec = load_spec();
+    spec["paths"]["/api/v1/health"]["get"]["responses"]["204"] =
+        json!({"description": "no content"});
+    assert!(check_op(&spec, TYPES, &op_by_id("health")).is_err());
+}
+
+#[test]
+fn adv3_a_ref_inside_a_nullable_oneof_must_name_the_nested_type() {
+    // As a_direct_ref_must_name_the_nested_type, but through the `oneOf [$ref, null]` shape the real spec uses.
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["OtherFailure"] =
+        spec["components"]["schemas"]["LastFailureDto"].clone();
+    spec["components"]["schemas"]["ConnectionDto"]["properties"]["last_failure"]["oneOf"][0]["$ref"] =
+        json!("#/components/schemas/OtherFailure");
+    assert!(check_op(&spec, TYPES, &op_by_id("get_camera")).is_err());
 }

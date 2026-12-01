@@ -11,6 +11,7 @@ cd "$root" || die "cannot enter $root"
 # Everything this test creates or deletes lives under target/ui-test-sandbox. Refuse to run if that is not so.
 sandbox=$root/target/ui-test-sandbox
 case $sandbox in "$root/target/"?*) ;; *) die "sandbox '$sandbox' is not under $root/target/" ;; esac
+[[ ! -L $root/target ]] || die "$root/target is a symlink; refusing to create the sandbox through it"
 rm -rf -- "$sandbox" || die "cannot clear $sandbox"
 mkdir -p "$sandbox/home" "$sandbox/cargo/registry" "$sandbox/rustup" "$sandbox/tmp" || die "cannot create the sandbox"
 tmp=$sandbox/tmp
@@ -98,23 +99,35 @@ mkdir -p target/ui
 
 # Step 0: a symlinked target, target/ui or lock is refused, and the link's destination is not written
 mkdir -p "$tmp/sym" || exit 1
-for what in target target/ui target/ui/.lock; do
+for what in target target/ui target/ui-wasm target/ui/.lock; do
   r=$tmp/sym/$(tr / _ <<<"$what")
   rm -rf -- "$r"; mkdir -p "$r/scripts" "$r/dest" || exit 1
   cp scripts/ui-build "$r/scripts/ui-build"; cp rust-toolchain.toml "$r/"
-  git -C "$r" init -q
+  git -C "$r" init -q || die "git init in $r"
   case $what in
     target) ln -s "$r/dest" "$r/target" ;;
     target/ui) mkdir "$r/target" && ln -s "$r/dest" "$r/target/ui" ;;
+    target/ui-wasm) mkdir "$r/target" && ln -s "$r/dest" "$r/target/ui-wasm" ;;
     *) mkdir -p "$r/target/ui" && printf 'precious\n' >"$r/dest/f" && ln -s "$r/dest/f" "$r/target/ui/.lock" ;;
   esac
   rc=0
-  out=$(cd "$r" && env HOME="$sandbox/home" CARGO_HOME="$sandbox/cargo" "PATH=$PATH" bash scripts/ui-build 2>&1) || rc=$?
+  out=$(cd "$r" && env HOME="$sandbox/home" CARGO_HOME="$sandbox/cargo" RUSTUP_HOME="$sandbox/rustup" "PATH=$PATH" bash scripts/ui-build 2>&1) || rc=$?
   extra=$(find "$r/dest" -mindepth 1 ! -name f | wc -l)
   if [[ $rc -eq 1 && $out == *"$what is a symlink"* && $extra -eq 0 ]] \
     && { [[ $what != target/ui/.lock ]] || [[ $(<"$r/dest/f") == precious ]]; }; then echo "ok   symlinked $what is refused"
   else echo "FAIL symlinked $what (exit $rc): $(tail -n 2 <<<"$out")"; fail=1; fi
 done
+
+# Step 0: a FIFO at the lock path is refused before it can block the open
+r=$tmp/sym/fifo
+rm -rf -- "$r"; mkdir -p "$r/scripts" "$r/target/ui" || exit 1
+cp scripts/ui-build "$r/scripts/ui-build"; cp rust-toolchain.toml "$r/"
+git -C "$r" init -q || die "git init in $r"
+mkfifo "$r/target/ui/.lock" || die "mkfifo"
+rc=0
+out=$(cd "$r" && timeout 20 env HOME="$sandbox/home" CARGO_HOME="$sandbox/cargo" RUSTUP_HOME="$sandbox/rustup" "PATH=$PATH" bash scripts/ui-build 2>&1) || rc=$?
+if [[ $rc -eq 1 && $out == *"not a regular file"* ]]; then echo "ok   a FIFO lock is refused without blocking"
+else echo "FAIL a FIFO lock (exit $rc; 124 means it blocked): $(tail -n 2 <<<"$out")"; fail=1; fi
 
 # Step 1: a missing target (the libdir does not exist)
 bin "$tmp/b1"
