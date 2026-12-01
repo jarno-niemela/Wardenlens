@@ -55,15 +55,25 @@ fn hub() -> (Hub, Arc<Fake>) {
     )
 }
 
-fn frame(key: bool, rtp: u32, p: Option<H264Params>, disc: bool) -> Frame {
-    Frame::new(
-        vec![0u8; 100],
-        key,
-        rtp,
-        Timestamp::from_unix_millis(0),
-        p,
-        disc,
+/// An AVCC access unit of 100 bytes (one IDR or P slice NAL unit).
+fn avcc(key: bool) -> Vec<u8> {
+    let mut v = Vec::with_capacity(100);
+    v.extend_from_slice(&96u32.to_be_bytes());
+    v.extend_from_slice(&[if key { 0x65 } else { 0x41 }, if key { 0x88 } else { 0xc0 }]);
+    v.resize(100, 0);
+    v
+}
+
+fn params(tag: u8) -> H264Params {
+    H264Params::new(
+        vec![0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2],
+        vec![0x68, 0xce, 0x38, 0x80, tag],
     )
+}
+
+/// A frame; `None` params are none (ingest sends them once). The tests start with `first`.
+fn frame(key: bool, rtp: u32, p: Option<H264Params>, disc: bool) -> Frame {
+    Frame::new(avcc(key), key, rtp, Timestamp::from_unix_millis(0), p, disc)
 }
 
 fn at(h: &Hub, c: &Fake, ms: u64, f: Frame) {
@@ -75,7 +85,7 @@ fn at(h: &Hub, c: &Fake, ms: u64, f: Frame) {
 fn read_to(s: &mut Subscription, got: &mut u64, want: u64) -> Option<LiveEndReason> {
     while *got < want {
         match s.try_next()? {
-            HubItem::Frame(_) => *got += 1,
+            HubItem::Fragment(_) => *got += 1,
             HubItem::End(r) => return Some(r),
             _ => {}
         }
@@ -89,9 +99,10 @@ fn read_to(s: &mut Subscription, got: &mut u64, want: u64) -> Option<LiveEndReas
 /// injected time at which the reader ended `Lagged`.
 fn ninety_percent_reader_ends_at(gop: u32) -> u64 {
     let (h, c) = hub();
+    at(&h, &c, 0, frame(true, 0, Some(params(1)), false));
     let mut s = h.subscribe().unwrap();
     let mut got = 0u64;
-    for i in 0..1000u32 {
+    for i in 1..1000u32 {
         let ms = u64::from(i) * 100;
         at(
             &h,
@@ -127,20 +138,10 @@ fn a_90_percent_reader_ends_lagged_at_the_adr_bound_for_a_3_5_s_gop() {
 #[test]
 fn a_join_that_ends_a_stalled_epoch_wakes_a_parked_reader_with_source_lost() {
     let (h, c) = hub();
-    at(
-        &h,
-        &c,
-        0,
-        frame(
-            true,
-            0,
-            Some(H264Params::new(vec![0x67, 1], vec![0x68, 1])),
-            false,
-        ),
-    );
+    at(&h, &c, 0, frame(true, 0, Some(params(1)), false));
     let mut s = h.subscribe().unwrap();
-    assert!(matches!(s.try_next(), Some(HubItem::Params(_))));
-    assert!(matches!(s.try_next(), Some(HubItem::Frame(_))));
+    at(&h, &c, 40, frame(false, 3600, None, false));
+    assert!(matches!(s.try_next(), Some(HubItem::Fragment(_))));
     let (parked_tx, parked_rx) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let t = std::thread::spawn(move || {
@@ -152,8 +153,9 @@ fn a_join_that_ends_a_stalled_epoch_wakes_a_parked_reader_with_source_lost() {
         tx.send(item).unwrap();
     });
     parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    c.0.store(10_001, Ordering::SeqCst);
-    let _late = h.subscribe().unwrap();
+    c.0.store(10_041, Ordering::SeqCst);
+    // The join ends the stalled epoch (it has no init to take, changed in #411) and wakes the reader.
+    assert!(h.subscribe().is_err());
     let item = rx
         .recv_timeout(Duration::from_secs(30))
         .expect("the parked reader was not woken by the join that ended its epoch");
@@ -168,30 +170,32 @@ fn a_join_that_ends_a_stalled_epoch_wakes_a_parked_reader_with_source_lost() {
 #[test]
 fn a_join_exactly_at_the_stall_bound_keeps_the_epoch_for_existing_readers() {
     let (h, c) = hub();
-    at(&h, &c, 0, frame(true, 0, None, false));
+    at(&h, &c, 0, frame(true, 0, Some(params(1)), false));
     let mut s = h.subscribe().unwrap();
-    assert!(matches!(s.try_next(), Some(HubItem::Frame(_))));
-    c.0.store(10_000, Ordering::SeqCst);
+    at(&h, &c, 40, frame(false, FRAME_TICKS, None, false));
+    assert!(matches!(s.try_next(), Some(HubItem::Fragment(_))));
+    c.0.store(10_040, Ordering::SeqCst);
     let _j = h.subscribe().unwrap();
     assert_eq!(h.epoch(), 0);
     assert!(s.try_next().is_none());
-    at(&h, &c, 10_000, frame(false, FRAME_TICKS, None, false));
-    assert!(matches!(s.try_next(), Some(HubItem::Frame(_))));
+    at(&h, &c, 10_040, frame(false, 2 * FRAME_TICKS, None, false));
+    assert!(matches!(s.try_next(), Some(HubItem::Fragment(_))));
 }
 
 // ---- over time ----
 
 /// Ten minutes of 25 fps with 1 s GOPs, a loss every 7 s and a tick every second: a reader that keeps up
-/// is never ended, every gap it sees is reported, and the window stays near its time target
-/// (3 s before the current GOP plus that GOP), far below `W`, with no drift.
+/// is never ended, what it is handed has no hole and no time jump (a loss is spanned by the held fragment),
+/// and the window stays near its time target (3 s before the current GOP plus that GOP), far below `W`,
+/// with no drift.
 #[test]
 fn ten_minutes_of_live_traffic_keep_a_live_reader_open_and_the_window_at_its_target() {
     let (h, c) = hub();
+    at(&h, &c, 0, frame(true, 0, Some(params(1)), false));
     let mut s = h.subscribe().unwrap();
-    let mut last_seq: Option<u64> = None;
-    let mut owed = 0u64;
+    let mut last: Option<(u64, u64, u32)> = None;
     let mut max_entries = 0usize;
-    for i in 0..15_000u32 {
+    for i in 1..15_000u32 {
         let ms = u64::from(i) * 40;
         let disc = i % 175 == 3;
         at(&h, &c, ms, frame(i % 25 == 0, i * 3600, None, disc));
@@ -202,13 +206,12 @@ fn ten_minutes_of_live_traffic_keep_a_live_reader_open_and_the_window_at_its_tar
         assert!(h.retained_bytes() <= W);
         while let Some(item) = s.try_next() {
             match item {
-                HubItem::Skipped { frames } => owed += frames,
-                HubItem::Frame(f) => {
-                    if let Some(p) = last_seq {
-                        assert_eq!(f.seq() - p - 1, owed, "frame {i}: an unreported gap");
+                HubItem::Fragment(f) => {
+                    if let Some((seq, tfdt, dur)) = last {
+                        assert_eq!(f.seq(), seq + 1, "frame {i}: a hole");
+                        assert_eq!(f.tfdt(), tfdt + u64::from(dur), "frame {i}: a time jump");
                     }
-                    owed = 0;
-                    last_seq = Some(f.seq());
+                    last = Some((f.seq(), f.tfdt(), f.duration()));
                 }
                 HubItem::End(r) => panic!("frame {i}: a live reader ended {r:?}"),
                 _ => {}

@@ -1,15 +1,15 @@
-//! The live frame fan-out hub (ADR 0008 section 1, tickets #299 and #403).
+//! The live fan-out hub (ADR 0008 section 1, tickets #299, #403 and #411).
 //!
 //! One hub per camera and stream role: **one producer** ([`LiveHub`]) offers timestamped frames with
 //! [`LiveHub::publish`] (synchronous, never waits, never fails) and **many subscribers** read them through
 //! cursors with [`Subscription::next`].
 //!
 //! # The shared window
-//! The retained window is **the only store**: one deque of frames under one mutex, hard-capped by
+//! The retained window is **the only store**: two deques of fragments under one mutex, hard-capped by
 //! `live.window_bytes` (`W`), `live.window_max_entries` and a monotonic age `live.window_max_age_secs`. A
 //! subscriber is a cursor (a few integers); no channel or per-subscriber queue holds frames, so memory is
 //! bounded by `W` (the parameter sets are charged inside it) whatever the subscriber count, plus the frames
-//! readers currently hold: a reader keeps at most the one `Arc<LiveFrame>` it was last handed alive after the
+//! readers currently hold: a reader keeps at most the one `Arc<HubFragment>` it was last handed alive after the
 //! window evicted it. Eviction is in whole GOPs, before
 //! every push, on bytes whatever the media clock says. After each keyframe GOPs older than the time target
 //! `live.window_min_ms` are dropped (a target below the cap, never a floor).
@@ -27,20 +27,37 @@
 //! (oversize, or charged above `W`) parameter set end the **epoch**: every subscriber ends, the window is cleared, the next epoch
 //! starts at the next keyframe. The parameter sets are kept across every epoch end except a parameter
 //! change. A **loss** (a discontinuity on a delta frame, an oversize frame) drops frames until the next
-//! keyframe and keeps the epoch; subscribers see the hole as [`HubItem::Skipped`]. A **GOP overrun** (the
-//! current GOP alone breaks a bound) ends every subscriber `Restarted` and clears the window but keeps the
-//! epoch and its clock.
+//! keyframe and keeps the epoch; subscribers see no hole (the fragment before it spans the gap). A **GOP
+//! overrun** (the current GOP alone breaks a bound) ends every all-frames subscriber `Restarted` and clears
+//! that window but keeps the epoch, its clock and the key view. The current GOP takes precedence over the key
+//! views: the oldest views make room for it before it is declared an overrun.
 //!
 //! # Handles
 //! [`LiveHub`] is the producer: dropping the last clone closes the hub (`SourceLost`). [`HubHandle`] only
 //! subscribes and does not keep it open. No lock is held across an `.await` (SEC-9).
 //!
-//! # Not here yet
-//! Muxing to fMP4 (the #298 writer, two per stream), the `LiveSource` implementation and the #407 items are
-//! ticket #411; the byte-budgeted tee and the recorder path are #412; the on-demand sub-stream hub is #413;
-//! the HTTP and WebSocket adapters are #301. The window currently holds frames, not fragments. Nothing in
-//! this crate calls [`HubHandle::tick`]: a periodic caller (#411) must, or a source that goes quiet is only
-//! noticed at the next publish or join.
+//! # Fragments, writers and the ports (ticket #411)
+//! The hub fragments what it is offered: two [`wardenlens_mp4::LiveWriter`]s per stream (every access unit,
+//! and keyframes only) run behind the window rules, and the window holds **fragments** (a complete `moof` +
+//! `mdat`, `Bytes` shared by every subscriber) in two deques: the all-frames one and the **key view**, with
+//! its own sequence space, built only while a keyframes subscriber exists. The all-frames writer holds each
+//! frame back by one frame to learn its duration, so a fragment appears when the next frame arrives; the held
+//! buffer is the frame's own buffer, charged once against `W`. A loss therefore leaves no hole: the held
+//! fragment before it spans the gap, and no `tfdt` jumps.
+//!
+//! Each epoch starts with the init segment the writers announce; a subscription carries it
+//! ([`Subscription::init`]). Without parameter sets there is no init segment and no epoch: a frame without
+//! them before the first init is refused, and [`HubError::NotStarted`] answers a join. The parameter sets
+//! travel with every frame the hub feeds the writers, so a frame a writer rejects does not consume them. A
+//! B slice is sticky ([`HubError::BFrames`]). A frame a writer refuses is a loss, any other refusal ends the
+//! epoch.
+//!
+//! [`HubHandle`] implements the core [`LiveSource`](wardenlens_core::live::LiveSource) port and
+//! [`Subscription`] its `LiveSubscription`. The timer rules (source stall, join burst, lag persistence) also
+//! run on every publish; for a source that went quiet spawn [`run_ticks`] next to the producer, which calls
+//! [`HubHandle::tick`] every [`TICK_INTERVAL`] until the hub closes. The byte-budgeted tee and the recorder
+//! path are #412; the on-demand sub-stream hub is #413; the HTTP and WebSocket adapters are #301. The memory
+//! of the writers' init segments and parameter copies (a few KiB per stream) is not charged against `W`.
 //!
 //! An ended subscription keeps its `live.max_streams` slot until it is dropped: a server must drop it at the
 //! first [`HubItem::End`].
@@ -49,9 +66,13 @@ mod hub;
 mod limits;
 mod window;
 
-pub use hub::{HubError, HubHandle, HubItem, LiveFrame, LiveHub, Subscription};
+pub use hub::{
+    HubError, HubFragment, HubHandle, HubItem, LiveHub, Subscription, TICK_INTERVAL, run_ticks,
+};
 pub use limits::{FRAME_OVERHEAD_BYTES, MAX_PARAM_SET_BYTES};
 pub use wardenlens_core::live::{LimitsError, LiveEndReason, LiveLimits, LiveLimitsInput};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fragments;
