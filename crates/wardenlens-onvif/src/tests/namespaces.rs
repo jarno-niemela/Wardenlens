@@ -78,3 +78,46 @@ fn declarations_spread_over_many_elements_count_together() {
         Some(OnvifError::TooManyNamespaces)
     );
 }
+
+/// `n` declarations in all, on elements of 8 each, every element repeating the same 8 pairs.
+fn repeated(n: usize) -> String {
+    let element = |k: usize| {
+        let decls: String = (0..k)
+            .map(|i| format!(" xmlns:p{i}=\"urn:example:{i}\""))
+            .collect::<Vec<_>>()
+            .concat();
+        format!("<a{decls}/>")
+    };
+    let inner = format!("{}{}", element(8).repeat(n / 8), element(n % 8));
+    format!(
+        "<env:Envelope xmlns:env=\"http://www.w3.org/2003/05/soap-envelope\"><env:Body><tev:PullMessagesResponse xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\">{inner}</tev:PullMessagesResponse></env:Body></env:Envelope>"
+    )
+}
+
+/// The same `(prefix, uri)` again does not count toward the 256; the raw total has its own,
+/// looser limit of 4096 (the envelope's `env` and `tev` are 2 of them).
+#[test]
+fn repeated_declarations_count_once_toward_the_distinct_limit_and_all_toward_the_raw_one() {
+    let parse = |n: usize| parse_pull_messages_response(repeated(n).as_bytes());
+    assert!(parse(8).is_ok());
+    assert!(parse(1_000).is_ok());
+    assert!(parse(4_094).is_ok());
+    assert_eq!(parse(4_095).err(), Some(OnvifError::TooManyNamespaces));
+    assert_eq!(parse(4_096).err(), Some(OnvifError::TooManyNamespaces));
+}
+
+/// The same prefix bound to different URIs is different declarations.
+#[test]
+fn the_same_prefix_with_different_uris_counts_each_time() {
+    let inner: String = (0..300)
+        .map(|i| format!("<a xmlns:tt=\"urn:example:{i}\"/>"))
+        .collect::<Vec<_>>()
+        .concat();
+    let xml = format!(
+        "<env:Envelope xmlns:env=\"http://www.w3.org/2003/05/soap-envelope\"><env:Body><tev:PullMessagesResponse xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\">{inner}</tev:PullMessagesResponse></env:Body></env:Envelope>"
+    );
+    assert_eq!(
+        parse_pull_messages_response(xml.as_bytes()).err(),
+        Some(OnvifError::TooManyNamespaces)
+    );
+}

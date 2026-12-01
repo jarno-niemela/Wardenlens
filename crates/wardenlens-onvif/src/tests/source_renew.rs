@@ -103,13 +103,14 @@ fn the_renewal_interval_follows_the_granted_lifetime() {
             renew_at(&r, interval.saturating_sub(1_000));
             r.item().await;
             assert_eq!(r.actions(), ["create", "pull"], "{name}: renewed early");
-            renew_at(&r, interval - 999);
+            // The first renewal is never within MIN_RENEW_AFTER (1 s) of the creation.
+            renew_at(&r, (interval - 999).max(1_000));
             r.item().await;
             assert_eq!(
                 r.actions(),
                 ["create", "pull", "renew", "pull"],
                 "{name}: not renewed at {} ms",
-                interval - 999
+                (interval - 999).max(1_000)
             );
         }
     });

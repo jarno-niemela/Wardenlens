@@ -3,8 +3,9 @@
 //! One pass over quick-xml events, no recursion: the element stack is a counter and the tree is a
 //! flat `Vec` of at most [`MAX_ELEMENTS`] entries nested at most [`MAX_DEPTH`] deep. DOCTYPE is
 //! refused, so no entity is ever defined; the five predefined entities and character references
-//! are resolved here, nothing else, so nothing can expand. Element names are kept without their prefix; the `xmlns` declarations are kept (at most 256 per reply) so a topic prefix can be resolved to its URI, and
-//! namespace URIs are not checked: the camera is only trusted to the extent that every value
+//! are resolved here, nothing else, so nothing can expand. Element names are kept without their
+//! prefix; the `xmlns` declarations are kept (at most 256 distinct ones per reply) so a topic
+//! prefix can be resolved to its URI. Namespace URIs are not checked: the camera is only trusted to the extent that every value
 //! read from the tree is validated afterwards (SEC-2).
 //!
 //! The same limits style as the `AgentDVR` importer: typed errors, a position only, no text.
@@ -33,11 +34,15 @@ pub(crate) struct EventAttrs {
     pub too_long: bool,
 }
 
-/// Most namespace declarations a whole reply may have. A real gSOAP envelope declares 27 (the
-/// Tapo captures in `spikes/`); 256 is far above any camera and, with [`MAX_NS_URI_BYTES`], the
-/// body and element limits, bounds the memory they take (SEC-2). A reply over it is refused
-/// (`OnvifError::TooManyNamespaces`), never silently read with some prefixes unresolved.
+/// Most DISTINCT `(prefix, uri)` namespace declarations a whole reply may have. A real gSOAP
+/// envelope declares 27 (the Tapo captures in `spikes/`); 256 is far above any camera. A
+/// notification that redeclares the same prefixes on its own elements adds nothing new. A reply
+/// over it is refused (`OnvifError::TooManyNamespaces`), never silently read with some prefixes
+/// unresolved.
 pub(crate) const MAX_NS_DECLARATIONS: usize = 256;
+/// Most namespace declarations of any kind in a reply, repeats included. With
+/// [`MAX_NS_URI_BYTES`], the body and the element limits it bounds the memory they take (SEC-2).
+pub(crate) const MAX_NS_TOTAL: usize = 4096;
 /// Longest namespace URI kept, in bytes. A longer one is stored as empty: it still shadows an
 /// outer binding of the same prefix and equals no URI this crate looks for.
 const MAX_NS_URI_BYTES: usize = 256;
@@ -184,8 +189,10 @@ struct Builder {
     /// Indices of the open elements, innermost last.
     open: Vec<usize>,
     root_done: bool,
-    /// Namespace declarations seen so far in the whole reply.
+    /// Namespace declarations seen so far in the whole reply, repeats included.
     ns_total: usize,
+    /// The distinct `(prefix, uri)` pairs among them.
+    ns_distinct: std::collections::HashSet<(String, String)>,
 }
 
 impl Builder {
@@ -218,7 +225,7 @@ impl Builder {
             };
             if let Some(prefix) = declared {
                 self.ns_total = self.ns_total.saturating_add(1);
-                if self.ns_total > MAX_NS_DECLARATIONS {
+                if self.ns_total > MAX_NS_TOTAL {
                     return Ok(Err(OnvifError::TooManyNamespaces));
                 }
                 let uri = if v.len() > MAX_NS_URI_BYTES {
@@ -226,6 +233,10 @@ impl Builder {
                 } else {
                     v.as_ref().to_owned()
                 };
+                self.ns_distinct.insert((prefix.to_owned(), uri.clone()));
+                if self.ns_distinct.len() > MAX_NS_DECLARATIONS {
+                    return Ok(Err(OnvifError::TooManyNamespaces));
+                }
                 ns.push((prefix.to_owned(), uri));
             }
             if attr.key.as_ref() == "token" {
@@ -305,6 +316,7 @@ fn read(text: &str) -> Result<Doc, OnvifError> {
         open: Vec::new(),
         root_done: false,
         ns_total: 0,
+        ns_distinct: std::collections::HashSet::new(),
     };
     let mut at_start = true;
     loop {

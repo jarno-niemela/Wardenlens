@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | `tns1:RuleEngine/CellMotionDetector/Motion` | `IsMotion` | `motion` (observed) |
 //! | `tns1:RuleEngine/PeopleDetector/People` | `IsPeople` | `person` (observed true and false) |
-//! | `tns1:RuleEngine/<any>/Intrusion` | `IsIntrusion` | `intrusion` (advertised, never triggered) |
+//! | `tns1:RuleEngine/<any>/Intrusion` | `IsIntrusion` | `intrusion` (advertised, not seen) |
 //! | `tns1:RuleEngine/<any>/LineCross` | `IsLineCross` | `line_cross` (likewise) |
 //! | `tns1:RuleEngine/<any>/Tamper` | `IsTamper` | `tamper` (likewise) |
 //! | `tns1:RuleEngine/<any>/TPSmartEvent` | `IsTPSmartEvent` | `smart_event` (likewise) |

@@ -19,7 +19,9 @@
 //!    grant, so a short grant is never stretched to the 30 s fallback. A pull is asked for only as
 //!    many whole seconds (at most 5, at least 1) as end before the renewal is due, with the HTTP
 //!    deadline cut to that plus 2 s; when less than [`MIN_PULL`] (1 s) is left the renewal goes
-//!    first, so it is never late by a whole long poll.
+//!    first, so it is never late by a whole long poll. At most one renewal goes out per
+//!    [`MIN_RENEW_AFTER`] (1 s; the creation counts as one), and a pull always goes between two
+//!    renewals, so a tiny grant cannot make a renew storm.
 //!    A renewal sends no `Lost`: the subscription never stopped.
 //! 4. After **any failure** (an unreachable camera, a closed connection, an empty or malformed
 //!    reply, a renew fault, a refused address) yield `Lost` once, if `Connected` had been yielded,
@@ -29,7 +31,8 @@
 //! An empty `PullMessagesResponse` (no notification inside it) is the normal answer to a pull
 //! that timed out and is not a failure; an empty HTTP body (a Tapo does that for `PT10S`) is.
 //! A camera that answers a pull with nothing at once would make the loop a busy loop, so
-//! [`EARLY_EMPTY_LIMIT`] (5) replies in a row that produced no signal (empty, or only unknown or invalid notifications) and that each came back in under
+//! [`EARLY_EMPTY_LIMIT`] (5) replies in a row that produced no signal (empty, or only unknown or
+//! invalid notifications) and that each came back in under
 //! [`EARLY_EMPTY_MS`] (1 s) of monotonic time are followed by one pause of [`EMPTY_PAUSE`] (1 s),
 //! and the count starts again. A camera that long-polls as asked, or sends notifications, never
 //! pauses: there is no sleep between its pulls (ADR 0007 section 7, R7). The pause adds at most 1 s
@@ -48,7 +51,8 @@
 //!
 //! The wall clock only stamps (`Arrival::wall`); every deadline is on the injected
 //! [`MonotonicClock`]. The wait for a retry (and the pause above) is a `tokio` sleep of the
-//! remaining time, so a test with a paused `tokio` clock does not wait. A signal is stamped once per response,
+//! remaining time, so a test with a paused `tokio` clock does not wait. A signal is stamped once
+//! per response,
 //! right after the body was read. A wall clock outside 2000 to 2099 (ADR 0005) drops the signals
 //! of that response and counts them in [`PullPointCounters::unstamped_signals`]; `Connected` and
 //! `Lost` are stamped with the nearest bound instead, so a state change is never lost.
@@ -67,8 +71,8 @@
 //! `NotAuthorized`), on a creation, a pull or a renewal, end the source with
 //! [`SourceError::CredentialsRefused`], after the pending `Lost`. One stray refusal does not:
 //! flaky cameras exist. The count starts again at a **successful pull** (a creation alone proves
-//! nothing: a camera may accept it and refuse every pull) and at any failure that is not a refusal. Every other failure is retried for
-//! good. A request that cannot be built (a user name XML cannot carry, no random source or clock)
+//! nothing: a camera may accept it and refuse every pull) and at any failure that is not a
+//! refusal. Every other failure is retried for good. A request that cannot be built (a user name XML cannot carry, no random source or clock)
 //! is retried too, with the same backoff and no connection opened: it shows as `Degraded`.
 //!
 //! # Credentials
@@ -93,8 +97,9 @@ use wardenlens_core::time::{Clock, DurationMs, MonoMs, MonotonicClock, UnixMs};
 use crate::OnvifClient;
 use crate::OnvifError;
 use crate::pullpoint::{
-    ACTION_PULL, ACTION_RENEW, MAX_NOTIFICATIONS, PullMessages, parse_pull_messages_response,
-    parse_renew_response, pull_messages_request_timeout, renew_request,
+    ACTION_PULL, ACTION_RENEW, MAX_NOTIFICATIONS, MAX_PULL_TIMEOUT_SECS, PullMessages,
+    parse_pull_messages_response, parse_renew_response, pull_messages_request_timeout,
+    renew_request,
 };
 use crate::pullpoint_exchange::{Live, classify, create, exchange};
 pub use crate::pullpoint_exchange::{MIN_PULL, MIN_RENEW_AFTER, RENEW_AFTER};
@@ -102,7 +107,7 @@ use crate::pullpoint_lifetime::camera_times;
 use crate::pullpoint_topics::{Mapped, map};
 
 /// The `PullMessages` timeout in seconds when no renewal is near (`PT5S`, ADR 0002).
-const FULL_PULL_SECS: u64 = 5;
+const FULL_PULL_SECS: u64 = MAX_PULL_TIMEOUT_SECS;
 /// An empty reply that came back in under this many milliseconds of monotonic time is "early".
 pub const EARLY_EMPTY_MS: u64 = 1_000;
 /// Early empty replies in a row after which the loop pauses once.
@@ -126,7 +131,8 @@ pub struct PullPointCounters {
     pub ignored_notifications: u64,
     /// Signals dropped because the wall clock was outside 2000 to 2099.
     pub unstamped_signals: u64,
-    /// Subscription addresses refused by [`parse_subscription_address`](crate::pullpoint::parse_subscription_address).
+    /// Subscription addresses refused by
+    /// [`parse_subscription_address`](crate::pullpoint::parse_subscription_address).
     pub refused_addresses: u64,
 }
 
@@ -308,6 +314,7 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
             match renewed {
                 Ok(times) => {
                     if let Some(l) = self.live.as_mut() {
+                        l.renew_sent(started);
                         l.take_reply(started, times);
                     }
                 }
@@ -332,6 +339,9 @@ impl<W: Clock, M: MonotonicClock, J: JitterSource> PullPointSource<W, M, J> {
         .await;
         match pulled {
             Ok(messages) => {
+                if let Some(l) = self.live.as_mut() {
+                    l.pull_sent();
+                }
                 self.auth_refusals = 0;
                 let queued = self.pending.len();
                 self.accept(&messages);

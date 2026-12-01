@@ -20,7 +20,9 @@ use crate::transport::{ClientConfig, Request1, post_with_attempts};
 /// ever used, whatever the camera grants, so a camera that overstates its lifetime is still
 /// renewed every 30 s.
 pub const RENEW_AFTER: DurationMs = DurationMs::from_secs(30);
-/// The shortest interval between renewals: a tiny or hostile grant cannot make a request storm.
+/// The shortest gap between two renewals, and between the creation and the first renewal: a tiny
+/// or hostile grant cannot make a request storm. Guaranteed: at most one renewal is sent per
+/// `MIN_RENEW_AFTER` of monotonic time, and at least one pull is sent between two renewals.
 pub const MIN_RENEW_AFTER: DurationMs = DurationMs::from_secs(1);
 
 /// The least time a pull is given, and the least left before a renewal that a pull is still sent
@@ -37,6 +39,10 @@ pub(crate) struct Live {
     offset: Option<i64>,
     /// The last lifetime a reply granted.
     last_grant: Option<DurationMs>,
+    /// When the last renewal (or, at first, the creation) was sent.
+    last_renew_sent: MonoMs,
+    /// A pull has been sent since the last renewal (true until the first renewal).
+    pulled_since_renew: bool,
 }
 
 impl Live {
@@ -62,9 +68,25 @@ impl Live {
         left.checked_div(1000).unwrap_or(0).clamp(1, full)
     }
 
-    /// True when a pull no longer fits before the renewal: less than [`MIN_PULL`] is left.
+    /// True when the renewal goes before the next pull: less than [`MIN_PULL`] is left before it
+    /// is due, at least [`MIN_RENEW_AFTER`] has passed since the last one was sent, and a pull
+    /// has been sent since. Otherwise a pull is sent (clipped to [`Self::pull_secs`]). `renew_due` is never under [`MIN_RENEW_AFTER`] after the
+    /// last renewal was sent, so a pull is never clipped below the gap.
     pub(crate) fn renew_first(&self, now: MonoMs) -> bool {
-        now.saturating_add(MIN_PULL) > self.renew_due
+        self.pulled_since_renew
+            && now >= self.last_renew_sent.saturating_add(MIN_RENEW_AFTER)
+            && now.saturating_add(MIN_PULL) > self.renew_due
+    }
+
+    /// Records that a renewal was sent at `started`.
+    pub(crate) fn renew_sent(&mut self, started: MonoMs) {
+        self.last_renew_sent = started;
+        self.pulled_since_renew = false;
+    }
+
+    /// Records that a pull was sent.
+    pub(crate) fn pull_sent(&mut self) {
+        self.pulled_since_renew = true;
     }
 }
 
@@ -78,7 +100,8 @@ pub(crate) fn renew_interval(granted: Option<DurationMs>) -> DurationMs {
 }
 
 /// One request to the configured host: a single attempt, because the source's loop owns the
-/// retry. `head_deadline` shortens, never lengthens, how long the camera may take to answer. `build` runs once per attempt, so every attempt has a fresh nonce and `Created`
+/// retry. `head_deadline` shortens, never lengthens, how long the camera may take to answer.
+/// `build` runs once per attempt, so every attempt has a fresh nonce and `Created`
 /// (the `Request1::body` contract).
 pub(crate) async fn exchange<T>(
     client: &OnvifClient,
@@ -134,6 +157,8 @@ pub(crate) async fn create(client: &OnvifClient, now: MonoMs) -> Result<Live, On
         renew_due: now,
         offset: None,
         last_grant: None,
+        last_renew_sent: now,
+        pulled_since_renew: true,
     };
     live.take_reply(now, times);
     Ok(live)
@@ -186,6 +211,8 @@ mod tests {
             renew_due: MonoMs::from_millis(due),
             offset: None,
             last_grant: None,
+            last_renew_sent: MonoMs::from_millis(0),
+            pulled_since_renew: true,
         }
     }
 
