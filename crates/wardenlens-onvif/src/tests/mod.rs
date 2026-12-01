@@ -16,4 +16,8 @@ mod parse;
 mod props;
 mod pullpoint;
 mod server;
+mod source;
+mod source_fail;
+mod source_rig;
+mod source_topics;
 mod stream_uri;

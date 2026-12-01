@@ -1,5 +1,5 @@
 //! ONVIF `PullPoint` event subscriptions, the pure layer (ADR 0002 section 4 and Decision): request
-//! envelopes in, typed replies out. No I/O; the subscription loop is task #314.
+//! envelopes in, typed replies out. No I/O; the subscription loop is [`crate::PullPointSource`].
 //!
 //! # Requests
 //!
@@ -416,7 +416,7 @@ pub enum PropertyOperation {
 }
 
 /// A notification time: `YYYY-MM-DDThh:mm:ss`, an optional fraction of 1 to 9 digits, and `Z`.
-/// The shape is checked, the calendar is not; mapping to a time is task #314.
+/// The shape is checked, the calendar is not; the source stamps arrivals with its own clock and never uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UtcTime(String);
 

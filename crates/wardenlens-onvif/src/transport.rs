@@ -66,7 +66,7 @@ impl Default for ClientConfig {
 
 /// Jitter from the operating system's random source. A failing source gives 0: jitter only
 /// spreads retries and is not security-relevant.
-struct OsJitter;
+pub(crate) struct OsJitter;
 
 impl JitterSource for OsJitter {
     fn next_u64(&mut self) -> u64 {
@@ -172,9 +172,20 @@ pub(crate) async fn post(
     req: &Request1<'_>,
     cfg: &ClientConfig,
 ) -> Result<(u16, Bytes), OnvifError> {
+    post_with_attempts(req, cfg, MAX_ATTEMPTS).await
+}
+
+/// [`post`] with `attempts` tries (raised to 1). The subscription loop makes one: it owns the
+/// retry, with its own backoff and its `Lost` signal at the first failure.
+pub(crate) async fn post_with_attempts(
+    req: &Request1<'_>,
+    cfg: &ClientConfig,
+    attempts: u8,
+) -> Result<(u16, Bytes), OnvifError> {
+    let attempts = attempts.max(1);
     let mut jitter = OsJitter;
     let mut live = None;
-    for n in 0..MAX_ATTEMPTS {
+    for n in 0..attempts {
         if n > 0 {
             tokio::time::sleep(retry_delay(&cfg.backoff, n, &mut jitter)).await;
         }
@@ -188,9 +199,7 @@ pub(crate) async fn post(
         }
     }
     let Some(live) = live else {
-        return Err(OnvifError::Unreachable {
-            attempts: MAX_ATTEMPTS,
-        });
+        return Err(OnvifError::Unreachable { attempts });
     };
     let status = live.response.status().as_u16();
     if status == 401 {
