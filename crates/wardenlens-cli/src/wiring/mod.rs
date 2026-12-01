@@ -39,6 +39,7 @@ mod limits;
 mod lock;
 mod status;
 mod storage_task;
+mod ui;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -364,14 +365,16 @@ where
     .await;
     tracing::info!(cameras = %running.len(), "recording started");
 
-    let router = wardenlens_api::router(
-        Arc::new(index.clone()),
+    // After the recorders started: a slow or broken bundle never delays or stops recording.
+    let router = build_router(
+        config.assets_dir(),
+        &index,
         Directory::new(directory),
         links,
         Snapshots::new(snapshots_rx),
-        index.clone(),
         files,
-    );
+    )
+    .await;
     let stop_http = CancelToken::new();
     let http = tokio::spawn(http::serve(
         listener,
@@ -391,6 +394,24 @@ where
         cancel,
     };
     shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
+}
+
+/// The API router, with the UI when a bundle was loaded.
+async fn build_router(
+    assets_dir: Option<&std::path::Path>,
+    index: &SharedIndex,
+    directory: Directory,
+    links: Links,
+    snapshots: Snapshots,
+    files: RequestFiles,
+) -> axum::Router {
+    let (store, recordings) = (Arc::new(index.clone()), index.clone());
+    match ui::load_for_serve(assets_dir).await {
+        Some(ui) => wardenlens_api::router_with_ui(
+            store, directory, links, snapshots, recordings, files, ui,
+        ),
+        None => wardenlens_api::router(store, directory, links, snapshots, recordings, files),
+    }
 }
 
 /// The running parts that [`shut_down`] stops.

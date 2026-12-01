@@ -13,6 +13,18 @@ tag with `docker buildx imagetools inspect <image:tag>`, review it and edit `doc
 (`scripts/tests/docker.test.sh` fails on an unpinned `FROM`). The service runs as the fixed non-root **uid/gid 10001**. There is no
 `curl`: the healthcheck is `wardenlens health`.
 
+The image also carries the web UI (#289, ADR 0010 section 6). A separate `ui-build` stage (the same pinned Rust image,
+`WORKDIR /wardenlens-ui-build`) installs the `wasm32-unknown-unknown` target and the pinned `wasm-bindgen-cli`, runs
+`cargo fetch --locked` and `scripts/ui-build`, and the runtime stage copies `target/ui/dist` to
+`/usr/local/share/wardenlens/ui` as its own read-only layer; `docs/config.docker.toml` points `ui.assets_dir` there. The
+`.dockerignore` admits `docs/openapi.json` and `scripts/ui-build` for that stage and nothing else from `docs/` and `scripts/`.
+The server stage still builds only `-p wardenlens-cli`, so the image's server build never compiles Leptos.
+At start-up `serve` loads the bundle once (a UI change needs a restart). A missing or invalid bundle (a symlink, a `..` name,
+a size or digest mismatch, a cap exceeded) logs **one** `ERROR` line with a fixed reason code and no path, and the service runs
+without a UI: every path outside `/api/` answers `404`, and recording and the API are unaffected. Check the log for
+`UI bundle loaded` after a deploy. The `ui-build` stage needs the network and `scripts/ui-build` (task #283); it has not been
+built in this repository's gate.
+
 No secret is in the image or in an environment variable. `.dockerignore` excludes `/secrets/`, `*.key`, `*.secret*`, `*.local.*` and
 `.env*` at any depth (Docker matches its patterns from the context root, so the nested `**/` forms are listed too), and `.gitignore`
 excludes `/secrets/`, `*.key`, `*.secret*`, `*.local.*` and `.env*`.
