@@ -7,6 +7,11 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+# `Index::busy_timeout`, the read-back of the scoped busy timeout, for the tests of the crates that
+# use `with_busy_timeout`. Not needed by any production build.
+test-support = []
+
 [dependencies]
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 thiserror = { workspace = true }
@@ -14,6 +19,8 @@ wardenlens-core = { workspace = true }
 wardenlens-fsutil = { path = "../wardenlens-fsutil" }
 
 [dev-dependencies]
+# `trace` only for the tests that count the statements and transactions a call begins.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "trace"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 rustix = { workspace = true }

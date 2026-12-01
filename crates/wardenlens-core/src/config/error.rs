@@ -3,6 +3,7 @@
 //! messages are never forwarded because they quote the input (SEC-6).
 
 use super::bind::BindError;
+use crate::live::NetParseError;
 
 /// Why a listen address was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,35 @@ pub enum ConflictKind {
     Same,
     /// The first path lies inside the second (or the other way round for the two roots).
     Nested,
+}
+
+/// Why an `api.allowed_origins` entry was rejected. None of them echoes the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OriginProblem {
+    /// Longer than 255 bytes.
+    TooLong,
+    /// Has no `scheme://` part.
+    NoScheme,
+    /// The scheme is neither `https` nor `http`.
+    BadScheme,
+    /// Contains userinfo (`@`).
+    Userinfo,
+    /// Contains a path (including a trailing slash), a query, a fragment or a backslash.
+    PathQueryOrFragment,
+    /// Contains a wildcard (`*`).
+    Wildcard,
+    /// The host is not ASCII (write an internationalised name in its `xn--` form).
+    NonAsciiHost,
+    /// The host is empty, has an empty or over-long label, a character outside letters, digits and
+    /// `-`, or is a malformed IPv6 literal.
+    BadHost,
+    /// The port is empty, not a decimal number, zero or above 65535.
+    BadPort,
+    /// Scheme `http` for a host other than `localhost`, `127.0.0.1` and `[::1]`.
+    HttpNotLoopback,
+    /// The same origin as an earlier entry after normalisation.
+    Duplicate,
 }
 
 /// Why a config was rejected.
@@ -129,4 +159,69 @@ pub enum ConfigError {
         /// The reason.
         reason: ConflictKind,
     },
+    /// A network list entry is not a valid `addr/prefix`.
+    #[error("key {key} entry {entry} is not a valid network: {}", match reason {
+        NetParseError::NoPrefix => "no /prefix length",
+        NetParseError::BadAddress => "not an ip address",
+        NetParseError::BadPrefix => "prefix length is not a number",
+        NetParseError::PrefixTooLong => "prefix length is longer than the address",
+    })]
+    Network {
+        /// Dotted key.
+        key: &'static str,
+        /// 1-based position in the list.
+        entry: usize,
+        /// The reason.
+        reason: NetParseError,
+    },
+    /// A list has more entries than accepted.
+    #[error("key {key} has more than {max} entries")]
+    TooMany {
+        /// Dotted key.
+        key: &'static str,
+        /// Largest accepted number of entries.
+        max: usize,
+    },
+    /// An `api.allowed_origins` entry is not acceptable.
+    #[error("key api.allowed_origins entry {entry} rejected: {}", match reason {
+        OriginProblem::TooLong => "longer than 255 bytes",
+        OriginProblem::NoScheme => "not of the form scheme://host[:port]",
+        OriginProblem::BadScheme => "scheme is neither https nor http",
+        OriginProblem::Userinfo => "contains userinfo",
+        OriginProblem::PathQueryOrFragment => "contains a path, query, fragment or trailing slash",
+        OriginProblem::Wildcard => "contains a wildcard",
+        OriginProblem::NonAsciiHost => "host is not ascii, write it in its xn-- form",
+        OriginProblem::BadHost => "host is not a valid name or ipv6 literal",
+        OriginProblem::BadPort => "port is not a number from 1 to 65535",
+        OriginProblem::HttpNotLoopback => "http is allowed only for localhost, 127.0.0.1 and [::1]",
+        OriginProblem::Duplicate => "same origin as an earlier entry",
+    })]
+    Origin {
+        /// 1-based position in the list.
+        entry: usize,
+        /// The reason.
+        reason: OriginProblem,
+    },
+    /// `service.environment` is neither `production` nor `staging`.
+    #[error("key service.environment must be \"production\" or \"staging\"")]
+    UnknownEnvironment,
+    /// Exactly one of the two TLS files is set.
+    #[error("key {set} is set but {missing} is not; set both TLS files or neither")]
+    TlsFilesUnpaired {
+        /// The key that is set.
+        set: &'static str,
+        /// The key that is absent.
+        missing: &'static str,
+    },
+    /// A listener that is not loopback has no TLS files.
+    #[error("api.listen is not loopback and api.tls_cert_file / api.tls_key_file are not both set")]
+    TlsRequired,
+    /// A TLS listener on a wildcard address has no allowed origin, so no login could succeed.
+    #[error(
+        "api.listen is a wildcard address and api.allowed_origins is empty, so no origin can be derived"
+    )]
+    WildcardNeedsOrigins,
+    /// `auth.session_idle_secs` exceeds `auth.session_absolute_secs`.
+    #[error("key auth.session_idle_secs must not exceed auth.session_absolute_secs")]
+    SessionIdleAboveAbsolute,
 }

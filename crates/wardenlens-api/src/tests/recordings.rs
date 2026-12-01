@@ -1104,3 +1104,58 @@ fn the_recordings_module_touches_no_file_system_api() {
         assert!(!src.contains(banned), "{banned}");
     }
 }
+
+/// Opens that answer `IndexUnavailable` for one id (#420): the index did not answer by its
+/// deadline.
+struct SlowIndexFiles(wardenlens_core::storage::MemorySegmentFiles);
+
+impl SegmentFiles for SlowIndexFiles {
+    type Handle = <wardenlens_core::storage::MemorySegmentFiles as SegmentFiles>::Handle;
+
+    fn open_segment(&self, id: SegmentId) -> Result<OpenedSegment<Self::Handle>, SegmentOpenError> {
+        if id.as_u64() == 7 {
+            return Err(SegmentOpenError::IndexUnavailable);
+        }
+        self.0.open_segment(id)
+    }
+}
+
+#[tokio::test]
+async fn an_index_that_does_not_answer_is_503_with_retry_after_and_frees_its_slot() {
+    let inner = wardenlens_core::storage::MemorySegmentFiles::new();
+    inner.insert(SegmentId::new(1), Tier::Hot, b"ok");
+    let store = FakeStore::default();
+    let token = Token::generate().unwrap();
+    store.add(&token, false);
+    let app = build(
+        Arc::new(store),
+        FakeDirectory::default(),
+        FakeStatus::default(),
+        FakeStorage::default(),
+        FakeLister::default(),
+        SlowIndexFiles(inner),
+        Limits {
+            max_downloads: 1,
+            ..LIMITS
+        },
+    );
+    let auth = format!("Bearer {}", token.expose());
+    let get = |id: u64| {
+        let req = Request::builder()
+            .uri(format!("/api/v1/recordings/{id}/file"))
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    for _ in 0..3 {
+        let resp = get(7).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(header_str(resp.headers(), header::RETRY_AFTER), Some("5"));
+        assert_eq!(body_string(resp).await, r#"{"error":"unavailable"}"#);
+        // The single slot is free again, so the next download is served, not refused.
+        let resp = get(1).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        wait_for_slot(&get).await;
+    }
+}

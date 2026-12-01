@@ -8,6 +8,10 @@
 //! `PRAGMA user_version`; an older file is migrated step by step, a newer one is refused and left
 //! untouched. [`Index`] implements the core port [`wardenlens_core::storage::SegmentIndex`].
 //!
+//! The events table of ADR 0007 section 8 (migration 5) has its synchronous store and lister methods
+//! in `events` (apply, touch, recovery, the orphan sweep, list, get, the start-up count repair) and
+//! its retention in `prune`; the cli wraps them in the async core ports.
+//!
 //! The API is synchronous. Async callers wrap it in `spawn_blocking`. One process owns the file
 //! (ADR 0005 section 7: an exclusive lock held by the cli).
 //!
@@ -17,9 +21,11 @@
 mod cameras;
 mod cursor;
 mod error;
+mod events;
 mod migrate;
 mod open;
 mod ops;
+mod prune;
 mod readonly;
 mod registry;
 mod rows;
@@ -28,6 +34,7 @@ mod tokens;
 
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::registry::Held;
 use crate::sql::Db;
@@ -35,13 +42,18 @@ use wardenlens_fsutil::FileLock;
 
 pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
 pub use error::{CursorFault, IndexError};
+pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
 pub use open::BUSY_TIMEOUT;
+pub use prune::{PrunePlan, PruneRun, STEP_READS};
 pub use readonly::ReadOnlyIndex;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
 
 /// An open index. Holds the connection and, until it is dropped, the descriptor whose identity
 /// was checked at open (so the inode cannot be recycled under the comparison).
 pub struct Index {
+    // Where the next retention run continues when the last one could not read every camera (a
+    // plain field: no descriptor, so its drop order does not matter).
+    prune_after: std::cell::Cell<Option<String>>,
     // Field order is the drop order: the connection closes first, then the descriptors. Closing
     // any descriptor of the main file drops the process's POSIX locks on it, including SQLite's
     // WAL shared lock, so none of them may close while the connection is live.
@@ -66,7 +78,69 @@ pub(crate) fn parent_of(path: &Path) -> &Path {
     }
 }
 
+/// Restores the busy timeout that was in force when the scope began (also when the scoped
+/// closure panics): the default at the outermost level, the enclosing scope's value in a nested one.
+struct BusyScope<'a> {
+    index: &'a mut Index,
+    previous: Duration,
+}
+
+impl Drop for BusyScope<'_> {
+    fn drop(&mut self) {
+        // The setter only stores the timeout in the open connection; it has nothing to report.
+        let _ = self.index.conn.set_busy_timeout(self.previous);
+    }
+}
+
 impl Index {
+    /// The busy timeout of the connection right now (5 s unless inside
+    /// [`with_busy_timeout`](Self::with_busy_timeout)).
+    ///
+    /// # Errors
+    /// [`IndexError::Sqlite`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn busy_timeout(&self) -> Result<Duration, IndexError> {
+        self.current_busy_timeout()
+    }
+
+    fn current_busy_timeout(&self) -> Result<Duration, IndexError> {
+        let ms: i64 = sql::query_row(&self.conn, sql::GET_BUSY, [], |r| r.get(0))
+            .map_err(IndexError::sqlite("busy timeout"))?;
+        Ok(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+    }
+
+    /// Runs `f` with the connection's busy timeout set to `timeout` (ADR 0009 section 5.2: 0.5 s
+    /// on the request path), and restores the value in force before it (so [`BUSY_TIMEOUT`] at the
+    /// outermost level, the enclosing scope's value in a nested call) before returning, also when
+    /// `f` panics, so no other caller of the shared handle ever sees the short value.
+    ///
+    /// # Errors
+    /// [`IndexError::PragmaRefused`] when `timeout` is more than SQLite's `int` milliseconds
+    /// (`i32::MAX`; the setter would panic on it); [`IndexError::Sqlite`] when the current value
+    /// cannot be read or the new one cannot be set. `f` is then not run.
+    pub fn with_busy_timeout<R>(
+        &mut self,
+        timeout: Duration,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, IndexError> {
+        if i32::try_from(timeout.as_millis()).is_err() {
+            return Err(IndexError::PragmaRefused {
+                pragma: "busy_timeout",
+            });
+        }
+        let previous = self.current_busy_timeout()?;
+        self.conn
+            .set_busy_timeout(timeout)
+            .map_err(IndexError::sqlite("busy timeout"))?;
+        let scope = BusyScope {
+            index: self,
+            previous,
+        };
+        let out = f(&mut *scope.index);
+        drop(scope);
+        Ok(out)
+    }
+
     /// Opens the index at `path`, creating it (mode `0600`) when the file is missing or empty,
     /// and migrates it to the schema of this build.
     ///
@@ -132,6 +206,7 @@ impl Index {
     ) -> Result<Self, IndexError> {
         let opened = open::open(path, migrations, between, lock_wait, hook)?;
         Ok(Self {
+            prune_after: std::cell::Cell::new(None),
             conn: opened.conn,
             _lock: opened.lock,
             _held: opened.held,
@@ -152,6 +227,7 @@ pub(crate) struct Foreign {
 impl Index {
     pub(crate) fn into_foreign(self) -> Foreign {
         let Self {
+            prune_after: _,
             conn,
             _lock: lock,
             _held: held,

@@ -15,6 +15,8 @@ pub enum CursorFault {
     Malformed,
     /// Issued for another camera than the one being listed.
     WrongCamera,
+    /// An event cursor issued for another filter (camera, kinds or range) than the one being listed.
+    WrongFilter,
 }
 
 /// Every failure of the index.
