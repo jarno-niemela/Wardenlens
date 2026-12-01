@@ -110,6 +110,43 @@ async fn read_request(stream: &mut TcpStream) -> Option<String> {
     }
 }
 
+/// Decides, per request text, what the scripted fake answers.
+pub(crate) type Script = Arc<dyn Fn(&str) -> Reply + Send + Sync>;
+
+/// A fake on `ip` (port chosen by the system) that answers each request as `script` says, and
+/// records every request. Nothing is dropped without being counted in `accepted`.
+pub(crate) async fn spawn_scripted(ip: &str, script: Script) -> Fake {
+    let listener = TcpListener::bind((ip, 0)).await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (acc, reqs) = (accepted.clone(), requests.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            acc.fetch_add(1, Ordering::SeqCst);
+            let (script, reqs) = (script.clone(), reqs.clone());
+            tokio::spawn(async move {
+                let Some(request) = read_request(&mut stream).await else {
+                    return;
+                };
+                let reply = script(&request);
+                if let Ok(mut r) = reqs.lock() {
+                    r.push(request);
+                }
+                respond(stream, reply).await;
+            });
+        }
+    });
+    Fake {
+        addr,
+        accepted,
+        requests,
+    }
+}
+
 async fn serve(mut stream: TcpStream, reply: Reply, requests: Arc<Mutex<Vec<String>>>) {
     let Some(request) = read_request(&mut stream).await else {
         return;
@@ -117,6 +154,10 @@ async fn serve(mut stream: TcpStream, reply: Reply, requests: Arc<Mutex<Vec<Stri
     if let Ok(mut r) = requests.lock() {
         r.push(request);
     }
+    respond(stream, reply).await;
+}
+
+async fn respond(mut stream: TcpStream, reply: Reply) {
     match reply {
         Reply::Http { status, body } => {
             let head = format!(

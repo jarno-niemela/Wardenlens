@@ -1,5 +1,5 @@
 //! ONVIF `PullPoint` event subscriptions, the pure layer (ADR 0002 section 4 and Decision): request
-//! envelopes in, typed replies out. No I/O; the subscription loop is task #314.
+//! envelopes in, typed replies out. No I/O; the subscription loop is [`crate::PullPointSource`].
 //!
 //! # Requests
 //!
@@ -62,6 +62,12 @@ const DEFAULT_HTTP_PORT: NonZeroU16 = match NonZeroU16::new(80) {
 };
 const NS_EVENTS: &str = "http://www.onvif.org/ver10/events/wsdl";
 const NS_WSNT: &str = "http://docs.oasis-open.org/wsn/b-2";
+pub(crate) const ACTION_CREATE: &str =
+    "http://www.onvif.org/ver10/events/wsdl/EventPortType/CreatePullPointSubscriptionRequest";
+pub(crate) const ACTION_PULL: &str =
+    "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesRequest";
+pub(crate) const ACTION_RENEW: &str =
+    "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/RenewRequest";
 const TOPIC_DIALECT: &str = "http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet";
 
 /// The `PullMessages` timeout: 5 seconds (ADR 0002 Decision, Tapo).
@@ -149,11 +155,7 @@ pub fn create_pull_point_request(
          <tev:InitialTerminationTime>{SUBSCRIPTION_TERMINATION}</tev:InitialTerminationTime>\
          </tev:CreatePullPointSubscription>"
     );
-    request(
-        credential,
-        "http://www.onvif.org/ver10/events/wsdl/EventPortType/CreatePullPointSubscriptionRequest",
-        &body,
-    )
+    request(credential, ACTION_CREATE, &body)
 }
 
 /// `PullMessages` with the [`PULL_TIMEOUT`] and a `MessageLimit` of `limit`, raised to 1 and cut
@@ -165,17 +167,30 @@ pub fn pull_messages_request(
     credential: Option<&Credential>,
     limit: u16,
 ) -> Result<PullPointRequest, OnvifError> {
+    pull_messages_request_timeout(credential, limit, MAX_PULL_TIMEOUT_SECS)
+}
+
+/// The longest `PullMessages` timeout this crate asks for, in seconds ([`PULL_TIMEOUT`]).
+pub const MAX_PULL_TIMEOUT_SECS: u64 = 5;
+
+/// [`pull_messages_request`] with a timeout of `timeout_secs` whole seconds, raised to 1 and cut
+/// at [`MAX_PULL_TIMEOUT_SECS`].
+///
+/// # Errors
+/// `UserNotXmlSafe`, `Random` or `Clock` from the security header.
+pub fn pull_messages_request_timeout(
+    credential: Option<&Credential>,
+    limit: u16,
+    timeout_secs: u64,
+) -> Result<PullPointRequest, OnvifError> {
     let max = u16::try_from(MAX_NOTIFICATIONS).unwrap_or(u16::MAX);
     let limit = limit.clamp(1, max);
+    let timeout = timeout_secs.clamp(1, MAX_PULL_TIMEOUT_SECS);
     let body = format!(
-        "<tev:PullMessages xmlns:tev=\"{NS_EVENTS}\"><tev:Timeout>{PULL_TIMEOUT}</tev:Timeout>\
+        "<tev:PullMessages xmlns:tev=\"{NS_EVENTS}\"><tev:Timeout>PT{timeout}S</tev:Timeout>\
          <tev:MessageLimit>{limit}</tev:MessageLimit></tev:PullMessages>"
     );
-    request(
-        credential,
-        "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesRequest",
-        &body,
-    )
+    request(credential, ACTION_PULL, &body)
 }
 
 /// `Renew` for [`SUBSCRIPTION_TERMINATION`] more.
@@ -186,11 +201,7 @@ pub fn renew_request(credential: Option<&Credential>) -> Result<PullPointRequest
     let body = format!(
         "<wsnt:Renew xmlns:wsnt=\"{NS_WSNT}\"><wsnt:TerminationTime>{SUBSCRIPTION_TERMINATION}</wsnt:TerminationTime></wsnt:Renew>"
     );
-    request(
-        credential,
-        "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/RenewRequest",
-        &body,
-    )
+    request(credential, ACTION_RENEW, &body)
 }
 
 /// `Unsubscribe`.
@@ -416,7 +427,7 @@ pub enum PropertyOperation {
 }
 
 /// A notification time: `YYYY-MM-DDThh:mm:ss`, an optional fraction of 1 to 9 digits, and `Z`.
-/// The shape is checked, the calendar is not; mapping to a time is task #314.
+/// The shape is checked, the calendar is not; the source stamps arrivals with its own clock and never uses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UtcTime(String);
 
@@ -462,6 +473,10 @@ pub struct SimpleItem {
 pub struct Notification {
     /// The topic, for example `tns1:RuleEngine/CellMotionDetector/Motion`.
     pub topic: String,
+    /// The namespace URI the in-scope `xmlns` declarations bind the topic's prefix to (the
+    /// default namespace for a topic without one), or `None` when it is not declared. The prefix
+    /// is the camera's choice; the namespace is what names the topic set.
+    pub topic_namespace: Option<String>,
     /// The `PropertyOperation` attribute, if the camera sent one.
     pub property_operation: Option<PropertyOperation>,
     /// The `UtcTime` attribute, if the camera sent one.
@@ -546,7 +561,8 @@ fn item_group(doc: &Doc, group: Option<usize>) -> Option<Vec<SimpleItem>> {
 }
 
 fn notification(doc: &Doc, msg: usize) -> Option<(Notification, bool)> {
-    let topic = doc.elem(doc.child(msg, "Topic")?)?;
+    let topic_idx = doc.child(msg, "Topic")?;
+    let topic = doc.elem(topic_idx)?;
     let topic_text = topic.text.trim();
     let topic_ok = !topic.text_too_long
         && !topic_text.is_empty()
@@ -557,6 +573,8 @@ fn notification(doc: &Doc, msg: usize) -> Option<(Notification, bool)> {
     if !topic_ok {
         return None;
     }
+    let prefix = topic_text.split_once(':').map_or("", |(p, _)| p);
+    let topic_namespace = doc.resolve_prefix(topic_idx, prefix).map(str::to_owned);
     // `wsnt:Message` holds `tt:Message`, which carries the attributes and the items.
     let inner = doc.path(msg, &["Message", "Message"])?;
     let attrs = &doc.elem(inner)?.event_attrs;
@@ -575,6 +593,7 @@ fn notification(doc: &Doc, msg: usize) -> Option<(Notification, bool)> {
     Some((
         Notification {
             topic: topic_text.to_owned(),
+            topic_namespace,
             property_operation,
             utc_time,
             source_items: item_group(doc, doc.child(inner, "Source"))?,
