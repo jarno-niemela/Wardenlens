@@ -19,15 +19,21 @@ mod error;
 mod header;
 mod moof;
 mod source;
+mod table;
 mod tree;
 mod walk;
 
+#[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
+mod table_tests;
 #[cfg(test)]
 mod tests;
 
 pub use error::{Mp4BoxError, SourceError};
 pub use header::{BoxHeader, HEADER_LEN, parse_header};
 pub use source::{ByteSource, SliceSource};
+pub use table::{FragmentEntry, FragmentTable, InitFields, fragment_table, init_fields};
 pub use walk::{
     MAX_FILE_LEN, MAX_FRAGMENTS, MAX_PAYLOAD_LEN, MAX_SAMPLES_PER_FRAGMENT, Mp4Summary, summarize,
 };

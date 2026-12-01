@@ -8,6 +8,8 @@ use super::walk::MAX_DEPTH;
 pub(super) struct Child<'a> {
     pub(super) header: BoxHeader,
     pub(super) body: &'a [u8],
+    /// Offset of the box header within the parent payload.
+    pub(super) start: usize,
 }
 
 /// Walks the direct children of a payload, validating each against the parent.
@@ -34,8 +36,13 @@ impl<'a> Children<'a> {
         let size = usize::try_from(header.size()).map_err(|_| Mp4BoxError::Overflow)?;
         let head = usize::try_from(header.header_len()).map_err(|_| Mp4BoxError::Overflow)?;
         let body = rest.get(head..size).ok_or(Mp4BoxError::TruncatedHeader)?;
+        let start = self.pos;
         self.pos = self.pos.checked_add(size).ok_or(Mp4BoxError::Overflow)?;
-        Ok(Some(Child { header, body }))
+        Ok(Some(Child {
+            header,
+            body,
+            start,
+        }))
     }
 }
 

@@ -627,7 +627,7 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   no recording in range `404`. Response `200 video/mp4` (init segment, then fragments) with `Content-Length` (computed
   from the plan), `Content-Disposition: attachment` only with `?download=1`, and the headers `Wardenlens-Clip-Start-Ms`,
   `Wardenlens-Clip-End-Ms` (UTC Unix ms of the first and last included fragment's media start and end; **wall time of a fragment = its segment's `started_at_ms` + (fragment `tfdt` - segment first `tfdt`) x 1000 / 90000, rounded down for starts and up for ends**; **all of this arithmetic is checked** (`checked_mul`/`checked_add`, or `u128` with a checked narrowing to the `i64` of a UTC millisecond), and an overflow is `ClipError::DurationTooLarge`, never a wrap or a panic; the same for `media_offset_ms` and the sum of `duration_ticks`; `started_at_ms` is an `i64` (`UnixMs`), the `tfdt` difference is multiplied in `u128` (at most about 2.05e17 ms, which always fits an `i64`), and the wall time must land in `0..=i64::MAX`; the table test is in section 11), **`Wardenlens-Clip-Segment-Map`** (`<media_offset_ms>@<wall_ms>` per included segment, where `wall_ms` is the wall time of that segment's **first included fragment** (not the segment's start) and `media_offset_ms` is the rebased clip time of that fragment, rounded down; comma separated, at most 32 entries and 1 KiB, so the player can map the playhead to wall time and show the gaps between segments that the contiguous `tfdt` hides) and, when the
-  clip is shorter than asked, `Wardenlens-Clip-Truncated: codec_change|open_segment|max_secs|max_segments` (a cap cuts the
+  clip is shorter than asked, `Wardenlens-Clip-Truncated: codec_change|open_segment|max_secs|max_segments|clock_step` (a cap cuts the
   **end**, never the start). Streamed with the download pump (idle 30 s, a **clip permit**, cap 4), `clip.max_bytes` (default **512
   MiB**, range 16 MiB-2 GiB; `413` before any byte), the 30 s credential recheck, and no `Range` in v1.
 - **Alignment.** Whole fragments only. **Start:** the fragment containing `from`, or, if `from` falls in a **gap** between
@@ -644,7 +644,18 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   bytes, the timescale, `started_at_ms`, and the fragment table `(offset, moof_len, total_len, tfdt, duration_ticks,
   first_sample_sync)`; it returns `Header { init_bytes_range, mvhd_offset, mehd_offset, total_ticks }` then
   `Copy { segment, offset, len, new_mfhd_seq, new_tfdt, expect }` entries. `expect` carries what the executor re-verifies.
-- **Rebase formula (correct form).** For fragment `j` of included segment `s`:
+  *As built (#306):* the signature is `plan_clip(segments, ClipRange { from_ms, to_ms }, &ClipLimits)` (the range is half-open,
+  so a `to` exactly on a fragment boundary does not include the next fragment; the caps `clip.max_span_secs`, `clip.max_bytes`
+  and `clip.max_fragments` come from `core::live::ClipLimits`); the header step is `{ segment, init_len, total_ticks }` because
+  `patch_init_duration` finds the two fields itself; `core::clip::apply_plan` is the pure in-memory executor (reading files
+  stays with the caller). `core::mp4box::fragment_table(source, stop_at_ticks)` also returns the `avcC` bytes, the timescale and
+  the init length, and refuses a fragment whose `trun` sample data (data offset plus sample sizes) does not lie inside the
+  `mdat` that follows its `moof` (`SampleDataOutsideMdat`; ADR 0005 section 9). **Rebase:** every fragment is re-based onto the
+  end of the previous fragment of the clip (`new_tfdt` is 0, then previous `new_tfdt` + previous duration), so a hole in a
+  source segment is dropped and the total duration is exactly the sum of the fragment durations. **Order:** the caller passes segments in `started_at_ms` order. Once the clip has started, each next segment gets an effective wall start: if its `started_at_ms` is not later than the previous included segment's it is `ClipError::OutOfOrder` (a segment listed twice, or in reverse order); at or after the previous fragment's end it keeps its own start (a gap is kept); up to `MAX_SEGMENT_OVERLAP_MS` (5 000 ms, a constant in `core::clip`) before that end it is placed at the end (jitter, clock drift and small clock steps abut, because a start is a first frame's arrival time and an end is camera-clock ticks); earlier still, the clip ends before the segment with `Wardenlens-Clip-Truncated: clock_step` (`Truncation::ClockStep`), reported when the range had not been reached. Selection, `Clip-End-Ms` and the segment map use the effective start, so `Clip-End-Ms >= Clip-Start-Ms` and the map's `wall_ms` is non-decreasing. A `tfdt` hole inside one source segment (foreign files only) is dropped by the re-base and shifts the media-to-wall mapping of the rest of that segment. `ClipError` adds
+  `OutOfOrder`, `EmptyRange`, `SpanTooLong`, `NoFragments`, `NoSegments`, `TooLarge`, `MissingSegment` and `BadInit` (the init
+  segment cannot be patched, carrying the box-walk error).
+- **Rebase formula (superseded by the "As built (#306)" note under "Pure cutter in core" above: every fragment is re-based onto the end of the previous fragment of the clip; for gap-free segments the two agree).** For fragment `j` of included segment `s`:
   `new_tfdt_j = tfdt_j - tfdt(first included fragment of s) + sum of duration_ticks of all included fragments of earlier
   segments`, and `new_mfhd_seq` counts 1, 2, ... over the clip. A start in the middle of a segment therefore gets **`tfdt`
   0** on its first fragment, and consecutive fragments abut with no overlap and no gap (a wall-clock gap between segments
