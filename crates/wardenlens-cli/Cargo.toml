@@ -46,6 +46,8 @@ tempfile = { workspace = true }
 # Tests drive the real accept loop with raw sockets, and build the storage loop on one filesystem.
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "test-util"] }
 wardenlens-storage = { path = "../wardenlens-storage", features = ["test-support"] }
+# `Index::busy_timeout`: the tests read the scoped busy timeout back.
+wardenlens-index = { path = "../wardenlens-index", features = ["test-support"] }
 
 [lints]
 workspace = true

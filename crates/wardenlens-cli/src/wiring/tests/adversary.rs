@@ -218,7 +218,7 @@ fn a_storage_tick_past_the_deadline_does_not_hold_the_process_past_it() {
         entered: Arc::new(Mutex::new(Some(entered_tx))),
         release: Arc::new(Mutex::new(release_rx)),
     };
-    let index = SharedIndex::new(Index::open(site.config.database_path()).unwrap());
+    let index = index::handles(Index::open(site.config.database_path()).unwrap()).1;
     let cfg = wardenlens_storage::StorageConfig::new(
         site.config.hot_root().to_path_buf(),
         site.config.archive_root().to_path_buf(),

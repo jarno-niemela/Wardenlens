@@ -10,23 +10,75 @@
 //! **absolute** deadline (follow-up #418: a closure that starts late gets no fresh budget); the
 //! clock and the sleeper are injected, so the timeout branch is tested without real waiting.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wardenlens_index::Index;
 
 use super::RequestError;
 
 /// ADR 0007 section 9: the lookup permits shared by every request-path index closure.
 pub(super) const LOOKUP_PERMITS: usize = 16;
+/// Permits that an unauthenticated caller can never take (ADR 0009 section 7, form B note,
+/// decided in #420): a flood of bearer lookups for unknown tokens holds at most
+/// `LOOKUP_PERMITS - AUTH_RESERVE` of the 16, so the reads of callers that are already
+/// authenticated (the recordings list, a download's segment row, the writes) still find a permit.
+pub(super) const AUTH_RESERVE: usize = 4;
+/// What the unauthenticated callers share: the 12 of the 16 that are not reserved.
+pub(super) const PREAUTH_PERMITS: usize = LOOKUP_PERMITS - AUTH_RESERVE;
 /// ADR 0009 section 7: the deadline of a read or a lookup (permit wait plus lock wait).
 pub(super) const READ_DEADLINE: Duration = Duration::from_secs(2);
+/// ADR 0009 section 7: the deadline of a write (permit wait and lock wait end
+/// [`SCOPED_BUSY_TIMEOUT`] before it, the statement's busy timeout ends it).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no route writes yet: the preferences PUT and logout, #293"
+    )
+)]
+pub(super) const WRITE_DEADLINE: Duration = Duration::from_millis(2500);
+/// ADR 0009 section 5.2: the busy timeout inside the lock, scoped and restored before the lock is
+/// released. A write's lock wait is `WRITE_DEADLINE - SCOPED_BUSY_TIMEOUT` (2 s), so the whole is
+/// the 2.5 s. **Reads use it too (decided in #420):** once a closure holds the lock, SQLite's own
+/// 5 s `busy_timeout` would let one statement keep every other caller out for 5 s and turn each
+/// of their 2 s deadlines into a `503`; a WAL read practically never waits on SQLite, so the
+/// bound costs nothing and caps the harm. A read is therefore at most 2 s (permits and lock) plus
+/// 0.5 s (statement), the same shape as a write.
+pub(super) const SCOPED_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Who asks: decides which permits a closure may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Caller {
+    /// Not authenticated yet (the bearer lookup itself): limited to [`PREAUTH_PERMITS`].
+    PreAuth,
+    /// Authenticated: any of the 16.
+    Authenticated,
+}
+
+/// The permits of one closure, released when it is dropped (inside the blocking closure).
+struct Permits {
+    _pre: Option<OwnedSemaphorePermit>,
+    _main: OwnedSemaphorePermit,
+}
 
 /// The index behind its lock, with the permits, the clock and the sleeper of the request path.
+///
+/// **Two clocks, on purpose.** The wait for a permit in the asynchronous paths is a tokio
+/// `timeout` (it must be cancellable when the request future is dropped, and tokio's paused time
+/// tests it); the wait for the lock (and for a permit in the blocking path) runs on a blocking
+/// thread and is measured on the injected [`MonotonicClock`]. Both measure from the same
+/// instant: the absolute lock deadline is read from the injected clock *before* the permit wait,
+/// so a closure that starts late gets no fresh lock budget (#418), and the permit wait never
+/// exceeds its own `timeout`, so the sum is at most one deadline plus scheduling.
 pub(super) struct IndexCell {
     mutex: Mutex<Index>,
     permits: Arc<Semaphore>,
+    /// The share of [`PREAUTH_PERMITS`] that the unauthenticated callers take first.
+    preauth: Arc<Semaphore>,
     clock: Arc<dyn MonotonicClock>,
     sleeper: Arc<dyn Sleeper>,
     /// Closures started and not yet returned (the instrumented count of ADR 0007 W1).
@@ -43,6 +95,7 @@ impl IndexCell {
         Self {
             mutex: Mutex::new(index),
             permits: Arc::new(Semaphore::new(LOOKUP_PERMITS)),
+            preauth: Arc::new(Semaphore::new(PREAUTH_PERMITS)),
             clock,
             sleeper,
             #[cfg(test)]
@@ -51,7 +104,7 @@ impl IndexCell {
     }
 
     /// The bare lock, for the background tasks only (the recorders and the storage tick through
-    /// `SegmentIndex`; the downloads' segment open has its own cap).
+    /// `SegmentIndex` on `BackgroundIndex`).
     ///
     /// Every call is one statement or transaction: a panic elsewhere cannot leave half a row
     /// behind, so a poisoned lock is still usable (the storage crate holds the same rule).
@@ -59,47 +112,192 @@ impl IndexCell {
         self.mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The one helper of every request-path index closure: a lookup permit inside the request's
-    /// own deadline, the timed lock against the same absolute deadline, then `work`. The permit
-    /// moves into the blocking closure and is released there, when the closure returns, never
-    /// when this future is dropped, so closing a request leaves a closure that is still counted
-    /// against the 16.
+    /// The permits of `caller`, waiting at most `wait` (asynchronous: cancellable, tokio time).
+    /// An unauthenticated caller takes one of its 12 first and then one of the 16, so the 4
+    /// reserved are never held by it.
+    async fn acquire(&self, caller: Caller, wait: Duration) -> Result<Permits, RequestError> {
+        tokio::time::timeout(wait, async {
+            let pre = match caller {
+                Caller::PreAuth => Some(
+                    Arc::clone(&self.preauth)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| RequestError::Failed)?,
+                ),
+                Caller::Authenticated => None,
+            };
+            let main = Arc::clone(&self.permits)
+                .acquire_owned()
+                .await
+                .map_err(|_| RequestError::Failed)?;
+            Ok(Permits {
+                _pre: pre,
+                _main: main,
+            })
+        })
+        .await
+        .map_err(|_| RequestError::Unavailable)?
+    }
+
+    /// As [`acquire`](Self::acquire) for an authenticated caller that is already on a blocking
+    /// thread (a download's segment row), until `deadline` on the injected clock. It waits
+    /// **fairly**: one `acquire_owned` future is queued once, in tokio's FIFO, and polled between
+    /// the backoff sleeps (a noop waker: this thread sleeps, nothing wakes it), so a download that
+    /// began waiting is served before the asynchronous readers that queued after it, instead of
+    /// being passed over by every later one as a `try_acquire` poll would be.
+    ///
+    /// Cost of the noop waker: a permit assigned to the queued future while this thread sleeps
+    /// is taken only at the next poll, so it can sit idle for up to one backoff interval
+    /// ([`MAX_BACKOFF`], 10 ms). A permit assigned during the last sleep is dropped, and so
+    /// given back, with the future when that sleep ends at the deadline (`wait_until`).
+    fn acquire_blocking(&self, deadline: Duration) -> Result<Permits, RequestError> {
+        let mut waiting = Box::pin(Arc::clone(&self.permits).acquire_owned());
+        let mut cx = Context::from_waker(Waker::noop());
+        wait_until(
+            deadline,
+            self.clock.as_ref(),
+            self.sleeper.as_ref(),
+            || match waiting.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(main)) => Some(Ok(Permits {
+                    _pre: None,
+                    _main: main,
+                })),
+                Poll::Ready(Err(_)) => Some(Err(RequestError::Failed)),
+                Poll::Pending => None,
+            },
+        )
+        .map_err(|_| RequestError::Unavailable)?
+    }
+
+    /// The one helper of every request-path read closure: a lookup permit inside the request's
+    /// own deadline, the timed lock against the same absolute deadline, the scoped busy timeout,
+    /// then `work`. The permit moves into the blocking closure and is released there, when the
+    /// closure returns, never when this future is dropped, so closing a request leaves a closure
+    /// that is still counted against the 16.
     ///
     /// # Errors
     /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
-    pub(super) async fn read<R, F>(self: &Arc<Self>, work: F) -> Result<R, RequestError>
+    pub(super) async fn read<R, F>(
+        self: &Arc<Self>,
+        caller: Caller,
+        work: F,
+    ) -> Result<R, RequestError>
     where
         R: Send + 'static,
         F: FnOnce(&Index) -> R + Send + 'static,
     {
+        self.run(caller, READ_DEADLINE, move |i| work(i)).await
+    }
+
+    /// The write variant (ADR 0009 section 7, rule 1): the same permits (an authenticated
+    /// caller); the permit wait and the lock deadline are both [`SCOPED_BUSY_TIMEOUT`] short of
+    /// the [`WRITE_DEADLINE`] (`start + 2 s`). A closure whose permit or lock comes at or after
+    /// that deadline answers `Unavailable` without running (`locked`, `wait_until`), so a
+    /// statement starts only before `start + 2 s` and, under the 0.5 s busy timeout, ends by
+    /// `start + 2.5 s` except for the disk time of the write itself. The busy timeout is
+    /// restored before the lock is released.
+    ///
+    /// # Errors
+    /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no route writes yet: the preferences PUT and logout, #293"
+        )
+    )]
+    pub(super) async fn write<R, F>(self: &Arc<Self>, work: F) -> Result<R, RequestError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Index) -> R + Send + 'static,
+    {
+        // A permit that comes after the lock deadline is refused in `locked`, so the permit wait
+        // is capped at the lock deadline too: no closure is started only to be refused.
+        let wait = WRITE_DEADLINE.saturating_sub(SCOPED_BUSY_TIMEOUT);
+        self.run(Caller::Authenticated, wait, work).await
+    }
+
+    /// `wait` bounds the permit wait; the lock deadline is `wait` from now, taken before the
+    /// permit wait.
+    async fn run<R, F>(
+        self: &Arc<Self>,
+        caller: Caller,
+        wait: Duration,
+        work: F,
+    ) -> Result<R, RequestError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Index) -> R + Send + 'static,
+    {
         // Absolute, taken before the permit wait: a closure that starts late gets no new budget.
-        let deadline = self.clock.now().saturating_add(READ_DEADLINE);
-        let permit = tokio::time::timeout(READ_DEADLINE, Arc::clone(&self.permits).acquire_owned())
-            .await
-            .map_err(|_| RequestError::Unavailable)?
-            .map_err(|_| RequestError::Failed)?;
+        let deadline = self.clock.now().saturating_add(wait);
+        let permits = self.acquire(caller, wait).await?;
         let cell = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            // Declared first, dropped last: the count falls before the permit is released.
-            let _permit = permit;
-            #[cfg(test)]
-            let _count = cell.outstanding.enter();
-            let guard = lock_until(
-                &cell.mutex,
-                deadline,
-                cell.clock.as_ref(),
-                cell.sleeper.as_ref(),
-            )
-            .map_err(|_| RequestError::Unavailable)?;
-            Ok(work(&guard))
-        })
-        .await
-        .map_err(|_| RequestError::Failed)?
+        tokio::task::spawn_blocking(move || cell.locked(permits, deadline, work))
+            .await
+            .map_err(|_| RequestError::Failed)?
+    }
+
+    /// The deadline of a read that starts now: absolute, on the injected clock.
+    pub(super) fn read_deadline(&self) -> Duration {
+        self.clock.now().saturating_add(READ_DEADLINE)
+    }
+
+    /// A read from a blocking thread that is already bounded elsewhere (a download's segment
+    /// row; `MAX_DOWNLOADS` caps those threads): the same permits, lock deadline and busy
+    /// timeout as [`read`](Self::read), on the injected clock, with no extra thread. The caller
+    /// passes the **absolute** `deadline` (from [`read_deadline`](Self::read_deadline)), so a
+    /// second read of the same download (the re-read after `ENOENT`) spends what the first left.
+    ///
+    /// # Errors
+    /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
+    pub(super) fn read_blocking_until<R>(
+        &self,
+        deadline: Duration,
+        work: impl FnOnce(&Index) -> R,
+    ) -> Result<R, RequestError> {
+        let permits = self.acquire_blocking(deadline)?;
+        self.locked(permits, deadline, move |i| work(i))
+    }
+
+    /// Holding `permits`: the timed lock until `deadline`, then `work` under the scoped busy
+    /// timeout. A deadline that has already passed answers `Unavailable` **before the first lock
+    /// attempt** (the timed lock tries once before it looks at the clock, so a permit that
+    /// arrived late would otherwise still take a free lock and run past the deadline). The
+    /// permits drop last, after the count falls and the lock is released.
+    fn locked<R>(
+        &self,
+        permits: Permits,
+        deadline: Duration,
+        work: impl FnOnce(&mut Index) -> R,
+    ) -> Result<R, RequestError> {
+        // Declared first, dropped last: the count falls before the permits are released.
+        let _permits = permits;
+        #[cfg(test)]
+        let _count = self.outstanding.enter();
+        if self.clock.now() >= deadline {
+            return Err(RequestError::Unavailable);
+        }
+        let mut guard = lock_until(
+            &self.mutex,
+            deadline,
+            self.clock.as_ref(),
+            self.sleeper.as_ref(),
+        )
+        .map_err(|_| RequestError::Unavailable)?;
+        guard
+            .with_busy_timeout(SCOPED_BUSY_TIMEOUT, work)
+            .map_err(|_| RequestError::Failed)
     }
 
     #[cfg(test)]
     pub(super) fn permits(&self) -> Arc<Semaphore> {
         Arc::clone(&self.permits)
+    }
+
+    #[cfg(test)]
+    pub(super) fn preauth_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.preauth)
     }
 
     #[cfg(test)]
@@ -158,28 +356,49 @@ impl Sleeper for ThreadSleeper {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LockTimeout;
 
-/// Takes `mutex` or gives up when `clock` reaches `deadline` (`now >= deadline`, so a clock
-/// exactly at the deadline is a timeout and one tick before it is another try). The last sleep
-/// is cut to the time left, so the wait never overshoots by a sleep. A poisoned lock is still
-/// usable (every index call is one statement or transaction), so the guard is returned.
-pub(super) fn lock_until<'a, T>(
-    mutex: &'a Mutex<T>,
+/// Runs `attempt` until it gives a value or `clock` reaches `deadline` (`now >= deadline`, so a
+/// clock exactly at the deadline is a timeout and one tick before it is another try). The sleeps
+/// follow the backoff of ADR 0009 section 5.2 and the last one is cut to the time left, so the
+/// wait never overshoots by a sleep it controls. **The clock is read again after every sleep,
+/// before the next attempt**: a sleep that ends at or past the deadline (a `thread::sleep` that
+/// overshoots on a loaded host, or the cut sleep that lands exactly on it) is a timeout even if
+/// the lock or permit came free meanwhile; whatever was assigned to a queued attempt is dropped
+/// with it. The first attempt is made at once; a caller that must not start work at an already
+/// passed deadline checks the clock first (`IndexCell::locked`).
+pub(super) fn wait_until<T>(
     deadline: Duration,
     clock: &dyn MonotonicClock,
     sleeper: &dyn Sleeper,
-) -> Result<MutexGuard<'a, T>, LockTimeout> {
+    mut attempt: impl FnMut() -> Option<T>,
+) -> Result<T, LockTimeout> {
     let mut backoff = MIN_BACKOFF;
     loop {
-        match mutex.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
-            Err(TryLockError::WouldBlock) => {}
+        if let Some(value) = attempt() {
+            return Ok(value);
         }
         let now = clock.now();
         if now >= deadline {
             return Err(LockTimeout);
         }
         sleeper.sleep(backoff.min(deadline.saturating_sub(now)));
+        if clock.now() >= deadline {
+            return Err(LockTimeout);
+        }
         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
     }
+}
+
+/// Takes `mutex` or gives up at `deadline` ([`wait_until`]). A poisoned lock is still usable
+/// (every index call is one statement or transaction), so the guard is returned.
+pub(super) fn lock_until<'a, T>(
+    mutex: &'a Mutex<T>,
+    deadline: Duration,
+    clock: &dyn MonotonicClock,
+    sleeper: &dyn Sleeper,
+) -> Result<MutexGuard<'a, T>, LockTimeout> {
+    wait_until(deadline, clock, sleeper, || match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    })
 }

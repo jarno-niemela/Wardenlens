@@ -62,7 +62,7 @@ fn only_a_held_storage_full_state_is_full() {
 /// A real recorder's health value (the type cannot be built outside its crate): a recorder that
 /// saw nothing and was finished.
 fn idle_health(site: &Site) -> RecorderHealth {
-    let index = SharedIndex::new(Index::open(site.config.database_path()).unwrap());
+    let index = index::handles(Index::open(site.config.database_path()).unwrap()).1;
     let id = CameraId::new("cam-health").unwrap();
     let root = RootDir::open(&site.hot()).unwrap();
     let (recorder, _rx) = Recorder::new(
