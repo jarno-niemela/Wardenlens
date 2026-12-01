@@ -44,7 +44,7 @@ pub struct LiveTee {
     lost: u64,
 }
 
-/// The consumer end: pass it to [`run_pump`].
+/// The consumer end: pass it to `run_pump`.
 pub struct TeeReceiver(mpsc::Receiver<Charged>);
 
 /// A tee with the budget `limits.tee_bytes()`.
@@ -174,13 +174,13 @@ pub(crate) async fn run_pump<C: MonotonicClock>(mut rx: TeeReceiver, hub: LiveHu
 /// The two tasks [`spawn_producer`] started.
 #[derive(Debug)]
 pub struct ProducerTasks {
-    /// [`run_pump`]: ends when the tee is dropped (and then closes the hub).
+    /// `run_pump`: ends when the tee is dropped (and then closes the hub).
     pub pump: JoinHandle<()>,
     /// [`run_ticks`]: ends within one tick of the hub closing.
     pub ticks: JoinHandle<()>,
 }
 
-/// Spawns [`run_pump`] and, next to it, [`run_ticks`] (without it a quiet source is never ended as
+/// Spawns `run_pump` and, next to it, [`run_ticks`] (without it a quiet source is never ended as
 /// `SourceLost`). Must run inside a tokio runtime.
 pub fn spawn_producer<C>(rx: TeeReceiver, hub: LiveHub<C>) -> ProducerTasks
 where
