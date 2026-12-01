@@ -583,7 +583,7 @@ fn user_version(c: &Connection) -> i64 {
 }
 
 #[test]
-fn a_version_4_file_with_data_migrates_to_5_and_a_version_6_file_is_refused_untouched() {
+fn a_version_4_file_with_data_migrates_to_the_latest_and_a_newer_file_is_refused_untouched() {
     let f = fixture();
     {
         let mut idx = Index::open(&f.path).unwrap();
@@ -591,8 +591,14 @@ fn a_version_4_file_with_data_migrates_to_5_and_a_version_6_file_is_refused_unto
     }
     {
         let c = raw(&f);
-        c.execute_batch("DROP TABLE event_counts; DROP TABLE events; PRAGMA user_version = 4;")
-            .unwrap();
+        c.execute_batch(
+            "DROP TABLE event_counts; DROP TABLE events; \
+             DROP TRIGGER tokens_auth_ins; DROP TRIGGER tokens_auth_del; DROP TRIGGER tokens_auth_upd; \
+             ALTER TABLE api_tokens DROP COLUMN role; \
+             DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; DROP TABLE auth_generation; \
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
         // AUTOINCREMENT bookkeeping left over from a dropped table must not confuse next_id.
     }
     {
@@ -601,7 +607,7 @@ fn a_version_4_file_with_data_migrates_to_5_and_a_version_6_file_is_refused_unto
     }
     {
         let c = raw(&f);
-        assert_eq!(user_version(&c), 5);
+        assert_eq!(user_version(&c), 6);
         assert_eq!(count(&c, "SELECT count(*) FROM segments"), 1);
         // The CHECKs are live after the migration.
         for bad in [
@@ -617,7 +623,7 @@ fn a_version_4_file_with_data_migrates_to_5_and_a_version_6_file_is_refused_unto
             assert!(c.execute(bad, []).is_err(), "accepted: {bad}");
         }
         assert_eq!(count(&c, "SELECT count(*) FROM events"), 0);
-        c.execute_batch("PRAGMA user_version = 6;").unwrap();
+        c.execute_batch("PRAGMA user_version = 7;").unwrap();
     }
     let before = std::fs::read(&f.path).unwrap();
     assert!(

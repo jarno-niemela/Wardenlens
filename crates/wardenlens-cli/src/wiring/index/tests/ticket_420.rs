@@ -146,6 +146,7 @@ fn second_token() -> NewToken {
         digest: t.secret().digest(),
         name: TokenName::new("written").unwrap(),
         created_at: UnixMs::new(1_700_000_000_001).unwrap(),
+        role: wardenlens_core::user::Role::Viewer,
     }
 }
 

@@ -297,6 +297,26 @@ pub enum IndexError {
         /// The offending column.
         field: &'static str,
     },
+    /// A user with this name exists; nothing was written.
+    #[error("a user with this name already exists")]
+    UserNameTaken,
+    /// The user table holds the most rows it accepts.
+    #[error("the user table is full ({max} users)")]
+    TooManyUsers {
+        /// The limit.
+        max: usize,
+    },
+    /// A stored user or session row is not valid (a file edited outside SQLite). The cause names
+    /// the kind of fault only, never a name, hash or digest (SEC-6).
+    #[error("stored user or session row is invalid: {cause}")]
+    CorruptAuthRow {
+        /// What was wrong.
+        cause: wardenlens_core::auth_store::CorruptRow,
+    },
+    /// The user's `password_changed_at` is already the latest instant that can be stored, so a
+    /// strictly later one cannot be written. Nothing was changed.
+    #[error("the password change time cannot move past the supported range")]
+    PasswordTimeExhausted,
     /// No segment with this id.
     #[error("segment {0} not found")]
     NotFound(u64),

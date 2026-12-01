@@ -89,6 +89,7 @@ fn app(snap: StorageSnapshot) -> (Router, String, String, Arc<AtomicUsize>) {
             TokenRecord {
                 digest: t.secret().digest(),
                 revoked: r,
+                role: wardenlens_core::user::Role::Viewer,
             },
         );
     }
