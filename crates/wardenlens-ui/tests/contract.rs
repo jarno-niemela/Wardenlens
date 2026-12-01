@@ -159,15 +159,17 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
             out.kinds.extend(b.kinds);
             out.nullable |= b.nullable;
             for (k, v) in b.props {
-                out.props.entry(k).or_insert(v);
+                // Two branches that both define a property: both constraints hold and this resolver keeps only one.
+                if out.props.insert(k.clone(), v).is_some() {
+                    return Err(format!(
+                        "allOf branches both define property {k:?}; not supported"
+                    ));
+                }
             }
             out.required.extend(b.required);
             absorb_scalars(&mut out, b.items, b.minimum, b.format);
             // allOf: every branch holds, so the allowed values are the INTERSECTION of the enums.
-            out.enums = match (out.enums.take(), b.enums) {
-                (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
-                (a, b) => a.or(b),
-            };
+            out.enums = intersect_enums(out.enums.take(), b.enums);
         }
     }
     for key in ["oneOf", "anyOf"] {
@@ -194,9 +196,8 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
                     }
                     out.required.extend(b.required);
                     absorb_scalars(&mut out, b.items, b.minimum, b.format);
-                    if b.enums.is_some() {
-                        out.enums = b.enums;
-                    }
+                    // The branch and the outer schema both hold: intersect, never replace.
+                    out.enums = intersect_enums(out.enums.take(), b.enums);
                 }
                 _ => {
                     return Err(format!(
@@ -208,6 +209,17 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
         }
     }
     Ok(out)
+}
+
+/// Both sets must hold, so the allowed values are their intersection; a missing set does not constrain.
+fn intersect_enums(
+    a: Option<BTreeSet<String>>,
+    b: Option<BTreeSet<String>>,
+) -> Option<BTreeSet<String>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Takes `items`, `minimum` and `format` from a nested schema when this one has none.
@@ -266,6 +278,13 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
         Kind::Object => spec_kind == "object",
         Kind::Nullable(_) => false,
     };
+    if let Kind::Unsigned(bits) = kind
+        && !matches!(bits, 32 | 64)
+    {
+        return Err(format!(
+            "u{bits} is not supported: only 32 and 64 bit unsigned integers can be proven"
+        ));
+    }
     let ok = match dir {
         Direction::Response => !p.kinds.is_empty() && p.kinds.iter().all(|k| decodes(k)),
         Direction::Request => {
@@ -285,6 +304,21 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
         return Err(format!(
             "kind {kind:?} does not fit the spec kinds {:?} ({dir:?})",
             p.kinds
+        ));
+    }
+    if kind == Kind::Integer && dir == Direction::Request && p.minimum.is_some_and(|m| m >= 0.0) {
+        return Err(
+            "a signed integer may send a negative value the spec's minimum of 0 or more refuses"
+                .into(),
+        );
+    }
+    if kind == Kind::Integer
+        && dir == Direction::Response
+        && !matches!(p.format.as_deref(), Some("int32" | "int64"))
+    {
+        return Err(format!(
+            "i64 over the spec format {:?}: it must be int32 or int64",
+            p.format
         ));
     }
     if let (Kind::Unsigned(bits), Direction::Response) = (kind, dir) {
@@ -347,7 +381,21 @@ fn check_type(
         .pointer(&format!("/components/schemas/{name}"))
         .ok_or_else(|| format!("schema {name} is not in the spec"))?;
     let r = resolve(spec, schema, 0)?;
-    check_fields(spec, types, name, fields, &r, dir, 0)
+    check_fields(spec, types, name, fields, &r, dir, 0)?;
+    // The body schema itself: it must be an object and nothing else (not null, not a string).
+    kind_ok(Kind::Object, &r, dir).map_err(|e| format!("{name} body: {e}"))?;
+    if r.nullable {
+        return Err(format!(
+            "{name} body may be null but the client decodes {name}"
+        ));
+    }
+    if dir == Direction::Request && r.kinds.len() != 1 {
+        return Err(format!(
+            "{name} body must be exactly an object, the spec allows {:?}",
+            r.kinds
+        ));
+    }
+    Ok(())
 }
 
 /// Checks `fields` against an already resolved object schema, recursing into nested types and array items. A nested
@@ -396,10 +444,20 @@ fn check_fields(
                 .ok_or_else(|| format!("{name}.{}: the spec array has no `items`", f.name))?;
             let ir = resolve(spec, it, 0).map_err(|e| format!("{name}.{} items: {e}", f.name))?;
             let label = format!("{name}.{} items", f.name);
+            // `Vec<Vec<T>>`: the inner item kind is not representable, so it cannot be checked: fail closed.
+            if matches!(item_kind, Kind::Array | Kind::Nullable(Kind::Array)) {
+                return Err(format!("{label}: nested arrays are not supported"));
+            }
             match item_kind {
                 // `Vec<Option<T>>`: a null item decodes, so the spec may or may not allow it.
                 Kind::Nullable(inner) => {
                     kind_ok(*inner, &ir, dir).map_err(|e| format!("{label}: {e}"))?;
+                    // A request may send `null` for an `Option` item: the spec items must admit it.
+                    if dir == Direction::Request && !ir.nullable {
+                        return Err(format!(
+                            "{label}: the client may send null items the spec does not admit"
+                        ));
+                    }
                 }
                 // `Vec<T>`: a null item cannot decode.
                 plain => {
@@ -459,6 +517,15 @@ fn check_fields(
 fn effective_ref(raw: &Value) -> Option<&str> {
     if let Some(r) = raw.get("$ref").and_then(Value::as_str) {
         return Some(r);
+    }
+    // `allOf: [$ref]` (the 3.0 way to attach a description): the one `$ref` among the branches.
+    if let Some(branches) = raw.get("allOf").and_then(Value::as_array) {
+        let mut refs = branches
+            .iter()
+            .filter_map(|b| b.get("$ref").and_then(Value::as_str));
+        if let (Some(only), None) = (refs.next(), refs.next()) {
+            return Some(only);
+        }
     }
     for key in ["oneOf", "anyOf"] {
         if let Some(branches) = raw.get(key).and_then(Value::as_array) {
@@ -678,16 +745,12 @@ fn check_op(spec: &Value, types: &[TypeInfo], op: &Op) -> Res {
     } else {
         return Err(format!("{}: no single success response in the spec", op.id));
     };
-    if op.response.is_some() {
+    if let Some(response_name) = op.response {
         // Every other documented 2xx must carry the same JSON body: a bodiless 204 beside the 200 would be answered
         // with a decode error.
         for other in success.iter().filter(|k| k.as_str() != code) {
             let body = responses[other.as_str()].pointer("/content/application~1json/schema");
-            exact_ref(
-                body,
-                op.response.unwrap_or_default(),
-                &format!("{} response {other}", op.id),
-            )?;
+            exact_ref(body, response_name, &format!("{} response {other}", op.id))?;
         }
     }
     let json = responses[code].pointer("/content/application~1json/schema");
@@ -821,7 +884,7 @@ fn fab_spec() -> Value {
                 "required": ["id", "size", "mode"],
                 "properties": {
                     "id": {"type": "string"},
-                    "size": {"type": "integer"},
+                    "size": {"type": "integer", "format": "int64"},
                     "note": {"type": ["string", "null"]},
                     "mode": {"$ref": "#/components/schemas/Mode"}
                 }
@@ -1110,7 +1173,7 @@ fn oneof_nullability_is_understood() {
 fn allof_merges_properties_and_required() {
     let mut spec = fab_spec();
     spec["components"]["schemas"]["Thing"] = json!({"allOf": [
-        {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}, "size": {"type": "integer"}}},
+        {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}, "size": {"type": "integer", "format": "int64"}}},
         {"type": "object", "required": ["size", "mode"], "properties": {"note": {"type": ["string", "null"]}, "mode": {"$ref": "#/components/schemas/Mode"}}}
     ]});
     check_op(&spec, FAB_TYPES, &GOOD_GET).expect("allOf merged");
@@ -1245,7 +1308,7 @@ fn a_fabricated_path_fails_against_the_real_spec() {
 
 fn one_prop_spec(spec_type: &str) -> Value {
     json!({"components": {"schemas": {"T": {
-        "type": "object", "required": ["x"], "properties": {"x": {"type": spec_type}}
+        "type": "object", "required": ["x"], "properties": {"x": {"type": spec_type, "format": "int64"}}
     }}}})
 }
 
@@ -1289,7 +1352,7 @@ fn a_oneof_with_two_object_branches_is_refused_and_one_branch_keeps_its_required
     // one non-null branch fails closed, and a single non-null branch is resolved on its own.
     let branch = |required: Value| {
         json!({"type": "object", "required": required, "properties": {
-            "id": {"type": "string"}, "size": {"type": "integer"},
+            "id": {"type": "string"}, "size": {"type": "integer", "format": "int64"},
             "note": {"type": ["string", "null"]}, "mode": {"$ref": "#/components/schemas/Mode"}}})
     };
     let mut spec = fab_spec();
@@ -1300,12 +1363,11 @@ fn a_oneof_with_two_object_branches_is_refused_and_one_branch_keeps_its_required
         spec["components"]["schemas"]["Thing"] = json!({key: [branch(json!(["id", "size", "mode"])), branch(json!(["id", "size", "mode"]))]});
         expect_fail(&spec, FAB_TYPES, &GOOD_GET, "non-null branches");
     }
-    // One branch plus null: its own `required` decides.
+    // One branch alone (a body may not be null, see the top-level body check): its own `required` decides.
     spec["components"]["schemas"]["Thing"] =
-        json!({"oneOf": [branch(json!(["id", "size", "mode"])), {"type": "null"}]});
+        json!({"oneOf": [branch(json!(["id", "size", "mode"]))] });
     check_op(&spec, FAB_TYPES, &GOOD_GET).expect("one branch with id required");
-    spec["components"]["schemas"]["Thing"] =
-        json!({"oneOf": [branch(json!(["size", "mode"])), {"type": "null"}]});
+    spec["components"]["schemas"]["Thing"] = json!({"oneOf": [branch(json!(["size", "mode"]))] });
     expect_fail(
         &spec,
         FAB_TYPES,
@@ -1408,7 +1470,7 @@ fn nested_spec() -> Value {
             "sub": {"$ref": "#/components/schemas/Sub"},
             "subs": {"type": "array", "items": {"$ref": "#/components/schemas/Sub"}},
             "tags": {"type": "array", "items": {"type": "string"}}}},
-        "Sub": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}
+        "Sub": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer", "format": "int64"}}}
     }}})
 }
 
@@ -1468,7 +1530,8 @@ fn nested_types_and_array_items_are_checked_recursively() {
             .contains("Sub.n is not in the spec")
     );
     let mut spec = nested_spec();
-    spec["components"]["schemas"]["Sub"]["properties"]["n"] = json!({"type": ["integer", "null"]});
+    spec["components"]["schemas"]["Sub"]["properties"]["n"] =
+        json!({"type": ["integer", "null"], "format": "int64"});
     assert!(
         nested(&spec, NESTED_TYPES)
             .expect_err("nullable")
@@ -1644,14 +1707,14 @@ fn a_response_kind_must_decode_every_kind_the_spec_allows() {
     field_check(
         Kind::Integer,
         true,
-        json!({"type": "integer"}),
+        json!({"type": "integer", "format": "int64"}),
         Direction::Response,
     )
     .expect("integer");
     field_check(
         Kind::Integer,
         false,
-        json!({"type": ["integer", "null"]}),
+        json!({"type": ["integer", "null"], "format": "int32"}),
         Direction::Response,
     )
     .expect("opt");
@@ -1736,7 +1799,7 @@ fn nullable_array_items_are_checked_for_objects_and_strings() {
     let items_spec = |items: Value| {
         json!({"components": {"schemas": {
             "T": {"type": "object", "required": ["x"], "properties": {"x": {"type": "array", "items": items}}},
-            "Sub": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}
+            "Sub": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer", "format": "int64"}}}
         }}})
     };
     let sub = [TypeInfo {
@@ -1844,14 +1907,14 @@ fn only_an_exact_null_branch_counts_as_null() {
     field_check(
         Kind::Integer,
         false,
-        json!({"oneOf": [{"type": "integer"}, {"type": "null"}]}),
+        json!({"oneOf": [{"type": "integer", "format": "int64"}, {"type": "null"}]}),
         Direction::Response,
     )
     .expect("null branch");
     field_check(
         Kind::Integer,
         false,
-        json!({"anyOf": [{"enum": [null]}, {"type": "integer"}]}),
+        json!({"anyOf": [{"enum": [null]}, {"type": "integer", "format": "int64"}]}),
         Direction::Response,
     )
     .expect("enum null branch, either order");
@@ -2054,12 +2117,9 @@ fn unsigned_response_fields_need_a_nonnegative_minimum_and_a_format_that_fits() 
     // (bits, spec, fits)
     let table = [
         (32, int(json!({"format": "int32", "minimum": 0})), true),
-        (16, int(json!({"format": "int32", "minimum": 0})), true),
-        (8, int(json!({"format": "int32", "minimum": 0})), true),
         (64, int(json!({"format": "int64", "minimum": 0})), true),
         (64, int(json!({"format": "int32", "minimum": 0})), true),
         (32, int(json!({"format": "int64", "minimum": 0})), false),
-        (16, int(json!({"format": "int64", "minimum": 0})), false),
         (32, int(json!({"format": "int32"})), false),
         (32, int(json!({"format": "int32", "minimum": -1})), false),
         (64, int(json!({"format": "int64"})), false),
@@ -2338,4 +2398,327 @@ fn adv3_a_ref_inside_a_nullable_oneof_must_name_the_nested_type() {
     spec["components"]["schemas"]["ConnectionDto"]["properties"]["last_failure"]["oneOf"][0]["$ref"] =
         json!("#/components/schemas/OtherFailure");
     assert!(check_op(&spec, TYPES, &op_by_id("get_camera")).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 5 (#283): body schema, unsigned widths, i64 format, nested arrays, allOf, enum intersection, macro attributes.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn body_spec(schema: &Value) -> Value {
+    json!({"components": {"schemas": {"B": schema}}})
+}
+
+#[test]
+fn the_body_schema_must_be_exactly_an_object_in_both_directions() {
+    let fields = [Field::new("x", Kind::String, true)];
+    let obj = json!({"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}});
+    for dir in [Direction::Response, Direction::Request] {
+        check_type(&body_spec(&obj), &[], "B", &fields, dir).expect("plain object");
+        for kinds in [json!(["object", "null"]), json!(["object", "string"])] {
+            let mut schema = obj.clone();
+            schema["type"] = kinds.clone();
+            let r = check_type(&body_spec(&schema), &[], "B", &fields, dir);
+            assert!(r.is_err(), "{dir:?} {kinds}: {r:?}");
+        }
+        let wrapped = json!({"oneOf": [obj.clone(), {"type": "null"}]});
+        assert!(
+            check_type(&body_spec(&wrapped), &[], "B", &fields, dir).is_err(),
+            "{dir:?} nullable oneOf"
+        );
+    }
+}
+
+#[test]
+fn unsigned_widths_other_than_32_and_64_are_refused() {
+    let schema = json!({"type": "integer", "format": "int64", "minimum": 0});
+    for bits in [0_u8, 1, 8, 16, 31, 33, 63, 65, 128] {
+        for dir in [Direction::Response, Direction::Request] {
+            let r = field_check(Kind::Unsigned(bits), true, schema.clone(), dir);
+            assert!(
+                r.expect_err("width").contains("not supported"),
+                "u{bits} {dir:?}"
+            );
+        }
+    }
+    for bits in [32_u8, 64] {
+        field_check(
+            Kind::Unsigned(bits),
+            true,
+            json!({"type": "integer", "format": "int64", "minimum": 0}),
+            Direction::Request,
+        )
+        .expect("32 and 64 are sendable");
+    }
+}
+
+#[test]
+fn a_signed_integer_response_needs_an_int32_or_int64_format() {
+    for (format, ok) in [
+        (Some("int32"), true),
+        (Some("int64"), true),
+        (Some("double"), false),
+        (Some("uint64"), false),
+        (None, false),
+    ] {
+        let mut schema = json!({"type": "integer"});
+        if let Some(f) = format {
+            schema["format"] = json!(f);
+        }
+        let r = field_check(Kind::Integer, true, schema, Direction::Response);
+        assert_eq!(r.is_ok(), ok, "{format:?}: {r:?}");
+    }
+    // A request needs no format (a signed integer is sent to any integer property without a non-negative minimum).
+    field_check(
+        Kind::Integer,
+        true,
+        json!({"type": "integer"}),
+        Direction::Request,
+    )
+    .expect("request");
+}
+
+#[test]
+fn nested_arrays_are_refused_even_when_nullable() {
+    for items in [Kind::Array, Kind::Nullable(&Kind::Array)] {
+        let fields = [Field {
+            name: "x",
+            kind: Kind::Array,
+            required: true,
+            reference: None,
+            items: Some(items),
+        }];
+        let spec = prop_spec(
+            &json!({"type": "array", "items": {"type": "array", "items": {"type": "string"}}}),
+        );
+        for dir in [Direction::Response, Direction::Request] {
+            let r = check_type(&spec, &[], "T", &fields, dir);
+            assert!(
+                r.expect_err("nested").contains("nested arrays"),
+                "{items:?} {dir:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_allof_branches_defining_one_property_are_refused_in_both_directions() {
+    let spec = json!({"components": {"schemas": {"T": {"allOf": [
+        {"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}},
+        {"type": "object", "properties": {"x": {"type": "string"}}}
+    ]}}}});
+    let fields = [Field::new("x", Kind::String, true)];
+    for dir in [Direction::Response, Direction::Request] {
+        assert!(
+            check_type(&spec, &[], "T", &fields, dir)
+                .expect_err("dup")
+                .contains("both define property")
+        );
+    }
+}
+
+#[test]
+fn a_single_oneof_branch_enum_intersects_with_the_outer_enum_in_both_directions() {
+    let schema = json!({"enum": ["a", "b"], "type": "string", "oneOf": [{"type": "string", "enum": ["b", "c"]}]});
+    // Only "b" is valid.
+    field_check(
+        Kind::Enum(&["b"]),
+        true,
+        schema.clone(),
+        Direction::Response,
+    )
+    .expect("covers b");
+    assert!(
+        field_check(
+            Kind::Enum(&["a"]),
+            true,
+            schema.clone(),
+            Direction::Response
+        )
+        .is_err()
+    );
+    field_check(Kind::Enum(&["b"]), true, schema.clone(), Direction::Request).expect("sends b");
+    assert!(field_check(Kind::Enum(&["b", "c"]), true, schema, Direction::Request).is_err());
+}
+
+#[test]
+fn api_type_macros_accept_only_doc_attributes() {
+    let src =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/types.rs"))
+            .expect("types.rs");
+    for forbidden in ["$meta:meta", "$fmeta:meta", "$vmeta:meta", "$(#[$"] {
+        assert!(
+            !src.contains(forbidden),
+            "a macro pattern accepts arbitrary attributes: {forbidden}"
+        );
+    }
+    // The macros emit their own serde attributes inline; a standalone `#[serde(` line would rename a wire field behind
+    // FIELDS' back.
+    let outside: Vec<&str> = src
+        .lines()
+        .filter(|l| l.trim_start().starts_with("#[serde("))
+        .collect();
+    assert_eq!(
+        outside.len(),
+        0,
+        "unexpected #[serde(...)] attributes: {outside:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Adversary r4 (#283): the SUBSET principle at the places round 4 did not reach: the response body schema itself,
+// widths below 32 bits, nested arrays, and the request direction of items, signs, allOf properties and enums.
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn adv4_a_nullable_top_level_response_schema_fails() {
+    // The 200 body is `$ref: Health`, and Health itself now admits `null`: the client decodes `Health`, not
+    // `Option<Health>`. Every field-level schema is checked for nullability; the body schema is not.
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["Health"]["type"] = json!(["object", "null"]);
+    assert!(
+        check_op(&spec, TYPES, &op_by_id("health")).is_err(),
+        "the Health body may now be null, but the client decodes Health"
+    );
+}
+
+#[test]
+fn adv4_a_top_level_response_schema_that_may_be_a_string_fails() {
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["Health"]["type"] = json!(["object", "string"]);
+    assert!(
+        check_op(&spec, TYPES, &op_by_id("health")).is_err(),
+        "the Health body may now be a string, but the client decodes an object"
+    );
+}
+
+#[test]
+fn adv4_a_top_level_response_schema_wrapped_in_a_nullable_oneof_fails() {
+    // The same drift in the `oneOf [T, null]` shape the real spec uses for nullable fields.
+    let mut spec = load_spec();
+    let camera = spec["components"]["schemas"]["CameraDto"].clone();
+    spec["components"]["schemas"]["CameraDto"] = json!({"oneOf": [camera, {"type": "null"}]});
+    assert!(
+        check_op(&spec, TYPES, &op_by_id("get_camera")).is_err(),
+        "the CameraDto body may now be null, but the client decodes CameraDto"
+    );
+}
+
+#[test]
+fn adv4_the_top_level_drift_is_a_real_runtime_failure() {
+    use wardenlens_ui::api::types::Health;
+    assert!(serde_json::from_str::<Health>("null").is_err());
+    assert!(serde_json::from_str::<Health>(r#""ok""#).is_err());
+}
+
+#[test]
+fn adv4_a_u8_or_u16_field_over_an_unbounded_int32_property_fails() {
+    // The round-4 comment: "the spec must not admit a value an unsigned type of this width cannot hold". int32 with a
+    // minimum of 0 admits 300 and 70000; a u8 or u16 cannot decode them. Only a `maximum` that fits could prove it.
+    for bits in [8, 16] {
+        let r = field_check(
+            Kind::Unsigned(bits),
+            true,
+            json!({"type": "integer", "format": "int32", "minimum": 0}),
+            Direction::Response,
+        );
+        assert!(r.is_err(), "u{bits} over an unbounded int32: {r:?}");
+    }
+}
+
+#[test]
+fn adv4_the_u8_width_drift_is_a_real_runtime_failure() {
+    assert!(serde_json::from_str::<u8>("300").is_err());
+    assert!(serde_json::from_str::<u16>("70000").is_err());
+}
+
+#[test]
+fn adv4_a_nested_array_with_a_drifted_inner_item_kind_fails_closed() {
+    // `Vec<Vec<String>>` declares `items: Some(Kind::Array)`; the inner item kind is not representable, so the check
+    // must refuse rather than pass a spec whose inner items are integers.
+    let fields = [Field {
+        name: "x",
+        kind: Kind::Array,
+        required: true,
+        reference: None,
+        items: Some(Kind::Array),
+    }];
+    let spec = prop_spec(
+        &json!({"type": "array", "items": {"type": "array", "items": {"type": "integer"}}}),
+    );
+    assert!(check_type(&spec, &[], "T", &fields, Direction::Response).is_err());
+    assert!(serde_json::from_str::<Vec<Vec<String>>>("[[1]]").is_err());
+}
+
+#[test]
+fn adv4_a_request_vec_of_option_over_non_nullable_items_fails() {
+    // `Vec<Option<String>>` may send `[null]`; the spec items do not admit null.
+    let fields = [Field {
+        name: "x",
+        kind: Kind::Array,
+        required: true,
+        reference: None,
+        items: Some(Kind::Nullable(&Kind::String)),
+    }];
+    let spec = prop_spec(&json!({"type": "array", "items": {"type": "string"}}));
+    assert!(check_type(&spec, &[], "T", &fields, Direction::Request).is_err());
+}
+
+#[test]
+fn adv4_a_request_signed_integer_over_a_nonnegative_property_fails() {
+    // The query check already refuses this (QueryKind::Integer over a minimum of 0); a body field may send -1 too.
+    assert!(
+        field_check(
+            Kind::Integer,
+            true,
+            json!({"type": "integer", "format": "int64", "minimum": 0}),
+            Direction::Request
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn adv4_a_request_free_string_over_an_allof_property_that_a_later_branch_restricts_fails() {
+    // allOf: both branches hold, so `x` must be "a". The first branch's free string wins the merge.
+    let spec = json!({"components": {"schemas": {"T": {"allOf": [
+        {"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}},
+        {"type": "object", "properties": {"x": {"type": "string", "enum": ["a"]}}}
+    ]}}}});
+    let fields = [Field::new("x", Kind::String, true)];
+    assert!(check_type(&spec, &[], "T", &fields, Direction::Request).is_err());
+}
+
+#[test]
+fn adv4_a_request_enum_beside_a_narrower_outer_enum_fails() {
+    // The outer `enum` and the single oneOf branch both hold: only "a" is valid. The branch's enum replaces the outer.
+    let schema = json!({"enum": ["a"], "oneOf": [{"type": "string", "enum": ["a", "b"]}]});
+    assert!(field_check(Kind::Enum(&["b"]), true, schema, Direction::Request).is_err());
+}
+
+#[test]
+fn adv4_an_allof_wrapped_ref_must_name_the_nested_type() {
+    // As a_direct_ref_must_name_the_nested_type, through `allOf: [$ref]` (the 3.0 way to attach a description).
+    let mut spec = nested_spec();
+    spec["components"]["schemas"]["Other"] = spec["components"]["schemas"]["Sub"].clone();
+    spec["components"]["schemas"]["Parent"]["properties"]["sub"] =
+        json!({"allOf": [{"$ref": "#/components/schemas/Other"}]});
+    assert!(nested(&spec, NESTED_TYPES).is_err());
+}
+
+#[test]
+fn adv4_every_api_type_is_registered_once() {
+    // The registry is hand-kept; a type missing from it is checked only if something references it.
+    let src =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/types.rs"))
+            .expect("types.rs");
+    let declared = src.matches("\napi_type! {").count();
+    let names: BTreeSet<&str> = TYPES.iter().map(|t| t.schema).collect();
+    assert_eq!(
+        names.len(),
+        TYPES.len(),
+        "a SCHEMA name is registered twice"
+    );
+    assert_eq!(declared, TYPES.len(), "an api_type! is not in TYPES");
+    let enums = src.matches("\napi_enum! {").count();
+    assert_eq!(enums, ENUMS.len(), "an api_enum! is not in ENUMS");
 }

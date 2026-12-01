@@ -99,6 +99,14 @@ CARGO_TARGET_DIR=target/ui-wasm CARGO_ENCODED_RUSTFLAGS=$encoded \
   cargo build -p wardenlens-ui --target wasm32-unknown-unknown --release --locked \
   || fail "cargo build failed"
 
+# A symlink inside the trees this script writes would send later writes (or the final rename) elsewhere.
+no_built_links() {
+  local l
+  l=$(find target/ui target/ui-wasm -type l -print -quit 2>/dev/null)
+  [[ -z $l ]] || fail "unexpected symlink in the build trees: $l"
+}
+no_built_links
+
 # ---- step 4: wasm-bindgen into a fresh work area; the output set is a whitelist
 work=target/ui/dist.tmp
 rm -rf "$work"
@@ -212,6 +220,8 @@ wasm_size=$(stat -c %s "$work/$wasm_name")
 if [[ $wasm_size -gt $wasm_budget ]]; then
   echo "ui-build: warning: $wasm_name is $wasm_size bytes, over the budget of $wasm_budget" >&2
 fi
+
+no_built_links
 
 # ---- step 8: replace dist atomically enough: the previous dist stays until the new one is complete
 rm -rf target/ui/dist.old

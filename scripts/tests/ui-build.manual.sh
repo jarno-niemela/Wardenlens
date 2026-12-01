@@ -141,6 +141,14 @@ bin "$tmp/b3"
 printf '#!/bin/sh\necho "wasm-bindgen 0.2.1"\n' >"$tmp/b3/wasm-bindgen"; chmod +x "$tmp/b3/wasm-bindgen"
 run_case "wasm-bindgen of another version" 2 "needs $want_ver" "PATH=$tmp/b3:/usr/bin:/bin"
 
+# After the build: a symlink created in the build trees is refused (a cargo wrapper plants one)
+bin "$tmp/b6"
+# shellcheck disable=SC2016 # the wrapper expands these itself
+printf '#!/bin/sh\n"%s" "$@" || exit $?\n[ "$1" = build ] && ln -s /nonexistent-283 target/ui-wasm/planted-link\nexit 0\n' "$tc/cargo" >"$tmp/b6/cargo"; chmod +x "$tmp/b6/cargo"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$real_wb" >"$tmp/b6/wasm-bindgen"; chmod +x "$tmp/b6/wasm-bindgen"
+run_case "a symlink planted in target/ui-wasm" 1 "unexpected symlink in the build trees" "PATH=$tmp/b6:$PATH"
+rm -f target/ui-wasm/planted-link
+
 # Step 4: a wasm-bindgen that also writes a snippets directory is refused
 bin "$tmp/b4"
 cat >"$tmp/b4/wasm-bindgen" <<EOS

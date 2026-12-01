@@ -13,7 +13,8 @@ pub enum Kind {
     String,
     /// An integer.
     Integer,
-    /// An unsigned integer of at most this many bits (`u8`, `u16`, `u32`, `u64`).
+    /// An unsigned integer of this many bits: 32 or 64 only (`u32`, `u64`). The contract test refuses any other width,
+    /// because an `int32` property with a minimum of 0 admits values a `u8` or `u16` cannot hold.
     Unsigned(u8),
     /// A number that is not necessarily an integer.
     Number,
@@ -90,12 +91,6 @@ impl ApiField for String {
 impl ApiField for i64 {
     const KIND: Kind = Kind::Integer;
 }
-impl ApiField for u8 {
-    const KIND: Kind = Kind::Unsigned(8);
-}
-impl ApiField for u16 {
-    const KIND: Kind = Kind::Unsigned(16);
-}
 impl ApiField for u32 {
     const KIND: Kind = Kind::Unsigned(32);
 }
@@ -124,13 +119,14 @@ impl<T: ApiField> ApiField for Option<T> {
     }
 }
 
-/// Declares a response type.
+/// Declares an API type. The macro accepts ONLY doc comments as attributes: a `#[serde(...)]` (a rename, a flatten)
+/// would change the wire names while `FIELDS` kept the Rust names, so the input pattern does not match one.
 macro_rules! api_type {
-    ($(#[$meta:meta])* $name:ident = $schema:literal { $($(#[$fmeta:meta])* $field:ident : $ty:ty),+ $(,)? }) => {
-        $(#[$meta])*
+    ($(#[doc = $doc:literal])* $name:ident = $schema:literal { $($(#[doc = $fdoc:literal])* $field:ident : $ty:ty),+ $(,)? }) => {
+        $(#[doc = $doc])*
         #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
         pub struct $name {
-            $($(#[$fmeta])* #[serde(skip_serializing_if = "ApiField::is_absent")] pub $field: $ty,)+
+            $($(#[doc = $fdoc])* #[serde(skip_serializing_if = "ApiField::is_absent")] pub $field: $ty,)+
         }
         impl ApiType for $name {
             const SCHEMA: &'static str = $schema;
@@ -153,11 +149,11 @@ macro_rules! api_type {
 
 /// Declares a string enum with its wire values.
 macro_rules! api_enum {
-    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $wire:literal),+ $(,)? }) => {
-        $(#[$meta])*
+    ($(#[doc = $doc:literal])* $name:ident { $($(#[doc = $vdoc:literal])* $variant:ident = $wire:literal),+ $(,)? }) => {
+        $(#[doc = $doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
         pub enum $name {
-            $($(#[$vmeta])* #[serde(rename = $wire)] $variant,)+
+            $($(#[doc = $vdoc])* #[serde(rename = $wire)] $variant,)+
         }
         impl $name {
             /// Every value of the enum as the server spells it.
