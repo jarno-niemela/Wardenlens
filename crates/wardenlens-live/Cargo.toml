@@ -7,14 +7,14 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
-# ADR 0008 section 1 and tickets #299, #411: `live -> core, mp4` (and tokio `sync`/`time`) only. No dependency
+# ADR 0008 section 1 and tickets #299, #411: `live -> core, mp4` (and tokio `rt`/`sync`/`time`, for the tee tasks of #412) only. No dependency
 # on the recorder, ingest or api crates. Serving (#301) is a separate task.
 [dependencies]
 wardenlens-core.workspace = true
 wardenlens-mp4 = { path = "../wardenlens-mp4" }
 bytes.workspace = true
 thiserror = { workspace = true }
-tokio = { version = "1.54.1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "sync", "time", "test-util"] }

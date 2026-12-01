@@ -535,3 +535,22 @@ async fn stop_all_reports_a_part_that_overruns_the_deadline() {
     let deadline = Instant::now() + Duration::from_secs(10);
     assert!(stop_all(Vec::new(), storage(&site), done, deadline).await);
 }
+
+/// #412: every camera gets a tee and the hub's pump and ticker next to it; ending the tee ends the pump, and
+/// the ticker with it (no task outlives its camera).
+#[tokio::test(start_paused = true)]
+async fn a_camera_gets_a_live_tee_and_its_pump_and_ticker_end_with_it() {
+    let id = CameraId::new("cam-a").unwrap();
+    let (tee, live) = start_live(&id);
+    let (tee, live) = (tee.unwrap(), live.unwrap());
+    assert_eq!(tee.lost(), 0);
+    drop(tee);
+    tokio::time::timeout(Duration::from_secs(5), live.pump)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), live.ticks)
+        .await
+        .unwrap()
+        .unwrap();
+}

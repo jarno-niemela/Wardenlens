@@ -49,15 +49,19 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use wardenlens_core::camera::{Camera, CameraId};
+use wardenlens_core::catalogue::StreamRole;
 use wardenlens_core::config::Config;
 use wardenlens_core::connection::Backoff;
+use wardenlens_core::live::{LiveLimits, LiveLimitsInput};
 use wardenlens_core::recording::{RecordingError, SegmentConfig};
 use wardenlens_core::time::Timestamp;
 use wardenlens_fsutil::RootDir;
 use wardenlens_index::Index;
 use wardenlens_ingest::{
-    CancelToken, InstantClock, SplitMixJitter, StreamSource, Supervisor, SupervisorConfig,
+    CancelToken, InstantClock, MAX_CHANNEL_CAPACITY, SplitMixJitter, StreamSource, Supervisor,
+    SupervisorConfig,
 };
+use wardenlens_live::LiveHub;
 use wardenlens_recorder::{
     ChannelSource, HoldReason, HotStore, Recorder, RecorderConfig, RecorderHealth, RecorderState,
 };
@@ -174,6 +178,10 @@ impl wardenlens_core::time::Clock for SystemClock {
 /// A camera whose tasks are running.
 struct Running {
     supervisor: JoinHandle<()>,
+    /// Ingest to recorder and live tee; ends when the supervisor's channel closes.
+    forwarder: JoinHandle<()>,
+    /// The hub's pump and ticker; `None` when the live limits were refused (the recorder runs regardless).
+    live: Option<wardenlens_live::ProducerTasks>,
     recorder: JoinHandle<RecorderHealth>,
     /// Wakes the storage loop on `ENOSPC`; ends with the recorder's health channel. Kept here so
     /// that the wiring cannot be dropped without the compiler noticing (see `stop_all`).
@@ -482,6 +490,12 @@ async fn stop_all(
     let mut on_time = true;
     for r in running {
         on_time &= within(deadline, r.supervisor).await.is_some();
+        on_time &= within(deadline, r.forwarder).await.is_some();
+        if let Some(live) = r.live {
+            on_time &= within(deadline, live.pump).await.is_some();
+            // It ends within a tick of the hub closing; make sure either way.
+            live.ticks.abort();
+        }
         if let Some(health) = within(deadline, r.recorder).await {
             tracing::info!(
                 segments_indexed = health.segments_indexed,
@@ -607,14 +621,45 @@ impl Setup<'_> {
             wall_now,
         ));
         let wake_watcher = wire_storage_wake(health, self.wake);
+        // The ingest forwarder awaits the recorder's channel first and only then offers a byte-budgeted copy
+        // to the live hub (ADR 0008 section 1): the recorder is never a window cursor and never lags.
+        let capacity = shared
+            .supervisor
+            .channel_capacity
+            .clamp(1, MAX_CHANNEL_CAPACITY);
+        let (to_recorder, recorder_frames) = tokio::sync::mpsc::channel(capacity);
+        let (tee, live) = start_live(id);
+        let forwarder = tokio::spawn(wardenlens_live::forward(frames, to_recorder, tee));
         let recorder =
-            tokio::task::spawn_blocking(move || recorder.run(ChannelSource::new(frames)));
+            tokio::task::spawn_blocking(move || recorder.run(ChannelSource::new(recorder_frames)));
         Ok(Running {
             supervisor,
+            forwarder,
+            live,
             recorder,
             wake_watcher,
         })
     }
+}
+
+/// The live hub of one camera's main stream with its byte-budgeted tee, and the pump and ticker tasks. A
+/// refusal of the limits (the defaults are valid) turns live off for the camera; recording is unaffected.
+fn start_live(
+    id: &CameraId,
+) -> (
+    Option<wardenlens_live::LiveTee>,
+    Option<wardenlens_live::ProducerTasks>,
+) {
+    let limits = match LiveLimits::new(LiveLimitsInput::default()) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(camera = %id, error = %e, "live is off for the camera: the limits are refused");
+            return (None, None);
+        }
+    };
+    let (tee, rx) = wardenlens_live::tee(&limits);
+    let hub = LiveHub::new(id.clone(), StreamRole::Main, limits, InstantClock::new());
+    (Some(tee), Some(wardenlens_live::spawn_producer(rx, hub)))
 }
 
 /// Whether a recorder in `state` is held off by a full hot volume (`ENOSPC`).
