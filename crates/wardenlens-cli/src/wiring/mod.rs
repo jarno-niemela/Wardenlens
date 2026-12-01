@@ -36,6 +36,7 @@ mod backoff_log;
 mod http;
 mod index;
 mod limits;
+mod live;
 mod lock;
 mod status;
 mod storage_task;
@@ -49,19 +50,15 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use wardenlens_core::camera::{Camera, CameraId};
-use wardenlens_core::catalogue::StreamRole;
 use wardenlens_core::config::Config;
 use wardenlens_core::connection::Backoff;
-use wardenlens_core::live::{LiveLimits, LiveLimitsInput};
 use wardenlens_core::recording::{RecordingError, SegmentConfig};
 use wardenlens_core::time::Timestamp;
 use wardenlens_fsutil::RootDir;
 use wardenlens_index::Index;
 use wardenlens_ingest::{
-    CancelToken, InstantClock, MAX_CHANNEL_CAPACITY, SplitMixJitter, StreamSource, Supervisor,
-    SupervisorConfig,
+    CancelToken, InstantClock, SplitMixJitter, StreamSource, Supervisor, SupervisorConfig,
 };
-use wardenlens_live::LiveHub;
 use wardenlens_recorder::{
     ChannelSource, HoldReason, HotStore, Recorder, RecorderConfig, RecorderHealth, RecorderState,
 };
@@ -89,6 +86,10 @@ pub(crate) struct CameraInput<S> {
     pub(crate) source: S,
 }
 
+/// The hub handles of the cameras that started (a test hook).
+#[cfg(test)]
+pub(crate) type LiveProbe = Arc<std::sync::Mutex<Vec<wardenlens_live::HubHandle<InstantClock>>>>;
+
 /// Knobs with production defaults; tests shrink them.
 #[derive(Clone)]
 pub(crate) struct Tuning {
@@ -102,9 +103,30 @@ pub(crate) struct Tuning {
     /// Test hook run before each recorder is built (to hold a camera in start-up).
     #[cfg(test)]
     pub(crate) before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test hook: every camera's live hub handle is pushed here when it starts.
+    #[cfg(test)]
+    pub(crate) live_probe: Option<LiveProbe>,
     /// Two directories of one filesystem as hot and archive (storage's test switch).
     #[cfg(test)]
     pub(crate) allow_same_filesystem: bool,
+}
+
+/// The test hooks of [`Tuning`], as the camera set-up reads them.
+#[cfg(test)]
+#[derive(Clone)]
+struct Hooks {
+    before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
+    live_probe: Option<LiveProbe>,
+}
+
+#[cfg(test)]
+impl Tuning {
+    fn hooks(&self) -> Hooks {
+        Hooks {
+            before_recorder: self.before_recorder.clone(),
+            live_probe: self.live_probe.clone(),
+        }
+    }
 }
 
 impl Default for Tuning {
@@ -118,6 +140,8 @@ impl Default for Tuning {
             stats: ConnectionStats::default(),
             #[cfg(test)]
             before_recorder: None,
+            #[cfg(test)]
+            live_probe: None,
             #[cfg(test)]
             allow_same_filesystem: false,
         }
@@ -178,10 +202,11 @@ impl wardenlens_core::time::Clock for SystemClock {
 /// A camera whose tasks are running.
 struct Running {
     supervisor: JoinHandle<()>,
-    /// Ingest to recorder and live tee; ends when the supervisor's channel closes.
-    forwarder: JoinHandle<()>,
-    /// The hub's pump and ticker; `None` when the live limits were refused (the recorder runs regardless).
+    /// The hub's pump and ticker; `None` when the live limits were refused (the recorder runs regardless). The
+    /// pump ends when the recorder's frame source (which owns the tee) is dropped.
     live: Option<wardenlens_live::ProducerTasks>,
+    /// Read at shutdown for the log; #301 serves subscribers from it.
+    live_hub: Option<wardenlens_live::HubHandle<InstantClock>>,
     recorder: JoinHandle<RecorderHealth>,
     /// Wakes the storage loop on `ENOSPC`; ends with the recorder's health channel. Kept here so
     /// that the wiring cannot be dropped without the compiler noticing (see `stop_all`).
@@ -365,7 +390,7 @@ where
             links: links.clone(),
             reconciled: &reconciled,
             #[cfg(test)]
-            before_recorder: tuning.before_recorder.clone(),
+            hooks: tuning.hooks(),
         },
         &storage,
     )
@@ -490,12 +515,6 @@ async fn stop_all(
     let mut on_time = true;
     for r in running {
         on_time &= within(deadline, r.supervisor).await.is_some();
-        on_time &= within(deadline, r.forwarder).await.is_some();
-        if let Some(live) = r.live {
-            on_time &= within(deadline, live.pump).await.is_some();
-            // It ends within a tick of the hub closing; make sure either way.
-            live.ticks.abort();
-        }
         if let Some(health) = within(deadline, r.recorder).await {
             tracing::info!(
                 segments_indexed = health.segments_indexed,
@@ -505,6 +524,15 @@ async fn stop_all(
             );
         } else {
             on_time = false;
+        }
+        // The recorder's source, and the tee in it, is gone: the pump ends and closes the hub.
+        if let Some(live) = r.live {
+            on_time &= within(deadline, live.pump).await.is_some();
+            // It ends within a tick of the hub closing; make sure either way.
+            live.ticks.abort();
+        }
+        if let Some(hub) = r.live_hub {
+            tracing::info!(live_hub = ?hub.closed_reason(), "live hub ended");
         }
         // It ends by itself with the recorder's health channel; make sure either way.
         r.wake_watcher.abort();
@@ -554,7 +582,7 @@ struct Shared<'a> {
     stop: CancelToken,
     /// Test hook run on the blocking pool before a recorder is built.
     #[cfg(test)]
-    before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
+    hooks: Hooks,
     /// The start-up reconciliation: the newest key it saw per camera is the recorder's seed.
     reconciled: &'a Reconciled,
 }
@@ -576,7 +604,7 @@ impl Setup<'_> {
             let (id, hot, index) = (id.clone(), Arc::clone(&shared.hot), shared.index.clone());
             let (config, newest) = (shared.config, shared.reconciled.newest.get(&id));
             #[cfg(test)]
-            let hook = shared.before_recorder.clone();
+            let hook = shared.hooks.before_recorder.clone();
             let blocking = tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 if let Some(h) = hook {
@@ -621,45 +649,27 @@ impl Setup<'_> {
             wall_now,
         ));
         let wake_watcher = wire_storage_wake(health, self.wake);
-        // The ingest forwarder awaits the recorder's channel first and only then offers a byte-budgeted copy
-        // to the live hub (ADR 0008 section 1): the recorder is never a window cursor and never lags.
-        let capacity = shared
-            .supervisor
-            .channel_capacity
-            .clamp(1, MAX_CHANNEL_CAPACITY);
-        let (to_recorder, recorder_frames) = tokio::sync::mpsc::channel(capacity);
-        let (tee, live) = start_live(id);
-        let forwarder = tokio::spawn(wardenlens_live::forward(frames, to_recorder, tee));
-        let recorder =
-            tokio::task::spawn_blocking(move || recorder.run(ChannelSource::new(recorder_frames)));
+        // The recorder's own thread offers each frame it takes to the live tee, without waiting, before it
+        // processes it (ADR 0008 section 1): the supervisor sends straight into the recorder's channel as before.
+        let live::Started { tee, tasks, hub } = live::start(id);
+        #[cfg(test)]
+        if let (Some(probe), Some(hub)) = (&shared.hooks.live_probe, &hub) {
+            probe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(hub.clone());
+        }
+        let recorder = tokio::task::spawn_blocking(move || {
+            recorder.run(live::TeedSource::new(ChannelSource::new(frames), tee))
+        });
         Ok(Running {
             supervisor,
-            forwarder,
-            live,
+            live: tasks,
+            live_hub: hub,
             recorder,
             wake_watcher,
         })
     }
-}
-
-/// The live hub of one camera's main stream with its byte-budgeted tee, and the pump and ticker tasks. A
-/// refusal of the limits (the defaults are valid) turns live off for the camera; recording is unaffected.
-fn start_live(
-    id: &CameraId,
-) -> (
-    Option<wardenlens_live::LiveTee>,
-    Option<wardenlens_live::ProducerTasks>,
-) {
-    let limits = match LiveLimits::new(LiveLimitsInput::default()) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(camera = %id, error = %e, "live is off for the camera: the limits are refused");
-            return (None, None);
-        }
-    };
-    let (tee, rx) = wardenlens_live::tee(&limits);
-    let hub = LiveHub::new(id.clone(), StreamRole::Main, limits, InstantClock::new());
-    (Some(tee), Some(wardenlens_live::spawn_producer(rx, hub)))
 }
 
 /// Whether a recorder in `state` is held off by a full hot volume (`ENOSPC`).

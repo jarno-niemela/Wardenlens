@@ -1,7 +1,9 @@
 //! The byte-budgeted live tee (ADR 0008 section 1, ticket #412).
 //!
-//! The ingest forwarder **awaits** the send to the recorder and only then offers a copy to the hub, so the
-//! recorder never lags out and never waits on a viewer. The copy is bounded in **bytes**: every frame is
+//! The recorder's own thread takes each frame from the supervisor's channel (the supervisor sends straight
+//! into it, as before #412) and offers a copy with [`LiveTee::offer`] before it hands the frame to the
+//! recorder. `offer` uses only `try_acquire` and `try_send`: it never waits, so the recorder never lags out
+//! and never waits on a viewer, and the recorder path buffers what it always did. The copy is bounded in **bytes**: every frame is
 //! charged `len + 256` against `live.tee_bytes` (a [`Semaphore`] whose permits are bytes) **before** the
 //! copy is made; a frame that cannot be charged is a loss for live only. The charge travels with the frame
 //! through the pump to the hub, and the hub's held-back frame keeps its charge until the next frame has been
@@ -29,9 +31,9 @@ struct Charged {
 
 /// A charged copy that was staged but not yet handed to the pump. Dropping it releases the charge.
 #[must_use = "a staged frame is lost unless it is passed to `LiveTee::deliver`"]
-pub struct Staged(Charged);
+pub(crate) struct Staged(Charged);
 
-/// The producer end of the tee: owned by the forwarder, one per hub. Not `Clone`.
+/// The producer end of the tee: owned by the recorder's frame source, one per hub. Not `Clone`.
 pub struct LiveTee {
     budget: Arc<Semaphore>,
     tx: mpsc::Sender<Charged>,
@@ -48,7 +50,10 @@ pub struct TeeReceiver(mpsc::Receiver<Charged>);
 /// A tee with the budget `limits.tee_bytes()`.
 #[must_use]
 pub fn tee(limits: &LiveLimits) -> (LiveTee, TeeReceiver) {
-    let budget = usize::try_from(limits.tee_bytes()).unwrap_or(usize::MAX);
+    // `Semaphore::new` panics above `MAX_PERMITS`; the validated range is far below it.
+    let budget = usize::try_from(limits.tee_bytes())
+        .unwrap_or(usize::MAX)
+        .min(Semaphore::MAX_PERMITS);
     // Every queued frame holds at least `FRAME_OVERHEAD_BYTES` of the budget, so the byte budget is the bound;
     // the slot count is the same bound in frames and only exists because the channel needs a capacity.
     let slots = (budget / FRAME_OVERHEAD_BYTES).max(1);
@@ -67,16 +72,10 @@ pub fn tee(limits: &LiveLimits) -> (LiveTee, TeeReceiver) {
 
 impl Staged {
     /// The charged copy.
-    #[must_use]
-    pub const fn frame(&self) -> &Frame {
-        &self.0.frame
-    }
-}
-
-impl TeeReceiver {
     #[cfg(test)]
-    pub(crate) fn try_recv_for_test(&mut self) -> bool {
-        self.0.try_recv().is_ok()
+    #[must_use]
+    pub(crate) const fn frame(&self) -> &Frame {
+        &self.0.frame
     }
 }
 
@@ -86,10 +85,18 @@ impl LiveTee {
         Arc::clone(&self.budget)
     }
 
-    /// Charges `len + 256` and copies the frame, or counts a loss. The charge is taken **before** the copy,
-    /// and a frame that cannot be charged is never copied. The copy carries the owed parameter sets and the
-    /// pending discontinuity.
-    pub fn stage(&mut self, frame: &Frame) -> Option<Staged> {
+    /// Offers a copy of `frame` to the hub's pump: charges `len + 256` and copies it, or counts a loss. The
+    /// charge is taken **before** the copy, and a frame that cannot be charged is never copied. The copy
+    /// carries the owed parameter sets and the pending discontinuity. Never waits and never fails, so it may
+    /// run on the recorder's thread before the frame is handed on.
+    pub fn offer(&mut self, frame: &Frame) {
+        if let Some(staged) = self.stage(frame) {
+            self.deliver(staged);
+        }
+    }
+
+    /// The charge and the copy of [`LiveTee::offer`], without the hand-over.
+    pub(crate) fn stage(&mut self, frame: &Frame) -> Option<Staged> {
         let cost = frame.data.len().saturating_add(FRAME_OVERHEAD_BYTES);
         let charge = u32::try_from(cost)
             .ok()
@@ -116,7 +123,7 @@ impl LiveTee {
 
     /// Hands a staged copy to the pump. Never waits. If the pump cannot take it (it ended), the copy is a
     /// loss and its parameter sets and discontinuity are owed to the next one.
-    pub fn deliver(&mut self, staged: Staged) {
+    pub(crate) fn deliver(&mut self, staged: Staged) {
         if let Err(e) = self.tx.try_send(staged.0) {
             let charged = match e {
                 mpsc::error::TrySendError::Full(c) | mpsc::error::TrySendError::Closed(c) => c,
@@ -127,7 +134,8 @@ impl LiveTee {
         }
     }
 
-    /// Frames lost to live so far (a recorder never loses one here).
+    /// Frames lost to live so far (the recorder never loses one here). The cli logs it when the recorder
+    /// ends; #301 exposes it as a gauge.
     #[must_use]
     pub const fn lost(&self) -> u64 {
         self.lost
@@ -148,10 +156,12 @@ impl LiveTee {
     }
 }
 
-/// Publishes every teed frame to `hub` until the tee is dropped. The previous frame's charge is released
-/// when the next one has been published (the hub holds a frame back by one frame). Dropping the hub's last
-/// producer closes it, so when this ends the hub ends `SourceLost`.
-pub async fn run_pump<C: MonotonicClock>(mut rx: TeeReceiver, hub: LiveHub<C>) {
+/// Publishes every teed frame to `hub` until the tee is dropped. The tee charge of a frame is held until the
+/// **next** frame has been published (the hub holds a frame back by one frame) and then released. What the
+/// hub keeps of a frame longer, for instance the held-back frame across a loss, is bounded by the window
+/// cap `W`, not by the tee charge: the tee budget covers only the frames in flight to the hub. Dropping the
+/// hub's last producer closes it, so when this ends the hub ends `SourceLost`.
+pub(crate) async fn run_pump<C: MonotonicClock>(mut rx: TeeReceiver, hub: LiveHub<C>) {
     // The charge of the frame the hub holds back; replacing it releases the charge of the one before.
     let mut held_back: Option<OwnedSemaphorePermit> = None;
     while let Some(Charged { frame, charge }) = rx.0.recv().await {
@@ -159,27 +169,6 @@ pub async fn run_pump<C: MonotonicClock>(mut rx: TeeReceiver, hub: LiveHub<C>) {
         held_back = Some(charge);
     }
     drop(held_back);
-}
-
-/// The ingest-side forwarder: for every frame of `frames`, charges and copies it for live, **awaits** the send
-/// of the original to the recorder, and only then offers the copy to the tee. The recorder therefore receives
-/// every frame, in order, whatever the viewers or the hub do; it is never a window cursor. Ends when `frames`
-/// closes (the supervisor stopped) or the recorder's channel is closed. `tee` is `None` when live is off:
-/// the recorder path is the same.
-pub async fn forward(
-    mut frames: mpsc::Receiver<Frame>,
-    recorder: mpsc::Sender<Frame>,
-    mut tee: Option<LiveTee>,
-) {
-    while let Some(frame) = frames.recv().await {
-        let staged = tee.as_mut().and_then(|t| t.stage(&frame));
-        if recorder.send(frame).await.is_err() {
-            return;
-        }
-        if let (Some(t), Some(staged)) = (tee.as_mut(), staged) {
-            t.deliver(staged);
-        }
-    }
 }
 
 /// The two tasks [`spawn_producer`] started.
