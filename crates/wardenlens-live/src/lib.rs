@@ -56,7 +56,7 @@
 //! [`Subscription`] its `LiveSubscription`. The timer rules (source stall, join burst, lag persistence) also
 //! run on every publish; for a source that went quiet spawn [`run_ticks`] next to the producer, which calls
 //! [`HubHandle::tick`] every [`TICK_INTERVAL`] until the hub closes. The byte-budgeted tee and the recorder
-//! path are #412; the on-demand sub-stream hub is #413; the HTTP and WebSocket adapters are #301. The memory
+//! path are #412 (see [`tee()`], [`LiveTee::offer`], [`spawn_producer`]); the on-demand sub-stream hub is #413; the HTTP and WebSocket adapters are #301. The memory
 //! of the writers' init segments and parameter copies (a few KiB per stream) is not charged against `W`.
 //!
 //! An ended subscription keeps its `live.max_streams` slot until it is dropped: a server must drop it at the
@@ -64,15 +64,19 @@
 
 mod hub;
 mod limits;
+mod tee;
 mod window;
 
 pub use hub::{
     HubError, HubFragment, HubHandle, HubItem, LiveHub, Subscription, TICK_INTERVAL, run_ticks,
 };
 pub use limits::{FRAME_OVERHEAD_BYTES, MAX_PARAM_SET_BYTES};
+pub use tee::{LiveTee, ProducerTasks, Staged, TeeReceiver, spawn_producer, tee};
 pub use wardenlens_core::live::{LimitsError, LiveEndReason, LiveLimits, LiveLimitsInput};
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_fragments;
+#[cfg(test)]
+mod tests_tee;
