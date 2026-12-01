@@ -401,15 +401,17 @@ fn parse_traf_table(
     let mut frames = 0u64;
     let mut ticks = 0u64;
     let mut first_flags: Option<Option<u32>> = None;
-    // Sample data must lie in the mdat payload that follows the moof (ADR 0005 section 9): the
-    // first run starts at its start unless it says otherwise, each later run where the last ended.
+    // Sample data must lie in the mdat payload that follows the moof (ADR 0005 section 9). A run
+    // with a data offset starts there (relative to the moof start, `default-base-is-moof`); a run
+    // without one starts where the previous run ended, and for the first run that is the base data
+    // offset, the first byte of the moof (ISO 14496-12 8.8.8), so it fails the `data_lo` check.
     let data_lo = moof_len
         .checked_add(HEADER_LEN)
         .ok_or(Mp4BoxError::Overflow)?;
     let data_hi = moof_len
         .checked_add(mdat_len)
         .ok_or(Mp4BoxError::Overflow)?;
-    let mut cursor = data_lo;
+    let mut cursor = 0u64;
     let mut children = Children::new(traf);
     while let Some(child) = children.next_child()? {
         if &child.header.fourcc() != b"trun" {
@@ -424,10 +426,13 @@ fn parse_traf_table(
         let end = start
             .checked_add(run_len)
             .ok_or(Mp4BoxError::SampleDataOutsideMdat)?;
-        if start < data_lo || end > data_hi {
-            return Err(Mp4BoxError::SampleDataOutsideMdat);
+        // A run with no samples and no offset holds no data: nothing to place.
+        if run_len > 0 || data_offset.is_some() {
+            if start < data_lo || end > data_hi {
+                return Err(Mp4BoxError::SampleDataOutsideMdat);
+            }
+            cursor = end;
         }
-        cursor = end;
         if first_flags.is_none() && stats.frames > 0 {
             first_flags = Some(trun_first_flags(child.body, tfhd.flags)?);
         }

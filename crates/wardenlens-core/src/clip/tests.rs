@@ -721,23 +721,28 @@ fn a_tfdt_that_goes_backwards_is_refused() {
 
 #[test]
 fn segments_out_of_time_order_are_refused() {
-    let a = seg_bytes(AVCC_A, 2); // a segment of two 1 s fragments: [s, s + 2 s)
+    let a = seg_bytes(AVCC_A, 2); // two 1 s fragments: media [s, s + 2 s)
     let b = seg_bytes(AVCC_A, 2);
-    // B starts exactly where A ends: fine. One ms earlier overlaps A's last fragment.
-    let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 7000)];
-    assert!(plan(&segs, T0, T0 + 20_000).is_ok());
-    let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 6999)];
-    assert_eq!(
-        plan(&segs, T0, T0 + 20_000),
-        Err(ClipError::OutOfOrder { segment: 1 })
-    );
-    // B listed before A in time but after it in the list.
+    // Only the segment starts are compared: B after A (even before A's media ends) is fine.
+    for at in [T0 + 7000, T0 + 6999, T0 + 5001] {
+        let segs = [frag(&a, T0 + 5000), frag(&b, at)];
+        assert_eq!(
+            plan(&segs, T0, T0 + 20_000).map(|p| p.copies().len()),
+            Ok(4),
+            "{at}"
+        );
+    }
+    // B starting with A, or before it, is refused (equal start: a duplicate).
+    for at in [T0 + 5000, T0 + 4999, T0 + 4000] {
+        let segs = [frag(&a, T0 + 5000), frag(&b, at)];
+        assert_eq!(
+            plan(&segs, T0, T0 + 20_000),
+            Err(ClipError::OutOfOrder { segment: 1 }),
+            "{at}"
+        );
+    }
+    // A segment out of order that the clip never includes is not an error.
     let segs = [frag(&a, T0 + 5000), frag(&b, T0 + 4000)];
-    assert_eq!(
-        plan(&segs, T0, T0 + 20_000),
-        Err(ClipError::OutOfOrder { segment: 1 })
-    );
-    // A segment out of order that the clip never reaches is not an error.
     assert!(plan(&segs, T0 + 5000, T0 + 6000).is_ok());
 }
 
@@ -751,28 +756,47 @@ fn the_same_segment_twice_is_refused_not_duplicated() {
     );
 }
 
+/// A segment whose only fragment is shorter than 1 ms, listed twice: the start comparison is on
+/// whole segments, so the sub-millisecond case is refused too.
 #[test]
-fn a_sub_millisecond_boundary_between_segments_is_not_an_overlap() {
-    // One fragment of 90 001 ticks (1000.011 ms): its end rounds up to 1001 ms and down to 1000.
+fn a_sub_millisecond_segment_listed_twice_is_refused() {
     let mut a = declared(1, 100, 10);
-    a.table.fragments[0].duration_ticks = 90_001;
-    let b = |at| {
-        let mut s = declared(1, 100, 10);
-        s.started_at_ms = at;
-        s
-    };
-    let r = ClipRange {
-        from_ms: T0,
-        to_ms: T0 + 5000,
-    };
-    // The next segment starting at the rounded-down end (T0 + 1000) is contiguous.
-    let p = plan_clip(&[a.clone(), b(T0 + 1000)], r, &limits()).unwrap();
-    assert_eq!(p.copies().len(), 2);
-    // One ms earlier it overlaps.
+    a.table.fragments[0].duration_ticks = 89;
     assert_eq!(
-        plan_clip(&[a, b(T0 + 999)], r, &limits()),
+        plan(&[a.clone(), a], T0, T0 + 10),
         Err(ClipError::OutOfOrder { segment: 1 })
     );
+}
+
+/// The next segment starts a few ms before the computed media end of the previous one (arrival
+/// jitter, camera clock drift): accepted, and the output does not overlap.
+#[test]
+fn a_next_segment_starting_before_the_previous_media_end_is_accepted() {
+    // A: 30 fragments of 180 009 ticks (2000.1 ms) = 60 003 ms of media, starting at T0.
+    let mut a = declared(30, 100, 10);
+    for (i, f) in a.table.fragments.iter_mut().enumerate() {
+        f.tfdt = u64::try_from(i).unwrap() * 180_009;
+        f.duration_ticks = 180_009;
+    }
+    // B starts at T0 + 60 000: 3 ms before A's media ends.
+    let mut b = declared(2, 100, 10);
+    b.started_at_ms = T0 + 60_000;
+    let r = ClipRange {
+        from_ms: T0 + 50_000,
+        to_ms: T0 + 70_000,
+    };
+    let p = plan_clip(&[a, b], r, &limits()).unwrap();
+    let from_a = p.copies().iter().filter(|c| c.segment == 0).count();
+    let from_b = p.copies().iter().filter(|c| c.segment == 1).count();
+    assert!(from_a > 0 && from_b > 0);
+    // Re-based: each fragment starts where the previous ended, so nothing overlaps.
+    let mut end = 0;
+    for c in p.copies() {
+        assert_eq!(c.new_tfdt, end);
+        end = c.new_tfdt + c.entry.duration_ticks;
+    }
+    assert_eq!(p.header().total_ticks, end);
+    assert_eq!(p.segment_map().len(), 2);
 }
 
 #[test]
@@ -1137,19 +1161,23 @@ mod props {
         (1u32..=120_000, 1u32..=40, any::<bool>())
     }
 
-    fn model_seg() -> impl Strategy<Value = (u64, Vec<Vec<Sample>>)> {
-        // (gap before this segment in ms, fragments)
+    fn model_seg() -> impl Strategy<Value = (i64, Vec<Vec<Sample>>)> {
+        // (gap before this segment in ms, fragments). A few ms of negative gap is arrival jitter
+        // or clock drift: the segment starts before the previous one's media ends.
         (
-            0u64..20_000,
+            prop_oneof![1 => -5i64..0, 3 => 0i64..20_000],
             prop::collection::vec(prop::collection::vec(sample(), 1..4), 1..6),
         )
     }
 
-    fn build(segs: &[(u64, Vec<Vec<Sample>>)]) -> Vec<ModelSeg> {
+    fn build(segs: &[(i64, Vec<Vec<Sample>>)]) -> Vec<ModelSeg> {
         let mut at = T0;
+        let mut prev_start = T0 - 1;
         let mut out = Vec::new();
         for (gap, frags) in segs {
-            at += i64::try_from(*gap).unwrap();
+            // Starts strictly increase (the planner's rule); the gap may still overlap the media.
+            at = (at + gap).max(prev_start + 1);
+            prev_start = at;
             out.push(ModelSeg {
                 started_at_ms: at,
                 frags: frags.clone(),
@@ -1190,22 +1218,24 @@ mod props {
         v
     }
 
-    /// The oracle's clip: the samples of the selected fragments, or why there are none.
+    /// The oracle's clip: the samples of the selected fragments, or why there are none. The walk
+    /// ends at the first fragment that starts at or after `to`; the clip starts at the first
+    /// fragment before that which ends after `from` and begins with a sync sample, and then holds
+    /// everything up to the end of the walk.
     fn oracle(
         flat: &[(i64, i64, Vec<Sample>)],
         from: i64,
         to: i64,
     ) -> Result<Vec<Sample>, ClipError> {
-        let cand: Vec<usize> = (0..flat.len())
-            .filter(|i| flat[*i].1 > from && flat[*i].0 < to)
-            .collect();
-        let Some(&last) = cand.last() else {
+        let stop = flat.iter().position(|f| f.0 >= to).unwrap_or(flat.len());
+        let overlapping: Vec<usize> = (0..stop).filter(|i| flat[*i].1 > from).collect();
+        if overlapping.is_empty() {
             return Err(ClipError::NoFragments);
-        };
-        let Some(&first) = cand.iter().find(|i| flat[**i].2[0].2) else {
+        }
+        let Some(&first) = overlapping.iter().find(|i| flat[**i].2[0].2) else {
             return Err(ClipError::NoSyncStart);
         };
-        Ok((first..=last).flat_map(|i| flat[i].2.clone()).collect())
+        Ok((first..stop).flat_map(|i| flat[i].2.clone()).collect())
     }
 
     /// Samples of a cut output, read without the code under test: the fixture layout is fixed.
@@ -1364,7 +1394,7 @@ mod props {
                     end = c.new_tfdt + c.entry.duration_ticks;
                 }
                 prop_assert_eq!(end, p.header().total_ticks);
-                prop_assert!(p.start_ms() >= 0 && p.end_ms() >= p.start_ms());
+                prop_assert!(p.start_ms() >= 0 && p.end_ms() >= 0);
                 let size: u64 = 100 + p.copies().iter().map(|c| c.entry.total_len().unwrap()).sum::<u64>();
                 prop_assert_eq!(size, p.output_len());
             }

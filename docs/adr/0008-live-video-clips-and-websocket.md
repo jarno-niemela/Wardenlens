@@ -639,12 +639,10 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   the init length, and refuses a fragment whose `trun` sample data (data offset plus sample sizes) does not lie inside the
   `mdat` that follows its `moof` (`SampleDataOutsideMdat`; ADR 0005 section 9). **Rebase:** every fragment is re-based onto the
   end of the previous fragment of the clip (`new_tfdt` is 0, then previous `new_tfdt` + previous duration), so a hole in a
-  source segment is dropped and the total duration is exactly the sum of the fragment durations. **Order:** a fragment that
-  starts (wall time, rounded down to a millisecond) before the previous selected fragment's end (also rounded down) is
-  `ClipError::OutOfOrder`, which covers an out-of-order list, an overlap and a segment listed twice. `ClipError` adds
+  source segment is dropped and the total duration is exactly the sum of the fragment durations. **Order:** each included segment's `started_at_ms` must be strictly later than the previous included segment's, else `ClipError::OutOfOrder` (a segment listed twice, or in reverse order); within a segment a `tfdt` may not go backwards. Wall-clock starts (the arrival of a segment's first frame, ADR 0005 section 2) and media ends (camera-clock ticks) are never compared, because jitter and clock drift make a contiguous next segment start a few ms before the computed end of the previous one; that overlap is accepted and the re-base removes it. A `tfdt` hole inside one source segment (foreign files only) is dropped by the re-base and shifts the media-to-wall mapping of the rest of that segment. `ClipError` adds
   `OutOfOrder`, `EmptyRange`, `SpanTooLong`, `NoFragments`, `NoSegments`, `TooLarge`, `MissingSegment` and `BadInit` (the init
   segment cannot be patched, carrying the box-walk error).
-- **Rebase formula (correct form).** For fragment `j` of included segment `s`:
+- **Rebase formula (superseded by the "As built (#306)" note under "Pure cutter in core" above: every fragment is re-based onto the end of the previous fragment of the clip; for gap-free segments the two agree).** For fragment `j` of included segment `s`:
   `new_tfdt_j = tfdt_j - tfdt(first included fragment of s) + sum of duration_ticks of all included fragments of earlier
   segments`, and `new_mfhd_seq` counts 1, 2, ... over the clip. A start in the middle of a segment therefore gets **`tfdt`
   0** on its first fragment, and consecutive fragments abut with no overlap and no gap (a wall-clock gap between segments

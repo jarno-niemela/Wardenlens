@@ -99,13 +99,17 @@ pub(crate) fn moof(seq: u32, traf_children: &[Vec<u8>]) -> Vec<u8> {
         b"moof",
         &[mfhd(seq), mk_box(b"traf", &traf_children.concat())].concat(),
     );
-    // Point the first `trun`'s data offset (if it has one) at the byte after the following mdat
-    // header, as the writer does.
+    // Point the first `trun` that has a data offset at the byte after the following mdat header,
+    // as the writer does.
     let data_offset = u32::try_from(m.len() + 8).unwrap().to_be_bytes();
-    if let Some(p) = m.windows(4).position(|w| w == b"trun") {
+    let runs: Vec<usize> = (0..=m.len().saturating_sub(16))
+        .filter(|p| &m[*p..*p + 4] == b"trun")
+        .collect();
+    for p in runs {
         let flags = u32::from_be_bytes(m[p + 4..p + 8].try_into().unwrap());
         if flags & 1 != 0 {
             m[p + 12..p + 16].copy_from_slice(&data_offset);
+            break;
         }
     }
     m

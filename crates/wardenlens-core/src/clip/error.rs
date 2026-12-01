@@ -37,9 +37,9 @@ pub enum ClipError {
         /// Index into the segments given.
         segment: usize,
     },
-    /// A selected fragment starts (in wall time) before the one selected just ahead of it:
-    /// the segments are not in time order.
-    #[error("segment {segment}: a fragment starts before the fragment ahead of it in the clip")]
+    /// An included segment's `started_at_ms` is not later than that of the included segment
+    /// before it: the same segment listed twice, or segments out of time order.
+    #[error("segment {segment} does not start after the segment before it in the clip")]
     OutOfOrder {
         /// Index into the segments given.
         segment: usize,

@@ -211,7 +211,7 @@ pub fn plan_clip(
         next_tfdt: 0,
         start_ms: 0,
         end_ms: 0,
-        last_end_floor_ms: None,
+        last_segment_start_ms: None,
         segment_map: Vec::new(),
         truncated: None,
     };
@@ -236,9 +236,10 @@ struct Builder<'a> {
     next_tfdt: u64,
     start_ms: i64,
     end_ms: i64,
-    /// Wall end of the last selected fragment, rounded **down** (its start-style rounding), so a
-    /// segment that starts within the rounding of the previous end is not mistaken for an overlap.
-    last_end_floor_ms: Option<i64>,
+    /// `started_at_ms` of the last included segment. Segment starts are wall-clock arrivals; media
+    /// ends are camera-clock ticks, so the two are never compared (jitter and clock drift make a
+    /// contiguous next segment start a few ms before the computed end of the previous one).
+    last_segment_start_ms: Option<i64>,
     segment_map: Vec<SegmentMapEntry>,
     truncated: Option<Truncation>,
 }
@@ -316,37 +317,48 @@ impl<'a> Builder<'a> {
                     total_ticks: 0,
                 });
             }
-            let end_floor_ms =
-                fragment_wall_ms(seg.started_at_ms, end_delta, table.timescale, false)?;
-            // A fragment may not start before the one ahead of it ended: that is a repeated or
-            // overlapping segment (within a segment the `tfdt` check above covers it).
-            if self.last_end_floor_ms.is_some_and(|end| start_ms < end) {
-                return Err(ClipError::OutOfOrder { segment: index });
-            }
             if !segment_included {
-                if self.included >= MAX_CLIP_SEGMENTS {
-                    self.truncated = Some(Truncation::MaxSegments);
+                if !self.include_segment(index, seg, start_ms)? {
                     return Ok(Flow::Stop);
                 }
-                self.included = self.included.saturating_add(1);
                 segment_included = true;
-                self.segment_map.push(SegmentMapEntry {
-                    media_offset_ms: media_offset_ms(self.next_tfdt)?,
-                    wall_ms: start_ms,
-                });
             }
-            self.select(index, f, end_floor_ms, end_ms)?;
+            self.select(index, f, end_ms)?;
         }
         Ok(Flow::Continue)
     }
 
-    fn select(
+    /// Take segment `index` into the clip at its first selected fragment (wall start `start_ms`).
+    /// Returns `false` when the clip ends instead because it would pass [`MAX_CLIP_SEGMENTS`].
+    fn include_segment(
         &mut self,
-        segment: usize,
-        f: &FragmentEntry,
-        end_floor_ms: i64,
-        end_ms: i64,
-    ) -> Result<(), ClipError> {
+        index: usize,
+        seg: &SegmentFragments,
+        start_ms: i64,
+    ) -> Result<bool, ClipError> {
+        // Included segments must start strictly later one after another: that refuses a segment
+        // listed twice and segments in reverse order. Overlap of the next segment's start with the
+        // previous media end is allowed (the output is re-based).
+        if self
+            .last_segment_start_ms
+            .is_some_and(|s| seg.started_at_ms <= s)
+        {
+            return Err(ClipError::OutOfOrder { segment: index });
+        }
+        if self.included >= MAX_CLIP_SEGMENTS {
+            self.truncated = Some(Truncation::MaxSegments);
+            return Ok(false);
+        }
+        self.included = self.included.saturating_add(1);
+        self.last_segment_start_ms = Some(seg.started_at_ms);
+        self.segment_map.push(SegmentMapEntry {
+            media_offset_ms: media_offset_ms(self.next_tfdt)?,
+            wall_ms: start_ms,
+        });
+        Ok(true)
+    }
+
+    fn select(&mut self, segment: usize, f: &FragmentEntry, end_ms: i64) -> Result<(), ClipError> {
         let max_fragments = self.limits.max_fragments();
         let count = u64::try_from(self.copies.len()).unwrap_or(u64::MAX);
         if count >= u64::from(max_fragments) {
@@ -386,7 +398,6 @@ impl<'a> Builder<'a> {
         });
         self.next_tfdt = new_end;
         self.end_ms = end_ms;
-        self.last_end_floor_ms = Some(end_floor_ms);
         Ok(())
     }
 
