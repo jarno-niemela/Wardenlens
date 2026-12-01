@@ -7,7 +7,7 @@ use std::future::Future;
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::ops::{Method, Op, OpKind};
+use super::ops::{Method, Op, OpKind, QueryKind};
 use crate::routes::is_valid_segment;
 
 /// Name of the CSRF header (ADR 0009 section 4.3). It is attached to every request, `GET` included.
@@ -83,6 +83,24 @@ pub enum ApiError {
         /// The missing name.
         name: &'static str,
     },
+    /// A scalar query parameter was given more than once.
+    #[error("operation {op} takes query parameter {name} at most once")]
+    DuplicateQuery {
+        /// The operation.
+        op: &'static str,
+        /// The repeated name.
+        name: &'static str,
+    },
+    /// A query value does not fit the declared kind of its parameter.
+    #[error("operation {op} query parameter {name} is not a valid {expected}")]
+    InvalidQueryValue {
+        /// The operation.
+        op: &'static str,
+        /// The parameter.
+        name: &'static str,
+        /// The kind that was expected.
+        expected: &'static str,
+    },
     /// The request body could not be serialised.
     #[error("the request body could not be serialised")]
     Encode,
@@ -125,13 +143,44 @@ fn encode_query_value(value: &str) -> String {
     out
 }
 
+/// Checks that a query value fits its declared kind, before any URL exists.
+fn check_query_value(
+    op: &Op,
+    name: &'static str,
+    kind: QueryKind,
+    value: &str,
+) -> Result<(), ApiError> {
+    let (ok, expected) = match kind {
+        QueryKind::String => (true, "string"),
+        // Optional minus sign and 1 to 18 ASCII digits: fits an i64 without parsing.
+        QueryKind::Integer => (
+            {
+                let digits = value.strip_prefix('-').unwrap_or(value);
+                (1..=18).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+            },
+            "integer",
+        ),
+        QueryKind::Boolean => (value == "true" || value == "false", "boolean"),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::InvalidQueryValue {
+            op: op.id,
+            name,
+            expected,
+        })
+    }
+}
+
 /// Builds the request URL of `op`: path parameters substituted (each must pass [`is_valid_segment`]), query values
 /// percent-encoded, query names taken from `op` only. Nothing is built if anything is wrong.
 ///
 /// # Errors
 ///
 /// [`ApiError::NotHttp`], [`ApiError::PathParamMismatch`], [`ApiError::InvalidPathParam`],
-/// [`ApiError::UnknownQuery`] or [`ApiError::MissingQuery`].
+/// [`ApiError::UnknownQuery`], [`ApiError::MissingQuery`], [`ApiError::DuplicateQuery`] or
+/// [`ApiError::InvalidQueryValue`].
 pub fn build_url(
     op: &Op,
     path_params: &[(&str, &str)],
@@ -180,7 +229,14 @@ pub fn build_url(
                 name: declared.name,
             });
         }
+        if given.len() > 1 {
+            return Err(ApiError::DuplicateQuery {
+                op: op.id,
+                name: declared.name,
+            });
+        }
         for value in given {
+            check_query_value(op, declared.name, declared.kind, value)?;
             parts.push(format!("{}={}", declared.name, encode_query_value(value)));
         }
     }
@@ -192,10 +248,19 @@ pub fn build_url(
 }
 
 /// The API client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Client<T> {
     transport: T,
     csrf: Option<String>,
+}
+
+/// The CSRF token is a credential of the session: it never appears in `Debug` output.
+impl<T> std::fmt::Debug for Client<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("csrf", &self.csrf.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: Transport> Client<T> {
@@ -282,7 +347,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
-    use crate::api::ops::{GET_CAMERA, HEALTH, LIST_RECORDINGS, OPS};
+    use crate::api::ops::{GET_CAMERA, HEALTH, LIST_RECORDINGS, OPS, QueryKind};
     use crate::api::types::{CameraList, Health};
 
     fn block_on<F: Future>(fut: F) -> F::Output {
@@ -412,6 +477,81 @@ mod tests {
                 name: "camera"
             })
         );
+    }
+
+    #[test]
+    fn a_scalar_query_parameter_is_sent_at_most_once() {
+        assert_eq!(
+            build_url(&LIST_RECORDINGS, &[], &[("camera", "a"), ("camera", "b")]),
+            Err(ApiError::DuplicateQuery {
+                op: "list_recordings",
+                name: "camera"
+            })
+        );
+        assert!(build_url(&LIST_RECORDINGS, &[], &[("camera", "a"), ("limit", "1")]).is_ok());
+    }
+
+    #[test]
+    fn integer_and_boolean_query_values_are_checked() {
+        const FLAG: Op = Op {
+            query: &[crate::api::ops::QueryParam {
+                name: "f",
+                kind: QueryKind::Boolean,
+                required: false,
+            }],
+            ..HEALTH
+        };
+        for bad in [
+            "",
+            "-",
+            "x",
+            "1x",
+            "1.5",
+            "+1",
+            " 1",
+            "1 ",
+            "--1",
+            "1234567890123456789",
+            "١٢",
+        ] {
+            assert_eq!(
+                build_url(&LIST_RECORDINGS, &[], &[("camera", "c"), ("limit", bad)]),
+                Err(ApiError::InvalidQueryValue {
+                    op: "list_recordings",
+                    name: "limit",
+                    expected: "integer"
+                }),
+                "{bad:?}"
+            );
+        }
+        for good in ["0", "5", "-5", "100", "123456789012345678"] {
+            assert!(
+                build_url(&LIST_RECORDINGS, &[], &[("camera", "c"), ("limit", good)]).is_ok(),
+                "{good}"
+            );
+        }
+        assert!(build_url(&FLAG, &[], &[("f", "true")]).is_ok());
+        assert!(build_url(&FLAG, &[], &[("f", "false")]).is_ok());
+        for bad in ["", "True", "1", "yes"] {
+            assert!(
+                matches!(
+                    build_url(&FLAG, &[], &[("f", bad)]),
+                    Err(ApiError::InvalidQueryValue {
+                        expected: "boolean",
+                        ..
+                    })
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_csrf_token() {
+        let fake = Fake::ok(200, "{}");
+        let shown = format!("{:?}", Client::new(&fake).with_csrf("sekrit-token".into()));
+        assert!(!shown.contains("sekrit"), "{shown}");
+        assert!(shown.contains("redacted"));
     }
 
     #[test]

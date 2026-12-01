@@ -10,14 +10,20 @@ export CARGO_NET_OFFLINE=true
 
 fail() { echo "ui-build: $1" >&2; exit "${2:-1}"; }
 
-cd "$(git rev-parse --show-toplevel)" || fail "not inside the repository"
+top=$(git rev-parse --show-toplevel) || fail "not inside the repository"
+cd "$top" || fail "cannot enter the repository"
 
 # Remap targets (ADR 0010 section 2): a path that already starts with one of them could contain its own replacement.
 remap_home=/wl-home remap_cargo=/wl-cargo remap_build=/wl-build
 pwd_logical=$PWD
 pwd_physical=$(pwd -P)
-home=${HOME:-}
-cargo_home=${CARGO_HOME:-}
+strip_slashes() { # a trailing slash would turn "$home/" into "$home//", which no path contains
+  local p=$1
+  while [[ $p == ?*/ ]]; do p=${p%/}; done
+  printf '%s' "$p"
+}
+home=$(strip_slashes "${HOME:-}")
+cargo_home=$(strip_slashes "${CARGO_HOME:-}")
 
 # ---- step 0: guards and the lock
 [[ ${#pwd_logical} -ge 5 && ${#pwd_physical} -ge 5 ]] || fail "refusing a short build directory"
@@ -34,8 +40,21 @@ for p in "$pwd_logical" "$pwd_physical" "$home" "$cargo_home"; do
   done
 done
 mkdir -p target/ui
-exec 9>target/ui/.lock
+[[ ! -L target/ui/.lock ]] || fail "target/ui/.lock is a symlink; refusing to open it"
+exec 9>>target/ui/.lock # append: never truncates
 flock -n 9 || fail "another build is running"
+
+# The caps are ADR 0010 section 4's; the overrides exist only so the tooling test can reach the failure paths.
+lower_cap() { # lower_cap <name> <value or empty> <adr cap>: the knobs may only lower a cap
+  local v=$2
+  [[ -n $v ]] || { printf '%s' "$3"; return; }
+  [[ $v =~ ^[0-9]{1,10}$ ]] || fail "$1 must be digits only"
+  ((10#$v <= $3)) || fail "$1=$v is above the ADR cap $3; the knobs may only lower a cap"
+  printf '%s' "$((10#$v))"
+}
+max_file=$(lower_cap WL_UI_BUILD_TEST_MAX_FILE "${WL_UI_BUILD_TEST_MAX_FILE:-}" 8388608)
+max_sum=$(lower_cap WL_UI_BUILD_TEST_MAX_SUM "${WL_UI_BUILD_TEST_MAX_SUM:-}" 33554432)
+max_files=$(lower_cap WL_UI_BUILD_TEST_MAX_FILES "${WL_UI_BUILD_TEST_MAX_FILES:-}" 64)
 
 # ---- step 1: the wasm32 target and the offline dependency probe
 channel=$(awk -F'"' '/^channel *=/ {print $2; exit}' rust-toolchain.toml)
@@ -142,8 +161,6 @@ for f in "$work"/*.wasm "$work"/*.js; do
 done
 
 name_re='^[a-z0-9_]+-[0-9a-f]{16}\.(js|wasm|css|svg|png|ico|woff2)$'
-# The caps are ADR 0010 section 4's; the overrides exist only so the tooling test can reach the failure paths.
-max_file=${WL_UI_BUILD_TEST_MAX_FILE:-8388608} max_sum=${WL_UI_BUILD_TEST_MAX_SUM:-33554432} max_files=${WL_UI_BUILD_TEST_MAX_FILES:-64}
 [[ ${#names[@]} -lt $max_files ]] || fail "too many files: $((${#names[@]} + 1)) (cap $max_files)" 4
 sum=0
 for n in "${names[@]}" index.html "${names[@]/%/.gz}" index.html.gz; do

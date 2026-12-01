@@ -34,6 +34,24 @@ pub struct Field {
     pub kind: Kind,
     /// `false` for an `Option<T>` field.
     pub required: bool,
+    /// The component schema name of the nested type: the type itself for an object field, the item type for an
+    /// array of objects. The contract test checks it recursively.
+    pub reference: Option<&'static str>,
+    /// The kind of the array items, for an array field.
+    pub items: Option<Kind>,
+}
+
+impl Field {
+    /// A field with no nested type and no items.
+    pub const fn new(name: &'static str, kind: Kind, required: bool) -> Self {
+        Self {
+            name,
+            kind,
+            required,
+            reference: None,
+            items: None,
+        }
+    }
 }
 
 /// The schema description of one API type.
@@ -50,6 +68,10 @@ pub trait ApiField {
     const KIND: Kind;
     /// `false` for `Option<T>`.
     const REQUIRED: bool = true;
+    /// The component schema name when the type is an API object (see [`Field::reference`]).
+    const REFERENCE: Option<&'static str> = None;
+    /// The item kind when the type is an array (see [`Field::items`]).
+    const ITEMS: Option<Kind> = None;
 }
 
 impl ApiField for String {
@@ -67,12 +89,16 @@ impl ApiField for u64 {
 impl ApiField for bool {
     const KIND: Kind = Kind::Boolean;
 }
-impl<T> ApiField for Vec<T> {
+impl<T: ApiField> ApiField for Vec<T> {
     const KIND: Kind = Kind::Array;
+    const REFERENCE: Option<&'static str> = T::REFERENCE;
+    const ITEMS: Option<Kind> = Some(T::KIND);
 }
 impl<T: ApiField> ApiField for Option<T> {
     const KIND: Kind = T::KIND;
     const REQUIRED: bool = false;
+    const REFERENCE: Option<&'static str> = T::REFERENCE;
+    const ITEMS: Option<Kind> = T::ITEMS;
 }
 
 /// Declares a response type.
@@ -90,11 +116,14 @@ macro_rules! api_type {
                     name: stringify!($field),
                     kind: <$ty as ApiField>::KIND,
                     required: <$ty as ApiField>::REQUIRED,
+                    reference: <$ty as ApiField>::REFERENCE,
+                    items: <$ty as ApiField>::ITEMS,
                 },)+
             ];
         }
         impl ApiField for $name {
             const KIND: Kind = Kind::Object;
+            const REFERENCE: Option<&'static str> = Some($schema);
         }
     };
 }

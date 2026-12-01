@@ -62,6 +62,7 @@ struct Resolved {
     props: BTreeMap<String, Value>,
     required: BTreeSet<String>,
     enums: Option<BTreeSet<String>>,
+    items: Option<Value>,
 }
 
 fn load_spec() -> Value {
@@ -92,6 +93,9 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
             .pointer(&format!("/components/schemas/{name}"))
             .ok_or_else(|| format!("unresolvable $ref to {name:?}"))?;
         out = resolve(spec, target, depth + 1)?;
+    }
+    if let Some(items) = obj.get("items") {
+        out.items = Some(items.clone());
     }
     match obj.get("type") {
         None => {}
@@ -150,6 +154,9 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
                 out.props.entry(k).or_insert(v);
             }
             out.required.extend(b.required);
+            if out.items.is_none() {
+                out.items = b.items;
+            }
             if let Some(e) = b.enums {
                 out.enums.get_or_insert_with(BTreeSet::new).extend(e);
             }
@@ -165,6 +172,9 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
                     continue; // the `null` branch
                 }
                 out.kinds.extend(b.kinds);
+                if out.items.is_none() {
+                    out.items = b.items;
+                }
                 for (k, v) in b.props {
                     out.props.entry(k).or_insert(v);
                 }
@@ -234,11 +244,35 @@ fn kind_ok(kind: Kind, p: &Resolved, dir: Direction) -> Res {
     }
 }
 
-fn check_type(spec: &Value, name: &str, fields: &[Field], dir: Direction) -> Res {
+/// Checks the client type `name` (with `fields`) against the spec schema of the same name.
+fn check_type(
+    spec: &Value,
+    types: &[TypeInfo],
+    name: &str,
+    fields: &[Field],
+    dir: Direction,
+) -> Res {
     let schema = spec
         .pointer(&format!("/components/schemas/{name}"))
         .ok_or_else(|| format!("schema {name} is not in the spec"))?;
     let r = resolve(spec, schema, 0)?;
+    check_fields(spec, types, name, fields, &r, dir, 0)
+}
+
+/// Checks `fields` against an already resolved object schema, recursing into nested types and array items. A nested
+/// type that is not in `types` is an error, so a type missing from the registry cannot escape the check.
+fn check_fields(
+    spec: &Value,
+    types: &[TypeInfo],
+    name: &str,
+    fields: &[Field],
+    r: &Resolved,
+    dir: Direction,
+    depth: u32,
+) -> Res {
+    if depth > 8 {
+        return Err(format!("{name}: nested types are too deep"));
+    }
     if !r.kinds.contains("object") {
         return Err(format!("schema {name} is not an object"));
     }
@@ -262,6 +296,25 @@ fn check_type(spec: &Value, name: &str, fields: &[Field], dir: Direction) -> Res
                     f.name
                 ));
             }
+        }
+        // Nested: the item schema of an array, or the object schema itself.
+        let nested = if let Some(item_kind) = f.items {
+            let it = p
+                .items
+                .as_ref()
+                .ok_or_else(|| format!("{name}.{}: the spec array has no `items`", f.name))?;
+            let ir = resolve(spec, it, 0).map_err(|e| format!("{name}.{} items: {e}", f.name))?;
+            kind_ok(item_kind, &ir, dir).map_err(|e| format!("{name}.{} items: {e}", f.name))?;
+            ir
+        } else {
+            p.clone()
+        };
+        if let Some(inner) = f.reference {
+            let t = types
+                .iter()
+                .find(|t| t.schema == inner)
+                .ok_or_else(|| format!("{name}.{}: no client type has SCHEMA {inner:?}", f.name))?;
+            check_fields(spec, types, inner, t.fields, &nested, dir, depth + 1)?;
         }
     }
     if dir == Direction::Request {
@@ -427,7 +480,7 @@ fn check_op(spec: &Value, types: &[TypeInfo], op: &Op) -> Res {
                 .iter()
                 .find(|t| t.schema == name)
                 .ok_or_else(|| format!("{}: no client type has SCHEMA {name:?}", op.id))?;
-            check_type(spec, name, t.fields, Direction::Request)?;
+            check_type(spec, types, name, t.fields, Direction::Request)?;
         }
         (Some(_), None) => return Err(format!("{}: the spec has no request body", op.id)),
         (None, Some(body))
@@ -464,7 +517,7 @@ fn check_op(spec: &Value, types: &[TypeInfo], op: &Op) -> Res {
                 .iter()
                 .find(|t| t.schema == name)
                 .ok_or_else(|| format!("{}: no client type has SCHEMA {name:?}", op.id))?;
-            check_type(spec, name, t.fields, Direction::Response)?;
+            check_type(spec, types, name, t.fields, Direction::Response)?;
         }
         None if json.is_some() => {
             return Err(format!(
@@ -497,7 +550,7 @@ fn every_operation_exists_in_openapi() {
 fn every_declared_type_matches_openapi_as_a_response() {
     let spec = load_spec();
     for t in TYPES {
-        check_type(&spec, t.schema, t.fields, Direction::Response)
+        check_type(&spec, TYPES, t.schema, t.fields, Direction::Response)
             .unwrap_or_else(|e| panic!("{e}"));
     }
 }
@@ -542,38 +595,14 @@ fn the_operation_table_is_not_trivially_small_or_duplicated() {
 // ---------------------------------------------------------------------------------------------------------------
 
 const THING_FIELDS: &[Field] = &[
-    Field {
-        name: "id",
-        kind: Kind::String,
-        required: true,
-    },
-    Field {
-        name: "size",
-        kind: Kind::Integer,
-        required: true,
-    },
-    Field {
-        name: "note",
-        kind: Kind::String,
-        required: false,
-    },
-    Field {
-        name: "mode",
-        kind: Kind::Enum(&["a", "b"]),
-        required: true,
-    },
+    Field::new("id", Kind::String, true),
+    Field::new("size", Kind::Integer, true),
+    Field::new("note", Kind::String, false),
+    Field::new("mode", Kind::Enum(&["a", "b"]), true),
 ];
 const NEW_THING_FIELDS: &[Field] = &[
-    Field {
-        name: "name",
-        kind: Kind::String,
-        required: true,
-    },
-    Field {
-        name: "mode",
-        kind: Kind::Enum(&["a"]),
-        required: false,
-    },
+    Field::new("name", Kind::String, true),
+    Field::new("mode", Kind::Enum(&["a"]), false),
 ];
 const FAB_TYPES: &[TypeInfo] = &[
     TypeInfo {
@@ -808,11 +837,7 @@ fn a_spec_required_query_the_op_lacks_fails() {
 
 #[test]
 fn a_made_up_response_field_fails() {
-    const F: &[Field] = &[Field {
-        name: "ghost",
-        kind: Kind::String,
-        required: false,
-    }];
+    const F: &[Field] = &[Field::new("ghost", Kind::String, false)];
     expect_fail(
         &fab_spec(),
         &with_types("Thing", F),
@@ -824,16 +849,8 @@ fn a_made_up_response_field_fails() {
 #[test]
 fn a_made_up_request_field_fails() {
     const F: &[Field] = &[
-        Field {
-            name: "name",
-            kind: Kind::String,
-            required: true,
-        },
-        Field {
-            name: "ghost",
-            kind: Kind::String,
-            required: false,
-        },
+        Field::new("name", Kind::String, true),
+        Field::new("ghost", Kind::String, false),
     ];
     expect_fail(
         &fab_spec(),
@@ -845,11 +862,7 @@ fn a_made_up_request_field_fails() {
 
 #[test]
 fn a_request_type_that_lacks_a_spec_required_property_fails() {
-    const F: &[Field] = &[Field {
-        name: "mode",
-        kind: Kind::Enum(&["a"]),
-        required: false,
-    }];
+    const F: &[Field] = &[Field::new("mode", Kind::Enum(&["a"]), false)];
     expect_fail(
         &fab_spec(),
         &with_types("NewThing", F),
@@ -860,11 +873,7 @@ fn a_request_type_that_lacks_a_spec_required_property_fails() {
 
 #[test]
 fn a_field_of_the_wrong_kind_fails() {
-    const F: &[Field] = &[Field {
-        name: "size",
-        kind: Kind::String,
-        required: true,
-    }];
+    const F: &[Field] = &[Field::new("size", Kind::String, true)];
     expect_fail(
         &fab_spec(),
         &with_types("Thing", F),
@@ -875,11 +884,7 @@ fn a_field_of_the_wrong_kind_fails() {
 
 #[test]
 fn a_non_nullable_field_over_a_nullable_spec_property_fails() {
-    const F: &[Field] = &[Field {
-        name: "note",
-        kind: Kind::String,
-        required: true,
-    }];
+    const F: &[Field] = &[Field::new("note", Kind::String, true)];
     // `note` is both optional and nullable in the spec; make it required there so only nullability is wrong.
     let mut spec = fab_spec();
     spec["components"]["schemas"]["Thing"]["required"] = json!(["id", "size", "mode", "note"]);
@@ -893,11 +898,7 @@ fn a_non_nullable_field_over_a_nullable_spec_property_fails() {
 
 #[test]
 fn a_non_optional_field_over_an_optional_spec_property_fails() {
-    const F: &[Field] = &[Field {
-        name: "note",
-        kind: Kind::String,
-        required: true,
-    }];
+    const F: &[Field] = &[Field::new("note", Kind::String, true)];
     expect_fail(
         &fab_spec(),
         &with_types("Thing", F),
@@ -912,22 +913,14 @@ fn oneof_nullability_is_understood() {
     spec["components"]["schemas"]["Thing"]["properties"]["note"] =
         json!({"oneOf": [{"$ref": "#/components/schemas/Mode"}, {"type": "null"}]});
     spec["components"]["schemas"]["Thing"]["required"] = json!(["id", "size", "mode", "note"]);
-    const F: &[Field] = &[Field {
-        name: "note",
-        kind: Kind::Enum(&["a", "b"]),
-        required: true,
-    }];
+    const F: &[Field] = &[Field::new("note", Kind::Enum(&["a", "b"]), true)];
     expect_fail(
         &spec,
         &with_types("Thing", F),
         &GOOD_GET,
         "nullable in the spec",
     );
-    const OPT: &[Field] = &[Field {
-        name: "note",
-        kind: Kind::Enum(&["a", "b"]),
-        required: false,
-    }];
+    const OPT: &[Field] = &[Field::new("note", Kind::Enum(&["a", "b"]), false)];
     check_op(&spec, &with_types("Thing", OPT), &GOOD_GET)
         .expect("an Option over a nullable oneOf passes");
 }
@@ -968,11 +961,7 @@ fn a_type_with_no_matching_schema_name_fails() {
 #[test]
 fn enum_directions_are_checked() {
     // Response: the spec lists "b" which the client does not accept.
-    const NARROW: &[Field] = &[Field {
-        name: "mode",
-        kind: Kind::Enum(&["a"]),
-        required: true,
-    }];
+    const NARROW: &[Field] = &[Field::new("mode", Kind::Enum(&["a"]), true)];
     expect_fail(
         &fab_spec(),
         &with_types("Thing", NARROW),
@@ -981,16 +970,8 @@ fn enum_directions_are_checked() {
     );
     // Request: the client may send "z", which the spec does not list.
     const WIDE: &[Field] = &[
-        Field {
-            name: "name",
-            kind: Kind::String,
-            required: true,
-        },
-        Field {
-            name: "mode",
-            kind: Kind::Enum(&["a", "z"]),
-            required: false,
-        },
+        Field::new("name", Kind::String, true),
+        Field::new("mode", Kind::Enum(&["a", "z"]), false),
     ];
     expect_fail(
         &fab_spec(),
@@ -999,11 +980,7 @@ fn enum_directions_are_checked() {
         "which the spec does not list",
     );
     // A response enum may be a subset in the spec's favour only if it covers all: a superset passes.
-    const SUPER: &[Field] = &[Field {
-        name: "mode",
-        kind: Kind::Enum(&["a", "b", "c"]),
-        required: true,
-    }];
+    const SUPER: &[Field] = &[Field::new("mode", Kind::Enum(&["a", "b", "c"]), true)];
     check_op(&fab_spec(), &with_types("Thing", SUPER), &GOOD_GET)
         .expect("a superset accepts every spec value");
 }
@@ -1079,4 +1056,369 @@ fn a_fabricated_path_fails_against_the_real_spec() {
         ..wardenlens_ui::api::ops::HEALTH
     };
     expect_fail(&spec, TYPES, &wrong_method, "DELETE");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 2 (#283): one fabricated test per branch of the checker that no earlier test reached, and nested types.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn one_prop_spec(spec_type: &str) -> Value {
+    json!({"components": {"schemas": {"T": {
+        "type": "object", "required": ["x"], "properties": {"x": {"type": spec_type}}
+    }}}})
+}
+
+#[test]
+fn every_kind_is_checked_against_the_spec_type() {
+    // (client kind, spec type, fits)
+    let table = [
+        (Kind::String, "string", true),
+        (Kind::String, "integer", false),
+        (Kind::Integer, "integer", true),
+        (Kind::Integer, "string", false),
+        (Kind::Integer, "number", false),
+        (Kind::Number, "number", true),
+        (Kind::Number, "integer", true),
+        (Kind::Number, "string", false),
+        (Kind::Boolean, "boolean", true),
+        (Kind::Boolean, "string", false),
+        (Kind::Array, "array", true),
+        (Kind::Array, "object", false),
+        (Kind::Array, "integer", false),
+        (Kind::Object, "object", true),
+        (Kind::Object, "array", false),
+        (Kind::Object, "string", false),
+    ];
+    for (kind, spec_type, fits) in table {
+        let fields = [Field::new("x", kind, true)];
+        let r = check_type(
+            &one_prop_spec(spec_type),
+            &[],
+            "T",
+            &fields,
+            Direction::Response,
+        );
+        assert_eq!(r.is_ok(), fits, "{kind:?} over {spec_type}: {r:?}");
+    }
+}
+
+#[test]
+fn oneof_required_is_the_intersection_of_the_branches() {
+    let branch = |required: Value| {
+        json!({"type": "object", "required": required, "properties": {
+            "id": {"type": "string"}, "size": {"type": "integer"},
+            "note": {"type": ["string", "null"]}, "mode": {"$ref": "#/components/schemas/Mode"}}})
+    };
+    let mut spec = fab_spec();
+    // `id` is required in both branches: the non-Option client field passes.
+    spec["components"]["schemas"]["Thing"] = json!({"oneOf": [branch(json!(["id", "size", "mode"])), branch(json!(["id", "size", "mode"]))]});
+    check_op(&spec, FAB_TYPES, &GOOD_GET).expect("required in every branch");
+    // `id` is required in only one branch: it is not required, so the client may not treat it as always present.
+    spec["components"]["schemas"]["Thing"] =
+        json!({"oneOf": [branch(json!(["id", "size", "mode"])), branch(json!(["size", "mode"]))]});
+    expect_fail(
+        &spec,
+        FAB_TYPES,
+        &GOOD_GET,
+        "Thing.id is required in the client but optional",
+    );
+    // The same with anyOf.
+    spec["components"]["schemas"]["Thing"] =
+        json!({"anyOf": [branch(json!(["id", "size", "mode"])), branch(json!(["size", "mode"]))]});
+    expect_fail(
+        &spec,
+        FAB_TYPES,
+        &GOOD_GET,
+        "Thing.id is required in the client but optional",
+    );
+}
+
+#[test]
+fn a_required_request_body_the_client_does_not_send_fails() {
+    let mut spec = fab_spec();
+    let op = Op {
+        request: None,
+        ..GOOD_POST
+    };
+    check_op(&spec, FAB_TYPES, &op).expect("an optional body may be omitted");
+    spec["paths"]["/api/v1/things/{id}"]["post"]["requestBody"]["required"] = json!(true);
+    expect_fail(&spec, FAB_TYPES, &op, "requires a request body");
+    // A request type for a spec without a body is also refused.
+    let mut spec = fab_spec();
+    spec["paths"]["/api/v1/things/{id}"]["post"]["requestBody"] = Value::Null;
+    spec["paths"]["/api/v1/things/{id}"]["post"]
+        .as_object_mut()
+        .expect("object")
+        .remove("requestBody");
+    expect_fail(&spec, FAB_TYPES, &GOOD_POST, "the spec has no request body");
+}
+
+#[test]
+fn a_string_request_field_over_an_enum_property_fails_but_not_a_response_field() {
+    const AS_STRING: &[Field] = &[
+        Field::new("name", Kind::String, true),
+        Field::new("mode", Kind::String, false),
+    ];
+    expect_fail(
+        &fab_spec(),
+        &with_types("NewThing", AS_STRING),
+        &GOOD_POST,
+        "NewThing.mode",
+    );
+    const RESP: &[Field] = &[Field::new("mode", Kind::String, true)];
+    check_op(&fab_spec(), &with_types("Thing", RESP), &GOOD_GET)
+        .expect("a string accepts every enum value");
+}
+
+#[test]
+fn the_success_response_must_be_one_documented_2xx_or_a_200() {
+    let ok_body = json!({"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Thing"}}}});
+    let mut spec = fab_spec();
+    spec["paths"]["/api/v1/things/{id}"]["get"]["responses"] = json!({"201": ok_body.clone()});
+    check_op(&spec, FAB_TYPES, &GOOD_GET).expect("one documented 2xx");
+    spec["paths"]["/api/v1/things/{id}"]["get"]["responses"] =
+        json!({"201": ok_body.clone(), "202": ok_body.clone()});
+    expect_fail(&spec, FAB_TYPES, &GOOD_GET, "no single success response");
+    spec["paths"]["/api/v1/things/{id}"]["get"]["responses"] =
+        json!({"201": ok_body.clone(), "200": ok_body});
+    check_op(&spec, FAB_TYPES, &GOOD_GET).expect("a 200 wins");
+    spec["paths"]["/api/v1/things/{id}"]["get"]["responses"] = json!({"404": {"description": "x"}});
+    expect_fail(&spec, FAB_TYPES, &GOOD_GET, "no single success response");
+}
+
+const SUB_FIELDS: &[Field] = &[Field::new("n", Kind::Integer, true)];
+const PARENT_FIELDS: &[Field] = &[
+    Field {
+        name: "sub",
+        kind: Kind::Object,
+        required: true,
+        reference: Some("Sub"),
+        items: None,
+    },
+    Field {
+        name: "subs",
+        kind: Kind::Array,
+        required: true,
+        reference: Some("Sub"),
+        items: Some(Kind::Object),
+    },
+    Field {
+        name: "tags",
+        kind: Kind::Array,
+        required: false,
+        reference: None,
+        items: Some(Kind::String),
+    },
+];
+const NESTED_TYPES: &[TypeInfo] = &[
+    TypeInfo {
+        schema: "Parent",
+        fields: PARENT_FIELDS,
+    },
+    TypeInfo {
+        schema: "Sub",
+        fields: SUB_FIELDS,
+    },
+];
+
+fn nested_spec() -> Value {
+    json!({"components": {"schemas": {
+        "Parent": {"type": "object", "required": ["sub", "subs"], "properties": {
+            "sub": {"$ref": "#/components/schemas/Sub"},
+            "subs": {"type": "array", "items": {"$ref": "#/components/schemas/Sub"}},
+            "tags": {"type": "array", "items": {"type": "string"}}}},
+        "Sub": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}
+    }}})
+}
+
+fn nested(spec: &Value, types: &[TypeInfo]) -> Res {
+    check_type(spec, types, "Parent", PARENT_FIELDS, Direction::Response)
+}
+
+#[test]
+fn nested_types_and_array_items_are_checked_recursively() {
+    nested(&nested_spec(), NESTED_TYPES).expect("baseline");
+    // The nested object drifts: reached through the object field and through the array items.
+    let mut spec = nested_spec();
+    spec["components"]["schemas"]["Sub"]["properties"]["n"] = json!({"type": "string"});
+    assert!(
+        nested(&spec, NESTED_TYPES)
+            .expect_err("drift")
+            .contains("Sub.n")
+    );
+    // Only the items drift.
+    let mut spec = nested_spec();
+    spec["components"]["schemas"]["Parent"]["properties"]["subs"]["items"] =
+        json!({"type": "string"});
+    assert!(
+        nested(&spec, NESTED_TYPES)
+            .expect_err("items")
+            .contains("items")
+    );
+    // Scalar items of the wrong kind.
+    let mut spec = nested_spec();
+    spec["components"]["schemas"]["Parent"]["properties"]["tags"]["items"] =
+        json!({"type": "integer"});
+    assert!(
+        nested(&spec, NESTED_TYPES)
+            .expect_err("tags")
+            .contains("tags items")
+    );
+    // An array without `items`.
+    let mut spec = nested_spec();
+    spec["components"]["schemas"]["Parent"]["properties"]["tags"]
+        .as_object_mut()
+        .expect("object")
+        .remove("items");
+    assert!(
+        nested(&spec, NESTED_TYPES)
+            .expect_err("no items")
+            .contains("no `items`")
+    );
+    // A nested field the spec lacks, and a nested required-but-nullable field.
+    let mut spec = nested_spec();
+    spec["components"]["schemas"]["Sub"]["properties"]
+        .as_object_mut()
+        .expect("object")
+        .remove("n");
+    assert!(
+        nested(&spec, NESTED_TYPES)
+            .expect_err("missing")
+            .contains("Sub.n is not in the spec")
+    );
+    let mut spec = nested_spec();
+    spec["components"]["schemas"]["Sub"]["properties"]["n"] = json!({"type": ["integer", "null"]});
+    assert!(
+        nested(&spec, NESTED_TYPES)
+            .expect_err("nullable")
+            .contains("nullable")
+    );
+}
+
+#[test]
+fn a_nested_type_missing_from_the_registry_fails() {
+    let only_parent = &NESTED_TYPES[..1];
+    assert!(
+        nested(&nested_spec(), only_parent)
+            .expect_err("unregistered")
+            .contains("no client type has SCHEMA")
+    );
+}
+
+#[test]
+fn nesting_is_bounded() {
+    // A type that names itself: the recursion must stop with an error, not overflow the stack.
+    const LOOP: &[Field] = &[Field {
+        name: "me",
+        kind: Kind::Object,
+        required: true,
+        reference: Some("Loop"),
+        items: None,
+    }];
+    let types = [TypeInfo {
+        schema: "Loop",
+        fields: LOOP,
+    }];
+    let spec = json!({"components": {"schemas": {"Loop": {
+        "type": "object", "required": ["me"], "properties": {"me": {"$ref": "#/components/schemas/Loop"}}}}}});
+    assert!(
+        check_type(&spec, &types, "Loop", LOOP, Direction::Response)
+            .expect_err("deep")
+            .contains("too deep")
+    );
+}
+
+#[test]
+fn every_nested_type_of_the_real_registry_is_registered() {
+    for t in TYPES {
+        for f in t.fields {
+            if let Some(n) = f.reference {
+                assert!(
+                    TYPES.iter().any(|x| x.schema == n),
+                    "{}.{} names unregistered {n}",
+                    t.schema,
+                    f.name
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Adversary r1 (#283): nested types. ADR 0010 section 7 check 5 says a `Vec` field "is checked against `items`", and
+// the resolver claims an unresolvable `$ref` fails closed. Each test drifts only a nested reference in the real spec.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn list_cameras_op() -> Op {
+    *OPS.iter()
+        .find(|o| o.id == "list_cameras")
+        .expect("list_cameras row")
+}
+
+#[test]
+fn adv_a_vec_field_whose_items_name_another_schema_fails() {
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["CameraList"]["properties"]["cameras"]["items"] =
+        json!({"$ref": "#/components/schemas/ModelDto"});
+    assert!(
+        check_op(&spec, TYPES, &list_cameras_op()).is_err(),
+        "CameraList.cameras now holds ModelDto items, but the client decodes Vec<CameraDto>"
+    );
+}
+
+#[test]
+fn adv_a_vec_field_whose_items_are_strings_fails() {
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["CameraList"]["properties"]["cameras"]["items"] =
+        json!({"type": "string"});
+    assert!(
+        check_op(&spec, TYPES, &list_cameras_op()).is_err(),
+        "CameraList.cameras is now an array of strings, but the client decodes Vec<CameraDto>"
+    );
+}
+
+#[test]
+fn adv_an_unresolvable_ref_inside_items_fails_closed() {
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["CameraList"]["properties"]["cameras"]["items"] =
+        json!({"$ref": "#/components/schemas/DoesNotExist"});
+    assert!(
+        check_op(&spec, TYPES, &list_cameras_op()).is_err(),
+        "an unresolvable $ref under `items` must fail closed"
+    );
+}
+
+#[test]
+fn adv_an_unsupported_keyword_inside_items_fails_closed() {
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["CameraList"]["properties"]["cameras"]["items"] =
+        json!({"not": {"type": "string"}});
+    assert!(
+        check_op(&spec, TYPES, &list_cameras_op()).is_err(),
+        "an unsupported keyword under `items` must fail closed"
+    );
+}
+
+#[test]
+fn adv_an_object_field_that_refs_another_schema_fails() {
+    let mut spec = load_spec();
+    // CameraDto.model is ModelDto { vendor, model } in the client; point the spec at StreamsDto { main, sub }.
+    spec["components"]["schemas"]["CameraDto"]["properties"]["model"] =
+        json!({"$ref": "#/components/schemas/StreamsDto"});
+    let get_camera = *OPS
+        .iter()
+        .find(|o| o.id == "get_camera")
+        .expect("get_camera row");
+    assert!(
+        check_op(&spec, TYPES, &get_camera).is_err(),
+        "CameraDto.model now names StreamsDto, but the client decodes ModelDto"
+    );
+}
+
+#[test]
+fn adv_the_drift_above_is_a_real_runtime_failure() {
+    // A body that is valid under the drifted spec of the first test does not decode: the gap is not cosmetic.
+    let body = r#"{"cameras":[{"vendor":"v","model":"m"}]}"#;
+    let decoded: Result<wardenlens_ui::api::types::CameraList, _> = serde_json::from_str(body);
+    assert!(decoded.is_err());
 }

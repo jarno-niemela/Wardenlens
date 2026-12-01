@@ -3,12 +3,14 @@
 use js_sys::Uint8Array;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, RequestCredentials, RequestInit};
+use web_sys::{Headers, RequestCredentials, RequestInit, RequestMode, RequestRedirect};
 
 use crate::api::client::{MAX_BODY, Request, Response, Transport, TransportError};
 use crate::theme::Theme;
 
-/// The same-origin `fetch` transport: cookies travel (`credentials: "same-origin"`), no `mode: cors`.
+/// The same-origin `fetch` transport: `mode: "same-origin"` (a cross-origin URL is refused by the browser, so the
+/// request can never leave the origin), `credentials: "same-origin"` and `redirect: "error"` (a redirect is a failure,
+/// never followed to another place).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FetchTransport;
 
@@ -17,7 +19,9 @@ impl Transport for FetchTransport {
         let window = web_sys::window().ok_or(TransportError::Network)?;
         let init = RequestInit::new();
         init.set_method(req.method.as_str());
+        init.set_mode(RequestMode::SameOrigin);
         init.set_credentials(RequestCredentials::SameOrigin);
+        init.set_redirect(RequestRedirect::Error);
         let headers = Headers::new().map_err(|_| TransportError::Network)?;
         for (name, value) in &req.headers {
             headers

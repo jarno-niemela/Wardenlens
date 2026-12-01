@@ -4,10 +4,25 @@
 # wires the UI gate step; run this by hand until then:  scripts/tests/ui-build.manual.sh
 # Every failure path of the script is reached once and its exit code and message are asserted (TEST-8).
 set -uo pipefail
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-cd "$root" || exit 1
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+die() { echo "FAIL: $*" >&2; exit 1; }
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P) || die "cannot resolve the repository root"
+[[ -n $root && -f $root/scripts/ui-build ]] || die "cannot find scripts/ui-build under '$root'"
+cd "$root" || die "cannot enter $root"
+# Everything this test creates or deletes lives under target/ui-test-sandbox. Refuse to run if that is not so.
+sandbox=$root/target/ui-test-sandbox
+case $sandbox in "$root/target/"?*) ;; *) die "sandbox '$sandbox' is not under $root/target/" ;; esac
+rm -rf -- "$sandbox" || die "cannot clear $sandbox"
+mkdir -p "$sandbox/home" "$sandbox/cargo/registry" "$sandbox/rustup" "$sandbox/tmp" || die "cannot create the sandbox"
+tmp=$sandbox/tmp
+for d in "$sandbox" "$tmp" "$sandbox/home" "$sandbox/cargo" "$sandbox/rustup"; do
+  [[ -n $d && -d $d && $d == "$root/target/"* ]] || die "working directory '$d' is empty or outside $root/target/"
+done
+trap 'rm -rf -- "$sandbox"' EXIT
+# The sandbox's own copy of the registry index and crate cache: the real ~/.cargo is only ever READ (cp -a), never
+# linked, so a build in the sandbox cannot write into it.
+real_registry=${CARGO_HOME:-$HOME/.cargo}/registry
+[[ -d $real_registry/index && -d $real_registry/cache ]] || die "no cargo registry cache at $real_registry; run: cargo fetch --locked"
+cp -a "$real_registry/index" "$real_registry/cache" "$sandbox/cargo/registry/" || die "cannot copy the registry cache"
 fail=0
 real_wb=$(command -v wasm-bindgen || true)
 case $(cargo --version 2>/dev/null) in
@@ -35,15 +50,12 @@ bin() { # bin <dir>: a PATH directory with cargo and rustc but no wasm-bindgen
 # run_case <name> <want-exit> <want-message-fragment> [VAR=value ...] -- uses $PATHDIR when set
 run_case() {
   local name=$1 want=$2 frag=$3 rc=0 out; shift 3
-  # A throwaway HOME, CARGO_HOME and RUSTUP_HOME under target/: the real ones are out of reach. The cargo registry is
-  # shared read-mostly through a symlink (the dependencies must resolve offline); bin/ is never reachable.
+  # A throwaway HOME, CARGO_HOME and RUSTUP_HOME under target/: the real ones are out of reach. The sandbox holds its
+  # own copy of the registry cache (see above), so nothing is shared with ~/.cargo.
   out=$(env HOME="$sandbox/home" CARGO_HOME="$sandbox/cargo" RUSTUP_HOME="$sandbox/rustup" "$@" scripts/ui-build 2>&1) || rc=$?
   if [[ $rc -eq $want && $out == *"$frag"* ]]; then echo "ok   $name"
   else echo "FAIL $name (exit $rc, want $want; want text '$frag'): $(tail -n 3 <<<"$out")"; fail=1; fi
 }
-sandbox=$root/target/ui-test-sandbox
-rm -rf "$sandbox"; mkdir -p "$sandbox/home" "$sandbox/cargo" "$sandbox/rustup"
-ln -s "${CARGO_HOME:-$HOME/.cargo}/registry" "$sandbox/cargo/registry"
 dist_sum() { find target/ui/dist -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum; }
 
 dist_unchanged() { if [[ $(dist_sum) == "$good" ]]; then echo "ok   $1"; else echo "FAIL dist changed: $1"; fail=1; fi; }
@@ -107,7 +119,8 @@ chmod +x "$tmp/b4/wasm-bindgen"
 run_case "wasm-bindgen output with snippets/" 1 "unexpected wasm-bindgen output: snippets" "PATH=$tmp/b4:/usr/bin:/bin"
 
 # Step 7a: a .gz that does not decompress to its raw file
-bin "$tmp/b5"; ln -sf "$real_wb" "$tmp/b5/wasm-bindgen"
+bin "$tmp/b5"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$real_wb" >"$tmp/b5/wasm-bindgen"; chmod +x "$tmp/b5/wasm-bindgen"
 printf '#!/bin/sh\nprintf x | /usr/bin/gzip -9 -n\n' >"$tmp/b5/gzip"; chmod +x "$tmp/b5/gzip"
 run_case "a .gz that differs from its raw file" 1 "does not decompress to its raw file" "PATH=$tmp/b5:$PATH"
 
