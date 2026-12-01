@@ -426,7 +426,8 @@ fn parse_traf_table(
         let end = start
             .checked_add(run_len)
             .ok_or(Mp4BoxError::SampleDataOutsideMdat)?;
-        // A run with no samples and no offset holds no data: nothing to place.
+        // A run with no sample bytes (no samples, or only zero-size samples) and no offset holds
+        // no data: nothing to place.
         if run_len > 0 || data_offset.is_some() {
             if start < data_lo || end > data_hi {
                 return Err(Mp4BoxError::SampleDataOutsideMdat);

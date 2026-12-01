@@ -8,6 +8,13 @@ use crate::mp4box::{FragmentEntry, FragmentTable};
 /// Most segments that contribute to one clip (ADR 0008 section 10).
 pub const MAX_CLIP_SEGMENTS: usize = 32;
 
+/// How far (ms) a segment's `started_at_ms` may lie before the end of the previous segment's
+/// media and still count as contiguous with it. A start is the wall-clock arrival of a first
+/// frame and an end is camera-clock ticks, so jitter, clock drift and small clock steps make a
+/// contiguous next segment start slightly early. A larger step ends the clip
+/// ([`Truncation::ClockStep`]) instead of splicing media from before the range.
+pub const MAX_SEGMENT_OVERLAP_MS: i64 = 5_000;
+
 /// One segment: its fragment table and the wall-clock time of its first sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentFragments {
@@ -34,6 +41,9 @@ pub enum Truncation {
     CodecChange,
     /// The clip ends at the [`MAX_CLIP_SEGMENTS`]th segment.
     MaxSegments,
+    /// A later segment starts more than [`MAX_SEGMENT_OVERLAP_MS`] before the end of the previous
+    /// segment's media (the host clock stepped back); the clip ends before it.
+    ClockStep,
 }
 
 /// The init segment to emit: bytes `0..init_len` of segment `segment`, with its durations patched.
@@ -100,19 +110,24 @@ impl ClipPlan {
         self.output_len
     }
 
-    /// Wall time of the first included fragment's start (`Wardenlens-Clip-Start-Ms`).
+    /// Wall time of the first included fragment's start (`Wardenlens-Clip-Start-Ms`). Never after
+    /// [`end_ms`](Self::end_ms).
     #[must_use]
     pub const fn start_ms(&self) -> i64 {
         self.start_ms
     }
 
-    /// Wall time of the last included fragment's end, rounded up (`Wardenlens-Clip-End-Ms`).
+    /// Wall time of the last included fragment's end, rounded up (`Wardenlens-Clip-End-Ms`), with
+    /// every segment placed at its effective start (see the module documentation), so it is never
+    /// before [`start_ms`](Self::start_ms).
     #[must_use]
     pub const fn end_ms(&self) -> i64 {
         self.end_ms
     }
 
-    /// One entry per included segment (`Wardenlens-Clip-Segment-Map`).
+    /// One entry per included segment (`Wardenlens-Clip-Segment-Map`). `wall_ms` is the effective
+    /// wall start of the segment's first included fragment: an abutting segment is listed at the
+    /// end of the previous one, not at its own `started_at_ms`. Both fields are non-decreasing.
     #[must_use]
     pub fn segment_map(&self) -> &[SegmentMapEntry] {
         &self.segment_map
@@ -162,7 +177,8 @@ pub fn fragment_wall_ms(
     i64::try_from(wall).map_err(|_| ClipError::DurationTooLarge)
 }
 
-/// Choose the fragments of a clip over `segments` (in time order) for `range`.
+/// Choose the fragments of a clip over `segments` for `range`. The caller must pass the segments in
+/// `started_at_ms` order (the index listing order).
 ///
 /// Reads no bytes: every decision and every cap comes from the tables. A clip over
 /// `clip.max_bytes` or `clip.max_fragments` is refused here, before the caller allocates anything;
@@ -172,7 +188,8 @@ pub fn fragment_wall_ms(
 /// # Errors
 /// [`ClipError::NoSegments`], [`ClipError::EmptyRange`], [`ClipError::SpanTooLong`],
 /// [`ClipError::NoFragments`], [`ClipError::NoSyncStart`], [`ClipError::TfdtBackwards`],
-/// [`ClipError::OutOfOrder`], [`ClipError::TooManyFragments`], [`ClipError::TooLarge`],
+/// [`ClipError::OutOfOrder`] (an included segment does not start after the previous one),
+/// [`ClipError::TooManyFragments`], [`ClipError::TooLarge`],
 /// [`ClipError::BadTimescale`] and [`ClipError::DurationTooLarge`].
 pub fn plan_clip(
     segments: &[SegmentFragments],
@@ -270,6 +287,9 @@ impl<'a> Builder<'a> {
             }
             return Ok(Flow::Stop);
         }
+        let Some(wall_start) = self.effective_start(index, seg)? else {
+            return Ok(Flow::Stop);
+        };
         let mut prev_end: Option<u64> = None;
         let mut segment_included = false;
         for f in &table.fragments {
@@ -290,11 +310,11 @@ impl<'a> Builder<'a> {
             let end_delta = delta
                 .checked_add(f.duration_ticks)
                 .ok_or(ClipError::DurationTooLarge)?;
-            let start_ms = fragment_wall_ms(seg.started_at_ms, delta, table.timescale, false)?;
+            let start_ms = fragment_wall_ms(wall_start, delta, table.timescale, false)?;
             if start_ms >= self.range.to_ms {
                 return Ok(Flow::Stop);
             }
-            let end_ms = fragment_wall_ms(seg.started_at_ms, end_delta, table.timescale, true)?;
+            let end_ms = fragment_wall_ms(wall_start, end_delta, table.timescale, true)?;
             if self.header.is_none() {
                 if end_ms <= self.range.from_ms {
                     continue;
@@ -318,7 +338,7 @@ impl<'a> Builder<'a> {
                 });
             }
             if !segment_included {
-                if !self.include_segment(index, seg, start_ms)? {
+                if !self.include_segment(seg, start_ms)? {
                     return Ok(Flow::Stop);
                 }
                 segment_included = true;
@@ -328,23 +348,47 @@ impl<'a> Builder<'a> {
         Ok(Flow::Continue)
     }
 
+    /// The wall time at which `seg`'s first fragment is placed, or `None` if the clip ends before
+    /// the segment. Before the clip starts it is the segment's own `started_at_ms`. Afterwards:
+    /// - a start not later than the previous included segment's is [`ClipError::OutOfOrder`];
+    /// - a start at or after the previous fragment's end keeps its gap;
+    /// - a start up to [`MAX_SEGMENT_OVERLAP_MS`] before it abuts it (the previous end);
+    /// - an earlier start ends the clip with [`Truncation::ClockStep`], reported when the clip had
+    ///   not yet reached the end of the range.
+    ///
+    /// So the fragments of a clip never go back in wall time.
+    fn effective_start(
+        &mut self,
+        index: usize,
+        seg: &SegmentFragments,
+    ) -> Result<Option<i64>, ClipError> {
+        let start = seg.started_at_ms;
+        if self.header.is_none() {
+            return Ok(Some(start));
+        }
+        if self.last_segment_start_ms.is_some_and(|s| start <= s) {
+            return Err(ClipError::OutOfOrder { segment: index });
+        }
+        let prev_end = self.end_ms;
+        if start >= prev_end {
+            Ok(Some(start))
+        } else if start >= prev_end.saturating_sub(MAX_SEGMENT_OVERLAP_MS) {
+            Ok(Some(prev_end))
+        } else {
+            if prev_end < self.range.to_ms {
+                self.truncated = Some(Truncation::ClockStep);
+            }
+            Ok(None)
+        }
+    }
+
     /// Take segment `index` into the clip at its first selected fragment (wall start `start_ms`).
     /// Returns `false` when the clip ends instead because it would pass [`MAX_CLIP_SEGMENTS`].
     fn include_segment(
         &mut self,
-        index: usize,
         seg: &SegmentFragments,
         start_ms: i64,
     ) -> Result<bool, ClipError> {
-        // Included segments must start strictly later one after another: that refuses a segment
-        // listed twice and segments in reverse order. Overlap of the next segment's start with the
-        // previous media end is allowed (the output is re-based).
-        if self
-            .last_segment_start_ms
-            .is_some_and(|s| seg.started_at_ms <= s)
-        {
-            return Err(ClipError::OutOfOrder { segment: index });
-        }
         if self.included >= MAX_CLIP_SEGMENTS {
             self.truncated = Some(Truncation::MaxSegments);
             return Ok(false);

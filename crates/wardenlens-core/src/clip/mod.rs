@@ -19,12 +19,18 @@
 //! inside a fragment ends with it, a `to` in a gap ends with the last fragment before the gap, and
 //! a `to` exactly on a fragment boundary does not include the next fragment. The first candidate
 //! whose first sample is a sync sample starts the clip (earlier ones are skipped, in this
-//! segment or the previous ones); if none is, [`ClipError::NoSyncStart`].
+//! segment or the previous ones); if none is, [`ClipError::NoSyncStart`]. The walk ends at the
+//! first fragment that starts at or after `to`.
+//!
+//! Fragment wall times use each segment's **effective start** (see "Order"), so selection,
+//! `end_ms` and the segment map all use the same placement.
 //!
 //! # Truncation
 //!
 //! A segment whose `avcC` or timescale differs from the first included segment's ends the clip
-//! there ([`Truncation::CodecChange`]); the clip never splices two codec configurations. At most
+//! there ([`Truncation::CodecChange`]); the clip never splices two codec configurations. A
+//! segment that starts more than [`MAX_SEGMENT_OVERLAP_MS`] before the previous media end (the host
+//! clock stepped back) also ends the clip there ([`Truncation::ClockStep`]). At most
 //! [`MAX_CLIP_SEGMENTS`] segments contribute ([`Truncation::MaxSegments`]). The route-level
 //! truncations (`open_segment`, `max_secs`) are not decided here.
 //!
@@ -45,13 +51,22 @@
 //!
 //! # Order
 //!
-//! Segments must be in time order. Each *included* segment's `started_at_ms` must be strictly
-//! later than the previous included segment's, else [`ClipError::OutOfOrder`] (a segment listed
-//! twice, or in reverse order). Within a segment the `tfdt` must not go backwards
-//! ([`ClipError::TfdtBackwards`]). Wall-clock starts and media ends are **not** compared with each
-//! other: a start is the arrival time of a first frame and an end is camera-clock ticks, so
-//! jitter and clock drift make a contiguous next segment start a few milliseconds before the
-//! computed end of the previous one. That overlap is accepted, and the re-base removes it.
+//! The caller must pass the segments in `started_at_ms` order (the index listing order). Once the
+//! clip has started, each following segment gets an **effective wall start** from its
+//! `started_at_ms` and `prev_end`, the wall end of the last selected fragment:
+//!
+//! | `started_at_ms` | effective start |
+//! |---|---|
+//! | not after the previous included segment's | [`ClipError::OutOfOrder`] (a segment twice, or reversed) |
+//! | at or after `prev_end` | `started_at_ms`: a gap is kept |
+//! | within [`MAX_SEGMENT_OVERLAP_MS`] before `prev_end` | `prev_end`: abutting (jitter, drift, a small clock step) |
+//! | more than that before `prev_end` | the clip ends before the segment ([`Truncation::ClockStep`], reported if the range had not been reached) |
+//!
+//! A start is the arrival time of a first frame and an end is camera-clock ticks, so a contiguous
+//! next segment often starts a few milliseconds early; the tolerance absorbs that without letting
+//! a clock step splice media from before the range. Consequently the fragments of a clip never go
+//! back in wall time: `end_ms >= start_ms` and the segment map's `wall_ms` is non-decreasing.
+//! Within a segment the `tfdt` must not go backwards ([`ClipError::TfdtBackwards`]).
 
 mod apply;
 mod error;
@@ -63,8 +78,8 @@ mod tests;
 pub use apply::{apply_plan, patch_init_duration};
 pub use error::ClipError;
 pub use plan::{
-    ClipPlan, ClipRange, CopyStep, HeaderStep, MAX_CLIP_SEGMENTS, SegmentFragments,
-    SegmentMapEntry, Truncation, fragment_wall_ms, plan_clip,
+    ClipPlan, ClipRange, CopyStep, HeaderStep, MAX_CLIP_SEGMENTS, MAX_SEGMENT_OVERLAP_MS,
+    SegmentFragments, SegmentMapEntry, Truncation, fragment_wall_ms, plan_clip,
 };
 
 /// The media timescale of a clip: 90 kHz, the RTP video clock (ADR 0005 section 3).

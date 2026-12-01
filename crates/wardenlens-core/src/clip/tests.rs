@@ -799,6 +799,97 @@ fn a_next_segment_starting_before_the_previous_media_end_is_accepted() {
     assert_eq!(p.segment_map().len(), 2);
 }
 
+/// A: ten 1 s fragments at T0 (media ends at T0 + 10 s). B: three 1 s fragments starting at
+/// `b_at`. The range covers the end of A and the start of B.
+fn overlap_case(b_at: i64, to: i64) -> Result<ClipPlan, ClipError> {
+    let a = seg_bytes(AVCC_A, 10);
+    let b = seg_bytes(AVCC_A, 3);
+    plan(&[frag(&a, T0), frag(&b, b_at)], T0 + 8500, to)
+}
+
+#[test]
+fn the_overlap_tolerance_is_exact() {
+    assert_eq!(MAX_SEGMENT_OVERLAP_MS, 5_000);
+    let a_end = T0 + 10_000;
+    let tol = MAX_SEGMENT_OVERLAP_MS;
+    // Exactly the tolerance, and one ms less overlap: B abuts A's end.
+    for b_at in [a_end - tol, a_end - tol + 1] {
+        let p = overlap_case(b_at, T0 + 12_000).unwrap();
+        assert_eq!(p.truncated(), None, "{b_at}");
+        assert_eq!(p.segment_map().len(), 2, "{b_at}");
+        assert_eq!(p.segment_map()[1].wall_ms, a_end, "B is placed at A's end");
+        assert!(p.end_ms() >= p.start_ms());
+    }
+    // One ms more: the clock stepped, the clip ends before B.
+    let p = overlap_case(a_end - tol - 1, T0 + 12_000).unwrap();
+    assert_eq!(p.truncated(), Some(Truncation::ClockStep));
+    assert_eq!(p.segment_map().len(), 1);
+    assert!(p.copies().iter().all(|c| c.segment == 0));
+    assert!(p.end_ms() >= p.start_ms());
+}
+
+#[test]
+fn an_eight_second_clock_step_back_ends_the_clip_before_the_stepped_segment() {
+    // B is stamped 8 s before A's end; the range reaches past A's end.
+    let p = overlap_case(T0 + 2000, T0 + 12_000).unwrap();
+    assert_eq!(p.truncated(), Some(Truncation::ClockStep));
+    assert!(p.copies().iter().all(|c| c.segment == 0));
+    assert!(p.end_ms() >= p.start_ms());
+    // The reviewer's probe: the range ends inside A, so B is not needed and nothing is truncated.
+    let p = overlap_case(T0 + 2000, T0 + 9500).unwrap();
+    assert_eq!(p.truncated(), None);
+    assert!(p.copies().iter().all(|c| c.segment == 0));
+    assert_eq!((p.start_ms(), p.end_ms()), (T0 + 8000, T0 + 10_000));
+    // The range ends exactly where A's media ends: B would contribute nothing, so no truncation
+    // is reported (and one ms later it is).
+    let p = overlap_case(T0 + 2000, T0 + 10_000).unwrap();
+    assert_eq!(p.truncated(), None);
+    let p = overlap_case(T0 + 2000, T0 + 10_001).unwrap();
+    assert_eq!(p.truncated(), Some(Truncation::ClockStep));
+    // A step so large that B starts at or before A is OutOfOrder, not a truncation.
+    assert_eq!(
+        overlap_case(T0, T0 + 12_000),
+        Err(ClipError::OutOfOrder { segment: 1 })
+    );
+}
+
+/// Before the clip starts the segment's own start is used as it is: a start just below zero is
+/// not placed at 0 by the overlap rule.
+#[test]
+fn a_negative_first_segment_start_is_refused_not_placed_at_zero() {
+    let a = seg_bytes(AVCC_A, 2);
+    let segs = [frag(&a, -1)];
+    assert_eq!(plan(&segs, -10, 10), Err(ClipError::DurationTooLarge));
+}
+
+#[test]
+fn a_gap_between_segments_is_kept() {
+    let a_end = T0 + 10_000;
+    for gap in [0, 1, 3000] {
+        let p = overlap_case(a_end + gap, T0 + 20_000).unwrap();
+        assert_eq!(p.segment_map()[1].wall_ms, a_end + gap, "gap {gap}");
+        assert_eq!(p.segment_map()[1].media_offset_ms, 2000);
+        assert_eq!(p.end_ms(), a_end + gap + 3000);
+    }
+}
+
+#[test]
+fn headers_never_go_backwards_over_a_pile_of_segments() {
+    // Each 2 s segment starts 1 s after the previous one, but is placed at the previous end, so
+    // segment i overlaps by i s: segment 5 is exactly at the tolerance, segment 6 past it, where
+    // the clip ends. Wall times never go backwards.
+    let one = seg_bytes(AVCC_A, 2);
+    let segs: Vec<SegmentFragments> = (0..7).map(|i| frag(&one, T0 + i * 1000)).collect();
+    let p = plan(&segs, T0, T0 + 20_000).unwrap();
+    assert_eq!(p.truncated(), Some(Truncation::ClockStep));
+    assert_eq!(p.segment_map().len(), 6);
+    assert!(p.end_ms() >= p.start_ms());
+    let walls: Vec<i64> = p.segment_map().iter().map(|e| e.wall_ms).collect();
+    assert!(walls.windows(2).all(|w| w[0] <= w[1]), "{walls:?}");
+    let offs: Vec<u64> = p.segment_map().iter().map(|e| e.media_offset_ms).collect();
+    assert!(offs.windows(2).all(|w| w[0] <= w[1]), "{offs:?}");
+}
+
 #[test]
 fn a_forward_gap_inside_a_segment_does_not_inflate_the_clip() {
     let a = seg_bytes(AVCC_A, 4);
@@ -1162,10 +1253,11 @@ mod props {
     }
 
     fn model_seg() -> impl Strategy<Value = (i64, Vec<Vec<Sample>>)> {
-        // (gap before this segment in ms, fragments). A few ms of negative gap is arrival jitter
-        // or clock drift: the segment starts before the previous one's media ends.
+        // (gap before this segment in ms, fragments). A negative gap is arrival jitter, clock
+        // drift or a clock step: the segment starts before the previous one's media ends. Up to
+        // 7 s reaches both sides of the 5 s overlap tolerance.
         (
-            prop_oneof![1 => -5i64..0, 3 => 0i64..20_000],
+            prop_oneof![2 => -7_000i64..-4_900, 2 => -4_900i64..0, 3 => 0i64..20_000],
             prop::collection::vec(prop::collection::vec(sample(), 1..4), 1..6),
         )
     }
@@ -1202,40 +1294,75 @@ mod props {
         fixture::segment(AVCC_A, &frags)
     }
 
-    /// The oracle: every fragment as `(start_ms, end_ms, samples)` by integer arithmetic.
-    fn flatten(model: &[ModelSeg]) -> Vec<(i64, i64, Vec<Sample>)> {
-        let mut v = Vec::new();
-        for m in model {
+    /// Every sample of every fragment in list order.
+    fn all_samples(model: &[ModelSeg]) -> Vec<Sample> {
+        model
+            .iter()
+            .flat_map(|m| m.frags.iter().flatten().copied())
+            .collect()
+    }
+
+    /// The oracle, written from the documented rule with its own arithmetic: segments in list
+    /// order; once the clip has started, the next segment is placed at its own start if that is
+    /// at or after the previous fragment's end, at that end if it is up to 5000 ms earlier, and
+    /// ends the clip if it is earlier still. The walk ends at the first fragment that starts at
+    /// or after `to`; the clip starts at the first fragment that ends after `from` and begins with
+    /// a sync sample, and holds everything up to the end of the walk. Returns the samples and the
+    /// truncation, or why there is no clip.
+    fn oracle(
+        model: &[ModelSeg],
+        from: i64,
+        to: i64,
+    ) -> Result<(Vec<Sample>, Option<Truncation>), ClipError> {
+        let mut out: Vec<Sample> = Vec::new();
+        let mut started = false;
+        let mut saw_overlap = false;
+        let mut prev_end = 0i64;
+        let mut truncation = None;
+        'segments: for m in model {
+            let mut wall = m.started_at_ms;
+            if started {
+                if m.started_at_ms >= prev_end {
+                    wall = m.started_at_ms;
+                } else if m.started_at_ms >= prev_end - 5_000 {
+                    wall = prev_end;
+                } else {
+                    if prev_end < to {
+                        truncation = Some(Truncation::ClockStep);
+                    }
+                    break 'segments;
+                }
+            }
             let mut ticks = 0u64;
             for f in &m.frags {
                 let d: u64 = f.iter().map(|s| u64::from(s.0)).sum();
-                let start = m.started_at_ms + i64::try_from(ticks * 1000 / 90_000).unwrap();
-                let end = m.started_at_ms + i64::try_from((ticks + d).div_ceil(90)).unwrap();
-                v.push((start, end, f.clone()));
+                let start = wall + i64::try_from(ticks / 90).unwrap();
+                let end = wall + i64::try_from((ticks + d).div_ceil(90)).unwrap();
                 ticks += d;
+                if start >= to {
+                    break 'segments;
+                }
+                if !started {
+                    if end <= from {
+                        continue;
+                    }
+                    saw_overlap = true;
+                    if !f[0].2 {
+                        continue;
+                    }
+                    started = true;
+                }
+                out.extend(f.iter().copied());
+                prev_end = end;
             }
         }
-        v
-    }
-
-    /// The oracle's clip: the samples of the selected fragments, or why there are none. The walk
-    /// ends at the first fragment that starts at or after `to`; the clip starts at the first
-    /// fragment before that which ends after `from` and begins with a sync sample, and then holds
-    /// everything up to the end of the walk.
-    fn oracle(
-        flat: &[(i64, i64, Vec<Sample>)],
-        from: i64,
-        to: i64,
-    ) -> Result<Vec<Sample>, ClipError> {
-        let stop = flat.iter().position(|f| f.0 >= to).unwrap_or(flat.len());
-        let overlapping: Vec<usize> = (0..stop).filter(|i| flat[*i].1 > from).collect();
-        if overlapping.is_empty() {
-            return Err(ClipError::NoFragments);
+        if started {
+            Ok((out, truncation))
+        } else if saw_overlap {
+            Err(ClipError::NoSyncStart)
+        } else {
+            Err(ClipError::NoFragments)
         }
-        let Some(&first) = overlapping.iter().find(|i| flat[**i].2[0].2) else {
-            return Err(ClipError::NoSyncStart);
-        };
-        Ok((first..stop).flat_map(|i| flat[i].2.clone()).collect())
     }
 
     /// Samples of a cut output, read without the code under test: the fixture layout is fixed.
@@ -1285,14 +1412,14 @@ mod props {
                 .map(|(m, b)| frag(b, m.started_at_ms))
                 .collect();
             let (from, to) = (T0 + a, T0 + a + len);
-            let flat = flatten(&model);
-            let expect = oracle(&flat, from, to);
+            let expect = oracle(&model, from, to);
             let got = plan_clip(&tables, ClipRange { from_ms: from, to_ms: to }, &limits());
             match (expect, got) {
                 (Err(e), Err(g)) => prop_assert_eq!(e, g),
                 (Err(e), Ok(_)) => prop_assert!(false, "oracle says {e:?}, planner planned"),
                 (Ok(_), Err(g)) => prop_assert!(false, "oracle found a clip, planner says {g:?}"),
-                (Ok(want), Ok(p)) => {
+                (Ok((want, want_truncation)), Ok(p)) => {
+                    prop_assert_eq!(p.truncated(), want_truncation);
                     let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
                     let out = apply_plan(&p, &limits(), &refs).unwrap();
                     let init_len = usize::try_from(p.header().init_len).unwrap();
@@ -1300,7 +1427,7 @@ mod props {
                     prop_assert!(got.first().is_some_and(|s| s.2), "first sample is not sync");
                     prop_assert_eq!(&got, &want);
                     // Contiguous subsequence of the input, by position.
-                    let all: Vec<Sample> = flat.iter().flat_map(|f| f.2.clone()).collect();
+                    let all = all_samples(&model);
                     prop_assert!(all.windows(got.len()).any(|w| w == got.as_slice()));
                     // tfdt contiguous from 0 and sequence numbers 1..n.
                     let t = fragment_table(&mut SliceSource(&out), None).unwrap();
@@ -1394,7 +1521,11 @@ mod props {
                     end = c.new_tfdt + c.entry.duration_ticks;
                 }
                 prop_assert_eq!(end, p.header().total_ticks);
-                prop_assert!(p.start_ms() >= 0 && p.end_ms() >= 0);
+                prop_assert!(p.start_ms() >= 0 && p.end_ms() >= p.start_ms());
+                let walls: Vec<i64> = p.segment_map().iter().map(|e| e.wall_ms).collect();
+                prop_assert!(walls.windows(2).all(|w| w[0] <= w[1]), "wall_ms went backwards");
+                let offs: Vec<u64> = p.segment_map().iter().map(|e| e.media_offset_ms).collect();
+                prop_assert!(offs.windows(2).all(|w| w[0] <= w[1]));
                 let size: u64 = 100 + p.copies().iter().map(|c| c.entry.total_len().unwrap()).sum::<u64>();
                 prop_assert_eq!(size, p.output_len());
             }
