@@ -76,6 +76,7 @@ pub struct OnvifClient {
     credential: Option<Credential>,
     device_path: ServicePath,
     media_path: ServicePath,
+    events_path: ServicePath,
     config: ClientConfig,
 }
 
@@ -90,7 +91,8 @@ impl OnvifClient {
             port,
             credential,
             device_path: default.clone(),
-            media_path: default,
+            media_path: default.clone(),
+            events_path: default,
             config: ClientConfig::default(),
         }
     }
@@ -118,6 +120,36 @@ impl OnvifClient {
     pub fn with_media_path(mut self, path: &str) -> Result<Self, OnvifError> {
         self.media_path = ServicePath::new(path)?;
         Ok(self)
+    }
+
+    /// Sets the path of the events service (`CreatePullPointSubscription`); default
+    /// [`DEFAULT_SERVICE_PATH`].
+    ///
+    /// # Errors
+    /// [`OnvifError::InvalidServicePath`].
+    pub fn with_events_path(mut self, path: &str) -> Result<Self, OnvifError> {
+        self.events_path = ServicePath::new(path)?;
+        Ok(self)
+    }
+
+    pub(crate) fn host(&self) -> &Host {
+        &self.host
+    }
+
+    pub(crate) fn port(&self) -> NonZeroU16 {
+        self.port
+    }
+
+    pub(crate) fn credential(&self) -> Option<&Credential> {
+        self.credential.as_ref()
+    }
+
+    pub(crate) fn events_path(&self) -> &str {
+        self.events_path.as_str()
+    }
+
+    pub(crate) fn config(&self) -> &ClientConfig {
+        &self.config
     }
 
     /// Sends one SOAP call and returns the reply body, ready for a parser. A non-success HTTP

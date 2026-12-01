@@ -1615,3 +1615,108 @@ fn the_preferences_wire_type_carries_exactly_the_five_core_fields() {
     let v = serde_json::to_value(&p).unwrap();
     assert_eq!(v.as_object().unwrap().len(), 5);
 }
+
+// ---- the security headers stay outermost (ADR 0010 section 5, #288) ---------------------------
+
+/// Every response of a session route, success and refusal, carries the full header set and
+/// `no-store`, because the layer stack wraps the dispatcher and so the session routes.
+#[tokio::test]
+async fn session_route_responses_carry_the_full_security_header_set() {
+    use crate::headers::{ALWAYS, CSP, HSTS};
+    let h = harness();
+    let app = crate::tests::router_with_extra(crate::Extra {
+        limits: crate::LIMITS,
+        ui: None,
+        sessions: Some(super::routes_shared(h.svc.clone())),
+    });
+    let host = "nvr.example.invalid";
+    let mk = |r: Req| {
+        let mut r = r.h("host", host).build();
+        // The dispatcher needs the same ConnectInfo the handlers read.
+        r.extensions_mut()
+            .insert(ConnectInfo("192.0.2.10:1".parse::<SocketAddr>().unwrap()));
+        r
+    };
+    let login_ok = mk(login_req("alice", PW));
+    let login_bad = mk(login_req("alice", "wrong-password-1"));
+    let unauth = mk(req(Method::GET, "/api/v1/session"));
+    let bad_origin = mk(plain_login(Some("https://evil.example")));
+    let not_json = mk(req(Method::POST, "/api/v1/session")
+        .h("origin", ORIGIN_OK)
+        .h("content-type", "text/plain")
+        .h("content-length", "1"));
+    let big = mk(without_length(plain_login(Some(ORIGIN_OK))).h("content-length", "9999"));
+    let mut slow = mk(req(Method::POST, "/api/v1/session")
+        .h("origin", ORIGIN_OK)
+        .h("content-type", "application/json")
+        .h("content-length", "5"));
+    *slow.body_mut() = Body::new(PendingBody);
+    let cases = [
+        ("login 200", login_ok, StatusCode::OK),
+        ("login 401", login_bad, StatusCode::UNAUTHORIZED),
+        ("session 401", unauth, StatusCode::UNAUTHORIZED),
+        ("origin 403", bad_origin, StatusCode::FORBIDDEN),
+        ("415", not_json, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ("413", big, StatusCode::PAYLOAD_TOO_LARGE),
+    ];
+    let mut all = Vec::new();
+    for (label, r, want) in cases {
+        let resp = app.clone().oneshot(r).await.unwrap();
+        assert_eq!(resp.status(), want, "{label}");
+        all.push((label, resp));
+    }
+    // 429: fill the pair, then one more.
+    for _ in 0..6 {
+        let r = mk(login_req("root", "wrong-password-1"));
+        let resp = app.clone().oneshot(r).await.unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            all.push(("login 429", resp));
+        }
+    }
+    all.push(("login 408", {
+        tokio::time::pause();
+        let task = tokio::spawn({
+            let app = app.clone();
+            async move { app.oneshot(slow).await.unwrap() }
+        });
+        tokio::time::advance(Duration::from_secs(3)).await;
+        task.await.unwrap()
+    }));
+    assert!(
+        all.iter().any(|(l, _)| *l == "login 429"),
+        "a 429 was produced"
+    );
+    for (label, resp) in &all {
+        let hd = resp.headers();
+        for (name, value) in ALWAYS {
+            assert_eq!(hd.get_all(name).iter().count(), 1, "{label} {name}");
+            assert_eq!(hd[name], value, "{label} {name}");
+        }
+        assert_eq!(hd["content-security-policy"], CSP, "{label}");
+        assert_eq!(hd["strict-transport-security"], HSTS, "{label}");
+        assert_eq!(hd[CACHE_CONTROL], "no-store", "{label}");
+    }
+    assert!(
+        all.iter()
+            .any(|(l, r)| *l == "login 408" && r.status() == StatusCode::REQUEST_TIMEOUT)
+    );
+}
+
+/// Non-`/api/` paths stay the UI side (here: no UI, so `404`) and `/api/` session routes are
+/// reached through the same dispatcher.
+#[tokio::test]
+async fn non_api_paths_are_not_session_routes() {
+    let h = harness();
+    let app = crate::tests::router_with_extra(crate::Extra {
+        limits: crate::LIMITS,
+        ui: None,
+        sessions: Some(super::routes_shared(h.svc.clone())),
+    });
+    for path in ["/session", "/me/preferences", "/apix/v1/session"] {
+        let mut r = req(Method::GET, path).build();
+        r.extensions_mut()
+            .insert(ConnectInfo("192.0.2.10:1".parse::<SocketAddr>().unwrap()));
+        let resp = app.clone().oneshot(r).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}

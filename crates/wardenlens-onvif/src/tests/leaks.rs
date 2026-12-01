@@ -22,6 +22,7 @@ fn label(e: &OnvifError) -> &'static str {
         OnvifError::Malformed { .. } => "Malformed",
         OnvifError::TooDeep => "TooDeep",
         OnvifError::TooManyElements => "TooManyElements",
+        OnvifError::TooManyNamespaces => "TooManyNamespaces",
         OnvifError::SoapFault => "SoapFault",
         OnvifError::NotAuthorized => "NotAuthorized",
         OnvifError::MissingElement { .. } => "MissingElement",
@@ -49,7 +50,7 @@ fn label(e: &OnvifError) -> &'static str {
 /// and the subscription address, which no client call checks yet (the pure layer in `pullpoint`
 /// does; its leak test is in `tests/pullpoint.rs`).
 const UNDRIVABLE: [&str; 3] = ["Random", "Clock", "SubscriptionAddress"];
-const ALL: [&str; 28] = [
+const ALL: [&str; 29] = [
     "EmptyReply",
     "BodyTooLarge",
     "NotUtf8",
@@ -58,6 +59,7 @@ const ALL: [&str; 28] = [
     "Malformed",
     "TooDeep",
     "TooManyElements",
+    "TooManyNamespaces",
     "SoapFault",
     "NotAuthorized",
     "MissingElement",
@@ -175,6 +177,19 @@ async fn every_error_variant_is_provoked_and_leaks_nothing() {
         ("too deep", http(200, &deep)),
         ("too many", http(200, &many)),
         (
+            "too many namespaces",
+            http(
+                200,
+                &format!(
+                    "<a {}>x</a>",
+                    (0..300)
+                        .map(|i| format!("xmlns:p{i}=\"{RESP}\""))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            ),
+        ),
+        (
             "missing",
             http(200, &env(&format!("<tds:Other>{RESP}</tds:Other>"))),
         ),
@@ -281,7 +296,7 @@ async fn every_error_variant_is_provoked_and_leaks_nothing() {
         .copied()
         .collect();
     assert!(missing.is_empty(), "variants never provoked: {missing:?}");
-    assert_eq!(ALL.len(), 28);
+    assert_eq!(ALL.len(), 29);
 }
 
 #[tokio::test]

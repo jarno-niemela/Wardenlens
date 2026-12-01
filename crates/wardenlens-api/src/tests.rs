@@ -168,6 +168,19 @@ impl SegmentLister for FakeLister {
     }
 }
 
+/// The full router with every token-side fake and the given extras (UI, session routes).
+pub(crate) fn router_with_extra(extra: crate::Extra) -> Router {
+    crate::build_with(
+        Arc::new(FakeStore::default()),
+        FakeDirectory::default(),
+        FakeStatus::default(),
+        FakeStorage::default(),
+        FakeLister::default(),
+        wardenlens_core::storage::MemorySegmentFiles::new(),
+        extra,
+    )
+}
+
 fn app_with(store: FakeStore) -> (Router, Token) {
     let token = Token::generate().unwrap();
     store.add(&token, false);
@@ -735,5 +748,6 @@ mod adversary;
 mod adversary_118;
 mod adversary_r2;
 mod cameras;
+mod headers_288;
 mod recordings;
 mod storage;

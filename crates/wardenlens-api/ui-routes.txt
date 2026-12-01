@@ -1,0 +1,6 @@
+archive
+cameras
+live
+login
+recent
+settings

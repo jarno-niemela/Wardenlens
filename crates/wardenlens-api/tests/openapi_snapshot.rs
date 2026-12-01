@@ -211,6 +211,7 @@ fn app() -> (Router, String) {
                     csrf_key: CsrfKey::from_bytes(&[0; 32]),
                 },
                 clock: Arc::new(FixedClock),
+                ui: None,
             },
         )
         .unwrap(),

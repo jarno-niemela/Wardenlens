@@ -9,7 +9,16 @@
 //!
 //! # Middleware order
 //!
-//! Outermost first:
+//! Outermost first (layer 0 is the response-header layer, then 1 to 6):
+//!
+//! 0. `security_headers` (the `headers` module) sets the ADR 0010 header set on every response
+//!    of the service, overriding anything an inner layer or handler set, and `Cache-Control:
+//!    no-store` on every `/api/` response. Responses hyper writes before the router sees a
+//!    request are outside it.
+//!
+//! Inside the layers one dispatcher splits on the exact, case-sensitive prefix `/api/`: the
+//! authenticated API router, or the public UI side (`ui` module), which answers `404` for
+//! every path when no UI bundle was supplied.
 //!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
@@ -47,6 +56,7 @@ mod auth;
 mod cameras;
 mod connection;
 mod error;
+mod headers;
 mod password;
 mod recordings;
 mod rfc3339;
@@ -56,6 +66,7 @@ mod sessions;
 mod storage;
 pub mod token;
 mod trace;
+mod ui;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,8 +80,8 @@ use axum::http::header::{
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use tokio::sync::Semaphore;
-use tower::ServiceBuilder;
 use tower::limit::ConcurrencyLimitLayer;
+use tower::{ServiceBuilder, ServiceExt as _};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -90,9 +101,14 @@ pub use crate::connection::{
     AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
 };
 use crate::error::error_response;
+use crate::headers::{is_api_path, security_headers};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::session_codec::CsrfKey;
 pub use crate::sessions::{SessionConfig, SessionSetupError, SessionUsers};
+pub use crate::ui::{
+    MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
+    UiFile,
+};
 
 /// Largest accepted request body: 64 KiB (Phase 1 has no upload routes).
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -186,6 +202,7 @@ async fn not_found() -> StatusCode {
 /// its own concurrency semaphore, and the cap would be per route instead of global.
 fn with_layers(router: Router, limits: Limits) -> Router {
     let service = ServiceBuilder::new()
+        .layer(middleware::from_fn(security_headers))
         .layer(SetSensitiveRequestHeadersLayer::new([
             AUTHORIZATION,
             COOKIE,
@@ -223,15 +240,19 @@ where
 {
     let extra = Extra {
         limits,
+        ui: None,
         sessions: None,
     };
     build_with(store, directory, status, storage, recordings, files, extra)
 }
 
-/// The limits plus the optional session routes (ADR 0009), which authenticate themselves and so
-/// sit beside the public routes, not behind the token layer.
+/// What `build_with` adds to the ports: the limits, the optional UI bundle (ADR 0010) and the
+/// optional session routes (ADR 0009), which authenticate themselves and so sit beside the
+/// public routes, not behind the token layer. Both live under the one dispatcher and the one
+/// layer stack, so the security headers stay outermost for every response.
 struct Extra {
     limits: Limits,
+    ui: Option<Arc<UiAssets>>,
     sessions: Option<OpenApiRouter>,
 }
 
@@ -253,7 +274,11 @@ where
     F: SegmentFiles + Send + Sync + 'static,
     F::Handle: 'static,
 {
-    let Extra { limits, sessions } = extra;
+    let Extra {
+        limits,
+        ui,
+        sessions,
+    } = extra;
     let ports = Arc::new(CameraPorts { directory, status });
     let auth = Arc::new(AuthState::new(store));
     // Everything except health, unknown paths included, requires a token, so a
@@ -293,7 +318,23 @@ where
     let (router, doc) = public.merge(protected).split_for_parts();
     // Known limitation: the openapi handler needs the final document, which only exists
     // after the split, hence the extension layer.
-    with_layers(router.layer(Extension(Arc::new(doc))), limits)
+    let api = router.layer(Extension(Arc::new(doc)));
+    // `/api/` (exactly, case sensitive) is the authenticated API; every other path is the
+    // public UI side, `404` when no UI is loaded (ADR 0010 section 5). One service, so the
+    // layers of `with_layers` still wrap everything once.
+    let dispatch = Router::new().fallback(move |req: Request| {
+        let api = api.clone();
+        let ui = ui.clone();
+        async move {
+            if is_api_path(req.uri().path()) {
+                let Ok(resp) = api.oneshot(req).await;
+                resp
+            } else {
+                ui::serve(ui.as_deref(), &req)
+            }
+        }
+    });
+    with_layers(dispatch, limits)
 }
 
 /// Builds the API router with authentication and request limits applied.
@@ -323,7 +364,36 @@ where
     build(store, directory, status, storage, recordings, files, LIMITS)
 }
 
-/// The ports and configuration of the session routes (ADR 0009).
+/// [`router`] plus the web UI: `ui` is served publicly at `/`, the hashed `/assets/` paths and
+/// the client routes (ADR 0010 section 5). Everything under `/api/` is exactly as in
+/// [`router`].
+pub fn router_with_ui<S, D, C, T, R, F>(
+    store: Arc<S>,
+    directory: D,
+    status: C,
+    storage: T,
+    recordings: R,
+    files: F,
+    ui: UiAssets,
+) -> Router
+where
+    S: TokenStore + Send + Sync + 'static,
+    D: CameraDirectory + Send + Sync + 'static,
+    C: CameraStatus + Send + Sync + 'static,
+    T: StorageStatus + Send + Sync + 'static,
+    R: SegmentLister + Send + Sync + 'static,
+    F: SegmentFiles + Send + Sync + 'static,
+    F::Handle: 'static,
+{
+    let extra = Extra {
+        limits: LIMITS,
+        ui: Some(Arc::new(ui)),
+        sessions: None,
+    };
+    build_with(store, directory, status, storage, recordings, files, extra)
+}
+
+/// The ports, configuration and optional UI bundle of the session routes (ADR 0009, ADR 0010).
 pub struct SessionPorts<U, SS> {
     /// User lookup and the user's own preferences.
     pub users: U,
@@ -333,11 +403,14 @@ pub struct SessionPorts<U, SS> {
     pub config: SessionConfig,
     /// The wall clock, for expiry and the throttle.
     pub clock: Arc<dyn Clock + Send + Sync>,
+    /// The web UI to serve at non-`/api/` paths; `None` makes them `404`, as in [`router`].
+    pub ui: Option<UiAssets>,
 }
 
-/// Like [`router`], plus the login, logout, session and preferences routes of ADR 0009. Those
-/// routes authenticate with the session cookie themselves; the other routes still need a bearer
-/// token until the authentication layer of #293.
+/// Like [`router`], plus the login, logout, session and preferences routes of ADR 0009 (under
+/// `/api/`, behind the same dispatcher and the same outermost security-header layer) and, when
+/// `sessions.ui` is set, the web UI. The session routes authenticate with the session cookie
+/// themselves; the other API routes still need a bearer token until the layer of #293.
 ///
 /// # Errors
 /// [`SessionSetupError`] when the random source or the Argon2 hasher fails at start-up.
@@ -371,6 +444,7 @@ where
     )?;
     let extra = Extra {
         limits: LIMITS,
+        ui: sessions.ui.map(Arc::new),
         sessions: Some(sessions::routes(service)),
     };
     Ok(build_with(
