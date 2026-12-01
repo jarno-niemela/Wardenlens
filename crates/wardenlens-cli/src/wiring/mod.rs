@@ -527,9 +527,7 @@ async fn stop_all(
         }
         // The recorder's source, and the tee in it, is gone: the pump ends and closes the hub.
         if let Some(live) = r.live {
-            on_time &= within(deadline, live.pump).await.is_some();
-            // It ends within a tick of the hub closing; make sure either way.
-            live.ticks.abort();
+            on_time &= end_live(deadline, live).await;
         }
         if let Some(hub) = r.live_hub {
             tracing::info!(live_hub = ?hub.closed_reason(), "live hub ended");
@@ -541,6 +539,17 @@ async fn stop_all(
     on_time &= within(deadline, storage_stopped).await.is_some();
     on_time &= within(deadline, http).await.is_some();
     on_time
+}
+
+/// Waits for a camera's live pump until `deadline`, then aborts it and the ticker, so that no task outlives the
+/// stop. `false` if the pump overran the deadline.
+async fn end_live(deadline: Instant, live: wardenlens_live::ProducerTasks) -> bool {
+    let pump = live.pump.abort_handle();
+    let done = within(deadline, live.pump).await.is_some();
+    pump.abort();
+    // The ticker ends within a tick of the hub closing; make sure either way.
+    live.ticks.abort();
+    done
 }
 
 /// Awaits `handle` until `deadline`. `None` when it did not finish in time or panicked.

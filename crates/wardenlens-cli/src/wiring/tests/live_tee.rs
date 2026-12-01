@@ -182,3 +182,17 @@ async fn a_cameras_frames_reach_its_live_hub() {
     assert_eq!(probe.lock().unwrap().len(), 1);
     svc.shutdown().await.1.unwrap();
 }
+
+/// Past the deadline the pump and the ticker are aborted, not left running (#412 r3).
+#[tokio::test(start_paused = true)]
+async fn end_live_aborts_a_pump_that_overran_the_deadline() {
+    let pump = tokio::spawn(std::future::pending::<()>());
+    let ticks = tokio::spawn(std::future::pending::<()>());
+    let (pump_probe, ticks_probe) = (pump.abort_handle(), ticks.abort_handle());
+    let live = wardenlens_live::ProducerTasks { pump, ticks };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    assert!(!super::super::end_live(deadline, live).await, "it overran");
+    tokio::task::yield_now().await;
+    assert!(pump_probe.is_finished(), "the pump was aborted");
+    assert!(ticks_probe.is_finished(), "the ticker was aborted");
+}

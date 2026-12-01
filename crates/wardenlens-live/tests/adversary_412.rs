@@ -1,7 +1,7 @@
 //! PORTED under controller ruling #412 r2: the only change from the adversary's original is that `forward`
 //! (removed with the forwarder hop) is replaced by a recorder loop using `LiveTee::offer` in the last test.
 //! Every other line is byte-identical.
-//! Adversary tests for PR #439 (ticket #412): the byte-budgeted tee, its pump and the forwarder.
+//! Adversary tests for PR #439 (ticket #412): the byte-budgeted tee and its pump.
 //! Public API only; a constant injected clock and paused tokio time (TEST-5); synthetic frames only.
 
 #![expect(

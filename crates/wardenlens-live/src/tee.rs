@@ -45,7 +45,7 @@ pub struct LiveTee {
     lost: u64,
 }
 
-/// The consumer end: pass it to `run_pump`.
+/// The consumer end: pass it to [`spawn_producer`], which runs the pump on it.
 pub struct TeeReceiver(mpsc::Receiver<Charged>);
 
 /// A tee with the budget `limits.tee_bytes()`.
@@ -122,8 +122,9 @@ impl LiveTee {
         }))
     }
 
-    /// The lower-level half of [`LiveTee::offer`]: hands a staged copy to the pump. Never waits. If the pump cannot take it (it ended), the copy is a
-    /// loss and its parameter sets and discontinuity are owed to the next one.
+    /// The lower-level half of [`LiveTee::offer`]: hands a staged copy to the pump. Never waits. If the pump
+    /// cannot take it (it ended), the copy is a loss and its parameter sets and discontinuity are owed to the
+    /// next one.
     pub fn deliver(&mut self, staged: Staged) {
         if let Err(e) = self.tx.try_send(staged.0) {
             let charged = match e {
@@ -181,8 +182,11 @@ pub struct ProducerTasks {
     pub ticks: JoinHandle<()>,
 }
 
-/// Spawns `run_pump` and, next to it, [`run_ticks`] (without it a quiet source is never ended as
-/// `SourceLost`). Must run inside a tokio runtime.
+/// Spawns the pump and, next to it, [`run_ticks`] (without it a quiet source is never ended as
+/// `SourceLost`).
+///
+/// # Panics
+/// Panics if called outside a tokio runtime (it uses `tokio::spawn`).
 pub fn spawn_producer<C>(rx: TeeReceiver, hub: LiveHub<C>) -> ProducerTasks
 where
     C: MonotonicClock + Send + Sync + 'static,

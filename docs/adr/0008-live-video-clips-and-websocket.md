@@ -79,8 +79,8 @@ Constraints: no decode or re-encode on any path; recording must never be slowed 
 ### 1. Pipeline: one hub per stream, transport-neutral subscribers
 
 ```
-ingest Frame --(await send)--> recorder (unchanged)
-      \--(byte-budgeted try-send)--> LiveHub(camera, stream) --cursor--> HTTP/2 body | HTTP/1.1 body (loopback)
+ingest Frame --(supervisor try_send)--> recorder channel --> recorder thread (TeedSource) --> recorder (original, unchanged)
+                                                           \--(byte-budgeted try-send of a copy, never waits)--> LiveHub(camera, stream) --cursor--> HTTP/2 body | HTTP/1.1 body (loopback)
                                                               \-cursor--> WebSocket binary messages (wss)
                                                               \-cursor--> WebRTC (later, #341)
 ```
@@ -96,21 +96,25 @@ ingest Frame --(await send)--> recorder (unchanged)
   Errors, one variant per cause (ERR-6): `LiveError { NoSuchCamera, NoSuchStream, CodecUnsupported, BFramesUnsupported, SourceUnavailable,
   ShuttingDown }` (`lagged` is not a subscribe error: it is `LiveItem::End(LiveEndReason::Lagged)`), `SubSessionError { NotConfigured, Unavailable, ShuttingDown }`. Pure types: `Stream { Main, Sub }`,
   `Mode { All, Keyframes }`, `ClientClass { Local, Remote }`, `LiveLimits`, `LiveEndReason` (`Restarted`, `Lagged`, `SourceLost`, `Auth`, `Shutdown`; not ADR 0007's event `EndReason`).
-- **Tee that cannot hurt recording and cannot grow without bound.** The cli forwarder **awaits** the send to the
-  recorder channel, then offers a **clone** of the frame to the hub (the recorder consumes the original, so the live copy
-  is a real copy; **the charge below is taken before the clone is made**, and a frame that cannot be charged is never cloned). The contract with the supervisor is unchanged: the **supervisor**
+- **Tee that cannot hurt recording and cannot grow without bound.** The supervisor sends **straight into the
+  recorder's channel**, as before the tee existed, and the recorder's own thread pulls frames through a wrapper
+  (`TeedSource` in the cli). After it takes each frame the wrapper offers a **clone** to the hub with `try_acquire` and
+  `try_send`, which **never wait**, and then returns the original **unchanged** to the recorder (the recorder consumes
+  the original, so the live copy is a real copy; **the charge below is taken before the clone is made**, and a frame that cannot be charged is never cloned). There is **no
+  forwarding task between the supervisor and the recorder** (round 2: such a hop made the supervisor drop recorder
+  frames on a ready burst and doubled the recorder path's buffer). The contract with the supervisor is unchanged: the **supervisor**
   drops a frame when *its* channel is full (and reports a discontinuity); the **tee never drops a frame the recorder would
-  have received**, because the recorder send is awaited first and the live offer happens after it. The hub offer is
+  have received**, because the offer never waits and returns the original to the recorder whatever its outcome. The hub offer is
   bounded in **bytes**: `live.tee_bytes` (default **24 MiB** per hub, range **18 to 128 MiB**) is a
   `tokio::sync::Semaphore` whose permits are bytes. Each frame is charged **`len + 256` B** (a per-frame overhead for the
   queue slot, the `Frame` struct and the `Bytes` header; 256 B is a conservative round number, to be checked by the
-  counting-allocator test). The charge (`try_acquire_many`) travels with the frame through the forwarder channel and the
+  counting-allocator test). The charge (`try_acquire_many`) travels with the frame through the tee channel and the
   hub's held-back slot. **Release rule:** the hub holds each frame back by one frame (it needs the next frame's time for the
   duration, section 2); the held-back frame keeps its charge, the **next** frame's charge is acquired on arrival (so two
   frames are charged at once), and the held-back frame's charge is released when its fragment has entered the window (or is
   discarded). Hence the **minimum**: `tee_bytes` >= 2 x (`MAX_FRAME_BYTES` + 256) + 1 MiB slack = 17 MiB, **rounded up to 18 MiB** (above the formula), otherwise two
   maximum frames could never be charged together and the tee would freeze; config load refuses a smaller value. The tee
-  budget covers the forwarder channel, the forwarder's clone in hand and the held-back frame. A frame that cannot be
+  budget covers the tee channel, the staged copy, the pump's frame in hand and the held-back frame. A frame that cannot be
   charged is dropped for live and counted as a loss (below). **Parameter sets are carried forward**: ingest sends `params`
   only on the first frame and when they change, so a dropped frame's `params` (a few hundred bytes, **charged outside the
   byte budget** and bounded by `MAX_PARAM_SET_BYTES`) are **kept by the tee and attached to the next frame it delivers**, the
@@ -494,7 +498,7 @@ value outside the ranges in this ADR, is refused at config load with an error na
 
 - `W` = `live.window_bytes`, the **hard** window cap (default 24 MiB): every retained entry, the current GOP and the
   keyframe-view fragments included (section 1).
-- `T` = `live.tee_bytes` (default 24 MiB, minimum 18 MiB): the forwarder channel, the forwarder's clone in hand **and the
+- `T` = `live.tee_bytes` (default 24 MiB, minimum 18 MiB): the tee channel, the staged copy, the pump's frame in hand **and the
   held-back frame**, each charged `len + 256` B and held until its fragment is in the window (section 1).
 - `P` = the **pin term per subscriber**: the bytes a subscriber can keep alive **even after the window evicted them**,
   because a fragment is a shared `Bytes` and outlives its entry while any clone exists. Slots, by transport:
@@ -714,7 +718,7 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   with unchanged parameters keeps every subscriber connected, drops to the next keyframe and the next fragment is a
   keyframe, the last pre-loss frame spans the gap (no `tfdt` jump) and the live clock is not reset; an SPS change, a 10 s stall, a B slice (sticky) end the epoch; the client backoff resets only after 10 s of
   media; (f) recording keeps writing and its frames are byte-identical with 300 stuck live subscribers and with the tee
-  budget exhausted; the forwarder awaits the recorder send.
+  budget exhausted; the offer never waits, and the recorder path buffers the supervisor's channel capacity plus the one frame in hand, as without the tee (a ready burst is not dropped by the hop, which does not exist).
 - **Player and transport fallbacks (both transports; moved out of Hub (c) by #393)**: three `lagged` ends within 5 minutes (and three `restarted` within 60 s) trigger the `sub` then keyframes fallbacks identically over HTTP (via `wlnd`) and over the WebSocket; an EOF without `wlnd` counts as `source_lost`; **a box-reader table**: an unknown box type within the bound is skipped and not passed to MSE, box size 0, size 1, sizes 2 and 7 (and a proptest or loop over every size 0-7), `MAX_SAMPLE_LEN + 4 KiB + 1` and a `wlnd` of another size or with a code outside 1-5 each end the stream as `source_lost`, and a trailing byte (or a trailing unknown box) after `wlnd` counts as `source_lost`; **`wlnd` is never appended to the `SourceBuffer`**; a WebSocket with no media for `live.idle_media_secs` receives `end` `source_lost` and then a `1000` close, and the player counts it as it counts HTTP's `wlnd` 3.
 - **Caps**: at each limit and limit+1 for every class in section 7, per principal (`429`) and global (`503`), including
   remote per-principal; **the WebSocket permit is held by the upgraded task**: the `cap + 1`th socket is refused and
@@ -1053,6 +1057,7 @@ Round 2 changes, by finding:
 | Per-principal key mismatch with ADR 0007; 429 vs 503; 1003 vs 1008; event bound; `allowed_origins` owner (siblings) | sections 5, 6, 7 |
 | Event socket carries no camera-health or storage messages (ADR 0007 r2 audit) | section 4 (REST camera state) |
 | Tee forwarder must await the recorder send (reviewer, adversary) | section 1 tee |
+| #412 r2: the forwarder hop dropped recorder frames on a ready burst and doubled the recorder buffer (reviewer, adversary); the tee is now offered on the recorder's thread (`TeedSource`, non-waiting `try_acquire` and `try_send`) and the recorder channel is the supervisor's own; `wardenlens-live` gains tokio's `rt` feature for `spawn_producer` (pump and `run_ticks` tasks) | section 1 tee; section 7 `T`; section 11(f) |
 | Keyframes mode: own bytes and `mfhd`, varying GOP, B-slice stickiness (reviewer, adversary) | sections 1, 3 |
 | api to mp4 edge vs ADR 0004 section 8 (adversary) | section 10: planner in core; header amendment |
 | `LiveSubscription` associated type; sub-stream start port; `summarize` gap; `duration_patch` on read bytes (reviewer, adversary) | section 1 ports; section 10 header and fragment table |
