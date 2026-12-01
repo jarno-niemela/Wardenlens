@@ -194,10 +194,12 @@ pub(crate) const INSERT_USER: &str = "INSERT INTO users \
 /// ?1 id, ?2 the preferences document.
 pub(crate) const SET_PREFERENCES: &str = "UPDATE users SET preferences = ?2 WHERE id = ?1";
 
-/// ?1 name, ?2 hash, ?3 now. `MAX(?3, old + 1)`: strictly greater, so a change in the same
-/// millisecond is still seen.
+/// ?1 name, ?2 hash, ?3 now, ?4 the latest instant a reader accepts. `MAX(?3, old + 1)`:
+/// strictly greater, so a change in the same millisecond is still seen. A row already at ?4
+/// matches nothing, so the stored value never passes what `UnixMs` (and the reader) accepts.
 pub(crate) const SET_PASSWORD: &str = "UPDATE users SET password_hash = ?2, \
-    password_changed_at_ms = MAX(?3, password_changed_at_ms + 1) WHERE name = ?1";
+    password_changed_at_ms = MAX(?3, password_changed_at_ms + 1) \
+    WHERE name = ?1 AND password_changed_at_ms < ?4";
 
 /// ?1 name, ?2 role code.
 pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE name = ?1";

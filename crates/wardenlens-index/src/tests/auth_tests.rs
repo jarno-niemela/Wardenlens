@@ -778,6 +778,173 @@ fn a_login_revokes_a_live_presented_session_and_only_that_one() {
     assert!(has_session(&idx, 2) && has_session(&idx, 3));
 }
 
+/// A digest for the bulk rows: the number in big-endian in the first 8 bytes.
+fn big(i: usize) -> SessionDigest {
+    let mut d = [0u8; 32];
+    d[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
+    SessionDigest::from_bytes(d)
+}
+
+fn raw_session(idx: &Index, d: &SessionDigest, user: i64, last_seen: i64, expires: i64) {
+    idx.conn
+        .execute(
+            "INSERT INTO sessions (digest, user_id, created_at_ms, last_seen_ms, expires_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![d.as_bytes().as_slice(), user, T0, last_seen, expires],
+        )
+        .unwrap();
+}
+
+fn raw_users(idx: &Index, count: i64) {
+    idx.conn
+        .execute(
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?1) \
+             INSERT INTO users (name, role, password_hash, created_at_ms, password_changed_at_ms) \
+             SELECT 'u' || i, 1, '$x', 1700000000000, 1700000000000 FROM c",
+            [count],
+        )
+        .unwrap();
+}
+
+/// The delete order of `insert_session_for_login` is prune, then revoke, then the per-user
+/// eviction, then the global one. Each of the next three tests fails if one step moves.
+#[test]
+fn a_full_user_logging_in_over_a_presented_session_keeps_the_oldest() {
+    let (_f, mut idx) = open_new();
+    let a = add(&mut idx, "alice");
+    for d in 1..=8u8 {
+        sign_in(&mut idx, a, d, T0 + i64::from(d));
+    }
+    let r = idx
+        .insert_session_for_login(
+            &login(a, 50, T0 + 100, T0, Some(5)),
+            at(T0 + 100),
+            &limits(),
+        )
+        .unwrap();
+    assert_eq!(r, InsertOutcome::Inserted);
+    assert_eq!(n(&idx, "sessions"), 8, "7 others and the new one");
+    assert!(!has_session(&idx, 5), "the presented one is revoked");
+    assert!(
+        has_session(&idx, 1),
+        "the revoke freed the room; the oldest must not be evicted as well"
+    );
+    assert!(has_session(&idx, 50));
+}
+
+#[test]
+fn a_user_with_an_expired_session_loses_only_that_one_to_the_login() {
+    let (_f, mut idx) = open_new();
+    let a = add(&mut idx, "alice");
+    for d in 1..=7u8 {
+        sign_in(&mut idx, a, d, T0 + i64::from(d));
+    }
+    // The expired one was inserted last, so it is not the oldest by order.
+    raw_session(&idx, &dg(90), a.get(), T0, T0 + 50);
+    assert_eq!(n(&idx, "sessions"), 8);
+    sign_in(&mut idx, a, 50, T0 + 100);
+    assert!(!has_session(&idx, 90), "the expired one is pruned");
+    for d in (1..=7u8).chain([50]) {
+        assert!(
+            has_session(&idx, d),
+            "{d} must survive: only the expired goes"
+        );
+    }
+    assert_eq!(n(&idx, "sessions"), 8);
+}
+
+#[test]
+fn at_the_global_cap_an_expired_session_is_the_only_one_a_login_removes() {
+    let (_f, mut idx) = open_new();
+    raw_users(&idx, 70);
+    // 511 live (8 per user over users 1 to 64), then one expired as the newest row.
+    for i in 1..MAX_SESSIONS {
+        let uid = i64::try_from((i - 1) / 8 + 1).unwrap();
+        raw_session(&idx, &big(i), uid, T0, T0 + abs_ms());
+    }
+    raw_session(&idx, &big(9999), 1, T0, T0 + 50);
+    assert_eq!(n(&idx, "sessions"), 512);
+    let newcomer = UserId::new(70).unwrap();
+    sign_in(&mut idx, newcomer, 200, T0 + 100);
+    assert_eq!(n(&idx, "sessions"), 512);
+    assert!(
+        idx.find_session(&big(9999)).unwrap().is_none(),
+        "expired pruned"
+    );
+    assert!(
+        idx.find_session(&big(1)).unwrap().is_some(),
+        "no live session was evicted"
+    );
+    assert!(has_session(&idx, 200));
+}
+
+#[test]
+fn at_the_global_cap_a_revoked_session_makes_room_so_nothing_is_evicted() {
+    let (_f, mut idx) = open_new();
+    raw_users(&idx, 70);
+    for i in 1..=MAX_SESSIONS {
+        let uid = i64::try_from((i - 1) / 8 + 1).unwrap();
+        raw_session(&idx, &big(i), uid, T0, T0 + abs_ms());
+    }
+    assert_eq!(n(&idx, "sessions"), 512);
+    let newcomer = UserId::new(70).unwrap();
+    let mut l = login(newcomer, 200, T0 + 100, T0, None);
+    l.revoke = Some(big(100));
+    let r = idx
+        .insert_session_for_login(&l, at(T0 + 100), &limits())
+        .unwrap();
+    assert_eq!(r, InsertOutcome::Inserted);
+    assert_eq!(n(&idx, "sessions"), 512);
+    assert!(idx.find_session(&big(100)).unwrap().is_none());
+    assert!(
+        idx.find_session(&big(1)).unwrap().is_some(),
+        "the oldest survives: the revoke already made room"
+    );
+}
+
+#[test]
+fn set_password_at_the_last_storable_instant_is_refused_and_writes_nothing() {
+    let max = UnixMs::MAX.as_i64();
+    let new_hash = phc("$argon2id$v=19$m=65536,t=3,p=1$bmV3c2FsdA$bmV3aGFzaA");
+    // old = MAX - 1: the largest legal result is MAX, whatever `now` is.
+    for now in [T0, max] {
+        let (_f2, mut i2) = open_new();
+        let id2 = i2
+            .add_user(&new_user("edge", Role::Viewer, max - 1))
+            .unwrap();
+        assert_eq!(
+            i2.set_user_password(&uname("edge"), &new_hash, at(now))
+                .unwrap(),
+            ChangeOutcome::Changed
+        );
+        assert_eq!(
+            i2.find_user(id2).unwrap().unwrap().password_changed_at,
+            at(max)
+        );
+        // Now at the limit: the next change is refused, with nothing written and no session lost.
+        raw_session(&i2, &dg(1), id2.get(), T0, T0 + abs_ms());
+        let gens = (auth_gen(&i2), index_gen(&i2));
+        let err = i2
+            .set_user_password(&uname("edge"), &phc(HASH), at(now))
+            .unwrap_err();
+        assert!(matches!(err, IndexError::PasswordTimeExhausted), "{err:?}");
+        assert!(has_session(&i2, 1), "the refused change ended no session");
+        let u = i2.find_user(id2).unwrap().unwrap();
+        assert_eq!(u.password_hash.expose(), new_hash.expose());
+        assert_eq!(u.password_changed_at, at(max));
+        assert_eq!((auth_gen(&i2), index_gen(&i2)), gens);
+        // An unknown name is still NotFound, not the new error.
+        assert_eq!(
+            i2.set_user_password(&uname("ghost"), &phc(HASH), at(now))
+                .unwrap(),
+            ChangeOutcome::NotFound
+        );
+    }
+    let msg = IndexError::PasswordTimeExhausted.to_string();
+    assert!(msg.contains("cannot move past"), "{msg}");
+    assert!(!IndexError::PasswordTimeExhausted.is_transient());
+}
+
 #[test]
 fn delete_session_reports_whether_it_existed() {
     let (_f, mut idx) = open_new();
@@ -1466,7 +1633,7 @@ fn the_user_lookups_search_an_index() {
         sql::DELETE_USER,
     ] {
         let args: Vec<&dyn rusqlite::ToSql> = match stmt {
-            sql::SET_PASSWORD => vec![&"user1", &"$h", &1_i64],
+            sql::SET_PASSWORD => vec![&"user1", &"$h", &1_i64, &2_i64],
             sql::SET_ROLE => vec![&"user1", &1_i64],
             _ => vec![&"user1"],
         };
@@ -1509,5 +1676,12 @@ fn the_per_user_session_statements_use_the_user_index() {
 // - `MAX(?3, old + 1)` turned `?3`: `set_password_is_strictly_greater_...` (the same-millisecond row).
 // - DELETE_SESSIONS_OF_USER removed from set_password / disable / delete: the three tests that
 //   check the sessions with the foreign key off or on (`the_explicit_session_delete_...`).
+// - Reorderings of the delete order (prune, revoke, per-user eviction, global eviction):
+//   per-user eviction before the revoke: `a_full_user_logging_in_over_a_presented_session_...`;
+//   global eviction before the revoke: `at_the_global_cap_a_revoked_session_makes_room_...`;
+//   prune after both evictions: `a_user_with_an_expired_session_...` and
+//   `at_the_global_cap_an_expired_session_is_the_only_one_...`.
+// - SET_PASSWORD guard `< ?4` removed, or the exhausted check removed:
+//   `set_password_at_the_last_storable_instant_...` and `adversary_291`.
 // - NameTaken check removed: `a_duplicate_username_...` (the UNIQUE would then be a Constraint).
 // - cap `>=` turned `>`: `the_user_table_holds_at_most_64_users`.

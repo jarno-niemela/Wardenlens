@@ -313,6 +313,10 @@ pub enum IndexError {
         /// What was wrong.
         cause: wardenlens_core::auth_store::CorruptRow,
     },
+    /// The user's `password_changed_at` is already the latest instant that can be stored, so a
+    /// strictly later one cannot be written. Nothing was changed.
+    #[error("the password change time cannot move past the supported range")]
+    PasswordTimeExhausted,
     /// No segment with this id.
     #[error("segment {0} not found")]
     NotFound(u64),

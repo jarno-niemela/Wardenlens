@@ -171,8 +171,20 @@ impl Index {
         preferences: &UiPreferences,
     ) -> Result<ChangeOutcome, IndexError> {
         const OP: &str = "set preferences";
-        let doc = serde_json::to_string(preferences)
-            .map_err(|_| corrupt(CorruptRow::InvalidPreferences))?;
+        // Built by hand from the five validated numbers, so it cannot fail (a serialiser has an
+        // error path that no input reaches); the read side parses it through core's validation.
+        let fields = [
+            ("grid_max", u16::from(preferences.grid_max())),
+            ("tile_min_width", preferences.tile_min_width()),
+            ("tile_min_height", preferences.tile_min_height()),
+            ("recent_motion_minutes", preferences.recent_motion_minutes()),
+            ("recap_speed", u16::from(preferences.recap_speed())),
+        ];
+        let members: Vec<String> = fields
+            .iter()
+            .map(|(k, v)| ["\"", k, "\":", &v.to_string()].concat())
+            .collect();
+        let doc = ["{", &members.join(","), "}"].concat();
         let mut out = ChangeOutcome::NotFound;
         sql::write_tx_opt(&mut self.conn, OP, |w| {
             let n = w
@@ -227,7 +239,8 @@ impl Index {
     /// sessions, in one transaction.
     ///
     /// # Errors
-    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
+    /// [`IndexError::PasswordTimeExhausted`] (nothing written), [`IndexError::Busy`],
+    /// [`IndexError::Sqlite`].
     pub fn set_user_password(
         &mut self,
         name: &Username,
@@ -243,9 +256,18 @@ impl Index {
             let n = w
                 .write(
                     sql::SET_PASSWORD,
-                    rusqlite::params![name.as_str(), hash.expose(), now.as_i64()],
+                    rusqlite::params![
+                        name.as_str(),
+                        hash.expose(),
+                        now.as_i64(),
+                        UnixMs::MAX.as_i64()
+                    ],
                 )
                 .map_err(IndexError::sqlite(OP))?;
+            if n == 0 && count(w.read_conn(), sql::USER_NAME_EXISTS, Some(name.as_str()))? > 0 {
+                // The user exists, so the guard refused: roll back (the sessions stay too).
+                return Err(IndexError::PasswordTimeExhausted);
+            }
             out = outcome(n);
             Ok((n > 0).then_some(()))
         })?;
