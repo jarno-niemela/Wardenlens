@@ -2229,6 +2229,7 @@ dependencies = [
  "wardenlens-fsutil",
  "wardenlens-index",
  "wardenlens-ingest",
+ "wardenlens-live",
  "wardenlens-onvif",
  "wardenlens-recorder",
  "wardenlens-secrets",
