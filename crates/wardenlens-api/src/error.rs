@@ -17,6 +17,9 @@ pub(crate) struct ErrorBody {
 pub(crate) fn code_for(status: StatusCode) -> &'static str {
     match status {
         StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+        StatusCode::TOO_MANY_REQUESTS => "too_many_attempts",
         StatusCode::NOT_FOUND => "not_found",
         StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
         StatusCode::REQUEST_TIMEOUT => "request_timeout",
@@ -37,4 +40,10 @@ pub(crate) fn error_response(status: StatusCode) -> Response {
         }),
     )
         .into_response()
+}
+
+/// A JSON error response with an explicit code, for the statuses that have several (ADR 0009
+/// section 6.3: `403` is `forbidden`, `origin_not_allowed`, `csrf_failed` or `insecure_transport`).
+pub(crate) fn coded_response(status: StatusCode, code: &'static str) -> Response {
+    (status, Json(ErrorBody { error: code })).into_response()
 }

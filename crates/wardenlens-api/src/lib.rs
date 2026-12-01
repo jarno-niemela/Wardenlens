@@ -47,9 +47,12 @@ mod auth;
 mod cameras;
 mod connection;
 mod error;
+mod password;
 mod recordings;
 mod rfc3339;
 mod routes;
+mod session_codec;
+mod sessions;
 mod storage;
 pub mod token;
 mod trace;
@@ -71,12 +74,14 @@ use tower::limit::ConcurrencyLimitLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::timeout::TimeoutLayer;
-use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+use wardenlens_core::auth_store::SessionStore;
 use wardenlens_core::camera::{CameraDirectory, CameraStatus};
 use wardenlens_core::storage::{SegmentFiles, SegmentLister, StorageStatus};
+use wardenlens_core::time::Clock;
 use wardenlens_core::token_store::TokenStore;
 
 use crate::auth::{AuthState, require_token};
@@ -86,6 +91,8 @@ pub use crate::connection::{
 };
 use crate::error::error_response;
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
+pub use crate::session_codec::CsrfKey;
+pub use crate::sessions::{SessionConfig, SessionSetupError, SessionUsers};
 
 /// Largest accepted request body: 64 KiB (Phase 1 has no upload routes).
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -96,6 +103,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Name of the bearer security scheme in the `OpenAPI` document.
 const BEARER_SCHEME: &str = "bearer";
+/// Name of the session-cookie security scheme (the cookie name depends on the deployment, ADR 0009
+/// section 3.3; the document names the plain one).
+const SESSION_SCHEME: &str = "session_cookie";
 
 struct SecurityAddon;
 
@@ -105,6 +115,10 @@ impl Modify for SecurityAddon {
         components.add_security_scheme(
             BEARER_SCHEME,
             SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+        );
+        components.add_security_scheme(
+            SESSION_SCHEME,
+            SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new("wl_session"))),
         );
     }
 }
@@ -207,6 +221,39 @@ where
     F: SegmentFiles + Send + Sync + 'static,
     F::Handle: 'static,
 {
+    let extra = Extra {
+        limits,
+        sessions: None,
+    };
+    build_with(store, directory, status, storage, recordings, files, extra)
+}
+
+/// The limits plus the optional session routes (ADR 0009), which authenticate themselves and so
+/// sit beside the public routes, not behind the token layer.
+struct Extra {
+    limits: Limits,
+    sessions: Option<OpenApiRouter>,
+}
+
+fn build_with<S, D, C, T, R, F>(
+    store: Arc<S>,
+    directory: D,
+    status: C,
+    storage: T,
+    recordings: R,
+    files: F,
+    extra: Extra,
+) -> Router
+where
+    S: TokenStore + Send + Sync + 'static,
+    D: CameraDirectory + Send + Sync + 'static,
+    C: CameraStatus + Send + Sync + 'static,
+    T: StorageStatus + Send + Sync + 'static,
+    R: SegmentLister + Send + Sync + 'static,
+    F: SegmentFiles + Send + Sync + 'static,
+    F::Handle: 'static,
+{
+    let Extra { limits, sessions } = extra;
     let ports = Arc::new(CameraPorts { directory, status });
     let auth = Arc::new(AuthState::new(store));
     // Everything except health, unknown paths included, requires a token, so a
@@ -239,6 +286,10 @@ where
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(auth, require_token::<S>));
     let public = OpenApiRouter::with_openapi(ApiDoc::openapi()).routes(routes!(routes::health));
+    let public = match sessions {
+        Some(session_routes) => public.merge(session_routes),
+        None => public,
+    };
     let (router, doc) = public.merge(protected).split_for_parts();
     // Known limitation: the openapi handler needs the final document, which only exists
     // after the split, hence the extension layer.
@@ -270,6 +321,61 @@ where
     F::Handle: 'static,
 {
     build(store, directory, status, storage, recordings, files, LIMITS)
+}
+
+/// The ports and configuration of the session routes (ADR 0009).
+pub struct SessionPorts<U, SS> {
+    /// User lookup and the user's own preferences.
+    pub users: U,
+    /// Session storage.
+    pub sessions: SS,
+    /// The origin set, cookie and CSRF settings.
+    pub config: SessionConfig,
+    /// The wall clock, for expiry and the throttle.
+    pub clock: Arc<dyn Clock + Send + Sync>,
+}
+
+/// Like [`router`], plus the login, logout, session and preferences routes of ADR 0009. Those
+/// routes authenticate with the session cookie themselves; the other routes still need a bearer
+/// token until the authentication layer of #293.
+///
+/// # Errors
+/// [`SessionSetupError`] when the random source or the Argon2 hasher fails at start-up.
+pub fn router_with_sessions<S, D, C, T, R, F, U, SS>(
+    store: Arc<S>,
+    directory: D,
+    status: C,
+    storage: T,
+    recordings: R,
+    files: F,
+    sessions: SessionPorts<U, SS>,
+) -> Result<Router, SessionSetupError>
+where
+    S: TokenStore + Send + Sync + 'static,
+    D: CameraDirectory + Send + Sync + 'static,
+    C: CameraStatus + Send + Sync + 'static,
+    T: StorageStatus + Send + Sync + 'static,
+    R: SegmentLister + Send + Sync + 'static,
+    F: SegmentFiles + Send + Sync + 'static,
+    F::Handle: 'static,
+    U: SessionUsers + Send + Sync + 'static,
+    SS: SessionStore + Send + Sync + 'static,
+{
+    let codec = password::PasswordCodec::new().map_err(|_| SessionSetupError)?;
+    let service = sessions::SessionService::new(
+        sessions.users,
+        sessions.sessions,
+        sessions.config,
+        sessions.clock,
+        Arc::new(codec),
+    )?;
+    let extra = Extra {
+        limits: LIMITS,
+        sessions: Some(sessions::routes(service)),
+    };
+    Ok(build_with(
+        store, directory, status, storage, recordings, files, extra,
+    ))
 }
 
 #[cfg(test)]

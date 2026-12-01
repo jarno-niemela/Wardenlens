@@ -41,6 +41,64 @@
         ],
         "type": "string"
       },
+      "Bootstrap": {
+        "description": "The body of `POST` and `GET /api/v1/session` (ADR 0009 section 6.4).",
+        "properties": {
+          "absolute_expires_at_ms": {
+            "description": "When the session ends whatever happens, Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "csrf_token": {
+            "description": "43 characters; send it as `X-Wardenlens-Csrf` on every request.",
+            "type": "string"
+          },
+          "environment": {
+            "description": "`production` or `staging`.",
+            "type": "string"
+          },
+          "idle_expires_at_ms": {
+            "description": "When the session goes idle-expired if unused, Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "ui_bundle": {
+            "description": "The 16-hex UI bundle id, or `null`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
+            "$ref": "#/components/schemas/BootstrapUser"
+          }
+        },
+        "required": [
+          "user",
+          "csrf_token",
+          "environment",
+          "idle_expires_at_ms",
+          "absolute_expires_at_ms"
+        ],
+        "type": "object"
+      },
+      "BootstrapUser": {
+        "description": "The user part of the bootstrap body.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "description": "`admin` or `viewer`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "role"
+        ],
+        "type": "object"
+      },
       "CameraDto": {
         "description": "One camera. Carries no credential of any kind. `Debug` hides the host, name and paths.",
         "properties": {
@@ -212,6 +270,25 @@
         ],
         "type": "object"
       },
+      "LoginRequest": {
+        "additionalProperties": false,
+        "description": "The login request body. `deny_unknown_fields`: no other key is ever interpreted, and a missing\none is a `400`. It has no `Debug`; the password is wrapped the moment it is parsed.",
+        "properties": {
+          "password": {
+            "description": "The password, 1 to 256 bytes are checked; never logged.",
+            "type": "string"
+          },
+          "username": {
+            "description": "The login name; lowercased by the server.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "type": "object"
+      },
       "ModelDto": {
         "description": "Catalogue model of a camera.",
         "properties": {
@@ -225,6 +302,49 @@
         "required": [
           "vendor",
           "model"
+        ],
+        "type": "object"
+      },
+      "Preferences": {
+        "description": "A user's UI preferences. Every field is optional on `PUT` (a missing one is its default) and\nout-of-range values are refused with `422`.",
+        "properties": {
+          "grid_max": {
+            "description": "Most tiles in the live grid, 1 to 16.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recap_speed": {
+            "description": "Recap playback speed, 1 to 8.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recent_motion_minutes": {
+            "description": "How far \"recent motion\" looks back, minutes, 1 to 120.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tile_min_height": {
+            "description": "Smallest tile height, CSS pixels, 90 to 720.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tile_min_width": {
+            "description": "Smallest tile width, CSS pixels, 160 to 1280.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "grid_max",
+          "tile_min_width",
+          "tile_min_height",
+          "recent_motion_minutes",
+          "recap_speed"
         ],
         "type": "object"
       },
@@ -479,6 +599,11 @@
       "bearer": {
         "scheme": "bearer",
         "type": "http"
+      },
+      "session_cookie": {
+        "in": "cookie",
+        "name": "wl_session",
+        "type": "apiKey"
       }
     }
   },
@@ -638,6 +763,150 @@
           {}
         ],
         "summary": "Liveness probe. Unauthenticated; carries no version, build or camera data."
+      }
+    },
+    "/api/v1/me/preferences": {
+      "get": {
+        "operationId": "get_preferences",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preferences"
+                }
+              }
+            },
+            "description": "The preferences"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "The caller's preferences; the defaults for a user who never saved any."
+      },
+      "put": {
+        "operationId": "put_preferences",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Preferences"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preferences"
+                }
+              }
+            },
+            "description": "Saved; the stored preferences"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not JSON of the right shape (unknown or duplicate key, wrong type)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`csrf_failed` or `origin_not_allowed`"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Body over 2 KiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A value is out of range (`invalid_preferences`)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Replaces the caller's preferences."
       }
     },
     "/api/v1/openapi.json": {
@@ -887,6 +1156,202 @@
           }
         },
         "summary": "Streams a recorded segment (`video/mp4`), whole or as one byte range."
+      }
+    },
+    "/api/v1/session": {
+      "delete": {
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": "Logged out; the cookie is cleared"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`csrf_failed` or `origin_not_allowed`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "Ends the caller's session."
+      },
+      "get": {
+        "operationId": "get_session",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bootstrap"
+                }
+              }
+            },
+            "description": "The session bootstrap"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No valid session; an ended session also clears the cookie"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ],
+        "summary": "The session of the caller: user, role, environment and the CSRF token."
+      },
+      "post": {
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bootstrap"
+                }
+              }
+            },
+            "description": "Logged in; `Set-Cookie` carries the session"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Malformed body, unknown or missing key, or a missing or non-numeric `Content-Length`"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Wrong credentials (the same body for every cause)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`origin_not_allowed` or `insecure_transport`"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body was not complete within 2 s of the head"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Body over 4 KiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not `application/json`"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Throttled; `Retry-After`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unavailable; `Retry-After: 5`"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "summary": "Logs in with a username and password and starts a session."
       }
     },
     "/api/v1/storage": {

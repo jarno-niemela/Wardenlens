@@ -44,6 +44,19 @@ impl AllowedOrigin {
     }
 }
 
+impl AllowedOrigin {
+    /// Parses and normalises a request's `Origin` header value the same way a configured entry is,
+    /// so the two compare as `(scheme, host, effective port)` (ADR 0009 section 4.2). A value that
+    /// does not parse (`null`, a path, a wildcard, a non-loopback `http` origin) is an error: it
+    /// can never be in the allowed set.
+    ///
+    /// # Errors
+    /// [`OriginProblem`] naming the rule that failed.
+    pub fn parse_header(text: &str) -> Result<Self, OriginProblem> {
+        parse(text)
+    }
+}
+
 /// Parses and normalises one entry.
 pub(super) fn parse(text: &str) -> Result<AllowedOrigin, OriginProblem> {
     if text.len() > MAX_ORIGIN_BYTES {

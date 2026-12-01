@@ -459,7 +459,7 @@ async fn slow_handler_gets_json_408() {
 }
 
 #[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Capture {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -483,7 +483,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 /// Installs (once) a process-wide capturing subscriber and returns its buffer. A
 /// thread-local one loses to callsite interest cached as "disabled" by tests running in
 /// parallel. Tests share the buffer, so each filters on a unique marker.
-fn capture() -> &'static Capture {
+pub(crate) fn capture() -> &'static Capture {
     static CAPTURE: OnceLock<Capture> = OnceLock::new();
     CAPTURE.get_or_init(|| {
         let capture = Capture::default();
@@ -497,7 +497,7 @@ fn capture() -> &'static Capture {
     })
 }
 
-fn captured() -> String {
+pub(crate) fn captured() -> String {
     String::from_utf8(capture().0.lock().unwrap().clone()).unwrap()
 }
 

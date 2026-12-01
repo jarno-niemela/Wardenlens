@@ -1,0 +1,266 @@
+//! Tests of the password codec. A cheap "current" cost keeps them fast; the real ADR cost is
+//! pinned by `the_current_cost_is_the_adr_cost` and measured by the ignored `measure_*` test.
+
+use secrecy::SecretString;
+
+use super::*;
+
+const CHEAP: Cost = Cost {
+    memory_kib: 64,
+    iterations: 1,
+    lanes: 1,
+};
+
+fn codec() -> PasswordCodec {
+    PasswordCodec::with_cost(CHEAP).unwrap()
+}
+
+fn secret(s: &str) -> SecretString {
+    SecretString::from(s.to_owned())
+}
+
+fn stored(c: &PasswordCodec, pw: &str) -> PasswordHash {
+    c.hash(&secret(pw)).unwrap()
+}
+
+#[test]
+fn the_current_cost_is_the_adr_cost() {
+    assert_eq!(
+        Cost::CURRENT,
+        Cost {
+            memory_kib: 65_536,
+            iterations: 3,
+            lanes: 1
+        }
+    );
+    assert_eq!(Cost::CURRENT.units(), 1);
+}
+
+#[test]
+fn a_hash_is_a_phc_string_with_the_cost_and_a_fresh_salt() {
+    let c = codec();
+    let a = stored(&c, "correct horse battery");
+    let b = stored(&c, "correct horse battery");
+    assert!(a.expose().starts_with("$argon2id$v=19$m=64,t=1,p=1$"));
+    assert_ne!(a.expose(), b.expose(), "the salt is random");
+    assert_eq!(stored_cost(a.expose()), Ok(CHEAP));
+}
+
+#[test]
+fn the_real_cost_hash_has_the_adr_phc_prefix() {
+    let c = PasswordCodec::new().unwrap();
+    let h = stored(&c, "synthetic-password-1");
+    assert!(
+        h.expose().starts_with("$argon2id$v=19$m=65536,t=3,p=1$"),
+        "{}",
+        h.expose()
+    );
+    assert!(h.expose().len() <= 256);
+}
+
+#[test]
+fn a_right_password_matches_and_a_wrong_one_does_not() {
+    let c = codec();
+    let h = stored(&c, "correct horse battery");
+    assert!(matches!(
+        c.verify(Some(&h), &secret("correct horse battery")),
+        Verdict::Match { rehash: None }
+    ));
+    assert!(matches!(
+        c.verify(Some(&h), &secret("correct horse batterz")),
+        Verdict::NoMatch
+    ));
+}
+
+/// Every failure case costs exactly one verification (ADR 0009 section 2.5), counted by the seam.
+type Case<'a> = (&'a str, Option<&'a PasswordHash>, String);
+
+#[test]
+fn every_failure_case_runs_exactly_one_verification() {
+    let c = codec();
+    let h = stored(&c, "correct horse battery");
+    let huge_m = PasswordHash::new(
+        "$argon2id$v=19$m=999999,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g",
+    )
+    .unwrap();
+    let md5 = PasswordHash::new(
+        "$argon2i$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g",
+    )
+    .unwrap();
+    let garbage = PasswordHash::new("$not-a-hash$").unwrap();
+    let long = "x".repeat(MAX_PASSWORD_BYTES + 1);
+    let cases: [Case<'_>; 7] = [
+        ("wrong password", Some(&h), "nope nope nope".to_owned()),
+        ("unknown user", None, "correct horse battery".to_owned()),
+        ("out-of-bounds stored", Some(&huge_m), "x".to_owned()),
+        ("wrong algorithm", Some(&md5), "x".to_owned()),
+        ("unparsable stored", Some(&garbage), "x".to_owned()),
+        ("over-long password", Some(&h), long),
+        (
+            "right password",
+            Some(&h),
+            "correct horse battery".to_owned(),
+        ),
+    ];
+    for (label, stored, pw) in cases {
+        let before = c.verifications();
+        let v = c.verify(stored, &secret(&pw));
+        assert_eq!(c.verifications(), before + 1, "{label}");
+        assert_eq!(
+            matches!(v, Verdict::NoMatch),
+            label != "right password",
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn an_over_long_password_never_matches_even_its_own_hash() {
+    let c = codec();
+    let pw = "y".repeat(MAX_PASSWORD_BYTES + 1);
+    let h = hash_at(CHEAP, pw.as_bytes()).unwrap();
+    let h = PasswordHash::new(&h).unwrap();
+    assert!(matches!(c.verify(Some(&h), &secret(&pw)), Verdict::NoMatch));
+}
+
+#[test]
+fn a_password_of_exactly_the_cap_is_still_verified() {
+    let c = codec();
+    let pw = "y".repeat(MAX_PASSWORD_BYTES);
+    let h = stored(&c, &pw);
+    assert!(matches!(
+        c.verify(Some(&h), &secret(&pw)),
+        Verdict::Match { rehash: None }
+    ));
+}
+
+/// The bounds table: expected values written literally (TEST-8).
+#[test]
+fn stored_bounds_table() {
+    let ok = |m: u32, t: u32, p: u32| {
+        format!("$argon2id$v=19$m={m},t={t},p={p}$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g")
+    };
+    let cost = |m, t, p| {
+        Ok(Cost {
+            memory_kib: m,
+            iterations: t,
+            lanes: p,
+        })
+    };
+    for (text, want) in [
+        (ok(65_536, 3, 1), cost(65_536, 3, 1)),
+        (ok(131_072, 10, 4), cost(131_072, 10, 4)),
+        (ok(131_073, 3, 1), Err(PasswordError::OutOfBounds)),
+        (ok(65_536, 11, 1), Err(PasswordError::OutOfBounds)),
+        (ok(65_536, 3, 5), Err(PasswordError::OutOfBounds)),
+        (
+            "$argon2i$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g".to_owned(),
+            Err(PasswordError::WrongAlgorithm),
+        ),
+        (
+            "$argon2d$v=19$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g".to_owned(),
+            Err(PasswordError::WrongAlgorithm),
+        ),
+        (
+            "$argon2id$v=16$m=64,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g".to_owned(),
+            Err(PasswordError::WrongVersion),
+        ),
+        (
+            "$argon2id$v=19$m=x$a$b".to_owned(),
+            Err(PasswordError::Unparsable),
+        ),
+        ("plain".to_owned(), Err(PasswordError::Unparsable)),
+    ] {
+        assert_eq!(stored_cost(&text), want, "{text}");
+    }
+}
+
+#[test]
+fn units_follow_the_stored_memory() {
+    let c = codec();
+    let h = |m: u32| {
+        PasswordHash::new(&format!(
+            "$argon2id$v=19$m={m},t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g"
+        ))
+        .unwrap()
+    };
+    assert_eq!(c.units_for(Some(&h(65_536))), 1);
+    assert_eq!(c.units_for(Some(&h(65_537))), 2);
+    assert_eq!(c.units_for(Some(&h(131_072))), 2);
+    // Unusable and unknown: the dummy, one unit.
+    assert_eq!(c.units_for(Some(&h(999_999))), 1);
+    assert_eq!(c.units_for(None), 1);
+}
+
+#[test]
+fn a_hash_with_older_parameters_matches_and_comes_with_a_rehash() {
+    let c = codec();
+    let old = Cost {
+        memory_kib: 32,
+        iterations: 2,
+        lanes: 1,
+    };
+    let h = PasswordHash::new(&hash_at(old, b"correct horse battery").unwrap()).unwrap();
+    let Verdict::Match { rehash: Some(new) } = c.verify(Some(&h), &secret("correct horse battery"))
+    else {
+        panic!("expected a match with a rehash");
+    };
+    assert_eq!(stored_cost(new.expose()), Ok(CHEAP));
+    // The new hash verifies the same password and carries no rehash.
+    assert!(matches!(
+        c.verify(Some(&new), &secret("correct horse battery")),
+        Verdict::Match { rehash: None }
+    ));
+    // A wrong password against the older hash gets no rehash.
+    assert!(matches!(
+        c.verify(Some(&h), &secret("other other other")),
+        Verdict::NoMatch
+    ));
+}
+
+#[test]
+fn neither_the_codec_nor_a_password_shows_in_debug() {
+    let c = codec();
+    let s = secret("synthetic-sentinel-pw");
+    assert!(!format!("{s:?}").contains("sentinel"));
+    assert!(!format!("{c:?}").contains(&c.dummy));
+}
+
+/// Median of 10 hashes and verifications at the ADR cost, for the PR record
+/// (`cargo test -p wardenlens-api measure -- --ignored --nocapture`).
+#[test]
+#[ignore = "measurement, not a check"]
+fn measure_argon2id_median() {
+    let c = PasswordCodec::new().unwrap();
+    let pw = secret("synthetic-password-1");
+    let h = stored(&c, "synthetic-password-1");
+    let mut times: Vec<u128> = (0..10)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            let _ = c.verify(Some(&h), &pw);
+            t.elapsed().as_millis()
+        })
+        .collect();
+    times.sort_unstable();
+    // The largest stored legacy parameters the bounds allow: the L of ADR 0009 section 5.1.
+    let legacy_cost = Cost {
+        memory_kib: MAX_STORED_MEMORY_KIB,
+        iterations: MAX_STORED_ITERATIONS,
+        lanes: MAX_STORED_LANES,
+    };
+    let legacy =
+        PasswordHash::new(&hash_at(legacy_cost, b"synthetic-password-1").unwrap()).unwrap();
+    let mut legacy_times: Vec<u128> = (0..5)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            let _ = c.verify(Some(&legacy), &pw);
+            t.elapsed().as_millis()
+        })
+        .collect();
+    legacy_times.sort_unstable();
+    #[expect(clippy::print_stderr, reason = "the measurement is the output")]
+    {
+        eprintln!("verify ms (sorted): {times:?}");
+        eprintln!("legacy (m=131072,t=10,p=4) verify incl. rehash ms (sorted): {legacy_times:?}");
+    }
+}

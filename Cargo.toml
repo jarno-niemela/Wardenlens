@@ -61,6 +61,11 @@ undocumented_unsafe_blocks = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 
+# Argon2 at the ADR 0009 cost (64 MiB, t = 3) takes about 2.4 s per hash unoptimised; optimise just
+# that crate in dev and test builds so the login tests that use the real cost stay fast.
+[profile.dev.package.argon2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

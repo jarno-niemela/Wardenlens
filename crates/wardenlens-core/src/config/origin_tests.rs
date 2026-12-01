@@ -199,3 +199,39 @@ fn a_later_bad_origin_is_reported_with_its_position() {
         })
     );
 }
+
+// --- the request `Origin` header ---------------------------------------------------------------
+
+/// A request `Origin` normalises like a configured entry, so spelling does not matter, and a
+/// value that cannot be an origin is an error (the API answers `403 origin_not_allowed`).
+#[test]
+fn a_request_origin_compares_after_normalisation_and_junk_is_refused() {
+    let want = AllowedOrigin::parse_header("https://nvr.example").unwrap();
+    for same in [
+        "https://NVR.example",
+        "https://nvr.example:443",
+        "HTTPS://nvr.example",
+    ] {
+        assert_eq!(AllowedOrigin::parse_header(same).unwrap(), want, "{same}");
+    }
+    for other in [
+        "https://nvr.example:444",
+        "https://evil.example",
+        "http://127.0.0.1",
+    ] {
+        assert_ne!(AllowedOrigin::parse_header(other).unwrap(), want, "{other}");
+    }
+    for junk in [
+        "null",
+        "",
+        "https://nvr.example/",
+        "https://nvr.example/x",
+        "https://nvr.example@evil.example",
+        "https://*.example",
+        "http://evil.example",
+        "ftp://nvr.example",
+        "https://nvr.example:0",
+    ] {
+        assert!(AllowedOrigin::parse_header(junk).is_err(), "{junk:?}");
+    }
+}
