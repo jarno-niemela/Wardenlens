@@ -342,7 +342,9 @@ fn a_range_starting_inside_a_boundary_overlap_takes_each_fragment_once() {
     let a = segment(0, &[90_000, 90_000]);
     let b = segment(180_000, &[90_000, 90_000]);
     let segs = [table(&a, T0), table(&b, T0 + 1_995)];
-    let p = plan_clip(&segs, range(T0 + 1_997, T0 + 3_000), &limits()).unwrap();
+    // Controller ruling #306 r4: an overlap inside the tolerance places B at A's end (T0+2000),
+    // so B's second fragment starts at T0+3000; `to` is T0+3001 to keep it in the range.
+    let p = plan_clip(&segs, range(T0 + 1_997, T0 + 3_001), &limits()).unwrap();
     let picked: Vec<(usize, u64)> = p
         .copies()
         .iter()
