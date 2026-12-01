@@ -610,3 +610,55 @@ fn accept_encoding_table() {
         assert_eq!(accepts_gzip(value), *want, "{value:?}");
     }
 }
+
+#[test]
+fn manifest_invalid_never_echoes_input_text() {
+    let hostile = "SECRETFIELD".repeat(1000);
+    let m = format!(
+        r#"{{"schema":1,"index":"index.html","openapi_sha256":"{OPENAPI}","files":[],"{hostile}":1}}"#
+    );
+    let msg = UiAssets::new(m.as_bytes(), vec![]).unwrap_err().to_string();
+    assert!(!msg.contains("SECRETFIELD"), "{msg}");
+    assert!(msg.len() < 200, "{}", msg.len());
+    let msg = UiAssets::new(b"{\"schema\": nope}", vec![])
+        .unwrap_err()
+        .to_string();
+    assert!(!msg.contains("nope"), "{msg}");
+}
+
+#[test]
+fn gzip_is_only_allowed_for_compressible_types() {
+    let data: &'static [u8] = b"x";
+    let gz: &'static [u8] = b"gz";
+    for (ext, allowed) in [
+        ("js", true),
+        ("wasm", true),
+        ("css", true),
+        ("svg", true),
+        ("png", false),
+        ("ico", false),
+        ("woff2", false),
+    ] {
+        let name = hashed_name("a", ext, data);
+        let mut e = entry(&name, data);
+        e["gzip"] = json!({"size": gz.len(), "sha256": hex(gz)});
+        let m = manifest(&[index_entry(), e]);
+        let files = vec![
+            index_file(),
+            UiFile {
+                name: name.clone(),
+                raw: Bytes::from_static(data),
+                gzip: Some(Bytes::from_static(gz)),
+            },
+        ];
+        let got = UiAssets::new(&m, files);
+        if allowed {
+            assert!(got.is_ok(), "{ext}: {got:?}");
+        } else {
+            assert!(
+                matches!(got, Err(UiAssetsError::GzipNotAllowed { .. })),
+                "{ext}: {got:?}"
+            );
+        }
+    }
+}

@@ -96,7 +96,7 @@ pub use crate::connection::{
     AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
 };
 use crate::error::error_response;
-use crate::headers::security_headers;
+use crate::headers::{is_api_path, security_headers};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::ui::{
     MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
@@ -295,7 +295,7 @@ where
         let api = api.clone();
         let ui = ui.clone();
         async move {
-            if req.uri().path().starts_with("/api/") {
+            if is_api_path(req.uri().path()) {
                 let Ok(resp) = api.oneshot(req).await;
                 resp
             } else {

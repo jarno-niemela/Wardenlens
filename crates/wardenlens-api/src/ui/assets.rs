@@ -75,6 +75,12 @@ pub enum UiAssetsError {
         /// The manifest name.
         name: String,
     },
+    /// A `gzip` object on a type that is not compressible (only html, js, wasm, css, svg).
+    #[error("file {name:?} has a gzip variant but its type is not compressible")]
+    GzipNotAllowed {
+        /// The manifest name.
+        name: String,
+    },
     /// A digest field is not 64 lowercase hex digits.
     #[error("file {name:?}: digest is not 64 lowercase hex digits")]
     BadDigest {
@@ -185,8 +191,15 @@ impl UiAssets {
                 len: manifest.len(),
             });
         }
-        let manifest: Manifest = serde_json::from_slice(manifest)
-            .map_err(|e| UiAssetsError::ManifestInvalid(e.to_string()))?;
+        let manifest: Manifest = serde_json::from_slice(manifest).map_err(|e| {
+            // Only the category and position: serde's text can quote the input.
+            UiAssetsError::ManifestInvalid(format!(
+                "{:?} error at line {} column {}",
+                e.classify(),
+                e.line(),
+                e.column()
+            ))
+        })?;
         if manifest.schema != 1 {
             return Err(UiAssetsError::UnsupportedSchema(manifest.schema));
         }
@@ -288,6 +301,13 @@ fn check_entry(entry: &Entry) -> Result<(), UiAssetsError> {
     };
     if !is_digest(&entry.sha256) || entry.gzip.as_ref().is_some_and(|g| !is_digest(&g.sha256)) {
         return Err(bad_digest());
+    }
+    let compressible = ["html", "js", "wasm", "css", "svg"];
+    let ext = entry.name.rsplit_once('.').map_or("", |(_, e)| e);
+    if entry.gzip.is_some() && !compressible.contains(&ext) {
+        return Err(UiAssetsError::GzipNotAllowed {
+            name: shown(&entry.name),
+        });
     }
     if entry.name == INDEX_NAME {
         return Ok(());

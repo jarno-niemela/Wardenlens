@@ -29,7 +29,7 @@ pub(crate) const ALWAYS: [(&str, &str); 5] = [
 
 /// Applies the header set to the response of `next`.
 pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
-    let api = req.uri().path().starts_with("/api/");
+    let api = is_api_path(req.uri().path());
     let send_hsts = !is_local_host(request_host(&req).as_deref());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -53,13 +53,23 @@ pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
     resp
 }
 
-/// The request's host: the `Host` header, else the URI authority (HTTP/2).
+/// Whether `path` belongs to the authenticated API: the exact, case-sensitive prefix `/api/`.
+/// The one predicate for the dispatcher and the `/api/` cache header.
+pub(crate) fn is_api_path(path: &str) -> bool {
+    path.starts_with("/api/")
+}
+
+/// The request's host. An absolute-form request target (an authority in the URI, which is
+/// what HTTP/2 `:authority` becomes) wins and `Host` is ignored (RFC 9112 section 3.2.2);
+/// otherwise the `Host` header.
 fn request_host(req: &Request) -> Option<String> {
+    if let Some(authority) = req.uri().authority() {
+        return Some(authority.as_str().to_owned());
+    }
     req.headers()
         .get(HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_owned()))
 }
 
 /// Whether `host` (with an optional port) is a local one: after ASCII lowercasing and
