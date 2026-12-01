@@ -169,7 +169,7 @@ fn migration_5_adds_the_events_tables_to_a_version_4_index() {
         idx.conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
     assert_eq!(n_rows(&idx), 0);
     assert_eq!(idx.bytes_by_tier().unwrap().hot.segments, 1);
