@@ -165,6 +165,7 @@ fn store() -> (Arc<Store>, String) {
         TokenRecord {
             digest: token.secret().digest(),
             revoked: false,
+            role: wardenlens_core::user::Role::Viewer,
         },
     );
     (Arc::new(store), format!("Bearer {}", token.expose()))

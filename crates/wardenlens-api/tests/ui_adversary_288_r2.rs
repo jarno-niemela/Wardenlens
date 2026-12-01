@@ -146,6 +146,7 @@ fn app(hang: bool) -> (Router, String) {
         TokenRecord {
             digest: token.secret().digest(),
             revoked: false,
+            role: wardenlens_core::user::Role::Viewer,
         },
     );
     let app = router_with_ui(
