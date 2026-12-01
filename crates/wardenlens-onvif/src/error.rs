@@ -80,6 +80,9 @@ pub enum OnvifError {
     /// The reply has more than [`crate::MAX_ELEMENTS`] elements.
     #[error("the reply has more elements than the limit")]
     TooManyElements,
+    /// The reply declares more than 256 distinct XML namespaces (or 4096 declarations in all).
+    #[error("the reply declares more namespaces than the limit")]
+    TooManyNamespaces,
     /// The reply is a SOAP fault (any code). The fault text is never kept.
     #[error("the camera answered with a SOAP fault")]
     SoapFault,

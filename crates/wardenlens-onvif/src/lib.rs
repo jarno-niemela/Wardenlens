@@ -9,6 +9,9 @@
 //! value that leaves the crate went through a validator (core's [`wardenlens_core::camera::RtspPath`]
 //! for the stream path, [`ProfileToken`] for tokens, bounded text for the rest).
 //!
+//! [`PullPointSource`] is the ONVIF event subscription loop as core's `SignalSource`: create, pull
+//! with a 5 s timeout, renew, recreate with backoff, one `Connected`/`Lost` pair per outage.
+//!
 //! # Layers
 //!
 //! - [`parse_device_information`], [`parse_profiles`], [`parse_stream_uri`] and
@@ -56,6 +59,10 @@ mod error;
 mod model;
 mod parse;
 pub mod pullpoint;
+mod pullpoint_exchange;
+mod pullpoint_lifetime;
+mod pullpoint_source;
+mod pullpoint_topics;
 mod soap;
 pub mod stream_uri;
 mod transport;
@@ -71,6 +78,10 @@ pub use model::{
     StreamChoice, VideoEncoding, pick_streams,
 };
 pub use parse::{parse_device_information, parse_profiles, parse_stream_uri};
+pub use pullpoint_source::{
+    AUTH_REFUSALS_LIMIT, EARLY_EMPTY_LIMIT, EARLY_EMPTY_MS, EMPTY_PAUSE, MIN_PULL, MIN_RENEW_AFTER,
+    PullPointCounters, PullPointSource, RENEW_AFTER,
+};
 pub use stream_uri::{MAX_STREAM_URI_LEN, StreamEndpoint, reduce_stream_uri};
 pub use transport::ClientConfig;
 
