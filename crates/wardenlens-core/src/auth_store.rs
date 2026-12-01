@@ -159,6 +159,22 @@ pub trait UserAdmin {
         now: UnixMs,
     ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
 
+    /// Replaces the hash with a re-computation of the same password (a rehash after a parameter
+    /// change, ADR 0009 sections 2.4 and 5.2), only while the stored hash is still `old`.
+    /// Leaves `password_changed_at` and every session untouched, so a login's own guarded
+    /// session insert (and every other device's session) still stands. `Changed` means the row
+    /// was rewritten; `NotFound` means nothing matched (no such user, or the stored hash is no
+    /// longer `old`, for instance because a second device rehashed first or `passwd` ran).
+    ///
+    /// # Errors
+    /// [`AuthStoreError`] when the store fails.
+    fn rehash_password(
+        &self,
+        name: &Username,
+        old: &PasswordHash,
+        new: &PasswordHash,
+    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send;
+
     /// Changes the role.
     ///
     /// # Errors

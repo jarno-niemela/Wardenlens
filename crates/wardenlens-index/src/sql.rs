@@ -201,6 +201,12 @@ pub(crate) const SET_PASSWORD: &str = "UPDATE users SET password_hash = ?2, \
     password_changed_at_ms = MAX(?3, password_changed_at_ms + 1) \
     WHERE name = ?1 AND password_changed_at_ms < ?4";
 
+/// ?1 name, ?2 new hash, ?3 the hash that was verified. A rehash (ADR 0009 section 5.2): it leaves
+/// `password_changed_at_ms` alone and a stale ?3 matches nothing, so a concurrent `passwd` is never
+/// overwritten.
+pub(crate) const REHASH_PASSWORD: &str =
+    "UPDATE users SET password_hash = ?2 WHERE name = ?1 AND password_hash = ?3";
+
 /// ?1 name, ?2 role code.
 pub(crate) const SET_ROLE: &str = "UPDATE users SET role = ?2 WHERE name = ?1";
 

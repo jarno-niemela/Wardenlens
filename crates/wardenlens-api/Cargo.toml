@@ -23,6 +23,10 @@ sha2 = { version = "0.11.1", default-features = false }
 subtle = "2.6.1"
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
+# ADR 0009 section 2.4: Argon2id (RustCrypto) with the PHC string and zeroised memory; section 3.2: the CSRF HMAC.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
+secrecy = { workspace = true }
 # #62 (ADR 0004 section 9): the streamed download. `rt` for spawn and spawn_blocking, `sync` for the
 # pump channel and the download semaphore, `time` for the idle timeout; no `fs` or `io-util`.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time"] }
