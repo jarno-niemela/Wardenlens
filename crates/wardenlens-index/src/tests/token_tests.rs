@@ -11,6 +11,7 @@ use wardenlens_core::token_store::{
     InsertError, MAX_TOKENS, NewToken, RevokeOutcome, TOKEN_ID_LEN, TokenAdmin, TokenId, TokenName,
     TokenRecord, TokenStore, TokenStoreError,
 };
+use wardenlens_core::user::Role;
 
 use super::*;
 use crate::error::IndexError;
@@ -32,6 +33,7 @@ fn new_token(id_text: &str, digest_byte: u8, name: &str, created: i64) -> NewTok
         digest: [digest_byte; 32],
         name: TokenName::new(name).unwrap(),
         created_at: at(created),
+        role: Role::Viewer,
     }
 }
 
@@ -78,7 +80,8 @@ fn insert_then_find_and_list_round_trip_without_the_digest() {
         idx.find_token(&id("abcdefgh")).unwrap(),
         Some(TokenRecord {
             digest: [7; 32],
-            revoked: false
+            revoked: false,
+            role: Role::Viewer
         })
     );
     assert_eq!(idx.find_token(&id("aaaaaaaa")).unwrap(), None);
@@ -342,6 +345,7 @@ fn the_schema_enforces_the_adr_bounds() {
         ("created_at_ms", "INTEGER", 1),
         ("last_used_at_ms", "INTEGER", 0),
         ("revoked", "INTEGER", 1),
+        ("role", "INTEGER", 1),
     ]
     .map(|(n, t, nn)| (n.to_owned(), t.to_owned(), nn));
     assert_eq!(cols, want);
@@ -443,7 +447,8 @@ fn the_token_store_adapter_covers_every_method_and_maps_errors() {
         ready(store.find(&id("abcdefgh"))),
         Ok(Some(TokenRecord {
             digest: [7; 32],
-            revoked: false
+            revoked: false,
+            role: Role::Viewer
         }))
     );
     assert_eq!(ready(store.find(&id("bbbbbbbb"))), Ok(None));
