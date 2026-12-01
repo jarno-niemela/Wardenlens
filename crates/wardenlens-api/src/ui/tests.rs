@@ -1,0 +1,612 @@
+//! Unit tests: the manifest caps and validation, the path pass-list, content negotiation.
+use axum::body::Bytes;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+use super::assets::{
+    MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
+    UiFile,
+};
+use super::routing::{CLIENT_ROOTS_FILE, Route, route};
+use super::serve::accepts_gzip;
+
+fn hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for b in Sha256::digest(data) {
+        write!(out, "{b:02x}").ok();
+    }
+    out
+}
+
+const OPENAPI: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn manifest(files: &[Value]) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema": 1, "index": "index.html", "openapi_sha256": OPENAPI, "files": files
+    }))
+    .unwrap()
+}
+
+fn index_entry() -> Value {
+    json!({"name": "index.html", "size": 5, "sha256": hex(b"<hi/>")})
+}
+
+fn index_file() -> UiFile {
+    UiFile {
+        name: "index.html".to_owned(),
+        raw: Bytes::from_static(b"<hi/>"),
+        gzip: None,
+    }
+}
+
+fn hashed_name(stem: &str, ext: &str, data: &[u8]) -> String {
+    format!("{stem}-{}.{ext}", &hex(data)[..16])
+}
+
+fn entry(name: &str, data: &[u8]) -> Value {
+    json!({"name": name, "size": data.len(), "sha256": hex(data)})
+}
+
+fn file(name: &str, data: &'static [u8]) -> UiFile {
+    UiFile {
+        name: name.to_owned(),
+        raw: Bytes::from_static(data),
+        gzip: None,
+    }
+}
+
+/// A manifest of `n` entries that all claim `size`, with a valid index first. Names and
+/// digests are well formed, so only the caps can refuse it.
+fn claimed(n: usize, size: u64) -> Vec<u8> {
+    let mut files = vec![index_entry()];
+    for i in 0..n.saturating_sub(1) {
+        let sha = format!("{i:016x}{}", &OPENAPI[..48]);
+        files.push(json!({"name": format!("f{i}-{}.js", &sha[..16]), "size": size, "sha256": sha}));
+    }
+    manifest(&files)
+}
+
+#[test]
+fn a_valid_bundle_builds() {
+    let js = b"console.log(1)";
+    let name = hashed_name("app", "js", js);
+    let m = manifest(&[index_entry(), entry(&name, js)]);
+    let ui = UiAssets::new(&m, vec![index_file(), file(&name, js)]).unwrap();
+    assert!(ui.hashed(&name).is_some());
+    assert_eq!(ui.index().content_type, "text/html; charset=utf-8");
+    assert!(
+        ui.hashed("index.html").is_none(),
+        "the index is not an asset"
+    );
+}
+
+#[test]
+fn file_count_cap_is_64() {
+    // Caps are checked from the manifest alone: no files are supplied, so only the cap
+    // (or the later MissingFile) can speak. 65 -> TooManyFiles, 64 -> past the cap.
+    assert_eq!(
+        UiAssets::new(&claimed(MAX_ENTRIES + 1, 1), vec![]).unwrap_err(),
+        UiAssetsError::TooManyFiles {
+            count: MAX_ENTRIES + 1
+        }
+    );
+    assert!(matches!(
+        UiAssets::new(&claimed(MAX_ENTRIES, 1), vec![]).unwrap_err(),
+        UiAssetsError::MissingFile { .. }
+    ));
+}
+
+#[test]
+fn per_file_cap_is_8_mib_and_is_checked_before_the_sum() {
+    let over = MAX_FILE_BYTES + 1;
+    assert!(matches!(
+        UiAssets::new(&claimed(2, over), vec![]).unwrap_err(),
+        UiAssetsError::FileTooLarge { size, .. } if size == over
+    ));
+    assert!(matches!(
+        UiAssets::new(&claimed(2, MAX_FILE_BYTES), vec![]).unwrap_err(),
+        UiAssetsError::MissingFile { .. }
+    ));
+    // A hostile size that would overflow any sum is a per-file refusal, not a wrap.
+    assert!(matches!(
+        UiAssets::new(&claimed(3, u64::MAX), vec![]).unwrap_err(),
+        UiAssetsError::FileTooLarge { .. }
+    ));
+    // Per-file wins over the sum even when both are exceeded.
+    let mut files = vec![index_entry()];
+    for i in 0..6_u8 {
+        let sha = format!("{i:016x}{}", &OPENAPI[..48]);
+        files.push(json!({"name": format!("f{i}-{}.js", &sha[..16]), "size": MAX_FILE_BYTES, "sha256": sha}));
+    }
+    files
+        .push(json!({"name": format!("g-{}.js", &OPENAPI[..16]), "size": over, "sha256": OPENAPI}));
+    assert!(matches!(
+        UiAssets::new(&manifest(&files), vec![]).unwrap_err(),
+        UiAssetsError::FileTooLarge { .. }
+    ));
+}
+
+#[test]
+fn total_cap_is_32_mib_counting_raw_plus_gzip() {
+    // index (5) + 3 x 8 MiB: under the cap. A fourth 8 MiB file crosses it by 5 bytes.
+    assert!(matches!(
+        UiAssets::new(&claimed(4, MAX_FILE_BYTES), vec![]).unwrap_err(),
+        UiAssetsError::MissingFile { .. }
+    ));
+    assert_eq!(
+        UiAssets::new(&claimed(5, MAX_FILE_BYTES), vec![]).unwrap_err(),
+        UiAssetsError::TotalTooLarge
+    );
+    // Exactly the cap passes: index 5 + 3 x 8 MiB + (8 MiB - 5).
+    let mut files = vec![index_entry()];
+    for i in 0..4_u8 {
+        let size = if i == 3 {
+            MAX_FILE_BYTES - 5
+        } else {
+            MAX_FILE_BYTES
+        };
+        let sha = format!("{i:016x}{}", &OPENAPI[..48]);
+        files.push(json!({"name": format!("f{i}-{}.js", &sha[..16]), "size": size, "sha256": sha}));
+    }
+    assert_eq!(MAX_TOTAL_BYTES, 4 * MAX_FILE_BYTES);
+    assert!(matches!(
+        UiAssets::new(&manifest(&files), vec![]).unwrap_err(),
+        UiAssetsError::MissingFile { .. }
+    ));
+    // The gzip sizes count: 5 + 3 x 8 MiB + (8 MiB - 6) raw is 32 MiB - 1.
+    let total_with_gzip = |gz: u64| {
+        let sha = format!("{:016x}{}", 9, &OPENAPI[..48]);
+        let mut files = vec![index_entry()];
+        for i in 0..3_u8 {
+            let s = format!("{i:016x}{}", &OPENAPI[..48]);
+            files.push(json!({"name": format!("f{i}-{}.js", &s[..16]), "size": MAX_FILE_BYTES, "sha256": s}));
+        }
+        files.push(
+            json!({"name": format!("g-{}.js", &sha[..16]), "size": MAX_FILE_BYTES - 6,
+            "sha256": sha, "gzip": {"size": gz, "sha256": OPENAPI}}),
+        );
+        UiAssets::new(&manifest(&files), vec![]).unwrap_err()
+    };
+    assert!(matches!(
+        total_with_gzip(1),
+        UiAssetsError::MissingFile { .. }
+    ));
+    assert_eq!(total_with_gzip(2), UiAssetsError::TotalTooLarge);
+}
+
+#[test]
+fn gzip_size_is_capped_per_file_too() {
+    let sha = format!("{:016x}{}", 1, &OPENAPI[..48]);
+    let files = [
+        index_entry(),
+        json!({"name": format!("g-{}.js", &sha[..16]), "size": 1, "sha256": sha,
+            "gzip": {"size": MAX_FILE_BYTES + 1, "sha256": OPENAPI}}),
+    ];
+    assert!(matches!(
+        UiAssets::new(&manifest(&files), vec![]).unwrap_err(),
+        UiAssetsError::FileTooLarge { .. }
+    ));
+}
+
+#[test]
+fn manifest_size_cap_is_64_kib() {
+    let mut m = manifest(&[index_entry()]);
+    m.resize(MAX_MANIFEST_BYTES, b' ');
+    assert!(UiAssets::new(&m, vec![index_file()]).is_ok());
+    m.push(b' ');
+    assert_eq!(
+        UiAssets::new(&m, vec![index_file()]).unwrap_err(),
+        UiAssetsError::ManifestTooLarge {
+            len: MAX_MANIFEST_BYTES + 1
+        }
+    );
+}
+
+#[test]
+fn manifest_schema_is_strict() {
+    let ok = json!({"schema": 1, "index": "index.html", "openapi_sha256": OPENAPI,
+        "files": [index_entry()]});
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut with = |label, f: &dyn Fn(&mut Value)| {
+        let mut v = ok.clone();
+        f(&mut v);
+        cases.push((label, serde_json::to_vec(&v).unwrap()));
+    };
+    with("unknown top-level field", &|v| v["extra"] = json!(1));
+    with("unknown entry field", &|v| {
+        v["files"][0]["mime"] = json!("x");
+    });
+    with("wrong type", &|v| v["files"][0]["size"] = json!("5"));
+    with("negative size", &|v| v["files"][0]["size"] = json!(-1));
+    with("missing field", &|v| {
+        v.as_object_mut().unwrap().remove("openapi_sha256");
+    });
+    cases.push(("not json", b"nope".to_vec()));
+    cases.push((
+        "duplicate field",
+        br#"{"schema":1,"schema":1,"index":"index.html","openapi_sha256":"","files":[]}"#.to_vec(),
+    ));
+    for (label, m) in cases {
+        assert!(
+            matches!(
+                UiAssets::new(&m, vec![index_file()]),
+                Err(UiAssetsError::ManifestInvalid(_))
+            ),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn schema_index_and_digest_rules() {
+    let build = |f: &dyn Fn(&mut Value)| {
+        let mut v = json!({"schema": 1, "index": "index.html", "openapi_sha256": OPENAPI,
+            "files": [index_entry()]});
+        f(&mut v);
+        UiAssets::new(&serde_json::to_vec(&v).unwrap(), vec![index_file()])
+    };
+    assert_eq!(
+        build(&|v| v["schema"] = json!(2)).unwrap_err(),
+        UiAssetsError::UnsupportedSchema(2)
+    );
+    assert_eq!(
+        build(&|v| v["index"] = json!("other.html")).unwrap_err(),
+        UiAssetsError::BadIndex
+    );
+    assert_eq!(
+        build(&|v| v["files"] = json!([])).unwrap_err(),
+        UiAssetsError::BadIndex
+    );
+    for bad in [
+        "",
+        "ABCD",
+        &OPENAPI[..63],
+        &format!("{OPENAPI}0"),
+        &OPENAPI.replace('0', "G"),
+    ] {
+        assert!(
+            matches!(
+                build(&|v| v["openapi_sha256"] = json!(bad)),
+                Err(UiAssetsError::BadDigest { .. })
+            ),
+            "openapi digest {bad:?}"
+        );
+    }
+    let upper = hex(b"<hi/>").to_uppercase();
+    assert!(matches!(
+        build(&|v| v["files"][0]["sha256"] = json!(upper)),
+        Err(UiAssetsError::BadDigest { .. })
+    ));
+}
+
+#[test]
+fn asset_names_follow_the_pattern() {
+    let data: &'static [u8] = b"x";
+    let h = &hex(data)[..16];
+    let too_long = format!("{}-{h}.js", "a".repeat(96 - 16 - 4 + 1));
+    let bad: Vec<(String, &str)> = vec![
+        (format!("app-{h}.JS"), "upper-case extension"),
+        (format!("App-{h}.js"), "upper-case stem"),
+        (format!("app-{}.js", h.to_uppercase()), "upper-case hash"),
+        (format!("../app-{h}.js"), "traversal"),
+        (format!("sub/app-{h}.js"), "slash"),
+        (format!("app-{h}.js\0"), "NUL"),
+        (format!("app-{h}.tar.js"), "second dot"),
+        (format!("app-{h}"), "no extension"),
+        (format!("-{h}.js"), "empty prefix"),
+        (format!("a-b-{h}.js"), "hyphen in prefix"),
+        (format!("app-{}.js", &h[..15]), "short hash"),
+        (format!("app-{h}0.js"), "long hash"),
+        (".js".to_owned(), "dot only"),
+        (too_long, "97 bytes"),
+    ];
+    for (name, why) in bad {
+        let m = manifest(&[index_entry(), entry(&name, data)]);
+        let got = UiAssets::new(&m, vec![index_file(), file(&name, data)]);
+        // An upper-case or NUL-suffixed extension is refused as an unknown extension; every other row is a name.
+        let refused = matches!(got, Err(UiAssetsError::BadName { .. }))
+            || (["upper-case extension", "NUL"].contains(&why)
+                && matches!(got, Err(UiAssetsError::UnsupportedExtension { .. })));
+        assert!(refused, "{why}: {got:?}");
+    }
+    // A 96-byte name is accepted; 96 is the limit.
+    let name = format!("{}-{h}.js", "a".repeat(96 - 1 - 16 - 3));
+    assert_eq!(name.len(), 96);
+    let m = manifest(&[index_entry(), entry(&name, data)]);
+    UiAssets::new(&m, vec![index_file(), file(&name, data)]).unwrap();
+}
+
+#[test]
+fn extensions_come_from_the_fixed_table() {
+    let data: &'static [u8] = b"x";
+    for ext in ["js", "wasm", "css", "svg", "png", "ico", "woff2"] {
+        let name = hashed_name("a", ext, data);
+        let m = manifest(&[index_entry(), entry(&name, data)]);
+        UiAssets::new(&m, vec![index_file(), file(&name, data)]).unwrap();
+    }
+    for ext in ["html", "txt", "map", "json", "gz", "exe"] {
+        let name = hashed_name("a", ext, data);
+        let m = manifest(&[index_entry(), entry(&name, data)]);
+        let got = UiAssets::new(&m, vec![index_file(), file(&name, data)]);
+        assert!(
+            matches!(got, Err(UiAssetsError::UnsupportedExtension { .. })),
+            "{ext}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn content_types_follow_the_table() {
+    let data: &'static [u8] = b"x";
+    let expect = [
+        ("js", "text/javascript; charset=utf-8"),
+        ("wasm", "application/wasm"),
+        ("css", "text/css; charset=utf-8"),
+        ("svg", "image/svg+xml"),
+        ("png", "image/png"),
+        ("ico", "image/vnd.microsoft.icon"),
+        ("woff2", "font/woff2"),
+    ];
+    for (ext, ct) in expect {
+        let name = hashed_name("a", ext, data);
+        let m = manifest(&[index_entry(), entry(&name, data)]);
+        let ui = UiAssets::new(&m, vec![index_file(), file(&name, data)]).unwrap();
+        assert_eq!(ui.hashed(&name).unwrap().content_type, ct, "{ext}");
+    }
+}
+
+#[test]
+fn name_hash_must_be_the_sha256_prefix() {
+    let data: &'static [u8] = b"x";
+    let name = format!("app-{}.js", "0".repeat(16));
+    let m = manifest(&[index_entry(), entry(&name, data)]);
+    assert!(matches!(
+        UiAssets::new(&m, vec![index_file(), file(&name, data)]),
+        Err(UiAssetsError::NameHashMismatch { .. })
+    ));
+}
+
+#[test]
+fn files_are_verified_against_the_manifest() {
+    let data: &'static [u8] = b"x";
+    let name = hashed_name("app", "js", data);
+    let m = manifest(&[index_entry(), entry(&name, data)]);
+    let ok = || vec![index_file(), file(&name, data)];
+    assert!(UiAssets::new(&m, ok()).is_ok());
+    // Same length, different bytes.
+    assert!(matches!(
+        UiAssets::new(&m, vec![index_file(), file(&name, b"y")]),
+        Err(UiAssetsError::HashMismatch { .. })
+    ));
+    // Different length.
+    assert!(matches!(
+        UiAssets::new(&m, vec![index_file(), file(&name, b"xx")]),
+        Err(UiAssetsError::SizeMismatch { .. })
+    ));
+    // Missing file.
+    assert!(matches!(
+        UiAssets::new(&m, vec![index_file()]),
+        Err(UiAssetsError::MissingFile { .. })
+    ));
+    // Unlisted extra file.
+    let mut extra = ok();
+    extra.push(file("zzz-0123456789abcdef.js", b"z"));
+    assert!(matches!(
+        UiAssets::new(&m, extra),
+        Err(UiAssetsError::UnlistedFile { .. })
+    ));
+    // The same file supplied twice.
+    let mut twice = ok();
+    twice.push(file(&name, data));
+    assert!(matches!(
+        UiAssets::new(&m, twice),
+        Err(UiAssetsError::DuplicateName { .. })
+    ));
+}
+
+#[test]
+fn duplicate_manifest_names_are_refused() {
+    let data: &'static [u8] = b"x";
+    let name = hashed_name("app", "js", data);
+    let m = manifest(&[index_entry(), entry(&name, data), entry(&name, data)]);
+    assert!(matches!(
+        UiAssets::new(&m, vec![index_file(), file(&name, data)]),
+        Err(UiAssetsError::DuplicateName { .. })
+    ));
+}
+
+#[test]
+fn gzip_variants_are_verified_both_ways() {
+    let data: &'static [u8] = b"body { }";
+    let gz: &'static [u8] = b"not really gzip";
+    let name = hashed_name("app", "css", data);
+    let mut e = entry(&name, data);
+    e["gzip"] = json!({"size": gz.len(), "sha256": hex(gz)});
+    let m = manifest(&[index_entry(), e]);
+    let with_gz = |bytes: &'static [u8]| UiFile {
+        name: name.clone(),
+        raw: Bytes::from_static(data),
+        gzip: Some(Bytes::from_static(bytes)),
+    };
+    let ui = UiAssets::new(&m, vec![index_file(), with_gz(gz)]).unwrap();
+    assert!(ui.hashed(&name).unwrap().gzip.is_some());
+    // Described but not supplied.
+    assert!(matches!(
+        UiAssets::new(&m, vec![index_file(), file(&name, data)]),
+        Err(UiAssetsError::MissingFile { .. })
+    ));
+    // Supplied but not described.
+    let m2 = manifest(&[index_entry(), entry(&name, data)]);
+    assert!(matches!(
+        UiAssets::new(&m2, vec![index_file(), with_gz(gz)]),
+        Err(UiAssetsError::UnlistedFile { .. })
+    ));
+    // Wrong gzip bytes.
+    assert!(matches!(
+        UiAssets::new(&m, vec![index_file(), with_gz(b"not really gZip")]),
+        Err(UiAssetsError::HashMismatch { .. })
+    ));
+}
+
+#[test]
+fn error_messages_cap_hostile_names() {
+    let long = "A".repeat(10_000);
+    let m = manifest(&[
+        index_entry(),
+        json!({"name": long, "size": 1, "sha256": OPENAPI}),
+    ]);
+    let msg = UiAssets::new(&m, vec![index_file()])
+        .unwrap_err()
+        .to_string();
+    assert!(msg.len() < 400, "{}", msg.len());
+}
+
+#[test]
+fn routing_table() {
+    use Route::{Asset, Index, NotFound};
+    let table: &[(&str, Route<'_>)] = &[
+        ("/", Index),
+        ("/live", Index),
+        ("/login", Index),
+        ("/settings", Index),
+        ("/cameras/cam-1", Index),
+        ("/archive/cam-1/2026-11-29T10:00:00+02:00", Index),
+        ("/recent/a_b.c~d:e+f", Index),
+        (
+            "/assets/app-0123456789abcdef.js",
+            Asset("app-0123456789abcdef.js"),
+        ),
+        ("/assets/", Asset("")),
+        ("/assets/index.html", Asset("index.html")),
+        // everything else
+        ("", NotFound),
+        ("live", NotFound),
+        ("/live/", NotFound),
+        ("//live", NotFound),
+        ("/live//a", NotFound),
+        ("/live/a/", NotFound),
+        ("/live/a/b/c", NotFound),
+        ("/LIVE", NotFound),
+        ("/Live", NotFound),
+        ("/nope", NotFound),
+        ("/api", NotFound),
+        ("/api/v1/x", NotFound),
+        ("/assets", NotFound),
+        ("/index.html", NotFound),
+        ("/live/.", NotFound),
+        ("/live/..", NotFound),
+        ("/live/a/..", NotFound),
+        ("/live/../x", NotFound),
+        ("/live/%2e%2e", NotFound),
+        ("/live/a%2fb", NotFound),
+        ("/live/a%2Fb", NotFound),
+        ("/live/a%00", NotFound),
+        ("/live/a\0", NotFound),
+        ("/\0", NotFound),
+        ("/live\0", NotFound),
+        ("/live/a\\b", NotFound),
+        ("/live/a b", NotFound),
+        ("/live/a;b", NotFound),
+        ("/live/é", NotFound),
+        ("/live/%", NotFound),
+        ("/../live", NotFound),
+        ("/./live", NotFound),
+    ];
+    for (path, want) in table {
+        assert_eq!(&route(path), want, "{path:?}");
+    }
+    let seg64 = "a".repeat(64);
+    assert_eq!(route(&format!("/live/{seg64}")), Index);
+    assert_eq!(route(&format!("/live/{seg64}a")), NotFound);
+    assert_eq!(route(&format!("/live/{seg64}/{seg64}")), Index);
+}
+
+#[test]
+fn every_non_ascii_or_special_byte_is_refused_in_dynamic_segments() {
+    for b in 0..=255_u8 {
+        let c = char::from(b);
+        let allowed = c.is_ascii_alphanumeric() || "._~:+-".contains(c);
+        let path = format!("/live/a{c}b");
+        if c == '/' {
+            continue; // a segment separator, covered by the table
+        }
+        let want = if allowed {
+            Route::Index
+        } else {
+            Route::NotFound
+        };
+        assert_eq!(route(&path), want, "byte {b:#04x}");
+    }
+}
+
+#[test]
+fn route_file_is_well_formed() {
+    assert!(CLIENT_ROOTS_FILE.ends_with('\n'));
+    assert!(!CLIENT_ROOTS_FILE.contains('\r'));
+    let lines: Vec<&str> = CLIENT_ROOTS_FILE.lines().collect();
+    assert_ne!(lines.len(), 0);
+    let mut sorted = lines.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(lines, sorted, "sorted, unique");
+    for line in &lines {
+        assert!(
+            (1..=16).contains(&line.len()) && line.bytes().all(|b| b.is_ascii_lowercase()),
+            "{line:?}"
+        );
+        assert!(!["api", "assets"].contains(line), "{line}");
+    }
+    assert_eq!(
+        lines,
+        ["archive", "cameras", "live", "login", "recent", "settings"]
+    );
+    let on_disk = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui-routes.txt"),
+    )
+    .unwrap();
+    assert_eq!(on_disk, CLIENT_ROOTS_FILE);
+}
+
+#[test]
+fn accept_encoding_table() {
+    let table: &[(&str, bool)] = &[
+        ("gzip", true),
+        ("GZIP", true),
+        ("x-gzip", true),
+        ("X-Gzip", true),
+        ("deflate, gzip", true),
+        ("br;q=1.0, gzip;q=0.5", true),
+        (" gzip ; q=0.001 ", true),
+        ("gzip;q=1", true),
+        ("gzip;q=1.000", true),
+        ("*", true),
+        ("*;q=0.1", true),
+        ("br, *", true),
+        ("gzip;q=0.0, x-gzip", true),
+        ("gzip, gzip;q=0", true),
+        ("gzip;q=0, gzip;q=0", false),
+        ("", false),
+        ("identity", false),
+        ("br, deflate", false),
+        ("gzip;q=0", false),
+        ("gzip;q=0.000", false),
+        ("gzip ; Q=0", false),
+        ("x-gzip;q=0", false),
+        ("*;q=0", false),
+        ("gzip;q=0, *", false),
+        ("*, gzip;q=0", false),
+        ("gzip;q=garbage", false),
+        ("gzip;q=2", false),
+        ("gzip;q=1.5", false),
+        ("gzip;q=0.0001", false),
+        ("gzip;q=", false),
+        ("gzipx", false),
+        ("xgzip", false),
+        ("gz", false),
+        (",,,", false),
+    ];
+    for (value, want) in table {
+        assert_eq!(accepts_gzip(value), *want, "{value:?}");
+    }
+}

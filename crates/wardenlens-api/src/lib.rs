@@ -9,7 +9,16 @@
 //!
 //! # Middleware order
 //!
-//! Outermost first:
+//! Outermost first (layer 0 is the response-header layer, then 1 to 6):
+//!
+//! 0. `security_headers` (the `headers` module) sets the ADR 0010 header set on every response
+//!    of the service, overriding anything an inner layer or handler set, and `Cache-Control:
+//!    no-store` on every `/api/` response. Responses hyper writes before the router sees a
+//!    request are outside it.
+//!
+//! Inside the layers one dispatcher splits on the exact, case-sensitive prefix `/api/`: the
+//! authenticated API router, or the public UI side (`ui` module), which answers `404` for
+//! every path when no UI bundle was supplied.
 //!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
@@ -47,12 +56,14 @@ mod auth;
 mod cameras;
 mod connection;
 mod error;
+mod headers;
 mod recordings;
 mod rfc3339;
 mod routes;
 mod storage;
 pub mod token;
 mod trace;
+mod ui;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,8 +77,8 @@ use axum::http::header::{
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use tokio::sync::Semaphore;
-use tower::ServiceBuilder;
 use tower::limit::ConcurrencyLimitLayer;
+use tower::{ServiceBuilder, ServiceExt as _};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -85,7 +96,12 @@ pub use crate::connection::{
     AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
 };
 use crate::error::error_response;
+use crate::headers::security_headers;
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
+pub use crate::ui::{
+    MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
+    UiFile,
+};
 
 /// Largest accepted request body: 64 KiB (Phase 1 has no upload routes).
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -172,6 +188,7 @@ async fn not_found() -> StatusCode {
 /// its own concurrency semaphore, and the cap would be per route instead of global.
 fn with_layers(router: Router, limits: Limits) -> Router {
     let service = ServiceBuilder::new()
+        .layer(middleware::from_fn(security_headers))
         .layer(SetSensitiveRequestHeadersLayer::new([
             AUTHORIZATION,
             COOKIE,
@@ -196,6 +213,34 @@ fn build<S, D, C, T, R, F>(
     storage: T,
     recordings: R,
     files: F,
+    limits: Limits,
+) -> Router
+where
+    S: TokenStore + Send + Sync + 'static,
+    D: CameraDirectory + Send + Sync + 'static,
+    C: CameraStatus + Send + Sync + 'static,
+    T: StorageStatus + Send + Sync + 'static,
+    R: SegmentLister + Send + Sync + 'static,
+    F: SegmentFiles + Send + Sync + 'static,
+    F::Handle: 'static,
+{
+    build_ui(
+        store, directory, status, storage, recordings, files, None, limits,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the ports of `build`, plus the UI bundle"
+)]
+fn build_ui<S, D, C, T, R, F>(
+    store: Arc<S>,
+    directory: D,
+    status: C,
+    storage: T,
+    recordings: R,
+    files: F,
+    ui: Option<Arc<UiAssets>>,
     limits: Limits,
 ) -> Router
 where
@@ -242,7 +287,23 @@ where
     let (router, doc) = public.merge(protected).split_for_parts();
     // Known limitation: the openapi handler needs the final document, which only exists
     // after the split, hence the extension layer.
-    with_layers(router.layer(Extension(Arc::new(doc))), limits)
+    let api = router.layer(Extension(Arc::new(doc)));
+    // `/api/` (exactly, case sensitive) is the authenticated API; every other path is the
+    // public UI side, `404` when no UI is loaded (ADR 0010 section 5). One service, so the
+    // layers of `with_layers` still wrap everything once.
+    let dispatch = Router::new().fallback(move |req: Request| {
+        let api = api.clone();
+        let ui = ui.clone();
+        async move {
+            if req.uri().path().starts_with("/api/") {
+                let Ok(resp) = api.oneshot(req).await;
+                resp
+            } else {
+                ui::serve(ui.as_deref(), &req)
+            }
+        }
+    });
+    with_layers(dispatch, limits)
 }
 
 /// Builds the API router with authentication and request limits applied.
@@ -270,6 +331,39 @@ where
     F::Handle: 'static,
 {
     build(store, directory, status, storage, recordings, files, LIMITS)
+}
+
+/// [`router`] plus the web UI: `ui` is served publicly at `/`, the hashed `/assets/` paths and
+/// the client routes (ADR 0010 section 5). Everything under `/api/` is exactly as in
+/// [`router`].
+pub fn router_with_ui<S, D, C, T, R, F>(
+    store: Arc<S>,
+    directory: D,
+    status: C,
+    storage: T,
+    recordings: R,
+    files: F,
+    ui: UiAssets,
+) -> Router
+where
+    S: TokenStore + Send + Sync + 'static,
+    D: CameraDirectory + Send + Sync + 'static,
+    C: CameraStatus + Send + Sync + 'static,
+    T: StorageStatus + Send + Sync + 'static,
+    R: SegmentLister + Send + Sync + 'static,
+    F: SegmentFiles + Send + Sync + 'static,
+    F::Handle: 'static,
+{
+    build_ui(
+        store,
+        directory,
+        status,
+        storage,
+        recordings,
+        files,
+        Some(Arc::new(ui)),
+        LIMITS,
+    )
 }
 
 #[cfg(test)]
