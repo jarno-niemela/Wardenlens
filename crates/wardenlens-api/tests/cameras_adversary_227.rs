@@ -99,6 +99,7 @@ fn app(dir: Dir, st: St) -> (Router, String) {
         TokenRecord {
             digest: token.secret().digest(),
             revoked: false,
+            role: wardenlens_core::user::Role::Viewer,
         },
     );
     (

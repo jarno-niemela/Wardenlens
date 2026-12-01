@@ -8,6 +8,7 @@ use std::future::Future;
 
 use crate::text::is_invisible;
 use crate::time::UnixMs;
+use crate::user::Role;
 
 /// Number of characters in a [`TokenId`].
 pub const TOKEN_ID_LEN: usize = 8;
@@ -80,6 +81,8 @@ pub struct TokenRecord {
     pub digest: [u8; 32],
     /// Whether the token was revoked.
     pub revoked: bool,
+    /// What the token may do (ADR 0009 section 1); tokens that predate roles are `Viewer`.
+    pub role: Role,
 }
 
 impl fmt::Debug for TokenRecord {
@@ -87,6 +90,7 @@ impl fmt::Debug for TokenRecord {
         f.debug_struct("TokenRecord")
             .field("digest", &"<redacted>")
             .field("revoked", &self.revoked)
+            .field("role", &self.role)
             .finish()
     }
 }
@@ -187,6 +191,8 @@ pub struct NewToken {
     pub name: TokenName,
     /// When the token was created.
     pub created_at: UnixMs,
+    /// What the token may do.
+    pub role: Role,
 }
 
 impl fmt::Debug for NewToken {
@@ -196,6 +202,7 @@ impl fmt::Debug for NewToken {
             .field("digest", &"<redacted>")
             .field("name", &self.name)
             .field("created_at", &self.created_at)
+            .field("role", &self.role)
             .finish()
     }
 }
@@ -213,6 +220,8 @@ pub struct TokenSummary {
     pub last_used_at: Option<UnixMs>,
     /// Whether the token was revoked.
     pub revoked: bool,
+    /// What the token may do.
+    pub role: Role,
 }
 
 /// Why [`TokenAdmin::insert`] failed.
@@ -377,6 +386,7 @@ mod tests {
             digest: [211; 32],
             name: TokenName::new("x").unwrap(),
             created_at: UnixMs::new(1_700_000_000_000).unwrap(),
+            role: Role::Viewer,
         };
         let dbg = format!("{t:?}");
         assert!(dbg.contains("redacted") && !dbg.contains("211"));
@@ -387,6 +397,7 @@ mod tests {
         let r = TokenRecord {
             digest: [7; 32],
             revoked: false,
+            role: Role::Admin,
         };
         assert!(!format!("{r:?}").contains('7'));
     }

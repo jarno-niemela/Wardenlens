@@ -61,10 +61,15 @@ fn flags(idx: &Index) -> Vec<(String, bool)> {
 fn v3_fixture(f: &Fx, rows: &[&str]) {
     drop(Index::open(&f.path).unwrap());
     let c = Connection::open(&f.path).unwrap();
-    // The events tables (migration 5) are dropped too: this is the schema of version 3.
+    // The events tables (migration 5) and the users, sessions and token role (migration 6) are
+    // dropped too: this is the schema of version 3.
     c.execute_batch(
         "ALTER TABLE cameras DROP COLUMN allow_basic_auth; \
-         DROP TABLE event_counts; DROP TABLE events; PRAGMA user_version = 3;",
+         DROP TABLE event_counts; DROP TABLE events; \
+         DROP TRIGGER tokens_auth_ins; DROP TRIGGER tokens_auth_del; DROP TRIGGER tokens_auth_upd; \
+         ALTER TABLE api_tokens DROP COLUMN role; \
+         DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; DROP TABLE auth_generation; \
+         PRAGMA user_version = 3;",
     )
     .unwrap();
     for id in rows {
@@ -172,7 +177,7 @@ fn a_live_wal_version_3_index_is_needs_migration_read_only_then_migrates() {
     assert_eq!(user_version(&w), 3);
     let idx = Index::open(&f.path).unwrap();
     assert_eq!(flags(&idx), [("live1".to_owned(), false)]);
-    assert_eq!(user_version(&w), 5);
+    assert_eq!(user_version(&w), 6);
 }
 
 /// A reader holding a snapshot of the version-3 schema does not block migration 4, keeps reading
@@ -195,7 +200,7 @@ fn a_concurrent_reader_does_not_block_migration_and_sees_the_column_afterwards()
     // Still the old snapshot inside the open transaction.
     assert_eq!(user_version(&r), 3);
     r.execute_batch("COMMIT").unwrap();
-    assert_eq!(user_version(&r), 5);
+    assert_eq!(user_version(&r), 6);
     let v: i64 = r
         .query_row(
             "SELECT allow_basic_auth FROM cameras WHERE id = 'old1'",

@@ -2204,6 +2204,7 @@ dependencies = [
  "proptest",
  "rusqlite",
  "rustix",
+ "serde_json",
  "tempfile",
  "thiserror",
  "wardenlens-core",

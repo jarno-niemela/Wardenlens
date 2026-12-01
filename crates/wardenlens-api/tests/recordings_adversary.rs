@@ -115,6 +115,7 @@ fn token() -> (Store, String) {
         TokenRecord {
             digest: t.secret().digest(),
             revoked: false,
+            role: wardenlens_core::user::Role::Viewer,
         },
     );
     (store, format!("Bearer {}", t.expose()))

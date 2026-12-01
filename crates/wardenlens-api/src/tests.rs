@@ -22,6 +22,7 @@ use wardenlens_core::storage::{
 };
 use wardenlens_core::time::Timestamp;
 use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};
+use wardenlens_core::user::Role;
 
 use super::{LIMITS, Limits, build, with_layers};
 use crate::token::Token;
@@ -39,6 +40,7 @@ impl FakeStore {
         let rec = TokenRecord {
             digest: token.secret().digest(),
             revoked,
+            role: Role::Viewer,
         };
         if let Ok(mut m) = self.records.lock() {
             m.insert(token.id().to_string(), rec);
