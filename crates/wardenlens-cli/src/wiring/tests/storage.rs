@@ -6,8 +6,8 @@ use wardenlens_storage::{StatvfsUsage, Storage, StorageConfig};
 
 pub(super) fn looper(
     site: &Site,
-) -> wardenlens_storage::StorageLoop<SharedIndex, wardenlens_storage::RealFs, StatvfsUsage> {
-    let index = SharedIndex::new(Index::open(site.config.database_path()).unwrap());
+) -> wardenlens_storage::StorageLoop<BackgroundIndex, wardenlens_storage::RealFs, StatvfsUsage> {
+    let index = index::handles(Index::open(site.config.database_path()).unwrap()).1;
     let cfg = StorageConfig::new(
         site.config.hot_root().to_path_buf(),
         site.config.archive_root().to_path_buf(),

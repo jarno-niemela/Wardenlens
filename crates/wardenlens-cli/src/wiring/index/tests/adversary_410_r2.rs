@@ -13,7 +13,7 @@ fn current() -> String {
 const TOKEN_IMPL: &str = "impl TokenStore for SharedIndex {
     async fn find(&self, id: &TokenId) -> Result<Option<TokenRecord>, TokenStoreError> {
         let id = *id;
-        self.read(move |index| index.find_token(&id))
+        self.read_preauth(move |index| index.find_token(&id))
             .await
             .map_err(|e| match e {
                 RequestError::Unavailable => TokenStoreError::Unavailable,
