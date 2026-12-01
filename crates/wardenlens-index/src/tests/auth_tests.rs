@@ -1253,7 +1253,7 @@ fn a_user_id_that_is_not_positive_and_a_bad_session_row_are_invalid_fields() {
         &idx,
         "(7, 'alice', 1, '$h', 0, 1700000000000, 1700000000000, '{}')",
     );
-    for (uid, created, seen, expires) in [
+    for (owner_row, created, seen, expires) in [
         (-1_i64, T0, T0, T0),
         (7, 5, T0, T0),
         (7, T0, 5, T0),
@@ -1265,13 +1265,13 @@ fn a_user_id_that_is_not_positive_and_a_bad_session_row_are_invalid_fields() {
         idx.conn
             .execute(
                 "INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![[1u8; 32].as_slice(), uid, created, seen, expires],
+                rusqlite::params![[1u8; 32].as_slice(), owner_row, created, seen, expires],
             )
             .unwrap();
         assert_eq!(
             corrupt_of(idx.find_session(&dg(1))),
             CorruptRow::InvalidField,
-            "{uid} {created} {seen} {expires}"
+            "{owner_row} {created} {seen} {expires}"
         );
     }
 }
