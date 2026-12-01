@@ -2229,9 +2229,11 @@ dependencies = [
 name = "wardenlens-live"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "thiserror",
  "tokio",
  "wardenlens-core",
+ "wardenlens-mp4",
 ]
 
 [[package]]

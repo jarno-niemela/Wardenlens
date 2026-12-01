@@ -7,7 +7,6 @@
     clippy::as_conversions,
     clippy::cast_possible_truncation,
     clippy::manual_is_multiple_of,
-    clippy::useless_vec,
     reason = "an integration test: unwrap and plain arithmetic are the assertions"
 )]
 
@@ -66,13 +65,29 @@ fn hub() -> (Hub, Arc<Fake>) {
     hub_with(limits(|_| {}))
 }
 
+/// Valid parameter sets (a real SPS); the tag distinguishes them by the last PPS byte.
 fn params(tag: u8) -> H264Params {
-    H264Params::new(vec![0x67, tag], vec![0x68, tag])
+    H264Params::new(
+        vec![0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2],
+        vec![0x68, 0xce, 0x38, 0x80, tag],
+    )
 }
 
+/// An AVCC access unit of `len` bytes (one IDR or P slice NAL unit).
+fn avcc(key: bool, len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(len);
+    if len >= 6 {
+        v.extend_from_slice(&u32::try_from(len.saturating_sub(4)).unwrap().to_be_bytes());
+        v.extend_from_slice(&[if key { 0x65 } else { 0x41 }, if key { 0x88 } else { 0xc0 }]);
+    }
+    v.resize(len, 0);
+    v
+}
+
+/// A frame; `None` params are none (ingest sends them once): the first frame of a stream must carry some.
 fn frame(key: bool, rtp: u32, len: usize, p: Option<H264Params>, disc: bool) -> Frame {
     Frame::new(
-        vec![0u8; len],
+        avcc(key, len),
         key,
         rtp,
         Timestamp::from_unix_millis(0),
@@ -90,13 +105,7 @@ fn show(items: &[HubItem]) -> Vec<String> {
     items
         .iter()
         .map(|i| match i {
-            HubItem::Params(p) => format!("P{}", p.sps.get(1).copied().unwrap_or(0)),
-            HubItem::Skipped { frames } => format!("S{frames}"),
-            HubItem::Frame(f) => format!(
-                "{}{}",
-                if f.frame().is_keyframe { "K" } else { "d" },
-                f.seq()
-            ),
+            HubItem::Fragment(f) => format!("{}{}", if f.is_sync() { "K" } else { "d" }, f.seq()),
             HubItem::End(r) => format!("E:{}", r.as_str()),
             _ => "?".to_owned(),
         })
@@ -128,7 +137,7 @@ fn seen(sub: &mut Subscription) -> Vec<String> {
 fn a_parameter_set_with_a_huge_buffer_capacity_never_pushes_retained_bytes_over_w() {
     let (h, c) = hub();
     let mut sps = Vec::with_capacity(W + MIB);
-    sps.extend_from_slice(&[0x67, 1]);
+    sps.extend_from_slice(&[0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2]);
     let p = H264Params::new(sps, vec![0x68, 1]);
     at(&h, &c, 0, frame(true, 0, 100, Some(p), false));
     assert!(
@@ -140,13 +149,13 @@ fn a_parameter_set_with_a_huge_buffer_capacity_never_pushes_retained_bytes_over_
 }
 
 /// The same with frames afterwards: the hub keeps working (it does not turn every later frame into an
-/// "oversize" loss forever) or it refuses the parameter set; either way the cap holds.
+/// "oversize" loss forever) or it refuses the parameter set; either way the cap holds. The parameters are
+/// refused, so the next keyframe that brings valid ones starts the stream (changed in #411: the init gate).
 #[test]
 fn after_a_huge_capacity_parameter_set_the_window_still_respects_w_and_delivers() {
     let (h, c) = hub();
-    let mut sub = h.subscribe().unwrap();
     let mut sps = Vec::with_capacity(W + MIB);
-    sps.extend_from_slice(&[0x67, 1]);
+    sps.extend_from_slice(&[0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2]);
     at(
         &h,
         &c,
@@ -159,41 +168,45 @@ fn after_a_huge_capacity_parameter_set_the_window_still_respects_w_and_delivers(
             false,
         ),
     );
-    for n in 1..10u32 {
+    assert!(
+        h.subscribe().is_err(),
+        "no init: the parameters were refused"
+    );
+    let mut sub = None;
+    for n in 1..12u32 {
+        let p = (n == 5).then(|| params(1));
         at(
             &h,
             &c,
             u64::from(n) * 40,
-            frame(n % 5 == 0, n * 3600, 100, None, false),
+            frame(n % 5 == 0, n * 3600, 100, p, false),
         );
         assert!(h.retained_bytes() <= W, "frame {n}: {}", h.retained_bytes());
+        if n == 5 {
+            sub = Some(h.subscribe().unwrap());
+        }
     }
-    let got = seen(&mut sub);
-    assert!(
-        got.iter().any(|s| s.starts_with('K') || s.starts_with('d'))
-            || got.iter().any(|s| s.starts_with("E:")),
-        "the subscriber neither receives frames nor is told the stream ended: {got:?}"
-    );
+    let got = seen(&mut sub.unwrap());
+    assert_eq!(got, ["K1", "d2", "d3", "d4", "d5", "K6"]);
 }
 
 // ---- time rules ----
 
-/// ADR 0008 section 1: a source stall of more than `source_stall_secs` ends the epoch. A subscriber that
-/// joins after the stall bound has passed (the timer has not yet ticked) must not be handed the dead
-/// epoch's GOP and then cut by the next frame: the join is an event of the hub too.
+/// ADR 0008 section 1: a source stall of more than `source_stall_secs` ends the epoch. A subscriber
+/// that joins after the stall bound has passed (the timer has not yet ticked) must not be handed the dead
+/// epoch and then cut by the next frame: the join is an event of the hub too. It has no init segment to
+/// take (changed in #411), and joins the next epoch.
 #[test]
 fn a_join_after_the_stall_bound_is_not_served_the_dead_epoch() {
     let (h, c) = hub();
     at(&h, &c, 0, frame(true, 0, 100, Some(params(1)), false));
     c.0.store(10_001, Ordering::SeqCst); // stalled, no tick yet
-    let mut late = h.subscribe().unwrap();
+    assert!(h.subscribe().is_err());
+    assert_eq!(h.epoch(), 1);
     at(&h, &c, 10_500, frame(true, 900_000, 100, None, false));
-    let got = seen(&mut late);
-    assert_eq!(
-        got,
-        ["P1", "K2"],
-        "a joiner that arrived after the stall bound is ended by the stall it never saw"
-    );
+    let mut late = h.subscribe().unwrap();
+    at(&h, &c, 10_540, frame(false, 903_600, 100, None, false));
+    assert_eq!(seen(&mut late), ["K1"], "the new epoch, from its start");
 }
 
 /// The crate documentation: "The timer rules run on every publish and in `tick`". During a loss every
@@ -236,9 +249,10 @@ fn the_join_burst_bound_runs_on_publishes_that_are_dropped_by_a_loss() {
 #[test]
 fn lag_rule_b_runs_on_publishes_that_are_dropped_by_a_loss() {
     let (h, c) = hub_with(limits(|i| i.window_min_ms = 10_000));
+    at(&h, &c, 0, frame(true, 0, 100, Some(params(1)), false));
     let mut s = h.subscribe().unwrap();
-    // 10 fps, a keyframe every second, for 4 s: the reader never reads (trail 4 s > 3 s from 3.1 s).
-    for n in 0..=40u32 {
+    // 10 fps, a keyframe every second, for 4 s: the reader never reads (trail 4 s > 3 s from 3.2 s).
+    for n in 1..=40u32 {
         at(
             &h,
             &c,
@@ -273,26 +287,35 @@ fn lag_rule_b_runs_on_publishes_that_are_dropped_by_a_loss() {
 #[test]
 fn a_params_change_on_a_delta_is_held_until_the_next_keyframe() {
     let (h, c) = hub();
-    let mut a = h.subscribe().unwrap();
     at(&h, &c, 0, frame(true, 0, 100, Some(params(1)), false));
+    let mut a = h.subscribe().unwrap();
     at(&h, &c, 40, frame(false, 3600, 100, Some(params(2)), false));
     assert_eq!(h.epoch(), 1);
     assert_eq!(seen(&mut a).last().map(String::as_str), Some("E:restarted"));
-    let mut b = h.subscribe().unwrap();
     at(&h, &c, 80, frame(false, 7200, 100, None, false)); // still waiting
     at(&h, &c, 120, frame(true, 10_800, 100, None, false));
-    assert_eq!(seen(&mut b), ["P2", "K4"]);
+    let mut b = h.subscribe().unwrap();
+    assert!(
+        b.init()
+            .init_segment
+            .windows(5)
+            .any(|w| w == [0x68, 0xce, 0x38, 0x80, 2]),
+        "the new init is built from the held params"
+    );
+    at(&h, &c, 160, frame(false, 14_400, 100, None, false));
+    assert_eq!(seen(&mut b), ["K1"]);
 }
 
-/// An overrun keeps the epoch and the parameter sets: a joiner after it gets the kept params first.
+/// An overrun keeps the epoch and the parameter sets: a joiner after it gets the kept init, and the next
+/// keyframe starts its window.
 #[test]
-fn a_joiner_after_an_overrun_gets_the_kept_params_before_the_next_keyframe() {
+fn a_joiner_after_an_overrun_gets_the_kept_init_before_the_next_keyframe() {
     let (h, c) = hub_with(limits(|i| {
         i.window_max_entries = 256;
         i.window_min_ms = 10_000;
     }));
     at(&h, &c, 0, frame(true, 0, 100, Some(params(7)), false));
-    for n in 1..=256u32 {
+    for n in 1..=257u32 {
         at(
             &h,
             &c,
@@ -303,22 +326,33 @@ fn a_joiner_after_an_overrun_gets_the_kept_params_before_the_next_keyframe() {
     assert_eq!(h.retained_entries(), 0, "overrun");
     assert_eq!(h.epoch(), 0);
     let mut j = h.subscribe().unwrap();
+    assert!(
+        j.init()
+            .init_segment
+            .windows(5)
+            .any(|w| w == [0x68, 0xce, 0x38, 0x80, 7])
+    );
     at(&h, &c, 400, frame(true, 300 * 3600, 100, None, false));
-    assert_eq!(seen(&mut j), ["P7", "K258"]);
+    at(&h, &c, 440, frame(false, 301 * 3600, 100, None, false));
+    // The writer's sequence goes on across the overrun; the stale delta it held is not in the window.
+    assert_eq!(seen(&mut j), ["K259"]);
 }
 
-/// Frames handed out never carry params (the hub stores them once).
+/// Fragments never carry the parameter sets inline: the access unit is the frame's own bytes.
 #[test]
-fn delivered_frames_never_carry_params() {
+fn delivered_fragments_carry_the_access_unit_and_no_parameter_nal_units() {
     let (h, c) = hub();
-    let mut s = h.subscribe().unwrap();
     at(&h, &c, 0, frame(true, 0, 100, Some(params(1)), false));
+    let mut s = h.subscribe().unwrap();
     at(&h, &c, 40, frame(false, 3600, 100, Some(params(1)), false));
+    let mut n = 0;
     for i in drain(&mut s) {
-        if let HubItem::Frame(f) = i {
-            assert!(f.frame().params.is_none());
+        if let HubItem::Fragment(f) = i {
+            n += 1;
+            assert_eq!(f.au().as_ref(), avcc(f.is_sync(), 100).as_slice());
         }
     }
+    assert_eq!(n, 1);
 }
 
 // ---- bounded memory: an oracle over random traffic ----
@@ -345,24 +379,25 @@ fn random_traffic_keeps_w_and_the_entry_bound_and_reader_invariants() {
             i.window_max_entries = 256;
         }));
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        at(&h, &c, 0, frame(true, 0, 100, Some(params(1)), false));
         let mut subs: Vec<Option<Subscription>> =
             (0..64).map(|_| Some(h.subscribe().unwrap())).collect();
-        let mut last: Vec<Option<u64>> = vec![None; 64];
-        let mut after_skip = vec![false; 64];
+        let mut last: Vec<Option<(u64, u64, u32)>> = vec![None; 64];
         let mut ms = 0u64;
-        for n in 0..1500u32 {
+        for n in 1..1500u32 {
             ms += 1 + r.next() % 60;
             let len = match r.next() % 20 {
                 0 => (r.next() % (9 * MIB as u64)) as usize,
                 1..=3 => (r.next() % MIB as u64) as usize,
                 _ => (r.next() % 20_000) as usize,
             };
-            let mut data = Vec::with_capacity(len + (r.next() % 4096) as usize);
-            data.resize(len, 0);
+            let key = r.next() % 12 == 0;
+            let mut data = avcc(key, len);
+            data.reserve_exact((r.next() % 4096) as usize);
             let p = (r.next() % 200 == 0).then(|| params((r.next() % 3) as u8));
             let f = Frame::new(
                 data,
-                r.next() % 12 == 0,
+                key,
                 n.wrapping_mul(3600),
                 Timestamp::from_unix_millis(0),
                 p,
@@ -384,28 +419,20 @@ fn random_traffic_keeps_w_and_the_entry_bound_and_reader_invariants() {
                     let Some(s) = slot.as_mut() else { break };
                     match s.try_next() {
                         None => break,
-                        Some(HubItem::Frame(f)) => {
-                            if let Some(l) = last[i] {
-                                assert!(f.seq() > l, "seed {seed} sub {i}");
+                        Some(HubItem::Fragment(f)) => {
+                            match last[i] {
+                                // The first fragment is a keyframe; then no hole in seq and no time jump.
+                                None => assert!(f.is_sync(), "seed {seed} sub {i}"),
+                                Some((seq, tfdt, dur)) => {
+                                    assert_eq!(f.seq(), seq + 1, "seed {seed} sub {i}");
+                                    assert_eq!(f.tfdt(), tfdt + u64::from(dur), "seed {seed}");
+                                }
                             }
-                            if after_skip[i] {
-                                assert!(
-                                    f.frame().is_keyframe,
-                                    "seed {seed} sub {i}: delta after skip"
-                                );
-                            }
-                            after_skip[i] = false;
-                            last[i] = Some(f.seq());
-                        }
-                        Some(HubItem::Skipped { frames }) => {
-                            assert!(frames > 0);
-                            after_skip[i] = true;
+                            last[i] = Some((f.seq(), f.tfdt(), f.duration()));
                         }
                         Some(HubItem::End(_)) => {
-                            *slot = None;
-                            *slot = Some(h.subscribe().unwrap());
+                            *slot = h.subscribe().ok();
                             last[i] = None;
-                            after_skip[i] = false;
                             break;
                         }
                         Some(_) => {}
@@ -435,6 +462,7 @@ fn concurrent_producers_and_parked_readers_all_finish_without_a_lost_wakeup() {
             limits(|i| i.max_streams = 16),
             Step(AtomicU64::new(0)),
         );
+        h.publish(frame(true, 0, 64, Some(params(1)), false));
         let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
         let mut readers = Vec::new();
         for _ in 0..12 {
@@ -449,7 +477,7 @@ fn concurrent_producers_and_parked_readers_all_finish_without_a_lost_wakeup() {
                     let mut last_at = 0u64;
                     loop {
                         match s.next().await {
-                            HubItem::Frame(f) => {
+                            HubItem::Fragment(f) => {
                                 if f.seq() <= last_seq {
                                     return Err(format!("seq {} after {last_seq}", f.seq()));
                                 }
@@ -508,7 +536,7 @@ fn a_parked_reader_is_woken_by_a_tick_that_ends_the_epoch() {
     at(&h, &c, 0, frame(true, 0, 100, Some(params(1)), false));
     at(&h, &c, 40, frame(false, 3600, 100, None, false));
     let mut s = h.subscribe().unwrap();
-    let _ = drain(&mut s);
+    assert_eq!(seen(&mut s), ["K1"]);
     let (done_tx, done_rx) = mpsc::channel::<String>();
     let t = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()

@@ -72,6 +72,11 @@ pub enum Mp4BoxError {
     SampleTableTooLarge,
     /// A `trun` has samples but neither per-sample durations nor a `tfhd` default duration.
     MissingSampleDuration,
+    /// A `trun` has samples but no per-sample sizes and no `tfhd` default size.
+    MissingSampleSize,
+    /// A `trun`'s sample data starts before, or runs past the end of, the `mdat` that follows its
+    /// `moof`.
+    SampleDataOutsideMdat,
     /// A checked arithmetic operation overflowed.
     Overflow,
     /// The byte source failed.
@@ -103,6 +108,8 @@ impl fmt::Display for Mp4BoxError {
             Self::InvalidField(b) => write!(f, "invalid field in {b}"),
             Self::SampleTableTooLarge => f.write_str("sample table larger than its box"),
             Self::MissingSampleDuration => f.write_str("samples without a duration"),
+            Self::MissingSampleSize => f.write_str("samples without a size"),
+            Self::SampleDataOutsideMdat => f.write_str("sample data outside the mdat"),
             Self::Overflow => f.write_str("arithmetic overflow"),
             Self::Source(e) => write!(f, "{e}"),
         }
