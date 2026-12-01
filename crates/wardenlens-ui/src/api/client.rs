@@ -1,0 +1,556 @@
+//! The API client: URL building, the transport seam and response handling (ADR 0010 section 7).
+//!
+//! The transport is a trait so the client is tested natively with a fake; the browser implementation is
+//! `web::FetchTransport` (wasm only).
+
+use std::future::Future;
+
+use serde::{Serialize, de::DeserializeOwned};
+
+use super::ops::{Method, Op, OpKind};
+use crate::routes::is_valid_segment;
+
+/// Name of the CSRF header (ADR 0009 section 4.3). It is attached to every request, `GET` included.
+pub const CSRF_HEADER: &str = "X-Wardenlens-Csrf";
+
+/// The largest response body accepted, in bytes. A larger body is an error, never a truncation.
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
+
+/// A request handed to a [`Transport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The method.
+    pub method: Method,
+    /// The URL: a path and query, same-origin.
+    pub url: String,
+    /// Header names and values.
+    pub headers: Vec<(&'static str, String)>,
+    /// The body, when there is one.
+    pub body: Option<Vec<u8>>,
+}
+
+/// A response from a [`Transport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    /// The HTTP status.
+    pub status: u16,
+    /// The body, at most [`MAX_BODY`] bytes.
+    pub body: Vec<u8>,
+}
+
+/// Why a transport failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TransportError {
+    /// The request did not complete (offline, refused, aborted).
+    #[error("the request did not complete")]
+    Network,
+    /// The body was larger than [`MAX_BODY`].
+    #[error("the response body is larger than {MAX_BODY} bytes")]
+    TooLarge,
+}
+
+/// Sends one request. Single-threaded by design (the browser), so no `Send` bound.
+pub trait Transport {
+    /// Sends `req` and returns the response whatever its status.
+    fn send(&self, req: Request) -> impl Future<Output = Result<Response, TransportError>>;
+}
+
+/// Why a call failed. Each variant names the observed cause.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApiError {
+    /// The operation is a WebSocket row; it has no request/response call.
+    #[error("operation {0} is not a plain HTTP operation")]
+    NotHttp(&'static str),
+    /// A path parameter did not match the segment pattern; nothing was sent.
+    #[error("path parameter {0} is not a valid segment")]
+    InvalidPathParam(&'static str),
+    /// The path parameters given do not match the operation's template.
+    #[error("operation {0} takes different path parameters than given")]
+    PathParamMismatch(&'static str),
+    /// A query name that the operation does not declare.
+    #[error("operation {op} has no query parameter {name}")]
+    UnknownQuery {
+        /// The operation.
+        op: &'static str,
+        /// The offending name.
+        name: String,
+    },
+    /// A required query parameter that was not given.
+    #[error("operation {op} needs query parameter {name}")]
+    MissingQuery {
+        /// The operation.
+        op: &'static str,
+        /// The missing name.
+        name: &'static str,
+    },
+    /// The request body could not be serialised.
+    #[error("the request body could not be serialised")]
+    Encode,
+    /// The transport failed.
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    /// The response body was larger than [`MAX_BODY`].
+    #[error("the response body is larger than {MAX_BODY} bytes")]
+    TooLarge,
+    /// HTTP `401`: the app returns to the login page (#297).
+    #[error("not authenticated")]
+    Unauthenticated,
+    /// Any other non-success status.
+    #[error("the server answered status {0}")]
+    Status(u16),
+    /// The success body was not the expected JSON.
+    #[error("the response body is not the expected JSON")]
+    Decode,
+}
+
+/// The upper-case hex digit of a nibble.
+fn hex_digit(nibble: u8) -> char {
+    char::from_digit(u32::from(nibble), 16)
+        .unwrap_or('0')
+        .to_ascii_uppercase()
+}
+
+/// Percent-encodes a query value: everything except the unreserved set `A-Za-z0-9-._~` becomes `%XX` per UTF-8 byte.
+fn encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(hex_digit(b >> 4));
+            out.push(hex_digit(b & 0x0f));
+        }
+    }
+    out
+}
+
+/// Builds the request URL of `op`: path parameters substituted (each must pass [`is_valid_segment`]), query values
+/// percent-encoded, query names taken from `op` only. Nothing is built if anything is wrong.
+///
+/// # Errors
+///
+/// [`ApiError::NotHttp`], [`ApiError::PathParamMismatch`], [`ApiError::InvalidPathParam`],
+/// [`ApiError::UnknownQuery`] or [`ApiError::MissingQuery`].
+pub fn build_url(
+    op: &Op,
+    path_params: &[(&str, &str)],
+    query: &[(&str, &str)],
+) -> Result<String, ApiError> {
+    if matches!(op.kind, OpKind::Ws) {
+        return Err(ApiError::NotHttp(op.id));
+    }
+    let names_match = path_params.len() == op.path_params.len()
+        && op
+            .path_params
+            .iter()
+            .all(|n| path_params.iter().filter(|(k, _)| k == n).count() == 1);
+    if !names_match {
+        return Err(ApiError::PathParamMismatch(op.id));
+    }
+    let mut url = op.path.to_owned();
+    for name in op.path_params {
+        let value = path_params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or("", |(_, v)| *v);
+        if !is_valid_segment(value) {
+            return Err(ApiError::InvalidPathParam(name));
+        }
+        url = url.replace(&format!("{{{name}}}"), value);
+    }
+    for (name, _) in query {
+        if !op.query.iter().any(|q| q.name == *name) {
+            return Err(ApiError::UnknownQuery {
+                op: op.id,
+                name: (*name).to_owned(),
+            });
+        }
+    }
+    let mut parts = Vec::new();
+    for declared in op.query {
+        let given: Vec<&str> = query
+            .iter()
+            .filter(|(k, _)| *k == declared.name)
+            .map(|(_, v)| *v)
+            .collect();
+        if declared.required && given.is_empty() {
+            return Err(ApiError::MissingQuery {
+                op: op.id,
+                name: declared.name,
+            });
+        }
+        for value in given {
+            parts.push(format!("{}={}", declared.name, encode_query_value(value)));
+        }
+    }
+    if !parts.is_empty() {
+        url.push('?');
+        url.push_str(&parts.join("&"));
+    }
+    Ok(url)
+}
+
+/// The API client.
+#[derive(Debug, Clone)]
+pub struct Client<T> {
+    transport: T,
+    csrf: Option<String>,
+}
+
+impl<T: Transport> Client<T> {
+    /// A client without a session: no CSRF header is attached until [`Client::with_csrf`] sets one.
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            csrf: None,
+        }
+    }
+
+    /// Sets the per-session CSRF token (its source is task #297).
+    #[must_use]
+    pub fn with_csrf(mut self, token: String) -> Self {
+        self.csrf = Some(token);
+        self
+    }
+
+    /// Calls a plain HTTP operation and decodes the JSON success body.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ApiError`]; a bad parameter fails before the transport is used.
+    pub async fn call<R: DeserializeOwned, B: Serialize>(
+        &self,
+        op: &Op,
+        path_params: &[(&str, &str)],
+        query: &[(&str, &str)],
+        body: Option<&B>,
+    ) -> Result<R, ApiError> {
+        let OpKind::Http(method) = op.kind else {
+            return Err(ApiError::NotHttp(op.id));
+        };
+        let url = build_url(op, path_params, query)?;
+        let mut headers = vec![("Accept", "application/json".to_owned())];
+        if let Some(token) = &self.csrf {
+            headers.push((CSRF_HEADER, token.clone()));
+        }
+        let body = match body {
+            Some(b) => {
+                headers.push(("Content-Type", "application/json".to_owned()));
+                Some(serde_json::to_vec(b).map_err(|_| ApiError::Encode)?)
+            }
+            None => None,
+        };
+        let response = self
+            .transport
+            .send(Request {
+                method,
+                url,
+                headers,
+                body,
+            })
+            .await?;
+        if response.body.len() > MAX_BODY {
+            return Err(ApiError::TooLarge);
+        }
+        match response.status {
+            200..=299 => serde_json::from_slice(&response.body).map_err(|_| ApiError::Decode),
+            401 => Err(ApiError::Unauthenticated),
+            other => Err(ApiError::Status(other)),
+        }
+    }
+
+    /// `call` for an operation with no request body.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::call`].
+    pub async fn get<R: DeserializeOwned>(
+        &self,
+        op: &Op,
+        path_params: &[(&str, &str)],
+        query: &[(&str, &str)],
+    ) -> Result<R, ApiError> {
+        self.call::<R, ()>(op, path_params, query, None).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::api::ops::{GET_CAMERA, HEALTH, LIST_RECORDINGS, OPS};
+    use crate::api::types::{CameraList, Health};
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+    }
+
+    struct Fake {
+        seen: RefCell<Vec<Request>>,
+        reply: Result<Response, TransportError>,
+    }
+
+    impl Fake {
+        fn ok(status: u16, body: &str) -> Self {
+            Self {
+                seen: RefCell::new(Vec::new()),
+                reply: Ok(Response {
+                    status,
+                    body: body.as_bytes().to_vec(),
+                }),
+            }
+        }
+    }
+
+    impl Transport for &Fake {
+        fn send(&self, req: Request) -> impl Future<Output = Result<Response, TransportError>> {
+            self.seen.borrow_mut().push(req);
+            std::future::ready(self.reply.clone())
+        }
+    }
+
+    #[test]
+    fn path_parameter_table() {
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "%2e",
+            "%2E",
+            "%2e%2e",
+            ".%2e",
+            "%2e.",
+            "a/b",
+            "a%2Fb",
+            "a\\b",
+            "a\0b",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                build_url(&GET_CAMERA, &[("id", bad)], &[]),
+                Err(ApiError::InvalidPathParam("id")),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            build_url(&GET_CAMERA, &[("id", "reolink-1")], &[]),
+            Ok(GET_CAMERA.path.replace("{id}", "reolink-1"))
+        );
+        assert_eq!(
+            build_url(&GET_CAMERA, &[("id", "2026-11-29T10:00:00+02:00")], &[]),
+            Ok(GET_CAMERA.path.replace("{id}", "2026-11-29T10:00:00+02:00"))
+        );
+    }
+
+    #[test]
+    fn path_parameters_must_match_the_template() {
+        assert_eq!(
+            build_url(&GET_CAMERA, &[], &[]),
+            Err(ApiError::PathParamMismatch("get_camera"))
+        );
+        assert_eq!(
+            build_url(&GET_CAMERA, &[("other", "x")], &[]),
+            Err(ApiError::PathParamMismatch("get_camera"))
+        );
+        assert_eq!(
+            build_url(&GET_CAMERA, &[("id", "a"), ("id", "b")], &[]),
+            Err(ApiError::PathParamMismatch("get_camera"))
+        );
+        assert_eq!(
+            build_url(&HEALTH, &[("id", "a")], &[]),
+            Err(ApiError::PathParamMismatch("health"))
+        );
+    }
+
+    #[test]
+    fn query_values_are_percent_encoded() {
+        for (raw, encoded) in [
+            ("a+b", "a%2Bb"),
+            ("a&b=c", "a%26b%3Dc"),
+            ("a b", "a%20b"),
+            ("é", "%C3%A9"),
+            ("A-z_0.9~", "A-z_0.9~"),
+            ("%", "%25"),
+            ("a\0", "a%00"),
+        ] {
+            assert_eq!(
+                build_url(&LIST_RECORDINGS, &[], &[("camera", raw)]),
+                Ok(format!("{}?camera={encoded}", LIST_RECORDINGS.path)),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_names_come_only_from_the_operation_in_declared_order() {
+        assert_eq!(
+            build_url(&LIST_RECORDINGS, &[], &[("limit", "5"), ("camera", "c1")]),
+            Ok(format!("{}?camera=c1&limit=5", LIST_RECORDINGS.path))
+        );
+        assert_eq!(
+            build_url(&LIST_RECORDINGS, &[], &[("camera", "c1"), ("evil&x", "1")]),
+            Err(ApiError::UnknownQuery {
+                op: "list_recordings",
+                name: "evil&x".into()
+            })
+        );
+        assert_eq!(
+            build_url(&LIST_RECORDINGS, &[], &[("limit", "5")]),
+            Err(ApiError::MissingQuery {
+                op: "list_recordings",
+                name: "camera"
+            })
+        );
+    }
+
+    #[test]
+    fn every_operation_path_builds() {
+        for op in OPS {
+            let params: Vec<(&str, &str)> = op.path_params.iter().map(|n| (*n, "x")).collect();
+            let query: Vec<(&str, &str)> = op
+                .query
+                .iter()
+                .filter(|q| q.required)
+                .map(|q| (q.name, "x"))
+                .collect();
+            let url = build_url(op, &params, &query).expect("builds");
+            assert!(url.starts_with(op.path.split('{').next().unwrap_or_default()));
+            assert!(!url.contains('{'), "{url}");
+        }
+    }
+
+    #[test]
+    fn decodes_a_success_body_and_attaches_the_csrf_header_to_get() {
+        let fake = Fake::ok(200, r#"{"status":"ok"}"#);
+        let client = Client::new(&fake).with_csrf("tok".into());
+        let health: Health = block_on(client.get(&HEALTH, &[], &[])).expect("ok");
+        assert_eq!(health.status, "ok");
+        let seen = fake.seen.borrow();
+        assert_eq!(seen[0].method, Method::Get);
+        assert!(seen[0].headers.contains(&(CSRF_HEADER, "tok".to_owned())));
+        assert_eq!(seen[0].body, None);
+    }
+
+    #[test]
+    fn no_session_means_no_csrf_header() {
+        let fake = Fake::ok(200, r#"{"status":"ok"}"#);
+        let client = Client::new(&fake);
+        let _: Health = block_on(client.get(&HEALTH, &[], &[])).expect("ok");
+        assert!(
+            fake.seen.borrow()[0]
+                .headers
+                .iter()
+                .all(|(k, _)| *k != CSRF_HEADER)
+        );
+    }
+
+    #[test]
+    fn a_bad_parameter_never_reaches_the_transport() {
+        let fake = Fake::ok(200, "{}");
+        let client = Client::new(&fake);
+        let r: Result<Health, _> = block_on(client.get(&GET_CAMERA, &[("id", "../x")], &[]));
+        assert_eq!(r, Err(ApiError::InvalidPathParam("id")));
+        assert!(fake.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn status_mapping() {
+        for (status, want) in [
+            (401, ApiError::Unauthenticated),
+            (403, ApiError::Status(403)),
+            (404, ApiError::Status(404)),
+            (500, ApiError::Status(500)),
+            (199, ApiError::Status(199)),
+            (300, ApiError::Status(300)),
+        ] {
+            let fake = Fake::ok(status, r#"{"status":"ok"}"#);
+            let r: Result<Health, _> = block_on(Client::new(&fake).get(&HEALTH, &[], &[]));
+            assert_eq!(r, Err(want), "{status}");
+        }
+        let fake = Fake::ok(204, r#"{"status":"ok"}"#);
+        assert!(block_on(Client::new(&fake).get::<Health>(&HEALTH, &[], &[])).is_ok());
+    }
+
+    #[test]
+    fn body_cap_is_an_error_not_a_truncation() {
+        let at_cap = format!("{{\"status\":\"{}\"}}", "a".repeat(MAX_BODY - 13));
+        assert_eq!(at_cap.len(), MAX_BODY);
+        let fake = Fake::ok(200, &at_cap);
+        assert!(block_on(Client::new(&fake).get::<Health>(&HEALTH, &[], &[])).is_ok());
+        let over = format!("{at_cap} ");
+        let fake = Fake::ok(200, &over);
+        assert_eq!(
+            block_on(Client::new(&fake).get::<Health>(&HEALTH, &[], &[])),
+            Err(ApiError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn undecodable_and_transport_failures_are_distinct() {
+        let fake = Fake::ok(200, "not json");
+        assert_eq!(
+            block_on(Client::new(&fake).get::<CameraList>(&HEALTH, &[], &[])),
+            Err(ApiError::Decode)
+        );
+        let fake = Fake {
+            seen: RefCell::new(Vec::new()),
+            reply: Err(TransportError::Network),
+        };
+        assert_eq!(
+            block_on(Client::new(&fake).get::<Health>(&HEALTH, &[], &[])),
+            Err(ApiError::Transport(TransportError::Network))
+        );
+        let fake = Fake {
+            seen: RefCell::new(Vec::new()),
+            reply: Err(TransportError::TooLarge),
+        };
+        assert_eq!(
+            block_on(Client::new(&fake).get::<Health>(&HEALTH, &[], &[])),
+            Err(ApiError::Transport(TransportError::TooLarge))
+        );
+    }
+
+    #[test]
+    fn a_websocket_row_is_not_a_plain_call() {
+        let ws = Op {
+            kind: OpKind::Ws,
+            ..HEALTH
+        };
+        assert_eq!(build_url(&ws, &[], &[]), Err(ApiError::NotHttp("health")));
+        let fake = Fake::ok(200, "{}");
+        let r: Result<Health, _> = block_on(Client::new(&fake).get(&ws, &[], &[]));
+        assert_eq!(r, Err(ApiError::NotHttp("health")));
+    }
+
+    #[test]
+    fn a_body_is_serialised_with_a_content_type_and_the_csrf_header() {
+        let fake = Fake::ok(200, r#"{"status":"ok"}"#);
+        let op = Op {
+            kind: OpKind::Http(Method::Post),
+            ..HEALTH
+        };
+        let client = Client::new(&fake).with_csrf("t".into());
+        let _: Health =
+            block_on(client.call(&op, &[], &[], Some(&serde_json::json!({"a": 1})))).expect("ok");
+        let seen = fake.seen.borrow();
+        assert_eq!(seen[0].method, Method::Post);
+        assert_eq!(seen[0].body.as_deref(), Some(br#"{"a":1}"#.as_slice()));
+        assert!(
+            seen[0]
+                .headers
+                .contains(&("Content-Type", "application/json".to_owned()))
+        );
+        assert!(seen[0].headers.contains(&(CSRF_HEADER, "t".to_owned())));
+    }
+}

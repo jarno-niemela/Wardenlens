@@ -12,7 +12,7 @@ Keep this file short; details live in the linked docs.
 - Follow `docs/CODING_GUIDELINES.md` (cite rule IDs in reviews). No `unsafe`, no panics in non-test code.
 
 ## Map
-- `crates/wardenlens-core` — pure domain logic (no I/O) · `crates/wardenlens-cli` — binary `wardenlens`
+- `crates/wardenlens-core` — pure domain logic (no I/O) · `crates/wardenlens-cli` — binary `wardenlens` · `crates/wardenlens-ui` — Leptos web UI (wasm; `scripts/ui-build`, ADR 0010)
 - `docs/WORKFLOW.md` — ticket lifecycle, labels, roles, merge gate · `docs/CODING_GUIDELINES.md` · `docs/adr/`
 - `.claude/agents/` — implementer (sonnet), reviewer / security-auditor / adversary / planner (opus)
 - `.claude/skills/` — `/work`, `/plan-epic`, `/new-ticket`, `/verify`, `/ticket-audit`, `rust-guidelines`, `defect-patterns` (read before DONE), `/retro` (turn review findings into skill updates)
