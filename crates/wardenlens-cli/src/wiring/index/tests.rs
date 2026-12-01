@@ -38,6 +38,9 @@ use crate::wiring::{ConnectionStats, HttpLimits};
 const HANG: Duration = Duration::from_secs(30);
 /// ADR 0007 section 9: written out, so changing the production constant fails the tests.
 const ADR_PERMITS: usize = 16;
+/// #420: permits reserved for authenticated reads, and so what an unauthenticated flood can hold.
+const ADR_AUTH_RESERVE: usize = 4;
+const ADR_PREAUTH_PERMITS: usize = ADR_PERMITS - ADR_AUTH_RESERVE;
 
 /// Closures started and not yet returned, and the most there have been at once (ADR 0007 W1).
 #[derive(Debug, Default)]
@@ -140,6 +143,13 @@ impl Sleeper for SpinSleeper {
 /// Test-only delegate, so the tests can wedge the index; the mutex itself stays private to `cell`.
 impl SharedIndex {
     fn lock_background(&self) -> std::sync::MutexGuard<'_, Index> {
+        self.cell.lock_background()
+    }
+}
+
+/// The same for a test that holds the lock through the background handle.
+impl BackgroundIndex {
+    pub(in crate::wiring) fn lock_background(&self) -> std::sync::MutexGuard<'_, Index> {
         self.cell.lock_background()
     }
 }
@@ -295,6 +305,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     clock: Arc<FakeClock>,
     index: SharedIndex,
+    background: BackgroundIndex,
     token: Token,
 }
 
@@ -315,11 +326,12 @@ impl Fixture {
         let sleeper = sleeper(&clock);
         let own = Arc::clone(&clock);
         let shared_clock: Arc<dyn MonotonicClock> = own;
-        let index = SharedIndex::with_timing(raw, shared_clock, sleeper);
+        let (index, background) = with_timing(raw, shared_clock, sleeper);
         Self {
             _dir: dir,
             clock,
             index,
+            background,
             token,
         }
     }
@@ -739,16 +751,53 @@ fn wiring_sources(dir: &Path, out: &mut Vec<(String, String)>) {
             if name != "tests" {
                 wiring_sources(&path, out);
             }
-        } else if Path::new(&name).extension().is_some_and(|e| e == "rs")
-            && name != "tests.rs"
-            && !name.starts_with("tests_")
-        {
+        } else if Path::new(&name).extension().is_some_and(|e| e == "rs") && name != "tests.rs" {
             out.push((
                 path.display().to_string(),
                 fs::read_to_string(&path).unwrap(),
             ));
         }
     }
+}
+
+/// True when the `r` at `at` begins a token: nothing identifier-like before it, or only the `b` or
+/// `c` of `br"..."` / `cr"..."` that itself begins one.
+fn token_start(c: &[char], at: usize) -> bool {
+    let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+    match at.checked_sub(1).map(|p| c[p]) {
+        None => true,
+        Some('b' | 'c') => at == 1 || !ident(c[at - 2]),
+        Some(p) => !ident(p),
+    }
+}
+
+/// For a raw string that starts with the `r` at `at` (`r"`, `r#"`, `r##"`, ...): the index just
+/// past its closing quote and hashes; `None` when this `r` does not open a raw string (a raw
+/// identifier `r#try`, a plain identifier). An unterminated raw string ends at the end of text.
+fn raw_string_end(c: &[char], at: usize) -> Option<usize> {
+    let mut j = at + 1;
+    while c.get(j) == Some(&'#') {
+        j += 1;
+    }
+    let hashes = j - at - 1;
+    if c.get(j) != Some(&'"') {
+        return None;
+    }
+    j += 1;
+    while j < c.len() {
+        if c[j] == '"'
+            && c[j + 1..]
+                .iter()
+                .take(hashes)
+                .filter(|h| **h == '#')
+                .count()
+                == hashes
+        {
+            return Some(j + 1 + hashes);
+        }
+        j += 1;
+    }
+    Some(c.len())
 }
 
 /// The source without comments (line, and nested block comments) and without any white space.
@@ -783,6 +832,12 @@ fn code_only(text: &str) -> String {
                         _ => i += 1,
                     }
                 }
+            }
+            // A raw string (`r"\"`, `r#"..."#`, `br"..."`): no escapes, ends at `"` and as many `#`
+            // as it opened with. Only where `r` starts a token, so `for` or `bar` do not count.
+            ('r', Some('"' | '#')) if raw_string_end(&c, i).is_some() && token_start(&c, i) => {
+                out.push_str("\"\"");
+                i = raw_string_end(&c, i).unwrap_or(c.len());
             }
             ('"', _) => {
                 // The contents are dropped (a brace or a banned word in a string is not code).
@@ -864,6 +919,12 @@ fn check_banned(path: &str, code: &str, home: bool, index_rs: bool) {
         "block_in_place",
         "spawn_blocking::",
         "spawn_blocking as",
+        // `include!` pulls another file into this scope, where it is scanned only as a plain file
+        // (it would see `cell`'s private fields if it sits in `cell`).
+        "include!",
+        // The type that reads rows through the background handle's bare lock: `Storage::open`
+        // builds it, and an alias of `Storage` would hide that call, not this name.
+        "StorageFiles",
     ] {
         assert!(
             !code.contains(needle),
@@ -880,12 +941,12 @@ fn check_banned(path: &str, code: &str, home: bool, index_rs: bool) {
     );
 }
 
-/// `code` without the body of every `impl SegmentIndex for SharedIndex` block (the one home of
-/// the background lock's callers).
+/// `code` without the body of every `impl SegmentIndex for BackgroundIndex` block (the one home
+/// of the background lock's callers).
 fn without_background_impls(code: &str) -> String {
     let mut rest = code.to_owned();
     for (header, body) in impl_blocks(code) {
-        if header == "implSegmentIndexforSharedIndex" {
+        if header == "implSegmentIndexforBackgroundIndex" {
             rest = rest.replace(body, "");
         }
     }
@@ -902,7 +963,7 @@ fn check_index_source(path: &str, text: &str) {
             .matches("lock_background")
             .count(),
         0,
-        "{path}: `lock_background` outside `impl SegmentIndex for SharedIndex`"
+        "{path}: `lock_background` outside `impl SegmentIndex for BackgroundIndex`"
     );
     for needle in [".lock()", "spawn_blocking", "lock_until(", "Mutex<Index>"] {
         assert!(
@@ -914,18 +975,30 @@ fn check_index_source(path: &str, text: &str) {
     assert_eq!(
         blocks
             .iter()
-            .filter(|(h, _)| *h == "implSegmentIndexforSharedIndex")
+            .filter(|(h, _)| *h == "implSegmentIndexforBackgroundIndex")
             .count(),
         1,
         "{path}: the background impl"
+    );
+    // The request-path handle is not a `SegmentIndex` (the compile-time test pins it too).
+    assert!(
+        !code.contains("SegmentIndexforSharedIndex"),
+        "{path}: `SharedIndex` implements `SegmentIndex`"
     );
     let mut ports = 0;
     for (header, body) in &blocks {
         if header.starts_with("implTokenStore") || header.starts_with("implSegmentLister") {
             ports += 1;
+            // The authentication lookup is the one pre-auth caller (it may not take the 4
+            // reserved permits); the listing is authenticated.
+            let helper = if header.starts_with("implTokenStore") {
+                ".read_preauth("
+            } else {
+                ".read("
+            };
             assert!(
-                body.contains(".read("),
-                "{path}: `{header}` does not use the helper"
+                body.contains(helper),
+                "{path}: `{header}` does not use the helper `{helper}`"
             );
             assert!(
                 !body.contains("lock_background"),
@@ -959,11 +1032,61 @@ fn check_cell_source(path: &str, text: &str) {
             "{path}: `{needle}` is not inside `{home}`"
         );
     };
-    inside(".lock", "fnlock_background(");
+    inside(".lock(", "fnlock_background(");
     inside("try_lock", "fnlock_until<");
-    inside("spawn_blocking", "asyncfnread<");
-    inside("lock_until(", "asyncfnread<");
+    inside("spawn_blocking", "asyncfnrun<");
+    inside("lock_until(", "fnlocked<");
+    inside(".with_busy_timeout(", "fnlocked<");
     assert_eq!(code.matches("fnlock_background(").count(), 1, "{path}");
+    // Only the definition names it: no other fn of the cell may call the bare lock.
+    assert!(
+        !code.contains(".lock_background") && !code.contains("::lock_background"),
+        "{path}: a call of `lock_background` inside the cell"
+    );
+}
+
+/// True when `code` (without white space) has a statement other than a `use` that ends with the
+/// type name `Storage` (a `type Opener = ...Storage;` alias).
+fn storage_type_alias(code: &str) -> bool {
+    code.match_indices("Storage;").any(|(at, _)| {
+        let word_start =
+            at == 0 || !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let stmt = code[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+        let head = &code[stmt..at];
+        word_start && !head.starts_with("use") && !head.starts_with("pubuse")
+    })
+}
+
+/// The rules for every other wiring source (`code` is [`code_only`] of it).
+fn check_other_source(path: &str, code: &str) {
+    assert!(
+        !code.contains("lock_background"),
+        "{path} calls the background lock"
+    );
+    check_banned(path, code, false, false);
+    // `Storage::open` and `open_with` build a `StorageFiles` that reads rows through the
+    // background handle's bare lock; the service uses `open_on`, which requires a lookup.
+    // These are `test-support`-only in `wardenlens-storage`, so the type system keeps them out of a
+    // production build; the text scan is the backstop, including the spellings that hide the call.
+    for needle in [
+        "Storage::open(",
+        "Storage::open_with(",
+        "::open::<",
+        "::open_with::<",
+        "Storageas",
+    ] {
+        assert!(
+            !code.contains(needle),
+            "{path}: `{needle}`: a request-path `StorageFiles` without a lookup"
+        );
+    }
+    assert!(!storage_type_alias(code), "{path}: an alias of `Storage`");
+    // The background handle is named only where it is built and handed to the recorders and the
+    // storage loop (`wiring/mod.rs`).
+    assert!(
+        path.ends_with("wiring/mod.rs") || !code.contains("BackgroundIndex"),
+        "{path} names `BackgroundIndex`"
+    );
 }
 
 #[test]
@@ -982,11 +1105,7 @@ fn a_bare_lock_on_the_shared_index_appears_only_in_the_sanctioned_places() {
             seen_cell = true;
             check_cell_source(path, text);
         } else {
-            assert!(
-                !code.contains("lock_background"),
-                "{path} calls the background lock"
-            );
-            check_banned(path, &code, false, false);
+            check_other_source(path, &code);
         }
         // The mutex type is named only where it lives.
         if !path.ends_with("wiring/index/cell.rs") {
@@ -1007,3 +1126,17 @@ fn a_bare_lock_on_the_shared_index_appears_only_in_the_sanctioned_places() {
 mod adversary_410;
 
 mod adversary_410_r2;
+
+mod adversary_410_r4;
+
+mod ticket_420;
+
+mod adversary_420;
+
+#[expect(
+    clippy::collapsible_if,
+    reason = "the adversary's regression test is kept byte for byte"
+)]
+mod adversary_420_r2;
+
+mod adversary_420_r3;

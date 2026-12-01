@@ -883,7 +883,7 @@
                 }
               }
             },
-            "description": "The archive is unavailable, too many downloads are running, or the token store did not answer in time"
+            "description": "The archive is unavailable, too many downloads are running, or the token store or the index did not answer in time"
           }
         },
         "summary": "Streams a recorded segment (`video/mp4`), whole or as one byte range."

@@ -39,6 +39,7 @@ mod tokens;
 
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::registry::Held;
 use crate::sql::Db;
@@ -82,7 +83,69 @@ pub(crate) fn parent_of(path: &Path) -> &Path {
     }
 }
 
+/// Restores the busy timeout that was in force when the scope began (also when the scoped
+/// closure panics): the default at the outermost level, the enclosing scope's value in a nested one.
+struct BusyScope<'a> {
+    index: &'a mut Index,
+    previous: Duration,
+}
+
+impl Drop for BusyScope<'_> {
+    fn drop(&mut self) {
+        // The setter only stores the timeout in the open connection; it has nothing to report.
+        let _ = self.index.conn.set_busy_timeout(self.previous);
+    }
+}
+
 impl Index {
+    /// The busy timeout of the connection right now (5 s unless inside
+    /// [`with_busy_timeout`](Self::with_busy_timeout)).
+    ///
+    /// # Errors
+    /// [`IndexError::Sqlite`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn busy_timeout(&self) -> Result<Duration, IndexError> {
+        self.current_busy_timeout()
+    }
+
+    fn current_busy_timeout(&self) -> Result<Duration, IndexError> {
+        let ms: i64 = sql::query_row(&self.conn, sql::GET_BUSY, [], |r| r.get(0))
+            .map_err(IndexError::sqlite("busy timeout"))?;
+        Ok(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+    }
+
+    /// Runs `f` with the connection's busy timeout set to `timeout` (ADR 0009 section 5.2: 0.5 s
+    /// on the request path), and restores the value in force before it (so [`BUSY_TIMEOUT`] at the
+    /// outermost level, the enclosing scope's value in a nested call) before returning, also when
+    /// `f` panics, so no other caller of the shared handle ever sees the short value.
+    ///
+    /// # Errors
+    /// [`IndexError::PragmaRefused`] when `timeout` is more than SQLite's `int` milliseconds
+    /// (`i32::MAX`; the setter would panic on it); [`IndexError::Sqlite`] when the current value
+    /// cannot be read or the new one cannot be set. `f` is then not run.
+    pub fn with_busy_timeout<R>(
+        &mut self,
+        timeout: Duration,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, IndexError> {
+        if i32::try_from(timeout.as_millis()).is_err() {
+            return Err(IndexError::PragmaRefused {
+                pragma: "busy_timeout",
+            });
+        }
+        let previous = self.current_busy_timeout()?;
+        self.conn
+            .set_busy_timeout(timeout)
+            .map_err(IndexError::sqlite("busy timeout"))?;
+        let scope = BusyScope {
+            index: self,
+            previous,
+        };
+        let out = f(&mut *scope.index);
+        drop(scope);
+        Ok(out)
+    }
+
     /// Opens the index at `path`, creating it (mode `0600`) when the file is missing or empty,
     /// and migrates it to the schema of this build.
     ///

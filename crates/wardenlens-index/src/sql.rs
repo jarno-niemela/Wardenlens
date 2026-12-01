@@ -418,6 +418,11 @@ impl Db {
     pub(crate) fn last_insert_rowid(&self) -> i64 {
         self.0.last_insert_rowid()
     }
+
+    /// Sets the connection's busy timeout (the one scoped setter, `Index::with_busy_timeout`).
+    pub(crate) fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<()> {
+        self.0.busy_timeout(timeout)
+    }
 }
 
 // The only places SQL text reaches `rusqlite`.

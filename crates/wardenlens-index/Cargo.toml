@@ -7,6 +7,11 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+# `Index::busy_timeout`, the read-back of the scoped busy timeout, for the tests of the crates that
+# use `with_busy_timeout`. Not needed by any production build.
+test-support = []
+
 [dependencies]
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 serde_json = "1"

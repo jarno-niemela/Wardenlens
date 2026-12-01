@@ -14,8 +14,9 @@ use super::types::{SegmentId, Tier};
 
 /// Why a segment could not be opened.
 ///
-/// The variants are the three cases the API maps to HTTP statuses (#62): not
-/// found to 404, archive unavailable to 503, I/O to 500. No variant carries a
+/// The variants are the cases the API maps to HTTP statuses (#62): not
+/// found to 404, archive unavailable to 503, index unavailable to 503 with
+/// `Retry-After` (#420), I/O to 500. No variant carries a
 /// path, a root or any text from the input (SEC-6); `Io` keeps only the
 /// [`io::ErrorKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -28,6 +29,10 @@ pub enum SegmentOpenError {
     /// The row names the archive tier and the archive is unavailable. (503)
     #[error("archive unavailable")]
     ArchiveUnavailable,
+    /// The index did not answer in time: no lookup permit or no lock by the deadline
+    /// (ADR 0009 section 7, #420). Transient; retry later. (503 with `Retry-After`)
+    #[error("index unavailable")]
+    IndexUnavailable,
     /// Any other failure while opening or measuring the file. (500)
     ///
     /// An `io::ErrorKind::NotFound` here is still an I/O failure: only the
@@ -138,7 +143,9 @@ impl<H: Read + Seek> OpenedSegment<H> {
 /// - Return [`SegmentOpenError::NotFound`] for no row or no file on the row's
 ///   tier after the re-read, [`SegmentOpenError::ArchiveUnavailable`] when the
 ///   row says archive and the archive state is unavailable, and
-///   [`SegmentOpenError::Io`] for everything else. Errors carry no path.
+///   [`SegmentOpenError::IndexUnavailable`] when the index gave no answer by its
+///   deadline, and [`SegmentOpenError::Io`] for everything else. Errors carry no
+///   path.
 /// - Build the result with [`OpenedSegment::from_handle`], so the length
 ///   matches the handle and the handle starts at byte 0. The reported tier is
 ///   the tier the file was actually opened from.
