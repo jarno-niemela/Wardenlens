@@ -36,6 +36,7 @@ mod backoff_log;
 mod http;
 mod index;
 mod limits;
+mod live;
 mod lock;
 mod status;
 mod storage_task;
@@ -86,6 +87,10 @@ pub(crate) struct CameraInput<S> {
     pub(crate) source: S,
 }
 
+/// The hub handles of the cameras that started (a test hook).
+#[cfg(test)]
+pub(crate) type LiveProbe = Arc<std::sync::Mutex<Vec<wardenlens_live::HubHandle<InstantClock>>>>;
+
 /// Knobs with production defaults; tests shrink them.
 #[derive(Clone)]
 pub(crate) struct Tuning {
@@ -99,12 +104,33 @@ pub(crate) struct Tuning {
     /// Test hook run before each recorder is built (to hold a camera in start-up).
     #[cfg(test)]
     pub(crate) before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test hook: every camera's live hub handle is pushed here when it starts.
+    #[cfg(test)]
+    pub(crate) live_probe: Option<LiveProbe>,
     /// Two directories of one filesystem as hot and archive (storage's test switch).
     #[cfg(test)]
     pub(crate) allow_same_filesystem: bool,
     /// Test hook: the UI bundle load never finishes (an injected stall, not a real mount).
     #[cfg(test)]
     pub(crate) stall_ui_load: bool,
+}
+
+/// The test hooks of [`Tuning`], as the camera set-up reads them.
+#[cfg(test)]
+#[derive(Clone)]
+struct Hooks {
+    before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
+    live_probe: Option<LiveProbe>,
+}
+
+#[cfg(test)]
+impl Tuning {
+    fn hooks(&self) -> Hooks {
+        Hooks {
+            before_recorder: self.before_recorder.clone(),
+            live_probe: self.live_probe.clone(),
+        }
+    }
 }
 
 impl Default for Tuning {
@@ -118,6 +144,8 @@ impl Default for Tuning {
             stats: ConnectionStats::default(),
             #[cfg(test)]
             before_recorder: None,
+            #[cfg(test)]
+            live_probe: None,
             #[cfg(test)]
             allow_same_filesystem: false,
             #[cfg(test)]
@@ -180,6 +208,11 @@ impl wardenlens_core::time::Clock for SystemClock {
 /// A camera whose tasks are running.
 struct Running {
     supervisor: JoinHandle<()>,
+    /// The hub's pump and ticker; `None` when the live limits were refused (the recorder runs regardless). The
+    /// pump ends when the recorder's frame source (which owns the tee) is dropped.
+    live: Option<wardenlens_live::ProducerTasks>,
+    /// Read at shutdown for the log; #301 serves subscribers from it.
+    live_hub: Option<wardenlens_live::HubHandle<InstantClock>>,
     recorder: JoinHandle<RecorderHealth>,
     /// Wakes the storage loop on `ENOSPC`; ends with the recorder's health channel. Kept here so
     /// that the wiring cannot be dropped without the compiler noticing (see `stop_all`).
@@ -363,7 +396,7 @@ where
             links: links.clone(),
             reconciled: &reconciled,
             #[cfg(test)]
-            before_recorder: tuning.before_recorder.clone(),
+            hooks: tuning.hooks(),
         },
         &storage,
     )
@@ -531,6 +564,13 @@ async fn stop_all(
         } else {
             on_time = false;
         }
+        // The recorder's source, and the tee in it, is gone: the pump ends and closes the hub.
+        if let Some(live) = r.live {
+            on_time &= end_live(deadline, live).await;
+        }
+        if let Some(hub) = r.live_hub {
+            tracing::info!(live_hub = ?hub.closed_reason(), "live hub ended");
+        }
         // It ends by itself with the recorder's health channel; make sure either way.
         r.wake_watcher.abort();
     }
@@ -538,6 +578,17 @@ async fn stop_all(
     on_time &= within(deadline, storage_stopped).await.is_some();
     on_time &= within(deadline, http).await.is_some();
     on_time
+}
+
+/// Waits for a camera's live pump until `deadline`, then aborts it and the ticker, so that no task outlives the
+/// stop. `false` if the pump overran the deadline.
+async fn end_live(deadline: Instant, live: wardenlens_live::ProducerTasks) -> bool {
+    let pump = live.pump.abort_handle();
+    let done = within(deadline, live.pump).await.is_some();
+    pump.abort();
+    // The ticker ends within a tick of the hub closing; make sure either way.
+    live.ticks.abort();
+    done
 }
 
 /// Awaits `handle` until `deadline`. `None` when it did not finish in time or panicked.
@@ -579,7 +630,7 @@ struct Shared<'a> {
     stop: CancelToken,
     /// Test hook run on the blocking pool before a recorder is built.
     #[cfg(test)]
-    before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
+    hooks: Hooks,
     /// The start-up reconciliation: the newest key it saw per camera is the recorder's seed.
     reconciled: &'a Reconciled,
 }
@@ -601,7 +652,7 @@ impl Setup<'_> {
             let (id, hot, index) = (id.clone(), Arc::clone(&shared.hot), shared.index.clone());
             let (config, newest) = (shared.config, shared.reconciled.newest.get(&id));
             #[cfg(test)]
-            let hook = shared.before_recorder.clone();
+            let hook = shared.hooks.before_recorder.clone();
             let blocking = tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 if let Some(h) = hook {
@@ -646,10 +697,23 @@ impl Setup<'_> {
             wall_now,
         ));
         let wake_watcher = wire_storage_wake(health, self.wake);
-        let recorder =
-            tokio::task::spawn_blocking(move || recorder.run(ChannelSource::new(frames)));
+        // The recorder's own thread offers each frame it takes to the live tee, without waiting, before it
+        // processes it (ADR 0008 section 1): the supervisor sends straight into the recorder's channel as before.
+        let live::Started { tee, tasks, hub } = live::start(id);
+        #[cfg(test)]
+        if let (Some(probe), Some(hub)) = (&shared.hooks.live_probe, &hub) {
+            probe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(hub.clone());
+        }
+        let recorder = tokio::task::spawn_blocking(move || {
+            recorder.run(live::TeedSource::new(ChannelSource::new(frames), tee))
+        });
         Ok(Running {
             supervisor,
+            live: tasks,
+            live_hub: hub,
             recorder,
             wake_watcher,
         })

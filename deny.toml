@@ -11,6 +11,12 @@ allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", 
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 private = { ignore = true }
+# ADR 0010 section 10 (owner approved 2026-11-29): two permissive licences outside the allow list, per crate, so a
+# future crate under either licence is still refused. Both arrive through leptos (wasm32-only, wardenlens-ui).
+exceptions = [
+  { name = "xxhash-rust", allow = ["BSL-1.0"] },
+  { name = "base16", allow = ["CC0-1.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

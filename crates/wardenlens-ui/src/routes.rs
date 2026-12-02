@@ -1,0 +1,218 @@
+//! The section table and client-route parsing (ADR 0010 sections 1 and 5).
+//!
+//! Pure: no router types, so it is tested natively. The wasm app asks [`resolve`] which view to render, so the tests
+//! below cover the same code the browser runs.
+
+/// A top-level section of the application, in navigation order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// Live camera grid.
+    Live,
+    /// Recent events and recordings.
+    Recent,
+    /// Archive browser.
+    Archive,
+    /// Camera inventory and health.
+    Cameras,
+    /// Settings.
+    Settings,
+}
+
+impl Section {
+    /// Every section, in navigation order.
+    pub const ALL: [Section; 5] = [
+        Section::Live,
+        Section::Recent,
+        Section::Archive,
+        Section::Cameras,
+        Section::Settings,
+    ];
+
+    /// The first path segment of the section, lower case. Equals a line of `ui-routes.txt`.
+    pub const fn root(self) -> &'static str {
+        match self {
+            Section::Live => "live",
+            Section::Recent => "recent",
+            Section::Archive => "archive",
+            Section::Cameras => "cameras",
+            Section::Settings => "settings",
+        }
+    }
+
+    /// The section's landing path, with a leading slash.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Section::Live => "/live",
+            Section::Recent => "/recent",
+            Section::Archive => "/archive",
+            Section::Cameras => "/cameras",
+            Section::Settings => "/settings",
+        }
+    }
+
+    /// The human-readable name shown in the navigation.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Section::Live => "Live",
+            Section::Recent => "Recent",
+            Section::Archive => "Archive",
+            Section::Cameras => "Cameras",
+            Section::Settings => "Settings",
+        }
+    }
+}
+
+/// Roots that the server passes through to `index.html` but that have no page in this crate yet. `login` belongs to
+/// task #297; until then the UI renders its not-found view for it, which ADR 0010 risk 10 accepts.
+pub const RESERVED_ROOTS: &[&str] = &["login"];
+
+/// What a browser path shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// A page of a section. The path may carry up to two detail segments, which the page validates itself.
+    Section(Section),
+    /// Anything else.
+    NotFound,
+}
+
+/// The longest accepted detail segment, as in the server's pass-list.
+const MAX_SEGMENT: usize = 64;
+
+/// The path-segment pattern of ADR 0010 section 5: `^[A-Za-z0-9._~:+-]{1,64}$`, and not `.` or `..`.
+pub fn is_valid_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= MAX_SEGMENT
+        && segment != "."
+        && segment != ".."
+        && segment.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b':' | b'+' | b'-')
+        })
+}
+
+/// Resolves a browser path (no query string, no fragment) to a view.
+///
+/// `/` is the landing page and shows the live section. Any other path must be `/<root>`, `/<root>/<a>` or
+/// `/<root>/<a>/<b>` with a known root and valid segments; everything else, including a trailing slash, `%`, `\\`,
+/// `//` and a fourth segment, is [`Route::NotFound`].
+pub fn resolve(path: &str) -> Route {
+    if path == "/" {
+        return Route::Section(Section::Live);
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return Route::NotFound;
+    };
+    let mut parts = rest.split('/');
+    let Some(root) = parts.next() else {
+        return Route::NotFound;
+    };
+    let Some(section) = Section::ALL.into_iter().find(|s| s.root() == root) else {
+        return Route::NotFound;
+    };
+    let details: Vec<&str> = parts.collect();
+    if details.len() <= 2 && details.iter().all(|s| is_valid_segment(s)) {
+        Route::Section(section)
+    } else {
+        Route::NotFound
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn route_file_roots() -> Vec<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wardenlens-api/ui-routes.txt");
+        let text = std::fs::read_to_string(path).expect("ui-routes.txt is committed");
+        text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn every_section_has_a_route_and_a_label() {
+        assert_eq!(Section::ALL.len(), 5);
+        for section in Section::ALL {
+            assert_eq!(resolve(section.path()), Route::Section(section));
+            assert_eq!(section.path(), format!("/{}", section.root()));
+            assert_ne!(section.label(), "");
+        }
+    }
+
+    #[test]
+    fn the_landing_page_is_live() {
+        assert_eq!(resolve("/"), Route::Section(Section::Live));
+    }
+
+    #[test]
+    fn unknown_paths_render_not_found() {
+        for path in [
+            "",
+            "x",
+            "/nope",
+            "/Live",
+            "/live/",
+            "/live//a",
+            "//live",
+            "/live/a/b/c",
+            "/api",
+            "/assets",
+            "/login",
+            "/live/%2e",
+            "/live/a%2Fb",
+            "/live/a\\b",
+            "/live/.",
+            "/live/..",
+            "/live/a/..",
+            "/live/\0",
+            "/index.html",
+            "/live ",
+            "/live?x=1",
+        ] {
+            assert_eq!(resolve(path), Route::NotFound, "{path:?}");
+        }
+        let long = "a".repeat(65);
+        assert_eq!(resolve(&format!("/live/{long}")), Route::NotFound);
+    }
+
+    #[test]
+    fn detail_segments_are_accepted_up_to_two() {
+        let ok64 = "a".repeat(64);
+        for path in [
+            "/live/reolink-1",
+            "/archive/reolink-1/2026-11-29T10:00:00+02:00",
+            "/cameras/a.b_c~d",
+            &format!("/live/{ok64}"),
+        ] {
+            assert!(matches!(resolve(path), Route::Section(_)), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn segment_table() {
+        for bad in [
+            "", ".", "..", "%2e", "%2E", "%2e%2e", ".%2e", "%2e.", "a/b", "a%2Fb", "a\\b", "a\0b",
+        ] {
+            assert!(!is_valid_segment(bad), "{bad:?}");
+        }
+        assert!(!is_valid_segment(&"a".repeat(65)));
+        assert!(is_valid_segment("reolink-1"));
+        assert!(is_valid_segment("2026-11-29T10:00:00+02:00"));
+    }
+
+    #[test]
+    fn section_roots_and_reserved_roots_equal_the_shared_route_file() {
+        let mut ours: Vec<String> = Section::ALL
+            .iter()
+            .map(|s| s.root().to_owned())
+            .chain(RESERVED_ROOTS.iter().map(|s| (*s).to_owned()))
+            .collect();
+        ours.sort();
+        assert_eq!(ours, route_file_roots());
+    }
+
+    #[test]
+    fn reserved_roots_have_no_page_yet() {
+        for root in RESERVED_ROOTS {
+            assert_eq!(resolve(&format!("/{root}")), Route::NotFound);
+        }
+    }
+}

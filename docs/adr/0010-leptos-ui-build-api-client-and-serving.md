@@ -430,7 +430,7 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   declared fields cannot drift from the struct. `kind` is one of `String`, `Integer`, `Number`, `Boolean`, `Array`,
   `Object` or `Enum(&[&str])`; `Option<T>` fields are `required: false`.
 - `src/api/client.rs`: `pub(crate) trait Transport { async fn send(&self, req: Request) -> Result<Response, TransportError> }`
-  (crate-private, so the `async_fn_in_trait` lint for public traits does not apply) with a `fetch` implementation (wasm only, same-origin, `credentials: "same-origin"`, no `mode: cors`) and an in-test
+  (declared `pub` with `-> impl Future` instead of `async fn`; amended by #283: a crate-private trait and client are unused on the host, where the app that uses them is not compiled, so `dead_code` fails `-D warnings`, and a public `Client<T: Transport>` over a private trait trips `private_bounds`; the `-> impl Future` form avoids the `async_fn_in_trait` lint that motivated crate-private) with a `fetch` implementation (wasm only, same-origin, `credentials: "same-origin"`, no `mode: cors`) and an in-test
   fake. The client builds URLs from `Op` plus path parameters that must match the pass-list segment pattern of section 5
   (`^[A-Za-z0-9._~:+-]{1,64}$`) and not be `.` or `..`; **anything else is refused before a URL exists** (so `%`,
   `/`, `\`, NUL and every `%2e` form are impossible). Table test rows (each must be refused): empty, `.`, `..`,
