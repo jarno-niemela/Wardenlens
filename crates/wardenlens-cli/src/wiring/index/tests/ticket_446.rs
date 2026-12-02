@@ -21,6 +21,11 @@ use super::*;
 use crate::wiring::SystemClock;
 
 const HALF_SECOND: Duration = Duration::from_millis(500);
+/// The one real-time upper bound of these tests: a step that meets a held writer ends after the
+/// 0.5 s busy timeout, and without the scoped timeout it would take SQLite's 5 s, so a mutant that
+/// drops it takes at least 5 s. 4.5 s sits under that floor and leaves 4 s of host load on top of
+/// the 0.5 s. (The lower bounds are floors of the code's own wait and only grow with load.)
+const STEP_CEILING: Duration = Duration::from_millis(4_500);
 const PW: &str = "synthetic-pass-12";
 /// Argon2id at the current cost (m = 65536, t = 3, p = 1) of [`PW`], made with the `argon2` crate.
 const CURRENT_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$BwcHBwcHBwcHBwcHBwcHBw$C8a9U7dUMjWJSgCT2jkM0bCjecMhqTa0YLU4Spo/eWI";
@@ -244,7 +249,7 @@ async fn a_write_step_meeting_a_held_writer_is_busy_after_half_a_second_not_five
         assert_eq!(got, Err(AuthStoreError::Busy), "{label}");
         assert!(took >= Duration::from_millis(400), "{label}: {took:?}");
         assert!(
-            took < Duration::from_secs(3),
+            took < STEP_CEILING,
             "{label}: {took:?} is not the 0.5 s bound"
         );
         assert_eq!(
@@ -328,7 +333,7 @@ async fn a_lock_freed_at_1_9_s_then_a_held_writer_ends_the_insert_in_busy_after_
         took >= Duration::from_millis(400),
         "then the busy timeout ran: {took:?}"
     );
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < STEP_CEILING, "{took:?}");
     drop(writer);
     assert_eq!(
         fx.background.lock_background().busy_timeout().unwrap(),
@@ -429,24 +434,23 @@ async fn a_login_against_a_held_writer_is_503_at_the_busy_timeout_and_never_a_fa
     assert_eq!(status, 200, "{text}");
     assert_eq!(sessions_of(&s.fx), 1);
     let holder = s.fx.holder();
-    let started = Instant::now();
-    let (status, text) = s.served.login("alice", PW).await;
-    let took = started.elapsed();
-    assert_eq!(status, 503, "{text}");
-    assert!(text.contains("retry-after: 5"), "{text}");
-    assert!(took >= HALF_SECOND, "the busy timeout ran: {took:?}");
-    assert!(
-        took < Duration::from_secs(6),
-        "{took:?} is not the step bound, nor the backstop"
-    );
-    assert_eq!(sessions_of(&s.fx), 1, "no row was written");
-    // Not a counted failure: five more attempts with the right password still all pass once the
-    // writer is gone (the pair limit is 5, so a counted failure would show as a 429 by now).
-    drop(holder);
+    // Five logins with the right password, every one a server-side failure: each is a `503`
+    // within the step bound, none writes a row, and none is a counted failure. The pair limit is
+    // 5, so a counted failure (an insert error resolved as `Failure`) would make the login after
+    // the release a `429`, not a `200`.
     for i in 0..5 {
+        let started = Instant::now();
         let (status, text) = s.served.login("alice", PW).await;
-        assert_eq!(status, 200, "#{i}: {text}");
+        let took = started.elapsed();
+        assert_eq!(status, 503, "#{i}: {text}");
+        assert!(text.contains("retry-after: 5"), "#{i}: {text}");
+        assert!(took >= HALF_SECOND, "#{i}: the busy timeout ran: {took:?}");
+        assert!(took < STEP_CEILING, "#{i}: {took:?} is not the step bound");
     }
+    assert_eq!(sessions_of(&s.fx), 1, "no row was written");
+    drop(holder);
+    let (status, text) = s.served.login("alice", PW).await;
+    assert_eq!(status, 200, "after five server-side failures: {text}");
     assert_eq!(
         s.fx.background.lock_background().busy_timeout().unwrap(),
         BUSY_TIMEOUT
@@ -455,7 +459,7 @@ async fn a_login_against_a_held_writer_is_503_at_the_busy_timeout_and_never_a_fa
 }
 
 /// The user read of a login is a store step too: with the index lock wedged it ends at 2 s of
-/// lock wait (fake clock) in a `503` with `Retry-After: 5`, uncharged, not a hang.
+/// lock wait (fake clock) in a `503` with `Retry-After: 5`, not a hang.
 #[tokio::test]
 async fn a_login_against_a_wedged_index_lock_is_503_after_two_seconds_of_lock_wait() {
     let mut kept = None;
@@ -477,7 +481,7 @@ async fn a_login_against_a_wedged_index_lock_is_503_after_two_seconds_of_lock_wa
     assert_eq!(total(&sleeper.steps()[before..]), Duration::from_secs(2));
     drop(held);
     let (status, _) = s.served.login("alice", PW).await;
-    assert_eq!(status, 200, "released, uncharged");
+    assert_eq!(status, 200, "after the release");
     s.served.stop().await;
 }
 

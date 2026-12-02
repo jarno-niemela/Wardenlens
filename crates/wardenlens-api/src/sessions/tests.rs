@@ -445,6 +445,7 @@ fn unsafe_headers(r: Req, l: &Login) -> Req {
 // ---- login ----------------------------------------------------------------------------------
 
 mod admission;
+mod adversary_446;
 
 #[tokio::test]
 async fn a_correct_login_sets_the_adr_cookie_exactly_and_returns_the_bootstrap() {
@@ -1079,12 +1080,12 @@ async fn a_stalled_session_insert_is_a_503_at_the_store_step_bound_and_never_a_f
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers()[RETRY_AFTER], "5");
     assert!(
-        start.elapsed() >= Duration::from_millis(2_500),
+        start.elapsed() >= Duration::from_secs(3),
         "{:?}",
         start.elapsed()
     );
     assert!(
-        start.elapsed() < Duration::from_millis(3_000),
+        start.elapsed() < Duration::from_millis(3_500),
         "{:?}",
         start.elapsed()
     );
@@ -1281,8 +1282,8 @@ async fn a_stalled_rehash_is_abandoned_at_the_store_step_bound_and_the_login_pro
     let resp = send(&h, login_req("alice", PW)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let took = start.elapsed();
-    assert!(took >= Duration::from_millis(2_500), "{took:?}");
-    assert!(took < Duration::from_millis(3_000), "{took:?}");
+    assert!(took >= Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_millis(3_500), "{took:?}");
     assert_eq!(
         fake.sessions(),
         1,

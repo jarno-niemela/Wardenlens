@@ -6,6 +6,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::http::header::CONTENT_LENGTH;
@@ -310,28 +311,35 @@ async fn a_client_reset_during_the_user_read_releases_the_reservation_and_charge
 }
 
 /// Drop order (section 5.1): the charge is recorded **before** the key is released, so the next
-/// request from that key already sees it. The charge needs the throttle lock, which the test
-/// holds; the key must stay held until the lock is given back.
+/// request from that key already sees it. The test holds the admission state lock: the drop can
+/// charge (the throttle is free) but cannot release, so once it has charged, the key is still
+/// held. A release that came first would block before charging, and the charge would never show:
+/// the wait for it ends at a 30 s hang guard (a failure), never by a sleep.
 #[test]
 fn the_charge_is_recorded_before_the_key_is_released() {
     let h = harness();
-    let admission = h.svc.admit(key_of("192.0.2.10")).unwrap();
-    let held = h.svc.throttle();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-    let dropper = std::thread::spawn(move || {
-        ready_tx.send(()).unwrap();
-        drop(admission);
-    });
-    ready_rx.recv().unwrap();
-    // A release that came first would show within this grace period; the charge cannot finish
-    // while the lock is held, so the correct order always passes.
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(h.svc.admissions.keys_in_flight(), 1, "still held");
-    assert_eq!(h.svc.admissions.in_flight(), 1);
-    drop(held);
+    let key = key_of("192.0.2.10");
+    // 19 charged failures: the one more that the drop records is what reaches the limit.
+    let now = h.svc.now();
+    for _ in 0..19 {
+        h.svc.throttle().record_peer_failure(now, key);
+    }
+    assert!(!at_limit(&h, "192.0.2.10"));
+    let admission = h.svc.admit(key).unwrap();
+    let state = h.svc.admissions.hold();
+    let dropper = std::thread::spawn(move || drop(admission));
+    let guard = Instant::now();
+    while !at_limit(&h, "192.0.2.10") {
+        assert!(
+            guard.elapsed() < Duration::from_secs(30),
+            "hang guard: the drop never charged while the key was still held"
+        );
+        std::thread::yield_now();
+    }
+    drop(state);
     dropper.join().unwrap();
     assert_eq!(h.svc.admissions.keys_in_flight(), 0);
-    assert_eq!(peer_count(&h, "192.0.2.10"), 1);
+    assert_eq!(h.svc.admissions.in_flight(), 0);
 }
 
 /// A disarmed admission releases without charging; an armed one charges once.
@@ -454,42 +462,73 @@ async fn a_login_with_no_peer_address_fails_closed_with_503_and_shares_no_key() 
 
 // ---- the wiring tests of section 5.3 ----------------------------------------------------------
 
-/// 64 slow-body logins from 64 distinct peers, eight at a time (the slots), are each freed by the
-/// 2 s body deadline and charge their peer once; an authenticated `GET` answers while every wave
-/// holds all eight slots.
+/// 64 slow-body logins from 64 distinct peers, **all at once**, through the real limit layers
+/// (`with_layers`, 64 in flight): only 8 take a slot and 56 are an immediate `503` (so a login
+/// flood holds at most 8 of the 64 connection slots), the 8 are freed by the 2 s body deadline
+/// with a `408` and charge their peer once, the 56 charge nothing, and an authenticated `GET`
+/// answers `200` while the 8 are still waiting. With `LOGIN_SLOTS = 64` there are no `503`s and
+/// this fails.
 #[tokio::test(start_paused = true)]
-async fn sixty_four_slow_body_logins_are_freed_by_the_deadline_while_an_authenticated_get_answers()
-{
+async fn sixty_four_slow_body_logins_leave_eight_slots_and_56_immediate_503s_while_a_get_answers() {
     let h = harness();
     let login = log_in(&h, "alice").await;
-    for wave in 0..8u8 {
-        let peers: Vec<&'static str> = (0..8u8)
-            .map(|i| {
-                let n = u16::from(wave) * 8 + u16::from(i);
-                let s: &'static str =
-                    Box::leak(format!("198.51.{}.{}:1", n / 200, n % 200 + 1).into_boxed_str());
-                s
-            })
-            .collect();
-        let tasks: Vec<_> = peers
-            .iter()
-            .map(|p| spawn_request(&h, stalled(p)))
-            .collect();
-        settle("a wave holds every slot", || {
-            h.svc.admissions.in_flight() == 8
+    let app = crate::with_layers(
+        h.app.clone(),
+        crate::Limits {
+            max_in_flight: 64,
+            ..crate::LIMITS
+        },
+    );
+    let peers: Vec<&'static str> = (0..64u16)
+        .map(|n| {
+            let s: &'static str =
+                Box::leak(format!("198.51.{}.{}:1", n / 200, n % 200 + 1).into_boxed_str());
+            s
         })
-        .await;
-        let get = with_session(req(Method::GET, "/api/v1/session"), &login).peer("192.0.2.200:1");
-        let resp = send(&h, get).await;
-        assert_eq!(resp.status(), StatusCode::OK, "wave {wave}: GET meanwhile");
-        for t in tasks {
-            assert_eq!(t.await.unwrap(), StatusCode::REQUEST_TIMEOUT);
+        .collect();
+    let start = tokio::time::Instant::now();
+    let tasks: Vec<_> = peers
+        .iter()
+        .map(|p| {
+            let app = app.clone();
+            let r = stalled(p);
+            tokio::spawn(async move { app.oneshot(r).await.unwrap().status() })
+        })
+        .collect();
+    settle("56 are refused at once and 8 hold the slots", || {
+        h.svc.admissions.in_flight() == 8 && tasks.iter().filter(|t| t.is_finished()).count() == 56
+    })
+    .await;
+    assert_eq!(start.elapsed(), Duration::ZERO, "the 56 answered at once");
+    let get = with_session(req(Method::GET, "/api/v1/session"), &login).peer("192.0.2.200:1");
+    let resp = app.clone().oneshot(get.build()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "the GET meanwhile");
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    let mut refused = Vec::new();
+    let mut timed_out = Vec::new();
+    for (p, t) in peers.iter().zip(tasks) {
+        match t.await.unwrap() {
+            StatusCode::SERVICE_UNAVAILABLE => refused.push(*p),
+            StatusCode::REQUEST_TIMEOUT => timed_out.push(*p),
+            other => panic!("{p}: {other}"),
         }
-        assert_eq!(h.svc.admissions.in_flight(), 0, "wave {wave} is freed");
-        for p in peers {
-            let ip = p.split(':').next().unwrap();
-            assert_eq!(peer_count(&h, ip), 1, "{p}");
-        }
+    }
+    assert_eq!((refused.len(), timed_out.len()), (56, 8));
+    assert_eq!(start.elapsed(), Duration::from_secs(2), "the body deadline");
+    assert_eq!(h.svc.admissions.in_flight(), 0);
+    for p in timed_out {
+        assert_eq!(
+            peer_count(&h, p.split(':').next().unwrap()),
+            1,
+            "{p}: charged once"
+        );
+    }
+    for p in refused {
+        assert_eq!(
+            peer_count(&h, p.split(':').next().unwrap()),
+            0,
+            "{p}: a 503 is free"
+        );
     }
 }
 
@@ -537,7 +576,7 @@ async fn concurrent_wrong_logins_run_at_most_five_verifications_per_pair() {
 /// N logins whose clients disconnect after their hash has started: the hash units stay held by
 /// the jobs (at most 2 hashing at once, the rest wait), every job still verifies once, and each
 /// records its failure.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn disconnects_after_the_hash_started_leave_at_most_two_hashing_and_each_records_a_failure() {
     let h = harness();
     h.codec.probe.close_gate();

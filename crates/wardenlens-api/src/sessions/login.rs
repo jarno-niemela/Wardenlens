@@ -27,8 +27,8 @@ use wardenlens_core::user::{UserRecord, Username};
 use super::admission::Held;
 use super::job::{self, Job, Outcome, Resolution};
 use super::{
-    BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, Refusal, SessionService, bootstrap_response, is_json,
-    read_failure, too_many, unavailable,
+    BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, Refusal, STORE_STEP, SessionService,
+    bootstrap_response, is_json, read_failure, too_many, unavailable,
 };
 use crate::error::{ErrorBody, coded_response, error_response};
 use crate::session_codec::{digest, read_session_cookie};
@@ -120,7 +120,13 @@ where
         let Ok(name) = Username::parse(lowered) else {
             return Ok(None);
         };
-        let all = self.users.list().await.map_err(|e| {
+        // A store step like the others: bounded by `STORE_STEP`, so a read that never answers is a
+        // server-side `503` (uncharged, everything released), not a slot held until the 30 s
+        // `TimeoutLayer` drops the future with its admission still armed.
+        let listed = tokio::time::timeout(STORE_STEP, self.users.list())
+            .await
+            .map_err(|_| tracing::error!("login user read timed out"))?;
+        let all = listed.map_err(|e| {
             tracing::error!(cause = %e, "login could not read the users");
         })?;
         Ok(all.into_iter().find(|u| u.name.as_str() == name.as_str()))

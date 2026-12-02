@@ -72,6 +72,13 @@ impl Admissions {
         }
     }
 
+    /// The state lock, held by the caller (tests: a release then blocks, so a test can see what
+    /// the guard did before it).
+    #[cfg(test)]
+    pub(super) fn hold(&self) -> impl Drop + '_ {
+        self.state()
+    }
+
     /// Slots in use (tests).
     #[cfg(test)]
     pub(super) fn in_flight(&self) -> usize {

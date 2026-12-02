@@ -308,8 +308,8 @@ or the 2 s wait for hash units timed out: **both are uncharged**; a store error 
 released, never charged, 5.2); (c) **the admission peek's own `429`** (below). **Every other end is charged**, because it held a slot and never reached a verification:
 `408`; `400` (malformed body, unknown or missing key, not UTF-8) however late in the 2 s it is answered; a `413` from the
 read limit; **a `429` from `try_reserve` after the body (the pair scope, the username ceiling or any other scope)**; and **a
-client reset or close at any point before the job is spawned**, the wait for hash units included (the reservation is then
-released and the guard charges). The admission peek's own `429` is answered with the guard **disarmed** (the guards are released
+client reset or close at any point before the job is spawned** (the reservation is then
+released and the guard charges; **the wait for hash units is not before the spawn, it runs inside the job: Amendment #446**). The admission peek's own `429` is answered with the guard **disarmed** (the guards are released
 at once), so it charges nothing: that refusal costs the server no slot time. **The `408` failure of this section is the guard's
 charge, not a second record**: a `408` adds exactly one peer failure, and the #292 test asserts the count is exactly n after n
 attempts. **Drop order:** the `Reservation` has its own drop-release (it removes its pending count, 5.2) and is dropped
@@ -399,7 +399,7 @@ failed: `try_reserve(now, name_key, peer_key) -> Reservation | Refused { retry_a
 scope **before** the hash permit is requested; then exactly one of `commit_failure(r, now)` (the pending attempt becomes a
 failure in the window), `commit_success(r)` (clears the **pair** and the **username-wide soft** counters of that name, **not** the hard ceiling count of
 5.3) or `release(r)` (**only**
-when verification never started: the queue was full, the 2 s wait timed out, the client went away while waiting; and, **after a correct password, when the server itself failed** in the session insert (lock timeout or `SQLITE_BUSY`, see below). **A server-side failure is never a counted failure.** (`release` removes the reservation's pending count only. The unverified-login charge of 5.1 is separate and is recorded by the admission guard: a client that goes away while waiting for units has its reservation released **and** is charged one peer-scope failure; a server-side `503` is neither charged nor counted.) **Pending
+when verification never started: the queue was full or the 2 s wait timed out; and, **after a correct password, when the server itself failed** in the session insert (lock timeout or `SQLITE_BUSY`, see below). **A server-side failure is never a counted failure.** (`release` removes the reservation's pending count only. The unverified-login charge of 5.1 is separate and is recorded by the admission guard: a client that goes away while the job waits for units does not cancel the job, which resolves the reservation itself (Amendment #446); a server-side `503` is neither charged nor counted.) **Pending
 attempts count toward every limit** exactly like failures.
 
 **Cancellation (the verification owns its outcome).** Once the hash units are granted, the `OwnedSemaphorePermit` **and** the
@@ -411,8 +411,8 @@ the inserted session is an **orphan**: it never reaches a client, **counts towar
 expiry (accepted).
 **Guard ownership (one owner at a time, no overlap).** *Before the spawn* the request future owns the `LoginAdmission`
 (armed: a drop charges, 5.1) and the `Reservation`, **which has its own drop-release** (the pending count is removed when it
-is dropped unresolved) and is dropped **before** the admission, so a reset during the wait for units releases the reservation first
-and the admission then charges exactly one peer failure. *At the spawn* the admission is disarmed and **all four guards (the slot,
+is dropped unresolved) and is dropped **before** the admission, so a reset **before the spawn** (during the body, or during the user
+read) releases the reservation first and the admission then charges exactly one peer failure. *At the spawn* the admission is disarmed and **all four guards (the slot,
 the per-key guard, the hash permit and the reservation) move into the job and are held only by it**; the permit is released after the
 job's last hash and before its store steps (2.4), the other three when the job ends, whatever the client or the request future
 does. *After the spawn* the request future owns **no guard**: it holds only the
@@ -422,7 +422,7 @@ estimates above and at **L + h + 2 x 2.5 = 0.95 + 0.16 + 5 = 6.1 s** as measured
 more than the required 3 s; it is a backstop for a starved blocking pool). When that deadline expires, or the client has gone, the future answers `503 unavailable`
 (`Retry-After: 5`) or is dropped, **and the slot is not freed by it**: the job keeps the slot until it ends. A job that completes after the deadline leaves an orphan session if it inserted one (accepted, above). Tests
 (#292): a request future dropped after the spawn leaves the slot held until the job ends (a ninth login gets `503` meanwhile); a
-job stalled on a test latch past 10 s of virtual time gets the `503` answer while its slot is still held; **a reset during the hash wait raises the peer count by exactly 1 and leaves nothing pending**; the hash permit is free again while the job waits on a held index lock.
+job stalled on a test latch past 10 s of virtual time gets the `503` answer while its slot is still held; **a reset during the user read (before the spawn) raises the peer count by exactly 1 and leaves nothing pending**; **a reset during the hash wait (inside the job) charges a wrong password once, a right password nothing, and a wait that times out nothing, and leaves nothing pending**; the hash permit is free again while the job waits on a held index lock.
 A reservation that is neither committed nor released is released by a 30 s
 expiry (a leaked task cannot hold a slot; the expiry **logs a warning**, because only a bug reaches it), and **a `commit_failure`
 that arrives after that expiry still records the failure**. Failures are counted in memory in a sliding window of **15 minutes**.
@@ -1434,3 +1434,11 @@ fn main() {
 | the 10 s backstop counted the unit wait, so the real job bound was about 2 + L + h + 5 = 8.1 s, under the 3 s margin (reviewer) | the backstop starts when the units are granted; the unit wait keeps its own 2 s bound and `503`; job bound L + h + 5 = 6.1 s | 5.1, 5.2 |
 | a stored PHC string with no hash part, no salt or a salt under 8 bytes made the verification return at once, a timing oracle (adversary) | such a string is unusable (typed `BadSalt` / `BadHashLength`) and goes to the dummy; any other verification error also runs the dummy; the counter counts only a hash that ran | 2.4, 2.5 |
 | the async store-step timeout does not bound the synchronous `TokenIndex` adapter (reviewer) | stated on the constant: the real bound is the timed lock and busy timeout of the wiring crate (#446) | 5.2 |
+
+### Amendment #446 (login admission and the bounded store steps; verifier round 1)
+
+| finding | resolution | section |
+|---|---|---|
+| the wait for hash units runs inside the spawned job, so a client reset during it is not a reset "before the spawn" (security, adversary) | **Decided: the code stays, the text changes.** The unit wait is the job's own. A reset during it does not cancel the job (the admission was disarmed at the spawn, the job holds all four guards): a **wrong password is charged once by the job** (`commit_failure`, which counts in the peer scope), a **right password is not charged** (it logs in; the session is an orphan, accepted), and a **wait that times out is the uncharged server-side `503`, exactly as for a client that stays connected**. The ADR's earlier "released and charged one failure" for a reset in the wait is withdrawn. **No attack gain:** the charge exists to price slot time that never reached a verification, and a login in the unit wait has already passed the body read and the throttle reservation (its pair, username and global scopes count it as pending, so it is bounded by those limits), holds its one slot for at most the 2 s wait that every connected client also holds, and is itself one of the 4 waiters; a client that resets there frees nothing early (the job keeps the slot until it ends) and gains no cheaper way to occupy a slot than staying connected, which is charged no more. Tests (#446): `disconnects_after_the_hash_started_leave_at_most_two_hashing_and_each_records_a_failure`, `adv446_a_reset_in_the_hash_wait_with_a_wrong_password_is_charged_once`, `adv446_a_reset_in_the_hash_wait_with_the_right_password_is_not_charged`, `adv446_a_reset_in_the_hash_wait_that_then_times_out_is_uncharged_and_leaves_nothing_pending`, and for the reset before the spawn `a_client_reset_during_the_user_read_releases_the_reservation_and_charges_once` | 5.1, 5.2 |
+| the login's user read had no bound of its own and a wedged read held the slot until the 30 s `TimeoutLayer`, which then charged the peer (adversary) | the user read is a store step: `STORE_STEP` (3 s, above the adapter's 2.5 s so that the adapter's typed answer comes first) bounds it; a timeout is the `503` with `Retry-After: 5`, **disarms** the admission (a server-side stall is never charged) and releases the slot, the key and the reservation. The job proper with both steps at the backstop is `L + h + 2 x 3 = 7.1 s`, under the 10 s request deadline by 2.9 s (3.9 s with the adapter's bound) | 5.2 |
+| the 64 slow-body test ran in waves of 8 (reviewer) | 64 at once through the real limit layers (64 in flight): 56 immediate `503`s (uncharged), 8 `408`s at 2 s with one charge each, an authenticated `GET` answers meanwhile | 5.3 tests |

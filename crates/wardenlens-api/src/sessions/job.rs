@@ -10,7 +10,8 @@
 //! granted, so it bounds only the job proper: `L + h + 5 s` (about 6.1 s with the measured
 //! h = 0.16 s and L = 0.95 s), 3.9 s under the backstop. Each store step is bounded by the
 //! adapter (timed lock and 0.5 s busy timeout, #446) and, as a backstop, by an async
-//! [`STORE_STEP`] timeout. The job also owns the slot, the per-peer entry and the reservation
+//! [`STORE_STEP`] timeout of 3 s (7.1 s for the job if both steps stall to it, still under the
+//! 10 s). The job also owns the slot, the per-peer entry and the reservation
 //! (`admission`): the admission is disarmed at the spawn, so only the job's own outcome records
 //! a failure.
 

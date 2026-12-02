@@ -55,13 +55,18 @@ const HASH_UNITS: usize = 2;
 const MAX_HASH_WAITERS: usize = 4;
 /// Longest wait for hash units.
 const HASH_WAIT: Duration = Duration::from_secs(2);
-/// Deadline of one store step (2 s lock wait plus 0.5 s busy timeout, ADR 0009 section 5.2).
+/// Backstop of one store step: the login's user read, the rehash and the session insert.
 ///
-/// A backstop above a bound that now exists in the adapter: against the real index (`SharedIndex`
-/// in the wiring crate, #446) each step runs on the blocking pool behind the timed lock and the
-/// scoped 0.5 s busy timeout, so it answers (`Busy`) by itself at about 2.5 s plus the disk time
-/// of the write. This `timeout` still bounds a port that does not (a test fake, a future adapter).
-const STORE_STEP: Duration = Duration::from_millis(2_500);
+/// The bound itself is in the adapter: against the real index (`SharedIndex` in the wiring
+/// crate, #446) each step runs on the blocking pool behind the timed lock (2 s) and the scoped
+/// 0.5 s busy timeout, so it answers (`Busy`) by itself at 2.5 s plus the disk time of the write.
+/// This `timeout` is 3 s, **above** that bound, so it never preempts the adapter's own typed
+/// answer; it only bounds a port that does not bound itself (a test fake, a future adapter).
+/// Arithmetic: the job proper is at most `L + h + 2 x STORE_STEP` = 0.95 + 0.16 + 6 = 7.1 s with
+/// this backstop on both steps (6.1 s with the adapter's 2.5 s), under [`JOB_DEADLINE`] by 2.9 s
+/// (3.9 s with the adapter): the 3 s margin the ADR asks for holds for the adapter's bound, and
+/// a port that stalls to this backstop still ends the job before the request's answer is due.
+pub(crate) const STORE_STEP: Duration = Duration::from_secs(3);
 /// How long the request future waits for the job after the spawn (restated in the PR notes).
 pub(crate) const JOB_DEADLINE: Duration = Duration::from_secs(10);
 /// One in this many failures and refusals is logged.
