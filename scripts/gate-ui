@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # The UI step of scripts/gate (ADR 0010; task #284). Runs offline: no network, no download, no rustup write.
+# CARGO_NET_OFFLINE stops cargo only. `rustc` here is the rustup proxy, and with `targets` in rust-toolchain.toml it
+# would install a missing wasm32 target (a download into RUSTUP_HOME), so RUSTUP_AUTO_INSTALL=0 is set before any
+# toolchain call: the target probe below then only reads, and its error can be reached.
 #   1. the wasm32 target must be installed, else the error names the command that installs it;
 #   2. clippy for wasm32 (--all-targets), warnings are errors;
 #   3. the UI contract test (R1, tests/contract.rs) natively;
@@ -7,7 +10,7 @@
 #      another version (exit 2), and builds the bundle.
 # Every failure exits non-zero and prints a line starting "gate-ui:" (or the "ui-build:" line of step 4).
 set -euo pipefail
-export CARGO_NET_OFFLINE=true
+export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
 cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 step() { printf -- '-- ui: %s\n' "$*"; }
 
@@ -23,7 +26,7 @@ fi
 # 2. --all-targets works for wasm32 (measured: clippy only type-checks the tests, it never links or runs them), so the
 # wasm32-only code and the test sources are linted exactly as the workspace clippy step lints the host build.
 step "clippy (wasm32)"
-cargo clippy -p wardenlens-ui --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
+cargo clippy -p wardenlens-ui --target wasm32-unknown-unknown --all-targets --all-features --locked -- -D warnings
 
 # 3. The workspace `test` step of the gate already runs every native UI test; this re-runs only the contract test
 # (already built, about a second) so that this step fails on its own when the client and docs/openapi.json drift.

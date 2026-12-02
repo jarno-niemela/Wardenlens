@@ -6,7 +6,8 @@
 # Test-only knobs (scripts/tests/ui-build.manual.sh): WL_UI_BUILD_NO_REMAP=1 builds without --remap-path-prefix, so
 # step 7b must fail (TEST-8); WL_UI_BUILD_TEST_MAX_FILE, _MAX_SUM and _MAX_FILES lower the step 7c caps.
 set -euo pipefail
-export CARGO_NET_OFFLINE=true
+# RUSTUP_AUTO_INSTALL=0: the rustup proxy would otherwise download a missing wasm32 target while step 1 only probes.
+export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
 
 fail() { echo "ui-build: $1" >&2; exit "${2:-1}"; }
 

@@ -15,9 +15,9 @@ step() { printf '\n== %s\n' "$*"; }
 step "fmt";    cargo fmt --all -- --check
 step "clippy"; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 step "test";   cargo test --workspace --all-features --locked
-# ADR 0010 / #284: wasm32 clippy, the UI contract test and the UI bundle build, offline (scripts/gate-ui).
 step "ui (wasm32)"
 scripts/gate-ui || exit 1
+# ADR 0010 / #284: wasm32 clippy, the UI contract test and the UI bundle build, offline (scripts/gate-ui).
 # ADR 0006 section 9: the tree's own build scans the tracked tree. Skipped (said so) only with no vault; a
 # vault that exists is always scanned, in CI too.
 step "vault scan"
