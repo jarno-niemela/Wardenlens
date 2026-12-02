@@ -490,6 +490,35 @@ pub(crate) fn open_wal_probe(path: &Path, file: &PrivateFile) -> Result<Db, Inde
     Ok(Db::new(conn))
 }
 
+/// The read-only connection of `Index::open_reader` (#434): `SQLITE_OPEN_READ_ONLY`, so SQLite
+/// refuses every write, and `NOFOLLOW`. It opens no descriptor of ours (SQLite's own are managed
+/// by its per-inode lock sharing), and the path is compared with the `Index`'s descriptor after
+/// SQLite opened it, so a swapped path is refused.
+pub(crate) fn open_reader_connection(path: &Path, file: &PrivateFile) -> Result<Db, IndexError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(corruption_or("open"))?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .map_err(IndexError::sqlite("db config"))?;
+    file.verify_path_unchanged(path)?;
+    // The sidecars SQLite just attached to must still be ours: regular, owned, private, not
+    // hard-linked (the same lstat checks as the open), and no `-journal`.
+    let sc = Sidecars::read(path)?;
+    if sc.journal.is_some() {
+        return Err(IndexError::PendingJournal);
+    }
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(IndexError::sqlite("busy timeout"))?;
+    Ok(Db::new(conn))
+}
+
 /// Identification of a file with a valid non-empty `-wal`, with **no copy of the main file**:
 /// 1. the main file alone (`immutable=1`, `-wal` ignored) must be a sound index of ours: this is
 ///    the verdict for a damaged or foreign main file, so such a file is never blamed on the

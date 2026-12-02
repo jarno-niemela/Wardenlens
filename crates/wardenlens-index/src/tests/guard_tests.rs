@@ -82,6 +82,8 @@ fn tokens() -> Vec<ReadSql> {
         sql::EVENTS_BEFORE_SEGMENT,
         sql::ANY_OPEN_EVENT,
         sql::TOKEN_TOUCH_DUE,
+        sql::CSRF_KEY,
+        sql::AUTH_GENERATION,
         sql::USER_COUNT,
         sql::USER_NAME_EXISTS,
         sql::LIST_USERS,
