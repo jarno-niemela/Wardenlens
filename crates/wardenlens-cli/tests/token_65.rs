@@ -223,7 +223,7 @@ fn list_shows_id_name_times_and_flag_and_never_a_secret_or_hash() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines[0], "id\tname\tcreated\tlast used\trevoked");
+    assert_eq!(lines[0], "id\tname\tcreated\tlast used\trevoked\trole");
     assert_eq!(lines.len(), 3);
     let cols: Vec<&str> = lines[1].split('\t').collect();
     assert_eq!(cols[0], a.id().as_str());
@@ -248,7 +248,10 @@ fn list_of_an_empty_index_is_just_the_header() {
     let site = Site::new();
     let out = site.run(&["token", "list"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "id\tname\tcreated\tlast used\trevoked\n");
+    assert_eq!(
+        text(&out.stdout),
+        "id\tname\tcreated\tlast used\trevoked\trole\n"
+    );
 }
 
 #[test]

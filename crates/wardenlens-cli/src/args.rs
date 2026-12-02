@@ -53,6 +53,18 @@ pub(crate) enum Command {
     /// Manage the API tokens in the index named by `database.path`.
     #[command(subcommand)]
     Token(TokenCommand),
+    /// Manage the web UI users in the index named by `database.path` (ADR 0009 section 2.6).
+    ///
+    /// Passwords are read from a no-echo prompt (asked twice) when stdin is a terminal, otherwise
+    /// as one line from stdin (one trailing newline is removed); there is no password argument and
+    /// no password is ever printed. A password is 12 to 256 bytes of UTF-8, not equal to the name.
+    ///
+    /// Exit codes: 0 success; 1 an unknown user or an invalid config; 2 anything else (a usage
+    /// error, the user limit, the index or the input could not be used); 3 the user already
+    /// exists (`add`); 4 an invalid user name or password (including a prompt that was not
+    /// repeated identically).
+    #[command(subcommand)]
+    User(UserCommand),
     /// Run the service: record every registered camera, run the storage loop and serve the API
     /// on `api.listen`. Stops on SIGTERM or SIGINT after flushing the open segments (exit 0).
     ///
@@ -80,14 +92,75 @@ pub(crate) enum TokenCommand {
         /// A label, 1 to 64 bytes, no control characters.
         #[arg(long)]
         name: String,
+        /// What the token may do: `viewer` reads, `admin` also changes cameras.
+        #[arg(long, value_enum, default_value_t = RoleArg::Viewer)]
+        role: RoleArg,
     },
-    /// List the tokens: id, name, created, last used, revoked. Never a secret or a hash.
+    /// List the tokens: id, name, created, last used, revoked, role. Never a secret or a hash.
     List,
     /// Revoke a token by id. The row stays (the id is never reused); the token stops working.
     /// Exits 1 for an unknown id.
     Revoke {
         /// The 8-character token id (shown by `create` and `list`).
         id: String,
+    },
+}
+
+/// A role on the command line (ADR 0009 section 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum RoleArg {
+    /// Reads cameras, recordings, storage, events and live video.
+    Viewer,
+    /// Everything a viewer can, and changes cameras and vendor accounts.
+    Admin,
+}
+
+impl From<RoleArg> for wardenlens_core::user::Role {
+    fn from(r: RoleArg) -> Self {
+        match r {
+            RoleArg::Viewer => Self::Viewer,
+            RoleArg::Admin => Self::Admin,
+        }
+    }
+}
+
+/// `wardenlens user ...`
+#[derive(Debug, Subcommand)]
+pub(crate) enum UserCommand {
+    /// Create a user; the password comes from the prompt or stdin, never an argument.
+    ///
+    /// The first admin exists only because someone ran this on the host.
+    Add {
+        /// 1 to 32 bytes of `a-z 0-9 . _ -`, the first of `a-z 0-9`. Uppercase is refused.
+        name: String,
+        /// The user's role.
+        #[arg(long, value_enum)]
+        role: RoleArg,
+    },
+    /// List the users: name, role, disabled, created. Never a password or a hash.
+    List,
+    /// Set a new password (from the prompt or stdin) and end the user's sessions.
+    Passwd {
+        /// The user.
+        name: String,
+    },
+    /// Disable a user and end their sessions. There is no `enable`: `delete` the user and `add` again.
+    Disable {
+        /// The user.
+        name: String,
+    },
+    /// Delete a user and their sessions.
+    Delete {
+        /// The user.
+        name: String,
+    },
+    /// Change a user's role. Their sessions stay and use the new role at once.
+    Role {
+        /// The user.
+        name: String,
+        /// The new role.
+        #[arg(value_enum)]
+        role: RoleArg,
     },
 }
 
