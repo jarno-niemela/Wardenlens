@@ -45,6 +45,7 @@ const UNIT_KIB: u32 = 65_536;
 /// Why a hash could not be made or a stored string is not usable. Each names the cause that was
 /// observed (ERR-6); none carries a password or a hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PasswordError {
     /// The OS random source failed.
     Random,
@@ -309,6 +310,19 @@ fn hash_with(cost: Cost, password: &SecretString) -> Result<PasswordHash, Passwo
 /// [`PasswordError`] when the random source or hashing fails.
 pub fn hash_new_password(password: &SecretString) -> Result<PasswordHash, PasswordError> {
     hash_with(Cost::CURRENT, password)
+}
+
+/// True if `password` is the password `stored` was made from, decided by the production codec
+/// (`PasswordCodec::verify`, the path a login takes), so a hash made by [`hash_new_password`] can
+/// be checked against what the operator typed. Any other outcome is `false`: a wrong password,
+/// an unusable stored hash, or a codec that could not be built.
+///
+/// Blocking and costly (a dummy hash and one verification, about 0.4 s): for tools and tests, not
+/// for a request path.
+#[must_use]
+pub fn verify_stored(stored: &PasswordHash, password: &SecretString) -> bool {
+    PasswordCodec::new()
+        .is_ok_and(|codec| matches!(codec.verify(Some(stored), password), Verdict::Match { .. }))
 }
 
 fn argon(cost: Cost) -> Result<Argon2<'static>, PasswordError> {

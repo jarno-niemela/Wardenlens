@@ -88,6 +88,10 @@ impl Site {
     }
 }
 
+fn secret(s: &str) -> secrecy::SecretString {
+    secrecy::SecretString::from(s.to_owned())
+}
+
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -188,6 +192,9 @@ fn a_cli_user_has_an_argon2id_hash_at_the_login_cost() {
         "the stored hash has the ADR parameters"
     );
     assert!(!hash.expose().contains(PW));
+    // The hash is of the password that was typed, not of any other.
+    assert!(wardenlens_api::verify_stored(&hash, &secret(PW)));
+    assert!(!wardenlens_api::verify_stored(&hash, &secret(PW2)));
 }
 
 #[test]
@@ -339,6 +346,9 @@ fn stdin_with_one_trailing_newline_is_accepted_once() {
             input.as_bytes(),
         );
         assert_eq!(code(&out), 0, "{i}: {}", text(&out.stderr));
+        // Whatever the line ending, the stored hash is of the text without it.
+        let hash = site.user(&format!("user{i}")).unwrap().password_hash;
+        assert!(wardenlens_api::verify_stored(&hash, &secret(PW)), "{i}");
     }
     assert_eq!(site.users().len(), 3);
     // Exactly one newline is removed: a second one is a second line.
@@ -356,16 +366,25 @@ fn stdin_with_one_trailing_newline_is_accepted_once() {
 }
 
 #[test]
-fn the_password_is_stripped_to_the_same_hash_input_with_and_without_a_newline() {
-    // `passwd` twice with the same text, with and without the newline, gives two hashes of the
-    // same password; the lengths of what was hashed cannot be seen, so the bound is the check:
-    // a 256-byte password with its newline is inside the piped limit and accepted.
+fn the_longest_password_is_hashed_as_typed_with_or_without_a_line_ending() {
+    // A 256-byte password with its newline is inside the piped limit; each form stores a hash of
+    // exactly the 256 bytes (not of a stripped or extended text).
     let site = Site::new();
     let pw = "p".repeat(256);
     assert_eq!(code(&site.add("alice", "viewer", &pw)), 0);
+    assert!(wardenlens_api::verify_stored(
+        &site.user("alice").unwrap().password_hash,
+        &secret(&pw)
+    ));
     for input in [format!("{pw}\n"), format!("{pw}\r\n"), pw.clone()] {
         let out = site.run_with(&["user", "passwd", "alice"], input.as_bytes());
         assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+        let hash = site.user("alice").unwrap().password_hash;
+        assert!(wardenlens_api::verify_stored(&hash, &secret(&pw)));
+        assert!(!wardenlens_api::verify_stored(
+            &hash,
+            &secret(&"p".repeat(255))
+        ));
     }
 }
 
@@ -402,6 +421,18 @@ fn passwd_replaces_the_hash_ends_sessions_and_moves_the_change_time_forward() {
     assert_no_secret(&out, &[PW, PW2]);
     let after = site.user("alice").unwrap();
     assert_ne!(after.password_hash.expose(), before.password_hash.expose());
+    assert!(wardenlens_api::verify_stored(
+        &before.password_hash,
+        &secret(PW)
+    ));
+    assert!(wardenlens_api::verify_stored(
+        &after.password_hash,
+        &secret(PW2)
+    ));
+    assert!(!wardenlens_api::verify_stored(
+        &after.password_hash,
+        &secret(PW)
+    ));
     assert!(after.password_changed_at > before.password_changed_at);
     assert_eq!(after.created_at, before.created_at);
     assert!(!has_session(&site, &a));
@@ -484,28 +515,134 @@ fn pty() -> (std::fs::File, std::fs::File) {
     (std::fs::File::from(master), slave)
 }
 
-/// Runs on a terminal whose input is `typed` (queued before the child starts).
-fn run_on_terminal(site: &Site, args: &[&str], typed: &str) -> Output {
+/// Longest a terminal conversation may take before the child is killed, so a regression fails
+/// the test instead of hanging it.
+const GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn echo_on(slave: &std::fs::File) -> bool {
+    use rustix::termios::{LocalModes, tcgetattr};
+    tcgetattr(slave)
+        .unwrap()
+        .local_modes
+        .contains(LocalModes::ECHO)
+}
+
+/// Reads stderr until it ends with `prompt`, then waits until the child has turned echo off, so
+/// the line typed next could only be echoed if the command failed to turn echo off. False if the
+/// child ended first.
+fn wait_for_prompt(
+    stderr: &mut std::process::ChildStderr,
+    seen: &mut Vec<u8>,
+    prompt: &[u8],
+    probe: &std::fs::File,
+) -> bool {
+    use std::io::Read as _;
+    let mut byte = [0_u8; 1];
+    while !seen.ends_with(prompt) {
+        if stderr.read(&mut byte).unwrap() == 0 {
+            return false;
+        }
+        seen.push(byte[0]);
+    }
+    let start = std::time::Instant::now();
+    while echo_on(probe) {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            // The command never turned echo off: stop here; the watchdog ends the child.
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    true
+}
+
+/// Runs on a terminal: each of `lines` is typed only after the next prompt has appeared and
+/// echo is off. Returns the output and everything the terminal echoed back (read from the master
+/// side). A watchdog kills the child after [`GUARD`].
+fn run_on_terminal(site: &Site, args: &[&str], lines: &[&str]) -> (Output, Vec<u8>) {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::io::Read as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let (mut master, slave) = pty();
-    master.write_all(typed.as_bytes()).unwrap();
-    let out = site
+    let probe = slave.try_clone().unwrap();
+    let mut child = site
         .command(args)
         .stdin(slave)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .unwrap();
-    drop(master);
-    out
+    let done = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let done = Arc::clone(&done);
+        let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < GUARD {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let _ = kill_process(pid, Signal::KILL);
+        })
+    };
+    let mut stderr = child.stderr.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut seen = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let prompt: &[u8] = if i == 0 {
+            b"password: "
+        } else {
+            b"repeat password: "
+        };
+        if !wait_for_prompt(&mut stderr, &mut seen, prompt, &probe) {
+            break;
+        }
+        master.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+    let mut rest = Vec::new();
+    stderr.read_to_end(&mut rest).unwrap();
+    seen.extend(rest);
+    let mut out = Vec::new();
+    stdout.read_to_end(&mut out).unwrap();
+    let status = child.wait().unwrap();
+    done.store(true, Ordering::SeqCst);
+    watchdog.join().unwrap();
+    assert!(
+        status.code().is_some(),
+        "the conversation was killed by the watchdog: {status:?}"
+    );
+    assert!(echo_on(&probe), "echo is back on after the command");
+    // What the terminal echoed: read what is queued without blocking.
+    rustix::fs::fcntl_setfl(&master, rustix::fs::OFlags::NONBLOCK).unwrap();
+    let mut echoed = Vec::new();
+    let _ = master.read_to_end(&mut echoed);
+    (
+        Output {
+            status,
+            stdout: out,
+            stderr: seen,
+        },
+        echoed,
+    )
+}
+
+fn assert_not_echoed(echoed: &[u8], secrets: &[&str]) {
+    let echoed = text(echoed);
+    for s in secrets {
+        assert!(!echoed.contains(s), "the terminal echoed a password");
+    }
 }
 
 #[test]
 fn a_terminal_asks_twice_and_the_two_must_match() {
     let site = Site::new();
-    let out = run_on_terminal(
+    let (out, echoed) = run_on_terminal(
         &site,
         &["user", "add", "alice", "--role", "viewer"],
-        &format!("{PW}\n{PW}\n"),
+        &[PW, PW],
     );
     assert_eq!(code(&out), 0, "{}", text(&out.stderr));
     assert_eq!(out.stdout, b"", "the prompt is on stderr");
@@ -515,31 +652,32 @@ fn a_terminal_asks_twice_and_the_two_must_match() {
         "{err}"
     );
     assert_no_secret(&out, &[PW]);
+    assert_not_echoed(&echoed, &[PW]);
+    assert!(wardenlens_api::verify_stored(
+        &site.user("alice").unwrap().password_hash,
+        &secret(PW)
+    ));
 
-    let out = run_on_terminal(
+    let (out, echoed) = run_on_terminal(
         &site,
         &["user", "add", "bob", "--role", "viewer"],
-        &format!("{PW}\n{PW2}\n"),
+        &[PW, PW2],
     );
     assert_eq!(code(&out), 4, "{}", text(&out.stderr));
     assert_no_secret(&out, &[PW, PW2]);
+    assert_not_echoed(&echoed, &[PW, PW2]);
     assert!(site.user("bob").is_none());
 
     // The first entry is checked against the rules too (matching but too short).
-    let out = run_on_terminal(&site, &["user", "passwd", "alice"], "short\nshort\n");
+    let (out, _) = run_on_terminal(&site, &["user", "passwd", "alice"], &["short", "short"]);
     assert_eq!(code(&out), 4, "{}", text(&out.stderr));
-    // And a passwd through the terminal works.
-    let before = site.user("alice").unwrap();
-    let out = run_on_terminal(
-        &site,
-        &["user", "passwd", "alice"],
-        &format!("{PW2}\n{PW2}\n"),
-    );
+    // And a passwd through the terminal works, and stores what was typed.
+    let (out, echoed) = run_on_terminal(&site, &["user", "passwd", "alice"], &[PW2, PW2]);
     assert_eq!(code(&out), 0, "{}", text(&out.stderr));
-    assert_ne!(
-        site.user("alice").unwrap().password_hash.expose(),
-        before.password_hash.expose()
-    );
+    assert_not_echoed(&echoed, &[PW2]);
+    let hash = site.user("alice").unwrap().password_hash;
+    assert!(wardenlens_api::verify_stored(&hash, &secret(PW2)));
+    assert!(!wardenlens_api::verify_stored(&hash, &secret(PW)));
 }
 
 // ---- tokens ----

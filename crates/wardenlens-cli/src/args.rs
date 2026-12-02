@@ -154,7 +154,7 @@ pub(crate) enum UserCommand {
         /// The user.
         name: String,
     },
-    /// Change a user's role. Their sessions stay and use the new role at once.
+    /// Change a user's role. Their sessions stay; the change takes effect within the service's cache refresh (ADR 0009 sections 1 and 7).
     Role {
         /// The user.
         name: String,

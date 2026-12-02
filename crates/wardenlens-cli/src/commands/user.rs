@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 use super::{Context, report_error};
 use crate::args::UserCommand;
 use crate::config_file::{ConfigFileError, load, resolve_path};
-use crate::terminal::{StdTerminal, Terminal};
+use crate::terminal::{StdTerminal, Terminal, strip_line_end};
 
 /// Room for the longest password and a `\r\n`.
 const PIPED_LIMIT: usize = MAX_PASSWORD_LEN + 2;
@@ -126,8 +126,17 @@ pub(crate) fn execute(cmd: &UserCommand, ctx: &Context<'_>) -> ExitCode {
     }
 }
 
-/// What the arguments and, for `add` and `passwd`, the password input asked for; made before any
-/// file is opened, so a bad argument or password changes nothing.
+/// What the arguments asked for, names validated; nothing is read or opened to make it.
+enum Request {
+    Add(Username, Role),
+    List,
+    Passwd(Username),
+    Disable(Username),
+    Delete(Username),
+    SetRole(Username, Role),
+}
+
+/// A [`Request`] with the password it needs, if any.
 enum Parsed {
     Add(Username, Role, SecretString),
     List,
@@ -141,24 +150,37 @@ fn name(s: &str) -> Result<Username, UserError> {
     Username::parse(s).map_err(UserError::Name)
 }
 
+fn request(cmd: &UserCommand) -> Result<Request, UserError> {
+    Ok(match cmd {
+        UserCommand::Add { name: n, role } => Request::Add(name(n)?, Role::from(*role)),
+        UserCommand::List => Request::List,
+        UserCommand::Passwd { name: n } => Request::Passwd(name(n)?),
+        UserCommand::Disable { name: n } => Request::Disable(name(n)?),
+        UserCommand::Delete { name: n } => Request::Delete(name(n)?),
+        UserCommand::Role { name: n, role } => Request::SetRole(name(n)?, Role::from(*role)),
+    })
+}
+
 fn run(cmd: &UserCommand, ctx: &Context<'_>, term: &mut impl Terminal) -> Result<(), UserError> {
-    let parsed = match cmd {
-        UserCommand::Add { name: n, role } => {
-            let n = name(n)?;
+    // Order: the arguments, then the config, then the password, then the index. A bad argument
+    // or an unusable config costs the operator no prompt, and nothing is opened or changed
+    // before the password has passed its rules.
+    let request = request(cmd)?;
+    let config = load(&resolve_path(ctx.config_flag, ctx.env)?)?;
+    let parsed = match request {
+        Request::Add(n, role) => {
             let pw = read_password(term, &n)?;
-            Parsed::Add(n, Role::from(*role), pw)
+            Parsed::Add(n, role, pw)
         }
-        UserCommand::List => Parsed::List,
-        UserCommand::Passwd { name: n } => {
-            let n = name(n)?;
+        Request::Passwd(n) => {
             let pw = read_password(term, &n)?;
             Parsed::Passwd(n, pw)
         }
-        UserCommand::Disable { name: n } => Parsed::Disable(name(n)?),
-        UserCommand::Delete { name: n } => Parsed::Delete(name(n)?),
-        UserCommand::Role { name: n, role } => Parsed::SetRole(name(n)?, Role::from(*role)),
+        Request::List => Parsed::List,
+        Request::Disable(n) => Parsed::Disable(n),
+        Request::Delete(n) => Parsed::Delete(n),
+        Request::SetRole(n, role) => Parsed::SetRole(n, role),
     };
-    let config = load(&resolve_path(ctx.config_flag, ctx.env)?)?;
     let mut index = Index::open(config.database_path()).map_err(UserError::Index)?;
     apply(&mut index, parsed, now()?, term)
 }
@@ -243,14 +265,6 @@ fn now() -> Result<UnixMs, UserError> {
     UnixMs::new(ms).map_err(|_| UserError::Clock)
 }
 
-/// Removes exactly one line ending (`\n` or `\r\n`).
-fn strip_line_end(bytes: &[u8]) -> &[u8] {
-    match bytes.strip_suffix(b"\n") {
-        Some(b) => b.strip_suffix(b"\r").unwrap_or(b),
-        None => bytes,
-    }
-}
-
 fn read_error(e: io::Error) -> UserError {
     if e.kind() == io::ErrorKind::InvalidData {
         // The terminal and the pipe both say "too long" this way, and the rule is the same.
@@ -298,4 +312,64 @@ fn print_table(users: &[UserRecord], out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::ExposeSecret as _;
+
+    use super::*;
+    use crate::terminal::testing::Scripted;
+
+    fn alice() -> Username {
+        Username::parse("alice").unwrap()
+    }
+
+    fn typed(mut term: Scripted) -> Result<String, UserError> {
+        read_password(&mut term, &alice()).map(|s| s.expose_secret().to_owned())
+    }
+
+    const PW: &str = "correct horse battery";
+
+    #[test]
+    fn the_password_read_is_the_text_typed_for_every_line_ending() {
+        for input in [format!("{PW}\n"), format!("{PW}\r\n"), PW.to_owned()] {
+            assert_eq!(typed(Scripted::piped(&input)).unwrap(), PW, "{input:?}");
+        }
+        // Inner and leading spaces are part of the password.
+        assert_eq!(
+            typed(Scripted::piped(" two  words here \n")).unwrap(),
+            " two  words here "
+        );
+        // A different text gives a different result (the input is really read).
+        assert_ne!(
+            typed(Scripted::piped("another long password\n")).unwrap(),
+            PW
+        );
+    }
+
+    #[test]
+    fn a_terminal_gets_two_prompts_on_stderr_and_returns_the_text_typed() {
+        let mut term = Scripted::tty(&format!("{PW}\n{PW}\n"));
+        let got = read_password(&mut term, &alice()).unwrap();
+        assert_eq!(got.expose_secret(), PW);
+        assert_eq!(term.err, b"password: repeat password: ");
+        assert_eq!(term.out.len(), 0);
+    }
+
+    #[test]
+    fn a_terminal_mismatch_is_refused_whichever_entry_differs() {
+        let other = "another long password";
+        for input in [format!("{PW}\n{other}\n"), format!("{other}\n{PW}\n")] {
+            assert!(
+                matches!(typed(Scripted::tty(&input)), Err(UserError::Mismatch)),
+                "{input:?}"
+            );
+        }
+        // Matching but breaking a rule is the rule's refusal, not a mismatch.
+        assert!(matches!(
+            typed(Scripted::tty("short\nshort\n")),
+            Err(UserError::Password(InvalidPassword::TooShort))
+        ));
+    }
 }

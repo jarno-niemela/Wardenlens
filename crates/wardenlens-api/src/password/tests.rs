@@ -371,3 +371,14 @@ fn a_cli_hash_verifies_with_the_production_codec_as_current_cost() {
         "salts differ"
     );
 }
+
+#[test]
+fn verify_stored_is_the_production_verdict() {
+    let pw = secret("a CLI-made password");
+    let hash = hash_new_password(&pw).unwrap();
+    assert!(verify_stored(&hash, &pw));
+    assert!(!verify_stored(&hash, &secret("a CLI-made passwore")));
+    assert!(!verify_stored(&hash, &secret("")));
+    let junk = PasswordHash::new("$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA").unwrap();
+    assert!(!verify_stored(&junk, &pw));
+}
