@@ -48,7 +48,14 @@ fn add(idx: &mut Index, name: &str) {
 fn posix_locks_on(ino: u64) -> Vec<String> {
     let pid = std::process::id().to_string();
     let suffix = format!(":{ino}");
-    std::fs::read_to_string("/proc/locks")
+    // #434 r2 (controller): one read(2) of /proc/locks; read_to_string takes
+    // several reads and can double or drop a line if another process locks
+    // in between.
+    let mut buf = vec![0u8; 1 << 20];
+    let n =
+        std::io::Read::read(&mut std::fs::File::open("/proc/locks").unwrap(), &mut buf).unwrap();
+    buf.truncate(n);
+    String::from_utf8(buf)
         .unwrap()
         .lines()
         .filter(|l| {
