@@ -5,6 +5,11 @@
 //! The test binary re-runs itself as the worker (`WL_STRESS_DIR` selects the mode), so no helper
 //! binary is needed. Coordination uses no sleeps: every worker blocks reading its stdin until the
 //! parent has spawned all of them and closes the pipes, then the parent waits for the exits.
+//!
+//! #461 r2: under CPU starvation the 5 s file-lock wait can legitimately run out, so a worker
+//! retries `Busy { op: "lock index file" }` (at most 5 times), but only when the failed open
+//! waited at least `BUSY_TIMEOUT` (a lower bound that load cannot break). A `Busy` after a
+//! shorter wait is a cut lock budget and fails; this test itself kills a 100 ms wait.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -20,7 +25,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::recording::SegmentRecord;
 use wardenlens_core::storage::{SegmentIndex, Tier};
 use wardenlens_core::time::{Timestamp, UnixMs};
-use wardenlens_index::Index;
+use wardenlens_index::{BUSY_TIMEOUT, Index};
 
 const BASE: i64 = 1_700_000_000_000;
 const WORKERS: usize = 8;
@@ -46,18 +51,20 @@ fn worker() {
     for round in 0..ROUNDS {
         // Open, write one row, close: the close is the last connection when the others are
         // between rounds, so it checkpoints and deletes the sidecars under the other openers.
-        // #461: bounded retry on the file-lock wait timing out under CPU starvation (ruled edit).
-        // `Busy { op: "lock index file" }` is the documented 5 s wait running out while seven
-        // other processes open in turn; it is not a lost race or a corrupt file. Only that
-        // error is retried, at most 5 times; any other error, or the 6th Busy, still fails.
+        // #461 r2: ruled edit. A `Busy { op: "lock index file" }` is retried (at most 5 times)
+        // ONLY when that open really waited the whole `BUSY_TIMEOUT`. The real clock is a lower
+        // bound on a wait the code itself performs, so host load can only lengthen it and cannot
+        // make this fail. A `Busy` returned sooner means the documented lock wait was cut short,
+        // and fails the worker with the elapsed time; any other error fails it too.
         let mut tries = 0;
         let mut idx = loop {
+            let t = std::time::Instant::now();
             match Index::open(&path) {
                 Ok(idx) => break idx,
                 Err(wardenlens_index::IndexError::Busy {
                     op: "lock index file",
-                }) if tries < 5 => tries += 1,
-                Err(e) => panic!("worker {id} open: {e:?}"),
+                }) if tries < 5 && t.elapsed() >= BUSY_TIMEOUT => tries += 1,
+                Err(e) => panic!("worker {id} open after {:?}: {e:?}", t.elapsed()),
             }
         };
         let rec = SegmentRecord::new(

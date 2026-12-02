@@ -584,7 +584,8 @@ async fn unverifiable_stored_hashes_cost_one_verification_even_with_the_right_pa
         // row that really does more or less work than the baseline stays out of bounds in
         // every sample. Bounds unchanged.
         for round in 0..20 {
-            if round >= 7 && (0.5..2.0).contains(&(med(base.clone()) / med(v.clone()))) {
+            // #461 r2: same expression as the final assertion (x / base) (ruled edit)
+            if round >= 7 && (0.5..2.0).contains(&(med(v.clone()) / med(base.clone()))) {
                 break;
             }
             for first_is_base in [round % 2 == 0, round % 2 != 0] {

@@ -674,7 +674,7 @@ async fn the_password_cap_is_exact_and_never_truncates_into_a_match() {
     );
     // #461: bounded retry on a capacity 503 under host load (ruled edit)
     // Only a 503 with `Retry-After` (hash capacity or deadline under load) is retried, at most 4
-    // times; the final status is still asserted exactly (200 for 256 bytes, 401 for 257).
+    // attempts in all; the final status is still asserted exactly (200 for 256 bytes, 401 for 257).
     let retry = async |pw: &str| {
         let mut status = StatusCode::SERVICE_UNAVAILABLE;
         for _ in 0..4 {
