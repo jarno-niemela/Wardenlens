@@ -19,10 +19,10 @@ use wardenlens_onvif::ClientConfig;
 
 use super::add::{Services, add};
 use super::guard::testing::Fake;
-use super::password::tests::Scripted;
 use super::*;
 use crate::args::{AddArgs, Cli, Command};
 use crate::commands::serve::camera_inputs;
+use crate::terminal::testing::Scripted;
 
 const PASSWORD: &str = "sentinel-pw-0451";
 const USER: &str = "sentinel-user";
