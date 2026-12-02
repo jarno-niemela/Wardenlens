@@ -158,7 +158,7 @@ other except `recorder -> mp4`.
 | recorder | Per-camera loop turning frames into segments via core traits | core, mp4 |
 | storage | Volumes, hot-to-archive mover, per-volume free-space floor, file I/O | core |
 | api | axum routes, OpenAPI, token authentication; talks to core traits only | core |
-| cli | Binary `wardenlens`: config loading, wiring, runtime, logging, `token create`, `list`, `revoke` (#65) | all of the above except `e2e` |
+| cli | Binary `wardenlens`: config loading, wiring, runtime, logging, `token create`, `list`, `revoke` (#65) | every crate in this table except `e2e` |
 | e2e | Dev-only browser and screenshot test harness (ADR 0011, #285): drives the host's headless Chrome against the real `api` router over in-memory fakes; nothing depends on it, it is not linked into the binary (*added by ADR 0011*) | core, api |
 
 ```
@@ -167,6 +167,8 @@ other except `recorder -> mp4`.
  api  index secrets agentdvr onvif ingest recorder storage  (mp4 via recorder)
    └───┴───┴─────┴────────┴───────┴────────┴────┬────┴─────┘
                                                  core   (depends on nothing)
+
+  e2e (dev-only, ADR 0011): depends on core and api; nothing depends on it; not linked into cli or the binary
 ```
 
 Rules: `api` does not depend on `index`, `storage` or `recorder`; it receives them from `cli` as generics, never `dyn`, so handlers are testable with in-memory fakes (ARCH-3). `ingest` and `recorder` meet only through

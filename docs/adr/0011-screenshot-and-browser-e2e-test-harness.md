@@ -5,12 +5,12 @@
 - Ticket: #277 (epic #17)
 - Amends: ADR 0004 section 8 (crate map: one dev-only leaf crate, `e2e`; the back-reference is in ADR 0004). ADR 0002 is not
   amended: it records camera protocols and says nothing about test harnesses.
-- Revised after review rounds 1 (security, reviewer, adversary): see "Review history" at the end.
+- Revised after review rounds 1 to 3 (security, reviewer, adversary): see "Review history" at the end.
 
 Cameras are referred to by inventory id only; this ADR needs none. Hosts in examples are loopback (`127.0.0.1`,
 `127.0.0.2`) or `foreign.test`, and every page, font and video in "Measurements" is synthetic (ARCH-7). Facts about
-`chromiumoxide` were read from the crates.io index and `cargo info` on 2026-12-02 and from a throwaway scratch project
-(see "Measurements"); `headless_chrome`, `fantoccini`, Playwright and Puppeteer were **not fetched** (owner ruling for
+`chromiumoxide` were read from the crates.io index and `cargo info` on 2026-12-02, from a throwaway scratch project, and (round 3)
+from its 0.9.1 source (see "Measurements"); `headless_chrome`, `fantoccini`, Playwright and Puppeteer were **not fetched** (owner ruling for
 this spike) and are judged from their public descriptions only, which each place says. Anything not measured says so.
 
 ## Context
@@ -22,7 +22,8 @@ They have to answer five questions:
 - how a Rust test drives the host's headless Chrome (Google Chrome 158.0.8127.36 at `/usr/bin/google-chrome`; there is
   **no chromedriver** on the host) without a Node toolchain or a network install;
 - how screenshots stay byte-stable enough to compare with committed baselines, and how a human blesses a change;
-- what the pages talk to, so the contract under test is the real one (ADR 0004 section 3, ADR 0009, ADR 0010 section 7);
+- what the pages talk to, so that the router, its headers and its authentication are the production code (ADR 0004 section 3, ADR 0009,
+  ADR 0010 section 7), with the limits of fakes stated (section 4);
 - how a test proves that nothing leaves loopback, and that the page's own CSP (ADR 0010 section 5) is untouched by the
   harness (the CSP check of ADR 0010 M1 and risk list needs "zero `securitypolicyviolation` events");
 - what the gate does when Chrome is absent, and what a synthetic H.264 fixture looks like for the live and playback tests
@@ -35,13 +36,21 @@ workspace `unsafe_code = "forbid"`, and ADR 0010's rule that the host `cargo tes
 
 ### A. Driver
 
-1. **`chromiumoxide` 0.9.1 (CDP over a WebSocket, tokio).** Measured (M1 to M4): it launches the installed Chrome 158,
-   keeps the sandbox, drives it, takes screenshots, intercepts requests, emulates media and viewport, and waits inside the
-   page. Cost: 119 crates in its tree, 21 of them not in `Cargo.lock` at the same name and version and 19 after `http` and `hyper` unify with the locked versions (M7). Chosen.
+1. `chromiumoxide` 0.9.1 (CDP over a WebSocket, tokio). Measured in round 1 (M1 to M4): it launches the installed Chrome 158,
+   keeps the sandbox, drives it, takes screenshots, intercepts requests, emulates media and viewport, and waits inside the page.
+   **Rejected in round 3 (M15):** its source has one transport, a WebSocket (`Connection::connect(ws_url)`; no `pipe` anywhere in
+   `src`); `Browser::launch` applies `process_envs` with `cmd.envs(envs)` and has no `env_clear`; `Browser::connect` with an
+   `http` URL performs a `reqwest` `/json/version` request. The requirements of this ADR (no debug TCP port, a cleared
+   environment, Chrome dying with the harness) therefore need a fork, and its cost is 119 crates (21 not in the lock by exact
+   version, 19 after `http` and `hyper` unify; M7).
+1b. **A minimal CDP client in the e2e crate over `--remote-debugging-pipe` (about 300 lines on `serde_json`, `base64` and tokio
+   channels, all already in `Cargo.lock`).** Measured (M15, M16): a std-only Rust program launches Chrome 158 over the pipe with no
+   `unsafe`, a cleared environment and the exact argument list, and gets `Browser.getVersion` back; the browser dies when the
+   harness is killed. **Chosen.** It removes the whole chromiumoxide dependency list from section 10.
 2. `headless_chrome` (blocking CDP driver). **Not fetched; judged from its documentation only.** A blocking API sits badly
    with the harness, whose backend (the real router, the fake server) is async and runs on the test's own runtime, so every
    call would need a thread bridge; no measurement exists for Chrome 158. Rejected on that reasoning only. It is the
-   fallback if `chromiumoxide` is ever abandoned (risk 3).
+   fallback if the in-crate client ever becomes a burden (risk 3).
 3. WebDriver through `fantoccini` plus chromedriver. **Not fetched.** `which chromedriver` finds nothing on the host (M1),
    and chromedriver must match Chrome's version exactly, so it is a second binary to download from the network and to keep
    in step on every Chrome update. Rejected.
@@ -55,9 +64,11 @@ workspace `unsafe_code = "forbid"`, and ADR 0010's rule that the host `cargo tes
 ### B. Backend the pages talk to
 
 1. **The real `wardenlens-api` router (the ADR 0010 section 5 serving layer included) over in-memory fakes of the core
-   ports, listening on `127.0.0.1:0`.** Chosen: the wire contract, the CSP and security headers, the cookie, CSRF and
+   ports, listening on `127.0.0.1:0`.** Chosen: the routes, the CSP and security headers, the cookie, CSRF and
    `Origin` rules and the route table are the production code; only the stores and clocks are fakes (ARCH-3 already lets
-   the api crate take them as generics).
+   the api crate take them as generics). What fakes **do not** cover: the real stores (SQLite, the vault), the HTTP/2 and TLS
+   listener of ADR 0004 and ADR 0009 (the harness speaks plain HTTP/1.1 on loopback, section 4), and any behaviour that only the
+   accept loop of the `cli` crate adds.
 2. A static mock server returning canned JSON. Rejected: it duplicates the contract and drifts from `docs/openapi.json`;
    a header or cookie bug in the real router would never show.
 3. The real `wardenlens serve` binary on a temporary config. Rejected: it needs a vault, an index and real files, uses the
@@ -74,7 +85,7 @@ workspace `unsafe_code = "forbid"`, and ADR 0010's rule that the host `cargo tes
 
 ## Decision
 
-**A dev-only workspace crate `crates/wardenlens-e2e` drives the host's headless Chrome with `chromiumoxide` over CDP. Chrome
+**A dev-only workspace crate `crates/wardenlens-e2e` drives the host's headless Chrome over CDP through a minimal in-crate client on `--remote-debugging-pipe`. Chrome
 runs with a fresh short-path temp profile, the sandbox on, a bundled font set, fixed viewport and device scale factor,
 animations frozen, a scrubbed environment, no proxy, a host-resolver rule that makes every host except `127.0.0.1` unresolvable,
 request interception, WebSocket and CSP-violation reporting that fail the test that made them, and the production CSP as the
@@ -89,13 +100,15 @@ fails, never skips, when Chrome is missing.**
 - `crates/wardenlens-e2e`, `[lints] workspace = true`, **depends on `wardenlens-core` and `wardenlens-api` only** (ADR 0004
   section 8: the api crate gets its stores as generics, so the fakes live in the e2e crate). **Nothing depends on it**, it
   is a leaf like `cli` but not linked into the `wardenlens` binary (ADR 0004 amendment: one row, `e2e`).
-- Chrome drivers, the PNG decoder and the fonts are `[dependencies]` of this crate only. `tokio` and `hyper` are already in
-  `Cargo.lock`. The Leptos crate stays wasm32-only; the e2e crate never compiles it, it serves the **built bundle**.
+- Its `[dependencies]` are crates **already in `Cargo.lock`**: `serde_json` 1.0.154, `base64` 0.23.1 (the version `wardenlens-api`
+  and `wardenlens-onvif` use), `tempfile` 3.27.0, `tokio` and `hyper` (already members of the lock), `sha2`; plus **one new decision, a
+  PNG decoder** (section 10). No `chromiumoxide`, no `reqwest`, no WebSocket client. The Leptos crate stays wasm32-only; the e2e
+  crate never compiles it, it serves the **built bundle**.
 - **Tests that need Chrome and a bundle carry `#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]`**, and
   `scripts/gate-ui` runs them with `cargo test -p wardenlens-e2e --locked -- --ignored` (section 9). Why `#[ignore]` and not a
   cargo feature with `required-features`: the gate's `test` step uses `--all-features`, which would switch the feature on and
   run the browser tests before the bundle exists. The harness's own unit tests (tolerance, bless logic, Chrome discovery,
-  the argument list) are ordinary tests and run in the workspace `test` step with no Chrome.
+  the argument list and environment) are ordinary tests and run in the workspace `test` step with no Chrome.
 - **The fakes are written once, in this crate, for exactly the parameters of the router constructors as they stand** (`crates/wardenlens-api/src/lib.rs`):
   `router_with_sessions(store: Arc<S: TokenStore>, directory: D: CameraDirectory, status: C: CameraStatus, storage: T:
   StorageStatus, recordings: R: SegmentLister, files: F: SegmentFiles, sessions: SessionPorts<U, SS>)`, where
@@ -104,88 +117,164 @@ fails, never skips, when Chrome is missing.**
   router parameters today; a fake for one is added when a route takes it. If `wardenlens-api`'s own tests already hold
   equivalent fakes, #285 states that in its PR and a follow-up moves them to one shared place; this ADR does not decide that.
 - **Paths never depend on the working directory.** Everything the harness reads or writes is anchored to the workspace root
-  (`Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")`) or, for build output, to `CARGO_TARGET_DIR` when set and
-  `<workspace root>/target` otherwise: the diff images go to `<target>/e2e/`, the bundle is read from `$WARDENLENS_UI_DIST`
-  (default `<target>/ui/dist`), baselines and fixtures from the crate directory. A relative `WARDENLENS_UI_DIST` is resolved
-  against the workspace root, not against the crate directory `cargo test` runs in (that directory is where a relative path
-  went wrong in the round 1 probes).
+  (`Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")`). Build output: `CARGO_TARGET_DIR` when set and `<workspace root>/target`
+  otherwise, called `<target>`; the diff images go to `<target>/e2e/`. **The bundle is read from `$WARDENLENS_UI_DIST`, whose
+  default is `<workspace root>/target/ui/dist`** (where `scripts/ui-build` writes, whatever `CARGO_TARGET_DIR` says). Baselines and
+  fixtures come from the crate directory. A relative `WARDENLENS_UI_DIST` is resolved against the workspace root, not against the
+  crate directory `cargo test` runs in.
 
-### 2. Finding, validating and launching Chrome
+### 2. Finding, validating and launching Chrome, and the CDP transport
 
-**Discovery.** The harness does not use `chromiumoxide`'s PATH auto-detection (it would pick up any Chromium of any
-version). It uses, in order: `$WARDENLENS_CHROME`; then the fixed list `/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`,
-`/usr/bin/chromium`, `/usr/bin/chromium-browser`. **If `WARDENLENS_CHROME` is set, it alone is used**: a wrong value is an
-error, never a silent fallback to another binary.
+**Transport: a minimal in-crate CDP client over `--remote-debugging-pipe` (option 1b).** Evidence in M15 and M16:
 
-**Validation, before any launch** (`chromiumoxide`'s own errors name neither the path nor the variable, M5):
+- `chromiumoxide` 0.9.1 cannot do it without a fork (Options, A1).
+- A std-only Rust program (compiled with plain `rustc`, **no `unsafe`**) launched Chrome 158 over the pipe: `std::process::Command`
+  runs `/bin/sh -c 'exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null' <chrome> <args...>` with `stdin` and `stdout` piped; the shell
+  turns the child's stdin pipe into **fd 3** (Chrome reads commands there) and its stdout pipe into **fd 4** (Chrome writes there),
+  then points fds 0 and 1 at `/dev/null`. `CommandExt::pre_exec`, the usual way to place a descriptor, is `unsafe`, which the
+  workspace forbids; the redirection needs none. Messages are JSON objects each terminated by a NUL byte. `Browser.getVersion`
+  was answered in 0.7 to 0.9 s including Chrome's cold start.
+- **What the pipe removes:** no TCP debug port at all (no unauthenticated endpoint, no `/json` list, the round 2 "residual risk"
+  paragraph is gone); no stderr URL discovery (so no reliance on `DevToolsActivePort` or a printed line); no `reqwest` request
+  through a proxy; and **Chrome exits when the harness dies** (M16), so a killed test run leaves no browser behind.
+- **The client** (`wardenlens-e2e::cdp`, about 300 lines): one reader thread reads NUL-terminated frames with a **frame cap of 64 MiB**
+  (a longer frame is an error that kills the browser) and forwards each parsed message into the test's tokio runtime; requests carry
+  increasing ids and are matched with `tokio::sync::oneshot`; events go to per-method subscribers; one flat session per page
+  (`Target.attachToTarget { flatten: true }`); each command has a **20 s hang guard**; a reader that sees EOF fails every pending
+  command with the cause (ERR-6). It implements only the methods this ADR names (Target, Page, Emulation, Network, Fetch, Runtime,
+  CSS, DOM, Animation, Input, Accessibility).
+- **Stderr is drained continuously** by a second thread (it must never block Chrome): bounded lines (a line over 4 KiB is cut), the
+  last 50 kept for the failure message, nothing else retained. (M15: 2 702 bytes of Chrome stderr were drained during one run.)
+
+**Discovery.** The harness uses, in order: `$WARDENLENS_CHROME`; then the fixed list `/usr/bin/google-chrome`,
+`/usr/bin/google-chrome-stable`, `/usr/bin/chromium`, `/usr/bin/chromium-browser`. **If `WARDENLENS_CHROME` is set, it alone is
+used**: a wrong value is an error, never a silent fallback. The chosen path is **canonicalised**; **`google-chrome` is a wrapper**
+(`/usr/bin/google-chrome` is a symlink to `/etc/alternatives/google-chrome`, then to `/opt/google/chrome/google-chrome`, a shell script
+that `exec`s `/opt/google/chrome/chrome`; it also adds `CHROME_VERSION_EXTRA`, `CHROME_WRAPPER` and `GNOME_DISABLE_CRASH_DIALOG` to the
+environment, M15). **The harness prefers the real binary**: when the canonical file starts with `#!` and a sibling file named `chrome`
+in the same directory starts with the ELF magic `\x7fELF`, that sibling is used; otherwise the wrapper is used and the runtime check
+below is what guarantees the flags arrived. **Documented for developers: point `WARDENLENS_CHROME` at the real binary
+(`/opt/google/chrome/chrome` on this host) to skip the wrapper.** M15 ran both forms and both showed the same command line.
+
+**Validation, before any launch:**
 
 1. the path exists, is a regular file and is executable (`std::fs::metadata`, mode bit `0o111`);
 2. `<chrome> --version` with a **5 s** wall-clock hang guard prints a product name followed by `<major>.<minor>.<build>.<patch>`:
    `Google Chrome 158.0.8127.36` was measured (35 ms, M5); `Chromium` and `Google Chrome for Testing` are accepted by taking
    the first dotted four-number group after any product text (the Chrome-for-Testing form is **not** verified here, it is not
-   installed); the major is recorded and compared with `baselines/CHROME_VERSION` (section 6);
+   installed); the full string is compared with the sidecar of each baseline (section 6);
 3. any failure prints one line that **names the variable**, the path or the list tried, and the observed cause (ERR-6), for
    example `wardenlens-e2e: cannot run Chrome: WARDENLENS_CHROME=/nonexistent/chrome: No such file or directory (os error 2);
-   install Google Chrome or set WARDENLENS_CHROME to a Chrome or Chromium executable (ADR 0011)`.
+   install Google Chrome or set WARDENLENS_CHROME to a Chrome or Chromium executable (ADR 0011)`. (The library errors of M5 name
+   neither the path nor the variable, which is why this step exists.)
 
-**One source of truth.** This Rust validation is the only Chrome check. `scripts/gate-ui` does **no** shell pre-check; it runs
-the tests and relies on the harness message, which reaches the developer unchanged (section 9). (ADR 0008 section 11's browser
-script looks for `$WARDENLENS_CHROME`, then `google-chrome`, then `chromium` in `PATH` and skips when none is found; this
-harness has the stricter fixed list above and never skips. The two are not unified here; follow-up F1.)
+**One source of truth.** This Rust validation is the only Chrome check. `scripts/gate-ui` does **no** shell pre-check; it runs the tests
+and relies on the harness message (section 9). (ADR 0008 section 11's browser script looks for `$WARDENLENS_CHROME`, then `google-chrome`,
+then `chromium` in `PATH` and skips when none is found; this harness has the stricter fixed list above and never skips. The two are
+not unified here; follow-up F1.)
 
-**Launch.** The harness **starts Chrome itself** with `std::process::Command`, a cleared environment (below),
-`--remote-debugging-port=0`, the arguments below and stderr piped, reads the `DevTools listening on ws://127.0.0.1:<port>/...`
-line from stderr (hang guard 8 s), and attaches with `chromiumoxide`'s `Browser::connect`. Reason: `BrowserConfig` can add
-environment variables to the child (`.env`) but, as far as the 0.9.1 `launch` code read in round 1 shows (`cmd.envs(envs)`
-and nothing else), cannot clear the inherited ones, and the round 1 probes showed what the inherited environment does
-(M9, M10). Chrome is killed on drop. **Never `--no-sandbox`**. The measured process tree (M1) has no `--no-sandbox` flag and every renderer and the sandboxed utility
-process shows `Seccomp: 2` and `NoNewPrivs: 1` in `/proc/<pid>/status`. If Chrome cannot start with the sandbox (a root
-container without user namespaces), the failure is reported with Chrome's own stderr and the test fails; the harness has no
-option to turn the sandbox off.
+**Launch and the safety rule.** **Every Chrome the harness starts carries, without exception, the catch-all resolver rule, the proxy
+off switch, the component-update off switch and a cleared environment.** The sandbox is always on: **never `--no-sandbox`**; if
+Chrome cannot start with it (a root container without user namespaces) the failure is reported with Chrome's own stderr and the test
+fails; there is no option to turn it off. The process tree measured in M1 has no `--no-sandbox` and every renderer and the sandboxed
+utility process shows `Seccomp: 2` and `NoNewPrivs: 1`.
 
-- **Profile and temp path.** A fresh `tempfile` directory per browser **under the short base** `<base>`, deleted at the end
-  (also on failure). **The base must be short:** Chrome creates `<TMPDIR>/com.google.Chrome.XXXXXX/SingletonSocket` and a Unix
-  socket path is limited to about 107 bytes; a long `$TMPDIR` aborted Chrome with `Socket path too long` (M1). `<base>` is
-  `std::env::temp_dir()` when that path is at most 40 bytes and `/tmp` otherwise, and the profile, the generated
-  `fonts.conf` and Chrome's `TMPDIR` are all inside it.
-- **Environment allow-list.** The child gets exactly `PATH` (copied), `HOME` (the profile directory), `TMPDIR` (`<base>`) and
-  `FONTCONFIG_FILE` (section 5), nothing else: no `LANG`, `LC_*`, `LANGUAGE`, `TZ`, `http_proxy` and its relatives, `DISPLAY` or
-  `XDG_*`. A unit test builds the environment from a parent that holds `TZ`, `LANG`, `LC_ALL`, `LANGUAGE`, `http_proxy`,
-  `https_proxy`, `all_proxy` and `HTTP_PROXY` and asserts none of them is in the child's set.
-- **Debug port exposure (residual risk).** The CDP socket is a loopback TCP port with no authentication; any local process of any
-  user on the host can reach it for the few seconds a test runs. The harness assumes a **single-user development host or a
-  CI container** (the same assumption the gate already makes for the vault). A pipe transport (`--remote-debugging-pipe`, which
-  Chrome 158 supports with the sandbox kept, M9) would remove the exposure, but `chromiumoxide` 0.9.1 has no pipe transport as
-  far as was read; follow-up F2.
-- **Argument keys have no leading dashes.** `chromiumoxide`'s `.arg("--x=y")` produced `----x=y` on the Chrome command line
-  (M1) and Chrome silently ignored it. Every harness argument is written `.arg("x=y")`, and a unit test builds the final
-  argument list and asserts that none starts with `---` and that `no-sandbox` is absent.
-- **Arguments the harness adds** (on top of `chromiumoxide`'s defaults, which already include `--disable-background-networking`,
-  `--disable-extensions`, `--enable-automation`, `--ozone-platform=headless` and `--use-angle=swiftshader-webgl`, M1):
-  `host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, `force-device-scale-factor=1`, `font-render-hinting=none`,
-  `force-color-profile=srgb`, `disable-lcd-text`, `disable-gpu`, `disable-smooth-scrolling`,
-  `run-all-compositor-stages-before-draw`, `lang=en-US`, **`no-proxy-server`**, **`disable-component-update`**. (The spike let
-  `chromiumoxide` add its defaults; the harness that starts Chrome itself adds them explicitly, so the list in the unit test is
-  the whole list, and it contains `--disable-background-networking`, `--disable-extensions` and the other defaults named
-  above.) `no-proxy-server` makes Chrome ignore every proxy variable and setting (M9); `disable-component-update` stops the
-  component updater (M9).
-- **The defaults the M2 numbers were measured with** (printed from `/proc/<pid>/cmdline` in the spike, M1): `disable-client-side-phishing-detection`,
-  `disable-component-extensions-with-background-pages`, `disable-sync`, `metrics-recording-only`, `headless=new`,
-  `disable-prompt-on-repost`, `disable-background-timer-throttling`, `disable-hang-monitor`, `mute-audio`,
-  `disable-renderer-backgrounding`, `hide-scrollbars`, `disable-default-apps`, `enable-automation`,
-  `disable-background-networking`, `use-mock-keychain`, `disable-popup-blocking`, `no-first-run`, `disable-dev-shm-usage`,
-  `disable-extensions`, `disable-breakpad`, `enable-blink-features=IdleDetection`, `disable-backgrounding-occluded-windows`,
-  `disable-ipc-flooding-protection`, `password-store=basic`, `noerrdialogs`, `ozone-platform=headless`,
-  `ozone-override-screen-size=800,600`, `use-angle=swiftshader-webgl`, `enable-features=NetworkService,NetworkServiceInProcess`,
-  `disable-features=TranslateUI`. The harness lists them explicitly; **#285 repeats the ten-shot, two-run and four-concurrent-run
-  comparison of M2 with the harness's own list before the first baseline is blessed**, because the byte-stability was measured
-  with `chromiumoxide`'s list and the probes of M9 to M13 with a shorter one.
-- **The argument-list unit test** builds the final argument list and asserts: no entry starts with `---`; `no-sandbox` is absent;
-  `no-proxy-server` and `disable-component-update` are present; **the list contains exactly one entry equal to
-  `host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`** (byte for byte; a changed rule, a second rule or a missing one
-  fails), and none whose key is `host-resolver-rules` otherwise.
-- **Timeouts (hang guards, TEST-5 (a)):** launch 8 s (the measured launch is 0.2 to 0.3 s warm and 0.8 s cold, M1), each
-  wait 20 s (section 5, item 6), **each test 60 s**.
+- **Every switch is written `--key[=value]`**, with its two leading dashes, because the child is started with `std::process::Command`
+  and nothing adds them. (A bare `host-resolver-rules=...` would be read by Chrome as a **URL to open**, the resolver layer would
+  silently disappear and a test that merely looked for the substring would still pass; the round 2 text said `.arg("x=y")`, which was
+  the `chromiumoxide` convention and is wrong here.) The reverse mistake is also real (M1: with `chromiumoxide`, `--x=y` became `----x=y`
+  and was ignored); the exact-list test below catches both.
+- **The argument list is committed and compared exactly.** The list below is the normative one; `crates/wardenlens-e2e/chrome-args.txt`
+  holds it, one entry per line, with `{PROFILE}` standing for the per-browser profile directory, and the unit test asserts that the
+  argument vector the builder produces **equals that file's lines exactly** (same entries, same order, `{PROFILE}` substituted), with
+  **no deny-list and no filtering**: an added, removed, altered or dash-less entry fails it, and so does `--no-sandbox`,
+  `--remote-debugging-port` or a second `--host-resolver-rules`.
+
+```
+--headless=new
+--user-data-dir={PROFILE}
+--remote-debugging-pipe
+--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1
+--no-proxy-server
+--disable-component-update
+--disable-background-networking
+--disable-client-side-phishing-detection
+--disable-component-extensions-with-background-pages
+--disable-sync
+--metrics-recording-only
+--disable-prompt-on-repost
+--disable-background-timer-throttling
+--disable-hang-monitor
+--mute-audio
+--disable-renderer-backgrounding
+--hide-scrollbars
+--disable-default-apps
+--enable-automation
+--use-mock-keychain
+--disable-popup-blocking
+--no-first-run
+--disable-dev-shm-usage
+--disable-extensions
+--disable-breakpad
+--enable-blink-features=IdleDetection
+--disable-backgrounding-occluded-windows
+--disable-ipc-flooding-protection
+--password-store=basic
+--noerrdialogs
+--ozone-platform=headless
+--ozone-override-screen-size=800,600
+--use-angle=swiftshader-webgl
+--enable-features=NetworkService,NetworkServiceInProcess
+--disable-features=TranslateUI
+--force-device-scale-factor=1
+--font-render-hinting=none
+--force-color-profile=srgb
+--disable-lcd-text
+--disable-gpu
+--disable-smooth-scrolling
+--run-all-compositor-stages-before-draw
+--lang=en-US
+about:blank
+```
+
+  The first three entries and the next three are the harness's own; the middle block is the set `chromiumoxide` passed in the M1
+  measurements (read back from `/proc/<pid>/cmdline`), without its `--remote-debugging-port=0`; the last block is the determinism
+  set of section 5. **#285 repeats the ten-shot, two-run and four-concurrent-run comparison of M2 with exactly this list before the
+  first baseline is blessed**: M2 was measured with `chromiumoxide`'s own list, and M15 to M19 with shorter lists.
+- **Environment: a builder, an allow-list, no `set_var`.** The launch builder is a pure function `chrome_command(chrome, profile,
+  parent_env: &BTreeMap<String, String>) -> Command` and **takes the parent environment as a parameter**; the process environment is
+  never read inside it and never modified (`std::env::set_var` is `unsafe` in edition 2024 and the workspace forbids `unsafe`).
+  The child gets **exactly** `PATH` (copied from `parent_env`), `HOME` (the profile directory), `TMPDIR` (**`<profile>/tmp`**, inside the
+  per-browser temp directory) and `FONTCONFIG_FILE` (`<profile>/fonts.conf`, section 5): nothing else, no `LANG`, `LC_*`, `LANGUAGE`, `TZ`,
+  `http_proxy` and its relatives, `DISPLAY` or `XDG_*`. **The environment unit test asserts that the key set of the command's
+  environment equals `{PATH, HOME, TMPDIR, FONTCONFIG_FILE}`**, and that `HOME`, `TMPDIR` and `FONTCONFIG_FILE` are inside the profile
+  directory, for synthetic parent maps that hold `TZ`, `LANG`, `LC_ALL`, `LANGUAGE`, `http_proxy`, `https_proxy`, `all_proxy` and
+  `HTTP_PROXY`. **Planted tests (c) and (d) of section 3 pass such synthetic maps to the builder** (and, for the live proxy check, to a
+  child that is started with them); they never call `set_var`. (What a running Chrome shows in `/proc/<pid>/environ` is larger than
+  the allow-list, because `/bin/sh` adds `PWD` and the wrapper adds its three variables: M15 measured `{HOME, PATH, PWD, TMPDIR}` for the
+  real binary and the same plus the wrapper's three for `google-chrome`. The test is on what the builder passes.)
+- **Runtime check of the command line.** After the first protocol answer the harness reads `/proc/<chrome pid>/cmdline` (the pid
+  `Command` returned; `exec` keeps it, M15), splits it on NUL and **requires, as whole entries,** `--host-resolver-rules=MAP * ~NOTFOUND ,
+  EXCLUDE 127.0.0.1`, `--no-proxy-server`, `--disable-component-update` and `--remote-debugging-pipe`, and the absence of `--no-sandbox`.
+  A failure kills Chrome and fails the launch, so the wrapper, a changed `PATH` or a switch that did not arrive can never produce a
+  browser with an open network. (M15: true for both the wrapper and the real binary.)
+- **Profile and temp path.** A fresh `tempfile` directory per browser **under a short base** `<base>` (`std::env::temp_dir()` when that
+  path is at most 40 bytes, otherwise `/tmp`), named `wl-e2e-<harness pid>-<random>`, holding the profile, `tmp/`, `fonts.conf` and a
+  `harness.pid` file. **The base must be short:** Chrome creates `<TMPDIR>/com.google.Chrome.XXXXXX/SingletonSocket` and a Unix socket
+  path is limited to about 107 bytes; a long `$TMPDIR` aborted Chrome with `Socket path too long` (M1). With the pipe the only sockets
+  are those Chrome makes for itself, so that limit is the only path constraint.
+- **Teardown order, always (also on panic, through `Drop`):** (1) kill Chrome, (2) wait for the child, (3) join the stderr drain,
+  (4) delete the browser's directory, (5) **only then release the process-wide semaphore permit** (section 4). A permit released first
+  would let the next test start while the previous Chrome still holds memory and its directory. M15: after kill and wait no process
+  named the profile and the directory was gone.
+- **Orphans: none for the browser, one leftover directory.** With a pipe Chrome exits when the harness is killed: M16 killed a harness
+  with SIGKILL and 3 s later the main Chrome pid was gone and no process named the profile, for the wrapper and for the real binary
+  (the round 2 TCP port design left Chrome running, adversary q2). A harness killed by SIGKILL cannot run `Drop`, so its
+  `wl-e2e-<pid>-*` **directory stays in `<base>`**; at start-up the harness deletes every `<base>/wl-e2e-*` directory whose
+  `harness.pid` names a process that no longer exists (prefix-matched, so nothing else under `<base>` is touched).
+- **Timeouts (hang guards, TEST-5 (a)):** launch to first protocol answer 8 s (measured 0.7 to 0.9 s cold in M15), each command 20 s,
+  each wait 20 s (section 5, item 6), and **each test 60 s measured from the moment its semaphore permit is taken** (time spent
+  queued behind the other tests is not charged to it, section 4).
 
 ### 3. No network: layers, and what each one really stops
 
@@ -225,22 +314,29 @@ Every test runs with **all** of the following; there is no way to turn a layer o
 6. **CSP violations fail the test** (section 4, "Injections").
 
 At the end of every test the harness fails it if any of these logs is non-empty (not at the first entry, so the message lists
-all of them): blocked or disallowed requests, unexpected WebSockets, CSP violations. A test that wants to show a block works
+all of them): blocked or disallowed requests, unexpected WebSockets, CSP violations. **This covers requests that a page makes and
+that Chrome reports through CDP. It does not cover Chrome's own browser-process traffic** (below). A test that wants to show a block works
 registers the expected entry and asserts it appears; it never turns a layer off.
 
 **Planted tests #285 must contain** (each plants the behaviour in a fixture page served by the harness and asserts the failure
 message names it): (a) a **foreign WebSocket** (`ws://127.0.0.2:<port>`); (b) a **WebSocket to another loopback port**, once under
 the production CSP (blocked, violation reported) and once from a page served **without** CSP by the harness's own listener
-(created, `webSocketCreated` reports it, the test fails); (c) a **proxy environment variable** in the test process (`http_proxy`
-set to a loopback listener that records everything): the listener receives nothing and the harness's environment test passes;
-(d) a **`TZ`/`LANG` variance check**: with `TZ=Pacific/Auckland` and `LANG=fi_FI.UTF-8` in the test process, the page's
-`new Date().toString()` equals the UTC rendering, `Intl.DateTimeFormat().resolvedOptions()` reports `UTC` and `en-US`, and
+(created, `webSocketCreated` reports it, the test fails); (c) a **proxy environment variable**: a synthetic parent-environment map holding `http_proxy` and `https_proxy` that point at a loopback
+listener which records everything is handed to the launch builder (section 2; no `set_var`): the listener receives nothing, a real
+Chrome started with that map loads the planted page, and the environment unit test passes;
+(d) a **`TZ`/`LANG` variance check**: a synthetic parent map with `TZ=Pacific/Auckland` and `LANG=fi_FI.UTF-8` is handed to the builder,
+and in the Chrome it starts the page's `new Date().toString()` equals the UTC rendering, `Intl.DateTimeFormat().resolvedOptions()` reports `UTC` and `en-US`, and
 `navigator.language` is `en-US`; (e) a **CSP violation before navigation**: a page with an inline script that is then navigated away
 from still fails the test (section 4).
 
-Not measured, stated as such: Chrome's **browser-process** traffic with no proxy variable set (the resolver rule applies to the
-network service and `--disable-background-networking` and `disable-component-update` are set, but no packet capture was taken);
-`wss:` (the loopback test server is plain HTTP, which ADR 0009 section 8.1 allows on loopback).
+**Not measured, stated as such: Chrome's browser-process traffic.** M9 shows that a Chrome with **no** catch-all rule and a proxy
+reaches Google endpoints (accounts, update, gstatic, clients2); no packet capture was ever taken of a Chrome **with** the rule, the
+switches and the cleared environment, so "the resolver rule stops it" is an expectation, not a measurement, and the end-of-test
+assertions above cannot see it. **#285 measures it**: it runs the section 2 launch inside a network namespace that contains only
+the loopback interface (`unshare --net`, or `ip netns` when the host allows it) with `strace -f -e trace=network` (or
+`/proc/net` sampling when `strace` is absent) on the browser tree, for a launch, a navigation to a loopback page and a close, and
+records every `connect`/`sendto` that is not to a loopback address or a Unix socket; **a non-empty list blocks the ADR**. `wss:` is
+also unmeasured (the loopback test server is plain HTTP, which ADR 0009 section 8.1 allows on loopback).
 
 ### 4. The backend for pages
 
@@ -254,37 +350,51 @@ network service and `--disable-background-networking` and `disable-component-upd
   5), **every page in the suite is rendered under the production CSP**. A missing or invalid bundle fails the test with the
   `ui-build` command in the message.
 - **Browsers: one Chrome per test, at most `E2E_BROWSERS = 2` at a time**, enforced by a process-wide `tokio::sync::Semaphore`
-  the test takes before launching and releases after Chrome is killed. Why 2 and a constant: the host has 4 cores and its gate
-  shares them with cargo and other work (load averages of 8 to 10 were seen while writing this ADR); four concurrent
-  ten-shot runs still produced byte-identical PNGs but took 2.6 s instead of 1 s each (M2), so determinism does not depend on the
-  number, only wall time and memory do, and two Chromes keep the 8 s launch and 20 s wait guards meaningful under load. Memory
-  per Chrome was **not measured**. `E2E_BROWSERS` is one named constant in the harness; it is not an environment knob.
+  the test takes before launching and releases **after** Chrome is killed, waited for and its directory deleted (section 2). Why 2
+  and a constant: **one hardened Chrome holding a 2560 px page after a screenshot measured 370 MiB of proportional set size
+  (Pss) over 16 processes, 1 338 MiB of Rss (which counts shared pages several times)** (M19); two Chromes are therefore about
+  0.75 GiB of Pss on a host with 23 GiB of RAM and 4 cores whose gate shares them with cargo and other agents (load averages of 8 to
+  10 were seen), and four concurrent ten-shot runs still produced byte-identical PNGs but took 2.6 s instead of 1 s each (M2): so
+  determinism does not depend on the number, only wall time and memory do, and two keep the guards meaningful under load. A host with
+  less memory lowers the constant by editing it; `E2E_BROWSERS` is one named constant in the harness, not an environment knob.
+  **The per-test 60 s guard starts when the permit is taken**, not when the test is queued.
 - The server is plain HTTP on loopback, which ADR 0009 permits (TLS is mandatory off loopback only); the browser's `Origin`
   is `http://127.0.0.1:<port>`, the same as the `Host`, so the `Origin` rule (ADR 0009 R1) is exercised for real.
+- **HTTP/1.1 only, so six connections per origin.** Browsers do not speak HTTP/2 without TLS, so the harness's plain loopback server is
+  HTTP/1.1 and Chrome opens at most **six** connections to it. Every long-lived body (a live media response, ADR 0008 section 4, a
+  WebSocket does not count against it) holds one. Measured (M18): with 4 or 5 never-ending bodies open, an ordinary API `fetch` on
+  the same page still completed; **with 6 it never did** (not ready after 300 animation frames). **E2E live pages therefore open at
+  most 4 simultaneous live tiles** (two connections stay free for the API and for the page's own assets). Production serves LAN
+  clients HTTP/2 over TLS (ADR 0008 section 2), where this limit does not apply; **the harness does not test that path**.
+  Follow-up F3: an h2 (TLS) variant of the harness once #295 (the TLS listener) lands.
 - **State and users.** State is the in-memory fakes, seeded per test through a builder (`World::new().with_user("viewer-1",
   Role::Viewer)...`). **The users and cameras are synthetic** (inventory ids such as `cam-a`, names such as `Synthetic camera
-  A`, a documented test password that is not a credential for anything). **The seeded user's password hash is a committed,
-  synthetic, precomputed PHC string** (`crates/wardenlens-e2e/fixtures/synthetic-user.phc`) at `Cost::CURRENT` (the Argon2id cost of ADR 0009;
-  the constant in `crates/wardenlens-api/src/password.rs` is authoritative),
-  held by the fake `SessionUsers`. **Login still goes through the real verify** in `wardenlens-api`: the page posts the
-  synthetic password to the real login route, the real codec checks it against the constant. **No change to the
-  `wardenlens-api` public surface**: `PasswordCodec` and `Cost` are `pub(crate)` today, which is why the e2e crate cannot call
-  the hasher, and it does not need to.
-  - **Generation command**, documented in the file's neighbour `fixtures/README.md` and run by a maintainer, not by the gate:
-    an `#[ignore]`d unit test in `wardenlens-api` (`password/tests.rs`, where `Cost` is visible) that hashes the documented
-    synthetic password with `Cost::CURRENT` and prints the PHC string:
-    `cargo test -p wardenlens-api --locked -- --ignored --nocapture prints_synthetic_phc`.
-  - **A `Cost::CURRENT` change must regenerate the constant.** A **unit test in `wardenlens-api`** (it can see `Cost`) reads
-    `../wardenlens-e2e/fixtures/synthetic-user.phc` (the cross-crate read the UI crate's `ui-routes.txt` test already makes) and
-    asserts the PHC string's `m`, `t`, `p` and algorithm equal `Cost::CURRENT`; a mismatch fails the **normal** gate with the
-    generation command in the message, so the e2e crate cannot drift silently. #285 adds both tests.
+  A`). **The seeded user's password hash is a committed, synthetic, precomputed PHC string** at `Cost::CURRENT` (the Argon2id cost of
+  ADR 0009; the constant in `crates/wardenlens-api/src/password.rs` is authoritative), held by the fake `SessionUsers`. **Where it lives:
+  two committed files in the e2e crate, `crates/wardenlens-e2e/fixtures/synthetic-user.phc` and `synthetic-user.password`** (the
+  documented synthetic password, a credential for nothing), each read by the e2e crate with `include_str!` and **read, not
+  duplicated, by the `wardenlens-api` test below** (the cross-crate read the UI crate's `ui-routes.txt` test already makes), so there is
+  one copy of each string. **Login still goes through the real verify** in `wardenlens-api`: the page posts the synthetic password
+  to the real login route and the real codec checks it against the constant. **No change to the `wardenlens-api` public surface**:
+  `PasswordCodec` and `Cost` are `pub(crate)` today, which is why the e2e crate cannot call the hasher, and it does not need to.
+  - **Generation command**, documented in `fixtures/README.md` and run by a maintainer, not by the gate: an `#[ignore]`d unit test in
+    `wardenlens-api` (`password/tests.rs`, where `Cost` is visible) that hashes the password file with `Cost::CURRENT` and prints the PHC
+    string: `cargo test -p wardenlens-api --locked -- --ignored --nocapture prints_synthetic_phc`.
+  - **Two ordinary unit tests in `wardenlens-api`** (they can see `PasswordCodec` and `Cost`; both run in the normal gate and in CI):
+    (1) the PHC string's algorithm and `m`, `t`, `p` equal `Cost::CURRENT` (a `Cost::CURRENT` change therefore **must** regenerate the
+    constant, and the failure message prints the generation command); (2) **the real codec's verify accepts the documented password
+    against the PHC string and rejects a different one**, so a string that matches the parameters but not the password, or a stale
+    password file, fails the gate and not a browser test. #285 adds all three.
 - **Clock.** `Clock` is a fake fixed at **2026-01-15T12:00:00Z** and moves only when the test calls `world.advance(d)`. The
   page's own `Date` is frozen by a script registered with `Page.addScriptToEvaluateOnNewDocument` that holds the instant in one
   variable and exposes a setter (M6: `Date.now()` returned `1768478400000` and `new Date().toISOString()` returned
   `2026-01-15T12:00:00.000Z`, with zero violations under the ADR 0010 CSP). **The page clock follows `world.advance`**: the
-  harness, in the same call, evaluates the setter in the current document **and** re-registers the init script with the new
-  instant for later navigations (re-injection at the new instant; the server and the page can therefore never disagree by more
-  than the call). **Timers and `requestAnimationFrame` are real, not virtualised** (CDP virtual time is experimental and ADR 0010
+  harness, in the same call, evaluates the setter in the current document **and** replaces the init script for later navigations:
+  `Page.addScriptToEvaluateOnNewDocument` returns an **identifier**, the harness keeps it, calls `Page.removeScriptToEvaluateOnNewDocument
+  { identifier }` for the old clock script and registers a new one at the new instant (otherwise both would run, the stale one last or
+  first by registration order). **The clock script and the violation reporter are two separate registrations**; only the clock
+  script is ever removed, so a replacement can never drop the reporter. The server and the page therefore never disagree by more than
+  the call. **Timers and `requestAnimationFrame` are real, not virtualised** (CDP virtual time is experimental and ADR 0010
   M1 found it flaky), so **a timer that reads `Date` sees a frozen clock between two `advance` calls**: a countdown or a
   "5 minutes ago" label updates only when the test advances and then waits for the DOM result, and a polling loop is not
   driven by elapsed time. That is a **known limit**; a test never asserts "after N ms".
@@ -326,26 +436,34 @@ The harness sets all of the following before each shot; M2 measures each.
    the same font files, is part of the decision. Not measured: another distribution's fontconfig version.
    (Why not `@font-face` from the test server: the UI's CSS is the product's, and a test must render what ships; the
    harness changes the host's font resolution, not the page.)
-4. **Animations frozen, in three layers.** (a) `prefers-reduced-motion: reduce` is emulated, and **the UI's stylesheet must
-   contain** `@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition:
-   none !important; } }` (a requirement on #283/#285, also correct for users); (b) after every navigation the harness creates
-   an **inspector style sheet** (`CSS.createStyleSheet` + `CSS.setStyleSheetText`) with the same rule plus
-   `caret-color: transparent` (a blinking caret is a timer); (c) **immediately before every screenshot** (and once after the
-   readiness wait) the harness freezes the **Web Animations** through the Animation domain and the document: `Animation.enable`
-   and `Animation.setPlaybackRate { playbackRate: 0 }` once, then `document.getAnimations().forEach(a => { a.pause();
-   a.currentTime = 0 })` (the "seek to 0"; it also covers an animation created by script after the readiness wait). Measured
-   (M12): with (a) and (b) only, `element.animate()` animations still moved and three consecutive shots all differed;
-   `setPlaybackRate 0` **alone** also left them differing; with (c) three shots were identical. A **harness test asserts, at
-   every shot, that `document.getAnimations()` is non-empty only with every `playState` equal to `paused`, and that the page
-   holds no SMIL element** (`animate`, `animateTransform`, `animateMotion`, `set`). Round 1 measured, earlier: with animation
-   left on, two shots of the same page differed, and the same pair repeated in a second run (the picture depends on how many
-   frames were drawn before the shot, not on the page); with all off, every shot was identical (M2).
-   **UI rules, binding on #283 onwards, #297 first:** (i) **no SMIL** (`<animate>` and relatives) in UI pages; (ii) **no
-   animation-frame-driven canvas** (a canvas redrawn from `requestAnimationFrame` has no animation object to freeze; the harness
-   cannot make it stable). A UI that needs such a thing renders it behind a test-controlled switch and that page is not
-   screenshotted while it runs. (The SMIL clock can be paused with `svg.pauseAnimations()` and `setCurrentTime(0)`, M12, but the
-   rule is "none", not "pausable".) A test that needs a hover or focus ring screenshots it after the `data-wl-ready` condition of
-   item 6.
+4. **Animations frozen, in three layers, and a stability check behind them.** (a) `prefers-reduced-motion: reduce` is emulated, and
+   **the UI's stylesheet must contain** `@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important;
+   transition: none !important; } }` (a requirement on #283/#285, also correct for users); (b) after every navigation the harness
+   creates an **inspector style sheet** (`CSS.createStyleSheet` + `CSS.setStyleSheetText`) with the same rule plus `caret-color:
+   transparent` (a blinking caret is a timer); (c) **immediately before every screenshot** (and once after the readiness wait) the
+   harness freezes the **Web Animations**: `Animation.enable` and `Animation.setPlaybackRate { playbackRate: 0 }` once, then for every
+   animation in `document.getAnimations()`: **`finish()` when its end time is finite, `pause()` and `currentTime = 0` when it is
+   infinite** (`finish()` throws on an infinite animation; M12, M17). Measured (M12, M17): with (a) and (b) only, `element.animate()`
+   animations still moved and three consecutive shots all differed; `setPlaybackRate 0` **alone** also left them differing; with (c)
+   three shots were identical, with every `playState` `finished` or `paused`. **A harness test asserts, at every shot, that every
+   animation is `finished` or `paused`, and that the page holds no SMIL element**: the walk covers the light DOM **and every open
+   shadow root** and tests `localName` case-insensitively in the SVG namespace against `animate`, `animatetransform`, `animatemotion`,
+   `set` and **`discard`** (M17: a naive selector missed camel-case names), and every `<svg>` root answers `animationsPaused()` after
+   `pauseAnimations()`.
+   **UI rules, binding on #283 onwards, #297 first:** (i) **no SMIL** in UI pages, in `<svg>` or in any SVG resource; (ii) **no
+   animation-frame-driven canvas**; (iii) **no animated raster images** (animated GIF, APNG, animated WebP) **and no animated SVG
+   resources** (an SVG used as `<img>`, a CSS `background`, a `mask` or a `use` target whose own CSS or SMIL animates): their
+   animation lives in the image decoder or the resource document, outside `document.getAnimations()`, and the freeze cannot reach it
+   (M17: a three-frame GIF and an SVG with its own CSS animation each gave four different shots in four, with the recipe applied
+   in full); a **spinner is a CSS animation on a DOM element only**; (iv) **no closed shadow roots** (the SMIL walk cannot see
+   into them). A UI that needs such a thing renders it behind a test-controlled switch and that page is not screenshotted while it
+   runs.
+   **The generic net: a stability check.** After the freeze the harness takes shot A, waits **12 animation frames** (counted, not timed,
+   M17), takes shot B, and requires **A and B byte-identical**; otherwise the test fails with `page not static: two shots 12 frames
+   apart differ (<n> bytes)` and writes both to `<target>/e2e/`. Shot B is the one compared with the baseline. It costs one extra
+   screenshot (0.07 to 0.13 s, M2) and catches whatever (i) to (iv) did not name. Measured (M17): the static page gave four identical
+   shots, every animated-resource page four different ones.
+   A test that needs a hover or focus ring screenshots it after the `data-wl-ready` condition of item 6.
 5. **GPU.** `disable-gpu` is passed. On this host omitting it gave the same bytes (M2); it is kept for hosts with a GPU and a
    different driver stack. Not measured on any other host.
 6. **Waits: DOM conditions, never sleeps.** The harness has one primitive, `wait_for(js_condition)`: it evaluates, with
@@ -357,24 +475,43 @@ The harness sets all of the following before each shot; M2 measures each.
    timeout 60 s, so a wait that never resolves fails with its own message before the test timeout; the message lists the
    requests still in flight. The shell exposes readiness as **`data-wl-ready="<route>"` on `<html>`**, set after the route's
    first data load has rendered (#285 adds it to the UI, a plain attribute, which the CSP allows: only the `style` attribute is
-   blocked, ADR 0010 M1). **The in-flight request count is kept on the Rust side** from the CDP events
-   `Network.requestWillBeSent` (+1), `Network.loadingFinished` and `Network.loadingFailed` (-1), keyed by `requestId`
-   (`Network.requestServedFromCache` and redirects keep the same id); the screenshot waits for the count to be zero, for
-   `await document.fonts.ready` (evaluated **separately**, as its own awaited promise, not folded into the condition) and for the
-   readiness attribute. Focus and keyboard tests also wait on the accessibility tree, not on time.
-7. **Video in screenshots.** A `<video>` is **paused and seeked to a fixed time, and the harness waits for `seeked` plus
-   `requestVideoFrameCallback`** before the shot: the callback is registered **before** the seek (a callback registered after the
-   frame was presented never fires, M13) and the `seeked` listener likewise; if the video is already paused at the fixed time
-   nothing is awaited. The fixed time for the section 8 fixture is **0.5 s (frame 5 of the 10 fps pattern)**. Measured (M14): a
-   playing video gave three different shots (`currentTime` 0.11, 0.21, 0.30); with the pause, seek, `seeked` and callback,
-   three identical shots at `currentTime` 0.5. This is the one method for every page; **masking the video region is not
-   used** (a page that cannot show a still frame is not screenshotted).
+   blocked, ADR 0010 M1).
+   **The in-flight count is a set keyed by `requestId`, kept on the Rust side.** `Network.requestWillBeSent` **inserts** the id (a
+   redirect repeats the event with the **same** id and a `redirectResponse`, so a counter would count it twice; M18 saw `/r` ->
+   `/final` produce two events for one id), `Network.loadingFinished` and `Network.loadingFailed` **remove** it. **Long-lived requests
+   are excluded**, because they never finish: by URL **path** (query ignored), `/api/v1/cameras/<id>/live` (the HTTP stream) and
+   `/api/v1/cameras/<id>/live/ws`, `/api/v1/events/ws` and `/api/v1/ws` (ADR 0007 and ADR 0008 section 6), and by resource `type`
+   `EventSource`, `WebSocket` and `Media`. The list is one constant in the harness; a new streaming route adds itself to it in the same
+   change (M18: an EventSource and a streaming `fetch` both stayed in the set forever, and the round 2 counter broke on both).
+   The screenshot waits for the set to be empty, for `await document.fonts.ready` (evaluated **separately**, as its own awaited
+   promise, not folded into the condition) and for the readiness attribute. Focus and keyboard tests also wait on the accessibility
+   tree, not on time. **The matrix re-waits after every change of width or theme** (section 7): the layout may fetch or
+   render again, so each of the ten shots runs the whole sequence (metrics, emulation, `wait_for`, in-flight, fonts, freeze, stability
+   check), never one wait for ten shots.
+7. **Video in screenshots.**
+   - **The playback page** (a recorded clip, not a live tile): a `<video>` is **paused and seeked to a fixed time, and the harness
+     waits for `seeked` plus `requestVideoFrameCallback`** before the shot: the callback is registered **before** the seek (a callback
+     registered after the frame was presented never fires, M13) and the `seeked` listener likewise; if the video is already paused at
+     the fixed time nothing is awaited. The fixed time for the section 8 fixture is **0.5 s (frame 5 of the 10 fps pattern)**.
+     Measured (M14): a playing video gave three different shots (`currentTime` 0.11, 0.21, 0.30); with the pause, seek, `seeked` and
+     callback, three identical shots at `currentTime` 0.5. **M14 used a `data:` URL on a page with no CSP, not the production path**
+     (a `fetch` into MediaSource and a `blob:` URL under the CSP of ADR 0010 section 5, ADR 0008 section 4): **the MSE path is
+     unmeasured, and #285 must measure it** before relying on the 0.5 s rule there.
+   - **Live tiles are masked, not seeked.** A live tile's `<video>` carries the attribute `data-wl-live`, and the inspector style sheet
+     of item 4 adds `[data-wl-live] { visibility: hidden !important; }`, so the screenshot shows the tile's fixed-size background, a
+     placeholder. Measured (M20): with the masking sheet and a video playing, three shots were identical and the frames kept
+     arriving. **Live playback is verified separately** by a frame-arrival assertion: `requestVideoFrameCallback` (or
+     `getVideoPlaybackQuality().totalVideoFrames`) must advance by at least N frames within the 20 s wait guard; the test fails if it
+     does not. A live page screenshotted at the widths of section 7 shows at most 4 tiles (section 4, HTTP/1.1 limit).
+   - Masking is not used on the playback page, and seeking is not used on live tiles.
 
 ### 6. Baselines, tolerance, blessing
 
-- **Location.** `crates/wardenlens-e2e/baselines/<page>.<width>.<theme>.png`, for example `shell.360.light.png`, plus one
-  file `baselines/CHROME_VERSION` holding the full version string the set was blessed with. Baselines are committed PNGs as
-  Chrome produced them (no re-encoding, so the byte fast path works).
+- **Location.** `crates/wardenlens-e2e/baselines/<page>.<width>.<theme>.png`, for example `shell.360.light.png`, plus **one sidecar per baseline,
+  `baselines/<page>.<width>.<theme>.chrome`**, a one-line text file holding the full version string of the Chrome that produced that PNG.
+  Baselines are committed PNGs as Chrome produced them (no re-encoding, so the byte fast path works). There is **no set-wide version
+  file**: a set-wide file would need a hook that runs after all tests to know when a bless was complete (a partial bless would leave
+  it wrong); a sidecar is written in the same step, with the same atomic rename, as the PNG it describes.
 - **Comparison.** Same dimensions, else fail. If the bytes are equal: pass. Otherwise both are decoded to RGBA8 and a pixel
   **matches when every channel (R, G, B, A) differs by at most `CHANNEL_TOLERANCE = 2` (of 255)**; the test **fails if any
   pixel does not match** (`MAX_BAD_PIXELS = 0`). Both constants live in one module with a table test (delta 2 passes, delta 3
@@ -384,13 +521,13 @@ The harness sets all of the following before each shot; M2 measures each.
   (a missing icon) pass.
 - **Failure output.** On mismatch the harness writes `<target>/e2e/<name>.actual.png` and `<name>.diff.png` (`<target>` as in section 1) (mismatched pixels in
   red over a dimmed actual) and the message gives the count, the bounding box and the blessing command. A Chrome **major**
-  different from `CHROME_VERSION` does not change the verdict; it adds `baselines were blessed with Chrome 158, this is 159:
+  different from **that baseline's sidecar** does not change the verdict; it adds `baseline was blessed with Chrome 158, this is 159:
   re-bless if the diff is only anti-aliasing` to the failure.
 - **Blessing.** `WARDENLENS_BLESS=1` (**exactly `1`**, the convention of the OpenAPI snapshot test, ADR 0004 section 3) rewrites
   a baseline **only when its comparison failed or it does not exist** (so Chrome noise inside the tolerance never churns a
-  commit), writes atomically (temp file, rename), and prints each file it wrote. **`CHROME_VERSION` is rewritten only by a
-  full bless** (a run that blesses every baseline of the set); a **partial re-bless** (a subset of tests, or a filter) leaves
-  it untouched and prints that the set now holds baselines from two Chrome builds. Without it a
+  commit), writes atomically (temp file, rename), and prints each file it wrote. A bless writes the PNG **and its sidecar** together (sidecar first, then the PNG, each by temp file and rename, so a crash leaves a
+  sidecar without a changed PNG at worst, and the next compare still decides on pixels). Partial blessing needs nothing special: each
+  baseline is described by its own sidecar, so a set may mix Chrome builds and says so file by file. Without it a
   missing baseline fails and names the command; **the harness never writes a baseline otherwise.** Blessing is refused when
   `CI=true` or `GITHUB_ACTIONS` is set.
 
@@ -440,13 +577,25 @@ export WARDENLENS_UI_DIST="$PWD/target/ui/dist"
 cargo test -p wardenlens-e2e --locked -- --ignored        # then the guard below on its summary
 ```
 
-**Zero-tests guard.** `cargo test` exits 0 when the filter matches nothing (`running 0 tests`), so the exit code proves
-nothing. `gate-ui` captures the libtest output, parses every `test result: ok. N passed; ...` line, sums `N`, and **fails unless
-the sum is at least the number in the committed file `crates/wardenlens-e2e/expected-tests.txt`** (one line, a decimal
-integer). The file is the minimum number of `#[ignore]`d browser tests, raised in the same commit that adds tests; lowering
-it needs a reviewed diff (a test deleted by mistake then fails the gate instead of passing silently). Any `FAILED` line, a
-missing summary or a sum below the minimum exits 1 with the numbers in the message. A tooling test for `gate-ui` feeds it
-canned libtest output (0 passed, N-1 passed, N passed, one failed) and a missing file.
+**Zero-tests guard.** `cargo test` exits 0 when a filter matches nothing (`running 0 tests`), and a test binary that dies (an abort, a
+stack overflow, an out-of-memory kill) prints **no summary at all**, so neither the exit code nor a sum of summaries is enough alone.
+`gate-ui` runs the step under `set -o pipefail`, captures the whole libtest output, and **fails unless all of these hold**:
+
+1. `cargo test` exited with status **0** (a SIGABRT shows as `process didn't exit successfully ... (signal: 6, SIGABRT)`, no summary, non-zero);
+2. **every `running N tests` line is followed by exactly one `test result:` line** before the next `running` line (equal counts, in
+   order), so a binary that vanished mid-run leaves an unmatched `running` line;
+3. no `test result:` line says anything but `ok.` and `0 failed`;
+4. the **sum of the `passed` counts equals** (not merely reaches) the number in the committed file
+   `crates/wardenlens-e2e/expected-tests.txt` (one line, a decimal integer), the number of `#[ignore]`d browser tests. The file changes
+   in the same commit that adds or removes a test; an equal-or-greater rule would let a deleted test hide behind an added one, and a
+   test that is silently skipped or deleted fails the gate instead of passing it.
+
+Any failure exits 1 and prints which rule failed with the numbers. **The tooling test for `gate-ui` (#285, in `scripts/tests/`) uses canned
+libtest output, including the adversary's round 3 capture** (a crate whose `b_live` binary calls `std::process::abort()`): the
+captured text is `running 0 tests`, a `test result: ok. 0 passed` line, `running 3 tests`, `test result: ok. 3 passed`, `running 2
+tests`, then `error: test failed, to rerun pass '--test b_live'` and `process didn't exit successfully: ... (signal: 6, SIGABRT: process
+abort signal)` with no summary for the last binary; the test expects exit 1 (rules 1 and 2), and also feeds 0 passed, N-1 passed, N+1
+passed, one failed and a missing count file.
 
 **Chrome check: one source of truth.** `gate-ui` does **no** shell check for Chrome. The harness's Rust validation (section 2)
 fails the first test with `wardenlens-e2e: cannot run Chrome: ...; install Google Chrome or set WARDENLENS_CHROME ... (ADR 0011)`,
@@ -477,56 +626,65 @@ Consequences: (1) **#285 does not need #286 first**; #285 merges on the local ga
 the new crate: clippy and the `#[ignore]` tests compile, the harness's own unit tests (tolerance, argument list, environment,
 bless logic) **run in CI with no Chrome**, and `cargo deny` checks the new dependencies, so the dependency approval of section 10
 matters to CI immediately. (3) When #286 adds the browser step it needs a Chrome that can start with the sandbox (section 2) and
-a major equal to `baselines/CHROME_VERSION` or accepted by the owner; whether a hosted runner image has Chrome was not checked.
+a version that the baselines' sidecars accept or the owner accepts; whether a hosted runner image has Chrome was not checked.
 Until then the local gate is the only runner of the browser tests; the PR's verification statuses (`verify/*`) are the second
 line.
 
-### 10. New dependencies #285 will ask the owner to approve
+### 10. Dependencies #285 will ask the owner to approve
 
-None are added by this PR (`Cargo.lock` is unchanged). The list below is the output of the scratch resolution (M7); #285
-repeats it from the real workspace and runs `cargo deny check`.
+None are added by this PR (`Cargo.lock` is unchanged). **Choosing the in-crate pipe client (section 2) removes the chromiumoxide list
+that rounds 1 and 2 carried** (13 new crate names and 6 added copies: `chromiumoxide` and its three siblings, `async-tungstenite`,
+`tungstenite`, `data-encoding`, `utf-8`, `futures-timer`, `dunce`, `ipnet`, `reqwest`, `which`, and new copies of `rand`, `rand_core`,
+`getrandom`, `rand_chacha`, `sha1`, `tower-http`; M7 keeps the measurement as the cost that was avoided). The list for #285 is now:
 
-- **`chromiumoxide =0.9.1`, `default-features = false`** (MIT OR Apache-2.0; published 2026-02-25; `rust-version` 1.85;
-  tokio only: 0.9 dropped async-std). With its three siblings `chromiumoxide_cdp`, `chromiumoxide_pdl`, `chromiumoxide_types`
-  (same version and licence).
-- **New crate names** (not in `Cargo.lock`): `async-tungstenite` 0.32.1 (MIT), `tungstenite` 0.28.0, `data-encoding` 2.11.1 (MIT),
-  `utf-8` 0.7.6, `futures-timer` 3.0.4 (`MIT/Apache-2.0`), `dunce` 1.0.5 (`CC0-1.0 OR MIT-0 OR Apache-2.0`), `ipnet` 2.12.3,
-  `reqwest` 0.13.5, `which` 8.0.6 (MIT). Unlisted licences are `MIT OR Apache-2.0`. Every licence is on the `deny.toml`
-  allow list (`MIT`, `Apache-2.0`; `dunce` and the slash-form `futures-timer` have an allowed alternative; the slash form
-  was not run through `cargo deny`).
-- **Existing crate names that gain a copy** (the spike resolved the newest of each; compared with the lock by name and version):
-  third copies of `rand` (0.9.5; the lock holds 0.10.4 and 0.8.8), `rand_core` (0.9.5; 0.10.1 and 0.6.4) and `getrandom` (0.3.4;
-  0.2.17 and 0.4.3); second copies of `rand_chacha` (0.9.0; 0.3.1), `sha1` (0.10.7; 0.11.0) and `tower-http` (0.6.11; 0.7.1).
-  **`http` (1.6.0) and `hyper` (1.13.0) unify** with the locked 1.5.0 and 1.12.0 (the spike resolved the newest; both satisfy
-  the same `^1` requirement), so they add nothing. In total **19 new packages**: 13 new names and 6 added copies. #285 states
-  the actual `cargo tree` and `Cargo.lock` diff from the real workspace.
-- **A PNG decoder** (section 6): **not fetched, not measured.** The usual choice is `png`; it brings a deflate implementation.
-  Neither is in `Cargo.lock`. #285 names the crate, runs the same measurement and asks separately. #285 cannot meet its
-  tolerance criterion without one.
-- **Font files** (SIL OFL 1.1, from the host's `fonts-liberation` package, whose `copyright` file states the licence): 4
-  files, about 1.5 MB, committed under `crates/wardenlens-e2e/fonts/` with the licence text. Not a crate; the owner approves
-  the asset and its licence.
+- **Crates already in `Cargo.lock`, new only as dependencies of `wardenlens-e2e`** (no new package enters the lock, so no new
+  licence): `serde_json` 1.0.154 (workspace crates `wardenlens-api`, `-index`, `-cli` already use it), `base64` 0.23.1 (`default-features
+  = false`, feature `std`, as `wardenlens-api` and `wardenlens-onvif` use it), `tempfile` 3.27.0 (a workspace dependency), `sha2` (for
+  the fixture pin), `tokio` and `hyper` (existing features only where possible; a new feature is stated in the PR). `cargo deny` is
+  expected to be unchanged; #285 shows its output and the `Cargo.lock` diff, which should be empty apart from the new crate's own entry.
+- **A PNG decoder** (section 6): **the one open decision. Not fetched, not measured.** `png` is the usual choice; it brings a deflate
+  implementation (`flate2` or `fdeflate`, `crc32fast`, `bitflags`); none of those is in `Cargo.lock` today (checked: no `png`,
+  `image`, `flate2`, `miniz_oxide`, `fdeflate` or `crc32fast` entry). The alternative is an in-crate decoder (inflate plus the five
+  PNG filters, about 250 lines, tested against Chrome's own output); it needs no approval and costs reviewer time. #285 names its
+  choice, and if it chooses a crate it measures it (`cargo tree`, licences, `cargo deny`) and asks the owner separately.
+  #285 cannot meet its tolerance criterion without one of the two.
+- **Font files** (SIL OFL 1.1, from the host's `fonts-liberation` package, whose `copyright` file states the licence): 4 files, about
+  1.5 MB, committed under `crates/wardenlens-e2e/fonts/` with the licence text. Not a crate; the owner approves the asset and its
+  licence.
+- **Tools, not dependencies:** `ffmpeg` with `libx264` for maintainers regenerating the fixture (section 8); `strace` and `unshare`
+  for the one-off browser-traffic measurement of section 3 (neither is a gate dependency).
 
 ## Measurements
 
-All data is synthetic. **What touched the network, stated plainly.** Round 1 made one crates.io fetch of `chromiumoxide` and
-its dependencies (`cargo search` and `cargo info` also read the index; `cargo search` ran before the scratch `CARGO_HOME` was
-set, so it may have written index cache under the default cargo home). **One control run of the first M1 design tried a TCP
-connection to a TEST-NET-2 address (`198.51.100.7:81`) and may have sent a DNS query for a `.invalid` name through the host
-resolver**, because with both blocking layers off in the control configuration nothing stopped them; the run hung until it was
-killed, and the design was then replaced by the `127.0.0.2` stand-in (M1). Nothing else left the machine in round 1. Nothing
-touched the live NVR, docker, `/srv/wardenlens`, `/etc/wardenlens`, port 8080 or a camera. **In review round 2 the adversary's
-probes and mine used only fake loopback proxies and loopback listeners on ephemeral ports** (never a real proxy, never port
-8080); they drive Chrome over `--remote-debugging-pipe` from standard-library Python with the sandbox kept and the resolver rule
-`MAP * ~NOTFOUND , EXCLUDE 127.0.0.1` on. The round 1 scratch project lived under the session scratchpad (`.../scratchpad/277-spike`)
-with **its own `CARGO_HOME` and `CARGO_TARGET_DIR`** and was **not** added to the workspace `Cargo.toml` or `Cargo.lock`; its
-target directory (830 MB) and cargo home were **deleted** afterwards (so `chromiumoxide`'s 0.9.1 source can no longer be
-re-read; statements about it say "as read in round 1"). One exception: Chrome needs a short profile path (M1), so profiles lived
-in a short directory under `/tmp` and were deleted. The spike's source (about 330 lines of Rust, four small HTML pages, a font
-config) was **not committed**; #285 builds the permanent version, and the descriptions below are the recipe. Host: Linux
-7.0.0-44, 4 cores, Google Chrome 158.0.8127.36, cargo 1.100.0, ffmpeg 8.0.1-3ubuntu2.
+All data is synthetic. **What touched the network, stated plainly.**
 
-**M1. Does `chromiumoxide` drive Chrome 158?** Yes. `cargo info chromiumoxide`: latest 0.9.1 (the crates.io index also
+- **Round 1 (the first spike).** One crates.io fetch of `chromiumoxide` and its dependencies (`cargo search` and `cargo info` also read the
+  index; `cargo search` ran before the scratch `CARGO_HOME` was set, so it may have written index cache under the default cargo home).
+  **Several real Chrome launches of the round 1 spike ran without a catch-all resolver rule, with the inherited environment and
+  without a proxy switch**: the `version` run, every `block` run in the `control` and `intercept` configurations (their rule mapped only
+  `foreign.test`, or none), the runs made while the `.arg("--...")` dash bug (M1) silently discarded the rule, and the `args` run. Going by
+  M9 (a Chrome with no catch-all rule contacted `accounts.google.com`, `www.google.com`, `www.gstatic.com`, `update.googleapis.com`,
+  `redirector.gvt1.com` and `clients2.google.com` through a proxy), **those launches very likely contacted those Google endpoints
+  directly; no packet capture was taken, so this is an inference, not a measurement.** In addition, **one control run of the first M1
+  design tried a TCP connection to a TEST-NET-2 address (`198.51.100.7:81`) and may have sent a DNS query for a `.invalid` name through
+  the host resolver**; it hung until it was killed and the design was replaced by the `127.0.0.2` stand-in (M1). The `shots`, `matrix`,
+  `video` and `csp` runs of round 1, after the dash fix, did carry `MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`.
+- **Rounds 2 and 3.** The adversary's probes and mine used only fake loopback proxies and loopback listeners on ephemeral ports (never a
+  real proxy, never port 8080), and **every Chrome they launched carried the dashed catch-all rule** `--host-resolver-rules=MAP * ~NOTFOUND
+  , EXCLUDE 127.0.0.1`, `--no-proxy-server`, `--disable-component-update` and a cleared environment. They drive Chrome over
+  `--remote-debugging-pipe` (Python standard library, and in round 3 a std-only Rust program) with the sandbox kept. Round 3 also fetched
+  **only** `chromiumoxide-0.9.1.crate` (one file, no dependencies, from the crates.io static host) into a scratch directory to read its source,
+  and deleted it.
+- Nothing touched the live NVR, docker, `/srv/wardenlens`, `/etc/wardenlens`, port 8080 or a camera.
+
+The round 1 scratch project lived under the session scratchpad (`.../scratchpad/277-spike`) with **its own `CARGO_HOME` and
+`CARGO_TARGET_DIR`** and was **not** added to the workspace `Cargo.toml` or `Cargo.lock`; its target directory (830 MB) and cargo home were
+**deleted** afterwards. One exception: Chrome needs a short profile path (M1), so profiles lived in a short directory under `/tmp` and
+were deleted. The spike's source (about 330 lines of Rust, four small HTML pages, a font config) was **not committed**; #285 builds the
+permanent version, and the descriptions below are the recipe. Host: Linux 7.0.0-44, 4 cores, 23 GiB of RAM, Google Chrome 158.0.8127.36,
+cargo 1.100.0, ffmpeg 8.0.1-3ubuntu2.
+
+**M1. Does `chromiumoxide` drive Chrome 158?** Yes (round 1, **with `chromiumoxide`'s own launcher**; the transport was later rejected, M15). `cargo info chromiumoxide`: latest 0.9.1 (the crates.io index also
 lists 0.8.0 with async-std and tokio features; `version = "*"` with a `tokio-runtime` feature resolved to 0.8.0, and
 `=0.9.1` with `default-features = false` is the one measured). Scratch `Cargo.toml`: `chromiumoxide = { version = "=0.9.1",
 default-features = false }`, `tokio` (`rt-multi-thread`, `macros`, `net`, `io-util`, `time`), `futures`. Commands:
@@ -611,7 +769,7 @@ dependencies of `chromiumoxide` itself are `async-tungstenite`, `base64`, `chrom
 `dunce`, `fnv`, `futures`, `futures-timer`, `pin-project-lite`, `reqwest`, `serde`, `serde_json`, `thiserror`, `tokio`,
 `tracing`, `url`, `which`. Licences from `cargo metadata` for the 21 are in section 10. `cargo deny` was **not** run on the
 scratch project. `reqwest` is a required dependency of `chromiumoxide` 0.9.1 (cargo's feature graph shows it only via
-`chromiumoxide`); it is the largest single new name.
+`chromiumoxide`); it is the largest single new name. **This is the cost that the in-crate pipe client avoids** (section 10).
 
 **M8. The video fixture.** `ffmpeg -version`: libx264 present (`h264_nvenc`, `h264_vaapi` and others too, not used), filters `testsrc`, `testsrc2`.
 Generation twice gave identical files (`sha256sum`): Annex B `a1a57abe488fa9f8f786540adeca9a9a4e212a3f8680dd5a04ac8523ad379042`
@@ -627,7 +785,7 @@ forwarding). Page: an image and a `fetch` from `foreign.test`, a `WebSocket` to 
 
 | configuration | the fake proxy received |
 |---|---|
-| no proxy variable | nothing |
+| no proxy variable (a control: nothing is configured, so nothing can reach a proxy; it shows only that the fake proxy is quiet, not that anything was blocked) | nothing |
 | `http_proxy` and `https_proxy` set in the parent, Chrome started with inherited environment | `CONNECT foreign.test:80`, `GET http://foreign.test/ipf`, `GET http://foreign.test/name.png`, and **Chrome's own traffic**: `CONNECT accounts.google.com:443`, `www.google.com:443`, `www.gstatic.com:443`, `redirector.gvt1.com:443`, `update.googleapis.com:443`, `GET http://clients2.google.com/time/1/current?...`, `POST http://update.googleapis.com/service/update2/json?...` |
 | same, plus `--no-proxy-server` | nothing |
 | same variables set in the parent, child started with the allow-list environment (no `--no-proxy-server`) | nothing |
@@ -673,12 +831,62 @@ hang guard); registered before the seek, together with the `seeked` listener, it
 `requestVideoFrameCallback`: `currentTime` 0.11, 0.21, 0.30 and three different hashes. After `pause()`, seek to 0.5 s, `seeked` and the
 callback: three shots at 0.5 s, one hash (`dd8f47f9..`).
 
+**M15. The pipe transport, without `unsafe`** (round 3; `277r3/rs/pipe.rs`, compiled with plain `rustc --edition 2024 -O`, std only). First, the
+`chromiumoxide` 0.9.1 source (`chromiumoxide-0.9.1.crate` from `static.crates.io`, extracted in scratch and deleted): `grep -rn pipe src` finds
+one unrelated line (`stderr(Stdio::piped())`); `src/conn.rs` has `Connection::connect(debug_ws_url)` over a WebSocket and nothing else;
+`Browser::launch` runs `config.launch()` (`Command` with `cmd.envs(envs)` and no `env_clear`) and then `ws_url_from_output` on stderr;
+`Browser::connect` with a URL starting `http` does a `reqwest` GET of `/json/version`. So a pipe, an environment clear and a URL-less
+start all need changes inside the crate. The Rust program: `Command::new("/bin/sh").arg("-c").arg(r#"exec "$0" "$@" 3<&0 4>&1 </dev/null
+>/dev/null"#).arg(<chrome>).args(<arguments>)`, `env_clear()` then `PATH`, `HOME` (the profile) and `TMPDIR` (`<profile>/tmp`), `stdin`, `stdout`
+and `stderr` piped, a thread draining stderr, then `{"id":1,"method":"Browser.getVersion"}` plus a NUL written to the child's stdin and a
+NUL-terminated frame read from its stdout. The arguments were `--headless=new --user-data-dir=<profile> --remote-debugging-pipe
+--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 --no-proxy-server --disable-component-update --disable-background-networking
+--disable-extensions --no-first-run --disable-gpu --force-device-scale-factor=1 about:blank` (a shorter list than section 2's). Results,
+`/usr/bin/google-chrome` (the wrapper) and `/opt/google/chrome/chrome` (the ELF binary, first bytes `\x7fELF`) alike: `Chrome/158.0.8127.36`
+in **0.71 to 0.88 s** (cold start included); `/proc/<pid>/cmdline` of the pid `Command` returned contained, as whole entries, the resolver rule
+and `--no-proxy-server` and **no `--no-sandbox`**, its first entry being `/usr/bin/google-chrome` for the wrapper (`exec -a` keeps the
+pid and the name) and `/opt/google/chrome/chrome` for the binary; environment keys of the Chrome process: wrapper `CHROME_VERSION_EXTRA,
+CHROME_WRAPPER, GNOME_DISABLE_CRASH_DIALOG, HOME, PATH, PWD, SHLVL, TMPDIR`, binary `HOME, PATH, PWD, TMPDIR` (`PWD` and `SHLVL` come
+from `/bin/sh`); the stderr thread drained 2 702 bytes; **teardown** (`child.kill()`, `wait()`, join, remove the directory): status
+SIGKILL, directory gone, **0 processes naming the profile** immediately after.
+
+**M16. Orphans with the pipe** (round 3; the Rust program of M15 in a mode that prints its profile and Chrome's pid and then sleeps,
+killed with `kill -9` from outside; the adversary's `q2b_orphan_pipe.py` is the same probe in Python). Wrapper and binary alike: **3 s after
+SIGKILL of the harness the main Chrome pid no longer existed and no process named the profile.** (Round 2's TCP debug port design kept
+Chrome running after the same kill, which is why the pipe is required.) The profile directory itself stays on disk after such a kill.
+
+**M17. Animated resources and the stability check** (adversary `adv277r2/q4_anim_images.py`, `q5_smil_sel.py`, and `277r2/g_finish.py`; all
+with the catch-all rule, 200x60 or 360x60 viewport, `Animation.setPlaybackRate 0`, the inspector sheet, `getAnimations()` frozen, four
+shots 12 animation frames apart). Animated GIF: 4 shots, **4 distinct** hashes; an SVG `<img>` whose own CSS animates: 4 distinct; an SVG
+used as a CSS `background` whose own SMIL animates: 4 distinct; a static paragraph: 4 shots, **1** hash (`getAnimations()` is empty for
+all of them: the resources are invisible to the freeze). SMIL scan (`q5`: light-DOM `animateTransform`, `animateMotion`, `set` and `discard`, a plain `<animate>` inside an **open shadow root**, and one in a
+`<template>`): the round 2 selector `querySelectorAll('animate,animateTransform,animateMotion,set')` found **3**, missing `<discard>` and the shadow-root
+`<animate>`; hence the shadow-root walk and `discard` in section 5 (template content is inert and is not part of the rendered page). With a finite 800 ms animation (`fill: forwards`) and an
+infinite one: `finish()` for the first and `pause()` with `currentTime = 0` for the second gave three identical shots and `playState`
+`["finished","paused"]`.
+
+**M18. In-flight bookkeeping and the HTTP/1.1 limit** (adversary `q6_inflight.py`, `q7_h1_starve.py`; loopback listeners, catch-all rule on).
+A page that fetches a 302 redirect, opens an `EventSource` and a streaming `fetch`: `Network.requestWillBeSent` fired **twice for the one id of
+the redirect** (`/r` then `/final`), and the EventSource and the stream ids **never** received `loadingFinished`; a counter ended at 3, a
+set keyed by id at 2 (exactly the two streams). A page that opens N never-ending chunked bodies and then one ordinary `fetch`: N = 4 ready after
+1 frame, N = 5 ready after 0 frames, **N = 6 not ready after 300 frames**: six connections per origin over HTTP/1.1.
+
+**M19. Memory per Chrome** (adversary `q8_mem.py`, sum of `Pss` and `Rss` from `/proc/<pid>/smaps_rollup` over every process naming the
+profile, one hardened Chrome with a 2560x800 page after one screenshot): 16 processes, **Pss 370 MiB, Rss 1 338 MiB**. Host RAM 23 GiB.
+Two Chromes are about 0.75 GiB of Pss.
+
+**M20. Masked live tile** (`277r2/f_mask.py`; the M8 fixture as a looping `autoplay` `<video data-wl-live>` inside a fixed 320x180 tile, inspector
+sheet `[data-wl-live]{visibility:hidden!important}`, a `requestVideoFrameCallback` loop counting frames): three shots 12 frames apart,
+**1** distinct hash (`0a9c27f8..`); the frame counter went from 8 to 13 over 30 frames, so playback continued under the mask and the
+frame-arrival assertion has something to read.
+
 ## Consequences
 
-- Easier: the contract, headers, CSP and cookie rules under test are production code; screenshots are byte-stable on this host
-  across runs and load; no Node, no chromedriver, no network; a failed comparison produces a diff image; a leak to any
-  non-loopback host fails the test that caused it; `WARDENLENS_BLESS=1` is the same convention as the OpenAPI snapshot.
-- Harder: 19 new packages (13 new crates, 6 added copies of existing ones) enter `Cargo.lock` and `cargo deny` (owner approval at #285); the host needs
+- Easier: the router, its headers, CSP and cookie rules under test are production code; screenshots are byte-stable on this host
+  across runs and load; no Node, no chromedriver, no debug port, no new crate for the transport; a failed comparison produces a diff
+  image; **a request that a page makes to any non-loopback host fails the test that caused it** (Chrome's own browser-process traffic is
+  **not** covered by that guarantee and is unmeasured: section 3); `WARDENLENS_BLESS=1` is the same convention as the OpenAPI snapshot.
+- Harder: roughly 300 lines of CDP client to own and test (the price of avoiding 19 new packages); a PNG decoder decision (section 10); the host needs
   Chrome for the full gate; a Chrome update on the host can move pixels past the tolerance and force a re-bless (risk 1);
   `target/` grows (the scratch build alone was 830 MB in debug, all of it shared with the workspace build in practice); every
   baseline set adds about 290 KB per page to git history (more for real pages) on each re-bless.
@@ -690,46 +898,51 @@ callback: three shots at 0.5 s, one hash (`dd8f47f9..`).
 
 | task | takes |
 |---|---|
-| #285 e2e harness (blocked by #283, which is merged) | everything above: the crate (section 1, `#[ignore]` browser tests, nothing depends on it), Chrome discovery and validation with the named-variable message (section 2, M5), Chrome started by the harness with a cleared environment and no `--no-sandbox`, short temp base, dash-free argument keys and the unit tests of the argument list (including the exact resolver rule) and of the environment, the resolver rule, interception, `no-proxy-server`, `disable-component-update`, the environment allow-list, `webSocketCreated` logging and the end-of-test assertions, with the **five planted tests** of section 3, the router-over-fakes backend (one router, listener, `World` and clock per test, at most `E2E_BROWSERS = 2` Chromes, the committed PHC constant with its two `wardenlens-api` tests, `Date` following `world.advance`, UTC and `en-US` overrides, binding-based CSP reporting) (section 4), the bundled fontconfig and fonts, the three animation layers and the harness test for paused animations and no SMIL, `wait_for` with the animation-frame re-check, the Rust-side in-flight count and `data-wl-ready`, paused-and-seeked video (section 5), baselines, tolerance table test, diff images and `WARDENLENS_BLESS=1` (section 6), the ten-shot matrix for the shell (section 7), the video files, script and SHA pin (section 8), the `gate-ui` step, the libtest summary guard and `expected-tests.txt` (section 9), the **permanent CSP probe of ADR 0010 M1 and zero `securitypolicyviolation` events**, the deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` and the CSS-only styling rule of ADR 0010's #285 row, keyboard navigation through the accessibility tree, the dependency list of section 10 and `cargo deny` output, and the owner approval of the crates, the PNG decoder and the fonts **before the first commit that adds them** |
+| #285 e2e harness (blocked by #283, which is merged) | everything above: the crate (section 1, `#[ignore]` browser tests, nothing depends on it), Chrome discovery and validation with the named-variable message (section 2, M5), Chrome started by the harness with a cleared environment and no `--no-sandbox`, short temp base, dash-free argument keys and the unit tests of the argument list (including the exact resolver rule) and of the environment, the resolver rule, interception, `no-proxy-server`, `disable-component-update`, the environment allow-list, `webSocketCreated` logging and the end-of-test assertions, with the **five planted tests** of section 3, the router-over-fakes backend (one router, listener, `World` and clock per test, at most `E2E_BROWSERS = 2` Chromes, the committed PHC constant with its two `wardenlens-api` tests, `Date` following `world.advance`, UTC and `en-US` overrides, binding-based CSP reporting) (section 4), the bundled fontconfig and fonts, the three animation layers and the harness test for paused animations and no SMIL, `wait_for` with the animation-frame re-check, the Rust-side in-flight count and `data-wl-ready`, paused-and-seeked video (section 5), baselines, tolerance table test, diff images and `WARDENLENS_BLESS=1` (section 6), the ten-shot matrix for the shell (section 7), the video files, script and SHA pin (section 8), the `gate-ui` step, the libtest summary guard and `expected-tests.txt` (section 9), the **permanent CSP probe of ADR 0010 M1 and zero `securitypolicyviolation` events**, the deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` and the CSS-only styling rule of ADR 0010's #285 row, keyboard navigation through the accessibility tree, the in-crate pipe client (section 2) and its tests, the committed argument list and the exact-equality and environment tests, the runtime `/proc` check, teardown order, the stability check, the in-flight set and exclusions, the matrix re-wait, per-baseline sidecars, `expected-tests.txt`, the **browser-traffic measurement in a loopback-only network namespace** (section 3), the MSE measurement for video (section 5 item 7), the dependency list of section 10 and `cargo deny` output, and the owner approval of the PNG decoder choice (if a crate) and the fonts **before the first commit that adds them** |
 | #297 login | e2e through the #285 harness against the fake API: wrong password shows the error, correct lands on Live, logout returns to login (the real login route and verify against the committed PHC constant, section 4; no SMIL and no animation-frame canvas on the login page, section 5; any page video is paused and seeked); a `401` from any API call returns to login and keeps the requested route (the fake `SessionStore` revokes the session mid-test); `autocomplete=current-password`; after login `localStorage` and `sessionStorage` are empty (`Runtime.evaluate` on `localStorage.length` and `sessionStorage.length`); the login page in the ten-shot matrix with committed baselines; the test password is a synthetic documented constant |
 | #283 UI shell (merged) | amended in practice by #285: the reduced-motion rule and `data-wl-ready` are added to the shell by #285 (a small UI change in the same PR) |
-| #286 CI (human; blocked by #285, so it comes after) | adds the steps CI lacks today (section 9): wasm32 target, `wasm-bindgen-cli`, UI build, a Chrome that starts with the sandbox with its major equal to `baselines/CHROME_VERSION` or accepted by the owner, `WARDENLENS_CHROME` if it is not at a default path, and the e2e run; **#285 does not wait for it** |
+| #286 CI (human; blocked by #285, so it comes after) | adds the steps CI lacks today (section 9): wasm32 target, `wasm-bindgen-cli`, UI build, a Chrome that starts with the sandbox, whose version the baselines' sidecars accept or the owner accepts, `WARDENLENS_CHROME` if it is not at a default path, and the e2e run; **#285 does not wait for it** |
 | ADR 0008 browser script (follow-up F1) | `gate-ui` exports `WARDENLENS_REQUIRE_BROWSER=1` so the script never skips inside the gate |
 
 ## Owner actions (one-time)
 
-1. Approve, at #285, the crates and licences of section 10, the PNG decoder crate that #285 names, and the four OFL font files.
+1. Approve, at #285, the PNG decoder choice of section 10 (only if it is a crate) and the four OFL font files. No Chrome-driver crate is requested any more.
 2. Keep Google Chrome installed on the development host (it already is: 158.0.8127.36); after a Chrome major update expect a
    re-bless PR.
 3. For CI (#286, after #285): provide a Chrome that can use its sandbox, or decide that the browser step is local-gate-only.
 
 ## Open risks and follow-ups
 
-1. **Chrome updates move pixels.** The tolerance (2 per channel, zero bad pixels) absorbs rounding, not a layout or text
-   rendering change; the message tells the developer to re-bless. Measured only on one Chrome build.
+1. **Chrome updates move pixels.** The tolerance (2 per channel, zero bad pixels) absorbs rounding, not a layout or text rendering
+   change; the message names the baseline's sidecar version and tells the developer to re-bless. Measured only on one Chrome build.
 2. **Single-host measurement.** Byte-stability was shown on one host with the software rasteriser. A different host, GPU or
    distribution fontconfig may differ; the private fontconfig and `disable-gpu` are the mitigation and are unmeasured elsewhere.
-3. **`chromiumoxide` maintenance.** 0.9.1 is the current release (published 2026-02-25); its maintenance and the stability of
-   its generated CDP surface were **not assessed**. The harness hides it behind a small `Browser`/`Page` wrapper of about ten methods
-   so a switch to another CDP crate (option A2, judged from documentation only) is local.
-4. **WebSockets to other loopback ports** are stopped only by the production CSP and detected by `webSocketCreated` and the
-   violation binding (section 3, M11); a change that widens `connect-src` or serves a planted page without the CSP is caught only
-   when the socket is created. A change that drops or alters the resolver rule fails the argument-list unit test of section 2
-   (exact string); a missing `no-proxy-server` or a leaked proxy variable fails the same test and the environment test.
-5. **Chrome's own traffic** is not measured (section 3).
-6. **Timers are real and `Date` is frozen between `advance` calls** (section 4): a timer that reads `Date` does not fire
-   "after d"; tests advance the clock and wait on the DOM result. No virtual time.
-7. **Baseline size and churn.** About 290 KB per page and 10 shots at the measured size; PNGs are not re-compressed. If the set
-   grows past a few MB, #285's follow-up moves them to a size budget check rather than a different store.
-8. **F1** (section 9): make the gate set `WARDENLENS_REQUIRE_BROWSER=1` for ADR 0008's script, and unify its Chrome lookup
-   with section 2. Proposed ticket, not created here. **F2:** a pipe transport for the debug connection (section 2), if
-   `chromiumoxide` or its successor supports it. Proposed, not created.
-10. **CDP exposure** on a multi-user host (section 2): accepted for a single-user host.
-11. **Memory per Chrome** was not measured; `E2E_BROWSERS = 2` is a judgement from core count and load (section 4).
-12. **A Chrome that never starts answering** is bounded by the 8 s launch guard; a renderer that hangs after launch by the
-    20 s wait and 60 s test guards. Neither was measured with a real hang.
-9. **`reqwest` in a dev tree.** It is required by `chromiumoxide` and enters the lock; it is never linked into the `wardenlens`
-   binary (the e2e crate is a leaf).
+3. **The in-crate CDP client** is code to own: framing, id matching, event dispatch, timeouts. It is small and every method it uses
+   is exercised by the e2e tests themselves; a future switch to a maintained CDP crate that supports a pipe stays possible because the
+   rest of the harness calls a handful of typed wrappers, not CDP JSON. The stability of Chrome's CDP surface across majors was not assessed.
+4. **WebSockets to other loopback ports** are stopped only by the production CSP and detected by `webSocketCreated` and the violation
+   binding (section 3, M11); a change that widens `connect-src` or serves a planted page without the CSP is caught only when the
+   socket is actually created. A change that drops or alters the resolver rule fails the exact-list unit test of section 2; a missing
+   `--no-proxy-server` or a leaked proxy variable fails the same test, the environment test and the runtime `/proc` check.
+5. **Chrome's own browser-process traffic is unmeasured** with the rule, the switches and the cleared environment (section 3); #285
+   measures it in a loopback-only network namespace before the ADR is accepted.
+6. **Timers are real and `Date` is frozen between `advance` calls** (section 4): a timer that reads `Date` does not fire "after d";
+   tests advance the clock and wait on the DOM result. No virtual time.
+7. **Baseline size and churn.** About 290 KB per page and 10 shots at the measured size; PNGs are not re-compressed. If the set grows
+   past a few MB, #285's follow-up moves them to a size budget check rather than a different store.
+8. **F1** (section 9): make the gate set `WARDENLENS_REQUIRE_BROWSER=1` for ADR 0008's script, and unify its Chrome lookup with
+   section 2. Proposed ticket, not created here.
+9. **F3** (section 4): an HTTP/2 (TLS) variant of the harness once #295 lands, so the h2 path and the six-connection limit's absence
+   are tested; until then live pages are capped at 4 tiles. Proposed ticket, not created here.
+10. **Memory per Chrome** is 370 MiB of Pss (M19); `E2E_BROWSERS = 2` is about 0.75 GiB and was chosen for core count and load as well
+    (section 4). A host with much less memory edits the constant.
+11. **A Chrome that never answers** is bounded by the 8 s launch guard; a renderer that hangs after launch by the 20 s command and wait
+    guards and the 60 s test guard. Neither was measured with a real hang.
+12. **The MSE path for video** and live-tile frame arrival are unmeasured (section 5 item 7); #285 measures them.
+13. **The leftover profile directory** after a SIGKILL of the harness (section 2) is removed by the next run's prefix-matched cleanup, not
+    by the killed run.
+14. **`reqwest` and the rest of the chromiumoxide tree** are not in the plan any more; if a later ticket adds `chromiumoxide` for another
+    reason it must re-read section 2 first.
 
 ## Review history
 
@@ -755,4 +968,23 @@ callback: three shots at 0.5 s, one hash (`dd8f47f9..`).
 | Dependency counts (reviewer) | section 10, M7 |
 | `data:`/`blob:`, full fMP4 command, `<video src>` vs MSE, exact resolver-rule assertion, `router_with_sessions` ports, partial re-bless (reviewer) | sections 3, 8, 2, 1, 6 |
 | CDP debug port is unauthenticated (security) | section 2 "Debug port exposure", F2 |
+
+### Round 3
+
+| finding (source) | where it changed |
+|---|---|
+| Self-launch with dash-less `x=y` switches turns the resolver rule into a URL (reviewer blocker) | section 2: every switch `--key[=value]`; exact-list test against a committed file; runtime `/proc/<pid>/cmdline` check |
+| Orphaned Chrome keeps an open debug port after SIGKILL (adversary); unauthenticated TCP port (security) | section 2: `--remote-debugging-pipe` required, an in-crate pipe client chosen over `chromiumoxide` (it has no pipe and no env clear), M15, M16, options A1 and 1b |
+| `--user-data-dir`, `--remote-debugging-port`, stderr drain, teardown order (reviewer) | section 2: both in the list, the port gone; continuous bounded stderr drain; kill, wait, join, delete, then release the permit; orphan residual stated |
+| Planted tests (c) and (d) need `set_var`, which is `unsafe` (reviewer) | section 2: the builder takes the parent environment as a parameter; the environment test asserts the exact key set; section 3 planted tests use synthetic maps |
+| Round 1 runs had no catch-all rule and inherited environment (security major) | "Measurements" preamble; Consequences; section 3 limits the guarantee to page-originated requests and specifies a netns plus `strace` measurement for #285 |
+| `google-chrome` is a wrapper (adversary) | section 2 discovery prefers the real binary, runtime check of the command line, M15 |
+| Animated GIF/SVG resources defeat the freeze (adversary) | section 5 item 4: UI rule (iii), the 12-frame stability check, `finish()` for finite and `pause()` for infinite animations, SMIL walk over shadow roots and `discard`; M17 |
+| In-flight counter breaks on 302, streaming fetch and SSE (adversary) | section 5 item 6: a set keyed by `requestId`, an exclusion list by path and resource type; M18 |
+| Live tiles unstable; 0.5 s seek on MSE unmeasured (adversary, reviewer) | section 5 item 7: seek on the playback page only, live tiles masked and checked by frame arrival, MSE path marked unmeasured; M20 |
+| Six connections per origin over HTTP/1.1 (adversary) | section 4: measurement M18, cap of 4 live tiles, follow-up F3 (h2 once #295 lands); "the contract under test is the real one" removed |
+| Zero-tests guard misses SIGABRT (adversary) | section 9: exit status, paired `running`/`test result` lines, exact count, `pipefail`, canned adversary output |
+| `CHROME_VERSION` and partial bless (reviewer, adversary) | section 6: one sidecar per baseline, written with the PNG |
+| The PHC test does not verify the password (adversary) | section 4: password file, two files read by both crates, a verify test accepting the right and rejecting a wrong password |
+| The matrix has no re-wait; `UI_DIST` default; 60 s guard and the permit; risk numbering; clock script identifier; M9 row; ADR 0004 wording; Pss (minors) | section 5 item 6, section 1, section 4 (guard after permit, `Page.removeScriptToEvaluateOnNewDocument`), risks renumbered 1 to 14, M9, ADR 0004 table and diagram, M19 |
 
