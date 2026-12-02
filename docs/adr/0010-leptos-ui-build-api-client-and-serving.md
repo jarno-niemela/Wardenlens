@@ -196,8 +196,11 @@ different bytes to gzip clients, which is accepted. The tool pin is the lockfile
 the same version (a mismatch is a hard error in `wasm-bindgen` itself, and the script reports it earlier and
 clearer). Bit-for-bit reproducibility across machines is **not** claimed.
 
-The gate (#284) calls `scripts/ui-build`, then `cargo clippy -p wardenlens-ui --target wasm32-unknown-unknown
---all-features --locked -- -D warnings`, with `CARGO_NET_OFFLINE=true`. **A missing target or tool fails the gate** with
+The gate (#284) runs `scripts/gate-ui` after the workspace test step: it checks the wasm32 target (naming `rustup target
+add`), then `cargo clippy -p wardenlens-ui --target wasm32-unknown-unknown --all-targets --all-features --locked -- -D
+warnings`, then the native contract test (`cargo test -p wardenlens-ui --all-features --locked --test contract`), then
+`scripts/ui-build`, with `CARGO_NET_OFFLINE=true` and `RUSTUP_AUTO_INSTALL=0` (so the rustup proxy never downloads a
+missing target). **A missing target or tool fails the gate** with
 the messages above; there is no skip switch (a skip would let a broken UI merge, the failure mode ADR-level rules
 elsewhere reject: "fail, never silently skip"). The `wasm32-unknown-unknown` target is listed in `rust-toolchain.toml`
 (#283), **after** the Owner actions are done on every host that builds offline (see "Owner actions": the ordering
