@@ -65,6 +65,8 @@ struct Fake {
     latch: Option<Arc<Notify>>,
     /// When set, `rehash_password` waits for it (a stalled store).
     rehash_latch: Option<Arc<Notify>>,
+    /// When set, `UserStore::list` waits for it (a stalled user read, before the spawn).
+    list_latch: Option<Arc<Notify>>,
     /// Signalled when a call actually reaches its latch (`insert_for_login` or `rehash_password`).
     reached: Arc<Notify>,
 }
@@ -98,6 +100,10 @@ impl Fake {
 )]
 impl UserStore for Fake {
     async fn list(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
+        if let Some(latch) = &self.list_latch {
+            self.reached.notify_one();
+            latch.notified().await;
+        }
         self.with(|d| {
             d.lists = d.lists.saturating_add(1);
             if d.fail_list {
@@ -437,6 +443,8 @@ fn unsafe_headers(r: Req, l: &Login) -> Req {
 }
 
 // ---- login ----------------------------------------------------------------------------------
+
+mod admission;
 
 #[tokio::test]
 async fn a_correct_login_sets_the_adr_cookie_exactly_and_returns_the_bootstrap() {

@@ -39,6 +39,7 @@ use wardenlens_storage::{LookupError, SegmentLookup};
 
 use self::cell::{Caller, IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};
 
+mod auth;
 mod cell;
 
 #[cfg(test)]
@@ -133,13 +134,6 @@ impl SharedIndex {
     ///
     /// # Errors
     /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no route writes yet: the preferences PUT and logout, #293"
-        )
-    )]
     pub(crate) async fn write<R, F>(&self, work: F) -> Result<R, RequestError>
     where
         R: Send + 'static,

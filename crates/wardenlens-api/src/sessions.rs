@@ -7,11 +7,13 @@
 //! (the in-memory snapshot, the route table, the Origin/CSRF checks for every route, the
 //! `last_seen` flusher) is #293; until it lands these routes authenticate themselves, in
 //! [`session`], and the login reads its user by scanning [`UserStore::list`] (at most 64 rows)
-//! instead of the snapshot. Deferred to follow-ups, not built here: the 8-slot login admission
-//! and its drop guard, the one-login-per-peer-key counter, the unverified-login charge for a
-//! client reset, the timed lock and 0.5 s busy timeout in the wiring crate, and the stale-snapshot
-//! `503`.
+//! instead of the snapshot. The login admission (8 slots and one login per peer key before the
+//! body is read, the `LoginAdmission` drop guard that charges a login that never reached a
+//! verification, and the reservation's drop-release) is in [`admission`]; the timed lock and the
+//! 0.5 s busy timeout that bound every store step are in the wiring crate (`SharedIndex`, #446).
+//! Still deferred: the stale-snapshot `503` (#293).
 
+mod admission;
 mod job;
 mod login;
 mod prefs;
@@ -55,12 +57,10 @@ const MAX_HASH_WAITERS: usize = 4;
 const HASH_WAIT: Duration = Duration::from_secs(2);
 /// Deadline of one store step (2 s lock wait plus 0.5 s busy timeout, ADR 0009 section 5.2).
 ///
-/// **What this does not bound.** It is an async `timeout` around the port's future. The current
-/// adapter, `TokenIndex`, runs its work synchronously inside that future (it is `ready(..)`
-/// of a blocking call), so the timeout can only fire between awaits and does **not** bound a
-/// stalled index call: that bound is the timed lock and the 0.5 s busy timeout of the wiring
-/// crate, tracked by #446. Until then a wedged index holds the job (and its reservation, slot and
-/// the request's 10 s answer is the only thing that ends for the client).
+/// A backstop above a bound that now exists in the adapter: against the real index (`SharedIndex`
+/// in the wiring crate, #446) each step runs on the blocking pool behind the timed lock and the
+/// scoped 0.5 s busy timeout, so it answers (`Busy`) by itself at about 2.5 s plus the disk time
+/// of the write. This `timeout` still bounds a port that does not (a test fake, a future adapter).
 const STORE_STEP: Duration = Duration::from_millis(2_500);
 /// How long the request future waits for the job after the spawn (restated in the PR notes).
 pub(crate) const JOB_DEADLINE: Duration = Duration::from_secs(10);
@@ -104,6 +104,7 @@ pub(crate) struct SessionService<U, S> {
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
     pub(crate) codec: Arc<PasswordCodec>,
     throttle: Mutex<Throttle>,
+    admissions: admission::Admissions,
     units: Arc<Semaphore>,
     waiting: AtomicUsize,
     log_key: hmac::Key,
@@ -152,6 +153,7 @@ impl<U, S> SessionService<U, S> {
             clock,
             codec,
             throttle: Mutex::new(Throttle::new()),
+            admissions: admission::Admissions::default(),
             units: Arc::new(Semaphore::new(HASH_UNITS)),
             waiting: AtomicUsize::new(0),
             log_key: hmac::Key::new(hmac::HMAC_SHA256, &key),

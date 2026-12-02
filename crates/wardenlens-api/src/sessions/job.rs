@@ -8,8 +8,11 @@
 //! **Bounds.** The wait for hash units is the task's own (at most [`HASH_WAIT`], then a `503`,
 //! uncharged). The request future's [`JOB_DEADLINE`] backstop starts **after** the units are
 //! granted, so it bounds only the job proper: `L + h + 5 s` (about 6.1 s with the measured
-//! h = 0.16 s and L = 0.95 s), 3.9 s under the backstop. Each store step is an async
-//! [`STORE_STEP`] timeout; see its documentation for what that does and does not bound.
+//! h = 0.16 s and L = 0.95 s), 3.9 s under the backstop. Each store step is bounded by the
+//! adapter (timed lock and 0.5 s busy timeout, #446) and, as a backstop, by an async
+//! [`STORE_STEP`] timeout. The job also owns the slot, the per-peer entry and the reservation
+//! (`admission`): the admission is disarmed at the spawn, so only the job's own outcome records
+//! a failure.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -21,9 +24,9 @@ use wardenlens_core::auth_store::{ChangeOutcome, SessionStore};
 use wardenlens_core::session::{
     InsertOutcome, LoginInsert, SessionDigest, SessionId, SessionRecord,
 };
-use wardenlens_core::throttle::{Commit, Reservation};
 use wardenlens_core::user::{PasswordHash, UserRecord};
 
+use super::admission::{Held, LoginAdmission};
 use super::{HASH_WAIT, JOB_DEADLINE, MAX_HASH_WAITERS, STORE_STEP, SessionService, SessionUsers};
 use crate::password::Verdict;
 use crate::session_codec::{digest, new_session_id};
@@ -44,8 +47,11 @@ pub(super) struct Granted {
 }
 
 /// What the spawned task owns.
-pub(super) struct Job {
-    pub(super) reservation: Reservation,
+pub(super) struct Job<U, S> {
+    /// Released by its own drop if the job never resolves it (a runtime shutdown).
+    pub(super) reservation: Held<U, S>,
+    /// Disarmed at the spawn; kept until the job ends (the slot and the per-key entry).
+    pub(super) admission: LoginAdmission<U, S>,
     pub(super) user: Option<UserRecord>,
     pub(super) password: SecretString,
     pub(super) revoke: Option<SessionDigest>,
@@ -80,30 +86,18 @@ where
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         waited.ok()?.ok()
     }
-
-    /// Resolves a reservation exactly once.
-    pub(super) fn commit(&self, r: Reservation, how: Resolution) {
-        let now = self.now();
-        let mut t = self.throttle();
-        let commit = match how {
-            Resolution::Failure => t.commit_failure(r, now),
-            Resolution::Success => t.commit_success(r, now),
-            Resolution::Release => t.release(r, now),
-        };
-        if commit == Commit::Late {
-            tracing::warn!("a login reservation expired before its outcome");
-        }
-    }
 }
 
 /// Spawns the job and waits for it: first for the units (the task's own bound), then at most
 /// [`JOB_DEADLINE`] for the rest. When the deadline passes the answer is `503` and the job keeps
 /// running and keeps its reservation; a client that went away leaves it running too.
-pub(super) async fn run<U, S>(svc: &Arc<SessionService<U, S>>, job: Job) -> Outcome
+pub(super) async fn run<U, S>(svc: &Arc<SessionService<U, S>>, mut job: Job<U, S>) -> Outcome
 where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
+    // The job owns the outcome from here, so the admission no longer charges (section 5.1 (a)).
+    job.admission.disarm();
     let (tx, rx) = oneshot::channel();
     let (granted_tx, granted_rx) = oneshot::channel();
     let task_svc = Arc::clone(svc);
@@ -123,7 +117,7 @@ where
 
 async fn run_login<U, S>(
     svc: Arc<SessionService<U, S>>,
-    job: Job,
+    job: Job<U, S>,
     granted: oneshot::Sender<()>,
 ) -> Outcome
 where
@@ -132,6 +126,7 @@ where
 {
     let Job {
         reservation,
+        admission: _admission,
         user,
         password,
         revoke,
@@ -145,7 +140,7 @@ where
         .acquire_units(svc.codec.units_for(stored.as_ref()))
         .await
     else {
-        svc.commit(reservation, Resolution::Release);
+        reservation.resolve(Resolution::Release);
         return Outcome::Unavailable;
     };
     let _ = granted.send(());
@@ -159,11 +154,11 @@ where
     })
     .await;
     let Ok(verdict) = verdict else {
-        svc.commit(reservation, Resolution::Release);
+        reservation.resolve(Resolution::Release);
         return Outcome::Unavailable;
     };
     let (Verdict::Match { rehash }, Some(user), Some(old)) = (verdict, usable, stored) else {
-        svc.commit(reservation, Resolution::Failure);
+        reservation.resolve(Resolution::Failure);
         if svc.sample_failure() {
             tracing::warn!(%peer, %name_digest, "login failed (sampled)");
         }
@@ -195,7 +190,7 @@ async fn rehash_best_effort<U, S>(
 
 async fn insert_session<U, S>(
     svc: &SessionService<U, S>,
-    reservation: Reservation,
+    reservation: Held<U, S>,
     user: UserRecord,
     revoke: Option<SessionDigest>,
     name_digest: &str,
@@ -210,11 +205,11 @@ where
         .ok()
         .zip(wardenlens_core::time::UnixMs::new(now.as_unix_millis()).ok());
     let Some((id, at)) = started else {
-        svc.commit(reservation, Resolution::Release);
+        reservation.resolve(Resolution::Release);
         return Outcome::Unavailable;
     };
     let Ok(record) = SessionRecord::start(digest(&id), user.id, at, &svc.cfg.limits) else {
-        svc.commit(reservation, Resolution::Release);
+        reservation.resolve(Resolution::Release);
         return Outcome::Unavailable;
     };
     let login = LoginInsert {
@@ -229,22 +224,22 @@ where
     .await;
     match inserted {
         Ok(Ok(InsertOutcome::Inserted)) => {
-            svc.commit(reservation, Resolution::Success);
+            reservation.resolve(Resolution::Success);
             tracing::info!(%peer, %name_digest, "login succeeded");
             Outcome::Granted(Box::new(Granted { id, user, record }))
         }
         Ok(Ok(InsertOutcome::UserChanged)) => {
-            svc.commit(reservation, Resolution::Failure);
+            reservation.resolve(Resolution::Failure);
             Outcome::Unauthorized
         }
         Ok(Err(e)) => {
             tracing::error!(cause = %e, "login could not store the session");
-            svc.commit(reservation, Resolution::Release);
+            reservation.resolve(Resolution::Release);
             Outcome::Unavailable
         }
         Err(_) => {
             tracing::error!("login session insert timed out");
-            svc.commit(reservation, Resolution::Release);
+            reservation.resolve(Resolution::Release);
             Outcome::Unavailable
         }
     }

@@ -175,6 +175,108 @@ pub(crate) struct PasswordCodec {
     current: Cost,
     dummy: String,
     verifications: AtomicU64,
+    /// Test seam: how many hashes run at once, and a gate that holds them.
+    #[cfg(test)]
+    pub(crate) probe: HashProbe,
+}
+
+/// A test gauge of hashes running at once, with a gate that can hold every hash at its start.
+#[cfg(test)]
+pub(crate) struct HashProbe {
+    state: std::sync::Mutex<ProbeState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+struct ProbeState {
+    running: u64,
+    peak: u64,
+    open: bool,
+}
+
+#[cfg(test)]
+impl Default for HashProbe {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(ProbeState {
+                running: 0,
+                peak: 0,
+                open: true,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct Running<'a>(&'a HashProbe);
+
+#[cfg(test)]
+impl HashProbe {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProbeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Counts a hash in and holds it while the gate is closed.
+    fn enter(&self) -> Running<'_> {
+        let mut s = self.lock();
+        s.running = s.running.saturating_add(1);
+        s.peak = s.peak.max(s.running);
+        self.changed.notify_all();
+        while !s.open {
+            s = self
+                .changed
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        Running(self)
+    }
+
+    pub(crate) fn close_gate(&self) {
+        self.lock().open = false;
+    }
+
+    pub(crate) fn open_gate(&self) {
+        self.lock().open = true;
+        self.changed.notify_all();
+    }
+
+    /// Blocks until `n` hashes are running (a 30 s hang guard).
+    pub(crate) fn wait_running(&self, n: u64) {
+        let mut s = self.lock();
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(30))
+            .unwrap_or_else(std::time::Instant::now);
+        while s.running < n {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "hang guard: {n} hashes never ran");
+            s = self
+                .changed
+                .wait_timeout(s, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    pub(crate) fn running(&self) -> u64 {
+        self.lock().running
+    }
+
+    pub(crate) fn peak(&self) -> u64 {
+        self.lock().peak
+    }
+}
+
+#[cfg(test)]
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.running = s.running.saturating_sub(1);
+        drop(s);
+        self.0.changed.notify_all();
+    }
 }
 
 impl fmt::Debug for PasswordCodec {
@@ -206,6 +308,8 @@ impl PasswordCodec {
             current,
             dummy,
             verifications: AtomicU64::new(0),
+            #[cfg(test)]
+            probe: HashProbe::default(),
         })
     }
 
@@ -213,6 +317,8 @@ impl PasswordCodec {
     /// Argon2 refused before doing any work is not counted, so a skipped hash cannot count (the
     /// seam of ADR 0009 section 2.5).
     fn verify_counted(&self, stored: &str, password: &[u8]) -> Check {
+        #[cfg(test)]
+        let _running = self.probe.enter();
         let check = verify_text(stored, password);
         if check != Check::Unverifiable {
             self.verifications.fetch_add(1, Ordering::SeqCst);

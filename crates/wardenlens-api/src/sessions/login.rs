@@ -1,7 +1,8 @@
 //! `POST /api/v1/session`: the login (ADR 0009 sections 2.4, 2.5, 3.5, 4.4, 5).
 //!
 //! The order of a request: head checks that cost the server nothing (`Origin`, transport,
-//! `Content-Type`, `Content-Length`), the peer peek, the body read under its own deadline and
+//! `Content-Type`, `Content-Length`), a peer address (none: `503`, fail closed), admission (8
+//! slots and one login per peer key, an armed `LoginAdmission`), the peer peek, the body read under its own deadline and
 //! limit, the throttle reservation, then **one spawned task that owns the outcome**: it takes the
 //! hash units, verifies on the blocking pool, rehashes best effort, inserts the session
 //! conditionally and records the result in the throttle, whatever the client does. The request
@@ -21,9 +22,9 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 use wardenlens_core::auth_store::SessionStore;
 use wardenlens_core::throttle::{NameKey, Peer, Refused, Scope};
-use wardenlens_core::time::Timestamp;
 use wardenlens_core::user::{UserRecord, Username};
 
+use super::admission::Held;
 use super::job::{self, Job, Outcome, Resolution};
 use super::{
     BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, Refusal, SessionService, bootstrap_response, is_json,
@@ -101,29 +102,6 @@ where
         Ok(())
     }
 
-    pub(super) fn now(&self) -> Timestamp {
-        self.clock.now()
-    }
-
-    /// One failure in the peer scope only (the unverified-login charge of section 5.1).
-    fn charge_peer(&self, peer: &Peer) {
-        let now = self.now();
-        self.throttle().record_peer_failure(now, peer.key());
-    }
-
-    /// Reads the body under the 2 s deadline and the 4 KiB limit. Every end without a
-    /// verification is charged to the peer scope.
-    async fn read_body(&self, req: Request, peer: &Peer) -> Result<axum::body::Bytes, Refusal> {
-        let read = tokio::time::timeout(BODY_DEADLINE, to_bytes(req.into_body(), MAX_LOGIN_BODY));
-        let failure = match read.await {
-            Ok(Ok(bytes)) => return Ok(bytes),
-            Ok(Err(e)) => read_failure(&e),
-            Err(_) => StatusCode::REQUEST_TIMEOUT,
-        };
-        self.charge_peer(peer);
-        Err(Box::new(error_response(failure)))
-    }
-
     fn refused(&self, r: Refused, peer: IpAddr, name_digest: Option<&str>) -> Response {
         if self.sample_refusal() {
             tracing::warn!(
@@ -147,6 +125,19 @@ where
         })?;
         Ok(all.into_iter().find(|u| u.name.as_str() == name.as_str()))
     }
+}
+
+/// Reads the body under the 2 s deadline and the 4 KiB limit. The caller's armed
+/// [`LoginAdmission`](super::admission::LoginAdmission) charges every end without a
+/// verification (section 5.1), so a failure here records nothing itself.
+async fn read_body(req: Request) -> Result<axum::body::Bytes, Refusal> {
+    let read = tokio::time::timeout(BODY_DEADLINE, to_bytes(req.into_body(), MAX_LOGIN_BODY));
+    let failure = match read.await {
+        Ok(Ok(bytes)) => return Ok(bytes),
+        Ok(Err(e)) => read_failure(&e),
+        Err(_) => StatusCode::REQUEST_TIMEOUT,
+    };
+    Err(Box::new(error_response(failure)))
 }
 
 /// The parsed body, or the `400`.
@@ -195,22 +186,36 @@ where
     if let Err(resp) = svc.check_head(req.headers(), ip) {
         return *resp;
     }
+    // No peer address (the listener was not served with connect info): there is no key to
+    // admit, throttle or charge, and sharing one would let a client spend everybody's budget. The
+    // login fails closed, holding nothing (ADR 0009 section 5.1).
+    let Some(peer_addr) = ip else {
+        if svc.sample_refusal() {
+            tracing::warn!("login refused: the request carries no peer address");
+        }
+        return unavailable();
+    };
     // The login ignores every credential, but a single valid session cookie is revoked inside
     // the insert transaction (section 3.5).
     let revoke = read_session_cookie(req.headers(), svc.cookie).map(|id| digest(&id));
-    let peer_addr = ip.unwrap_or(IpAddr::from([0, 0, 0, 0]));
     let peer = Peer::new(peer_addr);
-    // The admission peek: a peer key already at its hard limit is refused before the body.
+    // Eight slots and one login per peer key, both before the body is read. Armed: every end
+    // that is not disarmed below charges the peer (the unverified-login charge, section 5.1).
+    let Ok(mut admission) = svc.admit(peer.key()) else {
+        return unavailable();
+    };
+    // The admission peek: a peer key already at its hard limit is refused before the body, with
+    // the guard disarmed (that refusal costs the server no slot time).
     let peeked = svc.throttle().peek_peer(svc.now(), peer.key());
     if let Err(r) = peeked {
+        admission.disarm();
         return svc.refused(r, peer_addr, None);
     }
-    let bytes = match svc.read_body(req, &peer).await {
+    let bytes = match read_body(req).await {
         Ok(b) => b,
         Err(resp) => return *resp,
     };
     let Some((username, password)) = parse_body(&bytes) else {
-        svc.charge_peer(&peer);
         return error_response(StatusCode::BAD_REQUEST);
     };
     let lowered = username.to_ascii_lowercase();
@@ -219,21 +224,24 @@ where
     // Reserve before the user scan, so a flood cannot make every attempt pay for the store first.
     let reserved = svc.throttle().try_reserve(svc.now(), &name_key, &peer);
     let reservation = match reserved {
-        Ok(r) => r,
+        Ok(r) => Held::new(Arc::clone(&svc), r),
         Err(r) => {
-            if r.scope != Scope::Capacity {
-                svc.charge_peer(&peer);
+            // A capacity refusal is the server's own limit: uncharged. Any other scope charges.
+            if r.scope == Scope::Capacity {
+                admission.disarm();
             }
             return svc.refused(r, peer_addr, Some(&name_digest));
         }
     };
     let Ok(user) = svc.find_user(&lowered).await else {
-        // The store failed, not the client: released, never a counted failure.
-        svc.commit(reservation, Resolution::Release);
+        // The store failed, not the client: released, never a counted failure, never charged.
+        admission.disarm();
+        reservation.resolve(Resolution::Release);
         return unavailable();
     };
     let job = Job {
         reservation,
+        admission,
         user,
         password,
         revoke,

@@ -515,8 +515,10 @@ impl Index {
     }
 }
 
-/// What a caller of the ports sees of a store failure: the cause kind, never row data.
-pub(crate) fn store_error(e: &IndexError) -> AuthStoreError {
+/// What a caller of the ports sees of a store failure: the cause kind, never row data. Public so
+/// that another adapter over [`Index`] (the cli's request-path handle) maps errors the same way.
+#[must_use]
+pub fn store_error(e: &IndexError) -> AuthStoreError {
     match e {
         IndexError::Busy { .. } => AuthStoreError::Busy,
         IndexError::CorruptAuthRow { cause } => AuthStoreError::Corrupt(*cause),
