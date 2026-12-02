@@ -143,7 +143,7 @@ apply to `[dev-dependencies]`, which are unrestricted (test helpers never ship).
 ### 8. Crate map and dependency direction
 
 All crates are named `wardenlens-<name>` and live under `crates/` (ARCH-2). Direction: arrows point to what a crate
-depends on. **`core` depends on no workspace crate**, `cli` depends on everything, and adapters never depend on each
+depends on. **`core` depends on no workspace crate**, `cli` depends on everything except the dev-only `e2e`, and adapters never depend on each
 other except `recorder -> mp4`.
 
 | crate | responsibility (one line) | depends on (workspace) |
@@ -158,8 +158,8 @@ other except `recorder -> mp4`.
 | recorder | Per-camera loop turning frames into segments via core traits | core, mp4 |
 | storage | Volumes, hot-to-archive mover, per-volume free-space floor, file I/O | core |
 | api | axum routes, OpenAPI, token authentication; talks to core traits only | core |
+| cli | Binary `wardenlens`: config loading, wiring, runtime, logging, `token create`, `list`, `revoke` (#65) | all of the above except `e2e` |
 | e2e | Dev-only browser and screenshot test harness (ADR 0011, #285): drives the host's headless Chrome against the real `api` router over in-memory fakes; nothing depends on it, it is not linked into the binary (*added by ADR 0011*) | core, api |
-| cli | Binary `wardenlens`: config loading, wiring, runtime, logging, `token create`, `list`, `revoke` (#65) | all of the above |
 
 ```
           cli  (composition root: anyhow, clap, tracing-subscriber, tokio::main)
