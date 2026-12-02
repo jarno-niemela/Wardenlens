@@ -130,21 +130,26 @@ fn delete_expired(
     Ok(u64::try_from(n).unwrap_or(u64::MAX))
 }
 
+/// [`Index::list_users`] on any connection (the read-only handle uses it too).
+pub(crate) fn list_users_on(db: &sql::Db) -> Result<Vec<UserRecord>, IndexError> {
+    const OP: &str = "list users";
+    let limit = i64::try_from(MAX_USERS).unwrap_or(i64::MAX);
+    let mut stmt = sql::prepare(db, sql::LIST_USERS).map_err(read_err(OP))?;
+    let mut rows = stmt.query([limit]).map_err(read_err(OP))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(read_err(OP))? {
+        out.push(decode_user(row, OP)?);
+    }
+    Ok(out)
+}
+
 impl Index {
     /// Every user, oldest id first, at most [`MAX_USERS`].
     ///
     /// # Errors
     /// [`IndexError::CorruptAuthRow`], [`IndexError::Busy`], [`IndexError::Sqlite`].
     pub fn list_users(&self) -> Result<Vec<UserRecord>, IndexError> {
-        const OP: &str = "list users";
-        let limit = i64::try_from(MAX_USERS).unwrap_or(i64::MAX);
-        let mut stmt = sql::prepare(&self.conn, sql::LIST_USERS).map_err(read_err(OP))?;
-        let mut rows = stmt.query([limit]).map_err(read_err(OP))?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(read_err(OP))? {
-            out.push(decode_user(row, OP)?);
-        }
-        Ok(out)
+        list_users_on(&self.conn)
     }
 
     /// One user by id; `None` when absent.

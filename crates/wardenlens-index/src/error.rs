@@ -306,6 +306,10 @@ pub enum IndexError {
         /// The limit.
         max: usize,
     },
+    /// The operating system's random source failed, so the per-install `auth_keys` key could not
+    /// be made. Nothing was written; the start-up refuses rather than run with a weak key.
+    #[error("the operating system's random source is unavailable; no key was created")]
+    RandomUnavailable,
     /// A stored user or session row is not valid (a file edited outside SQLite). The cause names
     /// the kind of fault only, never a name, hash or digest (SEC-6).
     #[error("stored user or session row is invalid: {cause}")]

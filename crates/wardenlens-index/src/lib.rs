@@ -31,6 +31,7 @@ mod migrate;
 mod open;
 mod ops;
 mod prune;
+mod reader;
 mod readonly;
 mod registry;
 mod rows;
@@ -38,7 +39,8 @@ mod sql;
 mod tokens;
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::registry::Held;
@@ -51,6 +53,7 @@ pub use error::{CursorFault, IndexError};
 pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
 pub use open::BUSY_TIMEOUT;
 pub use prune::{PrunePlan, PruneRun, STEP_READS};
+pub use reader::{CsrfKey, IndexReader};
 pub use readonly::ReadOnlyIndex;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
 
@@ -64,10 +67,21 @@ pub struct Index {
     // any descriptor of the main file drops the process's POSIX locks on it, including SQLite's
     // WAL shared lock, so none of them may close while the connection is live.
     conn: Db,
-    _lock: FileLock,
-    // Last: on drop it closes the descriptor, then removes the registry entry, under the
+    // The `flock` descriptor (a dup of the index descriptor) and the registry entry with its
+    // descriptor, **together**, shared with the `IndexReader`s (#434): no descriptor of the inode
+    // closes while any connection to it lives, whichever handle is dropped first. Inside, the lock
+    // drops first, then `Held` closes its descriptor and removes the registry entry under the
     // registry mutex (#210).
-    _held: Held,
+    shared: Arc<Shared>,
+    // The path the checked open used, for `open_reader` (verified against `held` each time).
+    path: PathBuf,
+}
+
+/// Every descriptor of the index inode that outlives the connection (see `Index::shared`).
+/// Field order is the drop order.
+pub(crate) struct Shared {
+    _lock: FileLock,
+    held: Held,
 }
 
 impl fmt::Debug for Index {
@@ -214,8 +228,11 @@ impl Index {
         Ok(Self {
             prune_after: std::cell::Cell::new(None),
             conn: opened.conn,
-            _lock: opened.lock,
-            _held: opened.held,
+            shared: Arc::new(Shared {
+                _lock: opened.lock,
+                held: opened.held,
+            }),
+            path: path.to_path_buf(),
         })
     }
 }
@@ -225,7 +242,7 @@ impl Index {
 #[cfg(test)]
 pub(crate) struct Foreign {
     _conn: Db,
-    _lock: FileLock,
+    _lock: Option<FileLock>,
     _file: Option<wardenlens_fsutil::PrivateFile>,
 }
 
@@ -235,13 +252,17 @@ impl Index {
         let Self {
             prune_after: _,
             conn,
-            _lock: lock,
-            _held: held,
+            shared,
+            path: _,
         } = self;
+        let (lock, file) = match Arc::into_inner(shared) {
+            Some(Shared { _lock: lock, held }) => (Some(lock), held.into_file()),
+            None => (None, None),
+        };
         Foreign {
             _conn: conn,
             _lock: lock,
-            _file: held.into_file(),
+            _file: file,
         }
     }
 }
