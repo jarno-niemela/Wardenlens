@@ -18,6 +18,8 @@ The image also carries the web UI (#289, ADR 0010 section 6). A separate `ui-bui
 `cargo fetch --locked` and `scripts/ui-build`, and the runtime stage copies `target/ui/dist` to
 `/usr/local/share/wardenlens/ui` as its own read-only layer; `docs/config.docker.toml` points `ui.assets_dir` there. The
 `.dockerignore` admits `docs/openapi.json` and `scripts/ui-build` for that stage and nothing else from `docs/` and `scripts/`.
+`scripts/ui-build` finds its root from its own location and needs no git, so the stage has no `.git` and no git binary; it requires the root
+`Cargo.toml`, `crates/wardenlens-ui/Cargo.toml` and `docs/openapi.json`, all of which the stage copies.
 The server stage still builds only `-p wardenlens-cli`, so the image's server build never compiles Leptos.
 At start-up `serve` loads the bundle once (a UI change needs a restart). A missing or invalid bundle (a symlink, a `..` name,
 a size or digest mismatch, a cap exceeded) logs **one** `ERROR` line with a fixed reason code and no path, and the service runs

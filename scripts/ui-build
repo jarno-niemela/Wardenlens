@@ -10,8 +10,14 @@ export CARGO_NET_OFFLINE=true
 
 fail() { echo "ui-build: $1" >&2; exit "${2:-1}"; }
 
-top=$(git rev-parse --show-toplevel) || fail "not inside the repository"
+# The root comes from this script's own location, never from git: the Docker UI stage has no .git and no git
+# (#289). No git command runs anywhere in this script, and nothing in the environment may redirect one anyway.
+while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep -E '^GIT_' || true)
+top=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P) || fail "cannot find the repository root"
 cd "$top" || fail "cannot enter the repository"
+for marker in Cargo.toml crates/wardenlens-ui/Cargo.toml docs/openapi.json; do
+  [[ -f $marker ]] || fail "not a Wardenlens source tree: $marker is missing under the script's root"
+done
 
 # Remap targets (ADR 0010 section 2): a path that already starts with one of them could contain its own replacement.
 remap_home=/wl-home remap_cargo=/wl-cargo remap_build=/wl-build
