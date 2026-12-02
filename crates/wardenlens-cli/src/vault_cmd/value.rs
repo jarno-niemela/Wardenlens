@@ -7,7 +7,7 @@ use wardenlens_vault::{MAX_VALUE_LEN, Value};
 use zeroize::Zeroizing;
 
 use crate::error::CliError;
-use crate::terminal::Terminal;
+use crate::terminal::{Terminal, strip_line_end};
 
 /// Room for two fields and their line ends.
 const PIPED_LIMIT: usize = MAX_VALUE_LEN * 2 + 4;
@@ -16,14 +16,6 @@ fn utf8(bytes: &[u8]) -> Result<Zeroizing<String>, CliError> {
     std::str::from_utf8(bytes)
         .map(|s| Zeroizing::new(s.to_owned()))
         .map_err(|_| CliError::Refused("value is not valid UTF-8"))
-}
-
-/// Removes one line ending (`\n` or `\r\n`), if there is one.
-fn strip_line_end(bytes: &[u8]) -> &[u8] {
-    match bytes.strip_suffix(b"\n") {
-        Some(b) => b.strip_suffix(b"\r").unwrap_or(b),
-        None => bytes,
-    }
 }
 
 /// Removes the end of piped input: one line ending, and if there was one, one blank line after

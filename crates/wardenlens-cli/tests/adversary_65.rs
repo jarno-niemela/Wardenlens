@@ -302,7 +302,7 @@ fn name_edge_cases_through_the_binary() {
             let l = site.run(&["token", "list"]);
             let s = text(&l.stdout);
             let cols: Vec<&str> = s.lines().nth(1).unwrap().split('\t').collect();
-            assert_eq!(cols.len(), 5, "{name:?}");
+            assert_eq!(cols.len(), 6, "{name:?}");
             assert_eq!(cols[1], name);
         } else {
             assert_eq!(out.status.code(), Some(2), "{name:?}");
