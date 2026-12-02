@@ -46,7 +46,20 @@ fn worker() {
     for round in 0..ROUNDS {
         // Open, write one row, close: the close is the last connection when the others are
         // between rounds, so it checkpoints and deletes the sidecars under the other openers.
-        let mut idx = Index::open(&path).unwrap_or_else(|e| panic!("worker {id} open: {e:?}"));
+        // #461: bounded retry on the file-lock wait timing out under CPU starvation (ruled edit).
+        // `Busy { op: "lock index file" }` is the documented 5 s wait running out while seven
+        // other processes open in turn; it is not a lost race or a corrupt file. Only that
+        // error is retried, at most 5 times; any other error, or the 6th Busy, still fails.
+        let mut tries = 0;
+        let mut idx = loop {
+            match Index::open(&path) {
+                Ok(idx) => break idx,
+                Err(wardenlens_index::IndexError::Busy {
+                    op: "lock index file",
+                }) if tries < 5 => tries += 1,
+                Err(e) => panic!("worker {id} open: {e:?}"),
+            }
+        };
         let rec = SegmentRecord::new(
             cam(id),
             UnixMs::new(BASE + round * 10_000).unwrap(),

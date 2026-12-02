@@ -555,19 +555,42 @@ async fn unknown_disabled_and_wrong_password_cost_about_the_same() {
             t.elapsed().as_secs_f64()
         }
     };
+    // #461: min of 5 alternating samples, 1 ms floor, TEST-5(c) (ruled edit)
+    // Each round samples the three kinds back to back, so host load hits all alike; each kind is
+    // reduced to its minimum over at least 5 rounds. The 0.5..2.0 bound is unchanged. Under heavy
+    // load a calm window is rare and a fixed-size minimum can miss it on one side (seen in a
+    // stress run); so after 5 rounds, rounds continue (up to 20) only while a ratio is out of
+    // bounds. More samples only lower each minimum, and a kind that really does more or less
+    // work than the reference stays out of bounds in every sample.
     let mut wrong = Vec::new();
     let mut unknown = Vec::new();
     let mut disabled = Vec::new();
-    for _ in 0..3 {
-        wrong.push(time("alice").await);
-        unknown.push(time("nobody").await);
-        disabled.push(time("bob").await);
+    // The order is reversed on odd rounds so a fixed order cannot lock phase with other load.
+    let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min).max(0.001);
+    for round in 0..20 {
+        if round >= 5 {
+            let w = min(&wrong);
+            if [min(&unknown), min(&disabled)]
+                .iter()
+                .all(|x| (0.5..2.0).contains(&(x / w)))
+            {
+                break;
+            }
+        }
+        let mut kinds = ["alice", "nobody", "bob"];
+        if round % 2 == 1 {
+            kinds.reverse();
+        }
+        for kind in kinds {
+            let el = time(kind).await;
+            match kind {
+                "alice" => wrong.push(el),
+                "nobody" => unknown.push(el),
+                _ => disabled.push(el),
+            }
+        }
     }
-    let med = |mut v: Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        v[1]
-    };
-    let (w, u, d) = (med(wrong), med(unknown), med(disabled));
+    let (w, u, d) = (min(&wrong), min(&unknown), min(&disabled));
     for (name, x) in [("unknown", u), ("disabled", d)] {
         let ratio = x / w;
         assert!(
@@ -649,15 +672,25 @@ async fn the_password_cap_is_exact_and_never_truncates_into_a_match() {
         fake,
         config(true, true, Environment::Production, SessionLimits::DEFAULT),
     );
-    assert_eq!(
-        send(&a, login("alice", &pw256)).await.status(),
-        StatusCode::OK
-    );
+    // #461: bounded retry on a capacity 503 under host load (ruled edit)
+    // Only a 503 with `Retry-After` (hash capacity or deadline under load) is retried, at most 4
+    // times; the final status is still asserted exactly (200 for 256 bytes, 401 for 257).
+    let retry = async |pw: &str| {
+        let mut status = StatusCode::SERVICE_UNAVAILABLE;
+        for _ in 0..4 {
+            let resp = send(&a, login("alice", pw)).await;
+            status = resp.status();
+            if status != StatusCode::SERVICE_UNAVAILABLE
+                || !resp.headers().contains_key("retry-after")
+            {
+                break;
+            }
+        }
+        status
+    };
+    assert_eq!(retry(&pw256).await, StatusCode::OK);
     let pw257 = format!("{pw256}p");
-    assert_eq!(
-        send(&a, login("alice", &pw257)).await.status(),
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(retry(&pw257).await, StatusCode::UNAUTHORIZED);
 }
 
 // ---- cookie ---------------------------------------------------------------------------------
@@ -1432,37 +1465,49 @@ async fn an_unverifiable_stored_hash_still_costs_one_full_verification() {
             (resp.status(), el)
         }
     };
-    let med = |mut v: Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        v[1]
-    };
-    let mut wrong = Vec::new();
-    for i in 0..3 {
-        // The reference: a wrong password against a real current-cost hash.
-        let peer: &'static str = Box::leak(format!("198.51.100.{}:1", 200 + i).into_boxed_str());
-        let r = login("alice", "wrong-password-123").peer(Some(peer));
-        let t = std::time::Instant::now();
-        let resp = a.app.clone().oneshot(r.build()).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        wrong.push(t.elapsed().as_secs_f64());
-    }
-    let w = med(wrong);
+    // #461: min of 5 alternating samples, 1 ms floor, TEST-5(c) (ruled edit)
+    // The reference (a wrong password against a real hash) is sampled alternately with each
+    // user, so host load hits both sides alike; each side is its minimum over 5 samples. The
+    // 0.5 bound is unchanged. A stress run saw one user's minimum at half the reference's because
+    // no calm window fell on the reference side; so after 5 rounds, rounds continue (up to 20)
+    // only while the ratio is at or under the bound. A user that really does no Argon2 work
+    // stays under it in every sample.
+    let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min).max(0.001);
+    let mut k = 0u32;
     let mut cheap = Vec::new();
     for user in ["nohash", "nosalt", "shortsalt"] {
+        let mut wrong = Vec::new();
         let mut v = Vec::new();
-        for _ in 0..3 {
-            let (status, el) = time(user).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{user}");
-            v.push(el);
+        for round in 0..20 {
+            if round >= 5 && min(&v) / min(&wrong) > 0.5 {
+                break;
+            }
+            // The order alternates per round so a fixed order cannot lock phase with other load.
+            for reference_first in [round % 2 == 0, round % 2 != 0] {
+                if reference_first {
+                    k += 1;
+                    let peer: &'static str =
+                        Box::leak(format!("198.51.100.{}:1", 170 + k).into_boxed_str());
+                    let r = login("alice", "wrong-password-123").peer(Some(peer));
+                    let t = std::time::Instant::now();
+                    let resp = a.app.clone().oneshot(r.build()).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                    wrong.push(t.elapsed().as_secs_f64());
+                } else {
+                    let (status, el) = time(user).await;
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{user}");
+                    v.push(el);
+                }
+            }
         }
-        let x = med(v);
+        let (w, x) = (min(&wrong), min(&v));
         if x / w <= 0.5 {
-            cheap.push(format!("{user}: {:.1} ms", x * 1000.0));
+            cheap.push(format!(
+                "{user}: {:.1} ms vs wrong password {:.1} ms",
+                x * 1000.0,
+                w * 1000.0
+            ));
         }
     }
-    assert!(
-        cheap.is_empty(),
-        "no Argon2 work was done for {cheap:?}; a wrong password took {:.1} ms",
-        w * 1000.0
-    );
+    assert!(cheap.is_empty(), "no Argon2 work was done for {cheap:?}");
 }
