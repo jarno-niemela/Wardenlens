@@ -2722,3 +2722,66 @@ fn adv4_every_api_type_is_registered_once() {
     let enums = src.matches("\napi_enum! {").count();
     assert_eq!(enums, ENUMS.len(), "an api_enum! is not in ENUMS");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Adversary r5 (#283): real-spec response drifts that must keep failing.
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn adv5_real_spec_response_drifts_all_fail() {
+    // Each drift is one edit of the committed spec that makes a real server answer undecodable by the client.
+    type Edit = fn(&mut Value);
+    let drifts: [(&str, &str, Edit); 9] = [
+        ("list_cameras", "items may be null", |s| {
+            s["components"]["schemas"]["CameraList"]["properties"]["cameras"]["items"] =
+                json!({"oneOf": [{"$ref": "#/components/schemas/CameraDto"}, {"type": "null"}]});
+        }),
+        ("list_cameras", "the array may be null", |s| {
+            s["components"]["schemas"]["CameraList"]["properties"]["cameras"]["type"] =
+                json!(["array", "null"]);
+        }),
+        ("list_recordings", "u32 over int64", |s| {
+            s["components"]["schemas"]["TierDto"]["properties"]["free_percent"]["format"] =
+                json!("int64");
+        }),
+        (
+            "list_recordings",
+            "nested $ref with a null sibling type",
+            |s| {
+                s["components"]["schemas"]["SegmentDto"]["properties"]["tier"]["type"] =
+                    json!(["object", "null"]);
+            },
+        ),
+        ("list_recordings", "u64 that may be negative", |s| {
+            let p = &mut s["components"]["schemas"]["SegmentDto"]["properties"]["bytes"];
+            p.as_object_mut().expect("object").remove("minimum");
+        }),
+        ("get_camera", "nested required field dropped", |s| {
+            s["components"]["schemas"]["ModelDto"]["required"] = json!(["vendor"]);
+        }),
+        ("get_camera", "a new enum value", |s| {
+            s["components"]["schemas"]["ConnectionStateDto"]["enum"]
+                .as_array_mut()
+                .expect("array")
+                .push(json!("paused"));
+        }),
+        ("health", "a bodiless 204 beside the 200", |s| {
+            s["paths"]["/api/v1/health"]["get"]["responses"]["204"] = json!({"description": "x"});
+        }),
+        (
+            "get_camera",
+            "a field moved under an unknown keyword",
+            |s| {
+                s["components"]["schemas"]["StreamsDto"]["properties"]["main"]["const"] =
+                    json!("x");
+            },
+        ),
+    ];
+    let clean = load_spec();
+    for (op, what, edit) in drifts {
+        check_op(&clean, TYPES, &op_by_id(op)).expect("the committed spec passes");
+        let mut spec = clean.clone();
+        edit(&mut spec);
+        assert!(check_op(&spec, TYPES, &op_by_id(op)).is_err(), "{what}");
+    }
+}
