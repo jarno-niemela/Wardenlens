@@ -12,6 +12,8 @@ rm -rf -- "$sb"; mkdir -p "$sb/repo/scripts" "$sb/dest" "$sb/bin" "$sb/lib" "$sb
 trap 'rm -rf -- "$sb"' EXIT
 cp "$root/scripts/ui-build" "$sb/repo/scripts/"; cp "$root/rust-toolchain.toml" "$root/Cargo.lock" "$sb/repo/"
 git -C "$sb/repo" init -q || die "git init"
+# #289: root markers (ruled edit)
+mkdir -p "$sb/repo/crates/wardenlens-ui" "$sb/repo/docs"; : >"$sb/repo/Cargo.toml"; : >"$sb/repo/crates/wardenlens-ui/Cargo.toml"; cp "$root/docs/openapi.json" "$sb/repo/docs/"
 touch "$sb/lib/libstd-x.rlib"
 want=$(awk '/^\[\[package\]\]/ {f=0} /^name = "wasm-bindgen"$/ {f=1; next} f && /^version = / {gsub(/"/, "", $3); print $3; exit}' "$root/Cargo.lock")
 printf '#!/bin/sh\necho %s\n' "$sb/lib" >"$sb/bin/rustc"

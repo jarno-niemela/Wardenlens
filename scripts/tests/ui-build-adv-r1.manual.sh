@@ -20,6 +20,8 @@ make_repo() {
   cp "$here/crates/wardenlens-ui/style/app.css" "$r/crates/wardenlens-ui/style/"
   cp "$here/docs/openapi.json" "$r/docs/"
   cp "$here/rust-toolchain.toml" "$r/"
+  # #289: root markers (ruled edit)
+  mkdir -p "$r/crates/wardenlens-ui"; : >"$r/Cargo.toml"; : >"$r/crates/wardenlens-ui/Cargo.toml"
   printf '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.130"\n' >"$r/Cargo.lock"
   git -C "$r" init -q
   mkdir -p "$r/libdir"
