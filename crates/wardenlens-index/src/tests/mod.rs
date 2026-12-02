@@ -20,6 +20,7 @@ mod model;
 mod open_tests;
 mod ops_tests;
 mod plan_tests;
+mod reader_tests;
 mod readonly_tests;
 mod registry_tests;
 mod rows_tests;
