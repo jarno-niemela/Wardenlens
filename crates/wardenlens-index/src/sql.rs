@@ -168,6 +168,16 @@ pub(crate) const TOKEN_TOUCH_DUE: ReadSql = ReadSql(
 // secret. The user column list is repeated in `LIST_USERS` and `FIND_USER` on purpose, in the
 // order `auth::decode_user` reads it.
 
+/// The per-install CSRF key (ADR 0009 section 3.2); the only row, id 1.
+pub(crate) const CSRF_KEY: ReadSql = ReadSql("SELECT csrf_key FROM auth_keys WHERE id = 1");
+
+/// The generation the auth snapshot polls (ADR 0009 section 7).
+pub(crate) const AUTH_GENERATION: ReadSql = ReadSql("SELECT n FROM auth_generation WHERE id = 1");
+
+/// ?1 the 32 key bytes. First start only: an existing row stays (ADR 0009 section 3.2).
+pub(crate) const INSERT_AUTH_KEY: &str =
+    "INSERT OR IGNORE INTO auth_keys (id, csrf_key) VALUES (1, ?1)";
+
 pub(crate) const USER_COUNT: ReadSql = ReadSql("SELECT count(*) FROM users");
 
 /// ?1 name.

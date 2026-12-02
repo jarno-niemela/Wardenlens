@@ -340,6 +340,8 @@ symlinked directory or a hard link cannot dodge the check (a name swapped in bet
 registered from its descriptor. When the `Index` drops, its descriptor closes and then the entry is removed, both under the registry mutex that every open holds (#210: a freed inode reused by a new file must not meet a stale key), and the entry is also removed on every
 error path of `open`. Other processes are still excluded by the `flock` taken during `open`.
 
+**Amended by ADR 0009 section 7 (form B) and migration 6 (#291, #434): the read-only auth reader.** The refusal above is for a second `Index` (a second read-write handle and its own descriptor). `Index::open_reader` returns an `IndexReader`, a `SQLITE_OPEN_READ_ONLY` connection for the auth snapshot refresher, and the registry allows it because it opens **no descriptor of its own**: it is one more SQLite connection (the unix VFS shares the per-inode lock state between a process's connections) that shares the `Index`'s descriptor and registry entry through an `Arc` (the file stays registered until the last of the two is dropped) and compares the path with that descriptor after SQLite opens it. It has no write method and SQLite refuses a write on it. `Index::ensure_auth_keys` writes the first-start `auth_keys` row (`INSERT OR IGNORE`; a second start keeps the key).
+
 **Sidecars and identity (#49 rounds 2 and 3, defect pattern P3).** SQLite replays a hot `-journal` and a `-wal` on the
 first read and checkpoints when the last connection closes, so **no read-write connection is opened on `index.db` until its
 identity and every sidecar are proven by means no sidecar can influence**:

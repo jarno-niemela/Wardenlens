@@ -31,6 +31,7 @@ mod migrate;
 mod open;
 mod ops;
 mod prune;
+mod reader;
 mod readonly;
 mod registry;
 mod rows;
@@ -38,7 +39,8 @@ mod sql;
 mod tokens;
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::registry::Held;
@@ -50,6 +52,7 @@ pub use error::{CursorFault, IndexError};
 pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
 pub use open::BUSY_TIMEOUT;
 pub use prune::{PrunePlan, PruneRun, STEP_READS};
+pub use reader::{CsrfKey, IndexReader};
 pub use readonly::ReadOnlyIndex;
 pub use tokens::{TOUCH_INTERVAL_MS, TokenIndex};
 
@@ -65,8 +68,11 @@ pub struct Index {
     conn: Db,
     _lock: FileLock,
     // Last: on drop it closes the descriptor, then removes the registry entry, under the
-    // registry mutex (#210).
-    _held: Held,
+    // registry mutex (#210). Shared with the `IndexReader`s (#434), so the file stays registered
+    // and the descriptor open until the last of them is dropped.
+    held: Arc<Held>,
+    // The path the checked open used, for `open_reader` (verified against `held` each time).
+    path: PathBuf,
 }
 
 impl fmt::Debug for Index {
@@ -214,7 +220,8 @@ impl Index {
             prune_after: std::cell::Cell::new(None),
             conn: opened.conn,
             _lock: opened.lock,
-            _held: opened.held,
+            held: Arc::new(opened.held),
+            path: path.to_path_buf(),
         })
     }
 }
@@ -235,12 +242,13 @@ impl Index {
             prune_after: _,
             conn,
             _lock: lock,
-            _held: held,
+            held,
+            path: _,
         } = self;
         Foreign {
             _conn: conn,
             _lock: lock,
-            _file: held.into_file(),
+            _file: Arc::into_inner(held).and_then(Held::into_file),
         }
     }
 }
