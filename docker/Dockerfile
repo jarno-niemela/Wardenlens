@@ -15,6 +15,27 @@ COPY third_party ./third_party
 COPY cameras ./cameras
 RUN cargo build --release --locked -p wardenlens-cli
 
+# UI bundle (#289, ADR 0010 sections 2 and 6): the wasm target and the pinned wasm-bindgen-cli, `cargo fetch --locked` (all
+# targets; the network is available during an image build, the gate is not an image build) and then scripts/ui-build,
+# which writes target/ui/dist (index.html, hashed assets and manifest.json). The same workspace inputs as the builder stage
+# (the root Cargo.toml patches retina from third_party/, so every cargo command needs it) plus the two files that
+# .dockerignore admits. The WORKDIR is distinctive on purpose: scripts/ui-build refuses a bundle that contains the
+# build directory's path, and /src would match container paths that are harmless.
+# UNTESTED in this repository's gate: building it needs the network and scripts/ui-build from task #283.
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS ui-build
+WORKDIR /wardenlens-ui-build
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY third_party ./third_party
+COPY cameras ./cameras
+COPY scripts/ui-build ./scripts/ui-build
+COPY docs/openapi.json ./docs/openapi.json
+RUN rustup target add --toolchain 1.100.0 wasm32-unknown-unknown \
+ && cargo install --locked wasm-bindgen-cli --version 0.2.130 \
+ && cargo fetch --locked \
+ && scripts/ui-build \
+ && test -f target/ui/dist/manifest.json
+
 # Test executables of the crate that uses openat2 / renameat2 (ADR 0005 section 11), built here and run by
 # `scripts/docker-selftest` in the runtime image, under the container runtime's seccomp profile.
 FROM builder AS fsutil-tests-build
@@ -43,6 +64,8 @@ USER 10001:10001
 # The service image (the default target, last stage). The entrypoint checks the key file, then serves.
 FROM base AS runtime
 COPY --from=builder /src/target/release/wardenlens /usr/local/bin/wardenlens
+# The UI bundle, its own read-only layer at the path of docs/config.docker.toml (`ui.assets_dir`, ADR 0010 section 6).
+COPY --from=ui-build /wardenlens-ui-build/target/ui/dist/ /usr/local/share/wardenlens/ui/
 COPY docker/entrypoint.sh /usr/local/bin/wardenlens-entrypoint
 USER 10001:10001
 EXPOSE 8080

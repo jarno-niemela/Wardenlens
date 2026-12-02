@@ -100,7 +100,7 @@ use crate::headers::{is_api_path, security_headers};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::ui::{
     MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
-    UiFile,
+    UiFile, UiFileSpec,
 };
 
 /// Largest accepted request body: 64 KiB (Phase 1 has no upload routes).

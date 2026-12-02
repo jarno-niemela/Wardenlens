@@ -47,6 +47,7 @@ mod bounds_paused;
 mod live_tee;
 mod round2;
 mod storage;
+mod ui_289;
 
 const SPS: [u8; 7] = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];
 const PPS: [u8; 4] = [0x68, 0xce, 0x38, 0x80];
@@ -141,7 +142,15 @@ struct Site {
 
 impl Site {
     fn new() -> Self {
+        Self::with_ui(None)
+    }
+
+    /// As `new`, with `ui.assets_dir` set to `assets` (a canonical absolute path outside the site).
+    fn with_ui(assets: Option<&Path>) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let ui = assets.map_or_else(String::new, |a| {
+            format!("[ui]\nassets_dir = \"{}\"\n", a.display())
+        });
         let t = dir.path().display().to_string();
         for d in ["hot", "archive", "state"] {
             private_dir(&dir.path().join(d));
@@ -150,7 +159,7 @@ impl Site {
         let config = Config::from_toml_str(&format!(
             "[api]\nlisten = \"127.0.0.1:8080\"\n[storage]\nhot_root = \"{t}/hot\"\n\
              archive_root = \"{t}/archive\"\n[recording]\nsegment_target_secs = 10\n\
-             [database]\npath = \"{t}/state/index.db\"\n[secrets]\nkey_file = \"{t}/keys/k\"\n"
+             [database]\npath = \"{t}/state/index.db\"\n[secrets]\nkey_file = \"{t}/keys/k\"\n{ui}"
         ))
         .unwrap();
         let mut index = Index::open(config.database_path()).unwrap();

@@ -160,6 +160,17 @@ pub struct UiFile {
     pub gzip: Option<Bytes>,
 }
 
+/// One file the loader must read for a validated manifest (see [`UiAssets::plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiFileSpec {
+    /// The manifest name, a flat asset name.
+    pub name: String,
+    /// The size the manifest claims for the raw file (at most 8 MiB).
+    pub size: u64,
+    /// The size of `<name>.gz`, when the manifest has a `gzip` object.
+    pub gzip_size: Option<u64>,
+}
+
 /// A verified file, ready to serve.
 #[derive(Debug, Clone)]
 pub(crate) struct Asset {
@@ -186,49 +197,7 @@ impl UiAssets {
     /// # Errors
     /// [`UiAssetsError`] names the first problem found.
     pub fn new(manifest: &[u8], files: Vec<UiFile>) -> Result<Self, UiAssetsError> {
-        if manifest.len() > MAX_MANIFEST_BYTES {
-            return Err(UiAssetsError::ManifestTooLarge {
-                len: manifest.len(),
-            });
-        }
-        let manifest: Manifest = serde_json::from_slice(manifest).map_err(|e| {
-            // Only the category and position: serde's text can quote the input.
-            UiAssetsError::ManifestInvalid(format!(
-                "{:?} error at line {} column {}",
-                e.classify(),
-                e.line(),
-                e.column()
-            ))
-        })?;
-        if manifest.schema != 1 {
-            return Err(UiAssetsError::UnsupportedSchema(manifest.schema));
-        }
-        if manifest.index != INDEX_NAME {
-            return Err(UiAssetsError::BadIndex);
-        }
-        if manifest.files.len() > MAX_ENTRIES {
-            return Err(UiAssetsError::TooManyFiles {
-                count: manifest.files.len(),
-            });
-        }
-        check_sizes(&manifest.files)?;
-        if !is_digest(&manifest.openapi_sha256) {
-            return Err(UiAssetsError::BadDigest {
-                name: "openapi_sha256".to_owned(),
-            });
-        }
-        let mut seen = HashSet::new();
-        for entry in &manifest.files {
-            check_entry(entry)?;
-            if !seen.insert(entry.name.as_str()) {
-                return Err(UiAssetsError::DuplicateName {
-                    name: shown(&entry.name),
-                });
-            }
-        }
-        if !seen.contains(INDEX_NAME) {
-            return Err(UiAssetsError::BadIndex);
-        }
+        let manifest = validate(manifest)?;
         let mut supplied: HashMap<String, UiFile> = HashMap::new();
         for file in files {
             let name = file.name.clone();
@@ -258,6 +227,25 @@ impl UiAssets {
         Ok(Self { index, hashed })
     }
 
+    /// Validates `manifest` exactly as [`UiAssets::new`] does, without any file, and lists what
+    /// the loader must read: the entry names and the sizes the manifest claims. Every name is a
+    /// flat asset name (section 4), every size is within the caps, so the loader can read each
+    /// file with `take(size + 1)` and refuse a longer one.
+    ///
+    /// # Errors
+    /// [`UiAssetsError`] names the first problem found.
+    pub fn plan(manifest: &[u8]) -> Result<Vec<UiFileSpec>, UiAssetsError> {
+        Ok(validate(manifest)?
+            .files
+            .into_iter()
+            .map(|e| UiFileSpec {
+                name: e.name,
+                size: e.size,
+                gzip_size: e.gzip.map(|g| g.size),
+            })
+            .collect())
+    }
+
     /// The entry served for `/` and every client route.
     pub(crate) fn index(&self) -> &Asset {
         &self.index
@@ -267,6 +255,54 @@ impl UiAssets {
     pub(crate) fn hashed(&self, name: &str) -> Option<&Asset> {
         self.hashed.get(name)
     }
+}
+
+/// Everything about a manifest that needs no file: size, schema, caps, names, digests.
+fn validate(manifest: &[u8]) -> Result<Manifest, UiAssetsError> {
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return Err(UiAssetsError::ManifestTooLarge {
+            len: manifest.len(),
+        });
+    }
+    let manifest: Manifest = serde_json::from_slice(manifest).map_err(|e| {
+        // Only the category and position: serde's text can quote the input.
+        UiAssetsError::ManifestInvalid(format!(
+            "{:?} error at line {} column {}",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    })?;
+    if manifest.schema != 1 {
+        return Err(UiAssetsError::UnsupportedSchema(manifest.schema));
+    }
+    if manifest.index != INDEX_NAME {
+        return Err(UiAssetsError::BadIndex);
+    }
+    if manifest.files.len() > MAX_ENTRIES {
+        return Err(UiAssetsError::TooManyFiles {
+            count: manifest.files.len(),
+        });
+    }
+    check_sizes(&manifest.files)?;
+    if !is_digest(&manifest.openapi_sha256) {
+        return Err(UiAssetsError::BadDigest {
+            name: "openapi_sha256".to_owned(),
+        });
+    }
+    let mut seen = HashSet::new();
+    for entry in &manifest.files {
+        check_entry(entry)?;
+        if !seen.insert(entry.name.as_str()) {
+            return Err(UiAssetsError::DuplicateName {
+                name: shown(&entry.name),
+            });
+        }
+    }
+    if !seen.contains(INDEX_NAME) {
+        return Err(UiAssetsError::BadIndex);
+    }
+    Ok(manifest)
 }
 
 /// Per-entry caps first, then the checked sum (ADR 0010 section 4).
