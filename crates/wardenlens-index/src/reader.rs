@@ -12,8 +12,13 @@
 //! SQLite connection (SQLite's unix VFS shares the per-inode lock state between the connections of
 //! a process and closes the descriptors itself), and it compares the path against the descriptor
 //! the `Index` holds ([`wardenlens_fsutil::PrivateFile::verify_path_unchanged`]) so a swapped path
-//! is refused. It shares the `Index`'s descriptor and registry entry (an `Arc`), so the file
-//! stays registered, and the descriptor open, for as long as either handle lives.
+//! is refused. It shares **both** descriptors of the inode that the `Index` keeps, the registry
+//! entry's descriptor and the `flock` descriptor (a dup of it), as one `Arc` (`crate::Shared`),
+//! so no descriptor of the inode closes while any connection lives, whichever handle drops
+//! first: closing any of them would drop every POSIX lock the process holds on the inode,
+//! including the reader's WAL shared lock, and the reader would go stale without an error. The
+//! file also stays registered until the last handle drops, so **while a reader is alive
+//! `Index::open` in this process returns `AlreadyOpenInProcess`.**
 //!
 //! **The key.** [`CsrfKey`] never shows its bytes in `Debug` (SEC-6).
 
@@ -24,9 +29,8 @@ use wardenlens_core::user::UserRecord;
 
 use crate::auth;
 use crate::error::IndexError;
-use crate::registry::Held;
 use crate::sql::{self, Db};
-use crate::{Index, open};
+use crate::{Index, Shared, open};
 
 /// Length of the CSRF key (the `auth_keys` `CHECK`).
 const KEY_LEN: usize = 32;
@@ -70,7 +74,19 @@ fn read_key(db: &Db) -> Result<Option<CsrfKey>, IndexError> {
 fn read_generation(db: &Db) -> Result<u64, IndexError> {
     let n: i64 = sql::query_row(db, sql::AUTH_GENERATION, [], |r| r.get(0))
         .map_err(IndexError::sqlite("read auth generation"))?;
-    Ok(u64::try_from(n).unwrap_or(0))
+    decode_generation(n)
+}
+
+/// A negative generation is a corrupt row, not zero (a reader must not take it for "unchanged").
+pub(crate) fn decode_generation(n: i64) -> Result<u64, IndexError> {
+    u64::try_from(n).map_err(|_| IndexError::CorruptAuthRow {
+        cause: CorruptRow::InvalidField,
+    })
+}
+
+/// The operating system's random bytes, or [`IndexError::RandomUnavailable`].
+pub(crate) fn os_random(bytes: &mut [u8; KEY_LEN]) -> Result<(), IndexError> {
+    getrandom::fill(bytes).map_err(|_| IndexError::RandomUnavailable)
 }
 
 /// A read-only view of the index next to the open [`Index`] (see the module docs). Reads the
@@ -78,7 +94,7 @@ fn read_generation(db: &Db) -> Result<u64, IndexError> {
 pub struct IndexReader {
     // The connection closes first, then our share of the descriptor and the registry entry.
     conn: Db,
-    _held: Arc<Held>,
+    _shared: Arc<Shared>,
 }
 
 impl std::fmt::Debug for IndexReader {
@@ -123,15 +139,20 @@ impl Index {
     /// Opens the read-only handle for the authentication snapshot (ADR 0009 section 7, form B). It
     /// shares this index's descriptor and registry entry, so it works while this `Index` is open
     /// (unlike [`Index::open_read_only`], which the registry refuses then), and it outlives it
-    /// safely.
+    /// safely: the reader keeps both descriptors of the inode, so its WAL lock stays. Note that a
+    /// live reader keeps the registry entry: [`Index::open`] in this process returns
+    /// [`IndexError::AlreadyOpenInProcess`] until every reader is dropped.
     ///
     /// # Errors
     /// [`IndexError::Fs`] when the path no longer names the verified file (swapped, removed or
     /// replaced), [`IndexError::Busy`], [`IndexError::Sqlite`].
     pub fn open_reader(&self) -> Result<IndexReader, IndexError> {
-        let held = Arc::clone(&self.held);
-        let conn = open::open_reader_connection(&self.path, held.file()?)?;
-        Ok(IndexReader { conn, _held: held })
+        let shared = Arc::clone(&self.shared);
+        let conn = open::open_reader_connection(&self.path, shared.held.file()?)?;
+        Ok(IndexReader {
+            conn,
+            _shared: shared,
+        })
     }
 
     /// The generation counter of the authentication tables; as [`IndexReader::auth_generation`].
@@ -150,6 +171,12 @@ impl Index {
         read_key(&self.conn)
     }
 
+    /// Tests only: the raw connection of the main handle, to build a hostile fixture.
+    #[cfg(test)]
+    pub(crate) fn raw_for_test(&self) -> &Db {
+        &self.conn
+    }
+
     /// First start: creates the per-install CSRF key from the operating system's random source
     /// when `auth_keys` has no row, and keeps the existing key otherwise (`INSERT OR IGNORE`: a
     /// second start, a restart and a race all keep the first key). Call it once at start-up
@@ -162,9 +189,7 @@ impl Index {
     /// [`IndexError::RandomUnavailable`] (nothing written), [`IndexError::Busy`],
     /// [`IndexError::Sqlite`].
     pub fn ensure_auth_keys(&mut self) -> Result<(), IndexError> {
-        self.ensure_auth_keys_with(|bytes| {
-            getrandom::fill(bytes).map_err(|_| IndexError::RandomUnavailable)
-        })
+        self.ensure_auth_keys_with(os_random)
     }
 
     /// [`ensure_auth_keys`](Self::ensure_auth_keys) with the random source injected (tests).

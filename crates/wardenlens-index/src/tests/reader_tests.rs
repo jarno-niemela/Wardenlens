@@ -230,3 +230,100 @@ fn a_stored_key_of_the_wrong_length_is_a_corrupt_row_not_a_panic() {
     assert!(matches!(err, IndexError::CorruptAuthRow { .. }), "{err:?}");
     drop(idx);
 }
+
+// --- round 2: descriptors, generation, random, sidecars, symlink ------------------------------
+
+/// The POSIX (fcntl) locks this process holds on inode `ino`, from `/proc/locks`.
+fn posix_locks_on(ino: u64) -> usize {
+    let pid = std::process::id().to_string();
+    let suffix = format!(":{ino}");
+    std::fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .filter(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            f.contains(&"POSIX")
+                && f.contains(&pid.as_str())
+                && f.iter().any(|w| w.ends_with(&suffix))
+        })
+        .count()
+}
+
+#[test]
+fn dropping_the_index_keeps_the_readers_posix_lock_without_any_further_read() {
+    use std::os::unix::fs::MetadataExt;
+    let (f, mut idx) = open_new();
+    add(&mut idx, "alice");
+    let ino = std::fs::metadata(&f.path).unwrap().ino();
+    let reader = idx.open_reader().unwrap();
+    assert_eq!(reader.list_users().unwrap().len(), 1);
+    assert!(
+        posix_locks_on(ino) > 0,
+        "WAL connections hold a shared lock"
+    );
+    drop(idx);
+    // No read in between: a close of the `flock` dup would have dropped the lock already.
+    assert!(posix_locks_on(ino) > 0);
+    drop(reader);
+}
+
+#[test]
+fn a_negative_generation_is_a_corrupt_row_not_zero() {
+    let (_f, idx) = open_new();
+    idx.raw_for_test()
+        .execute_batch("UPDATE auth_generation SET n = -1")
+        .unwrap();
+    let reader = idx.open_reader().unwrap();
+    for r in [reader.auth_generation(), idx.auth_generation()] {
+        assert!(matches!(r, Err(IndexError::CorruptAuthRow { .. })), "{r:?}");
+    }
+    assert!(crate::reader::decode_generation(-1).is_err());
+    assert_eq!(crate::reader::decode_generation(0).unwrap(), 0);
+    assert_eq!(
+        crate::reader::decode_generation(i64::MAX).unwrap(),
+        i64::MAX as u64
+    );
+}
+
+#[test]
+fn the_os_random_source_fills_the_key() {
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    crate::reader::os_random(&mut a).unwrap();
+    crate::reader::os_random(&mut b).unwrap();
+    assert_ne!(a, [0u8; 32]);
+    assert_ne!(a, b);
+}
+
+#[test]
+fn a_symlink_at_the_index_path_is_refused_by_the_reader() {
+    let (f, idx) = open_new();
+    let copy = f.path.with_file_name("copy.db");
+    std::fs::copy(&f.path, &copy).unwrap();
+    std::fs::remove_file(&f.path).unwrap();
+    std::os::unix::fs::symlink(&copy, &f.path).unwrap();
+    assert!(idx.open_reader().is_err());
+}
+
+#[test]
+fn a_hostile_sidecar_after_the_reader_open_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, idx) = open_new();
+    // A stray `-journal` next to a live WAL index.
+    let journal = f.path.with_file_name("index.db-journal");
+    std::fs::write(&journal, b"x").unwrap();
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let r = idx.open_reader();
+    assert!(matches!(r, Err(IndexError::PendingJournal)), "{r:?}");
+    std::fs::remove_file(&journal).unwrap();
+    // A group-readable `-shm`.
+    let shm = f.path.with_file_name("index.db-shm");
+    let mode = std::fs::metadata(&shm).unwrap().permissions().mode();
+    std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(matches!(
+        idx.open_reader(),
+        Err(IndexError::InsecureSidecar { .. })
+    ));
+    std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(mode & 0o777)).unwrap();
+    assert!(idx.open_reader().is_ok());
+}

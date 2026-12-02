@@ -508,6 +508,12 @@ pub(crate) fn open_reader_connection(path: &Path, file: &PrivateFile) -> Result<
     )
     .map_err(IndexError::sqlite("db config"))?;
     file.verify_path_unchanged(path)?;
+    // The sidecars SQLite just attached to must still be ours: regular, owned, private, not
+    // hard-linked (the same lstat checks as the open), and no `-journal`.
+    let sc = Sidecars::read(path)?;
+    if sc.journal.is_some() {
+        return Err(IndexError::PendingJournal);
+    }
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(IndexError::sqlite("busy timeout"))?;
     Ok(Db::new(conn))

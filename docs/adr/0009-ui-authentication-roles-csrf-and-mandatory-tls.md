@@ -1018,7 +1018,7 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
 1. **The Rust Argon2id crate was not measured** (M1 is OpenSSL's C code). #292 measures it; outside 100 to 600 ms is reported to
    this ADR.
 2. **Index reader.** The cache's reader needs a second read-only handle that ADR 0005's same-process registry currently refuses
-   (`AlreadyOpenInProcess`); #291 amends ADR 0005 or the fallback of section 7 ships, which still fixes the request path. **Resolved by #434:** `Index::open_reader` (a distinct read-only `IndexReader` sharing the `Index`'s descriptor and registry entry; ADR 0005 section 5 carries the back-reference) and `Index::ensure_auth_keys`; the wiring is #447.
+   (`AlreadyOpenInProcess`); #291 amends ADR 0005 or the fallback of section 7 ships, which still fixes the request path. **Resolved by #434:** `Index::open_reader` (a distinct read-only `IndexReader` sharing both of the `Index`'s descriptors, the registry entry's and the `flock` dup, so none closes under a live connection; ADR 0005 section 5 carries the back-reference). **A live reader keeps the registry entry, so `Index::open` in the same process returns `AlreadyOpenInProcess` until every reader is dropped** (#293 and #447 hold the reader for the life of the process and open the `Index` first) and `Index::ensure_auth_keys`; the wiring is #447.
 3. **Certificate expiry is not parsed** (no X.509 parser in the tree). A follow-up may add a parser or `rcgen`-side check and a
    warning at 21 days; until then expiry is the operator's calendar.
 4. **The health probe does not verify the chain** over loopback. Acceptable because it sends nothing secret; revisited if the
