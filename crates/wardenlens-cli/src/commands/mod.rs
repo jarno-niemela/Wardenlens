@@ -13,6 +13,7 @@ pub(crate) mod import;
 pub(crate) mod secrets;
 pub(crate) mod serve;
 pub(crate) mod token;
+pub(crate) mod user;
 
 use std::error::Error;
 use std::io::{self, Write};

@@ -71,6 +71,10 @@ fn main() -> ExitCode {
             logging::init(format, &env);
             commands::token::execute(&cmd, &ctx)
         }
+        Some(Command::User(cmd)) => {
+            logging::init(format, &env);
+            commands::user::execute(&cmd, &ctx)
+        }
         Some(Command::Serve) => {
             logging::init(format, &env);
             commands::serve::execute(&ctx)

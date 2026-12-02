@@ -197,6 +197,61 @@ impl fmt::Display for UserId {
     }
 }
 
+/// The fewest bytes of a new password (ADR 0009 section 2.3).
+pub const MIN_PASSWORD_LEN: usize = 12;
+
+/// The most bytes of a new password (ADR 0009 section 2.3); the login route checks no more.
+pub const MAX_PASSWORD_LEN: usize = 256;
+
+/// A new password was refused. Each variant names the rule; none carries the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidPassword {
+    /// Fewer than [`MIN_PASSWORD_LEN`] bytes.
+    TooShort,
+    /// More than [`MAX_PASSWORD_LEN`] bytes.
+    TooLong,
+    /// Holds a NUL byte.
+    ContainsNul,
+    /// Equal to the username.
+    EqualsUsername,
+}
+
+impl fmt::Display for InvalidPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooShort => write!(f, "password is shorter than {MIN_PASSWORD_LEN} bytes"),
+            Self::TooLong => write!(f, "password is longer than {MAX_PASSWORD_LEN} bytes"),
+            Self::ContainsNul => f.write_str("password contains a NUL byte"),
+            Self::EqualsUsername => f.write_str("password is the same as the username"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidPassword {}
+
+/// The rules for a new password (ADR 0009 section 2.3): 12 to 256 bytes of UTF-8, no NUL, not
+/// equal to the username. There are no composition rules. Checked when a password is set, never
+/// at login.
+///
+/// # Errors
+/// [`InvalidPassword`] naming the first rule that failed; the length is checked first, so a
+/// huge input costs one comparison.
+pub fn check_password(name: &Username, password: &str) -> Result<(), InvalidPassword> {
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(InvalidPassword::TooLong);
+    }
+    if password.len() < MIN_PASSWORD_LEN {
+        return Err(InvalidPassword::TooShort);
+    }
+    if password.contains('\0') {
+        return Err(InvalidPassword::ContainsNul);
+    }
+    if password == name.as_str() {
+        return Err(InvalidPassword::EqualsUsername);
+    }
+    Ok(())
+}
+
 /// A stored PHC string was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidPasswordHash {

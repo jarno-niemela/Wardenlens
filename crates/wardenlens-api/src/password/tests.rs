@@ -344,3 +344,41 @@ fn unverifiable_stored_hashes_cost_one_verification_through_verify() {
         assert_eq!(c.verifications(), before + 1, "{stored}");
     }
 }
+
+/// #294: `user add` and `user passwd` hash with [`hash_new_password`]; a login with the production
+/// codec must accept the result as current (no rehash), so a CLI-made user can log in.
+#[test]
+fn a_cli_hash_verifies_with_the_production_codec_as_current_cost() {
+    let pw = secret("a CLI-made password");
+    let hash = hash_new_password(&pw).unwrap();
+    assert!(
+        hash.expose().starts_with("$argon2id$v=19$m=65536,t=3,p=1$"),
+        "the ADR parameters"
+    );
+    let codec = PasswordCodec::new().unwrap();
+    match codec.verify(Some(&hash), &pw) {
+        Verdict::Match { rehash: None } => {}
+        other => panic!("expected a match at the current cost, got {other:?}"),
+    }
+    assert!(matches!(
+        codec.verify(Some(&hash), &secret("another password!")),
+        Verdict::NoMatch
+    ));
+    // A fresh salt each time.
+    assert_ne!(
+        hash.expose(),
+        hash_new_password(&pw).unwrap().expose(),
+        "salts differ"
+    );
+}
+
+#[test]
+fn verify_stored_is_the_production_verdict() {
+    let pw = secret("a CLI-made password");
+    let hash = hash_new_password(&pw).unwrap();
+    assert!(verify_stored(&hash, &pw));
+    assert!(!verify_stored(&hash, &secret("a CLI-made passwore")));
+    assert!(!verify_stored(&hash, &secret("")));
+    let junk = PasswordHash::new("$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA").unwrap();
+    assert!(!verify_stored(&junk, &pw));
+}
