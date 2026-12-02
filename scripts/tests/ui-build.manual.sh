@@ -61,6 +61,12 @@ dist_sum() { find target/ui/dist -type f -print0 2>/dev/null | sort -z | xargs -
 
 dist_unchanged() { if [[ $(dist_sum) == "$good" ]]; then echo "ok   $1"; else echo "FAIL dist changed: $1"; fail=1; fi; }
 
+# markers <dir>: the three files scripts/ui-build requires under its root (#289); the sandboxes below hold no git.
+markers() {
+  mkdir -p "$1/crates/wardenlens-ui" "$1/docs" || die "mkdir markers in $1"
+  : >"$1/Cargo.toml"; : >"$1/crates/wardenlens-ui/Cargo.toml"; : >"$1/docs/openapi.json"
+}
+
 want_ver=$(awk '/^\[\[package\]\]/ {f=0} /^name = "wasm-bindgen"$/ {f=1; next} f && /^version = / {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
 
 # A good build first: it warms the cache for the cases below and gives the reference dist.
@@ -103,7 +109,7 @@ for what in target target/ui target/ui-wasm target/ui/.lock; do
   r=$tmp/sym/$(tr / _ <<<"$what")
   rm -rf -- "$r"; mkdir -p "$r/scripts" "$r/dest" || exit 1
   cp scripts/ui-build "$r/scripts/ui-build"; cp rust-toolchain.toml "$r/"
-  git -C "$r" init -q || die "git init in $r"
+  markers "$r"
   case $what in
     target) ln -s "$r/dest" "$r/target" ;;
     target/ui) mkdir "$r/target" && ln -s "$r/dest" "$r/target/ui" ;;
@@ -122,12 +128,73 @@ done
 r=$tmp/sym/fifo
 rm -rf -- "$r"; mkdir -p "$r/scripts" "$r/target/ui" || exit 1
 cp scripts/ui-build "$r/scripts/ui-build"; cp rust-toolchain.toml "$r/"
-git -C "$r" init -q || die "git init in $r"
+markers "$r"
 mkfifo "$r/target/ui/.lock" || die "mkfifo"
 rc=0
 out=$(cd "$r" && timeout 20 env HOME="$sandbox/home" CARGO_HOME="$sandbox/cargo" RUSTUP_HOME="$sandbox/rustup" "PATH=$PATH" bash scripts/ui-build 2>&1) || rc=$?
 if [[ $rc -eq 1 && $out == *"not a regular file"* ]]; then echo "ok   a FIFO lock is refused without blocking"
 else echo "FAIL a FIFO lock (exit $rc; 124 means it blocked): $(tail -n 2 <<<"$out")"; fail=1; fi
+
+# Step 0 (#289): the root comes from the script's own location, not from git. A sandbox with NO .git, NO git on PATH and
+# only fake tools builds, and writes target/ui/dist inside the sandbox and nowhere else. Every fake is a new regular
+# file; HOME, CARGO_HOME and RUSTUP_HOME are throwaway directories.
+real_dist_before=$(dist_sum)
+rustup_bin=$(command -v rustup || true)
+rustup_before=$([[ -n $rustup_bin ]] && sha256sum "$(readlink -f "$rustup_bin")")
+ng=$tmp/nogit
+rm -rf -- "$ng"; mkdir -p "$ng/tree/scripts" "$ng/tree/crates/wardenlens-ui/style" "$ng/tree/docs" "$ng/tree/libdir" "$ng/bin" "$ng/home" "$ng/cargo" "$ng/rustup" || die "mkdir $ng"
+t=$ng/tree
+cp scripts/ui-build "$t/scripts/ui-build"; cp rust-toolchain.toml "$t/"
+cp crates/wardenlens-ui/index.template.html "$t/crates/wardenlens-ui/"; cp crates/wardenlens-ui/style/app.css "$t/crates/wardenlens-ui/style/"
+cp crates/wardenlens-ui/Cargo.toml "$t/crates/wardenlens-ui/"; cp docs/openapi.json "$t/docs/"; cp Cargo.toml "$t/"
+printf '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.130"\n' >"$t/Cargo.lock"
+: >"$t/libdir/libstd-0.rlib"
+# The PATH holds wrapper files for the plain tools the script uses (never git, never a link) and the fakes.
+for tool in awk cmp cp dirname find flock grep gunzip gzip mkdir mv rm sha256sum sort stat tr cat head ls; do
+  src=$(command -v "$tool") || die "no $tool on this host"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$src" >"$ng/bin/$tool"; chmod +x "$ng/bin/$tool"
+done
+printf '#!/bin/sh\necho "%s"\n' "$t/libdir" >"$ng/bin/rustc"
+cat >"$ng/bin/cargo" <<'EOS'
+#!/bin/sh
+[ "$1" = metadata ] && exit 0
+mkdir -p target/ui-wasm/wasm32-unknown-unknown/release
+printf 'wasm-bytes end' >target/ui-wasm/wasm32-unknown-unknown/release/wardenlens-ui.wasm
+EOS
+cat >"$ng/bin/wasm-bindgen" <<'EOS'
+#!/bin/sh
+if [ "$1" = --version ]; then echo "wasm-bindgen 0.2.130"; exit 0; fi
+out=$5
+for a; do last=$a; done
+cp "$last" "$out/wardenlens_ui_bg.wasm"
+echo 'export default function init() {}' >"$out/wardenlens_ui.js"
+EOS
+chmod +x "$ng/bin/rustc" "$ng/bin/cargo" "$ng/bin/wasm-bindgen"
+[[ ! -e $t/.git ]] || die "the no-git sandbox has a .git"
+if env "PATH=$ng/bin" sh -c 'command -v git' >/dev/null 2>&1; then die "git is on the no-git PATH"; fi
+outside_before=$(find "$ng" ! -path "$t" ! -path "$t/*" -print0 | sort -z | xargs -0 sha256sum -- 2>/dev/null | sha256sum)
+rc=0
+out=$(cd "$t" && env -i "PATH=$ng/bin" HOME="$ng/home" CARGO_HOME="$ng/cargo" RUSTUP_HOME="$ng/rustup" GIT_DIR=/nonexistent-289 \
+  "$(command -v bash)" scripts/ui-build 2>&1) || rc=$?
+if [[ $rc -eq 0 && $out == *"ui-build: ok"* && -f $t/target/ui/dist/manifest.json && -f $t/target/ui/dist/index.html ]]; then
+  echo "ok   a tree with no .git and no git on PATH builds (GIT_DIR ignored)"
+else echo "FAIL no-git build (exit $rc): $(tail -n 3 <<<"$out")"; fail=1; fi
+if [[ $(dist_sum) == "$real_dist_before" ]]; then echo "ok   the no-git build wrote nothing into the real target/ui/dist"
+else echo "FAIL the no-git build changed the real dist"; fail=1; fi
+outside_after=$(find "$ng" ! -path "$t" ! -path "$t/*" -print0 | sort -z | xargs -0 sha256sum -- 2>/dev/null | sha256sum)
+if [[ $outside_before == "$outside_after" ]]; then echo "ok   the no-git build wrote only inside the sandbox tree"
+else echo "FAIL the no-git build wrote outside its tree"; fail=1; fi
+# Missing markers: each one alone is refused with exit 1 and a clear message, before anything is written.
+for m in Cargo.toml crates/wardenlens-ui/Cargo.toml docs/openapi.json; do
+  r=$ng/missing; rm -rf -- "$r"; mkdir -p "$r/scripts" || die "mkdir $r"
+  cp scripts/ui-build "$r/scripts/ui-build"; cp rust-toolchain.toml "$r/"; markers "$r"; rm -f "$r/$m"
+  rc=0
+  out=$(cd "$r" && env -i "PATH=$ng/bin" HOME="$ng/home" CARGO_HOME="$ng/cargo" "$(command -v bash)" scripts/ui-build 2>&1) || rc=$?
+  if [[ $rc -eq 1 && $out == *"not a Wardenlens source tree: $m is missing"* && ! -e $r/target ]]; then echo "ok   missing marker $m is refused"
+  else echo "FAIL missing marker $m (exit $rc): $(tail -n 2 <<<"$out")"; fail=1; fi
+done
+rustup_after=$([[ -n $rustup_bin ]] && sha256sum "$(readlink -f "$rustup_bin")")
+if [[ $rustup_before == "$rustup_after" ]]; then echo "ok   rustup is unchanged by the no-git cases"; else echo "FAIL rustup changed"; fail=1; fi
 
 # Step 1: a missing target (the libdir does not exist)
 bin "$tmp/b1"

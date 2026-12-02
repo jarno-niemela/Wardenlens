@@ -40,6 +40,7 @@ mod live;
 mod lock;
 mod status;
 mod storage_task;
+mod ui;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -109,6 +110,9 @@ pub(crate) struct Tuning {
     /// Two directories of one filesystem as hot and archive (storage's test switch).
     #[cfg(test)]
     pub(crate) allow_same_filesystem: bool,
+    /// Test hook: the UI bundle load never finishes (an injected stall, not a real mount).
+    #[cfg(test)]
+    pub(crate) stall_ui_load: bool,
 }
 
 /// The test hooks of [`Tuning`], as the camera set-up reads them.
@@ -144,6 +148,8 @@ impl Default for Tuning {
             live_probe: None,
             #[cfg(test)]
             allow_same_filesystem: false,
+            #[cfg(test)]
+            stall_ui_load: false,
         }
     }
 }
@@ -397,12 +403,14 @@ where
     .await;
     tracing::info!(cameras = %running.len(), "recording started");
 
-    let router = wardenlens_api::router(
-        Arc::new(index.clone()),
+    // After the recorders started: a slow or broken bundle never delays or stops recording.
+    let ui = ui::load_unless_stopped(&stop, ui_bundle(config.assets_dir(), &tuning)).await;
+    let router = build_router(
+        ui,
+        &index,
         Directory::new(directory),
         links,
         Snapshots::new(snapshots_rx),
-        index.clone(),
         files,
     );
     let stop_http = CancelToken::new();
@@ -424,6 +432,37 @@ where
         cancel,
     };
     shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
+}
+
+/// The bundle load, or a load that never finishes when the test hook says so.
+async fn ui_bundle(
+    dir: Option<&std::path::Path>,
+    tuning: &Tuning,
+) -> Option<wardenlens_api::UiAssets> {
+    #[cfg(test)]
+    if tuning.stall_ui_load {
+        std::future::pending::<()>().await;
+    }
+    let _ = tuning;
+    ui::load_for_serve(dir).await
+}
+
+/// The API router, with the UI when a bundle was loaded.
+fn build_router(
+    ui: Option<wardenlens_api::UiAssets>,
+    index: &SharedIndex,
+    directory: Directory,
+    links: Links,
+    snapshots: Snapshots,
+    files: RequestFiles,
+) -> axum::Router {
+    let (store, recordings) = (Arc::new(index.clone()), index.clone());
+    match ui {
+        Some(ui) => wardenlens_api::router_with_ui(
+            store, directory, links, snapshots, recordings, files, ui,
+        ),
+        None => wardenlens_api::router(store, directory, links, snapshots, recordings, files),
+    }
 }
 
 /// The running parts that [`shut_down`] stops.

@@ -5,7 +5,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::assets::{
     MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
-    UiFile,
+    UiFile, UiFileSpec,
 };
 use super::routing::{CLIENT_ROOTS_FILE, Route, route};
 use super::serve::accepts_gzip;
@@ -661,4 +661,41 @@ fn gzip_is_only_allowed_for_compressible_types() {
             );
         }
     }
+}
+
+#[test]
+fn plan_lists_names_and_claimed_sizes_and_refuses_what_new_refuses() {
+    let js = b"console.log(1)";
+    let name = hashed_name("app", "js", js);
+    let m = manifest(&[index_entry(), entry(&name, js)]);
+    assert_eq!(
+        UiAssets::plan(&m).unwrap(),
+        vec![
+            UiFileSpec {
+                name: "index.html".to_owned(),
+                size: 5,
+                gzip_size: None
+            },
+            UiFileSpec {
+                name,
+                size: u64::try_from(js.len()).unwrap(),
+                gzip_size: None
+            },
+        ]
+    );
+    // The same refusals as `new`, from the manifest alone and before any file exists.
+    assert!(matches!(
+        UiAssets::plan(&claimed(2, MAX_FILE_BYTES + 1)).unwrap_err(),
+        UiAssetsError::FileTooLarge { .. }
+    ));
+    assert!(matches!(
+        UiAssets::plan(&claimed(MAX_ENTRIES + 1, 1)).unwrap_err(),
+        UiAssetsError::TooManyFiles { .. }
+    ));
+    let dotdot = manifest(&[index_entry(), entry("../x-0123456789abcdef.js", js)]);
+    assert!(matches!(
+        UiAssets::plan(&dotdot).unwrap_err(),
+        UiAssetsError::BadName { .. }
+    ));
+    assert!(UiAssets::plan(&vec![b' '; MAX_MANIFEST_BYTES + 1]).is_err());
 }

@@ -21,6 +21,10 @@ contains() { grep -qE -- "$2" "$1"; }
 ncontains() { grep -vE '^[[:space:]]*#' "$1" | grep -qE -- "$2"; }
 
 check_dockerignore() { # FILE -> prints one message per problem
+  # Exactly two negations (#289): the files the UI build stage needs from the otherwise excluded docs/ and scripts/.
+  local neg
+  neg=$(grep -E '^!' "$1" | sort | tr '\n' ' ')
+  [[ $neg == '!docs/openapi.json !scripts/ui-build ' ]] || echo "dockerignore exceptions are not exactly !docs/openapi.json and !scripts/ui-build: $neg"
   local f=$1 e
   for e in 'target/' 'spikes/' '.git' '*.secret*' '*.local.*' '/secrets/' '*.key' '.env'; do
     has "$f" "$e" || echo "dockerignore lacks $e"
@@ -66,6 +70,17 @@ check_dockerfile() {
   last_user=$(grep -E '^USER ' "$f" | tail -n1)
   [[ $last_user =~ ^USER\ [1-9][0-9]*(:[1-9][0-9]*)?$ ]] || echo "the runtime user is not a fixed non-root uid: ${last_user:-none}"
   ncontains "$f" 'curl|wget' && echo "the image must stay curl-free"
+  # The UI stage (#289) uses the same pinned Rust image as the builder, and the runtime takes only the built bundle from it.
+  local bd ud
+  bd=$(sed -nE 's/^FROM rust:[^ ]+@(sha256:[0-9a-f]{64}) AS builder$/\1/p' "$f")
+  ud=$(sed -nE 's/^FROM rust:[^ ]+@(sha256:[0-9a-f]{64}) AS ui-build$/\1/p' "$f")
+  [[ -n $bd && $bd == "$ud" ]] || echo "the ui-build FROM digest is not the builder's"
+  local from_ui
+  from_ui=$(grep -E -- '--from=ui-build' "$f")
+  [[ $from_ui == 'COPY --from=ui-build /wardenlens-ui-build/target/ui/dist/ /usr/local/share/wardenlens/ui/' ]] \
+    || echo "the image must take only --from=ui-build target/ui/dist/ at /usr/local/share/wardenlens/ui/: ${from_ui:-none}"
+  awk '/^FROM /{r = ($0 ~ / AS runtime$/)} r && /--from=ui-build/{f=1} END{exit !f}' "$f" \
+    || echo "the --from=ui-build copy is not in the runtime stage"
   contains "$f" '^ENTRYPOINT ' || echo "no ENTRYPOINT"
   grep -qiE 'password|secret_key|(^|[^a-z])token=' "$f" && echo "a secret-looking word in the Dockerfile"
   return 0
@@ -113,6 +128,19 @@ for e in 'target/' 'spikes/' '.git' '*.secret*' '*.local.*' '/secrets/' '*.key' 
   grep -vxF -- "$e" "$di" >"$tmp/di"
   expect_flagged "dockerignore without $e is flagged" "lacks" check_dockerignore "$tmp/di"
 done
+# UI stage mutants (#289).
+awk '/ AS ui-build$/ {sub(/@sha256:[0-9a-f]+/, "@sha256:" sprintf("%064d", 1))} {print}' "$df" >"$tmp/df"
+expect_flagged "a ui-build digest that differs from the builder's is flagged" "ui-build FROM digest" check_dockerfile "$tmp/df"
+sed -E 's#^(COPY --from=ui-build )/wardenlens-ui-build/target/ui/dist/ #\1/wardenlens-ui-build/target/ #' "$df" >"$tmp/df"
+expect_flagged "copying more than dist from the ui stage is flagged" "only --from=ui-build" check_dockerfile "$tmp/df"
+{ cat "$df"; echo 'COPY --from=ui-build /wardenlens-ui-build/Cargo.toml /x'; } >"$tmp/df"
+expect_flagged "a second copy from the ui stage is flagged" "only --from=ui-build" check_dockerfile "$tmp/df"
+grep -v -- '--from=ui-build' "$df" >"$tmp/df"
+expect_flagged "a runtime without the bundle is flagged" "only --from=ui-build" check_dockerfile "$tmp/df"
+grep -vxF -- '!scripts/ui-build' "$di" >"$tmp/di"
+expect_flagged "dockerignore without !scripts/ui-build is flagged" "exceptions" check_dockerignore "$tmp/di"
+{ cat "$di"; echo '!docs/'; } >"$tmp/di"
+expect_flagged "a further dockerignore exception is flagged" "exceptions" check_dockerignore "$tmp/di"
 grep -vxF -- '*.key' "$gi" >"$tmp/gi"
 expect_flagged "gitignore without *.key is flagged" "lacks" check_gitignore "$tmp/gi"
 sed -E 's/@sha256:[0-9a-f]{64}//' "$df" >"$tmp/df"

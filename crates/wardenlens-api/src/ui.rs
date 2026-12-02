@@ -11,7 +11,7 @@ mod serve;
 
 pub use assets::{
     MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
-    UiFile,
+    UiFile, UiFileSpec,
 };
 pub(crate) use routing::{Route, route};
 pub(crate) use serve::serve;
