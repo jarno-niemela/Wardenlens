@@ -45,7 +45,8 @@ const UNIT_KIB: u32 = 65_536;
 /// Why a hash could not be made or a stored string is not usable. Each names the cause that was
 /// observed (ERR-6); none carries a password or a hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PasswordError {
+#[non_exhaustive]
+pub enum PasswordError {
     /// The OS random source failed.
     Random,
     /// The Argon2 parameters were refused.
@@ -60,10 +61,10 @@ pub(crate) enum PasswordError {
     WrongVersion,
     /// The stored memory, passes or lanes are above the bounds of ADR 0009 section 2.4.
     OutOfBounds,
-    /// The stored salt is missing or shorter than [`MIN_SALT_BYTES`]: Argon2 would refuse it
+    /// The stored salt is missing or shorter than 8 bytes: Argon2 would refuse it
     /// before doing any work.
     BadSalt,
-    /// The stored hash part is missing or not [`OUTPUT_LEN`] bytes.
+    /// The stored hash part is missing or not 32 bytes.
     BadHashLength,
 }
 
@@ -349,8 +350,7 @@ impl PasswordCodec {
     /// [`PasswordError`] when the random source or hashing fails, or the result is not a valid
     /// stored hash.
     pub(crate) fn hash(&self, password: &SecretString) -> Result<PasswordHash, PasswordError> {
-        let text = hash_at(self.current, password.expose_secret().as_bytes())?;
-        PasswordHash::new(&text).map_err(|_| PasswordError::Hash)
+        hash_with(self.current, password)
     }
 
     /// Units a verification of `stored` will take (1 for the dummy path), and whether the stored
@@ -401,6 +401,34 @@ impl PasswordCodec {
         };
         Verdict::Match { rehash }
     }
+}
+
+fn hash_with(cost: Cost, password: &SecretString) -> Result<PasswordHash, PasswordError> {
+    let text = hash_at(cost, password.expose_secret().as_bytes())?;
+    PasswordHash::new(&text).map_err(|_| PasswordError::Hash)
+}
+
+/// Hashes a new password at the current cost of ADR 0009 section 2.4, the cost a login verifies at, with a fresh random
+/// salt (`wardenlens user add` and `user passwd`, #294). Does not build a codec, so it does not
+/// make a dummy hash.
+///
+/// # Errors
+/// [`PasswordError`] when the random source or hashing fails.
+pub fn hash_new_password(password: &SecretString) -> Result<PasswordHash, PasswordError> {
+    hash_with(Cost::CURRENT, password)
+}
+
+/// True if `password` is the password `stored` was made from, decided by the production codec
+/// (`PasswordCodec::verify`, the path a login takes), so a hash made by [`hash_new_password`] can
+/// be checked against what the operator typed. Any other outcome is `false`: a wrong password,
+/// an unusable stored hash, or a codec that could not be built.
+///
+/// Blocking and costly (a dummy hash and one verification, about 0.4 s): for tools and tests, not
+/// for a request path.
+#[must_use]
+pub fn verify_stored(stored: &PasswordHash, password: &SecretString) -> bool {
+    PasswordCodec::new()
+        .is_ok_and(|codec| matches!(codec.verify(Some(stored), password), Verdict::Match { .. }))
 }
 
 fn argon(cost: Cost) -> Result<Argon2<'static>, PasswordError> {

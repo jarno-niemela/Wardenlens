@@ -136,12 +136,12 @@ fn run(
 ) -> Result<(), TokenError> {
     // Arguments are checked before any file is opened, so a bad one creates nothing.
     let parsed = match cmd {
-        TokenCommand::Create { name } => {
+        TokenCommand::Create { name, role } => {
             let name = TokenName::new(name).map_err(TokenError::Name)?;
             // Before anything is generated or stored: a token that cannot be delivered is
             // never made.
             stdout_is_writable()?;
-            Parsed::Create(name)
+            Parsed::Create(name, Role::from(*role))
         }
         TokenCommand::List => Parsed::List,
         TokenCommand::Revoke { id } => {
@@ -151,7 +151,7 @@ fn run(
     let config = load(&resolve_path(ctx.config_flag, ctx.env)?)?;
     let mut index = Index::open(config.database_path()).map_err(TokenError::Index)?;
     match parsed {
-        Parsed::Create(name) => create(&mut index, &name, Token::generate, out, err),
+        Parsed::Create(name, role) => create(&mut index, &name, role, Token::generate, out, err),
         Parsed::List => {
             let tokens = index.list_tokens().map_err(TokenError::Index)?;
             print_table(&tokens, out).map_err(TokenError::Output)
@@ -161,7 +161,7 @@ fn run(
 }
 
 enum Parsed {
-    Create(TokenName),
+    Create(TokenName, Role),
     List,
     Revoke(TokenId),
 }
@@ -208,6 +208,7 @@ fn now() -> Result<UnixMs, TokenError> {
 fn store_new_token(
     index: &mut Index,
     name: &TokenName,
+    role: Role,
     created_at: UnixMs,
     mut generate: impl FnMut() -> Result<Token, RandomUnavailable>,
 ) -> Result<Token, TokenError> {
@@ -218,8 +219,7 @@ fn store_new_token(
             digest: token.secret().digest(),
             name: name.clone(),
             created_at,
-            // `token create --role` is #294; until then a new token is a viewer.
-            role: Role::Viewer,
+            role,
         };
         match index.insert_token(&record) {
             Ok(()) => return Ok(token),
@@ -235,18 +235,19 @@ fn store_new_token(
 fn create(
     index: &mut Index,
     name: &TokenName,
+    role: Role,
     generate: impl FnMut() -> Result<Token, RandomUnavailable>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<(), TokenError> {
-    let token = store_new_token(index, name, now()?, generate)?;
+    let token = store_new_token(index, name, role, now()?, generate)?;
     deliver(&token, out, |id| revoke_undelivered(index, *id))?;
     // The token has been delivered (written and flushed). From here nothing may fail the
     // command: a script that saw a failure exit would discard a token that is valid. The hint
     // is best-effort; the id is public and the secret is not repeated.
     let _ = writeln!(
         err,
-        "created token {} (\"{}\"); this is the only time it is shown",
+        "created {role} token {} (\"{}\"); this is the only time it is shown",
         token.id(),
         name.as_str()
     );
@@ -299,17 +300,18 @@ fn revoke(index: &mut Index, id: TokenId, err: &mut impl Write) -> Result<(), To
 }
 
 fn print_table(tokens: &[TokenSummary], out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "id\tname\tcreated\tlast used\trevoked")?;
+    writeln!(out, "id\tname\tcreated\tlast used\trevoked\trole")?;
     for t in tokens {
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             t.id,
             t.name.as_str(),
             t.created_at.to_utc_text(),
             t.last_used_at
                 .map_or_else(|| "never".to_owned(), UnixMs::to_utc_text),
-            if t.revoked { "yes" } else { "no" }
+            if t.revoked { "yes" } else { "no" },
+            t.role
         )?;
     }
     out.flush()
@@ -356,7 +358,14 @@ mod tests {
     #[test]
     fn a_new_token_is_stored_as_a_digest_and_verifies() {
         let (_d, mut index) = open();
-        let made = store_new_token(&mut index, &name("grafana"), at(T0), Token::generate).unwrap();
+        let made = store_new_token(
+            &mut index,
+            &name("grafana"),
+            Role::Viewer,
+            at(T0),
+            Token::generate,
+        )
+        .unwrap();
         let record = index.find_token(made.id()).unwrap();
         assert!(made.verify(record.as_ref()));
         // The stored digest is the digest of the secret, not the secret.
@@ -371,11 +380,11 @@ mod tests {
     fn a_collision_regenerates_and_never_reuses_a_revoked_id() {
         let (_d, mut index) = open();
         // An active token and a revoked one hold the ids the generator offers first.
-        store_new_token(&mut index, &name("a"), at(T0), || {
+        store_new_token(&mut index, &name("a"), Role::Viewer, at(T0), || {
             Ok(token("aaaaaaaa", 'B'))
         })
         .unwrap();
-        store_new_token(&mut index, &name("b"), at(T0), || {
+        store_new_token(&mut index, &name("b"), Role::Viewer, at(T0), || {
             Ok(token("bbbbbbbb", 'C'))
         })
         .unwrap();
@@ -388,7 +397,7 @@ mod tests {
             token("cccccccc", 'F'),
         ]
         .into_iter();
-        let made = store_new_token(&mut index, &name("c"), at(T0), || {
+        let made = store_new_token(&mut index, &name("c"), Role::Viewer, at(T0), || {
             Ok(offered.next().unwrap())
         })
         .unwrap();
@@ -415,12 +424,12 @@ mod tests {
     #[test]
     fn collisions_stop_after_the_bound_with_a_typed_error_and_store_nothing_new() {
         let (_d, mut index) = open();
-        store_new_token(&mut index, &name("a"), at(T0), || {
+        store_new_token(&mut index, &name("a"), Role::Viewer, at(T0), || {
             Ok(token("aaaaaaaa", 'B'))
         })
         .unwrap();
         let mut calls = 0_u32;
-        let err = store_new_token(&mut index, &name("x"), at(T0), || {
+        let err = store_new_token(&mut index, &name("x"), Role::Viewer, at(T0), || {
             calls += 1;
             Ok(token("aaaaaaaa", 'J'))
         })
@@ -437,12 +446,12 @@ mod tests {
     #[test]
     fn one_collision_below_the_bound_still_succeeds() {
         let (_d, mut index) = open();
-        store_new_token(&mut index, &name("a"), at(T0), || {
+        store_new_token(&mut index, &name("a"), Role::Viewer, at(T0), || {
             Ok(token("aaaaaaaa", 'B'))
         })
         .unwrap();
         let mut calls = 0_u32;
-        let made = store_new_token(&mut index, &name("x"), at(T0), || {
+        let made = store_new_token(&mut index, &name("x"), Role::Viewer, at(T0), || {
             calls += 1;
             Ok(if calls < MAX_ATTEMPTS {
                 token("aaaaaaaa", 'J')
@@ -457,8 +466,10 @@ mod tests {
     #[test]
     fn an_unavailable_random_source_is_a_typed_error() {
         let (_d, mut index) = open();
-        let err =
-            store_new_token(&mut index, &name("x"), at(T0), || Err(RandomUnavailable)).unwrap_err();
+        let err = store_new_token(&mut index, &name("x"), Role::Viewer, at(T0), || {
+            Err(RandomUnavailable)
+        })
+        .unwrap_err();
         assert!(matches!(err, TokenError::Random(_)));
         assert_eq!(err.exit_code(), 2);
         assert_eq!(index.list_tokens().unwrap(), vec![]);
@@ -471,7 +482,15 @@ mod tests {
     fn check_create(generate: impl FnMut() -> Result<Token, RandomUnavailable>) {
         let (_d, mut index) = open();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        create(&mut index, &name("ci"), generate, &mut out, &mut err).unwrap();
+        create(
+            &mut index,
+            &name("ci"),
+            Role::Viewer,
+            generate,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
         let printed = String::from_utf8(out).unwrap();
         assert!(printed.ends_with('\n') && printed.matches('\n').count() == 1);
         let shown = printed.trim_end();
@@ -522,6 +541,7 @@ mod tests {
         let err = create(
             &mut index,
             &name("ci"),
+            Role::Viewer,
             Token::generate,
             &mut Broken,
             &mut Vec::new(),
@@ -552,6 +572,7 @@ mod tests {
         let err = create(
             &mut index,
             &name("ci"),
+            Role::Viewer,
             Token::generate,
             &mut FlushFails(Vec::new()),
             &mut Vec::new(),
@@ -564,7 +585,14 @@ mod tests {
     #[test]
     fn revoking_an_undelivered_token_maps_every_outcome() {
         let (_d, mut index) = open();
-        let made = store_new_token(&mut index, &name("a"), at(T0), Token::generate).unwrap();
+        let made = store_new_token(
+            &mut index,
+            &name("a"),
+            Role::Viewer,
+            at(T0),
+            Token::generate,
+        )
+        .unwrap();
         assert!(revoke_undelivered(&mut index, *made.id()).is_ok());
         assert!(
             revoke_undelivered(&mut index, *made.id()).is_ok(),
@@ -649,6 +677,7 @@ mod tests {
         create(
             &mut index,
             &name("ci"),
+            Role::Viewer,
             Token::generate,
             &mut out,
             &mut Broken,
@@ -666,7 +695,14 @@ mod tests {
     #[test]
     fn revoke_distinguishes_revoked_already_revoked_and_unknown() {
         let (_d, mut index) = open();
-        let made = store_new_token(&mut index, &name("a"), at(T0), Token::generate).unwrap();
+        let made = store_new_token(
+            &mut index,
+            &name("a"),
+            Role::Viewer,
+            at(T0),
+            Token::generate,
+        )
+        .unwrap();
         let mut err = Vec::new();
         revoke(&mut index, *made.id(), &mut err).unwrap();
         assert!(String::from_utf8(err).unwrap().starts_with("revoked token"));
@@ -683,24 +719,40 @@ mod tests {
     #[test]
     fn the_table_shows_id_name_times_and_flag_and_never_the_secret_or_digest() {
         let (_d, mut index) = open();
-        let a = store_new_token(&mut index, &name("grafana"), at(T0), Token::generate).unwrap();
-        let b =
-            store_new_token(&mut index, &name("backup"), at(T0 + 1000), Token::generate).unwrap();
+        let a = store_new_token(
+            &mut index,
+            &name("grafana"),
+            Role::Viewer,
+            at(T0),
+            Token::generate,
+        )
+        .unwrap();
+        let b = store_new_token(
+            &mut index,
+            &name("backup"),
+            Role::Viewer,
+            at(T0 + 1000),
+            Token::generate,
+        )
+        .unwrap();
         index.touch_token(b.id(), at(T0 + 5000)).unwrap();
         index.revoke_token(b.id()).unwrap();
         let mut out = Vec::new();
         print_table(&index.list_tokens().unwrap(), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "id\tname\tcreated\tlast used\trevoked");
+        assert_eq!(lines[0], "id\tname\tcreated\tlast used\trevoked\trole");
         assert_eq!(
             lines[1],
-            format!("{}\tgrafana\t2023-11-14T22:13:20Z\tnever\tno", a.id())
+            format!(
+                "{}\tgrafana\t2023-11-14T22:13:20Z\tnever\tno\tviewer",
+                a.id()
+            )
         );
         assert_eq!(
             lines[2],
             format!(
-                "{}\tbackup\t2023-11-14T22:13:21Z\t2023-11-14T22:13:25Z\tyes",
+                "{}\tbackup\t2023-11-14T22:13:21Z\t2023-11-14T22:13:25Z\tyes\tviewer",
                 b.id()
             )
         );

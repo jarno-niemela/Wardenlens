@@ -202,3 +202,52 @@ fn principal_key_is_the_token_id_or_the_user_id() {
     assert_eq!(t.role(), Role::Admin);
     assert!(!format!("{s:?}").contains("1, 1, 1"));
 }
+
+#[test]
+fn password_rules_table() {
+    use InvalidPassword as E;
+    let name = Username::parse("alice").unwrap();
+    let min = "p".repeat(MIN_PASSWORD_LEN);
+    let max = "p".repeat(MAX_PASSWORD_LEN);
+    let short = "p".repeat(MIN_PASSWORD_LEN - 1);
+    let over = "p".repeat(MAX_PASSWORD_LEN + 1);
+    // 6 two-byte characters are 12 bytes (accepted); 5 are 10 bytes (refused): the bound is bytes.
+    let wide_ok = "\u{e9}".repeat(6);
+    let wide_short = "\u{e9}".repeat(5);
+    let wide_over = "\u{e9}".repeat(129); // 258 bytes, 129 characters
+    let ok: &[&str] = &[
+        &min,
+        &max,
+        &wide_ok,
+        "with spaces inside it",
+        "  padded pw  ",
+    ];
+    for p in ok {
+        assert_eq!(check_password(&name, p), Ok(()), "{p:?}");
+    }
+    let bad: &[(&str, E)] = &[
+        ("", E::TooShort),
+        (&short, E::TooShort),
+        (&wide_short, E::TooShort),
+        (&over, E::TooLong),
+        (&wide_over, E::TooLong),
+        ("twelve chars\0", E::ContainsNul),
+        ("\0\0\0\0\0\0\0\0\0\0\0\0", E::ContainsNul),
+    ];
+    for (p, e) in bad {
+        assert_eq!(check_password(&name, p), Err(*e), "{p:?}");
+    }
+}
+
+#[test]
+fn a_password_equal_to_the_username_is_refused() {
+    let long = "a".repeat(MAX_USERNAME_LEN);
+    let name = Username::parse(&long).unwrap();
+    assert_eq!(
+        check_password(&name, &long),
+        Err(InvalidPassword::EqualsUsername)
+    );
+    // One byte different is not equal.
+    let other = format!("{long}x");
+    assert_eq!(check_password(&name, &other), Ok(()));
+}

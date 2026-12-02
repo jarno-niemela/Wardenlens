@@ -170,6 +170,7 @@ fn parse(args: &[&str]) -> VaultCommand {
             | Command::Import(_)
             | Command::Secrets(_)
             | Command::Token(_)
+            | Command::User(_)
             | Command::Serve
             | Command::Health
             | Command::Camera(_),
