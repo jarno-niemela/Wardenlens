@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# Builds the web UI bundle offline (ADR 0010 section 2): target/ui/dist/ with content-hashed files and manifest.json.
+# Usage: scripts/ui-build        (no arguments, no network; set up the host as in ADR 0010 "Owner actions")
+# Every failure prints one line starting "ui-build:" and exits with the code of the ADR table:
+#   1 general, 2 wasm-bindgen missing or of another version, 3 target or dependencies missing, 4 over a size cap.
+# Test-only knobs (scripts/tests/ui-build.manual.sh): WL_UI_BUILD_NO_REMAP=1 builds without --remap-path-prefix, so
+# step 7b must fail (TEST-8); WL_UI_BUILD_TEST_MAX_FILE, _MAX_SUM and _MAX_FILES lower the step 7c caps.
+set -euo pipefail
+export CARGO_NET_OFFLINE=true
+
+fail() { echo "ui-build: $1" >&2; exit "${2:-1}"; }
+
+top=$(git rev-parse --show-toplevel) || fail "not inside the repository"
+cd "$top" || fail "cannot enter the repository"
+
+# Remap targets (ADR 0010 section 2): a path that already starts with one of them could contain its own replacement.
+remap_home=/wl-home remap_cargo=/wl-cargo remap_build=/wl-build
+pwd_logical=$PWD
+pwd_physical=$(pwd -P)
+strip_slashes() { # a trailing slash would turn "$home/" into "$home//", which no path contains
+  local p=$1
+  while [[ $p == ?*/ ]]; do p=${p%/}; done
+  printf '%s' "$p"
+}
+home=$(strip_slashes "${HOME:-}")
+cargo_home=$(strip_slashes "${CARGO_HOME:-}")
+
+# ---- step 0: guards and the lock
+[[ ${#pwd_logical} -ge 5 && ${#pwd_physical} -ge 5 ]] || fail "refusing a short build directory"
+if [[ ${#home} -lt 5 ]]; then
+  [[ -n $cargo_home ]] || fail "set CARGO_HOME"
+  echo "ui-build: notice: HOME is shorter than 5 characters; the HOME path remap and check are skipped"
+  home=
+else
+  [[ -n $cargo_home ]] || cargo_home=$home/.cargo
+fi
+for p in "$pwd_logical" "$pwd_physical" "$home" "$cargo_home"; do
+  for t in "$remap_home" "$remap_cargo" "$remap_build"; do
+    [[ $p != "$t"* ]] || fail "a path starts with the remap target $t: $p"
+  done
+done
+# Never build through a link: a symlinked target, target/ui or lock would send writes elsewhere.
+no_links() { for d in target target/ui target/ui-wasm target/ui/.lock; do [[ ! -L $d ]] || fail "$d is a symlink; refusing to build through it"; done; }
+no_links
+mkdir -p target/ui
+no_links
+# A FIFO or device at the lock path would block (or worse) in the open below: only a regular file, or none, is opened.
+[[ ! -e target/ui/.lock || -f target/ui/.lock ]] || fail "target/ui/.lock is not a regular file; refusing to open it"
+exec 9>>target/ui/.lock # append: never truncates
+# The check above and the open are two steps: verify after opening that fd 9 is a regular file and the path is no link.
+[[ -f /proc/self/fd/9 ]] || fail "target/ui/.lock is not a regular file; refusing to build"
+no_links
+flock -n 9 || fail "another build is running"
+
+# The caps are ADR 0010 section 4's; the overrides exist only so the tooling test can reach the failure paths.
+lower_cap() { # lower_cap <name> <value or empty> <adr cap>: the knobs may only lower a cap
+  local v=$2
+  [[ -n $v ]] || { printf '%s' "$3"; return; }
+  [[ $v =~ ^[0-9]{1,10}$ ]] || fail "$1 must be digits only"
+  ((10#$v <= $3)) || fail "$1=$v is above the ADR cap $3; the knobs may only lower a cap"
+  printf '%s' "$((10#$v))"
+}
+max_file=$(lower_cap WL_UI_BUILD_TEST_MAX_FILE "${WL_UI_BUILD_TEST_MAX_FILE:-}" 8388608)
+max_sum=$(lower_cap WL_UI_BUILD_TEST_MAX_SUM "${WL_UI_BUILD_TEST_MAX_SUM:-}" 33554432)
+max_files=$(lower_cap WL_UI_BUILD_TEST_MAX_FILES "${WL_UI_BUILD_TEST_MAX_FILES:-}" 64)
+
+# ---- step 1: the wasm32 target and the offline dependency probe
+channel=$(awk -F'"' '/^channel *=/ {print $2; exit}' rust-toolchain.toml)
+libdir=$(rustc --print target-libdir --target wasm32-unknown-unknown 2>/dev/null || true)
+if [[ -z $libdir || ! -d $libdir ]] || ! compgen -G "$libdir/libstd-*.rlib" >/dev/null; then
+  fail "the wasm32-unknown-unknown target is missing; run: rustup target add --toolchain ${channel:-1.100.0} wasm32-unknown-unknown" 3
+fi
+cargo metadata --offline --locked --format-version 1 >/dev/null 2>&1 \
+  || fail "the dependencies are not in the cargo cache; run: cargo fetch --locked" 3
+
+# ---- step 2: the pinned wasm-bindgen CLI
+want=$(awk '/^\[\[package\]\]/ {f=0} /^name = "wasm-bindgen"$/ {f=1; next} f && /^version = / {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+[[ -n $want ]] || fail "Cargo.lock has no wasm-bindgen package" 2
+install_cmd="cargo install --locked wasm-bindgen-cli --version $want"
+command -v wasm-bindgen >/dev/null || fail "wasm-bindgen is missing; run: $install_cmd" 2
+have=$(wasm-bindgen --version 2>/dev/null || true)
+[[ $have == "wasm-bindgen $want" ]] \
+  || fail "wasm-bindgen version is '${have:-unknown}', Cargo.lock needs $want; run: $install_cmd" 2
+
+# ---- step 3: the wasm build, with the build directory, HOME and cargo home remapped out of the binary
+flags=()
+if [[ ${WL_UI_BUILD_NO_REMAP:-} == 1 ]]; then
+  flags+=(-Cdebuginfo=0)
+else
+  # rustc applies the LAST matching mapping, so the most specific prefix comes last.
+  [[ -z $home ]] || flags+=("--remap-path-prefix=$home=$remap_home")
+  flags+=("--remap-path-prefix=$cargo_home=$remap_cargo")
+  flags+=("--remap-path-prefix=$pwd_physical=$remap_build")
+  [[ $pwd_logical == "$pwd_physical" ]] || flags+=("--remap-path-prefix=$pwd_logical=$remap_build")
+fi
+encoded=""
+for f in "${flags[@]}"; do encoded+="${encoded:+$'\x1f'}$f"; done
+CARGO_TARGET_DIR=target/ui-wasm CARGO_ENCODED_RUSTFLAGS=$encoded \
+  cargo build -p wardenlens-ui --target wasm32-unknown-unknown --release --locked \
+  || fail "cargo build failed"
+
+# A symlink inside the trees this script writes would send later writes (or the final rename) elsewhere.
+no_built_links() {
+  local l
+  l=$(find target/ui target/ui-wasm -type l -print -quit 2>/dev/null)
+  [[ -z $l ]] || fail "unexpected symlink in the build trees: $l"
+}
+no_built_links
+
+# ---- step 4: wasm-bindgen into a fresh work area; the output set is a whitelist
+work=target/ui/dist.tmp
+rm -rf "$work"
+mkdir "$work"
+wasm-bindgen --target web --no-typescript --out-dir "$work" --out-name wardenlens_ui \
+  target/ui-wasm/wasm32-unknown-unknown/release/wardenlens-ui.wasm \
+  || fail "wasm-bindgen failed"
+shopt -s nullglob dotglob
+unexpected=()
+for e in "$work"/*; do
+  case ${e##*/} in
+    wardenlens_ui.js | wardenlens_ui_bg.wasm) ;;
+    *) unexpected+=("${e##*/}") ;;
+  esac
+done
+[[ ${#unexpected[@]} -eq 0 ]] || fail "unexpected wasm-bindgen output: ${unexpected[*]}"
+[[ -f $work/wardenlens_ui.js && -f $work/wardenlens_ui_bg.wasm ]] || fail "wasm-bindgen did not write its two files"
+shopt -u dotglob
+
+# ---- step 5: name the files by content, then boot.js, then index.html
+sha() { sha256sum "$1" | awk '{print $1}'; }
+hashed() { # hashed <file> <stem> <ext>: rename in place, print the new name
+  local h
+  h=$(sha "$1")
+  mv "$1" "$work/$2-${h:0:16}.$3"
+  printf '%s' "$2-${h:0:16}.$3"
+}
+wasm_name=$(hashed "$work/wardenlens_ui_bg.wasm" wardenlens_ui_bg wasm)
+glue_name=$(hashed "$work/wardenlens_ui.js" wardenlens_ui js)
+cp crates/wardenlens-ui/style/app.css "$work/app.css"
+css_name=$(hashed "$work/app.css" app css)
+printf 'import init from "/assets/%s";\nawait init({ module_or_path: "/assets/%s" });\n' "$glue_name" "$wasm_name" >"$work/boot.js"
+boot_name=$(hashed "$work/boot.js" boot js)
+
+# Bundle id: first 16 hex digits of the SHA-256 of the lines "<name> <sha256>\n" of every file but index.html,
+# in manifest order (ascending by name, byte order).
+mapfile -t names < <(cd "$work" && LC_ALL=C printf '%s\n' * | LC_ALL=C sort)
+bundle_lines=""
+for n in "${names[@]}"; do bundle_lines+="$n $(sha "$work/$n")"$'\n'; done
+bundle_hash=$(printf '%s' "$bundle_lines" | sha256sum | awk '{print $1}')
+bundle_id=${bundle_hash:0:16}
+html=$(<crates/wardenlens-ui/index.template.html)
+html=${html//\{\{BUNDLE\}\}/$bundle_id}
+html=${html//\{\{CSS\}\}/$css_name}
+html=${html//\{\{BOOT\}\}/$boot_name}
+[[ $html != *'{{'* ]] || fail "index.template.html has an unknown placeholder"
+printf '%s\n' "$html" >"$work/index.html"
+
+# ---- step 6: pre-compress files of at least 1024 bytes, keep the .gz only when smaller
+for f in "$work"/*.js "$work"/*.wasm "$work"/*.css "$work"/*.svg "$work"/*.html; do
+  [[ $(stat -c %s "$f") -ge 1024 ]] || continue
+  gzip -9 -n -c "$f" >"$f.gz"
+  if [[ $(stat -c %s "$f.gz") -lt $(stat -c %s "$f") ]]; then :; else rm -f "$f.gz"; fi
+done
+
+# ---- step 7: verify, then write manifest.json
+for gz in "$work"/*.gz; do
+  cmp -s <(gunzip -c "$gz") "${gz%.gz}" || fail "${gz##*/} does not decompress to its raw file"
+done
+leaks=("$pwd_logical/" "$pwd_physical/" "$cargo_home/")
+[[ -z $home ]] || leaks+=("$home/")
+for f in "$work"/*.wasm "$work"/*.js; do
+  for s in "${leaks[@]}"; do
+    if LC_ALL=C grep -a -F -q -e "$s" "$f"; then
+      fail "${f##*/} contains the build-host path $s (a path leaked past --remap-path-prefix)"
+    fi
+  done
+done
+
+name_re='^[a-z0-9_]+-[0-9a-f]{16}\.(js|wasm|css|svg|png|ico|woff2)$'
+[[ ${#names[@]} -lt $max_files ]] || fail "too many files: $((${#names[@]} + 1)) (cap $max_files)" 4
+sum=0
+for n in "${names[@]}" index.html "${names[@]/%/.gz}" index.html.gz; do
+  [[ -f $work/$n ]] || continue
+  size=$(stat -c %s "$work/$n")
+  [[ $size -le $max_file ]] || fail "$n is $size bytes (cap $max_file)" 4
+done
+for n in "${names[@]}" index.html "${names[@]/%/.gz}" index.html.gz; do
+  [[ -f $work/$n ]] || continue
+  sum=$((sum + $(stat -c %s "$work/$n")))
+done
+[[ $sum -le $max_sum ]] || fail "the bundle is $sum bytes (cap $max_sum)" 4
+
+openapi_sha=$(sha docs/openapi.json)
+entry() { # entry <name>
+  local n=$1 h size
+  h=$(sha "$work/$n")
+  size=$(stat -c %s "$work/$n")
+  if [[ $n != index.html ]]; then
+    [[ $n =~ $name_re ]] || fail "file name $n is outside the manifest name pattern"
+    local want_prefix=${n#*-}
+    [[ ${want_prefix:0:16} == "${h:0:16}" ]] || fail "$n is not named by its content"
+  fi
+  printf '    { "name": "%s", "size": %s, "sha256": "%s"' "$n" "$size" "$h"
+  if [[ -f $work/$n.gz ]]; then
+    printf ',\n      "gzip": { "size": %s, "sha256": "%s" }' "$(stat -c %s "$work/$n.gz")" "$(sha "$work/$n.gz")"
+  fi
+  printf ' }'
+}
+{
+  printf '{\n  "schema": 1,\n  "index": "index.html",\n  "openapi_sha256": "%s",\n  "files": [\n' "$openapi_sha"
+  entry index.html
+  for n in "${names[@]}"; do printf ',\n'; entry "$n"; done
+  printf '\n  ]\n}\n'
+} >"$work/manifest.json"
+[[ $(stat -c %s "$work/manifest.json") -le 65536 ]] || fail "manifest.json is over 65536 bytes" 4
+
+# Size budget: 1.5 times the measured raw wasm size (ADR 0010 section 3); a warning, never a failure.
+wasm_budget=409775 # 1.5 x the 273183 bytes measured on 2026-12-01 (ADR 0010 section 3)
+wasm_size=$(stat -c %s "$work/$wasm_name")
+if [[ $wasm_size -gt $wasm_budget ]]; then
+  echo "ui-build: warning: $wasm_name is $wasm_size bytes, over the budget of $wasm_budget" >&2
+fi
+
+no_built_links
+
+# ---- step 8: replace dist atomically enough: the previous dist stays until the new one is complete
+rm -rf target/ui/dist.old
+if [[ -d target/ui/dist ]]; then mv target/ui/dist target/ui/dist.old; fi
+mv -T "$work" target/ui/dist
+rm -rf target/ui/dist.old
+echo "ui-build: ok: target/ui/dist (bundle $bundle_id, wasm $wasm_size bytes)"

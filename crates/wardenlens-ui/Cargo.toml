@@ -1,0 +1,29 @@
+[package]
+name = "wardenlens-ui"
+description = "Wardenlens web UI: a client-side rendered Leptos application compiled to WebAssembly (ADR 0010)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+# ADR 0010 section 1: depends on no workspace crate and declares no Cargo features. The pure modules build and
+# test on the host; everything that needs a browser is a wasm32-only target dependency.
+[dependencies]
+serde = { workspace = true, features = ["std"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+thiserror = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `csr` only: never ssr, hydrate, islands, nonce, rand, tracing or a server_fn codec (ADR 0010 section 1).
+leptos = { version = "=0.8.23", default-features = false, features = ["csr"] }
+leptos_router = { version = "=0.8.17", default-features = false }
+# Exact: the wasm-bindgen CLI that scripts/ui-build requires equals this version (ADR 0010 section 2).
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4.80"
+js-sys = "0.3.107"
+# Only the features the code uses (SEC-8); reviewed in each PR.
+web-sys = { version = "0.3.107", features = ["Window", "Document", "Element", "Headers", "Request", "RequestCredentials", "RequestInit", "RequestMode", "RequestRedirect", "Response"] }
+
+[lints]
+workspace = true

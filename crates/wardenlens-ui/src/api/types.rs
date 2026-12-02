@@ -1,0 +1,386 @@
+//! Request and response types (ADR 0010 section 7).
+//!
+//! Each type is declared once by `api_type!`, which expands to the `serde` struct and to `SCHEMA` and `FIELDS`
+//! built from the same tokens, so the declared fields cannot drift from the struct. Whether a field is required
+//! follows from its Rust type: `Option<T>` is optional.
+
+use serde::{Deserialize, Serialize};
+
+/// The JSON kind of a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A string.
+    String,
+    /// An integer.
+    Integer,
+    /// An unsigned integer of this many bits: 32 or 64 only (`u32`, `u64`). The contract test refuses any other width,
+    /// because an `int32` property with a minimum of 0 admits values a `u8` or `u16` cannot hold.
+    Unsigned(u8),
+    /// A number that is not necessarily an integer.
+    Number,
+    /// A boolean.
+    Boolean,
+    /// An array.
+    Array,
+    /// An object.
+    Object,
+    /// A string restricted to these values.
+    Enum(&'static [&'static str]),
+    /// Only used as [`Field::items`]: the items are `Option<T>`, so a `null` item decodes. The wrapped kind is the
+    /// kind of `T`.
+    Nullable(&'static Kind),
+}
+
+/// One declared field of an API type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    /// The JSON property name.
+    pub name: &'static str,
+    /// The JSON kind.
+    pub kind: Kind,
+    /// `false` for an `Option<T>` field.
+    pub required: bool,
+    /// The component schema name of the nested type: the type itself for an object field, the item type for an
+    /// array of objects. The contract test checks it recursively.
+    pub reference: Option<&'static str>,
+    /// The kind of the array items, for an array field.
+    pub items: Option<Kind>,
+}
+
+impl Field {
+    /// A field with no nested type and no items.
+    pub const fn new(name: &'static str, kind: Kind, required: bool) -> Self {
+        Self {
+            name,
+            kind,
+            required,
+            reference: None,
+            items: None,
+        }
+    }
+}
+
+/// The schema description of one API type.
+pub trait ApiType {
+    /// The `OpenAPI` component schema name.
+    const SCHEMA: &'static str;
+    /// The declared fields.
+    const FIELDS: &'static [Field];
+}
+
+/// What a Rust type means as a field.
+pub trait ApiField {
+    /// The JSON kind.
+    const KIND: Kind;
+    /// `false` for `Option<T>`.
+    const REQUIRED: bool = true;
+    /// The component schema name when the type is an API object (see [`Field::reference`]).
+    const REFERENCE: Option<&'static str> = None;
+    /// The item kind when the type is an array (see [`Field::items`]).
+    const ITEMS: Option<Kind> = None;
+    /// `true` when serialising the value must leave the property out (`None` of an `Option`). Every field of an
+    /// `api_type!` type is skipped through this, so an optional request field is never sent as `null`.
+    fn is_absent(&self) -> bool {
+        false
+    }
+}
+
+impl ApiField for String {
+    const KIND: Kind = Kind::String;
+}
+impl ApiField for i64 {
+    const KIND: Kind = Kind::Integer;
+}
+impl ApiField for u32 {
+    const KIND: Kind = Kind::Unsigned(32);
+}
+impl ApiField for u64 {
+    const KIND: Kind = Kind::Unsigned(64);
+}
+impl ApiField for bool {
+    const KIND: Kind = Kind::Boolean;
+}
+impl<T: ApiField> ApiField for Vec<T> {
+    const KIND: Kind = Kind::Array;
+    const REFERENCE: Option<&'static str> = T::REFERENCE;
+    const ITEMS: Option<Kind> = Some(if T::REQUIRED {
+        T::KIND
+    } else {
+        Kind::Nullable(&T::KIND)
+    });
+}
+impl<T: ApiField> ApiField for Option<T> {
+    const KIND: Kind = T::KIND;
+    const REQUIRED: bool = false;
+    const REFERENCE: Option<&'static str> = T::REFERENCE;
+    const ITEMS: Option<Kind> = T::ITEMS;
+    fn is_absent(&self) -> bool {
+        self.is_none()
+    }
+}
+
+/// Declares an API type. The macro accepts ONLY doc comments as attributes: a `#[serde(...)]` (a rename, a flatten)
+/// would change the wire names while `FIELDS` kept the Rust names, so the input pattern does not match one.
+macro_rules! api_type {
+    ($(#[doc = $doc:literal])* $name:ident = $schema:literal { $($(#[doc = $fdoc:literal])* $field:ident : $ty:ty),+ $(,)? }) => {
+        $(#[doc = $doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+        pub struct $name {
+            $($(#[doc = $fdoc])* #[serde(skip_serializing_if = "ApiField::is_absent")] pub $field: $ty,)+
+        }
+        impl ApiType for $name {
+            const SCHEMA: &'static str = $schema;
+            const FIELDS: &'static [Field] = &[
+                $(Field {
+                    name: stringify!($field),
+                    kind: <$ty as ApiField>::KIND,
+                    required: <$ty as ApiField>::REQUIRED,
+                    reference: <$ty as ApiField>::REFERENCE,
+                    items: <$ty as ApiField>::ITEMS,
+                },)+
+            ];
+        }
+        impl ApiField for $name {
+            const KIND: Kind = Kind::Object;
+            const REFERENCE: Option<&'static str> = Some($schema);
+        }
+    };
+}
+
+/// Declares a string enum with its wire values.
+macro_rules! api_enum {
+    ($(#[doc = $doc:literal])* $name:ident { $($(#[doc = $vdoc:literal])* $variant:ident = $wire:literal),+ $(,)? }) => {
+        $(#[doc = $doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+        pub enum $name {
+            $($(#[doc = $vdoc])* #[serde(rename = $wire)] $variant,)+
+        }
+        impl $name {
+            /// Every value of the enum as the server spells it.
+            pub const VALUES: &'static [&'static str] = &[$($wire),+];
+        }
+        impl ApiField for $name {
+            const KIND: Kind = Kind::Enum(Self::VALUES);
+        }
+    };
+}
+
+api_enum! {
+    /// State of a camera's supervised connection.
+    ConnectionState {
+        /// Frames are arriving.
+        Streaming = "streaming",
+        /// Opening the connection.
+        Connecting = "connecting",
+        /// Waiting before the next attempt.
+        Backoff = "backoff",
+        /// Connected but unhealthy.
+        Degraded = "degraded",
+    }
+}
+
+api_enum! {
+    /// Why a connection attempt failed.
+    FailureKind {
+        /// Timed out.
+        Timeout = "timeout",
+        /// Refused.
+        Refused = "refused",
+        /// Authentication failed.
+        Auth = "auth",
+        /// Protocol error.
+        Protocol = "protocol",
+        /// Anything else.
+        Other = "other",
+    }
+}
+
+api_type! {
+    /// The vendor and model of a camera.
+    ModelDto = "ModelDto" {
+        /// Vendor id.
+        vendor: String,
+        /// Model id.
+        model: String,
+    }
+}
+
+api_type! {
+    /// The stream URLs of a camera.
+    StreamsDto = "StreamsDto" {
+        /// Main stream.
+        main: String,
+        /// Sub stream, when the camera has one.
+        sub: Option<String>,
+    }
+}
+
+api_type! {
+    /// The latest failure of a connection.
+    LastFailureDto = "LastFailureDto" {
+        /// What failed.
+        kind: FailureKind,
+        /// When, in UTC Unix milliseconds.
+        at: i64,
+    }
+}
+
+api_type! {
+    /// The supervised connection of a camera.
+    ConnectionDto = "ConnectionDto" {
+        /// Current state.
+        state: ConnectionState,
+        /// Since when, in UTC Unix milliseconds.
+        since: i64,
+        /// Attempts since the last success.
+        attempts: u32,
+        /// Kind of the latest failure.
+        error_kind: Option<FailureKind>,
+        /// The latest failure.
+        last_failure: Option<LastFailureDto>,
+    }
+}
+
+api_type! {
+    /// One camera.
+    CameraDto = "CameraDto" {
+        /// Inventory id.
+        id: String,
+        /// Name to show.
+        display_name: String,
+        /// Vendor and model.
+        model: ModelDto,
+        /// Network host.
+        host: String,
+        /// Stream URLs.
+        streams: StreamsDto,
+        /// Whether Basic authentication is answered.
+        allow_basic_auth: bool,
+        /// Connection state, when supervised.
+        connection: Option<ConnectionDto>,
+    }
+}
+
+api_type! {
+    /// Response of the camera list.
+    CameraList = "CameraList" {
+        /// The cameras.
+        cameras: Vec<CameraDto>,
+    }
+}
+
+api_type! {
+    /// Response of the health endpoint.
+    Health = "Health" {
+        /// Always `ok` when the service answers.
+        status: String,
+    }
+}
+
+api_type! {
+    /// One storage tier.
+    TierDto = "TierDto" {
+        /// Segment rows on the tier.
+        segments: i64,
+        /// Free bytes, when measured.
+        free_bytes: Option<i64>,
+        /// Free space in percent, when measured.
+        free_percent: Option<u32>,
+        /// Capacity in bytes, when measured.
+        total_bytes: Option<i64>,
+        /// The configured floor in percent.
+        min_free_percent: Option<u32>,
+        /// Whether free space is under the floor.
+        below_floor: Option<bool>,
+        /// End of the newest segment, UTC Unix milliseconds.
+        newest_segment: Option<i64>,
+        /// End of the oldest segment, UTC Unix milliseconds.
+        oldest_segment: Option<i64>,
+    }
+}
+
+api_type! {
+    /// One recorded segment.
+    SegmentDto = "SegmentDto" {
+        /// Segment id.
+        id: u64,
+        /// Camera id.
+        camera: String,
+        /// Start, UTC Unix milliseconds.
+        started_at: i64,
+        /// End, UTC Unix milliseconds.
+        ended_at: i64,
+        /// Duration in milliseconds.
+        duration: u64,
+        /// Size in bytes.
+        bytes: u64,
+        /// The tier holding the file.
+        tier: TierDto,
+    }
+}
+
+api_type! {
+    /// One page of segments.
+    SegmentList = "SegmentList" {
+        /// The segments, ordered by start time then id.
+        segments: Vec<SegmentDto>,
+        /// Cursor of the next page; absent on the last page.
+        next_cursor: Option<String>,
+    }
+}
+
+/// A type's schema description, for the registry below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeInfo {
+    /// The `OpenAPI` component schema name.
+    pub schema: &'static str,
+    /// The declared fields.
+    pub fields: &'static [Field],
+}
+
+impl TypeInfo {
+    /// The description of `T`.
+    pub const fn of<T: ApiType>() -> Self {
+        Self {
+            schema: T::SCHEMA,
+            fields: T::FIELDS,
+        }
+    }
+}
+
+/// Every declared type. The contract test checks each against the specification and checks that each operation's
+/// `request` and `response` name is listed.
+pub const TYPES: &[TypeInfo] = &[
+    TypeInfo::of::<ModelDto>(),
+    TypeInfo::of::<StreamsDto>(),
+    TypeInfo::of::<LastFailureDto>(),
+    TypeInfo::of::<ConnectionDto>(),
+    TypeInfo::of::<CameraDto>(),
+    TypeInfo::of::<CameraList>(),
+    TypeInfo::of::<Health>(),
+    TypeInfo::of::<TierDto>(),
+    TypeInfo::of::<SegmentDto>(),
+    TypeInfo::of::<SegmentList>(),
+];
+
+/// A string enum's name and values, for the registry below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnumInfo {
+    /// The `OpenAPI` component schema name.
+    pub schema: &'static str,
+    /// The values.
+    pub values: &'static [&'static str],
+}
+
+/// Every declared enum, checked against the specification by name (a response enum must accept every value the
+/// specification lists).
+pub const ENUMS: &[EnumInfo] = &[
+    EnumInfo {
+        schema: "ConnectionStateDto",
+        values: ConnectionState::VALUES,
+    },
+    EnumInfo {
+        schema: "FailureKindDto",
+        values: FailureKind::VALUES,
+    },
+];
