@@ -19,14 +19,23 @@ use serde_json::Value;
 use tower::ServiceExt as _;
 mod common;
 
-use wardenlens_api::router;
 use wardenlens_api::token::Token;
+use wardenlens_api::{CsrfKey, SessionConfig, SessionPorts, router_with_sessions};
+use wardenlens_core::auth_store::{
+    AddUserError, AuthStoreError, ChangeOutcome, NewUser, SessionStore, UserAdmin, UserStore,
+};
 use wardenlens_core::camera::{
     Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, LinkStatus,
 };
+use wardenlens_core::config::Environment;
+use wardenlens_core::preferences::UiPreferences;
+use wardenlens_core::session::{
+    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
+};
 use wardenlens_core::storage::{StorageSnapshot, StorageStatus, StorageStatusError};
+use wardenlens_core::time::{Clock, Timestamp, UnixMs};
 use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};
-use wardenlens_core::user::Role;
+use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
 
 #[derive(Default)]
 struct Store(Mutex<HashMap<String, TokenRecord>>);
@@ -75,6 +84,101 @@ impl StorageStatus for NoStorage {
     }
 }
 
+/// Users and sessions the document test never reads: the routes are documented, not exercised.
+struct NoUsers;
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "an in-memory stub of an async port"
+)]
+impl UserStore for NoUsers {
+    async fn list(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
+        Ok(Vec::new())
+    }
+    async fn find(&self, _: UserId) -> Result<Option<UserRecord>, AuthStoreError> {
+        Ok(None)
+    }
+    async fn set_preferences(
+        &self,
+        _: UserId,
+        _: &UiPreferences,
+    ) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "an in-memory stub of an async port"
+)]
+impl UserAdmin for NoUsers {
+    async fn add(&self, _: &NewUser) -> Result<UserId, AddUserError> {
+        Err(AddUserError::Full)
+    }
+    async fn set_password(
+        &self,
+        _: &Username,
+        _: &PasswordHash,
+        _: UnixMs,
+    ) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+    async fn rehash_password(
+        &self,
+        _: &Username,
+        _: &PasswordHash,
+        _: &PasswordHash,
+    ) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+    async fn set_role(&self, _: &Username, _: Role) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+    async fn disable(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+    async fn delete(&self, _: &Username) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+}
+
+struct NoSessions;
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "an in-memory stub of an async port"
+)]
+impl SessionStore for NoSessions {
+    async fn find(&self, _: &SessionDigest) -> Result<Option<SessionRecord>, AuthStoreError> {
+        Ok(None)
+    }
+    async fn insert_for_login(
+        &self,
+        _: &LoginInsert,
+        _: UnixMs,
+        _: &SessionLimits,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        Ok(InsertOutcome::UserChanged)
+    }
+    async fn delete(&self, _: &SessionDigest) -> Result<bool, AuthStoreError> {
+        Ok(false)
+    }
+    async fn flush_last_seen(&self, _: &[(SessionDigest, UnixMs)]) -> Result<(), AuthStoreError> {
+        Ok(())
+    }
+    async fn prune_expired(&self, _: UnixMs, _: &SessionLimits) -> Result<u64, AuthStoreError> {
+        Ok(0)
+    }
+}
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(1_700_000_000_000)
+    }
+}
+
 fn app() -> (Router, String) {
     let store = Store::default();
     let token = Token::generate().unwrap();
@@ -87,14 +191,30 @@ fn app() -> (Router, String) {
         },
     );
     (
-        router(
+        router_with_sessions(
             Arc::new(store),
             NoDir,
             NoStatus,
             NoStorage,
             common::NoLister,
             wardenlens_core::storage::MemorySegmentFiles::new(),
-        ),
+            SessionPorts {
+                users: NoUsers,
+                sessions: NoSessions,
+                config: SessionConfig {
+                    limits: SessionLimits::DEFAULT,
+                    allowed_origins: Vec::new(),
+                    secure_origin: false,
+                    tls: false,
+                    environment: Environment::Production,
+                    ui_bundle: None,
+                    csrf_key: CsrfKey::from_bytes(&[0; 32]),
+                },
+                clock: Arc::new(FixedClock),
+                ui: None,
+            },
+        )
+        .unwrap(),
         format!("Bearer {}", token.expose()),
     )
 }

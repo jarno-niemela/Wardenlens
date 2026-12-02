@@ -463,6 +463,55 @@ fn set_password_is_strictly_greater_and_ends_that_users_sessions_only() {
 }
 
 #[test]
+fn rehash_replaces_the_hash_only_and_keeps_the_timestamp_and_every_session() {
+    let (_f, mut idx) = open_new();
+    let a = add(&mut idx, "alice");
+    sign_in(&mut idx, a, 1, T0);
+    sign_in(&mut idx, a, 2, T0);
+    let new_hash = phc("$argon2id$v=19$m=65536,t=3,p=1$bmV3c2FsdA$bmV3aGFzaA");
+    let r = idx
+        .rehash_user_password(&uname("alice"), &phc(HASH), &new_hash)
+        .unwrap();
+    assert_eq!(r, ChangeOutcome::Changed);
+    let got = idx.find_user(a).unwrap().unwrap();
+    assert_eq!(got.password_hash.expose(), new_hash.expose());
+    assert_eq!(
+        got.password_changed_at,
+        at(T0),
+        "the timestamp is not bumped"
+    );
+    assert!(
+        has_session(&idx, 1) && has_session(&idx, 2),
+        "sessions survive"
+    );
+    // The login's own guarded insert, conditioned on the unchanged timestamp, still inserts.
+    let r = idx
+        .insert_session_for_login(&login(a, 3, T0 + 5, T0, None), at(T0 + 5), &limits())
+        .unwrap();
+    assert_eq!(r, InsertOutcome::Inserted);
+}
+
+#[test]
+fn rehash_with_a_stale_old_hash_or_an_unknown_name_writes_nothing() {
+    let (_f, mut idx) = open_new();
+    let a = add(&mut idx, "alice");
+    sign_in(&mut idx, a, 1, T0);
+    let other = phc("$argon2id$v=19$m=65536,t=3,p=1$b3RoZXJzYWx0$b3RoZXJoYXNo");
+    let new_hash = phc("$argon2id$v=19$m=65536,t=3,p=1$bmV3c2FsdA$bmV3aGFzaA");
+    let r = idx
+        .rehash_user_password(&uname("alice"), &other, &new_hash)
+        .unwrap();
+    assert_eq!(r, ChangeOutcome::NotFound);
+    let r = idx
+        .rehash_user_password(&uname("nobody"), &phc(HASH), &new_hash)
+        .unwrap();
+    assert_eq!(r, ChangeOutcome::NotFound);
+    let got = idx.find_user(a).unwrap().unwrap();
+    assert_eq!(got.password_hash.expose(), HASH);
+    assert!(has_session(&idx, 1));
+}
+
+#[test]
 fn a_change_to_an_unknown_name_changes_and_deletes_nothing() {
     let (_f, mut idx) = open_new();
     let a = add(&mut idx, "alice");

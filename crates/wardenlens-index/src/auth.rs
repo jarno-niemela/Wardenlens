@@ -274,6 +274,32 @@ impl Index {
         Ok(out)
     }
 
+    /// Rewrites the hash of `name` while it is still `old`; no timestamp change, no session
+    /// delete (a rehash, ADR 0009 section 5.2). A stale `old` or an unknown name is `NotFound`.
+    ///
+    /// # Errors
+    /// [`IndexError::Busy`], [`IndexError::Sqlite`].
+    pub fn rehash_user_password(
+        &mut self,
+        name: &Username,
+        old: &PasswordHash,
+        new: &PasswordHash,
+    ) -> Result<ChangeOutcome, IndexError> {
+        const OP: &str = "rehash password";
+        let mut out = ChangeOutcome::NotFound;
+        sql::write_tx_opt(&mut self.conn, OP, |w| {
+            let n = w
+                .write(
+                    sql::REHASH_PASSWORD,
+                    rusqlite::params![name.as_str(), new.expose(), old.expose()],
+                )
+                .map_err(IndexError::sqlite(OP))?;
+            out = outcome(n);
+            Ok((n > 0).then_some(()))
+        })?;
+        Ok(out)
+    }
+
     /// Changes the role.
     ///
     /// # Errors
@@ -539,6 +565,18 @@ impl UserAdmin for TokenIndex {
     ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
         std::future::ready(
             self.with(|i| i.set_user_password(name, hash, now))
+                .map_err(|e| store_error(&e)),
+        )
+    }
+
+    fn rehash_password(
+        &self,
+        name: &Username,
+        old: &PasswordHash,
+        new: &PasswordHash,
+    ) -> impl Future<Output = Result<ChangeOutcome, AuthStoreError>> + Send {
+        std::future::ready(
+            self.with(|i| i.rehash_user_password(name, old, new))
                 .map_err(|e| store_error(&e)),
         )
     }
