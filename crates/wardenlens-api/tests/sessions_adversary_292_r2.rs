@@ -563,18 +563,16 @@ async fn unverifiable_stored_hashes_cost_one_verification_even_with_the_right_pa
         let el = t.elapsed().as_secs_f64();
         (resp.status(), el)
     };
-    let med = |mut v: Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        v[1]
-    };
+    // TEST-5(c): minimum of 5 alternating runs, denominator floored at 1 ms.
+    let med = |v: Vec<f64>| v.into_iter().fold(f64::INFINITY, f64::min).max(0.001);
     // #292 r4: interleaved baseline (ruled edit)
     // The baseline is sampled alternately with each row, so that load from other tests hits both
-    // sides of the comparison alike; the medians are over the paired samples.
+    // sides of the comparison alike; each side is reduced to its minimum over 5 paired samples.
     let mut bad = Vec::new();
     for (name, _) in &rows {
         let mut base = Vec::new();
         let mut v = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..5 {
             let (st, el) = timed("nobody").await;
             assert_eq!(st, StatusCode::UNAUTHORIZED);
             base.push(el);
