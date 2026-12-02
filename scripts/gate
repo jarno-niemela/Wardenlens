@@ -15,6 +15,9 @@ step() { printf '\n== %s\n' "$*"; }
 step "fmt";    cargo fmt --all -- --check
 step "clippy"; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 step "test";   cargo test --workspace --all-features --locked
+# ADR 0010 / #284: wasm32 clippy, the UI contract test and the UI bundle build, offline (scripts/gate-ui).
+step "ui (wasm32)"
+scripts/gate-ui || exit 1
 # ADR 0006 section 9: the tree's own build scans the tracked tree. Skipped (said so) only with no vault; a
 # vault that exists is always scanned, in CI too.
 step "vault scan"
@@ -34,7 +37,7 @@ done
 if command -v shellcheck >/dev/null; then
   step "shellcheck"
   # shellcheck disable=SC2046 # the staged hooks have safe names (hook_staged_list); an absent scripts/hooks-staged expands to nothing
-  shellcheck -x scripts/agents scripts/ticket scripts/ticket-audit scripts/verify scripts/gate scripts/labels.sh \
+  shellcheck -x scripts/agents scripts/ticket scripts/ticket-audit scripts/verify scripts/gate scripts/gate-ui scripts/labels.sh \
     scripts/site-id-check scripts/lib/vault.sh $(compgen -G 'scripts/hooks-staged/pre-*' || true) scripts/tests/*.sh scripts/tests/adversarial/*.sh \
     scripts/docker-selftest docker/entrypoint.sh \
     spikes/s1-cameras/lib.sh spikes/s1-cameras/tests/*.sh .claude/hooks/*.sh .githooks/*

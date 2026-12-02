@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# The UI step of scripts/gate (ADR 0010; task #284). Runs offline: no network, no download, no rustup write.
+#   1. the wasm32 target must be installed, else the error names the command that installs it;
+#   2. clippy for wasm32 (--all-targets), warnings are errors;
+#   3. the UI contract test (R1, tests/contract.rs) natively;
+#   4. scripts/ui-build, which itself fails with the install command when wasm-bindgen-cli is missing or of
+#      another version (exit 2), and builds the bundle.
+# Every failure exits non-zero and prints a line starting "gate-ui:" (or the "ui-build:" line of step 4).
+set -euo pipefail
+export CARGO_NET_OFFLINE=true
+cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+step() { printf -- '-- ui: %s\n' "$*"; }
+
+# 1. The same test as scripts/ui-build step 1: `rustc --print target-libdir` exits 0 for a missing target, so the
+# directory and a libstd rlib are what count.
+channel=$(awk -F'"' '/^channel *=/ {print $2; exit}' rust-toolchain.toml)
+libdir=$(rustc --print target-libdir --target wasm32-unknown-unknown 2>/dev/null || true)
+if [[ -z $libdir || ! -d $libdir ]] || ! compgen -G "$libdir/libstd-*.rlib" >/dev/null; then
+  echo "gate-ui: the wasm32-unknown-unknown target is missing; run: rustup target add --toolchain ${channel:-1.100.0} wasm32-unknown-unknown" >&2
+  exit 1
+fi
+
+# 2. --all-targets works for wasm32 (measured: clippy only type-checks the tests, it never links or runs them), so the
+# wasm32-only code and the test sources are linted exactly as the workspace clippy step lints the host build.
+step "clippy (wasm32)"
+cargo clippy -p wardenlens-ui --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
+
+# 3. The workspace `test` step of the gate already runs every native UI test; this re-runs only the contract test
+# (already built, about a second) so that this step fails on its own when the client and docs/openapi.json drift.
+step "contract test (native)"
+cargo test -p wardenlens-ui --all-features --locked --test contract
+
+step "ui-build"
+scripts/ui-build
