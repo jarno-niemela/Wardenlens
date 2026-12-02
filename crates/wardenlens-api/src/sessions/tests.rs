@@ -65,6 +65,8 @@ struct Fake {
     latch: Option<Arc<Notify>>,
     /// When set, `rehash_password` waits for it (a stalled store).
     rehash_latch: Option<Arc<Notify>>,
+    /// Signalled when a call actually reaches its latch (`insert_for_login` or `rehash_password`).
+    reached: Arc<Notify>,
 }
 
 impl Fake {
@@ -149,6 +151,7 @@ impl UserAdmin for Fake {
         new: &PasswordHash,
     ) -> Result<ChangeOutcome, AuthStoreError> {
         if let Some(latch) = &self.rehash_latch {
+            self.reached.notify_one();
             latch.notified().await;
         }
         if self.with(|d| d.fail_rehash) {
@@ -194,6 +197,7 @@ impl SessionStore for Fake {
         _: &SessionLimits,
     ) -> Result<InsertOutcome, AuthStoreError> {
         if let Some(latch) = &self.latch {
+            self.reached.notify_one();
             latch.notified().await;
         }
         self.with(|d| {
@@ -2123,16 +2127,17 @@ async fn the_csrf_header_is_redacted_in_trace_output_through_the_full_stack() {
 
 // ---- the hash units are free while the job waits on the store ---------------------------------
 
-/// Waits (real time, bounded) until the job is stalled past its hash: one verification done and
-/// its reservation still held.
-async fn until_stalled_after_the_hash(h: &Harness) {
-    for _ in 0..1000 {
-        if h.codec.verifications() == 1 && h.svc.throttle().reservations_in_flight() == 1 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("the job never reached its store step");
+/// Waits (bounded) until the job has actually reached the latch in the store call, which is
+/// after its last hash and after the units went back (the fake signals from inside the call).
+/// Polling `verifications()` is not enough: on the rehash path the count is taken before the
+/// rehash hash is computed and before the permit is dropped.
+async fn until_stalled_in_the_store(h: &Harness) {
+    let reached = h.fake.reached.clone();
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the job never reached its store step");
+    assert_eq!(h.codec.verifications(), 1);
+    assert_eq!(h.svc.throttle().reservations_in_flight(), 1);
 }
 
 async fn until_finished(h: &Harness) {
@@ -2155,7 +2160,7 @@ async fn the_hash_units_are_free_while_the_job_waits_in_the_session_insert() {
         let r = login_req("alice", PW).build();
         async move { app.oneshot(r).await.unwrap() }
     });
-    until_stalled_after_the_hash(&h).await;
+    until_stalled_in_the_store(&h).await;
     assert_eq!(
         h.svc.units.available_permits(),
         super::HASH_UNITS,
@@ -2188,7 +2193,7 @@ async fn the_hash_units_are_free_while_the_job_waits_in_the_rehash() {
         let r = login_req("alice", PW).build();
         async move { app.oneshot(r).await.unwrap() }
     });
-    until_stalled_after_the_hash(&h).await;
+    until_stalled_in_the_store(&h).await;
     assert_eq!(
         h.svc.units.available_permits(),
         super::HASH_UNITS,

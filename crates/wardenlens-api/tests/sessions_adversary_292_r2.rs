@@ -567,22 +567,22 @@ async fn unverifiable_stored_hashes_cost_one_verification_even_with_the_right_pa
         v.sort_by(f64::total_cmp);
         v[1]
     };
-    let mut base = Vec::new();
-    for _ in 0..3 {
-        let (st, el) = timed("nobody").await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED);
-        base.push(el);
-    }
-    let base = med(base);
+    // #292 r4: interleaved baseline (ruled edit)
+    // The baseline is sampled alternately with each row, so that load from other tests hits both
+    // sides of the comparison alike; the medians are over the paired samples.
     let mut bad = Vec::new();
     for (name, _) in &rows {
+        let mut base = Vec::new();
         let mut v = Vec::new();
         for _ in 0..3 {
+            let (st, el) = timed("nobody").await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+            base.push(el);
             let (st, el) = timed(name).await;
             assert_eq!(st, StatusCode::UNAUTHORIZED, "{name}");
             v.push(el);
         }
-        let x = med(v);
+        let (base, x) = (med(base), med(v));
         if !(0.5..2.0).contains(&(x / base)) {
             bad.push(format!("{name}: {x:.3}s vs unknown {base:.3}s"));
         }
