@@ -13,7 +13,7 @@ use utoipa::ToSchema;
 use wardenlens_core::auth_store::{ChangeOutcome, SessionStore};
 use wardenlens_core::preferences::{PREFERENCES_MAX_BYTES, UiPreferences};
 
-use super::{SessionService, is_json, no_store, unauthorized, unavailable};
+use super::{SessionService, is_json, no_store, read_failure, unauthorized, unavailable};
 use crate::error::{ErrorBody, coded_response, error_response};
 
 /// A user's UI preferences. Every field is optional on `PUT` (a missing one is its default) and
@@ -117,8 +117,9 @@ where
     if !is_json(req.headers()) {
         return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    let Ok(bytes) = to_bytes(req.into_body(), PREFERENCES_MAX_BYTES).await else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = match to_bytes(req.into_body(), PREFERENCES_MAX_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return error_response(read_failure(&e)),
     };
     // A wrong shape or type is a `400`; a number core refuses (or that does not fit the field's
     // type) is a `422`. Validation is core's `UiPreferences::new`, not a copy of its ranges.
@@ -158,29 +159,16 @@ enum Slot {
 
 impl<'de> serde::Deserialize<'de> for Slot {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl serde::de::Visitor<'_> for V {
-            type Value = Slot;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a number")
-            }
-            fn visit_i64<E>(self, v: i64) -> Result<Slot, E> {
-                Ok(Slot::Int(v))
-            }
-            fn visit_u64<E>(self, v: u64) -> Result<Slot, E> {
-                Ok(i64::try_from(v).map_or(Slot::OutOfRange, Slot::Int))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Slot, E> {
-                Ok(Slot::OutOfRange)
-            }
-            fn visit_unit<E>(self) -> Result<Slot, E> {
-                Ok(Slot::Null)
-            }
-            fn visit_none<E>(self) -> Result<Slot, E> {
-                Ok(Slot::Null)
-            }
+        use serde::de::Error;
+        // The raw text, so that no spelling of a number can fail inside the number parser (a
+        // literal like `1e400` is a parse error there, but a client error of this route: `422`).
+        let raw = <Box<serde_json::value::RawValue> as serde::Deserialize>::deserialize(d)?;
+        let text = raw.get();
+        match text.bytes().next() {
+            Some(b'n') => Ok(Self::Null),
+            Some(b'-' | b'0'..=b'9') => Ok(text.parse::<i64>().map_or(Self::OutOfRange, Self::Int)),
+            _ => Err(D::Error::custom("expected a number")),
         }
-        d.deserialize_any(V)
     }
 }
 

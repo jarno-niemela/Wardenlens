@@ -1984,6 +1984,11 @@ async fn preferences_numbers_that_are_not_i64_and_null_are_422_and_other_types_4
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (r#"{"grid_max":1e300}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"grid_max":1e400}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"grid_max":-1e400}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"grid_max":4.0}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"grid_max":4e0}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"grid_max":-0}"#, StatusCode::UNPROCESSABLE_ENTITY),
         (r#"{"grid_max":4.5}"#, StatusCode::UNPROCESSABLE_ENTITY),
         (r#"{"grid_max":null}"#, StatusCode::UNPROCESSABLE_ENTITY),
         (
@@ -2114,4 +2119,233 @@ async fn the_csrf_header_is_redacted_in_trace_output_through_the_full_stack() {
     );
     assert!(!out.contains(&l.csrf), "the CSRF token leaked");
     assert!(!out.contains(&l.cookie_value), "the session id leaked");
+}
+
+// ---- the hash units are free while the job waits on the store ---------------------------------
+
+/// Waits (real time, bounded) until the job is stalled past its hash: one verification done and
+/// its reservation still held.
+async fn until_stalled_after_the_hash(h: &Harness) {
+    for _ in 0..1000 {
+        if h.codec.verifications() == 1 && h.svc.throttle().reservations_in_flight() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the job never reached its store step");
+}
+
+async fn until_finished(h: &Harness) {
+    for _ in 0..1000 {
+        if h.svc.throttle().reservations_in_flight() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the job never finished");
+}
+
+/// ADR 0009 sections 2.4 and 5.2: the units go back after the job's last hash, before its first
+/// store step, so a wedged index never pins them. Stalled in the session insert.
+#[tokio::test]
+async fn the_hash_units_are_free_while_the_job_waits_in_the_session_insert() {
+    let (h, latch) = latched();
+    let task = tokio::spawn({
+        let app = h.app.clone();
+        let r = login_req("alice", PW).build();
+        async move { app.oneshot(r).await.unwrap() }
+    });
+    until_stalled_after_the_hash(&h).await;
+    assert_eq!(
+        h.svc.units.available_permits(),
+        super::HASH_UNITS,
+        "units held in the insert"
+    );
+    latch.notify_one();
+    let resp = task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    until_finished(&h).await;
+    assert_eq!(
+        h.fake.sessions(),
+        1,
+        "the session was inserted after the latch"
+    );
+    assert_eq!(h.svc.units.available_permits(), super::HASH_UNITS);
+}
+
+/// The same, stalled in the rehash step (an old-cost hash).
+#[tokio::test]
+async fn the_hash_units_are_free_while_the_job_waits_in_the_rehash() {
+    let latch = Arc::new(Notify::new());
+    let fake = Fake {
+        rehash_latch: Some(latch.clone()),
+        ..Fake::default()
+    };
+    let h = harness_with(fake.clone(), config(true, true, Environment::Production));
+    fake.add_user(1, "alice", &old_cost_hash(), Role::Viewer);
+    let task = tokio::spawn({
+        let app = h.app.clone();
+        let r = login_req("alice", PW).build();
+        async move { app.oneshot(r).await.unwrap() }
+    });
+    until_stalled_after_the_hash(&h).await;
+    assert_eq!(
+        h.svc.units.available_permits(),
+        super::HASH_UNITS,
+        "units held in the rehash"
+    );
+    assert_eq!(fake.sessions(), 0, "still before the insert");
+    latch.notify_one();
+    let resp = task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    until_finished(&h).await;
+    assert_eq!(fake.sessions(), 1);
+    assert_eq!(fake.with(|d| d.rehashes), 1);
+    assert_eq!(h.svc.units.available_permits(), super::HASH_UNITS);
+}
+
+// ---- capacity, write-through boundary, body read errors ---------------------------------------
+
+/// A `Scope::Capacity` refusal is the server's `503`, uncharged: with 1024 reservations in flight
+/// the next login is `503` and the peer's charge count does not move.
+#[tokio::test]
+async fn a_capacity_refusal_is_a_503_and_charges_the_peer_nothing() {
+    use wardenlens_core::throttle::{MAX_RESERVATIONS, NameKey, Peer};
+    let h = harness();
+    let now = h.svc.now();
+    let mut held = Vec::new();
+    for i in 0..MAX_RESERVATIONS {
+        let name = NameKey::from_submitted(&format!("held{i}"));
+        let peer = Peer::new(std::net::IpAddr::from([
+            10,
+            1,
+            u8::try_from(i / 250).unwrap(),
+            u8::try_from(i % 250).unwrap(),
+        ]));
+        held.push(h.svc.throttle().try_reserve(now, &name, &peer).unwrap());
+    }
+    assert_eq!(h.svc.throttle().reservations_in_flight(), MAX_RESERVATIONS);
+    let resp = send(&h, login_req("alice", PW)).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers()[RETRY_AFTER], "5");
+    assert_eq!(h.codec.verifications(), 0);
+    for r in held {
+        h.svc.throttle().release(r, now);
+    }
+    // 19 charged attempts bring the peer to 19; had the 503 been charged, the 20th request would
+    // already be refused at admission.
+    for i in 0..19 {
+        let r = req(Method::POST, "/api/v1/session")
+            .h("origin", ORIGIN_OK)
+            .json(r#"{"x":1}"#);
+        assert_eq!(send(&h, r).await.status(), StatusCode::BAD_REQUEST, "{i}");
+    }
+    assert_eq!(
+        send(&h, login_req("alice", PW)).await.status(),
+        StatusCode::OK
+    );
+}
+
+/// The write-through boundary of `last_seen` (60 s): one millisecond short is not written, exactly
+/// 60 s is.
+#[tokio::test]
+async fn last_seen_is_written_through_at_exactly_60_seconds_and_not_a_millisecond_before() {
+    let h = harness();
+    let l = log_in(&h, "alice").await;
+    let get = || with_session(req(Method::GET, "/api/v1/session"), &l);
+    h.clock.0.store(T0 + 59_999, Ordering::SeqCst);
+    assert_eq!(send(&h, get()).await.status(), StatusCode::OK);
+    assert_eq!(last_seen(&h), T0, "59.999 s: not written");
+    h.clock.0.store(T0 + 60_000, Ordering::SeqCst);
+    assert_eq!(send(&h, get()).await.status(), StatusCode::OK);
+    assert_eq!(last_seen(&h), T0 + 60_000, "exactly 60 s: written");
+}
+
+#[tokio::test]
+async fn only_the_length_limit_is_a_413_and_any_other_read_failure_a_400() {
+    let over = http_body_util::Limited::new(
+        http_body_util::Full::new(axum::body::Bytes::from(vec![0u8; 10])),
+        5,
+    )
+    .collect()
+    .await
+    .unwrap_err();
+    let limit = axum::Error::new(over);
+    assert_eq!(super::read_failure(&limit), StatusCode::PAYLOAD_TOO_LARGE);
+    let other = axum::Error::new(std::io::Error::other("reset"));
+    assert_eq!(super::read_failure(&other), StatusCode::BAD_REQUEST);
+}
+
+/// A body whose first frame is a read error (a reset), not a limit.
+struct BrokenBody;
+
+impl http_body::Body for BrokenBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(Some(Err(std::io::Error::other("reset"))))
+    }
+}
+
+#[tokio::test]
+async fn a_broken_body_is_a_400_on_both_routes_and_the_login_charges_it() {
+    let h = harness();
+    let l = log_in(&h, "alice").await;
+    let mut put = unsafe_headers(req(Method::PUT, "/api/v1/me/preferences"), &l)
+        .h("content-type", "application/json")
+        .build();
+    *put.body_mut() = Body::new(BrokenBody);
+    assert_eq!(
+        h.app.clone().oneshot(put).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut login = req(Method::POST, "/api/v1/session")
+        .h("origin", ORIGIN_OK)
+        .h("content-type", "application/json")
+        .h("content-length", "40")
+        .build();
+    *login.body_mut() = Body::new(BrokenBody);
+    assert_eq!(
+        h.app.clone().oneshot(login).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    // The login's read failure was charged once: 19 more reach 20.
+    for i in 0..18 {
+        let r = req(Method::POST, "/api/v1/session")
+            .h("origin", ORIGIN_OK)
+            .json(r#"{"x":1}"#);
+        assert_eq!(send(&h, r).await.status(), StatusCode::BAD_REQUEST, "{i}");
+    }
+    // 1 (broken) + 18 + the login in `log_in` (not charged) = 19; one more is admitted, the next is not.
+    let r = req(Method::POST, "/api/v1/session")
+        .h("origin", ORIGIN_OK)
+        .json(r#"{"x":1}"#);
+    assert_eq!(send(&h, r).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        send(&h, login_req("alice", PW)).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[test]
+fn a_codec_failure_names_its_cause() {
+    use crate::password::PasswordError;
+    assert_eq!(
+        super::setup_error(PasswordError::Random),
+        super::SessionSetupError::Random
+    );
+    for e in [
+        PasswordError::Params,
+        PasswordError::Hash,
+        PasswordError::Unparsable,
+    ] {
+        assert_eq!(
+            super::setup_error(e),
+            super::SessionSetupError::Hasher,
+            "{e:?}"
+        );
+    }
 }

@@ -436,7 +436,7 @@ where
     U: SessionUsers + Send + Sync + 'static,
     SS: SessionStore + Send + Sync + 'static,
 {
-    let codec = password::PasswordCodec::new().map_err(|_| SessionSetupError::Hasher)?;
+    let codec = password::PasswordCodec::new().map_err(sessions::setup_error)?;
     let service = sessions::SessionService::new(
         sessions.users,
         sessions.sessions,

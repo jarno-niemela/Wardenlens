@@ -288,6 +288,28 @@ pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     essence.eq_ignore_ascii_case("application/json")
 }
 
+/// The status of a failed bounded body read: `413` only when the length limit was the cause
+/// (a `LengthLimitError` somewhere in the error's chain), `400` for any other read failure (a
+/// reset or a broken stream is not "too large").
+pub(crate) fn read_failure(e: &axum::Error) -> StatusCode {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cause {
+        if c.is::<http_body_util::LengthLimitError>() {
+            return StatusCode::PAYLOAD_TOO_LARGE;
+        }
+        cause = c.source();
+    }
+    StatusCode::BAD_REQUEST
+}
+
+/// Maps a start-up failure of the password codec to the setup error that names its cause.
+pub(crate) fn setup_error(e: crate::password::PasswordError) -> SessionSetupError {
+    match e {
+        crate::password::PasswordError::Random => SessionSetupError::Random,
+        _ => SessionSetupError::Hasher,
+    }
+}
+
 /// An early refusal. Boxed so that a `Result` carrying one stays small.
 pub(crate) type Refusal = Box<Response>;
 

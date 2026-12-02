@@ -27,7 +27,7 @@ use wardenlens_core::user::{UserRecord, Username};
 use super::job::{self, Job, Outcome, Resolution};
 use super::{
     BODY_DEADLINE, Bootstrap, MAX_LOGIN_BODY, Refusal, SessionService, bootstrap_response, is_json,
-    too_many, unavailable,
+    read_failure, too_many, unavailable,
 };
 use crate::error::{ErrorBody, coded_response, error_response};
 use crate::session_codec::{digest, read_session_cookie};
@@ -117,7 +117,7 @@ where
         let read = tokio::time::timeout(BODY_DEADLINE, to_bytes(req.into_body(), MAX_LOGIN_BODY));
         let failure = match read.await {
             Ok(Ok(bytes)) => return Ok(bytes),
-            Ok(Err(_)) => StatusCode::PAYLOAD_TOO_LARGE,
+            Ok(Err(e)) => read_failure(&e),
             Err(_) => StatusCode::REQUEST_TIMEOUT,
         };
         self.charge_peer(peer);
