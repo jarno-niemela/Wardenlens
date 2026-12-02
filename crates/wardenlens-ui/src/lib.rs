@@ -1,0 +1,20 @@
+//! Wardenlens web UI: a client-side rendered Leptos application compiled to WebAssembly (ADR 0010).
+//!
+//! The pure modules ([`routes`], [`api`]) build and test on the host. Everything that needs a browser is compiled
+//! for `wasm32` only, so the host build compiles no Leptos crate.
+
+pub mod api;
+pub mod routes;
+pub mod theme;
+
+#[cfg(target_arch = "wasm32")]
+mod app;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+
+/// Mounts the application. On `wasm32` it renders into the document body; on the host it does nothing, so that
+/// `cargo build` and `cargo test` work for the whole workspace.
+pub fn run() {
+    #[cfg(target_arch = "wasm32")]
+    app::mount();
+}

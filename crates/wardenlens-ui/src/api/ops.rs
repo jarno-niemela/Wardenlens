@@ -1,0 +1,158 @@
+//! The single operation table (ADR 0010 section 7). This is the only file in the crate that may contain an `/api/`
+//! path; `tests/source_scan.rs` enforces that.
+
+/// An HTTP method of an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// `GET`.
+    Get,
+    /// `POST`.
+    Post,
+    /// `PUT`.
+    Put,
+    /// `PATCH`.
+    Patch,
+    /// `DELETE`.
+    Delete,
+}
+
+impl Method {
+    /// The method token as sent on the wire and as the lower-case key in an `OpenAPI` path item.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+        }
+    }
+}
+
+/// How an operation is invoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    /// A plain request and response.
+    Http(Method),
+    /// A WebSocket upgrade (a `GET`). No row uses this yet: the contract test fails closed on one until the message
+    /// schemas of ADR 0007 and ADR 0008 are wired in (ADR 0010 section 7, check 7).
+    Ws,
+}
+
+/// The type of a query parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryKind {
+    /// A string.
+    String,
+    /// An integer, negative values allowed.
+    Integer,
+    /// An integer that is never negative: a leading `-` is refused before a URL exists.
+    Unsigned,
+    /// A string restricted to these values (the contract test checks them against the spec's `enum`).
+    Enum(&'static [&'static str]),
+    /// A boolean.
+    Boolean,
+}
+
+/// One query parameter of an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryParam {
+    /// The name, exactly as in the `OpenAPI` document. Query names come only from here.
+    pub name: &'static str,
+    /// The value type.
+    pub kind: QueryKind,
+    /// Whether the server requires it.
+    pub required: bool,
+}
+
+/// One API operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Op {
+    /// The `operationId` this row mirrors in spirit; a stable name for tests and messages.
+    pub id: &'static str,
+    /// Method or WebSocket.
+    pub kind: OpKind,
+    /// The path template exactly as in `docs/openapi.json`, for example `/api/v1/cameras/{id}`.
+    pub path: &'static str,
+    /// The names of the `{...}` template parameters, in template order.
+    pub path_params: &'static [&'static str],
+    /// The query parameters.
+    pub query: &'static [QueryParam],
+    /// The `OpenAPI` component schema name of the JSON request body, if any.
+    pub request: Option<&'static str>,
+    /// The `OpenAPI` component schema name of the JSON success response, if any.
+    pub response: Option<&'static str>,
+}
+
+/// `GET /api/v1/health`.
+pub const HEALTH: Op = Op {
+    id: "health",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/health",
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("Health"),
+};
+
+/// `GET /api/v1/cameras`.
+pub const LIST_CAMERAS: Op = Op {
+    id: "list_cameras",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/cameras",
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("CameraList"),
+};
+
+/// `GET /api/v1/cameras/{id}`.
+pub const GET_CAMERA: Op = Op {
+    id: "get_camera",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/cameras/{id}",
+    path_params: &["id"],
+    query: &[],
+    request: None,
+    response: Some("CameraDto"),
+};
+
+/// `GET /api/v1/recordings`.
+pub const LIST_RECORDINGS: Op = Op {
+    id: "list_recordings",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/recordings",
+    path_params: &[],
+    query: &[
+        QueryParam {
+            name: "camera",
+            kind: QueryKind::String,
+            required: true,
+        },
+        QueryParam {
+            name: "from",
+            kind: QueryKind::String,
+            required: false,
+        },
+        QueryParam {
+            name: "to",
+            kind: QueryKind::String,
+            required: false,
+        },
+        QueryParam {
+            name: "limit",
+            kind: QueryKind::Unsigned,
+            required: false,
+        },
+        QueryParam {
+            name: "cursor",
+            kind: QueryKind::String,
+            required: false,
+        },
+    ],
+    request: None,
+    response: Some("SegmentList"),
+};
+
+/// Every operation the UI may call. A page task adds its rows here and nowhere else.
+pub const OPS: &[Op] = &[HEALTH, LIST_CAMERAS, GET_CAMERA, LIST_RECORDINGS];

@@ -2,3 +2,5 @@
 channel = "1.100.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
+# ADR 0010 section 2: the web UI builds for wasm32 (scripts/ui-build).
+targets = ["wasm32-unknown-unknown"]
