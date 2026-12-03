@@ -359,9 +359,15 @@ cat <&3 >/dev/null"#,
     );
     let dir = b.dir().to_path_buf();
     // The kill can land before the script has started its helper: wait (under a hang guard, no sleeping)
-    // until a process names the directory, then tear down.
+    // until a process **other than the stand-in itself** names the directory. (The stand-in names it too,
+    // through `--user-data-dir`, so waiting for "any process" returned at once and the helper was raced.)
+    let chrome_pid = b.pid();
     tokio::time::timeout(GENEROUS, async {
-        while crate::procfs::pids_naming(&dir).unwrap().is_empty() {
+        while !crate::procfs::pids_naming(&dir)
+            .unwrap()
+            .iter()
+            .any(|p| *p != chrome_pid)
+        {
             tokio::task::yield_now().await;
         }
     })
