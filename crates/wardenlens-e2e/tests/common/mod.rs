@@ -70,14 +70,22 @@ pub(crate) fn parent_env(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
 }
 
 /// Evaluates `expression` and waits for the promise it returns (`awaitPromise`), returning its value.
+///
+/// If the connection is gone (Chrome was **killed on purpose** because a refused target could not be held
+/// inert, round 5) the page cannot answer: the result is `null`, and what the test asserts on is then what
+/// the end-of-test check returns, not the page's value.
 pub(crate) async fn evaluate_promise(session: &Session, expression: &str) -> Value {
-    let result = session
+    let result = match session
         .send(
             "Runtime.evaluate",
             json!({ "expression": expression, "awaitPromise": true, "returnByValue": true }),
         )
         .await
-        .unwrap();
+    {
+        Ok(r) => r,
+        Err(Error::Closed(_)) => return Value::Null,
+        Err(e) => panic!("{expression:?} failed: {e}"),
+    };
     assert!(
         result.get("exceptionDetails").is_none(),
         "{expression:?} threw: {result}"
@@ -211,19 +219,20 @@ pub(crate) async fn assert_speculative_links_fail_and_reach_nobody(markup: bool)
     .unwrap();
 }
 
-/// Teardown escape (security round 2): a `fetch(..., {keepalive: true})` or a beacon fired by a
-/// `visibilitychange`, `pagehide` or `unload` handler while the browser is closed was continued by Chrome
-/// after the sessions were gone and reached another loopback port (4 of 4 runs, ADR 0011 M36). The end-of-test
-/// check navigates every page to `about:blank` first, while interception still answers: the request is
-/// failed and recorded, the test fails, and the listener gets no connection and no byte.
-pub(crate) async fn assert_unload_requests_are_failed(handler: &str, expect_name: &str) {
-    assert_unload_requests_are_failed_with(handler, expect_name, false).await;
+/// Teardown escape (security round 2, redesigned in round 5): a `fetch(..., {keepalive: true})` or a beacon
+/// fired by a `visibilitychange`, `pagehide`, `unload` or `beforeunload` handler while the browser is
+/// closed was continued by Chrome after the sessions were gone and reached another loopback port (4 of 4
+/// runs, ADR 0011 M36). Round 3 navigated the page to `about:blank` first so that `Fetch` failed the request;
+/// that navigation released paused workers, so round 5 **removed it**: the end of a test is the fence and a
+/// SIGKILL, which runs no handler. The handlers never run, **no request is made** (so none is recorded: the
+/// check passes), and the listener gets no connection and no byte.
+pub(crate) async fn assert_unload_requests_are_never_made(handler: &str, expect_name: &str) {
+    assert_unload_requests_are_never_made_with(handler, expect_name, false).await;
 }
 
-/// [`assert_unload_requests_are_failed`], optionally after a real click on a button (a user gesture, which
-/// Chrome needs before it shows a `beforeunload` dialog) and, then, asserting that the dialog really
-/// opened during the end-of-test navigation.
-pub(crate) async fn assert_unload_requests_are_failed_with(
+/// [`assert_unload_requests_are_never_made`], optionally after a real click on a button (a user gesture,
+/// which Chrome needs before it would show a `beforeunload` dialog): there is no dialog now either.
+pub(crate) async fn assert_unload_requests_are_never_made_with(
     handler: &str,
     expect_name: &str,
     gesture: bool,
@@ -249,34 +258,15 @@ pub(crate) async fn assert_unload_requests_are_failed_with(
         browser.layers().allow_origin_port(plain.port());
         browser.page().navigate(&plain.url()).await.unwrap();
         assert_eq!(done(&browser.page()).await, "ok");
-        let mut dialogs = browser
-            .page()
-            .cdp()
-            .subscribe("Page.javascriptDialogOpening");
         if gesture {
             click(&browser.page(), browser.layers(), "#g").await;
         }
         let verdict = browser.check_layers().await;
-        let opened = dialogs.try_recv().is_ok();
         browser.teardown().await.unwrap();
-        let msg = failure(verdict);
-        if gesture {
-            assert!(
-                opened,
-                "no beforeunload dialog opened, so the test proved nothing about it"
-            );
-        }
-        assert!(msg.contains(&format!("blocked request {url}")), "{msg}");
-        assert_eq!(
-            other.connections(),
-            0,
-            "a connection was opened at teardown: {msg}"
-        );
-        assert_eq!(
-            other.requests(),
-            0,
-            "bytes reached the listener at teardown: {msg}"
-        );
+        // Nothing was made, so nothing is recorded: the handlers never ran.
+        verdict.unwrap();
+        assert_eq!(other.connections(), 0, "a connection was opened at the end");
+        assert_eq!(other.requests(), 0, "bytes reached the listener at the end");
     })
     .await
     .unwrap();

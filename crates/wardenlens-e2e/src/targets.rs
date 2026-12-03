@@ -121,6 +121,14 @@ pub(crate) async fn adopt(
     guard: Duration,
 ) -> Result<Session, Error> {
     let ready = monitor::install(cdp, layers, target_id);
+    // Every target Chrome creates is announced, attached or not (a worker created a moment before the end
+    // of a test may never be attached): `monitor::target_created` records the ones a test may not have.
+    cdp.send(
+        None,
+        "Target.setDiscoverTargets",
+        json!({ "discover": true }),
+    )
+    .await?;
     cdp.send(None, "Target.setAutoAttach", auto_attach_params())
         .await?;
     match tokio::time::timeout(guard, ready).await {

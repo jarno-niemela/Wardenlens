@@ -382,8 +382,8 @@ async fn a_speculative_link_to_the_pages_own_origin_is_not_reported() {
 
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
-async fn a_keepalive_fetch_on_visibilitychange_is_failed_before_the_browser_closes() {
-    common::assert_unload_requests_are_failed(
+async fn a_keepalive_fetch_on_visibilitychange_is_never_made_because_the_browser_is_killed() {
+    common::assert_unload_requests_are_never_made(
         "document.addEventListener('visibilitychange', () => { fetch('URL', { keepalive: true, mode: 'no-cors' }); });",
         "vis",
     )
@@ -392,13 +392,13 @@ async fn a_keepalive_fetch_on_visibilitychange_is_failed_before_the_browser_clos
 
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
-async fn a_keepalive_fetch_and_a_beacon_on_pagehide_are_failed_before_the_browser_closes() {
-    common::assert_unload_requests_are_failed(
+async fn a_keepalive_fetch_and_a_beacon_on_pagehide_are_never_made_because_the_browser_is_killed() {
+    common::assert_unload_requests_are_never_made(
         "addEventListener('pagehide', () => { fetch('URL', { keepalive: true, mode: 'no-cors' }); });",
         "hide",
     )
     .await;
-    common::assert_unload_requests_are_failed(
+    common::assert_unload_requests_are_never_made(
         "addEventListener('pagehide', () => { navigator.sendBeacon('URL', 'x'); });",
         "beacon",
     )
@@ -407,8 +407,8 @@ async fn a_keepalive_fetch_and_a_beacon_on_pagehide_are_failed_before_the_browse
 
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
-async fn a_beforeunload_dialog_does_not_stop_the_end_of_test_navigation() {
-    common::assert_unload_requests_are_failed_with(
+async fn a_beforeunload_handler_never_runs_because_the_browser_is_killed() {
+    common::assert_unload_requests_are_never_made_with(
         "addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = 'x'; }); addEventListener('pagehide', () => { fetch('URL', { keepalive: true, mode: 'no-cors' }); });",
         "dlg",
         true,
@@ -498,6 +498,50 @@ window.__done = new Promise(r => setTimeout(r, 0, 'ok'));
             )),
             "{msg}"
         );
+        assert_eq!(other.requests(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+/// A page that defines `Object.prototype.get` and `set` (so that an object literal passed to
+/// `defineProperty` is an invalid descriptor and throws) must not stop the reporter or the WebRTC wrapper:
+/// a foreign preconnect is still reported and a foreign STUN configuration is still refused (the reviewer's
+/// round 4 probe; every descriptor is null-prototyped).
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_page_that_poisons_object_prototype_get_cannot_stop_the_reporter_or_the_wrapper() {
+    let other = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let op = other.port().unwrap();
+    let html = format!(
+        "<!doctype html><title>plain</title><script>
+for (const k of ['get', 'set']) {{ Object.prototype[k] = () => 1; }}
+const l = document.createElement('link'); l.rel = 'preconnect'; l.href = 'https://127.0.0.1:{op}/poison'; document.head.append(l);
+let m; try {{ new RTCPeerConnection({{ iceServers: [{{ urls: 'stun:127.0.0.2:3478' }}] }}); m = 'constructed'; }} catch (e) {{ m = e.name + ': ' + e.message; }}
+window.__done = new Promise(r => setTimeout(r, 0, m));
+</script>"
+    );
+    tokio::time::timeout(GUARD, async {
+        let permit = BrowserPermit::acquire().await.unwrap();
+        let plain = PlainPage::start(&html).await.unwrap();
+        let browser = Browser::launch(permit).await.unwrap();
+        browser.layers().allow_origin_port(plain.port());
+        browser.page().navigate(&plain.url()).await.unwrap();
+        let m = done(&browser.page()).await;
+        let verdict = browser.check_layers().await;
+        browser.teardown().await.unwrap();
+        let msg = failure(verdict);
+        assert!(
+            m.as_str().unwrap().starts_with("TypeError: wl: ice"),
+            "the wrapper was disabled: {m}"
+        );
+        assert!(
+            msg.contains(&format!(
+                "speculative link rel=preconnect to https://127.0.0.1:{op}/poison"
+            )),
+            "{msg}"
+        );
+        assert!(!msg.contains("report-failed"), "{msg}");
         assert_eq!(other.requests(), 0);
     })
     .await

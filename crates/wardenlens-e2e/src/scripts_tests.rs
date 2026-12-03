@@ -278,3 +278,31 @@ fn neither_script_serialises_an_object_and_both_have_a_fixed_fallback() {
         "the page origin is read once, at document start"
     );
 }
+
+/// A lint guard (not the behavioural proof, which is `a_page_that_poisons_object_prototype_get_*` in Chrome):
+/// no property descriptor in either script is an object literal, which would inherit a page-defined
+/// `Object.prototype.get`; they are all built by `desc` / `accessor` on a null-prototype object.
+#[test]
+fn no_descriptor_in_either_script_is_an_object_literal() {
+    for (name, src) in [
+        ("reporter", reporter_source().to_owned()),
+        ("wrapper", rtc_wrapper_source(&ports(&[]))),
+    ] {
+        for line in src.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            if line.contains("defineProperty(") {
+                assert!(
+                    !line.contains("{ value:")
+                        && !line.contains("{ get:")
+                        && !line.contains("{ get ")
+                        && !line.contains(", {"),
+                    "{name}: a descriptor literal: {line}"
+                );
+            }
+        }
+        assert!(
+            src.contains("function desc(value, writable, enumerable, configurable) {"),
+            "{name}"
+        );
+        assert!(src.contains("var d = create(null);"), "{name}");
+    }
+}

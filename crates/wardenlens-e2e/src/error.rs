@@ -285,19 +285,6 @@ pub enum Error {
         missing: Vec<String>,
     },
 
-    /// The end-of-test navigation of the pages to `about:blank` failed. The layers' check still ran; what it
-    /// found (or that it found nothing) is in `layers`. Chrome is killed, not closed, by the teardown that
-    /// follows (a page that did not end may still run handlers at `Browser.close`).
-    #[error(
-        "wardenlens-e2e: the end-of-test navigation of the page failed: {cause}; the layers' check: {layers}"
-    )]
-    Quiesce {
-        /// The navigation's error.
-        cause: String,
-        /// The check's failure, or that it found no violation.
-        layers: String,
-    },
-
     /// A layer could not be enabled on the adopted page, so the test must not use it.
     #[error("wardenlens-e2e: cannot enable the {step} layer on the {kind} target: {cause}")]
     LayerSetup {

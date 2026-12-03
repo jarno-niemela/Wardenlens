@@ -390,7 +390,7 @@ Every test runs with **all** of the following; there is no way to turn a layer o
    `net.network_prediction_options = 2` ("Preload pages" off), written to `profile/Default/Preferences` before Chrome starts, which stopped the
    connections in the measurement. The reporter is **best effort** (a page that blinds it in a way not measured here would not be reported); the preference is the
    control. **Browser-process fetchers** (FedCM, payment manifests) are not seen by `Fetch` at all and are closed by disabled features (M38); **WebTransport** is
-   denied and detected, not prevented by a switch (M37). Unload-time requests are intercepted by ending the page before the browser is closed (M36).
+   denied and detected, not prevented by a switch (M37). Unload-time requests are never made: the browser is killed at the end of a test, not closed (M36).
 4. **WebSocket reporting.** `Network.webSocketCreated` is enabled; **any URL other than `ws://127.0.0.1:<test port>/...` (and
    `wss` never occurs) is a violation**. Measured (M11): without a CSP, a WebSocket to another loopback port was created, was
    reported by `webSocketCreated` and reached the other listener; interception saw nothing of it.
@@ -438,9 +438,12 @@ Every test runs with **all** of the following; there is no way to turn a layer o
      after `Target.closeTarget` answered `success` (M31). It is **not closed**: a request that `Fetch` has paused and the harness has not answered
      yet is continued by Chrome when the target goes away, so closing right after the resume let `GET /popup` through in about one run in four
      (M31). It stays open, every request failed, until the browser is torn down. (A target with no session in its event, or one whose layers
-     cannot be enabled, can only be closed. **A target that cannot be closed either, a dedicated worker, stays paused and is not inert**: the page
-     must not be navigated, nor the browser closed, because either lets it run (M40). The end-of-test check then fences, **kills Chrome** and returns the
-     recorded violations; the teardown of a browser whose page navigated and whose pages were not ended by the check kills it too.)
+     cannot be enabled, can only be closed. **A target that cannot be closed either, a dedicated worker, stays paused and is not inert** (M40): the moment the harness finds one (its layers failed on a
+     non-page target, or `Target.closeTarget` errored) it records the violation **first** and then **kills Chrome at once**; the end-of-test check returns the recorded
+     violations (a transport error of the dead browser never hides them). Targets that are announced (`Target.setDiscoverTargets`, `Target.targetCreated`) and never
+     attached are recorded too. **Nothing navigates a page or closes the browser at the end of a test**: the end is the fence (round trips on the browser, the page and each
+     refused session), the verdict of the report, and a SIGKILL of Chrome's process group; the teardown always kills. A SIGKILL runs no unload handler, so the unload-time
+     requests of M36 are never made.)
    - (e) **keeps popup blocking on** (it drops `--disable-popup-blocking`, section 2) and **never turns it off to make a test pass**.
    M21: with popup blocking on, a script-only `window.open` (no user gesture) **returned `null`, the other listener received nothing
    because the popup blocker refused the call, not because of auto-attach**, and `Page.windowOpen` still reported the URL; a
@@ -1257,6 +1260,11 @@ while `Fetch` still answers: the request is failed and recorded, the test fails,
 same tests passed and the request arrived). A `beforeunload` dialog is accepted by a handler (`Page.javascriptDialogOpening`) so it cannot stop the navigation.
 `check_layers` therefore **ends the page**.
 
+**Round 5 supersedes the navigation.** That navigation itself released paused dedicated workers (M40), and a worker created a moment before it was never attached, so no
+reading of "is anything not inert" taken before it could be race-free. The quiesce was **removed**: the end of a test is the fence, the verdict and a SIGKILL of the
+process group, and the teardown always kills (there is no `Browser.close`). The keepalive, `pagehide` and `beforeunload` planted tests now assert that **no request is made**
+(0 connections and 0 bytes at the listeners, and the check passes: the handlers never run), instead of a recorded `BlockedRequest`.
+
 **M37. WebTransport** (#470 round 3): `new WebTransport('https://127.0.0.1:<other>/wt')` from a page without a CSP sent QUIC datagrams (4) to the other loopback
 port; no `Fetch` event, no `webSocketCreated`. `--disable-quic`, `--disable-features=WebTransport` and `--disable-blink-features=WebTransport` did not stop it.
 Two layers: the reporter replaces the `WebTransport` constructor in every frame with one that reports and throws (0 datagrams), and `Network.webTransportCreated`
@@ -1285,6 +1293,9 @@ no `webSocketCreated` or `webTransportCreated` seen because `Network` was never 
 is torn down with the document and the paused start then proceeds); `Browser.close` without a navigation did not release it in the one run measured. The fix: `Network` and
 `Runtime` first, any failure on a non-page target, or a `closeTarget` error, marks the target not inert, and the check then fences and kills Chrome without navigating
 (0 requests and 0 datagrams in 3 of 3 runs for the dedicated and the shared worker cases). Not measured: whether the close of a **shared** worker target works.
+**Round 5:** the round 4 design still navigated when nothing was listed yet, which the adversary showed releases a worker made 0 to 2 ms before the check (never attached, so never
+listed; 4 of 5 runs) and one whose refusal was still in flight. The navigation is gone (see M36); a target found not inert kills Chrome immediately; and
+`Target.setDiscoverTargets` records a worker that was created but never attached. With that, the race tests passed 5 of 5 runs each.
 
 ## Consequences
 

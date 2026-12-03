@@ -143,7 +143,10 @@ mod adoption {
             .filter(|(_, s)| s.is_none())
             .map(|(m, _)| m.as_str())
             .collect();
-        assert_eq!(browser_level, ["Target.setAutoAttach"]);
+        assert_eq!(
+            browser_level,
+            ["Target.setDiscoverTargets", "Target.setAutoAttach"]
+        );
         for (method, _) in &seen {
             assert!(
                 !matches!(

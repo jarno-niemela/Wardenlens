@@ -21,6 +21,7 @@
   var getAttribute = Element.prototype.getAttribute;
   var querySelectorAll = Document.prototype.querySelectorAll;
   var defineProperty = Object.defineProperty;
+  var create = Object.create;
   var pageOrigin = Str(G.origin);       // the page's own origin, captured at document start
 
   function getter(proto, name) {
@@ -84,8 +85,20 @@
   var RELS = ['preconnect', 'dns-prefetch', 'prefetch', 'preload', 'modulepreload', 'prerender'];
   // Arrays this script fills are filled with `defineProperty`, never by assignment: a page can put an index
   // accessor on Array.prototype (a setter that swallows the assignment, a getter that answers for it).
+  // Every descriptor is null-prototyped: an object literal would inherit a page-defined
+  // `Object.prototype.get` (or `set`) and `defineProperty` would throw.
+  function desc(value, writable, enumerable, configurable) {
+    var d = create(null);
+    d.value = value; d.writable = writable; d.enumerable = enumerable; d.configurable = configurable;
+    return d;
+  }
+  function accessor(get, set, enumerable) {
+    var d = create(null);
+    d.get = get; d.set = set; d.enumerable = enumerable; d.configurable = true;
+    return d;
+  }
   function setp(a, k, v) {
-    defineProperty(a, k, { value: v, writable: true, enumerable: true, configurable: true });
+    defineProperty(a, k, desc(v, true, true, true));
   }
   var seen = [];
 
@@ -121,7 +134,7 @@
     emitFields('link', ['r', which, 'u', href]);
   }
   function isLink(el) {
-    try { return read(gNodeType, el) === 1 && read(gLocalName, el) === 'link'; } catch (err) { return false; }
+    try { return read(gNodeType, el) === 1 && read(gLocalName, el) === 'link'; } catch (err) { emitRaw(FALLBACK); return false; }
   }
   function check(el) {
     if (!isLink(el)) { return; }
@@ -132,7 +145,7 @@
       var all = apply(querySelectorAll, G.document, ['link']);
       var n = read(gListLength, all);
       for (var i = 0; i < n; i++) { check(listAt(all, i)); }
-    } catch (err) { /* nothing to scan yet */ }
+    } catch (err) { emitRaw(FALLBACK); }
   }
   function scanSubtree(node) {
     try {
@@ -142,7 +155,7 @@
       var all = apply(querySelectorAll, doc, ['link']);
       var n = read(gListLength, all);
       for (var i = 0; i < n; i++) { check(listAt(all, i)); }
-    } catch (err) { /* a node that cannot be read is not a link */ }
+    } catch (err) { emitRaw(FALLBACK); }
   }
 
   // Started at document start: sees parser-inserted links as they arrive and every later insertion and
@@ -197,10 +210,10 @@
     if (!d || typeof d.set !== 'function') { return; }
     var orig = d.set;
     var connected = getter(Node.prototype, 'isConnected');
-    defineProperty(HTMLLinkElement.prototype, name, {
-      get: d.get, enumerable: d.enumerable, configurable: true,
-      set: function (v) { apply(orig, this, [v]); if (read(connected, this)) { check(this); } }
-    });
+    defineProperty(HTMLLinkElement.prototype, name, accessor(d.get, function (v) {
+      apply(orig, this, [v]);
+      if (read(connected, this)) { check(this); }
+    }, d.enumerable));
   }
   try { wrap('rel'); wrap('href'); } catch (err) { emitRaw(FALLBACK); }
 
@@ -223,9 +236,12 @@
         emitFields('api', ['m', name]);
         throw new TypeErr('wl: ' + name + ' is not allowed in a test');
       };
-      defineProperty(denied, 'name', { value: name, configurable: true });
-      defineProperty(G, name, { value: denied, writable: true, configurable: true, enumerable: false });
+      defineProperty(denied, 'name', desc(name, false, false, true));
+      defineProperty(G, name, desc(denied, true, false, true));
     } catch (err) { emitRaw(FALLBACK); }
   }
   deny('WebTransport');
+  // `fetchLater` hands a deferred request to the browser process, which sends it later (on unload, or
+  // after a delay), when no session answers: the UI never uses it, so it is denied like WebTransport.
+  deny('fetchLater');
 })();

@@ -35,25 +35,30 @@
   // defined with defineProperty (which never consults the prototype chain), and an array carries its own
   // iterator, a closure over the array that touches no page-reachable prototype.
   function obj() { return create(null); }
+  // A property descriptor is itself an object read through the prototype chain: an object literal
+  // `{ value: v, ... }` would inherit a page-defined `Object.prototype.get` and the call would throw (a
+  // descriptor with both `value` and `get`). Every descriptor is built null-prototyped.
+  function desc(value, writable, enumerable, configurable) {
+    var d = create(null);
+    d.value = value; d.writable = writable; d.enumerable = enumerable; d.configurable = configurable;
+    return d;
+  }
   function setp(o, k, v) {
-    defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
+    defineProperty(o, k, desc(v, true, true, true));
   }
   function arr() {
     var a = [];
-    defineProperty(a, iteratorSymbol, {
-      value: function () {
-        var self = this;
-        var i = 0;
-        var it = obj();
-        setp(it, 'next', function () {
-          var r = obj();
-          if (i < self.length) { setp(r, 'done', false); setp(r, 'value', self[i]); i++; } else { setp(r, 'done', true); setp(r, 'value', undefined); }
-          return r;
-        });
-        return it;
-      },
-      writable: true, enumerable: false, configurable: true
-    });
+    defineProperty(a, iteratorSymbol, desc(function () {
+      var self = this;
+      var i = 0;
+      var it = obj();
+      setp(it, 'next', function () {
+        var r = obj();
+        if (i < self.length) { setp(r, 'done', false); setp(r, 'value', self[i]); i++; } else { setp(r, 'done', true); setp(r, 'value', undefined); }
+        return r;
+      });
+      return it;
+    }, true, false, true));
     return a;
   }
   function push(a, v) { setp(a, a.length, v); }
@@ -324,10 +329,10 @@
   }
 
   function put(object, name, value, enumerable) {
-    defineProperty(object, name, { value: value, writable: true, configurable: true, enumerable: enumerable });
+    defineProperty(object, name, desc(value, true, enumerable, true));
   }
-  defineProperty(RTCPeerConnection, 'prototype', { value: protoOf, writable: false });
-  defineProperty(RTCPeerConnection, 'name', { value: 'RTCPeerConnection', configurable: true });
+  defineProperty(RTCPeerConnection, 'prototype', desc(protoOf, false, false, false));
+  defineProperty(RTCPeerConnection, 'name', desc('RTCPeerConnection', false, false, true));
   put(RTCPeerConnection, 'generateCertificate', generateCertificate, true);
   // The original function cannot be reached through an instance or the prototype.
   put(protoOf, 'constructor', RTCPeerConnection, false);

@@ -920,3 +920,242 @@ async fn the_forbidden_api_and_failed_report_payloads_are_entries() {
     );
     r.done();
 }
+
+// ---- round 5: a target that cannot be held inert kills Chrome at once ----
+
+/// A rig whose layers have a killer that notes how many entries the report held when it ran (the violation
+/// must be recorded **before** the kill) and wakes the test.
+struct KillRig {
+    cdp: Cdp,
+    peer: Peer,
+    layers: Layers,
+    kills: tokio::sync::mpsc::UnboundedReceiver<usize>,
+}
+
+fn kill_rig(responder: impl FnMut(&Value) -> Vec<Value> + Send + 'static) -> KillRig {
+    let (cdp, peer) = scripted_peer(responder);
+    let layers = Layers::new();
+    layers.allow_origin_port(41234);
+    let (tx, kills) = tokio::sync::mpsc::unbounded_channel();
+    let seen = layers.clone();
+    layers.set_killer(Arc::new(move || {
+        let _woken = tx.send(seen.report().entries().len());
+    }));
+    let _ready = install(&cdp, &layers, "P");
+    KillRig {
+        cdp,
+        peer,
+        layers,
+        kills,
+    }
+}
+
+impl KillRig {
+    async fn kill(&mut self) -> usize {
+        tokio::time::timeout(GUARD, self.kills.recv())
+            .await
+            .expect("Chrome was not killed")
+            .expect("the killer was dropped")
+    }
+}
+
+fn errors(cmd: &Value, message: &str) -> Vec<Value> {
+    vec![json!({"id": cmd["id"], "error": {"code": -32601, "message": message}})]
+}
+
+/// A worker whose `Fetch.enable` fails cannot be failed closed: it is listed not inert and Chrome is killed,
+/// with its `LayerSetup` entry already in the report.
+#[tokio::test]
+async fn a_worker_whose_fetch_enable_fails_is_listed_not_inert_and_chrome_is_killed_after_the_violation()
+ {
+    let mut r = kill_rig(|cmd| {
+        if cmd["method"] == "Fetch.enable" && cmd["sessionId"] == "WS" {
+            errors(cmd, "'Fetch.enable' wasn't found")
+        } else {
+            answer_everything(cmd)
+        }
+    });
+    r.peer
+        .push(&attached(Some("WS"), "W1", "worker", "blob:x", true));
+    let entries_at_kill = r.kill().await;
+    assert_eq!(
+        entries_at_kill, 2,
+        "the violations are recorded before the kill"
+    );
+    let entries = r.layers.report().entries();
+    assert!(matches!(&entries[0], Violation::UnexpectedTarget { kind, .. } if kind == "worker"));
+    assert!(
+        matches!(&entries[1], Violation::LayerSetup { kind, detail } if kind == "worker" && detail.contains("Fetch.enable"))
+    );
+    assert_eq!(r.layers.uninert().len(), 1);
+    // Nothing was resumed: the worker stays paused until the kill.
+    assert!(
+        r.peer
+            .commands_of("Runtime.runIfWaitingForDebugger")
+            .is_empty()
+    );
+    r.peer.finish(&r.cdp);
+}
+
+/// A page whose step fails but whose close works is held inert (closed): not listed, no kill.
+#[tokio::test]
+async fn a_page_whose_step_fails_but_whose_close_succeeds_is_not_listed_and_does_not_kill() {
+    let mut r = kill_rig(|cmd| {
+        if cmd["method"] == "Fetch.enable" && cmd["sessionId"] == "PS" {
+            errors(cmd, "nope")
+        } else {
+            answer_everything(cmd)
+        }
+    });
+    r.peer
+        .push(&attached(Some("PS"), "P2", "page", "about:blank", true));
+    r.peer.expect("Target.closeTarget", 1).await;
+    fence(&r.cdp).await;
+    assert!(r.layers.uninert().is_empty());
+    assert!(
+        r.kills.try_recv().is_err(),
+        "Chrome was killed for a page that could be closed"
+    );
+    assert!(
+        r.layers
+            .report()
+            .entries()
+            .iter()
+            .any(|v| matches!(v, Violation::LayerSetup { kind, .. } if kind == "page")),
+        "{:?}",
+        r.layers.report().entries()
+    );
+    r.peer.finish(&r.cdp);
+}
+
+/// A close that errors means the target cannot be held inert: a `LayerSetup` of kind `target` first, then
+/// the listing and the kill. (A target without a session is only closed.)
+#[tokio::test]
+async fn a_close_that_errors_records_a_target_layer_setup_then_lists_the_target_and_kills() {
+    let mut r = kill_rig(|cmd| {
+        if cmd["method"] == "Target.closeTarget" {
+            vec![
+                json!({"id": cmd["id"], "error": {"code": -32602, "message": "Specified target doesn't support closing"}}),
+            ]
+        } else {
+            answer_everything(cmd)
+        }
+    });
+    r.peer.push(&attached(None, "W2", "worker", "blob:y", true));
+    let entries_at_kill = r.kill().await;
+    assert_eq!(
+        entries_at_kill, 2,
+        "UnexpectedTarget and the close's LayerSetup, before the kill"
+    );
+    let entries = r.layers.report().entries();
+    assert!(
+        matches!(&entries[1], Violation::LayerSetup { kind, detail } if kind == "target" && detail.contains("doesn't support closing")),
+        "{entries:?}"
+    );
+    assert_eq!(r.layers.uninert().len(), 1);
+    r.peer.finish(&r.cdp);
+}
+
+/// A close that works kills nothing.
+#[tokio::test]
+async fn a_close_that_works_lists_nothing_and_kills_nothing() {
+    let mut r = kill_rig(answer_everything);
+    r.peer.push(&attached(None, "W3", "worker", "blob:z", true));
+    r.peer.expect("Target.closeTarget", 1).await;
+    fence(&r.cdp).await;
+    assert!(r.layers.uninert().is_empty());
+    assert!(r.kills.try_recv().is_err());
+    r.peer.finish(&r.cdp);
+}
+
+fn created(target: &str, kind: &str, url: &str) -> Value {
+    json!({"method": "Target.targetCreated", "params": {
+        "targetInfo": {"targetId": target, "type": kind, "url": url}}})
+}
+
+/// A worker that is announced and never attached is still a violation.
+#[tokio::test]
+async fn a_worker_that_is_created_and_never_attached_is_recorded() {
+    let r = rig();
+    for (id, kind) in [
+        ("W1", "worker"),
+        ("W2", "shared_worker"),
+        ("W3", "service_worker"),
+        ("W4", "a_type_chrome_adds_later"),
+    ] {
+        r.peer.push(&created(id, kind, "blob:x"));
+    }
+    fence(&r.cdp).await;
+    let kinds: Vec<String> = r
+        .layers
+        .report()
+        .entries()
+        .iter()
+        .map(|v| match v {
+            Violation::UnexpectedTarget { kind, .. } => kind.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "worker",
+            "shared_worker",
+            "service_worker",
+            "a_type_chrome_adds_later"
+        ]
+    );
+    r.done();
+}
+
+/// Pages, iframes and the types Chrome starts with are not recorded from `targetCreated` (pages and iframes
+/// are judged when they attach), and a worker that is created **and** attached is one entry.
+#[tokio::test]
+async fn created_pages_iframes_and_chromes_own_types_are_not_recorded_and_created_then_attached_is_one_entry()
+ {
+    let r = rig();
+    for (id, kind) in [
+        ("P", "page"),
+        ("P9", "page"),
+        ("F1", "iframe"),
+        ("U", "browser_ui"),
+        ("B", "browser"),
+        ("T", "tab"),
+    ] {
+        r.peer.push(&created(id, kind, "about:blank"));
+    }
+    fence(&r.cdp).await;
+    assert_eq!(r.layers.report().entries(), []);
+    r.peer.push(&created("W1", "worker", "blob:x"));
+    r.peer
+        .push(&attached(Some("WS"), "W1", "worker", "blob:x", true));
+    fence(&r.cdp).await;
+    let entries: Vec<_> = r
+        .layers
+        .report()
+        .entries()
+        .into_iter()
+        .filter(|v| matches!(v, Violation::UnexpectedTarget { .. }))
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    r.done();
+}
+
+/// The same worker attached first and announced after is one entry too.
+#[tokio::test]
+async fn attached_then_created_is_one_entry() {
+    let r = rig();
+    r.peer
+        .push(&attached(Some("WS"), "W1", "worker", "blob:x", true));
+    r.peer.push(&created("W1", "worker", "blob:x"));
+    fence(&r.cdp).await;
+    let n = r
+        .layers
+        .report()
+        .entries()
+        .iter()
+        .filter(|v| matches!(v, Violation::UnexpectedTarget { .. }))
+        .count();
+    assert_eq!(n, 1);
+    r.done();
+}

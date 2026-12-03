@@ -45,10 +45,7 @@ const REFUSED_FENCE: Duration = Duration::from_secs(2);
 /// expiry is the behaviour under test and gives every other one a generous guard (TEST-5).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Guards {
-    /// Step 1 of the teardown: the one budget Chrome gets, from sending `Browser.close`, to answer and
-    /// exit before it is killed. [`request_close`] and [`stop_child`] share it (one deadline).
-    pub(crate) close_grace: Duration,
-    /// Step 2: how long the exit may take after the kill.
+    /// How long the exit may take after the kill.
     pub(crate) kill_wait: Duration,
     /// Step 3: each thread join.
     pub(crate) join: Duration,
@@ -81,7 +78,6 @@ impl Guards {
 impl Default for Guards {
     fn default() -> Self {
         Self {
-            close_grace: TEARDOWN_GUARD,
             kill_wait: TEARDOWN_GUARD,
             join: TEARDOWN_GUARD,
             scan: TEARDOWN_GUARD,
@@ -252,6 +248,13 @@ impl Browser {
             .map_err(|e| Error::PrepareTask(e.to_string()))??;
         let mut browser = Self::start(install, dir, &parent_env, guards)?;
         browser.layers = layers;
+        let killer = browser.killer.clone();
+        let pid = browser.pid;
+        browser.layers.set_killer(Arc::new(move || {
+            if let Err(e) = killer.kill() {
+                report(&format!("kill of pid {pid} failed: {e}"));
+            }
+        }));
         match browser.bring_up().await {
             Ok(()) => Ok(browser),
             Err(e) => {
@@ -438,10 +441,10 @@ impl Browser {
         &self.layers
     }
 
-    /// The end-of-test check (ADR 0011 section 3). **It ends the page**: every page is first navigated to
-    /// `about:blank` so that unload-time requests are intercepted (`quiesce_pages`); do not use the page
-    /// afterwards. It then waits until everything Chrome has reported so far
-    /// has been recorded, then fails if the page broke a no-network rule (blocked or disallowed
+    /// The end-of-test check (ADR 0011 section 3). **It ends the browser**: after the check, Chrome is killed
+    /// (SIGKILL of its process group), so nothing the page left pending (a keepalive fetch, a worker, an
+    /// unload handler) can run; do not use the browser afterwards except for [`Browser::teardown`]. It waits
+    /// until everything Chrome has reported so far has been recorded, then fails if the page broke a no-network rule (blocked or disallowed
     /// requests, unexpected `WebSockets`, CSP violations, windows, targets, `WebRTC`) that no
     /// [`Report::expect`](crate::Report::expect) covers, or if an expected entry never came. Every
     /// entry is listed, not only the first.
@@ -482,13 +485,10 @@ impl Browser {
         self.pid
     }
 
-    /// Stops Chrome and removes its directory. **A browser whose page navigated is killed, not closed,
-    /// unless [`Browser::check_layers`] ended its pages first** (it does so, or kills hard when a refused
-    /// target could not be held inert): `Browser.close` runs unload handlers and detaches sessions, which
-    /// lets paused requests and workers go. Page tests therefore end with `Fixture::finish`, never with a
-    /// bare `teardown`. For a browser that did not navigate the order is, as in ADR 0011 section 2: `Browser.close` with
-    /// one `Guards::close_grace` (5 s) for Chrome to answer and exit, kill if it is still there and wait
-    /// up to `Guards::kill_wait`, close the pipe ends and join the threads (each bounded by
+    /// Stops Chrome and removes its directory, in this order (ADR 0011 section 2, as changed by round 5):
+    /// **kill** Chrome (SIGKILL of its process group; there is no `Browser.close`: it runs unload handlers
+    /// and detaches sessions, which lets paused requests and workers go, M36 and M40) and wait up to
+    /// `Guards::kill_wait` for the exit, close the pipe ends and join the threads (each bounded by
     /// `Guards::join`), scan `/proc` for processes of ours naming the directory (`Guards::scan`), remove
     /// the directory and check that it is gone (once more if it is back).
     ///
@@ -516,9 +516,7 @@ impl Browser {
         let mut first: Option<Error> = None;
         let mut stuck = Vec::new();
 
-        // (1) and (2) Browser.close, then wait for the exit; both share ONE `close_grace` budget, and a
-        // kill follows if Chrome is still there. The answer of Browser.close does not matter: Chrome may
-        // close the pipe before it answers.
+        // (1) and (2) kill Chrome and wait for the exit.
         let pid = self.pid;
         let killer = self.killer.clone();
         let kill = move || {
@@ -526,29 +524,18 @@ impl Browser {
                 report(&format!("kill of pid {pid} failed: {e}"));
             }
         };
-        // `Browser.close` runs the page's unload handlers and detaches the sessions, which lets a request
-        // Fetch holds go (M36) and a paused worker run (M40). So a browser whose page navigated and whose
-        // pages were not quiesced by `check_layers`, or that has a target that could not be held inert, is
-        // **killed**, not closed. (Page tests end with `Fixture::finish`, which does the check first.)
-        let hard = must_kill(&self.layers, self.page.has_navigated());
-        let stopped = if hard {
-            stop_child(
-                self.diag.exit_watch(),
-                kill,
-                Duration::ZERO,
-                self.guards.kill_wait,
-            )
-            .await
-        } else {
-            close_and_stop(
-                &self.cdp,
-                self.diag.exit_watch(),
-                kill,
-                self.guards.close_grace,
-                self.guards.kill_wait,
-            )
-            .await
-        };
+        // **Always killed, never closed.** `Browser.close` runs the page's unload handlers and detaches the
+        // sessions, which lets a request that `Fetch` holds go (M36) and a paused worker run (M40); a
+        // SIGKILL runs nothing. (An earlier design navigated the pages to `about:blank` first so that
+        // the unload-time requests were intercepted; the navigation itself released workers, and round 5
+        // removed it.)
+        let stopped = stop_child(
+            self.diag.exit_watch(),
+            kill,
+            Duration::ZERO,
+            self.guards.kill_wait,
+        )
+        .await;
         if let Some(e) = stopped {
             first.get_or_insert(e);
         }
@@ -614,68 +601,27 @@ impl Drop for Browser {
     }
 }
 
-/// Whether the teardown must kill Chrome instead of sending `Browser.close`: a refused target could not be
-/// held inert, or the page navigated and the end-of-test check did not end its pages.
-fn must_kill(layers: &Layers, page_navigated: bool) -> bool {
-    !layers.uninert().is_empty() || (page_navigated && !layers.is_quiesced())
-}
-
-/// The end-of-test sequence of [`Browser::check_layers`], with the kill as a parameter.
+/// The end-of-test sequence of [`Browser::check_layers`], with the kill as a parameter: the round trips (the
+/// browser connection, the page, each refused session), the verdict of the report, and then **`kill`**. There
+/// is no navigation and no `Browser.close`: either lets a paused worker run, an unload handler send a request,
+/// or a request that `Fetch` holds be continued (M36, M40), so the browser is ended by SIGKILL, which runs
+/// nothing. The verdict is computed before the kill.
 ///
-/// - A refused target that could not be held inert (`Layers::uninert`): **no navigation**, which would let it
-///   run (M40). The round trips run on what is already recorded, then `kill` ends Chrome hard, then the
-///   check's verdict is returned.
-/// - Otherwise the pages are ended (`quiesce_pages`). If that fails the check still runs and both are
-///   returned ([`Error::Quiesce`]), and the pages stay not-quiesced, so the teardown kills.
-/// - Otherwise the pages are marked quiesced and the check runs.
+/// If a refused target was found not inert, Chrome was already killed when that was recorded; the round
+/// trips then fail with a transport error, which is not allowed to hide the recorded violations: the verdict
+/// of the report is returned instead.
 async fn end_of_test(
     cdp: &Cdp,
     page: &Session,
     layers: &Layers,
     kill: impl FnOnce(),
 ) -> Result<(), Error> {
-    if !layers.uninert().is_empty() {
-        let fenced = fence_and_check(cdp, page, layers).await;
-        kill();
-        return fenced;
-    }
-    if let Err(e) = quiesce_pages(page, cdp, layers).await {
-        let found = match fence_and_check(cdp, page, layers).await {
-            Ok(()) => "no violation was found".to_owned(),
-            Err(found) => found.to_string(),
-        };
-        return Err(Error::Quiesce {
-            cause: e.to_string(),
-            layers: found,
-        });
-    }
-    layers.set_quiesced();
-    fence_and_check(cdp, page, layers).await
-}
-
-/// Ends every page's life **while interception still answers**: the adopted page and each refused popup are
-/// navigated to `about:blank` (the adopted one waits for the load), so a `visibilitychange`, `pagehide` or
-/// `unload` handler runs now, its `fetch(..., {keepalive: true})` or beacon is paused by `Fetch` and failed
-/// (and recorded), instead of being sent by Chrome after the sessions are gone at `Browser.close` (measured:
-/// a keepalive fetch fired during the close reached another loopback port in 4 of 4 runs, ADR 0011 M36). A
-/// page of `about:blank` has no handlers, so the close that follows runs none.
-///
-/// # Errors
-///
-/// The error of the adopted page's navigation (the connection is gone, or it never loaded).
-async fn quiesce_pages(page: &Session, cdp: &Cdp, layers: &Layers) -> Result<(), Error> {
-    for session in layers.refused_sessions() {
-        // Best effort, like the round trip of a refused session: the popup may be gone or paused.
-        let _answer = cdp
-            .send_with_timeout(
-                Some(&session),
-                "Page.navigate",
-                json!({ "url": "about:blank" }),
-                REFUSED_FENCE,
-            )
-            .await;
-    }
-    page.navigate("about:blank").await
+    let verdict = match fence_and_check(cdp, page, layers).await {
+        Err(Error::Closed(_)) if !layers.uninert().is_empty() => layers.report().check(),
+        other => other,
+    };
+    kill();
+    verdict
 }
 
 /// The body of [`Browser::check_layers`]: one round trip on the browser connection and one on the page, so
@@ -714,51 +660,8 @@ async fn fence_and_check_with(
     layers.report().check()
 }
 
-/// Asks Chrome to close, waiting at most `grace` for the answer. The answer does not matter: Chrome may
-/// close the pipe before it answers, and the exit is watched separately.
-async fn request_close(cdp: &Cdp, grace: Duration) {
-    let _answer = tokio::time::timeout(grace, cdp.send(None, "Browser.close", json!({}))).await;
-}
-
-/// Teardown steps (1) and (2): `Browser.close` and the wait for the exit share ONE budget of
-/// `close_grace` counted from the moment the command is sent (a Chrome that neither answers nor exits is
-/// killed after one close grace, not two); then `kill` and up to `kill_wait` for the exit.
-async fn close_and_stop(
-    cdp: &Cdp,
-    exited: tokio::sync::watch::Receiver<bool>,
-    kill: impl FnOnce(),
-    close_grace: Duration,
-    kill_wait: Duration,
-) -> Option<Error> {
-    close_and_stop_with(
-        request_close(cdp, close_grace),
-        exited,
-        kill,
-        close_grace,
-        kill_wait,
-    )
-    .await
-}
-
-/// [`close_and_stop`] with the request as a future, so a test can answer at a set (virtual) time.
-async fn close_and_stop_with(
-    request: impl std::future::Future<Output = ()>,
-    exited: tokio::sync::watch::Receiver<bool>,
-    kill: impl FnOnce(),
-    close_grace: Duration,
-    kill_wait: Duration,
-) -> Option<Error> {
-    let deadline = tokio::time::Instant::now().checked_add(close_grace);
-    request.await;
-    let remaining = deadline.map_or(Duration::ZERO, |d| {
-        d.saturating_duration_since(tokio::time::Instant::now())
-    });
-    stop_child(exited, kill, remaining, kill_wait).await
-}
-
-/// Teardown steps (1) and (2) after `Browser.close` was sent: give the exit `close_grace` to show on
-/// `exited`; if it does not, `kill` and give it `kill_wait` (`Guards::close_grace` and
-/// `Guards::kill_wait`). `None` when the child is gone,
+/// Teardown steps (1) and (2): give the exit `close_grace` to show on `exited` (the teardown passes zero:
+/// Chrome is killed at once); if it does not, `kill` and give it `kill_wait` (`Guards::kill_wait`). `None` when the child is gone,
 /// [`Error::ExitTimeout`] when it is still there after the kill.
 async fn stop_child(
     mut exited: tokio::sync::watch::Receiver<bool>,

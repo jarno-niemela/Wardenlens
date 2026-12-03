@@ -30,6 +30,9 @@ struct Monitor {
     attached: Mutex<HashSet<String>>,
     /// The sessions of refused targets: every request they make is failed, whatever its URL.
     refused: Mutex<HashSet<String>>,
+    /// The targets whose refusal is already in the report: a worker is announced by `targetCreated` and
+    /// then attached, and is one entry.
+    recorded: Mutex<HashSet<String>>,
     ready: Mutex<Option<oneshot::Sender<Result<Session, Error>>>>,
 }
 
@@ -43,6 +46,7 @@ pub(crate) fn install(cdp: &Cdp, layers: &Layers, adopted: &str) -> Ready {
         adopted: adopted.to_owned(),
         attached: Mutex::new(HashSet::new()),
         refused: Mutex::new(HashSet::new()),
+        recorded: Mutex::new(HashSet::new()),
         ready: Mutex::new(Some(tx)),
     });
     let m = monitor.clone();
@@ -57,6 +61,8 @@ pub(crate) fn install(cdp: &Cdp, layers: &Layers, adopted: &str) -> Ready {
     cdp.on_event("Page.javascriptDialogOpening", move |ev| m.dialog(ev));
     let m = monitor.clone();
     cdp.on_event("Audits.issueAdded", move |ev| m.issue(ev));
+    let m = monitor.clone();
+    cdp.on_event("Target.targetCreated", move |ev| m.target_created(ev));
     let m = monitor.clone();
     cdp.on_event("Network.webTransportCreated", move |ev| m.web_transport(ev));
     let m = monitor;
@@ -78,6 +84,38 @@ fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
 impl Monitor {
     // ---- targets (item 7) ----
 
+    /// The refusal of a target, once per target id.
+    fn record_unexpected(&self, target_id: &str, kind: &str, url: &str) {
+        let first = self
+            .recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(target_id.to_owned());
+        if first {
+            self.layers.report().add(Violation::UnexpectedTarget {
+                kind: peer_text(kind),
+                url: peer_text(url),
+            });
+        }
+    }
+
+    /// `Target.targetCreated` (from `Target.setDiscoverTargets`): a target of a type the test may not have is
+    /// recorded **even if no attach ever follows**. A dedicated worker created a moment before the end of a
+    /// test may never be attached; it is still a violation, and nothing releases it because Chrome is killed
+    /// at the end (M40). Pages and iframes come with an attach (judged there), and the types the filter
+    /// excludes are Chrome's own.
+    fn target_created(&self, ev: &Event) {
+        let target_id = text(&ev.params, &["targetInfo", "targetId"]);
+        let kind = text(&ev.params, &["targetInfo", "type"]);
+        let url = text(&ev.params, &["targetInfo", "url"]);
+        if kind == "page" || kind == "iframe" || crate::targets::ATTACH_EXCLUDED.contains(&kind) {
+            return;
+        }
+        if !target_allowed(kind, target_id, &self.adopted) {
+            self.record_unexpected(target_id, kind, url);
+        }
+    }
+
     fn attached(self: &Arc<Self>, ev: &Event) {
         let target_id = text(&ev.params, &["targetInfo", "targetId"]).to_owned();
         let kind = text(&ev.params, &["targetInfo", "type"]).to_owned();
@@ -97,10 +135,7 @@ impl Monitor {
         }
         if !target_allowed(&kind, &target_id, &self.adopted) {
             // The entry is made here, before anything is sent.
-            self.layers.report().add(Violation::UnexpectedTarget {
-                kind: peer_text(&kind),
-                url: peer_text(url),
-            });
+            self.record_unexpected(&target_id, &kind, url);
             self.refuse(target_id, kind, session.map(str::to_owned), waiting);
             return;
         }
@@ -196,13 +231,13 @@ impl Monitor {
         }
     }
 
-    /// **What cannot be held inert is never navigated or closed.** A dedicated worker has no `Fetch`
+    /// **What cannot be held inert ends the browser.** A dedicated worker has no `Fetch`
     /// (`'Fetch.enable' wasn't found`) and cannot be closed (`Specified target doesn't support closing`):
-    /// it stays paused, which is inert **until the page is navigated away** (measured: its WebSocket
-    /// handshake and WebTransport datagrams went out then, M40). Such a target is listed in
-    /// `Layers::uninert`; the end-of-test check then fences, kills Chrome and returns the verdict, with no
-    /// navigation, and the teardown kills instead of sending `Browser.close`. `Network` and `Runtime` are
-    /// enabled first so that what such a target opens before the end is at least logged.
+    /// it stays paused, which is inert only until something releases it (a navigation of its page, a detach;
+    /// measured, M40). Such a target is listed in `Layers::uninert`, **after** its violation is recorded, and
+    /// listing it **kills Chrome at once**; the end-of-test check then returns the recorded violations. There
+    /// is no navigation and no `Browser.close` anywhere at the end of a test. `Network` and `Runtime` are
+    /// enabled first so that what such a target opens before the kill is at least logged.
     ///
     /// A refused target is **failed closed and resumed, and then left alone** (#469 asked for a close
     /// instead of a resume; both halves of that were measured not to work, M31):
@@ -300,12 +335,11 @@ impl Monitor {
 
     /// `Target.closeTarget` for a target that cannot be failed closed (it has no session, or a layer could
     /// not be enabled on it). A refusal (a worker cannot be closed) leaves the target paused at start, which
-    /// is inert; the violation is already recorded.
+    /// is inert only until something releases it; the violation is already recorded.
     ///
     /// **A close that errors means the target cannot be held inert**: a dedicated worker answers "Specified
-    /// target doesn't support closing", stays paused, and then runs when the page is navigated away or the
-    /// session detaches (measured, M40). That is recorded in `uninert`, and the end-of-test check then ends
-    /// Chrome hard instead of navigating or closing.
+    /// target doesn't support closing" and stays paused (measured, M40). A `LayerSetup` entry of kind
+    /// `target` is recorded, then the target is listed in `uninert`, which kills Chrome at once.
     fn close_target(&self, target_id: String) {
         let cdp = self.cdp.clone();
         let layers = self.layers.clone();
@@ -315,11 +349,12 @@ impl Monitor {
                 .await
             {
                 let why = peer_text(&e.to_string());
-                layers.note_uninert(&format!("{target_id}: {why}"));
+                // The violation first, then the kill: the report is what the check returns.
                 layers.report().add(Violation::LayerSetup {
                     kind: "target".to_owned(),
                     detail: format!("Target.closeTarget: {why}"),
                 });
+                layers.note_uninert(&format!("{target_id}: {why}"));
             }
         });
     }

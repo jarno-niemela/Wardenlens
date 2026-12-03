@@ -42,18 +42,3 @@ async fn a_value_is_returned_by_value_and_an_absent_one_is_null() {
     assert_eq!(session.evaluate("undefined").await.unwrap(), Value::Null);
     done(&cdp, peer);
 }
-
-#[tokio::test]
-async fn a_session_and_its_clones_share_the_navigated_flag() {
-    let (cdp, peer) = fake_peer(|cmd| {
-        let mut out = vec![ok(cmd, &json!({}))];
-        out.push(json!({"method": "Page.loadEventFired", "sessionId": "S", "params": {}}));
-        out
-    });
-    let session = Session::new(cdp.clone(), "S".to_owned());
-    let clone = session.clone();
-    assert!(!session.has_navigated() && !clone.has_navigated());
-    session.navigate("about:blank").await.unwrap();
-    assert!(session.has_navigated() && clone.has_navigated());
-    done(&cdp, peer);
-}
