@@ -384,6 +384,12 @@ where
         }))
     }
 
+    /// Drops the feed's sender, so every subscriber sees it closed (tests).
+    #[cfg(test)]
+    pub(super) fn close_feed(&self) {
+        locked(&self.state).feed = None;
+    }
+
     /// The current state as encoded messages, without subscribing (tests).
     #[cfg(test)]
     pub(super) fn snapshot_now(&self) -> Vec<Outbound> {

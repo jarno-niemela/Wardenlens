@@ -1269,11 +1269,15 @@ async fn control_frames_keep_the_socket_open_and_other_errors_just_end_it() {
 async fn a_close_from_the_peer_ends_the_socket_and_so_does_a_vanished_peer() {
     let mut run = start(camera_rig(), ShutdownSignal::never(), None);
     run.connected().await;
+    let closing = tokio::time::Instant::now();
     run.peer.send(Message::Close(Some(CloseFrame {
         code: 1000,
         reason: Utf8Bytes::from_static("bye"),
     })));
     run.ended().await;
+    // The library's reply to the peer's close is flushed by one more read, bounded; the socket
+    // does not go on to wait for a ping that nobody will answer.
+    assert!(closing.elapsed() <= CLOSE_WAIT, "{:?}", closing.elapsed());
     let mut run = start(camera_rig(), ShutdownSignal::never(), None);
     run.connected().await;
     drop(run.peer.to_server.clone());
@@ -2068,5 +2072,68 @@ mod handler {
         assert_eq!(c.status, 101);
         assert_eq!(upgrade(addr, "d").await.status, 503);
         drop(b);
+    }
+}
+
+/// A failing send is the end of the socket, at once: not a missed message to carry on after.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_fails_ends_the_socket_at_once() {
+    let mut run = start(camera_rig(), ShutdownSignal::never(), None);
+    run.connected().await;
+    let Running {
+        peer,
+        task,
+        rig,
+        slots,
+    } = run;
+    let Peer {
+        to_server,
+        from_server,
+        reading,
+    } = peer;
+    drop(from_server);
+    rig.links.set("cam-a", LinkState::Backoff, 2);
+    tokio::time::timeout(POLL_EVERY * 3, task)
+        .await
+        .expect("a failed send did not end the socket")
+        .unwrap();
+    assert_eq!(slots.open(), 0);
+    drop((to_server, reading));
+}
+
+/// A feed that closes ends the socket with `1001`.
+#[tokio::test(start_paused = true)]
+async fn a_closed_feed_closes_the_socket_with_1001() {
+    let mut run = start(camera_rig(), ShutdownSignal::never(), None);
+    run.connected().await;
+    run.rig.hub.close_feed();
+    run.peer.expect_close(1001).await;
+}
+
+/// A stop request outranks everything else that is ready: with changes waiting on the feed and a
+/// shutdown signalled, the first thing the peer gets is the close, never a pushed change.
+#[tokio::test(start_paused = true)]
+async fn shutdown_outranks_a_feed_that_is_ready() {
+    for trial in 0..16 {
+        let r = rig();
+        for i in 0..6 {
+            r.add_camera(&format!("c{i}"), LinkState::Streaming);
+        }
+        let (trigger, signal) = shutdown_channel();
+        let mut run = start(r, signal, None);
+        assert_eq!(run.peer.json().await["type"], "hello");
+        for _ in 0..6 {
+            assert_eq!(run.peer.json().await["type"], "camera_health");
+        }
+        assert_eq!(run.peer.json().await["type"], "storage_alert");
+        for i in 0..6 {
+            run.rig.links.set(&format!("c{i}"), LinkState::Backoff, 2);
+        }
+        run.rig.hub.poll_once().await;
+        trigger.fire();
+        match run.peer.next().await {
+            Some(Message::Close(Some(f))) => assert_eq!(f.code, 1001, "trial {trial}"),
+            other => panic!("trial {trial}: a ready change was sent before the close: {other:?}"),
+        }
     }
 }
