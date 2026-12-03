@@ -408,9 +408,10 @@ async fn a_keepalive_fetch_and_a_beacon_on_pagehide_are_failed_before_the_browse
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn a_beforeunload_dialog_does_not_stop_the_end_of_test_navigation() {
-    common::assert_unload_requests_are_failed(
+    common::assert_unload_requests_are_failed_with(
         "addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = 'x'; }); addEventListener('pagehide', () => { fetch('URL', { keepalive: true, mode: 'no-cors' }); });",
         "dlg",
+        true,
     )
     .await;
 }
@@ -464,4 +465,41 @@ async fn a_page_that_replaces_the_properties_the_link_reporter_reads_is_still_re
         .await
         .unwrap();
     }
+}
+
+/// An accessor on `Array.prototype` indexes 0 to 3 (a setter that swallows assignments, a getter that
+/// answers for them) must not blind the link reporter's replay of a mutation batch: a preconnect inserted
+/// and switched to `rel=author` in the same task is still reported.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn an_array_prototype_accessor_cannot_blind_the_link_reporters_replay() {
+    let other = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let op = other.port().unwrap();
+    let html = format!(
+        "<!doctype html><title>plain</title><script>
+for (let i = 0; i < 4; i++) {{ Object.defineProperty(Array.prototype, i, {{ configurable: true, set(v) {{}}, get() {{ return undefined; }} }}); }}
+const l = document.createElement('link'); l.setAttribute('rel', 'preconnect'); l.setAttribute('href', 'https://127.0.0.1:{op}/s7'); document.head.append(l); l.setAttribute('rel', 'author');
+window.__done = new Promise(r => setTimeout(r, 0, 'ok'));
+</script>"
+    );
+    tokio::time::timeout(GUARD, async {
+        let permit = BrowserPermit::acquire().await.unwrap();
+        let plain = PlainPage::start(&html).await.unwrap();
+        let browser = Browser::launch(permit).await.unwrap();
+        browser.layers().allow_origin_port(plain.port());
+        browser.page().navigate(&plain.url()).await.unwrap();
+        assert_eq!(done(&browser.page()).await, "ok");
+        let verdict = browser.check_layers().await;
+        browser.teardown().await.unwrap();
+        let msg = failure(verdict);
+        assert!(
+            msg.contains(&format!(
+                "speculative link rel=preconnect to https://127.0.0.1:{op}/s7"
+            )),
+            "{msg}"
+        );
+        assert_eq!(other.requests(), 0);
+    })
+    .await
+    .unwrap();
 }

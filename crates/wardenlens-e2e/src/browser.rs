@@ -454,8 +454,14 @@ impl Browser {
         // arrives after the events of a target has them all recorded. One round trip on the browser
         // connection, one on the page (an event of the page's renderer reaches us before the answer of
         // a command that travelled the same channel after it).
-        quiesce_pages(&self.page, &self.cdp, &self.layers).await?;
-        fence_and_check(&self.cdp, &self.page, &self.layers).await
+        let killer = self.killer.clone();
+        let pid = self.pid;
+        end_of_test(&self.cdp, &self.page, &self.layers, move || {
+            if let Err(e) = killer.kill() {
+                report(&format!("kill of pid {pid} failed: {e}"));
+            }
+        })
+        .await
     }
 
     /// The Chrome that was validated and launched.
@@ -476,7 +482,11 @@ impl Browser {
         self.pid
     }
 
-    /// Stops Chrome and removes its directory, in the order of ADR 0011 section 2: `Browser.close` with
+    /// Stops Chrome and removes its directory. **A browser whose page navigated is killed, not closed,
+    /// unless [`Browser::check_layers`] ended its pages first** (it does so, or kills hard when a refused
+    /// target could not be held inert): `Browser.close` runs unload handlers and detaches sessions, which
+    /// lets paused requests and workers go. Page tests therefore end with `Fixture::finish`, never with a
+    /// bare `teardown`. For a browser that did not navigate the order is, as in ADR 0011 section 2: `Browser.close` with
     /// one `Guards::close_grace` (5 s) for Chrome to answer and exit, kill if it is still there and wait
     /// up to `Guards::kill_wait`, close the pipe ends and join the threads (each bounded by
     /// `Guards::join`), scan `/proc` for processes of ours naming the directory (`Guards::scan`), remove
@@ -516,15 +526,30 @@ impl Browser {
                 report(&format!("kill of pid {pid} failed: {e}"));
             }
         };
-        if let Some(e) = close_and_stop(
-            &self.cdp,
-            self.diag.exit_watch(),
-            kill,
-            self.guards.close_grace,
-            self.guards.kill_wait,
-        )
-        .await
-        {
+        // `Browser.close` runs the page's unload handlers and detaches the sessions, which lets a request
+        // Fetch holds go (M36) and a paused worker run (M40). So a browser whose page navigated and whose
+        // pages were not quiesced by `check_layers`, or that has a target that could not be held inert, is
+        // **killed**, not closed. (Page tests end with `Fixture::finish`, which does the check first.)
+        let hard = must_kill(&self.layers, self.page.has_navigated());
+        let stopped = if hard {
+            stop_child(
+                self.diag.exit_watch(),
+                kill,
+                Duration::ZERO,
+                self.guards.kill_wait,
+            )
+            .await
+        } else {
+            close_and_stop(
+                &self.cdp,
+                self.diag.exit_watch(),
+                kill,
+                self.guards.close_grace,
+                self.guards.kill_wait,
+            )
+            .await
+        };
+        if let Some(e) = stopped {
             first.get_or_insert(e);
         }
 
@@ -587,6 +612,45 @@ impl Drop for Browser {
             self.dir.dir.display()
         ));
     }
+}
+
+/// Whether the teardown must kill Chrome instead of sending `Browser.close`: a refused target could not be
+/// held inert, or the page navigated and the end-of-test check did not end its pages.
+fn must_kill(layers: &Layers, page_navigated: bool) -> bool {
+    !layers.uninert().is_empty() || (page_navigated && !layers.is_quiesced())
+}
+
+/// The end-of-test sequence of [`Browser::check_layers`], with the kill as a parameter.
+///
+/// - A refused target that could not be held inert (`Layers::uninert`): **no navigation**, which would let it
+///   run (M40). The round trips run on what is already recorded, then `kill` ends Chrome hard, then the
+///   check's verdict is returned.
+/// - Otherwise the pages are ended (`quiesce_pages`). If that fails the check still runs and both are
+///   returned ([`Error::Quiesce`]), and the pages stay not-quiesced, so the teardown kills.
+/// - Otherwise the pages are marked quiesced and the check runs.
+async fn end_of_test(
+    cdp: &Cdp,
+    page: &Session,
+    layers: &Layers,
+    kill: impl FnOnce(),
+) -> Result<(), Error> {
+    if !layers.uninert().is_empty() {
+        let fenced = fence_and_check(cdp, page, layers).await;
+        kill();
+        return fenced;
+    }
+    if let Err(e) = quiesce_pages(page, cdp, layers).await {
+        let found = match fence_and_check(cdp, page, layers).await {
+            Ok(()) => "no violation was found".to_owned(),
+            Err(found) => found.to_string(),
+        };
+        return Err(Error::Quiesce {
+            cause: e.to_string(),
+            layers: found,
+        });
+    }
+    layers.set_quiesced();
+    fence_and_check(cdp, page, layers).await
 }
 
 /// Ends every page's life **while interception still answers**: the adopted page and each refused popup are

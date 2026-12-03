@@ -232,3 +232,6 @@ fn a_covered_issue_does_not_excuse_an_unexpected_page_report() {
     assert!(msg.contains("CSP violation img-src: blocked b"), "{msg}");
     assert!(!msg.contains("seen by the browser"), "{msg}");
 }
+
+#[path = "report_adv470_r3_tests.rs"]
+mod adv470_r3;

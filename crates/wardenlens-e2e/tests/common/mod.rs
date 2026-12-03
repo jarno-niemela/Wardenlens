@@ -217,13 +217,29 @@ pub(crate) async fn assert_speculative_links_fail_and_reach_nobody(markup: bool)
 /// check navigates every page to `about:blank` first, while interception still answers: the request is
 /// failed and recorded, the test fails, and the listener gets no connection and no byte.
 pub(crate) async fn assert_unload_requests_are_failed(handler: &str, expect_name: &str) {
+    assert_unload_requests_are_failed_with(handler, expect_name, false).await;
+}
+
+/// [`assert_unload_requests_are_failed`], optionally after a real click on a button (a user gesture, which
+/// Chrome needs before it shows a `beforeunload` dialog) and, then, asserting that the dialog really
+/// opened during the end-of-test navigation.
+pub(crate) async fn assert_unload_requests_are_failed_with(
+    handler: &str,
+    expect_name: &str,
+    gesture: bool,
+) {
     use std::net::Ipv4Addr;
     use wardenlens_e2e::listeners::{PlainPage, TcpRecorder};
     use wardenlens_e2e::{Browser, BrowserPermit};
     let other = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
     let url = format!("http://127.0.0.1:{}/{expect_name}", other.port().unwrap());
+    let button = if gesture {
+        "<button id=\"g\" style=\"width:100px;height:40px\">x</button>"
+    } else {
+        ""
+    };
     let html = format!(
-        "<!doctype html><title>plain</title><script>{handler}</script><script>window.__done = Promise.resolve('ok');</script>"
+        "<!doctype html><title>plain</title>{button}<script>{handler}</script><script>window.__done = Promise.resolve('ok');</script>"
     )
     .replace("URL", &url);
     tokio::time::timeout(GUARD, async {
@@ -233,9 +249,23 @@ pub(crate) async fn assert_unload_requests_are_failed(handler: &str, expect_name
         browser.layers().allow_origin_port(plain.port());
         browser.page().navigate(&plain.url()).await.unwrap();
         assert_eq!(done(&browser.page()).await, "ok");
+        let mut dialogs = browser
+            .page()
+            .cdp()
+            .subscribe("Page.javascriptDialogOpening");
+        if gesture {
+            click(&browser.page(), browser.layers(), "#g").await;
+        }
         let verdict = browser.check_layers().await;
+        let opened = dialogs.try_recv().is_ok();
         browser.teardown().await.unwrap();
         let msg = failure(verdict);
+        if gesture {
+            assert!(
+                opened,
+                "no beforeunload dialog opened, so the test proved nothing about it"
+            );
+        }
         assert!(msg.contains(&format!("blocked request {url}")), "{msg}");
         assert_eq!(
             other.connections(),

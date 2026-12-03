@@ -207,6 +207,13 @@ impl Report {
     /// [`Report::expect`] matches it exactly, one expectation per entry; an expectation nothing matched
     /// fails too.
     ///
+    /// **`CspIssue` coverage.** A [`Violation::CspIssue`] (the browser's own report, `Audits.issueAdded`) is
+    /// *covered* by a page-side [`Violation::Csp`] of the same directive, **one issue per page report**, in
+    /// whatever order they arrived; a covered issue is not listed again, and the page report is then judged
+    /// as usual (an unexpected one still fails). An issue no page report covers means the page hid or broke
+    /// its reporter: it fails the test whatever was expected, and an expectation of that violation is
+    /// reported as never having come (the page-side report is what an expectation names).
+    ///
     /// # Errors
     ///
     /// [`Error::Violations`] listing the unexpected entries and the expectations that never came.

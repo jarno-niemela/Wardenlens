@@ -254,10 +254,10 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_left_open() {
         assert_eq!(
             r.methods_on("SX"),
             [
-                "Fetch.enable",
                 "Network.enable",
-                "Audits.enable",
                 "Runtime.enable",
+                "Fetch.enable",
+                "Audits.enable",
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -291,10 +291,10 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_left_open() {
         assert_eq!(
             order,
             [
-                "Fetch.enable",
                 "Network.enable",
-                "Audits.enable",
                 "Runtime.enable",
+                "Fetch.enable",
+                "Audits.enable",
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
                 "Page.addScriptToEvaluateOnNewDocument",

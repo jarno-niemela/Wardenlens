@@ -48,6 +48,12 @@ struct Inner {
     report: Report,
     /// The sessions of refused targets (popups): the end-of-test check round-trips each of them too.
     refused: std::sync::Mutex<Vec<String>>,
+    /// Why a refused target could not be held inert (a worker whose layers cannot be enabled and that
+    /// cannot be closed): while any is listed, the page must not be navigated or the browser closed,
+    /// because either can let that target run (ADR 0011 M40).
+    uninert: std::sync::Mutex<Vec<String>>,
+    /// The end-of-test navigation of every page succeeded: closing the browser runs no page handler.
+    quiesced: std::sync::atomic::AtomicBool,
 }
 
 /// The shared state of the layers of one browser. Cheap to clone.
@@ -101,6 +107,36 @@ impl Layers {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(session.to_owned());
+    }
+
+    /// Records that a refused target could not be held inert.
+    pub(crate) fn note_uninert(&self, why: &str) {
+        self.inner
+            .uninert
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(why.to_owned());
+    }
+
+    /// Why a refused target could not be held inert; empty when all are.
+    pub(crate) fn uninert(&self) -> Vec<String> {
+        self.inner
+            .uninert
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_quiesced(&self) {
+        self.inner
+            .quiesced
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_quiesced(&self) -> bool {
+        self.inner
+            .quiesced
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The sessions of the refused targets so far.
@@ -162,6 +198,18 @@ mod tests {
         assert!(l.report().entries().is_empty());
         list.allow(8);
         assert_eq!(l.ice_ports().snapshot().len(), 2, "one list, not a copy");
+    }
+
+    #[test]
+    fn the_inertness_and_quiesce_flags_start_clear_and_are_shared_by_clones() {
+        let a = Layers::new();
+        assert!(a.uninert().is_empty() && !a.is_quiesced());
+        let b = a.clone();
+        b.note_uninert("worker W1");
+        b.set_quiesced();
+        assert_eq!(a.uninert(), ["worker W1"]);
+        assert!(a.is_quiesced());
+        assert!(Layers::new().uninert().is_empty());
     }
 
     #[test]

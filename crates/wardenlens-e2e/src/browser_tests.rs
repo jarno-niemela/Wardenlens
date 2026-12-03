@@ -1331,4 +1331,166 @@ mod check_layers {
         assert!(matches!(err, Error::Closed(_)), "{err}");
         done(&cdp, peer);
     }
+
+    // ---- round 4: fail closed when a refused target cannot be held inert ----
+
+    fn navigating_peer() -> (Cdp, std::thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = seen.clone();
+        let (cdp, peer) = fake_peer(move |cmd| {
+            s.lock()
+                .unwrap()
+                .push(cmd["method"].as_str().unwrap().to_owned());
+            let mut out = vec![ok(cmd, &json!({"result": {"value": 0}}))];
+            if cmd["method"] == "Page.navigate" && cmd["sessionId"] == "S1" {
+                out.push(json!({"method": "Page.loadEventFired", "sessionId": "S1", "params": {}}));
+            }
+            out
+        });
+        (cdp, peer, seen)
+    }
+
+    /// A worker that could not be held inert: the page is **not** navigated (that releases it), Chrome is
+    /// killed after the round trips, and the recorded violations come back.
+    #[tokio::test]
+    async fn an_uninert_target_means_no_navigation_a_kill_after_the_fence_and_the_recorded_verdict()
+    {
+        let (cdp, peer, seen) = navigating_peer();
+        let layers = Layers::new();
+        layers.note_uninert("worker W1: Fetch.enable failed");
+        layers.report().add(Violation::LayerSetup {
+            kind: "worker".to_owned(),
+            detail: "Fetch.enable".to_owned(),
+        });
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let kills = std::cell::Cell::new(0);
+        let verdict = end_of_test(&cdp, &page, &layers, || kills.set(kills.get() + 1)).await;
+        done(&cdp, peer);
+        assert!(
+            matches!(verdict, Err(Error::Violations { .. })),
+            "{verdict:?}"
+        );
+        assert_eq!(kills.get(), 1);
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            !seen.contains(&"Page.navigate".to_owned()),
+            "the page was navigated: {seen:?}"
+        );
+        assert_eq!(
+            seen,
+            ["Browser.getVersion", "Runtime.evaluate"],
+            "the fence ran, nothing else"
+        );
+        assert!(!layers.is_quiesced());
+    }
+
+    /// The kill comes after the fence, not before: the round trips need the live connection.
+    #[tokio::test]
+    async fn the_kill_of_an_uninert_target_comes_after_the_round_trips() {
+        let (cdp, peer, seen) = navigating_peer();
+        let layers = Layers::new();
+        layers.note_uninert("x");
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let at_kill = std::cell::RefCell::new(Vec::new());
+        let seen2 = seen.clone();
+        end_of_test(&cdp, &page, &layers, || {
+            at_kill.replace(seen2.lock().unwrap().clone());
+        })
+        .await
+        .unwrap();
+        done(&cdp, peer);
+        assert_eq!(
+            *at_kill.borrow(),
+            ["Browser.getVersion", "Runtime.evaluate"]
+        );
+    }
+
+    /// The normal path: navigated, marked quiesced, no kill.
+    #[tokio::test]
+    async fn a_normal_end_navigates_marks_the_pages_quiesced_and_does_not_kill() {
+        let (cdp, peer, seen) = navigating_peer();
+        let layers = Layers::new();
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let kills = std::cell::Cell::new(0);
+        end_of_test(&cdp, &page, &layers, || kills.set(1))
+            .await
+            .unwrap();
+        done(&cdp, peer);
+        assert_eq!(kills.get(), 0);
+        assert!(layers.is_quiesced());
+        assert_eq!(
+            seen.lock().unwrap().first().map(String::as_str),
+            Some("Page.navigate")
+        );
+    }
+
+    /// A navigation that fails: the check still runs, both come back, the pages are not quiesced.
+    #[tokio::test]
+    async fn a_failed_navigation_still_runs_the_check_returns_both_and_stays_not_quiesced() {
+        let (cdp, peer) = fake_peer(|cmd| {
+            if cmd["method"] == "Page.navigate" {
+                vec![
+                    json!({"id": cmd["id"], "error": {"code": -32000, "message": "cannot navigate"}}),
+                ]
+            } else {
+                vec![ok(cmd, &json!({"result": {"value": 0}}))]
+            }
+        });
+        let layers = Layers::new();
+        layers.report().add(Violation::WindowOpen {
+            url: "u".to_owned(),
+        });
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let err = end_of_test(&cdp, &page, &layers, || {}).await.unwrap_err();
+        done(&cdp, peer);
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Quiesce { .. }), "{msg}");
+        assert!(
+            msg.contains("cannot navigate") && msg.contains("window.open of u"),
+            "{msg}"
+        );
+        assert!(!layers.is_quiesced());
+        // And with nothing recorded the message says so.
+        let (cdp, peer) = fake_peer(|cmd| {
+            if cmd["method"] == "Page.navigate" {
+                vec![json!({"id": cmd["id"], "error": {"code": -1, "message": "nope"}})]
+            } else {
+                vec![ok(cmd, &json!({"result": {"value": 0}}))]
+            }
+        });
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let err = end_of_test(&cdp, &page, &Layers::new(), || {})
+            .await
+            .unwrap_err();
+        done(&cdp, peer);
+        assert!(err.to_string().contains("no violation was found"), "{err}");
+    }
+
+    /// The teardown decision, over every combination.
+    #[test]
+    fn the_teardown_kills_unless_the_page_never_navigated_or_was_quiesced_and_nothing_is_uninert() {
+        for (uninert, navigated, quiesced, kill) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, true),
+            (false, true, true, false),
+            (true, false, false, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, true),
+        ] {
+            let layers = Layers::new();
+            if uninert {
+                layers.note_uninert("w");
+            }
+            if quiesced {
+                layers.set_quiesced();
+            }
+            assert_eq!(
+                must_kill(&layers, navigated),
+                kill,
+                "uninert {uninert} navigated {navigated} quiesced {quiesced}"
+            );
+        }
+    }
 }

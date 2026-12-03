@@ -10,12 +10,19 @@ use crate::error::{Error, escape_controls};
 pub struct Session {
     cdp: Cdp,
     id: String,
+    /// Set by the first [`Session::navigate`] (shared by every clone): a page that navigated has run page
+    /// script, so the browser is not closed without the end-of-test check (see `Browser::teardown`).
+    navigated: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Session {
     /// A session handle for the flat session `id` on `cdp`.
     pub(crate) fn new(cdp: Cdp, id: String) -> Self {
-        Self { cdp, id }
+        Self {
+            cdp,
+            id,
+            navigated: std::sync::Arc::default(),
+        }
     }
 }
 
@@ -24,6 +31,11 @@ impl Session {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Whether this session (or a clone) ever navigated.
+    pub(crate) fn has_navigated(&self) -> bool {
+        self.navigated.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The connection this session lives on, for subscriptions.
@@ -48,6 +60,8 @@ impl Session {
     /// A command error; [`Error::Protocol`] when Chrome refuses the navigation (`errorText`);
     /// [`Error::CommandTimeout`] when no load event arrives.
     pub async fn navigate(&self, url: &str) -> Result<(), Error> {
+        self.navigated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut loaded = self.cdp.subscribe("Page.loadEventFired");
         let result = self.send("Page.navigate", json!({ "url": url })).await?;
         if let Some(text) = result.get("errorText").and_then(Value::as_str) {

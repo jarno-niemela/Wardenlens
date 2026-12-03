@@ -82,6 +82,11 @@
   // however it gets into the document. Best effort: the control is the profile's network prediction
   // preference (ADR 0011 M34); this is the signal that fails the test.
   var RELS = ['preconnect', 'dns-prefetch', 'prefetch', 'preload', 'modulepreload', 'prerender'];
+  // Arrays this script fills are filled with `defineProperty`, never by assignment: a page can put an index
+  // accessor on Array.prototype (a setter that swallows the assignment, a getter that answers for it).
+  function setp(a, k, v) {
+    defineProperty(a, k, { value: v, writable: true, enumerable: true, configurable: true });
+  }
   var seen = [];
 
   function isSpace(c) { return c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'; }
@@ -112,7 +117,7 @@
     if (which === null || own(el, href)) { return; }
     var key = which + ' ' + href;
     for (var i = 0; i < seen.length; i++) { if (seen[i] === key) { return; } }
-    seen[seen.length] = key;
+    setp(seen, seen.length, key);
     emitFields('link', ['r', which, 'u', href]);
   }
   function isLink(el) {
@@ -164,14 +169,14 @@
           for (var m = 0; m < els.length; m++) { if (els[m] === el) { k = m; break; } }
           if (k < 0) {
             k = els.length;
-            els[k] = el;
-            rels[k] = apply(getAttribute, el, ['rel']);
-            hrefs[k] = apply(getAttribute, el, ['href']);
+            setp(els, k, el);
+            setp(rels, k, apply(getAttribute, el, ['rel']));
+            setp(hrefs, k, apply(getAttribute, el, ['href']));
             checkValues(el, rels[k], hrefs[k]);
           }
           var name = read(gAttrName, r);
           var old = read(gOldValue, r);
-          if (name === 'rel') { rels[k] = old; } else if (name === 'href') { hrefs[k] = old; }
+          if (name === 'rel') { setp(rels, k, old); } else if (name === 'href') { setp(hrefs, k, old); }
           checkValues(el, rels[k], hrefs[k]);
         }
         for (var i2 = 0; i2 < records.length; i2++) {

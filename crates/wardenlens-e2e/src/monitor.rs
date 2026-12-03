@@ -196,6 +196,14 @@ impl Monitor {
         }
     }
 
+    /// **What cannot be held inert is never navigated or closed.** A dedicated worker has no `Fetch`
+    /// (`'Fetch.enable' wasn't found`) and cannot be closed (`Specified target doesn't support closing`):
+    /// it stays paused, which is inert **until the page is navigated away** (measured: its WebSocket
+    /// handshake and WebTransport datagrams went out then, M40). Such a target is listed in
+    /// `Layers::uninert`; the end-of-test check then fences, kills Chrome and returns the verdict, with no
+    /// navigation, and the teardown kills instead of sending `Browser.close`. `Network` and `Runtime` are
+    /// enabled first so that what such a target opens before the end is at least logged.
+    ///
     /// A refused target is **failed closed and resumed, and then left alone** (#469 asked for a close
     /// instead of a resume; both halves of that were measured not to work, M31):
     ///
@@ -240,14 +248,16 @@ impl Monitor {
         let me = self.clone();
         tokio::spawn(async move {
             let ports = me.layers.ice_ports().snapshot();
+            // `Network` and `Runtime` first: a worker has no `Fetch`, and what it opens is then at least
+            // logged (`webSocketCreated`, `webTransportCreated`) before the failing steps.
             let steps: [(&str, Value); 8] = [
+                ("Network.enable", json!({})),
+                ("Runtime.enable", json!({})),
                 (
                     "Fetch.enable",
                     json!({ "patterns": [{ "urlPattern": "*" }] }),
                 ),
-                ("Network.enable", json!({})),
                 ("Audits.enable", json!({})),
-                ("Runtime.enable", json!({})),
                 ("Runtime.addBinding", json!({ "name": BINDING })),
                 (
                     "Page.addScriptToEvaluateOnNewDocument",
@@ -268,6 +278,12 @@ impl Monitor {
                         kind: peer_text(&kind),
                         detail: format!("{method}: {}", peer_text(&e.to_string())),
                     });
+                    if kind != "page" {
+                        // A worker cannot be failed closed and cannot be closed: it is paused and must
+                        // stay paused, so nothing may navigate the page or close the browser (M40).
+                        me.layers
+                            .note_uninert(&format!("{kind} target {target_id}: {method} failed"));
+                    }
                     me.close_target(target_id);
                     return;
                 }
@@ -285,12 +301,26 @@ impl Monitor {
     /// `Target.closeTarget` for a target that cannot be failed closed (it has no session, or a layer could
     /// not be enabled on it). A refusal (a worker cannot be closed) leaves the target paused at start, which
     /// is inert; the violation is already recorded.
+    ///
+    /// **A close that errors means the target cannot be held inert**: a dedicated worker answers "Specified
+    /// target doesn't support closing", stays paused, and then runs when the page is navigated away or the
+    /// session detaches (measured, M40). That is recorded in `uninert`, and the end-of-test check then ends
+    /// Chrome hard instead of navigating or closing.
     fn close_target(&self, target_id: String) {
         let cdp = self.cdp.clone();
+        let layers = self.layers.clone();
         tokio::spawn(async move {
-            let _answer = cdp
+            if let Err(e) = cdp
                 .send(None, "Target.closeTarget", json!({ "targetId": target_id }))
-                .await;
+                .await
+            {
+                let why = peer_text(&e.to_string());
+                layers.note_uninert(&format!("{target_id}: {why}"));
+                layers.report().add(Violation::LayerSetup {
+                    kind: "target".to_owned(),
+                    detail: format!("Target.closeTarget: {why}"),
+                });
+            }
         });
     }
 

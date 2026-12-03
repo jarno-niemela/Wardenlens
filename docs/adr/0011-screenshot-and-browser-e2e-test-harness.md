@@ -438,7 +438,9 @@ Every test runs with **all** of the following; there is no way to turn a layer o
      after `Target.closeTarget` answered `success` (M31). It is **not closed**: a request that `Fetch` has paused and the harness has not answered
      yet is continued by Chrome when the target goes away, so closing right after the resume let `GET /popup` through in about one run in four
      (M31). It stays open, every request failed, until the browser is torn down. (A target with no session in its event, or one whose layers
-     cannot be enabled, can only be closed.)
+     cannot be enabled, can only be closed. **A target that cannot be closed either, a dedicated worker, stays paused and is not inert**: the page
+     must not be navigated, nor the browser closed, because either lets it run (M40). The end-of-test check then fences, **kills Chrome** and returns the
+     recorded violations; the teardown of a browser whose page navigated and whose pages were not ended by the check kills it too.)
    - (e) **keeps popup blocking on** (it drops `--disable-popup-blocking`, section 2) and **never turns it off to make a test pass**.
    M21: with popup blocking on, a script-only `window.open` (no user gesture) **returned `null`, the other listener received nothing
    because the popup blocker refused the call, not because of auto-attach**, and `Page.windowOpen` still reported the URL; a
@@ -1274,6 +1276,15 @@ init scripts apply (the wrapper was present, 0 datagrams); `runImmediately` is a
 capture their intrinsics at document start, build every payload by hand from strings, and on any failure send a fixed `{"k":"report-failed"}` that fails the test.
 The CDP side is the authoritative signal for the CSP: `Audits.issueAdded` with a `ContentSecurityPolicyIssue` (not report-only) is a `CspIssue` entry, covered only
 by one page-side report of the same directive, so a page that hides its report fails the test.
+
+**M40. A refused dedicated worker** (#470 round 4, adversary r3 `adv470r3_*worker*`, 3 of 3 runs before the fix): a dedicated worker made from a `blob:` URL attaches
+as a `worker` target, `waitingForDebugger: true`. On its session `Fetch.enable` answers `'Fetch.enable' wasn't found (code -32601)`; `Target.closeTarget` answers
+`Specified target doesn't support closing` (code -32602). It then stays paused: with the page alive for 1.5 s, the listener had 0 connections. **When the end-of-test check
+navigated the page to `about:blank`, the worker ran**: its WebSocket handshake reached another loopback port (1 request) and its WebTransport sent 2 QUIC datagrams, with
+no `webSocketCreated` or `webTransportCreated` seen because `Network` was never enabled on that session. What releases it is the **navigation** of its owner page (its session
+is torn down with the document and the paused start then proceeds); `Browser.close` without a navigation did not release it in the one run measured. The fix: `Network` and
+`Runtime` first, any failure on a non-page target, or a `closeTarget` error, marks the target not inert, and the check then fences and kills Chrome without navigating
+(0 requests and 0 datagrams in 3 of 3 runs for the dedicated and the shared worker cases). Not measured: whether the close of a **shared** worker target works.
 
 ## Consequences
 
