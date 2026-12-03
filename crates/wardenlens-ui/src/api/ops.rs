@@ -187,6 +187,17 @@ pub const LOGOUT: Op = Op {
     response: None,
 };
 
+/// `GET /api/v1/me/preferences`: the caller's UI preferences (the live grid reads its maximum and minimum tile).
+pub const GET_PREFERENCES: Op = Op {
+    id: "get_preferences",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/me/preferences",
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("Preferences"),
+};
+
 /// Every operation the UI may call. A page task adds its rows here and nowhere else.
 pub const OPS: &[Op] = &[
     HEALTH,
@@ -196,4 +207,5 @@ pub const OPS: &[Op] = &[
     GET_SESSION,
     LOGIN,
     LOGOUT,
+    GET_PREFERENCES,
 ];
