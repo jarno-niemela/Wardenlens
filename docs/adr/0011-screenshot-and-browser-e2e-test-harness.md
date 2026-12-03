@@ -141,8 +141,9 @@ fails, never skips, when Chrome is missing.**
 - **The client** (`wardenlens-e2e::cdp`, an estimate of 300 lines): one reader thread reads NUL-terminated frames with a **frame cap of
   64 MiB** (a longer frame is an error that kills the browser) and forwards each parsed message through a **bounded** channel (capacity
   1024; a full channel fails the test with `CDP event backlog` rather than growing without limit) into the test's tokio runtime; requests
-  carry increasing ids and are matched with `tokio::sync::oneshot`; events go to per-method subscribers; one flat session per target
-  (`Target.attachToTarget { flatten: true }`, section 3 item 7); each command has a **20 s hang guard**. **Writes go through one writer
+  carry increasing ids and are matched with `tokio::sync::oneshot`; events go to per-method subscribers; **exactly one flat session per target, obtained only through browser-level auto-attach**
+  (section 3 item 7: the harness never calls `Target.createTarget` and never `Target.attachToTarget` itself, so no target is attached
+  twice; M28); each command has a **20 s hang guard**. **Writes go through one writer
   thread** that owns `ChildStdin` and receives the encoded frames from a bounded channel (a blocking `write_all` on a pipe that Chrome
   has stopped reading must never stall the tokio runtime; `spawn_blocking` was rejected because its pool is shared with the test's other
   blocking work and a stuck write would hold a pool thread for good). A reader that sees EOF, **or a child that has exited** (a
@@ -178,8 +179,9 @@ real binary (`/opt/google/chrome/chrome` on this host) to skip the wrapper.** M1
 2. `<chrome> --version` with a **5 s** wall-clock hang guard prints a product name followed by `<major>.<minor>.<build>.<patch>`:
    `Google Chrome 158.0.8127.36` was measured (35 ms, M5); `Chromium` and `Google Chrome for Testing` are accepted by taking
    the first dotted four-number group after any product text (the Chrome-for-Testing form is **not** verified here, it is not
-   installed). **The `--version` run uses the allow-list environment of the launch (without `FONTCONFIG_FILE`) and a temporary `HOME`**
-   that is deleted afterwards, so it neither reads nor writes the developer's real home. **The full version string is the one
+   installed). **The `--version` run uses an allow-list environment of its own: `PATH` (copied), `HOME` and `TMPDIR` both set to one temporary
+   directory `<base>/wl-e2e-ver-<pid>-<random>` (created like `<dir>`, see "Profile and temp path", and removed afterwards) and `TZ=UTC`; no
+   `FONTCONFIG_FILE`**, so it neither reads nor writes the developer's real home or temp directory. **The full version string is the one
    thing compared with the sidecar of each baseline (section 6); the same rule is used in both places.**
 3. the shell: `/bin/sh` must exist and be executable; **a missing `/bin/sh` is reported as such** (`wardenlens-e2e: /bin/sh is missing;
    the pipe launch needs it (ADR 0011)`), not as a Chrome failure;
@@ -269,7 +271,7 @@ about:blank
   Three entries of `chromiumoxide`'s default set are **deliberately not carried over**: `--disable-popup-blocking` (popup blocking is
   what refuses a `window.open` without a user gesture, M21; section 3 item 7), `--remote-debugging-port=0` (the transport is a pipe),
   and **`--enable-features=NetworkService,NetworkServiceInProcess`**: `NetworkServiceInProcess` runs the network service inside the
-  browser process, which weakens its sandbox, and nothing needs it (the adversary's and my pipe probes never passed it and Chrome 158
+  browser process, which weakens its sandbox, and nothing needs it (the pipe probes of the reviews and of `277r3/rs/pipe.rs` never passed it and Chrome 158
   loaded, navigated and screenshotted normally; **M2 was measured with it, so #285's re-measurement covers its removal**).
   `MediaRouter` is added to `--disable-features` so that Cast discovery, which uses multicast DNS from the browser process, is off;
   **whether the browser process sends any multicast with it off is unmeasured** (section 3, last paragraph). **#285 repeats the ten-shot,
@@ -290,7 +292,7 @@ about:blank
   the allow-list, because `/bin/sh` adds `PWD` and the wrapper adds its three variables: M15 measured `{HOME, PATH, PWD, TMPDIR}` for the
   real binary and the same plus the wrapper's three for `google-chrome`. The test is on what the builder passes.)
 - **Runtime check of the command line: detects and kills; prevention is the exact-list test.** After the first protocol answer the
-  harness reads `/proc/<chrome pid>/cmdline` (the pid `Command` returned), splits it on NUL and **requires `argv[1..]` to equal the
+  harness reads `/proc/<chrome pid>/cmdline` (the pid `Command` returned), splits it on NUL **and drops the final empty element that the trailing NUL produces**, and **requires `argv[1..]` to equal the
   non-comment lines of `chrome-args.txt` exactly** (`{PROFILE}` substituted), the same comparison as the unit test and for the same
   reason: a presence check passed a duplicate `--host-resolver-rules` (the last one wins, so the catch-all was replaced) and an added
   `--remote-debugging-port=0` in the adversary's probe (`r4_cmdline_presence.py`, M24), while the exact comparison rejects those and
@@ -301,36 +303,53 @@ about:blank
   which is why the list is also tested before launch.
 - **Profile and temp path: one pinned layout, and the Unix socket arithmetic.** A fresh directory per browser under a short base
   `<base>`, named `wl-e2e-<pid>-<random>` (`<pid>` up to 7 digits, the kernel's `pid_max` ceiling of 4 194 304; `<random>` exactly 8
-  characters), laid out as
-  `<dir> = <base>/wl-e2e-<pid>-<random>`, holding `profile/`, `tmp/`, `fonts.conf` and `harness.pid`, with `HOME` and
-  `--user-data-dir` set to `<dir>/profile` and `TMPDIR` to `<dir>/tmp`. **Chrome creates `<TMPDIR>/com.google.Chrome.XXXXXX/SingletonSocket`** (`com.google.Chrome.` is
-  18 bytes, the random suffix 6, `SingletonSocket` 15), and a Unix socket path must fit `sun_path`, which is **108 bytes including
-  the terminating NUL, so at most 107**. The path is `len(TMPDIR) + 1 + 24 + 1 + 15 = len(TMPDIR) + 41`, hence `len(TMPDIR)` must be
-  **at most 66**: with `TMPDIR = <base>/wl-e2e-<pid>-<random>/tmp` that is `len(<base>) + 1 + 7 + 7 + 1 + 8 + 4 = len(<base>) + 28`, so
-  **`len(<base>)` is at most 38**. The base is `std::env::temp_dir()` when its length is at most 38 bytes, otherwise `/tmp` (4); a unit
-  test computes the socket path length for the longest `<pid>` and asserts 107 or less. The round 1 failure (`Socket path too long`, M1)
-  was a base of about 100 bytes. With the pipe the only sockets are those Chrome makes for itself, so this is the one path constraint.
-- **Teardown order, always (also on panic, through `Drop`):** (1) send `Browser.close` and give it 5 s, then kill Chrome if it is still
-  there; (2) wait for the child; (3) close the harness's pipe ends and join the stderr drain (both bounded, above); (4) **scan `/proc`
-  until no process names the profile directory in its command line, bounded by a 5 s guard** (a renderer can outlive the browser
-  process for a moment); (5) delete the browser's directory and **check that it is gone**, repeating the scan and the delete once if it
-  is back; (6) **only then release the process-wide semaphore permit** (section 4). A permit released first would let the next test
-  start while the previous Chrome still holds memory and its directory. Measured (M25, security `teardown3.py`): deleting the profile
-  right after `kill` and `wait`, **with no scan, left the directory recreated in 1 of 3 runs here (2 of 3 in the review)**, by a
-  helper process that was still writing; hence the scan in step 4 and the check in step 5. M15: after kill, wait and the scan no process
-  named the profile and the directory was gone.
+  characters), `<dir> = <base>/wl-e2e-<pid>-<random>`, holding `profile/`, `tmp/`, `fonts.conf` and `harness.pid`, with `HOME` and
+  `--user-data-dir` set to `<dir>/profile` and `TMPDIR` to `<dir>/tmp`. **`<dir>` is created exclusively and with mode 0700**
+  (`tempfile::Builder` with `rand_bytes(8)` and `prefix("wl-e2e-<pid>-")`, which creates the directory with `mkdir` and fails if it
+  exists, and sets permissions `0o700`; the result is taken out of the `TempDir` guard so that nothing else deletes it) **and is removed
+  with `std::fs::remove_dir_all`** in the teardown below. **Chrome creates `<TMPDIR>/<prefix><XXXXXX>/SingletonSocket`**, and a Unix
+  socket path must fit `sun_path`, which is **108 bytes including the terminating NUL, so at most 107**. The path is `len(TMPDIR) + 1 +
+  len(prefix) + 6 + 1 + 15`. **Measured prefix:** `com.google.Chrome.` (18 bytes; M30, Google Chrome 158, where a base of 38 gave exactly 107).
+  **Longest known prefix:** Chromium's `org.chromium.Chromium.` (22 bytes; **from the source, unmeasured here**, Chromium is not installed),
+  so the cap is derived from 22: `len(TMPDIR) + 1 + 22 + 6 + 1 + 15 = len(TMPDIR) + 45 <= 107`, hence `len(TMPDIR) <= 62`; with `TMPDIR =
+  <base>/wl-e2e-<pid>-<random>/tmp` that is `len(<base>) + 1 + 7 + 7 + 1 + 8 + 4 = len(<base>) + 28`, so **`len(<base>)` is at most 34**.
+  The base is `std::env::temp_dir()` when its length is at most 34 bytes, otherwise `/tmp` (4); a unit test computes the socket path length
+  for the longest `<pid>` and the 22-byte prefix and asserts 107 or less. (The round 1 failure, `Socket path too long`, M1, was a base of
+  about 100 bytes; M30 shows bases of 34, 35 and 38 starting with the 18-byte prefix.) With the pipe the only sockets are those Chrome
+  makes for itself, so this is the one path constraint.
+- **Teardown is an explicit `async fn`, never `Drop`.** Every test ends with `browser.teardown().await` (a test-scoped guard whose `Drop`
+  only logs that teardown was not called). **`Drop` does best-effort work and nothing else**: it calls `Child::kill` (non-blocking), never
+  waits, never calls `blocking_recv` or any other blocking call from a runtime thread, and **never panics** (ERR-1; a panic in `Drop`
+  during unwinding aborts); whatever it could not do is left to the next run's start-up cleanup. **The teardown order:** (1) send
+  `Browser.close` and give it 5 s, then kill Chrome if it is still there; (2) wait for the child; (3) close the harness's pipe ends,
+  join the stderr drain **and the writer thread** (each bounded by a 5 s guard, above); (4) **scan `/proc` until no process names the
+  directory `<dir>` in its command line**; (5) remove `<dir>` with `std::fs::remove_dir_all` and **check that it is gone**, repeating
+  the scan and the removal once if it is back; (6) **only then release the process-wide semaphore permit** (section 4). A permit released
+  first would let the next test start while the previous Chrome still holds memory and its directory. **Failure is loud:** if the scan
+  of step 4 reaches its 5 s expiry with a process still naming `<dir>`, or if `<dir>` still exists after the repeat, **the test fails and
+  the message names the path** (and the surviving pids); **the existence check of step 5 is the real guard**, the scan only makes it
+  likely to pass. **How the scan waits without a TEST-5 sleep in a test:** the polling loop lives in the **harness library**, not in a
+  test, as a bounded guard loop (`tokio::time::timeout` around a loop that re-reads `/proc` and awaits `tokio::time::sleep` of 50 ms
+  between rounds): TEST-5 allows a real clock as a hang guard, and a poll step inside a library whose total is bounded by the guard is
+  that, not a test waiting for time to pass. Measured (M25, security `teardown3.py`): deleting the profile right after `kill` and
+  `wait`, **with no scan, left the directory recreated in 1 of 3 runs here (2 of 3 in the review)**, by a helper process that was still
+  writing; hence steps 4 and 5. M15: after kill, wait and the scan no process named the profile and the directory was gone.
 - **Orphans: none for the browser, one leftover directory.** With a pipe Chrome exits when the harness is killed: M16 killed a harness
   with SIGKILL and 3 s later the main Chrome pid was gone and no process named the profile, for the wrapper and for the real binary
   (the round 2 TCP port design left Chrome running, adversary q2). A harness killed by SIGKILL cannot run `Drop`, so its
   `wl-e2e-<pid>-*` **directory stays in `<base>`**. **Start-up cleanup**, run once per process before the first launch:
   it considers only entries of `<base>` whose names start with `wl-e2e-`, that are **directories** (an `lstat`, never following a
   symlink, so a symlink named `wl-e2e-x` is skipped untouched) and that are **owned by the current uid**; an entry that cannot be read
-  or removed (another user's, permission denied) is skipped, **never fatal**. An entry whose `harness.pid` names a live process is left
-  alone; one whose pid is dead is removed; **an entry with no `harness.pid` or an unreadable one is removed only if its modification
-  time is older than 1 hour** (the file is absent for the few milliseconds between `mkdir` and the first write, and a younger entry may
-  belong to a harness that is starting right now). **Order:** a harness creates its directory and writes `harness.pid` (write to a
-  temp name, then rename) **before** it releases its first permit to launch anything and **before it runs this cleanup**, so a
-  concurrent harness's cleanup can never find this process's directory without a pid file or with a dead pid.
+  or removed (another user's, permission denied) is skipped, **never fatal**. **`harness.pid` holds the harness pid and its start time**
+  (`starttime`, field 22 of `/proc/<pid>/stat`): an entry is **live** only if that process exists **and** has the same start time, so a
+  pid that the kernel has since reused for an unrelated process does not keep a dead harness's directory forever (and a reused pid never
+  makes a live directory look dead). A live entry is left alone; a dead one is removed; **an entry with no `harness.pid` or an unreadable
+  one is removed only if its modification time is older than 1 hour**. **Why a concurrent harness's directory is not deleted:** the
+  directory is created with `mkdir`, so its modification time is "now"; the file is written (temp name, then rename) within
+  milliseconds; between the two the entry has no pid file but is **younger than 1 hour**, so the age rule leaves it alone; after the
+  rename it has a pid file with a live pid and start time. A harness writes its own `harness.pid` **before** it runs the cleanup, so it
+  never judges its own directory. The remaining case, a harness that hangs for over an hour between `mkdir` and the pid file, would lose
+  its directory: that is a stated residual, bounded by the 60 s test guard being far below it.
 - **Timeouts (hang guards, TEST-5 (a)):** launch to first protocol answer 8 s (measured 0.7 to 0.9 s cold in M15), each command 20 s,
   each wait 20 s (section 5, item 6), and **each test 60 s measured from the moment its semaphore permit is taken** (time spent
   queued behind the other tests is not charged to it, section 4).
@@ -355,7 +374,7 @@ Every test runs with **all** of the following; there is no way to turn a layer o
    (another local service, for example the NVR's own port).
 2. **`no-proxy-server`, `disable-component-update` and the scrubbed environment** (section 2). Without them, a proxy variable in
    the environment sent the WebSocket `CONNECT`, the foreign `GET`s **and Chrome's own update and Google traffic** to the
-   proxy, bypassing the resolver rule (the adversary's round 2 probes, M9: their Chrome carried the catch-all rule but **neither** `--no-proxy-server`
+   proxy, bypassing the resolver rule (the adversary's first probe set, `adv277/*`, M9: their Chrome carried the catch-all rule but **neither** `--no-proxy-server`
    **nor** `--disable-component-update` and inherited the environment; the proxy was a fake on loopback that never forwarded, and the
    proxy variables were set only in the probe that tested them).
 3. **Request interception** (`Fetch.enable` on every request): `http`/`https` requests to anything but the origin
@@ -373,31 +392,73 @@ Every test runs with **all** of the following; there is no way to turn a layer o
    covered by the CSP plus detection, not by the resolver.** A planted page served with a weaker policy, or a CSP that grows a
    wider `connect-src`, is caught by the next item only if the socket is actually created.
 6. **CSP violations fail the test** (section 4, "Injections").
-7. **Every target is covered, not only the test's page.** Per-page interception, the binding and the WebSocket log do not reach a
-   popup, a `target=_blank` link or a worker: M21 (security `popup.py`, `popup_fix.py`) shows that with `--disable-popup-blocking` a
-   `window.open` and an anchor click each opened a **second page target to another loopback port**, which received its request, with
-   **nothing** in the page's interception log. The harness therefore (a) **drops `--disable-popup-blocking`** (section 2), (b) enables
-   **browser-level auto-attach**, `Target.setAutoAttach { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }`, and repeats it
-   on every attached session so children are attached too, and (c) for **every attached target**, while it is paused at start, enables
-   `Fetch`, `Network` logging (`webSocketCreated`) and the CSP binding with the init scripts of section 4 and item 8, **then** sends
-   `Runtime.runIfWaitingForDebugger`. **Any `page`, `worker`, `shared_worker` or `service_worker` target other than the page the harness
-   itself created fails the test** (type and URL in the message); `iframe` targets get the same layers and are not failures (the
-   production CSP has no `frame-src`, `default-src 'none'` applies). M21: with popup blocking left on and the layers applied through
-   auto-attach, the other listener received **nothing** in both the `window.open` and the click case, and the click's target was
-   failed by `Fetch`. **Interception inside workers and service workers is unmeasured** (they are attached and fail the test, but a
-   fetch from a worker that the harness permitted was not probed); #285 measures it.
+7. **Every target is covered, not only the test's page, and the page is adopted, not created.** Per-page interception, the binding
+   and the WebSocket log do not reach a popup, a `target=_blank` link or a worker: M21 (security `popup.py`, reviewer `popup_rv.py`)
+   shows that with `--disable-popup-blocking` a `window.open` and an anchor click each opened a **second page target to another
+   loopback port**, which received its request, with **nothing** in the page's interception log. The harness therefore:
+   - (a) **adopts the command-line `about:blank` page as the test's own page.** Chrome starts with that page and a `browser_ui` target
+     (`chrome://omnibox-popup.top-chrome/`) already present; a harness that also called `Target.createTarget` got a **second** page
+     and attached it twice (M28, `277r4adv/autoattach_initial.py`: three attached targets before the harness's own page). **The harness
+     never calls `Target.createTarget` and never `Target.attachToTarget`**: before auto-attach it lists `Target.getTargets`, requires
+     **exactly one `page` target** (else the launch fails, naming the list) and remembers its `targetId`; auto-attach then attaches it
+     (already running, so not paused), the harness enables the layers on its session and **only then navigates it** to the test URL, so
+     the init scripts apply to that navigation. Exactly **one session per target**;
+   - (b) enables **browser-level auto-attach**, `Target.setAutoAttach { autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+     filter: [{type: "page"}, {type: "iframe"}, {type: "worker"}, {type: "shared_worker"}, {type: "service_worker"}] }`, and repeats it
+     on every attached session so children are attached too. **The `filter` attaches only those five types: `browser_ui` and every
+     other `chrome://` target are never attached** (M28: without a filter the browser UI target was attached). The exact semantics of
+     an unlisted type under a `filter` without a trailing `{}` entry **must be confirmed by #285's first run** (the harness asserts
+     that no `browser_ui` session ever appears);
+   - (c) for **every attached target**, while it is paused at start, enables `Fetch`, `Network` logging (`webSocketCreated`) and the
+     CSP binding with the init scripts of section 4 and item 8, **then** sends `Runtime.runIfWaitingForDebugger`; **`Page.enable` on every
+     page session, and every `Page.windowOpen` event is recorded as a violation** (M21: the event reported the URL even when the
+     popup blocker refused the call);
+   - (d) applies an **allow-list, not a deny-list**: the adopted page and its `iframe` targets are allowed; **every other attached
+     target fails the test** (type and URL in the message), whatever its type, so a type added in a later Chrome fails closed. (The
+     production CSP has no `frame-src`, `default-src 'none'` applies, so iframes are same-origin `about:blank` or `srcdoc` at most.)
+   - (e) **keeps popup blocking on** (it drops `--disable-popup-blocking`, section 2) and **never turns it off to make a test pass**.
+   M21: with popup blocking on, a script-only `window.open` (no user gesture) **returned `null`, the other listener received nothing
+   because the popup blocker refused the call, not because of auto-attach**, and `Page.windowOpen` still reported the URL; a
+   `target=_blank` click (a user gesture) created a new target which `Fetch` failed (`blocked: .../anchor`), the other listener received
+   nothing and `Page.windowOpen` reported the URL. (The first reading of this measurement in round 4 credited auto-attach for the
+   `window.open` case; it was the blocker.) **Interception inside workers and service workers is unmeasured** (they are attached and
+   fail the test, but a fetch from a worker that the harness permitted was not probed); #285 measures it.
 8. **WebRTC is wrapped, not removed.** ADR 0010 keeps WebRTC as a planned live transport (spike #341), so `RTCPeerConnection` stays. M22
    (adversary `r2_webrtc.py`): a page under the production CSP with the catch-all rule, interception, the WebSocket log and the binding
    all on, creating an `RTCPeerConnection` whose STUN server is `127.0.0.2`, sent **three UDP datagrams to `127.0.0.2`** and every
-   harness log stayed empty (resolver rule, interception, `webSocketCreated` and the CSP `connect-src` do not see ICE). The harness
-   injects, **in every target through auto-attach (item 7), before any page script**, a script that wraps `RTCPeerConnection`,
-   `webkitRTCPeerConnection` and `RTCPeerConnection.prototype.setConfiguration`: every `iceServers[].urls` entry (a string or an
-   array; `stun:`, `stuns:`, `turn:`, `turns:`) whose **host is not `127.0.0.1` or `[::1]`** is reported through the binding (a violation
-   that fails the test) and **the constructor throws** (`TypeError`), so no ICE agent exists. The wrapper is **specified, not measured**:
-   planted test (g) is its measurement. **Limits, stated:** host-candidate gathering (the local interface addresses, and mDNS
-   obfuscation, which is multicast from the browser) and **TURN over TCP** are unmeasured and not covered (the adversary's probe saw no
-   TCP connection to its `127.0.0.2` TURN listener, but also did not establish that one could not occur); a configuration with **no**
-   `iceServers` is allowed. **#341 must revisit this item** when WebRTC is designed.
+   harness log stayed empty (resolver rule, interception, `webSocketCreated` and the CSP `connect-src` do not see ICE). M27
+   (`277r4adv/iframe_escape.py`, modes `ctor` and `remote`) shows the first wrapper design was **not enough**: obtaining the original
+   constructor through `RTCPeerConnection.prototype.constructor` created a connection and sent 3 datagrams to `127.0.0.2`; a **remote
+   candidate** at `127.0.0.2` given to `setRemoteDescription` made Chrome send **10 datagrams** there, with every harness log empty. The
+   wrapper therefore does all of the following, in **one init script registered separately from the clock and the reporter**:
+   - wraps `RTCPeerConnection` and `webkitRTCPeerConnection` and **also sets `RTCPeerConnection.prototype.constructor` (and the
+     `webkit` one) to the wrapper**, so the original function cannot be reached through an instance or the prototype;
+   - checks the **configuration** in the constructor and in `setConfiguration`: every `iceServers[].urls` entry (a string or an array;
+     `stun:`, `stuns:`, `turn:`, `turns:`) whose **host is not `127.0.0.1` or `[::1]`** is a violation, and so is **a port that is not
+     one the harness has registered** (`World::allow_ice_port`, an allow-list of harness-owned listeners that is **empty by default**; a
+     TURN or STUN port of another local service, for example the NVR's own port, is refused; no port may be omitted either, since a
+     default port is another local port); the violation is reported through the binding (it fails the test) and **the constructor
+     throws** (`TypeError`), so no ICE agent exists;
+   - checks **every candidate address** the page hands to Chrome: in `setRemoteDescription` the `a=candidate:` lines of the SDP (the
+     fifth field is the connection address, the sixth the port) and any `c=` line, and in `addIceCandidate` the candidate string (also
+     `candidate.address` when given): the address must be exactly `127.0.0.1` or `::1` and the port a registered one; otherwise a violation
+     and the promise is rejected with a `TypeError`. **It fails closed on anything it cannot parse**: an `a=candidate` or `c=` line that
+     does not match the grammar, a host that is a name (including an mDNS `.local` name), an unterminated field, an SDP that is not a string,
+     and `null`/`undefined` where a description is required are all violations, never skipped;
+   - is **present in every realm that runs page script**: the init script is registered with `Page.addScriptToEvaluateOnNewDocument`,
+     which runs in **every frame**, and M27 (mode `iframe`) shows it reached a same-origin `about:blank` iframe that the page script
+     created (the clock freeze held there and the constructor threw `TypeError: wl: ice stun:127.0.0.2:<port>`, binding report sent, 0
+     datagrams). Realms that do not get it are workers (no `RTCPeerConnection` in a dedicated worker in the probes' scope; **not
+     measured**) and any frame created in a way the script mechanism does not cover (**not measured**); such a target is an unexpected
+     target (item 7) and fails the test.
+   The wrapper is **specified, M27 measured the escapes it closes, and planted tests (g) and (h) measure the wrapper itself**.
+   **Remaining limits, handed to #341:** (1) with **no `iceServers`** Chrome still gathers **host candidates**, and with mDNS
+   obfuscation it **multicasts** mDNS queries and announcements from the browser process: unmeasured and not covered; (2) **TURN over
+   TCP** to a registered port is allowed and not probed (the review's probe saw no TCP connection to its `127.0.0.2` TURN listener, but
+   did not establish that none could occur); (3) whether **`--force-webrtc-ip-handling-policy`** (for example `disable_non_proxied_udp`)
+   or `WebRtcHideLocalIpsWithMdns` would close (1) is **unmeasured** and is not in the argument list; (4) the wrapper is defence for
+   tests, not a security boundary (a page can still reach other APIs); it must be redesigned with the transport. **#341 must revisit
+   this item** when WebRTC is designed.
 
 At the end of every test the harness fails it if any of these logs is non-empty (not at the first entry, so the message lists
 all of them): blocked or disallowed requests, unexpected WebSockets, CSP violations. **This covers requests that a page makes and
@@ -413,10 +474,17 @@ Chrome started with that map loads the planted page, and the environment unit te
 (d) a **`TZ`/`LANG` variance check**: a synthetic parent map with `TZ=Pacific/Auckland` and `LANG=fi_FI.UTF-8` is handed to the builder,
 and in the Chrome it starts the page's `new Date().toString()` equals the UTC rendering, `Intl.DateTimeFormat().resolvedOptions()` reports `UTC` and `en-US`, and
 `navigator.language` is `en-US`; (e) a **CSP violation before navigation**: a page with an inline script that is then navigated away
-from still fails the test (section 4); (f) a **popup**: `window.open` and a `target=_blank` click to **another loopback port**, each from
-the production-CSP fixture page, must fail the test (the new target is reported, the other listener receives nothing); (g) **WebRTC**:
-an `RTCPeerConnection` with `iceServers: [{urls: 'stun:127.0.0.2:3478'}]` must throw, be reported and fail the test, and a recording UDP
-listener on `127.0.0.2` receives nothing.
+from still fails the test (section 4); (f) a **popup**, three cases, each from the production-CSP fixture page to **another loopback
+port**, **with popup blocking left on** (it is never turned off to make this pass): (f1) a **`window.open` inside a click handler**, the
+click driven by `Input.dispatchMouseEvent` so that it carries a **user gesture**: a target is really created, auto-attach reports it, and the
+test fails naming the target; (f2) a **script-only `window.open` with no gesture**: the blocker refuses it (M21) and the test fails through the
+`Page.windowOpen` violation, not through a target; (f3) a **`target=_blank` anchor click**: a target is created and the test fails; in all three
+the other listener receives nothing; (g) **WebRTC, configuration**: an `RTCPeerConnection` with `iceServers: [{urls:
+'stun:127.0.0.2:3478'}]`, the same through `RTCPeerConnection.prototype.constructor`, and the same from a same-origin `about:blank` iframe
+the page creates, must each throw, be reported and fail the test, and a recording UDP listener on `127.0.0.2` receives nothing; (h)
+**WebRTC, remote candidate**: `setRemoteDescription` with an SDP whose `a=candidate:` line is at `127.0.0.2`, and `addIceCandidate` with
+such a candidate, each rejected, reported and failing the test, with the recording listener empty; plus an unparsable `a=candidate` line,
+which must also fail closed.
 
 **Not measured, stated as such: Chrome's browser-process traffic.** M9 shows that a Chrome with **no** catch-all rule and a proxy
 reaches Google endpoints (accounts, update, gstatic, clients2); no packet capture was ever taken of a Chrome **with** the rule, the
@@ -468,8 +536,8 @@ plain HTTP, which ADR 0009 section 8.1 allows on loopback).
   Role::Viewer)...`). **The users and cameras are synthetic** (inventory ids such as `cam-a`, names such as `Synthetic camera A`).
   **The seeded user's password hash is a committed, synthetic, precomputed PHC string** at `Cost::CURRENT` (the Argon2id cost of
   ADR 0009; the constant in `crates/wardenlens-api/src/password.rs` is authoritative), held by the fake `SessionUsers`.
-  **Premise corrected:** `hash_new_password` and `verify_stored` are **public** (`crates/wardenlens-api/src/lib.rs:105`, defined at
-  `password.rs:311` and `:323`), so the e2e crate *could* hash at run time; it does not, because a run-time hash costs about 0.2 s per
+  **Premise corrected:** `hash_new_password` and `verify_stored` are **public** (re-exported by `wardenlens-api`'s `lib.rs` as `pub use crate::password::{PasswordError, hash_new_password, verify_stored}` and defined
+  in `password.rs`), so the e2e crate *could* hash at run time; it does not, because a run-time hash costs about 0.2 s per
   login and a committed constant is reviewable. Only `PasswordCodec` and `Cost` are `pub(crate)`. **Where the strings live: two
   committed files under `crates/wardenlens-api/fixtures/`, `synthetic-user.phc` and `synthetic-user.password`** (the documented synthetic
   password, a credential for nothing), because they are defined by the api crate's hasher and belong with it; **the e2e crate reads
@@ -491,17 +559,25 @@ plain HTTP, which ADR 0009 section 8.1 allows on loopback).
   frozen by a script registered with `Page.addScriptToEvaluateOnNewDocument` (in **every** target, section 3 item 7) that holds the
   instant in one variable and exposes a setter. **What the freeze covers:** `Date`, `Date.now()`, `new Date()` with no argument,
   **`Intl.DateTimeFormat`** (`format` and `formatToParts` with **no or `undefined` argument**, which read the system clock), and
-  **`Temporal.Now.*`**; and **`performance.timeOrigin` is set to the frozen instant** (so `performance.timeOrigin + performance.now()`
-  is a time near the instant). **`performance.now()` is deliberately not frozen**: it stays monotonic, because
+  **`Temporal.Now.*`**; **`performance.timeOrigin` is defined as exactly the frozen instant** (as a number of milliseconds, on the
+  `performance` object); **`performance.timing.navigationStart`** (a getter on `PerformanceTiming.prototype`) **returns the frozen
+  instant**; and **`File`** is wrapped so that a `File` made without a `lastModified` gets the frozen instant (`File().lastModified`
+  otherwise reads the real clock, M29). **On `world.advance` the setter also sets `performance.timeOrigin` to the new instant**, so
+  `timeOrigin` always equals the current instant and `timeOrigin + performance.now()` is the instant plus the real milliseconds elapsed
+  since the setter ran (a small, bounded drift that is part of the stated timer limit below); `navigationStart` and a new `File`'s
+  `lastModified` follow the same variable. **`performance.now()` is deliberately not frozen**: it stays monotonic, because
   `requestAnimationFrame` loops, the stability check and every wait depend on time moving forward. **Known non-frozen source:
-  `document.lastModified`** (it reads the server's response time in the system zone; with `TZ=UTC` it is at least stable in format, M23);
-  **UI rule: pages do not use `document.lastModified`.** Measured (M23, adversary `r1_clock_leak.py` and `r1b_tz_utc.py`): with only the
+  `document.lastModified`** (it reads the server's response time in the system zone; with `TZ=UTC` it is at least stable in format, M23),
+  **treated as a UI rule: pages do not use `document.lastModified`**, and, because the `File` wrapper and the `navigationStart` getter
+  are specified but not measured, **a page does not read `performance.timing` or `File.lastModified` for display either** (the
+  self-test below measures the wrapper). Measured (M23, adversary `r1_clock_leak.py` and `r1b_tz_utc.py`): with only the
   `Date` freeze of M6, `Intl.DateTimeFormat().format()` with no argument, `formatToParts()`, `Temporal.Now`, `performance.timeOrigin +
   performance.now()` and `document.lastModified` all showed the **real** date, 2026-12-03 on the day of the run, while `Date.now()`
-  showed 2026-01-15. **A harness self-test (a fixture page, run by #285) reads every frozen source and asserts each equals the instant**
+  showed 2026-01-15 (M29: `performance.timing.navigationStart` and `new File([], 'x').lastModified` showed the real time too). **A harness self-test (a fixture page, run by #285) reads every frozen source and asserts each equals the instant**
   (`Date.now`, `new Date()`, `Date()`, `Intl.DateTimeFormat().format()` and `.formatToParts()`, `Temporal.Now.instant()` and
-  `.plainDateTimeISO()`, `performance.timeOrigin + performance.now()` within one second) and that `performance.now()` is strictly
-  increasing across two frames. **The page clock follows `world.advance`**: the harness, in the same call, evaluates the setter in
+  `.plainDateTimeISO()`, **`performance.timeOrigin === instant` exactly**, `performance.timing.navigationStart === instant`, and `new
+  File([], 'x').lastModified === instant`) and that **`performance.now()` is at least 0 and strictly increasing across two frames**,
+  before and after a `world.advance` (the same assertions at the new instant). **The page clock follows `world.advance`**: the harness, in the same call, evaluates the setter in
   the current document **and** replaces the init script for later navigations: `Page.addScriptToEvaluateOnNewDocument` returns an
   **identifier**, the harness keeps it, calls `Page.removeScriptToEvaluateOnNewDocument { identifier }` for the old clock script and
   registers a new one at the new instant (otherwise both would run, the stale one last or first by registration order). **The clock
@@ -583,7 +659,7 @@ The harness sets all of the following before each shot; M2 measures each.
    `awaitPromise`, a promise that resolves when the condition is true, **checked now, on every `MutationObserver` callback and
    on every animation frame** (a `requestAnimationFrame` loop, not a timer: it is not a sleep, and it ends when the condition
    holds). The animation-frame re-check is needed because state set in a microtask after the last DOM change raises no
-   mutation: the adversary's round 2 mutation-only wait probe hung to its guard although the condition had been true for 5 s (M13; with the
+   mutation: the adversary's first-set mutation-only wait probe (`adv277/p4_wait.py`) hung to its guard although the condition had been true for 5 s (M13; with the
    animation-frame re-check the same page resolved). **The wait guard is 20 s** (a hang guard, TEST-5 (a)) and the per-test
    timeout 60 s, so a wait that never resolves fails with its own message before the test timeout; the message lists the
    requests still in flight. The shell exposes readiness as **`data-wl-ready="<route>"` on `<html>`**, set after the route's
@@ -596,22 +672,28 @@ The harness sets all of the following before each shot; M2 measures each.
    `/api/v1/cameras/<id>/live/ws`, `/api/v1/events/ws` and `/api/v1/ws` (ADR 0007 and ADR 0008 section 6), and by resource `type`
    `EventSource`, `WebSocket` and `Media`. The list is one constant in the harness; a new streaming route adds itself to it in the same
    change (M18: an EventSource and a streaming `fetch` both stayed in the set forever, and the round 2 counter broke on both).
-   **One combined wait before every screenshot, and a re-wait that cannot race.** After every change of width or theme
-   (`Emulation.setDeviceMetricsOverride`, `Emulation.setEmulatedMedia`) the harness **first removes `data-wl-ready`** from `<html>`
-   (`Runtime.evaluate`), so the old attribute cannot satisfy the wait, and **the UI must set it again** once the new layout has
-   rendered: the shell listens for `resize` and for changes of `prefers-color-scheme`, finishes its re-render and its fetches, and sets
-   `data-wl-ready="<route>"` only **when no further work is scheduled for a later frame** (a UI rule, binding on #283 onwards). Then one
-   loop, run **one animation frame at a time**: in each frame it requires **all three** of (a) the readiness attribute present,
-   (b) the Rust-side in-flight set empty (after one more round trip so queued `Network` events are delivered), and (c)
-   `document.fonts.status === 'loaded'`; any frame in which one fails resets the count; **the loop ends after `K = 3` consecutive
-   frames in which all three hold** (and `await document.fonts.ready` is then evaluated once, separately, as its own awaited promise).
-   Why K = 3 (M24, `277r4/k_rewait.py`, built on the adversary's `r3_rewait.py`, which showed that the round 3 sequence passed at
-   once and the page then changed under the stability check): the probe's page re-renders in two steps, one frame-deferred fetch after
-   the layout change and a second fetch a chosen number of frames after the readiness attribute is set again. With a gap of 1 frame,
-   **K = 1 ended the loop after 1 frame with the intermediate text** (`rail`), K = 2, 3 and 4 held until the final text; with a gap of 3
-   frames, **K = 1 and K = 2 both ended early** (text still `rail`), **K = 3 and 4 were correct**. K = 3 is the smallest value that was
-   correct in both runs (one run per cell, so it is an estimate, not a proof); a UI whose ready attribute precedes deferred work by
-   more than two frames violates the UI rule above, and what remains is caught by the stability check that follows. **After the loop**
+   **One combined wait before every screenshot, and a re-wait that cannot race.** For every change of width or theme the harness does,
+   **in this order**: (1) **remove `data-wl-ready`** from `<html>` (`Runtime.evaluate`) and **wait for that command's reply**; (2) only then
+   send `Emulation.setDeviceMetricsOverride` and `Emulation.setEmulatedMedia`; (3) run the loop below. **The order matters (M26,
+   `277r4adv/rewait_order_lag.py`):** with the removal sent *after* the Emulation calls, the UI's `resize` handler can run first and
+   set the attribute again, and the removal then wipes the UI's signal; over 20 width changes the attribute was **never re-set in 1** (the
+   wait would have hung to its guard) and re-set in 19. Removing first, and waiting for the reply, means any later `data-wl-ready` was set
+   by the UI after the layout change. **The UI must set it again** once the new layout has rendered: the shell listens for `resize` and for
+   changes of `prefers-color-scheme`, finishes its re-render and its fetches, and sets `data-wl-ready="<route>"` only **when no further
+   work is scheduled for a later frame** (a UI rule, binding on #283 onwards). **The loop** runs one iteration at a time, an iteration being
+   **one animation frame wait plus one protocol round trip** (so that queued `Network` events are delivered): in each it requires **all
+   three** of (a) the readiness attribute present, (b) the Rust-side in-flight set empty, and (c) `document.fonts.status === 'loaded'`; any
+   iteration in which one fails resets the count; **the loop ends after `K = 3` consecutive iterations in which all three hold** (and
+   `await document.fonts.ready` is then evaluated once, separately, as its own awaited promise). **K = 3 is a margin, not part of the UI
+   rule** (the UI rule is "set the attribute only when nothing is scheduled"; K covers the UI that breaks it by a frame or two). Why K = 3
+   (M24, `277r4/k_rewait.py`, built on the adversary's `r3_rewait.py`, which showed that the round 3 sequence passed at once and the page
+   then changed under the stability check): the probe's page re-renders in two steps, one frame-deferred fetch after the layout change and a
+   second fetch a chosen number of **page frames** after the readiness attribute is set again; K counts **loop iterations**, each of which
+   spans at least one frame. With a gap of 1 frame, **K = 1 ended the loop after 1 iteration with the intermediate text** (`rail`), K = 2, 3
+   and 4 held until the final text; with a gap of 3 frames, **K = 1 and K = 2 both ended early** (text still `rail`), **K = 3 and 4 were
+   correct**. K = 3 is the smallest value that was correct in both runs (one run per cell, so it is an estimate, not a proof); a UI whose
+   ready attribute precedes deferred work by more than a few frames breaks the UI rule, and what remains is caught by the stability check
+   that follows. **After the loop**
    the harness freezes the animations, takes shot A, waits 12 animation frames, takes shot B (item 4). Focus and keyboard tests also wait
    on the accessibility tree, not on time. **The matrix runs this whole sequence for each of its ten shots** (section 7), never one wait
    for ten shots.
@@ -729,7 +811,7 @@ stack overflow, an out-of-memory kill) prints **no summary at all**, so neither 
    test that is silently skipped or deleted fails the gate instead of passing it.
 
 Any failure exits 1 and prints which rule failed with the numbers. **The tooling test for `gate-ui` (#285, in `scripts/tests/`) uses canned
-libtest output, including the adversary's round 2 capture** (`adv277r2/guard/out.txt`: a crate whose `b_live` binary calls `std::process::abort()`): the
+libtest output, including the adversary's second-set capture** (`adv277r2/guard/out.txt`: a crate whose `b_live` binary calls `std::process::abort()`): the
 captured text is `running 0 tests`, a `test result: ok. 0 passed` line, `running 3 tests`, `test result: ok. 3 passed`, `running 2
 tests`, then `error: test failed, to rerun pass '--test b_live'` and `process didn't exit successfully: ... (signal: 6, SIGABRT: process
 abort signal)` with no summary for the last binary; the test expects exit 1 (rules 1 and 2), and also feeds 0 passed, N-1 passed, N+1
@@ -812,25 +894,30 @@ All data is synthetic. **What touched the network, stated plainly.**
   design tried a TCP connection to a TEST-NET-2 address (`198.51.100.7:81`) and may have sent a DNS query for a `.invalid` name through
   the host resolver**; it hung until it was killed and the design was replaced by the `127.0.0.2` stand-in (M1). The `shots`, `matrix`,
   `video` and `csp` runs of round 1, after the dash fix, did carry `MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`.
-- **Round 2 and later probes, set by set** (all on loopback listeners with ephemeral ports, never a real proxy, never port 8080, the
-  sandbox kept, a non-forwarding fake where a proxy was needed). **Which launch flags and environment each set had matters, because the
+- **The later probe sets, one by one.** Each is named by its scratchpad directory, never by a round number, because the review rounds and
+  the fix rounds were numbered differently; all ran on loopback listeners with ephemeral ports, never a real proxy, never port 8080, the
+  sandbox kept, a non-forwarding fake where a proxy was needed. **Which launch flags and environment each set had matters, because the
   claims in M9 to M13 rest on them:**
-  - **`adv277/*` (the adversary's round 2 probes, behind M9, M10, M11 and the first halves of M12 and M13): the catch-all rule was
-    present; the environment was inherited (`env=dict(os.environ)`); neither `--no-proxy-server` nor `--disable-component-update` was
-    passed.** The only proxy variables were those that `p2_proxy.py` planted on purpose, pointing at a fake proxy on loopback that never
-    forwarded; the parent environment held none.
+  - **`adv277/*` (the adversary's first set, behind M9, M10, M11 and the first halves of M12 and M13): the catch-all rule was present; the
+    environment was inherited (`env=dict(os.environ)`); neither `--no-proxy-server` nor `--disable-component-update` was passed.** The
+    only proxy variables were those that `p2_proxy.py` planted on purpose, pointing at a fake proxy on loopback that never forwarded; the
+    parent environment held none.
   - **`277r2/d_wait*.py` (the second half of M13): inherited environment** (through `cdp2` without `clean=True`); the catch-all rule
     present.
   - **`277r2/a_env.py`: its last run dropped `--no-proxy-server` on purpose**, to show that the allow-list environment alone keeps a
     planted proxy variable from reaching Chrome; the catch-all rule was present and the proxy was the non-forwarding loopback fake.
   - **`277r2` with `clean=True` (`a_env.py`'s other runs, `b_anim.py`, `c_video_wait.py`, `e_ws_csp.py`, `f_mask.py`, `g_finish.py`),
-    `adv277r2/*` (the adversary's round 3 probes: M17 to M19 and `q2b`) and `277r3/*` (`rs/pipe.rs`, `k_rewait.py`):** the dashed
-    catch-all rule, `--no-proxy-server`, `--disable-component-update` and the allow-list environment, all four.
-  - **The round 3 verifier probes (`sec277r3/*`, `adv277r3/*`; M21 to M25): all four**, with the sandbox kept.
-  They drive Chrome over `--remote-debugging-pipe` (Python standard library, and a std-only Rust program in `277r3/rs/pipe.rs`). Round 3
-  also fetched **only** `chromiumoxide-0.9.1.crate` (one file, no dependencies, from the crates.io static host) into a scratch directory
-  to read its source, and deleted it. Round 4 ran existing probes and one new loopback probe (`277r4/k_rewait.py`); no crate was fetched
-  and no cargo target directory exists in `/tmp` from this work.
+    `adv277r2/*` (the adversary's second set: M17 to M19, `q2b` and the guard capture), `277r3/*` (`rs/pipe.rs`) and `277r4/k_rewait.py`:**
+    the dashed catch-all rule, `--no-proxy-server`, `--disable-component-update` and the allow-list environment, all four.
+  - **`sec277r3/*` and `adv277r3/*` (the security reviewer's and the adversary's third sets; M21 to M25), `rv277r4/*` and `277r4adv/*`
+    (the reviewer's and the adversary's fourth sets; M26 to M30): all four of the above, with the sandbox kept, with these two
+    exceptions: the `adv277r3/r4*` probes added `, EXCLUDE 127.0.0.2` to the resolver rule (a second loopback address for their
+    stand-in listener), and the `sec277r3/*` probes ran with `--enable-features=NetworkService,NetworkServiceInProcess` (the
+    argument list of that time; the current list drops it).**
+  They drive Chrome over `--remote-debugging-pipe` (Python standard library, and a std-only Rust program in `277r3/rs/pipe.rs`). One
+  fix round also fetched **only** `chromiumoxide-0.9.1.crate` (one file, no dependencies, from the crates.io static host) into a scratch
+  directory to read its source, and deleted it. The last fix round re-ran the fourth-set probes and no crate was fetched; no cargo target
+  directory exists in `/tmp` from this work.
 - Nothing touched the live NVR, docker, `/srv/wardenlens`, `/etc/wardenlens`, port 8080 or a camera.
 
 The round 1 scratch project lived under the session scratchpad (`.../scratchpad/277-spike`) with **its own `CARGO_HOME` and
@@ -1036,14 +1123,18 @@ sheet `[data-wl-live]{visibility:hidden!important}`, a `requestVideoFrameCallbac
 **1** distinct hash (`0a9c27f8..`); the frame counter went from 8 to 13 over 30 frames, so playback continued under the mask and the
 frame-arrival assertion has something to read.
 
-**M21. Popups and `target=_blank`** (security `sec277r3/popup.py` and `popup_fix.py`; the catch-all rule, interception on the test page
-only, loopback listeners A (the page, with the production CSP) and B (another port)). With `--disable-popup-blocking` (the round 3
-argument list): a page script `window.open('http://127.0.0.1:<B>/popup')` opened a **second `page` target** and B received `/popup`
-(then `/favicon.ico`); an anchor `target=_blank` click did the same and B received `/anchor`; the page's `Fetch` log held **nothing** in
-either case. With popup blocking **on** and browser-level auto-attach applied (`Target.setAutoAttach { autoAttach, waitForDebuggerOnStart,
-flatten }`, the layers enabled on the attached target, then `Runtime.runIfWaitingForDebugger`): B received **nothing** in the
-`window.open` case and nothing in the click case, and in the click case the new target's request to `/anchor` was failed by `Fetch`
-(`blocked by page Fetch: ['http://127.0.0.1:<B>/anchor']`). Worker and service-worker interception was **not** probed.
+**M21. Popups and `target=_blank`** (security `sec277r3/popup.py` and `popup_fix.py`, reviewer `rv277r4/popup_rv.py`; the catch-all rule,
+interception on the test page only, loopback listeners A (the page, with the production CSP) and B (another port)). With
+`--disable-popup-blocking` (the earlier argument list): a page script `window.open('http://127.0.0.1:<B>/popup')` opened a **second
+`page` target** and B received `/popup` (then `/favicon.ico`); an anchor `target=_blank` click did the same and B received `/anchor`; the
+page's `Fetch` log held **nothing** in either case. **With popup blocking on** (`rv277r4/popup_rv.py`, with the current list): the
+script-only `window.open` (no user gesture) **returned `null`**, B received nothing and the page's `Fetch` log was empty, **because the
+popup blocker refused the call, not because of any auto-attach layer**, while **`Page.windowOpen` reported the URL**; the
+`target=_blank` click created a target (`('page', '', waiting)` among the attached ones), the layers applied to it through auto-attach
+failed its request (`blocked: http://127.0.0.1:<B>/anchor`), B received nothing and `Page.windowOpen` reported the URL. (`popup_fix.py` in
+the third set had been read as showing that auto-attach stopped `window.open`; the reviewer's probe shows it was the blocker. A
+`window.open` **with** a user gesture was not probed in that set; planted test (f1) is its measurement.) Worker and service-worker
+interception was **not** probed.
 
 **M22. WebRTC ICE** (adversary `adv277r3/r2_webrtc.py`; the production CSP, the catch-all rule, interception with the origin allow-list,
 `webSocketCreated` logging and the CSP binding all on; mDNS host-candidate obfuscation switched off by the probe so nothing is multicast).
@@ -1074,13 +1165,42 @@ there are none. (A review run saw EOF about 5 s late.) Teardown: `kill`, `wait`,
 runs here: the directory **existed right after the delete in 1 of 3 runs** (and again after 1 s, with no process naming it); the review saw
 it in 2 of 3. A bounded `/proc` scan before the delete, and a check afterwards, are therefore part of the teardown.
 
+**M26. Order of the attribute removal** (adversary `277r4adv/rewait_order_lag.py`; a page whose `resize` handler re-sets `data-wl-ready`;
+the removal sent after `Emulation.setDeviceMetricsOverride`): over 20 width changes the attribute was **never re-set in 1 and re-set in
+19**; a lost signal would hang the wait to its guard. Removal first, then waiting for its reply, then the Emulation calls, is the order of
+section 5 item 6.
+
+**M27. WebRTC escapes of the first wrapper design** (adversary `277r4adv/iframe_escape.py`, a recording UDP socket on `127.0.0.2` standing for
+a foreign STUN server; the production CSP, the catch-all rule, interception, the binding). Mode `top` (wrapper on the constructor): the page's
+`new RTCPeerConnection({iceServers: [{urls: 'stun:127.0.0.2:<p>'}]})` threw `TypeError: wl: ice stun:127.0.0.2:<p>`, the binding reported it,
+**0** datagrams. Mode `iframe` (a same-origin `about:blank` iframe created by page script): the init script **was present** in the iframe
+(`initInIframe: true`, the frozen `Date.now()` equal in iframe and top), its constructor threw, the report was sent, **0** datagrams. Mode
+`ctor` (the original constructor reached through the prototype's `constructor`): **`created`, no report, 3 datagrams** to `127.0.0.2`. Mode
+`remote` (a remote candidate at `127.0.0.2` given to `setRemoteDescription`): no exception, no report, **10 datagrams** to `127.0.0.2`.
+
+**M28. The initial tab and the browser UI target** (adversary `277r4adv/autoattach_initial.py`, the committed list launched exactly, the
+real binary; reviewer `rv277r4/popup_rv.py` shows the same lists). Before `Target.setAutoAttach`: `[('browser_ui',
+'chrome://omnibox-popup.top-chrome/'), ('page', 'about:blank')]`. After `setAutoAttach` **without a filter**: the initial `about:blank`
+page, the `browser_ui` target and, when the harness also called `Target.createTarget`, **a second `about:blank` page**, the last one
+waiting for the debugger; so a harness that creates its own page attaches two pages and the browser UI. Hence adoption of the initial page
+and the `filter` of section 3 item 7. (The semantics of an unlisted type under a `filter` were not probed.)
+
+**M29. More time sources** (adversary `277r4adv/clock_more.py`; the M6 `Date` freeze applied): `Date.now()` and `performance.timeOrigin` set
+to the instant gave `2026-01-15T12:00:00.000Z`, while `performance.timing.navigationStart` and `new File([], 'x').lastModified` read the real
+time (`2026-12-03T03:44:48Z` in the run): hence the `navigationStart` getter and the `File` wrapper of section 4.
+
+**M30. The Unix socket path** (adversary `277r4adv/sunpath.py`, Chrome 158 over the pipe, the real binary, `about:blank` only, `TMPDIR` of
+`<base> + 28` bytes): base 34 gave `TMPDIR` 62 and a `SingletonSocket` path of **103** bytes, base 35 gave 104, base 38 gave **107**, and
+all three started and answered (`answer=ok`). The directory entry was `com.google.Chrome.XXXXXX` (the 18-byte prefix); the 22-byte Chromium
+prefix of section 2 is from the source and is not measured here.
+
 ## Consequences
 
 - Easier: the router, its headers, CSP and cookie rules under test are production code; screenshots are byte-stable on this host
   across runs and load; no Node, no chromedriver, no debug port, no new crate for the transport; a failed comparison produces a diff
   image; **what a page makes and Chrome reports through CDP fails the test that caused it**: HTTP(S) requests to a non-loopback host or another
-  loopback origin, WebSockets, CSP violations, any popup, worker or service-worker target, and WebRTC ICE servers whose host is not
-  loopback (section 3). **Not covered, and unmeasured:** Chrome's own browser-process traffic, multicast from the browser process,
+  loopback origin, WebSockets, CSP violations, any popup, worker or service-worker target, and WebRTC ICE servers and candidate addresses whose host
+  is not loopback or whose port is not a harness-owned listener (section 3). **Not covered, and unmeasured:** Chrome's own browser-process traffic, multicast from the browser process,
   WebRTC host-candidate gathering and TURN over TCP, and fetches made by workers; `WARDENLENS_BLESS=1` is the same convention as the OpenAPI
   snapshot.
 - Harder: roughly 300 lines of CDP client to own and test (the price of avoiding 19 new packages); a PNG decoder decision (section 10); the host needs
@@ -1100,7 +1220,7 @@ it in 2 of 3. A bounded `/proc` scan before the delete, and a check afterwards, 
 
 | task | takes |
 |---|---|
-| #285 e2e harness (blocked by #283, which is merged) | everything above: the crate (section 1, `#[ignore]` browser tests, nothing depends on it), Chrome discovery and validation with the named-variable message (section 2, M5), Chrome started by the harness over the pipe with a cleared environment (`{PATH, HOME, TMPDIR, FONTCONFIG_FILE, TZ}`) and no `--no-sandbox`; **every switch written `--key[=value]`, the committed `chrome-args.txt` and its exact-equality unit test (and the same exact comparison against `/proc/<pid>/cmdline` at run time)**; the short-base layout and its socket-length test; the teardown order with the `/proc` scan; the start-up cleanup; auto-attach with the layers on every target, the popup and WebRTC rules and planted tests (f) and (g); the clock self-test; the combined re-wait with `K = 3`; the resolver rule, interception, `no-proxy-server`, `disable-component-update`, the environment allow-list, `webSocketCreated` logging and the end-of-test assertions, with the **five planted tests** of section 3, the router-over-fakes backend (one router, listener, `World` and clock per test, at most `E2E_BROWSERS = 2` Chromes, the committed PHC constant with its two `wardenlens-api` tests, `Date` following `world.advance`, UTC and `en-US` overrides, binding-based CSP reporting) (section 4), the bundled fontconfig and fonts, the three animation layers and the harness test for paused animations and no SMIL, `wait_for` with the animation-frame re-check, the Rust-side in-flight count and `data-wl-ready`, paused-and-seeked video (section 5), baselines, tolerance table test, diff images and `WARDENLENS_BLESS=1` (section 6), the ten-shot matrix for the shell (section 7), the video files, script and SHA pin (section 8), the `gate-ui` step, the libtest summary guard and `expected-tests.txt` (section 9), the **permanent CSP probe of ADR 0010 M1 and zero `securitypolicyviolation` events**, the deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` and the CSS-only styling rule of ADR 0010's #285 row, keyboard navigation through the accessibility tree, the in-crate pipe client (section 2) and its tests, the committed argument list and the exact-equality and environment tests, the runtime `/proc` check, teardown order, the stability check, the in-flight set and exclusions, the matrix re-wait, per-baseline sidecars, `expected-tests.txt`, the **browser-traffic measurement by a method that works on a host which allows it** (section 3: not possible on this host), the MSE measurement for video (section 5 item 7), the dependency list of section 10 and `cargo deny` output, and the owner approval of the PNG decoder choice (if a crate) and the fonts **before the first commit that adds them** |
+| #285 e2e harness (blocked by #283, which is merged) | everything above: the crate (section 1, `#[ignore]` browser tests, nothing depends on it), Chrome discovery and validation with the named-variable message (section 2, M5), Chrome started by the harness over the pipe with a cleared environment (`{PATH, HOME, TMPDIR, FONTCONFIG_FILE, TZ}`) and no `--no-sandbox`; **every switch written `--key[=value]`, the committed `chrome-args.txt` and its exact-equality unit test (and the same exact comparison against `/proc/<pid>/cmdline` at run time)**; the short-base layout and its socket-length test; the teardown order with the `/proc` scan; the start-up cleanup; auto-attach with the layers on every target, the popup and WebRTC rules and planted tests (f) and (g); the clock self-test; the combined re-wait with `K = 3`; the resolver rule, interception, `no-proxy-server`, `disable-component-update`, the environment allow-list, `webSocketCreated` logging and the end-of-test assertions, with the planted tests **(a) to (h)** of section 3, the router-over-fakes backend (one router, listener, `World` and clock per test, at most `E2E_BROWSERS = 2` Chromes, the committed PHC constant with its two `wardenlens-api` tests, `Date` following `world.advance`, UTC and `en-US` overrides, binding-based CSP reporting) (section 4), the bundled fontconfig and fonts, the three animation layers and the harness test for paused animations and no SMIL, `wait_for` with the animation-frame re-check, the Rust-side in-flight count and `data-wl-ready`, paused-and-seeked video (section 5), baselines, tolerance table test, diff images and `WARDENLENS_BLESS=1` (section 6), the ten-shot matrix for the shell (section 7), the video files, script and SHA pin (section 8), the `gate-ui` step, the libtest summary guard and `expected-tests.txt` (section 9), the **permanent CSP probe of ADR 0010 M1 and zero `securitypolicyviolation` events**, the deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` and the CSS-only styling rule of ADR 0010's #285 row, keyboard navigation through the accessibility tree, the in-crate pipe client (section 2) and its tests, the committed argument list and the exact-equality and environment tests, the runtime `/proc` check, teardown order, the stability check, the in-flight set and exclusions, the matrix re-wait, per-baseline sidecars, `expected-tests.txt`, the **browser-traffic measurement by a method that works on a host which allows it** (section 3: not possible on this host), the MSE measurement for video (section 5 item 7), the dependency list of section 10 and `cargo deny` output, and the owner approval of the PNG decoder choice (if a crate) and the fonts **before the first commit that adds them** |
 | #297 login | e2e through the #285 harness against the fake API: wrong password shows the error, correct lands on Live, logout returns to login (the real login route and verify against the committed PHC constant, section 4; no SMIL and no animation-frame canvas on the login page, section 5; any page video is paused and seeked); a `401` from any API call returns to login and keeps the requested route (the fake `SessionStore` revokes the session mid-test); `autocomplete=current-password`; after login `localStorage` and `sessionStorage` are empty (`Runtime.evaluate` on `localStorage.length` and `sessionStorage.length`); the login page in the ten-shot matrix with committed baselines; the test password is a synthetic documented constant |
 | #283 UI shell (merged) | amended in practice by #285: the reduced-motion rule and `data-wl-ready` are added to the shell by #285 (a small UI change in the same PR) |
 | #286 CI (human; blocked by #285, so it comes after) | adds the steps CI lacks today (section 9): wasm32 target, `wasm-bindgen-cli`, UI build, a Chrome that starts with the sandbox, whose version the baselines' sidecars accept or the owner accepts, `WARDENLENS_CHROME` if it is not at a default path, and the e2e run; **#285 does not wait for it** |
@@ -1124,8 +1244,9 @@ it in 2 of 3. A bounded `/proc` scan before the delete, and a check afterwards, 
    rest of the harness calls a handful of typed wrappers, not CDP JSON. The stability of Chrome's CDP surface across majors was not assessed.
 4. **WebSockets to other loopback ports** are stopped only by the production CSP and detected by `webSocketCreated` and the violation
    binding (section 3, M11); a change that widens `connect-src` or serves a planted page without the CSP is caught only when the
-   socket is actually created. A change that drops or alters the resolver rule fails the exact-list unit test of section 2; a missing
-   `--no-proxy-server` or a leaked proxy variable fails the same test, the environment test and the runtime `/proc` check.
+   socket is actually created. A change that drops or alters the resolver rule fails the exact-list unit test of section 2, and a missing `--no-proxy-server` fails
+   it too (and the runtime `argv` comparison); **a leaked proxy variable is caught by the builder's exact key-set test (the environment
+   allow-list), not by the `/proc` check**, which sees only the command line.
 5. **Chrome's own browser-process traffic is unmeasured** with the rule, the switches and the cleared environment (section 3); the
    network-namespace method does not work on this host, so #285 or the owner measures it where a loopback-only namespace is possible.
 6. **Timers are real and `Date` is frozen between `advance` calls** (section 4): a timer that reads `Date` does not fire "after d";
@@ -1209,7 +1330,7 @@ it in 2 of 3. A bounded `/proc` scan before the delete, and a check afterwards, 
 | Writer, bounded channel, bounded stderr reader, bounded joins, `cat` helpers holding the pipe | section 2 client and the EOF bullet, M25 |
 | Teardown, profile recreated | section 2 teardown order with the `/proc` scan and the existence check, M25 |
 | Start-up cleanup safety | section 2 "Orphans" (uid, `lstat`, age rule, pid-write order) |
-| Socket path arithmetic | section 2 "Profile and temp path": 107 bytes, base cap 38 |
+| Socket path arithmetic | section 2 "Profile and temp path": 107 bytes, base cap 34 from the longest known prefix (round 5); M30 |
 | SEC-5 for `sh -c` | section 2 "`sh -c` and SEC-5" |
 | PHC premise (`hash_new_password` and `verify_stored` are public); location; trimming | section 4 "State and users"; files under `crates/wardenlens-api/fixtures/` |
 | `axum`, `sha2` 0.11.1, `bitflags`, the 250-line estimate, the IHDR cap, synthetic `UiAssets` | sections 10 and 4 |
@@ -1218,4 +1339,23 @@ it in 2 of 3. A bounded `/proc` scan before the delete, and a check afterwards, 
 | Sidecar rule, ordering, unused files | sections 2 and 6 |
 | Live tile mask and fixed size | section 5 item 7 |
 | Consequences list of UI rules; fonts (no `LiberationSansNarrow`) | Consequences; sections 5 and 10 |
+
+### Round 5
+
+| finding (source) | where it changed |
+|---|---|
+| The harness's own `createTarget` page is attached twice and `browser_ui` is attached (reviewer major, adversary) | section 3 item 7 (a), (b): the command-line page is adopted, exactly one session per target, a `filter` of five types; section 2 client bullet; M28 |
+| Target rule is a deny-list (security minor) | section 3 item 7 (d): an allow-list (the adopted page and its iframes) |
+| `Page.windowOpen`, popup tests, the M21 misreading (reviewer) | section 3 item 7 (c), (e); planted (f1) to (f3); M21 corrected |
+| The re-wait removes the attribute after the Emulation call and can wipe the UI's signal (adversary major) | section 5 item 6: removal first, wait for the reply, then Emulation; "iterations"; K is a margin; M26 |
+| WebRTC: prototype constructor, remote candidates, ports, fresh realms (adversary major) | section 3 item 8 (constructor, configuration, candidates fail closed, port allow-list, frames), planted (g) and (h), remaining limits for #341; M27 |
+| Labels and first person; extra `EXCLUDE 127.0.0.2`; `NetworkServiceInProcess` in the third-set probes (reviewer, security) | "Measurements" preamble: sets named by directory |
+| "five planted tests" | "(a) to (h)" in the downstream row |
+| Line numbers for `password.rs` symbols | section 4 "State and users" |
+| Socket cap from the longest prefix | section 2 "Profile and temp path": 34; M30 |
+| `/proc` final empty element | section 2 runtime check |
+| Clock: `timeOrigin` exactness, `navigationStart`, `File().lastModified`, what `timeOrigin` does on `advance` | section 4 "Clock"; M29 |
+| Teardown: loud failures, polling without test sleeps, no `blocking_recv` in `Drop`, bounded writer join | section 2 "Teardown is an explicit `async fn`" |
+| `<dir>` exclusive 0700 and `remove_dir_all`; the `--version` run's `TMPDIR` and `TZ` | section 2 "Profile and temp path"; Validation item 2 |
+| Risk 4 and the proxy variable; start-up cleanup wording and reused pids | risk 4; section 2 "Orphans" |
 
