@@ -380,6 +380,7 @@ fn an_entry_that_cannot_be_removed_is_skipped_and_the_rest_still_go() {
     let inner = stuck.join("inner");
     fs::create_dir(&inner).unwrap();
     fs::write(inner.join("f"), b"x").unwrap();
+    let _restore = RestorePerms(inner.clone());
     fs::set_permissions(&inner, fs::Permissions::from_mode(0o500)).unwrap(); // cannot unlink f
     let fine = entry(base.path(), "wl-e2e-1-oooooooo", Some(&dead));
     let removed = run_cleanup(base.path());
@@ -467,4 +468,31 @@ fn a_dead_directory_with_a_loose_name_is_left_alone() {
     let shaped = entry(base.path(), "wl-e2e-1-abcdefgh", Some(&dead));
     assert_eq!(run_cleanup(base.path()), std::slice::from_ref(&shaped));
     assert!(loose.exists());
+}
+
+/// Restores a directory's permissions when dropped, so a failing test never leaves a 0500 directory
+/// behind.
+struct RestorePerms(PathBuf);
+
+impl Drop for RestorePerms {
+    fn drop(&mut self) {
+        let _restored = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[test]
+fn suffix_length_and_pid_digits_are_part_of_the_shape() {
+    for bad in [
+        "wl-e2e-1-abcdefg",         // 7-character suffix
+        "wl-e2e-1-abcdefghi",       // 9-character suffix
+        "wl-e2e-12345678-abcdefgh", // 8-digit pid
+        "wl-e2e-ver-12345678-abcdefgh",
+        "wl-e2e-ver-1-abcdefg",
+        "wl-e2e-ver-1-abcdefghi",
+    ] {
+        assert!(!is_harness_dir_name(bad), "{bad}");
+    }
+    for ok in ["wl-e2e-1234567-abcdefgh", "wl-e2e-ver-1234567-abcdefgh"] {
+        assert!(is_harness_dir_name(ok), "{ok}");
+    }
 }

@@ -6,8 +6,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::POLL;
-use crate::cdp::Cdp;
+use crate::cdp::{Cdp, Event};
 use crate::error::Error;
+use crate::error::escape_controls;
 use crate::session::Session;
 
 /// The wait for the starting page to appear in `Target.getTargets` (it can be late under load).
@@ -55,8 +56,8 @@ pub(crate) fn listing(infos: &[Value]) -> String {
         .map(|i| {
             format!(
                 "{} {}",
-                i.get("type").and_then(Value::as_str).unwrap_or("?"),
-                i.get("url").and_then(Value::as_str).unwrap_or("?")
+                escape_controls(i.get("type").and_then(Value::as_str).unwrap_or("?")),
+                escape_controls(i.get("url").and_then(Value::as_str).unwrap_or("?"))
             )
         })
         .collect();
@@ -109,40 +110,41 @@ pub(crate) async fn adopt(cdp: &Cdp, target_id: &str, guard: Duration) -> Result
     let mut attached = cdp.subscribe("Target.attachedToTarget");
     cdp.send(None, "Target.setAutoAttach", auto_attach_params())
         .await?;
-    let wait = async {
-        let Some(ev) = attached.recv().await else {
-            return Err(Error::Closed(
-                cdp.closed_cause()
-                    .unwrap_or_else(|| "the event stream ended".to_owned()),
-            ));
-        };
-        let info = ev.params.get("targetInfo");
-        let field = |key: &str| {
-            info.and_then(|i| i.get(key))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        };
-        if field("targetId") != target_id {
-            return Err(Error::UnexpectedTarget {
-                kind: field("type"),
-                url: field("url"),
-            });
-        }
-        let Some(session) = ev.params.get("sessionId").and_then(Value::as_str) else {
-            return Err(Error::Protocol(
-                "Target.attachedToTarget without a sessionId".to_owned(),
-            ));
-        };
-        Ok(Session::new(cdp.clone(), session.to_owned()))
-    };
-    match tokio::time::timeout(guard, wait).await {
-        Ok(result) => result,
+    match tokio::time::timeout(guard, attached.recv()).await {
+        Ok(Some(event)) => session_from_event(cdp, target_id, &event),
+        Ok(None) => Err(Error::Closed(
+            cdp.closed_cause()
+                .unwrap_or_else(|| "the event stream ended".to_owned()),
+        )),
         Err(_elapsed) => Err(Error::CommandTimeout {
             method: "Target.attachedToTarget".to_owned(),
             secs: guard.as_secs(),
         }),
     }
+}
+
+/// The session of the adopted page from the first `Target.attachedToTarget` event; any other target is
+/// refused, naming its (escaped) type and URL.
+fn session_from_event(cdp: &Cdp, target_id: &str, event: &Event) -> Result<Session, Error> {
+    let info = event.params.get("targetInfo");
+    let field = |key: &str| {
+        info.and_then(|i| i.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    if field("targetId") != target_id {
+        return Err(Error::UnexpectedTarget {
+            kind: escape_controls(&field("type")),
+            url: escape_controls(&field("url")),
+        });
+    }
+    let Some(session) = event.params.get("sessionId").and_then(Value::as_str) else {
+        return Err(Error::Protocol(
+            "Target.attachedToTarget without a sessionId".to_owned(),
+        ));
+    };
+    Ok(Session::new(cdp.clone(), session.to_owned()))
 }
 
 #[cfg(test)]

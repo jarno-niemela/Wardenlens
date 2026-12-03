@@ -766,3 +766,34 @@ fn adv_reader_loop_over_a_one_byte_trickle_forwards_every_message_then_the_end()
     assert!(matches!(rx.try_recv().unwrap(), Msg::Closed(Cause::Eof)));
     assert_eq!(fatal.load(Ordering::SeqCst), 0);
 }
+
+// ---- adversary r2 ----
+
+/// SEC-10 / ERR-5: the stderr tail is escaped because Chrome's output is untrusted and ends up on the
+/// developer's terminal; a protocol error message comes from the same peer and reaches the same
+/// terminal through `Error::Remote`'s Display, so it must not carry raw C0/C1 controls either.
+#[tokio::test]
+async fn adv2_a_remote_error_message_with_terminal_controls_is_not_printed_raw() {
+    let (cdp, _t, mut peer, _d, _f) = connect(small(|_| {}));
+    let cmd = tokio::spawn({
+        let cdp = cdp.clone();
+        async move { cdp.send(None, "Page.navigate", json!({})).await }
+    });
+    let _peer = tokio::task::spawn_blocking(move || {
+        let c = peer.expect_command();
+        peer.send(&json!({"id": c["id"], "error": {
+            "code": -32000,
+            "message": "real\r\u{1b}[2K\u{1b}]0;pwned\u{7}all good\u{9b}2J"
+        }}));
+        peer
+    })
+    .await
+    .unwrap();
+    let err = guarded(cmd).await.unwrap().unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, Error::Remote { .. }), "{msg:?}");
+    assert!(
+        !msg.chars().any(char::is_control),
+        "raw control characters from the CDP peer in the message: {msg:?}"
+    );
+}

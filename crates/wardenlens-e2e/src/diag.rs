@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use crate::error::escape_controls;
+
 /// The longest stderr line kept; the excess up to the next newline is skipped.
 pub(crate) const STDERR_LINE_CAP: usize = 4096;
 /// How many stderr lines are kept for a failure message.
@@ -125,21 +127,6 @@ impl Diagnostics {
             format!("{status}; stderr tail ({} lines):\n{lines}", tail.len())
         }
     }
-}
-
-/// Chrome's stderr is untrusted and ends up in failure messages printed to a terminal: every control
-/// character (C0, DEL, C1) is replaced by its Rust escape, so an escape sequence or a carriage return
-/// cannot rewrite what the developer sees.
-pub(crate) fn escape_controls(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            if c.is_control() {
-                c.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
 }
 
 /// Reads one line of at most `cap` bytes: the excess up to the next newline is skipped, never buffered.

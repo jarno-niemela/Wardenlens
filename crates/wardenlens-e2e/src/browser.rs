@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::POLL;
 use crate::args::{chrome_args, compare_cmdline};
-use crate::cdp::{Cdp, ClientThreads, Config};
+use crate::cdp::{Cdp, ClientThreads, Config, EXIT_GRACE};
 use crate::diag::{Diagnostics, drain_stderr};
 use crate::discover::{
     CHROME_VARIABLE, ChromeInstall, FIXED_LIST, SHELL, VERSION_GUARD, check_shell, choose, is_elf,
@@ -20,7 +20,9 @@ use crate::discover::{
 };
 use crate::error::Error;
 use crate::launch::{Killer, Spawned, spawn_chrome};
-use crate::layout::{BrowserDir, DIR_PREFIX, RANDOM_LEN, choose_base, cleanup_stale_now};
+use crate::layout::{
+    BrowserDir, DIR_PREFIX, FALLBACK_BASE, RANDOM_LEN, choose_base, cleanup_stale_now,
+};
 use crate::procfs::{CMDLINE_CAP, read_cmdline_capped, wait_until_unnamed};
 use crate::session::Session;
 use crate::targets::{FIRST_PAGE_GUARD, adopt, wait_for_the_starting_page};
@@ -32,12 +34,14 @@ pub(crate) const STDERR_GRACE: Duration = Duration::from_secs(1);
 /// Each teardown wait is bounded by this unless a test says otherwise.
 pub(crate) const TEARDOWN_GUARD: Duration = Duration::from_secs(5);
 
-/// The bounds of the waits of one browser. Production uses 5 s for each teardown bound and
-/// [`LAUNCH_GUARD`] for the launch; a test shortens only the bound whose expiry is the behaviour under
-/// test and leaves the others generous.
+/// The bounds of the waits of one browser. Production uses [`TEARDOWN_GUARD`] (5 s) for each teardown
+/// bound, [`LAUNCH_GUARD`] for the launch, [`VERSION_GUARD`] for the `--version` run, [`STDERR_GRACE`]
+/// for the waiter and [`EXIT_GRACE`] for the reader. A crate-internal test shortens only the bound whose
+/// expiry is the behaviour under test and gives every other one a generous guard (TEST-5).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Guards {
-    /// Step 1 of the teardown: how long Chrome gets to exit after `Browser.close`, before it is killed.
+    /// Step 1 of the teardown: the one budget Chrome gets, from sending `Browser.close`, to answer and
+    /// exit before it is killed. [`request_close`] and [`stop_child`] share it (one deadline).
     pub(crate) close_grace: Duration,
     /// Step 2: how long the exit may take after the kill.
     pub(crate) kill_wait: Duration,
@@ -47,6 +51,12 @@ pub(crate) struct Guards {
     pub(crate) scan: Duration,
     /// Launch to the first protocol answer.
     pub(crate) launch: Duration,
+    /// The `--version` run, process exit.
+    pub(crate) version: Duration,
+    /// After the child exited, how long the waiter lets the stderr drain finish.
+    pub(crate) stderr_grace: Duration,
+    /// After the pipe ended, how long the reader waits for the exit status and the stderr tail.
+    pub(crate) exit_grace: Duration,
 }
 
 impl Default for Guards {
@@ -57,6 +67,9 @@ impl Default for Guards {
             join: TEARDOWN_GUARD,
             scan: TEARDOWN_GUARD,
             launch: LAUNCH_GUARD,
+            version: VERSION_GUARD,
+            stderr_grace: STDERR_GRACE,
+            exit_grace: EXIT_GRACE,
         }
     }
 }
@@ -141,11 +154,20 @@ impl Browser {
     ///
     /// See [`Browser::launch`].
     pub async fn launch_with_env(parent_env: BTreeMap<String, String>) -> Result<Self, Error> {
+        Self::launch_inner(parent_env, Guards::default()).await
+    }
+
+    /// [`Browser::launch_with_env`] with explicit bounds, so a crate-internal test can keep every
+    /// success-path wait generous.
+    pub(crate) async fn launch_inner(
+        parent_env: BTreeMap<String, String>,
+        guards: Guards,
+    ) -> Result<Self, Error> {
         let env = parent_env.clone();
-        let (install, dir) = tokio::task::spawn_blocking(move || prepare(&env))
+        let (install, dir) = tokio::task::spawn_blocking(move || prepare(&env, guards))
             .await
-            .map_err(|e| Error::Protocol(format!("the preparation task failed: {e}")))??;
-        let mut browser = Self::start(install, dir, &parent_env)?;
+            .map_err(|e| Error::PrepareTask(e.to_string()))??;
+        let mut browser = Self::start(install, dir, &parent_env, guards)?;
         match browser.bring_up().await {
             Ok(()) => Ok(browser),
             Err(e) => {
@@ -163,6 +185,7 @@ impl Browser {
         install: ChromeInstall,
         dir: BrowserDir,
         parent_env: &BTreeMap<String, String>,
+        guards: Guards,
     ) -> Result<Self, Error> {
         let Spawned {
             mut child,
@@ -182,23 +205,24 @@ impl Browser {
         };
         let pid = child.id();
         let diag = Arc::new(Diagnostics::new());
-        let on_fatal = {
-            let killer = killer.clone();
-            Box::new(move || {
-                // The browser is being killed because the protocol went wrong; if it is already gone
-                // there is nothing to kill.
-                let _result = killer.kill();
-            })
+        let on_fatal = kill_on_fatal(&killer);
+        let (cdp, client) = match Cdp::start(
+            stdout,
+            stdin,
+            diag.clone(),
+            Config {
+                exit_grace: guards.exit_grace,
+                ..Config::default()
+            },
+            on_fatal,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                abandon(&killer, &dir);
+                let _reap = child.wait();
+                return Err(e);
+            }
         };
-        let (cdp, client) =
-            match Cdp::start(stdout, stdin, diag.clone(), Config::default(), on_fatal) {
-                Ok(p) => p,
-                Err(e) => {
-                    abandon(&killer, &dir);
-                    let _reap = child.wait();
-                    return Err(e);
-                }
-            };
         let stderr_diag = diag.clone();
         let stderr_thread = match spawn_thread("chrome-stderr", move || {
             drain_stderr(stderr, &stderr_diag);
@@ -217,7 +241,7 @@ impl Browser {
                 Ok(s) => s.to_string(),
                 Err(e) => format!("wait failed: {e}"),
             };
-            on_child_exit(status, &waiter_diag, &waiter_cdp, STDERR_GRACE);
+            on_child_exit(status, &waiter_diag, &waiter_cdp, guards.stderr_grace);
         }) {
             Ok(t) => t,
             Err(e) => {
@@ -241,7 +265,7 @@ impl Browser {
             install,
             pid,
             torn_down: false,
-            guards: Guards::default(),
+            guards,
         })
     }
 
@@ -293,9 +317,10 @@ impl Browser {
                 verify_command_line(pid, &raw, cap, &expected)
             })
             .and_then(|()| {
-                let expected_exe =
-                    is_elf(&self.install.path).then_some(self.install.path.as_path());
-                check_exe(expected_exe, std::fs::read_link(format!("/proc/{pid}/exe")))
+                check_exe(
+                    expected_exe(&self.install),
+                    std::fs::read_link(format!("/proc/{pid}/exe")),
+                )
             });
         if outcome.is_err() {
             // Detect and kill: a Chrome with another command line must not run.
@@ -331,10 +356,11 @@ impl Browser {
         self.pid
     }
 
-    /// Stops Chrome and removes its directory, in the order of ADR 0011 section 2: `Browser.close` (5 s),
-    /// kill if still there, wait for the child, close the pipe ends and join the threads (each bounded by
-    /// 5 s), scan `/proc` until no process names the directory, remove the directory and check that it is
-    /// gone (once more if it is back).
+    /// Stops Chrome and removes its directory, in the order of ADR 0011 section 2: `Browser.close` with
+    /// one `Guards::close_grace` (5 s) for Chrome to answer and exit, kill if it is still there and wait
+    /// up to `Guards::kill_wait`, close the pipe ends and join the threads (each bounded by
+    /// `Guards::join`), scan `/proc` for processes of ours naming the directory (`Guards::scan`), remove
+    /// the directory and check that it is gone (once more if it is back).
     ///
     /// Every step runs even when an earlier one failed; the first failure is returned.
     ///
@@ -358,9 +384,9 @@ impl Browser {
         let mut first: Option<Error> = None;
         let mut stuck = Vec::new();
 
-        // (1) Browser.close, then give the exit 5 s; kill if Chrome is still there. The answer of
-        // Browser.close does not matter: Chrome may close the pipe before it answers.
-        request_close(&self.cdp, self.guards.close_grace).await;
+        // (1) and (2) Browser.close, then wait for the exit; both share ONE `close_grace` budget, and a
+        // kill follows if Chrome is still there. The answer of Browser.close does not matter: Chrome may
+        // close the pipe before it answers.
         let pid = self.pid;
         let killer = self.killer.clone();
         let kill = move || {
@@ -368,7 +394,8 @@ impl Browser {
                 report(&format!("kill of pid {pid} failed: {e}"));
             }
         };
-        if let Some(e) = stop_child(
+        if let Some(e) = close_and_stop(
+            &self.cdp,
             self.diag.exit_watch(),
             kill,
             self.guards.close_grace,
@@ -397,8 +424,9 @@ impl Browser {
         // (4) and (5) scan, remove, check; repeat once if the directory is back.
         let scan_guard = self.guards.scan;
         let dir_path = self.dir.dir.clone();
-        let survivors_seen = clear_dir(&self.dir, async || {
-            wait_until_unnamed(&dir_path, scan_guard, POLL).await
+        let survivors_seen = clear_dir(&self.dir, || {
+            let dir_path = dir_path.clone();
+            async move { wait_until_unnamed(&dir_path, scan_guard, POLL).await }
         })
         .await;
         if !survivors_seen.is_empty() {
@@ -444,8 +472,27 @@ async fn request_close(cdp: &Cdp, grace: Duration) {
     let _answer = tokio::time::timeout(grace, cdp.send(None, "Browser.close", json!({}))).await;
 }
 
+/// Teardown steps (1) and (2): `Browser.close` and the wait for the exit share ONE budget of
+/// `close_grace` counted from the moment the command is sent (a Chrome that neither answers nor exits is
+/// killed after one close grace, not two); then `kill` and up to `kill_wait` for the exit.
+async fn close_and_stop(
+    cdp: &Cdp,
+    exited: tokio::sync::watch::Receiver<bool>,
+    kill: impl FnOnce(),
+    close_grace: Duration,
+    kill_wait: Duration,
+) -> Option<Error> {
+    let deadline = tokio::time::Instant::now().checked_add(close_grace);
+    request_close(cdp, close_grace).await;
+    let remaining = deadline.map_or(Duration::ZERO, |d| {
+        d.saturating_duration_since(tokio::time::Instant::now())
+    });
+    stop_child(exited, kill, remaining, kill_wait).await
+}
+
 /// Teardown steps (1) and (2) after `Browser.close` was sent: give the exit `close_grace` to show on
-/// `exited`; if it does not, `kill` and give it `kill_wait`. `None` when the child is gone,
+/// `exited`; if it does not, `kill` and give it `kill_wait` (`Guards::close_grace` and
+/// `Guards::kill_wait`). `None` when the child is gone,
 /// [`Error::ExitTimeout`] when it is still there after the kill.
 async fn stop_child(
     mut exited: tokio::sync::watch::Receiver<bool>,
@@ -468,10 +515,11 @@ async fn stop_child(
 
 /// Teardown steps (4) and (5): scan for processes naming the directory, remove it, check that it is gone,
 /// and once more if it is back. Returns the survivors the last scan that found any saw.
-async fn clear_dir(
-    dir: &BrowserDir,
-    mut scan: impl AsyncFnMut() -> std::io::Result<Vec<u32>>,
-) -> Vec<u32> {
+async fn clear_dir<F, Fut>(dir: &BrowserDir, mut scan: F) -> Vec<u32>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<u32>>>,
+{
     let mut survivors_seen = Vec::new();
     for _attempt in 0..2 {
         match scan().await {
@@ -488,6 +536,15 @@ async fn clear_dir(
         }
     }
     survivors_seen
+}
+
+/// What the CDP client calls when the protocol went wrong and the browser must die: the browser is being
+/// killed because of it, and if it is already gone there is nothing to kill.
+fn kill_on_fatal(killer: &Arc<Killer>) -> Box<dyn Fn() + Send + Sync> {
+    let killer = killer.clone();
+    Box::new(move || {
+        let _result = killer.kill();
+    })
 }
 
 /// A start that failed half way: kill the child and remove the directory.
@@ -517,6 +574,12 @@ fn verify_command_line(pid: u32, raw: &[u8], cap: u64, expected: &[String]) -> R
         return Err(Error::CmdlineTooLong { pid, cap });
     }
     compare_cmdline(raw, expected)
+}
+
+/// The file `/proc/<pid>/exe` must name: the validated path when it is the real ELF binary, `None` for
+/// a wrapper script (its `exe` is the interpreter).
+fn expected_exe(install: &ChromeInstall) -> Option<&Path> {
+    is_elf(&install.path).then_some(install.path.as_path())
 }
 
 /// When the validated file is the real binary (`expected` is `Some`), `/proc/<pid>/exe` must name it.
@@ -577,9 +640,12 @@ fn report(message: &str) {
 
 /// Everything before the spawn: pick and validate Chrome, check `/bin/sh`, create the browser directory,
 /// run the once-per-process start-up cleanup.
-fn prepare(env: &BTreeMap<String, String>) -> Result<(ChromeInstall, BrowserDir), Error> {
+fn prepare(
+    env: &BTreeMap<String, String>,
+    guards: Guards,
+) -> Result<(ChromeInstall, BrowserDir), Error> {
     static CLEANUP: Once = Once::new();
-    prepare_with(env, |base| {
+    prepare_with(env, guards, |base| {
         CLEANUP.call_once(|| {
             let removed = cleanup_stale_now(base);
             if !removed.is_empty() {
@@ -597,13 +663,16 @@ fn prepare(env: &BTreeMap<String, String>) -> Result<(ChromeInstall, BrowserDir)
 /// harness's own `harness.pid` exists, so the cleanup never judges its own directory).
 fn prepare_with(
     env: &BTreeMap<String, String>,
+    guards: Guards,
     cleanup: impl FnOnce(&Path),
 ) -> Result<(ChromeInstall, BrowserDir), Error> {
     let variable = env.get(CHROME_VARIABLE).map(String::as_str);
     let path = choose(variable, &FIXED_LIST)?;
-    let temp_dir = env
-        .get("TMPDIR")
-        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    // Hermetic: the map decides, never the process's own temp dir.
+    let temp_dir = env.get("TMPDIR").map_or_else(
+        || std::path::PathBuf::from(FALLBACK_BASE),
+        std::path::PathBuf::from,
+    );
     let base = choose_base(&temp_dir);
 
     // The version run has its own throwaway directory and environment.
@@ -618,7 +687,7 @@ fn prepare_with(
             source,
         })?;
     check_shell(Path::new(SHELL))?;
-    let version = run_version(&path, &version_env(env, ver_dir.path()), VERSION_GUARD)?;
+    let version = run_version(&path, &version_env(env, ver_dir.path()), guards.version)?;
     drop(ver_dir);
 
     let dir = BrowserDir::create(&base)?;

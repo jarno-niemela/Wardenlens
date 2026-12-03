@@ -1,6 +1,7 @@
 //! Unit tests of `discover`.
 
 use super::*;
+use std::io;
 use std::os::unix::fs::symlink;
 
 fn write_exec(path: &Path, bytes: &[u8], mode: u32) {
@@ -285,7 +286,7 @@ fn version_run_passes_the_switches_and_reads_the_version() {
         "fake",
         "#!/bin/sh\nfor a in \"$@\"; do echo \"arg:$a\" >&2; done\necho 'Google Chrome 1.2.3.4'\n",
     );
-    let v = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(20)).unwrap();
+    let v = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30)).unwrap();
     assert_eq!(v.full, "Google Chrome 1.2.3.4");
 }
 
@@ -301,7 +302,7 @@ fn version_run_hands_the_stand_in_exactly_the_allow_list_environment() {
     let mut env = BTreeMap::new();
     env.insert("TZ".to_owned(), "UTC".to_owned());
     env.insert("HOME".to_owned(), "/h".to_owned());
-    run_version(&chrome, &env, Duration::from_secs(20)).unwrap();
+    run_version(&chrome, &env, Duration::from_secs(30)).unwrap();
     let text = std::fs::read_to_string(out).unwrap();
     let mut keys: Vec<&str> = text
         .lines()
@@ -316,7 +317,7 @@ fn version_run_hands_the_stand_in_exactly_the_allow_list_environment() {
 fn version_run_reports_a_failing_exit_status() {
     let dir = tempfile::tempdir().unwrap();
     let chrome = stand_in(dir.path(), "fake", "#!/bin/sh\necho oops\nexit 3\n");
-    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(20)).unwrap_err();
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30)).unwrap_err();
     assert!(
         matches!(err, Error::ChromeVersion { problem: VersionProblem::Status(ref s), .. } if s.contains('3')),
         "{err}"
@@ -327,7 +328,7 @@ fn version_run_reports_a_failing_exit_status() {
 fn version_run_reports_unparsable_output_with_the_text() {
     let dir = tempfile::tempdir().unwrap();
     let chrome = stand_in(dir.path(), "fake", "#!/bin/sh\necho 'hello world'\n");
-    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(20)).unwrap_err();
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30)).unwrap_err();
     assert!(err.to_string().contains("\"hello world\""), "{err}");
 }
 
@@ -336,7 +337,7 @@ fn version_run_reports_a_start_failure() {
     let err = run_version(
         Path::new("/nonexistent/chrome"),
         &BTreeMap::new(),
-        Duration::from_secs(20),
+        Duration::from_secs(30),
     )
     .unwrap_err();
     assert!(
@@ -377,7 +378,7 @@ fn version_output_is_read_only_up_to_the_cap() {
         "fake",
         "#!/bin/sh\nhead -c 1048576 /dev/zero | tr '\\0' x\necho\necho 'Google Chrome 1.2.3.4'\n",
     );
-    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(20)).unwrap_err();
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30)).unwrap_err();
     assert!(
         matches!(
             err,
@@ -403,11 +404,12 @@ fn adv_version_run_that_answered_and_exited_is_not_reported_as_a_hang() {
         dir.path(),
         "fake",
         &format!(
-            "#!/bin/sh\necho 'Google Chrome 1.2.3.4'\nsleep 30 &\necho $! > '{}'\nexit 0\n",
+            "#!/bin/sh\necho 'Google Chrome 1.2.3.4'\nsleep 120 &\necho $! > '{}'\nexit 0\n",
             record.display()
         ),
     );
-    let result = run_version(&chrome, &BTreeMap::new(), Duration::from_millis(500));
+    // Both bounds generous: the helper outlives them, so a read to the end of the pipe would fail here.
+    let result = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30));
     if let Ok(t) = std::fs::read_to_string(&record) {
         let _killed = std::process::Command::new("kill").arg(t.trim()).status();
     }
@@ -423,31 +425,36 @@ fn adv_a_version_line_with_terminal_control_bytes_is_refused() {
 }
 
 #[test]
-fn a_version_run_that_exits_zero_without_any_output_names_what_was_observed() {
+fn a_version_run_that_exits_zero_without_any_output_is_no_output() {
     let dir = tempfile::tempdir().unwrap();
     let chrome = stand_in(dir.path(), "fake", "#!/bin/sh\nexit 0\n");
     let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30)).unwrap_err();
-    // End of input without a line is an empty answer, which is unparsable; it is not a hang.
     assert!(
-        matches!(err, Error::ChromeVersion { problem: VersionProblem::Unparsable(ref t), .. } if t.is_empty()),
+        matches!(
+            err,
+            Error::ChromeVersion {
+                problem: VersionProblem::NoOutput,
+                ..
+            }
+        ),
         "{err}"
     );
 }
 
 #[test]
-fn a_version_run_that_exits_zero_while_a_helper_holds_stdout_silently_is_no_output_not_a_hang() {
+fn a_version_run_that_exits_zero_while_a_helper_holds_stdout_silently_is_no_output_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("helper.pid");
     let chrome = stand_in(
         dir.path(),
         "fake",
         &format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nexit 0\n",
+            "#!/bin/sh\nsleep 120 &\necho $! > '{}'\nexit 0\n",
             record.display()
         ),
     );
-    // The expiry of this short guard is the behaviour under test.
-    let result = run_version(&chrome, &BTreeMap::new(), Duration::from_millis(300));
+    // Generous bound: the answer is judged from what is in the pipe when the process has exited.
+    let result = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30));
     if let Ok(t) = std::fs::read_to_string(&record) {
         let _killed = std::process::Command::new("kill").arg(t.trim()).status();
     }
@@ -469,6 +476,49 @@ fn a_version_run_that_exits_zero_while_a_helper_holds_stdout_silently_is_no_outp
 }
 
 #[test]
+fn a_version_answer_without_a_newline_is_accepted_once_the_process_exited_even_if_a_helper_holds_stdout()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("helper.pid");
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        &format!(
+            "#!/bin/sh\nprintf 'Google Chrome 1.2.3.4'\nsleep 120 &\necho $! > '{}'\nexit 0\n",
+            record.display()
+        ),
+    );
+    let result = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30));
+    if let Ok(t) = std::fs::read_to_string(&record) {
+        let _killed = std::process::Command::new("kill").arg(t.trim()).status();
+    }
+    assert_eq!(result.unwrap().full, "Google Chrome 1.2.3.4");
+}
+
+#[test]
+fn unparsable_version_text_is_escaped_in_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        "#!/bin/sh\nprintf 'bad\\033[2K\\r text\\n'\n",
+    );
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30)).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(
+            err,
+            Error::ChromeVersion {
+                problem: VersionProblem::Unparsable(_),
+                ..
+            }
+        ),
+        "{msg}"
+    );
+    assert!(!msg.chars().any(char::is_control), "{msg:?}");
+}
+
+#[test]
 fn the_hang_message_names_the_guard_that_was_used_not_a_fixed_one() {
     let msg = VersionProblem::Timeout {
         guard: Duration::from_millis(200),
@@ -477,17 +527,90 @@ fn the_hang_message_names_the_guard_that_was_used_not_a_fixed_one() {
     assert!(msg.contains("200ms") && !msg.contains("5 s"), "{msg}");
 }
 
+/// A reader that hands out `data`, then reports `WouldBlock` like an open non-blocking pipe.
+struct Pipe(&'static [u8]);
+
+impl Read for Pipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.0.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let n = self.0.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+
 #[test]
-fn the_first_non_blank_line_is_read_whole_and_the_rest_is_left() {
-    let mut input: &[u8] = b"\n  \nGoogle Chrome 1.2.3.4\nsecond line\n";
-    let got = read_first_line(&mut input, 4096).unwrap();
-    assert_eq!(got, b"\n  \nGoogle Chrome 1.2.3.4\n");
-    assert_eq!(input, b"second line\n");
-    // The cap cuts a line that never ends; a short input without a newline is returned as it is.
-    let mut long = std::io::repeat(b'x');
-    assert_eq!(read_first_line(&mut long, 5).unwrap(), b"xxxxx");
-    let mut short: &[u8] = b"abc";
-    assert_eq!(read_first_line(&mut short, 5).unwrap(), b"abc");
+fn draining_keeps_at_most_the_cap_reads_the_rest_and_stops_at_would_block_or_the_end() {
+    let mut out = Vec::new();
+    assert!(
+        !drain_available(&mut Pipe(b"abcdef"), &mut out, 4).unwrap(),
+        "would block: not the end"
+    );
+    assert_eq!(out, b"abcd");
+    let mut out = Vec::new();
+    assert!(
+        drain_available(&mut &b"xyz"[..], &mut out, 100).unwrap(),
+        "end of input"
+    );
+    assert_eq!(out, b"xyz");
+    let mut out = Vec::new();
+    drain_available(&mut Pipe(&[b'x'; 5000]), &mut out, 4096).unwrap();
+    assert_eq!(out.len(), 4096);
+}
+
+#[test]
+fn a_busy_executable_is_retried_and_the_run_succeeds_once_it_is_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        "#!/bin/sh\necho 'Google Chrome 1.2.3.4'\n",
+    );
+    // Held open for writing: exec fails with ETXTBSY until the descriptor is closed, which the retry
+    // hook does, so the second attempt succeeds. No timing involved.
+    let mut held = Some(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&chrome)
+            .unwrap(),
+    );
+    let retries = std::cell::Cell::new(0);
+    let v = run_version_with(&chrome, &BTreeMap::new(), Duration::from_secs(30), || {
+        retries.set(retries.get() + 1);
+        drop(held.take());
+    })
+    .unwrap();
+    assert_eq!(v.full, "Google Chrome 1.2.3.4");
+    assert_eq!(retries.get(), 1, "exactly one retry was needed");
+}
+
+#[test]
+fn a_chrome_that_stays_busy_is_retried_five_times_then_reported_as_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        "#!/bin/sh\necho 'Google Chrome 1.2.3.4'\n",
+    );
+    let held = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&chrome)
+        .unwrap();
+    let retries = std::cell::Cell::new(0);
+    let err = run_version_with(&chrome, &BTreeMap::new(), Duration::from_secs(30), || {
+        retries.set(retries.get() + 1);
+    })
+    .unwrap_err();
+    drop(held);
+    assert_eq!(retries.get(), 5, "never more than the bound");
+    assert!(
+        matches!(&err, Error::ChromeVersion { problem: VersionProblem::Run(e), .. }
+            if e.kind() == io::ErrorKind::ExecutableFileBusy),
+        "{err}"
+    );
 }
 
 #[test]
@@ -498,7 +621,7 @@ fn a_failing_version_run_with_a_helper_holding_stdout_is_a_status_error_at_once(
         dir.path(),
         "fake",
         &format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nexit 3\n",
+            "#!/bin/sh\nsleep 120 &\necho $! > '{}'\nexit 3\n",
             record.display()
         ),
     );

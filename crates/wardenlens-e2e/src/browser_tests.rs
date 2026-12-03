@@ -323,7 +323,7 @@ fn started(tmp: &Path, chrome: &Path, guard: Duration) -> Browser {
             kill_wait: guard,
             join: guard,
             scan: guard,
-            ..Guards::default()
+            ..started_guards()
         },
     )
 }
@@ -332,9 +332,7 @@ fn started(tmp: &Path, chrome: &Path, guard: Duration) -> Browser {
 /// under test and keeps a generous guard on every success path (TEST-5).
 fn started_with(tmp: &Path, chrome: &Path, guards: Guards) -> Browser {
     let dir = BrowserDir::create(tmp).unwrap();
-    let mut b = Browser::start(install(chrome), dir, &env_for(tmp, chrome)).unwrap();
-    b.guards = guards;
-    b
+    Browser::start(install(chrome), dir, &env_for(tmp, chrome), guards).unwrap()
 }
 
 const GENEROUS: Duration = Duration::from_secs(30);
@@ -347,6 +345,9 @@ fn started_guards() -> Guards {
         join: GENEROUS,
         scan: GENEROUS,
         launch: GENEROUS,
+        version: GENEROUS,
+        stderr_grace: GENEROUS,
+        exit_grace: GENEROUS,
     }
 }
 
@@ -372,7 +373,7 @@ async fn a_chrome_that_exits_early_is_reported_with_its_exit_status_and_stderr_t
         "chrome",
         &format!("{VERSION}\necho 'fatal: no display' >&2\nexit 3"),
     );
-    let err = Browser::launch_with_env(env_for(tmp.path(), &chrome))
+    let err = Browser::launch_inner(env_for(tmp.path(), &chrome), started_guards())
         .await
         .unwrap_err();
     let msg = err.to_string();
@@ -395,7 +396,7 @@ async fn a_chrome_whose_command_line_differs_is_killed_and_its_directory_removed
         "chrome",
         &format!("{VERSION}\nprintf '{{\"id\":1,\"result\":{{}}}}\\0' >&4\nread x <&3"),
     );
-    let err = Browser::launch_with_env(env_for(tmp.path(), &chrome))
+    let err = Browser::launch_inner(env_for(tmp.path(), &chrome), started_guards())
         .await
         .unwrap_err();
     assert!(
@@ -512,6 +513,7 @@ async fn teardown_fails_naming_the_path_when_the_directory_is_still_there_after_
     let locked = dir.join("profile/locked");
     std::fs::create_dir(&locked).unwrap();
     std::fs::write(locked.join("f"), b"x").unwrap();
+    let _restore = RestorePerms(locked.clone());
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
     let err = b.teardown().await.unwrap_err();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -850,7 +852,7 @@ fn prepare_runs_the_cleanup_after_the_own_directory_exists_and_removes_only_dead
     std::fs::create_dir(&young).unwrap();
     let chrome = write_script(tmp.path(), "chrome", "echo 'Google Chrome 1.2.3.4'");
     let calls = std::cell::Cell::new(0);
-    let (install, dir) = prepare_with(&env_for(tmp.path(), &chrome), |base| {
+    let (install, dir) = prepare_with(&env_for(tmp.path(), &chrome), started_guards(), |base| {
         calls.set(calls.get() + 1);
         assert_eq!(base, tmp.path());
         let own: Vec<_> = leftovers(base)
@@ -967,15 +969,16 @@ async fn a_directory_that_resists_the_first_removal_is_removed_by_the_repeat() {
     let locked = dir.profile.join("locked");
     std::fs::create_dir(&locked).unwrap();
     std::fs::write(locked.join("f"), b"x").unwrap();
+    let _restore = RestorePerms(locked.clone());
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
     let scans = std::cell::Cell::new(0);
-    let survivors = clear_dir(&dir, async || {
+    let survivors = clear_dir(&dir, || {
         scans.set(scans.get() + 1);
         if scans.get() == 2 {
             // Between the passes the obstacle goes away.
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        Ok(Vec::new())
+        async { Ok(Vec::new()) }
     })
     .await;
     assert!(survivors.is_empty());
@@ -992,9 +995,9 @@ async fn a_directory_removed_at_the_first_pass_is_not_scanned_again_and_survivor
     let tmp = tempfile::tempdir().unwrap();
     let dir = BrowserDir::create(tmp.path()).unwrap();
     let scans = std::cell::Cell::new(0);
-    let survivors = clear_dir(&dir, async || {
+    let survivors = clear_dir(&dir, || {
         scans.set(scans.get() + 1);
-        Ok(vec![4242])
+        async { Ok(vec![4242]) }
     })
     .await;
     assert_eq!(scans.get(), 1);
@@ -1017,4 +1020,158 @@ async fn browser_close_is_waited_for_exactly_the_close_grace_and_its_command_is_
     assert_eq!(began.elapsed(), Duration::from_millis(200));
     done(&cdp, peer);
     assert_eq!(*seen.lock().unwrap(), ["Browser.close"]);
+}
+
+// ---- adversary r2 ----
+
+/// SEC-10: target data from the CDP peer reaches the developer's terminal through
+/// `Error::UnexpectedTarget`; like the stderr tail it must not carry raw control characters.
+#[tokio::test]
+async fn adv2_an_unexpected_target_with_terminal_controls_in_its_url_is_not_printed_raw() {
+    let (cdp, peer) = fake_peer(|cmd| {
+        if cmd["method"] == "Target.setAutoAttach" {
+            vec![
+                ok(cmd, &json!({})),
+                json!({"method": "Target.attachedToTarget", "params": {
+                    "sessionId": "S",
+                    "targetInfo": {"targetId": "OTHER", "type": "page\u{1b}[2J", "url": "x\r\u{1b}]0;t\u{7}"}
+                }}),
+            ]
+        } else {
+            vec![ok(cmd, &json!({}))]
+        }
+    });
+    let err = adopt(&cdp, "P", Duration::from_secs(30)).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, Error::UnexpectedTarget { .. }), "{msg:?}");
+    done(&cdp, peer);
+    assert!(
+        !msg.chars().any(char::is_control),
+        "raw control characters from the CDP peer in the message: {msg:?}"
+    );
+}
+
+/// ADR 0011 section 2 teardown step (1): "send `Browser.close` and give it 5 s, then kill Chrome if it is
+/// still there", and `Guards::close_grace` is the one budget for the answer and the exit. The adversary's
+/// real-clock test (`adv2_a_chrome_that_ignores_browser_close_is_killed_after_one_close_grace_not_two`)
+/// measured the kill instant with a 2 s grace; this is the same property on a paused clock, so it is
+/// exact and costs nothing: a Chrome that neither answers nor exits is killed after ONE close grace
+/// (200 ms), then the kill wait (300 ms) is spent, and the whole takes exactly 500 ms, not 700 ms.
+#[tokio::test(start_paused = true)]
+async fn a_chrome_that_neither_answers_nor_exits_is_killed_after_one_close_grace_not_two() {
+    let (_tx, rx) = exit_channel();
+    let (cdp, peer) = fake_peer(|_cmd| Vec::new());
+    let kills = std::cell::Cell::new(None);
+    let began = tokio::time::Instant::now();
+    let failure = close_and_stop(
+        &cdp,
+        rx,
+        || kills.set(Some(began.elapsed())),
+        Duration::from_millis(200),
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_eq!(
+        kills.get(),
+        Some(Duration::from_millis(200)),
+        "killed after one close grace"
+    );
+    assert!(
+        matches!(failure, Some(Error::ExitTimeout { .. })),
+        "{failure:?}"
+    );
+    assert_eq!(began.elapsed(), Duration::from_millis(500));
+    done(&cdp, peer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answered_close_leaves_only_the_rest_of_the_grace_for_the_exit() {
+    // The answer arrives at once; the exit then has the remaining grace, not a second full one.
+    let (_tx, rx) = exit_channel();
+    let (cdp, peer) = fake_peer(|cmd| vec![ok(cmd, &json!({}))]);
+    let kills = std::cell::Cell::new(None);
+    let began = tokio::time::Instant::now();
+    let _ = close_and_stop(
+        &cdp,
+        rx,
+        || kills.set(Some(began.elapsed())),
+        Duration::from_millis(200),
+        Duration::from_millis(300),
+    )
+    .await;
+    let at = kills.get().unwrap();
+    assert!(at <= Duration::from_millis(200), "killed at {at:?}");
+    done(&cdp, peer);
+}
+
+// ---- the exe wiring, hermetic base, task errors ----
+
+#[test]
+fn the_expected_exe_is_the_validated_path_for_an_elf_and_none_for_a_script() {
+    let sh = std::fs::canonicalize("/bin/sh").unwrap();
+    assert_eq!(
+        expected_exe(&install(&sh)),
+        Some(sh.as_path()),
+        "an ELF binary"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_script(tmp.path(), "chrome", "exit 0");
+    assert_eq!(expected_exe(&install(&script)), None, "a #! wrapper");
+}
+
+#[test]
+fn prepare_without_tmpdir_in_the_map_uses_the_fallback_base_not_the_process_temp_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chrome = write_script(tmp.path(), "chrome", "echo 'Google Chrome 1.2.3.4'");
+    let mut env = env_for(tmp.path(), &chrome);
+    env.remove("TMPDIR");
+    let (_install, dir) = prepare_with(&env, started_guards(), |_| {}).unwrap();
+    let parent = dir.dir.parent().unwrap().to_path_buf();
+    dir.remove().unwrap();
+    assert_eq!(parent, Path::new(crate::layout::FALLBACK_BASE));
+}
+
+#[test]
+fn a_failed_preparation_task_has_its_own_error() {
+    let msg = Error::PrepareTask("task 3 panicked".to_owned()).to_string();
+    assert!(
+        msg.contains("preparation task") && msg.contains("task 3 panicked"),
+        "{msg}"
+    );
+}
+
+/// Restores a directory's permissions when dropped, so a failing test never leaves a 0500 directory
+/// behind for the temp-dir cleanup to trip over.
+struct RestorePerms(std::path::PathBuf);
+
+impl Drop for RestorePerms {
+    fn drop(&mut self) {
+        let _restored = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[tokio::test]
+async fn a_navigation_error_text_and_url_with_terminal_controls_are_not_printed_raw() {
+    let (cdp, peer) =
+        fake_peer(|cmd| vec![ok(cmd, &json!({"errorText": "net::ERR\r\u{1b}[2K\u{7}"}))]);
+    let err = session_on(&cdp)
+        .navigate("http://x/\u{1b}]0;t\u{7}")
+        .await
+        .unwrap_err();
+    done(&cdp, peer);
+    let msg = err.to_string();
+    assert!(matches!(err, Error::Protocol(_)), "{msg:?}");
+    assert!(msg.contains("net::ERR"), "{msg:?}");
+    assert!(!msg.chars().any(char::is_control), "{msg:?}");
+}
+
+#[test]
+fn the_starting_targets_listing_escapes_controls_from_the_peer() {
+    let t = serde_json::json!({"targetInfos": [
+        {"targetId": "A", "type": "page", "url": "u\u{1b}[2K"},
+        {"targetId": "B", "type": "page", "url": "v\r"}]});
+    let err = crate::targets::single_page(&t).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, Error::StartingTargets { .. }), "{msg:?}");
+    assert!(!msg.chars().any(char::is_control), "{msg:?}");
 }

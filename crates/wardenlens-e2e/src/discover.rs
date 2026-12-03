@@ -187,12 +187,17 @@ pub(crate) fn version_env(
     env
 }
 
-/// Starts the `--version` run. A binary that is being replaced (or a script another thread has just
-/// written, whose write descriptor a concurrent fork still holds for a moment) is refused with
-/// `ETXTBSY`; that clears within microseconds, so it is retried a few times, never more.
+/// How many times a busy executable is retried.
+const BUSY_RETRIES: u8 = 5;
+
+/// Starts the `--version` run. A script that another test thread has just written is refused with
+/// `ETXTBSY` while a concurrent `fork` in a third thread still holds the script's write descriptor, and
+/// so is a binary that is open for writing; the first clears within microseconds, so the start is
+/// retried up to [`BUSY_RETRIES`] times, never more. `on_busy` is called before each retry.
 fn spawn_version(
     chrome: &Path,
     env: &BTreeMap<String, String>,
+    mut on_busy: impl FnMut(),
 ) -> std::io::Result<std::process::Child> {
     let mut attempts = 0_u8;
     loop {
@@ -205,8 +210,12 @@ fn spawn_version(
             .stderr(Stdio::null())
             .spawn();
         match spawned {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempts < BUSY_RETRIES =>
+            {
                 attempts = attempts.saturating_add(1);
+                on_busy();
                 std::thread::sleep(Duration::from_millis(20));
             }
             other => return other,
@@ -214,27 +223,31 @@ fn spawn_version(
     }
 }
 
-/// Reads up to `cap` bytes, stopping at the first newline that follows a non-blank byte (the first
-/// non-blank line, complete) or at the end of the input.
-fn read_first_line<R: Read>(r: &mut R, cap: u64) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut byte = [0_u8; 1];
-    let mut seen_text = false;
-    while u64::try_from(out.len()).is_ok_and(|n| n < cap) {
-        if r.read(&mut byte)? == 0 {
-            break;
+/// Reads whatever the non-blocking `stdout` holds right now into `out` (at most `cap` bytes are kept;
+/// the rest is read and discarded so the child is never blocked or sent SIGPIPE). Returns `true` at the
+/// end of the input.
+fn drain_available<R: Read>(stdout: &mut R, out: &mut Vec<u8>, cap: u64) -> std::io::Result<bool> {
+    let mut chunk = [0_u8; 1024];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                let room = usize::try_from(cap)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(out.len());
+                out.extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
-        let [b] = byte;
-        out.push(b);
-        if b == b'\n' && seen_text {
-            break;
-        }
-        seen_text |= !b.is_ascii_whitespace();
     }
-    Ok(out)
 }
 
-/// Runs `<chrome> --version` (with the safety switches and the allow-list environment) under `guard`.
+/// Runs `<chrome> --version` (with the safety switches and the allow-list environment). `exit_guard`
+/// bounds how long the process may run; the output needs no bound of its own: the pipe is read without
+/// blocking, so once the process has exited everything it wrote is already there, and a descendant that
+/// keeps the pipe open cannot hold the answer back.
 ///
 /// # Errors
 ///
@@ -242,56 +255,80 @@ fn read_first_line<R: Read>(r: &mut R, cap: u64) -> std::io::Result<Vec<u8>> {
 pub(crate) fn run_version(
     chrome: &Path,
     env: &BTreeMap<String, String>,
-    guard: Duration,
+    exit_guard: Duration,
+) -> Result<ChromeVersion, Error> {
+    run_version_with(chrome, env, exit_guard, || {})
+}
+
+fn run_version_with(
+    chrome: &Path,
+    env: &BTreeMap<String, String>,
+    exit_guard: Duration,
+    on_busy: impl FnMut(),
 ) -> Result<ChromeVersion, Error> {
     let fail = |problem| Error::ChromeVersion {
         path: chrome.to_path_buf(),
         problem,
     };
-    let mut child = spawn_version(chrome, env).map_err(|e| fail(VersionProblem::Run(e)))?;
-    let Some(stdout) = child.stdout.take() else {
+    let mut child =
+        spawn_version(chrome, env, on_busy).map_err(|e| fail(VersionProblem::Run(e)))?;
+    let reap = |child: &mut std::process::Child| {
+        // The child may already be gone.
         let _kill = child.kill();
         let _reap = child.wait();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        reap(&mut child);
         return Err(fail(VersionProblem::Run(std::io::Error::other(
             "stdout was not piped",
         ))));
     };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut stdout = stdout;
-        let first = read_first_line(&mut stdout, VERSION_OUTPUT_CAP);
-        // The answer is delivered as soon as its first line is complete, so a descendant that keeps the
-        // pipe open after the process exited cannot hold it back. The receiver may be gone after a
-        // timeout; nobody is left to tell.
-        let _gone = tx.send(first);
-        // Keep draining so a chatty stand-in is not killed by SIGPIPE; this thread ends with the pipe.
-        let _drained = std::io::copy(&mut stdout, &mut std::io::sink());
+    let flags = rustix::fs::fcntl_getfl(&stdout).map_err(std::io::Error::from);
+    let nonblocking = flags.and_then(|f| {
+        rustix::fs::fcntl_setfl(&stdout, f | rustix::fs::OFlags::NONBLOCK)
+            .map_err(std::io::Error::from)
     });
+    if let Err(e) = nonblocking {
+        reap(&mut child);
+        return Err(fail(VersionProblem::Run(e)));
+    }
+    let mut out = Vec::new();
     let started = Instant::now();
     let status = loop {
+        if let Err(e) = drain_available(&mut stdout, &mut out, VERSION_OUTPUT_CAP) {
+            reap(&mut child);
+            return Err(fail(VersionProblem::Run(e)));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= guard => {
-                // Killing the direct child is enough: a stand-in that forks would hold the pipe, so the
-                // reader is abandoned rather than joined.
-                let _kill = child.kill();
-                let _reap = child.wait();
-                return Err(fail(VersionProblem::Timeout { guard }));
+            Ok(None) if started.elapsed() >= exit_guard => {
+                reap(&mut child);
+                return Err(fail(VersionProblem::Timeout { guard: exit_guard }));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(fail(VersionProblem::Run(e))),
+            Err(e) => {
+                reap(&mut child);
+                return Err(fail(VersionProblem::Run(e)));
+            }
         }
     };
+    // Everything the process wrote before it exited is in the pipe: take it, whatever a descendant that
+    // inherited the pipe does afterwards.
+    if let Err(e) = drain_available(&mut stdout, &mut out, VERSION_OUTPUT_CAP) {
+        return Err(fail(VersionProblem::Run(e)));
+    }
     if !status.success() {
         return Err(fail(VersionProblem::Status(status.to_string())));
     }
-    let bytes = match rx.recv_timeout(guard) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => return Err(fail(VersionProblem::Run(e))),
-        Err(_) => return Err(fail(VersionProblem::NoOutput)),
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    parse_version(&text).ok_or_else(|| fail(VersionProblem::Unparsable(text.trim().to_owned())))
+    let text = String::from_utf8_lossy(&out);
+    if text.trim().is_empty() {
+        return Err(fail(VersionProblem::NoOutput));
+    }
+    parse_version(&text).ok_or_else(|| {
+        fail(VersionProblem::Unparsable(crate::error::escape_controls(
+            text.trim(),
+        )))
+    })
 }
 
 #[cfg(test)]

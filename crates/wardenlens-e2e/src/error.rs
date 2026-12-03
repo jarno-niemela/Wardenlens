@@ -125,6 +125,10 @@ pub enum Error {
         name: &'static str,
     },
 
+    /// The blocking task that finds and validates Chrome did not finish (it panicked or was cancelled).
+    #[error("wardenlens-e2e: the Chrome preparation task did not finish: {0}")]
+    PrepareTask(String),
+
     /// A harness thread could not be started; Chrome was killed and its directory removed.
     #[error("wardenlens-e2e: cannot start the {name} thread: {source}")]
     Thread {
@@ -308,4 +312,20 @@ fn shell_message(problem: &FileProblem) -> String {
             )
         }
     }
+}
+
+/// Text from Chrome (its stderr, protocol error messages, target types and URLs) is untrusted and ends up
+/// in failure messages printed to a terminal: every control
+/// character (C0, DEL, C1) is replaced by its Rust escape, so an escape sequence or a carriage return
+/// cannot rewrite what the developer sees.
+pub(crate) fn escape_controls(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
 }

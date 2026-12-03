@@ -54,18 +54,22 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Every pid whose command line names `dir`. A process that vanishes while it is read, or whose command
+/// Every pid of ours whose command line names `dir`. A process that vanishes while it is read, or whose command
 /// line is not readable (another user's), is skipped: it cannot be named in a way we could act on.
 ///
 /// # Errors
 ///
 /// The OS error of listing `/proc` itself.
 pub(crate) fn pids_naming(dir: &Path) -> io::Result<Vec<u32>> {
-    pids_naming_in(Path::new("/proc"), dir)
+    pids_naming_in(Path::new("/proc"), dir, rustix::process::geteuid().as_raw())
 }
 
-fn pids_naming_in(proc_root: &Path, dir: &Path) -> io::Result<Vec<u32>> {
+/// [`pids_naming`] over `proc_root`, counting only processes whose `/proc/<pid>` is owned by `uid`: a
+/// process of another user is not ours to wait for, and a hostile one could otherwise hold the scan
+/// open by naming the directory in its command line.
+fn pids_naming_in(proc_root: &Path, dir: &Path, uid: u32) -> io::Result<Vec<u32>> {
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     let needle = dir.as_os_str().as_bytes();
     let mut found = Vec::new();
     for entry in std::fs::read_dir(proc_root)? {
@@ -77,6 +81,11 @@ fn pids_naming_in(proc_root: &Path, dir: &Path) -> io::Result<Vec<u32>> {
         else {
             continue;
         };
+        match entry.metadata() {
+            Ok(meta) if meta.uid() == uid => {}
+            // Another user's, or gone while it was listed.
+            Ok(_) | Err(_) => continue,
+        }
         let mut raw = Vec::new();
         let read = std::fs::File::open(entry.path().join("cmdline"))
             .and_then(|f| f.take(CMDLINE_CAP).read_to_end(&mut raw));

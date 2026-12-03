@@ -256,11 +256,11 @@ impl Inner {
                     Some(err) => Err(Error::Remote {
                         method,
                         code: err.get("code").and_then(Value::as_i64).unwrap_or(0),
-                        message: err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("no message")
-                            .to_owned(),
+                        message: crate::error::escape_controls(
+                            err.get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("no message"),
+                        ),
                     }),
                     None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                 };

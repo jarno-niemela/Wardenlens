@@ -152,8 +152,18 @@ fn scan_skips_non_numeric_entries_and_unreadable_cmdlines() {
         b"chrome\0--user-data-dir=/x/y/profile\0",
     )
     .unwrap();
-    let got = pids_naming_in(root.path(), Path::new("/x/y")).unwrap();
+    let got = pids_naming_in(root.path(), Path::new("/x/y"), own_uid()).unwrap();
     assert_eq!(got, [34]);
+    // A process directory owned by another user is not counted.
+    let other = pids_naming_in(root.path(), Path::new("/x/y"), own_uid() + 1).unwrap();
+    assert!(
+        other.is_empty(),
+        "another user's process was counted: {other:?}"
+    );
+}
+
+fn own_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 #[tokio::test(start_paused = true)]

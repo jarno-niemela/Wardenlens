@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::cdp::{COMMAND_TIMEOUT, Cdp};
-use crate::error::Error;
+use crate::error::{Error, escape_controls};
 
 /// A flat CDP session on one target.
 #[derive(Debug, Clone)]
@@ -52,7 +52,9 @@ impl Session {
         let result = self.send("Page.navigate", json!({ "url": url })).await?;
         if let Some(text) = result.get("errorText").and_then(Value::as_str) {
             return Err(Error::Protocol(format!(
-                "Page.navigate to {url} failed: {text}"
+                "Page.navigate to {} failed: {}",
+                escape_controls(url),
+                escape_controls(text)
             )));
         }
         let wait = async {

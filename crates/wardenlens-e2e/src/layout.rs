@@ -28,6 +28,8 @@ pub(crate) const MAX_BASE_LEN: usize = 34;
 pub(crate) const FALLBACK_BASE: &str = "/tmp";
 /// Characters of the random part of a directory name.
 pub(crate) const RANDOM_LEN: usize = 8;
+/// The kernel's `pid_max` ceiling of 4 194 304 has 7 digits.
+pub(crate) const MAX_PID_DIGITS: usize = 7;
 /// A directory without a usable `harness.pid` is removed only when older than this.
 pub(crate) const STALE_AGE: Duration = Duration::from_hours(1);
 /// `harness.pid` is read up to this many bytes.
@@ -132,7 +134,12 @@ pub(crate) fn parse_pid_file(text: &str) -> Option<(u32, u64)> {
     parts.next().is_none().then_some((pid, start))
 }
 
-/// Whether the process `pid` still has the start time `start`. A process that does not exist is dead; a
+/// Whether the process `pid` still has the start time `start`.
+///
+/// Residual: `/proc` shows only this process's pid namespace. A harness running in another namespace
+/// (a container sharing the temp dir) has a pid that is not found here, so its live directory looks dead
+/// (`NotFound`) and is removed. Two harnesses are assumed to share one namespace, as they do on the CI
+/// host and a developer machine. A process that does not exist is dead; a
 /// process whose stat cannot be read for any other reason is treated as live, so the cleanup never
 /// removes a directory it could not judge.
 pub(crate) fn is_live(pid: u32, start: u64) -> bool {
@@ -170,8 +177,9 @@ fn read_pid_file(dir: &Path) -> Option<(u32, u64)> {
     parse_pid_file(&text)
 }
 
-/// Whether `name` has one of the two shapes the harness makes: `wl-e2e-<digits>-<suffix>` and
-/// `wl-e2e-ver-<digits>-<suffix>`, with a non-empty ASCII alphanumeric suffix.
+/// Whether `name` has one of the two shapes the harness makes: `wl-e2e-<pid>-<suffix>` and
+/// `wl-e2e-ver-<pid>-<suffix>`, with a pid of 1 to [`MAX_PID_DIGITS`] digits and a suffix of exactly
+/// [`RANDOM_LEN`] ASCII alphanumerics (what `tempfile` makes).
 pub(crate) fn is_harness_dir_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(DIR_PREFIX) else {
         return false;
@@ -180,9 +188,9 @@ pub(crate) fn is_harness_dir_name(name: &str) -> bool {
     let Some((digits, suffix)) = rest.split_once('-') else {
         return false;
     };
-    !digits.is_empty()
+    (1..=MAX_PID_DIGITS).contains(&digits.len())
         && digits.bytes().all(|b| b.is_ascii_digit())
-        && !suffix.is_empty()
+        && suffix.len() == RANDOM_LEN
         && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
