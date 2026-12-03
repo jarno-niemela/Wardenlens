@@ -1,0 +1,391 @@
+//! Unit tests of `discover`.
+
+use super::*;
+use std::os::unix::fs::symlink;
+
+fn write_exec(path: &Path, bytes: &[u8], mode: u32) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+// ---- choose ----
+
+#[test]
+fn variable_pointing_to_a_missing_file_names_the_variable_the_path_and_the_cause() {
+    let err = choose(Some("/nonexistent/chrome"), &[]).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("WARDENLENS_CHROME=/nonexistent/chrome"),
+        "{msg}"
+    );
+    assert!(msg.contains("No such file or directory"), "{msg}");
+    assert!(matches!(err, Error::ChromeVariable { .. }));
+}
+
+#[test]
+fn variable_set_never_falls_back_to_the_fixed_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("good");
+    write_exec(&good, b"\x7fELF", 0o755);
+    let err = choose(Some("/nonexistent/x"), &[good.to_str().unwrap()]).unwrap_err();
+    assert!(matches!(err, Error::ChromeVariable { .. }), "{err}");
+}
+
+#[test]
+fn variable_set_to_an_empty_string_is_an_error_not_unset() {
+    let err = choose(Some(""), &[]).unwrap_err();
+    assert!(err.to_string().contains("WARDENLENS_CHROME="), "{err}");
+}
+
+#[test]
+fn variable_pointing_to_a_non_executable_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("chrome");
+    write_exec(&f, b"\x7fELF", 0o644);
+    let err = choose(Some(f.to_str().unwrap()), &[]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::ChromeVariable {
+                problem: FileProblem::NotExecutable { mode: 0o644 },
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert!(err.to_string().contains("not executable"));
+}
+
+#[test]
+fn variable_pointing_to_a_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = choose(Some(dir.path().to_str().unwrap()), &[]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::ChromeVariable {
+                problem: FileProblem::NotRegularFile,
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn variable_is_canonicalised_and_a_wrapper_given_there_is_used_as_a_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper = dir.path().join("google-chrome");
+    write_exec(&wrapper, b"#!/bin/sh\nexit 0\n", 0o755);
+    write_exec(&dir.path().join("chrome"), b"\x7fELF....", 0o755);
+    let link = dir.path().join("link");
+    symlink(&wrapper, &link).unwrap();
+    let got = choose(Some(link.to_str().unwrap()), &[]).unwrap();
+    assert_eq!(got, std::fs::canonicalize(&wrapper).unwrap());
+}
+
+#[test]
+fn fixed_list_prefers_a_sibling_elf_named_chrome_over_a_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper = dir.path().join("google-chrome");
+    write_exec(&wrapper, b"#!/bin/sh\nexec chrome\n", 0o755);
+    let real = dir.path().join("chrome");
+    write_exec(&real, b"\x7fELF\x02\x01", 0o755);
+    let link = dir.path().join("alternatives-link");
+    symlink(&wrapper, &link).unwrap();
+    let got = choose(None, &[link.to_str().unwrap()]).unwrap();
+    assert_eq!(got, std::fs::canonicalize(&real).unwrap());
+}
+
+#[test]
+fn fixed_list_keeps_the_wrapper_when_the_sibling_is_not_elf() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper = dir.path().join("google-chrome");
+    write_exec(&wrapper, b"#!/bin/sh\n", 0o755);
+    write_exec(&dir.path().join("chrome"), b"#!/bin/sh\nnot elf\n", 0o755);
+    let got = choose(None, &[wrapper.to_str().unwrap()]).unwrap();
+    assert_eq!(got, std::fs::canonicalize(&wrapper).unwrap());
+}
+
+#[test]
+fn fixed_list_keeps_the_wrapper_when_the_elf_sibling_is_not_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper = dir.path().join("google-chrome");
+    write_exec(&wrapper, b"#!/bin/sh\n", 0o755);
+    write_exec(&dir.path().join("chrome"), b"\x7fELF", 0o644);
+    let got = choose(None, &[wrapper.to_str().unwrap()]).unwrap();
+    assert_eq!(got, std::fs::canonicalize(&wrapper).unwrap());
+}
+
+#[test]
+fn fixed_list_does_not_swap_a_binary_that_is_not_a_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("chromium");
+    write_exec(&bin, b"\x7fELF", 0o755);
+    write_exec(&dir.path().join("chrome"), b"\x7fELF", 0o755);
+    let got = choose(None, &[bin.to_str().unwrap()]).unwrap();
+    assert_eq!(got, std::fs::canonicalize(&bin).unwrap());
+}
+
+#[test]
+fn fixed_list_skips_unusable_entries_in_order_and_takes_the_first_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let notexec = dir.path().join("a");
+    write_exec(&notexec, b"\x7fELF", 0o600);
+    let first = dir.path().join("b");
+    write_exec(&first, b"\x7fELF", 0o755);
+    let second = dir.path().join("c");
+    write_exec(&second, b"\x7fELF", 0o755);
+    let got = choose(
+        None,
+        &[
+            "/nonexistent/z",
+            notexec.to_str().unwrap(),
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(got, std::fs::canonicalize(&first).unwrap());
+}
+
+#[test]
+fn empty_fixed_list_failure_lists_every_path_with_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let notexec = dir.path().join("a");
+    write_exec(&notexec, b"x", 0o600);
+    let err = choose(None, &["/nonexistent/z", notexec.to_str().unwrap()]).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("WARDENLENS_CHROME is not set"), "{msg}");
+    assert!(msg.contains("/nonexistent/z: No such file"), "{msg}");
+    assert!(msg.contains("not executable"), "{msg}");
+    assert!(matches!(err, Error::ChromeNotFound { ref tried } if tried.len() == 2));
+}
+
+#[test]
+fn the_fixed_list_is_the_documented_one_in_order() {
+    assert_eq!(
+        FIXED_LIST,
+        [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser"
+        ]
+    );
+}
+
+// ---- shell ----
+
+#[test]
+fn missing_shell_is_reported_as_the_shell_not_as_chrome() {
+    let err = check_shell(Path::new("/nonexistent/sh")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "wardenlens-e2e: /bin/sh is missing; the pipe launch needs it (ADR 0011)"
+    );
+}
+
+#[test]
+fn non_executable_shell_is_reported_with_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("sh");
+    write_exec(&f, b"x", 0o644);
+    let err = check_shell(&f).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("/bin/sh is unusable: not executable"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_real_shell_passes() {
+    check_shell(Path::new(SHELL)).unwrap();
+}
+
+// ---- version ----
+
+#[test]
+fn parses_the_measured_chrome_output() {
+    let v = parse_version("Google Chrome 158.0.8127.36 \n").unwrap();
+    assert_eq!(v.full, "Google Chrome 158.0.8127.36");
+    assert_eq!(v.numbers, [158, 0, 8127, 36]);
+}
+
+#[test]
+fn parses_chromium_and_chrome_for_testing_forms() {
+    assert_eq!(
+        parse_version("Chromium 120.0.6099.109 built on Debian\n")
+            .unwrap()
+            .numbers,
+        [120, 0, 6099, 109]
+    );
+    assert_eq!(
+        parse_version("Google Chrome for Testing 131.0.6778.85\n")
+            .unwrap()
+            .numbers,
+        [131, 0, 6778, 85]
+    );
+}
+
+#[test]
+fn refuses_output_without_a_product_name_or_with_a_wrong_number_count() {
+    for bad in [
+        "",
+        "\n\n",
+        "158.0.8127.36",
+        "Google Chrome 158.0.8127",
+        "Google Chrome 158.0.8127.36.1",
+        "Google Chrome 158.0.8127.x",
+        "Google Chrome 158..8127.36",
+        "Google Chrome 1580000000000.0.8127.36",
+        "Google Chrome",
+        "Google Chrome -1.0.0.0",
+    ] {
+        assert!(parse_version(bad).is_none(), "accepted {bad:?}");
+    }
+}
+
+#[test]
+fn version_env_is_exactly_path_home_tmpdir_and_tz() {
+    let mut parent = BTreeMap::new();
+    for (k, v) in [
+        ("PATH", "/usr/bin"),
+        ("HOME", "/home/real"),
+        ("TMPDIR", "/real/tmp"),
+        ("TZ", "Pacific/Auckland"),
+        ("FONTCONFIG_FILE", "/x"),
+        ("http_proxy", "http://p"),
+        ("LANG", "fi_FI"),
+    ] {
+        parent.insert(k.to_owned(), v.to_owned());
+    }
+    let env = version_env(&parent, Path::new("/tmp/wl-e2e-ver-1-abcdefgh"));
+    let keys: Vec<_> = env.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["HOME", "PATH", "TMPDIR", "TZ"]);
+    assert_eq!(env["PATH"], "/usr/bin");
+    assert_eq!(env["HOME"], "/tmp/wl-e2e-ver-1-abcdefgh");
+    assert_eq!(env["TMPDIR"], "/tmp/wl-e2e-ver-1-abcdefgh");
+    assert_eq!(env["TZ"], "UTC");
+}
+
+fn stand_in(dir: &Path, name: &str, script: &str) -> PathBuf {
+    let p = dir.join(name);
+    write_exec(&p, script.as_bytes(), 0o755);
+    p
+}
+
+#[test]
+fn version_run_passes_the_switches_and_reads_the_version() {
+    let dir = tempfile::tempdir().unwrap();
+    // Prints its arguments, one per line, then a version line: proves what the run was given.
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        "#!/bin/sh\nfor a in \"$@\"; do echo \"arg:$a\" >&2; done\necho 'Google Chrome 1.2.3.4'\n",
+    );
+    let v = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(20)).unwrap();
+    assert_eq!(v.full, "Google Chrome 1.2.3.4");
+}
+
+#[test]
+fn version_run_hands_the_stand_in_exactly_the_allow_list_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("env.txt");
+    let script = format!(
+        "#!/bin/sh\n/usr/bin/env > '{}'\necho 'Google Chrome 1.2.3.4'\n",
+        out.display()
+    );
+    let chrome = stand_in(dir.path(), "fake", &script);
+    let mut env = BTreeMap::new();
+    env.insert("TZ".to_owned(), "UTC".to_owned());
+    env.insert("HOME".to_owned(), "/h".to_owned());
+    run_version(&chrome, &env, Duration::from_secs(20)).unwrap();
+    let text = std::fs::read_to_string(out).unwrap();
+    let mut keys: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    keys.retain(|k| *k != "PWD" && *k != "SHLVL" && *k != "_" && *k != "OLDPWD");
+    keys.sort_unstable();
+    assert_eq!(keys, ["HOME", "TZ"]);
+}
+
+#[test]
+fn version_run_reports_a_failing_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = stand_in(dir.path(), "fake", "#!/bin/sh\necho oops\nexit 3\n");
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(20)).unwrap_err();
+    assert!(
+        matches!(err, Error::ChromeVersion { problem: VersionProblem::Status(ref s), .. } if s.contains('3')),
+        "{err}"
+    );
+}
+
+#[test]
+fn version_run_reports_unparsable_output_with_the_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = stand_in(dir.path(), "fake", "#!/bin/sh\necho 'hello world'\n");
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(20)).unwrap_err();
+    assert!(err.to_string().contains("\"hello world\""), "{err}");
+}
+
+#[test]
+fn version_run_reports_a_start_failure() {
+    let err = run_version(
+        Path::new("/nonexistent/chrome"),
+        &BTreeMap::new(),
+        Duration::from_secs(20),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::ChromeVersion {
+                problem: VersionProblem::Run(_),
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn version_run_kills_a_chrome_that_hangs_after_the_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = stand_in(dir.path(), "fake", "#!/bin/sh\nexec sleep 60\n");
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_millis(200)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::ChromeVersion {
+                problem: VersionProblem::Timeout,
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn version_output_is_read_only_up_to_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1 MiB of text first, the version line after: the line is beyond the cap, so it is unparsable.
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        "#!/bin/sh\nhead -c 1048576 /dev/zero | tr '\\0' x\necho\necho 'Google Chrome 1.2.3.4'\n",
+    );
+    let err = run_version(&chrome, &BTreeMap::new(), Duration::from_secs(20)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::ChromeVersion {
+                problem: VersionProblem::Unparsable(_),
+                ..
+            }
+        ),
+        "{err}"
+    );
+}

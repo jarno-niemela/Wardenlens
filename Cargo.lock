@@ -3166,6 +3166,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardenlens-e2e"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "wardenlens-fsutil"
 version = "0.1.0"
 dependencies = [
