@@ -33,13 +33,6 @@ pub(super) const PREAUTH_PERMITS: usize = LOOKUP_PERMITS - AUTH_RESERVE;
 pub(super) const READ_DEADLINE: Duration = Duration::from_secs(2);
 /// ADR 0009 section 7: the deadline of a write (permit wait and lock wait end
 /// [`SCOPED_BUSY_TIMEOUT`] before it, the statement's busy timeout ends it).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no route writes yet: the preferences PUT and logout, #293"
-    )
-)]
 pub(super) const WRITE_DEADLINE: Duration = Duration::from_millis(2500);
 /// ADR 0009 section 5.2: the busy timeout inside the lock, scoped and restored before the lock is
 /// released. A write's lock wait is `WRITE_DEADLINE - SCOPED_BUSY_TIMEOUT` (2 s), so the whole is
@@ -199,13 +192,6 @@ impl IndexCell {
     ///
     /// # Errors
     /// [`RequestError::Unavailable`] when no permit or no lock was free by the deadline.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no route writes yet: the preferences PUT and logout, #293"
-        )
-    )]
     pub(super) async fn write<R, F>(self: &Arc<Self>, work: F) -> Result<R, RequestError>
     where
         R: Send + 'static,

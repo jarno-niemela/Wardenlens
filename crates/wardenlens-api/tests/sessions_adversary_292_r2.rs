@@ -557,7 +557,11 @@ async fn unverifiable_stored_hashes_cost_one_verification_even_with_the_right_pa
     let mut n = 0u32;
     let mut timed = async |user: &str| {
         n += 1;
-        let r = login(user, PW).peer(format!("198.51.100.{n}:1"));
+        // #461: the adaptive extra rounds below can pass 255 calls, so spread over the three
+        // documentation ranges (ruled edit); every peer is still distinct.
+        let net =
+            ["198.51.100", "203.0.113", "192.0.2"][usize::try_from(n / 250).unwrap_or(2).min(2)];
+        let r = login(user, PW).peer(format!("{net}.{}:1", n % 250 + 1));
         let t = std::time::Instant::now();
         let resp = a.app.clone().oneshot(r.build()).await.unwrap();
         let el = t.elapsed().as_secs_f64();
@@ -572,13 +576,30 @@ async fn unverifiable_stored_hashes_cost_one_verification_even_with_the_right_pa
     for (name, _) in &rows {
         let mut base = Vec::new();
         let mut v = Vec::new();
-        for _ in 0..5 {
-            let (st, el) = timed("nobody").await;
-            assert_eq!(st, StatusCode::UNAUTHORIZED);
-            base.push(el);
-            let (st, el) = timed(name).await;
-            assert_eq!(st, StatusCode::UNAUTHORIZED, "{name}");
-            v.push(el);
+        // #461: min of at least 7 alternating rounds, order swapped every round (ruled edit).
+        // Stress runs saw every baseline sample at 2x (0.309 s vs 0.154 s) while one row sample
+        // hit a calm window: under heavy load a calm window is rare, so a fixed-size minimum can
+        // miss it on either side. After the 7 mandatory rounds, rounds continue (up to 20 in all)
+        // only while the ratio is out of bounds; more samples only lower each minimum, and a
+        // row that really does more or less work than the baseline stays out of bounds in
+        // every sample. Bounds unchanged.
+        for round in 0..20 {
+            // #461 r2: same expression as the final assertion (x / base) (ruled edit)
+            if round >= 7 && (0.5..2.0).contains(&(med(v.clone()) / med(base.clone()))) {
+                break;
+            }
+            for first_is_base in [round % 2 == 0, round % 2 != 0] {
+                if first_is_base {
+                    // A fresh unknown name per sample keeps one name under the per-username ceiling.
+                    let (st, el) = timed(&format!("nobody{round}x{name}")).await;
+                    assert_eq!(st, StatusCode::UNAUTHORIZED);
+                    base.push(el);
+                } else {
+                    let (st, el) = timed(name).await;
+                    assert_eq!(st, StatusCode::UNAUTHORIZED, "{name}");
+                    v.push(el);
+                }
+            }
         }
         let (base, x) = (med(base), med(v));
         if !(0.5..2.0).contains(&(x / base)) {

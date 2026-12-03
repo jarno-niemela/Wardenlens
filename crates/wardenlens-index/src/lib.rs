@@ -47,6 +47,7 @@ use crate::registry::Held;
 use crate::sql::Db;
 use wardenlens_fsutil::FileLock;
 
+pub use auth::store_error;
 pub use cameras::{CameraRecord, MAX_CAMERAS, StoredCamera};
 pub use error::{CursorFault, IndexError};
 pub use events::{CountRepair, EVENT_BATCH_ROWS, MAX_EVENT_IDS, SWEEP_STALE_MS, SweepPlan};
@@ -274,3 +275,49 @@ impl Index {
     reason = "tests: small bounded synthetic values, and one long table per invariant (TEST-9)"
 )]
 mod tests;
+
+/// SQLite's writer lock of the database at a path, held through **another** connection until the
+/// value is dropped (a rollback releases it). It is how a test makes a store statement meet
+/// `SQLITE_BUSY` the way a CLI process running `user passwd` would (ADR 0009 section 5.2). The
+/// connection is raw and has no busy timeout, so taking the lock never waits.
+#[cfg(feature = "test-support")]
+pub struct WriteLockHolder {
+    conn: rusqlite::Connection,
+}
+
+#[cfg(feature = "test-support")]
+impl WriteLockHolder {
+    /// Opens a second connection to `path` and begins an immediate transaction on it.
+    ///
+    /// # Errors
+    /// [`IndexError::Busy`] when the writer lock is already held, [`IndexError::Sqlite`] otherwise.
+    pub fn acquire(path: &Path) -> Result<Self, IndexError> {
+        const OP: &str = "hold the writer lock";
+        let conn = rusqlite::Connection::open(path).map_err(IndexError::sqlite(OP))?;
+        conn.execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE")
+            .map_err(IndexError::sqlite(OP))?;
+        Ok(Self { conn })
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for WriteLockHolder {
+    fn drop(&mut self) {
+        // Nothing was written; a failed rollback leaves the connection to close, which also ends
+        // the transaction.
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
+}
+
+/// The number of rows in `sessions` at `path`, through a plain second connection (a read; tests
+/// use it to prove a failed login wrote nothing).
+///
+/// # Errors
+/// [`IndexError::Sqlite`] when the count cannot be read.
+#[cfg(feature = "test-support")]
+pub fn session_rows(path: &Path) -> Result<i64, IndexError> {
+    const OP: &str = "count session rows";
+    let conn = rusqlite::Connection::open(path).map_err(IndexError::sqlite(OP))?;
+    conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .map_err(IndexError::sqlite(OP))
+}
