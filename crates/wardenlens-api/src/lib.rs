@@ -22,27 +22,31 @@
 //!
 //! # Authentication
 //!
-//! One layer (`auth`, ADR 0009 section 6, SEC-10) wraps every route under `/api/`. It looks the
-//! request up in the route table (`access`, the only place a route's access is stated), skips
-//! authentication for a `Public` row, otherwise authenticates (a bearer token, or the session
-//! cookie when the router has sessions; an `Authorization` header is the only credential then),
-//! answers `404` for a path and `405` for a method the table does not list, checks the role,
-//! then a cookie caller's `Sec-Fetch-Site`, `Origin` and CSRF header (a bearer caller's `Origin`
-//! when present), and only then runs the handler. It sits inside the layers below, so every
-//! refusal still gets the security headers and the JSON error body.
+//! One layer (`auth`, ADR 0009 section 6, SEC-10) sits inside the API router, so it runs after the
+//! router has matched the path. The row of the route table (`access`, the only place a route's
+//! access is stated) is the one for the pattern the router matched. A request the router did not
+//! match is `401` without a credential and `404` with one, and is never forwarded; a matched path
+//! with no row at all is `403`; a matched path with rows for other methods is `405` with the table's
+//! `Allow`, answered by the layer. For a `Public` row nothing is checked; otherwise the caller is
+//! authenticated (a bearer token, or the session cookie when the router has sessions; an
+//! `Authorization` header is the only credential then), the role is checked, then a cookie
+//! caller's `Sec-Fetch-Site`, `Origin` and CSRF header (a bearer caller's `Origin` when present),
+//! and only then does the handler run. It sits inside the layers below, so every refusal still gets
+//! the security headers and the JSON error body.
 //!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
 //! 1. `SetSensitiveRequestHeadersLayer` marks `Authorization`, `Cookie`, `Proxy-Authorization`
-//!    and `X-Wardenlens-Csrf` sensitive (and `SetSensitiveResponseHeadersLayer` marks
-//!    `Set-Cookie`) before anything can log them, so it must wrap the
+//!    and `X-Wardenlens-Csrf` sensitive before anything can log them, so it must wrap the
 //!    trace layer.
 //! 2. `TraceLayer` logs requests and responses (headers redacted by 1). The span records
 //!    the method and the path, never the query string; a path segment containing `wl_`
 //!    (the token prefix) is redacted and the path is length-capped. The headers are logged
 //!    once, in the request event, capped in count and size (see the `trace` module), so the
-//!    response and failure events carry no header values. A `5xx` logs one fixed-size
+//!    response and failure events carry no header values. `SetSensitiveResponseHeadersLayer`
+//!    marks `Set-Cookie` just inside it (a response passes outward, so a marker outside the trace
+//!    layer would mark too late). A `5xx` logs one fixed-size
 //!    `response failed` line.
 //! 3. JSON error mapping turns bodyless error responses into `{"error": code}`.
 //! 4. `ConcurrencyLimitLayer` caps in-flight requests. It takes its permit in `poll_ready`.
@@ -110,7 +114,8 @@ use wardenlens_core::storage::{SegmentFiles, SegmentLister, StorageStatus};
 use wardenlens_core::time::Clock;
 use wardenlens_core::token_store::TokenStore;
 
-use crate::auth::{AuthState, TABLE, authorize};
+use crate::access::ROUTES;
+use crate::auth::{AuthState, authorize};
 use crate::cameras::CameraPorts;
 pub use crate::connection::{
     AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
@@ -219,8 +224,6 @@ async fn json_errors(req: Request, next: Next) -> Response {
 fn with_layers(router: Router, limits: Limits) -> Router {
     let service = ServiceBuilder::new()
         .layer(middleware::from_fn(security_headers))
-        // The session cookie a login sets (ADR 0009 section 3.7), marked before the trace layer.
-        .layer(SetSensitiveResponseHeadersLayer::new([SET_COOKIE]))
         .layer(SetSensitiveRequestHeadersLayer::new([
             AUTHORIZATION,
             COOKIE,
@@ -229,6 +232,10 @@ fn with_layers(router: Router, limits: Limits) -> Router {
             HeaderName::from_static("x-wardenlens-csrf"),
         ]))
         .layer(trace::layer())
+        // The session cookie a login sets (ADR 0009 section 3.7). A response passes outward, so
+        // this must be **inside** the trace layer for the trace layer to see it marked (the
+        // request-side marker above is outside it for the same reason).
+        .layer(SetSensitiveResponseHeadersLayer::new([SET_COOKIE]))
         .layer(middleware::from_fn(json_errors))
         .layer(ConcurrencyLimitLayer::new(limits.max_in_flight))
         .layer(TimeoutLayer::with_status_code(
@@ -262,7 +269,7 @@ where
         limits,
         ui: None,
         sessions: None,
-        table: TABLE,
+        table: ROUTES,
     };
     build_with(store, directory, status, storage, recordings, files, extra)
 }
@@ -275,7 +282,7 @@ struct Extra {
     limits: Limits,
     ui: Option<Arc<UiAssets>>,
     sessions: Option<sessions::Sessions>,
-    /// The route table the layer enforces; [`TABLE`] in the service, a variant in tests.
+    /// The route table the layer enforces; [`ROUTES`] in the service, a variant in tests.
     table: &'static [access::Row],
 }
 
@@ -339,10 +346,11 @@ where
         None => (public, None, NO_PATHS),
     };
     let (router, doc) = public.merge(protected).split_for_parts();
-    // The one authentication layer wraps every route of the document, public ones included (it
-    // looks each up in the route table), and the fallback; a request the table does not name is
-    // answered by the layer and never reaches the router. Everything except the health and the
-    // login needs a credential, so a caller without one learns nothing about which routes exist.
+    // The one authentication layer is applied with `Router::layer`, so it runs inside the router
+    // after matching and sees the matched path pattern: that picks the row of the route table. It
+    // wraps every route of the document, public ones included, and the fallback (an unmatched path
+    // is `401` or `404`, never forwarded). Everything except the health and the login needs a
+    // credential, so a caller without one learns nothing about which routes exist.
     let auth = Arc::new(AuthState::new(store, session_auth, table, open));
     let router = router.layer(middleware::from_fn_with_state(auth, authorize::<S>));
     // Known limitation: the openapi handler needs the final document, which only exists
@@ -424,7 +432,7 @@ where
         limits: LIMITS,
         ui: Some(Arc::new(ui)),
         sessions: None,
-        table: TABLE,
+        table: ROUTES,
     };
     build_with(store, directory, status, storage, recordings, files, extra)
 }
@@ -483,7 +491,7 @@ where
         limits: LIMITS,
         ui: sessions.ui.map(Arc::new),
         sessions: Some(sessions::routes(service)),
-        table: TABLE,
+        table: ROUTES,
     };
     Ok(build_with(
         store, directory, status, storage, recordings, files, extra,
@@ -517,7 +525,7 @@ where
         limits: LIMITS,
         ui: ui.map(Arc::new),
         sessions: Some(sessions::unavailable_routes()),
-        table: TABLE,
+        table: ROUTES,
     };
     build_with(store, directory, status, storage, recordings, files, extra)
 }

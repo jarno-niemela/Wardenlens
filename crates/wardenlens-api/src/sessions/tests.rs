@@ -453,6 +453,7 @@ fn unsafe_headers(r: Req, l: &Login) -> Req {
 mod admission;
 mod adversary_446;
 mod layer_293;
+mod layer_293_adv_r2;
 
 #[tokio::test]
 async fn a_correct_login_sets_the_adr_cookie_exactly_and_returns_the_bootstrap() {
@@ -1763,7 +1764,7 @@ async fn session_route_responses_carry_the_full_security_header_set() {
         limits: crate::LIMITS,
         ui: None,
         sessions: Some(super::routes_shared(h.svc.clone())),
-        table: crate::auth::TABLE,
+        table: crate::access::ROUTES,
     });
     let host = "nvr.example.invalid";
     let mk = |r: Req| {
@@ -1847,7 +1848,7 @@ async fn non_api_paths_are_not_session_routes() {
         limits: crate::LIMITS,
         ui: None,
         sessions: Some(super::routes_shared(h.svc.clone())),
-        table: crate::auth::TABLE,
+        table: crate::access::ROUTES,
     });
     for path in ["/session", "/me/preferences", "/apix/v1/session"] {
         let mut r = req(Method::GET, path).build();
@@ -2126,7 +2127,7 @@ async fn the_csrf_header_is_redacted_in_trace_output_through_the_full_stack() {
         limits: crate::LIMITS,
         ui: None,
         sessions: Some(super::routes_shared(h.svc.clone())),
-        table: crate::auth::TABLE,
+        table: crate::access::ROUTES,
     });
     let mut r = unsafe_headers(req(Method::DELETE, "/api/v1/session"), &l)
         .h("x-control", "visible-marker-292")

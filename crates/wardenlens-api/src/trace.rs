@@ -17,7 +17,9 @@ use tower_http::classify::{
     ClassifiedResponse, ClassifyResponse, MakeClassifier, NeverClassifyEos, ServerErrorsAsFailures,
     ServerErrorsFailureClass,
 };
-use tower_http::trace::{DefaultOnBodyChunk, DefaultOnEos, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{
+    DefaultOnBodyChunk, DefaultOnEos, DefaultOnResponse, OnResponse as OnResponseTrait, TraceLayer,
+};
 use tracing::Span;
 
 /// Longest path written to a log line, in bytes.
@@ -40,7 +42,7 @@ type Layer = TraceLayer<
     Classifier,
     MakeSpan,
     OnRequest,
-    DefaultOnResponse,
+    ResponseLine,
     DefaultOnBodyChunk,
     DefaultOnEos,
     OnFailure,
@@ -54,8 +56,33 @@ pub(crate) fn layer() -> Layer {
     TraceLayer::new(Classifier)
         .make_span_with(make_span)
         .on_request(on_request)
-        .on_response(DefaultOnResponse::new().latency_unit(LatencyUnit::Millis))
+        .on_response(ResponseLine(
+            DefaultOnResponse::new().latency_unit(LatencyUnit::Millis),
+        ))
         .on_failure(on_failure)
+}
+
+/// The response event: tower-http's default line (status and latency, no header values). In tests
+/// it also logs a [`HeaderSummary`] of the response headers, exactly what this layer sees, so a
+/// test can prove that a header marked sensitive (`Set-Cookie`) is marked **before** the response
+/// reaches the trace layer, that is, by a layer inside it.
+#[derive(Debug, Clone)]
+pub(crate) struct ResponseLine(DefaultOnResponse);
+
+impl<B> OnResponseTrait<B> for ResponseLine {
+    fn on_response(self, response: &axum::http::Response<B>, latency: Duration, span: &Span) {
+        // `HeaderSummary` also hides a value that looks like a token, and a session cookie does
+        // (`wl_` is in its name), so the marker itself is logged: that is what the test checks.
+        #[cfg(test)]
+        for value in response.headers().get_all(axum::http::header::SET_COOKIE) {
+            tracing::debug!(
+                sensitive = value.is_sensitive(),
+                headers = ?HeaderSummary(response.headers()),
+                "response set-cookie (test only)"
+            );
+        }
+        self.0.on_response(response, latency, span);
+    }
 }
 
 /// Set (as a response extension) by a handler whose `5xx` is an expected state that was already

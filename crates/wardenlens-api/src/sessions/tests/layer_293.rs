@@ -1077,6 +1077,15 @@ async fn every_get_row_has_a_head_verdict_and_every_path_refuses_an_unlisted_met
         let resp = to(&app, with_session(req(unlisted, uri), &alice)).await;
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
         assert_eq!(resp.headers().get_all(ALLOW).iter().count(), 1, "{uri}");
+        // The value is the path's rows in table order, HEAD after an inheriting GET.
+        let mut methods: Vec<&str> = Vec::new();
+        for r in ROUTES.iter().filter(|r| r.path == path) {
+            methods.push(r.method.as_str());
+            if r.method == Method::GET && r.head == Head::Inherit {
+                methods.push("HEAD");
+            }
+        }
+        assert_eq!(resp.headers()[ALLOW], methods.join(", ").as_str(), "{uri}");
     }
 }
 
@@ -1142,4 +1151,47 @@ async fn the_set_cookie_of_a_login_is_marked_sensitive_on_the_response() {
         cookies[0].is_sensitive(),
         "Set-Cookie must be marked sensitive"
     );
+}
+
+/// The trace layer sees the response as it passes outward, so `Set-Cookie` must be marked by a layer
+/// inside it. The test-only response event logs the header summary the trace layer is given.
+#[tokio::test]
+async fn the_trace_layer_sees_set_cookie_already_marked_sensitive() {
+    capture();
+    let h = harness();
+    let app = full_app(&h, ROUTES);
+    let mut login = login_req("alice", PW).build();
+    login
+        .extensions_mut()
+        .insert(ConnectInfo("192.0.2.10:1".parse::<SocketAddr>().unwrap()));
+    let resp = app.oneshot(login).await.unwrap();
+    let cookie = set_cookies(&resp).remove(0);
+    let id = cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_owned();
+    let out = captured();
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("response set-cookie (test only)"))
+        .collect();
+    assert!(
+        !lines.is_empty(),
+        "no response header line carried set-cookie"
+    );
+    for l in &lines {
+        assert!(
+            l.contains("sensitive=true"),
+            "the trace layer saw an unmarked Set-Cookie: {l}"
+        );
+        assert!(
+            !l.contains(&id),
+            "the session id reached a response line: {l}"
+        );
+    }
+    assert!(!out.contains(&id));
 }

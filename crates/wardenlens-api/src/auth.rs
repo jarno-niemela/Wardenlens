@@ -21,7 +21,7 @@ use wardenlens_core::session::SessionId;
 use wardenlens_core::token_store::{TokenStore, TokenStoreError};
 use wardenlens_core::user::Role;
 
-use crate::access::{Access, Csrf, ROUTES, Resolved, Row, is_unsafe, permits, resolve};
+use crate::access::{Access, Csrf, Resolved, Row, is_unsafe, permits, resolve};
 use crate::error::error_response;
 use crate::sessions::{Authed, Refusal};
 use crate::token::{MAX_TOKEN_LEN, Token};
@@ -60,9 +60,6 @@ impl<S> AuthState<S> {
         }
     }
 }
-
-/// The table of the running service.
-pub(crate) const TABLE: &[Row] = ROUTES;
 
 /// Extracts the single bearer token from the headers; the scheme is case-insensitive.
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -361,7 +358,7 @@ pub(crate) fn layer_for_tests(
     let state = Arc::new(AuthState::new(
         Arc::new(NoTokens),
         Some(sessions),
-        TABLE,
+        crate::access::ROUTES,
         &[],
     ));
     router.layer(axum::middleware::from_fn_with_state(
