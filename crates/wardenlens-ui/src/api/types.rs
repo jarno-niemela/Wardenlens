@@ -405,6 +405,22 @@ api_type! {
     }
 }
 
+api_type! {
+    /// A user's UI preferences (the `get_preferences` operation).
+    Preferences = "Preferences" {
+        /// Most tiles in the live grid, 1 to 16.
+        grid_max: u32,
+        /// Recap playback speed, 1 to 8.
+        recap_speed: u32,
+        /// How far "recent motion" looks back, minutes, 1 to 120.
+        recent_motion_minutes: u32,
+        /// Smallest tile height, CSS pixels, 90 to 720.
+        tile_min_height: u32,
+        /// Smallest tile width, CSS pixels, 160 to 1280.
+        tile_min_width: u32,
+    }
+}
+
 /// A type's schema description, for the registry below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeInfo {
@@ -440,6 +456,7 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<LoginRequest>(),
     TypeInfo::of::<BootstrapUser>(),
     TypeInfo::of::<Bootstrap>(),
+    TypeInfo::of::<Preferences>(),
 ];
 
 /// A string enum's name and values, for the registry below.

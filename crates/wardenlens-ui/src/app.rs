@@ -14,6 +14,7 @@ use leptos_router::hooks::{use_location, use_navigate, use_query_map};
 use crate::api::client::Client;
 use crate::api::ops::{GET_SESSION, LOGIN, LOGOUT};
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
+use crate::live::live_page;
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
     Environment, LoginFailure, LogoutOutcome, SessionInfo, SessionState, guard, hooks,
@@ -236,6 +237,7 @@ fn Shell(state: RwSignal<SessionState>, info: SessionInfo) -> impl IntoView {
             </nav>
             <main id="main" class="main" tabindex="-1">
                 {move || match route.get() {
+                    Route::Section(Section::Live) => live_page().into_any(),
                     Route::Section(section) => view! { <EmptyPage section /> }.into_any(),
                     Route::NotFound => view! { <NotFound /> }.into_any(),
                     // The guard leaves the login page for the return route; nothing to show meanwhile.
