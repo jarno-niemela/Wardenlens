@@ -55,13 +55,12 @@ async fn a_foreign_websocket_from_a_page_without_a_csp_is_reported_and_never_arr
     tokio::time::timeout(GUARD, async {
         let permit = BrowserPermit::acquire().await.unwrap();
         let plain = PlainPage::start(&html).await.unwrap();
-        let browser = Browser::launch().await.unwrap();
+        let browser = Browser::launch(permit).await.unwrap();
         browser.layers().allow_origin_port(plain.port());
         browser.page().navigate(&plain.url()).await.unwrap();
         assert_eq!(done(&browser.page()).await, "closed");
         let verdict = browser.check_layers().await;
         browser.teardown().await.unwrap();
-        drop(permit);
         let msg = failure(verdict);
         assert!(
             msg.contains("unexpected WebSocket") && msg.contains(&url),
@@ -121,7 +120,7 @@ async fn a_websocket_to_another_loopback_port_without_a_csp_is_created_reported_
     tokio::time::timeout(GUARD, async {
         let permit = BrowserPermit::acquire().await.unwrap();
         let plain = PlainPage::start(&html).await.unwrap();
-        let browser = Browser::launch().await.unwrap();
+        let browser = Browser::launch(permit).await.unwrap();
         browser.layers().allow_origin_port(plain.port());
         browser.page().navigate(&plain.url()).await.unwrap();
         // The other listener never answers the handshake, so the socket neither opens nor closes: the page
@@ -129,7 +128,6 @@ async fn a_websocket_to_another_loopback_port_without_a_csp_is_created_reported_
         assert_eq!(done(&browser.page()).await, "created");
         let verdict = browser.check_layers().await;
         browser.teardown().await.unwrap();
-        drop(permit);
         let msg = failure(verdict);
         assert!(
             msg.contains("unexpected WebSocket") && msg.contains(&url),
@@ -140,13 +138,18 @@ async fn a_websocket_to_another_loopback_port_without_a_csp_is_created_reported_
     .unwrap();
 }
 
-/// (c) A proxy environment variable: a synthetic parent environment with `http_proxy` and `https_proxy`
-/// (and the upper-case spellings) pointing at a loopback listener that records everything is handed to the
-/// launch (no `set_var`). The listener receives nothing, a real Chrome started with that map loads the
-/// planted page, whose image from a name is refused by the CSP (an entry the test expects).
+/// (c) A proxy environment variable: a synthetic parent environment with `http_proxy` and `https_proxy` (and
+/// the other spellings) pointing at a loopback listener that records everything is handed to the launch (no
+/// `set_var`). The page is served **without a CSP** and opens a WebSocket to a *name* (`ws://foreign.test`),
+/// a request that Chrome would send to a proxy as a `CONNECT` if the variable reached it (the resolver rule
+/// does not apply to a proxied name, ADR 0011 section 3 item 2). The layers report the WebSocket (the test
+/// fails naming it), and the proxy receives **no byte** and no connection, checked after Chrome is gone.
+///
+/// Verified by hand against the mutant (the environment passed through and `--no-proxy-server` dropped): the
+/// proxy then received a `CONNECT`, so this test can fail.
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
-async fn a_proxy_in_the_parent_environment_receives_nothing_and_the_page_still_loads() {
+async fn a_proxy_in_the_parent_environment_receives_nothing_for_a_websocket_to_a_name() {
     let proxy = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
     let proxy_url = format!("http://127.0.0.1:{}", proxy.port().unwrap());
     let env = parent_env(&[
@@ -155,29 +158,65 @@ async fn a_proxy_in_the_parent_environment_receives_nothing_and_the_page_still_l
         ("HTTP_PROXY", &proxy_url),
         ("HTTPS_PROXY", &proxy_url),
         ("ALL_PROXY", &proxy_url),
+        ("all_proxy", &proxy_url),
     ]);
-    let image = "http://foreign.test/name.png";
-    let script = format!(
-        "window.__done = new Promise(r => {{ const i = new Image(); i.onload = i.onerror = () => r(document.title); i.src = {image:?}; }}); document.title = 'loaded';"
+    let url = "ws://foreign.test:9/";
+    let html = format!(
+        "<!doctype html><title>plain</title><script>window.__done = new Promise(r => {{ const ws = new WebSocket({url:?}); ws.onclose = ws.onerror = () => setTimeout(r, 0, 'closed'); }});</script>"
     );
     tokio::time::timeout(GUARD, async {
-        let world = World::new();
-        let f = Fixture::start_with_env(env, world, page("", &script))
-            .await
-            .unwrap();
-        // `img-src 'self' blob: data:` of the production CSP refuses the image before any request exists;
-        // the test expects that one entry and nothing else.
-        f.browser().layers().report().expect(Violation::Csp {
-            directive: "img-src".to_owned(),
-            blocked: image.to_owned(),
-        });
-        f.open("/").await.unwrap();
-        assert_eq!(done(&f.page()).await, "loaded");
-        let proxy_connections = proxy.connections();
-        let verdict = f.finish().await;
-        assert_eq!(proxy_connections, 0, "the proxy variable reached Chrome");
-        assert_eq!(proxy.connections(), 0);
-        verdict.unwrap();
+        let permit = BrowserPermit::acquire().await.unwrap();
+        let plain = PlainPage::start(&html).await.unwrap();
+        let browser = Browser::launch_with_env(permit, env).await.unwrap();
+        browser.layers().allow_origin_port(plain.port());
+        browser.page().navigate(&plain.url()).await.unwrap();
+        // The name does not resolve (the resolver rule, no proxy): the socket fails at once. With a proxy in
+        // the way it would be waiting for the proxy instead.
+        assert_eq!(done(&browser.page()).await, "closed");
+        let verdict = browser.check_layers().await;
+        browser.teardown().await.unwrap();
+        let msg = failure(verdict);
+        assert!(
+            msg.contains("unexpected WebSocket") && msg.contains(url),
+            "{msg}"
+        );
+        // Chrome is gone: nothing is in flight. Not a connection, not a byte.
+        assert_eq!(proxy.connections(), 0, "the proxy variable reached Chrome");
+        assert_eq!(proxy.requests(), 0, "a CONNECT reached the proxy");
+    })
+    .await
+    .unwrap();
+}
+
+/// A page served without a CSP, so that only `Fetch` stands in the way: an image from another loopback port
+/// is failed by the interception layer (a `BlockedRequest`, not a CSP violation) and the other listener
+/// receives no request, not even a connection.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn an_image_from_another_loopback_port_is_failed_by_interception_alone() {
+    let other = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let url = format!("http://127.0.0.1:{}/x.png", other.port().unwrap());
+    let html = format!(
+        "<!doctype html><title>plain</title><script>window.__done = new Promise(r => {{ const i = new Image(); i.onload = i.onerror = () => r('settled'); i.src = {url:?}; }});</script>"
+    );
+    tokio::time::timeout(GUARD, async {
+        let permit = BrowserPermit::acquire().await.unwrap();
+        let plain = PlainPage::start(&html).await.unwrap();
+        let browser = Browser::launch(permit).await.unwrap();
+        browser.layers().allow_origin_port(plain.port());
+        browser.page().navigate(&plain.url()).await.unwrap();
+        assert_eq!(done(&browser.page()).await, "settled");
+        let verdict = browser.check_layers().await;
+        browser.teardown().await.unwrap();
+        let msg = failure(verdict);
+        assert!(msg.contains(&format!("blocked request {url}")), "{msg}");
+        assert!(!msg.contains("CSP violation"), "no CSP here: {msg}");
+        assert_eq!(
+            other.requests(),
+            0,
+            "the image request reached the other listener"
+        );
+        assert_eq!(other.connections(), 0);
     })
     .await
     .unwrap();
@@ -304,6 +343,38 @@ async fn an_expected_csp_violation_passes_and_an_unexpected_second_one_does_not(
         f.open("/").await.unwrap();
         let msg = failure(f.finish().await);
         assert!(msg.contains("script-src-elem"), "{msg}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn speculative_links_in_markup_fail_the_test_and_reach_nobody() {
+    common::assert_speculative_links_fail_and_reach_nobody(true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn speculative_links_made_by_script_fail_the_test_and_reach_nobody() {
+    common::assert_speculative_links_fail_and_reach_nobody(false).await;
+}
+
+/// A link to the page's own origin is not speculative network to anywhere else: no entry.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_speculative_link_to_the_pages_own_origin_is_not_reported() {
+    tokio::time::timeout(GUARD, async {
+        let f = fixture(
+            "<link rel=\"preload\" href=\"/assets/none.js\" as=\"script\"><link rel=\"preconnect\" href=\"/\">",
+            "window.__done = Promise.resolve(1);",
+        )
+        .await;
+        // The preloaded file does not exist (404 from the router): a request to the test origin, allowed.
+        f.open("/").await.unwrap();
+        done(&f.page()).await;
+        assert_eq!(f.browser().layers().report().entries(), []);
+        f.finish().await.unwrap();
     })
     .await
     .unwrap();

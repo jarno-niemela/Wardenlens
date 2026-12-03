@@ -382,21 +382,36 @@ pub(crate) fn escape_controls(text: &str) -> String {
         .collect()
 }
 
-/// The category `Cf` (and the two Unicode line breaks) that change how text is laid out or hide it:
-/// soft hyphen, the Arabic letter mark, the zero-width and bidi marks `U+200B..=U+200F`, the line and
-/// paragraph separators, the bidi embeddings and overrides `U+202A..=U+202E`, the word joiner and
-/// invisible operators `U+2060..=U+2064`, the bidi isolates and the deprecated format controls
-/// `U+2066..=U+206F`, the byte order mark and the interlinear annotations.
+/// Every character Unicode marks `Default_Ignorable_Code_Point` or category `Cf`, plus the two line breaks
+/// (`U+2028`, `U+2029`): characters that change how text is laid out or hide it. The list is written out
+/// range by range (the standard library has no property lookup): soft hyphen, combining grapheme joiner,
+/// Arabic letter mark, Hangul fillers, Khmer inherent vowels, the Mongolian free variation selectors and
+/// vowel separator (`U+180B..=U+180F`), the zero-width and bidi marks (`U+200B..=U+200F`), the bidi
+/// embeddings and overrides (`U+202A..=U+202E`), the word joiner, invisible operators and bidi isolates
+/// and deprecated format controls (`U+2060..=U+206F`), the Hangul filler `U+3164`, the variation
+/// selectors (`U+FE00..=U+FE0F`), the byte order mark, `U+FFA0`, the specials `U+FFF0..=U+FFFB`, the
+/// shorthand format controls (`U+1BCA0..=U+1BCA3`), the musical format characters
+/// (`U+1D173..=U+1D17A`), the tag characters and the supplementary variation selectors
+/// (`U+E0000..=U+E0FFF`).
 fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }

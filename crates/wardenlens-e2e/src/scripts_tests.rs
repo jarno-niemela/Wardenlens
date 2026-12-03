@@ -132,3 +132,86 @@ fn the_report_kinds_the_wrapper_and_reporter_send_are_the_ones_the_monitor_reads
     assert!(rtc_wrapper_source(&ports(&[])).contains("k: 'rtc'"));
     assert!(reporter_source().contains("k: 'csp'"));
 }
+
+/// Round 2 (adversary): everything the wrapper hands to Chrome is a null-prototype object or an array with
+/// its own iterator, filled with `defineProperty`: never an object literal that inherits the page's
+/// accessors from `Object.prototype`, never an index assignment or `push` that the page's setters on
+/// `Array.prototype` can swallow.
+#[test]
+fn the_wrapper_builds_what_it_passes_on_without_touching_a_page_reachable_prototype() {
+    let src = rtc_wrapper_source(&ports(&[]));
+    assert!(src.contains("function obj() { return create(null); }"));
+    assert!(src.contains("var iteratorSymbol = Symbol.iterator;"));
+    for forbidden in [
+        "out[n++]",
+        "[n++]",
+        ".push(",
+        "out[i] =",
+        "out[0] =",
+        "copied[i] =",
+        "entry.",
+        "out.",
+        "var out = {};",
+        "var out = [];",
+        "var entry = {",
+    ] {
+        assert!(!src.contains(forbidden), "{forbidden}");
+    }
+    for built in [
+        "copyConfiguration",
+        "copyDescription",
+        "copyCandidate",
+        "copyUrls",
+        "pieces",
+    ] {
+        assert!(src.contains(&format!("function {built}(")), "{built}");
+    }
+    // Every object the copies return comes from `obj()`, every array from `arr()`.
+    assert!(
+        src.matches("= obj();").count() >= 5,
+        "{}",
+        src.matches("= obj();").count()
+    );
+    assert!(src.matches("= arr();").count() >= 3);
+}
+
+/// Round 2 (adversary minor): the CSP listener is on `window`, in the capture phase, and nothing is
+/// registered before it; and the link watcher covers every way a link gets into the document.
+#[test]
+fn the_reporter_listens_on_window_first_and_watches_every_way_a_link_arrives() {
+    let src = reporter_source();
+    let csp = src
+        .find("G.addEventListener('securitypolicyviolation'")
+        .unwrap();
+    for later in [
+        "MutationObserver",
+        "DOMContentLoaded",
+        "addEventListener('load'",
+        "G.addEventListener('load'",
+    ] {
+        if let Some(at) = src.find(later) {
+            assert!(csp < at, "{later} is registered before the CSP listener");
+        }
+    }
+    assert!(!src.contains("document.addEventListener('securitypolicyviolation'"));
+    for rel in [
+        "preconnect",
+        "dns-prefetch",
+        "prefetch",
+        "preload",
+        "modulepreload",
+        "prerender",
+    ] {
+        assert!(src.contains(&format!("'{rel}'")), "{rel}");
+    }
+    for needle in [
+        "new MutationObserver",
+        "attributeFilter: ['rel', 'href']",
+        "wrap('rel')",
+        "wrap('href')",
+        "'DOMContentLoaded'",
+        "k: 'link'",
+    ] {
+        assert!(src.contains(needle), "{needle}");
+    }
+}

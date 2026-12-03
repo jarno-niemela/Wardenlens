@@ -134,11 +134,14 @@ impl Server {
         format!("{}{path}", self.origin())
     }
 
-    /// Stops the server and waits until its task has ended: the listener is closed when this returns.
+    /// Stops the server and waits until its task has ended: the listener is closed when this returns. The
+    /// task is aborted, not asked to finish: a graceful shutdown waits for every open connection, and the
+    /// connections of a browser that was speculatively preloading from here kept it waiting 20 s.
     pub async fn stop(mut self) {
         self.shutdown();
         if let Some(task) = self.task.take() {
-            // A panicked server task has already printed its message.
+            task.abort();
+            // An aborted task ends as `Cancelled`; a panicked one has already printed its message.
             let _joined = task.await;
         }
     }

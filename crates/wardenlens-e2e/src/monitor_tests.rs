@@ -254,10 +254,12 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_left_open() {
             r.methods_on("SX"),
             [
                 "Fetch.enable",
+                "Network.enable",
                 "Runtime.enable",
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
                 "Page.addScriptToEvaluateOnNewDocument",
+                "Target.setAutoAttach",
                 "Runtime.runIfWaitingForDebugger"
             ],
             "{kind}"
@@ -288,10 +290,12 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_left_open() {
             order,
             [
                 "Fetch.enable",
+                "Network.enable",
                 "Runtime.enable",
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
                 "Page.addScriptToEvaluateOnNewDocument",
+                "Target.setAutoAttach",
                 "Runtime.runIfWaitingForDebugger",
             ]
             .map(str::to_owned),
@@ -730,6 +734,10 @@ async fn the_pages_reports_become_entries_and_anything_else_is_an_unreadable_rep
             "__wlReport",
             r#"{"k":"rtc","m":"wl: ice stun:127.0.0.2:3478"}"#.to_owned(),
         ),
+        (
+            "__wlReport",
+            r#"{"k":"link","r":"preconnect","u":"https://127.0.0.1:9"}"#.to_owned(),
+        ),
         ("__wlReport", "not json".to_owned()),
         ("__wlReport", r#"{"k":"other"}"#.to_owned()),
         ("__wlReport", "{}".to_owned()),
@@ -754,12 +762,19 @@ async fn the_pages_reports_become_entries_and_anything_else_is_an_unreadable_rep
             detail: "wl: ice stun:127.0.0.2:3478".to_owned()
         }
     );
-    assert_eq!(e.len(), 8);
-    for (i, v) in e.iter().enumerate().skip(2) {
+    assert_eq!(
+        e[2],
+        Violation::SpeculativeLink {
+            rel: "preconnect".to_owned(),
+            url: "https://127.0.0.1:9".to_owned()
+        }
+    );
+    assert_eq!(e.len(), 9);
+    for (i, v) in e.iter().enumerate().skip(3) {
         assert!(matches!(v, Violation::BadReport { .. }), "{i}: {v:?}");
     }
     // The long payload is cut, the page cannot grow a message without bound.
-    match &e[6] {
+    match &e[7] {
         Violation::BadReport { payload } => assert!(payload.len() < 400, "{}", payload.len()),
         other => panic!("{other:?}"),
     }
@@ -802,3 +817,6 @@ async fn the_wrapper_of_a_refused_target_has_the_registered_ice_ports() {
     );
     r.done();
 }
+
+#[path = "monitor_adv470_tests.rs"]
+mod adv470;

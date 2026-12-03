@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 use wardenlens_e2e::error::Error;
 use wardenlens_e2e::{Fixture, Session, World, synthetic_bundle};
 
-/// The per-test hang guard (TEST-5 (a)); it starts when the browser permit is taken.
+/// The per-test hang guard (TEST-5 (a)). It wraps the whole test, so it also bounds the wait for a
+/// browser permit (at most `E2E_BROWSERS` run at once; the tests are short, so queueing is a few seconds).
+/// A test that needs the guard to start only after the permit is taken uses `BrowserPermit::acquire`
+/// first and `Fixture::start_with_permit` inside the guard.
 pub(crate) const GUARD: Duration = Duration::from_secs(60);
 
 /// The one stylesheet of every planted page: **no font is installed in the harness yet**, so text has no
@@ -126,4 +129,77 @@ pub(crate) fn assert_rejected(r: &serde_json::Value, cases: &[&str]) {
             "{case} was not rejected by the wrapper: {got}"
         );
     }
+}
+
+/// `<link rel=preconnect|dns-prefetch|prefetch|preload|modulepreload|prerender>` to another loopback port is
+/// speculative network that interception, the CSP and `webSocketCreated` do not see. The reporter fails the
+/// test for every such link outside the page's origin, however it gets into the document, and the profile's
+/// network prediction is off (ADR 0011 M34), so the listeners get no connection and no byte (an `https`
+/// preconnect would send a TLS `ClientHello`). Checked after Chrome is gone.
+pub(crate) async fn assert_speculative_links_fail_and_reach_nobody(markup: bool) {
+    use std::fmt::Write as _;
+    use std::net::Ipv4Addr;
+    use wardenlens_e2e::listeners::TcpRecorder;
+    let http = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let https = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let (hp, sp) = (http.port().unwrap(), https.port().unwrap());
+    let rels = [
+        "preconnect",
+        "dns-prefetch",
+        "prefetch",
+        "preload",
+        "modulepreload",
+        "prerender",
+    ];
+    let (body, script) = if markup {
+        let links = rels.iter().fold(String::new(), |mut acc, rel| {
+            write!(acc, "<link rel=\"{rel}\" href=\"http://127.0.0.1:{hp}/{rel}\"><link rel=\"{rel}\" href=\"https://127.0.0.1:{sp}/{rel}\">").unwrap();
+            acc
+        });
+        (links, "window.__done = Promise.resolve(1);".to_owned())
+    } else {
+        let pairs = rels.iter().fold(String::new(), |mut acc, rel| {
+            write!(acc, "['{rel}', 'http://127.0.0.1:{hp}/{rel}'], ['{rel}', 'https://127.0.0.1:{sp}/{rel}'],").unwrap();
+            acc
+        });
+        // The same through the setters on a link that is already in the document, and `setAttribute`.
+        let js = format!(
+            "for (const [rel, href] of [{pairs}]) {{ const l = document.createElement('link'); l.rel = rel; l.href = href; document.head.append(l); }}\nconst m = document.createElement('link'); document.head.append(m); m.setAttribute('rel', 'preconnect'); m.href = 'https://127.0.0.1:{sp}/m';\nwindow.__done = Promise.resolve(1);"
+        );
+        (String::new(), js)
+    };
+    tokio::time::timeout(GUARD, async {
+        let f = fixture(&body, &script).await;
+        f.open("/").await.unwrap();
+        done(&f.page()).await;
+        let msg = failure(f.finish().await);
+        for rel in rels {
+            assert!(
+                msg.contains(&format!(
+                    "speculative link rel={rel} to http://127.0.0.1:{hp}/{rel}"
+                )),
+                "{rel}: {msg}"
+            );
+            assert!(
+                msg.contains(&format!(
+                    "speculative link rel={rel} to https://127.0.0.1:{sp}/{rel}"
+                )),
+                "{rel}: {msg}"
+            );
+        }
+        for recorder in [&http, &https] {
+            assert_eq!(
+                recorder.connections(),
+                0,
+                "a speculative connection was opened: {msg}"
+            );
+            assert_eq!(
+                recorder.requests(),
+                0,
+                "bytes reached a speculative target: {msg}"
+            );
+        }
+    })
+    .await
+    .unwrap();
 }

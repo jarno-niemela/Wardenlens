@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use wardenlens_e2e::Browser;
+use wardenlens_e2e::{Browser, BrowserPermit};
 
 const TITLE: &str = "wardenlens e2e smoke";
 
@@ -75,7 +75,9 @@ async fn launches_chrome_navigates_to_a_loopback_page_and_reads_the_title() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let page = Page::start();
         assert_ne!(page.addr.port(), 8080);
-        let browser = Browser::launch().await.unwrap();
+        let browser = Browser::launch(BrowserPermit::acquire().await.unwrap())
+            .await
+            .unwrap();
         // The page's own origin is the only network a page may use (ADR 0011 section 3).
         browser.layers().allow_origin_port(page.addr.port());
         let session = browser.page();

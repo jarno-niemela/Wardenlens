@@ -229,7 +229,9 @@ fn started_guards() -> Guards {
 async fn a_missing_chrome_variable_fails_naming_it_and_creates_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let env = env_for(tmp.path(), Path::new("/nonexistent/chrome"));
-    let err = Browser::launch_with_env(env).await.unwrap_err();
+    let err = Browser::launch_inner(env, Guards::default())
+        .await
+        .unwrap_err();
     assert!(matches!(err, Error::ChromeVariable { .. }), "{err}");
     assert!(
         err.to_string()
@@ -1118,15 +1120,15 @@ fn an_exe_that_cannot_be_read_is_escaped_in_the_mismatch_too() {
 
 mod check_layers {
     use super::*;
-    use crate::report::{Report, Violation};
+    use crate::report::Violation;
     use crate::session::Session;
 
     /// The answer to the browser round trip arrives with a violation event in front of it: the check
     /// must read the log after the round trip, so it sees the entry.
     #[tokio::test]
     async fn the_log_is_read_after_the_round_trips_not_before() {
-        let report = Report::new();
-        let handler_report = report.clone();
+        let layers = Layers::new();
+        let handler_report = layers.report().clone();
         let (cdp, peer) = fake_peer(|cmd| match cmd["method"].as_str() {
             Some("Browser.getVersion") => vec![
                 json!({"method": "Test.violation", "params": {}}),
@@ -1140,7 +1142,7 @@ mod check_layers {
             });
         });
         let page = Session::new(cdp.clone(), "S".to_owned());
-        let err = fence_and_check(&cdp, &page, &report).await.unwrap_err();
+        let err = fence_and_check(&cdp, &page, &layers).await.unwrap_err();
         assert!(matches!(err, Error::Violations { .. }), "{err}");
         done(&cdp, peer);
     }
@@ -1158,7 +1160,7 @@ mod check_layers {
             vec![ok(cmd, &json!({"result": {"value": 0}}))]
         });
         let page = Session::new(cdp.clone(), "S1".to_owned());
-        fence_and_check(&cdp, &page, &Report::new()).await.unwrap();
+        fence_and_check(&cdp, &page, &Layers::new()).await.unwrap();
         done(&cdp, peer);
         assert_eq!(
             *seen.lock().unwrap(),
@@ -1174,7 +1176,7 @@ mod check_layers {
         let (cdp, peer) = fake_peer(|cmd| vec![ok(cmd, &json!({"result": {"value": 0}}))]);
         cdp.shutdown();
         let page = Session::new(cdp.clone(), "S".to_owned());
-        let err = fence_and_check(&cdp, &page, &Report::new())
+        let err = fence_and_check(&cdp, &page, &Layers::new())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Closed(_)), "{err}");
@@ -1191,10 +1193,43 @@ mod check_layers {
             }
         });
         let page = Session::new(cdp.clone(), "S".to_owned());
-        let err = fence_and_check(&cdp, &page, &Report::new())
+        let err = fence_and_check(&cdp, &page, &Layers::new())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Protocol(_)), "{err}");
         done(&cdp, peer);
+    }
+
+    /// A refused popup is round-tripped on its own session too; one that cannot answer is not an error.
+    #[tokio::test]
+    async fn every_refused_session_is_round_tripped_and_one_that_is_gone_does_not_fail_the_check() {
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let s = seen.clone();
+        let (cdp, peer) = fake_peer(move |cmd| {
+            s.lock()
+                .unwrap()
+                .push(cmd["sessionId"].as_str().map(str::to_owned));
+            if cmd["sessionId"] == "GONE" {
+                vec![json!({"id": cmd["id"], "error": {"code": -32001, "message": "no session"}})]
+            } else {
+                vec![ok(cmd, &json!({"result": {"value": 0}}))]
+            }
+        });
+        let layers = Layers::new();
+        layers.note_refused_session("POP1");
+        layers.note_refused_session("GONE");
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        fence_and_check(&cdp, &page, &layers).await.unwrap();
+        done(&cdp, peer);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                None,
+                Some("S1".to_owned()),
+                Some("POP1".to_owned()),
+                Some("GONE".to_owned())
+            ]
+        );
     }
 }

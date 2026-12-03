@@ -271,3 +271,21 @@ fn a_mismatching_argument_with_terminal_controls_is_not_printed_raw() {
         "the text is escaped, not dropped: {msg}"
     );
 }
+
+/// ADR 0011 M35: `WebRtcHideLocalIpsWithMdns` is disabled, so a connection with a candidate pool opens no
+/// mDNS (`224.0.0.251:5353`) socket in the browser process; and `MediaRouter` stays disabled.
+#[test]
+fn the_disabled_features_include_the_mdns_candidate_obfuscation_and_the_media_router() {
+    let list = chrome_args(Path::new("/p")).unwrap();
+    let features: Vec<&String> = list
+        .iter()
+        .filter(|a| a.starts_with("--disable-features="))
+        .collect();
+    assert_eq!(features.len(), 1);
+    let names: Vec<&str> = features[0]["--disable-features=".len()..]
+        .split(',')
+        .collect();
+    for want in ["TranslateUI", "MediaRouter", "WebRtcHideLocalIpsWithMdns"] {
+        assert!(names.contains(&want), "{want} is not disabled: {names:?}");
+    }
+}

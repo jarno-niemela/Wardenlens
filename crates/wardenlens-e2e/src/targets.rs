@@ -111,7 +111,9 @@ pub(crate) async fn wait_for_the_starting_page(
 /// Installs the layers' handlers, enables browser-level auto-attach and waits until the adopted page has
 /// its session with every layer on (the handlers do that on the dispatcher task). The harness never
 /// creates a target and never attaches one itself: a second session on the same target (M28) would
-/// duplicate every layer. Any other attached target is recorded as a violation and closed, not resumed.
+/// duplicate every layer. Any other attached target is recorded as a violation and failed closed (every
+/// request refused, the wrappers in its first document, resumed and left open; one whose layers cannot be
+/// enabled is closed instead), see `monitor::Monitor::refuse`.
 pub(crate) async fn adopt(
     cdp: &Cdp,
     layers: &Layers,

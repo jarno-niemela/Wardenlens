@@ -19,6 +19,7 @@ use crate::discover::{
     run_version, version_env,
 };
 use crate::error::Error;
+use crate::fixture::BrowserPermit;
 use crate::launch::{Killer, Spawned, spawn_chrome};
 use crate::layers::Layers;
 use crate::layout::{
@@ -34,6 +35,9 @@ pub(crate) const LAUNCH_GUARD: Duration = Duration::from_secs(8);
 pub(crate) const STDERR_GRACE: Duration = Duration::from_secs(1);
 /// Each teardown wait is bounded by this unless a test says otherwise.
 pub(crate) const TEARDOWN_GUARD: Duration = Duration::from_secs(5);
+
+/// How long the end-of-test check waits for a refused target's session to answer its round trip.
+const REFUSED_FENCE: Duration = Duration::from_secs(2);
 
 /// The bounds of the waits of one browser. Production uses [`TEARDOWN_GUARD`] (5 s) for each teardown
 /// bound, [`LAUNCH_GUARD`] for the launch, [`VERSION_GUARD`] for the `--version` run, [`STDERR_GRACE`]
@@ -140,6 +144,8 @@ pub struct Browser {
     /// no caller can see.
     page: Session,
     layers: Layers,
+    /// The browser permit, dropped once the teardown has returned.
+    permit: Option<BrowserPermit>,
     torn_down: bool,
     guards: Guards,
 }
@@ -153,14 +159,21 @@ struct Threads {
 
 impl Browser {
     /// Finds, validates and starts Chrome (ADR 0011 section 2), checks its command line, and adopts the
-    /// starting `about:blank` page.
+    /// starting `about:blank` page and **every layer on it** (the handlers of ADR 0011 section 3 item 7
+    /// are installed and the page's session has the layers before this returns; navigate only then).
+    ///
+    /// The `permit` is the process-wide cap of [`E2E_BROWSERS`](crate::E2E_BROWSERS) Chromes, taken by
+    /// value so that the cap is enforced by the type: the browser holds it until
+    /// [`Browser::teardown`] has returned (Chrome killed, waited for, its directory deleted), and a failed
+    /// launch gives it back after cleaning up. The per-test hang guard is meant to start when the permit
+    /// is taken, not when the test was queued: take it first, then start the guard.
     ///
     /// # Errors
     ///
     /// Every failure names its cause; see [`Error`]. After a failure the Chrome that was started is killed
     /// and its directory removed.
-    pub async fn launch() -> Result<Self, Error> {
-        Self::launch_with_env(env_from_os(std::env::vars_os())?).await
+    pub async fn launch(permit: BrowserPermit) -> Result<Self, Error> {
+        Self::launch_with_env(permit, env_from_os(std::env::vars_os())?).await
     }
 
     /// [`Browser::launch`] with an explicit environment instead of the process's: `WARDENLENS_CHROME`,
@@ -169,8 +182,13 @@ impl Browser {
     /// # Errors
     ///
     /// See [`Browser::launch`].
-    pub async fn launch_with_env(parent_env: BTreeMap<String, String>) -> Result<Self, Error> {
-        Self::launch_inner(parent_env, Guards::default()).await
+    pub async fn launch_with_env(
+        permit: BrowserPermit,
+        parent_env: BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        Self::launch_inner(parent_env, Guards::default())
+            .await
+            .map(|b| b.holding(permit))
     }
 
     /// [`Browser::launch_with_env`] with the state of the layers the caller made: the ICE ports of the
@@ -180,10 +198,13 @@ impl Browser {
     ///
     /// See [`Browser::launch`].
     pub async fn launch_with_layers_and_env(
+        permit: BrowserPermit,
         parent_env: BTreeMap<String, String>,
         layers: Layers,
     ) -> Result<Self, Error> {
-        Self::launch_with_layers(parent_env, Guards::default(), layers).await
+        Self::launch_with_layers(parent_env, Guards::default(), layers)
+            .await
+            .map(|b| b.holding(permit))
     }
 
     /// [`Browser::launch_with_env`] for a **test of a failure message**: the waits that let the message
@@ -196,9 +217,17 @@ impl Browser {
     /// See [`Browser::launch`].
     #[doc(hidden)]
     pub async fn launch_with_env_settled(
+        permit: BrowserPermit,
         parent_env: BTreeMap<String, String>,
     ) -> Result<Self, Error> {
-        Self::launch_inner(parent_env, Guards::settled()).await
+        Self::launch_inner(parent_env, Guards::settled())
+            .await
+            .map(|b| b.holding(permit))
+    }
+
+    fn holding(mut self, permit: BrowserPermit) -> Self {
+        self.permit = Some(permit);
+        self
     }
 
     /// [`Browser::launch_with_env`] with explicit bounds, so a crate-internal test can keep every
@@ -309,6 +338,7 @@ impl Browser {
         Ok(Self {
             page: Session::new(cdp.clone(), String::new()),
             layers: Layers::new(),
+            permit: None,
             cdp,
             killer,
             dir,
@@ -422,7 +452,7 @@ impl Browser {
         // arrives after the events of a target has them all recorded. One round trip on the browser
         // connection, one on the page (an event of the page's renderer reaches us before the answer of
         // a command that travelled the same channel after it).
-        fence_and_check(&self.cdp, &self.page, self.layers.report()).await
+        fence_and_check(&self.cdp, &self.page, &self.layers).await
     }
 
     /// The Chrome that was validated and launched.
@@ -462,6 +492,8 @@ impl Browser {
                 self.guards.join
             ));
         }
+        // The cap is given back only now: Chrome is gone and its directory deleted.
+        drop(self.permit.take());
         first.map_or(Ok(()), Err)
     }
 
@@ -556,14 +588,28 @@ impl Drop for Browser {
 
 /// The body of [`Browser::check_layers`]: one round trip on the browser connection and one on the page, so
 /// that every event Chrome sent before them has been handled, **then** the check of the log.
-async fn fence_and_check(
-    cdp: &Cdp,
-    page: &Session,
-    report: &crate::report::Report,
-) -> Result<(), Error> {
+///
+/// The refused pages (popups) are round-tripped too, each on its own session, best effort: a popup that is
+/// already gone cannot answer, and its events were delivered before it went. **The limit:** an event of a
+/// target that is neither the adopted page nor a refused session (a worker, say) is covered by the
+/// browser-connection round trip only; Chrome does not order events across processes.
+async fn fence_and_check(cdp: &Cdp, page: &Session, layers: &Layers) -> Result<(), Error> {
     cdp.send(None, "Browser.getVersion", json!({})).await?;
     page.evaluate("0").await?;
-    report.check()
+    for session in layers.refused_sessions() {
+        // The target may be gone: a closed popup has nothing more to say.
+        // A prerender or a paused popup may never answer: the round trip is best effort and is cut at
+        // `REFUSED_FENCE` (the expiry is the behaviour, not a failure).
+        let _answer = cdp
+            .send_with_timeout(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({ "expression": "0" }),
+                REFUSED_FENCE,
+            )
+            .await;
+    }
+    layers.report().check()
 }
 
 /// Asks Chrome to close, waiting at most `grace` for the answer. The answer does not matter: Chrome may

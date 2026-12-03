@@ -46,6 +46,8 @@ struct Inner {
     port: AtomicU16,
     ice: IcePorts,
     report: Report,
+    /// The sessions of refused targets (popups): the end-of-test check round-trips each of them too.
+    refused: std::sync::Mutex<Vec<String>>,
 }
 
 /// The shared state of the layers of one browser. Cheap to clone.
@@ -90,6 +92,24 @@ impl Layers {
     #[must_use]
     pub fn ice_ports(&self) -> &IcePorts {
         &self.inner.ice
+    }
+
+    /// Remembers the session of a refused target, for the end-of-test round trip.
+    pub(crate) fn note_refused_session(&self, session: &str) {
+        self.inner
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session.to_owned());
+    }
+
+    /// The sessions of the refused targets so far.
+    pub(crate) fn refused_sessions(&self) -> Vec<String> {
+        self.inner
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The log of what the layers saw.

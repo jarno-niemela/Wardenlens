@@ -100,6 +100,10 @@ fn every_violation_has_its_own_message() {
             blocked: "b".into(),
         },
         Violation::WindowOpen { url: "w".into() },
+        Violation::SpeculativeLink {
+            rel: "preconnect".into(),
+            url: "u".into(),
+        },
         Violation::UnexpectedTarget {
             kind: "page".into(),
             url: "p".into(),

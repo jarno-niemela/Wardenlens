@@ -194,3 +194,42 @@ fn a_listener_that_cannot_be_bound_is_a_server_error_naming_the_step_and_the_cau
         "{err}"
     );
 }
+
+#[test]
+fn a_look_at_a_connection_is_classified_and_any_unexpected_error_is_suspicious() {
+    assert_eq!(classify_peek(&Ok(1)), Look::Data);
+    assert_eq!(classify_peek(&Ok(7)), Look::Data);
+    assert_eq!(classify_peek(&Ok(0)), Look::Closed);
+    for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        assert_eq!(
+            classify_peek(&Err(io::Error::from(kind))),
+            Look::Idle,
+            "{kind:?}"
+        );
+    }
+    for kind in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::BrokenPipe,
+        ErrorKind::PermissionDenied,
+        ErrorKind::Other,
+    ] {
+        assert_eq!(
+            classify_peek(&Err(io::Error::from(kind))),
+            Look::Suspicious,
+            "{kind:?}"
+        );
+    }
+    assert!(!accept_error_is_suspicious(&io::Error::from(
+        ErrorKind::WouldBlock
+    )));
+    assert!(!accept_error_is_suspicious(&io::Error::from(
+        ErrorKind::Interrupted
+    )));
+    assert!(accept_error_is_suspicious(&io::Error::from(
+        ErrorKind::ConnectionAborted
+    )));
+    assert!(accept_error_is_suspicious(&io::Error::from(
+        ErrorKind::PermissionDenied
+    )));
+}

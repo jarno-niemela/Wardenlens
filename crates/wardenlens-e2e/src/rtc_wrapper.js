@@ -26,6 +26,38 @@
   var origSetRemoteDescription = protoOf.setRemoteDescription;
   var origAddIceCandidate = protoOf.addIceCandidate;
   var origGenerateCertificate = RC.generateCertificate;
+  var create = Object.create;
+  var iteratorSymbol = Symbol.iterator;
+
+  // Objects and arrays the wrapper builds are never made by assignment or by a literal that inherits:
+  // a page can put accessors on Object.prototype (an `iceServers` getter that Blink would read from the
+  // copy) and index setters on Array.prototype (that swallow an assignment), and replace
+  // Array.prototype[Symbol.iterator]. So an object is null-prototyped, a member or an element is
+  // defined with defineProperty (which never consults the prototype chain), and an array carries its own
+  // iterator, a closure over the array that touches no page-reachable prototype.
+  function obj() { return create(null); }
+  function setp(o, k, v) {
+    defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
+  }
+  function arr() {
+    var a = [];
+    defineProperty(a, iteratorSymbol, {
+      value: function () {
+        var self = this;
+        var i = 0;
+        var it = obj();
+        setp(it, 'next', function () {
+          var r = obj();
+          if (i < self.length) { setp(r, 'done', false); setp(r, 'value', self[i]); i++; } else { setp(r, 'done', true); setp(r, 'value', undefined); }
+          return r;
+        });
+        return it;
+      },
+      writable: true, enumerable: false, configurable: true
+    });
+    return a;
+  }
+  function push(a, v) { setp(a, a.length, v); }
 
   function emit(message) {
     try { apply(report, G, [stringify({ k: 'rtc', m: message })]); } catch (e) { /* nothing left to tell */ }
@@ -52,17 +84,16 @@
   }
   // The pieces of `s` between the characters for which `cut` is true; empty pieces are dropped.
   function pieces(s, cut) {
-    var out = [];
-    var n = 0;
+    var out = arr();
     var start = -1;
     for (var i = 0; i < s.length; i++) {
       if (cut(code(s, i))) {
-        if (start >= 0) { out[n++] = sub(s, start, i); start = -1; }
+        if (start >= 0) { push(out, sub(s, start, i)); start = -1; }
       } else if (start < 0) {
         start = i;
       }
     }
-    if (start >= 0) { out[n++] = sub(s, start, s.length); }
+    if (start >= 0) { push(out, sub(s, start, s.length)); }
     return out;
   }
   function indexOfChar(s, ch) {
@@ -125,10 +156,10 @@
 
   // One entry of `urls`: a string, or an array of strings, each read once.
   function copyUrls(urls) {
-    var out = [];
+    var out = arr();
     if (typeof urls === 'string') {
       checkIceUrl(urls);
-      out[0] = urls;
+      push(out, urls);
       return out;
     }
     if (urls === null || typeof urls !== 'object') { throw refuse('iceServers urls is neither a string nor an array'); }
@@ -138,7 +169,7 @@
       var u = urls[i];
       if (typeof u !== 'string') { throw refuse('an iceServers url is not a string'); }
       checkIceUrl(u);
-      out[i] = u;
+      push(out, u);
     }
     return out;
   }
@@ -148,39 +179,40 @@
   function copyConfiguration(cfg) {
     if (cfg === undefined || cfg === null) { return undefined; }
     if (typeof cfg !== 'object') { throw refuse('the configuration is not an object'); }
-    var out = {};
+    var out = obj();
     var servers = cfg.iceServers;
     var policy = cfg.iceTransportPolicy;
     var bundle = cfg.bundlePolicy;
     var mux = cfg.rtcpMuxPolicy;
     var pool = cfg.iceCandidatePoolSize;
-    if (policy !== undefined) { out.iceTransportPolicy = policy; }
-    if (bundle !== undefined) { out.bundlePolicy = bundle; }
-    if (mux !== undefined) { out.rtcpMuxPolicy = mux; }
-    if (pool !== undefined) { out.iceCandidatePoolSize = pool; }
+    if (policy !== undefined) { setp(out, 'iceTransportPolicy', policy); }
+    if (bundle !== undefined) { setp(out, 'bundlePolicy', bundle); }
+    if (mux !== undefined) { setp(out, 'rtcpMuxPolicy', mux); }
+    if (pool !== undefined) { setp(out, 'iceCandidatePoolSize', pool); }
     if (servers === undefined) { return out; }
     if (servers === null || typeof servers !== 'object') { throw refuse('iceServers is not an array'); }
     var n = servers.length;
     if (typeof n !== 'number' || !(n >= 0 && n <= 64) || n % 1 !== 0) { throw refuse('iceServers has no usable length'); }
-    var copied = [];
+    var copied = arr();
     for (var i = 0; i < n; i++) {
       var s = servers[i];
       if (s === null || typeof s !== 'object') { throw refuse('an iceServers entry is not an object'); }
       var urls = s.urls;
       var user = s.username;
       var cred = s.credential;
-      var entry = { urls: copyUrls(urls) };
+      var entry = obj();
+      setp(entry, 'urls', copyUrls(urls));
       if (user !== undefined) {
         if (typeof user !== 'string') { throw refuse('an iceServers username is not a string'); }
-        entry.username = user;
+        setp(entry, 'username', user);
       }
       if (cred !== undefined) {
         if (typeof cred !== 'string') { throw refuse('an iceServers credential is not a string'); }
-        entry.credential = cred;
+        setp(entry, 'credential', cred);
       }
-      copied[i] = entry;
+      push(copied, entry);
     }
-    out.iceServers = copied;
+    setp(out, 'iceServers', copied);
     return out;
   }
 
@@ -228,7 +260,10 @@
     if (typeof sdp !== 'string') { throw refuse('the sdp is not a string'); }
     if (typeof type !== 'string') { throw refuse('the description type is not a string'); }
     checkSdp(sdp);
-    return { type: type, sdp: sdp };
+    var d = obj();
+    setp(d, 'type', type);
+    setp(d, 'sdp', sdp);
+    return d;
   }
 
   function copyCandidate(cand) {
@@ -247,10 +282,11 @@
       if (address !== '127.0.0.1' && address !== '::1') { throw refuse('ice candidate address ' + String(address)); }
       if (typeof port !== 'number' || !portAllowed(String(port))) { throw refuse('ice candidate port ' + String(port)); }
     }
-    var out = { candidate: text };
-    if (mid !== undefined) { out.sdpMid = mid; }
-    if (index !== undefined) { out.sdpMLineIndex = index; }
-    if (ufrag !== undefined) { out.usernameFragment = ufrag; }
+    var out = obj();
+    setp(out, 'candidate', text);
+    if (mid !== undefined) { setp(out, 'sdpMid', mid); }
+    if (index !== undefined) { setp(out, 'sdpMLineIndex', index); }
+    if (ufrag !== undefined) { setp(out, 'usernameFragment', ufrag); }
     return out;
   }
 

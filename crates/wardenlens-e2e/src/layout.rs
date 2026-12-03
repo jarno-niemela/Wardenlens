@@ -97,6 +97,13 @@ impl BrowserDir {
                 .create(sub)
                 .map_err(layout_err("creating", sub))?;
         }
+        let default_dir = this.profile.join("Default");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&default_dir)
+            .map_err(layout_err("creating", &default_dir))?;
+        let prefs = default_dir.join("Preferences");
+        fs::write(&prefs, PREFERENCES).map_err(layout_err("writing", &prefs))?;
         fs::write(&this.fonts_conf, FONTS_CONF).map_err(layout_err("writing", &this.fonts_conf))?;
         write_pid_file(&this.dir).map_err(layout_err("writing harness.pid in", &this.dir))?;
         Ok(this)
@@ -110,6 +117,12 @@ impl BrowserDir {
         }
     }
 }
+
+/// The profile's preferences, written before Chrome starts: **`net.network_prediction_options` 2 is "never
+/// preconnect, prefetch or resolve ahead"** (the "Preload pages" setting off). A `<link rel=preconnect>`
+/// to another loopback port is invisible to interception, the CSP and the WebSocket log, and Chrome opened
+/// the connection (and sent a TLS `ClientHello` to an `https` one) with the default (ADR 0011 M34).
+const PREFERENCES: &str = "{\"net\":{\"network_prediction_options\":2}}\n";
 
 /// A valid, empty fontconfig file. The bundled font set replaces it in the determinism part (#471, ADR
 /// 0011 section 5); until then Chrome starts with no fonts of its own.

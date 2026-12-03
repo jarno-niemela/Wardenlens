@@ -157,13 +157,13 @@ let n1 = 0;
 r.badFirst = attempt(() => new RTCPeerConnection({{ get iceServers() {{ return n1++ === 0 ? bad : []; }}, iceCandidatePoolSize: 1 }}));
 // Good on the first read, bad on every later one: Chrome must be given the good one it was shown.
 let n2 = 0;
-r.goodFirst = attempt(() => new RTCPeerConnection({{ get iceServers() {{ return n2++ === 0 ? [] : bad; }}, iceCandidatePoolSize: 1 }}));
+r.goodFirst = attempt(() => new RTCPeerConnection({{ get iceServers() {{ return n2++ === 0 ? [] : bad; }} }}));
 r.reads = [n1, n2];
 // The urls of one server, and the entry itself, switch too.
 let n3 = 0;
-r.urlsSwitch = attempt(() => new RTCPeerConnection({{ iceServers: [{{ get urls() {{ return n3++ === 0 ? [] : {bad:?}; }} }}], iceCandidatePoolSize: 1 }}));
+r.urlsSwitch = attempt(() => new RTCPeerConnection({{ iceServers: [{{ get urls() {{ return n3++ === 0 ? [] : {bad:?}; }} }}] }}));
 let n4 = 0;
-r.lengthSwitch = attempt(() => new RTCPeerConnection({{ iceServers: {{ get length() {{ return n4++ === 0 ? 0 : 1; }}, 0: {{ urls: {bad:?} }} }}, iceCandidatePoolSize: 1 }}));
+r.lengthSwitch = attempt(() => new RTCPeerConnection({{ iceServers: {{ get length() {{ return n4++ === 0 ? 0 : 1; }}, 0: {{ urls: {bad:?} }} }} }}));
 r.readsAfter = [n3, n4];
 window.__done = Promise.resolve(r);
 "

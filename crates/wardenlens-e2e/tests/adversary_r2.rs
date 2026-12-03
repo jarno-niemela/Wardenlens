@@ -16,8 +16,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use wardenlens_e2e::Browser;
 use wardenlens_e2e::error::Error;
+use wardenlens_e2e::{Browser, BrowserPermit};
 
 /// Answers the `--version` run like Chrome; everything after it is the "browser" body.
 const VERSION: &str = r#"for a in "$@"; do [ "$a" = "--version" ] && { echo 'Google Chrome 1.2.3.4'; exit 0; }; done"#;
@@ -57,7 +57,12 @@ async fn launch_err(base: &Path, chrome: &Path) -> Error {
         ("PATH", "/usr/bin:/bin"),
         ("TMPDIR", base.to_str().unwrap()),
     ]);
-    match guarded(Browser::launch_with_env_settled(e)).await {
+    match guarded(Browser::launch_with_env_settled(
+        BrowserPermit::acquire().await.unwrap(),
+        e,
+    ))
+    .await
+    {
         Ok(b) => {
             b.teardown().await.unwrap();
             panic!("a stand-in passed the launch");

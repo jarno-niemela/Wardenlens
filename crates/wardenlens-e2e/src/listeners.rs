@@ -3,7 +3,7 @@
 //! rule refuses (`MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`) and which therefore receives nothing unless a
 //! layer failed.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,6 +40,36 @@ struct RecorderState {
     accepted: Vec<TcpStream>,
     total: usize,
     with_data: usize,
+    /// Accept or read errors that are neither "nothing there yet" nor "closed cleanly": something happened
+    /// that the recorder could not look at, so it is counted as suspicious, never ignored.
+    suspicious: usize,
+}
+
+/// What one look at a kept connection found.
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    /// A byte is waiting: the connection carried a request.
+    Data,
+    /// Nothing yet; keep watching.
+    Idle,
+    /// Closed without a byte.
+    Closed,
+    /// An error that is not "would block": suspicious (a reset after the peer sent something, say).
+    Suspicious,
+}
+
+fn classify_peek(result: &io::Result<usize>) -> Look {
+    match result {
+        Ok(n) if *n > 0 => Look::Data,
+        Ok(_) => Look::Closed,
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Look::Idle,
+        Err(_) => Look::Suspicious,
+    }
+}
+
+/// An accept error that ends the drain: `WouldBlock` is the empty backlog; anything else is suspicious.
+fn accept_error_is_suspicious(e: &io::Error) -> bool {
+    !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }
 
 impl TcpRecorder {
@@ -87,27 +117,37 @@ impl TcpRecorder {
                     state.accepted.push(stream);
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                // `WouldBlock`: the backlog is empty. Any other error ends the drain too.
-                Err(_) => break,
+                Err(e) => {
+                    if accept_error_is_suspicious(&e) {
+                        state.suspicious = state.suspicious.saturating_add(1);
+                    }
+                    break;
+                }
             }
         }
-        let mut gained = 0_usize;
+        let mut data = 0_usize;
+        let mut suspicious = 0_usize;
         state.accepted.retain_mut(|stream| {
             let mut buf = [0_u8; 1];
-            match stream.peek(&mut buf) {
-                // Bytes are waiting: this connection carried a request. It is dropped from the watch
-                // list (counted once).
-                Ok(n) if n > 0 => {
-                    gained = gained.saturating_add(1);
+            match classify_peek(&stream.peek(&mut buf)) {
+                Look::Idle => true,
+                Look::Closed => false,
+                Look::Data => {
+                    data = data.saturating_add(1);
                     false
                 }
-                // Closed without a byte, or an error: nothing more will come.
-                Ok(_) => false,
-                Err(e) => e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted,
+                Look::Suspicious => {
+                    suspicious = suspicious.saturating_add(1);
+                    false
+                }
             }
         });
-        state.with_data = state.with_data.saturating_add(gained);
-        (state.total, state.with_data)
+        state.with_data = state.with_data.saturating_add(data);
+        state.suspicious = state.suspicious.saturating_add(suspicious);
+        (
+            state.total,
+            state.with_data.saturating_add(state.suspicious),
+        )
     }
 
     /// How many connections have been made to it so far (every one is counted once).
@@ -116,7 +156,9 @@ impl TcpRecorder {
         self.drain().0
     }
 
-    /// How many connections have sent at least one byte: requests (or a proxy `CONNECT`, a handshake).
+    /// How many connections have sent at least one byte: requests (or a proxy `CONNECT`, a handshake),
+    /// **plus** every accept or read error that was not "nothing there yet" (suspicious: counted, never
+    /// ignored).
     #[must_use]
     pub fn requests(&self) -> usize {
         self.drain().1

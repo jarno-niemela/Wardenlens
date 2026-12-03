@@ -31,6 +31,15 @@ pub enum Violation {
         /// The blocked URI.
         blocked: String,
     },
+    /// A `<link rel=preconnect|dns-prefetch|prefetch|preload|modulepreload|prerender>` to an origin other
+    /// than the page's own: speculative network that interception, the CSP and the WebSocket log do not
+    /// see (item 3 of the ADR's layers list, found by the round 1 security review).
+    SpeculativeLink {
+        /// The link relation.
+        rel: String,
+        /// The `href` as written.
+        url: String,
+    },
     /// `Page.windowOpen` (item 7 (c)): the page asked for a window, whether or not the blocker refused.
     WindowOpen {
         /// The URL.
@@ -87,6 +96,9 @@ impl fmt::Display for Violation {
             Self::UnexpectedWebSocket { url } => write!(f, "unexpected WebSocket {url}"),
             Self::Csp { directive, blocked } => {
                 write!(f, "CSP violation {directive}: blocked {blocked}")
+            }
+            Self::SpeculativeLink { rel, url } => {
+                write!(f, "speculative link rel={rel} to {url}")
             }
             Self::WindowOpen { url } => write!(f, "window.open of {url}"),
             Self::UnexpectedTarget { kind, url } => {

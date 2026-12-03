@@ -95,7 +95,7 @@ impl Monitor {
                 kind: peer_text(&kind),
                 url: peer_text(url),
             });
-            self.refuse(target_id, session.map(str::to_owned), waiting);
+            self.refuse(target_id, kind, session.map(str::to_owned), waiting);
             return;
         }
         let Some(session) = session.map(str::to_owned) else {
@@ -201,19 +201,28 @@ impl Monitor {
     /// - It is resumed, because a `window.open` inside a click handler is synchronous in the opener and
     ///   waits for the popup: a paused popup holds the opener's `Input.dispatchMouseEvent` open for as
     ///   long as it stays paused, even after `Target.closeTarget` answered `success`.
-    /// - It is **not closed**. Closing it right after the resume races with the request: a request that
+    /// - **If any of those steps fails the target is closed and not resumed**: resumed, it would run with
+    ///   nothing failing its requests or no wrapper in its first document.
+    /// - Otherwise it is **not closed**. Closing it right after the resume races with the request: a request that
     ///   `Fetch` has paused but the harness has not yet answered is *continued* by Chrome when the target
     ///   goes away, and `GET /popup` reached the other listener in about one run in four. The popup stays
     ///   open, with every request it makes failed, until the browser is torn down.
     ///
     /// All of it runs in a task, so the dispatcher is free to handle the events that this very sequence
     /// causes.
-    fn refuse(self: &Arc<Self>, target_id: String, session: Option<String>, waiting: bool) {
+    fn refuse(
+        self: &Arc<Self>,
+        target_id: String,
+        kind: String,
+        session: Option<String>,
+        waiting: bool,
+    ) {
         let Some(session) = session else {
             // Nothing can be enabled without a session: closing it is all that is left.
             self.close_target(target_id);
             return;
         };
+        self.layers.note_refused_session(&session);
         self.refused
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -221,12 +230,12 @@ impl Monitor {
         let me = self.clone();
         tokio::spawn(async move {
             let ports = me.layers.ice_ports().snapshot();
-            // Each step is best effort: the target may be gone already, and the violation is recorded.
-            let steps: [(&str, Value); 5] = [
+            let steps: [(&str, Value); 7] = [
                 (
                     "Fetch.enable",
                     json!({ "patterns": [{ "urlPattern": "*" }] }),
                 ),
+                ("Network.enable", json!({})),
                 ("Runtime.enable", json!({})),
                 ("Runtime.addBinding", json!({ "name": BINDING })),
                 (
@@ -237,11 +246,23 @@ impl Monitor {
                     "Page.addScriptToEvaluateOnNewDocument",
                     json!({ "source": rtc_wrapper_source(&ports), "runImmediately": true }),
                 ),
+                // Its own children (a popup's iframes) and its WebSockets are logged and paused too.
+                ("Target.setAutoAttach", auto_attach_params()),
             ];
             for (method, params) in steps {
-                let _answer = me.cdp.send(Some(&session), method, params).await;
+                if let Err(e) = me.cdp.send(Some(&session), method, params).await {
+                    // A layer that cannot be enabled (no `Fetch` in a worker, a closed target): the
+                    // target must not run, so it is closed and **not resumed** (ADR 0011 3.7 (d)).
+                    me.layers.report().add(Violation::LayerSetup {
+                        kind: peer_text(&kind),
+                        detail: format!("{method}: {}", peer_text(&e.to_string())),
+                    });
+                    me.close_target(target_id);
+                    return;
+                }
             }
             if waiting {
+                // A failed resume leaves the target paused, which is inert.
                 let _resumed = me
                     .cdp
                     .send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))
@@ -328,6 +349,10 @@ impl Monitor {
                     "csp" => Violation::Csp {
                         directive: peer_text(text(&v, &["d"])),
                         blocked: peer_text(text(&v, &["u"])),
+                    },
+                    "link" => Violation::SpeculativeLink {
+                        rel: peer_text(text(&v, &["r"])),
+                        url: peer_text(text(&v, &["u"])),
                     },
                     "rtc" => Violation::WebRtc {
                         detail: peer_text(text(&v, &["m"])),

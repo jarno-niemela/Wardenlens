@@ -40,7 +40,6 @@ pub struct Fixture {
     browser: Browser,
     world: World,
     server: Server,
-    permit: BrowserPermit,
 }
 
 impl Fixture {
@@ -68,17 +67,27 @@ impl Fixture {
         ui: UiAssets,
     ) -> Result<Self, Error> {
         let permit = BrowserPermit::acquire().await?;
-        let layers = Layers::with_ice_ports(world.ice_ports());
-        let browser = Browser::launch_with_layers_and_env(parent_env, layers).await?;
-        Self::with_browser(permit, browser, world, ui).await
+        Self::start_with_permit(permit, parent_env, world, ui).await
     }
 
-    async fn with_browser(
+    /// [`Fixture::start_with_env`] with a permit the caller already holds, so that the test's hang guard
+    /// can start after the permit is taken (`BrowserPermit::acquire`, then the guard, then this).
+    ///
+    /// # Errors
+    ///
+    /// See [`Fixture::start`].
+    pub async fn start_with_permit(
         permit: BrowserPermit,
-        browser: Browser,
+        parent_env: std::collections::BTreeMap<String, String>,
         world: World,
         ui: UiAssets,
     ) -> Result<Self, Error> {
+        let layers = Layers::with_ice_ports(world.ice_ports());
+        let browser = Browser::launch_with_layers_and_env(permit, parent_env, layers).await?;
+        Self::with_browser(browser, world, ui).await
+    }
+
+    async fn with_browser(browser: Browser, world: World, ui: UiAssets) -> Result<Self, Error> {
         let server = match Server::start(&world, ui).await {
             Ok(s) => s,
             Err(e) => {
@@ -95,7 +104,6 @@ impl Fixture {
             browser,
             world,
             server,
-            permit,
         })
     }
 
@@ -141,15 +149,11 @@ impl Fixture {
     /// [`Error::Violations`] and the errors of [`Browser::check_layers`] and [`Browser::teardown`].
     pub async fn finish(self) -> Result<(), Error> {
         let Self {
-            browser,
-            server,
-            permit,
-            ..
+            browser, server, ..
         } = self;
         let verdict = browser.check_layers().await;
         let torn_down = browser.teardown().await;
         server.stop().await;
-        drop(permit);
         verdict.and(torn_down)
     }
 }
