@@ -195,3 +195,50 @@ body {
   :root:not([data-theme="light"]) .error { color: #ff8a80; }
 }
 .status { margin: 4rem auto; text-align: center; color: var(--muted); }
+
+/* Live grid (#303). The gap equals GAP_PX of src/layout.rs; the tile size and the column count are set from the
+   layout through the CSSOM (custom properties on #live-grid), never through a style attribute. */
+.live-grid { --live-gap: 8px; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.live {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  /* The main area minus its padding; the grid measures the room that is left. */
+  height: calc(100dvh - var(--bar-h) - 3rem);
+}
+.live-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(var(--live-columns, 1), var(--live-tile-width, 0));
+  grid-auto-rows: var(--live-tile-height, 0);
+  gap: var(--live-gap);
+  justify-content: center;
+  align-content: center;
+}
+.live-tile {
+  position: relative;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+}
+.live-tile .tile-name { margin: 0; padding: 0.375rem 0.625rem; font-size: 0.875rem; }
+.live-tile[data-tile-state="offline"] { border-color: #b3261e; }
+.tile-offline { margin: 0; padding: 0 0.625rem; color: #b3261e; font-weight: 600; font-size: 0.875rem; }
+:root[data-theme="dark"] .tile-offline,
+:root[data-theme="dark"] .live-tile[data-tile-state="offline"] { color: #ff8a80; border-color: #ff8a80; }
+.live-more { margin: 0; min-height: 1.5rem; text-align: center; color: var(--muted); font-weight: 600; }
+@media (max-width: 599px) {
+  .live { height: calc(100dvh - var(--bar-h) - var(--tab-h) - 3rem); }
+}
+.live .stale { margin: 0; color: #b3261e; font-weight: 600; font-size: 0.875rem; }
+:root[data-theme="dark"] .live .stale { color: #ff8a80; }

@@ -3310,6 +3310,7 @@ dependencies = [
  "js-sys",
  "leptos",
  "leptos_router",
+ "proptest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
