@@ -843,14 +843,20 @@ async fn with_a_ui_bundle_the_session_routes_keep_their_rules_and_headers() {
     assert_eq!(set_cookies(resp.headers()), Vec::<String>::new());
     let resp = send(&a, req(Method::POST, "/").h("origin", ORIGIN_OK)).await;
     assert_eq!(set_cookies(resp.headers()), Vec::<String>::new());
-    // A session cookie still opens no token route, and an unknown /api path is not the UI.
-    for path in [
-        "/api/v1/cameras",
-        "/api/v1/storage",
-        "/api/v1/nope",
-        "/api/v1/session/x",
-    ] {
+    // A session cookie opens the viewer rows (ADR 0009 section 6.2, #293), and an unknown /api
+    // path is not the UI.
+    for path in ["/api/v1/cameras", "/api/v1/storage"] {
         let resp = send(&a, req(Method::GET, path).h("cookie", cookie(&s))).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+    for path in ["/api/v1/nope", "/api/v1/session/x"] {
+        let resp = send(&a, req(Method::GET, path).h("cookie", cookie(&s))).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        let resp = send(&a, req(Method::GET, path)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} without a cookie"
+        );
     }
 }

@@ -775,7 +775,8 @@ async fn a_login_revokes_the_presented_session() {
 }
 
 /// Section 4.1: with an `Authorization` header the cookie is never considered, even when the
-/// bearer token is valid for the token API.
+/// bearer token is valid for the token API. A valid token on the session-only bootstrap row is a
+/// `403` (section 6.1 step 3, 6.3, #293), not a session and not a `401`.
 #[tokio::test]
 async fn a_valid_bearer_token_beside_a_cookie_is_not_a_session() {
     let a = app();
@@ -787,7 +788,7 @@ async fn a_valid_bearer_token_beside_a_cookie_is_not_a_session() {
             .h("authorization", a.bearer.clone()),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
 // ---- Origin, Sec-Fetch-Site and CSRF on unsafe routes ---------------------------------------
@@ -1242,22 +1243,34 @@ async fn every_session_route_answer_carries_the_header_set() {
     }
 }
 
-/// The session routes did not open anything else: the token API still needs a bearer token,
-/// and a session cookie is not one.
+/// A session cookie opens the viewer rows of the route table and nothing else (ADR 0009 section
+/// 6.2, #293, which supersedes the interim #292 rule that a cookie opened no token route): an
+/// unknown path is 404 with a cookie (once authenticated) and 401 without one; the viewer rows
+/// give 200 with a cookie and 401 without.
 #[tokio::test]
-async fn a_session_cookie_opens_no_token_route() {
+async fn a_session_cookie_opens_only_the_viewer_routes() {
     let a = app();
     let s = log_in(&a, "alice", PW).await;
-    for uri in [
-        "/api/v1/cameras",
-        "/api/v1/storage",
-        "/api/v1/openapi.json",
-        "/api/v1/session/",
-        "/api/v1/me",
-        "/api/v1/me/preferences/x",
-    ] {
+    for uri in ["/api/v1/cameras", "/api/v1/storage", "/api/v1/openapi.json"] {
         let resp = send(&a, req(Method::GET, uri).h("cookie", cookie(&s))).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let resp = send(&a, req(Method::GET, uri)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri} without a cookie"
+        );
+    }
+    // Not a route: 401 without a credential, 404 once authenticated (ADR 0009 section 6.1).
+    for uri in ["/api/v1/session/", "/api/v1/me", "/api/v1/me/preferences/x"] {
+        let resp = send(&a, req(Method::GET, uri).h("cookie", cookie(&s))).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        let resp = send(&a, req(Method::GET, uri)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri} without a cookie"
+        );
     }
 }
 

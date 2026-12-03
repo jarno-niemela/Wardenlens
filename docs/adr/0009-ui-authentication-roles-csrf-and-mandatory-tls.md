@@ -217,8 +217,8 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
    the clearing `Set-Cookie`. Expired rows are pruned by an explicit `prune_expired(now)`: **once an hour as a step of the flusher's closure** (section 7; no timer of its own) and inside the login's insert transaction (5.2).
 7. **Cache-Control and logging.** Every `/api/` response is `no-store` (ADR 0010). The request-side
    `SetSensitiveRequestHeadersLayer` already marks `Authorization`, `Cookie` and `Proxy-Authorization` (`lib.rs`, #118). #293
-   adds `X-Wardenlens-Csrf` to that list and a **response-side** `SetSensitiveResponseHeadersLayer` for `Set-Cookie`, outside
-   `TraceLayer`, and tests that none of them appears in trace output.
+   adds `X-Wardenlens-Csrf` to that list and a **response-side** `SetSensitiveResponseHeadersLayer` for `Set-Cookie`, **inside**
+   `TraceLayer` (a response passes outward, so the marker must be applied before the trace layer sees it; #293 round 3), and tests that none of them appears in trace output.
 
 ### 4. CSRF, Origin and transport checks (R1, R2)
 
@@ -595,13 +595,23 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
 1. header shape: `Authorization` at most 128 bytes, `Cookie` fields at most 4096 bytes in total (section 3.3);
 2. **authenticate** from the in-memory snapshot (section 7): a bearer token (ADR 0004 verification, with the dummy-digest path) or
    the session cookie; `401 unauthorized` on none, bad, expired, revoked or disabled;
-3. **route and role** from the route table (section 6.2): an unknown path under `/api/` is `404`; a known path whose method is
-   not listed is `405 method_not_allowed` with `Allow`; `403 forbidden` when the role is too low, when a matched route has no
-   row (never "viewer by default") or when a session-only route is reached with a bearer token; and a media row whose `head`
+3. **route and role** from the route table (section 6.2), the row being the one of the path pattern the router matched: a path
+   under `/api/` the router did not match is `404`; a matched path that has rows for other methods but not this one is
+   `405 method_not_allowed` with the table's `Allow`, answered by the layer and never forwarded; `403 forbidden` when the role is
+   too low, when a matched path has no row at all (never "viewer by default") or when a session-only route is reached with a
+   bearer token; and a media row whose `head`
    cell is `405` answers `405` to `HEAD` here, **before any permit** (ADR 0008 section 4);
 4. the **transport class** of ADR 0008 section 8, on the routes whose table row says so (HTTP live): `403 transport_not_allowed`;
 5. for a cookie: `Sec-Fetch-Site`, `Origin`, then the CSRF header (section 4); for a bearer: `Origin` when present;
 6. the handler, which takes the per-principal and global caps last (ADR 0007 section 9, ADR 0008 sections 6 and 7).
+
+Amendment #293: a path on which **every** row is `Public` (the health) answers a method it does not list with `405` and `Allow`
+without a credential, since refusing it reveals nothing; on any path with a non-public row the `401` comes first. A bearer caller's
+`Origin` check (step 5) is skipped when the router was built without a session configuration, because there is then no allowed-origin
+set to compare with. The same holds in the `503` stand-in mode (a damaged CSRF key): the service then has no session
+configuration, so a bearer request is not checked against an origin set; a bearer client is not a browser with ambient credentials.
+The row for a request is the one of the path pattern the router matched, a matched path without any row is `403`, and a request the
+router did not match is `401` before authentication and `404` after it, never forwarded. Only the layer's own `405` carries `Allow`.
 
 This is ADR 0008 section 6 rule 4 with the role check added after authentication. A path that matches no route is
 authenticated first and then `404` (ADR 0004 and ADR 0010 section 5: unknown `/api/` path is `401` without a credential and
@@ -646,9 +656,9 @@ lookup, the `Origin` check, the CSRF compare or the cookie-or-bearer exclusivity
 |---|---|---|---|
 | 400 | `bad_request` | malformed body, wrong `Content-Type` shape, a login `Content-Length` missing or not a number (before admission) | |
 | 401 | `unauthorized` | no, bad, expired, revoked or disabled credential; every login failure | `WWW-Authenticate: Bearer`; an invalid session also clears the cookie |
-| 403 | `forbidden` | role too low; matched route without a table row; session-only route with a token | |
-| 404 | `not_found` | unknown path under `/api/`, after authentication | |
-| 405 | `method_not_allowed` | known path, unlisted method; `HEAD` on the four media rows (before any permit) | `Allow` |
+| 403 | `forbidden` | role too low; matched path with no table row at all; session-only route with a token | |
+| 404 | `not_found` | path under `/api/` the router did not match, after authentication | |
+| 405 | `method_not_allowed` | matched path with rows for other methods, this one unlisted; `HEAD` on the four media rows (before any permit) | `Allow` (the table's methods; only this answer carries it) |
 | 403 | `origin_not_allowed` | `Origin` not in the set, `null`, malformed, duplicated, or required and absent | |
 | 403 | `csrf_failed` | CSRF header missing or wrong; `Sec-Fetch-Site` `same-site` or `cross-site` | |
 | 403 | `insecure_transport` | login on a plain connection from a non-loopback peer | |

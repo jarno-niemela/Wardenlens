@@ -55,6 +55,7 @@ struct Db {
     lists: u32,
     fail_rehash: bool,
     fail_flush: bool,
+    flushes: u32,
     user_changed: bool,
 }
 
@@ -236,6 +237,7 @@ impl SessionStore for Fake {
         &self,
         seen: &[(SessionDigest, UnixMs)],
     ) -> Result<(), AuthStoreError> {
+        self.with(|db| db.flushes = db.flushes.saturating_add(1));
         if self.with(|db| db.fail_flush) {
             return Err(AuthStoreError::Busy);
         }
@@ -298,7 +300,11 @@ fn harness_with(fake: Fake, cfg: SessionConfig) -> Harness {
         )
         .unwrap(),
     );
-    let (app, _) = routes_shared(svc.clone()).split_for_parts();
+    // The handlers read the caller the one layer authenticated, so the harness wraps the routes
+    // in it (no bearer tokens exist here).
+    let (routes, auth) = super::routes_parts(svc.clone());
+    let (app, _) = routes.split_for_parts();
+    let app = crate::auth::layer_for_tests(app, auth);
     Harness {
         app,
         svc,
@@ -446,6 +452,8 @@ fn unsafe_headers(r: Req, l: &Login) -> Req {
 
 mod admission;
 mod adversary_446;
+mod layer_293;
+mod layer_293_adv_r2;
 
 #[tokio::test]
 async fn a_correct_login_sets_the_adr_cookie_exactly_and_returns_the_bootstrap() {
@@ -1756,6 +1764,7 @@ async fn session_route_responses_carry_the_full_security_header_set() {
         limits: crate::LIMITS,
         ui: None,
         sessions: Some(super::routes_shared(h.svc.clone())),
+        table: crate::access::ROUTES,
     });
     let host = "nvr.example.invalid";
     let mk = |r: Req| {
@@ -1839,6 +1848,7 @@ async fn non_api_paths_are_not_session_routes() {
         limits: crate::LIMITS,
         ui: None,
         sessions: Some(super::routes_shared(h.svc.clone())),
+        table: crate::access::ROUTES,
     });
     for path in ["/session", "/me/preferences", "/apix/v1/session"] {
         let mut r = req(Method::GET, path).build();
@@ -2117,6 +2127,7 @@ async fn the_csrf_header_is_redacted_in_trace_output_through_the_full_stack() {
         limits: crate::LIMITS,
         ui: None,
         sessions: Some(super::routes_shared(h.svc.clone())),
+        table: crate::access::ROUTES,
     });
     let mut r = unsafe_headers(req(Method::DELETE, "/api/v1/session"), &l)
         .h("x-control", "visible-marker-292")

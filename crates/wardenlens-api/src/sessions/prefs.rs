@@ -14,6 +14,7 @@ use wardenlens_core::auth_store::{ChangeOutcome, SessionStore};
 use wardenlens_core::preferences::{PREFERENCES_MAX_BYTES, UiPreferences};
 
 use super::{SessionService, is_json, no_store, read_failure, unauthorized, unavailable};
+use crate::auth::session_of;
 use crate::error::{ErrorBody, coded_response, error_response};
 
 /// A user's UI preferences. Every field is optional on `PUT` (a missing one is its default) and
@@ -63,21 +64,17 @@ fn json_prefs(p: UiPreferences) -> Response {
     security(("session_cookie" = []))
 )]
 pub(crate) async fn get_preferences<U, S>(
-    State(svc): State<Arc<SessionService<U, S>>>,
+    State(_): State<Arc<SessionService<U, S>>>,
     req: Request,
 ) -> Response
 where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    let mut a = match svc.authenticate(req.headers()).await {
+    let a = match session_of(&req) {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
-    if let Err(resp) = svc.check_safe(req.headers()) {
-        return *resp;
-    }
-    svc.touch(&mut a).await;
     json_prefs(a.user.preferences)
 }
 
@@ -106,14 +103,10 @@ where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    let mut a = match svc.authenticate(req.headers()).await {
+    let a = match session_of(&req) {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
-    if let Err(resp) = svc.check_unsafe(req.headers(), &a.id) {
-        return *resp;
-    }
-    svc.touch(&mut a).await;
     if !is_json(req.headers()) {
         return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }

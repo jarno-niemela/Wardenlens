@@ -235,3 +235,29 @@ fn a_request_origin_compares_after_normalisation_and_junk_is_refused() {
         assert!(AllowedOrigin::parse_header(junk).is_err(), "{junk:?}");
     }
 }
+
+/// #428: the entry is written in dotted form, a browser sends the hex form; both go through the
+/// same parser, so they are one origin, and a different mapped address is not.
+#[test]
+fn a_v4_mapped_ipv6_origin_is_one_origin_in_dotted_and_hex_spelling() {
+    let dotted = AllowedOrigin::parse_header("https://[::ffff:127.0.0.1]").unwrap();
+    for same in [
+        "https://[::ffff:7f00:1]",
+        "https://[::FFFF:7F00:1]",
+        "https://[0:0:0:0:0:ffff:7f00:1]:443",
+        "HTTPS://[::ffff:127.0.0.1]",
+    ] {
+        assert_eq!(AllowedOrigin::parse_header(same).unwrap(), dotted, "{same}");
+    }
+    for other in [
+        "https://[::ffff:7f00:2]",
+        "https://[::ffff:7f00:1]:8443",
+        "https://127.0.0.1",
+    ] {
+        assert_ne!(
+            AllowedOrigin::parse_header(other).unwrap(),
+            dotted,
+            "{other}"
+        );
+    }
+}

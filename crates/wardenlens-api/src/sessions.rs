@@ -19,6 +19,8 @@ mod login;
 mod prefs;
 mod session;
 
+pub(crate) use session::Authed;
+
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -41,6 +43,7 @@ use wardenlens_core::throttle::Throttle;
 use wardenlens_core::time::Clock;
 use wardenlens_core::user::UserRecord;
 
+use crate::auth::SessionAuth;
 use crate::error::{coded_response, error_response};
 use crate::password::PasswordCodec;
 use crate::session_codec::{CsrfKey, clearing_cookie, cookie_name, csrf_token, set_cookie};
@@ -374,17 +377,36 @@ impl<U, S> SessionService<U, S> {
     }
 }
 
+/// The session side of a router: the real routes with the authenticator the layer uses for the
+/// cookie, or the `503` stand-ins.
+pub(crate) enum Sessions {
+    /// Login, logout, bootstrap and preferences, and what authenticates a cookie for them.
+    Live {
+        routes: OpenApiRouter,
+        auth: Arc<dyn SessionAuth>,
+    },
+    /// Every session and preferences path answers `503`; outside the authentication layer.
+    Unavailable(OpenApiRouter),
+}
+
 /// The session routes of a service that could not load its CSRF key (#447, ADR 0009 section 3.2):
 /// every method on the session and preferences paths answers `503` with the fixed `unavailable`
 /// code, whatever the request carries, so no credential is read, compared or stored. The routes
 /// are public like the real ones (they authenticate themselves), so the answer needs no token
-/// and says nothing about users.
-pub(crate) fn unavailable_routes() -> OpenApiRouter {
+/// and says nothing about users. The layer lets [`UNAVAILABLE_PATHS`] by for every method: it
+/// would answer `401` to a request without a credential before the `503`.
+pub(crate) fn unavailable_routes() -> Sessions {
     use axum::routing::any;
-    OpenApiRouter::new()
-        .route("/api/v1/session", any(refuse_unavailable))
-        .route("/api/v1/me/preferences", any(refuse_unavailable))
+    let [session, prefs] = UNAVAILABLE_PATHS;
+    Sessions::Unavailable(
+        OpenApiRouter::new()
+            .route(session, any(refuse_unavailable))
+            .route(prefs, any(refuse_unavailable)),
+    )
 }
+
+/// The paths of [`unavailable_routes`].
+pub(crate) const UNAVAILABLE_PATHS: [&str; 2] = ["/api/v1/session", "/api/v1/me/preferences"];
 
 /// `503` without `Retry-After` (a damaged key stays damaged until an operator acts and the
 /// service restarts, so a client must not poll) and marked [`ExpectedFailure`]: the one `error`
@@ -396,7 +418,7 @@ async fn refuse_unavailable() -> Response {
 }
 
 /// Builds the documented route fragment for the session routes.
-pub(crate) fn routes<U, S>(service: SessionService<U, S>) -> OpenApiRouter
+pub(crate) fn routes<U, S>(service: SessionService<U, S>) -> Sessions
 where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
@@ -405,15 +427,29 @@ where
 }
 
 /// [`routes`] over a service the caller keeps a handle to (tests inspect the throttle).
-pub(crate) fn routes_shared<U, S>(service: Arc<SessionService<U, S>>) -> OpenApiRouter
+pub(crate) fn routes_shared<U, S>(service: Arc<SessionService<U, S>>) -> Sessions
 where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    OpenApiRouter::<Arc<SessionService<U, S>>>::new()
+    let (routes, auth) = routes_parts(service);
+    Sessions::Live { routes, auth }
+}
+
+/// The route fragment and the authenticator of one service.
+pub(crate) fn routes_parts<U, S>(
+    service: Arc<SessionService<U, S>>,
+) -> (OpenApiRouter, Arc<dyn SessionAuth>)
+where
+    U: SessionUsers + Send + Sync + 'static,
+    S: SessionStore + Send + Sync + 'static,
+{
+    let auth: Arc<dyn SessionAuth> = service.clone();
+    let routes = OpenApiRouter::<Arc<SessionService<U, S>>>::new()
         .routes(routes!(login::login, session::get_session, session::logout))
         .routes(routes!(prefs::get_preferences, prefs::put_preferences))
-        .with_state(service)
+        .with_state(service);
+    (routes, auth)
 }
 
 #[cfg(test)]
