@@ -40,7 +40,8 @@ http-body-util = "0.1.5"
 
 [dev-dependencies]
 wardenlens-core = { workspace = true, features = ["test-support"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "test-util"] }
+# `net` and `io-util`: the handler tests of the event socket use a loopback listener and a raw client.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "test-util", "net", "io-util"] }
 tempfile = { workspace = true }
 secrecy = { workspace = true }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

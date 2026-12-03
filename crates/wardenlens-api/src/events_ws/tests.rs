@@ -1872,3 +1872,201 @@ fn the_schema_rejects_malformed_messages() {
         );
     }
 }
+
+// ---- settings and constants -----------------------------------------------------------------
+
+#[test]
+fn a_per_principal_cap_above_the_global_cap_is_lowered_to_it() {
+    let clock: Arc<dyn Clock + Send + Sync> = Arc::new(FixedClock(0));
+    let s = EventSocketSettings::new(2, 5, ShutdownSignal::never(), Arc::clone(&clock));
+    assert_eq!((s.max_connections, s.per_principal), (2, 2));
+    let s = EventSocketSettings::new(16, 4, ShutdownSignal::never(), clock);
+    assert_eq!((s.max_connections, s.per_principal), (16, 4));
+    assert_eq!(s.feed_capacity, DEFAULT_FEED_CAPACITY);
+    assert_eq!(s.with_feed_capacity(7).feed_capacity, 7);
+}
+
+/// ADR 0007 section 9 numbers. The library does not let a test read its configuration back, so
+/// the values are pinned here and the behaviour they cause is tested through the socket (the
+/// `1009` and `1008` rows, the unmasked-frame row).
+#[test]
+fn the_socket_limits_are_the_adr_numbers() {
+    assert_eq!(super::MAX_INBOUND, 125);
+    assert_eq!(super::WRITE_BUFFER, 4 * 1024);
+    assert_eq!(super::MAX_WRITE_BUFFER, 16 * 1024);
+    assert_eq!(super::READ_BUFFER, 4 * 1024);
+    assert_eq!(MAX_OUTBOUND_BYTES, 4 * 1024);
+    assert_eq!(SEND_TIMEOUT, 5 * S);
+    // A stalled peer cannot grow the write buffer past one message plus the buffer.
+    const { assert!(super::MAX_WRITE_BUFFER >= super::WRITE_BUFFER + MAX_OUTBOUND_BYTES) };
+}
+
+// ---- the handler over a loopback listener ---------------------------------------------------
+
+mod handler {
+    use std::net::SocketAddr;
+
+    use axum::Router;
+    use axum::extract::{Extension, Request};
+    use axum::middleware::{self, Next};
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use wardenlens_core::user::Role;
+
+    use super::*;
+    use crate::auth::Caller;
+    use crate::events_ws::events_ws;
+
+    /// The handler behind a stand-in for the authentication layer: the caller is the token named
+    /// by the `x-test-who` header.
+    async fn as_caller(mut req: Request, next: Next) -> axum::response::Response {
+        let who = req
+            .headers()
+            .get("x-test-who")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("nobody")
+            .to_owned();
+        req.extensions_mut().insert(Caller::Token {
+            role: Role::Viewer,
+            id: who,
+        });
+        next.run(req).await
+    }
+
+    async fn serve(rig: &Rig, settings: Option<EventSocketSettings>) -> SocketAddr {
+        let mut app = Router::new()
+            .route("/ws", get(events_ws::<Dir, Links, Stor>))
+            .with_state(Arc::clone(&rig.hub))
+            .layer(middleware::from_fn(as_caller));
+        if let Some(s) = settings {
+            app = app.layer(Extension(s));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    struct Reply {
+        status: u16,
+        retry_after: Option<String>,
+        stream: TcpStream,
+        rest: Vec<u8>,
+    }
+
+    async fn upgrade(addr: SocketAddr, who: &str) -> Reply {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: test\r\nx-test-who: {who}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let end = loop {
+            let mut chunk = [0_u8; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed before a reply head");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end.saturating_add(4);
+            }
+        };
+        let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        let retry_after = head
+            .lines()
+            .find_map(|l| l.strip_prefix("retry-after: "))
+            .map(str::to_owned);
+        Reply {
+            status,
+            retry_after,
+            stream,
+            rest: buf[end..].to_vec(),
+        }
+    }
+
+    fn settings(max: usize, per: usize) -> EventSocketSettings {
+        EventSocketSettings::new(max, per, ShutdownSignal::never(), Arc::new(FixedClock(7)))
+    }
+
+    /// The first server frame after the `101`: the hello.
+    async fn first_text(r: &mut Reply) -> Value {
+        loop {
+            if r.rest.len() >= 2 {
+                let len = usize::from(r.rest[1] & 0x7f);
+                if r.rest.len() >= 2 + len {
+                    return serde_json::from_slice(&r.rest[2..2 + len]).unwrap();
+                }
+            }
+            let mut chunk = [0_u8; 1024];
+            let n = r.stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed before the hello");
+            r.rest.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_handler_upgrades_and_says_hello_with_the_hubs_epoch() {
+        let rig = rig();
+        let addr = serve(&rig, Some(settings(2, 1))).await;
+        let mut r = upgrade(addr, "a").await;
+        assert_eq!(r.status, 101);
+        let hello = first_text(&mut r).await;
+        assert_eq!(
+            hello,
+            json!({"v":1,"type":"hello","epoch":"0123456789abcdef","server_time":7})
+        );
+        assert_eq!(rig.hub.slots.open(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_hub_with_no_epoch_refuses_to_upgrade_and_takes_no_slot() {
+        let rig = rig_with_epoch(None);
+        let addr = serve(&rig, Some(settings(2, 1))).await;
+        assert_eq!(upgrade(addr, "a").await.status, 500);
+        assert_eq!(rig.hub.slots.open(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_router_without_settings_refuses_to_upgrade_and_takes_no_slot() {
+        let rig = rig();
+        let addr = serve(&rig, None).await;
+        assert_eq!(upgrade(addr, "a").await.status, 503);
+        assert_eq!(rig.hub.slots.open(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_caps_answer_429_then_503_with_retry_after_and_a_refusal_holds_no_slot() {
+        let rig = rig();
+        let addr = serve(&rig, Some(settings(2, 1))).await;
+        let a = upgrade(addr, "a").await;
+        assert_eq!(a.status, 101);
+        let again = upgrade(addr, "a").await;
+        assert_eq!(
+            (again.status, again.retry_after.as_deref()),
+            (429, Some("5"))
+        );
+        let b = upgrade(addr, "b").await;
+        assert_eq!(b.status, 101);
+        let c = upgrade(addr, "c").await;
+        assert_eq!((c.status, c.retry_after.as_deref()), (503, Some("5")));
+        assert_eq!(rig.hub.slots.open(), 2, "a refusal took a slot");
+        // Closing a socket frees exactly its slot: wait on the condition, not on a clock.
+        drop(a);
+        let mut freed = false;
+        for _ in 0..10_000 {
+            if rig.hub.slots.open() == 1 {
+                freed = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(freed, "closing a socket never freed its slot");
+        let c = upgrade(addr, "c").await;
+        assert_eq!(c.status, 101);
+        assert_eq!(upgrade(addr, "d").await.status, 503);
+        drop(b);
+    }
+}
