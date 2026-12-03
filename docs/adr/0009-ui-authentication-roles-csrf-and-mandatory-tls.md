@@ -603,6 +603,11 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
 5. for a cookie: `Sec-Fetch-Site`, `Origin`, then the CSRF header (section 4); for a bearer: `Origin` when present;
 6. the handler, which takes the per-principal and global caps last (ADR 0007 section 9, ADR 0008 sections 6 and 7).
 
+Amendment #293: a path on which **every** row is `Public` (the health) answers a method it does not list with `405` and `Allow`
+without a credential, since refusing it reveals nothing; on any path with a non-public row the `401` comes first. A bearer caller's
+`Origin` check (step 5) is skipped when the router was built without a session configuration, because there is then no allowed-origin
+set to compare with.
+
 This is ADR 0008 section 6 rule 4 with the role check added after authentication. A path that matches no route is
 authenticated first and then `404` (ADR 0004 and ADR 0010 section 5: unknown `/api/` path is `401` without a credential and
 `404` with one; the same holds for `405`: a credential is required before the method is judged); non-`/api/` paths are the UI's public assets (ADR 0010).
