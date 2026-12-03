@@ -677,6 +677,8 @@ fn example_file_documents_every_key_and_the_documented_values_parse() {
         "allowed_origins",
         "hsts_max_age_secs",
         "trusted_proxies",
+        "event_ws_max_connections",
+        "event_ws_per_principal",
         "session_idle_secs",
         "session_absolute_secs",
         "assets_dir",

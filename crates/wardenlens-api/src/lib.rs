@@ -34,6 +34,13 @@
 //! and only then does the handler run. It sits inside the layers below, so every refusal still gets
 //! the security headers and the JSON error body.
 //!
+//! # Event WebSocket
+//!
+//! `GET /api/v1/events/ws` (ADR 0007 section 9, `events_ws` module) is an upgrade route behind the
+//! same layer (row `Csrf::OriginOnly`). It needs the settings [`with_event_socket`] gives a finished
+//! router (the caps, the stop signal, the wall clock); without them every upgrade is `503`. The
+//! accept loop must serve connections with upgrades.
+//!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
