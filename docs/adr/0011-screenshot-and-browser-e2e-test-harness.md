@@ -320,8 +320,9 @@ about:blank
 - **Teardown is an explicit `async fn`, never `Drop`.** Every test ends with `browser.teardown().await` (a test-scoped guard whose `Drop`
   only logs that teardown was not called). **`Drop` does best-effort work and nothing else**: it calls `Child::kill` (non-blocking), never
   waits, never calls `blocking_recv` or any other blocking call from a runtime thread, and **never panics** (ERR-1; a panic in `Drop`
-  during unwinding aborts); whatever it could not do is left to the next run's start-up cleanup. **The teardown order:** (1) send
-  `Browser.close` and give it 5 s, then kill Chrome if it is still there; (2) wait for the child; (3) close the harness's pipe ends,
+  during unwinding aborts); whatever it could not do is left to the next run's start-up cleanup. **The teardown order (changed in #470 round 5):** (1) **kill Chrome at
+  once**, SIGKILL of its process group (Chrome is spawned with `process_group(0)`; there is **no `Browser.close`**, which runs unload handlers and detaches sessions,
+  M36 and M40); (2) wait for the child, up to 5 s; (3) close the harness's pipe ends,
   join the stderr drain **and the writer thread** (each bounded by a 5 s guard, above); (4) **scan `/proc` until no process names the
   directory `<dir>` in its command line**; (5) remove `<dir>` with `std::fs::remove_dir_all` and **check that it is gone**, repeating
   the scan and the removal once if it is back; (6) **only then release the process-wide semaphore permit** (section 4). A permit released
@@ -1262,7 +1263,8 @@ same tests passed and the request arrived). A `beforeunload` dialog is accepted 
 
 **Round 5 supersedes the navigation.** That navigation itself released paused dedicated workers (M40), and a worker created a moment before it was never attached, so no
 reading of "is anything not inert" taken before it could be race-free. The quiesce was **removed**: the end of a test is the fence, the verdict and a SIGKILL of the
-process group, and the teardown always kills (there is no `Browser.close`). The keepalive, `pagehide` and `beforeunload` planted tests now assert that **no request is made**
+process group (a real group kill since round 6: Chrome is spawned in a group of its own and the kill signals the group while the browser pid is not yet reaped, so a recycled
+group id cannot be hit), and the teardown always kills (there is no `Browser.close`). The keepalive, `pagehide` and `beforeunload` planted tests now assert that **no request is made**
 (0 connections and 0 bytes at the listeners, and the check passes: the handlers never run), instead of a recorded `BlockedRequest`.
 
 **M37. WebTransport** (#470 round 3): `new WebTransport('https://127.0.0.1:<other>/wt')` from a page without a CSP sent QUIC datagrams (4) to the other loopback
@@ -1296,6 +1298,11 @@ is torn down with the document and the paused start then proceeds); `Browser.clo
 **Round 5:** the round 4 design still navigated when nothing was listed yet, which the adversary showed releases a worker made 0 to 2 ms before the check (never attached, so never
 listed; 4 of 5 runs) and one whose refusal was still in flight. The navigation is gone (see M36); a target found not inert kills Chrome immediately; and
 `Target.setDiscoverTargets` records a worker that was created but never attached. With that, the race tests passed 5 of 5 runs each.
+**Round 6:** a worker that is announced by `targetCreated` and never attached was recorded but not killed, so a navigation of its own page released it (the adversary: 4 of 15 runs);
+a refused worker announced by `Target.targetCreated` now records its violation first and then kills Chrome at once, like one found not inert at attach.
+Only **worker** types kill at announce: a `rel=prerender` target is `other`, attached and refused as before (killing for it cut a test short). Because a worker created and terminated in
+the same task (its iframe removed at once) may never be announced, the reporter **watches** `Worker` and `SharedWorker` (every call is reported, then goes through to the original).
+After a deliberate kill the adopted page's `Session` answers `null` (and `navigate` succeeds) instead of a transport error, so the verdict is the check's.
 
 ## Consequences
 

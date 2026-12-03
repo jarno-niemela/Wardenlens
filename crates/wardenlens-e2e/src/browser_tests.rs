@@ -344,7 +344,7 @@ async fn teardown_fails_naming_the_directory_and_the_pid_of_a_process_that_still
         tmp.path(),
         "chrome",
         r#"mkfifo "$TMPDIR/f"
-setsid /bin/sh -c 'read x < "$0"' "$TMPDIR/f" </dev/null >/dev/null 2>&1 3<&- 4<&- &
+setsid /bin/sh -c 'touch "$1"; read x < "$0"' "$TMPDIR/f" "$TMPDIR/ready" </dev/null >/dev/null 2>&1 3<&- 4<&- &
 cat <&3 >/dev/null"#,
     );
     // The scan guard expiring is the behaviour under test; the helper is in a session of its own (`setsid`),
@@ -358,21 +358,18 @@ cat <&3 >/dev/null"#,
         },
     );
     let dir = b.dir().to_path_buf();
-    // The kill can land before the script has started its helper: wait (under a hang guard, no sleeping)
-    // until a process **other than the stand-in itself** names the directory. (The stand-in names it too,
-    // through `--user-data-dir`, so waiting for "any process" returned at once and the helper was raced.)
-    let chrome_pid = b.pid();
+    // The kill can land before the helper has left the stand-in's process group. The helper touches
+    // `ready` **after** its `setsid`, so the file means "the helper is in a session of its own and names the
+    // directory": wait for it (a hang guard, no sleeping, no scan of processes: scanning races the
+    // stand-in's own short-lived children, which name the directory too).
+    let ready = dir.join("tmp").join("ready");
     tokio::time::timeout(GENEROUS, async {
-        while !crate::procfs::pids_naming(&dir)
-            .unwrap()
-            .iter()
-            .any(|p| *p != chrome_pid)
-        {
+        while !ready.exists() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the helper never started");
+    .expect("the helper never became ready");
     let result = b.teardown().await;
     // Clean up the orphan the stand-in left behind before any assertion can end the test early.
     for pid in crate::procfs::pids_naming(&dir).unwrap() {
@@ -642,7 +639,12 @@ async fn adv_teardown_is_bounded_when_chrome_ignores_close_and_a_helper_holds_th
     let chrome = write_script(
         tmp.path(),
         "chrome",
-        &format!("sleep 30 &\necho $! > '{}'\nread x <&3", record.display()),
+        // `setsid`: the helper leaves Chrome's process group, so the group kill does not take it and it
+        // still outlives Chrome holding the pipes (the case under test).
+        &format!(
+            "setsid sleep 30 &\necho $! > '{}'\nread x <&3",
+            record.display()
+        ),
     );
     let mut b = started_with(
         tmp.path(),

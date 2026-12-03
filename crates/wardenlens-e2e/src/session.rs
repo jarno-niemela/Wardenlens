@@ -10,12 +10,36 @@ use crate::error::{Error, escape_controls};
 pub struct Session {
     cdp: Cdp,
     id: String,
+    /// The layers of the browser, when this is its adopted page: used to tell a deliberate kill from a crash.
+    layers: Option<crate::layers::Layers>,
 }
 
 impl Session {
     /// A session handle for the flat session `id` on `cdp`.
     pub(crate) fn new(cdp: Cdp, id: String) -> Self {
-        Self { cdp, id }
+        Self {
+            cdp,
+            id,
+            layers: None,
+        }
+    }
+
+    /// The adopted page's session: it knows the layers, so that a command that fails because the harness
+    /// **killed Chrome on purpose** (a refused target could not be held inert) is not a transport error.
+    pub(crate) fn for_page(cdp: Cdp, id: String, layers: crate::layers::Layers) -> Self {
+        Self {
+            cdp,
+            id,
+            layers: Some(layers),
+        }
+    }
+
+    /// Whether Chrome was killed by the harness because a refused target could not be held inert (ADR 0011
+    /// M40): the verdict is then what the end-of-test check returns, and the page cannot answer.
+    fn ended_on_purpose(&self) -> bool {
+        self.layers
+            .as_ref()
+            .is_some_and(|l| !l.uninert().is_empty())
     }
 }
 
@@ -38,7 +62,12 @@ impl Session {
     ///
     /// See [`Cdp::send`].
     pub async fn send(&self, method: &str, params: Value) -> Result<Value, Error> {
-        self.cdp.send(Some(&self.id), method, params).await
+        match self.cdp.send(Some(&self.id), method, params).await {
+            // Chrome was killed on purpose: the page cannot answer, and that is not a failure of the test's
+            // own command. `null` is the answer; the check reports what was recorded.
+            Err(Error::Closed(_)) if self.ended_on_purpose() => Ok(Value::Null),
+            other => other,
+        }
     }
 
     /// Navigates to `url` and waits for its `load` event (under the 20 s command guard).
@@ -67,6 +96,7 @@ impl Session {
         };
         match tokio::time::timeout(COMMAND_TIMEOUT, wait).await {
             Ok(true) => Ok(()),
+            Ok(false) if self.ended_on_purpose() => Ok(()),
             Ok(false) => Err(Error::Closed(
                 self.cdp
                     .closed_cause()

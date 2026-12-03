@@ -306,3 +306,23 @@ fn no_descriptor_in_either_script_is_an_object_literal() {
         assert!(src.contains("var d = create(null);"), "{name}");
     }
 }
+
+/// A lint guard (the proof is `adv470r5_a_worker_of_a_removed_iframe_reaches_nobody` in Chrome): the reporter
+/// watches the worker constructors, so a worker created and terminated in one task is still reported, and
+/// denies the APIs that open network no layer sees.
+#[test]
+fn the_reporter_watches_the_worker_constructors_and_denies_the_unseen_network_apis() {
+    let src = reporter_source();
+    for needle in [
+        "watch('Worker');",
+        "watch('SharedWorker');",
+        "deny('WebTransport');",
+        "deny('fetchLater');",
+    ] {
+        assert!(src.contains(needle), "{needle}");
+    }
+    assert!(
+        src.contains("construct(orig, arguments"),
+        "a watched constructor must go through to the original"
+    );
+}

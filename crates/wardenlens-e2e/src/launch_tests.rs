@@ -236,3 +236,93 @@ fn the_kill_handle_kills_a_running_child_and_is_harmless_after_it_was_reaped() {
     killer.kill().unwrap(); // already reaped: ESRCH is success
     dir.remove().unwrap();
 }
+
+/// The kill takes the whole process group: a child the stand-in Chrome started (a renderer, say) dies with
+/// it, and a process that left the group (`setsid`, as the teardown test's helper does) does not.
+#[test]
+fn the_kill_takes_every_process_of_the_group_and_not_one_that_left_it() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = BrowserDir::create(base.path()).unwrap();
+    let records = base.path().join("pids");
+    let ready = base.path().join("ready");
+    let chrome = base.path().join("fake-chrome");
+    std::fs::write(
+        &chrome,
+        format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > '{r}.member'\nsetsid sleep 60 &\necho $! > '{r}.escaped'\ntouch '{ready}'\nexec sleep 60\n",
+            r = records.display(),
+            ready = ready.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let Spawned {
+        mut child, killer, ..
+    } = spawn_chrome(&chrome, &dir, &BTreeMap::new()).unwrap();
+    // A hang guard, not a sleep: the script touches `ready` after it recorded both pids.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stand-in never became ready"
+        );
+        std::thread::yield_now();
+    }
+    let pid_of = |suffix: &str| -> u32 {
+        std::fs::read_to_string(format!("{}.{suffix}", records.display()))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let (member, escaped) = (pid_of("member"), pid_of("escaped"));
+    let alive = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+            !s.rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with('Z')
+        })
+    };
+    assert!(alive(member) && alive(escaped));
+    killer.kill().unwrap();
+    child.wait().unwrap();
+    // The signal is delivered by the kernel before `kill` returns; the member only needs to be reaped by
+    // its adoptive parent: wait for it under a hang guard.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while alive(member) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a member of the group survived the kill"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        alive(escaped),
+        "a process that left the group was killed too"
+    );
+    // Clean up the escapee (ours, by pid).
+    let _killed = std::process::Command::new("kill")
+        .arg(escaped.to_string())
+        .status();
+    dir.remove().unwrap();
+}
+
+/// A child that is already reaped is success, and its group is not signalled (the id may be reused).
+#[test]
+fn killing_after_the_reap_signals_nobody_and_is_success() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = BrowserDir::create(base.path()).unwrap();
+    let quick = base.path().join("quick");
+    std::fs::write(&quick, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&quick, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let Spawned {
+        mut child, killer, ..
+    } = spawn_chrome(&quick, &dir, &BTreeMap::new()).unwrap();
+    child.wait().unwrap();
+    for _ in 0..3 {
+        killer.kill().unwrap();
+    }
+    dir.remove().unwrap();
+}

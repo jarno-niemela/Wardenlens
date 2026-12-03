@@ -100,9 +100,9 @@ impl Monitor {
     }
 
     /// `Target.targetCreated` (from `Target.setDiscoverTargets`): a target of a type the test may not have is
-    /// recorded **even if no attach ever follows**. A dedicated worker created a moment before the end of a
-    /// test may never be attached; it is still a violation, and nothing releases it because Chrome is killed
-    /// at the end (M40). Pages and iframes come with an attach (judged there), and the types the filter
+    /// recorded **even if no attach ever follows**, and **Chrome is killed at once**, after the violation is
+    /// recorded: a worker that is announced and never attached is never paused or refused by the harness, and
+    /// the page can navigate itself, which releases it (M40, round 6). Pages and iframes come with an attach (judged there), and the types the filter
     /// excludes are Chrome's own.
     fn target_created(&self, ev: &Event) {
         let target_id = text(&ev.params, &["targetInfo", "targetId"]);
@@ -113,6 +113,15 @@ impl Monitor {
         }
         if !target_allowed(kind, target_id, &self.adopted) {
             self.record_unexpected(target_id, kind, url);
+            // The violation is in the report; now nothing may be left that a navigation of the page can
+            // release. A **worker** that is announced and never attached is never paused or refused by the
+            // harness, so Chrome is killed at once (M40, round 6). Other types (a `rel=prerender` target is
+            // `other`) are attached and refused as before: killing for them would cut a test short (the
+            // page's own reports of the same task are lost) for nothing a navigation can release.
+            if kind.ends_with("worker") {
+                self.layers
+                    .note_uninert(&format!("{} target {target_id} announced", peer_text(kind)));
+            }
         }
     }
 
@@ -199,7 +208,11 @@ impl Monitor {
             return;
         }
         if target_id == self.adopted {
-            self.finish(Ok(Session::new(self.cdp.clone(), session)));
+            self.finish(Ok(Session::for_page(
+                self.cdp.clone(),
+                session,
+                self.layers.clone(),
+            )));
         }
     }
 
@@ -432,8 +445,9 @@ impl Monitor {
         });
     }
 
-    /// A dialog (`alert`, `beforeunload`) holds the page's navigation open: accept it, so that the
-    /// end-of-test navigation to `about:blank` is not blocked by the page it is ending.
+    /// A dialog (`alert`, `beforeunload`, `confirm`) blocks the page's script and its navigations until it is
+    /// answered: accept it on its own session so that a test's own navigation or script is not held by it.
+    /// (There is no end-of-test navigation: the end of a test is the fence and a kill.)
     fn dialog(&self, ev: &Event) {
         let Some(session) = ev.session_id.clone() else {
             return;

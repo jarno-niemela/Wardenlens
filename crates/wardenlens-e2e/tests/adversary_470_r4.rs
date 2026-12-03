@@ -162,7 +162,9 @@ window.__done = Promise.resolve('ready');
         done(&page).await;
         let mut attached = page.cdp().subscribe("Target.attachedToTarget");
         page.evaluate("window.__make()").await.unwrap();
-        let ev = attached.recv().await.unwrap();
+        // (Round 6: Chrome is killed when the worker is announced, which can be before its attach event
+        // is read; the event is recorded when it came, the assertions do not depend on it.)
+        let ev = attached.recv().await;
         let verdict = browser.check_layers().await;
         let entries = format!("{:?}", browser.layers().report().entries());
         browser.teardown().await.unwrap();
@@ -170,7 +172,7 @@ window.__done = Promise.resolve('ready');
         assert!(
             q == 0 && d == 0,
             "an announced worker ran: attach {}; ws conns {c} reqs {q}; webtransport datagrams {d}; entries {entries}; verdict {verdict:?}",
-            ev.params
+            ev.as_ref().map_or(serde_json::Value::Null, |e| e.params.clone())
         );
         assert!(verdict.is_err());
     })

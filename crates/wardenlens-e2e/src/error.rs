@@ -296,7 +296,7 @@ pub enum Error {
         cause: String,
     },
 
-    /// Chrome did not exit after `Browser.close` and a kill.
+    /// Chrome did not exit within the guard after the kill (SIGKILL of its process group).
     #[error("wardenlens-e2e: Chrome did not exit within {guard:?} of the kill")]
     ExitTimeout {
         /// The guard.

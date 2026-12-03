@@ -244,4 +244,28 @@
   // `fetchLater` hands a deferred request to the browser process, which sends it later (on unload, or
   // after a delay), when no session answers: the UI never uses it, so it is denied like WebTransport.
   deny('fetchLater');
+
+  // Workers are refused targets (ADR 0011 section 3 item 7 (d)), but a worker that is created and
+  // terminated in the same task (its iframe removed at once) may never be announced to the harness: then no
+  // target is ever recorded. So the constructors are **watched**: every call is reported (the test fails)
+  // and then goes through to the original, so what happens next (the announce, the refusal, the kill) is
+  // unchanged.
+  var construct = Reflect.construct;
+  function watch(name) {
+    try {
+      var orig = G[name];
+      if (typeof orig !== 'function') { return; }
+      var watched = function () {
+        emitFields('api', ['m', name]);
+        if (new.target === undefined) { return apply(orig, this, arguments); }
+        return construct(orig, arguments, new.target === watched ? orig : new.target);
+      };
+      defineProperty(watched, 'name', desc(name, false, false, true));
+      defineProperty(watched, 'prototype', desc(orig.prototype, false, false, false));
+      defineProperty(orig.prototype, 'constructor', desc(watched, true, false, true));
+      defineProperty(G, name, desc(watched, true, false, true));
+    } catch (err) { emitRaw(FALLBACK); }
+  }
+  watch('Worker');
+  watch('SharedWorker');
 })();

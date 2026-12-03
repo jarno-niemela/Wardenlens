@@ -1159,3 +1159,64 @@ async fn attached_then_created_is_one_entry() {
     assert_eq!(n, 1);
     r.done();
 }
+
+/// Round 6: a worker that is announced and never attached cannot be held by the harness, so the violation is
+/// recorded **first** and Chrome is killed **at once**; a navigation of its page can then release nothing.
+#[tokio::test]
+async fn a_refused_worker_that_is_only_announced_is_recorded_then_chrome_is_killed() {
+    let mut r = kill_rig(answer_everything);
+    r.peer.push(&created("W1", "worker", "blob:x"));
+    let entries_at_kill = r.kill().await;
+    assert_eq!(
+        entries_at_kill, 1,
+        "the violation is in the report when the kill runs"
+    );
+    assert!(
+        matches!(&r.layers.report().entries()[0], Violation::UnexpectedTarget { kind, .. } if kind == "worker")
+    );
+    assert_eq!(r.layers.uninert().len(), 1);
+    r.peer.finish(&r.cdp);
+}
+
+/// Every worker type kills when announced; another refused type (a prerender is `other`) is recorded and
+/// left to its attach.
+#[tokio::test]
+async fn every_announced_worker_type_kills_and_another_refused_type_does_not() {
+    for (kind, kills) in [
+        ("worker", true),
+        ("shared_worker", true),
+        ("service_worker", true),
+        ("other", false),
+        ("a_type_chrome_adds_later", false),
+    ] {
+        let mut r = kill_rig(answer_everything);
+        r.peer.push(&created("T1", kind, "x"));
+        fence(&r.cdp).await;
+        assert_eq!(r.kills.try_recv().is_ok(), kills, "{kind}");
+        assert_eq!(
+            r.layers.report().entries().len(),
+            1,
+            "{kind}: recorded either way"
+        );
+        r.peer.finish(&r.cdp);
+    }
+}
+
+/// Pages, iframes and Chrome's own types announced are not refused: no kill.
+#[tokio::test]
+async fn announced_pages_iframes_and_chromes_own_types_do_not_kill() {
+    let mut r = kill_rig(answer_everything);
+    for (id, kind) in [
+        ("P", "page"),
+        ("F", "iframe"),
+        ("U", "browser_ui"),
+        ("B", "browser"),
+        ("T", "tab"),
+    ] {
+        r.peer.push(&created(id, kind, "about:blank"));
+    }
+    fence(&r.cdp).await;
+    assert!(r.kills.try_recv().is_err());
+    assert!(r.layers.uninert().is_empty());
+    r.peer.finish(&r.cdp);
+}
