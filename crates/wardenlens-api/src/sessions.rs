@@ -374,6 +374,27 @@ impl<U, S> SessionService<U, S> {
     }
 }
 
+/// The session routes of a service that could not load its CSRF key (#447, ADR 0009 section 3.2):
+/// every method on the session and preferences paths answers `503` with the fixed `unavailable`
+/// code, whatever the request carries, so no credential is read, compared or stored. The routes
+/// are public like the real ones (they authenticate themselves), so the answer needs no token
+/// and says nothing about users.
+pub(crate) fn unavailable_routes() -> OpenApiRouter {
+    use axum::routing::any;
+    OpenApiRouter::new()
+        .route("/api/v1/session", any(refuse_unavailable))
+        .route("/api/v1/me/preferences", any(refuse_unavailable))
+}
+
+/// `503` without `Retry-After` (a damaged key stays damaged until an operator acts and the
+/// service restarts, so a client must not poll) and marked [`ExpectedFailure`]: the one `error`
+/// line was logged at start-up, so a request does not log another.
+async fn refuse_unavailable() -> Response {
+    let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE);
+    resp.extensions_mut().insert(crate::trace::ExpectedFailure);
+    resp
+}
+
 /// Builds the documented route fragment for the session routes.
 pub(crate) fn routes<U, S>(service: SessionService<U, S>) -> OpenApiRouter
 where

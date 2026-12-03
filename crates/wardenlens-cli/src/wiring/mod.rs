@@ -38,6 +38,7 @@ mod index;
 mod limits;
 mod live;
 mod lock;
+mod sessions;
 mod status;
 mod storage_task;
 mod ui;
@@ -356,10 +357,9 @@ where
             stop.cancel();
         }
     }));
-    let (index, background) = index::handles(index);
-    let segment = SegmentConfig::new(config.segment_target_secs(), MAX_SEGMENT_BYTES)
-        .map_err(ServeError::Segment)?;
-    let recorder_config = tuning.recorder.with_segment(segment);
+    let (index, background, session_settings) =
+        session_settings(config, index, listener.local_addr(), L::TLS).await?;
+    let recorder_config = recorder_config(config, &tuning)?;
 
     let prepared = tokio::select! {
         biased;
@@ -403,16 +403,9 @@ where
     .await;
     tracing::info!(cameras = %running.len(), "recording started");
 
-    // After the recorders started: a slow or broken bundle never delays or stops recording.
-    let ui = ui::load_unless_stopped(&stop, ui_bundle(config.assets_dir(), &tuning)).await;
-    let router = build_router(
-        ui,
-        &index,
-        Directory::new(directory),
-        links,
-        Snapshots::new(snapshots_rx),
-        files,
-    );
+    let parts = (session_settings, directory, snapshots_rx);
+    let ui = (config.assets_dir(), &tuning);
+    let router = router_off_runtime(ui, parts, (&index, &links, &files), &stop).await;
     let stop_http = CancelToken::new();
     let http = tokio::spawn(http::serve(
         listener,
@@ -434,6 +427,75 @@ where
     shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
 }
 
+/// [`build_router`] on the blocking pool: its session part hashes a start-up dummy password
+/// (Argon2id, 64 MiB), which must not run on a runtime worker (PERF-3). The router task cannot
+/// fail unless it panicked; the recorders already run, so this does not return an error: it
+/// stops the service and the one shutdown path ends them (the router is then an empty one).
+async fn router_off_runtime(
+    ui: (Option<&std::path::Path>, &Tuning),
+    (session_settings, cameras, snapshots): (
+        sessions::Sessions,
+        Vec<Camera>,
+        watch::Receiver<wardenlens_core::storage::StorageSnapshot>,
+    ),
+    (index, links, files): (&SharedIndex, &Links, &RequestFiles),
+    stop: &CancelToken,
+) -> axum::Router {
+    // After the recorders started: a slow or broken bundle never delays or stops recording.
+    let ui = ui::load_unless_stopped(stop, ui_bundle(ui.0, ui.1)).await;
+    let snapshots = Snapshots::new(snapshots);
+    let (index, links, files) = (index.clone(), links.clone(), files.clone());
+    let built = tokio::task::spawn_blocking(move || {
+        build_router(
+            ui,
+            session_settings,
+            &index,
+            &Directory::new(cameras),
+            &links,
+            &snapshots,
+            &files,
+        )
+    })
+    .await;
+    built.unwrap_or_else(|_| {
+        tracing::error!("the router could not be built; stopping");
+        stop.cancel();
+        axum::Router::new()
+    })
+}
+
+/// The recorders' configuration: `tuning`'s with the configured segment size.
+fn recorder_config(config: &Config, tuning: &Tuning) -> Result<RecorderConfig, ServeError> {
+    let segment = SegmentConfig::new(config.segment_target_secs(), MAX_SEGMENT_BYTES)
+        .map_err(ServeError::Segment)?;
+    Ok(tuning.recorder.with_segment(segment))
+}
+
+/// The settings of the session routes. The CSRF key is created on the first start and read on
+/// every start (blocking, so on the blocking pool); a failure is logged once by
+/// `sessions::prepare` and never stops the service.
+async fn session_settings(
+    config: &Config,
+    mut index: Index,
+    bound: Option<std::net::SocketAddr>,
+    tls: bool,
+) -> Result<(SharedIndex, BackgroundIndex, sessions::Sessions), ServeError> {
+    let (index, key) = tokio::task::spawn_blocking(move || {
+        let key = sessions::load_csrf_key(&mut index);
+        (index, key)
+    })
+    .await
+    .map_err(|_| ServeError::Startup)?;
+    let listen = bound.unwrap_or_else(|| config.listen());
+    sessions::warn_if_tls_unserved(config, tls);
+    let (shared, background) = index::handles(index);
+    Ok((
+        shared,
+        background,
+        sessions::prepare(config, listen, tls, key),
+    ))
+}
+
 /// The bundle load, or a load that never finishes when the test hook says so.
 async fn ui_bundle(
     dir: Option<&std::path::Path>,
@@ -447,22 +509,54 @@ async fn ui_bundle(
     ui::load_for_serve(dir).await
 }
 
-/// The API router, with the UI when a bundle was loaded.
+/// The API router: the token API, the session routes (or their `503` stand-ins when the key could
+/// not be loaded) and the UI when a bundle was loaded, in the one router whose outermost layer is
+/// the security-header layer of #288.
 fn build_router(
     ui: Option<wardenlens_api::UiAssets>,
+    session_settings: sessions::Sessions,
     index: &SharedIndex,
-    directory: Directory,
-    links: Links,
-    snapshots: Snapshots,
-    files: RequestFiles,
+    directory: &Directory,
+    links: &Links,
+    snapshots: &Snapshots,
+    files: &RequestFiles,
 ) -> axum::Router {
     let (store, recordings) = (Arc::new(index.clone()), index.clone());
-    match ui {
-        Some(ui) => wardenlens_api::router_with_ui(
-            store, directory, links, snapshots, recordings, files, ui,
-        ),
-        None => wardenlens_api::router(store, directory, links, snapshots, recordings, files),
-    }
+    let unavailable = |ui| {
+        wardenlens_api::router_with_sessions_unavailable(
+            Arc::clone(&store),
+            directory.clone(),
+            links.clone(),
+            snapshots.clone(),
+            recordings.clone(),
+            files.clone(),
+            ui,
+        )
+    };
+    let sessions::Sessions::Ready(settings) = session_settings else {
+        return unavailable(ui);
+    };
+    let bundle = ui.as_ref().map(|u| u.bundle_id().to_owned());
+    let ports = wardenlens_api::SessionPorts {
+        users: index.clone(),
+        sessions: index.clone(),
+        config: settings.into_config(bundle),
+        clock: Arc::new(SystemClock),
+        ui: ui.clone(),
+    };
+    wardenlens_api::router_with_sessions(
+        Arc::clone(&store),
+        directory.clone(),
+        links.clone(),
+        snapshots.clone(),
+        recordings.clone(),
+        files.clone(),
+        ports,
+    )
+    .unwrap_or_else(|e| {
+        sessions::log_disabled(sessions::KeyError::from(e));
+        unavailable(ui)
+    })
 }
 
 /// The running parts that [`shut_down`] stops.

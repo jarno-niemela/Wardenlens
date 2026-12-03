@@ -171,6 +171,17 @@ impl Index {
         read_key(&self.conn)
     }
 
+    /// Test support (feature `test-support`): replaces the CSRF key row with one of 31 bytes,
+    /// which the `CHECK` would refuse, so a service test can start over a corrupt `auth_keys`
+    /// row. Never part of a production build.
+    ///
+    /// # Errors
+    /// [`IndexError::Sqlite`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plant_malformed_csrf_key(&mut self) -> Result<(), IndexError> {
+        open::plant_malformed_csrf_key(&self.conn)
+    }
+
     /// Tests only: the raw connection of the main handle, to build a hostile fixture.
     #[cfg(test)]
     pub(crate) fn raw_for_test(&self) -> &Db {

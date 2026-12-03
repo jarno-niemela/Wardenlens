@@ -185,6 +185,8 @@ pub struct UiAssets {
     index: Asset,
     /// Every entry except the index, by manifest name.
     hashed: HashMap<String, Asset>,
+    /// The bundle id of ADR 0010 section 9 (16 lowercase hex digits).
+    bundle_id: String,
 }
 
 impl UiAssets {
@@ -198,6 +200,7 @@ impl UiAssets {
     /// [`UiAssetsError`] names the first problem found.
     pub fn new(manifest: &[u8], files: Vec<UiFile>) -> Result<Self, UiAssetsError> {
         let manifest = validate(manifest)?;
+        let bundle_id = bundle_id(&manifest.files);
         let mut supplied: HashMap<String, UiFile> = HashMap::new();
         for file in files {
             let name = file.name.clone();
@@ -224,7 +227,11 @@ impl UiAssets {
             return Err(UiAssetsError::UnlistedFile { name: shown(&name) });
         }
         let index = index.ok_or(UiAssetsError::BadIndex)?;
-        Ok(Self { index, hashed })
+        Ok(Self {
+            index,
+            hashed,
+            bundle_id,
+        })
     }
 
     /// Validates `manifest` exactly as [`UiAssets::new`] does, without any file, and lists what
@@ -246,6 +253,14 @@ impl UiAssets {
             .collect())
     }
 
+    /// The bundle id (ADR 0010 section 9): the first 16 hex digits of the SHA-256 of the lines
+    /// `<name> <sha256>\n` of every manifest entry except `index.html`, in manifest order. The
+    /// session bootstrap carries it as `ui_bundle`.
+    #[must_use]
+    pub fn bundle_id(&self) -> &str {
+        &self.bundle_id
+    }
+
     /// The entry served for `/` and every client route.
     pub(crate) fn index(&self) -> &Asset {
         &self.index
@@ -255,6 +270,18 @@ impl UiAssets {
     pub(crate) fn hashed(&self, name: &str) -> Option<&Asset> {
         self.hashed.get(name)
     }
+}
+
+/// The bundle id of a validated manifest (ADR 0010 section 9).
+fn bundle_id(files: &[Entry]) -> String {
+    let mut hasher = Sha256::new();
+    for entry in files.iter().filter(|e| e.name != INDEX_NAME) {
+        hasher.update(entry.name.as_bytes());
+        hasher.update(b" ");
+        hasher.update(entry.sha256.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex(&hasher.finalize()).chars().take(16).collect()
 }
 
 /// Everything about a manifest that needs no file: size, schema, caps, names, digests.

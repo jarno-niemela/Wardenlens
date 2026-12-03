@@ -455,5 +455,36 @@ where
     ))
 }
 
+/// [`router`] (and the UI when `ui` is set) with the session and preferences paths answering `503`
+/// to every request: for a service that could not load or create its CSRF key (ADR 0009 section
+/// 3.2). The bearer-token API, the health route, the headers and the UI are exactly as in
+/// [`router_with_sessions`]; only the cookie routes are refused, so recording and the token API
+/// are not affected by a damaged `auth_keys` row.
+pub fn router_with_sessions_unavailable<S, D, C, T, R, F>(
+    store: Arc<S>,
+    directory: D,
+    status: C,
+    storage: T,
+    recordings: R,
+    files: F,
+    ui: Option<UiAssets>,
+) -> Router
+where
+    S: TokenStore + Send + Sync + 'static,
+    D: CameraDirectory + Send + Sync + 'static,
+    C: CameraStatus + Send + Sync + 'static,
+    T: StorageStatus + Send + Sync + 'static,
+    R: SegmentLister + Send + Sync + 'static,
+    F: SegmentFiles + Send + Sync + 'static,
+    F::Handle: 'static,
+{
+    let extra = Extra {
+        limits: LIMITS,
+        ui: ui.map(Arc::new),
+        sessions: Some(sessions::unavailable_routes()),
+    };
+    build_with(store, directory, status, storage, recordings, files, extra)
+}
+
 #[cfg(test)]
 mod tests;
