@@ -4,7 +4,7 @@
 //! layer failed.
 
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,13 +19,27 @@ fn bind_error(what: &'static str) -> impl FnOnce(std::io::Error) -> Error {
     move |source| Error::Server { what, source }
 }
 
-/// A TCP listener that counts the connections it is offered. Nothing is read or written: a connection is
-/// counted and closed. The count is taken by draining the listener's backlog on the calling thread, so it
-/// is exact and needs no task and no sleeping.
+/// A TCP listener that counts the connections it is offered and the requests that arrive on them. A
+/// connection is accepted and kept (never answered); the count is taken by draining the listener's backlog
+/// and reading what each connection has sent, on the calling thread, so it is exact and needs no task and no
+/// sleeping.
+///
+/// **A connection is not a request.** Measured (#470): Chrome opens a bare TCP connection to the target of a
+/// navigation it started (a click on a link, a `window.open`) before anything intercepts the request, and
+/// sends no byte on it when the request is then failed; an interception layer cannot see it. So the planted
+/// tests assert on [`TcpRecorder::requests`] (bytes received), after the browser is gone so that nothing is
+/// still in flight, and report [`TcpRecorder::connections`] without asserting on it.
 #[derive(Debug)]
 pub struct TcpRecorder {
     listener: TcpListener,
-    seen: AtomicUsize,
+    state: std::sync::Mutex<RecorderState>,
+}
+
+#[derive(Debug, Default)]
+struct RecorderState {
+    accepted: Vec<TcpStream>,
+    total: usize,
+    with_data: usize,
 }
 
 impl TcpRecorder {
@@ -42,7 +56,7 @@ impl TcpRecorder {
             .map_err(bind_error("making the recording listener non-blocking"))?;
         Ok(Self {
             listener,
-            seen: AtomicUsize::new(0),
+            state: std::sync::Mutex::new(RecorderState::default()),
         })
     }
 
@@ -58,19 +72,54 @@ impl TcpRecorder {
             .map_err(bind_error("reading the recording listener's address"))
     }
 
+    /// Accepts what is waiting and reads what every kept connection has sent so far.
+    fn drain(&self) -> (usize, usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    // A connection that cannot be made non-blocking is still counted as a connection.
+                    let _nonblocking = stream.set_nonblocking(true);
+                    state.total = state.total.saturating_add(1);
+                    state.accepted.push(stream);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                // `WouldBlock`: the backlog is empty. Any other error ends the drain too.
+                Err(_) => break,
+            }
+        }
+        let mut gained = 0_usize;
+        state.accepted.retain_mut(|stream| {
+            let mut buf = [0_u8; 1];
+            match stream.peek(&mut buf) {
+                // Bytes are waiting: this connection carried a request. It is dropped from the watch
+                // list (counted once).
+                Ok(n) if n > 0 => {
+                    gained = gained.saturating_add(1);
+                    false
+                }
+                // Closed without a byte, or an error: nothing more will come.
+                Ok(_) => false,
+                Err(e) => e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted,
+            }
+        });
+        state.with_data = state.with_data.saturating_add(gained);
+        (state.total, state.with_data)
+    }
+
     /// How many connections have been made to it so far (every one is counted once).
     #[must_use]
     pub fn connections(&self) -> usize {
-        loop {
-            match self.listener.accept() {
-                Ok((_stream, _peer)) => {
-                    self.seen.fetch_add(1, Ordering::SeqCst);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                // `WouldBlock`: the backlog is empty. Any other error ends the count too.
-                Err(_) => return self.seen.load(Ordering::SeqCst),
-            }
-        }
+        self.drain().0
+    }
+
+    /// How many connections have sent at least one byte: requests (or a proxy `CONNECT`, a handshake).
+    #[must_use]
+    pub fn requests(&self) -> usize {
+        self.drain().1
     }
 }
 

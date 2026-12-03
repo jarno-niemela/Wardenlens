@@ -28,6 +28,8 @@ struct Monitor {
     adopted: String,
     /// Targets that already have a session: exactly one per target.
     attached: Mutex<HashSet<String>>,
+    /// The sessions of refused targets: every request they make is failed, whatever its URL.
+    refused: Mutex<HashSet<String>>,
     ready: Mutex<Option<oneshot::Sender<Result<Session, Error>>>>,
 }
 
@@ -40,6 +42,7 @@ pub(crate) fn install(cdp: &Cdp, layers: &Layers, adopted: &str) -> Ready {
         layers: layers.clone(),
         adopted: adopted.to_owned(),
         attached: Mutex::new(HashSet::new()),
+        refused: Mutex::new(HashSet::new()),
         ready: Mutex::new(Some(tx)),
     });
     let m = monitor.clone();
@@ -87,12 +90,12 @@ impl Monitor {
             });
         }
         if !target_allowed(&kind, &target_id, &self.adopted) {
-            // Closed, never resumed. The entry is made here, before anything is sent.
+            // The entry is made here, before anything is sent.
             self.layers.report().add(Violation::UnexpectedTarget {
                 kind: peer_text(&kind),
                 url: peer_text(url),
             });
-            self.close_target(target_id);
+            self.refuse(target_id, session.map(str::to_owned), waiting);
             return;
         }
         let Some(session) = session.map(str::to_owned) else {
@@ -186,6 +189,69 @@ impl Monitor {
         }
     }
 
+    /// A refused target is **failed closed, then resumed, then closed** (#469 asked for a close instead of
+    /// a resume; measured, that is not enough on its own, see below):
+    ///
+    /// - Every request of its session is failed (`Fetch.enable`, and the session is in `refused`), so the
+    ///   navigation of a popup to another loopback port reaches nobody. Closing it without `Fetch`
+    ///   measured one connection to the other listener: the navigation that Chrome holds while the target
+    ///   waits for the debugger is released by the close.
+    /// - It is resumed, because a `window.open` inside a click handler is synchronous in the opener and
+    ///   waits for the popup: a paused popup holds the opener's `Input.dispatchMouseEvent` open for as long
+    ///   as it stays paused, even after `Target.closeTarget` answered `success`.
+    /// - Then it is closed.
+    ///
+    /// All of it runs in a task, so the dispatcher is free to handle the events that this very sequence
+    /// causes.
+    fn refuse(self: &Arc<Self>, target_id: String, session: Option<String>, waiting: bool) {
+        let Some(session) = session else {
+            self.close_target(target_id);
+            return;
+        };
+        self.refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session.clone());
+        let me = self.clone();
+        tokio::spawn(async move {
+            let ports = me.layers.ice_ports().snapshot();
+            // Each step is best effort: the target may be gone already, and the violation is recorded.
+            // The first document of the popup is reachable from its opener (`w.RTCPeerConnection`), and
+            // the opener's script runs as soon as the popup is resumed: the wrapper and the reporter are
+            // run in that document **now**, before the resume, or a connection built through it would
+            // be an unwrapped one (measured: one datagram to the foreign stand-in).
+            let steps: [(&str, Value); 5] = [
+                (
+                    "Fetch.enable",
+                    json!({ "patterns": [{ "urlPattern": "*" }] }),
+                ),
+                ("Runtime.enable", json!({})),
+                ("Runtime.addBinding", json!({ "name": BINDING })),
+                (
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": reporter_source(), "runImmediately": true }),
+                ),
+                (
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": rtc_wrapper_source(&ports), "runImmediately": true }),
+                ),
+            ];
+            for (method, params) in steps {
+                let _answer = me.cdp.send(Some(&session), method, params).await;
+            }
+            if waiting {
+                let _resumed = me
+                    .cdp
+                    .send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))
+                    .await;
+            }
+            let _closed = me
+                .cdp
+                .send(None, "Target.closeTarget", json!({ "targetId": target_id }))
+                .await;
+        });
+    }
+
     /// `Target.closeTarget` instead of a resume. A refusal (a worker cannot be closed) leaves the target
     /// paused at start, which is inert; the violation is already recorded.
     fn close_target(&self, target_id: String) {
@@ -205,7 +271,17 @@ impl Monitor {
         let Some(session) = ev.session_id.clone() else {
             return;
         };
-        let (method, params) = match judge_request(url, self.layers.origin_port()) {
+        let refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&session);
+        let verdict = if refused {
+            Verdict::Refuse("a request of a refused target".to_owned())
+        } else {
+            judge_request(url, self.layers.origin_port())
+        };
+        let (method, params) = match verdict {
             Verdict::Allow => ("Fetch.continueRequest", json!({ "requestId": request_id })),
             Verdict::Refuse(reason) => {
                 self.layers.report().add(Violation::BlockedRequest {

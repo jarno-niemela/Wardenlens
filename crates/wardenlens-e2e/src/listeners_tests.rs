@@ -20,6 +20,34 @@ fn a_tcp_recorder_counts_each_connection_once_and_exactly() {
     assert_eq!(r.connections(), 3);
 }
 
+/// A connection is not a request: a bare connect (what Chrome's navigation preconnect makes) is counted as
+/// a connection and not as a request, until a byte arrives on it.
+#[test]
+fn a_connection_without_bytes_is_not_a_request_and_one_with_bytes_is_counted_once() {
+    use std::io::Write as _;
+    let r = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let port = r.port().unwrap();
+    let mut idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    assert_eq!((r.connections(), r.requests()), (1, 0));
+    idle.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    assert_eq!(
+        r.requests(),
+        1,
+        "the bytes of a connection already accepted"
+    );
+    assert_eq!(r.requests(), 1, "counted once");
+    // A second connection that sends at once, never read before: found in the backlog and read.
+    let mut quick = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    quick.write_all(b"x").unwrap();
+    drop(quick);
+    assert_eq!(r.requests(), 2, "bytes then close are still a request");
+    assert_eq!(r.connections(), 2);
+    // A connection that closes without a byte is a connection and never a request.
+    drop(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap());
+    assert_eq!((r.connections(), r.requests()), (3, 2));
+    drop(idle);
+}
+
 #[test]
 fn the_foreign_stand_in_is_a_loopback_address_that_is_not_the_origin() {
     assert!(FOREIGN.is_loopback());
@@ -142,5 +170,27 @@ async fn a_request_head_that_never_ends_is_dropped_at_the_cap() {
     assert!(
         !String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"),
         "an unterminated head was answered as a request"
+    );
+}
+
+/// `Error::Server` names what was being done and carries the OS error (ERR-6): an address that is not on
+/// this host cannot be bound.
+#[test]
+fn a_listener_that_cannot_be_bound_is_a_server_error_naming_the_step_and_the_cause() {
+    let not_ours = Ipv4Addr::new(192, 0, 2, 1);
+    let err = TcpRecorder::bind(not_ours).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(&err, Error::Server { what, .. } if what.contains("recording TCP listener")),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("the test server") && msg.contains("binding"),
+        "{msg}"
+    );
+    let err = UdpRecorder::bind(not_ours).unwrap_err();
+    assert!(
+        matches!(&err, Error::Server { what, .. } if what.contains("recording UDP socket")),
+        "{err}"
     );
 }

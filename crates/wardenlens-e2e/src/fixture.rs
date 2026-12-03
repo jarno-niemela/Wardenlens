@@ -7,6 +7,7 @@ use wardenlens_api::UiAssets;
 
 use crate::browser::Browser;
 use crate::error::Error;
+use crate::layers::Layers;
 use crate::server::{Server, browser_permits};
 use crate::session::Session;
 use crate::world::World;
@@ -51,9 +52,33 @@ impl Fixture {
     /// Every launch failure of [`Browser::launch`]; [`Error::Server`] or [`Error::Router`] from the
     /// server (Chrome is torn down then).
     pub async fn start(world: World, ui: UiAssets) -> Result<Self, Error> {
+        Self::start_with_env(crate::browser::env_from_os(std::env::vars_os())?, world, ui).await
+    }
+
+    /// [`Fixture::start`] with an explicit parent environment (`WARDENLENS_CHROME`, `PATH` and `TMPDIR`
+    /// are read from it, and `PATH` is the only one passed on to Chrome), for the planted tests (c) and
+    /// (d): a proxy variable or `TZ`/`LANG` in the map must change nothing in the browser.
+    ///
+    /// # Errors
+    ///
+    /// See [`Fixture::start`].
+    pub async fn start_with_env(
+        parent_env: std::collections::BTreeMap<String, String>,
+        world: World,
+        ui: UiAssets,
+    ) -> Result<Self, Error> {
         let permit = BrowserPermit::acquire().await?;
-        let browser = Browser::launch().await?;
-        let world = world.with_ice_ports(browser.layers().ice_ports().clone());
+        let layers = Layers::with_ice_ports(world.ice_ports());
+        let browser = Browser::launch_with_layers_and_env(parent_env, layers).await?;
+        Self::with_browser(permit, browser, world, ui).await
+    }
+
+    async fn with_browser(
+        permit: BrowserPermit,
+        browser: Browser,
+        world: World,
+        ui: UiAssets,
+    ) -> Result<Self, Error> {
         let server = match Server::start(&world, ui).await {
             Ok(s) => s,
             Err(e) => {

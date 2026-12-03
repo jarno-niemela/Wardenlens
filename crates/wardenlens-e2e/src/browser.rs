@@ -173,6 +173,19 @@ impl Browser {
         Self::launch_inner(parent_env, Guards::default()).await
     }
 
+    /// [`Browser::launch_with_env`] with the state of the layers the caller made: the ICE ports of the
+    /// test's [`World`](crate::World) are in it, so the wrapper of the adopted page allows them.
+    ///
+    /// # Errors
+    ///
+    /// See [`Browser::launch`].
+    pub async fn launch_with_layers_and_env(
+        parent_env: BTreeMap<String, String>,
+        layers: Layers,
+    ) -> Result<Self, Error> {
+        Self::launch_with_layers(parent_env, Guards::default(), layers).await
+    }
+
     /// [`Browser::launch_with_env`] for a **test of a failure message**: the waits that let the message
     /// name the child's exit status and hold its stderr tail are generous (30 s) instead of the
     /// production 1 s and 2 s (TEST-5: an assertion on that text must not depend on the load of the
@@ -194,11 +207,22 @@ impl Browser {
         parent_env: BTreeMap<String, String>,
         guards: Guards,
     ) -> Result<Self, Error> {
+        Self::launch_with_layers(parent_env, guards, Layers::new()).await
+    }
+
+    /// [`Browser::launch_inner`] with the state of the layers the caller made (the ICE ports of a
+    /// [`World`](crate::World) are in it).
+    pub(crate) async fn launch_with_layers(
+        parent_env: BTreeMap<String, String>,
+        guards: Guards,
+        layers: Layers,
+    ) -> Result<Self, Error> {
         let env = parent_env.clone();
         let (install, dir) = tokio::task::spawn_blocking(move || prepare(&env, guards))
             .await
             .map_err(|e| Error::PrepareTask(e.to_string()))??;
         let mut browser = Self::start(install, dir, &parent_env, guards)?;
+        browser.layers = layers;
         match browser.bring_up().await {
             Ok(()) => Ok(browser),
             Err(e) => {
@@ -398,9 +422,7 @@ impl Browser {
         // arrives after the events of a target has them all recorded. One round trip on the browser
         // connection, one on the page (an event of the page's renderer reaches us before the answer of
         // a command that travelled the same channel after it).
-        self.cdp.send(None, "Browser.getVersion", json!({})).await?;
-        self.page.evaluate("0").await?;
-        self.layers.report().check()
+        fence_and_check(&self.cdp, &self.page, self.layers.report()).await
     }
 
     /// The Chrome that was validated and launched.
@@ -529,6 +551,18 @@ impl Drop for Browser {
             self.dir.dir.display()
         ));
     }
+}
+
+/// The body of [`Browser::check_layers`]: one round trip on the browser connection and one on the page, so
+/// that every event Chrome sent before them has been handled, **then** the check of the log.
+async fn fence_and_check(
+    cdp: &Cdp,
+    page: &Session,
+    report: &crate::report::Report,
+) -> Result<(), Error> {
+    cdp.send(None, "Browser.getVersion", json!({})).await?;
+    page.evaluate("0").await?;
+    report.check()
 }
 
 /// Asks Chrome to close, waiting at most `grace` for the answer. The answer does not matter: Chrome may

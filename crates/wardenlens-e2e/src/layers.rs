@@ -61,6 +61,19 @@ impl Layers {
         Self::default()
     }
 
+    /// A new state whose ICE allow-list is `ports` (the list of a [`World`](crate::World)): the wrapper of
+    /// every target attached afterwards, **the adopted page included**, is built from it, so ports must be
+    /// registered before the browser is launched.
+    #[must_use]
+    pub fn with_ice_ports(ports: IcePorts) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                ice: ports,
+                ..Inner::default()
+            }),
+        }
+    }
+
     /// Names the port of the origin the test's pages are served from; `http://127.0.0.1:<port>` and
     /// `ws://127.0.0.1:<port>` are then the only network the page may use. Call before navigating.
     pub fn allow_origin_port(&self, port: u16) {
@@ -114,6 +127,21 @@ mod tests {
         b.report()
             .add(crate::Violation::WindowOpen { url: "u".into() });
         assert_eq!(a.report().entries().len(), 1);
+    }
+
+    #[test]
+    fn a_state_made_with_an_ice_list_shares_that_list_and_nothing_else() {
+        let list = IcePorts::new();
+        list.allow(7);
+        let l = Layers::with_ice_ports(list.clone());
+        assert_eq!(
+            l.ice_ports().snapshot().into_iter().collect::<Vec<_>>(),
+            [7]
+        );
+        assert_eq!(l.origin_port(), 0);
+        assert!(l.report().entries().is_empty());
+        list.allow(8);
+        assert_eq!(l.ice_ports().snapshot().len(), 2, "one list, not a copy");
     }
 
     #[test]

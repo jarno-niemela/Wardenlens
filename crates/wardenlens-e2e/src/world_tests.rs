@@ -351,14 +351,29 @@ async fn the_other_ports_answer_with_nothing_and_no_token_exists() {
 // ---- ICE ports ----
 
 #[test]
-fn ice_ports_are_empty_by_default_and_a_browsers_list_receives_the_worlds_registrations() {
+fn ice_ports_are_empty_by_default_and_the_worlds_registrations_are_the_browsers_list() {
     let w = World::new();
     assert!(w.ice.snapshot().is_empty());
-    let browser_list = IcePorts::new();
-    let w = w.with_ice_ports(browser_list.clone());
+    assert!(w.ice_ports().snapshot().is_empty());
     w.allow_ice_port(3478);
+    // The list handed to a browser's layers is the world's own: registrations made before launch count.
+    let layers = crate::Layers::with_ice_ports(w.ice_ports());
     assert_eq!(
-        browser_list.snapshot().into_iter().collect::<Vec<_>>(),
+        layers
+            .ice_ports()
+            .snapshot()
+            .into_iter()
+            .collect::<Vec<_>>(),
         [3478]
+    );
+    w.allow_ice_port(40000);
+    assert_eq!(
+        layers
+            .ice_ports()
+            .snapshot()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [3478, 40000],
+        "one list, not a copy"
     );
 }

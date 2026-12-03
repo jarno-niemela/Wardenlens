@@ -25,7 +25,7 @@ async fn start(world: &World) -> (Server, String) {
                 paths[0]
             )
         },
-        &[("planted", SCRIPT)],
+        &[("planted", "js", SCRIPT.as_bytes())],
     )
     .unwrap();
     (Server::start(world, ui).await.unwrap(), script_path)
@@ -276,4 +276,16 @@ async fn the_process_wide_permits_belong_to_no_runtime() {
     let before = browser_permits().available();
     drop(permit);
     assert_eq!(browser_permits().available(), before + 1);
+}
+
+/// `Error::Router` names the cause (ERR-6): a closed semaphore says so.
+#[tokio::test]
+async fn a_closed_semaphore_is_a_router_error_naming_it() {
+    let p = Permits::new(1);
+    p.0.close();
+    let err = p.acquire().await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Router(m) if m.contains("semaphore was closed")),
+        "{err}"
+    );
 }

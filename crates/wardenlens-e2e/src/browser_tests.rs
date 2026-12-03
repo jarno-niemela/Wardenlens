@@ -1113,3 +1113,88 @@ fn an_exe_that_cannot_be_read_is_escaped_in_the_mismatch_too() {
     );
     assert!(msg.contains("unreadable"), "{msg}");
 }
+
+// ---- the end-of-test check ----
+
+mod check_layers {
+    use super::*;
+    use crate::report::{Report, Violation};
+    use crate::session::Session;
+
+    /// The answer to the browser round trip arrives with a violation event in front of it: the check
+    /// must read the log after the round trip, so it sees the entry.
+    #[tokio::test]
+    async fn the_log_is_read_after_the_round_trips_not_before() {
+        let report = Report::new();
+        let handler_report = report.clone();
+        let (cdp, peer) = fake_peer(|cmd| match cmd["method"].as_str() {
+            Some("Browser.getVersion") => vec![
+                json!({"method": "Test.violation", "params": {}}),
+                ok(cmd, &json!({})),
+            ],
+            _ => vec![ok(cmd, &json!({"result": {"value": 0}}))],
+        });
+        cdp.on_event("Test.violation", move |_| {
+            handler_report.add(Violation::WindowOpen {
+                url: "u".to_owned(),
+            });
+        });
+        let page = Session::new(cdp.clone(), "S".to_owned());
+        let err = fence_and_check(&cdp, &page, &report).await.unwrap_err();
+        assert!(matches!(err, Error::Violations { .. }), "{err}");
+        done(&cdp, peer);
+    }
+
+    /// The round trips come first, in this order, on the browser connection and then on the page.
+    #[tokio::test]
+    async fn the_round_trips_are_one_on_the_browser_and_one_on_the_page() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let s = seen.clone();
+        let (cdp, peer) = fake_peer(move |cmd| {
+            s.lock().unwrap().push((
+                cmd["method"].as_str().unwrap().to_owned(),
+                cmd["sessionId"].as_str().map(str::to_owned),
+            ));
+            vec![ok(cmd, &json!({"result": {"value": 0}}))]
+        });
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        fence_and_check(&cdp, &page, &Report::new()).await.unwrap();
+        done(&cdp, peer);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("Browser.getVersion".to_owned(), None),
+                ("Runtime.evaluate".to_owned(), Some("S1".to_owned()))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_gone_is_an_error_not_a_pass() {
+        let (cdp, peer) = fake_peer(|cmd| vec![ok(cmd, &json!({"result": {"value": 0}}))]);
+        cdp.shutdown();
+        let page = Session::new(cdp.clone(), "S".to_owned());
+        let err = fence_and_check(&cdp, &page, &Report::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Closed(_)), "{err}");
+        done(&cdp, peer);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_cannot_answer_is_an_error_not_a_pass() {
+        let (cdp, peer) = fake_peer(|cmd| {
+            if cmd["method"] == "Runtime.evaluate" {
+                vec![ok(cmd, &json!({"exceptionDetails": {"text": "gone"}}))]
+            } else {
+                vec![ok(cmd, &json!({}))]
+            }
+        });
+        let page = Session::new(cdp.clone(), "S".to_owned());
+        let err = fence_and_check(&cdp, &page, &Report::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err}");
+        done(&cdp, peer);
+    }
+}

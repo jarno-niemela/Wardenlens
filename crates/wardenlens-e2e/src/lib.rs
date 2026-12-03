@@ -37,7 +37,7 @@ mod testkit;
 mod world;
 
 pub use browser::Browser;
-pub use bundle::synthetic_bundle;
+pub use bundle::{BundleFile, synthetic_bundle};
 pub use fixture::{BrowserPermit, Fixture};
 pub use layers::{IcePorts, Layers};
 pub use report::{Report, Violation};

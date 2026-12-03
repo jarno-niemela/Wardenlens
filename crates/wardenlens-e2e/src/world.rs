@@ -207,16 +207,17 @@ impl World {
 
     /// Registers the port of a listener the harness owns as an ICE (STUN or TURN) port the WebRTC wrapper
     /// allows. **Empty by default**: the NVR's own port, or any other local service's, is refused.
+    /// Register before the browser is launched (`Fixture::start` takes the list from the world): the
+    /// wrapper of a target is built when the target is attached.
     pub fn allow_ice_port(&self, port: u16) {
         self.ice.allow(port);
     }
 
-    /// Makes this world register ICE ports in `ports` (the browser's own list), so that
-    /// [`World::allow_ice_port`] reaches the wrapper that browser's targets get.
+    /// The registered ICE ports, for the [`Layers`](crate::Layers) of the browser that is launched for this
+    /// world: the wrapper of its adopted page is built from them at launch.
     #[must_use]
-    pub fn with_ice_ports(mut self, ports: IcePorts) -> Self {
-        self.ice = ports;
-        self
+    pub fn ice_ports(&self) -> IcePorts {
+        self.ice.clone()
     }
 
     /// The number of sessions in the fake session store.

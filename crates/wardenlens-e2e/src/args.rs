@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use crate::error::Error;
+use crate::error::{Error, escape_controls};
 use crate::procfs::split_cmdline;
 
 /// Stands for the per-browser profile directory in [`CHROME_ARGS`].
@@ -112,8 +112,9 @@ pub(crate) fn compare_cmdline(raw: &[u8], expected: &[String]) -> Result<(), Err
         if found.get(index) != expected.get(index) {
             return Err(Error::CommandLineMismatch {
                 index,
-                expected: expected.get(index).cloned(),
-                found: found.get(index).cloned(),
+                // The running command line is not ours to print raw (a terminal escape in an argument).
+                expected: expected.get(index).map(|a| escape_controls(a)),
+                found: found.get(index).map(|a| escape_controls(a)),
             });
         }
     }

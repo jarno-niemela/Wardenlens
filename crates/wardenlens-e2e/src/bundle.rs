@@ -28,16 +28,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// The asset name of a script: `<stem>-<first 16 hex digits of its sha256>.js` (the pattern of ADR 0010
+/// The asset name of a file: `<stem>-<first 16 hex digits of its sha256>.<ext>` (the pattern of ADR 0010
 /// section 4; the stem is lower-case letters, digits and `_`).
-pub(crate) fn asset_name(stem: &str, source: &str) -> String {
-    let digest = sha256_hex(source.as_bytes());
+pub(crate) fn asset_name(stem: &str, ext: &str, bytes: &[u8]) -> String {
+    let digest = sha256_hex(bytes);
     let short = digest.get(..16).unwrap_or_default();
-    format!("{stem}-{short}.js")
+    format!("{stem}-{short}.{ext}")
 }
 
-/// Builds the bundle: `scripts` are `(stem, source)` pairs served as `/assets/<stem>-<hash>.js`;
-/// `index` receives their URL paths, in order, and returns the `index.html` that refers to them.
+/// One file of a synthetic bundle: `(stem, extension, bytes)`, served as `/assets/<stem>-<hash>.<ext>`.
+/// The extension must be one of the router's content-type table (`js`, `wasm`, `css`, `svg`, `png`, ...).
+pub type BundleFile<'a> = (&'a str, &'a str, &'a [u8]);
+
+/// Builds the bundle from `files`; `index` receives their URL paths, in order, and returns the
+/// `index.html` that refers to them.
 ///
 /// # Errors
 ///
@@ -45,11 +49,11 @@ pub(crate) fn asset_name(stem: &str, source: &str) -> String {
 /// match the asset-name pattern, a duplicate).
 pub fn synthetic_bundle(
     index: impl FnOnce(&[String]) -> String,
-    scripts: &[(&str, &str)],
+    files: &[BundleFile<'_>],
 ) -> Result<UiAssets, Error> {
-    let names: Vec<String> = scripts
+    let names: Vec<String> = files
         .iter()
-        .map(|(stem, source)| asset_name(stem, source))
+        .map(|(stem, ext, bytes)| asset_name(stem, ext, bytes))
         .collect();
     let paths: Vec<String> = names.iter().map(|n| format!("/assets/{n}")).collect();
     let index_html = index(&paths);
@@ -59,20 +63,20 @@ pub fn synthetic_bundle(
         "size": index_html.len(),
         "sha256": sha256_hex(index_html.as_bytes()),
     })];
-    let mut files = vec![UiFile {
+    let mut supplied = vec![UiFile {
         name: "index.html".to_owned(),
         raw: index_html.into_bytes().into(),
         gzip: None,
     }];
-    for (name, (_stem, source)) in names.iter().zip(scripts) {
+    for (name, (_stem, _ext, bytes)) in names.iter().zip(files) {
         entries.push(json!({
             "name": name,
-            "size": source.len(),
-            "sha256": sha256_hex(source.as_bytes()),
+            "size": bytes.len(),
+            "sha256": sha256_hex(bytes),
         }));
-        files.push(UiFile {
+        supplied.push(UiFile {
             name: name.clone(),
-            raw: source.as_bytes().to_vec().into(),
+            raw: bytes.to_vec().into(),
             gzip: None,
         });
     }
@@ -84,7 +88,7 @@ pub fn synthetic_bundle(
     });
     let manifest =
         serde_json::to_vec(&manifest).map_err(|e| Error::Router(format!("the manifest: {e}")))?;
-    UiAssets::new(&manifest, files)
+    UiAssets::new(&manifest, supplied)
         .map_err(|e| Error::Router(format!("the synthetic UI bundle: {e}")))
 }
 

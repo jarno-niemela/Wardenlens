@@ -218,8 +218,10 @@ async fn an_iframe_target_gets_the_same_layers_and_auto_attach_is_repeated_on_ev
 
 // ---- every other target fails closed ----
 
+/// A refused target is failed closed, resumed (a paused popup holds its opener's click open) and then
+/// closed, in that order; it gets none of the other layers and none of the ones that would let it run.
 #[tokio::test]
-async fn every_other_target_is_recorded_closed_and_never_resumed() {
+async fn every_other_target_is_recorded_failed_closed_resumed_and_then_closed() {
     for (kind, id, url) in [
         ("page", "P2", "http://127.0.0.1:9/"),
         ("page", "P3", "about:blank"),
@@ -249,19 +251,123 @@ async fn every_other_target_is_recorded_closed_and_never_resumed() {
             close[0].get("sessionId").is_none(),
             "closed from the browser connection"
         );
-        assert!(
-            r.methods_on("SX").is_empty(),
-            "{kind}: commands on the refused session"
+        // On its own session: `Fetch.enable` (everything it asks for is failed), the binding and the two
+        // scripts run in its first document at once, then the resume; no `Network.enable`, no
+        // `Page.enable`, no auto-attach: it is not a target the test uses.
+        assert_eq!(
+            r.methods_on("SX"),
+            [
+                "Fetch.enable",
+                "Runtime.enable",
+                "Runtime.addBinding",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Runtime.runIfWaitingForDebugger"
+            ],
+            "{kind}"
         );
-        assert!(
-            r.peer
-                .commands_of("Runtime.runIfWaitingForDebugger")
-                .is_empty()
+        let scripts: Vec<Value> = r
+            .peer
+            .commands_of("Page.addScriptToEvaluateOnNewDocument")
+            .into_iter()
+            .map(|c| c["params"].clone())
+            .collect();
+        assert_eq!(
+            scripts[0],
+            json!({"source": reporter_source(), "runImmediately": true})
+        );
+        assert_eq!(
+            scripts[1],
+            json!({"source": rtc_wrapper_source(&std::collections::BTreeSet::new()), "runImmediately": true})
+        );
+        // The close comes last.
+        let order: Vec<String> = r
+            .peer
+            .commands()
+            .iter()
+            .map(|c| c["method"].as_str().unwrap().to_owned())
+            .filter(|m| m != "Fence")
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "Fetch.enable",
+                "Runtime.enable",
+                "Runtime.addBinding",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Runtime.runIfWaitingForDebugger",
+                "Target.closeTarget",
+            ]
+            .map(str::to_owned),
+            "{kind}"
         );
         let msg = r.layers.report().check().unwrap_err().to_string();
         assert!(msg.contains(kind) && msg.contains(url), "{msg}");
         r.done();
     }
+}
+
+#[tokio::test]
+async fn a_refused_target_that_is_not_waiting_is_not_resumed_and_one_without_a_session_is_only_closed()
+ {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("SX"), "P2", "page", "about:blank", false));
+    r.peer.expect("Target.closeTarget", 1).await;
+    assert!(!r.methods_on("SX").is_empty());
+    assert!(
+        !r.methods_on("SX")
+            .contains(&"Runtime.runIfWaitingForDebugger".to_owned()),
+        "not waiting, nothing to resume"
+    );
+    r.peer
+        .push(&attached(None, "P3", "page", "about:blank", true));
+    r.peer.expect("Target.closeTarget", 2).await;
+    assert_eq!(
+        r.peer.commands_of("Fetch.enable").len(),
+        1,
+        "no session, nothing to enable"
+    );
+    assert_eq!(r.peer.commands_of("Runtime.addBinding").len(), 1);
+    assert!(
+        r.peer
+            .commands_of("Runtime.runIfWaitingForDebugger")
+            .is_empty()
+    );
+    assert_eq!(r.layers.report().entries().len(), 2);
+    r.done();
+}
+
+/// Everything a refused target asks for is failed, even a request to the test's own origin: the popup
+/// of a click navigates to wherever the page said, and none of it may reach anybody.
+#[tokio::test]
+async fn every_request_of_a_refused_target_is_failed_even_to_the_test_origin() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("SX"), "P2", "page", "about:blank", true));
+    r.peer.expect("Target.closeTarget", 1).await;
+    r.peer
+        .push(&paused("SX", "R1", "http://127.0.0.1:41234/assets/app.js"));
+    r.peer.push(&paused("SX", "R2", "http://127.0.0.1:9/other"));
+    // The same URL from a session that is not refused is continued.
+    r.peer
+        .push(&paused("S7", "R3", "http://127.0.0.1:41234/assets/app.js"));
+    let fails = r.peer.expect("Fetch.failRequest", 2).await;
+    assert_eq!(fails[0]["params"]["requestId"], "R1");
+    assert_eq!(fails[1]["params"]["requestId"], "R2");
+    let cont = r.peer.expect("Fetch.continueRequest", 1).await;
+    assert_eq!(cont[0]["params"]["requestId"], "R3");
+    assert_eq!(cont[0]["sessionId"], "S7");
+    let blocked = r
+        .layers
+        .report()
+        .entries()
+        .into_iter()
+        .filter(|v| matches!(v, Violation::BlockedRequest { reason, .. } if reason.contains("refused target")))
+        .count();
+    assert_eq!(blocked, 2);
+    r.done();
 }
 
 #[tokio::test]
@@ -666,6 +772,25 @@ async fn a_page_report_with_terminal_controls_is_escaped() {
     assert!(
         !msg.chars().any(char::is_control) && !msg.contains('\u{202e}'),
         "{msg:?}"
+    );
+    r.done();
+}
+
+/// The wrapper that runs in a refused target's first document is built from the registered ICE ports like
+/// every other one.
+#[tokio::test]
+async fn the_wrapper_of_a_refused_target_has_the_registered_ice_ports() {
+    let mut r = rig();
+    r.layers.ice_ports().allow(3478);
+    r.peer
+        .push(&attached(Some("SX"), "P2", "page", "about:blank", true));
+    r.peer.expect("Target.closeTarget", 1).await;
+    let scripts = r.peer.commands_of("Page.addScriptToEvaluateOnNewDocument");
+    assert!(
+        scripts[1]["params"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("var PORTS = [3478];")
     );
     r.done();
 }

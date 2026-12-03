@@ -76,12 +76,16 @@ async fn launches_chrome_navigates_to_a_loopback_page_and_reads_the_title() {
         let page = Page::start();
         assert_ne!(page.addr.port(), 8080);
         let browser = Browser::launch().await.unwrap();
+        // The page's own origin is the only network a page may use (ADR 0011 section 3).
+        browser.layers().allow_origin_port(page.addr.port());
         let session = browser.page();
         let dir = browser.dir().to_path_buf();
         let initial = session.evaluate("location.href").await.unwrap();
         assert_eq!(initial, "about:blank");
         session.navigate(&page.url()).await.unwrap();
         let title = session.evaluate("document.title").await.unwrap();
+        // Nothing but the page's own origin was used: no blocked request, no WebSocket, no violation.
+        browser.check_layers().await.unwrap();
         browser.teardown().await.unwrap();
         assert!(!dir.exists(), "teardown removed the browser directory");
         page.stop();
