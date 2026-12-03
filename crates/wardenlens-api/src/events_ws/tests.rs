@@ -36,15 +36,15 @@ use super::message::{
 };
 use super::session::{CLOSE_WAIT, SEND_TIMEOUT, Wire, run};
 use super::shutdown::{ShutdownSignal, shutdown_channel};
-use super::slots::{Principal, Refusal, Slots};
+use super::slots::{Refusal, Slots};
+use crate::auth::Principal;
 use crate::cameras::{CameraPorts, FailureKindDto};
 use crate::storage::{ArchiveStateDto, TickErrorDto, UnavailableCauseDto};
 
 // ---- messages -------------------------------------------------------------------------------
 
-fn camera_health(seq: u64, snapshot: bool, state: CameraState) -> CameraHealth {
+fn camera_health(snapshot: bool, state: CameraState) -> CameraHealth {
     CameraHealth {
-        seq,
         snapshot,
         camera: "cam-a".to_owned(),
         state,
@@ -91,36 +91,35 @@ fn every_outbound_message_has_the_documented_wire_form() {
             r#"{"v":1,"type":"resync","reason":"lagged"}"#,
         ),
         (
-            Outbound::CameraHealth(camera_health(7, false, CameraState::Streaming)),
-            r#"{"v":1,"type":"camera_health","seq":7,"snapshot":false,"camera":"cam-a","state":"streaming","since":1700000000123,"attempts":0}"#,
+            Outbound::CameraHealth(camera_health(false, CameraState::Streaming)),
+            r#"{"v":1,"type":"camera_health","snapshot":false,"camera":"cam-a","state":"streaming","since":1700000000123,"attempts":0}"#,
         ),
         (
             Outbound::CameraHealth(CameraHealth {
                 error_kind: Some(FailureKindDto::Timeout),
                 attempts: Some(3),
-                ..camera_health(8, true, CameraState::Degraded)
+                ..camera_health(true, CameraState::Degraded)
             }),
-            r#"{"v":1,"type":"camera_health","seq":8,"snapshot":true,"camera":"cam-a","state":"degraded","since":1700000000123,"error_kind":"timeout","attempts":3}"#,
+            r#"{"v":1,"type":"camera_health","snapshot":true,"camera":"cam-a","state":"degraded","since":1700000000123,"error_kind":"timeout","attempts":3}"#,
         ),
         (
             Outbound::CameraHealth(CameraHealth {
                 since: None,
                 attempts: None,
-                ..camera_health(9, false, CameraState::Unsupervised)
+                ..camera_health(false, CameraState::Unsupervised)
             }),
-            r#"{"v":1,"type":"camera_health","seq":9,"snapshot":false,"camera":"cam-a","state":"unsupervised"}"#,
+            r#"{"v":1,"type":"camera_health","snapshot":false,"camera":"cam-a","state":"unsupervised"}"#,
         ),
         (
             Outbound::CameraHealth(CameraHealth {
                 since: None,
                 attempts: None,
-                ..camera_health(10, false, CameraState::Removed)
+                ..camera_health(false, CameraState::Removed)
             }),
-            r#"{"v":1,"type":"camera_health","seq":10,"snapshot":false,"camera":"cam-a","state":"removed"}"#,
+            r#"{"v":1,"type":"camera_health","snapshot":false,"camera":"cam-a","state":"removed"}"#,
         ),
         (
             Outbound::StorageAlert(StorageAlert {
-                seq: 4,
                 snapshot: false,
                 hot: tier(Some(true), Some(12), Some(25)),
                 archive: ArchiveAlert {
@@ -130,7 +129,7 @@ fn every_outbound_message_has_the_documented_wire_form() {
                 },
                 last_error: Some(TickErrorDto::HotVolume),
             }),
-            r#"{"v":1,"type":"storage_alert","seq":4,"snapshot":false,"hot":{"below_floor":true,"free_percent":12,"min_free_percent":25},"archive":{"below_floor":null,"free_percent":null,"min_free_percent":25,"state":"unavailable","unavailable_cause":"no_marker"},"last_error":"hot_volume"}"#,
+            r#"{"v":1,"type":"storage_alert","snapshot":false,"hot":{"below_floor":true,"free_percent":12,"min_free_percent":25},"archive":{"below_floor":null,"free_percent":null,"min_free_percent":25,"state":"unavailable","unavailable_cause":"no_marker"},"last_error":"hot_volume"}"#,
         ),
     ];
     for (message, want) in rows {
@@ -217,7 +216,6 @@ fn a_failing_serialiser_is_its_own_error() {
 #[test]
 fn the_largest_possible_message_fits_the_bound_with_room_to_spare() {
     let camera = Outbound::CameraHealth(CameraHealth {
-        seq: u64::MAX,
         snapshot: false,
         camera: "x".repeat(32),
         state: CameraState::Unsupervised,
@@ -226,7 +224,6 @@ fn the_largest_possible_message_fits_the_bound_with_room_to_spare() {
         attempts: Some(u32::MAX),
     });
     let storage = Outbound::StorageAlert(StorageAlert {
-        seq: u64::MAX,
         snapshot: false,
         hot: tier(Some(false), Some(100), Some(255)),
         archive: ArchiveAlert {
@@ -506,10 +503,10 @@ fn degraded(kind: FailureKindDto, since: i64, attempts: u32) -> CameraView {
     }
 }
 
-fn ids(out: &[Outbound]) -> Vec<(String, u64, CameraState, bool)> {
+fn ids(out: &[Outbound]) -> Vec<(String, CameraState, bool)> {
     out.iter()
         .map(|m| match m {
-            Outbound::CameraHealth(c) => (c.camera.clone(), c.seq, c.state, c.snapshot),
+            Outbound::CameraHealth(c) => (c.camera.clone(), c.state, c.snapshot),
             other => panic!("not a camera message: {other:?}"),
         })
         .collect()
@@ -524,7 +521,7 @@ fn a_camera_is_announced_once_and_then_only_when_its_state_changes() {
     )]));
     assert_eq!(
         ids(&first),
-        [("a".to_owned(), 1, CameraState::Connecting, false)]
+        [("a".to_owned(), CameraState::Connecting, false)]
     );
     // The same state again, with a later `since` and more attempts: nothing to say.
     let same = s.apply_cameras(Some(vec![(
@@ -538,7 +535,7 @@ fn a_camera_is_announced_once_and_then_only_when_its_state_changes() {
     )]));
     assert_eq!(
         ids(&next),
-        [("a".to_owned(), 2, CameraState::Streaming, false)]
+        [("a".to_owned(), CameraState::Streaming, false)]
     );
 }
 
@@ -581,10 +578,7 @@ fn an_unreadable_directory_concludes_nothing_and_a_missing_camera_is_removed_onc
     );
     assert_eq!(s.snapshot().len(), 2);
     let out = s.apply_cameras(Some(vec![("a".into(), view(CameraState::Streaming, 1, 0))]));
-    assert_eq!(
-        ids(&out),
-        [("b".to_owned(), 3, CameraState::Removed, false)]
-    );
+    assert_eq!(ids(&out), [("b".to_owned(), CameraState::Removed, false)]);
     assert_eq!(
         s.apply_cameras(Some(vec![("a".into(), view(CameraState::Streaming, 1, 0))]))
             .len(),
@@ -597,7 +591,7 @@ fn an_unreadable_directory_concludes_nothing_and_a_missing_camera_is_removed_onc
     ]));
     assert_eq!(
         ids(&back),
-        [("b".to_owned(), 4, CameraState::Connecting, false)]
+        [("b".to_owned(), CameraState::Connecting, false)]
     );
 }
 
@@ -617,9 +611,9 @@ fn simultaneous_changes_come_out_in_a_fixed_order() {
     assert_eq!(
         ids(&out),
         [
-            ("a".to_owned(), 4, CameraState::Backoff, false),
-            ("c".to_owned(), 5, CameraState::Backoff, false),
-            ("z".to_owned(), 6, CameraState::Removed, false),
+            ("a".to_owned(), CameraState::Backoff, false),
+            ("c".to_owned(), CameraState::Backoff, false),
+            ("z".to_owned(), CameraState::Removed, false),
         ]
     );
 }
@@ -632,7 +626,6 @@ fn storage_is_pushed_when_a_threshold_or_the_archive_state_changes_not_for_free_
     assert!(matches!(
         first,
         Outbound::StorageAlert(StorageAlert {
-            seq: 1,
             snapshot: false,
             ..
         })
@@ -697,23 +690,27 @@ fn storage_is_pushed_when_a_threshold_or_the_archive_state_changes_not_for_free_
         ),
         ("everything back", storage_view(false)),
     ];
-    let mut seq = 1;
     for (name, v) in rows {
-        seq += 1;
         let out = s
             .apply_storage(Some(v))
             .unwrap_or_else(|| panic!("{name}: no push"));
-        let Outbound::StorageAlert(a) = out else {
-            panic!("{name}")
-        };
-        assert_eq!(a.seq, seq, "{name}");
+        assert!(
+            matches!(
+                out,
+                Outbound::StorageAlert(StorageAlert {
+                    snapshot: false,
+                    ..
+                })
+            ),
+            "{name}"
+        );
         // The same view again is not a push.
         assert!(s.apply_storage(Some(v)).is_none(), "{name}: repeated");
     }
 }
 
 #[test]
-fn a_snapshot_carries_every_camera_and_the_storage_state_at_the_last_sequence() {
+fn a_snapshot_carries_every_camera_and_the_storage_state() {
     let mut s = HubState::default();
     assert_eq!(s.snapshot().len(), 0);
     s.apply_cameras(Some(vec![
@@ -721,7 +718,7 @@ fn a_snapshot_carries_every_camera_and_the_storage_state_at_the_last_sequence() 
         ("a".into(), degraded(FailureKindDto::Refused, 2, 5)),
     ]));
     s.apply_storage(Some(storage_view(true)));
-    // A same-state refresh updates what the snapshot says (`attempts`) without a push or a new seq.
+    // A same-state refresh updates what the snapshot says (`attempts`) without a push.
     s.apply_cameras(Some(vec![
         ("b".into(), view(CameraState::Streaming, 1, 0)),
         ("a".into(), degraded(FailureKindDto::Refused, 2, 6)),
@@ -732,17 +729,13 @@ fn a_snapshot_carries_every_camera_and_the_storage_state_at_the_last_sequence() 
         panic!()
     };
     assert_eq!(
-        (a.camera.as_str(), a.seq, a.snapshot, a.attempts),
-        ("a", 3, true, Some(6))
+        (a.camera.as_str(), a.snapshot, a.attempts),
+        ("a", true, Some(6))
     );
     assert!(matches!(&snap[1], Outbound::CameraHealth(b) if b.camera == "b" && b.snapshot));
     assert!(matches!(
         &snap[2],
-        Outbound::StorageAlert(StorageAlert {
-            seq: 3,
-            snapshot: true,
-            ..
-        })
+        Outbound::StorageAlert(StorageAlert { snapshot: true, .. })
     ));
 }
 
@@ -763,6 +756,8 @@ fn cam(id: &str) -> Camera {
 struct Dir {
     cameras: Arc<Mutex<Vec<String>>>,
     fail: Arc<Mutex<bool>>,
+    /// While true `list` never answers.
+    hang: Arc<Mutex<bool>>,
 }
 
 impl CameraDirectory for Dir {
@@ -778,7 +773,13 @@ impl CameraDirectory for Dir {
                 .map(|id| cam(id))
                 .collect())
         };
-        std::future::ready(out)
+        let hang = *self.hang.lock().unwrap();
+        async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            out
+        }
     }
     fn get(
         &self,
@@ -812,17 +813,29 @@ impl CameraStatus for Links {
 }
 
 #[derive(Clone)]
-struct Stor(Arc<Mutex<Option<StorageSnapshot>>>);
+struct Stor(Arc<Mutex<Option<StorageSnapshot>>>, Arc<Mutex<bool>>);
 
 impl Stor {
     fn set(&self, s: StorageSnapshot) {
         *self.0.lock().unwrap() = Some(s);
     }
+
+    /// While true `snapshot` never answers.
+    fn hang(&self, on: bool) {
+        *self.1.lock().unwrap() = on;
+    }
 }
 
 impl StorageStatus for Stor {
     fn snapshot(&self) -> impl Future<Output = Result<StorageSnapshot, StorageStatusError>> + Send {
-        std::future::ready(self.0.lock().unwrap().ok_or(StorageStatusError))
+        let out = self.0.lock().unwrap().ok_or(StorageStatusError);
+        let hang = *self.1.lock().unwrap();
+        async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            out
+        }
     }
 }
 
@@ -855,10 +868,10 @@ struct Rig {
 fn rig_with_epoch(epoch: Option<String>) -> Rig {
     let dir = Dir::default();
     let links = Links::default();
-    let stor = Stor(Arc::new(Mutex::new(Some(snapshot(
-        600,
-        ArchiveCondition::Available,
-    )))));
+    let stor = Stor(
+        Arc::new(Mutex::new(Some(snapshot(600, ArchiveCondition::Available)))),
+        Arc::default(),
+    );
     let ports = Arc::new(CameraPorts {
         directory: dir.clone(),
         status: links.clone(),
@@ -940,9 +953,15 @@ async fn an_unreadable_port_keeps_the_last_state_and_says_nothing() {
 async fn the_poller_starts_once_follows_the_ports_and_ends_with_the_hub() {
     let r = rig();
     r.add_camera("cam-a", LinkState::Streaming);
-    let handle = r.hub.ensure_poller().expect("the first call starts it");
-    assert!(r.hub.ensure_poller().is_none(), "a second poller");
     let mut feed = r.hub.join(8).feed;
+    let handle = r
+        .hub
+        .ensure_poller(ShutdownSignal::never())
+        .expect("the first call starts it");
+    assert!(
+        r.hub.ensure_poller(ShutdownSignal::never()).is_none(),
+        "a second poller"
+    );
     r.hub.poll_once().await;
     let _ = feed.try_recv().unwrap();
     r.links
@@ -952,12 +971,99 @@ async fn the_poller_starts_once_follows_the_ports_and_ends_with_the_hub() {
         feed.try_recv().is_ok(),
         "the poller did not report the change"
     );
-    drop(feed);
+    // The hub going away ends it, whatever the subscribers do.
+    let keep_alive = feed;
     drop(r);
     tokio::time::timeout(POLL_EVERY * 3, handle)
         .await
         .expect("the poller outlived the hub")
         .unwrap();
+    drop(keep_alive);
+}
+
+/// No subscriber, no poll: the poller ends, and the next socket to join starts it again.
+#[tokio::test(start_paused = true)]
+async fn the_poller_stops_when_nobody_is_subscribed_and_restarts_on_the_next_join() {
+    let r = rig();
+    r.add_camera("cam-a", LinkState::Streaming);
+    let feed = r.hub.join(8).feed;
+    let first = r.hub.ensure_poller(ShutdownSignal::never()).unwrap();
+    assert_eq!(r.hub.subscribers(), 1);
+    drop(feed);
+    assert_eq!(r.hub.subscribers(), 0);
+    tokio::time::timeout(POLL_EVERY * 3, first)
+        .await
+        .expect("the poller ran on with no subscriber")
+        .unwrap();
+    // A new socket joins: a new poller runs and reports changes.
+    let mut feed = r.hub.join(8).feed;
+    let second = r
+        .hub
+        .ensure_poller(ShutdownSignal::never())
+        .expect("the poller was not restarted");
+    r.hub.poll_once().await;
+    let _ = feed.try_recv();
+    r.links.set("cam-a", LinkState::Backoff, 5);
+    tokio::time::sleep(POLL_EVERY * 2).await;
+    assert!(feed.try_recv().is_ok());
+    assert!(!second.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_poller_stops_on_the_shutdown_signal_and_a_later_join_restarts_it() {
+    let r = rig();
+    let _feed = r.hub.join(8).feed;
+    let (trigger, signal) = shutdown_channel();
+    let handle = r.hub.ensure_poller(signal).unwrap();
+    trigger.fire();
+    tokio::time::timeout(POLL_EVERY * 3, handle)
+        .await
+        .expect("the poller ignored the shutdown signal")
+        .unwrap();
+    assert!(
+        r.hub.ensure_poller(ShutdownSignal::never()).is_some(),
+        "the flag stayed set after the stop"
+    );
+}
+
+/// A camera port that hangs costs the camera state only: the storage state still gets through,
+/// and the poll takes no longer than one port's bound.
+#[tokio::test(start_paused = true)]
+async fn a_hung_camera_port_does_not_silence_the_storage_state() {
+    let r = rig();
+    r.add_camera("cam-a", LinkState::Streaming);
+    r.hub.poll_once().await;
+    let mut feed = r.hub.join(8).feed;
+    *r.dir.hang.lock().unwrap() = true;
+    r.stor.set(snapshot(100, ArchiveCondition::Available));
+    let began = tokio::time::Instant::now();
+    r.hub.poll_once().await;
+    assert_eq!(began.elapsed(), super::hub::POLL_TIMEOUT);
+    let v: Value = serde_json::from_str(&feed.try_recv().unwrap()).unwrap();
+    assert_eq!(v["type"], "storage_alert");
+    assert_eq!(v["hot"]["below_floor"], true);
+    // And the other way round: a hung storage port does not hold back a camera change.
+    *r.dir.hang.lock().unwrap() = false;
+    r.stor.hang(true);
+    r.links.set("cam-a", LinkState::Backoff, 9);
+    let began = tokio::time::Instant::now();
+    r.hub.poll_once().await;
+    assert_eq!(began.elapsed(), super::hub::POLL_TIMEOUT);
+    let v: Value = serde_json::from_str(&feed.try_recv().unwrap()).unwrap();
+    assert_eq!(v["state"], "backoff");
+}
+
+#[test]
+fn port_failure_logs_are_sampled_one_in_64() {
+    let counter = std::sync::atomic::AtomicU64::new(0);
+    let hits: Vec<bool> = (0..130).map(|_| super::hub::sampled(&counter)).collect();
+    let at: Vec<usize> = hits
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| **h)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at, [0, 64, 128]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -990,6 +1096,8 @@ struct FakeWire {
     outbound: mpsc::UnboundedSender<Message>,
     /// While false a send never completes (a peer that does not read).
     open: watch::Receiver<bool>,
+    /// When set, each send also takes a permit: a peer that reads exactly so many messages.
+    meter: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Wire for FakeWire {
@@ -999,6 +1107,12 @@ impl Wire for FakeWire {
 
     async fn send(&mut self, message: Message) -> Result<(), axum::Error> {
         let _ = self.open.wait_for(|open| *open).await;
+        if let Some(Ok(permit)) = match &self.meter {
+            Some(meter) => Some(meter.acquire().await),
+            None => None,
+        } {
+            permit.forget();
+        }
         self.outbound
             .send(message)
             .map_err(|_| axum::Error::new("the peer is gone"))
@@ -1020,6 +1134,7 @@ fn wire() -> (FakeWire, Peer) {
             inbound,
             outbound,
             open,
+            meter: None,
         },
         Peer {
             to_server,
@@ -1138,7 +1253,6 @@ async fn the_connect_sequence_is_hello_then_the_current_state() {
     assert_eq!(storage["type"], "storage_alert");
     assert_eq!(storage["snapshot"], true);
     assert_eq!(storage["hot"]["below_floor"], false);
-    assert_eq!(storage["seq"], cam["seq"]);
     assert_eq!(run.slots.open(), 1, "the task holds the cap slot");
 }
 
@@ -1313,7 +1427,8 @@ async fn a_pong_after_the_window_is_too_late() {
     let mut run = start(camera_rig(), ShutdownSignal::never(), None);
     run.connected().await;
     assert!(matches!(run.peer.next().await, Some(Message::Ping(_))));
-    tokio::time::sleep(PONG_WITHIN).await;
+    // Past the window by a millisecond: the socket is closed `1001` and the late pong is moot.
+    tokio::time::sleep(PONG_WITHIN + Duration::from_millis(1)).await;
     run.peer.send(Message::Pong(Bytes::new()));
     run.peer.expect_close(1001).await;
 }
@@ -1402,9 +1517,78 @@ async fn a_shutdown_that_was_already_signalled_closes_at_once() {
     let (trigger, signal) = shutdown_channel();
     trigger.fire();
     let mut run = start(camera_rig(), signal, None);
-    // The connect sequence is sent first, then the close.
-    run.connected().await;
+    // The connect sequence watches the stop signal too: nothing is sent before the close.
     run.peer.expect_close(1001).await;
+}
+
+/// A stop request during a stalled connect sequence is acted on at once, not after the stalled
+/// send times out: when the peer reads again the first thing it gets is the close.
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_stalled_connect_sequence_closes_1001() {
+    let (trigger, signal) = shutdown_channel();
+    let (w, mut peer) = wire();
+    peer.reading.send_replace(false);
+    let r = camera_rig();
+    let slots = Arc::clone(&r.hub.slots);
+    let held = slots.try_acquire(token("t"), 16, 4).unwrap();
+    let task = tokio::spawn(run(
+        w,
+        Arc::clone(&r.hub),
+        held,
+        "e".to_owned(),
+        settings(signal),
+    ));
+    tokio::time::sleep(S).await;
+    trigger.fire();
+    tokio::time::sleep(S).await;
+    peer.reading.send_replace(true);
+    peer.expect_close(1001).await;
+    peer.send(Message::Close(None));
+    tokio::time::timeout(Duration::from_secs(3600), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(slots.open(), 0);
+}
+
+/// The same during a `resync`: the peer reads exactly the connect sequence and the `resync`,
+/// so the resync's snapshot blocks; the stop request ends it with the close, not the snapshot.
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_resync_closes_1001() {
+    let (trigger, signal) = shutdown_channel();
+    let (mut w, mut peer) = wire();
+    let meter = Arc::new(tokio::sync::Semaphore::new(4));
+    w.meter = Some(Arc::clone(&meter));
+    let r = camera_rig();
+    let hub = Arc::clone(&r.hub);
+    let slots = Arc::clone(&hub.slots);
+    let held = slots.try_acquire(token("t"), 16, 4).unwrap();
+    let s = settings(signal).with_feed_capacity(1);
+    let task = tokio::spawn(run(w, hub, held, "e".to_owned(), s));
+    for _ in 0..3 {
+        peer.json().await;
+    }
+    // Three changes in one poll overrun a feed of one: the task sees the lag at once, sends the
+    // `resync` (the fourth permit), and the first snapshot message blocks for want of a permit.
+    for state in [
+        LinkState::Backoff,
+        LinkState::Connecting,
+        LinkState::Streaming,
+    ] {
+        r.links.set("cam-a", state, 2);
+        r.hub.poll_once().await;
+    }
+    assert_eq!(peer.json().await["type"], "resync");
+    tokio::time::sleep(S).await;
+    trigger.fire();
+    meter.add_permits(1);
+    // The next thing the peer gets is the close, not the snapshot.
+    peer.expect_close(1001).await;
+    peer.send(Message::Close(None));
+    tokio::time::timeout(Duration::from_secs(3600), task)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// A stuck send is bounded even while a shutdown waits: the close frame is itself under the send
@@ -1703,11 +1887,11 @@ fn samples() -> Vec<Outbound> {
         CameraState::Unsupervised,
         CameraState::Removed,
     ] {
-        out.push(Outbound::CameraHealth(camera_health(1, false, state)));
+        out.push(Outbound::CameraHealth(camera_health(false, state)));
         out.push(Outbound::CameraHealth(CameraHealth {
             since: None,
             attempts: None,
-            ..camera_health(0, true, state)
+            ..camera_health(true, state)
         }));
     }
     for kind in [
@@ -1719,7 +1903,7 @@ fn samples() -> Vec<Outbound> {
     ] {
         out.push(Outbound::CameraHealth(CameraHealth {
             error_kind: Some(kind),
-            ..camera_health(2, false, CameraState::Degraded)
+            ..camera_health(false, CameraState::Degraded)
         }));
     }
     for state in [
@@ -1746,7 +1930,6 @@ fn samples() -> Vec<Outbound> {
                 Some(TickErrorDto::Other),
             ] {
                 out.push(Outbound::StorageAlert(StorageAlert {
-                    seq: 3,
                     snapshot: false,
                     hot: tier(Some(true), Some(100), Some(0)),
                     archive: ArchiveAlert {
@@ -1837,7 +2020,7 @@ fn the_schema_rejects_malformed_messages() {
     rows.push((
         "missing field",
         with(&|v| {
-            v.as_object_mut().unwrap().remove("seq");
+            v.as_object_mut().unwrap().remove("camera");
         }),
     ));
     rows.push(("bad state", with(&|v| v["state"] = json!("running"))));
@@ -1845,8 +2028,8 @@ fn the_schema_rejects_malformed_messages() {
         "long camera id",
         with(&|v| v["camera"] = json!("x".repeat(33))),
     ));
-    rows.push(("negative seq", with(&|v| v["seq"] = json!(-1))));
-    rows.push(("string seq", with(&|v| v["seq"] = json!("1"))));
+    rows.push(("a sequence number", with(&|v| v["seq"] = json!(1))));
+    rows.push(("string snapshot", with(&|v| v["snapshot"] = json!("yes"))));
     rows.push((
         "bad epoch",
         json!({"v":1,"type":"hello","epoch":"XYZ","server_time":1}),
@@ -1890,6 +2073,14 @@ fn a_per_principal_cap_above_the_global_cap_is_lowered_to_it() {
     assert_eq!(s.with_feed_capacity(7).feed_capacity, 7);
 }
 
+/// EQUIVALENT MUTANTS (named, not killed): (1) deleting the `read_buffer_size`,
+/// `write_buffer_size` and `max_write_buffer_size` calls in `events_ws`. They only size memory:
+/// every send is awaited alone and flushed, so no observable byte or close code changes, and the
+/// library offers no way to read its configuration back. (2) Rewriting the `let ... else` that
+/// refuses an upgrade without settings into an equivalent `match`. The values are pinned here
+/// instead, and the behaviour that does depend on the config (sizes, masking) is tested through
+/// the socket.
+///
 /// ADR 0007 section 9 numbers. The library does not let a test read its configuration back, so
 /// the values are pinned here and the behaviour they cause is tested through the socket (the
 /// `1009` and `1008` rows, the unmasked-frame row).
@@ -2136,4 +2327,27 @@ async fn shutdown_outranks_a_feed_that_is_ready() {
             other => panic!("trial {trial}: a ready change was sent before the close: {other:?}"),
         }
     }
+}
+
+/// ERR-4: a connecting socket that gives up waiting for the poll (another poll holds the lock and
+/// its own would run past the bound) says so, once per sample, and still gets its hello and the
+/// last snapshot.
+#[tokio::test(start_paused = true)]
+async fn a_connect_that_cannot_get_a_fresh_poll_counts_the_timeout_and_still_connects() {
+    let r = camera_rig();
+    r.hub.poll_once().await;
+    *r.dir.hang.lock().unwrap() = true;
+    r.stor.hang(true);
+    // A poll already running holds the lock for both ports' bounds (4 s).
+    let hub = Arc::clone(&r.hub);
+    tokio::spawn(async move { hub.poll_once().await });
+    tokio::task::yield_now().await;
+    let mut run = start(r, ShutdownSignal::never(), None);
+    let began = tokio::time::Instant::now();
+    assert_eq!(run.peer.json().await["type"], "hello");
+    assert_eq!(began.elapsed(), super::hub::POLL_TIMEOUT * 3);
+    assert_eq!(run.rig.hub.connect_timeout_count(), 1);
+    // The snapshot is the last completed poll's: the camera and the storage state.
+    assert_eq!(run.peer.json().await["type"], "camera_health");
+    assert_eq!(run.peer.json().await["type"], "storage_alert");
 }

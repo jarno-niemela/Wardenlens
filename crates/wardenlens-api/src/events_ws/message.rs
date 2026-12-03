@@ -38,9 +38,6 @@ pub(super) enum CameraState {
 /// One camera's connection state (`camera_health`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct CameraHealth {
-    /// The hub's sequence number of this transition; a snapshot carries the sequence of the last
-    /// transition it already reflects.
-    pub(super) seq: u64,
     /// True in the connect (and `resync`) snapshot, false for a live change.
     pub(super) snapshot: bool,
     /// The camera id (a lowercase slug of at most 32 characters).
@@ -84,7 +81,6 @@ pub(super) struct ArchiveAlert {
 /// ride along and never trigger a push alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(super) struct StorageAlert {
-    pub(super) seq: u64,
     /// True in the connect (and `resync`) snapshot, false for a live change.
     pub(super) snapshot: bool,
     pub(super) hot: TierAlert,
@@ -116,7 +112,9 @@ pub(super) enum Outbound {
     CameraHealth(CameraHealth),
     /// The storage thresholds.
     StorageAlert(StorageAlert),
-    /// "Replace what you hold with the snapshot that follows."
+    /// "Replace your whole view with the full connect snapshot that follows." Socket-wide: it
+    /// covers every kind of message the socket carries (today `camera_health` and `storage_alert`;
+    /// task #313 adds the events snapshot to the same sequence).
     Resync {
         /// Why.
         reason: ResyncReason,
@@ -177,7 +175,7 @@ pub(super) fn epoch_text(bytes: [u8; 8]) -> String {
 }
 
 /// A new epoch, or `None` when the random source fails (the route then refuses to upgrade: an
-/// epoch that could repeat would let a client keep stale `seq` state).
+/// epoch that could repeat would let a client mistake a restarted service for the one it knew).
 pub(super) fn new_epoch() -> Option<String> {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes).ok()?;

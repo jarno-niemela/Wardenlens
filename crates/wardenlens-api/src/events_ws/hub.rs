@@ -11,7 +11,7 @@
 //! fall between them (the property the ADR asks of the event snapshot too).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -23,15 +23,20 @@ use wardenlens_core::storage::{StorageSnapshot, StorageStatus, TierStatus};
 use super::message::{
     ArchiveAlert, CameraHealth, CameraState, Outbound, StorageAlert, TierAlert, encode,
 };
+use super::shutdown::ShutdownSignal;
 use super::slots::Slots;
 use crate::cameras::{CameraPorts, FailureKindDto, failure_kind_dto};
 use crate::storage::{
     ArchiveStateDto, TickErrorDto, UnavailableCauseDto, archive_state, error_dto,
 };
 
+/// One in this many port failures and timeouts is logged, so a port that stays down cannot fill
+/// the log (the kind only, never data).
+const LOG_EVERY: u64 = 64;
 /// The ports are read this often.
 pub(super) const POLL_EVERY: Duration = Duration::from_secs(1);
-/// One read of every port may take this long; a port that hangs delays only its own tick.
+/// One read of one port may take this long; each port has its own bound, so a hung camera port
+/// does not silence the storage state (and the other way round).
 pub(super) const POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// The feed's default capacity, in messages (ADR 0007 section 9 "Lag").
 pub(super) const DEFAULT_FEED_CAPACITY: usize = 4096;
@@ -135,8 +140,6 @@ fn tier_alert(t: &TierStatus) -> TierAlert {
 /// Everything the hub knows, and the feed it announces changes on.
 #[derive(Debug, Default)]
 pub(super) struct HubState {
-    /// The sequence number of the last transition; 0 before any.
-    seq: u64,
     cameras: BTreeMap<String, CameraView>,
     storage: Option<StorageView>,
     /// Created by the first subscriber, with the capacity its settings name.
@@ -144,11 +147,6 @@ pub(super) struct HubState {
 }
 
 impl HubState {
-    fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.saturating_add(1);
-        self.seq
-    }
-
     /// Applies one observation of every camera (`None`: the directory could not be read, so
     /// nothing is concluded) and returns the transitions in a fixed order: changed or new
     /// cameras by id, then removed ones by id.
@@ -173,8 +171,7 @@ impl HubState {
             // changed state.
             self.cameras.insert(id.clone(), *view);
             if changed {
-                let seq = self.next_seq();
-                out.push(camera_message(seq, false, id, view));
+                out.push(camera_message(false, id, view));
             }
         }
         let gone: Vec<String> = self
@@ -185,14 +182,13 @@ impl HubState {
             .collect();
         for id in gone {
             self.cameras.remove(&id);
-            let seq = self.next_seq();
             let removed = CameraView {
                 state: CameraState::Removed,
                 since: None,
                 error_kind: None,
                 attempts: None,
             };
-            out.push(camera_message(seq, false, &id, &removed));
+            out.push(camera_message(false, &id, &removed));
         }
         out
     }
@@ -209,28 +205,25 @@ impl HubState {
         if !changed {
             return None;
         }
-        let seq = self.next_seq();
-        Some(storage_message(seq, false, &view))
+        Some(storage_message(false, &view))
     }
 
-    /// The current state as messages: every camera, then the storage state. `seq` is the last
-    /// transition the snapshot reflects.
+    /// The current state as messages: every camera, then the storage state.
     pub(super) fn snapshot(&self) -> Vec<Outbound> {
         let mut out: Vec<Outbound> = self
             .cameras
             .iter()
-            .map(|(id, view)| camera_message(self.seq, true, id, view))
+            .map(|(id, view)| camera_message(true, id, view))
             .collect();
         if let Some(view) = &self.storage {
-            out.push(storage_message(self.seq, true, view));
+            out.push(storage_message(true, view));
         }
         out
     }
 }
 
-fn camera_message(seq: u64, snapshot: bool, id: &str, view: &CameraView) -> Outbound {
+fn camera_message(snapshot: bool, id: &str, view: &CameraView) -> Outbound {
     Outbound::CameraHealth(CameraHealth {
-        seq,
         snapshot,
         camera: id.to_owned(),
         state: view.state,
@@ -240,9 +233,8 @@ fn camera_message(seq: u64, snapshot: bool, id: &str, view: &CameraView) -> Outb
     })
 }
 
-fn storage_message(seq: u64, snapshot: bool, view: &StorageView) -> Outbound {
+fn storage_message(snapshot: bool, view: &StorageView) -> Outbound {
     Outbound::StorageAlert(StorageAlert {
-        seq,
         snapshot,
         hot: view.hot,
         archive: view.archive,
@@ -276,6 +268,11 @@ pub(crate) struct Hub<D, C, T> {
     /// One poll at a time, so an older observation can never be applied after a newer one.
     poll: tokio::sync::Mutex<()>,
     poller: AtomicBool,
+    /// Failures and timeouts of the ports, counted for the sampled log lines.
+    failures: AtomicU64,
+    timeouts: AtomicU64,
+    /// Connecting sockets that gave up waiting for the poll (the sampled log's counter).
+    connect_timeouts: AtomicU64,
     pub(super) slots: Arc<Slots>,
     /// `None` when the random source failed: the route then refuses to upgrade.
     pub(super) epoch: Option<String>,
@@ -306,16 +303,21 @@ where
             state: Mutex::new(HubState::default()),
             poll: tokio::sync::Mutex::new(()),
             poller: AtomicBool::new(false),
+            failures: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            connect_timeouts: AtomicU64::new(0),
             slots: Arc::new(Slots::default()),
             epoch,
         })
     }
 
-    /// Reads both ports once and broadcasts what changed.
+    /// Reads both ports once, each under its own bound, and broadcasts what changed. A port that
+    /// fails or times out concludes nothing: its last state stays, and the failure is counted and
+    /// logged (sampled).
     pub(super) async fn poll_once(&self) {
         let _one_at_a_time = self.poll.lock().await;
-        let cameras = self.observe_cameras().await;
-        let storage = self.observe_storage().await;
+        let cameras = self.bounded("camera", self.observe_cameras()).await;
+        let storage = self.bounded("storage", self.observe_storage()).await;
         let mut state = locked(&self.state);
         let mut changes = state.apply_cameras(cameras);
         changes.extend(state.apply_storage(storage));
@@ -326,6 +328,39 @@ where
                     let _ = feed.send(frame);
                 }
             }
+        }
+    }
+
+    /// `read` under [`POLL_TIMEOUT`]; a timeout is `None` and logged (sampled), like a failure.
+    async fn bounded<R>(
+        &self,
+        port: &'static str,
+        read: impl Future<Output = Option<R>>,
+    ) -> Option<R> {
+        match tokio::time::timeout(POLL_TIMEOUT, read).await {
+            Ok(Some(r)) => Some(r),
+            Ok(None) => {
+                if sampled(&self.failures) {
+                    tracing::warn!(port, "an event socket port could not be read (sampled)");
+                }
+                None
+            }
+            Err(_) => {
+                if sampled(&self.timeouts) {
+                    tracing::warn!(port, "an event socket port read timed out (sampled)");
+                }
+                None
+            }
+        }
+    }
+
+    /// Logs (sampled) that a connecting socket gave up waiting for the poll and used the last
+    /// completed one.
+    pub(super) fn connect_poll_timed_out(&self) {
+        if sampled(&self.connect_timeouts) {
+            tracing::warn!(
+                "a connecting event socket did not get a fresh poll; its snapshot is the last one (sampled)"
+            );
         }
     }
 
@@ -347,6 +382,20 @@ where
         Some(StorageView::from_snapshot(&snapshot))
     }
 
+    /// How many connecting sockets gave up waiting for the poll so far (tests).
+    #[cfg(test)]
+    pub(super) fn connect_timeout_count(&self) -> u64 {
+        self.connect_timeouts.load(Ordering::Relaxed)
+    }
+
+    /// Sockets subscribed to the feed now.
+    pub(super) fn subscribers(&self) -> usize {
+        locked(&self.state)
+            .feed
+            .as_ref()
+            .map_or(0, broadcast::Sender::receiver_count)
+    }
+
     /// Subscribes and takes the snapshot together, under the one lock; the feed is created with
     /// `capacity` by the first subscriber.
     pub(super) fn join(&self, capacity: usize) -> Joined {
@@ -359,9 +408,14 @@ where
         Joined { feed, snapshot }
     }
 
-    /// Starts the poller once (returns its handle the first time). It ends when the hub is
-    /// dropped, within one tick: it holds only a `Weak`.
-    pub(super) fn ensure_poller(self: &Arc<Self>) -> Option<JoinHandle<()>> {
+    /// Starts the poller unless one runs (returns its handle when it started one). It stops when
+    /// the hub is dropped (it holds only a `Weak`), when `shutdown` fires, or when no socket is
+    /// subscribed any more; the next [`Hub::ensure_poller`] after a socket joins restarts it. Call
+    /// it **after** [`Hub::join`], so the poller can never see the new subscriber missing.
+    pub(super) fn ensure_poller(
+        self: &Arc<Self>,
+        mut shutdown: ShutdownSignal,
+    ) -> Option<JoinHandle<()>> {
         if self.poller.swap(true, Ordering::AcqRel) {
             return None;
         }
@@ -372,16 +426,35 @@ where
             // The first tick is immediate; the connecting socket polled just before this.
             tick.tick().await;
             loop {
-                tick.tick().await;
+                let stop = tokio::select! {
+                    biased;
+                    () = shutdown.fired() => true,
+                    _ = tick.tick() => false,
+                };
                 let Some(hub) = hub.upgrade() else { return };
-                if tokio::time::timeout(POLL_TIMEOUT, hub.poll_once())
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("an event socket poll of the camera or storage port timed out");
+                if stop {
+                    hub.poller.store(false, Ordering::Release);
+                    return;
                 }
+                if !hub.keep_polling() {
+                    return;
+                }
+                hub.poll_once().await;
             }
         }))
+    }
+
+    /// Whether the poller should run another round. With no subscriber it clears its flag and
+    /// looks again: a socket that joined in between either sees the flag clear (and starts a new
+    /// poller) or is seen here (and this one carries on); one of them always runs.
+    fn keep_polling(&self) -> bool {
+        if self.subscribers() > 0 {
+            return true;
+        }
+        self.poller.store(false, Ordering::Release);
+        // A subscriber that arrived after the first look: take the flag back, unless that
+        // socket's own `ensure_poller` already started a replacement.
+        self.subscribers() > 0 && !self.poller.swap(true, Ordering::AcqRel)
     }
 
     /// Drops the feed's sender, so every subscriber sees it closed (tests).
@@ -395,4 +468,12 @@ where
     pub(super) fn snapshot_now(&self) -> Vec<Outbound> {
         locked(&self.state).snapshot()
     }
+}
+
+/// True for the first of every [`LOG_EVERY`] events counted on `counter`.
+pub(super) fn sampled(counter: &AtomicU64) -> bool {
+    counter
+        .fetch_add(1, Ordering::Relaxed)
+        .checked_rem(LOG_EVERY)
+        == Some(0)
 }

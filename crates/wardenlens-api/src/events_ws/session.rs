@@ -9,7 +9,10 @@
 //! **Seam for #490 (credential re-validation).** The 30 s re-validation (`4401` on a definite
 //! revoke, `1011` after three failed periods) runs on its own task, never in this loop, and ends
 //! the socket by sending into a channel this loop selects on, next to `shutdown` below. It is not
-//! implemented here; the socket's [`Slot`](super::slots::Slot) carries the principal it needs.
+//! implemented here. It needs the credential handle (the token id, or the session id's digest)
+//! next to the [`Slot`](super::slots::Slot): the slot's principal alone is not enough for a
+//! session (it names the user, not the session), so #490 passes the handle from the handler into
+//! [`run`] beside the slot.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -87,6 +90,8 @@ async fn close<W: Wire>(wire: &mut W, code: u16, reason: &'static str) {
         return;
     }
     let drain = async { while let Some(Ok(_)) = wire.recv().await {} };
+    // ERR-4: the wait ending by timeout is the expected outcome for a peer that does not answer
+    // our close; there is nothing to report and nothing to retry, the socket is dropped next.
     let _ = tokio::time::timeout(CLOSE_WAIT, drain).await;
 }
 
@@ -100,11 +105,18 @@ async fn send_frames<W: Wire>(wire: &mut W, frames: &[Frame]) -> bool {
     true
 }
 
-/// The connect sequence: a snapshot never older than the connect, `hello`, the subscription and
-/// the snapshot taken with it. `None` when the socket must be dropped.
+/// The connect sequence: a poll so the snapshot is never older than the connect, `hello`, the
+/// subscription and the snapshot taken with it, then the poller (if no socket kept it running).
+/// `None` when the socket must be dropped.
+///
+/// If the poll does not finish within [`POLL_TIMEOUT`] times three (each port has its own bound
+/// inside the poll, so one poll takes at most twice that; the rest is waiting for a poll already
+/// running) it is logged (sampled) and the
+/// snapshot falls back to the hub's last completed poll: possibly a little old, never wrong
+/// about what it says, and the live changes that follow correct it.
 async fn connect<W, D, C, T>(
     wire: &mut W,
-    hub: &Hub<D, C, T>,
+    hub: &Arc<Hub<D, C, T>>,
     epoch: String,
     settings: &EventSocketSettings,
 ) -> Option<broadcast::Receiver<Frame>>
@@ -114,7 +126,12 @@ where
     C: CameraStatus + Send + Sync + 'static,
     T: StorageStatus + Send + Sync + 'static,
 {
-    let _ = tokio::time::timeout(POLL_TIMEOUT, hub.poll_once()).await;
+    if tokio::time::timeout(POLL_TIMEOUT.saturating_mul(3), hub.poll_once())
+        .await
+        .is_err()
+    {
+        hub.connect_poll_timed_out();
+    }
     let hello = Outbound::Hello {
         epoch,
         server_time: settings.clock.now().as_unix_millis(),
@@ -123,13 +140,16 @@ where
         return None;
     }
     let joined = hub.join(settings.feed_capacity);
+    // After the join: the poller stops when nobody is subscribed, so a subscriber must exist.
+    hub.ensure_poller(settings.shutdown.clone());
     send_frames(wire, &joined.snapshot)
         .await
         .then_some(joined.feed)
 }
 
-/// A socket that missed messages: "replace what you hold with the snapshot that follows". The
-/// socket is not closed and nothing is buffered on its behalf. `None` when it must be dropped.
+/// A socket that missed messages: "replace your whole view with the full connect snapshot that
+/// follows" (socket-wide: every kind of message the socket carries). The socket is not closed and
+/// nothing is buffered on its behalf. `None` when it must be dropped.
 async fn resync<W, D, C, T>(
     wire: &mut W,
     hub: &Hub<D, C, T>,
@@ -153,9 +173,73 @@ where
         .then_some(joined.feed)
 }
 
+/// Whether the socket goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Ended,
+}
+
+/// Acts on one result of `recv`: a control frame, a data frame (closed), a library error (closed
+/// `1009` for a size error, else just dropped) or the end of the stream.
+async fn on_inbound<W: Wire>(
+    wire: &mut W,
+    live: &mut Liveness,
+    inbound: Option<Result<Message, axum::Error>>,
+) -> Flow {
+    match inbound {
+        None => Flow::Ended,
+        Some(Err(error)) => {
+            if let Some(code) = error_close(&error) {
+                close(wire, code, "message too big").await;
+            }
+            Flow::Ended
+        }
+        Some(Ok(message)) => match classify(&message) {
+            Inbound::Ignore => Flow::Continue,
+            Inbound::Pong => {
+                live.on_pong();
+                Flow::Continue
+            }
+            Inbound::PeerClosed => {
+                // The library has queued the reply; reading once more flushes it. ERR-4: the
+                // read timing out just means the peer sent nothing more; the socket ends anyway.
+                let _ = tokio::time::timeout(CLOSE_WAIT, wire.recv()).await;
+                Flow::Ended
+            }
+            Inbound::Close(code) => {
+                close(wire, code, "policy violation").await;
+                Flow::Ended
+            }
+        },
+    }
+}
+
+/// The most messages read in one [`drain_ready`].
+const DRAIN_LIMIT: usize = 32;
+
+/// Reads what the peer has already sent, without waiting for more, and acts on it. Returns
+/// whether the socket goes on and whether a pong was among it. This runs before a missed pong
+/// closes the socket: a pong that arrived while a slow send was finishing must count.
+async fn drain_ready<W: Wire>(wire: &mut W, live: &mut Liveness) -> (Flow, bool) {
+    let mut answered = false;
+    for _ in 0..DRAIN_LIMIT {
+        // A zero timeout polls `recv` once: ready input is taken, an idle socket gives `Err`.
+        let Ok(inbound) = tokio::time::timeout(Duration::ZERO, wire.recv()).await else {
+            break;
+        };
+        answered |= matches!(&inbound, Some(Ok(m)) if classify(m) == Inbound::Pong);
+        if on_inbound(wire, live, inbound).await == Flow::Ended {
+            return (Flow::Ended, answered);
+        }
+    }
+    (Flow::Continue, answered)
+}
+
 /// Runs the socket until it ends. `slot` is held for the whole life of the task (the hand-off of
 /// the cap into the upgraded socket); the connection permit lives in the upgraded IO itself (the
-/// accept loop's guard, #344), so it is released when this task drops the socket.
+/// accept loop's guard, #344), so it is released when this task drops the socket. A stop request
+/// is watched at every await of the connect sequence and of a resync, not only in the loop.
 pub(super) async fn run<W, D, C, T>(
     mut wire: W,
     hub: Arc<Hub<D, C, T>>,
@@ -169,11 +253,19 @@ pub(super) async fn run<W, D, C, T>(
     T: StorageStatus + Send + Sync + 'static,
 {
     let _slot = slot;
-    hub.ensure_poller();
-    let Some(mut feed) = connect(&mut wire, &hub, epoch, &settings).await else {
+    let mut shutdown = settings.shutdown.clone();
+    let connected = tokio::select! {
+        biased;
+        () = shutdown.fired() => None,
+        c = connect(&mut wire, &hub, epoch, &settings) => match c {
+            Some(feed) => Some(feed),
+            None => return,
+        },
+    };
+    let Some(mut feed) = connected else {
+        close(&mut wire, close_code::AWAY, "going away").await;
         return;
     };
-    let mut shutdown = settings.shutdown.clone();
     let start = Instant::now();
     let mut live = Liveness::new(PING_EVERY, PONG_WITHIN);
     loop {
@@ -192,8 +284,14 @@ pub(super) async fn run<W, D, C, T>(
                     }
                 }
                 Action::Close => {
-                    close(&mut wire, close_code::AWAY, "no pong").await;
-                    return;
+                    let (flow, answered) = drain_ready(&mut wire, &mut live).await;
+                    if flow == Flow::Ended {
+                        return;
+                    }
+                    if !answered {
+                        close(&mut wire, close_code::AWAY, "no pong").await;
+                        return;
+                    }
                 }
             },
             received = feed.recv() => match received {
@@ -203,9 +301,15 @@ pub(super) async fn run<W, D, C, T>(
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
-                    let Some(fresh) = resync(&mut wire, &hub, settings.feed_capacity).await else {
-                        return;
+                    let fresh = tokio::select! {
+                        biased;
+                        () = shutdown.fired() => {
+                            close(&mut wire, close_code::AWAY, "going away").await;
+                            return;
+                        }
+                        f = resync(&mut wire, &hub, settings.feed_capacity) => f,
                     };
+                    let Some(fresh) = fresh else { return };
                     feed = fresh;
                 }
                 Err(RecvError::Closed) => {
@@ -213,27 +317,10 @@ pub(super) async fn run<W, D, C, T>(
                     return;
                 }
             },
-            inbound = wire.recv() => match inbound {
-                None => return,
-                Some(Err(error)) => {
-                    if let Some(code) = error_close(&error) {
-                        close(&mut wire, code, "message too big").await;
-                    }
+            inbound = wire.recv() => {
+                if on_inbound(&mut wire, &mut live, inbound).await == Flow::Ended {
                     return;
                 }
-                Some(Ok(message)) => match classify(&message) {
-                    Inbound::Ignore => {}
-                    Inbound::Pong => live.on_pong(),
-                    Inbound::PeerClosed => {
-                        // The library has queued the reply; reading once more flushes it.
-                        let _ = tokio::time::timeout(CLOSE_WAIT, wire.recv()).await;
-                        return;
-                    }
-                    Inbound::Close(code) => {
-                        close(&mut wire, code, "policy violation").await;
-                        return;
-                    }
-                },
             },
         }
     }

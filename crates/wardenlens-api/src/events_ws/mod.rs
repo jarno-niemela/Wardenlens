@@ -45,7 +45,6 @@ use wardenlens_core::time::Clock;
 
 pub(crate) use self::hub::Hub;
 pub use self::shutdown::{ShutdownSignal, ShutdownTrigger, shutdown_channel};
-pub(crate) use self::slots::Principal;
 use self::slots::Refusal;
 use crate::auth::Caller;
 use crate::error::ErrorBody;

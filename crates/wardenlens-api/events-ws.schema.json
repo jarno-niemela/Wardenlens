@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://wardenlens.invalid/schema/events-ws.schema.json",
   "title": "Wardenlens event socket: messages the server sends (GET /api/v1/events/ws)",
-  "description": "ADR 0007 section 9. JSON text frames, UTF-8, one object per frame, each with \"v\": 1 and a \"type\". The client sends nothing in v1 (a data frame closes the socket with 1008). Clients ignore unknown \"type\" values and unknown fields. This file describes camera_health and storage_alert (task #300) and hello and resync; the event messages (snapshot, event) are added by task #313.",
+  "description": "ADR 0007 section 9. JSON text frames, UTF-8, one object per frame, each with \"v\": 1 and a \"type\". The client sends nothing in v1 (a data frame closes the socket with 1008). Clients ignore unknown \"type\" values and unknown fields. This file describes camera_health and storage_alert (task #300) and hello and resync; the event messages (snapshot, event) are added by task #313. The connect sequence is hello, then the full snapshot; resync means the same for the whole socket: replace your whole view with the full snapshot that follows. The server takes a snapshot and its subscription together, so live messages after a snapshot neither repeat nor miss a change (no sequence number is needed for camera_health and storage_alert).",
   "oneOf": [
     { "$ref": "#/$defs/hello" },
     { "$ref": "#/$defs/resync" },
@@ -11,14 +11,9 @@
   ],
   "$defs": {
     "version": { "const": 1 },
-    "seq": {
-      "description": "The hub's sequence number. A live change carries its own; a snapshot message carries the sequence of the last change it already reflects (0 when none since boot). Apply only live messages with a larger seq than the snapshot's.",
-      "type": "integer",
-      "minimum": 0
-    },
     "percent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
     "hello": {
-      "description": "First message of every connection. A changed epoch on reconnect means seq restarted: discard state and use the snapshot.",
+      "description": "First message of every connection. The epoch is new at every boot: a changed epoch on reconnect means a restarted service, so discard what you hold and use the snapshot that follows.",
       "type": "object",
       "required": ["v", "type", "epoch", "server_time"],
       "additionalProperties": false,
@@ -30,7 +25,7 @@
       }
     },
     "resync": {
-      "description": "The socket fell behind and missed messages. Replace everything held from camera_health and storage_alert with the snapshot messages that follow; drop any camera the snapshot omits.",
+      "description": "The socket fell behind and missed messages. Replace your whole view with the full connect snapshot that follows, for every kind of message the socket carries (today camera_health and storage_alert; the events snapshot of task #313 joins the same sequence); drop any camera the snapshot omits. The server does not close the socket.",
       "type": "object",
       "required": ["v", "type", "reason"],
       "additionalProperties": false,
@@ -43,12 +38,11 @@
     "camera_health": {
       "description": "One camera's connection state, sent after hello (and after resync) for every camera (snapshot true) and then whenever the coarse state, or the failure kind while degraded, changes (snapshot false). since and attempts are absent for unsupervised and removed; error_kind is present only while degraded. A removed camera is gone from the directory: drop it.",
       "type": "object",
-      "required": ["v", "type", "seq", "snapshot", "camera", "state"],
+      "required": ["v", "type", "snapshot", "camera", "state"],
       "additionalProperties": false,
       "properties": {
         "v": { "$ref": "#/$defs/version" },
         "type": { "const": "camera_health" },
-        "seq": { "$ref": "#/$defs/seq" },
         "snapshot": { "type": "boolean" },
         "camera": { "description": "The camera id: a lowercase slug of at most 32 characters.", "type": "string", "minLength": 1, "maxLength": 32 },
         "state": { "enum": ["streaming", "connecting", "backoff", "degraded", "unsupervised", "removed"] },
@@ -70,12 +64,11 @@
     "storage_alert": {
       "description": "The storage thresholds and the archive's state, sent after hello (and after resync) (snapshot true) and then whenever a tier crosses its floor, the archive changes state or cause, or the storage loop's failure kind changes (snapshot false). The free-space numbers ride along and never trigger a message alone.",
       "type": "object",
-      "required": ["v", "type", "seq", "snapshot", "hot", "archive", "last_error"],
+      "required": ["v", "type", "snapshot", "hot", "archive", "last_error"],
       "additionalProperties": false,
       "properties": {
         "v": { "$ref": "#/$defs/version" },
         "type": { "const": "storage_alert" },
-        "seq": { "$ref": "#/$defs/seq" },
         "snapshot": { "type": "boolean" },
         "hot": { "$ref": "#/$defs/tier" },
         "archive": {

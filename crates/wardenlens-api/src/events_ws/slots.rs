@@ -6,17 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use wardenlens_core::user::UserId;
-
-/// Who holds a socket: the token id for a bearer token, the user id for a session (ADR 0007
-/// section 9: authoritative for every WebSocket in the service).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum Principal {
-    /// An API token, by its id.
-    Token(String),
-    /// A browser session, by its user.
-    User(UserId),
-}
+use crate::auth::Principal;
 
 /// Why a socket was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

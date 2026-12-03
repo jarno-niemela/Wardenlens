@@ -953,8 +953,9 @@ async fn a_lagging_socket_gets_resync_and_stays_open_while_others_keep_receiving
 }
 
 /// ADR 0007 section 9 plumbing item 4: sixteen sockets plus one stuck socket across a graceful
-/// shutdown. Every socket that reads gets `1001`; the stuck one is dropped; `serve` returns
-/// within the grace and every permit is released.
+/// shutdown. Every socket that reads gets `1001`; the stuck one is dropped (by its own 5 s send
+/// bound when the grace is long, by the forced teardown when it is short); `serve` returns within
+/// the grace and every permit is released.
 #[tokio::test(start_paused = true)]
 async fn sixteen_sockets_and_one_stuck_one_across_a_graceful_shutdown() {
     for grace in [Duration::from_secs(8), Duration::from_secs(1)] {
@@ -984,16 +985,25 @@ async fn sixteen_sockets_and_one_stuck_one_across_a_graceful_shutdown() {
             c.expect_close(1001).await;
             c.finish_close().await;
         }
-        tokio::time::timeout(HOUR, r.task)
+        let serve_end = r.task;
+        let long_grace = grace > Duration::from_secs(5);
+        if long_grace {
+            // The stuck socket's own bound (the 5 s send timeout on its close frame) ends it
+            // before the grace runs out: checked while the grace is still running.
+            tokio::time::sleep_until(begun + Duration::from_secs(6)).await;
+            assert_eq!(
+                r.stats.open(),
+                0,
+                "{grace:?}: the stuck socket was still open after its 5 s send bound"
+            );
+        }
+        tokio::time::timeout(HOUR, serve_end)
             .await
             .expect("serve never returned")
             .unwrap();
-        // Within the grace, plus the forced teardown that follows it.
-        assert!(
-            begun.elapsed() <= grace + Duration::from_secs(6),
-            "{grace:?}: {:?}",
-            begun.elapsed()
-        );
+        // `serve` returns within the grace, on both paths: the stuck socket ends by itself
+        // (long grace) or is torn down when the grace ends (short grace).
+        assert!(begun.elapsed() <= grace, "{grace:?}: {:?}", begun.elapsed());
         assert_eq!(r.stats.open(), 0, "{grace:?}: a permit was never released");
         drop(stuck);
     }

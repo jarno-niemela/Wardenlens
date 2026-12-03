@@ -19,11 +19,10 @@ use axum::middleware::Next;
 use axum::response::Response;
 use wardenlens_core::session::SessionId;
 use wardenlens_core::token_store::{TokenStore, TokenStoreError};
-use wardenlens_core::user::Role;
+use wardenlens_core::user::{Role, UserId};
 
 use crate::access::{Access, Csrf, Resolved, Row, is_unsafe, permits, resolve};
 use crate::error::error_response;
-use crate::events_ws::Principal;
 use crate::sessions::{Authed, Refusal};
 use crate::token::{MAX_TOKEN_LEN, Token};
 
@@ -141,6 +140,16 @@ pub(crate) trait SessionAuth: Send + Sync {
 
     /// Advances `last_seen`; called only after every check passed.
     fn touch<'a>(&'a self, caller: &'a mut Authed) -> BoxFuture<'a, ()>;
+}
+
+/// Who holds a long-lived resource of a request (ADR 0007 section 9: the one definition for every
+/// WebSocket): the token id for a bearer token, the user id for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Principal {
+    /// An API token, by its id (never the secret).
+    Token(String),
+    /// A browser session, by its user.
+    User(UserId),
 }
 
 /// Who a request acts as, inserted into the request's extensions for the handler once the layer
