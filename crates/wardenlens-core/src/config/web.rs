@@ -35,6 +35,19 @@ pub const MAX_SESSION_ABSOLUTE_SECS: i64 = 2_592_000;
 /// Default `auth.session_absolute_secs` (7 days).
 pub const DEFAULT_SESSION_ABSOLUTE_SECS: i64 = 604_800;
 
+/// Smallest `api.event_ws_max_connections` (ADR 0007 section 9).
+pub const MIN_EVENT_WS_MAX_CONNECTIONS: i64 = 1;
+/// Largest `api.event_ws_max_connections`.
+pub const MAX_EVENT_WS_MAX_CONNECTIONS: i64 = 64;
+/// Default `api.event_ws_max_connections`.
+pub const DEFAULT_EVENT_WS_MAX_CONNECTIONS: i64 = 16;
+/// Smallest `api.event_ws_per_principal`.
+pub const MIN_EVENT_WS_PER_PRINCIPAL: i64 = 1;
+/// Largest `api.event_ws_per_principal`.
+pub const MAX_EVENT_WS_PER_PRINCIPAL: i64 = 16;
+/// The default `api.event_ws_per_principal` before it is capped by the global cap.
+pub const DEFAULT_EVENT_WS_PER_PRINCIPAL: i64 = 4;
+
 /// The `service.environment` value; it drives the UI badge and the ADR 0012/0013 defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -65,6 +78,8 @@ pub(super) struct Web {
     pub(super) environment: Environment,
     pub(super) trusted_proxies: Vec<IpNet>,
     pub(super) local_networks: Vec<IpNet>,
+    pub(super) event_ws_max_connections: u32,
+    pub(super) event_ws_per_principal: u32,
     pub(super) warnings: Vec<ConfigWarning>,
 }
 
@@ -125,6 +140,8 @@ pub(super) fn parse(root: &Table, api: &Table, ctx: &Context<'_>) -> Result<Web,
     let environment = environment(service)?;
     check_tls_rules(ctx.listen, tls.as_ref(), &allowed_origins)?;
 
+    let (event_ws_max_connections, event_ws_per_principal) = event_ws_caps(api)?;
+
     let mut warnings = Vec::new();
     let trusted_proxies = networks(api, "trusted_proxies", "api.trusted_proxies", &mut warnings)?;
     let local_networks = match live.get("local_networks") {
@@ -141,8 +158,38 @@ pub(super) fn parse(root: &Table, api: &Table, ctx: &Context<'_>) -> Result<Web,
         environment,
         trusted_proxies,
         local_networks,
+        event_ws_max_connections,
+        event_ws_per_principal,
         warnings,
     })
+}
+
+/// `api.event_ws_max_connections` and `api.event_ws_per_principal` (ADR 0007 section 9). The
+/// per-principal default is `min(4, max)`, so a small global cap alone never trips the rule; an
+/// explicit per-principal value above the global cap could never be reached and is refused, not
+/// clamped.
+fn event_ws_caps(api: &Table) -> Result<(u32, u32), ConfigError> {
+    let max = ranged(
+        api,
+        "event_ws_max_connections",
+        "api.event_ws_max_connections",
+        MIN_EVENT_WS_MAX_CONNECTIONS,
+        MAX_EVENT_WS_MAX_CONNECTIONS,
+        DEFAULT_EVENT_WS_MAX_CONNECTIONS,
+    )?;
+    let default_per = DEFAULT_EVENT_WS_PER_PRINCIPAL.min(i64::from(max));
+    let per = ranged(
+        api,
+        "event_ws_per_principal",
+        "api.event_ws_per_principal",
+        MIN_EVENT_WS_PER_PRINCIPAL,
+        MAX_EVENT_WS_PER_PRINCIPAL,
+        default_per,
+    )?;
+    if per > max {
+        return Err(ConfigError::EventWsPerPrincipalAboveMax);
+    }
+    Ok((max, per))
 }
 
 /// Both TLS files or neither (ADR 0009 section 8.2).

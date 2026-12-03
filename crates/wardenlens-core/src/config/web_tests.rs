@@ -714,3 +714,119 @@ fn example_file_documents_every_key_and_the_documented_values_parse() {
         assert!(line.contains("/srv/wardenlens/"), "{line}");
     }
 }
+
+/// ADR 0007 section 9 limits table: `api.event_ws_max_connections` (default 16, 1 to 64) and
+/// `api.event_ws_per_principal` (default `min(4, max)`, 1 to 16).
+#[test]
+fn event_socket_caps_have_the_adr_defaults() {
+    let c = parse(MINIMAL).unwrap();
+    assert_eq!(c.event_ws_max_connections(), 16);
+    assert_eq!(c.event_ws_per_principal(), 4);
+}
+
+#[test]
+fn event_socket_global_cap_range() {
+    let cap = |v: &str| {
+        parse(&api(
+            "127.0.0.1:8080",
+            &format!("event_ws_max_connections = {v}"),
+        ))
+    };
+    for v in [1, 2, 16, 63, 64] {
+        assert_eq!(
+            cap(&v.to_string()).unwrap().event_ws_max_connections(),
+            v,
+            "{v}"
+        );
+    }
+    for v in ["0", "65", "-1", "4294967296"] {
+        assert_eq!(
+            cap(v),
+            Err(out_of_range("api.event_ws_max_connections", 1, 64)),
+            "{v}"
+        );
+    }
+    assert_eq!(
+        cap("\"16\""),
+        Err(ConfigError::WrongType {
+            key: "api.event_ws_max_connections"
+        })
+    );
+}
+
+#[test]
+fn event_socket_per_principal_range() {
+    let per = |v: &str| {
+        parse(&api(
+            "127.0.0.1:8080",
+            &format!("event_ws_max_connections = 64\nevent_ws_per_principal = {v}"),
+        ))
+    };
+    for v in [1, 4, 15, 16] {
+        assert_eq!(
+            per(&v.to_string()).unwrap().event_ws_per_principal(),
+            v,
+            "{v}"
+        );
+    }
+    for v in ["0", "17", "-1"] {
+        assert_eq!(
+            per(v),
+            Err(out_of_range("api.event_ws_per_principal", 1, 16)),
+            "{v}"
+        );
+    }
+}
+
+/// TEST-9: the default per-principal cap is `min(4, max)` for every legal global cap, and the
+/// config with only the global cap set loads (it never trips the "above the global cap" rule).
+#[test]
+fn the_default_per_principal_cap_is_accepted_for_every_global_cap() {
+    for max in 1..=64_u32 {
+        let c = parse(&api(
+            "127.0.0.1:8080",
+            &format!("event_ws_max_connections = {max}"),
+        ))
+        .unwrap_or_else(|e| panic!("max {max}: {e}"));
+        assert_eq!(c.event_ws_per_principal(), max.min(4), "max {max}");
+        assert_eq!(c.event_ws_max_connections(), max);
+    }
+}
+
+/// A per-principal cap above the global cap could never be reached: refused at load, not
+/// clamped, for every pair around the boundary.
+#[test]
+fn a_per_principal_cap_above_the_global_cap_is_refused_at_load() {
+    for max in 1..=16_u32 {
+        for per in 1..=16_u32 {
+            let got = parse(&api(
+                "127.0.0.1:8080",
+                &format!("event_ws_max_connections = {max}\nevent_ws_per_principal = {per}"),
+            ));
+            if per > max {
+                assert_eq!(
+                    got,
+                    Err(ConfigError::EventWsPerPrincipalAboveMax),
+                    "{per}>{max}"
+                );
+            } else {
+                assert_eq!(got.unwrap().event_ws_per_principal(), per, "{per}<={max}");
+            }
+        }
+    }
+    // The per-principal key alone above the default global cap of 16 is refused too: 17 is out
+    // of its own range, but 5 against a global cap of 4 is the case.
+    let got = parse(&api(
+        "127.0.0.1:8080",
+        "event_ws_max_connections = 4\nevent_ws_per_principal = 5",
+    ));
+    assert_eq!(got, Err(ConfigError::EventWsPerPrincipalAboveMax));
+}
+
+#[test]
+fn the_per_principal_cap_alone_is_checked_against_the_default_global_cap() {
+    // The global default is 16, so a per-principal 16 is exactly at the cap and accepted.
+    let c = parse(&api("127.0.0.1:8080", "event_ws_per_principal = 16")).unwrap();
+    assert_eq!(c.event_ws_per_principal(), 16);
+    assert_eq!(c.event_ws_max_connections(), 16);
+}
