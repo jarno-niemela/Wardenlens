@@ -11,7 +11,7 @@ repository.workspace = true
 [dependencies]
 wardenlens-core = { workspace = true }
 thiserror = { workspace = true }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
 tower = { version = "0.5.3", default-features = false, features = ["util", "timeout", "limit"] }
 tower-http = { version = "0.7.1", default-features = false, features = ["trace", "sensitive-headers", "limit", "timeout"] }
 tracing = "0.1.44"
