@@ -1,6 +1,7 @@
 //! The one authentication layer over the whole router (ADR 0009 section 6, #293): the route table
-//! against the router, the role matrix, the cookie rules and the session lifetime. Bearer callers
-//! are in `tests/auth_layer_293.rs`, which has a token store.
+//! against the router, the role matrix, the cookie rules, the session lifetime and bearer callers
+//! (over a small token store defined below). The public-API adversary tests are in
+//! `tests/layer_adversary_293.rs`.
 
 use std::collections::BTreeSet;
 
@@ -765,6 +766,7 @@ fn table_with_post_cameras() -> &'static [Row] {
         access: Access::Viewer,
         csrf: Csrf::Always,
         head: Head::Inherit,
+        touches: true,
     });
     leak(rows)
 }
@@ -934,6 +936,7 @@ async fn an_unsafe_method_needs_origin_and_csrf_even_on_a_row_that_says_never() 
         access: Access::Viewer,
         csrf: Csrf::Never,
         head: Head::Inherit,
+        touches: true,
     });
     let h = harness();
     let app = full_app(&h, leak(rows));
@@ -961,18 +964,21 @@ async fn an_unsafe_method_needs_origin_and_csrf_even_on_a_row_that_says_never() 
 
 #[tokio::test]
 async fn a_websocket_style_row_requires_origin_from_a_cookie_but_no_csrf_header() {
-    let mut rows = ROUTES.to_vec();
-    rows.push(Row {
-        method: Method::GET,
-        path: "/api/v1/storage/ws",
-        access: Access::Viewer,
-        csrf: Csrf::OriginOnly,
-        head: Head::Inherit,
-    });
+    // The storage route stands in for an upgrade route: its row is relabelled `OriginOnly`.
+    let rows: Vec<Row> = ROUTES
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            if r.path == "/api/v1/storage" {
+                r.csrf = Csrf::OriginOnly;
+            }
+            r
+        })
+        .collect();
     let h = harness();
     let app = full_app(&h, leak(rows));
     let alice = log_in(&h, "alice").await;
-    let upgrade = || with_session(req(Method::GET, "/api/v1/storage/ws"), &alice);
+    let upgrade = || with_session(req(Method::GET, "/api/v1/storage"), &alice);
     let (status, body) = error_of(to(&app, upgrade()).await).await;
     assert_eq!(
         (status, body.as_str()),
@@ -980,8 +986,160 @@ async fn a_websocket_style_row_requires_origin_from_a_cookie_but_no_csrf_header(
     );
     let (status, _) = error_of(to(&app, upgrade().h("origin", "https://evil.example")).await).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    // Origin allowed and no CSRF header: the layer lets it by. The router has no such route, so
-    // what answers is its own `404` (the path was never matched, so it is not the row rule's `403`).
+    // Origin allowed and no CSRF header: through the layer to the handler.
     let resp = to(&app, upgrade().h("origin", ORIGIN_OK)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// ---- the row follows the router's match (round 2) ---------------------------------------------------
+
+#[tokio::test]
+async fn a_static_route_beside_an_id_route_without_a_row_is_403_for_a_viewer() {
+    // The router prefers `/cameras/discover` to `/cameras/{id}`; the table has a row only for the
+    // second. The row must follow the router's choice, not the first pattern that fits.
+    async fn ok() -> &'static str {
+        "ok"
+    }
+    let h = harness();
+    let (_, auth) = crate::sessions::routes_parts(h.svc.clone());
+    let router = Router::new()
+        .route("/api/v1/cameras/{id}", axum::routing::get(ok))
+        .route("/api/v1/cameras/discover", axum::routing::get(ok));
+    let app = crate::auth::layer_for_tests(router, auth);
+    let alice = log_in(&h, "alice").await;
+    let (status, body) = error_of(
+        to(
+            &app,
+            with_session(req(Method::GET, "/api/v1/cameras/discover"), &alice),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::FORBIDDEN, r#"{"error":"forbidden"}"#)
+    );
+    // The listed pattern still works, and an unmatched path is 404 after authentication.
+    let resp = to(
+        &app,
+        with_session(req(Method::GET, "/api/v1/cameras/x"), &alice),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = to(
+        &app,
+        with_session(req(Method::GET, "/api/v1/cameras/x/y"), &alice),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn every_get_row_has_a_head_verdict_and_every_path_refuses_an_unlisted_method() {
+    let h = harness();
+    let app = full_app(&h, ROUTES);
+    let alice = log_in(&h, "alice").await;
+    for r in ROUTES.iter().filter(|r| r.method == Method::GET) {
+        let uri = concrete(r.path);
+        if r.access != Access::Public {
+            let resp = to(&app, req(Method::HEAD, uri)).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "HEAD {uri} unauthenticated"
+            );
+            assert!(resp.headers().get(ALLOW).is_none(), "HEAD {uri}");
+        }
+        // With the GET row's own proof, HEAD is not refused by the layer.
+        let resp = to(&app, full_headers(req(Method::HEAD, uri), &alice)).await;
+        let get = to(&app, full_headers(req(Method::GET, uri), &alice)).await;
+        let refused = |s: StatusCode| s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN;
+        assert_eq!(refused(resp.status()), refused(get.status()), "HEAD {uri}");
+    }
+    let paths: BTreeSet<&str> = ROUTES.iter().map(|r| r.path).collect();
+    for path in paths {
+        let uri = concrete(path);
+        let public = ROUTES
+            .iter()
+            .filter(|r| r.path == path)
+            .all(|r| r.access == Access::Public);
+        let unlisted = Method::from_bytes(b"PROPFIND").unwrap();
+        let resp = to(&app, req(unlisted.clone(), uri)).await;
+        if public {
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+            continue;
+        }
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        assert!(
+            resp.headers().get(ALLOW).is_none(),
+            "{uri} 401 must not name methods"
+        );
+        let resp = to(&app, with_session(req(unlisted, uri), &alice)).await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+        assert_eq!(resp.headers().get_all(ALLOW).iter().count(), 1, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_router_without_sessions_answers_the_session_paths_with_401_like_any_unknown_path() {
+    let app = crate::tests::router_with_extra(crate::Extra {
+        limits: crate::LIMITS,
+        ui: None,
+        sessions: None,
+        table: ROUTES,
+    });
+    for (m, uri) in [
+        (Method::POST, "/api/v1/session"),
+        (Method::GET, "/api/v1/session"),
+        (Method::POST, "/api/v1/no-such"),
+    ] {
+        let (status, body) = error_of(to(&app, req(m, uri).h("origin", ORIGIN_OK)).await).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::UNAUTHORIZED, r#"{"error":"unauthorized"}"#)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_logout_does_not_write_last_seen_but_other_cookie_requests_do() {
+    let h = harness();
+    let app = full_app(&h, ROUTES);
+    let alice = log_in(&h, "alice").await;
+    h.clock.0.fetch_add(120_000, Ordering::SeqCst);
+    let flushes = || h.fake.with(|d| d.flushes);
+    let before = flushes();
+    let resp = to(
+        &app,
+        with_session(req(Method::GET, "/api/v1/cameras"), &alice),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(flushes(), before + 1);
+    h.clock.0.fetch_add(120_000, Ordering::SeqCst);
+    let logout = full_headers(req(Method::DELETE, "/api/v1/session"), &alice);
+    assert_eq!(to(&app, logout).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        flushes(),
+        before + 1,
+        "the logout wrote last_seen of a row it deletes"
+    );
+}
+
+#[tokio::test]
+async fn the_set_cookie_of_a_login_is_marked_sensitive_on_the_response() {
+    let h = harness();
+    let app = full_app(&h, ROUTES);
+    let mut login = login_req("alice", PW).build();
+    login
+        .extensions_mut()
+        .insert(ConnectInfo("192.0.2.10:1".parse::<SocketAddr>().unwrap()));
+    let resp = app.oneshot(login).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookies: Vec<_> = resp.headers().get_all(SET_COOKIE).iter().collect();
+    assert_eq!(cookies.len(), 1);
+    assert!(
+        cookies[0].is_sensitive(),
+        "Set-Cookie must be marked sensitive"
+    );
 }

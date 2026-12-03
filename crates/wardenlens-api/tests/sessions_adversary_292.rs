@@ -1245,7 +1245,8 @@ async fn every_session_route_answer_carries_the_header_set() {
 
 /// A session cookie opens the viewer rows of the route table and nothing else (ADR 0009 section
 /// 6.2, #293, which supersedes the interim #292 rule that a cookie opened no token route): an
-/// unknown path or one under a route stays 401 with a cookie, and the viewer rows give 200.
+/// unknown path is 404 with a cookie (once authenticated) and 401 without one; the viewer rows
+/// give 200 with a cookie and 401 without.
 #[tokio::test]
 async fn a_session_cookie_opens_only_the_viewer_routes() {
     let a = app();

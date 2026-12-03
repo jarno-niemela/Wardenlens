@@ -257,14 +257,22 @@ where
     if state.open.contains(&req.uri().path()) {
         return next.run(req).await;
     }
-    let resolved = resolve(state.table, req.method(), req.uri().path());
+    // The router's own match decides which row applies; a request it did not match is never
+    // forwarded: `404` after authentication.
+    let matched = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned());
+    let resolved = matched
+        .as_deref()
+        .map(|m| resolve(state.table, req.method(), m));
     match &resolved {
-        Resolved::Row(r) if r.access == Access::Public => return next.run(req).await,
+        Some(Resolved::Row(r)) if r.access == Access::Public => return next.run(req).await,
         // A path whose every row is public (the health) shows nothing by refusing a method.
-        Resolved::MethodNotAllowed {
+        Some(Resolved::MethodNotAllowed {
             allow,
             public: true,
-        } => return not_allowed(allow),
+        }) => return not_allowed(allow),
         _ => {}
     }
     let mut caller = match identify(&state, req.headers(), peer(&req)).await {
@@ -272,13 +280,11 @@ where
         Err(refusal) => return *refusal,
     };
     let row = match resolved {
-        Resolved::Row(r) => r,
+        Some(Resolved::Row(r)) => r,
         // The router matched a route the table has no row for: never "viewer by default".
-        Resolved::NotFound if req.extensions().get::<MatchedPath>().is_some() => {
-            return error_response(StatusCode::FORBIDDEN);
-        }
-        Resolved::NotFound => return error_response(StatusCode::NOT_FOUND),
-        Resolved::MethodNotAllowed { allow, .. } => return not_allowed(&allow),
+        Some(Resolved::NoRow) => return error_response(StatusCode::FORBIDDEN),
+        Some(Resolved::MethodNotAllowed { allow, .. }) => return not_allowed(&allow),
+        None => return error_response(StatusCode::NOT_FOUND),
     };
     if !permits(
         row.access,
@@ -297,7 +303,9 @@ where
             if let Err(refusal) = sessions.check_cookie(req.headers(), &authed.id, checks) {
                 return *refusal;
             }
-            sessions.touch(authed).await;
+            if row.touches {
+                sessions.touch(authed).await;
+            }
         }
         (Caller::Token { .. }, Some(sessions)) => {
             if let Err(refusal) = sessions.check_origin(req.headers()) {

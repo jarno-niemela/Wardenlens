@@ -2,11 +2,11 @@
 //!
 //! [`ROUTES`] maps `(method, path pattern)` to the [`Access`] a caller needs and to the [`Csrf`]
 //! rule of a cookie caller. The authentication layer (`auth`) consults it for every request under
-//! `/api/` and never forwards a request that the table does not name, so a route added to the
-//! router without a row is unreachable (`403`), never "viewer by default". The match is done here,
-//! on the request path, not by the router: a path the matcher misses is answered `404` by the
-//! layer itself and never reaches a handler, so a difference between the two matchers can make a
-//! request fail but cannot let one past a check.
+//! `/api/`. The row is chosen by the path pattern the **router** matched (`MatchedPath`, which
+//! prefers a static segment over `{param}` exactly as routing does), never by a second matcher
+//! of ours, so a router route and its row cannot disagree. A route the router matched that has
+//! no row at all is `403` (never "viewer by default"); a request the router did not match is
+//! `404` after authentication and is never forwarded.
 //!
 //! The transport-class column of the ADR is not here: it belongs to the live-video routes
 //! (ADR 0008), which do not exist yet and add the column with their first row.
@@ -70,6 +70,9 @@ pub(crate) struct Row {
     pub(crate) access: Access,
     pub(crate) csrf: Csrf,
     pub(crate) head: Head,
+    /// Whether a request on this row advances the session's `last_seen`. `false` only for the
+    /// logout, whose row is deleted by the handler.
+    pub(crate) touches: bool,
 }
 
 const fn row(method: Method, path: &'static str, access: Access, csrf: Csrf) -> Row {
@@ -79,6 +82,19 @@ const fn row(method: Method, path: &'static str, access: Access, csrf: Csrf) -> 
         access,
         csrf,
         head: Head::Inherit,
+        touches: true,
+    }
+}
+
+/// A row whose request does not keep the session alive (the logout).
+const fn row_without_touch(method: Method, path: &'static str, access: Access, csrf: Csrf) -> Row {
+    Row {
+        method,
+        path,
+        access,
+        csrf,
+        head: Head::Inherit,
+        touches: false,
     }
 }
 
@@ -92,7 +108,7 @@ pub(crate) const ROUTES: &[Row] = &[
         Access::SessionViewer,
         Csrf::Never,
     ),
-    row(
+    row_without_touch(
         Method::DELETE,
         "/api/v1/session",
         Access::SessionViewer,
@@ -144,37 +160,18 @@ pub(crate) const ROUTES: &[Row] = &[
 pub(crate) enum Resolved<'a> {
     /// The request is a listed `(method, path)` (a `HEAD` resolves to its `GET` row).
     Row(&'a Row),
+    /// The router matched a path the table has no row for at all: `403`.
+    NoRow,
     /// The path is listed but not for this method; `allow` is the `Allow` header value and
     /// `public` is true when every row of the path is `Public` (so there is nothing to learn
     /// from the answer and no credential is needed for it).
     MethodNotAllowed { allow: String, public: bool },
-    /// No row has this path.
-    NotFound,
 }
 
-/// Whether `path` is `pattern`: the same number of segments, each equal or a `{name}` wildcard
-/// matching a non-empty segment. No normalisation: a trailing slash or a doubled slash is a
-/// different path, as in the router.
-pub(crate) fn path_matches(pattern: &str, path: &str) -> bool {
-    let mut p = pattern.split('/');
-    let mut q = path.split('/');
-    loop {
-        match (p.next(), q.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) => {
-                let wildcard = a.starts_with('{') && a.ends_with('}');
-                if !(a == b || (wildcard && !b.is_empty())) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-}
-
-/// Looks `(method, path)` up in `table`.
-pub(crate) fn resolve<'a>(table: &'a [Row], method: &Method, path: &str) -> Resolved<'a> {
-    let on_path = || table.iter().filter(|r| path_matches(r.path, path));
+/// Looks `(method, matched path pattern)` up in `table`. `matched` is the pattern the router
+/// matched, spelled as in the table.
+pub(crate) fn resolve<'a>(table: &'a [Row], method: &Method, matched: &str) -> Resolved<'a> {
+    let on_path = || table.iter().filter(|r| r.path == matched);
     let want_head = *method == Method::HEAD;
     let found = on_path().find(|r| {
         if want_head {
@@ -198,7 +195,7 @@ pub(crate) fn resolve<'a>(table: &'a [Row], method: &Method, path: &str) -> Reso
         }
     }
     if allow.is_empty() {
-        Resolved::NotFound
+        Resolved::NoRow
     } else {
         Resolved::MethodNotAllowed {
             allow: allow.join(", "),

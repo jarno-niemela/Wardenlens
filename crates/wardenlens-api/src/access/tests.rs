@@ -3,7 +3,7 @@
 use axum::http::Method;
 use wardenlens_core::user::Role;
 
-use super::{Access, Csrf, Head, ROUTES, Resolved, Row, is_unsafe, path_matches, permits, resolve};
+use super::{Access, Csrf, Head, ROUTES, Resolved, Row, is_unsafe, permits, resolve};
 
 fn row(method: Method, path: &'static str, head: Head) -> Row {
     Row {
@@ -12,49 +12,7 @@ fn row(method: Method, path: &'static str, head: Head) -> Row {
         access: Access::Viewer,
         csrf: Csrf::Never,
         head,
-    }
-}
-
-#[test]
-fn path_matching_table() {
-    let cases: &[(&str, &str, bool)] = &[
-        ("/api/v1/cameras", "/api/v1/cameras", true),
-        ("/api/v1/cameras", "/api/v1/cameras/", false),
-        ("/api/v1/cameras", "/api/v1/camera", false),
-        ("/api/v1/cameras", "/api/v1/Cameras", false),
-        ("/api/v1/cameras", "//api/v1/cameras", false),
-        ("/api/v1/cameras/{id}", "/api/v1/cameras/a", true),
-        ("/api/v1/cameras/{id}", "/api/v1/cameras/", false),
-        ("/api/v1/cameras/{id}", "/api/v1/cameras/a/b", false),
-        ("/api/v1/cameras/{id}", "/api/v1/cameras", false),
-        ("/api/v1/cameras/{id}", "/api/v1/cameras/a%2Fb", true),
-        (
-            "/api/v1/recordings/{id}/file",
-            "/api/v1/recordings/x/file",
-            true,
-        ),
-        (
-            "/api/v1/recordings/{id}/file",
-            "/api/v1/recordings//file",
-            false,
-        ),
-        (
-            "/api/v1/recordings/{id}/file",
-            "/api/v1/recordings/x/file/",
-            false,
-        ),
-        (
-            "/api/v1/recordings/{id}/file",
-            "/api/v1/recordings/x/files",
-            false,
-        ),
-    ];
-    for (pattern, path, expected) in cases {
-        assert_eq!(
-            path_matches(pattern, path),
-            *expected,
-            "{pattern} vs {path}"
-        );
+        touches: true,
     }
 }
 
@@ -71,7 +29,7 @@ fn resolve_table() {
     assert_eq!(get(Method::PUT, "/a"), Resolved::Row(&table[1]));
     // A HEAD has the verdict of the GET row of the same path.
     assert_eq!(get(Method::HEAD, "/a"), Resolved::Row(&table[0]));
-    assert_eq!(get(Method::HEAD, "/p/x"), Resolved::Row(&table[3]));
+    assert_eq!(get(Method::HEAD, "/p/{id}"), Resolved::Row(&table[3]));
     // A HEAD on a row that rejects it is a 405 and Allow does not list HEAD.
     assert_eq!(
         get(Method::HEAD, "/m"),
@@ -89,13 +47,17 @@ fn resolve_table() {
         }
     );
     assert_eq!(
-        get(Method::OPTIONS, "/p/x"),
+        get(Method::OPTIONS, "/p/{id}"),
         Resolved::MethodNotAllowed {
             allow: "GET, HEAD".into(),
             public: false,
         }
     );
-    assert_eq!(get(Method::GET, "/nope"), Resolved::NotFound);
+    // The router matched a path the table does not list at all: no row (403), whatever the
+    // method, and a concrete path that merely looks like a listed pattern is not that pattern.
+    assert_eq!(get(Method::GET, "/nope"), Resolved::NoRow);
+    assert_eq!(get(Method::GET, "/p/discover"), Resolved::NoRow);
+    assert_eq!(get(Method::GET, "/p/x"), Resolved::NoRow);
     // A path whose rows are all public says so (nothing is learnt from refusing its method).
     let open = [Row {
         access: Access::Public,
@@ -108,7 +70,6 @@ fn resolve_table() {
             public: true,
         }
     );
-    assert_eq!(get(Method::GET, "/a/"), Resolved::NotFound);
 }
 
 #[test]
@@ -159,7 +120,7 @@ fn every_state_changing_row_requires_the_csrf_header() {
 }
 
 #[test]
-fn no_two_rows_share_a_method_and_path_and_no_two_patterns_overlap() {
+fn no_two_rows_share_a_method_and_path() {
     for (i, a) in ROUTES.iter().enumerate() {
         for b in ROUTES.iter().skip(i + 1) {
             assert!(
@@ -168,16 +129,6 @@ fn no_two_rows_share_a_method_and_path_and_no_two_patterns_overlap() {
                 a.method,
                 a.path
             );
-            if a.path != b.path {
-                // Two different patterns that can match one path would make the router and the
-                // table pick differently.
-                let overlap = a.path.split('/').count() == b.path.split('/').count()
-                    && a.path
-                        .split('/')
-                        .zip(b.path.split('/'))
-                        .all(|(x, y)| x == y || x.starts_with('{') || y.starts_with('{'));
-                assert!(!overlap, "{} overlaps {}", a.path, b.path);
-            }
         }
     }
 }
@@ -205,4 +156,11 @@ fn the_table_has_the_adr_rows() {
     let r = find(Method::GET, "/api/v1/cameras");
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Never));
     assert!(ROUTES.iter().all(|r| r.head == Head::Inherit));
+    // Only the logout does not keep a session alive.
+    let no_touch: Vec<_> = ROUTES
+        .iter()
+        .filter(|r| !r.touches)
+        .map(|r| (r.method.as_str(), r.path))
+        .collect();
+    assert_eq!(no_touch, [("DELETE", "/api/v1/session")]);
 }

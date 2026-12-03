@@ -55,6 +55,7 @@ struct Db {
     lists: u32,
     fail_rehash: bool,
     fail_flush: bool,
+    flushes: u32,
     user_changed: bool,
 }
 
@@ -236,6 +237,7 @@ impl SessionStore for Fake {
         &self,
         seen: &[(SessionDigest, UnixMs)],
     ) -> Result<(), AuthStoreError> {
+        self.with(|db| db.flushes = db.flushes.saturating_add(1));
         if self.with(|db| db.fail_flush) {
             return Err(AuthStoreError::Busy);
         }

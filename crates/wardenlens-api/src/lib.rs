@@ -356,7 +356,13 @@ where
         let ui = ui.clone();
         async move {
             if is_api_path(req.uri().path()) {
-                let Ok(resp) = api.oneshot(req).await;
+                let Ok(mut resp) = api.oneshot(req).await;
+                // axum's method router adds `Allow` to whatever its layer answered; only the
+                // layer's own `405` (after authentication) may carry it, so a refusal of a caller
+                // without a credential has one shape for every path and method.
+                if resp.status() != StatusCode::METHOD_NOT_ALLOWED {
+                    resp.headers_mut().remove(axum::http::header::ALLOW);
+                }
                 resp
             } else {
                 ui::serve(ui.as_deref(), &req)

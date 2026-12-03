@@ -606,7 +606,10 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
 Amendment #293: a path on which **every** row is `Public` (the health) answers a method it does not list with `405` and `Allow`
 without a credential, since refusing it reveals nothing; on any path with a non-public row the `401` comes first. A bearer caller's
 `Origin` check (step 5) is skipped when the router was built without a session configuration, because there is then no allowed-origin
-set to compare with.
+set to compare with. The same holds in the `503` stand-in mode (a damaged CSRF key): the service then has no session
+configuration, so a bearer request is not checked against an origin set; a bearer client is not a browser with ambient credentials.
+The row for a request is the one of the path pattern the router matched, a matched path without any row is `403`, and a request the
+router did not match is `401` before authentication and `404` after it, never forwarded. Only the layer's own `405` carries `Allow`.
 
 This is ADR 0008 section 6 rule 4 with the role check added after authentication. A path that matches no route is
 authenticated first and then `404` (ADR 0004 and ADR 0010 section 5: unknown `/api/` path is `401` without a credential and
