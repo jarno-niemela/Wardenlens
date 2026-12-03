@@ -1,0 +1,46 @@
+# harness safety and transport (the first six entries)
+--headless=new
+--user-data-dir={PROFILE}
+--remote-debugging-pipe
+--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1
+--no-proxy-server
+--disable-component-update
+# defaults that chromiumoxide passed in the M1 measurements (read back from /proc/<pid>/cmdline), minus its
+# --remote-debugging-port=0, --disable-popup-blocking and --enable-features=NetworkService,NetworkServiceInProcess
+--disable-background-networking
+--disable-client-side-phishing-detection
+--disable-component-extensions-with-background-pages
+--disable-sync
+--metrics-recording-only
+--disable-prompt-on-repost
+--disable-background-timer-throttling
+--disable-hang-monitor
+--mute-audio
+--disable-renderer-backgrounding
+--hide-scrollbars
+--disable-default-apps
+--enable-automation
+--use-mock-keychain
+--no-first-run
+--disable-dev-shm-usage
+--disable-extensions
+--disable-breakpad
+--enable-blink-features=IdleDetection
+--disable-backgrounding-occluded-windows
+--disable-ipc-flooding-protection
+--password-store=basic
+--noerrdialogs
+--ozone-platform=headless
+--ozone-override-screen-size=800,600
+--use-angle=swiftshader-webgl
+--disable-features=TranslateUI,MediaRouter
+# determinism (section 5)
+--force-device-scale-factor=1
+--font-render-hinting=none
+--force-color-profile=srgb
+--disable-lcd-text
+--disable-gpu
+--disable-smooth-scrolling
+--run-all-compositor-stages-before-draw
+--lang=en-US
+about:blank
