@@ -1,16 +1,25 @@
 //! The application shell (wasm only): left rail on desktop, icon rail on tablets, bottom tab bar on phones, a top
 //! bar with slots for camera health and disk fill, a theme toggle and one empty page per section.
 //!
-//! Which view shows is decided by the pure [`resolve`], which the native tests cover; the router supplies only the
-//! current path and the links.
+//! Which view shows is decided by the pure [`resolve`], and every session decision (the bootstrap, the redirect to
+//! login and back, the login errors, the logout outcome) by the pure `session` module, which the native tests
+//! cover; the router supplies only the current path, the query and the links (task #297).
 
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use leptos_router::NavigateOptions;
 use leptos_router::components::{A, Router};
-use leptos_router::hooks::use_location;
+use leptos_router::hooks::{use_location, use_navigate, use_query_map};
 
+use crate::api::client::Client;
+use crate::api::ops::{GET_SESSION, LOGIN, LOGOUT};
+use crate::api::types::{Bootstrap, LoginRequest, Secret};
 use crate::routes::{Route, Section, resolve};
+use crate::session::{
+    Environment, LoginFailure, LogoutOutcome, SessionInfo, SessionState, guard, hooks,
+};
 use crate::theme::Theme;
-use crate::web::apply_theme;
+use crate::web::{FetchTransport, apply_theme};
 
 /// Mounts the application into the document body.
 pub(crate) fn mount() {
@@ -21,8 +30,175 @@ pub(crate) fn mount() {
 fn App() -> impl IntoView {
     view! {
         <Router>
-            <Shell />
+            <Root />
         </Router>
+    }
+}
+
+/// Reads the session from the server and stores the outcome. Called at start and by the manual retry.
+fn fetch_session(state: RwSignal<SessionState>) {
+    state.set(SessionState::Loading);
+    spawn_local(async move {
+        let result = Client::new(FetchTransport)
+            .get::<Bootstrap>(&GET_SESSION, &[], &[])
+            .await;
+        state.set(SessionState::from_bootstrap(result));
+    });
+}
+
+/// Owns the session state, applies the redirect rule of `session::guard` and picks the page.
+#[component]
+fn Root() -> impl IntoView {
+    let state = RwSignal::new(SessionState::Loading);
+    fetch_session(state);
+
+    let location = use_location();
+    let query = use_query_map();
+    let navigate = use_navigate();
+    Effect::new(move |_| {
+        let current = state.get();
+        let path = location.pathname.get();
+        let next = query.with(|q| q.get("next"));
+        if let Some(target) = guard(&current, &path, next.as_deref()) {
+            navigate(
+                &target,
+                NavigateOptions {
+                    replace: true,
+                    ..NavigateOptions::default()
+                },
+            );
+        }
+    });
+
+    // Memos, so that moving between sections does not rebuild the shell (and reset its local state).
+    let current = Memo::new(move |_| state.get());
+    let on_login = Memo::new(move |_| resolve(&location.pathname.get()) == Route::Login);
+    view! {
+        <div id="app-root" data-session-state=move || current.get().name()>
+            {move || match current.get() {
+                SessionState::Loading => {
+                    view! { <p class="status" role="status">"Loading\u{2026}"</p> }.into_any()
+                }
+                SessionState::Unavailable => {
+                    view! {
+                        <main class="status-page" id=hooks::SIGNIN_UNAVAILABLE>
+                            <h1>"Sign-in unavailable"</h1>
+                            <p>
+                                "The server cannot start sessions right now. Ask the operator, "
+                                "or reload this page later."
+                            </p>
+                        </main>
+                    }
+                        .into_any()
+                }
+                SessionState::Failed => {
+                    view! {
+                        <main class="status-page" id=hooks::SESSION_FAILED>
+                            <h1>"Could not read the session"</h1>
+                            <p>"The server did not answer as expected."</p>
+                            <button
+                                id=hooks::SESSION_RETRY
+                                type="button"
+                                on:click=move |_| fetch_session(state)
+                            >
+                                "Try again"
+                            </button>
+                        </main>
+                    }
+                        .into_any()
+                }
+                SessionState::Anonymous => {
+                    if on_login.get() {
+                        view! { <LoginPage state /> }.into_any()
+                    } else {
+                        ().into_any()
+                    }
+                }
+                SessionState::Active(info) => {
+                    if on_login.get() {
+                        ().into_any()
+                    } else {
+                        view! { <Shell state info /> }.into_any()
+                    }
+                }
+            }}
+        </div>
+    }
+}
+
+/// The login form. The password lives in a signal only until the request is sent and is cleared whatever the
+/// outcome; nothing is written to browser storage.
+#[component]
+fn LoginPage(state: RwSignal<SessionState>) -> impl IntoView {
+    let username = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let failure = RwSignal::new(None::<LoginFailure>);
+    let busy = RwSignal::new(false);
+    let on_submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        failure.set(None);
+        let body = LoginRequest {
+            username: username.get_untracked(),
+            password: Secret::new(password.get_untracked()),
+        };
+        spawn_local(async move {
+            let result = Client::new(FetchTransport)
+                .call::<Bootstrap, _>(&LOGIN, &[], &[], Some(&body))
+                .await;
+            password.set(String::new());
+            busy.set(false);
+            match result {
+                Ok(boot) => state.set(SessionState::from_bootstrap(Ok(boot))),
+                Err(error) => failure.set(Some(LoginFailure::from_error(&error))),
+            }
+        });
+    };
+    view! {
+        <main class="login">
+            <h1>"Sign in to Wardenlens"</h1>
+            <form id=hooks::LOGIN_FORM on:submit=on_submit>
+                <label for=hooks::LOGIN_USERNAME>"Username"</label>
+                <input
+                    id=hooks::LOGIN_USERNAME
+                    name="username"
+                    type="text"
+                    autocomplete="username"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    required
+                    prop:value=move || username.get()
+                    on:input=move |ev| username.set(event_target_value(&ev))
+                />
+                <label for=hooks::LOGIN_PASSWORD>"Password"</label>
+                <input
+                    id=hooks::LOGIN_PASSWORD
+                    name="password"
+                    type="password"
+                    autocomplete="current-password"
+                    required
+                    prop:value=move || password.get()
+                    on:input=move |ev| password.set(event_target_value(&ev))
+                />
+                <button id=hooks::LOGIN_SUBMIT type="submit" prop:disabled=move || busy.get()>
+                    "Sign in"
+                </button>
+                {move || {
+                    failure
+                        .get()
+                        .map(|f| {
+                            view! {
+                                <p id=hooks::LOGIN_ERROR class="error" role="alert">
+                                    {f.message()}
+                                </p>
+                            }
+                        })
+                }}
+            </form>
+        </main>
     }
 }
 
@@ -38,13 +214,13 @@ const fn icon(section: Section) -> &'static str {
 }
 
 #[component]
-fn Shell() -> impl IntoView {
+fn Shell(state: RwSignal<SessionState>, info: SessionInfo) -> impl IntoView {
     let location = use_location();
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     view! {
         <a class="skip-link" href="#main">"Skip to content"</a>
         <div class="shell">
-            <TopBar />
+            <TopBar state user=info.user environment=info.environment />
             <nav class="nav" aria-label="Sections">
                 {Section::ALL
                     .into_iter()
@@ -62,6 +238,8 @@ fn Shell() -> impl IntoView {
                 {move || match route.get() {
                     Route::Section(section) => view! { <EmptyPage section /> }.into_any(),
                     Route::NotFound => view! { <NotFound /> }.into_any(),
+                    // The guard leaves the login page for the return route; nothing to show meanwhile.
+                    Route::Login => ().into_any(),
                 }}
             </main>
         </div>
@@ -69,11 +247,42 @@ fn Shell() -> impl IntoView {
 }
 
 #[component]
-fn TopBar() -> impl IntoView {
+fn TopBar(state: RwSignal<SessionState>, user: String, environment: Environment) -> impl IntoView {
     let theme = RwSignal::new(Theme::default());
+    let logout_failed = RwSignal::new(false);
+    let on_logout = move |_| {
+        // Every request carries the CSRF token of the session, the logout included.
+        let Some(token) = state.get_untracked().csrf_token() else {
+            return;
+        };
+        logout_failed.set(false);
+        spawn_local(async move {
+            let result = Client::new(FetchTransport)
+                .with_csrf(token)
+                .call::<(), ()>(&LOGOUT, &[], &[], None)
+                .await;
+            match LogoutOutcome::from_result(&result) {
+                LogoutOutcome::SignedOut => state.set(SessionState::Anonymous),
+                LogoutOutcome::Failed => logout_failed.set(true),
+            }
+        });
+    };
     view! {
         <header class="topbar">
             <span class="brand">"Wardenlens"</span>
+            {environment
+                .badge()
+                .map(|text| {
+                    view! {
+                        <span
+                            class="env-badge"
+                            id=hooks::ENV_BADGE
+                            data-environment=environment.attribute()
+                        >
+                            {text}
+                        </span>
+                    }
+                })}
             <span class="slot health" id="slot-health" aria-live="polite">"Cameras: \u{2014}"</span>
             <span class="slot disk" id="slot-disk" aria-live="polite">"Disk: \u{2014}"</span>
             <button
@@ -87,6 +296,21 @@ fn TopBar() -> impl IntoView {
             >
                 {move || theme.get().label()}
             </button>
+            <span class="slot user" id=hooks::SESSION_USER>{user}</span>
+            <button class="logout" id=hooks::LOGOUT_BUTTON type="button" on:click=on_logout>
+                "Sign out"
+            </button>
+            {move || {
+                logout_failed
+                    .get()
+                    .then(|| {
+                        view! {
+                            <span class="error" id=hooks::LOGOUT_ERROR role="alert">
+                                "Could not sign out. Try again."
+                            </span>
+                        }
+                    })
+            }}
         </header>
     }
 }

@@ -1,0 +1,619 @@
+//! Session state and the login logic (task #297; ADR 0009 sections 3, 4 and 6, ADR 0010 sections 7 and 9).
+//!
+//! Pure: no browser type, so the native tests cover exactly the code the browser runs. The session lives only in the
+//! `HttpOnly` cookie the server sets; the only secret this module keeps is the CSRF token, which is held in memory
+//! (never written to any browser storage, `tests/login_storage_scan.rs` scans the sources for that) and is redacted
+//! from `Debug`.
+
+use crate::api::client::{ApiError, encode_query_value};
+use crate::api::types::{Bootstrap, Secret};
+use crate::routes::{LOGIN_PATH, Route, resolve};
+
+/// The route a login lands on when no valid return route was remembered.
+pub const DEFAULT_RETURN: &str = "/live";
+
+/// Element ids and `data-` hooks that browser tests (#475) drive. They are part of the contract of this page: a
+/// rename is a breaking change for those tests.
+pub mod hooks {
+    /// The login `<form>`.
+    pub const LOGIN_FORM: &str = "login-form";
+    /// The username `<input>`.
+    pub const LOGIN_USERNAME: &str = "login-username";
+    /// The password `<input>`.
+    pub const LOGIN_PASSWORD: &str = "login-password";
+    /// The submit `<button>`.
+    pub const LOGIN_SUBMIT: &str = "login-submit";
+    /// The error paragraph of the login form (`role="alert"`), present only while there is an error.
+    pub const LOGIN_ERROR: &str = "login-error";
+    /// The "sign-in unavailable" notice (the permanent 503 stand-in of ADR 0009 #447).
+    pub const SIGNIN_UNAVAILABLE: &str = "signin-unavailable";
+    /// The notice shown when the session could not be read for another reason, with a manual retry button.
+    pub const SESSION_FAILED: &str = "session-failed";
+    /// The manual retry button of [`SESSION_FAILED`].
+    pub const SESSION_RETRY: &str = "session-retry";
+    /// The logout `<button>`.
+    pub const LOGOUT_BUTTON: &str = "logout-button";
+    /// The paragraph that reports a failed logout.
+    pub const LOGOUT_ERROR: &str = "logout-error";
+    /// The environment badge; carries `data-environment`.
+    pub const ENV_BADGE: &str = "env-badge";
+    /// The signed-in user's name in the top bar.
+    pub const SESSION_USER: &str = "session-user";
+    /// The attribute of the application root that holds [`super::SessionState::name`].
+    pub const STATE_ATTRIBUTE: &str = "data-session-state";
+
+    /// Every id above, for the uniqueness test.
+    pub const IDS: &[&str] = &[
+        LOGIN_FORM,
+        LOGIN_USERNAME,
+        LOGIN_PASSWORD,
+        LOGIN_SUBMIT,
+        LOGIN_ERROR,
+        SIGNIN_UNAVAILABLE,
+        SESSION_FAILED,
+        SESSION_RETRY,
+        LOGOUT_BUTTON,
+        LOGOUT_ERROR,
+        ENV_BADGE,
+        SESSION_USER,
+    ];
+}
+
+/// The deployment the server runs as (`service.environment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Environment {
+    /// The production service: no badge.
+    Production,
+    /// A staging service: the orange badge.
+    Staging,
+    /// A value this UI does not know: no badge, never a crash.
+    Other,
+}
+
+impl Environment {
+    /// Reads the `environment` string of the bootstrap body.
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "production" => Self::Production,
+            "staging" => Self::Staging,
+            _ => Self::Other,
+        }
+    }
+
+    /// The badge text, if this environment shows one.
+    pub const fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Staging => Some("STAGING"),
+            Self::Production | Self::Other => None,
+        }
+    }
+
+    /// The value of the badge's `data-environment` attribute.
+    pub const fn attribute(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Staging => "staging",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// A signed-in session as the UI holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// The login name.
+    pub user: String,
+    /// `admin` or `viewer`, as the server spells it.
+    pub role: String,
+    /// The deployment.
+    pub environment: Environment,
+    /// The CSRF token; redacted from `Debug`.
+    csrf: Secret,
+}
+
+impl SessionInfo {
+    /// Builds the session from a login or bootstrap body.
+    pub fn from_bootstrap(body: Bootstrap) -> Self {
+        Self {
+            environment: Environment::parse(&body.environment),
+            user: body.user.name,
+            role: body.user.role,
+            csrf: body.csrf_token,
+        }
+    }
+
+    /// The CSRF token to hand to `Client::with_csrf`.
+    pub fn csrf_token(&self) -> String {
+        self.csrf.expose().to_owned()
+    }
+}
+
+/// What the UI knows about the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionState {
+    /// The bootstrap request is in flight.
+    Loading,
+    /// No valid session: show the login page.
+    Anonymous,
+    /// Signed in.
+    Active(SessionInfo),
+    /// The server answered `503` to the session route. ADR 0009 (#447): the stand-in is permanent until the operator
+    /// repairs it and restarts, so this state is final and is never polled; a transient `503` lands here too and the
+    /// page offers no retry either (a reload is the retry).
+    Unavailable,
+    /// The session could not be read for another reason (network, an unexpected status): a manual retry is offered.
+    Failed,
+}
+
+impl SessionState {
+    /// The state after the session bootstrap (`ops::GET_SESSION`).
+    pub fn from_bootstrap(result: Result<Bootstrap, ApiError>) -> Self {
+        match result {
+            Ok(body) => Self::Active(SessionInfo::from_bootstrap(body)),
+            Err(ApiError::Unauthenticated) => Self::Anonymous,
+            Err(ApiError::Status(503)) => Self::Unavailable,
+            Err(_) => Self::Failed,
+        }
+    }
+
+    /// The state after any other API call failed: a `401` ends the session whatever the call was.
+    #[must_use]
+    pub fn after_error(&self, error: &ApiError) -> Self {
+        match error {
+            ApiError::Unauthenticated => Self::Anonymous,
+            _ => self.clone(),
+        }
+    }
+
+    /// The value of [`hooks::STATE_ATTRIBUTE`].
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Anonymous => "anonymous",
+            Self::Active(_) => "active",
+            Self::Unavailable => "unavailable",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The CSRF token, while signed in.
+    pub fn csrf_token(&self) -> Option<String> {
+        match self {
+            Self::Active(info) => Some(info.csrf_token()),
+            _ => None,
+        }
+    }
+}
+
+/// Why a login did not succeed, from the response status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginFailure {
+    /// `401` (wrong credentials, one body for every cause) or `403` (`origin_not_allowed`, `insecure_transport`).
+    Refused,
+    /// `429`: throttled.
+    Throttled,
+    /// `503`: sign-in is unavailable.
+    Unavailable,
+    /// Anything else, including a network failure.
+    Other,
+}
+
+impl LoginFailure {
+    /// Classifies the error of the login call.
+    pub fn from_error(error: &ApiError) -> Self {
+        match error {
+            ApiError::Unauthenticated | ApiError::Status(403) => Self::Refused,
+            ApiError::Status(429) => Self::Throttled,
+            ApiError::Status(503) => Self::Unavailable,
+            _ => Self::Other,
+        }
+    }
+
+    /// The message shown under the form. It never says which part of the credentials was wrong.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Refused => "Sign-in failed. Check the username and password and try again.",
+            Self::Throttled => "Too many attempts. Wait a few minutes and try again.",
+            Self::Unavailable => "Sign-in unavailable.",
+            Self::Other => "Sign-in did not complete. Try again.",
+        }
+    }
+}
+
+/// The login path that remembers `requested`: `/login?next=<percent-encoded route>`. A path that is not a route of this
+/// application is not remembered, so the query is never a way to carry anything else.
+pub fn login_path_for(requested: &str) -> String {
+    match resolve(requested) {
+        Route::Section(_) => format!("{LOGIN_PATH}?next={}", encode_query_value(requested)),
+        Route::Login | Route::NotFound => LOGIN_PATH.to_owned(),
+    }
+}
+
+/// Where a login lands: `next` when it is a route of a section (the pass-list rule of `resolve`: valid segments, a
+/// known root, never `login`, no scheme, no host, no query), else [`DEFAULT_RETURN`]. A crafted `?next=` can never
+/// leave the site.
+pub fn return_route(next: Option<&str>) -> String {
+    match next {
+        Some(path) if matches!(resolve(path), Route::Section(_)) => path.to_owned(),
+        _ => DEFAULT_RETURN.to_owned(),
+    }
+}
+
+/// The navigation the current state demands at `path`, or `None` to stay. `next` is the decoded `next` query value.
+///
+/// Anonymous on any page but login goes to login (remembering `path`). Signed in on the login page goes to the
+/// return route. Every result is a fixed point: applying the guard at the result does not navigate again.
+pub fn guard(state: &SessionState, path: &str, next: Option<&str>) -> Option<String> {
+    let on_login = resolve(path) == Route::Login;
+    match state {
+        SessionState::Anonymous if !on_login => Some(login_path_for(path)),
+        SessionState::Active(_) if on_login => Some(return_route(next)),
+        _ => None,
+    }
+}
+
+/// What a logout call leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogoutOutcome {
+    /// The session is gone: `204`, or `401` (it was already gone). Return to login.
+    SignedOut,
+    /// The server did not end the session (`403`, `503`, network): stay signed in and say so.
+    Failed,
+}
+
+impl LogoutOutcome {
+    /// Classifies the result of the logout call.
+    pub fn from_result(result: &Result<(), ApiError>) -> Self {
+        match result {
+            Ok(()) | Err(ApiError::Unauthenticated) => Self::SignedOut,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::client::TransportError;
+    use crate::api::types::BootstrapUser;
+
+    fn body(env: &str) -> Bootstrap {
+        Bootstrap {
+            user: BootstrapUser {
+                name: "ann".into(),
+                role: "viewer".into(),
+            },
+            csrf_token: Secret::new("CSRF-TOKEN-VALUE".into()),
+            environment: env.into(),
+            idle_expires_at_ms: 1,
+            absolute_expires_at_ms: 2,
+            ui_bundle: None,
+        }
+    }
+
+    fn active() -> SessionState {
+        SessionState::from_bootstrap(Ok(body("production")))
+    }
+
+    #[test]
+    fn the_bootstrap_maps_every_outcome() {
+        assert!(matches!(active(), SessionState::Active(ref i) if i.user == "ann"));
+        assert_eq!(active().csrf_token().as_deref(), Some("CSRF-TOKEN-VALUE"));
+        for (err, want) in [
+            (ApiError::Unauthenticated, SessionState::Anonymous),
+            (ApiError::Status(503), SessionState::Unavailable),
+            (ApiError::Status(403), SessionState::Failed),
+            (ApiError::Status(500), SessionState::Failed),
+            (ApiError::Decode, SessionState::Failed),
+            (
+                ApiError::Transport(TransportError::Network),
+                SessionState::Failed,
+            ),
+        ] {
+            assert_eq!(
+                SessionState::from_bootstrap(Err(err.clone())),
+                want,
+                "{err:?}"
+            );
+        }
+        assert_eq!(SessionState::Anonymous.csrf_token(), None);
+        assert_eq!(SessionState::Unavailable.csrf_token(), None);
+    }
+
+    #[test]
+    fn the_state_never_prints_the_csrf_token() {
+        let shown = format!("{:?} {:?}", active(), body("production"));
+        assert!(!shown.contains("CSRF-TOKEN-VALUE"), "{shown}");
+    }
+
+    #[test]
+    fn a_401_from_any_call_ends_the_session_and_nothing_else_does() {
+        assert_eq!(
+            active().after_error(&ApiError::Unauthenticated),
+            SessionState::Anonymous
+        );
+        assert_eq!(
+            SessionState::Loading.after_error(&ApiError::Unauthenticated),
+            SessionState::Anonymous
+        );
+        for err in [
+            ApiError::Status(403),
+            ApiError::Status(500),
+            ApiError::Status(503),
+            ApiError::Decode,
+            ApiError::Transport(TransportError::Network),
+        ] {
+            assert_eq!(active().after_error(&err), active(), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn the_badge_shows_for_staging_only() {
+        assert_eq!(Environment::parse("staging").badge(), Some("STAGING"));
+        for other in ["production", "", "Staging", "STAGING", "dev", "staging "] {
+            assert_eq!(Environment::parse(other).badge(), None, "{other:?}");
+        }
+        assert_eq!(Environment::parse("staging").attribute(), "staging");
+        assert_eq!(Environment::parse("production").attribute(), "production");
+        assert_eq!(Environment::parse("x").attribute(), "other");
+        let SessionState::Active(info) = SessionState::from_bootstrap(Ok(body("staging"))) else {
+            panic!("active");
+        };
+        assert_eq!(info.environment.badge(), Some("STAGING"));
+    }
+
+    #[test]
+    fn login_failures_are_classified_and_never_name_the_cause() {
+        for (err, want) in [
+            (ApiError::Unauthenticated, LoginFailure::Refused),
+            (ApiError::Status(403), LoginFailure::Refused),
+            (ApiError::Status(429), LoginFailure::Throttled),
+            (ApiError::Status(503), LoginFailure::Unavailable),
+            (ApiError::Status(400), LoginFailure::Other),
+            (ApiError::Status(408), LoginFailure::Other),
+            (ApiError::Status(500), LoginFailure::Other),
+            (ApiError::Decode, LoginFailure::Other),
+            (
+                ApiError::Transport(TransportError::Network),
+                LoginFailure::Other,
+            ),
+        ] {
+            assert_eq!(LoginFailure::from_error(&err), want, "{err:?}");
+        }
+        let messages = [
+            LoginFailure::Refused,
+            LoginFailure::Throttled,
+            LoginFailure::Unavailable,
+            LoginFailure::Other,
+        ]
+        .map(LoginFailure::message);
+        for (i, a) in messages.iter().enumerate() {
+            assert_ne!(*a, "");
+            for b in &messages[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert!(LoginFailure::Unavailable.message().contains("unavailable"));
+    }
+
+    #[test]
+    fn a_requested_route_is_remembered_encoded() {
+        assert_eq!(login_path_for("/live"), "/login?next=%2Flive");
+        assert_eq!(
+            login_path_for("/archive/cam-1/2026-11-29T10:00:00+02:00"),
+            "/login?next=%2Farchive%2Fcam-1%2F2026-11-29T10%3A00%3A00%2B02%3A00"
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_route_is_not_remembered() {
+        for path in [
+            "",
+            "/login",
+            "/login/a",
+            "//evil.example",
+            "/nope",
+            "/live?x=1",
+            "/live#a",
+            "https://evil.example/",
+            "/live/%2e%2e",
+            "/live/a/b/c",
+        ] {
+            assert_eq!(login_path_for(path), "/login", "{path:?}");
+        }
+    }
+
+    #[test]
+    fn the_return_route_is_a_validated_section_route_or_the_default() {
+        for good in [
+            "/live",
+            "/recent",
+            "/",
+            "/cameras/reolink-1",
+            "/archive/a/b",
+        ] {
+            assert_eq!(return_route(Some(good)), good);
+        }
+        for bad in [
+            "",
+            "login",
+            "/login",
+            "/login/x",
+            "//evil.example",
+            "///",
+            "/\\evil.example",
+            "https://evil.example",
+            "javascript:alert(1)",
+            "/live?next=/x",
+            "/live#x",
+            "/live/../x",
+            "/live/%2e%2e",
+            "/live\n",
+            "/live/a/b/c",
+            "/api",
+            "/assets/x.js",
+            " /live",
+        ] {
+            assert_eq!(return_route(Some(bad)), DEFAULT_RETURN, "{bad:?}");
+        }
+        assert_eq!(return_route(None), DEFAULT_RETURN);
+    }
+
+    #[test]
+    fn remembered_routes_round_trip_through_the_return_route() {
+        for path in [
+            "/live",
+            "/settings",
+            "/archive/cam-1/2026-11-29T10:00:00+02:00",
+        ] {
+            let login = login_path_for(path);
+            let next = login.strip_prefix("/login?next=").expect("has next");
+            // The router hands the page the decoded value; decode the two escapes these routes can carry.
+            let decoded = next
+                .replace("%2F", "/")
+                .replace("%3A", ":")
+                .replace("%2B", "+");
+            assert_eq!(return_route(Some(&decoded)), path);
+        }
+    }
+
+    #[test]
+    fn the_guard_sends_anonymous_users_to_login_and_back() {
+        // A 401 anywhere routes to login and keeps the requested route ...
+        assert_eq!(
+            guard(&SessionState::Anonymous, "/cameras/c1", None).as_deref(),
+            Some("/login?next=%2Fcameras%2Fc1")
+        );
+        // ... and signing in returns there.
+        assert_eq!(
+            guard(&active(), "/login", Some("/cameras/c1")).as_deref(),
+            Some("/cameras/c1")
+        );
+        // Anonymous on the login page stays; signed in elsewhere stays.
+        assert_eq!(guard(&SessionState::Anonymous, "/login", None), None);
+        assert_eq!(guard(&active(), "/live", None), None);
+    }
+
+    #[test]
+    fn the_guard_does_not_navigate_while_loading_unavailable_or_failed() {
+        for state in [
+            SessionState::Loading,
+            SessionState::Unavailable,
+            SessionState::Failed,
+        ] {
+            for path in ["/", "/live", "/login", "/nope"] {
+                assert_eq!(guard(&state, path, Some("/live")), None, "{state:?} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_signed_in_user_on_login_with_a_hostile_next_lands_on_the_default() {
+        for next in [
+            None,
+            Some("//evil.example"),
+            Some("/login"),
+            Some("https://x"),
+        ] {
+            assert_eq!(
+                guard(&active(), "/login", next).as_deref(),
+                Some(DEFAULT_RETURN)
+            );
+        }
+    }
+
+    #[test]
+    fn every_guard_result_is_a_fixed_point() {
+        let paths = [
+            "/",
+            "/live",
+            "/login",
+            "/login/x",
+            "/nope",
+            "/live/a",
+            "//x",
+            "/archive/a/b",
+        ];
+        let nexts = [
+            None,
+            Some("/live"),
+            Some("/login"),
+            Some("//evil"),
+            Some("/cameras/c"),
+        ];
+        for state in [SessionState::Anonymous, active()] {
+            for path in paths {
+                for next in nexts {
+                    let Some(target) = guard(&state, path, next) else {
+                        continue;
+                    };
+                    // Split off the query the way the router does.
+                    let (target_path, query) = target
+                        .split_once('?')
+                        .map_or((target.as_str(), None), |(p, q)| (p, Some(q)));
+                    let next_again = query.and_then(|q| q.strip_prefix("next=")).map(|v| {
+                        v.replace("%2F", "/")
+                            .replace("%3A", ":")
+                            .replace("%2B", "+")
+                    });
+                    assert_eq!(
+                        guard(&state, target_path, next_again.as_deref()),
+                        None,
+                        "{state:?} {path} {next:?} -> {target}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn logout_returns_to_login_unless_the_server_refused() {
+        assert_eq!(
+            LogoutOutcome::from_result(&Ok(())),
+            LogoutOutcome::SignedOut
+        );
+        assert_eq!(
+            LogoutOutcome::from_result(&Err(ApiError::Unauthenticated)),
+            LogoutOutcome::SignedOut
+        );
+        for err in [
+            ApiError::Status(403),
+            ApiError::Status(503),
+            ApiError::Status(500),
+            ApiError::Transport(TransportError::Network),
+        ] {
+            assert_eq!(
+                LogoutOutcome::from_result(&Err(err.clone())),
+                LogoutOutcome::Failed,
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hook_ids_are_unique_non_empty_and_css_safe() {
+        let mut seen = std::collections::BTreeSet::new();
+        for id in hooks::IDS {
+            assert_ne!(*id, "");
+            assert!(
+                id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{id}"
+            );
+            assert!(seen.insert(*id), "duplicate {id}");
+        }
+        assert!(hooks::STATE_ATTRIBUTE.starts_with("data-"));
+    }
+
+    #[test]
+    fn the_state_names_are_distinct() {
+        let names = [
+            SessionState::Loading.name(),
+            SessionState::Anonymous.name(),
+            active().name(),
+            SessionState::Unavailable.name(),
+            SessionState::Failed.name(),
+        ];
+        let set: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(set.len(), names.len());
+    }
+}

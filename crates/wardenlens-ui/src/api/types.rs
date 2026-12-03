@@ -97,6 +97,44 @@ impl ApiField for u32 {
 impl ApiField for u64 {
     const KIND: Kind = Kind::Unsigned(64);
 }
+/// A credential carried in a body: a password or the CSRF token. It serialises as a plain string, and its `Debug`
+/// output is redacted, so no type that holds one can print it by accident.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self)
+    }
+}
+
+impl Secret {
+    /// Wraps a credential.
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// The credential, for the one place that must send it (a header or a body).
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl ApiField for Secret {
+    const KIND: Kind = Kind::String;
+}
 impl ApiField for bool {
     const KIND: Kind = Kind::Boolean;
 }
@@ -329,6 +367,44 @@ api_type! {
     }
 }
 
+api_type! {
+    /// The login request body.
+    LoginRequest = "LoginRequest" {
+        /// The login name.
+        username: String,
+        /// The password.
+        password: Secret,
+    }
+}
+
+api_type! {
+    /// The user part of the bootstrap body.
+    BootstrapUser = "BootstrapUser" {
+        /// The login name.
+        name: String,
+        /// `admin` or `viewer`.
+        role: String,
+    }
+}
+
+api_type! {
+    /// The body of the login and of the session bootstrap.
+    Bootstrap = "Bootstrap" {
+        /// The signed-in user.
+        user: BootstrapUser,
+        /// The CSRF token to send as `X-Wardenlens-Csrf`.
+        csrf_token: Secret,
+        /// `production` or `staging`.
+        environment: String,
+        /// When the session goes idle-expired if unused, Unix milliseconds.
+        idle_expires_at_ms: i64,
+        /// When the session ends whatever happens, Unix milliseconds.
+        absolute_expires_at_ms: i64,
+        /// The UI bundle id, when the server has one.
+        ui_bundle: Option<String>,
+    }
+}
+
 /// A type's schema description, for the registry below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeInfo {
@@ -361,6 +437,9 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<TierDto>(),
     TypeInfo::of::<SegmentDto>(),
     TypeInfo::of::<SegmentList>(),
+    TypeInfo::of::<LoginRequest>(),
+    TypeInfo::of::<BootstrapUser>(),
+    TypeInfo::of::<Bootstrap>(),
 ];
 
 /// A string enum's name and values, for the registry below.

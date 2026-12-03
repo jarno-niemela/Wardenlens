@@ -62,15 +62,23 @@ impl Section {
     }
 }
 
-/// Roots that the server passes through to `index.html` but that have no page in this crate yet. `login` belongs to
-/// task #297; until then the UI renders its not-found view for it, which ADR 0010 risk 10 accepts.
-pub const RESERVED_ROOTS: &[&str] = &["login"];
+/// Roots that the server passes through to `index.html` but that have no page in this crate yet. None now: `login`
+/// has its page (task #297).
+pub const RESERVED_ROOTS: &[&str] = &[];
+
+/// The root of the login page, an entry of `ui-routes.txt`. It takes no detail segment.
+pub const LOGIN_ROOT: &str = "login";
+
+/// The login page's path.
+pub const LOGIN_PATH: &str = "/login";
 
 /// What a browser path shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     /// A page of a section. The path may carry up to two detail segments, which the page validates itself.
     Section(Section),
+    /// The login page, exactly `/login` (the return route travels in the query, which `resolve` never sees).
+    Login,
     /// Anything else.
     NotFound,
 }
@@ -105,6 +113,13 @@ pub fn resolve(path: &str) -> Route {
     let Some(root) = parts.next() else {
         return Route::NotFound;
     };
+    if root == LOGIN_ROOT {
+        return if parts.next().is_none() {
+            Route::Login
+        } else {
+            Route::NotFound
+        };
+    }
     let Some(section) = Section::ALL.into_iter().find(|s| s.root() == root) else {
         return Route::NotFound;
     };
@@ -155,7 +170,9 @@ mod tests {
             "/live/a/b/c",
             "/api",
             "/assets",
-            "/login",
+            "/login/",
+            "/login/a",
+            "/Login",
             "/live/%2e",
             "/live/a%2Fb",
             "/live/a\\b",
@@ -204,9 +221,16 @@ mod tests {
             .iter()
             .map(|s| s.root().to_owned())
             .chain(RESERVED_ROOTS.iter().map(|s| (*s).to_owned()))
+            .chain([LOGIN_ROOT.to_owned()])
             .collect();
         ours.sort();
         assert_eq!(ours, route_file_roots());
+    }
+
+    #[test]
+    fn login_is_its_own_route_and_equals_its_path() {
+        assert_eq!(resolve("/login"), Route::Login);
+        assert_eq!(LOGIN_PATH, format!("/{LOGIN_ROOT}"));
     }
 
     #[test]

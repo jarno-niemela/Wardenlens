@@ -154,5 +154,46 @@ pub const LIST_RECORDINGS: Op = Op {
     response: Some("SegmentList"),
 };
 
+/// `GET /api/v1/session`: the session bootstrap (user, role, environment and the CSRF token).
+pub const GET_SESSION: Op = Op {
+    id: "get_session",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/session",
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("Bootstrap"),
+};
+
+/// `POST /api/v1/session`: logs in.
+pub const LOGIN: Op = Op {
+    id: "login",
+    kind: OpKind::Http(Method::Post),
+    path: "/api/v1/session",
+    path_params: &[],
+    query: &[],
+    request: Some("LoginRequest"),
+    response: Some("Bootstrap"),
+};
+
+/// `DELETE /api/v1/session`: logs out; the server answers `204`.
+pub const LOGOUT: Op = Op {
+    id: "logout",
+    kind: OpKind::Http(Method::Delete),
+    path: "/api/v1/session",
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: None,
+};
+
 /// Every operation the UI may call. A page task adds its rows here and nowhere else.
-pub const OPS: &[Op] = &[HEALTH, LIST_CAMERAS, GET_CAMERA, LIST_RECORDINGS];
+pub const OPS: &[Op] = &[
+    HEALTH,
+    LIST_CAMERAS,
+    GET_CAMERA,
+    LIST_RECORDINGS,
+    GET_SESSION,
+    LOGIN,
+    LOGOUT,
+];
