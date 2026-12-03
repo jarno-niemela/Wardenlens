@@ -117,7 +117,7 @@ window.__done = Promise.resolve(1);
         let f = fixture("<button id=\"b\" class=\"hit\">open</button>", &script).await;
         f.open("/").await.unwrap();
         let mut attached = f.page().cdp().subscribe("Target.attachedToTarget");
-        click(&f.page(), "#b").await;
+        click(&f.page(), f.browser().layers(), "#b").await;
         tokio::time::timeout(std::time::Duration::from_secs(30), attached.recv())
             .await
             .expect("no popup target within the hang guard");

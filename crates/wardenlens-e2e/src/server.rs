@@ -134,9 +134,14 @@ impl Server {
         format!("{}{path}", self.origin())
     }
 
-    /// Stops the server and waits until its task has ended: the listener is closed when this returns. The
-    /// task is aborted, not asked to finish: a graceful shutdown waits for every open connection, and the
-    /// connections of a browser that was speculatively preloading from here kept it waiting 20 s.
+    /// Stops the server and waits until its accept task has ended: the listener is closed when this
+    /// returns. The task is aborted, not asked to finish, because a graceful shutdown waits for every open
+    /// keep-alive connection to drain and nothing here needs them drained (Chrome is already gone when a
+    /// [`Fixture`](crate::Fixture) stops its server). **The per-connection tasks `axum::serve` spawned are
+    /// detached, not aborted**: they end when their peers close, which is at once for a dead browser, and
+    /// otherwise when the test's runtime ends. (An earlier version of this comment blamed a 20 s stop on
+    /// preloading connections; that delay was the round trip of a refused prerender session in the
+    /// end-of-test check, now bounded, not the server.)
     pub async fn stop(mut self) {
         self.shutdown();
         if let Some(task) = self.task.take() {

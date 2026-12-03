@@ -100,6 +100,16 @@ fn every_violation_has_its_own_message() {
             blocked: "b".into(),
         },
         Violation::WindowOpen { url: "w".into() },
+        Violation::ForbiddenApi {
+            name: "WebTransport".into(),
+        },
+        Violation::WebTransport {
+            url: "https://x/".into(),
+        },
+        Violation::CspIssue {
+            directive: "d".into(),
+            blocked: "b".into(),
+        },
         Violation::SpeculativeLink {
             rel: "preconnect".into(),
             url: "u".into(),
@@ -137,4 +147,88 @@ fn the_log_is_bounded_and_the_overflow_is_counted_in_the_failure() {
     let msg = r.check().unwrap_err().to_string();
     assert!(msg.contains("2 more entries past the 1000 kept"), "{msg}");
     assert!(!msg.contains("http://over/1"));
+}
+
+// ---- the browser-side CSP signal (round 3) ----
+
+fn csp(d: &str) -> Violation {
+    Violation::Csp {
+        directive: d.to_owned(),
+        blocked: "b".to_owned(),
+    }
+}
+
+fn issue(d: &str) -> Violation {
+    Violation::CspIssue {
+        directive: d.to_owned(),
+        blocked: "x".to_owned(),
+    }
+}
+
+/// A browser-side issue is covered by one page-side report of the same directive, and only one.
+#[test]
+fn a_browser_issue_is_covered_by_a_page_report_of_the_same_directive_once() {
+    let r = Report::new();
+    r.expect(csp("connect-src"));
+    r.add(csp("connect-src"));
+    r.add(issue("connect-src"));
+    assert!(r.check().is_ok(), "{:?}", r.check());
+
+    // Two issues, one page report: the second one was hidden.
+    let r = Report::new();
+    r.expect(csp("connect-src"));
+    r.add(csp("connect-src"));
+    r.add(issue("connect-src"));
+    r.add(issue("connect-src"));
+    let msg = r.check().unwrap_err().to_string();
+    assert!(
+        msg.contains("seen by the browser") && msg.contains("connect-src"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_browser_issue_with_no_page_report_fails_the_test_whatever_is_expected() {
+    for expected in [false, true] {
+        let r = Report::new();
+        if expected {
+            r.expect(csp("img-src"));
+        }
+        r.add(issue("img-src"));
+        let msg = r.check().unwrap_err().to_string();
+        assert!(
+            msg.contains("the page's own report is missing or was hidden"),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn a_page_report_of_another_directive_does_not_cover_an_issue() {
+    let r = Report::new();
+    r.expect(csp("script-src"));
+    r.add(csp("script-src"));
+    r.add(issue("img-src"));
+    assert!(r.check().unwrap_err().to_string().contains("img-src"));
+}
+
+/// The order of the entries does not matter: the issue may come before the page's report.
+#[test]
+fn an_issue_before_its_page_report_is_covered_too() {
+    let r = Report::new();
+    r.expect(csp("img-src"));
+    r.add(issue("img-src"));
+    r.add(csp("img-src"));
+    assert!(r.check().is_ok());
+}
+
+/// An unexpected page report still fails even though its issue is covered by it.
+#[test]
+fn a_covered_issue_does_not_excuse_an_unexpected_page_report() {
+    let r = Report::new();
+    r.add(csp("img-src"));
+    r.add(issue("img-src"));
+    let msg = r.check().unwrap_err().to_string();
+    assert!(msg.contains("CSP violation img-src: blocked b"), "{msg}");
+    assert!(!msg.contains("seen by the browser"), "{msg}");
 }

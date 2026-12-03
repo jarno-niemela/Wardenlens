@@ -92,8 +92,10 @@ pub(crate) async fn done(session: &Session) -> Value {
 }
 
 /// Left-clicks the centre of the element `selector` with real input events (`Input.dispatchMouseEvent`),
-/// so the click carries a user gesture.
-pub(crate) async fn click(session: &Session, selector: &str) {
+/// so the click carries a user gesture. A click that opens a popup whose layers cannot be enabled never
+/// returns (the opener waits for the popup, which is closed, not resumed); the failure then names what the
+/// layers recorded, instead of leaving only a timeout.
+pub(crate) async fn click(session: &Session, layers: &wardenlens_e2e::Layers, selector: &str) {
     let rect = session
         .evaluate(&format!(
             "(() => {{ const r = document.querySelector({selector:?}).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
@@ -102,13 +104,18 @@ pub(crate) async fn click(session: &Session, selector: &str) {
         .unwrap();
     let (x, y) = (rect[0].as_f64().unwrap(), rect[1].as_f64().unwrap());
     for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
-        session
+        if let Err(e) = session
             .send(
                 "Input.dispatchMouseEvent",
                 json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
             )
             .await
-            .unwrap();
+        {
+            panic!(
+                "{kind} failed: {e}; the layers recorded: {:?}",
+                layers.report().entries()
+            );
+        }
     }
 }
 
@@ -199,6 +206,47 @@ pub(crate) async fn assert_speculative_links_fail_and_reach_nobody(markup: bool)
                 "bytes reached a speculative target: {msg}"
             );
         }
+    })
+    .await
+    .unwrap();
+}
+
+/// Teardown escape (security round 2): a `fetch(..., {keepalive: true})` or a beacon fired by a
+/// `visibilitychange`, `pagehide` or `unload` handler while the browser is closed was continued by Chrome
+/// after the sessions were gone and reached another loopback port (4 of 4 runs, ADR 0011 M36). The end-of-test
+/// check navigates every page to `about:blank` first, while interception still answers: the request is
+/// failed and recorded, the test fails, and the listener gets no connection and no byte.
+pub(crate) async fn assert_unload_requests_are_failed(handler: &str, expect_name: &str) {
+    use std::net::Ipv4Addr;
+    use wardenlens_e2e::listeners::{PlainPage, TcpRecorder};
+    use wardenlens_e2e::{Browser, BrowserPermit};
+    let other = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let url = format!("http://127.0.0.1:{}/{expect_name}", other.port().unwrap());
+    let html = format!(
+        "<!doctype html><title>plain</title><script>{handler}</script><script>window.__done = Promise.resolve('ok');</script>"
+    )
+    .replace("URL", &url);
+    tokio::time::timeout(GUARD, async {
+        let permit = BrowserPermit::acquire().await.unwrap();
+        let plain = PlainPage::start(&html).await.unwrap();
+        let browser = Browser::launch(permit).await.unwrap();
+        browser.layers().allow_origin_port(plain.port());
+        browser.page().navigate(&plain.url()).await.unwrap();
+        assert_eq!(done(&browser.page()).await, "ok");
+        let verdict = browser.check_layers().await;
+        browser.teardown().await.unwrap();
+        let msg = failure(verdict);
+        assert!(msg.contains(&format!("blocked request {url}")), "{msg}");
+        assert_eq!(
+            other.connections(),
+            0,
+            "a connection was opened at teardown: {msg}"
+        );
+        assert_eq!(
+            other.requests(),
+            0,
+            "bytes reached the listener at teardown: {msg}"
+        );
     })
     .await
     .unwrap();

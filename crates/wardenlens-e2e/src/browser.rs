@@ -438,7 +438,9 @@ impl Browser {
         &self.layers
     }
 
-    /// The end-of-test check (ADR 0011 section 3): waits until everything Chrome has reported so far
+    /// The end-of-test check (ADR 0011 section 3). **It ends the page**: every page is first navigated to
+    /// `about:blank` so that unload-time requests are intercepted (`quiesce_pages`); do not use the page
+    /// afterwards. It then waits until everything Chrome has reported so far
     /// has been recorded, then fails if the page broke a no-network rule (blocked or disallowed
     /// requests, unexpected `WebSockets`, CSP violations, windows, targets, `WebRTC`) that no
     /// [`Report::expect`](crate::Report::expect) covers, or if an expected entry never came. Every
@@ -452,6 +454,7 @@ impl Browser {
         // arrives after the events of a target has them all recorded. One round trip on the browser
         // connection, one on the page (an event of the page's renderer reaches us before the answer of
         // a command that travelled the same channel after it).
+        quiesce_pages(&self.page, &self.cdp, &self.layers).await?;
         fence_and_check(&self.cdp, &self.page, &self.layers).await
     }
 
@@ -586,6 +589,31 @@ impl Drop for Browser {
     }
 }
 
+/// Ends every page's life **while interception still answers**: the adopted page and each refused popup are
+/// navigated to `about:blank` (the adopted one waits for the load), so a `visibilitychange`, `pagehide` or
+/// `unload` handler runs now, its `fetch(..., {keepalive: true})` or beacon is paused by `Fetch` and failed
+/// (and recorded), instead of being sent by Chrome after the sessions are gone at `Browser.close` (measured:
+/// a keepalive fetch fired during the close reached another loopback port in 4 of 4 runs, ADR 0011 M36). A
+/// page of `about:blank` has no handlers, so the close that follows runs none.
+///
+/// # Errors
+///
+/// The error of the adopted page's navigation (the connection is gone, or it never loaded).
+async fn quiesce_pages(page: &Session, cdp: &Cdp, layers: &Layers) -> Result<(), Error> {
+    for session in layers.refused_sessions() {
+        // Best effort, like the round trip of a refused session: the popup may be gone or paused.
+        let _answer = cdp
+            .send_with_timeout(
+                Some(&session),
+                "Page.navigate",
+                json!({ "url": "about:blank" }),
+                REFUSED_FENCE,
+            )
+            .await;
+    }
+    page.navigate("about:blank").await
+}
+
 /// The body of [`Browser::check_layers`]: one round trip on the browser connection and one on the page, so
 /// that every event Chrome sent before them has been handled, **then** the check of the log.
 ///
@@ -594,6 +622,16 @@ impl Drop for Browser {
 /// target that is neither the adopted page nor a refused session (a worker, say) is covered by the
 /// browser-connection round trip only; Chrome does not order events across processes.
 async fn fence_and_check(cdp: &Cdp, page: &Session, layers: &Layers) -> Result<(), Error> {
+    fence_and_check_with(cdp, page, layers, REFUSED_FENCE).await
+}
+
+/// [`fence_and_check`] with the bound of the refused sessions' round trips as a parameter.
+async fn fence_and_check_with(
+    cdp: &Cdp,
+    page: &Session,
+    layers: &Layers,
+    refused_fence: Duration,
+) -> Result<(), Error> {
     cdp.send(None, "Browser.getVersion", json!({})).await?;
     page.evaluate("0").await?;
     for session in layers.refused_sessions() {
@@ -605,7 +643,7 @@ async fn fence_and_check(cdp: &Cdp, page: &Session, layers: &Layers) -> Result<(
                 Some(&session),
                 "Runtime.evaluate",
                 json!({ "expression": "0" }),
-                REFUSED_FENCE,
+                refused_fence,
             )
             .await;
     }

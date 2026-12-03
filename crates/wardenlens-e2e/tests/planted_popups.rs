@@ -42,7 +42,7 @@ async fn a_window_open_inside_a_click_creates_a_target_and_fails_the_test_naming
         let f = fixture("<button id=\"b\" class=\"hit\">open</button>", &script).await;
         f.open("/").await.unwrap();
         let mut attached = f.page().cdp().subscribe("Target.attachedToTarget");
-        click(&f.page(), "#b").await;
+        click(&f.page(), f.browser().layers(), "#b").await;
         // The click handler ran: the opener got a window, not null (the gesture let the popup through).
         assert_eq!(
             f.page().evaluate("window.__opened").await.unwrap(),
@@ -101,7 +101,7 @@ async fn a_target_blank_anchor_click_creates_a_target_and_fails_the_test() {
         let f = fixture(&body, "window.__done = Promise.resolve(1);").await;
         f.open("/").await.unwrap();
         let mut attached = f.page().cdp().subscribe("Target.attachedToTarget");
-        click(&f.page(), "#a").await;
+        click(&f.page(), f.browser().layers(), "#a").await;
         next(&mut attached, "attachedToTarget of the anchor's target").await;
         let msg = failure(f.finish().await);
         assert!(msg.contains("unexpected page target attached"), "{msg}");

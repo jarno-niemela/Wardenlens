@@ -1232,4 +1232,103 @@ mod check_layers {
             ]
         );
     }
+
+    /// A refused session that never answers (a prerender, a paused popup) costs the fence bound and no
+    /// more: the check still returns, and still reports what was recorded. Here the expiry **is** the
+    /// behaviour, so the bound is short (50 ms) and the success path has a generous guard.
+    #[tokio::test]
+    async fn a_refused_session_that_never_answers_costs_only_the_fence_bound() {
+        let (cdp, peer) = fake_peer(|cmd| {
+            if cmd["sessionId"] == "SILENT" {
+                Vec::new()
+            } else {
+                vec![ok(cmd, &json!({"result": {"value": 0}}))]
+            }
+        });
+        let layers = Layers::new();
+        layers.note_refused_session("SILENT");
+        layers.report().add(Violation::WindowOpen {
+            url: "u".to_owned(),
+        });
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let began = std::time::Instant::now();
+        let fence = Duration::from_millis(50);
+        let verdict = tokio::time::timeout(
+            Duration::from_secs(30),
+            fence_and_check_with(&cdp, &page, &layers, fence),
+        )
+        .await
+        .expect("the fence never returned: the silent session held it");
+        let took = began.elapsed();
+        assert!(
+            matches!(verdict, Err(Error::Violations { .. })),
+            "{verdict:?}"
+        );
+        assert!(
+            took >= fence,
+            "the silent session was not waited for at all: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(10),
+            "the 20 s command guard ran, not the fence: {took:?}"
+        );
+        done(&cdp, peer);
+    }
+
+    /// The end of the page's life: every refused popup is navigated first (best effort), then the adopted
+    /// page, which waits for its load; all to `about:blank`.
+    #[tokio::test]
+    async fn the_pages_are_navigated_to_about_blank_popups_first_then_the_adopted_page() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>, Value)>::new()));
+        let s = seen.clone();
+        let (cdp, peer) = fake_peer(move |cmd| {
+            s.lock().unwrap().push((
+                cmd["method"].as_str().unwrap().to_owned(),
+                cmd["sessionId"].as_str().map(str::to_owned),
+                cmd["params"].clone(),
+            ));
+            let mut out = vec![ok(cmd, &json!({}))];
+            if cmd["method"] == "Page.navigate" && cmd["sessionId"] == "S1" {
+                out.push(json!({"method": "Page.loadEventFired", "sessionId": "S1", "params": {}}));
+            }
+            out
+        });
+        let layers = Layers::new();
+        layers.note_refused_session("POP1");
+        layers.note_refused_session("POP2");
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        quiesce_pages(&page, &cdp, &layers).await.unwrap();
+        done(&cdp, peer);
+        let seen = seen.lock().unwrap().clone();
+        let blank = json!({"url": "about:blank"});
+        assert_eq!(
+            seen,
+            [
+                (
+                    "Page.navigate".to_owned(),
+                    Some("POP1".to_owned()),
+                    blank.clone()
+                ),
+                (
+                    "Page.navigate".to_owned(),
+                    Some("POP2".to_owned()),
+                    blank.clone()
+                ),
+                ("Page.navigate".to_owned(), Some("S1".to_owned()), blank),
+            ]
+        );
+    }
+
+    /// A page that never loads `about:blank` is an error of the check, not a silent pass.
+    #[tokio::test]
+    async fn a_connection_that_is_gone_fails_the_quiesce() {
+        let (cdp, peer) = fake_peer(|cmd| vec![ok(cmd, &json!({}))]);
+        cdp.shutdown();
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let err = quiesce_pages(&page, &cdp, &Layers::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Closed(_)), "{err}");
+        done(&cdp, peer);
+    }
 }

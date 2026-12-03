@@ -385,7 +385,9 @@ pub(crate) fn escape_controls(text: &str) -> String {
 /// Every character Unicode marks `Default_Ignorable_Code_Point` or category `Cf`, plus the two line breaks
 /// (`U+2028`, `U+2029`): characters that change how text is laid out or hide it. The list is written out
 /// range by range (the standard library has no property lookup): soft hyphen, combining grapheme joiner,
-/// Arabic letter mark, Hangul fillers, Khmer inherent vowels, the Mongolian free variation selectors and
+/// Arabic number signs (`U+0600..=U+0605`), end of ayah, the Syriac abbreviation mark, the Arabic
+/// pound and piastre marks, Kaithi number signs, the Egyptian hieroglyph format controls
+/// (`U+13430..=U+13440`), Arabic letter mark, Hangul fillers, Khmer inherent vowels, the Mongolian free variation selectors and
 /// vowel separator (`U+180B..=U+180F`), the zero-width and bidi marks (`U+200B..=U+200F`), the bidi
 /// embeddings and overrides (`U+202A..=U+202E`), the word joiner, invisible operators and bidi isolates
 /// and deprecated format controls (`U+2060..=U+206F`), the Hangul filler `U+3164`, the variation
@@ -398,7 +400,12 @@ fn is_invisible_format(c: char) -> bool {
         c,
         '\u{00AD}'
             | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{115F}'..='\u{1160}'
             | '\u{17B4}'..='\u{17B5}'
             | '\u{180B}'..='\u{180F}'
@@ -410,6 +417,9 @@ fn is_invisible_format(c: char) -> bool {
             | '\u{FEFF}'
             | '\u{FFA0}'
             | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{13440}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E0FFF}'

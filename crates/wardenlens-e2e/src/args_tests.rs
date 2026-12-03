@@ -285,7 +285,15 @@ fn the_disabled_features_include_the_mdns_candidate_obfuscation_and_the_media_ro
     let names: Vec<&str> = features[0]["--disable-features=".len()..]
         .split(',')
         .collect();
-    for want in ["TranslateUI", "MediaRouter", "WebRtcHideLocalIpsWithMdns"] {
+    for want in [
+        "TranslateUI",
+        "MediaRouter",
+        "WebRtcHideLocalIpsWithMdns",
+        "IsolateSandboxedIframes",
+        "FedCm",
+        "WebPayments",
+        "ServiceWorkerPaymentApps",
+    ] {
         assert!(names.contains(&want), "{want} is not disabled: {names:?}");
     }
 }

@@ -17,7 +17,6 @@
   var TypeErr = TypeError;
   var NativePromise = Promise;
   var reject = Promise.reject;
-  var stringify = JSON.stringify;
   var report = G.__wlReport;
   var charCodeAt = String.prototype.charCodeAt;
   var substring = String.prototype.substring;
@@ -59,8 +58,14 @@
   }
   function push(a, v) { setp(a, a.length, v); }
 
+  var quote = JSON.stringify;   // only ever called with a string primitive: no toJSON lookup
+  var Str = String;
+  // The payload is built by hand from strings, never by serialising an object that inherits from
+  // Object.prototype (a page's `toJSON` would hide the report); on any failure a fixed payload is sent.
   function emit(message) {
-    try { apply(report, G, [stringify({ k: 'rtc', m: message })]); } catch (e) { /* nothing left to tell */ }
+    var out;
+    try { out = '{"k":"rtc","m":' + quote(Str(message)) + '}'; } catch (e) { out = '{"k":"report-failed"}'; }
+    try { apply(report, G, [out]); } catch (e) { /* nothing left to tell */ }
   }
   // Reports and returns the error the caller throws or rejects with.
   function refuse(why) {

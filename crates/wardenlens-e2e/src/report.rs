@@ -31,6 +31,25 @@ pub enum Violation {
         /// The blocked URI.
         blocked: String,
     },
+    /// The browser (`Audits.issueAdded`) saw a CSP violation that no page-side report accounts for: the page
+    /// hid or broke its reporter. The CDP side is the authoritative signal; the page side is the detail.
+    CspIssue {
+        /// The violated directive.
+        directive: String,
+        /// The blocked URL as the browser names it.
+        blocked: String,
+    },
+    /// A page called an API the harness denies (the constructor throws): `WebTransport`.
+    ForbiddenApi {
+        /// The API name.
+        name: String,
+    },
+    /// `Network.webTransportCreated`: WebTransport (QUIC over UDP) is not a `Fetch` request, not a
+    /// WebSocket and not under the CSP's `connect-src` in every case; the UI never uses it.
+    WebTransport {
+        /// The URL.
+        url: String,
+    },
     /// A `<link rel=preconnect|dns-prefetch|prefetch|preload|modulepreload|prerender>` to an origin other
     /// than the page's own: speculative network that interception, the CSP and the WebSocket log do not
     /// see (item 3 of the ADR's layers list, found by the round 1 security review).
@@ -97,6 +116,14 @@ impl fmt::Display for Violation {
             Self::Csp { directive, blocked } => {
                 write!(f, "CSP violation {directive}: blocked {blocked}")
             }
+            Self::CspIssue { directive, blocked } => write!(
+                f,
+                "CSP violation {directive}: blocked {blocked} (seen by the browser; the page's own report is missing or was hidden)"
+            ),
+            Self::ForbiddenApi { name } => {
+                write!(f, "the page called {name}, which tests do not allow")
+            }
+            Self::WebTransport { url } => write!(f, "WebTransport to {url}"),
             Self::SpeculativeLink { rel, url } => {
                 write!(f, "speculative link rel={rel} to {url}")
             }
@@ -187,7 +214,31 @@ impl Report {
         let entries = lock(&self.entries);
         let mut unmatched: Vec<&Violation> = entries.expected.iter().collect();
         let mut unexpected = Vec::new();
-        for seen in &entries.seen {
+        // A browser-side CSP issue is covered by one page-side report of the same directive (each page
+        // report covers one issue); an issue nothing covers means the page hid or broke its reporter.
+        let mut claimed = vec![false; entries.seen.len()];
+        let mut covered = vec![false; entries.seen.len()];
+        for (i, seen) in entries.seen.iter().enumerate() {
+            let Violation::CspIssue { directive, .. } = seen else {
+                continue;
+            };
+            let page_report = entries.seen.iter().enumerate().position(|(j, v)| {
+                !claimed.get(j).copied().unwrap_or(true)
+                    && matches!(v, Violation::Csp { directive: d, .. } if d == directive)
+            });
+            if let Some(j) = page_report {
+                if let Some(c) = claimed.get_mut(j) {
+                    *c = true;
+                }
+                if let Some(c) = covered.get_mut(i) {
+                    *c = true;
+                }
+            }
+        }
+        for (i, seen) in entries.seen.iter().enumerate() {
+            if covered.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             match unmatched.iter().position(|e| *e == seen) {
                 Some(i) => {
                     unmatched.remove(i);

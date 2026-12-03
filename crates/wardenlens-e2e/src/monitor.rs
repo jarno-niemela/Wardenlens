@@ -53,6 +53,12 @@ pub(crate) fn install(cdp: &Cdp, layers: &Layers, adopted: &str) -> Ready {
     cdp.on_event("Network.webSocketCreated", move |ev| m.websocket(ev));
     let m = monitor.clone();
     cdp.on_event("Page.windowOpen", move |ev| m.window_open(ev));
+    let m = monitor.clone();
+    cdp.on_event("Page.javascriptDialogOpening", move |ev| m.dialog(ev));
+    let m = monitor.clone();
+    cdp.on_event("Audits.issueAdded", move |ev| m.issue(ev));
+    let m = monitor.clone();
+    cdp.on_event("Network.webTransportCreated", move |ev| m.web_transport(ev));
     let m = monitor;
     cdp.on_event("Runtime.bindingCalled", move |ev| m.binding(ev));
     rx
@@ -117,21 +123,22 @@ impl Monitor {
     /// layer first, `Runtime.runIfWaitingForDebugger` last, so nothing of the target runs unobserved.
     async fn set_up(&self, target_id: String, kind: String, session: String, waiting: bool) {
         let ports = self.layers.ice_ports().snapshot();
-        let steps: [(&str, Value); 8] = [
+        let steps: [(&str, Value); 9] = [
             (
                 "Fetch.enable",
                 json!({ "patterns": [{ "urlPattern": "*" }] }),
             ),
             ("Network.enable", json!({})),
+            ("Audits.enable", json!({})),
             ("Runtime.enable", json!({})),
             ("Runtime.addBinding", json!({ "name": BINDING })),
             (
                 "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": reporter_source() }),
+                json!({ "source": reporter_source(), "runImmediately": true }),
             ),
             (
                 "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": rtc_wrapper_source(&ports) }),
+                json!({ "source": rtc_wrapper_source(&ports), "runImmediately": true }),
             ),
             ("Page.enable", json!({})),
             ("Target.setAutoAttach", auto_attach_params()),
@@ -202,7 +209,10 @@ impl Monitor {
     ///   waits for the popup: a paused popup holds the opener's `Input.dispatchMouseEvent` open for as
     ///   long as it stays paused, even after `Target.closeTarget` answered `success`.
     /// - **If any of those steps fails the target is closed and not resumed**: resumed, it would run with
-    ///   nothing failing its requests or no wrapper in its first document.
+    ///   nothing failing its requests or no wrapper in its first document. The cost: a popup opened by a
+    ///   click is then never resumed, so the opener's `Input.dispatchMouseEvent` does not return (the
+    ///   opener waits for the popup). The `LayerSetup` entry names the failed step; a test helper that
+    ///   times out on the click should print `Report::entries` (the planted tests' `click` does).
     /// - Otherwise it is **not closed**. Closing it right after the resume races with the request: a request that
     ///   `Fetch` has paused but the harness has not yet answered is *continued* by Chrome when the target
     ///   goes away, and `GET /popup` reached the other listener in about one run in four. The popup stays
@@ -230,12 +240,13 @@ impl Monitor {
         let me = self.clone();
         tokio::spawn(async move {
             let ports = me.layers.ice_ports().snapshot();
-            let steps: [(&str, Value); 7] = [
+            let steps: [(&str, Value); 8] = [
                 (
                     "Fetch.enable",
                     json!({ "patterns": [{ "urlPattern": "*" }] }),
                 ),
                 ("Network.enable", json!({})),
+                ("Audits.enable", json!({})),
                 ("Runtime.enable", json!({})),
                 ("Runtime.addBinding", json!({ "name": BINDING })),
                 (
@@ -332,6 +343,55 @@ impl Monitor {
         }
     }
 
+    /// `Audits.issueAdded` with a `ContentSecurityPolicyIssue`: the browser's own report of a CSP violation,
+    /// independent of any page script. Report-only policies are not violations of the test.
+    fn issue(&self, ev: &Event) {
+        let issue = ev.params.get("issue");
+        if issue.map(|i| text(i, &["code"])) != Some("ContentSecurityPolicyIssue") {
+            return;
+        }
+        let Some(details) = issue.and_then(|i| i.get("details")) else {
+            return;
+        };
+        let d = details.get("contentSecurityPolicyIssueDetails");
+        let get = |k: &str| d.map_or("", |d| text(d, &[k]));
+        if d.and_then(|d| d.get("isReportOnly"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return;
+        }
+        self.layers.report().add(Violation::CspIssue {
+            directive: peer_text(get("violatedDirective")),
+            blocked: peer_text(get("blockedURL")),
+        });
+    }
+
+    /// A dialog (`alert`, `beforeunload`) holds the page's navigation open: accept it, so that the
+    /// end-of-test navigation to `about:blank` is not blocked by the page it is ending.
+    fn dialog(&self, ev: &Event) {
+        let Some(session) = ev.session_id.clone() else {
+            return;
+        };
+        let cdp = self.cdp.clone();
+        tokio::spawn(async move {
+            // The page may be gone already.
+            let _answer = cdp
+                .send(
+                    Some(&session),
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": true }),
+                )
+                .await;
+        });
+    }
+
+    fn web_transport(&self, ev: &Event) {
+        self.layers.report().add(Violation::WebTransport {
+            url: peer_text(text(&ev.params, &["url"])),
+        });
+    }
+
     fn window_open(&self, ev: &Event) {
         self.layers.report().add(Violation::WindowOpen {
             url: peer_text(text(&ev.params, &["url"])),
@@ -353,6 +413,9 @@ impl Monitor {
                     "link" => Violation::SpeculativeLink {
                         rel: peer_text(text(&v, &["r"])),
                         url: peer_text(text(&v, &["u"])),
+                    },
+                    "api" => Violation::ForbiddenApi {
+                        name: peer_text(text(&v, &["m"])),
                     },
                     "rtc" => Violation::WebRtc {
                         detail: peer_text(text(&v, &["m"])),

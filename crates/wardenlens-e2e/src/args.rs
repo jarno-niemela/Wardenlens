@@ -60,7 +60,7 @@ pub(crate) const CHROME_ARGS: &[&str] = &[
     "--ozone-platform=headless",
     "--ozone-override-screen-size=800,600",
     "--use-angle=swiftshader-webgl",
-    "--disable-features=TranslateUI,MediaRouter,WebRtcHideLocalIpsWithMdns",
+    "--disable-features=TranslateUI,MediaRouter,WebRtcHideLocalIpsWithMdns,IsolateSandboxedIframes,FedCm,WebPayments,ServiceWorkerPaymentApps",
     // determinism (section 5)
     "--force-device-scale-factor=1",
     "--font-render-hinting=none",

@@ -255,7 +255,7 @@ utility process shows `Seccomp: 2` and `NoNewPrivs: 1`.
 --ozone-platform=headless
 --ozone-override-screen-size=800,600
 --use-angle=swiftshader-webgl
---disable-features=TranslateUI,MediaRouter,WebRtcHideLocalIpsWithMdns
+--disable-features=TranslateUI,MediaRouter,WebRtcHideLocalIpsWithMdns,IsolateSandboxedIframes,FedCm,WebPayments,ServiceWorkerPaymentApps
 # determinism (section 5)
 --force-device-scale-factor=1
 --font-render-hinting=none
@@ -388,7 +388,9 @@ Every test runs with **all** of the following; there is no way to turn a layer o
    such link outside the page's own origin, however it gets into the document (markup, script, `setAttribute`, `rel`/`href` setters,
    `relList`: a `MutationObserver` from document start, wrapped setters, a scan at `DOMContentLoaded` and `load`), and the profile is started with
    `net.network_prediction_options = 2` ("Preload pages" off), written to `profile/Default/Preferences` before Chrome starts, which stopped the
-   connections in the measurement.
+   connections in the measurement. The reporter is **best effort** (a page that blinds it in a way not measured here would not be reported); the preference is the
+   control. **Browser-process fetchers** (FedCM, payment manifests) are not seen by `Fetch` at all and are closed by disabled features (M38); **WebTransport** is
+   denied and detected, not prevented by a switch (M37). Unload-time requests are intercepted by ending the page before the browser is closed (M36).
 4. **WebSocket reporting.** `Network.webSocketCreated` is enabled; **any URL other than `ws://127.0.0.1:<test port>/...` (and
    `wss` never occurs) is a violation**. Measured (M11): without a CSP, a WebSocket to another loopback port was created, was
    reported by `webSocketCreated` and reached the other listener; interception saw nothing of it.
@@ -1233,6 +1235,9 @@ interception sees, so the planted tests count requests (connections that sent a 
 a connection and one datagram reached the recording socket**; with the reporter and the wrapper registered on the popup's session with `runImmediately`
 before the resume, the constructor threw `TypeError: wl: ice stun:127.0.0.2:<port>`, the reporter's binding reported it and no datagram arrived.
 
+**M33. The starting targets** (#470): with the exclude-style filter of section 3 item 7 (b) the starting Chrome attached the adopted `about:blank` page
+and nothing else, in every run of the planted tests.
+
 **M34. Speculative links** (#470 round 2, security probe, planted tests `speculative_links_*`): `<link rel=preconnect>` to `http://127.0.0.1:<a>` and
 `https://127.0.0.1:<b>`, in markup and made by script, with the default profile: one connection to each listener, and the `https` one received a TLS
 ClientHello (1 request); no `Fetch.requestPaused`, no CSP violation, no `webSocketCreated`. With `net.network_prediction_options` = 2 in
@@ -1243,8 +1248,32 @@ reporter fails the test for each of them (it is the only signal that sees them).
 `--disable-features` the browser process held two UDP sockets on `224.0.0.251:5353`; with `WebRtcHideLocalIpsWithMdns` added to the list, none.
 The planted tests no longer use a candidate pool where they only pass a configuration through.
 
-**M33. The starting targets** (#470): with the exclude-style filter of section 3 item 7 (b) the starting Chrome attached the adopted `about:blank` page
-and nothing else, in every run of the planted tests.
+**M36. Teardown keepalive** (#470 round 3, planted tests `a_keepalive_*`, `a_beforeunload_*`): a `fetch(url, {keepalive: true})` fired by a `visibilitychange` handler
+(or a `sendBeacon` / keepalive fetch in `pagehide`) while `Browser.close` ran was **continued by Chrome after the sessions went away** and reached another loopback
+port in 4 of 4 runs of the security probe. The end-of-test check now navigates every page (the adopted one and each refused popup) to `about:blank` first,
+while `Fetch` still answers: the request is failed and recorded, the test fails, and the listener got no connection and no byte (with the navigation removed the
+same tests passed and the request arrived). A `beforeunload` dialog is accepted by a handler (`Page.javascriptDialogOpening`) so it cannot stop the navigation.
+`check_layers` therefore **ends the page**.
+
+**M37. WebTransport** (#470 round 3): `new WebTransport('https://127.0.0.1:<other>/wt')` from a page without a CSP sent QUIC datagrams (4) to the other loopback
+port; no `Fetch` event, no `webSocketCreated`. `--disable-quic`, `--disable-features=WebTransport` and `--disable-blink-features=WebTransport` did not stop it.
+Two layers: the reporter replaces the `WebTransport` constructor in every frame with one that reports and throws (0 datagrams), and `Network.webTransportCreated`
+is a violation whatever its URL (the UI never uses WebTransport). Workers are refused targets and are not covered.
+
+**M38. Browser-process fetchers and sandboxed frames** (#470 round 3): requests that the **browser process** makes are outside `Fetch` interception. Measured with
+a TLS-ClientHello-counting listener: FedCM (`navigator.credentials.get({identity})`) made 2 connections and a `PaymentRequest` method manifest 1; with
+`--disable-features=FedCm` the call is rejected (`NotSupportedError`) and with `WebPayments` (and, independently, `ServiceWorkerPaymentApps`) the manifest is not
+fetched: 0 connections. **General rule: a browser-process fetcher is closed by a disabled feature, not by a layer; a new one found is added to the list.** Not
+measured, so not claimed: favicon fetching, the Reporting API and NEL endpoints, DigitalGoods, Web App Manifest. Sandboxed `srcdoc` frames are isolated in their
+own process by default and attach as `iframe` targets that are **not paused** (`waitingForDebugger: false`): the frame's script ran before any layer, with the
+native `RTCPeerConnection` and a datagram reached the stand-in. `--disable-features=IsolateSandboxedIframes` keeps them in the page's process, where the page's
+init scripts apply (the wrapper was present, 0 datagrams); `runImmediately` is also passed for the allowed targets' scripts, as for refused ones.
+
+**M39. Hiding a report** (#470 round 3): a page that defines `Object.prototype.toJSON` (returning `undefined`) made the reporter's `JSON.stringify` payload
+`undefined`, which the binding rejects and the reporter's `catch` swallowed: a CSP violation and a refused WebRTC configuration then left no entry. Both scripts now
+capture their intrinsics at document start, build every payload by hand from strings, and on any failure send a fixed `{"k":"report-failed"}` that fails the test.
+The CDP side is the authoritative signal for the CSP: `Audits.issueAdded` with a `ContentSecurityPolicyIssue` (not report-only) is a `CspIssue` entry, covered only
+by one page-side report of the same directive, so a page that hides its report fails the test.
 
 ## Consequences
 

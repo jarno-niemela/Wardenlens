@@ -379,3 +379,89 @@ async fn a_speculative_link_to_the_pages_own_origin_is_not_reported() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_keepalive_fetch_on_visibilitychange_is_failed_before_the_browser_closes() {
+    common::assert_unload_requests_are_failed(
+        "document.addEventListener('visibilitychange', () => { fetch('URL', { keepalive: true, mode: 'no-cors' }); });",
+        "vis",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_keepalive_fetch_and_a_beacon_on_pagehide_are_failed_before_the_browser_closes() {
+    common::assert_unload_requests_are_failed(
+        "addEventListener('pagehide', () => { fetch('URL', { keepalive: true, mode: 'no-cors' }); });",
+        "hide",
+    )
+    .await;
+    common::assert_unload_requests_are_failed(
+        "addEventListener('pagehide', () => { navigator.sendBeacon('URL', 'x'); });",
+        "beacon",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_beforeunload_dialog_does_not_stop_the_end_of_test_navigation() {
+    common::assert_unload_requests_are_failed(
+        "addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = 'x'; }); addEventListener('pagehide', () => { fetch('URL', { keepalive: true, mode: 'no-cors' }); });",
+        "dlg",
+    )
+    .await;
+}
+
+/// The link reporter reads nodes and strings through intrinsics captured at document start: a page that
+/// redefines `Element.prototype.localName`, `Node.prototype.nodeType` or `String.prototype.toLowerCase`
+/// (and `Array.prototype` iteration) before it adds a foreign preconnect is still reported. Mutants that
+/// read `el.localName` or call `.toLowerCase()` through the page's objects survive without this.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_page_that_replaces_the_properties_the_link_reporter_reads_is_still_reported() {
+    for (name, patch) in [
+        (
+            "localName",
+            "Object.defineProperty(Element.prototype, 'localName', { get() { return 'div'; }, configurable: true });",
+        ),
+        (
+            "nodeType",
+            "Object.defineProperty(Node.prototype, 'nodeType', { get() { return 3; }, configurable: true });",
+        ),
+        (
+            "toLowerCase",
+            "String.prototype.toLowerCase = function () { return 'stylesheet'; };",
+        ),
+        (
+            "getAttribute",
+            "Element.prototype.getAttribute = function () { return null; };",
+        ),
+    ] {
+        let other = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+        let op = other.port().unwrap();
+        let html = format!(
+            "<!doctype html><title>plain</title><script>{patch}\nconst l = document.createElement('link'); l.setAttributeNS(null, 'rel', 'preconnect'); l.setAttributeNS(null, 'href', 'https://127.0.0.1:{op}/p'); document.head.append(l); window.__done = new Promise(r => setTimeout(r, 0, 'ok'));</script>"
+        );
+        tokio::time::timeout(GUARD, async {
+            let permit = BrowserPermit::acquire().await.unwrap();
+            let plain = PlainPage::start(&html).await.unwrap();
+            let browser = Browser::launch(permit).await.unwrap();
+            browser.layers().allow_origin_port(plain.port());
+            browser.page().navigate(&plain.url()).await.unwrap();
+            assert_eq!(done(&browser.page()).await, "ok", "{name}");
+            let verdict = browser.check_layers().await;
+            browser.teardown().await.unwrap();
+            let msg = failure(verdict);
+            assert!(
+                msg.contains("speculative link rel=preconnect"),
+                "{name}: {msg}"
+            );
+            assert_eq!(other.requests(), 0, "{name}");
+        })
+        .await
+        .unwrap();
+    }
+}

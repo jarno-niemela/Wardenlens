@@ -97,6 +97,7 @@ async fn the_adopted_page_gets_every_layer_in_order_and_is_resumed_last() {
         [
             "Fetch.enable",
             "Network.enable",
+            "Audits.enable",
             "Runtime.enable",
             "Runtime.addBinding",
             "Page.addScriptToEvaluateOnNewDocument",
@@ -154,7 +155,7 @@ async fn a_page_that_is_already_running_is_not_resumed() {
         .push(&attached(Some("S1"), "P", "page", "about:blank", false));
     r.ready().await.unwrap();
     let methods = r.methods_on("S1");
-    assert_eq!(methods.len(), 8, "{methods:?}");
+    assert_eq!(methods.len(), 9, "{methods:?}");
     assert!(!methods.contains(&"Runtime.runIfWaitingForDebugger".to_owned()));
     r.done();
 }
@@ -255,6 +256,7 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_left_open() {
             [
                 "Fetch.enable",
                 "Network.enable",
+                "Audits.enable",
                 "Runtime.enable",
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -291,6 +293,7 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_left_open() {
             [
                 "Fetch.enable",
                 "Network.enable",
+                "Audits.enable",
                 "Runtime.enable",
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -820,3 +823,100 @@ async fn the_wrapper_of_a_refused_target_has_the_registered_ice_ports() {
 
 #[path = "monitor_adv470_tests.rs"]
 mod adv470;
+
+#[path = "monitor_adv470_r2_tests.rs"]
+mod adv470r2;
+
+// ---- round 3: the browser-side signals ----
+
+fn issue_event(code: &str, details: &Value) -> Value {
+    event(
+        "Audits.issueAdded",
+        "S1",
+        &json!({"issue": {"code": code, "details": details}}),
+    )
+}
+
+#[tokio::test]
+async fn a_csp_issue_is_recorded_from_the_browser_and_nothing_else_is() {
+    let r = rig();
+    let csp = |only: bool| {
+        json!({"contentSecurityPolicyIssueDetails": {
+            "violatedDirective": "connect-src", "blockedURL": "ws://127.0.0.1:9/", "isReportOnly": only}})
+    };
+    r.peer
+        .push(&issue_event("ContentSecurityPolicyIssue", &csp(false)));
+    // A report-only policy, another kind of issue, and an issue without details are not violations.
+    r.peer
+        .push(&issue_event("ContentSecurityPolicyIssue", &csp(true)));
+    r.peer.push(&issue_event("MixedContentIssue", &json!({})));
+    r.peer.push(&event(
+        "Audits.issueAdded",
+        "S1",
+        &json!({"issue": {"code": "ContentSecurityPolicyIssue"}}),
+    ));
+    r.peer.push(&event("Audits.issueAdded", "S1", &json!({})));
+    fence(&r.cdp).await;
+    assert_eq!(
+        r.layers.report().entries(),
+        [Violation::CspIssue {
+            directive: "connect-src".to_owned(),
+            blocked: "ws://127.0.0.1:9/".to_owned()
+        }]
+    );
+    r.done();
+}
+
+#[tokio::test]
+async fn every_webtransport_is_a_violation_whatever_its_url() {
+    let r = rig();
+    for url in ["https://127.0.0.1:1/wt", "https://127.0.0.1:41234/wt", ""] {
+        r.peer.push(&event(
+            "Network.webTransportCreated",
+            "S1",
+            &json!({"transportId": "t", "url": url}),
+        ));
+    }
+    fence(&r.cdp).await;
+    assert_eq!(r.layers.report().entries().len(), 3);
+    assert!(
+        matches!(&r.layers.report().entries()[0], Violation::WebTransport { url } if url == "https://127.0.0.1:1/wt")
+    );
+    r.done();
+}
+
+#[tokio::test]
+async fn a_javascript_dialog_is_accepted_on_its_own_session() {
+    let mut r = rig();
+    r.peer.push(&event(
+        "Page.javascriptDialogOpening",
+        "S9",
+        &json!({"type": "beforeunload"}),
+    ));
+    let cmds = r.peer.expect("Page.handleJavaScriptDialog", 1).await;
+    assert_eq!(cmds[0]["sessionId"], "S9");
+    assert_eq!(cmds[0]["params"], json!({"accept": true}));
+    r.done();
+}
+
+#[tokio::test]
+async fn the_forbidden_api_and_failed_report_payloads_are_entries() {
+    let r = rig();
+    r.peer
+        .push(&binding("__wlReport", r#"{"k":"api","m":"WebTransport"}"#));
+    r.peer
+        .push(&binding("__wlReport", r#"{"k":"report-failed"}"#));
+    fence(&r.cdp).await;
+    let e = r.layers.report().entries();
+    assert_eq!(
+        e[0],
+        Violation::ForbiddenApi {
+            name: "WebTransport".to_owned()
+        }
+    );
+    assert!(
+        matches!(&e[1], Violation::BadReport { payload } if payload.contains("report-failed")),
+        "{e:?}"
+    );
+    r.done();
+}
