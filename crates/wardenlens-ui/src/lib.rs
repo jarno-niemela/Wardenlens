@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod routes;
+pub mod session;
 pub mod theme;
 
 #[cfg(target_arch = "wasm32")]

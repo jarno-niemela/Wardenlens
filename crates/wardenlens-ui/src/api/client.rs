@@ -110,7 +110,7 @@ pub enum ApiError {
     /// The response body was larger than [`MAX_BODY`].
     #[error("the response body is larger than {MAX_BODY} bytes")]
     TooLarge,
-    /// HTTP `401`: the app returns to the login page (#297).
+    /// HTTP `401`: the app returns to the login page (see `session::guard`).
     #[error("not authenticated")]
     Unauthenticated,
     /// Any other non-success status.
@@ -129,7 +129,7 @@ fn hex_digit(nibble: u8) -> char {
 }
 
 /// Percent-encodes a query value: everything except the unreserved set `A-Za-z0-9-._~` becomes `%XX` per UTF-8 byte.
-fn encode_query_value(value: &str) -> String {
+pub fn encode_query_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -272,7 +272,7 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Sets the per-session CSRF token (its source is task #297).
+    /// Sets the per-session CSRF token (from the session bootstrap, see `session`).
     #[must_use]
     pub fn with_csrf(mut self, token: String) -> Self {
         self.csrf = Some(token);
@@ -763,5 +763,90 @@ mod tests {
                 .contains(&("Content-Type", "application/json".to_owned()))
         );
         assert!(seen[0].headers.contains(&(CSRF_HEADER, "t".to_owned())));
+    }
+
+    #[test]
+    fn once_a_session_token_exists_every_method_carries_the_csrf_header_exactly_once() {
+        for method in [
+            Method::Get,
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+        ] {
+            let fake = Fake::ok(200, "null");
+            let op = Op {
+                kind: OpKind::Http(method),
+                response: None,
+                ..HEALTH
+            };
+            let client = Client::new(&fake).with_csrf("tok".into());
+            let _: () = block_on(client.call::<(), ()>(&op, &[], &[], None)).expect("ok");
+            let seen = fake.seen.borrow();
+            assert_eq!(seen[0].method, method);
+            let sent: Vec<_> = seen[0]
+                .headers
+                .iter()
+                .filter(|(k, _)| *k == CSRF_HEADER)
+                .collect();
+            assert_eq!(sent, [&(CSRF_HEADER, "tok".to_owned())], "{method:?}");
+        }
+    }
+
+    #[test]
+    fn before_login_no_method_carries_a_csrf_header() {
+        for method in [Method::Get, Method::Post, Method::Delete] {
+            let fake = Fake::ok(200, "null");
+            let op = Op {
+                kind: OpKind::Http(method),
+                response: None,
+                ..HEALTH
+            };
+            let _: () =
+                block_on(Client::new(&fake).call::<(), ()>(&op, &[], &[], None)).expect("ok");
+            assert!(
+                fake.seen.borrow()[0]
+                    .headers
+                    .iter()
+                    .all(|(k, _)| *k != CSRF_HEADER),
+                "{method:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_operations_have_the_exact_methods_and_shapes() {
+        use crate::api::ops::{GET_SESSION, LOGIN, LOGOUT};
+        use crate::api::types::{Bootstrap, LoginRequest, Secret};
+        let boot = r#"{"user":{"name":"a","role":"admin"},"csrf_token":"T0K","environment":"staging","idle_expires_at_ms":1,"absolute_expires_at_ms":2,"ui_bundle":null}"#;
+        let fake = Fake::ok(200, boot);
+        let b: Bootstrap = block_on(Client::new(&fake).get(&GET_SESSION, &[], &[])).expect("ok");
+        assert_eq!(b.environment, "staging");
+        assert_eq!(b.csrf_token.expose(), "T0K");
+        assert!(!format!("{b:?}").contains("T0K"));
+        assert_eq!(fake.seen.borrow()[0].method, Method::Get);
+
+        let fake = Fake::ok(200, boot);
+        let body = LoginRequest {
+            username: "a".into(),
+            password: Secret::new("pw-secret".into()),
+        };
+        assert!(!format!("{body:?}").contains("pw-secret"));
+        let _: Bootstrap =
+            block_on(Client::new(&fake).call(&LOGIN, &[], &[], Some(&body))).expect("ok");
+        let seen = fake.seen.borrow();
+        assert_eq!(seen[0].method, Method::Post);
+        assert_eq!(
+            seen[0].body.as_deref(),
+            Some(br#"{"username":"a","password":"pw-secret"}"#.as_slice())
+        );
+        drop(seen);
+
+        let fake = Fake::ok(204, "");
+        let client = Client::new(&fake).with_csrf("T0K".into());
+        let _: () = block_on(client.call::<(), ()>(&LOGOUT, &[], &[], None)).expect("ok");
+        let seen = fake.seen.borrow();
+        assert_eq!(seen[0].method, Method::Delete);
+        assert!(seen[0].headers.contains(&(CSRF_HEADER, "T0K".to_owned())));
     }
 }
