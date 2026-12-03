@@ -62,7 +62,7 @@ fn the_excess_never_leaks_into_the_next_line_even_across_buffer_refills() {
 fn keeps_only_the_last_fifty_lines() {
     let d = Diagnostics::new();
     for i in 0..(STDERR_KEEP + 5) {
-        d.push_line(format!("line {i}"));
+        d.push_line(&format!("line {i}"));
     }
     let text = d.describe();
     assert!(
@@ -84,7 +84,7 @@ fn describe_names_the_exit_status_and_the_tail() {
         d.describe(),
         "Chrome's exit status is not known; stderr was empty"
     );
-    d.push_line("boom".to_owned());
+    d.push_line("boom");
     d.set_exit("exit status: 1".to_owned());
     assert_eq!(
         d.describe(),
@@ -147,4 +147,28 @@ async fn the_async_watch_turns_true_on_exit() {
     assert!(!*rx.borrow());
     d.set_exit("x".to_owned());
     rx.wait_for(|v| *v).await.unwrap();
+}
+
+#[test]
+fn control_characters_in_stderr_lines_are_escaped_in_the_tail() {
+    for (raw, want) in [
+        ("a\rb", "a\\rb"),
+        ("\u{1b}[2K", "\\u{1b}[2K"),
+        ("t\u{7}x", "t\\u{7}x"),
+        ("c1\u{9b}x", "c1\\u{9b}x"),
+        ("del\u{7f}", "del\\u{7f}"),
+        ("plain é text", "plain é text"),
+    ] {
+        assert_eq!(escape_controls(raw), want, "{raw:?}");
+    }
+    let d = Diagnostics::new();
+    d.push_line("real\r\u{1b}]0;pwned\u{7}");
+    let text = d.describe();
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\r') && !text.contains('\u{7}'),
+        "{text:?}"
+    );
+    // The newline between tail lines is ours and stays.
+    d.push_line("second");
+    assert!(d.describe().contains("\nsecond"));
 }

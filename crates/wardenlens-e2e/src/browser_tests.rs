@@ -313,12 +313,41 @@ fn install(chrome: &Path) -> ChromeInstall {
     }
 }
 
-/// A started stand-in (no protocol bring-up), with a short teardown guard.
+/// A started stand-in (no protocol bring-up) with every teardown bound set to `guard`.
 fn started(tmp: &Path, chrome: &Path, guard: Duration) -> Browser {
+    started_with(
+        tmp,
+        chrome,
+        Guards {
+            close_grace: guard,
+            kill_wait: guard,
+            join: guard,
+            scan: guard,
+            ..Guards::default()
+        },
+    )
+}
+
+/// A started stand-in with explicit bounds: a test shortens only the one whose expiry is the behaviour
+/// under test and keeps a generous guard on every success path (TEST-5).
+fn started_with(tmp: &Path, chrome: &Path, guards: Guards) -> Browser {
     let dir = BrowserDir::create(tmp).unwrap();
     let mut b = Browser::start(install(chrome), dir, &env_for(tmp, chrome)).unwrap();
-    b.guard = guard;
+    b.guards = guards;
     b
+}
+
+const GENEROUS: Duration = Duration::from_secs(30);
+
+/// Every bound generous.
+fn started_guards() -> Guards {
+    Guards {
+        close_grace: GENEROUS,
+        kill_wait: GENEROUS,
+        join: GENEROUS,
+        scan: GENEROUS,
+        launch: GENEROUS,
+    }
 }
 
 #[tokio::test]
@@ -403,7 +432,16 @@ async fn teardown_asks_chrome_to_close_removes_the_directory_and_leaves_no_proce
 async fn teardown_kills_a_chrome_that_ignores_browser_close() {
     let tmp = tempfile::tempdir().unwrap();
     let chrome = write_script(tmp.path(), "chrome", "read x <&3");
-    let mut b = started(tmp.path(), &chrome, Duration::from_millis(500));
+    // The expiry of close_grace is the branch under test (Chrome ignores Browser.close); every other
+    // bound is generous.
+    let mut b = started_with(
+        tmp.path(),
+        &chrome,
+        Guards {
+            close_grace: Duration::from_millis(200),
+            ..started_guards()
+        },
+    );
     let (dir, diag) = (b.dir().to_path_buf(), b.diag.clone());
     let (failure, stuck) = b.run_teardown().await;
     assert!(failure.is_none(), "{failure:?}");
@@ -425,10 +463,19 @@ async fn teardown_fails_naming_the_directory_and_the_pid_of_a_process_that_still
         tmp.path(),
         "chrome",
         r#"mkfifo "$TMPDIR/f"
-/bin/sh -c 'read x < "$0"' "$TMPDIR/f" </dev/null >/dev/null 2>&1 &
+/bin/sh -c 'read x < "$0"' "$TMPDIR/f" </dev/null >/dev/null 2>&1 3<&- 4<&- &
 head -c 1 <&3 >/dev/null"#,
     );
-    let b = started(tmp.path(), &chrome, Duration::from_secs(1));
+    // The scan guard expiring is the behaviour under test; the stand-in exits on Browser.close, so the
+    // close grace and the joins are success paths and stay generous.
+    let b = started_with(
+        tmp.path(),
+        &chrome,
+        Guards {
+            scan: Duration::from_millis(500),
+            ..started_guards()
+        },
+    );
     let dir = b.dir().to_path_buf();
     let result = b.teardown().await;
     // Clean up the orphan the stand-in left behind before any assertion can end the test early.
@@ -540,7 +587,7 @@ async fn the_waiter_fails_the_commands_only_after_the_stderr_drain_ended() {
         cdp.closed_cause().is_none(),
         "closed before stderr was drained"
     );
-    diag.push_line("fatal: late line".to_owned());
+    diag.push_line("fatal: late line");
     diag.set_stderr_done();
     assert!(waiter.join().unwrap(), "the drain had finished");
     let cause = cdp.closed_cause().unwrap();
@@ -583,8 +630,17 @@ async fn a_command_line_mismatch_kills_chrome_at_once_without_a_teardown() {
 async fn a_chrome_that_never_answers_is_a_launch_timeout_naming_the_guard_and_the_tail() {
     let tmp = tempfile::tempdir().unwrap();
     let chrome = write_script(tmp.path(), "chrome", "echo 'starting' >&2\nread x <&3");
-    let mut b = started(tmp.path(), &chrome, Duration::from_millis(500));
-    b.launch_guard = Duration::from_millis(300);
+    // The launch guard expiring is the behaviour under test; the stand-in ignores Browser.close, so
+    // the close grace is short too, and the rest is generous.
+    let mut b = started_with(
+        tmp.path(),
+        &chrome,
+        Guards {
+            launch: Duration::from_millis(300),
+            close_grace: Duration::from_millis(200),
+            ..started_guards()
+        },
+    );
     let err = b.bring_up().await.unwrap_err();
     assert!(
         matches!(&err, Error::LaunchTimeout { guard, .. } if *guard == Duration::from_millis(300)),
@@ -622,7 +678,13 @@ async fn a_child_that_exits_within_the_guard_is_not_killed() {
     let (tx, rx) = exit_channel();
     tx.send_replace(true);
     let kills = std::cell::Cell::new(0);
-    let failure = stop_child(rx, || kills.set(kills.get() + 1), Duration::from_secs(5)).await;
+    let failure = stop_child(
+        rx,
+        || kills.set(kills.get() + 1),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    )
+    .await;
     assert!(failure.is_none());
     assert_eq!(kills.get(), 0, "no kill when the exit was reported in time");
 }
@@ -637,7 +699,8 @@ async fn a_child_that_exits_only_after_the_kill_is_killed_once_and_is_not_an_err
             kills.set(kills.get() + 1);
             tx.send_replace(true); // the kill lands: the waiter reports the exit
         },
-        Duration::from_secs(5),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
     )
     .await;
     assert!(failure.is_none());
@@ -645,19 +708,313 @@ async fn a_child_that_exits_only_after_the_kill_is_killed_once_and_is_not_an_err
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_child_that_survives_the_kill_is_an_exit_timeout_after_exactly_two_guards() {
+async fn a_child_that_survives_the_kill_is_an_exit_timeout_after_the_close_grace_plus_the_kill_wait()
+ {
     let (_tx, rx) = exit_channel();
     let started = tokio::time::Instant::now();
     let kills = std::cell::Cell::new(0);
-    let failure = stop_child(rx, || kills.set(kills.get() + 1), Duration::from_secs(5)).await;
+    let failure = stop_child(
+        rx,
+        || kills.set(kills.get() + 1),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    )
+    .await;
     assert!(
-        matches!(failure, Some(Error::ExitTimeout { guard }) if guard == Duration::from_secs(5)),
+        matches!(failure, Some(Error::ExitTimeout { guard }) if guard == Duration::from_secs(3)),
         "{failure:?}"
     );
     assert_eq!(kills.get(), 1);
     assert_eq!(
         started.elapsed(),
-        Duration::from_secs(10),
-        "one guard before the kill, one after"
+        Duration::from_secs(5),
+        "the close grace before the kill, the kill wait after"
     );
+}
+
+// ---- adversary r1: a helper that outlives Chrome holds the pipes ----
+
+/// The wrapper case of ADR 0011 section 2: a helper that outlives Chrome holds the pipe ends (fd 2, 3
+/// and 4), and Chrome ignores `Browser.close`. Teardown must still end within its guards, kill Chrome,
+/// report the stuck threads without failing, and remove the directory. Two bounds are short because
+/// their expiry IS the behaviour (the close grace, and the join of the reader the helper keeps open);
+/// the rest is generous. The wait for the helper is a condition wait under a generous guard.
+#[tokio::test]
+async fn adv_teardown_is_bounded_when_chrome_ignores_close_and_a_helper_holds_the_pipes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = tmp.path().join("helper.pid");
+    let chrome = write_script(
+        tmp.path(),
+        "chrome",
+        &format!("sleep 30 &\necho $! > '{}'\nread x <&3", record.display()),
+    );
+    let mut b = started_with(
+        tmp.path(),
+        &chrome,
+        Guards {
+            close_grace: Duration::from_millis(200),
+            join: Duration::from_millis(300),
+            ..started_guards()
+        },
+    );
+    let (dir, diag) = (b.dir().to_path_buf(), b.diag.clone());
+    let helper = tokio::time::timeout(GENEROUS, async {
+        loop {
+            if let Ok(t) = std::fs::read_to_string(&record)
+                && let Ok(pid) = t.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (failure, stuck) = tokio::time::timeout(GENEROUS, b.run_teardown())
+        .await
+        .unwrap();
+    let _killed = std::process::Command::new("kill")
+        .arg(helper.to_string())
+        .status();
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(stuck.contains(&"reader"), "{stuck:?}");
+    assert!(!dir.exists());
+    assert!(
+        diag.exit_status().unwrap().contains("signal: 9"),
+        "{:?}",
+        diag.exit_status()
+    );
+}
+
+// ---- the environment: a set variable is never silently unset ----
+
+fn os(s: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(s.to_vec())
+}
+
+#[test]
+fn a_set_but_non_utf8_chrome_variable_is_an_error_naming_it() {
+    let err = env_from_os([(os(b"WARDENLENS_CHROME"), os(b"/x/\xff"))]).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::ChromeVariable {
+                problem: crate::error::FileProblem::NotUtf8,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("WARDENLENS_CHROME") && !msg.contains("is not set"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_non_utf8_path_is_an_error_not_a_dropped_variable() {
+    let err = env_from_os([(os(b"PATH"), os(b"/usr/bin:\xff"))]).unwrap_err();
+    assert!(
+        matches!(err, Error::NonUtf8Variable { name: "PATH" }),
+        "{err}"
+    );
+    assert!(err.to_string().contains("PATH"));
+}
+
+#[test]
+fn other_non_utf8_entries_are_skipped_and_utf8_ones_kept_including_an_empty_chrome_value() {
+    let map = env_from_os([
+        (os(b"WARDENLENS_CHROME"), os(b"")),
+        (os(b"PATH"), os(b"/usr/bin")),
+        (os(b"LANG"), os(b"\xfe")),
+        (os(b"\xfeKEY"), os(b"v")),
+        (os(b"TMPDIR"), os(b"/t")),
+    ])
+    .unwrap();
+    let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["PATH", "TMPDIR", "WARDENLENS_CHROME"]);
+    assert_eq!(map["WARDENLENS_CHROME"], "", "set but empty is still set");
+}
+
+// ---- the start-up cleanup is wired into prepare ----
+
+#[test]
+fn prepare_runs_the_cleanup_after_the_own_directory_exists_and_removes_only_dead_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dead = tmp.path().join("wl-e2e-1-deadbeef");
+    std::fs::create_dir(&dead).unwrap();
+    std::fs::write(dead.join("harness.pid"), format!("{} 1\n", u32::MAX)).unwrap();
+    let young = tmp.path().join("wl-e2e-2-youngone");
+    std::fs::create_dir(&young).unwrap();
+    let chrome = write_script(tmp.path(), "chrome", "echo 'Google Chrome 1.2.3.4'");
+    let calls = std::cell::Cell::new(0);
+    let (install, dir) = prepare_with(&env_for(tmp.path(), &chrome), |base| {
+        calls.set(calls.get() + 1);
+        assert_eq!(base, tmp.path());
+        let own: Vec<_> = leftovers(base)
+            .into_iter()
+            .filter(|n| n.starts_with(&format!("wl-e2e-{}-", std::process::id())))
+            .collect();
+        assert_eq!(
+            own.len(),
+            1,
+            "the own directory exists before the cleanup runs: {own:?}"
+        );
+        assert!(base.join(&own[0]).join("harness.pid").is_file());
+        crate::layout::cleanup_stale_now(base);
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(!dead.exists(), "the dead harness's directory was removed");
+    assert!(young.exists(), "a young directory without a pid file stays");
+    assert!(dir.dir.exists(), "the new browser directory stays");
+    assert_eq!(install.version.full, "Google Chrome 1.2.3.4");
+    dir.remove().unwrap();
+}
+
+// ---- the command-line check at its edges ----
+
+#[test]
+fn a_command_line_at_the_read_cap_cannot_be_compared_and_one_byte_less_can() {
+    let exp = vec!["--a".to_owned()];
+    let raw = b"c\0--a\0";
+    let len = u64::try_from(raw.len()).unwrap();
+    verify_command_line(7, raw, len + 1, &exp).unwrap();
+    let err = verify_command_line(7, raw, len, &exp).unwrap_err();
+    assert!(
+        matches!(err, Error::CmdlineTooLong { pid: 7, cap } if cap == len),
+        "{err}"
+    );
+    assert!(err.to_string().contains("Chrome was killed"));
+}
+
+#[tokio::test]
+async fn an_over_long_command_line_kills_chrome_like_a_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chrome = write_script(tmp.path(), "chrome", "read x <&3");
+    let b = started(tmp.path(), &chrome, GENEROUS);
+    let err = b.check_command_line_with(10).unwrap_err();
+    assert!(
+        matches!(err, Error::CmdlineTooLong { cap: 10, .. }),
+        "{err}"
+    );
+    let status = b.diag.wait_exit(GENEROUS).unwrap();
+    assert!(status.contains("signal: 9"), "{status}");
+    let _ = b.teardown().await;
+}
+
+#[test]
+fn the_exe_of_a_real_binary_must_be_the_validated_file_and_a_wrapper_is_not_checked() {
+    let want = Path::new("/opt/google/chrome/chrome");
+    check_exe(Some(want), Ok(want.to_path_buf())).unwrap();
+    let err = check_exe(Some(want), Ok("/bin/sh".into())).unwrap_err();
+    assert!(
+        matches!(&err, Error::ExeMismatch { found, .. } if found == "/bin/sh"),
+        "{err}"
+    );
+    let err = check_exe(
+        Some(want),
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unreadable"), "{err}");
+    // A wrapper script: exe is the interpreter, so nothing is compared.
+    check_exe(None, Ok("/bin/sh".into())).unwrap();
+}
+
+// ---- a start that fails half way ----
+
+#[test]
+fn abandon_kills_the_child_and_removes_the_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chrome = write_script(tmp.path(), "chrome", "read x <&3");
+    let dir = BrowserDir::create(tmp.path()).unwrap();
+    let crate::launch::Spawned {
+        mut child, killer, ..
+    } = crate::launch::spawn_chrome(&chrome, &dir, &BTreeMap::new()).unwrap();
+    abandon(&killer, &dir);
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    assert!(!dir.dir.exists());
+}
+
+#[test]
+fn a_thread_that_cannot_start_names_its_role_and_the_os_cause() {
+    let err = Error::Thread {
+        name: "chrome-stderr",
+        source: std::io::Error::from(std::io::ErrorKind::WouldBlock),
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("chrome-stderr") && msg.contains("thread"),
+        "{msg}"
+    );
+    let ok = spawn_thread("t", || {}).unwrap();
+    ok.join().unwrap();
+}
+
+// ---- remove, check, and repeat once ----
+
+#[tokio::test]
+async fn a_directory_that_resists_the_first_removal_is_removed_by_the_repeat() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = BrowserDir::create(tmp.path()).unwrap();
+    let locked = dir.profile.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("f"), b"x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let scans = std::cell::Cell::new(0);
+    let survivors = clear_dir(&dir, async || {
+        scans.set(scans.get() + 1);
+        if scans.get() == 2 {
+            // Between the passes the obstacle goes away.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Ok(Vec::new())
+    })
+    .await;
+    assert!(survivors.is_empty());
+    assert_eq!(
+        scans.get(),
+        2,
+        "the scan and the removal were repeated once"
+    );
+    assert!(!dir.dir.exists(), "the second pass removed it");
+}
+
+#[tokio::test]
+async fn a_directory_removed_at_the_first_pass_is_not_scanned_again_and_survivors_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = BrowserDir::create(tmp.path()).unwrap();
+    let scans = std::cell::Cell::new(0);
+    let survivors = clear_dir(&dir, async || {
+        scans.set(scans.get() + 1);
+        Ok(vec![4242])
+    })
+    .await;
+    assert_eq!(scans.get(), 1);
+    assert_eq!(survivors, [4242]);
+    assert!(!dir.dir.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn browser_close_is_waited_for_exactly_the_close_grace_and_its_command_is_sent() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s = seen.clone();
+    let (cdp, peer) = fake_peer(move |cmd| {
+        s.lock()
+            .unwrap()
+            .push(cmd["method"].as_str().unwrap().to_owned());
+        Vec::new() // Chrome never answers
+    });
+    let began = tokio::time::Instant::now();
+    request_close(&cdp, Duration::from_millis(200)).await;
+    assert_eq!(began.elapsed(), Duration::from_millis(200));
+    done(&cdp, peer);
+    assert_eq!(*seen.lock().unwrap(), ["Browser.close"]);
 }

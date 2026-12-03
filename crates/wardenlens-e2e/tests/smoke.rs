@@ -76,7 +76,7 @@ async fn launches_chrome_navigates_to_a_loopback_page_and_reads_the_title() {
         let page = Page::start();
         assert_ne!(page.addr.port(), 8080);
         let browser = Browser::launch().await.unwrap();
-        let session = browser.page().expect("the starting page is adopted");
+        let session = browser.page();
         let dir = browser.dir().to_path_buf();
         let initial = session.evaluate("location.href").await.unwrap();
         assert_eq!(initial, "about:blank");

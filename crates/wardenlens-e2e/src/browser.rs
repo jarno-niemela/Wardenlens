@@ -15,13 +15,13 @@ use crate::args::{chrome_args, compare_cmdline};
 use crate::cdp::{Cdp, ClientThreads, Config};
 use crate::diag::{Diagnostics, drain_stderr};
 use crate::discover::{
-    CHROME_VARIABLE, ChromeInstall, FIXED_LIST, SHELL, VERSION_GUARD, check_shell, choose,
+    CHROME_VARIABLE, ChromeInstall, FIXED_LIST, SHELL, VERSION_GUARD, check_shell, choose, is_elf,
     run_version, version_env,
 };
 use crate::error::Error;
 use crate::launch::{Killer, Spawned, spawn_chrome};
 use crate::layout::{BrowserDir, DIR_PREFIX, RANDOM_LEN, choose_base, cleanup_stale_now};
-use crate::procfs::{CMDLINE_CAP, read_cmdline, wait_until_unnamed};
+use crate::procfs::{CMDLINE_CAP, read_cmdline_capped, wait_until_unnamed};
 use crate::session::Session;
 use crate::targets::{FIRST_PAGE_GUARD, adopt, wait_for_the_starting_page};
 
@@ -29,14 +29,73 @@ use crate::targets::{FIRST_PAGE_GUARD, adopt, wait_for_the_starting_page};
 pub(crate) const LAUNCH_GUARD: Duration = Duration::from_secs(8);
 /// After the child exited, how long the waiter lets the stderr drain finish before it fails the commands.
 pub(crate) const STDERR_GRACE: Duration = Duration::from_secs(1);
-/// `Browser.close`, each thread join, the exit wait and the `/proc` scan are each bounded by this.
+/// Each teardown wait is bounded by this unless a test says otherwise.
 pub(crate) const TEARDOWN_GUARD: Duration = Duration::from_secs(5);
 
-/// The process environment as a map; names or values that are not UTF-8 are skipped.
-fn process_env() -> BTreeMap<String, String> {
-    std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect()
+/// The bounds of the waits of one browser. Production uses 5 s for each teardown bound and
+/// [`LAUNCH_GUARD`] for the launch; a test shortens only the bound whose expiry is the behaviour under
+/// test and leaves the others generous.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Guards {
+    /// Step 1 of the teardown: how long Chrome gets to exit after `Browser.close`, before it is killed.
+    pub(crate) close_grace: Duration,
+    /// Step 2: how long the exit may take after the kill.
+    pub(crate) kill_wait: Duration,
+    /// Step 3: each thread join.
+    pub(crate) join: Duration,
+    /// Step 4: the `/proc` scan for processes naming the directory.
+    pub(crate) scan: Duration,
+    /// Launch to the first protocol answer.
+    pub(crate) launch: Duration,
+}
+
+impl Default for Guards {
+    fn default() -> Self {
+        Self {
+            close_grace: TEARDOWN_GUARD,
+            kill_wait: TEARDOWN_GUARD,
+            join: TEARDOWN_GUARD,
+            scan: TEARDOWN_GUARD,
+            launch: LAUNCH_GUARD,
+        }
+    }
+}
+
+/// The variables whose value is passed on as text: a set but non-UTF-8 value cannot be, and must never
+/// be silently treated as unset (`WARDENLENS_CHROME` unset means "use the fixed list").
+const TEXT_VARIABLES: [&str; 2] = [CHROME_VARIABLE, "PATH"];
+
+/// Builds the environment map from OS strings. Entries whose name or value is not UTF-8 are skipped,
+/// except the [`TEXT_VARIABLES`], which fail.
+///
+/// # Errors
+///
+/// [`Error::ChromeVariable`] for a non-UTF-8 `WARDENLENS_CHROME`; [`Error::NonUtf8Variable`] for `PATH`.
+pub(crate) fn env_from_os(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<BTreeMap<String, String>, Error> {
+    let mut map = BTreeMap::new();
+    for (key, value) in vars {
+        let Some(name) = key.to_str().map(str::to_owned) else {
+            continue;
+        };
+        match value.into_string() {
+            Ok(v) => {
+                map.insert(name, v);
+            }
+            Err(raw) => match TEXT_VARIABLES.iter().find(|t| **t == name) {
+                Some(&CHROME_VARIABLE) => {
+                    return Err(Error::ChromeVariable {
+                        value: raw.to_string_lossy().into_owned(),
+                        problem: crate::error::FileProblem::NotUtf8,
+                    });
+                }
+                Some(other) => return Err(Error::NonUtf8Variable { name: other }),
+                None => {}
+            },
+        }
+    }
+    Ok(map)
 }
 
 /// A running Chrome. Every test ends with [`Browser::teardown`]; `Drop` only kills and says so.
@@ -49,12 +108,11 @@ pub struct Browser {
     threads: Option<Threads>,
     install: ChromeInstall,
     pid: u32,
-    page: Option<Session>,
+    /// The adopted page; until [`Browser::launch`] has adopted it, a placeholder with an empty id that
+    /// no caller can see.
+    page: Session,
     torn_down: bool,
-    /// The bound of each teardown wait; [`TEARDOWN_GUARD`] outside tests.
-    guard: Duration,
-    /// The bound of the wait for the first protocol answer; [`LAUNCH_GUARD`] outside tests.
-    launch_guard: Duration,
+    guards: Guards,
 }
 
 #[derive(Debug)]
@@ -73,7 +131,7 @@ impl Browser {
     /// Every failure names its cause; see [`Error`]. After a failure the Chrome that was started is killed
     /// and its directory removed.
     pub async fn launch() -> Result<Self, Error> {
-        Self::launch_with_env(process_env()).await
+        Self::launch_with_env(env_from_os(std::env::vars_os())?).await
     }
 
     /// [`Browser::launch`] with an explicit environment instead of the process's: `WARDENLENS_CHROME`,
@@ -136,32 +194,41 @@ impl Browser {
             match Cdp::start(stdout, stdin, diag.clone(), Config::default(), on_fatal) {
                 Ok(p) => p,
                 Err(e) => {
-                    let _kill = killer.kill();
+                    abandon(&killer, &dir);
                     let _reap = child.wait();
-                    if let Err(r) = dir.remove() {
-                        report(&format!("cannot remove {}: {r}", dir.dir.display()));
-                    }
                     return Err(e);
                 }
             };
         let stderr_diag = diag.clone();
-        let stderr_thread = std::thread::Builder::new()
-            .name("chrome-stderr".to_owned())
-            .spawn(move || drain_stderr(stderr, &stderr_diag))
-            .map_err(|e| Error::Protocol(format!("cannot start the stderr thread: {e}")))?;
+        let stderr_thread = match spawn_thread("chrome-stderr", move || {
+            drain_stderr(stderr, &stderr_diag);
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                abandon(&killer, &dir);
+                let _reap = child.wait();
+                return Err(e);
+            }
+        };
         let waiter_diag = diag.clone();
         let waiter_cdp = cdp.clone();
-        let waiter = std::thread::Builder::new()
-            .name("chrome-waiter".to_owned())
-            .spawn(move || {
-                let status = match child.wait() {
-                    Ok(s) => s.to_string(),
-                    Err(e) => format!("wait failed: {e}"),
-                };
-                on_child_exit(status, &waiter_diag, &waiter_cdp, STDERR_GRACE);
-            })
-            .map_err(|e| Error::Protocol(format!("cannot start the waiter thread: {e}")))?;
+        let waiter = match spawn_thread("chrome-waiter", move || {
+            let status = match child.wait() {
+                Ok(s) => s.to_string(),
+                Err(e) => format!("wait failed: {e}"),
+            };
+            on_child_exit(status, &waiter_diag, &waiter_cdp, STDERR_GRACE);
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                // The child moved into the closure that could not run; it is killed, and left as a
+                // zombie until this process ends.
+                abandon(&killer, &dir);
+                return Err(e);
+            }
+        };
         Ok(Self {
+            page: Session::new(cdp.clone(), String::new()),
             cdp,
             killer,
             dir,
@@ -173,17 +240,15 @@ impl Browser {
             }),
             install,
             pid,
-            page: None,
             torn_down: false,
-            guard: TEARDOWN_GUARD,
-            launch_guard: LAUNCH_GUARD,
+            guards: Guards::default(),
         })
     }
 
     /// First answer, runtime command-line check, adoption of the starting page.
     async fn bring_up(&mut self) -> Result<(), Error> {
         match tokio::time::timeout(
-            self.launch_guard,
+            self.guards.launch,
             self.cdp.send(None, "Browser.getVersion", json!({})),
         )
         .await
@@ -193,7 +258,7 @@ impl Browser {
             }
             Err(_elapsed) => {
                 return Err(Error::LaunchTimeout {
-                    guard: self.launch_guard,
+                    guard: self.guards.launch,
                     detail: self.diag.describe(),
                 });
             }
@@ -203,22 +268,35 @@ impl Browser {
         let page = adopt(&self.cdp, &target_id, crate::cdp::COMMAND_TIMEOUT).await?;
         // Page events (load, windowOpen) only flow once Page is enabled on the session (section 3 item 7 (c)).
         page.send("Page.enable", json!({})).await?;
-        self.page = Some(page);
+        self.page = page;
         Ok(())
     }
 
-    /// Reads `/proc/<pid>/cmdline` of the Chrome pid and requires `argv[1..]` to equal the committed list.
-    /// A mismatch kills Chrome.
+    /// Reads `/proc/<pid>/cmdline` of the Chrome pid and requires `argv[1..]` to equal the committed list
+    /// (and, when the validated file is the real ELF binary, `/proc/<pid>/exe` to be that file). Any
+    /// failure kills Chrome: what cannot be verified is not allowed to run.
+    ///
+    /// Residual (ADR 0011 section 2): when the validated file is a wrapper script, `exe` is the
+    /// interpreter, not Chrome, so only the command line is checked; and a wrapper that forks instead of
+    /// `exec`ing shows its own command line and fails the check, which is the safe direction. A forking
+    /// ELF wrapper whose own command line equals the list cannot be told from Chrome here.
     fn check_command_line(&self) -> Result<(), Error> {
+        self.check_command_line_with(CMDLINE_CAP)
+    }
+
+    fn check_command_line_with(&self, cap: u64) -> Result<(), Error> {
         let pid = self.pid;
-        let raw = read_cmdline(pid).map_err(|source| Error::ProcRead { pid, source })?;
-        if u64::try_from(raw.len()).is_ok_and(|n| n >= CMDLINE_CAP) {
-            return Err(Error::Protocol(format!(
-                "/proc/{pid}/cmdline is longer than {CMDLINE_CAP} bytes"
-            )));
-        }
-        let outcome =
-            chrome_args(&self.dir.profile).and_then(|expected| compare_cmdline(&raw, &expected));
+        let outcome = read_cmdline_capped(pid, cap)
+            .map_err(|source| Error::ProcRead { pid, source })
+            .and_then(|raw| {
+                let expected = chrome_args(&self.dir.profile)?;
+                verify_command_line(pid, &raw, cap, &expected)
+            })
+            .and_then(|()| {
+                let expected_exe =
+                    is_elf(&self.install.path).then_some(self.install.path.as_path());
+                check_exe(expected_exe, std::fs::read_link(format!("/proc/{pid}/exe")))
+            });
         if outcome.is_err() {
             // Detect and kill: a Chrome with another command line must not run.
             let _result = self.killer.kill();
@@ -231,7 +309,7 @@ impl Browser {
     /// The adopted starting page, with its flat session. [`Browser::launch`] only returns once the page
     /// is adopted.
     #[must_use]
-    pub fn page(&self) -> Option<Session> {
+    pub fn page(&self) -> Session {
         self.page.clone()
     }
 
@@ -268,7 +346,7 @@ impl Browser {
         for name in stuck {
             report(&format!(
                 "the {name} thread did not end within {:?}; it is left to die with the process",
-                self.guard
+                self.guards.join
             ));
         }
         first.map_or(Ok(()), Err)
@@ -277,14 +355,12 @@ impl Browser {
     /// The teardown steps. Returns the first failure and the names of the threads that outlived their
     /// guard (they are detached, not an error: the ADR leaves them to die with the process).
     async fn run_teardown(&mut self) -> (Option<Error>, Vec<&'static str>) {
-        self.torn_down = true;
         let mut first: Option<Error> = None;
         let mut stuck = Vec::new();
 
         // (1) Browser.close, then give the exit 5 s; kill if Chrome is still there. The answer of
         // Browser.close does not matter: Chrome may close the pipe before it answers.
-        let _answer =
-            tokio::time::timeout(self.guard, self.cdp.send(None, "Browser.close", json!({}))).await;
+        request_close(&self.cdp, self.guards.close_grace).await;
         let pid = self.pid;
         let killer = self.killer.clone();
         let kill = move || {
@@ -292,7 +368,14 @@ impl Browser {
                 report(&format!("kill of pid {pid} failed: {e}"));
             }
         };
-        if let Some(e) = stop_child(self.diag.exit_watch(), kill, self.guard).await {
+        if let Some(e) = stop_child(
+            self.diag.exit_watch(),
+            kill,
+            self.guards.close_grace,
+            self.guards.kill_wait,
+        )
+        .await
+        {
             first.get_or_insert(e);
         }
 
@@ -305,33 +388,24 @@ impl Browser {
                 ("stderr drain", t.stderr),
                 ("waiter", t.waiter),
             ] {
-                if !join_bounded(handle, self.guard).await {
+                if !join_bounded(handle, self.guards.join).await {
                     stuck.push(name);
                 }
             }
         }
 
         // (4) and (5) scan, remove, check; repeat once if the directory is back.
-        let mut survivors_seen = Vec::new();
-        for _attempt in 0..2 {
-            match wait_until_unnamed(&self.dir.dir, self.guard, POLL).await {
-                Ok(left) if left.is_empty() => {}
-                Ok(left) => survivors_seen = left,
-                Err(e) => report(&format!("cannot scan /proc: {e}")),
-            }
-            let removed = self.dir.remove();
-            if !self.dir.dir.exists() {
-                break;
-            }
-            if let Err(e) = removed {
-                report(&format!("cannot remove {}: {e}", self.dir.dir.display()));
-            }
-        }
+        let scan_guard = self.guards.scan;
+        let dir_path = self.dir.dir.clone();
+        let survivors_seen = clear_dir(&self.dir, async || {
+            wait_until_unnamed(&dir_path, scan_guard, POLL).await
+        })
+        .await;
         if !survivors_seen.is_empty() {
             first.get_or_insert(Error::ProcessesRemain {
                 dir: self.dir.dir.clone(),
                 pids: survivors_seen,
-                guard: self.guard,
+                guard: self.guards.scan,
             });
         }
         if self.dir.dir.exists() {
@@ -342,18 +416,20 @@ impl Browser {
             });
         }
         // (6) the process-wide permit of ADR 0011 section 4 is released here by the part that adds it.
+        self.torn_down = true;
         (first, stuck)
     }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        // Best effort and nothing else: kill without waiting, never block, never panic. After a completed
+        // teardown the kill finds nothing (the pidfd names the reaped process); after an incomplete one it
+        // is the safe thing to do. The directory is left to the next run's start-up cleanup.
+        let _result = self.killer.kill();
         if self.torn_down {
             return;
         }
-        // Best effort and nothing else: kill without waiting, never block, never panic. The directory is
-        // left to the next run's start-up cleanup.
-        let _result = self.killer.kill();
         report(&format!(
             "Browser dropped without teardown().await; pid {} killed, {} left for the next run's cleanup",
             self.pid,
@@ -362,24 +438,105 @@ impl Drop for Browser {
     }
 }
 
-/// Teardown steps (1) and (2) after `Browser.close` was sent: give the exit `guard` to show on `exited`;
-/// if it does not, `kill` and give it `guard` again. `None` when the child is gone, [`Error::ExitTimeout`]
-/// when it is still there after the kill.
+/// Asks Chrome to close, waiting at most `grace` for the answer. The answer does not matter: Chrome may
+/// close the pipe before it answers, and the exit is watched separately.
+async fn request_close(cdp: &Cdp, grace: Duration) {
+    let _answer = tokio::time::timeout(grace, cdp.send(None, "Browser.close", json!({}))).await;
+}
+
+/// Teardown steps (1) and (2) after `Browser.close` was sent: give the exit `close_grace` to show on
+/// `exited`; if it does not, `kill` and give it `kill_wait`. `None` when the child is gone,
+/// [`Error::ExitTimeout`] when it is still there after the kill.
 async fn stop_child(
     mut exited: tokio::sync::watch::Receiver<bool>,
     kill: impl FnOnce(),
-    guard: Duration,
+    close_grace: Duration,
+    kill_wait: Duration,
 ) -> Option<Error> {
-    if tokio::time::timeout(guard, exited.wait_for(|e| *e))
+    if tokio::time::timeout(close_grace, exited.wait_for(|e| *e))
         .await
         .is_ok()
     {
         return None;
     }
     kill();
-    match tokio::time::timeout(guard, exited.wait_for(|e| *e)).await {
+    match tokio::time::timeout(kill_wait, exited.wait_for(|e| *e)).await {
         Ok(_) => None,
-        Err(_elapsed) => Some(Error::ExitTimeout { guard }),
+        Err(_elapsed) => Some(Error::ExitTimeout { guard: kill_wait }),
+    }
+}
+
+/// Teardown steps (4) and (5): scan for processes naming the directory, remove it, check that it is gone,
+/// and once more if it is back. Returns the survivors the last scan that found any saw.
+async fn clear_dir(
+    dir: &BrowserDir,
+    mut scan: impl AsyncFnMut() -> std::io::Result<Vec<u32>>,
+) -> Vec<u32> {
+    let mut survivors_seen = Vec::new();
+    for _attempt in 0..2 {
+        match scan().await {
+            Ok(left) if left.is_empty() => {}
+            Ok(left) => survivors_seen = left,
+            Err(e) => report(&format!("cannot scan /proc: {e}")),
+        }
+        let removed = dir.remove();
+        if !dir.dir.exists() {
+            break;
+        }
+        if let Err(e) = removed {
+            report(&format!("cannot remove {}: {e}", dir.dir.display()));
+        }
+    }
+    survivors_seen
+}
+
+/// A start that failed half way: kill the child and remove the directory.
+fn abandon(killer: &Killer, dir: &BrowserDir) {
+    // The child may already be gone.
+    let _killed = killer.kill();
+    if let Err(e) = dir.remove() {
+        report(&format!("cannot remove {}: {e}", dir.dir.display()));
+    }
+}
+
+/// Starts a named harness thread.
+fn spawn_thread(
+    name: &'static str,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<JoinHandle<()>, Error> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .map_err(|source| Error::Thread { name, source })
+}
+
+/// The pure part of the command-line check: the raw bytes must be shorter than `cap` (a longer one was
+/// cut off and cannot be compared) and `argv[1..]` must equal `expected`.
+fn verify_command_line(pid: u32, raw: &[u8], cap: u64, expected: &[String]) -> Result<(), Error> {
+    if u64::try_from(raw.len()).is_ok_and(|n| n >= cap) {
+        return Err(Error::CmdlineTooLong { pid, cap });
+    }
+    compare_cmdline(raw, expected)
+}
+
+/// When the validated file is the real binary (`expected` is `Some`), `/proc/<pid>/exe` must name it.
+fn check_exe(
+    expected: Option<&Path>,
+    actual: std::io::Result<std::path::PathBuf>,
+) -> Result<(), Error> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    match actual {
+        Ok(a) if a == expected => Ok(()),
+        Ok(a) => Err(Error::ExeMismatch {
+            expected: expected.to_path_buf(),
+            found: a.display().to_string(),
+        }),
+        Err(e) => Err(Error::ExeMismatch {
+            expected: expected.to_path_buf(),
+            found: format!("unreadable: {e}"),
+        }),
     }
 }
 
@@ -422,6 +579,26 @@ fn report(message: &str) {
 /// run the once-per-process start-up cleanup.
 fn prepare(env: &BTreeMap<String, String>) -> Result<(ChromeInstall, BrowserDir), Error> {
     static CLEANUP: Once = Once::new();
+    prepare_with(env, |base| {
+        CLEANUP.call_once(|| {
+            let removed = cleanup_stale_now(base);
+            if !removed.is_empty() {
+                report(&format!(
+                    "removed {} stale directories of dead harnesses from {}",
+                    removed.len(),
+                    base.display()
+                ));
+            }
+        });
+    })
+}
+
+/// [`prepare`] with the start-up cleanup as a parameter (called with the base directory after this
+/// harness's own `harness.pid` exists, so the cleanup never judges its own directory).
+fn prepare_with(
+    env: &BTreeMap<String, String>,
+    cleanup: impl FnOnce(&Path),
+) -> Result<(ChromeInstall, BrowserDir), Error> {
     let variable = env.get(CHROME_VARIABLE).map(String::as_str);
     let path = choose(variable, &FIXED_LIST)?;
     let temp_dir = env
@@ -445,17 +622,7 @@ fn prepare(env: &BTreeMap<String, String>) -> Result<(ChromeInstall, BrowserDir)
     drop(ver_dir);
 
     let dir = BrowserDir::create(&base)?;
-    // After this harness's own harness.pid exists, so it never judges its own directory.
-    CLEANUP.call_once(|| {
-        let removed = cleanup_stale_now(&base);
-        if !removed.is_empty() {
-            report(&format!(
-                "removed {} stale directories of dead harnesses from {}",
-                removed.len(),
-                base.display()
-            ));
-        }
-    });
+    cleanup(&base);
     Ok((ChromeInstall { path, version }, dir))
 }
 

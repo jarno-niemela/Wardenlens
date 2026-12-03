@@ -87,6 +87,11 @@ fn read_prefix(path: &Path, n: u64) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Whether `path` starts with the ELF magic (the real binary, not a wrapper script).
+pub(crate) fn is_elf(path: &Path) -> bool {
+    read_prefix(path, 4).is_ok_and(|p| p == b"\x7fELF")
+}
+
 /// For a fixed-list entry: a wrapper script (`#!`) is swapped for a sibling file named `chrome` in the
 /// same directory when that starts with the ELF magic; otherwise the wrapper stays.
 fn prefer_real_binary(canonical: PathBuf) -> PathBuf {
@@ -135,6 +140,10 @@ pub(crate) fn choose(variable: Option<&str>, fixed: &[&str]) -> Result<PathBuf, 
 /// Returns `None` for anything else (no product text, three numbers, five numbers, non-digits).
 pub(crate) fn parse_version(output: &str) -> Option<ChromeVersion> {
     let line = output.lines().find(|l| !l.trim().is_empty())?.trim();
+    // The line is stored verbatim and printed: terminal control bytes are not a product name.
+    if line.chars().any(char::is_control) {
+        return None;
+    }
     let mut product_seen = false;
     for token in line.split_whitespace() {
         if let Some(numbers) = four_numbers(token) {
@@ -178,6 +187,53 @@ pub(crate) fn version_env(
     env
 }
 
+/// Starts the `--version` run. A binary that is being replaced (or a script another thread has just
+/// written, whose write descriptor a concurrent fork still holds for a moment) is refused with
+/// `ETXTBSY`; that clears within microseconds, so it is retried a few times, never more.
+fn spawn_version(
+    chrome: &Path,
+    env: &BTreeMap<String, String>,
+) -> std::io::Result<std::process::Child> {
+    let mut attempts = 0_u8;
+    loop {
+        let spawned = Command::new(chrome)
+            .args(version_args())
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts = attempts.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Reads up to `cap` bytes, stopping at the first newline that follows a non-blank byte (the first
+/// non-blank line, complete) or at the end of the input.
+fn read_first_line<R: Read>(r: &mut R, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut byte = [0_u8; 1];
+    let mut seen_text = false;
+    while u64::try_from(out.len()).is_ok_and(|n| n < cap) {
+        if r.read(&mut byte)? == 0 {
+            break;
+        }
+        let [b] = byte;
+        out.push(b);
+        if b == b'\n' && seen_text {
+            break;
+        }
+        seen_text |= !b.is_ascii_whitespace();
+    }
+    Ok(out)
+}
+
 /// Runs `<chrome> --version` (with the safety switches and the allow-list environment) under `guard`.
 ///
 /// # Errors
@@ -192,15 +248,7 @@ pub(crate) fn run_version(
         path: chrome.to_path_buf(),
         problem,
     };
-    let mut child = Command::new(chrome)
-        .args(version_args())
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| fail(VersionProblem::Run(e)))?;
+    let mut child = spawn_version(chrome, env).map_err(|e| fail(VersionProblem::Run(e)))?;
     let Some(stdout) = child.stdout.take() else {
         let _kill = child.kill();
         let _reap = child.wait();
@@ -211,12 +259,13 @@ pub(crate) fn run_version(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut stdout = stdout;
-        let mut out = Vec::new();
-        let read = (&mut stdout).take(VERSION_OUTPUT_CAP).read_to_end(&mut out);
-        // Keep draining so a chatty stand-in is not killed by SIGPIPE; the hang guard bounds this.
-        let drained = std::io::copy(&mut stdout, &mut std::io::sink());
-        // The receiver may be gone after a timeout; nobody is left to tell.
-        let _gone = tx.send(read.and(drained.map(|_| ())).map(|()| out));
+        let first = read_first_line(&mut stdout, VERSION_OUTPUT_CAP);
+        // The answer is delivered as soon as its first line is complete, so a descendant that keeps the
+        // pipe open after the process exited cannot hold it back. The receiver may be gone after a
+        // timeout; nobody is left to tell.
+        let _gone = tx.send(first);
+        // Keep draining so a chatty stand-in is not killed by SIGPIPE; this thread ends with the pipe.
+        let _drained = std::io::copy(&mut stdout, &mut std::io::sink());
     });
     let started = Instant::now();
     let status = loop {
@@ -227,20 +276,20 @@ pub(crate) fn run_version(
                 // reader is abandoned rather than joined.
                 let _kill = child.kill();
                 let _reap = child.wait();
-                return Err(fail(VersionProblem::Timeout));
+                return Err(fail(VersionProblem::Timeout { guard }));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(fail(VersionProblem::Run(e))),
         }
     };
-    let bytes = match rx.recv_timeout(guard) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => return Err(fail(VersionProblem::Run(e))),
-        Err(_) => return Err(fail(VersionProblem::Timeout)),
-    };
     if !status.success() {
         return Err(fail(VersionProblem::Status(status.to_string())));
     }
+    let bytes = match rx.recv_timeout(guard) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return Err(fail(VersionProblem::Run(e))),
+        Err(_) => return Err(fail(VersionProblem::NoOutput)),
+    };
     let text = String::from_utf8_lossy(&bytes);
     parse_version(&text).ok_or_else(|| fail(VersionProblem::Unparsable(text.trim().to_owned())))
 }

@@ -30,19 +30,18 @@ pub(crate) fn single_page(targets: &Value) -> Result<Option<String>, Error> {
         .get("targetInfos")
         .and_then(Value::as_array)
         .ok_or_else(|| Error::Protocol("Target.getTargets has no targetInfos array".to_owned()))?;
-    let text = |info: &Value, key: &str| {
-        info.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    };
     let pages: Vec<&Value> = infos
         .iter()
         .filter(|i| i.get("type").and_then(Value::as_str) == Some("page"))
         .collect();
     match pages.as_slice() {
         [] => Ok(None),
-        [one] => Ok(Some(text(one, "targetId"))),
+        [one] => match one.get("targetId").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() => Ok(Some(id.to_owned())),
+            _ => Err(Error::Protocol(
+                "the starting page target has no targetId".to_owned(),
+            )),
+        },
         _ => Err(Error::StartingTargets {
             listed: listing(infos),
         }),

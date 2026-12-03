@@ -25,6 +25,13 @@ use crate::error::Error;
 /// The longest frame accepted from Chrome. A longer one is an error that kills the browser.
 pub(crate) const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// Messages waiting between the reader thread and the dispatcher, and events waiting per subscriber.
+///
+/// Memory bound (ADR 0011 section 2): a frame is at most [`MAX_FRAME`] bytes and is parsed into a
+/// `serde_json::Value`, which can be several times larger, so in the worst case the channel could hold
+/// `EVENT_CAPACITY` such values. This is accepted, not budgeted: the peer is a Chrome the harness started
+/// itself, frames are a few kilobytes except for screenshots (a few megabytes), and the dispatcher drains
+/// the channel as fast as it arrives; a backlog fails the test with `CDP event backlog` rather than
+/// growing without limit.
 pub(crate) const EVENT_CAPACITY: usize = 1024;
 /// Frames waiting for the writer thread.
 pub(crate) const WRITE_CAPACITY: usize = 256;
@@ -408,7 +415,10 @@ impl Cdp {
         let reader = std::thread::Builder::new()
             .name("cdp-reader".to_owned())
             .spawn(move || reader_loop(reader, &tx, &reader_inner))
-            .map_err(|e| Error::Protocol(format!("cannot start the reader thread: {e}")))?;
+            .map_err(|source| Error::Thread {
+                name: "cdp-reader",
+                source,
+            })?;
 
         let writer_inner = inner.clone();
         let writer = std::thread::Builder::new()
@@ -426,7 +436,10 @@ impl Cdp {
                     }
                 }
             })
-            .map_err(|e| Error::Protocol(format!("cannot start the writer thread: {e}")))?;
+            .map_err(|source| Error::Thread {
+                name: "cdp-writer",
+                source,
+            })?;
 
         Ok((Self { inner }, ClientThreads { reader, writer }))
     }
@@ -476,6 +489,22 @@ impl Cdp {
         method: &str,
         params: Value,
     ) -> Result<Value, Error> {
+        self.send_with_timeout(session, method, params, self.inner.config.command_timeout)
+            .await
+    }
+
+    /// [`Cdp::send`] with a hang guard of `timeout` instead of the configured one.
+    ///
+    /// # Errors
+    ///
+    /// See [`Cdp::send`].
+    pub(crate) async fn send_with_timeout(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = encode_command(id, method, &params, session);
         let (tx, rx) = oneshot::channel();
@@ -504,7 +533,7 @@ impl Cdp {
                 )
             }));
         }
-        match tokio::time::timeout(self.inner.config.command_timeout, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_dropped)) => Err(Error::Closed(
                 self.closed_cause()
@@ -514,7 +543,7 @@ impl Cdp {
                 lock(&self.inner.state).pending.remove(&id);
                 Err(Error::CommandTimeout {
                     method: method.to_owned(),
-                    secs: self.inner.config.command_timeout.as_secs(),
+                    secs: timeout.as_secs(),
                 })
             }
         }

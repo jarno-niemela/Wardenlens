@@ -32,11 +32,11 @@ pub(crate) fn start_time(pid: u32) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unparsable /proc stat line"))
 }
 
-/// The raw `cmdline` of `pid`, at most [`CMDLINE_CAP`] bytes.
-pub(crate) fn read_cmdline(pid: u32) -> io::Result<Vec<u8>> {
+/// The raw `cmdline` of `pid`, at most `cap` bytes.
+pub(crate) fn read_cmdline_capped(pid: u32, cap: u64) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     std::fs::File::open(format!("/proc/{pid}/cmdline"))?
-        .take(CMDLINE_CAP)
+        .take(cap)
         .read_to_end(&mut out)?;
     Ok(out)
 }

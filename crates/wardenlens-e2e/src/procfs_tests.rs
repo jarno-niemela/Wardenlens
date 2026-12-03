@@ -66,7 +66,7 @@ fn cmdline_split_drops_only_the_trailing_empty_element() {
 
 #[test]
 fn this_process_cmdline_is_readable_and_split() {
-    let raw = read_cmdline(std::process::id()).unwrap();
+    let raw = read_cmdline_capped(std::process::id(), CMDLINE_CAP).unwrap();
     assert!(!split_cmdline(&raw).is_empty());
 }
 

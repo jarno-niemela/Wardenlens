@@ -36,7 +36,9 @@ const PID_FILE_CAP: u64 = 256;
 /// The base directory: `temp_dir` when it is valid UTF-8 and at most [`MAX_BASE_LEN`] bytes, else `/tmp`.
 pub(crate) fn choose_base(temp_dir: &Path) -> PathBuf {
     match temp_dir.to_str() {
-        Some(s) if s.len() <= MAX_BASE_LEN => temp_dir.to_path_buf(),
+        // A relative or empty temp dir would be resolved against the working directory, which the cap
+        // arithmetic cannot bound.
+        Some(s) if temp_dir.is_absolute() && s.len() <= MAX_BASE_LEN => temp_dir.to_path_buf(),
         _ => PathBuf::from(FALLBACK_BASE),
     }
 }
@@ -168,6 +170,22 @@ fn read_pid_file(dir: &Path) -> Option<(u32, u64)> {
     parse_pid_file(&text)
 }
 
+/// Whether `name` has one of the two shapes the harness makes: `wl-e2e-<digits>-<suffix>` and
+/// `wl-e2e-ver-<digits>-<suffix>`, with a non-empty ASCII alphanumeric suffix.
+pub(crate) fn is_harness_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(DIR_PREFIX) else {
+        return false;
+    };
+    let rest = rest.strip_prefix("ver-").unwrap_or(rest);
+    let Some((digits, suffix)) = rest.split_once('-') else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 /// Removes the directories of dead harnesses from `base`. It considers only entries named `wl-e2e-*`
 /// that are directories by `lstat` (a symlink is never followed) and owned by `uid`. An entry whose
 /// `harness.pid` names a live process (same start time) is left; a dead one is removed; one with no
@@ -186,7 +204,7 @@ pub(crate) fn cleanup_stale(
     let mut removed = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(DIR_PREFIX) {
+        if !is_harness_dir_name(&name.to_string_lossy()) {
             continue;
         }
         let path = entry.path();

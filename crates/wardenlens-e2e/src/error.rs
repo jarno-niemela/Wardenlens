@@ -15,6 +15,8 @@ pub enum FileProblem {
     Io(io::Error),
     /// It exists but is not a regular file (a directory, a device).
     NotRegularFile,
+    /// The value is set but is not valid UTF-8, so it cannot be used (and is never silently ignored).
+    NotUtf8,
     /// It is a regular file without any execute bit.
     NotExecutable {
         /// The permission bits (`mode & 0o777`).
@@ -27,6 +29,7 @@ impl fmt::Display for FileProblem {
         match self {
             Self::Io(e) => write!(f, "{e}"),
             Self::NotRegularFile => f.write_str("not a regular file"),
+            Self::NotUtf8 => f.write_str("the value is not valid UTF-8"),
             Self::NotExecutable { mode } => {
                 write!(f, "not executable (mode {mode:o})")
             }
@@ -41,7 +44,12 @@ pub enum VersionProblem {
     /// The process could not be started or its output not read.
     Run(io::Error),
     /// It was still running after the hang guard and was killed.
-    Timeout,
+    Timeout {
+        /// The hang guard.
+        guard: Duration,
+    },
+    /// It exited successfully but printed no complete line within the guard.
+    NoOutput,
     /// It exited with a failure status.
     Status(String),
     /// It printed something without a product name followed by a four-number version.
@@ -52,7 +60,8 @@ impl fmt::Display for VersionProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Run(e) => write!(f, "could not run it: {e}"),
-            Self::Timeout => f.write_str("no answer within 5 s, killed"),
+            Self::Timeout { guard } => write!(f, "no answer within {guard:?}, killed"),
+            Self::NoOutput => f.write_str("exited but printed no version line"),
             Self::Status(s) => write!(f, "exited with {s}"),
             Self::Unparsable(out) => write!(
                 f,
@@ -107,6 +116,22 @@ pub enum Error {
         path: PathBuf,
         /// The observed cause.
         problem: VersionProblem,
+    },
+
+    /// A variable that must be passed on as text is set but is not valid UTF-8.
+    #[error("wardenlens-e2e: {name} is set but is not valid UTF-8; fix or unset it")]
+    NonUtf8Variable {
+        /// The variable name.
+        name: &'static str,
+    },
+
+    /// A harness thread could not be started; Chrome was killed and its directory removed.
+    #[error("wardenlens-e2e: cannot start the {name} thread: {source}")]
+    Thread {
+        /// The thread's role.
+        name: &'static str,
+        /// The OS error.
+        source: io::Error,
     },
 
     /// A directory or file of the per-browser layout could not be created, written or removed.
@@ -185,6 +210,28 @@ pub enum Error {
         expected: Option<String>,
         /// The running entry, if any.
         found: Option<String>,
+    },
+
+    /// `/proc/<pid>/cmdline` is longer than the harness reads, so it cannot be compared; Chrome was killed.
+    #[error(
+        "wardenlens-e2e: /proc/{pid}/cmdline is longer than {cap} bytes and cannot be compared with chrome-args.txt; Chrome was killed"
+    )]
+    CmdlineTooLong {
+        /// The Chrome pid.
+        pid: u32,
+        /// The read cap, in bytes.
+        cap: u64,
+    },
+
+    /// `/proc/<pid>/exe` is not the Chrome binary that was validated; Chrome was killed.
+    #[error(
+        "wardenlens-e2e: Chrome runs {found} but {expected:?} was validated; Chrome was killed"
+    )]
+    ExeMismatch {
+        /// The validated canonical path.
+        expected: PathBuf,
+        /// What `/proc/<pid>/exe` named, or the read error.
+        found: String,
     },
 
     /// `/proc/<pid>/cmdline` could not be read.

@@ -45,7 +45,8 @@ impl Diagnostics {
     }
 
     /// Records one stderr line, dropping the oldest beyond [`STDERR_KEEP`].
-    pub(crate) fn push_line(&self, line: String) {
+    pub(crate) fn push_line(&self, line: &str) {
+        let line = escape_controls(line);
         let mut tail = lock(&self.tail);
         if tail.len() >= STDERR_KEEP {
             tail.pop_front();
@@ -126,6 +127,21 @@ impl Diagnostics {
     }
 }
 
+/// Chrome's stderr is untrusted and ends up in failure messages printed to a terminal: every control
+/// character (C0, DEL, C1) is replaced by its Rust escape, so an escape sequence or a carriage return
+/// cannot rewrite what the developer sees.
+pub(crate) fn escape_controls(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
 /// Reads one line of at most `cap` bytes: the excess up to the next newline is skipped, never buffered.
 /// Returns `None` at end of input; a final line without a newline is returned as it is.
 pub(crate) fn read_bounded_line<R: BufRead>(r: &mut R, cap: usize) -> io::Result<Option<Vec<u8>>> {
@@ -156,7 +172,7 @@ pub(crate) fn drain_stderr<R: Read>(stderr: R, diag: &Diagnostics) {
     let mut reader = BufReader::new(stderr);
     // A read error ends the drain: the pipe is gone, so there is nothing more to learn from it.
     while let Ok(Some(line)) = read_bounded_line(&mut reader, STDERR_LINE_CAP) {
-        diag.push_line(String::from_utf8_lossy(&line).into_owned());
+        diag.push_line(&String::from_utf8_lossy(&line));
     }
     diag.set_stderr_done();
 }

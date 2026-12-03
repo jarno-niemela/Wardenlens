@@ -195,3 +195,59 @@ fn a_wrong_profile_directory_is_a_mismatch() {
     let other = chrome_args(Path::new("/home/real/.config/chrome")).unwrap();
     assert!(compare_cmdline(&cmdline("c", &other), &expected()).is_err());
 }
+
+// ---- adversary r1: the /proc comparison at its edges ----
+
+#[test]
+fn adv_cmdline_edge_forms_are_each_refused_or_accepted_on_purpose() {
+    let exp = expected();
+    let good = cmdline("/opt/google/chrome/chrome", &exp);
+    // Without the trailing NUL (a process that rewrote its argv area): the same arguments.
+    compare_cmdline(good.get(..good.len() - 1).unwrap(), &exp).unwrap();
+    // An extra empty argument shows as a second trailing NUL: refused, not dropped with the first.
+    let mut extra_empty = good.clone();
+    extra_empty.push(0);
+    assert!(
+        matches!(
+            compare_cmdline(&extra_empty, &exp),
+            Err(Error::CommandLineMismatch { expected: None, found: Some(f), .. }) if f.is_empty()
+        ),
+        "an extra empty argument was accepted"
+    );
+    // Nothing at all, argv[0] only, and argv[0] with its NUL only.
+    for raw in [
+        &b""[..],
+        b"/opt/google/chrome/chrome",
+        b"/opt/google/chrome/chrome\0",
+    ] {
+        assert!(
+            matches!(
+                compare_cmdline(raw, &exp),
+                Err(Error::CommandLineMismatch {
+                    index: 0,
+                    found: None,
+                    ..
+                })
+            ),
+            "{raw:?}"
+        );
+    }
+    // A switch with an invalid UTF-8 byte appended never equals the committed one.
+    let mut bad = cmdline("/c", &exp);
+    let at = bad.len() - 1;
+    bad.insert(at, 0xff);
+    assert!(compare_cmdline(&bad, &exp).is_err());
+    // A duplicated last entry is an extra argument.
+    let mut dup = exp.clone();
+    dup.push(exp.last().unwrap().clone());
+    assert!(compare_cmdline(&cmdline("/c", &dup), &exp).is_err());
+    // A NUL-separated split of one switch into two arguments is refused.
+    let mut split = exp.clone();
+    let rule = split
+        .iter()
+        .position(|a| a.starts_with("--host-resolver-rules="))
+        .unwrap();
+    split[rule] = "--host-resolver-rules=MAP * ~NOTFOUND".to_owned();
+    split.insert(rule + 1, ", EXCLUDE 127.0.0.1".to_owned());
+    assert!(compare_cmdline(&cmdline("/c", &split), &exp).is_err());
+}

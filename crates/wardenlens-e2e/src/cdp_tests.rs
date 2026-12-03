@@ -458,7 +458,7 @@ async fn events_flow_to_subscribers_through_the_pipe() {
 #[tokio::test]
 async fn pipe_end_fails_pending_commands_with_exit_status_and_stderr_tail() {
     let (cdp, _t, mut peer, diag, _f) = connect(small(|_| {}));
-    diag.push_line("[1:1:ERROR] no display".to_owned());
+    diag.push_line("[1:1:ERROR] no display");
     diag.set_exit("exit status: 127".to_owned());
     let cmd = tokio::spawn({
         let cdp = cdp.clone();
@@ -524,24 +524,45 @@ async fn the_child_exit_fails_pending_commands_before_any_eof() {
 
 #[tokio::test(start_paused = true)]
 async fn a_command_without_an_answer_times_out_and_a_late_answer_is_ignored() {
-    let (cdp, _t, mut peer, _d, fatal) =
-        connect(small(|c| c.command_timeout = Duration::from_secs(20)));
-    let err = cdp.send(None, "A.b", json!({})).await.unwrap_err();
+    let (cdp, _t, mut peer, _d, fatal) = connect(small(|_| {}));
+    // The expiry of this short guard is the behaviour under test, on a paused clock (so its length is
+    // measured exactly, not waited for); the clock runs again before the second command, which is
+    // answered by a real thread and has the generous default guard.
+    let began = tokio::time::Instant::now();
+    let err = cdp
+        .send_with_timeout(None, "A.b", json!({}), Duration::from_millis(50))
+        .await
+        .unwrap_err();
     assert!(
-        matches!(&err, Error::CommandTimeout { method, secs: 20 } if method == "A.b"),
-        "{err}"
+        matches!(&err, Error::CommandTimeout { method, secs: 0 } if method == "A.b"),
+        "the 50 ms guard of this call was used, not the configured 20 s: {err}"
     );
-    // The peer answers late: nothing breaks, and the next command is still served.
-    let c = tokio::task::spawn_blocking(move || {
-        let c = peer.expect_command();
-        peer.send(&json!({"id": c["id"], "result": {}}));
+    assert_eq!(began.elapsed(), Duration::from_millis(50));
+    tokio::time::resume();
+    assert!(lock(&cdp.inner.state).pending.is_empty());
+    // The peer answers the first command late, then the second one: the late answer is ignored and the
+    // second command gets its own result.
+    let second = tokio::spawn({
+        let cdp = cdp.clone();
+        async move { cdp.send(None, "C.d", json!({})).await }
+    });
+    let peer = tokio::task::spawn_blocking(move || {
+        let first = peer.expect_command();
+        assert_eq!(first["method"], "A.b");
+        peer.send(&json!({"id": first["id"], "result": {"late": true}}));
+        let next = peer.expect_command();
+        assert_eq!(next["method"], "C.d");
+        peer.send(&json!({"id": next["id"], "result": {"second": true}}));
         peer
     })
     .await
     .unwrap();
-    assert!(lock(&cdp.inner.state).pending.is_empty());
+    assert_eq!(
+        guarded(second).await.unwrap().unwrap(),
+        json!({"second": true})
+    );
     assert_eq!(fatal.load(Ordering::SeqCst), 0);
-    drop(c);
+    drop(peer);
 }
 
 #[tokio::test]
@@ -621,4 +642,127 @@ fn starting_outside_a_tokio_runtime_is_an_error_not_a_panic() {
     )
     .unwrap_err();
     assert!(matches!(err, Error::Protocol(_)), "{err}");
+}
+
+// ---- adversary r1: framing against a naive oracle, every refill size ----
+
+/// What the framing must yield: split on NUL; a frame longer than `cap` is the end (`TooLong`); bytes
+/// after the last NUL are `Truncated`; nothing after them is `None`.
+fn oracle(input: &[u8], cap: usize) -> Vec<Result<Option<Vec<u8>>, String>> {
+    let mut out = Vec::new();
+    let mut rest = input;
+    loop {
+        match rest.iter().position(|b| *b == 0) {
+            Some(i) if i <= cap => {
+                out.push(Ok(Some(rest[..i].to_vec())));
+                rest = &rest[i + 1..];
+            }
+            Some(_) => {
+                out.push(Err("TooLong".to_owned()));
+                return out;
+            }
+            None if rest.is_empty() => {
+                out.push(Ok(None));
+                return out;
+            }
+            None if rest.len() > cap => {
+                out.push(Err("TooLong".to_owned()));
+                return out;
+            }
+            None => {
+                out.push(Err("Truncated".to_owned()));
+                return out;
+            }
+        }
+    }
+}
+
+#[test]
+fn adv_framing_equals_the_oracle_at_and_around_the_cap_for_every_refill_size() {
+    let cap = 8;
+    let x = |n: usize| vec![b'x'; n];
+    let join = |parts: &[Vec<u8>]| -> Vec<u8> {
+        let mut v = Vec::new();
+        for p in parts {
+            v.extend_from_slice(p);
+            v.push(0);
+        }
+        v
+    };
+    let mut inputs: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0],
+        vec![0, 0, 0],
+        join(&[x(cap)]),
+        join(&[x(cap + 1)]),
+        join(&[x(cap), x(cap)]),
+        join(&[x(cap), x(cap + 1)]),
+        join(&[x(0), x(cap), x(1), x(cap - 1)]),
+        x(cap),
+        x(cap + 1),
+    ];
+    let mut t = join(&[x(cap)]);
+    t.extend_from_slice(&x(3));
+    inputs.push(t);
+    let mut t = join(&[x(cap - 1)]);
+    t.extend_from_slice(&x(cap + 1));
+    inputs.push(t);
+    for input in &inputs {
+        let want = oracle(input, cap);
+        for refill in 1..=input.len().max(1) + 2 {
+            let mut r = BufReader::with_capacity(refill, Cursor::new(input.clone()));
+            let mut got = Vec::new();
+            loop {
+                match read_frame(&mut r, cap) {
+                    Ok(Some(f)) => got.push(Ok(Some(f))),
+                    Ok(None) => {
+                        got.push(Ok(None));
+                        break;
+                    }
+                    Err(e) => {
+                        got.push(Err(format!("{e:?}")));
+                        break;
+                    }
+                }
+            }
+            assert_eq!(got, want, "input {input:?}, refill {refill}");
+        }
+    }
+}
+
+/// A reader that hands out one byte per `read`, so every frame crosses many refills.
+struct Trickle(Vec<u8>, usize);
+
+impl Read for Trickle {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match (self.0.get(self.1), buf.first_mut()) {
+            (Some(b), Some(slot)) => {
+                *slot = *b;
+                self.1 += 1;
+                Ok(1)
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
+#[test]
+fn adv_reader_loop_over_a_one_byte_trickle_forwards_every_message_then_the_end() {
+    let (inner, fatal, _w) = test_inner(small(|_| {}));
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut input = Vec::new();
+    for i in 0..20 {
+        input.extend_from_slice(
+            format!("{{\"id\":{i},\"result\":{{\"s\":\"é\\u0000\"}}}}").as_bytes(),
+        );
+        input.push(0);
+    }
+    reader_loop(Trickle(input, 0), &tx, &inner);
+    for i in 0..20 {
+        assert!(
+            matches!(rx.try_recv().unwrap(), Msg::Message(v) if v["id"] == i && v["result"]["s"] == "é\0")
+        );
+    }
+    assert!(matches!(rx.try_recv().unwrap(), Msg::Closed(Cause::Eof)));
+    assert_eq!(fatal.load(Ordering::SeqCst), 0);
 }

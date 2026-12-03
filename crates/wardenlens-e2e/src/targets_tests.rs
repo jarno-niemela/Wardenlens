@@ -73,3 +73,15 @@ fn auto_attach_is_flat_waits_for_the_debugger_and_filters_to_exactly_five_types(
         ])
     );
 }
+
+#[test]
+fn a_page_target_without_a_target_id_is_a_protocol_error_not_an_empty_id() {
+    for infos in [
+        json!([{"type": "page", "url": "about:blank"}]),
+        json!([{"type": "page", "targetId": "", "url": "about:blank"}]),
+        json!([{"type": "page", "targetId": 7, "url": "about:blank"}]),
+    ] {
+        let err = single_page(&json!({ "targetInfos": infos })).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err}");
+    }
+}

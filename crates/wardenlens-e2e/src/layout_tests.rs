@@ -36,7 +36,10 @@ fn base_is_the_temp_dir_up_to_34_bytes_and_tmp_beyond() {
     let at_35 = format!("/{}", "a".repeat(34));
     assert_eq!(choose_base(Path::new(&at_35)), Path::new("/tmp"));
     assert_eq!(choose_base(Path::new("/tmp")), Path::new("/tmp"));
-    assert_eq!(choose_base(Path::new("")), Path::new(""));
+    // An empty or relative temp dir is resolved against the working directory, which the socket cap cannot bound.
+    for t in ["", ".", "tmp", "./x", "x/y"] {
+        assert_eq!(choose_base(Path::new(t)), Path::new("/tmp"), "{t:?}");
+    }
 }
 
 #[test]
@@ -384,4 +387,84 @@ fn an_entry_that_cannot_be_removed_is_skipped_and_the_rest_still_go() {
     // Root can remove anything; for everyone else the stuck entry is skipped, not fatal.
     assert!(removed.contains(&fine));
     assert!(removed.len() == 2 || stuck.exists());
+}
+
+// ---- adversary r1 ----
+
+#[test]
+fn adv_cleanup_of_a_dead_directory_never_follows_a_symlink_inside_it() {
+    let base = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let precious = outside.path().join("precious");
+    fs::write(&precious, b"keep").unwrap();
+    let d = entry(
+        base.path(),
+        "wl-e2e-1-symlinkd",
+        Some(&format!("{} 1\n", u32::MAX)),
+    );
+    symlink(outside.path(), d.join("profile")).unwrap();
+    symlink(&precious, d.join("fonts.conf")).unwrap();
+    assert_eq!(run_cleanup(base.path()), std::slice::from_ref(&d));
+    assert!(!d.exists());
+    assert_eq!(fs::read(&precious).unwrap(), b"keep");
+}
+
+#[test]
+fn adv_a_pid_file_that_is_a_directory_falls_back_to_the_age_rule() {
+    let base = tempfile::tempdir().unwrap();
+    let as_dir = entry(base.path(), "wl-e2e-1-pidisdir", None);
+    fs::create_dir(as_dir.join("harness.pid")).unwrap();
+    assert!(run_cleanup(base.path()).is_empty(), "young: kept");
+    set_age(&as_dir, STALE_AGE * 2);
+    assert_eq!(run_cleanup(base.path()), std::slice::from_ref(&as_dir));
+}
+
+#[test]
+fn adv_the_base_is_never_relative_to_the_working_directory() {
+    for t in ["", ".", "tmp", "./x"] {
+        let b = choose_base(Path::new(t));
+        assert!(b.is_absolute(), "temp dir {t:?} gave the base {b:?}");
+    }
+}
+
+#[test]
+fn only_the_two_shapes_the_harness_makes_are_cleanup_candidates() {
+    for ok in [
+        "wl-e2e-1-abcdefgh",
+        "wl-e2e-4194304-aB3dE5gH",
+        "wl-e2e-ver-12-abcdefgh",
+    ] {
+        assert!(is_harness_dir_name(ok), "{ok}");
+    }
+    for bad in [
+        "wl-e2e-",
+        "wl-e2e-file",
+        "wl-e2e-link",
+        "wl-e2e-x",
+        "wl-e2e--abc",
+        "wl-e2e-1-",
+        "wl-e2e-1",
+        "wl-e2e-a1-abc",
+        "wl-e2e-1-ab-cd",
+        "wl-e2e-1-ab cd",
+        "wl-e2e-ver--abc",
+        "wl-e2e-ver-1",
+        "wl-e2e-ver-x-abc",
+        "wl-e2e-ver-ver-1-abc",
+        "xwl-e2e-1-abc",
+        "wl-e2e-1-é",
+        "",
+    ] {
+        assert!(!is_harness_dir_name(bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_dead_directory_with_a_loose_name_is_left_alone() {
+    let base = tempfile::tempdir().unwrap();
+    let dead = format!("{} 1\n", u32::MAX);
+    let loose = entry(base.path(), "wl-e2e-precious-notes", Some(&dead));
+    let shaped = entry(base.path(), "wl-e2e-1-abcdefgh", Some(&dead));
+    assert_eq!(run_cleanup(base.path()), std::slice::from_ref(&shaped));
+    assert!(loose.exists());
 }
