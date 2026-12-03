@@ -49,6 +49,10 @@ document.body.appendChild(frame);
 r.iframe = attempt(() => new frame.contentWindow.RTCPeerConnection(cfg));
 r.iframeProto = attempt(() => new (frame.contentWindow.RTCPeerConnection.prototype.constructor)(cfg));
 r.arrayUrls = attempt(() => new RTCPeerConnection({{ iceServers: [{{ urls: [{url:?}, 'stun:127.0.0.1:1'] }}], iceCandidatePoolSize: 1 }}));
+r.setConfiguration = attempt(() => plain.setConfiguration(cfg));
+for (const [k, len] of [['len1e9', 1e9], ['lenNaN', NaN], ['lenNeg', -1], ['lenFrac', 1.5], ['lenStr', '3'], ['len65', 65]]) {{
+  r[k] = attempt(() => new RTCPeerConnection({{ iceServers: {{ length: len }} }}));
+}}
 r.turn = attempt(() => new RTCPeerConnection({{ iceServers: [{{ urls: 'turn:127.0.0.2:{port}?transport=udp', username: 'u', credential: 'c' }}], iceCandidatePoolSize: 1 }}));
 window.__done = Promise.resolve(r);
 "
@@ -66,6 +70,7 @@ window.__done = Promise.resolve(r);
             "iframe",
             "iframeProto",
             "arrayUrls",
+            "setConfiguration",
             "turn",
         ] {
             let got = results[case].as_str().unwrap();
@@ -74,6 +79,13 @@ window.__done = Promise.resolve(r);
                 "{case} was not refused by the wrapper: {got}"
             );
             assert!(got.contains("127.0.0.2"), "{case}: {got}");
+        }
+        // A length that is not a small whole number is refused as such: the loop over `iceServers` is
+        // bounded by a checked number, never by what the page's getter says.
+        for case in ["len1e9", "lenNaN", "lenNeg", "lenFrac", "lenStr", "len65"] {
+            let got = results[case].as_str().unwrap();
+            assert!(got.starts_with("TypeError: wl: "), "{case}: {got}");
+            assert!(got.contains("no usable length"), "{case}: {got}");
         }
         let msg = failure(f.finish().await);
         assert!(msg.contains(&format!("WebRTC: ice {url}")), "{msg}");
@@ -263,14 +275,13 @@ const pc = new RTCPeerConnection();
 const r = {{}};
 const remote = (lines) => settled(() => pc.setRemoteDescription({{ type: 'offer', sdp: sdp(lines) }}));
 const add = (c) => settled(() => pc.addIceCandidate(c));
-(async () => {{
+window.__done = (async () => {{
   // A good description first: the positive control, and what addIceCandidate needs to be accepted at all.
   // An unwrapped Chrome sends datagrams for the candidates below; the wrapper refuses them.
   r.sdpOk = await remote([]);
   {body}
-  window.__r = r;
-}})().then(() => {{ window.__ready = true; }});
-window.__done = new Promise(res => {{ const t = () => window.__ready ? res(window.__r) : setTimeout(t, 5); t(); }});
+  return r;
+}})();
 "
     )
 }
@@ -295,6 +306,7 @@ async fn a_remote_description_with_a_foreign_candidate_is_rejected_and_anything_
   r.sdpTruncated = await remote(['a=candidate:1 1 udp 2113937151 127.0.0.2']);
   r.sdpUpperCase = await remote(['A=CANDIDATE:1 1 udp 2113937151 127.0.0.2 ' + port + ' typ host']);
   r.sdpIndented = await remote([' a=' + cand('127.0.0.2')]);
+  r.sdpRemoteCandidates = await remote(['a=remote-candidates:1 127.0.0.2 ' + port]);
   r.sdpLoneCr = await settled(() => pc.setRemoteDescription({ type: 'offer', sdp: 'v=0\\ra=' + cand('127.0.0.2') + '\\r' }));
   r.sdpConnection = await settled(() => pc.setRemoteDescription({ type: 'offer', sdp: 'v=0\\r\\nm=audio 9 UDP/TLS/RTP/SAVPF 111\\r\\nc=IN IP4 127.0.0.2\\r\\n' }));
   r.sdpNotString = await settled(() => pc.setRemoteDescription({ type: 'offer', sdp: 5 }));
@@ -320,6 +332,7 @@ async fn a_remote_description_with_a_foreign_candidate_is_rejected_and_anything_
                 "sdpTruncated",
                 "sdpUpperCase",
                 "sdpIndented",
+                "sdpRemoteCandidates",
                 "sdpLoneCr",
                 "sdpConnection",
                 "sdpNotString",
@@ -396,6 +409,61 @@ async fn an_ice_candidate_at_a_foreign_address_is_rejected_and_anything_unparsab
             "{msg}"
         );
         assert_eq!(stun.datagrams(), 0, "a datagram reached the stand-in");
+    })
+    .await
+    .unwrap();
+}
+
+/// (h) With a **registered** port the address and the port pass, so what is left to check is the shape of the
+/// candidate and the `address` and `port` fields: a candidate with no `typ`, a truncated one, an `address`
+/// field at another address and a `port` field at another port are refused, and a well-formed candidate to
+/// the registered port is accepted (the positive control: the wrapper is not refusing everything).
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn a_candidate_to_a_registered_port_is_refused_for_its_shape_and_its_address_fields() {
+    let mine = UdpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let port = mine.port().unwrap();
+    let script = remote_script(
+        port,
+        "r.addGood = await add({ candidate: cand('127.0.0.1'), sdpMid: '0' });
+  r.noTyp = await add({ candidate: 'candidate:1 1 udp 2113937151 127.0.0.1 ' + port + ' nottyp host', sdpMid: '0' });
+  r.tooShort = await add({ candidate: 'candidate:1 1 udp 2113937151 127.0.0.1 ' + port + ' typ', sdpMid: '0' });
+  r.addressField = await add({ candidate: cand('127.0.0.1'), address: '127.0.0.2', port: port, sdpMid: '0' });
+  r.portField = await add({ candidate: cand('127.0.0.1'), address: '127.0.0.1', port: port + 1, sdpMid: '0' });",
+    );
+    tokio::time::timeout(GUARD, async {
+        let world = World::new();
+        world.allow_ice_port(port);
+        let f = Fixture::start(world, page("", &script)).await.unwrap();
+        f.open("/").await.unwrap();
+        let r = done(&f.page()).await;
+        assert_eq!(r["sdpOk"], "accepted", "{r}");
+        assert_eq!(r["addGood"], "accepted", "the positive control: {r}");
+        assert_rejected(&r, &["noTyp", "tooShort", "addressField", "portField"]);
+        assert!(
+            r["noTyp"].as_str().unwrap().contains("cannot be parsed"),
+            "{r}"
+        );
+        assert!(
+            r["tooShort"].as_str().unwrap().contains("cannot be parsed"),
+            "{r}"
+        );
+        assert!(
+            r["addressField"]
+                .as_str()
+                .unwrap()
+                .contains("ice candidate address 127.0.0.2"),
+            "{r}"
+        );
+        assert!(
+            r["portField"]
+                .as_str()
+                .unwrap()
+                .contains("ice candidate port"),
+            "{r}"
+        );
+        let msg = failure(f.finish().await);
+        assert_eq!(msg.matches("WebRTC: ").count(), 4, "{msg}");
     })
     .await
     .unwrap();

@@ -218,10 +218,11 @@ async fn an_iframe_target_gets_the_same_layers_and_auto_attach_is_repeated_on_ev
 
 // ---- every other target fails closed ----
 
-/// A refused target is failed closed, resumed (a paused popup holds its opener's click open) and then
-/// closed, in that order; it gets none of the other layers and none of the ones that would let it run.
+/// A refused target is failed closed, given the wrappers in its first document, resumed (a paused popup
+/// holds its opener's click open) and **not closed** (closing races with the request a paused `Fetch` holds:
+/// Chrome continues it when the target goes away), in that order; it gets none of the other layers.
 #[tokio::test]
-async fn every_other_target_is_recorded_failed_closed_resumed_and_then_closed() {
+async fn every_other_target_is_recorded_failed_closed_resumed_and_left_open() {
     for (kind, id, url) in [
         ("page", "P2", "http://127.0.0.1:9/"),
         ("page", "P3", "about:blank"),
@@ -245,12 +246,7 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_then_closed() 
             }],
             "{kind}"
         );
-        let close = r.peer.expect("Target.closeTarget", 1).await;
-        assert_eq!(close[0]["params"], json!({"targetId": id}), "{kind}");
-        assert!(
-            close[0].get("sessionId").is_none(),
-            "closed from the browser connection"
-        );
+        r.peer.expect("Runtime.runIfWaitingForDebugger", 1).await;
         // On its own session: `Fetch.enable` (everything it asks for is failed), the binding and the two
         // scripts run in its first document at once, then the resume; no `Network.enable`, no
         // `Page.enable`, no auto-attach: it is not a target the test uses.
@@ -280,7 +276,7 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_then_closed() 
             scripts[1],
             json!({"source": rtc_wrapper_source(&std::collections::BTreeSet::new()), "runImmediately": true})
         );
-        // The close comes last.
+        // The resume comes last, and nothing closes the target.
         let order: Vec<String> = r
             .peer
             .commands()
@@ -297,7 +293,6 @@ async fn every_other_target_is_recorded_failed_closed_resumed_and_then_closed() 
                 "Page.addScriptToEvaluateOnNewDocument",
                 "Page.addScriptToEvaluateOnNewDocument",
                 "Runtime.runIfWaitingForDebugger",
-                "Target.closeTarget",
             ]
             .map(str::to_owned),
             "{kind}"
@@ -314,7 +309,13 @@ async fn a_refused_target_that_is_not_waiting_is_not_resumed_and_one_without_a_s
     let mut r = rig();
     r.peer
         .push(&attached(Some("SX"), "P2", "page", "about:blank", false));
-    r.peer.expect("Target.closeTarget", 1).await;
+    r.peer
+        .expect("Page.addScriptToEvaluateOnNewDocument", 2)
+        .await;
+    assert!(
+        r.peer.commands_of("Target.closeTarget").is_empty(),
+        "a target that can be failed closed is not closed"
+    );
     assert!(!r.methods_on("SX").is_empty());
     assert!(
         !r.methods_on("SX")
@@ -323,7 +324,12 @@ async fn a_refused_target_that_is_not_waiting_is_not_resumed_and_one_without_a_s
     );
     r.peer
         .push(&attached(None, "P3", "page", "about:blank", true));
-    r.peer.expect("Target.closeTarget", 2).await;
+    let close = r.peer.expect("Target.closeTarget", 1).await;
+    assert_eq!(close[0]["params"], json!({"targetId": "P3"}));
+    assert!(
+        close[0].get("sessionId").is_none(),
+        "closed from the browser connection"
+    );
     assert_eq!(
         r.peer.commands_of("Fetch.enable").len(),
         1,
@@ -346,7 +352,7 @@ async fn every_request_of_a_refused_target_is_failed_even_to_the_test_origin() {
     let mut r = rig();
     r.peer
         .push(&attached(Some("SX"), "P2", "page", "about:blank", true));
-    r.peer.expect("Target.closeTarget", 1).await;
+    r.peer.expect("Runtime.runIfWaitingForDebugger", 1).await;
     r.peer
         .push(&paused("SX", "R1", "http://127.0.0.1:41234/assets/app.js"));
     r.peer.push(&paused("SX", "R2", "http://127.0.0.1:9/other"));
@@ -784,7 +790,9 @@ async fn the_wrapper_of_a_refused_target_has_the_registered_ice_ports() {
     r.layers.ice_ports().allow(3478);
     r.peer
         .push(&attached(Some("SX"), "P2", "page", "about:blank", true));
-    r.peer.expect("Target.closeTarget", 1).await;
+    r.peer
+        .expect("Page.addScriptToEvaluateOnNewDocument", 2)
+        .await;
     let scripts = r.peer.commands_of("Page.addScriptToEvaluateOnNewDocument");
     assert!(
         scripts[1]["params"]["source"]

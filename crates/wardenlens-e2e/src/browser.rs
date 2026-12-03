@@ -530,7 +530,8 @@ impl Browser {
                     .to_owned(),
             });
         }
-        // (6) the process-wide permit of ADR 0011 section 4 is released here by the part that adds it.
+        // (6) the process-wide browser permit of ADR 0011 section 4 (`E2E_BROWSERS`) is held by the caller
+        // (`Fixture`) and dropped only after this teardown has returned.
         self.torn_down = true;
         (first, stuck)
     }

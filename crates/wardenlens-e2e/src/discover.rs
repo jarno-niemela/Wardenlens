@@ -228,8 +228,8 @@ const DRAIN_CHUNK: usize = 1024;
 
 /// Reads whatever the non-blocking `stdout` holds right now into `out` (at most `cap` bytes are kept;
 /// the rest is read and discarded so the child is never blocked or sent SIGPIPE). Returns `true` at the
-/// end of the input, `false` when it would block **or when more than `cap` plus one chunk was read in
-/// this call**: a writer that keeps the pipe full (`yes`) has neither an end nor a `WouldBlock`, and an
+/// end of the input, `false` when it would block **or when `cap` plus one chunk has been read in this
+/// call**: a writer that keeps the pipe full (`yes`) has neither an end nor a `WouldBlock`, and an
 /// unbounded loop here would never let the caller look at the exit guard again.
 fn drain_available<R: Read>(stdout: &mut R, out: &mut Vec<u8>, cap: u64) -> std::io::Result<bool> {
     let cap = usize::try_from(cap).unwrap_or(usize::MAX);
@@ -243,7 +243,7 @@ fn drain_available<R: Read>(stdout: &mut R, out: &mut Vec<u8>, cap: u64) -> std:
                 let room = cap.saturating_sub(out.len());
                 out.extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
                 read_total = read_total.saturating_add(n);
-                if read_total > bound {
+                if read_total >= bound {
                     return Ok(false);
                 }
             }

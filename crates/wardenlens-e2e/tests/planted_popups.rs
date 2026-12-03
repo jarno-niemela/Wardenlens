@@ -28,7 +28,8 @@ async fn next(rx: &mut tokio::sync::mpsc::Receiver<wardenlens_e2e::cdp::Event>, 
 
 /// (f1) A `window.open` inside a click handler, the click driven by `Input.dispatchMouseEvent` so that it
 /// carries a **user gesture**: a target is really created, auto-attach reports it, and the test fails
-/// naming the target. The popup is closed, not resumed, so the other listener receives nothing.
+/// naming the target. The popup is failed closed (every request of it refused), resumed and left open, so
+/// the other listener receives no request.
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn a_window_open_inside_a_click_creates_a_target_and_fails_the_test_naming_it() {

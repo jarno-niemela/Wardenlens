@@ -37,6 +37,7 @@ const CSS: &str = "#styled { color: rgb(1, 2, 3); }";
 fn probe_js(other: &str) -> String {
     format!(
         "
+window.__done = (async () => {{
 const r = {{}};
 const wasmUrl = document.querySelector('meta[name=wasm]').content;
 r.inlineRan = window.inlineRan === true;
@@ -72,8 +73,8 @@ r.cssText = getComputedStyle(plain).color;
 plain.style.setProperty('color', 'rgb(10, 11, 12)');
 r.setProperty = getComputedStyle(plain).color;
 r.linkedStylesheet = getComputedStyle(el).color;
-window.__done = r;
-window.__ready = true;
+return r;
+}})();
 "
     )
 }
@@ -96,13 +97,9 @@ fn probe_page(other: &str) -> wardenlens_api::UiAssets {
     .unwrap()
 }
 
-/// Waits for the module script to finish: `window.__ready` is set by its last statement.
+/// Waits for the module script's `window.__done` promise (the page resolves it with its results).
 async fn ready(f: &Fixture) -> serde_json::Value {
-    common::evaluate_promise(
-        &f.page(),
-        "new Promise(res => { const t = () => window.__ready ? res(window.__done) : setTimeout(t, 5); t(); })",
-    )
-    .await
+    common::done(&f.page()).await
 }
 
 /// The probe table of ADR 0010 M1, through the real router with the production header set.
@@ -181,14 +178,15 @@ async fn the_production_header_set_admits_and_blocks_what_adr_0010_m1_measured()
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn a_page_that_follows_the_ui_rules_fires_no_securitypolicyviolation_event() {
     let js = "
+window.__done = (async () => {
 const r = {};
 const wasmUrl = document.querySelector('meta[name=wasm]').content;
 r.wasm = await fetch(wasmUrl).then(x => x.arrayBuffer()).then(b => WebAssembly.instantiate(b)).then(() => 'ok', e => e.name);
 r.fetch = await fetch('/api/v1/session').then(x => x.status);
 document.querySelector('#plain').style.setProperty('color', 'rgb(4, 5, 6)');
 r.color = getComputedStyle(document.querySelector('#plain')).color;
-window.__done = r;
-window.__ready = true;
+return r;
+})();
 ";
     let ui = synthetic_bundle(
         |paths| {

@@ -189,22 +189,28 @@ impl Monitor {
         }
     }
 
-    /// A refused target is **failed closed, then resumed, then closed** (#469 asked for a close instead of
-    /// a resume; measured, that is not enough on its own, see below):
+    /// A refused target is **failed closed and resumed, and then left alone** (#469 asked for a close
+    /// instead of a resume; both halves of that were measured not to work, M31):
     ///
     /// - Every request of its session is failed (`Fetch.enable`, and the session is in `refused`), so the
-    ///   navigation of a popup to another loopback port reaches nobody. Closing it without `Fetch`
-    ///   measured one connection to the other listener: the navigation that Chrome holds while the target
-    ///   waits for the debugger is released by the close.
+    ///   navigation of a popup to another loopback port reaches nobody: the request is held until the
+    ///   target is resumed, and by then `Fetch` is on.
+    /// - The binding, the reporter and the WebRTC wrapper run **in its first document at once**
+    ///   (`runImmediately`): the opener can reach that document before anything else does
+    ///   (`w.RTCPeerConnection`), and its script continues as soon as the popup is resumed (M32).
     /// - It is resumed, because a `window.open` inside a click handler is synchronous in the opener and
-    ///   waits for the popup: a paused popup holds the opener's `Input.dispatchMouseEvent` open for as long
-    ///   as it stays paused, even after `Target.closeTarget` answered `success`.
-    /// - Then it is closed.
+    ///   waits for the popup: a paused popup holds the opener's `Input.dispatchMouseEvent` open for as
+    ///   long as it stays paused, even after `Target.closeTarget` answered `success`.
+    /// - It is **not closed**. Closing it right after the resume races with the request: a request that
+    ///   `Fetch` has paused but the harness has not yet answered is *continued* by Chrome when the target
+    ///   goes away, and `GET /popup` reached the other listener in about one run in four. The popup stays
+    ///   open, with every request it makes failed, until the browser is torn down.
     ///
     /// All of it runs in a task, so the dispatcher is free to handle the events that this very sequence
     /// causes.
     fn refuse(self: &Arc<Self>, target_id: String, session: Option<String>, waiting: bool) {
         let Some(session) = session else {
+            // Nothing can be enabled without a session: closing it is all that is left.
             self.close_target(target_id);
             return;
         };
@@ -216,10 +222,6 @@ impl Monitor {
         tokio::spawn(async move {
             let ports = me.layers.ice_ports().snapshot();
             // Each step is best effort: the target may be gone already, and the violation is recorded.
-            // The first document of the popup is reachable from its opener (`w.RTCPeerConnection`), and
-            // the opener's script runs as soon as the popup is resumed: the wrapper and the reporter are
-            // run in that document **now**, before the resume, or a connection built through it would
-            // be an unwrapped one (measured: one datagram to the foreign stand-in).
             let steps: [(&str, Value); 5] = [
                 (
                     "Fetch.enable",
@@ -245,15 +247,12 @@ impl Monitor {
                     .send(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))
                     .await;
             }
-            let _closed = me
-                .cdp
-                .send(None, "Target.closeTarget", json!({ "targetId": target_id }))
-                .await;
         });
     }
 
-    /// `Target.closeTarget` instead of a resume. A refusal (a worker cannot be closed) leaves the target
-    /// paused at start, which is inert; the violation is already recorded.
+    /// `Target.closeTarget` for a target that cannot be failed closed (it has no session, or a layer could
+    /// not be enabled on it). A refusal (a worker cannot be closed) leaves the target paused at start, which
+    /// is inert; the violation is already recorded.
     fn close_target(&self, target_id: String) {
         let cdp = self.cdp.clone();
         tokio::spawn(async move {

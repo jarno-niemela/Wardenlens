@@ -404,18 +404,32 @@ Every test runs with **all** of the following; there is no way to turn a layer o
      (already running, so not paused), the harness enables the layers on its session and **only then navigates it** to the test URL, so
      the init scripts apply to that navigation. Exactly **one session per target**;
    - (b) enables **browser-level auto-attach**, `Target.setAutoAttach { autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
-     filter: [{type: "page"}, {type: "iframe"}, {type: "worker"}, {type: "shared_worker"}, {type: "service_worker"}] }`, and repeats it
-     on every attached session so children are attached too. **The `filter` attaches only those five types: `browser_ui` and every
-     other `chrome://` target are never attached** (M28: without a filter the browser UI target was attached). The exact semantics of
-     an unlisted type under a `filter` without a trailing `{}` entry **must be confirmed by #285's first run** (the harness asserts
-     that no `browser_ui` session ever appears);
+     filter: [{type: "browser", exclude: true}, {type: "tab", exclude: true}, {type: "browser_ui", exclude: true}, {}] }`, and repeats it
+     on every attached session so children are attached too. **The filter is exclude-style and ends in a catch-all `{}`** (round 5 of this
+     ADR, implemented by #470): `browser` and `tab` are Chrome's own defaults and `browser_ui` is the target Chrome starts with
+     (`chrome://omnibox-popup.top-chrome/`, M28), so none of them is ever attached; **every other type, including one a later Chrome adds, is
+     attached, paused, and refused by the allow-list of item (d)**, so the filter fails closed instead of silently never seeing a type (a
+     list of five included types did not). M33: with this filter the starting Chrome attached exactly the adopted page.
    - (c) for **every attached target**, while it is paused at start, enables `Fetch`, `Network` logging (`webSocketCreated`) and the
      CSP binding with the init scripts of section 4 and item 8, **then** sends `Runtime.runIfWaitingForDebugger`; **`Page.enable` on every
      page session, and every `Page.windowOpen` event is recorded as a violation** (M21: the event reported the URL even when the
-     popup blocker refused the call);
+     popup blocker refused the call). **All of this is done by handlers that run on the CDP dispatcher task** (`Cdp::on_event`), which
+     record before they return and spawn what has to be sent, never by a consumer that reads events in the test's own task: a popup that
+     is paused holds `Input.dispatchMouseEvent` (the `mouseReleased` of its click) open, so a sequential consumer deadlocks (#469). The
+     same inline order means that once any command is answered, everything Chrome sent before it has been recorded (the end-of-test
+     check is one round trip on the browser connection and one on the page);
    - (d) applies an **allow-list, not a deny-list**: the adopted page and its `iframe` targets are allowed; **every other attached
      target fails the test** (type and URL in the message), whatever its type, so a type added in a later Chrome fails closed. (The
      production CSP has no `frame-src`, `default-src 'none'` applies, so iframes are same-origin `about:blank` or `srcdoc` at most.)
+     **A refused target is failed closed, given the wrappers, resumed, and left open** (#470; #469 asked for a close instead of a resume, and
+     M31 shows that a close does not work): `Fetch.enable` with every request of its session failed whatever its URL (without it the popup's
+     navigation sent a request to the other loopback port); the binding, the reporter and the WebRTC wrapper run **in its first document at once**
+     (`runImmediately`), because the opener can reach that document before anything else (`w.RTCPeerConnection`, M32); and
+     `Runtime.runIfWaitingForDebugger`, because the opener's `window.open` waits for the popup and a paused one holds the opener's click open even
+     after `Target.closeTarget` answered `success` (M31). It is **not closed**: a request that `Fetch` has paused and the harness has not answered
+     yet is continued by Chrome when the target goes away, so closing right after the resume let `GET /popup` through in about one run in four
+     (M31). It stays open, every request failed, until the browser is torn down. (A target with no session in its event, or one whose layers
+     cannot be enabled, can only be closed.)
    - (e) **keeps popup blocking on** (it drops `--disable-popup-blocking`, section 2) and **never turns it off to make a test pass**.
    M21: with popup blocking on, a script-only `window.open` (no user gesture) **returned `null`, the other listener received nothing
    because the popup blocker refused the call, not because of auto-attach**, and `Page.windowOpen` still reported the URL; a
@@ -481,7 +495,9 @@ test fails naming the target; (f2) a **script-only `window.open` with no gesture
 `Page.windowOpen` violation, not through a target; (f3) a **`target=_blank` anchor click**: a target is created and the test fails; in all three
 the other listener receives nothing; (g) **WebRTC, configuration**: an `RTCPeerConnection` with `iceServers: [{urls:
 'stun:127.0.0.2:3478'}]`, the same through `RTCPeerConnection.prototype.constructor`, and the same from a same-origin `about:blank` iframe
-the page creates, must each throw, be reported and fail the test, and a recording UDP listener on `127.0.0.2` receives nothing; (h)
+the page creates, must each throw, be reported and fail the test, and a recording UDP listener on `127.0.0.2` receives nothing, and the same through the first document of a popup the page opens in a click
+(`new w.RTCPeerConnection(...)` on the returned window, M32), and with getters that answer differently on a second read (the wrapper copies every value
+once and passes only its copy); (h)
 **WebRTC, remote candidate**: `setRemoteDescription` with an SDP whose `a=candidate:` line is at `127.0.0.2`, and `addIceCandidate` with
 such a candidate, each rejected, reported and failing the test, with the recording listener empty; plus an unparsable `a=candidate` line,
 which must also fail closed.
@@ -1193,6 +1209,24 @@ time (`2026-12-03T03:44:48Z` in the run): hence the `navigationStart` getter and
 `<base> + 28` bytes): base 34 gave `TMPDIR` 62 and a `SingletonSocket` path of **103** bytes, base 35 gave 104, base 38 gave **107**, and
 all three started and answered (`answer=ok`). The directory entry was `com.google.Chrome.XXXXXX` (the 18-byte prefix); the 22-byte Chromium
 prefix of section 2 is from the source and is not measured here.
+
+**M31. Refused popups** (#470, Chrome 158.0.8127.36, planted tests (f1) and (f3), a counting TCP listener on another loopback port, popup blocking on).
+A `window.open` inside a click whose popup was **closed without a resume** (`Target.closeTarget` answered `success: true`): `Input.dispatchMouseEvent`
+`mouseReleased` got no answer in 20 s (the handler is inside `window.open`, which waits for the popup). With `Fetch.enable` on the popup's session
+(every request failed), then `Runtime.runIfWaitingForDebugger`, then `Target.closeTarget` straight away: the click returned, and **`GET /popup`
+reached the listener in about one run in four** (the request was paused by `Fetch`, the harness had not answered yet, and Chrome continued it when the
+target went away: no `Fetch.requestPaused` was ever seen by the harness in those runs). With the same steps and **no close**: no request in 14 runs of
+(f1) and (f3), and `Fetch.requestPaused` for `/popup` seen with its session refused every time it was looked at; with the `Fetch.enable` step removed a
+request arrived every run. In every variant a **bare TCP connection** (no byte) may reach the listener: Chrome's navigation preconnect, which no
+interception sees, so the planted tests count requests (connections that sent a byte), after the browser is gone.
+
+**M32. The first document of a popup** (#470, planted test (g)): in a click handler, `w = window.open('about:blank'); new w.RTCPeerConnection({iceServers:
+[{urls: 'stun:127.0.0.2:<port>'}], iceCandidatePoolSize: 1})` with the target closed after a resume and no wrapper in the popup's document **constructed
+a connection and one datagram reached the recording socket**; with the reporter and the wrapper registered on the popup's session with `runImmediately`
+before the resume, the constructor threw `TypeError: wl: ice stun:127.0.0.2:<port>`, the reporter's binding reported it and no datagram arrived.
+
+**M33. The starting targets** (#470): with the exclude-style filter of section 3 item 7 (b) the starting Chrome attached the adopted `about:blank` page
+and nothing else, in every run of the planted tests.
 
 ## Consequences
 

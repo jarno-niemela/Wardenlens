@@ -36,7 +36,7 @@ pub enum Violation {
         /// The URL.
         url: String,
     },
-    /// A target the allow-list refuses was attached (item 7 (d)); it was closed.
+    /// A target the allow-list refuses was attached (item 7 (d)); it was failed closed (every request refused) and left open.
     UnexpectedTarget {
         /// The CDP target type.
         kind: String,

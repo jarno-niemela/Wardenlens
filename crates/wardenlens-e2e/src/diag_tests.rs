@@ -223,18 +223,34 @@ fn every_invisible_format_character_is_escaped_and_its_neighbours_are_not() {
     }
 }
 
-/// Two mutexes, two condition variables: the exit status and the end of stderr are waited for at the
-/// same time by different threads, and each wake-up belongs to its own condition. A shared variable
-/// would wake a waiter for the wrong mutex (and std documents that this may panic).
+/// Two mutexes, two condition variables: the exit status and the end of stderr are waited for at the same
+/// time by different threads, and each wake-up belongs to its own condition. A shared variable would wake a
+/// waiter for the wrong mutex (and std documents that this may panic), and the stderr waiter would then sleep
+/// to its full grace: the waiters here have a 60 s grace and are joined under a 20 s hang guard, so a lost
+/// wake-up shows as a hang guard, not as a slow pass.
 #[test]
 fn the_exit_and_the_stderr_end_are_waited_for_concurrently_without_crossing() {
     let d = std::sync::Arc::new(Diagnostics::new());
+    let grace = Duration::from_secs(60);
     let (a, b) = (d.clone(), d.clone());
-    let exit = std::thread::spawn(move || a.wait_exit(Duration::from_secs(30)));
-    let done = std::thread::spawn(move || b.wait_stderr_done(Duration::from_secs(30)));
+    let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let exit = std::thread::spawn(move || exit_tx.send(a.wait_exit(grace)));
+    let done = std::thread::spawn(move || done_tx.send(b.wait_stderr_done(grace)));
     d.set_stderr_done();
-    assert!(done.join().unwrap());
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(20)),
+        Ok(true),
+        "the stderr waiter was not woken by its own signal"
+    );
     // The exit waiter is still waiting for its own condition: the stderr signal did not satisfy it.
+    assert!(exit_rx.try_recv().is_err());
     d.set_exit("exit status: 0".to_owned());
-    assert_eq!(exit.join().unwrap().as_deref(), Some("exit status: 0"));
+    assert_eq!(
+        exit_rx.recv_timeout(Duration::from_secs(20)),
+        Ok(Some("exit status: 0".to_owned())),
+        "the exit waiter was not woken by its own signal"
+    );
+    exit.join().unwrap().unwrap();
+    done.join().unwrap().unwrap();
 }
