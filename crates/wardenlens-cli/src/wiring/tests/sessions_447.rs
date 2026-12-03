@@ -382,10 +382,10 @@ async fn a_corrupt_auth_keys_row_disables_only_the_session_routes() {
     let errors: Vec<String> = capture
         .text()
         .lines()
-        .filter(|l| l.contains("ERROR") && l.contains("wiring::sessions"))
+        .filter(|l| l.contains("ERROR"))
         .map(str::to_owned)
         .collect();
-    // One line at start-up; each refused request is traced by the API's own layer, not here.
+    // Every ERROR line of the capture: the one at start-up and none from the refused requests.
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("auth_keys_corrupt"), "{errors:?}");
     svc.shutdown().await.1.unwrap();
@@ -413,6 +413,30 @@ async fn a_healthy_start_logs_no_error_about_the_sessions() {
 /// login's plain-HTTP rule and throttle read), whatever the request says about itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_request_carries_the_peer_of_its_socket() {
+    /// Reads one response whole: until the head is complete and `Content-Length` body bytes follow.
+    async fn read_one_response(s: &mut TcpStream) -> String {
+        let mut got = Vec::new();
+        loop {
+            let mut chunk = [0u8; 256];
+            let n = s.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed before a whole response: {got:?}");
+            got.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&got).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let want = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if body.len() >= want {
+                    return body.to_owned();
+                }
+            }
+        }
+    }
     use axum::extract::{ConnectInfo, Request};
     let router = axum::Router::new().fallback(|req: Request| async move {
         req.extensions()
@@ -436,9 +460,7 @@ async fn every_request_carries_the_peer_of_its_socket() {
         let req = "GET /x HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 192.0.2.99\r\nForwarded: for=192.0.2.98\r\n\r\n";
         for _ in 0..2 {
             s.write_all(req.as_bytes()).await.unwrap();
-            let mut buf = vec![0u8; 512];
-            let n = s.read(&mut buf).await.unwrap();
-            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let text = read_one_response(&mut s).await;
             assert!(text.ends_with(&mine.to_string()), "{text} vs {mine}");
         }
     }

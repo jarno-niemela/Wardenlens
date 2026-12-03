@@ -133,6 +133,7 @@ fn every_failure_has_its_own_fixed_code() {
         (KeyError::Store, "auth_keys_unreadable"),
         (KeyError::Missing, "auth_keys_missing"),
         (KeyError::Limits, "session_limits_invalid"),
+        (KeyError::HasherUnavailable, "hasher_unavailable"),
     ];
     for (e, code) in all {
         assert_eq!(e.code(), code);
@@ -248,4 +249,70 @@ fn staging_and_the_session_lifetimes_pass_through() {
     assert_eq!(cfg.environment, Environment::Staging);
     assert_eq!(cfg.limits, SessionLimits::new(1200, 7200).unwrap());
     assert!(!cfg.secure_origin);
+}
+
+#[test]
+fn setup_errors_map_to_fixed_codes_and_log_no_prose() {
+    for (e, code) in [
+        (SessionSetupError::Random, "random_unavailable"),
+        (SessionSetupError::Hasher, "hasher_unavailable"),
+    ] {
+        assert_eq!(KeyError::from(e).code(), code);
+        let log = super::super::ui::tests::Capture::default();
+        tracing::subscriber::with_default(log.subscriber(), || log_disabled(KeyError::from(e)));
+        let text = log.text();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("ERROR") && text.contains(code), "{text}");
+        assert!(!text.contains(&e.to_string()), "{text}");
+    }
+}
+
+#[test]
+fn an_ipv4_mapped_address_is_judged_as_the_v4_address() {
+    let tls = config("127.0.0.1:8443", true, "\"https://nvr.example\"");
+    // Mapped wildcard implies nothing, as 0.0.0.0 does.
+    assert_eq!(
+        origins(&tls, "[::ffff:0.0.0.0]:8443", true),
+        ["https://nvr.example:443"]
+    );
+    // A mapped TLS address implies the v4 literal.
+    assert_eq!(
+        origins(&tls, "[::ffff:192.0.2.10]:8443", true),
+        ["https://192.0.2.10:8443", "https://nvr.example:443"]
+    );
+    // Mapped loopback implies the three loopback origins.
+    let plain = config("127.0.0.1:8080", false, "");
+    assert_eq!(
+        origins(&plain, "[::ffff:127.0.0.1]:8080", false),
+        [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080"
+        ]
+    );
+}
+
+#[test]
+fn the_plain_listener_warning_is_logged_only_for_tls_files_on_a_plain_listener() {
+    let with_tls = config("127.0.0.1:8443", true, "");
+    let without = config("127.0.0.1:8080", false, "");
+    for (c, listener_tls, warned) in [
+        (&with_tls, false, true),
+        (&with_tls, true, false),
+        (&without, false, false),
+        (&without, true, false),
+    ] {
+        let log = super::super::ui::tests::Capture::default();
+        tracing::subscriber::with_default(log.subscriber(), || {
+            warn_if_tls_unserved(c, listener_tls);
+        });
+        let text = log.text();
+        assert_eq!(
+            text.contains("WARN")
+                && text.contains("tls_cert_file is set but this listener serves plain HTTP"),
+            warned,
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), usize::from(warned), "{text}");
+    }
 }

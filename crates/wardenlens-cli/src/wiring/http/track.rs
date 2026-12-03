@@ -126,13 +126,8 @@ impl Service<Request<Incoming>> for Tracking {
         req.extensions_mut().insert(self.control.clone());
         // The same for the peer (`axum`'s `ConnectInfo`, which the login reads): always the
         // socket's own address, never anything a request carried. No peer, no extension.
-        match self.peer {
-            Some(peer) => {
-                req.extensions_mut().insert(ConnectInfo(peer));
-            }
-            None => {
-                req.extensions_mut().remove::<ConnectInfo<SocketAddr>>();
-            }
+        if let Some(peer) = self.peer {
+            req.extensions_mut().insert(ConnectInfo(peer));
         }
         let pending = self.inner.call(req);
         Box::pin(async move {

@@ -118,6 +118,8 @@ async fn every_method_on_the_cookie_routes_is_503_with_the_fixed_code() {
                     "the security headers stay outermost: {method} {path}"
                 );
                 assert!(resp.headers().get("set-cookie").is_none());
+                // Permanent until restart: no `Retry-After`, so no client polls.
+                assert!(resp.headers().get("retry-after").is_none());
                 assert_eq!(
                     resp.headers()
                         .get("cache-control")

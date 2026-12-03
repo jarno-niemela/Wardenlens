@@ -8,7 +8,7 @@
 //! material in it, and the service runs with [`Sessions::Unavailable`]: the cookie routes answer
 //! `503`, the bearer-token API and the recording are untouched.
 
-use wardenlens_api::{CsrfKey as ApiCsrfKey, SessionConfig};
+use wardenlens_api::{CsrfKey as ApiCsrfKey, SessionConfig, SessionSetupError};
 use wardenlens_core::config::{AllowedOrigin, Config, Environment};
 use wardenlens_core::session::SessionLimits;
 use wardenlens_index::{CsrfKey, Index, IndexError};
@@ -29,6 +29,8 @@ pub(super) enum KeyError {
     Store,
     /// No row after `ensure_auth_keys` (cannot happen unless the row vanished between the calls).
     Missing,
+    /// The Argon2 hasher could not make the start-up dummy hash.
+    HasherUnavailable,
     /// The configured session limits are outside the core's ranges (the config check makes this
     /// unreachable; checked again here so the routes can never run with unchecked limits).
     Limits,
@@ -44,7 +46,33 @@ impl KeyError {
             Self::Store => "auth_keys_unreadable",
             Self::Missing => "auth_keys_missing",
             Self::Limits => "session_limits_invalid",
+            Self::HasherUnavailable => "hasher_unavailable",
         }
+    }
+}
+
+impl From<SessionSetupError> for KeyError {
+    fn from(e: SessionSetupError) -> Self {
+        match e {
+            SessionSetupError::Random => Self::RandomUnavailable,
+            SessionSetupError::Hasher => Self::HasherUnavailable,
+        }
+    }
+}
+
+/// The one `error` line of a service whose session routes are disabled: a fixed code only, never
+/// the text of an underlying error.
+pub(super) fn log_disabled(e: KeyError) {
+    tracing::error!(
+        reason = e.code(),
+        "session routes are disabled and answer 503; recording and the token API continue"
+    );
+}
+
+/// Warns when TLS files are configured but the listener serves plain HTTP.
+pub(super) fn warn_if_tls_unserved(config: &Config, listener_tls: bool) {
+    if config.has_tls() && !listener_tls {
+        tracing::warn!("api.tls_cert_file is set but this listener serves plain HTTP");
     }
 }
 
@@ -127,10 +155,7 @@ pub(super) fn prepare(
     match settings {
         Ok(s) => Sessions::Ready(Box::new(s)),
         Err(e) => {
-            tracing::error!(
-                reason = e.code(),
-                "session routes are disabled and answer 503; recording and the token API continue"
-            );
+            log_disabled(e);
             Sessions::Unavailable
         }
     }
@@ -155,14 +180,14 @@ pub(super) fn allowed_origins(
 ) -> Vec<AllowedOrigin> {
     let port = listener.port();
     let scheme = if tls { "https" } else { "http" };
-    let ip = listener.ip();
+    let ip = listener.ip().to_canonical();
     let implied: Vec<String> = if is_loopback(ip) {
         ["127.0.0.1", "[::1]", "localhost"]
             .iter()
             .map(|host| format!("{scheme}://{host}:{port}"))
             .collect()
     } else if tls && !ip.is_unspecified() {
-        let host = match ip.to_canonical() {
+        let host = match ip {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => format!("[{v6}]"),
         };

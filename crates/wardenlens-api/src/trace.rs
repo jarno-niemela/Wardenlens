@@ -13,7 +13,10 @@ use std::time::Duration;
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method};
 use tower_http::LatencyUnit;
-use tower_http::classify::{ServerErrorsAsFailures, ServerErrorsFailureClass, SharedClassifier};
+use tower_http::classify::{
+    ClassifiedResponse, ClassifyResponse, MakeClassifier, NeverClassifyEos, ServerErrorsAsFailures,
+    ServerErrorsFailureClass,
+};
 use tower_http::trace::{DefaultOnBodyChunk, DefaultOnEos, DefaultOnResponse, TraceLayer};
 use tracing::Span;
 
@@ -34,7 +37,7 @@ type OnFailure = fn(ServerErrorsFailureClass, Duration, &Span);
 
 type MakeSpan = fn(&Request) -> Span;
 type Layer = TraceLayer<
-    SharedClassifier<ServerErrorsAsFailures>,
+    Classifier,
     MakeSpan,
     OnRequest,
     DefaultOnResponse,
@@ -48,11 +51,54 @@ pub(crate) fn layer() -> Layer {
     let make_span: MakeSpan = make_span;
     let on_request: OnRequest = on_request;
     let on_failure: OnFailure = on_failure;
-    TraceLayer::new_for_http()
+    TraceLayer::new(Classifier)
         .make_span_with(make_span)
         .on_request(on_request)
         .on_response(DefaultOnResponse::new().latency_unit(LatencyUnit::Millis))
         .on_failure(on_failure)
+}
+
+/// Set (as a response extension) by a handler whose `5xx` is an expected state that was already
+/// reported once, so the trace layer does not add an `ERROR` line per request: an unauthenticated
+/// client could otherwise grow the log without bound. Every other `5xx` is still logged.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpectedFailure;
+
+/// `ServerErrorsAsFailures`, except that a response marked [`ExpectedFailure`] is a success
+/// (its line is the `DEBUG` response line, not the `ERROR` failure line).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Classifier;
+
+impl MakeClassifier for Classifier {
+    type Classifier = Self;
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn make_classifier<B>(&self, _req: &axum::http::Request<B>) -> Self {
+        *self
+    }
+}
+
+impl ClassifyResponse for Classifier {
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn classify_response<B>(
+        self,
+        res: &axum::http::Response<B>,
+    ) -> ClassifiedResponse<Self::FailureClass, Self::ClassifyEos> {
+        if res.extensions().get::<ExpectedFailure>().is_some() {
+            return ClassifiedResponse::Ready(Ok(()));
+        }
+        ServerErrorsAsFailures::new().classify_response(res)
+    }
+
+    fn classify_error<E>(self, error: &E) -> Self::FailureClass
+    where
+        E: fmt::Display + 'static,
+    {
+        ServerErrorsAsFailures::new().classify_error(error)
+    }
 }
 
 fn make_span(req: &Request) -> Span {
@@ -371,5 +417,60 @@ mod tests {
         assert_eq!(redact_path(&p(255)).len(), 255);
         assert_eq!(redact_path(&p(256)).len(), 256);
         assert_eq!(redact_path(&p(257)).len(), 256);
+    }
+
+    fn status_503(expected: bool) -> axum::response::Response {
+        let mut resp = axum::response::Response::new(axum::body::Body::empty());
+        *resp.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        if expected {
+            resp.extensions_mut().insert(ExpectedFailure);
+        }
+        resp
+    }
+
+    /// An `ExpectedFailure` 503 adds no `ERROR` line however often it is asked for; a 503 that
+    /// is not marked still does (the marker changes the classification of that response alone).
+    #[tokio::test]
+    async fn an_expected_failure_is_not_logged_at_error_and_any_other_5xx_is() {
+        use tower::ServiceExt as _;
+        crate::tests::capture();
+        let app = axum::Router::new()
+            .route(
+                "/expected-5c1f",
+                axum::routing::get(|| async { status_503(true) }),
+            )
+            .route(
+                "/plain-5c1f",
+                axum::routing::get(|| async { status_503(false) }),
+            )
+            .layer(layer());
+        let get = |path: &str| {
+            axum::http::Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        for _ in 0..5 {
+            let r = app.clone().oneshot(get("/expected-5c1f")).await.unwrap();
+            assert_eq!(r.status(), 503);
+        }
+        for _ in 0..2 {
+            let r = app.clone().oneshot(get("/plain-5c1f")).await.unwrap();
+            assert_eq!(r.status(), 503);
+        }
+        let out = crate::tests::captured();
+        let errors = |marker: &str| {
+            out.lines()
+                .filter(|l| l.contains(marker) && l.contains("ERROR"))
+                .count()
+        };
+        assert_eq!(errors("expected-5c1f"), 0, "{out}");
+        assert_eq!(errors("plain-5c1f"), 2, "{out}");
+        // The expected responses are still logged, at DEBUG.
+        let debug = out
+            .lines()
+            .filter(|l| l.contains("expected-5c1f") && l.contains("DEBUG"))
+            .count();
+        assert!(debug >= 5, "{out}");
     }
 }

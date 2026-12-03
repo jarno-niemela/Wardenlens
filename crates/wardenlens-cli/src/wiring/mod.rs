@@ -403,17 +403,9 @@ where
     .await;
     tracing::info!(cameras = %running.len(), "recording started");
 
-    // After the recorders started: a slow or broken bundle never delays or stops recording.
-    let ui = ui::load_unless_stopped(&stop, ui_bundle(config.assets_dir(), &tuning)).await;
-    let router = build_router(
-        ui,
-        session_settings,
-        &index,
-        &Directory::new(directory),
-        &links,
-        &Snapshots::new(snapshots_rx),
-        &files,
-    );
+    let parts = (session_settings, directory, snapshots_rx);
+    let ui = (config.assets_dir(), &tuning);
+    let router = router_off_runtime(ui, parts, (&index, &links, &files), &stop).await;
     let stop_http = CancelToken::new();
     let http = tokio::spawn(http::serve(
         listener,
@@ -433,6 +425,43 @@ where
         cancel,
     };
     shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
+}
+
+/// [`build_router`] on the blocking pool: its session part hashes a start-up dummy password
+/// (Argon2id, 64 MiB), which must not run on a runtime worker (PERF-3). The router task cannot
+/// fail unless it panicked; the recorders already run, so this does not return an error: it
+/// stops the service and the one shutdown path ends them (the router is then an empty one).
+async fn router_off_runtime(
+    ui: (Option<&std::path::Path>, &Tuning),
+    (session_settings, cameras, snapshots): (
+        sessions::Sessions,
+        Vec<Camera>,
+        watch::Receiver<wardenlens_core::storage::StorageSnapshot>,
+    ),
+    (index, links, files): (&SharedIndex, &Links, &RequestFiles),
+    stop: &CancelToken,
+) -> axum::Router {
+    // After the recorders started: a slow or broken bundle never delays or stops recording.
+    let ui = ui::load_unless_stopped(stop, ui_bundle(ui.0, ui.1)).await;
+    let snapshots = Snapshots::new(snapshots);
+    let (index, links, files) = (index.clone(), links.clone(), files.clone());
+    let built = tokio::task::spawn_blocking(move || {
+        build_router(
+            ui,
+            session_settings,
+            &index,
+            &Directory::new(cameras),
+            &links,
+            &snapshots,
+            &files,
+        )
+    })
+    .await;
+    built.unwrap_or_else(|_| {
+        tracing::error!("the router could not be built; stopping");
+        stop.cancel();
+        axum::Router::new()
+    })
 }
 
 /// The recorders' configuration: `tuning`'s with the configured segment size.
@@ -458,9 +487,7 @@ async fn session_settings(
     .await
     .map_err(|_| ServeError::Startup)?;
     let listen = bound.unwrap_or_else(|| config.listen());
-    if config.has_tls() && !tls {
-        tracing::warn!("api.tls_cert_file is set but this listener serves plain HTTP");
-    }
+    sessions::warn_if_tls_unserved(config, tls);
     let (shared, background) = index::handles(index);
     Ok((
         shared,
@@ -527,7 +554,7 @@ fn build_router(
         ports,
     )
     .unwrap_or_else(|e| {
-        tracing::error!(reason = %e, "session routes are disabled and answer 503; recording and the token API continue");
+        sessions::log_disabled(sessions::KeyError::from(e));
         unavailable(ui)
     })
 }

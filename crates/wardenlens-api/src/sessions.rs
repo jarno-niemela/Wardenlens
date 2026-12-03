@@ -386,8 +386,13 @@ pub(crate) fn unavailable_routes() -> OpenApiRouter {
         .route("/api/v1/me/preferences", any(refuse_unavailable))
 }
 
+/// `503` without `Retry-After` (a damaged key stays damaged until an operator acts and the
+/// service restarts, so a client must not poll) and marked [`ExpectedFailure`]: the one `error`
+/// line was logged at start-up, so a request does not log another.
 async fn refuse_unavailable() -> Response {
-    unavailable()
+    let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE);
+    resp.extensions_mut().insert(crate::trace::ExpectedFailure);
+    resp
 }
 
 /// Builds the documented route fragment for the session routes.
