@@ -47,6 +47,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -147,6 +148,26 @@ pub(crate) trait Accept: Send + 'static {
     /// # Errors
     /// The `accept` failure (`EMFILE`, `ECONNABORTED`, ...); the loop logs it and carries on.
     fn accept(&mut self) -> impl Future<Output = std::io::Result<Self::Stream>> + Send;
+
+    /// The peer address of an accepted connection, which every request on it carries as
+    /// `ConnectInfo<SocketAddr>` (the login's throttle and its plain-HTTP rule read it, ADR 0009
+    /// section 5). `None` for a stream that has none (an in-memory pipe, or a socket whose peer
+    /// is already gone): the request then has no `ConnectInfo` and the login fails closed.
+    fn peer(stream: &Self::Stream) -> Option<SocketAddr> {
+        let _ = stream;
+        None
+    }
+
+    /// The address this listener is bound to, when it has one: the allowed `Origin` set is
+    /// derived from it (ADR 0009 section 4.2). `None` makes the caller use `api.listen`.
+    fn local_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    /// Whether this listener terminates TLS itself (ADR 0009 section 8.7). Plain HTTP unless an
+    /// implementation says otherwise; the session routes refuse a login from a non-loopback peer
+    /// when it is `false`.
+    const TLS: bool = false;
 }
 
 impl Accept for TcpListener {
@@ -156,6 +177,14 @@ impl Accept for TcpListener {
         TcpListener::accept(self)
             .await
             .map(|(stream, _peer)| stream)
+    }
+
+    fn peer(stream: &TcpStream) -> Option<SocketAddr> {
+        stream.peer_addr().ok()
+    }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        TcpListener::local_addr(self).ok()
     }
 }
 
@@ -263,9 +292,11 @@ pub(crate) async fn serve<L: Accept>(
             }
         };
         let counted = Counted::new(&stats);
+        let peer = L::peer(&stream);
         let connection = Connection::new(
             Arc::clone(&protocols),
             router.clone(),
+            peer,
             limits,
             drain.clone(),
             force.clone(),
@@ -401,6 +432,8 @@ where
 struct Connection {
     protocols: Arc<Protocols>,
     router: Router,
+    /// The peer address, put in every request's extensions as `ConnectInfo`.
+    peer: Option<SocketAddr>,
     limits: HttpLimits,
     /// Cancelled when the service stops: end gracefully.
     drain: CancelToken,
@@ -427,6 +460,7 @@ impl Connection {
     fn new(
         protocols: Arc<Protocols>,
         router: Router,
+        peer: Option<SocketAddr>,
         limits: HttpLimits,
         drain: CancelToken,
         force: CancelToken,
@@ -434,6 +468,7 @@ impl Connection {
         Self {
             protocols,
             router,
+            peer,
             limits,
             drain,
             force,
@@ -465,7 +500,7 @@ impl Connection {
             limits.write_stall,
             Arc::clone(&release),
         ));
-        let service = Tracking::new(self.router.clone(), control.clone(), activity);
+        let service = Tracking::new(self.router.clone(), control.clone(), activity, self.peer);
         let exec = SharedTasks::new();
         let mut live = Live {
             conn: self.protocols.serve(io, service, exec.clone()),

@@ -23,6 +23,10 @@ allow_cgnat_bind = false
 # trailing slash). `https`, or `http` only for localhost, 127.0.0.1 and [::1]. A non-ASCII host is
 # written in its `xn--` form. Required (non-empty) when `listen` is a wildcard address with TLS.
 # Also name the https address of a TLS proxy in front of a loopback listener.
+# The listener's own origins are added automatically and need no entry: a loopback listener allows
+# http://127.0.0.1:<port>, http://[::1]:<port> and http://localhost:<port> (https with TLS), so the
+# default, an empty list, is right for a browser on the same host. An entry that repeats one of
+# them is kept once. Without a matching origin the login answers 403 origin_not_allowed.
 # allowed_origins = ["https://nvr.example"]
 # Strict-Transport-Security max-age, seconds, 0-31536000. 0 clears a browser's pin.
 # hsts_max_age_secs = 86400

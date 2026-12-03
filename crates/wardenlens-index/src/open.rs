@@ -1057,3 +1057,17 @@ fn discard_if_created(path: &Path, file: &PrivateFile) {
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// Test support (feature `test-support`): the CSRF key row replaced by one of 31 bytes, which the
+/// `CHECK` refuses unless it is switched off for the statement. Lives here because only the open
+/// sequence may run unversioned statements.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn plant_malformed_csrf_key(db: &Db) -> Result<(), IndexError> {
+    sql::execute_unversioned(
+        db,
+        "PRAGMA ignore_check_constraints = ON; \
+         INSERT OR REPLACE INTO auth_keys (id, csrf_key) VALUES (1, zeroblob(31)); \
+         PRAGMA ignore_check_constraints = OFF;",
+    )
+    .map_err(IndexError::sqlite("plant csrf key"))
+}

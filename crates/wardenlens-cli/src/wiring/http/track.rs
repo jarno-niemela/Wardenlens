@@ -4,6 +4,7 @@
 //! handle.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body as ResponseBody;
+use axum::extract::ConnectInfo;
 use hyper::Request;
 use hyper::Response;
 use hyper::Version;
@@ -92,14 +94,21 @@ pub(super) struct Tracking {
     inner: TowerToHyperService<Router>,
     control: ConnectionControl,
     activity: ActivityTx,
+    peer: Option<SocketAddr>,
 }
 
 impl Tracking {
-    pub(super) fn new(router: Router, control: ConnectionControl, activity: ActivityTx) -> Self {
+    pub(super) fn new(
+        router: Router,
+        control: ConnectionControl,
+        activity: ActivityTx,
+        peer: Option<SocketAddr>,
+    ) -> Self {
         Self {
             inner: TowerToHyperService::new(router),
             control,
             activity,
+            peer,
         }
     }
 }
@@ -115,6 +124,16 @@ impl Service<Request<Incoming>> for Tracking {
         let open = OpenStream::open(&self.activity, req.version() == Version::HTTP_2);
         // A client cannot forge the handle: the extension is set here, after parsing.
         req.extensions_mut().insert(self.control.clone());
+        // The same for the peer (`axum`'s `ConnectInfo`, which the login reads): always the
+        // socket's own address, never anything a request carried. No peer, no extension.
+        match self.peer {
+            Some(peer) => {
+                req.extensions_mut().insert(ConnectInfo(peer));
+            }
+            None => {
+                req.extensions_mut().remove::<ConnectInfo<SocketAddr>>();
+            }
+        }
         let pending = self.inner.call(req);
         Box::pin(async move {
             let resp = pending.await?;

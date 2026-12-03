@@ -1,0 +1,532 @@
+//! The session routes through the real accept loop (#447): login, the session bootstrap, logout,
+//! the peer address that reaches the login, the token API beside them, and the `503` of a service
+//! whose CSRF key cannot be loaded. Synthetic user, TEST-NET-free: everything is on loopback.
+
+use super::ui::tests::{Capture, bundle};
+use super::*;
+use std::fmt::Write as _;
+use wardenlens_core::auth_store::NewUser;
+use wardenlens_core::user::{PasswordHash, Role, Username};
+
+/// Serialises the tests that read the log (see `ui_289::LOGS`).
+static LOGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const PASSWORD: &str = "synthetic-pass-12";
+/// The Argon2id hash of [`PASSWORD`] at the current cost (m=64 MiB, t=3, p=1), salt of seven bytes.
+const PHC: &str = "$argon2id$v=19$m=65536,t=3,p=1$BwcHBwcHBwcHBwcHBwcHBw$C8a9U7dUMjWJSgCT2jkM0bCjecMhqTa0YLU4Spo/eWI";
+
+/// Adds the synthetic user `alice` to the site's index (the service is not running).
+fn add_alice(site: &Site) {
+    let mut index = Index::open(site.config.database_path()).unwrap();
+    index
+        .add_user(&NewUser {
+            name: Username::parse("alice").unwrap(),
+            role: Role::Admin,
+            password_hash: PasswordHash::new(PHC).unwrap(),
+            now: UnixMs::new(1_700_000_000_000).unwrap(),
+        })
+        .unwrap();
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Reply {
+    /// Every value of the header `name` (case-insensitive).
+    fn headers(&self, name: &str) -> Vec<String> {
+        let prefix = format!("{}:", name.to_ascii_lowercase());
+        self.head
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with(&prefix))
+            .map(|l| l[prefix.len()..].trim().to_owned())
+            .collect()
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// One request on its own connection; `headers` are written as given.
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Reply {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        let _ = write!(req, "{k}: {v}\r\n");
+    }
+    if !body.is_empty() {
+        let _ = write!(req, "Content-Length: {}\r\n", body.len());
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    Reply {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        head: head.to_owned(),
+        body: body.to_owned(),
+    }
+}
+
+async fn login(addr: SocketAddr, user: &str, password: &str) -> Reply {
+    let origin = format!("http://{addr}");
+    let body = serde_json::json!({"username": user, "password": password}).to_string();
+    request(
+        addr,
+        "POST",
+        "/api/v1/session",
+        &[("Origin", &origin), ("Content-Type", "application/json")],
+        &body,
+    )
+    .await
+}
+
+/// The `name=value` pair of the cookie a reply sets.
+fn cookie_pair(r: &Reply) -> String {
+    let set = r.headers("set-cookie");
+    assert_eq!(set.len(), 1, "{:?}", r.head);
+    set[0].split(';').next().unwrap().to_owned()
+}
+
+/// Login sets the cookie, the cookie opens `GET /api/v1/session`, logout clears it, and the old
+/// cookie is then a 401; the token API answers beside it and still needs its token.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario, read top to bottom"
+)]
+async fn login_session_and_logout_through_the_real_accept_loop() {
+    let site = Site::new();
+    add_alice(&site);
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    let origin = format!("http://{}", svc.addr);
+
+    // A wrong password and an unknown user are the same 401 and set no cookie.
+    let bad = login(svc.addr, "alice", "wrong-password-1").await;
+    assert_eq!(bad.status, 401, "{}", bad.head);
+    assert_eq!(bad.headers("set-cookie").len(), 0);
+
+    let ok = login(svc.addr, "alice", PASSWORD).await;
+    assert_eq!(ok.status, 200, "{} {}", ok.head, ok.body);
+    let cookie = cookie_pair(&ok);
+    assert!(
+        cookie.starts_with("wl_session="),
+        "plain loopback: {cookie}"
+    );
+    let set = &ok.headers("set-cookie")[0];
+    assert!(
+        set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+        "{set}"
+    );
+    assert!(
+        !set.contains("Secure"),
+        "a plain loopback origin is not secure: {set}"
+    );
+    let boot = ok.json();
+    assert_eq!(boot["user"]["name"], "alice");
+    assert_eq!(boot["environment"], "production");
+    assert!(boot["ui_bundle"].is_null(), "no UI bundle is loaded");
+    let csrf = boot["csrf_token"].as_str().unwrap().to_owned();
+    assert_eq!(csrf.len(), 43);
+
+    let who = request(
+        svc.addr,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(who.status, 200, "{} {}", who.head, who.body);
+    assert_eq!(who.json()["user"]["name"], "alice");
+    assert_eq!(
+        who.json()["csrf_token"],
+        csrf,
+        "the token is derived, so it is stable"
+    );
+
+    // Logout needs the Origin and the CSRF header, like every unsafe cookie request.
+    let no_csrf = request(
+        svc.addr,
+        "DELETE",
+        "/api/v1/session",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        "",
+    )
+    .await;
+    assert_eq!(no_csrf.status, 403, "{}", no_csrf.head);
+    let out = request(
+        svc.addr,
+        "DELETE",
+        "/api/v1/session",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Wardenlens-Csrf", &csrf),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(out.status, 204, "{}", out.head);
+    let cleared = &out.headers("set-cookie")[0];
+    assert!(
+        cleared.starts_with("wl_session=;") && cleared.contains("Max-Age=0"),
+        "{cleared}"
+    );
+
+    let after = request(
+        svc.addr,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(after.status, 401, "{}", after.head);
+
+    // The token API beside it: no token is 401, the token is 200, and the cookie is no token.
+    assert_eq!(
+        request(svc.addr, "GET", "/api/v1/storage", &[], "")
+            .await
+            .status,
+        401
+    );
+    assert_eq!(svc.get("/api/v1/storage").await.0, 200);
+    let by_cookie = request(
+        svc.addr,
+        "GET",
+        "/api/v1/storage",
+        &[("Cookie", &cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(by_cookie.status, 401);
+    svc.shutdown().await.1.unwrap();
+}
+
+/// The key is created on the first start and is the same on the next one: a token minted by the
+/// first run is valid in the second (so the first run's session also still opens).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_csrf_key_survives_a_restart_and_so_does_the_session() {
+    let site = Site::new();
+    add_alice(&site);
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    let ok = login(svc.addr, "alice", PASSWORD).await;
+    assert_eq!(ok.status, 200);
+    let (cookie, csrf) = (
+        cookie_pair(&ok),
+        ok.json()["csrf_token"].as_str().unwrap().to_owned(),
+    );
+    svc.shutdown().await.1.unwrap();
+
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    let who = request(
+        svc.addr,
+        "GET",
+        "/api/v1/session",
+        &[("Cookie", &cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(who.status, 200, "{}", who.head);
+    assert_eq!(
+        who.json()["csrf_token"],
+        csrf,
+        "the same key derives the same token"
+    );
+    svc.shutdown().await.1.unwrap();
+}
+
+/// The UI bundle composes with the session routes: `/` is the bundle, and the bootstrap carries
+/// its id; both ride the one router, so the header layer wraps the login too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ui_bundle_and_the_session_routes_compose() {
+    let ui = bundle();
+    let site = Site::with_ui(Some(ui.path()));
+    add_alice(&site);
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    let root = request(svc.addr, "GET", "/", &[], "").await;
+    assert_eq!(root.status, 200, "{}", root.head);
+    let ok = login(svc.addr, "alice", PASSWORD).await;
+    assert_eq!(ok.status, 200, "{} {}", ok.head, ok.body);
+    let id = ok.json()["ui_bundle"].as_str().unwrap().to_owned();
+    assert_eq!(id.len(), 16);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    for r in [&root, &ok] {
+        assert!(
+            !r.headers("content-security-policy").is_empty()
+                && !r.headers("x-content-type-options").is_empty(),
+            "the #288 header layer is outermost: {}",
+            r.head
+        );
+    }
+    svc.shutdown().await.1.unwrap();
+}
+
+/// An `Origin` that is not in the derived set is refused, and so is a cross-port one: the set is
+/// the loopback origins at the port the listener is really bound to.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_origins_of_the_bound_port_may_log_in() {
+    let site = Site::new();
+    add_alice(&site);
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    let port = svc.addr.port();
+    let other = port.wrapping_add(1).max(1024);
+    let body = serde_json::json!({"username": "alice", "password": PASSWORD}).to_string();
+    for (origin, want) in [
+        (format!("http://127.0.0.1:{port}"), 200),
+        (format!("http://localhost:{port}"), 200),
+        (format!("http://[::1]:{port}"), 200),
+        (format!("http://127.0.0.1:{other}"), 403),
+        ("https://evil.example".to_owned(), 403),
+        (format!("http://192.0.2.10:{port}"), 403),
+        ("null".to_owned(), 403),
+    ] {
+        let r = request(
+            svc.addr,
+            "POST",
+            "/api/v1/session",
+            &[("Origin", &origin), ("Content-Type", "application/json")],
+            &body,
+        )
+        .await;
+        assert_eq!(r.status, want, "{origin}: {}", r.head);
+    }
+    // No Origin at all is refused too (the login-CSRF defence).
+    let r = request(
+        svc.addr,
+        "POST",
+        "/api/v1/session",
+        &[("Content-Type", "application/json")],
+        &body,
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    svc.shutdown().await.1.unwrap();
+}
+
+/// Recording continues and the token API answers while the session routes answer 503, when the
+/// `auth_keys` row is corrupt; one error line names a fixed code and nothing else.
+#[tokio::test(flavor = "current_thread")]
+async fn a_corrupt_auth_keys_row_disables_only_the_session_routes() {
+    let _serial = LOGS.lock().await;
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.subscriber());
+    let site = Site::new();
+    add_alice(&site);
+    Index::open(site.config.database_path())
+        .unwrap()
+        .plant_malformed_csrf_key()
+        .unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let svc = site
+        .start(
+            vec![CameraInput {
+                camera: camera("cam-ok", "192.0.2.10"),
+                source: Fake::Live(Some(rx)),
+            }],
+            quick(),
+        )
+        .await;
+    for f in frames(0, 12, now_ms() - 3_600_000) {
+        tx.send(f).unwrap();
+    }
+    eventually("a segment is recorded", || async {
+        site.files(".mp4") == 1
+    })
+    .await;
+    eventually("the segment is listed by the token API", || async {
+        let (status, body) = svc.get("/api/v1/recordings?camera=cam-ok").await;
+        status == 200 && body["segments"].as_array().is_some_and(|s| !s.is_empty())
+    })
+    .await;
+
+    let origin = format!("http://{}", svc.addr);
+    let get = request(svc.addr, "GET", "/api/v1/session", &[], "").await;
+    assert_eq!(get.status, 503, "{}", get.head);
+    assert_eq!(get.json()["error"], "unavailable");
+    assert_eq!(get.headers("set-cookie").len(), 0);
+    let post = login(svc.addr, "alice", PASSWORD).await;
+    assert_eq!(post.status, 503, "{}", post.head);
+    assert_eq!(post.headers("set-cookie").len(), 0);
+    let prefs = request(
+        svc.addr,
+        "GET",
+        "/api/v1/me/preferences",
+        &[("Origin", &origin)],
+        "",
+    )
+    .await;
+    assert_eq!(prefs.status, 503);
+    // The token API is untouched and still needs its token.
+    assert_eq!(
+        request(svc.addr, "GET", "/api/v1/storage", &[], "")
+            .await
+            .status,
+        401
+    );
+    assert_eq!(svc.get("/api/v1/storage").await.0, 200);
+
+    let errors: Vec<String> = capture
+        .text()
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("wiring::sessions"))
+        .map(str::to_owned)
+        .collect();
+    // One line at start-up; each refused request is traced by the API's own layer, not here.
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("auth_keys_corrupt"), "{errors:?}");
+    svc.shutdown().await.1.unwrap();
+}
+
+/// A first start on a fresh index logs no error.
+#[tokio::test(flavor = "current_thread")]
+async fn a_healthy_start_logs_no_error_about_the_sessions() {
+    let _serial = LOGS.lock().await;
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.subscriber());
+    let site = Site::new();
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    assert_eq!(
+        request(svc.addr, "GET", "/api/v1/session", &[], "")
+            .await
+            .status,
+        401
+    );
+    svc.shutdown().await.1.unwrap();
+    assert!(!capture.text().contains("ERROR"), "{}", capture.text());
+}
+
+/// The accept loop gives every request the socket's own peer address as `ConnectInfo` (what the
+/// login's plain-HTTP rule and throttle read), whatever the request says about itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_request_carries_the_peer_of_its_socket() {
+    use axum::extract::{ConnectInfo, Request};
+    let router = axum::Router::new().fallback(|req: Request| async move {
+        req.extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map_or_else(|| "none".to_owned(), |c| c.0.to_string())
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancelToken::new();
+    let task = tokio::spawn(http::serve(
+        listener,
+        router,
+        HttpLimits::default(),
+        ConnectionStats::default(),
+        stop.clone(),
+    ));
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mine = s.local_addr().unwrap();
+        // Two keep-alive requests on the one connection, with headers that pretend otherwise.
+        let req = "GET /x HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 192.0.2.99\r\nForwarded: for=192.0.2.98\r\n\r\n";
+        for _ in 0..2 {
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 512];
+            let n = s.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(text.ends_with(&mine.to_string()), "{text} vs {mine}");
+        }
+    }
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// A stream with no peer address (the in-memory pipe of the paused-clock tests) gives the request
+/// no `ConnectInfo`, so the login fails closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_without_peers_gives_requests_no_connect_info() {
+    use axum::extract::{ConnectInfo, Request};
+    struct Anonymous(TcpListener);
+    impl Accept for Anonymous {
+        type Stream = TcpStream;
+        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+            self.0.accept().await.map(|(s, _)| s)
+        }
+    }
+    let router = axum::Router::new().fallback(|req: Request| async move {
+        req.extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map_or_else(|| "none".to_owned(), |c| c.0.to_string())
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancelToken::new();
+    let task = tokio::spawn(http::serve(
+        Anonymous(listener),
+        router,
+        HttpLimits::default(),
+        ConnectionStats::default(),
+        stop.clone(),
+    ));
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).await.unwrap();
+    assert!(text.ends_with("none"), "{text}");
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// A listener that says it terminates TLS (the socket is plain here; the flag is what the session
+/// routes read) implies the `https` loopback origins, not the `http` ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_listener_derives_https_origins_and_no_http_ones() {
+    struct Tls(TcpListener);
+    impl Accept for Tls {
+        type Stream = TcpStream;
+        const TLS: bool = true;
+        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+            self.0.accept().await.map(|(s, _)| s)
+        }
+        fn peer(stream: &TcpStream) -> Option<SocketAddr> {
+            stream.peer_addr().ok()
+        }
+        fn local_addr(&self) -> Option<SocketAddr> {
+            self.0.local_addr().ok()
+        }
+    }
+    let site = Site::new();
+    add_alice(&site);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = site.start_on(
+        Vec::<CameraInput<Fake>>::new(),
+        quick(),
+        Tls(listener),
+        addr,
+        StatvfsUsage,
+    );
+    let body = serde_json::json!({"username": "alice", "password": PASSWORD}).to_string();
+    for (origin, want) in [
+        (format!("https://127.0.0.1:{}", addr.port()), 200),
+        (format!("http://127.0.0.1:{}", addr.port()), 403),
+    ] {
+        let r = request(
+            addr,
+            "POST",
+            "/api/v1/session",
+            &[("Origin", &origin), ("Content-Type", "application/json")],
+            &body,
+        )
+        .await;
+        assert_eq!(r.status, want, "{origin}: {}", r.head);
+    }
+    svc.shutdown().await.1.unwrap();
+}

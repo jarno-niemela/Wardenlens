@@ -699,3 +699,53 @@ fn plan_lists_names_and_claimed_sizes_and_refuses_what_new_refuses() {
     ));
     assert!(UiAssets::plan(&vec![b' '; MAX_MANIFEST_BYTES + 1]).is_err());
 }
+
+/// ADR 0010 section 9: the first 16 hex digits of the SHA-256 of `<name> <sha256>\n` for every
+/// entry but the index, in manifest order. The literals were computed outside this crate.
+#[test]
+fn the_bundle_id_is_the_adr_hash_of_the_non_index_entries_in_manifest_order() {
+    let (js, css) = (b"console.log(1)".as_slice(), b"body{}".as_slice());
+    let (jn, cn) = (
+        hashed_name("app", "js", js),
+        hashed_name("style", "css", css),
+    );
+    let build = |entries: &[Value]| {
+        let m = manifest(entries);
+        UiAssets::new(
+            &m,
+            vec![
+                index_file(),
+                UiFile {
+                    name: jn.clone(),
+                    raw: Bytes::copy_from_slice(js),
+                    gzip: None,
+                },
+                UiFile {
+                    name: cn.clone(),
+                    raw: Bytes::copy_from_slice(css),
+                    gzip: None,
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let (j, c) = (entry(&jn, js), entry(&cn, css));
+    // The index sits first, between and last: it is never in the hash.
+    assert_eq!(
+        build(&[index_entry(), j.clone(), c.clone()]).bundle_id(),
+        "a237a097fc793472"
+    );
+    assert_eq!(
+        build(&[j.clone(), index_entry(), c.clone()]).bundle_id(),
+        "a237a097fc793472"
+    );
+    assert_eq!(
+        build(&[j.clone(), c.clone(), index_entry()]).bundle_id(),
+        "a237a097fc793472"
+    );
+    // Manifest order matters.
+    assert_eq!(
+        build(&[index_entry(), c, j]).bundle_id(),
+        "a7ea5c61d7094db2"
+    );
+}
