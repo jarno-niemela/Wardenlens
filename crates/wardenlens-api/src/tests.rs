@@ -170,8 +170,16 @@ impl SegmentLister for FakeLister {
 
 /// The full router with every token-side fake and the given extras (UI, session routes).
 pub(crate) fn router_with_extra(extra: crate::Extra) -> Router {
+    router_with_store(Arc::new(FakeStore::default()), extra)
+}
+
+/// [`router_with_extra`] over a token store of the caller's.
+pub(crate) fn router_with_store<S: TokenStore + Send + Sync + 'static>(
+    store: Arc<S>,
+    extra: crate::Extra,
+) -> Router {
     crate::build_with(
-        Arc::new(FakeStore::default()),
+        store,
         FakeDirectory::default(),
         FakeStatus::default(),
         FakeStorage::default(),

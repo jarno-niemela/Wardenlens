@@ -17,14 +17,26 @@
 //!    request are outside it.
 //!
 //! Inside the layers one dispatcher splits on the exact, case-sensitive prefix `/api/`: the
-//! authenticated API router, or the public UI side (`ui` module), which answers `404` for
-//! every path when no UI bundle was supplied.
+//! API router, or the public UI side (`ui` module), which answers `404` for every path when no UI
+//! bundle was supplied.
+//!
+//! # Authentication
+//!
+//! One layer (`auth`, ADR 0009 section 6, SEC-10) wraps every route under `/api/`. It looks the
+//! request up in the route table (`access`, the only place a route's access is stated), skips
+//! authentication for a `Public` row, otherwise authenticates (a bearer token, or the session
+//! cookie when the router has sessions; an `Authorization` header is the only credential then),
+//! answers `404` for a path and `405` for a method the table does not list, checks the role,
+//! then a cookie caller's `Sec-Fetch-Site`, `Origin` and CSRF header (a bearer caller's `Origin`
+//! when present), and only then runs the handler. It sits inside the layers below, so every
+//! refusal still gets the security headers and the JSON error body.
 //!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
-//! 1. `SetSensitiveRequestHeadersLayer` marks `Authorization`, `Cookie` and
-//!    `Proxy-Authorization` sensitive before anything can log them, so it must wrap the
+//! 1. `SetSensitiveRequestHeadersLayer` marks `Authorization`, `Cookie`, `Proxy-Authorization`
+//!    and `X-Wardenlens-Csrf` sensitive (and `SetSensitiveResponseHeadersLayer` marks
+//!    `Set-Cookie`) before anything can log them, so it must wrap the
 //!    trace layer.
 //! 2. `TraceLayer` logs requests and responses (headers redacted by 1). The span records
 //!    the method and the path, never the query string; a path segment containing `wl_`
@@ -52,6 +64,7 @@
 //! `WARDENLENS_BLESS=1 cargo test -p wardenlens-api --test openapi_snapshot` (only the exact
 //! value `1` blesses) and commit the result.
 
+mod access;
 mod auth;
 mod cameras;
 mod connection;
@@ -74,7 +87,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::{Extension, Request};
 use axum::http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, PROXY_AUTHORIZATION,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, PROXY_AUTHORIZATION, SET_COOKIE,
 };
 use axum::http::{HeaderName, StatusCode};
 use axum::middleware::{self, Next};
@@ -83,7 +96,9 @@ use tokio::sync::Semaphore;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::{ServiceBuilder, ServiceExt as _};
 use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
+use tower_http::sensitive_headers::{
+    SetSensitiveRequestHeadersLayer, SetSensitiveResponseHeadersLayer,
+};
 use tower_http::timeout::TimeoutLayer;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -95,7 +110,7 @@ use wardenlens_core::storage::{SegmentFiles, SegmentLister, StorageStatus};
 use wardenlens_core::time::Clock;
 use wardenlens_core::token_store::TokenStore;
 
-use crate::auth::{AuthState, require_token};
+use crate::auth::{AuthState, TABLE, authorize};
 use crate::cameras::CameraPorts;
 pub use crate::connection::{
     AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
@@ -105,6 +120,7 @@ use crate::headers::{is_api_path, security_headers};
 pub use crate::password::{PasswordError, hash_new_password, verify_stored};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::session_codec::CsrfKey;
+use crate::sessions::Sessions;
 pub use crate::sessions::{SessionConfig, SessionSetupError, SessionUsers};
 pub use crate::ui::{
     MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
@@ -117,6 +133,9 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_IN_FLIGHT: usize = 64;
 /// Deadline for a handler to produce its response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// No path is exempt from the authentication layer.
+const NO_PATHS: &[&str] = &[];
 
 /// Name of the bearer security scheme in the `OpenAPI` document.
 const BEARER_SCHEME: &str = "bearer";
@@ -192,10 +211,6 @@ async fn json_errors(req: Request, next: Next) -> Response {
     resp
 }
 
-async fn not_found() -> StatusCode {
-    StatusCode::NOT_FOUND
-}
-
 /// Wraps `router` in the documented middleware stack.
 ///
 /// The layers are applied to the finished router as one service, not with
@@ -204,6 +219,8 @@ async fn not_found() -> StatusCode {
 fn with_layers(router: Router, limits: Limits) -> Router {
     let service = ServiceBuilder::new()
         .layer(middleware::from_fn(security_headers))
+        // The session cookie a login sets (ADR 0009 section 3.7), marked before the trace layer.
+        .layer(SetSensitiveResponseHeadersLayer::new([SET_COOKIE]))
         .layer(SetSensitiveRequestHeadersLayer::new([
             AUTHORIZATION,
             COOKIE,
@@ -245,6 +262,7 @@ where
         limits,
         ui: None,
         sessions: None,
+        table: TABLE,
     };
     build_with(store, directory, status, storage, recordings, files, extra)
 }
@@ -256,7 +274,9 @@ where
 struct Extra {
     limits: Limits,
     ui: Option<Arc<UiAssets>>,
-    sessions: Option<OpenApiRouter>,
+    sessions: Option<sessions::Sessions>,
+    /// The route table the layer enforces; [`TABLE`] in the service, a variant in tests.
+    table: &'static [access::Row],
 }
 
 fn build_with<S, D, C, T, R, F>(
@@ -281,11 +301,9 @@ where
         limits,
         ui,
         sessions,
+        table,
     } = extra;
     let ports = Arc::new(CameraPorts { directory, status });
-    let auth = Arc::new(AuthState::new(store));
-    // Everything except health, unknown paths included, requires a token, so a
-    // caller without one learns nothing about which routes exist.
     // `build` takes only `OpenApiRouter` fragments (`routes!` with `#[utoipa::path]`), so
     // every route is documented by construction.
     // The handlers are generic over the ports, which `routes!` cannot spell with a turbofish,
@@ -310,15 +328,23 @@ where
         .merge(cameras)
         .merge(storage)
         .merge(recordings)
-        .routes(routes!(routes::openapi_json))
-        .fallback(not_found)
-        .layer(middleware::from_fn_with_state(auth, require_token::<S>));
+        .routes(routes!(routes::openapi_json));
     let public = OpenApiRouter::with_openapi(ApiDoc::openapi()).routes(routes!(routes::health));
-    let public = match sessions {
-        Some(session_routes) => public.merge(session_routes),
-        None => public,
+    let (public, session_auth, open) = match sessions {
+        Some(Sessions::Live { routes, auth }) => (public.merge(routes), Some(auth), NO_PATHS),
+        // The `503` stand-ins refuse every request themselves, so the layer lets their paths by.
+        Some(Sessions::Unavailable(routes)) => {
+            (public.merge(routes), None, &sessions::UNAVAILABLE_PATHS[..])
+        }
+        None => (public, None, NO_PATHS),
     };
     let (router, doc) = public.merge(protected).split_for_parts();
+    // The one authentication layer wraps every route of the document, public ones included (it
+    // looks each up in the route table), and the fallback; a request the table does not name is
+    // answered by the layer and never reaches the router. Everything except the health and the
+    // login needs a credential, so a caller without one learns nothing about which routes exist.
+    let auth = Arc::new(AuthState::new(store, session_auth, table, open));
+    let router = router.layer(middleware::from_fn_with_state(auth, authorize::<S>));
     // Known limitation: the openapi handler needs the final document, which only exists
     // after the split, hence the extension layer.
     let api = router.layer(Extension(Arc::new(doc)));
@@ -343,7 +369,7 @@ where
 /// Builds the API router with authentication and request limits applied.
 ///
 /// `GET /api/v1/health` is open; every other route, and any unknown path, needs
-/// `Authorization: Bearer <token>` checked against `store`. The camera routes read
+/// `Authorization: Bearer <token>` checked against `store` (there is no cookie without sessions). The camera routes read
 /// `directory` and `status`, the storage route reads `storage`, the recordings list reads
 /// `recordings` and the download opens segments through `files` only; the API never sees a
 /// credential, a vault, a path or a volume root.
@@ -392,6 +418,7 @@ where
         limits: LIMITS,
         ui: Some(Arc::new(ui)),
         sessions: None,
+        table: TABLE,
     };
     build_with(store, directory, status, storage, recordings, files, extra)
 }
@@ -412,8 +439,9 @@ pub struct SessionPorts<U, SS> {
 
 /// Like [`router`], plus the login, logout, session and preferences routes of ADR 0009 (under
 /// `/api/`, behind the same dispatcher and the same outermost security-header layer) and, when
-/// `sessions.ui` is set, the web UI. The session routes authenticate with the session cookie
-/// themselves; the other API routes still need a bearer token until the layer of #293.
+/// `sessions.ui` is set, the web UI. Every route under `/api/` takes a bearer token or the
+/// session cookie, through the one layer and route table (ADR 0009 section 6); a cookie caller's
+/// unsafe requests also need `Origin` and the CSRF header.
 ///
 /// # Errors
 /// [`SessionSetupError`] when the random source or the Argon2 hasher fails at start-up.
@@ -449,6 +477,7 @@ where
         limits: LIMITS,
         ui: sessions.ui.map(Arc::new),
         sessions: Some(sessions::routes(service)),
+        table: TABLE,
     };
     Ok(build_with(
         store, directory, status, storage, recordings, files, extra,
@@ -482,6 +511,7 @@ where
         limits: LIMITS,
         ui: ui.map(Arc::new),
         sessions: Some(sessions::unavailable_routes()),
+        table: TABLE,
     };
     build_with(store, directory, status, storage, recordings, files, extra)
 }

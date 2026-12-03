@@ -1,12 +1,11 @@
-//! `GET` and `DELETE /api/v1/session`, and the session authentication the preferences routes
-//! share (ADR 0009 sections 3 and 4). #293 replaces [`SessionService::authenticate`] and
-//! [`SessionService::check_unsafe`] with the one authentication layer.
+//! `GET` and `DELETE /api/v1/session`, and the session side of the one authentication layer
+//! (`auth`, ADR 0009 sections 3, 4 and 6): [`SessionService`] implements [`SessionAuth`], and the
+//! handlers read the caller the layer put in the request instead of authenticating themselves.
 
 use std::sync::Arc;
 
 use super::SessionUsers;
 use axum::extract::State;
-use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::Response;
 use wardenlens_core::auth_store::SessionStore;
@@ -18,6 +17,7 @@ use super::{
     LAST_SEEN_WRITE_MS, Refusal, SessionService, bootstrap_response, no_store, unauthorized,
     unavailable,
 };
+use crate::auth::{BoxFuture, CookieChecks, SessionAuth, session_of};
 use crate::error::{ErrorBody, coded_response};
 use crate::session_codec::{csrf_matches, digest, read_session_cookie};
 
@@ -25,12 +25,13 @@ const CSRF_HEADER: HeaderName = HeaderName::from_static("x-wardenlens-csrf");
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 /// A request that carried a valid, live session.
-pub(super) struct Authed {
-    pub(super) id: SessionId,
-    pub(super) session: SessionRecord,
-    pub(super) user: UserRecord,
+#[derive(Clone)]
+pub(crate) struct Authed {
+    pub(crate) id: SessionId,
+    pub(crate) session: SessionRecord,
+    pub(crate) user: UserRecord,
     /// The instant the request was authenticated at.
-    pub(super) now: UnixMs,
+    pub(crate) now: UnixMs,
 }
 
 impl<U, S> SessionService<U, S>
@@ -38,15 +39,11 @@ where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    /// Authenticates from the session cookie. With an `Authorization` header present that header
-    /// is the only credential considered, and a bearer token is not a session (ADR 0009 section
-    /// 4.1), so it is a `401` here. No cookie, a duplicate, an oversized or malformed one is a
-    /// `401` **without** a clearing header; a genuine session that has ended is a `401` that
-    /// clears the cookie.
-    pub(super) async fn authenticate(&self, headers: &HeaderMap) -> Result<Authed, Refusal> {
-        if headers.contains_key(AUTHORIZATION) {
-            return Err(Box::new(unauthorized(None)));
-        }
+    /// Authenticates from the session cookie (the layer only calls this without an
+    /// `Authorization` header, ADR 0009 section 4.1). No cookie, a duplicate, an oversized or
+    /// malformed one is a `401` **without** a clearing header; a genuine session that has ended
+    /// is a `401` that clears the cookie.
+    async fn authenticate_cookie(&self, headers: &HeaderMap) -> Result<Authed, Refusal> {
         let id = read_session_cookie(headers, self.cookie)
             .ok_or_else(|| Box::new(unauthorized(None)))?;
         let ended = || Box::new(unauthorized(Some(self.clearing())));
@@ -73,11 +70,11 @@ where
         })
     }
 
-    /// Advances `last_seen` and writes it through at most once a minute per session (#293's
-    /// flusher replaces this). Called only **after** the request has passed its checks, so a
-    /// refused request (a failed CSRF or Origin check) never keeps a session alive. A failed write
-    /// only makes expiry earlier, never later; it is logged, sampled.
-    pub(super) async fn touch(&self, a: &mut Authed) {
+    /// Advances `last_seen` and writes it through at most once a minute per session (the flusher
+    /// of ADR 0009 section 7 replaces this). Called only **after** the request has passed its
+    /// checks, so a refused request (a failed CSRF or Origin check) never keeps a session alive. A
+    /// failed write only makes expiry earlier, never later; it is logged, sampled.
+    async fn touch_session(&self, a: &mut Authed) {
         let stale =
             a.now.as_i64().saturating_sub(a.session.last_seen.as_i64()) >= LAST_SEEN_WRITE_MS;
         if !stale {
@@ -92,12 +89,15 @@ where
         }
     }
 
-    /// The checks of a cookie `GET` (ADR 0009 section 4.2): `Sec-Fetch-Site`, when present, must
-    /// be `same-origin` or `none`, and `Origin`, when present, must be in the allowed set. Neither
-    /// is required, and no CSRF header is (a `GET` of the bootstrap or of the preferences).
-    pub(super) fn check_safe(&self, headers: &HeaderMap) -> Result<(), Refusal> {
-        Self::check_fetch_site(headers)?;
-        if headers.contains_key(axum::http::header::ORIGIN) && !self.origin_allowed(headers) {
+    /// `Origin`: the one allowed header; absent is fine unless `required`; present must be in the
+    /// allowed set (`null`, malformed and duplicated values never are).
+    fn check_origin_rule(
+        headers: &HeaderMap,
+        allowed: bool,
+        required: bool,
+    ) -> Result<(), Refusal> {
+        let present = headers.contains_key(axum::http::header::ORIGIN);
+        if (present || required) && !allowed {
             return Err(Box::new(coded_response(
                 StatusCode::FORBIDDEN,
                 "origin_not_allowed",
@@ -120,24 +120,62 @@ where
         Ok(())
     }
 
-    /// The checks of an unsafe cookie-authenticated request, in the order of section 6.1 step 5:
-    /// `Sec-Fetch-Site` (when present: `same-origin` or `none`), `Origin` (required, in the set),
-    /// then the CSRF header.
-    pub(super) fn check_unsafe(&self, headers: &HeaderMap, id: &SessionId) -> Result<(), Refusal> {
-        let csrf_failed = || Box::new(coded_response(StatusCode::FORBIDDEN, "csrf_failed"));
+    /// The checks of a cookie caller, in the order of section 6.1 step 5: `Sec-Fetch-Site` (when
+    /// present: `same-origin` or `none`), `Origin`, then the CSRF header when `checks` asks.
+    fn check_cookie_request(
+        &self,
+        headers: &HeaderMap,
+        id: &SessionId,
+        checks: CookieChecks,
+    ) -> Result<(), Refusal> {
         Self::check_fetch_site(headers)?;
-        if !self.origin_allowed(headers) {
-            return Err(Box::new(coded_response(
-                StatusCode::FORBIDDEN,
-                "origin_not_allowed",
-            )));
+        Self::check_origin_rule(headers, self.origin_allowed(headers), checks.require_origin)?;
+        if !checks.require_csrf {
+            return Ok(());
         }
         let mut tokens = headers.get_all(CSRF_HEADER).iter();
         let presented = tokens.next().filter(|_| tokens.next().is_none());
         let ok = presented
             .and_then(|v| v.to_str().ok())
             .is_some_and(|t| csrf_matches(&self.cfg.csrf_key, id, t));
-        if ok { Ok(()) } else { Err(csrf_failed()) }
+        if ok {
+            Ok(())
+        } else {
+            Err(Box::new(coded_response(
+                StatusCode::FORBIDDEN,
+                "csrf_failed",
+            )))
+        }
+    }
+}
+
+impl<U, S> SessionAuth for SessionService<U, S>
+where
+    U: SessionUsers + Send + Sync + 'static,
+    S: SessionStore + Send + Sync + 'static,
+{
+    fn authenticate<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+    ) -> BoxFuture<'a, Result<Authed, Refusal>> {
+        Box::pin(self.authenticate_cookie(headers))
+    }
+
+    fn check_cookie(
+        &self,
+        headers: &HeaderMap,
+        id: &SessionId,
+        checks: CookieChecks,
+    ) -> Result<(), Refusal> {
+        self.check_cookie_request(headers, id, checks)
+    }
+
+    fn check_origin(&self, headers: &HeaderMap) -> Result<(), Refusal> {
+        Self::check_origin_rule(headers, self.origin_allowed(headers), false)
+    }
+
+    fn touch<'a>(&'a self, caller: &'a mut Authed) -> BoxFuture<'a, ()> {
+        Box::pin(self.touch_session(caller))
     }
 }
 
@@ -161,14 +199,10 @@ where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    let mut a = match svc.authenticate(req.headers()).await {
+    let a = match session_of(&req) {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
-    if let Err(resp) = svc.check_safe(req.headers()) {
-        return *resp;
-    }
-    svc.touch(&mut a).await;
     let body = svc.bootstrap(&a.user, &a.id, &a.session);
     bootstrap_response(body, None)
 }
@@ -193,14 +227,10 @@ where
     U: SessionUsers + Send + Sync + 'static,
     S: SessionStore + Send + Sync + 'static,
 {
-    let a = match svc.authenticate(req.headers()).await {
+    let a = match session_of(&req) {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
-    if let Err(resp) = svc.check_unsafe(req.headers(), &a.id) {
-        return *resp;
-    }
-    // No `touch`: the row is being deleted.
     if let Err(e) = svc.sessions.delete(&a.session.digest).await {
         tracing::error!(cause = %e, "logout could not delete the session");
         return unavailable();

@@ -1,21 +1,29 @@
-//! Bearer-token authentication middleware.
+//! The one authentication layer (ADR 0009 section 6, SEC-10): a bearer token or a session
+//! cookie, the role each route needs from the route table (`access`), and the `Origin`,
+//! `Sec-Fetch-Site` and CSRF checks of a cookie caller.
 //!
-//! Every failure (missing, malformed, unknown, revoked, wrong secret) yields the same
-//! `401` with `WWW-Authenticate: Bearer` and the same body. Only the `Authorization`
-//! header is consulted; a token in the query string is never read.
+//! Every bearer failure (missing, malformed, unknown, revoked, wrong secret) yields the same
+//! `401` with `WWW-Authenticate: Bearer` and the same body. Only the `Authorization` header and
+//! the session cookie are consulted; a token in the query string is never read.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
+use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::http::header::{ALLOW, AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+use wardenlens_core::session::SessionId;
 use wardenlens_core::token_store::{TokenStore, TokenStoreError};
+use wardenlens_core::user::Role;
 
+use crate::access::{Access, Csrf, ROUTES, Resolved, Row, is_unsafe, permits, resolve};
 use crate::error::error_response;
+use crate::sessions::{Authed, Refusal};
 use crate::token::{MAX_TOKEN_LEN, Token};
 
 /// Longest `Authorization` header value looked at, in bytes (SEC-2, ADR 0004).
@@ -23,22 +31,38 @@ const MAX_HEADER_LEN: usize = MAX_TOKEN_LEN;
 /// One in this many authentication failures is logged, so a flood cannot fill the log.
 const LOG_FAILURE_EVERY: u64 = 64;
 
-/// Shared state of the middleware.
+/// Shared state of the layer.
 pub(crate) struct AuthState<S> {
     store: Arc<S>,
+    sessions: Option<Arc<dyn SessionAuth>>,
+    table: &'static [Row],
+    /// Paths the router answers itself for every method and every credential (the `503`
+    /// stand-ins of a service whose session key is damaged); empty otherwise.
+    open: &'static [&'static str],
     auth_failures: AtomicU64,
     store_failures: AtomicU64,
 }
 
 impl<S> AuthState<S> {
-    pub(crate) fn new(store: Arc<S>) -> Self {
+    pub(crate) fn new(
+        store: Arc<S>,
+        sessions: Option<Arc<dyn SessionAuth>>,
+        table: &'static [Row],
+        open: &'static [&'static str],
+    ) -> Self {
         Self {
             store,
+            sessions,
+            table,
+            open,
             auth_failures: AtomicU64::new(0),
             store_failures: AtomicU64::new(0),
         }
     }
 }
+
+/// The table of the running service.
+pub(crate) const TABLE: &[Row] = ROUTES;
 
 /// Extracts the single bearer token from the headers; the scheme is case-insensitive.
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -67,7 +91,7 @@ async fn check<S: TokenStore>(
     store: &S,
     headers: &HeaderMap,
     parsed_id: &mut Option<String>,
-) -> Result<(), Failure> {
+) -> Result<Role, Failure> {
     let token = bearer_token(headers)
         .and_then(|t| Token::parse(t).ok())
         .ok_or(Failure::Unauthorized)?;
@@ -76,51 +100,217 @@ async fn check<S: TokenStore>(
         TokenStoreError::Unavailable => Failure::Unavailable,
         _ => Failure::Store,
     })?;
-    if token.verify(record.as_ref()) {
-        Ok(())
-    } else {
-        Err(Failure::Unauthorized)
+    // One `verify` on every path (a dummy digest for an unknown id), so the time is equal.
+    let verified = token.verify(record.as_ref());
+    match record {
+        Some(r) if verified => Ok(r.role),
+        _ => Err(Failure::Unauthorized),
     }
 }
 
-/// Rejects the request unless it carries a valid bearer token.
-pub(crate) async fn require_token<S>(
-    State(state): State<Arc<AuthState<S>>>,
-    req: Request,
-    next: Next,
-) -> Response
-where
-    S: TokenStore + Send + Sync + 'static,
-{
+/// A boxed, sendable future: the shape of the async calls of [`SessionAuth`], which must be
+/// object-safe because the layer holds it behind a pointer.
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What a cookie-authenticated request must prove, from the route row and the method.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CookieChecks {
+    /// `Origin` must be present (and allowed), not only allowed when present.
+    pub(crate) require_origin: bool,
+    /// The `X-Wardenlens-Csrf` header must be present and right.
+    pub(crate) require_csrf: bool,
+}
+
+/// What the layer needs from the session side (ADR 0009 sections 3 and 4). Implemented by the
+/// session service; absent when the router was built without sessions, in which case a cookie is
+/// not a credential at all.
+pub(crate) trait SessionAuth: Send + Sync {
+    /// Authenticates from the session cookie. A refusal is the whole response: `401` (clearing
+    /// the cookie only for a genuine session that has ended) or `503`.
+    fn authenticate<'a>(&'a self, headers: &'a HeaderMap)
+    -> BoxFuture<'a, Result<Authed, Refusal>>;
+
+    /// `Sec-Fetch-Site`, `Origin` and the CSRF header of a cookie caller, in that order.
+    fn check_cookie(
+        &self,
+        headers: &HeaderMap,
+        id: &SessionId,
+        checks: CookieChecks,
+    ) -> Result<(), Refusal>;
+
+    /// The `Origin` rule alone, for a bearer caller: when present it must be allowed.
+    fn check_origin(&self, headers: &HeaderMap) -> Result<(), Refusal>;
+
+    /// Advances `last_seen`; called only after every check passed.
+    fn touch<'a>(&'a self, caller: &'a mut Authed) -> BoxFuture<'a, ()>;
+}
+
+/// Who a request acts as, inserted into the request's extensions for the handler once the layer
+/// has authenticated it, checked its role and its cookie rules.
+#[derive(Clone)]
+pub(crate) enum Caller {
+    /// A browser session.
+    Session(Authed),
+    /// An API token.
+    Token {
+        /// The token's role.
+        role: Role,
+    },
+}
+
+impl Caller {
+    fn role(&self) -> Role {
+        match self {
+            Self::Session(a) => a.user.role,
+            Self::Token { role } => *role,
+        }
+    }
+}
+
+/// The session of a request that passed the layer, or `401` for a handler reached without it.
+///
+/// # Errors
+/// The `401` response when the extension is missing (the layer was not applied): fail closed.
+pub(crate) fn session_of(req: &Request) -> Result<Authed, Refusal> {
+    match req.extensions().get::<Caller>() {
+        Some(Caller::Session(a)) => Ok(a.clone()),
+        _ => Err(Box::new(crate::sessions::unauthorized(None))),
+    }
+}
+
+/// What the layer reports for a bearer attempt.
+async fn bearer<S: TokenStore>(
+    state: &AuthState<S>,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Result<Role, Refusal> {
     let mut token_id = None;
-    match check(state.store.as_ref(), req.headers(), &mut token_id).await {
-        Ok(()) => next.run(req).await,
+    match check(state.store.as_ref(), headers, &mut token_id).await {
+        Ok(role) => Ok(role),
         Err(Failure::Unauthorized) => {
             if sampled(&state.auth_failures) {
-                let peer = peer(&req);
                 tracing::warn!(?peer, ?token_id, "authentication failed (sampled)");
             }
             let mut resp = error_response(StatusCode::UNAUTHORIZED);
             resp.headers_mut()
                 .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-            resp
+            Err(Box::new(resp))
         }
         Err(Failure::Unavailable) => {
             let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE);
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from_static("5"));
-            resp
+            Err(Box::new(resp))
         }
         Err(Failure::Store) => {
             // Own counter: a store outage must not hide behind, or hide, auth failures.
             // No token id and no detail are logged.
             if sampled(&state.store_failures) {
-                let peer = peer(&req);
                 tracing::error!(?peer, "token store unavailable (sampled)");
             }
-            error_response(StatusCode::INTERNAL_SERVER_ERROR)
+            Err(Box::new(error_response(StatusCode::INTERNAL_SERVER_ERROR)))
         }
     }
+}
+
+/// Step 2 of ADR 0009 section 6.1: with an `Authorization` header that is the only credential
+/// considered (a malformed one is a `401`, there is no fallback to the cookie); without one, the
+/// session cookie when the router has sessions, else nothing.
+async fn identify<S: TokenStore>(
+    state: &AuthState<S>,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Result<Caller, Refusal> {
+    match &state.sessions {
+        Some(sessions) if !headers.contains_key(AUTHORIZATION) => {
+            sessions.authenticate(headers).await.map(Caller::Session)
+        }
+        _ => bearer(state, headers, peer)
+            .await
+            .map(|role| Caller::Token { role }),
+    }
+}
+
+/// `405` with the `Allow` header.
+fn not_allowed(allow: &str) -> Response {
+    let mut resp = error_response(StatusCode::METHOD_NOT_ALLOWED);
+    if let Ok(v) = HeaderValue::from_str(allow) {
+        resp.headers_mut().insert(ALLOW, v);
+    }
+    resp
+}
+
+/// The one authentication layer (ADR 0009 section 6.1, SEC-10), in this order: a `Public` row
+/// skips everything; the caller is authenticated (so an unknown path or a method that is not
+/// listed is a `401` without a credential); the route is resolved from the table (`404`, `405`);
+/// the role is checked; a cookie caller's `Sec-Fetch-Site`, `Origin` and CSRF header are checked,
+/// a bearer caller's `Origin` when present; the handler runs last. A request the table does not
+/// name is never forwarded.
+pub(crate) async fn authorize<S>(
+    State(state): State<Arc<AuthState<S>>>,
+    mut req: Request,
+    next: Next,
+) -> Response
+where
+    S: TokenStore + Send + Sync + 'static,
+{
+    if state.open.contains(&req.uri().path()) {
+        return next.run(req).await;
+    }
+    let resolved = resolve(state.table, req.method(), req.uri().path());
+    match &resolved {
+        Resolved::Row(r) if r.access == Access::Public => return next.run(req).await,
+        // A path whose every row is public (the health) shows nothing by refusing a method.
+        Resolved::MethodNotAllowed {
+            allow,
+            public: true,
+        } => return not_allowed(allow),
+        _ => {}
+    }
+    let mut caller = match identify(&state, req.headers(), peer(&req)).await {
+        Ok(c) => c,
+        Err(refusal) => return *refusal,
+    };
+    let row = match resolved {
+        Resolved::Row(r) => r,
+        // The router matched a route the table has no row for: never "viewer by default".
+        Resolved::NotFound if req.extensions().get::<MatchedPath>().is_some() => {
+            return error_response(StatusCode::FORBIDDEN);
+        }
+        Resolved::NotFound => return error_response(StatusCode::NOT_FOUND),
+        Resolved::MethodNotAllowed { allow, .. } => return not_allowed(&allow),
+    };
+    if !permits(
+        row.access,
+        caller.role(),
+        matches!(caller, Caller::Session(_)),
+    ) {
+        return error_response(StatusCode::FORBIDDEN);
+    }
+    match (&mut caller, state.sessions.as_deref()) {
+        (Caller::Session(authed), Some(sessions)) => {
+            let unsafe_method = is_unsafe(req.method());
+            let checks = CookieChecks {
+                require_origin: unsafe_method || row.csrf == Csrf::OriginOnly,
+                require_csrf: unsafe_method || row.csrf == Csrf::Always,
+            };
+            if let Err(refusal) = sessions.check_cookie(req.headers(), &authed.id, checks) {
+                return *refusal;
+            }
+            sessions.touch(authed).await;
+        }
+        (Caller::Token { .. }, Some(sessions)) => {
+            if let Err(refusal) = sessions.check_origin(req.headers()) {
+                return *refusal;
+            }
+        }
+        // No session configuration means no `Origin` set to compare with.
+        (Caller::Token { .. }, None) => {}
+        // A session caller without a session service cannot be built; fail closed regardless.
+        (Caller::Session(_), None) => return error_response(StatusCode::UNAUTHORIZED),
+    }
+    req.extensions_mut().insert(caller);
+    next.run(req).await
 }
 
 /// True for the first of every [`LOG_FAILURE_EVERY`] events counted on `counter`.
@@ -135,4 +325,39 @@ fn peer(req: &Request) -> Option<SocketAddr> {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0)
+}
+
+/// A token store that knows no token: the session routes' tests have bearer callers only to
+/// refuse them.
+#[cfg(test)]
+pub(crate) struct NoTokens;
+
+#[cfg(test)]
+impl TokenStore for NoTokens {
+    fn find(
+        &self,
+        _id: &wardenlens_core::token_store::TokenId,
+    ) -> impl Future<
+        Output = Result<Option<wardenlens_core::token_store::TokenRecord>, TokenStoreError>,
+    > + Send {
+        std::future::ready(Ok(None))
+    }
+}
+
+/// `router` behind the layer with the real table and no tokens, for the session routes' tests.
+#[cfg(test)]
+pub(crate) fn layer_for_tests(
+    router: axum::Router,
+    sessions: Arc<dyn SessionAuth>,
+) -> axum::Router {
+    let state = Arc::new(AuthState::new(
+        Arc::new(NoTokens),
+        Some(sessions),
+        TABLE,
+        &[],
+    ));
+    router.layer(axum::middleware::from_fn_with_state(
+        state,
+        authorize::<NoTokens>,
+    ))
 }
