@@ -23,6 +23,7 @@ use wardenlens_core::user::Role;
 
 use crate::access::{Access, Csrf, Resolved, Row, is_unsafe, permits, resolve};
 use crate::error::error_response;
+use crate::events_ws::Principal;
 use crate::sessions::{Authed, Refusal};
 use crate::token::{MAX_TOKEN_LEN, Token};
 
@@ -88,7 +89,7 @@ async fn check<S: TokenStore>(
     store: &S,
     headers: &HeaderMap,
     parsed_id: &mut Option<String>,
-) -> Result<Role, Failure> {
+) -> Result<(Role, String), Failure> {
     let token = bearer_token(headers)
         .and_then(|t| Token::parse(t).ok())
         .ok_or(Failure::Unauthorized)?;
@@ -100,7 +101,7 @@ async fn check<S: TokenStore>(
     // One `verify` on every path (a dummy digest for an unknown id), so the time is equal.
     let verified = token.verify(record.as_ref());
     match record {
-        Some(r) if verified => Ok(r.role),
+        Some(r) if verified => Ok((r.role, token.id().to_string())),
         _ => Err(Failure::Unauthorized),
     }
 }
@@ -152,14 +153,25 @@ pub(crate) enum Caller {
     Token {
         /// The token's role.
         role: Role,
+        /// The token's id (never the secret): the principal of a bearer caller.
+        id: String,
     },
 }
 
 impl Caller {
+    /// Who holds a long-lived resource of this request: the token id for a bearer token, the user
+    /// id for a session (ADR 0007 section 9: the one definition for every WebSocket).
+    pub(crate) fn principal(&self) -> Principal {
+        match self {
+            Self::Session(a) => Principal::User(a.user.id),
+            Self::Token { id, .. } => Principal::Token(id.clone()),
+        }
+    }
+
     fn role(&self) -> Role {
         match self {
             Self::Session(a) => a.user.role,
-            Self::Token { role } => *role,
+            Self::Token { role, .. } => *role,
         }
     }
 }
@@ -180,10 +192,10 @@ async fn bearer<S: TokenStore>(
     state: &AuthState<S>,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
-) -> Result<Role, Refusal> {
+) -> Result<(Role, String), Refusal> {
     let mut token_id = None;
     match check(state.store.as_ref(), headers, &mut token_id).await {
-        Ok(role) => Ok(role),
+        Ok(found) => Ok(found),
         Err(Failure::Unauthorized) => {
             if sampled(&state.auth_failures) {
                 tracing::warn!(?peer, ?token_id, "authentication failed (sampled)");
@@ -224,7 +236,7 @@ async fn identify<S: TokenStore>(
         }
         _ => bearer(state, headers, peer)
             .await
-            .map(|role| Caller::Token { role }),
+            .map(|(role, id)| Caller::Token { role, id }),
     }
 }
 

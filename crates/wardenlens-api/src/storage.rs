@@ -44,7 +44,7 @@ pub(crate) struct TierDto {
 }
 
 /// State of the archive.
-#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ArchiveStateDto {
     /// Available and taking moves.
@@ -57,7 +57,7 @@ pub(crate) enum ArchiveStateDto {
 }
 
 /// Class of the cause of an unavailable archive. Never a path.
-#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum UnavailableCauseDto {
     /// The root is missing, not a directory, a symlink, or cannot be opened.
@@ -90,7 +90,7 @@ pub(crate) struct ArchiveDto {
 }
 
 /// Why the latest storage tick failed.
-#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TickErrorDto {
     /// The hot volume could not be probed or is unusable.
@@ -148,8 +148,9 @@ fn cause_dto(c: ArchiveUnavailableCause) -> UnavailableCauseDto {
     }
 }
 
-fn archive_dto(s: &StorageSnapshot) -> ArchiveDto {
-    let (state, unavailable_cause) = match s.archive_condition {
+/// The archive's state and, when unavailable, the class of the cause.
+pub(crate) fn archive_state(s: &StorageSnapshot) -> (ArchiveStateDto, Option<UnavailableCauseDto>) {
+    match s.archive_condition {
         ArchiveCondition::Available => (ArchiveStateDto::Available, None),
         ArchiveCondition::Full => (ArchiveStateDto::Full, None),
         ArchiveCondition::Unavailable(c) => (ArchiveStateDto::Unavailable, Some(cause_dto(c))),
@@ -158,7 +159,11 @@ fn archive_dto(s: &StorageSnapshot) -> ArchiveDto {
             ArchiveStateDto::Unavailable,
             Some(UnavailableCauseDto::Other),
         ),
-    };
+    }
+}
+
+fn archive_dto(s: &StorageSnapshot) -> ArchiveDto {
+    let (state, unavailable_cause) = archive_state(s);
     ArchiveDto {
         tier: tier_dto(&s.archive),
         state,
@@ -166,7 +171,7 @@ fn archive_dto(s: &StorageSnapshot) -> ArchiveDto {
     }
 }
 
-fn error_dto(k: TickErrorKind) -> TickErrorDto {
+pub(crate) fn error_dto(k: TickErrorKind) -> TickErrorDto {
     match k {
         TickErrorKind::HotVolume => TickErrorDto::HotVolume,
         TickErrorKind::Index => TickErrorDto::Index,

@@ -155,6 +155,11 @@ fn the_table_has_the_adr_rows() {
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Always));
     let r = find(Method::GET, "/api/v1/cameras");
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Never));
+    // The event socket's upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller needs an
+    // allowed `Origin`; there is no CSRF header on an upgrade.
+    let r = find(Method::GET, "/api/v1/events/ws");
+    assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::OriginOnly));
+    assert!(r.touches, "an upgrade keeps the session alive");
     assert!(ROUTES.iter().all(|r| r.head == Head::Inherit));
     // Only the logout does not keep a session alive.
     let no_touch: Vec<_> = ROUTES

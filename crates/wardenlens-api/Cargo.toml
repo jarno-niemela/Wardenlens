@@ -11,9 +11,12 @@ repository.workspace = true
 [dependencies]
 wardenlens-core = { workspace = true }
 thiserror = { workspace = true }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 tower = { version = "0.5.3", default-features = false, features = ["util", "timeout", "limit"] }
 tower-http = { version = "0.7.1", default-features = false, features = ["trace", "sensitive-headers", "limit", "timeout"] }
+# ADR 0007 section 9: tell the library's "frame over the 125 byte ceiling" error (answered `1009`)
+# from any other read error. Already in the tree through axum's `ws` feature; no feature of its own.
+tungstenite = { version = "0.29.0", default-features = false }
 tracing = "0.1.44"
 utoipa = { version = "6.0.0", default-features = false, features = ["macros"] }
 utoipa-axum = "0.3.0"

@@ -744,6 +744,77 @@
         "summary": "One camera with its live connection state."
       }
     },
+    "/api/v1/events/ws": {
+      "get": {
+        "operationId": "events_ws",
+        "responses": {
+          "101": {
+            "description": "Switching protocols: the event WebSocket. Server push only: JSON text frames, each `{\"v\":1,\"type\":...}`; the client sends nothing (a data frame closes `1008`, a frame over 125 bytes `1009`). The frames are described by `crates/wardenlens-api/events-ws.schema.json`, not by this document."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not a valid WebSocket upgrade request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A cookie upgrade without an allowed `Origin`, or a foreign `Origin`"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The principal already holds its share of event sockets; `Retry-After: 5`"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The service could not name an epoch for the socket"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Every event socket the service allows is open, or the credential lookup did not answer in time; `Retry-After: 5`"
+          }
+        },
+        "summary": "The upgrade of the event socket."
+      }
+    },
     "/api/v1/health": {
       "get": {
         "operationId": "health",
