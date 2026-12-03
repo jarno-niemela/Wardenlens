@@ -1,0 +1,128 @@
+//! The state the no-network layers of one browser share (ADR 0011 section 3): the test origin's port, the
+//! registered ICE ports and the log of what was seen. There is no switch that turns a layer off; a test
+//! can only say which port is its own and which entries it expects.
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::report::Report;
+
+/// The ICE ports of harness-owned listeners that the WebRTC wrapper allows (`World::allow_ice_port`).
+/// **Empty by default**: a TURN or STUN port of another local service, such as the NVR's own port, is
+/// refused. Cheap to clone; every clone is the same set.
+#[derive(Debug, Clone, Default)]
+pub struct IcePorts(Arc<Mutex<BTreeSet<u16>>>);
+
+impl IcePorts {
+    /// A new, empty allow-list.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers the port of a listener the harness owns. Takes effect for documents created after the
+    /// call (the wrapper is built when a target is attached).
+    pub fn allow(&self, port: u16) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(port);
+    }
+
+    /// The registered ports.
+    #[must_use]
+    pub fn snapshot(&self) -> BTreeSet<u16> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// The port of the test's own origin, `http://127.0.0.1:<port>`; 0 until the test sets it.
+    port: AtomicU16,
+    ice: IcePorts,
+    report: Report,
+}
+
+/// The shared state of the layers of one browser. Cheap to clone.
+#[derive(Debug, Clone, Default)]
+pub struct Layers {
+    inner: Arc<Inner>,
+}
+
+impl Layers {
+    /// A new state: no origin port (so no request is the test's own yet), no ICE port, an empty log.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Names the port of the origin the test's pages are served from; `http://127.0.0.1:<port>` and
+    /// `ws://127.0.0.1:<port>` are then the only network the page may use. Call before navigating.
+    pub fn allow_origin_port(&self, port: u16) {
+        self.inner.port.store(port, Ordering::SeqCst);
+    }
+
+    /// The test origin's port, 0 when none was set.
+    #[must_use]
+    pub fn origin_port(&self) -> u16 {
+        self.inner.port.load(Ordering::SeqCst)
+    }
+
+    /// The registered ICE ports.
+    #[must_use]
+    pub fn ice_ports(&self) -> &IcePorts {
+        &self.inner.ice
+    }
+
+    /// The log of what the layers saw.
+    #[must_use]
+    pub fn report(&self) -> &Report {
+        &self.inner.report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_state_has_no_origin_no_ice_port_and_an_empty_log() {
+        let l = Layers::new();
+        assert_eq!(l.origin_port(), 0);
+        assert!(l.ice_ports().snapshot().is_empty());
+        assert!(l.report().entries().is_empty());
+    }
+
+    #[test]
+    fn clones_share_the_port_the_ice_ports_and_the_log() {
+        let a = Layers::new();
+        let b = a.clone();
+        b.allow_origin_port(4242);
+        b.ice_ports().allow(3478);
+        b.ice_ports().allow(3478);
+        assert_eq!(a.origin_port(), 4242);
+        assert_eq!(
+            a.ice_ports().snapshot().into_iter().collect::<Vec<_>>(),
+            [3478]
+        );
+        assert!(std::ptr::eq(a.report(), a.report()));
+        b.report()
+            .add(crate::Violation::WindowOpen { url: "u".into() });
+        assert_eq!(a.report().entries().len(), 1);
+    }
+
+    #[test]
+    fn two_states_share_nothing() {
+        let a = Layers::new();
+        let b = Layers::new();
+        a.allow_origin_port(1);
+        a.ice_ports().allow(2);
+        assert_eq!(b.origin_port(), 0);
+        assert!(b.ice_ports().snapshot().is_empty());
+    }
+}

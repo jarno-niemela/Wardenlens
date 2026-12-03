@@ -797,3 +797,108 @@ async fn adv2_a_remote_error_message_with_terminal_controls_is_not_printed_raw()
         "raw control characters from the CDP peer in the message: {msg:?}"
     );
 }
+
+// ---- dispatcher-side handlers (#470, #469: auto-attach handled on the dispatcher side) ----
+
+mod handlers {
+    use super::*;
+    use crate::testkit::scripted_peer;
+
+    fn event(method: &str, session: Option<&str>, n: u64) -> Value {
+        let mut v = json!({"method": method, "params": {"n": n}});
+        if let Some(s) = session {
+            v["sessionId"] = json!(s);
+        }
+        v
+    }
+
+    /// A handler of one method sees every event of it, in arrival order and with the session, and no event
+    /// of another method.
+    #[tokio::test]
+    async fn a_handler_sees_every_event_of_its_method_in_order_and_no_other() {
+        let (cdp, peer) = scripted_peer(|cmd| vec![crate::testkit::ok(cmd, &json!({}))]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        cdp.on_event("A.one", move |ev| {
+            lock(&s).push((ev.session_id.clone(), ev.params["n"].as_u64().unwrap()));
+        });
+        peer.push(&event("A.one", Some("S1"), 1));
+        peer.push(&event("A.other", None, 2));
+        peer.push(&event("A.one", None, 3));
+        peer.push(&event("A.one", Some("S2"), 4));
+        // An answer is dispatched after every event that came before it.
+        cdp.send(None, "Fence", json!({})).await.unwrap();
+        assert_eq!(
+            *lock(&seen),
+            [
+                (Some("S1".to_owned()), 1),
+                (None, 3),
+                (Some("S2".to_owned()), 4)
+            ]
+        );
+        peer.finish(&cdp);
+    }
+
+    /// The deadlock of #469: an event whose handling must happen while a command is still open (the popup
+    /// of a click is paused until the harness resumes it, and `mouseReleased` is answered only after).
+    /// The handler runs on the dispatcher and sends a command of its own while the open command's answer
+    /// is withheld; the open command completes only after the handler's command was answered.
+    #[tokio::test]
+    async fn a_handler_runs_and_sends_commands_while_another_command_is_still_open() {
+        // The peer holds back the answer to `Open` until it has seen the handler's `Resume`.
+        let held = Arc::new(Mutex::new(None::<Value>));
+        let h = held.clone();
+        let (cdp, peer) = scripted_peer(move |cmd| match cmd["method"].as_str() {
+            Some("Open") => {
+                *lock(&h) = Some(crate::testkit::ok(cmd, &json!({"done": true})));
+                Vec::new()
+            }
+            Some("Resume") => {
+                let mut out = vec![crate::testkit::ok(cmd, &json!({}))];
+                out.extend(lock(&h).take());
+                out
+            }
+            _ => vec![crate::testkit::ok(cmd, &json!({}))],
+        });
+        let on = cdp.clone();
+        cdp.on_event("Target.attached", move |_ev| {
+            let on = on.clone();
+            tokio::spawn(async move {
+                let _answer = on.send(None, "Resume", json!({})).await;
+            });
+        });
+        let opener = cdp.clone();
+        let open = tokio::spawn(async move { opener.send(None, "Open", json!({})).await });
+        // Chrome reports the paused popup while `Open` is open.
+        peer.push(&event("Target.attached", None, 1));
+        let answer = tokio::time::timeout(Duration::from_secs(30), open)
+            .await
+            .expect("Open was never answered: the event was not handled while it was open")
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, json!({"done": true}));
+        assert_eq!(peer.commands_of("Resume").len(), 1);
+        peer.finish(&cdp);
+    }
+
+    /// A handler holds a client clone, so the connection must drop it when it ends (no `Arc` cycle).
+    #[tokio::test]
+    async fn the_connection_drops_its_handlers_when_it_ends() {
+        let (cdp, peer) = scripted_peer(|cmd| vec![crate::testkit::ok(cmd, &json!({}))]);
+        let marker = Arc::new(());
+        let held = marker.clone();
+        cdp.on_event("A.one", move |_| {
+            drop(held.clone());
+        });
+        assert_eq!(Arc::strong_count(&marker), 2);
+        cdp.shutdown();
+        assert_eq!(Arc::strong_count(&marker), 1, "the handler was not dropped");
+        // One registered after the end is dropped at once and never runs.
+        let late = marker.clone();
+        cdp.on_event("A.one", move |_| {
+            drop(late.clone());
+        });
+        assert_eq!(Arc::strong_count(&marker), 1);
+        peer.finish(&cdp);
+    }
+}

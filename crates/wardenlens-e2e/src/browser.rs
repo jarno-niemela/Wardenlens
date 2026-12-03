@@ -20,6 +20,7 @@ use crate::discover::{
 };
 use crate::error::Error;
 use crate::launch::{Killer, Spawned, spawn_chrome};
+use crate::layers::Layers;
 use crate::layout::{
     BrowserDir, DIR_PREFIX, FALLBACK_BASE, RANDOM_LEN, choose_base, cleanup_stale_now,
 };
@@ -57,6 +58,20 @@ pub(crate) struct Guards {
     pub(crate) stderr_grace: Duration,
     /// After the pipe ended, how long the reader waits for the exit status and the stderr tail.
     pub(crate) exit_grace: Duration,
+}
+
+impl Guards {
+    /// The production bounds, except that the two waits that exist only so a failure message can name
+    /// the exit status and hold the stderr tail are generous (30 s). A test that asserts on that text
+    /// uses it (TEST-5): under load the production 1 s and 2 s graces could expire first and drop the
+    /// text, and the assertion would then fail for a reason that has nothing to do with the code.
+    pub(crate) fn settled() -> Self {
+        Self {
+            stderr_grace: Duration::from_secs(30),
+            exit_grace: Duration::from_secs(30),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Guards {
@@ -124,6 +139,7 @@ pub struct Browser {
     /// The adopted page; until [`Browser::launch`] has adopted it, a placeholder with an empty id that
     /// no caller can see.
     page: Session,
+    layers: Layers,
     torn_down: bool,
     guards: Guards,
 }
@@ -155,6 +171,21 @@ impl Browser {
     /// See [`Browser::launch`].
     pub async fn launch_with_env(parent_env: BTreeMap<String, String>) -> Result<Self, Error> {
         Self::launch_inner(parent_env, Guards::default()).await
+    }
+
+    /// [`Browser::launch_with_env`] for a **test of a failure message**: the waits that let the message
+    /// name the child's exit status and hold its stderr tail are generous (30 s) instead of the
+    /// production 1 s and 2 s (TEST-5: an assertion on that text must not depend on the load of the
+    /// host). Everything else is as in [`Browser::launch_with_env`]. Not part of the supported API.
+    ///
+    /// # Errors
+    ///
+    /// See [`Browser::launch`].
+    #[doc(hidden)]
+    pub async fn launch_with_env_settled(
+        parent_env: BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        Self::launch_inner(parent_env, Guards::settled()).await
     }
 
     /// [`Browser::launch_with_env`] with explicit bounds, so a crate-internal test can keep every
@@ -253,6 +284,7 @@ impl Browser {
         };
         Ok(Self {
             page: Session::new(cdp.clone(), String::new()),
+            layers: Layers::new(),
             cdp,
             killer,
             dir,
@@ -289,9 +321,15 @@ impl Browser {
         }
         self.check_command_line()?;
         let target_id = wait_for_the_starting_page(&self.cdp, FIRST_PAGE_GUARD).await?;
-        let page = adopt(&self.cdp, &target_id, crate::cdp::COMMAND_TIMEOUT).await?;
-        // Page events (load, windowOpen) only flow once Page is enabled on the session (section 3 item 7 (c)).
-        page.send("Page.enable", json!({})).await?;
+        // The layers are enabled on the page's session by the handlers (`Page.enable` among them: page
+        // events, `Page.windowOpen` included, only flow once it is on, section 3 item 7 (c)).
+        let page = adopt(
+            &self.cdp,
+            &self.layers,
+            &target_id,
+            crate::cdp::COMMAND_TIMEOUT,
+        )
+        .await?;
         self.page = page;
         Ok(())
     }
@@ -336,6 +374,33 @@ impl Browser {
     #[must_use]
     pub fn page(&self) -> Session {
         self.page.clone()
+    }
+
+    /// The state of the no-network layers (ADR 0011 section 3): name the test's origin port with
+    /// [`Layers::allow_origin_port`] before navigating, and read or set expectations on the
+    /// [`Report`](crate::Report). There is no way to turn a layer off.
+    #[must_use]
+    pub fn layers(&self) -> &Layers {
+        &self.layers
+    }
+
+    /// The end-of-test check (ADR 0011 section 3): waits until everything Chrome has reported so far
+    /// has been recorded, then fails if the page broke a no-network rule (blocked or disallowed
+    /// requests, unexpected `WebSockets`, CSP violations, windows, targets, `WebRTC`) that no
+    /// [`Report::expect`](crate::Report::expect) covers, or if an expected entry never came. Every
+    /// entry is listed, not only the first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Violations`]; a command error of the round trips that make the check complete.
+    pub async fn check_layers(&self) -> Result<(), Error> {
+        // Events are handled inline by the dispatcher, in the order Chrome sent them, so an answer that
+        // arrives after the events of a target has them all recorded. One round trip on the browser
+        // connection, one on the page (an event of the page's renderer reaches us before the answer of
+        // a command that travelled the same channel after it).
+        self.cdp.send(None, "Browser.getVersion", json!({})).await?;
+        self.page.evaluate("0").await?;
+        self.layers.report().check()
     }
 
     /// The Chrome that was validated and launched.
@@ -482,8 +547,26 @@ async fn close_and_stop(
     close_grace: Duration,
     kill_wait: Duration,
 ) -> Option<Error> {
+    close_and_stop_with(
+        request_close(cdp, close_grace),
+        exited,
+        kill,
+        close_grace,
+        kill_wait,
+    )
+    .await
+}
+
+/// [`close_and_stop`] with the request as a future, so a test can answer at a set (virtual) time.
+async fn close_and_stop_with(
+    request: impl std::future::Future<Output = ()>,
+    exited: tokio::sync::watch::Receiver<bool>,
+    kill: impl FnOnce(),
+    close_grace: Duration,
+    kill_wait: Duration,
+) -> Option<Error> {
     let deadline = tokio::time::Instant::now().checked_add(close_grace);
-    request_close(cdp, close_grace).await;
+    request.await;
     let remaining = deadline.map_or(Duration::ZERO, |d| {
         d.saturating_duration_since(tokio::time::Instant::now())
     });
@@ -594,11 +677,12 @@ fn check_exe(
         Ok(a) if a == expected => Ok(()),
         Ok(a) => Err(Error::ExeMismatch {
             expected: expected.to_path_buf(),
-            found: a.display().to_string(),
+            // `/proc/<pid>/exe` names whatever file the process runs: untrusted text in a message.
+            found: crate::error::escape_controls(&a.display().to_string()),
         }),
         Err(e) => Err(Error::ExeMismatch {
             expected: expected.to_path_buf(),
-            found: format!("unreadable: {e}"),
+            found: crate::error::escape_controls(&format!("unreadable: {e}")),
         }),
     }
 }
@@ -645,7 +729,7 @@ fn prepare(
     guards: Guards,
 ) -> Result<(ChromeInstall, BrowserDir), Error> {
     static CLEANUP: Once = Once::new();
-    prepare_with(env, guards, |base| {
+    prepare_with(env, guards, Path::new(FALLBACK_BASE), |base| {
         CLEANUP.call_once(|| {
             let removed = cleanup_stale_now(base);
             if !removed.is_empty() {
@@ -659,20 +743,22 @@ fn prepare(
     })
 }
 
-/// [`prepare`] with the start-up cleanup as a parameter (called with the base directory after this
-/// harness's own `harness.pid` exists, so the cleanup never judges its own directory).
+/// [`prepare`] with the start-up cleanup and the base used when the map has no `TMPDIR` as parameters
+/// (the cleanup is called with the base directory after this harness's own `harness.pid` exists, so it
+/// never judges its own directory; the fallback is [`FALLBACK_BASE`] in production and a distinct
+/// directory in a test, so that a regression to the process's own temp dir is visible).
 fn prepare_with(
     env: &BTreeMap<String, String>,
     guards: Guards,
+    fallback: &Path,
     cleanup: impl FnOnce(&Path),
 ) -> Result<(ChromeInstall, BrowserDir), Error> {
     let variable = env.get(CHROME_VARIABLE).map(String::as_str);
     let path = choose(variable, &FIXED_LIST)?;
     // Hermetic: the map decides, never the process's own temp dir.
-    let temp_dir = env.get("TMPDIR").map_or_else(
-        || std::path::PathBuf::from(FALLBACK_BASE),
-        std::path::PathBuf::from,
-    );
+    let temp_dir = env
+        .get("TMPDIR")
+        .map_or_else(|| fallback.to_path_buf(), std::path::PathBuf::from);
     let base = choose_base(&temp_dir);
 
     // The version run has its own throwaway directory and environment.

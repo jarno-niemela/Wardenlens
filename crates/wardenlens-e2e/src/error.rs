@@ -48,7 +48,8 @@ pub enum VersionProblem {
         /// The hang guard.
         guard: Duration,
     },
-    /// It exited successfully but printed no complete line within the guard.
+    /// It exited successfully and printed nothing but whitespace. (A final line without a newline is
+    /// accepted once the process has exited.)
     NoOutput,
     /// It exited with a failure status.
     Status(String),
@@ -256,13 +257,43 @@ pub enum Error {
         listed: String,
     },
 
-    /// A target of a type the harness does not allow was attached.
-    #[error("wardenlens-e2e: unexpected {kind} target attached: {url}")]
-    UnexpectedTarget {
-        /// The CDP target type.
+    /// The state of a test's backend could not be built: a seeded name or id is not valid, or is seeded
+    /// twice.
+    #[error("wardenlens-e2e: cannot seed the test world: {0}")]
+    World(String),
+
+    /// The test's HTTP server could not be started or reached.
+    #[error("wardenlens-e2e: the test server: {what}: {source}")]
+    Server {
+        /// What was being done.
+        what: &'static str,
+        /// The OS error.
+        source: io::Error,
+    },
+
+    /// The router, the session routes or the synthetic UI bundle could not be built.
+    #[error("wardenlens-e2e: cannot build the test router: {0}")]
+    Router(String),
+
+    /// The test's page broke a no-network rule (ADR 0011 section 3): the end-of-test check found entries
+    /// nobody expected, or an expected entry that never came. Every entry is listed.
+    #[error("wardenlens-e2e: {}", format_violations(.unexpected, .missing))]
+    Violations {
+        /// The entries nothing expected.
+        unexpected: Vec<String>,
+        /// The expectations nothing matched.
+        missing: Vec<String>,
+    },
+
+    /// A layer could not be enabled on the adopted page, so the test must not use it.
+    #[error("wardenlens-e2e: cannot enable the {step} layer on the {kind} target: {cause}")]
+    LayerSetup {
+        /// The step that failed, for example `Fetch.enable`.
+        step: String,
+        /// The target type.
         kind: String,
-        /// Its URL.
-        url: String,
+        /// The observed cause.
+        cause: String,
     },
 
     /// Chrome did not exit after `Browser.close` and a kill.
@@ -293,6 +324,25 @@ pub enum Error {
     },
 }
 
+fn format_violations(unexpected: &[String], missing: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !unexpected.is_empty() {
+        parts.push(format!(
+            "the page broke the no-network rules ({} entries): {}",
+            unexpected.len(),
+            unexpected.join("; ")
+        ));
+    }
+    if !missing.is_empty() {
+        parts.push(format!(
+            "expected but never reported ({} entries): {}",
+            missing.len(),
+            missing.join("; ")
+        ));
+    }
+    parts.join(" | ")
+}
+
 fn format_tried(tried: &[(PathBuf, FileProblem)]) -> String {
     tried
         .iter()
@@ -315,17 +365,38 @@ fn shell_message(problem: &FileProblem) -> String {
 }
 
 /// Text from Chrome (its stderr, protocol error messages, target types and URLs) is untrusted and ends up
-/// in failure messages printed to a terminal: every control
-/// character (C0, DEL, C1) is replaced by its Rust escape, so an escape sequence or a carriage return
-/// cannot rewrite what the developer sees.
+/// in failure messages printed to a terminal: every control character (C0, DEL, C1) and every invisible
+/// format character that can reorder or hide text (the Unicode bidi overrides, embeddings and isolates,
+/// the marks, the zero-width characters, the line and paragraph separators) is replaced by its Rust
+/// escape, so an escape sequence, a carriage return or a bidi override cannot rewrite what the developer
+/// sees.
 pub(crate) fn escape_controls(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
-            if c.is_control() {
+            if c.is_control() || is_invisible_format(c) {
                 c.escape_default().collect::<Vec<_>>()
             } else {
                 vec![c]
             }
         })
         .collect()
+}
+
+/// The category `Cf` (and the two Unicode line breaks) that change how text is laid out or hide it:
+/// soft hyphen, the Arabic letter mark, the zero-width and bidi marks `U+200B..=U+200F`, the line and
+/// paragraph separators, the bidi embeddings and overrides `U+202A..=U+202E`, the word joiner and
+/// invisible operators `U+2060..=U+2064`, the bidi isolates and the deprecated format controls
+/// `U+2066..=U+206F`, the byte order mark and the interlinear annotations.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
 }

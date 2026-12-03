@@ -57,7 +57,7 @@ async fn launch_err(base: &Path, chrome: &Path) -> Error {
         ("PATH", "/usr/bin:/bin"),
         ("TMPDIR", base.to_str().unwrap()),
     ]);
-    match guarded(Browser::launch_with_env(e)).await {
+    match guarded(Browser::launch_with_env_settled(e)).await {
         Ok(b) => {
             b.teardown().await.unwrap();
             panic!("a stand-in passed the launch");
@@ -104,7 +104,7 @@ exit 3"#,
     assert!(leftovers(tmp.path()).is_empty());
 }
 
-/// The new `ETXTBSY` retry is "a few times, never more": a Chrome path that stays open for writing
+/// The `ETXTBSY` retry is bounded (`BUSY_RETRIES`, "a few times, never more"): a Chrome path that stays open for writing
 /// (a binary being replaced) must end as a version-run error naming the cause, not a loop, and leave
 /// nothing behind.
 #[tokio::test]

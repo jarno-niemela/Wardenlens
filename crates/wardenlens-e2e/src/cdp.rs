@@ -184,12 +184,17 @@ impl Default for Config {
 
 type Reply = Result<Value, Error>;
 
+/// A callback run on the dispatcher task for every event of one method; see [`Cdp::on_event`].
+type Handler = Arc<dyn Fn(&Event) + Send + Sync>;
+
 #[derive(Default)]
 struct State {
     /// `Some(text)` once the connection has ended: the first cause wins.
     closed: Option<String>,
     pending: HashMap<u64, (String, oneshot::Sender<Reply>)>,
     subscribers: HashMap<String, Vec<mpsc::Sender<Event>>>,
+    /// Dropped with the connection: a handler holds a [`Cdp`] clone, so keeping it would be a cycle.
+    handlers: HashMap<String, Vec<Handler>>,
 }
 
 struct Inner {
@@ -222,7 +227,7 @@ impl Inner {
     /// the writer is released. The first cause wins; later ones are ignored.
     fn close(&self, cause: &Cause) {
         let text = format!("{cause}; {}", self.diag.describe());
-        let (pending, _subscribers) = {
+        let (pending, _subscribers, _handlers) = {
             let mut st = lock(&self.state);
             if st.closed.is_some() {
                 return;
@@ -231,6 +236,7 @@ impl Inner {
             (
                 std::mem::take(&mut st.pending),
                 std::mem::take(&mut st.subscribers),
+                std::mem::take(&mut st.handlers),
             )
         };
         for (_id, (_method, tx)) in pending {
@@ -282,7 +288,7 @@ impl Inner {
             params: message.get("params").cloned().unwrap_or(Value::Null),
         };
         let mut backlog = false;
-        {
+        let handlers = {
             let mut st = lock(&self.state);
             if let Some(subs) = st.subscribers.get_mut(method) {
                 subs.retain(|tx| match tx.try_send(event.clone()) {
@@ -295,6 +301,11 @@ impl Inner {
                     Err(mpsc::error::TrySendError::Closed(_)) => false,
                 });
             }
+            st.handlers.get(method).cloned().unwrap_or_default()
+        };
+        // Outside the lock: a handler may register another one or send a command.
+        for handler in &handlers {
+            handler(&event);
         }
         if backlog {
             self.close_fatal(&Cause::EventBacklog(self.config.event_capacity));
@@ -331,7 +342,9 @@ fn reader_loop<R: Read>(reader: R, tx: &mpsc::Sender<Msg>, inner: &Inner) {
                     Err(mpsc::error::TrySendError::Closed(_)) => return,
                 },
                 Err(e) => {
-                    inner.close_fatal(&Cause::BadFrame(e.to_string()));
+                    inner.close_fatal(&Cause::BadFrame(crate::error::escape_controls(
+                        &e.to_string(),
+                    )));
                     return;
                 }
             },
@@ -379,8 +392,8 @@ impl Cdp {
     ///
     /// # Errors
     ///
-    /// [`Error::Protocol`] when called outside a tokio runtime; [`Error::Layout`] is not used here, a
-    /// failed thread spawn is [`Error::Protocol`] with the OS error.
+    /// [`Error::Protocol`] when called outside a tokio runtime; [`Error::Thread`] (naming the thread and
+    /// the OS error) when a reader or writer thread cannot be started.
     pub(crate) fn start<R, W>(
         reader: R,
         writer: W,
@@ -474,6 +487,27 @@ impl Cdp {
                 .push(tx);
         }
         rx
+    }
+
+    /// Registers `handler` to run for every event of `method` (from every session), **on the dispatcher
+    /// task, in arrival order, before any later message is looked at**. This is the dispatcher side of
+    /// ADR 0011 section 3 item 7: a handler must not block, and must not await; it records what it
+    /// needs and `tokio::spawn`s whatever has to be sent. A consumer that reads a [`Cdp::subscribe`]
+    /// receiver sequentially in the test's own task would deadlock on a command whose answer depends on
+    /// the event (a popup that is paused until the harness resumes it holds `Input.dispatchMouseEvent`
+    /// open). Because handlers run inline, once the answer of a command has been delivered every event
+    /// Chrome sent before it has been handled: the end-of-test check relies on that.
+    ///
+    /// Register before the command that causes the event. Handlers are dropped when the connection
+    /// ends; one registered afterwards is dropped at once.
+    pub(crate) fn on_event(&self, method: &str, handler: impl Fn(&Event) + Send + Sync + 'static) {
+        let mut st = lock(&self.inner.state);
+        if st.closed.is_none() {
+            st.handlers
+                .entry(method.to_owned())
+                .or_default()
+                .push(Arc::new(handler));
+        }
     }
 
     /// Sends a command on the browser connection (`session` `None`) or a flat session and waits for the

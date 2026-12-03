@@ -6,22 +6,23 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::POLL;
-use crate::cdp::{Cdp, Event};
+use crate::cdp::Cdp;
 use crate::error::Error;
 use crate::error::escape_controls;
+use crate::layers::Layers;
+use crate::monitor;
 use crate::session::Session;
 
 /// The wait for the starting page to appear in `Target.getTargets` (it can be late under load).
 pub(crate) const FIRST_PAGE_GUARD: Duration = Duration::from_secs(8);
 
-/// The target types auto-attach is allowed to attach (ADR 0011 section 3 item 7 (b)).
-pub(crate) const ATTACH_TYPES: [&str; 5] = [
-    "page",
-    "iframe",
-    "worker",
-    "shared_worker",
-    "service_worker",
-];
+/// The `filter` of `Target.setAutoAttach` (ADR 0011 section 3 item 7 (b)): **exclude-style, ending in a
+/// catch-all `{}`**, so that a target type Chrome adds later is attached (paused) and then refused by the
+/// allow-list of [`crate::policy::target_allowed`], rather than silently never seen (#469: a list of
+/// five included types did not fail closed). The three exclusions are Chrome's own defaults (`browser`,
+/// `tab`) and the `browser_ui` targets Chrome itself starts with (`chrome://omnibox-popup.top-chrome/`,
+/// M28): they are not pages of the test and the harness asserts none of them is ever attached.
+pub(crate) const ATTACH_EXCLUDED: [&str; 3] = ["browser", "tab", "browser_ui"];
 
 /// Picks the one `page` target of the starting browser from a `Target.getTargets` result.
 ///
@@ -66,7 +67,11 @@ pub(crate) fn listing(infos: &[Value]) -> String {
 
 /// The `Target.setAutoAttach` parameters of ADR 0011 section 3 item 7 (b).
 pub(crate) fn auto_attach_params() -> Value {
-    let filter: Vec<Value> = ATTACH_TYPES.iter().map(|t| json!({ "type": t })).collect();
+    let mut filter: Vec<Value> = ATTACH_EXCLUDED
+        .iter()
+        .map(|t| json!({ "type": t, "exclude": true }))
+        .collect();
+    filter.push(json!({}));
     json!({
         "autoAttach": true,
         "waitForDebuggerOnStart": true,
@@ -103,16 +108,22 @@ pub(crate) async fn wait_for_the_starting_page(
     }
 }
 
-/// Enables browser-level auto-attach and waits for the session of the adopted page. The harness never
+/// Installs the layers' handlers, enables browser-level auto-attach and waits until the adopted page has
+/// its session with every layer on (the handlers do that on the dispatcher task). The harness never
 /// creates a target and never attaches one itself: a second session on the same target (M28) would
-/// duplicate every layer. Any other attached target fails closed.
-pub(crate) async fn adopt(cdp: &Cdp, target_id: &str, guard: Duration) -> Result<Session, Error> {
-    let mut attached = cdp.subscribe("Target.attachedToTarget");
+/// duplicate every layer. Any other attached target is recorded as a violation and closed, not resumed.
+pub(crate) async fn adopt(
+    cdp: &Cdp,
+    layers: &Layers,
+    target_id: &str,
+    guard: Duration,
+) -> Result<Session, Error> {
+    let ready = monitor::install(cdp, layers, target_id);
     cdp.send(None, "Target.setAutoAttach", auto_attach_params())
         .await?;
-    match tokio::time::timeout(guard, attached.recv()).await {
-        Ok(Some(event)) => session_from_event(cdp, target_id, &event),
-        Ok(None) => Err(Error::Closed(
+    match tokio::time::timeout(guard, ready).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_dropped)) => Err(Error::Closed(
             cdp.closed_cause()
                 .unwrap_or_else(|| "the event stream ended".to_owned()),
         )),
@@ -121,30 +132,6 @@ pub(crate) async fn adopt(cdp: &Cdp, target_id: &str, guard: Duration) -> Result
             secs: guard.as_secs(),
         }),
     }
-}
-
-/// The session of the adopted page from the first `Target.attachedToTarget` event; any other target is
-/// refused, naming its (escaped) type and URL.
-fn session_from_event(cdp: &Cdp, target_id: &str, event: &Event) -> Result<Session, Error> {
-    let info = event.params.get("targetInfo");
-    let field = |key: &str| {
-        info.and_then(|i| i.get(key))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    };
-    if field("targetId") != target_id {
-        return Err(Error::UnexpectedTarget {
-            kind: escape_controls(&field("type")),
-            url: escape_controls(&field("url")),
-        });
-    }
-    let Some(session) = event.params.get("sessionId").and_then(Value::as_str) else {
-        return Err(Error::Protocol(
-            "Target.attachedToTarget without a sessionId".to_owned(),
-        ));
-    };
-    Ok(Session::new(cdp.clone(), session.to_owned()))
 }
 
 #[cfg(test)]

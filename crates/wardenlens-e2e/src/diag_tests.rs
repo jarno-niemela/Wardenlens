@@ -172,3 +172,69 @@ fn control_characters_in_stderr_lines_are_escaped_in_the_tail() {
     d.push_line("second");
     assert!(d.describe().contains("\nsecond"));
 }
+
+// ---- adversary r3 ----
+
+/// The rustdoc of `escape_controls` promises that peer text "cannot rewrite what the developer sees".
+/// Unicode bidi overrides and isolates (category Cf, not Cc) reorder the visible text in bidi-aware
+/// terminals (VTE, the default GNOME terminal, renders them): `abc<RLO>fed` shows as `abcdef`. They must
+/// not reach the tail raw either.
+#[test]
+fn adv3_bidi_overrides_in_stderr_do_not_reach_the_tail_raw() {
+    let d = Diagnostics::new();
+    d.push_line("exit status: 0 \u{202e}3 :sutats tixe\u{202c} \u{2066}x\u{2069}");
+    let tail = d.describe();
+    let raw: Vec<char> = tail
+        .chars()
+        .filter(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'))
+        .collect();
+    assert!(
+        raw.is_empty(),
+        "bidi controls reached the message raw: {tail:?}"
+    );
+}
+
+/// Every character the escape set names is escaped; the neighbours of each range are left alone (exact,
+/// minus one and plus one for every boundary).
+#[test]
+fn every_invisible_format_character_is_escaped_and_its_neighbours_are_not() {
+    let escaped = [
+        '\u{00AD}', '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}',
+        '\u{2028}', '\u{2029}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+        '\u{2060}', '\u{2061}', '\u{2062}', '\u{2063}', '\u{2064}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{206A}', '\u{206F}', '\u{FEFF}', '\u{FFF9}', '\u{FFFB}',
+    ];
+    for c in escaped {
+        let got = escape_controls(&format!("a{c}b"));
+        assert!(!got.contains(c), "{c:?} reached the text raw: {got:?}");
+        assert!(got.starts_with("a\\u{") && got.ends_with("}b"), "{got:?}");
+    }
+    let kept = [
+        '\u{00AC}', '\u{00AE}', '\u{061B}', '\u{061D}', '\u{200A}', '\u{2010}', '\u{2027}',
+        '\u{202F}', '\u{205F}', '\u{2065}', '\u{2070}', '\u{FEFE}', '\u{FF00}', '\u{FFF8}',
+        '\u{FFFC}',
+    ];
+    for c in kept {
+        assert_eq!(
+            escape_controls(&format!("a{c}b")),
+            format!("a{c}b"),
+            "{c:?}"
+        );
+    }
+}
+
+/// Two mutexes, two condition variables: the exit status and the end of stderr are waited for at the
+/// same time by different threads, and each wake-up belongs to its own condition. A shared variable
+/// would wake a waiter for the wrong mutex (and std documents that this may panic).
+#[test]
+fn the_exit_and_the_stderr_end_are_waited_for_concurrently_without_crossing() {
+    let d = std::sync::Arc::new(Diagnostics::new());
+    let (a, b) = (d.clone(), d.clone());
+    let exit = std::thread::spawn(move || a.wait_exit(Duration::from_secs(30)));
+    let done = std::thread::spawn(move || b.wait_stderr_done(Duration::from_secs(30)));
+    d.set_stderr_done();
+    assert!(done.join().unwrap());
+    // The exit waiter is still waiting for its own condition: the stderr signal did not satisfy it.
+    d.set_exit("exit status: 0".to_owned());
+    assert_eq!(exit.join().unwrap().as_deref(), Some("exit status: 0"));
+}

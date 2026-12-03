@@ -92,7 +92,11 @@ impl Session {
             )
             .await?;
         if let Some(details) = result.get("exceptionDetails") {
-            return Err(Error::Protocol(format!("{expression:?} threw: {details}")));
+            // The details carry text the page chose (an exception message): escaped like every peer text.
+            return Err(Error::Protocol(format!(
+                "{expression:?} threw: {}",
+                escape_controls(&details.to_string())
+            )));
         }
         Ok(result
             .get("result")
@@ -101,3 +105,7 @@ impl Session {
             .unwrap_or(Value::Null))
     }
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

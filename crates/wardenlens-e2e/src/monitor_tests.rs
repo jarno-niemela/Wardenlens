@@ -1,0 +1,671 @@
+//! Unit tests of `monitor`, against a fake Chrome that is told what happened and records what it was sent.
+
+use std::time::Duration;
+
+use super::*;
+use crate::testkit::{Peer, ok, scripted_peer};
+
+const GUARD: Duration = Duration::from_secs(30);
+
+fn answer_everything(cmd: &Value) -> Vec<Value> {
+    vec![ok(cmd, &json!({}))]
+}
+
+fn attached(session: Option<&str>, target: &str, kind: &str, url: &str, waiting: bool) -> Value {
+    let mut params = json!({
+        "targetInfo": {"targetId": target, "type": kind, "url": url},
+        "waitingForDebugger": waiting,
+    });
+    if let Some(s) = session {
+        params["sessionId"] = json!(s);
+    }
+    json!({"method": "Target.attachedToTarget", "params": params})
+}
+
+fn paused(session: &str, request_id: &str, url: &str) -> Value {
+    json!({"method": "Fetch.requestPaused", "sessionId": session,
+           "params": {"requestId": request_id, "request": {"url": url, "method": "GET"}}})
+}
+
+fn event(method: &str, session: &str, params: &Value) -> Value {
+    json!({"method": method, "sessionId": session, "params": params})
+}
+
+/// Every event pushed before this call has been handled when it returns: an answer is dispatched after
+/// the events that came before it.
+async fn fence(cdp: &Cdp) {
+    cdp.send(None, "Fence", json!({})).await.unwrap();
+}
+
+struct Rig {
+    cdp: Cdp,
+    peer: Peer,
+    layers: Layers,
+    ready: Ready,
+}
+
+fn rig_with(responder: impl FnMut(&Value) -> Vec<Value> + Send + 'static) -> Rig {
+    let (cdp, peer) = scripted_peer(responder);
+    let layers = Layers::new();
+    layers.allow_origin_port(41234);
+    let ready = install(&cdp, &layers, "P");
+    Rig {
+        cdp,
+        peer,
+        layers,
+        ready,
+    }
+}
+
+fn rig() -> Rig {
+    rig_with(answer_everything)
+}
+
+impl Rig {
+    async fn ready(&mut self) -> Result<Session, Error> {
+        tokio::time::timeout(GUARD, &mut self.ready)
+            .await
+            .expect("the adopted page was never ready")
+            .expect("the monitor was dropped")
+    }
+
+    fn methods_on(&self, session: &str) -> Vec<String> {
+        self.peer
+            .commands()
+            .iter()
+            .filter(|c| c["sessionId"] == session)
+            .map(|c| c["method"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn done(self) {
+        self.peer.finish(&self.cdp);
+    }
+}
+
+// ---- the adopted page ----
+
+#[tokio::test]
+async fn the_adopted_page_gets_every_layer_in_order_and_is_resumed_last() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", true));
+    let session = r.ready().await.unwrap();
+    assert_eq!(session.id(), "S1");
+    assert_eq!(
+        r.methods_on("S1"),
+        [
+            "Fetch.enable",
+            "Network.enable",
+            "Runtime.enable",
+            "Runtime.addBinding",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Page.enable",
+            "Target.setAutoAttach",
+            "Runtime.runIfWaitingForDebugger",
+        ]
+    );
+    let on = |m: &str| -> Vec<Value> {
+        r.peer
+            .commands_of(m)
+            .into_iter()
+            .filter(|c| c["sessionId"] == "S1")
+            .collect()
+    };
+    assert_eq!(
+        on("Fetch.enable")[0]["params"],
+        json!({"patterns": [{"urlPattern": "*"}]})
+    );
+    assert_eq!(
+        on("Runtime.addBinding")[0]["params"],
+        json!({"name": "__wlReport"})
+    );
+    let scripts = on("Page.addScriptToEvaluateOnNewDocument");
+    // Two separate registrations: the reporter and the WebRTC wrapper (never one combined script).
+    assert_eq!(scripts[0]["params"]["source"], reporter_source());
+    assert_eq!(
+        scripts[1]["params"]["source"],
+        rtc_wrapper_source(&std::collections::BTreeSet::new())
+    );
+    assert_ne!(
+        scripts[0]["params"]["source"],
+        scripts[1]["params"]["source"]
+    );
+    assert_eq!(
+        on("Target.setAutoAttach")[0]["params"],
+        auto_attach_params()
+    );
+    // The harness never turns the page's CSP off, and never creates or attaches a target itself.
+    for forbidden in [
+        "Page.setBypassCSP",
+        "Target.createTarget",
+        "Target.attachToTarget",
+    ] {
+        assert!(r.peer.commands_of(forbidden).is_empty(), "{forbidden}");
+    }
+    r.done();
+}
+
+#[tokio::test]
+async fn a_page_that_is_already_running_is_not_resumed() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    let methods = r.methods_on("S1");
+    assert_eq!(methods.len(), 8, "{methods:?}");
+    assert!(!methods.contains(&"Runtime.runIfWaitingForDebugger".to_owned()));
+    r.done();
+}
+
+/// The page is handed to the test only when its last layer is on: a test that navigates earlier would
+/// load a document the layers have not seen.
+#[tokio::test]
+async fn the_page_is_ready_only_after_the_last_command_was_answered() {
+    let mut r = rig_with(|cmd| {
+        if cmd["method"] == "Runtime.runIfWaitingForDebugger" {
+            Vec::new() // withheld
+        } else {
+            answer_everything(cmd)
+        }
+    });
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", true));
+    let resume = r.peer.expect("Runtime.runIfWaitingForDebugger", 1).await;
+    assert!(
+        matches!(r.ready.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+        "ready before the resume was answered"
+    );
+    r.peer.push(&ok(&resume[0], &json!({})));
+    assert_eq!(r.ready().await.unwrap().id(), "S1");
+    r.done();
+}
+
+#[tokio::test]
+async fn the_registered_ice_ports_are_in_the_wrapper_of_a_target_attached_afterwards() {
+    let mut r = rig();
+    r.layers.ice_ports().allow(3478);
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    let scripts = r.peer.commands_of("Page.addScriptToEvaluateOnNewDocument");
+    let wrapper = scripts[1]["params"]["source"].as_str().unwrap();
+    assert!(wrapper.contains("var PORTS = [3478];"));
+    r.done();
+}
+
+#[tokio::test]
+async fn an_iframe_target_gets_the_same_layers_and_auto_attach_is_repeated_on_every_session() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    r.peer
+        .push(&attached(Some("S2"), "F1", "iframe", "about:blank", true));
+    r.peer.expect("Runtime.runIfWaitingForDebugger", 1).await;
+    let methods = r.methods_on("S2");
+    assert_eq!(methods.first().map(String::as_str), Some("Fetch.enable"));
+    assert!(methods.contains(&"Target.setAutoAttach".to_owned()));
+    assert_eq!(
+        methods.last().map(String::as_str),
+        Some("Runtime.runIfWaitingForDebugger")
+    );
+    fence(&r.cdp).await;
+    assert!(r.layers.report().entries().is_empty());
+    r.done();
+}
+
+// ---- every other target fails closed ----
+
+#[tokio::test]
+async fn every_other_target_is_recorded_closed_and_never_resumed() {
+    for (kind, id, url) in [
+        ("page", "P2", "http://127.0.0.1:9/"),
+        ("page", "P3", "about:blank"),
+        ("worker", "W1", "http://127.0.0.1:41234/w.js"),
+        ("shared_worker", "W2", "http://127.0.0.1:41234/s.js"),
+        ("service_worker", "W3", "http://127.0.0.1:41234/sw.js"),
+        ("browser_ui", "U1", "chrome://omnibox-popup.top-chrome/"),
+        ("webview", "V1", "x"),
+        ("a_type_chrome_adds_later", "N1", "y"),
+        ("", "E1", ""),
+    ] {
+        let mut r = rig();
+        r.peer.push(&attached(Some("SX"), id, kind, url, true));
+        // Recorded on the dispatcher before anything is sent: the round trip is all it takes.
+        fence(&r.cdp).await;
+        assert_eq!(
+            r.layers.report().entries(),
+            [Violation::UnexpectedTarget {
+                kind: kind.to_owned(),
+                url: url.to_owned()
+            }],
+            "{kind}"
+        );
+        let close = r.peer.expect("Target.closeTarget", 1).await;
+        assert_eq!(close[0]["params"], json!({"targetId": id}), "{kind}");
+        assert!(
+            close[0].get("sessionId").is_none(),
+            "closed from the browser connection"
+        );
+        assert!(
+            r.methods_on("SX").is_empty(),
+            "{kind}: commands on the refused session"
+        );
+        assert!(
+            r.peer
+                .commands_of("Runtime.runIfWaitingForDebugger")
+                .is_empty()
+        );
+        let msg = r.layers.report().check().unwrap_err().to_string();
+        assert!(msg.contains(kind) && msg.contains(url), "{msg}");
+        r.done();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_target_with_terminal_controls_in_its_type_and_url_is_not_printed_raw() {
+    let r = rig();
+    r.peer.push(&attached(
+        Some("S"),
+        "OTHER",
+        "page\u{1b}[2J",
+        "x\r\u{1b}]0;t\u{7}\u{202e}",
+        true,
+    ));
+    fence(&r.cdp).await;
+    let msg = r.layers.report().check().unwrap_err().to_string();
+    assert!(
+        !msg.chars().any(char::is_control) && !msg.contains('\u{202e}'),
+        "raw control characters from the CDP peer in the message: {msg:?}"
+    );
+    r.done();
+}
+
+#[tokio::test]
+async fn a_second_session_for_a_target_is_recorded() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    r.peer
+        .push(&attached(Some("S9"), "P", "page", "about:blank", false));
+    fence(&r.cdp).await;
+    assert!(
+        r.layers
+            .report()
+            .entries()
+            .contains(&Violation::DoubleAttach {
+                target: "P".to_owned()
+            })
+    );
+    r.done();
+}
+
+#[tokio::test]
+async fn the_first_session_of_a_target_is_not_a_double_attach() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    r.peer
+        .push(&attached(Some("S2"), "F1", "iframe", "about:blank", false));
+    r.peer
+        .push(&attached(Some("S3"), "F2", "iframe", "about:blank", false));
+    fence(&r.cdp).await;
+    assert!(r.layers.report().entries().is_empty());
+    r.done();
+}
+
+// ---- a layer that cannot be enabled ----
+
+#[tokio::test]
+async fn a_layer_that_fails_on_the_adopted_page_fails_the_launch_naming_the_step_and_stops_there() {
+    let mut r = rig_with(|cmd| {
+        if cmd["method"] == "Network.enable" {
+            vec![
+                json!({"id": cmd["id"], "error": {"code": -32000, "message": "no network\u{1b}[2K"}}),
+            ]
+        } else {
+            answer_everything(cmd)
+        }
+    });
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", true));
+    let err = r.ready().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(&err, Error::LayerSetup { step, kind, .. } if step == "Network.enable" && kind == "page"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("no network") && !msg.contains('\u{1b}'),
+        "{msg:?}"
+    );
+    // Nothing after the failed step, and the page was not resumed.
+    assert_eq!(r.methods_on("S1"), ["Fetch.enable", "Network.enable"]);
+    r.done();
+}
+
+#[tokio::test]
+async fn a_failed_resume_of_the_adopted_page_is_a_setup_failure_too() {
+    let mut r = rig_with(|cmd| {
+        if cmd["method"] == "Runtime.runIfWaitingForDebugger" {
+            vec![json!({"id": cmd["id"], "error": {"code": -1, "message": "gone"}})]
+        } else {
+            answer_everything(cmd)
+        }
+    });
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", true));
+    let err = r.ready().await.unwrap_err();
+    assert!(
+        matches!(&err, Error::LayerSetup { step, .. } if step == "Runtime.runIfWaitingForDebugger"),
+        "{err}"
+    );
+    r.done();
+}
+
+#[tokio::test]
+async fn an_attach_event_for_the_adopted_page_without_a_session_id_fails_the_launch() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(None, "P", "page", "about:blank", false));
+    let err = r.ready().await.unwrap_err();
+    assert!(
+        matches!(&err, Error::LayerSetup { cause, .. } if cause.contains("sessionId")),
+        "{err}"
+    );
+    r.done();
+}
+
+#[tokio::test]
+async fn a_layer_that_fails_on_an_iframe_is_recorded_and_the_iframe_is_closed() {
+    let mut r = rig_with(|cmd| {
+        if cmd["method"] == "Fetch.enable" && cmd["sessionId"] == "S2" {
+            vec![json!({"id": cmd["id"], "error": {"code": -1, "message": "no fetch"}})]
+        } else {
+            answer_everything(cmd)
+        }
+    });
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    r.peer
+        .push(&attached(Some("S2"), "F1", "iframe", "about:blank", true));
+    let close = r.peer.expect("Target.closeTarget", 1).await;
+    assert_eq!(close[0]["params"], json!({"targetId": "F1"}));
+    let entries = r.layers.report().entries();
+    assert!(
+        matches!(entries.as_slice(), [Violation::LayerSetup { kind, detail }]
+            if kind == "iframe" && detail.contains("Fetch.enable") && detail.contains("no fetch")),
+        "{entries:?}"
+    );
+    assert!(
+        r.peer
+            .commands_of("Runtime.runIfWaitingForDebugger")
+            .is_empty()
+    );
+    r.done();
+}
+
+#[tokio::test]
+async fn an_iframe_attach_without_a_session_id_is_recorded_and_closed() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(None, "F1", "iframe", "about:blank", true));
+    r.peer.expect("Target.closeTarget", 1).await;
+    assert!(matches!(
+        r.layers.report().entries().as_slice(),
+        [Violation::LayerSetup { .. }]
+    ));
+    r.done();
+}
+
+#[tokio::test]
+async fn a_closed_connection_before_the_page_is_ready_drops_the_receiver() {
+    let r = rig();
+    r.cdp.shutdown();
+    let Rig {
+        ready, peer, cdp, ..
+    } = r;
+    assert!(ready.await.is_err(), "the sender must go with the handlers");
+    peer.finish(&cdp);
+}
+
+// ---- requests ----
+
+#[tokio::test]
+async fn a_request_to_the_test_origin_is_continued_on_its_own_session() {
+    let mut r = rig();
+    r.peer
+        .push(&paused("S7", "R1", "http://127.0.0.1:41234/assets/app.js"));
+    let cmds = r.peer.expect("Fetch.continueRequest", 1).await;
+    assert_eq!(cmds[0]["params"], json!({"requestId": "R1"}));
+    assert_eq!(cmds[0]["sessionId"], "S7");
+    assert!(r.peer.commands_of("Fetch.failRequest").is_empty());
+    assert!(r.layers.report().entries().is_empty());
+    r.done();
+}
+
+#[tokio::test]
+async fn every_request_to_anything_else_is_failed_blocked_by_client_and_recorded() {
+    let hostile = [
+        "http://127.0.0.2:41234/ip.png",
+        "http://127.0.0.1:41235/other-port",
+        "http://foreign.test/name.png",
+        "https://127.0.0.1:41234/",
+        "http://127.0.0.1:41234@127.0.0.2/",
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:41234/",
+        "chrome://settings/",
+        "about:config",
+    ];
+    let mut r = rig();
+    for (i, url) in hostile.iter().enumerate() {
+        r.peer.push(&paused("S7", &format!("R{i}"), url));
+    }
+    let fails = r.peer.expect("Fetch.failRequest", hostile.len()).await;
+    for (i, f) in fails.iter().enumerate() {
+        assert_eq!(
+            f["params"],
+            json!({"requestId": format!("R{i}"), "errorReason": "BlockedByClient"})
+        );
+        assert_eq!(f["sessionId"], "S7");
+    }
+    assert!(r.peer.commands_of("Fetch.continueRequest").is_empty());
+    let recorded: Vec<String> = r
+        .layers
+        .report()
+        .entries()
+        .iter()
+        .map(|v| match v {
+            Violation::BlockedRequest { url, .. } => url.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(recorded, hostile);
+    r.done();
+}
+
+#[tokio::test]
+async fn data_and_blob_requests_are_continued_and_not_recorded() {
+    let mut r = rig();
+    r.peer
+        .push(&paused("S7", "R1", "data:image/png;base64,AAAA"));
+    r.peer
+        .push(&paused("S7", "R2", "blob:http://127.0.0.1:41234/x"));
+    let cmds = r.peer.expect("Fetch.continueRequest", 2).await;
+    assert_eq!(cmds.len(), 2);
+    assert!(r.layers.report().entries().is_empty());
+    r.done();
+}
+
+#[tokio::test]
+async fn the_origin_port_is_read_at_the_time_of_the_request() {
+    let mut r = rig();
+    r.layers.allow_origin_port(50000);
+    r.peer
+        .push(&paused("S7", "R1", "http://127.0.0.1:41234/old-port"));
+    r.peer
+        .push(&paused("S7", "R2", "http://127.0.0.1:50000/new-port"));
+    r.peer.expect("Fetch.failRequest", 1).await;
+    r.peer.expect("Fetch.continueRequest", 1).await;
+    assert_eq!(r.layers.report().entries().len(), 1);
+    r.done();
+}
+
+#[tokio::test]
+async fn a_blocked_url_with_terminal_controls_is_recorded_escaped() {
+    let mut r = rig();
+    r.peer.push(&paused(
+        "S7",
+        "R1",
+        "http://evil.test/\u{1b}]0;x\u{7}\u{202e}",
+    ));
+    r.peer.expect("Fetch.failRequest", 1).await;
+    let msg = r.layers.report().check().unwrap_err().to_string();
+    assert!(
+        !msg.chars().any(char::is_control) && !msg.contains('\u{202e}'),
+        "{msg:?}"
+    );
+    r.done();
+}
+
+// ---- WebSockets, windows, the page's reports ----
+
+#[tokio::test]
+async fn a_websocket_is_recorded_unless_it_is_the_test_origins() {
+    let r = rig();
+    for url in [
+        "ws://127.0.0.1:41234/api/live",
+        "ws://127.0.0.1:41235/other-port",
+        "ws://127.0.0.2:41234/foreign",
+        "wss://127.0.0.1:41234/",
+    ] {
+        r.peer.push(&event(
+            "Network.webSocketCreated",
+            "S1",
+            &json!({"requestId": "1", "url": url}),
+        ));
+    }
+    fence(&r.cdp).await;
+    let recorded: Vec<String> = r
+        .layers
+        .report()
+        .entries()
+        .iter()
+        .map(|v| match v {
+            Violation::UnexpectedWebSocket { url } => url.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            "ws://127.0.0.1:41235/other-port",
+            "ws://127.0.0.2:41234/foreign",
+            "wss://127.0.0.1:41234/"
+        ]
+    );
+    r.done();
+}
+
+#[tokio::test]
+async fn every_window_open_is_a_violation_whether_or_not_a_gesture_came_with_it() {
+    let r = rig();
+    for gesture in [true, false] {
+        r.peer.push(&event(
+            "Page.windowOpen",
+            "S1",
+            &json!({"url": "http://127.0.0.1:9/", "windowName": "", "windowFeatures": [], "userGesture": gesture}),
+        ));
+    }
+    fence(&r.cdp).await;
+    assert_eq!(
+        r.layers.report().entries(),
+        [
+            Violation::WindowOpen {
+                url: "http://127.0.0.1:9/".to_owned()
+            },
+            Violation::WindowOpen {
+                url: "http://127.0.0.1:9/".to_owned()
+            }
+        ]
+    );
+    r.done();
+}
+
+fn binding(name: &str, payload: &str) -> Value {
+    event(
+        "Runtime.bindingCalled",
+        "S1",
+        &json!({"name": name, "payload": payload, "executionContextId": 1}),
+    )
+}
+
+#[tokio::test]
+async fn the_pages_reports_become_entries_and_anything_else_is_an_unreadable_report() {
+    let r = rig();
+    let long = "z".repeat(5000);
+    for (name, payload) in [
+        (
+            "__wlReport",
+            r#"{"k":"csp","d":"connect-src","u":"ws://127.0.0.1:9/"}"#.to_owned(),
+        ),
+        (
+            "__wlReport",
+            r#"{"k":"rtc","m":"wl: ice stun:127.0.0.2:3478"}"#.to_owned(),
+        ),
+        ("__wlReport", "not json".to_owned()),
+        ("__wlReport", r#"{"k":"other"}"#.to_owned()),
+        ("__wlReport", "{}".to_owned()),
+        ("__wlReport", "[1,2]".to_owned()),
+        ("__wlReport", long),
+        ("somethingElse", r#"{"k":"csp","d":"x","u":"y"}"#.to_owned()),
+    ] {
+        r.peer.push(&binding(name, &payload));
+    }
+    fence(&r.cdp).await;
+    let e = r.layers.report().entries();
+    assert_eq!(
+        e[0],
+        Violation::Csp {
+            directive: "connect-src".to_owned(),
+            blocked: "ws://127.0.0.1:9/".to_owned()
+        }
+    );
+    assert_eq!(
+        e[1],
+        Violation::WebRtc {
+            detail: "wl: ice stun:127.0.0.2:3478".to_owned()
+        }
+    );
+    assert_eq!(e.len(), 8);
+    for (i, v) in e.iter().enumerate().skip(2) {
+        assert!(matches!(v, Violation::BadReport { .. }), "{i}: {v:?}");
+    }
+    // The long payload is cut, the page cannot grow a message without bound.
+    match &e[6] {
+        Violation::BadReport { payload } => assert!(payload.len() < 400, "{}", payload.len()),
+        other => panic!("{other:?}"),
+    }
+    r.done();
+}
+
+#[tokio::test]
+async fn a_page_report_with_terminal_controls_is_escaped() {
+    let r = rig();
+    r.peer.push(&binding(
+        "__wlReport",
+        r#"{"k":"csp","d":"a\u001b[2Kb\u202e","u":"x\r"}"#,
+    ));
+    fence(&r.cdp).await;
+    let msg = r.layers.report().check().unwrap_err().to_string();
+    assert!(
+        !msg.chars().any(char::is_control) && !msg.contains('\u{202e}'),
+        "{msg:?}"
+    );
+    r.done();
+}

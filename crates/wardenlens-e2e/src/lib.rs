@@ -13,19 +13,37 @@
 
 mod args;
 mod browser;
+mod bundle;
 pub mod cdp;
 mod diag;
 pub mod discover;
 pub mod error;
+mod fixture;
 mod launch;
+mod layers;
 mod layout;
+pub mod listeners;
+mod monitor;
 pub mod paths;
+mod policy;
 mod procfs;
+mod report;
+mod scripts;
+mod server;
 mod session;
 mod targets;
+#[cfg(test)]
+mod testkit;
+mod world;
 
 pub use browser::Browser;
+pub use bundle::synthetic_bundle;
+pub use fixture::{BrowserPermit, Fixture};
+pub use layers::{IcePorts, Layers};
+pub use report::{Report, Violation};
+pub use server::{E2E_BROWSERS, Server};
 pub use session::Session;
+pub use world::{START_UNIX_MS, World, password, phc};
 
 use std::time::Duration;
 

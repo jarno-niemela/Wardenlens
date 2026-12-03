@@ -60,7 +60,7 @@ async fn launch_err(base: &str, chrome: &Path) -> Error {
         ("PATH", "/usr/bin:/bin"),
         ("TMPDIR", base),
     ]);
-    match guarded(Browser::launch_with_env(e)).await {
+    match guarded(Browser::launch_with_env_settled(e)).await {
         Ok(b) => {
             b.teardown().await.unwrap();
             panic!("a stand-in passed the launch");
@@ -106,7 +106,9 @@ async fn adv_variable_naming_a_dangling_symlink_a_directory_or_a_fifo_is_an_erro
             ("PATH", "/usr/bin:/bin"),
             ("TMPDIR", tmp.path().to_str().unwrap()),
         ]);
-        let err = guarded(Browser::launch_with_env(e)).await.unwrap_err();
+        let err = guarded(Browser::launch_with_env_settled(e))
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(
             matches!(err, Error::ChromeVariable { .. }),
@@ -301,7 +303,9 @@ async fn adv_the_running_browser_gets_only_the_allow_list_whatever_the_parent_ho
         ("CHROME_WRAPPER", "x"),
     ]);
     e.insert("BASH_ENV".to_owned(), "/nonexistent/bashenv".to_owned());
-    let err = guarded(Browser::launch_with_env(e)).await.unwrap_err();
+    let err = guarded(Browser::launch_with_env_settled(e))
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("exit status: 3"), "{err}");
     let text = std::fs::read_to_string(&record).unwrap();
     let mut keys: Vec<&str> = text

@@ -26,7 +26,11 @@ pub(crate) struct Diagnostics {
     tail: Mutex<VecDeque<String>>,
     exit: Mutex<Option<String>>,
     stderr_done: Mutex<bool>,
-    changed: Condvar,
+    /// Signalled with `exit`; a `Condvar` must only ever be used with one mutex (std documents that
+    /// mixing may panic), so each mutex has its own.
+    exit_changed: Condvar,
+    /// Signalled with `stderr_done`.
+    stderr_changed: Condvar,
     exit_watch: watch::Sender<bool>,
     /// How often `settle` ran: lets a test prove that a failure path waited for the status and the tail.
     #[cfg(test)]
@@ -39,7 +43,8 @@ impl Diagnostics {
             tail: Mutex::new(VecDeque::new()),
             exit: Mutex::new(None),
             stderr_done: Mutex::new(false),
-            changed: Condvar::new(),
+            exit_changed: Condvar::new(),
+            stderr_changed: Condvar::new(),
             exit_watch: watch::channel(false).0,
             #[cfg(test)]
             settle_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -59,7 +64,7 @@ impl Diagnostics {
     /// Records the exit status (the text of `ExitStatus`) and wakes everyone waiting for it.
     pub(crate) fn set_exit(&self, status: String) {
         *lock(&self.exit) = Some(status);
-        self.changed.notify_all();
+        self.exit_changed.notify_all();
         self.exit_watch.send_replace(true);
     }
 
@@ -77,7 +82,7 @@ impl Diagnostics {
     pub(crate) fn wait_exit(&self, grace: Duration) -> Option<String> {
         let guard = lock(&self.exit);
         let (guard, _timeout) = self
-            .changed
+            .exit_changed
             .wait_timeout_while(guard, grace, |e| e.is_none())
             .unwrap_or_else(PoisonError::into_inner);
         guard.clone()
@@ -86,14 +91,14 @@ impl Diagnostics {
     /// Records that the stderr pipe reached its end: every line Chrome wrote is in the tail.
     pub(crate) fn set_stderr_done(&self) {
         *lock(&self.stderr_done) = true;
-        self.changed.notify_all();
+        self.stderr_changed.notify_all();
     }
 
     /// Blocks the calling (non-async) thread until the stderr drain has ended, at most `grace`.
     pub(crate) fn wait_stderr_done(&self, grace: Duration) -> bool {
         let guard = lock(&self.stderr_done);
         let (guard, _timeout) = self
-            .changed
+            .stderr_changed
             .wait_timeout_while(guard, grace, |done| !*done)
             .unwrap_or_else(PoisonError::into_inner);
         *guard
