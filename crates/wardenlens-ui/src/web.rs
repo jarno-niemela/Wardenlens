@@ -88,11 +88,14 @@ pub struct SizeObserver {
 impl SizeObserver {
     /// Starts observing `element`; `None` when the browser refuses a `ResizeObserver`.
     pub fn new(element: &web_sys::Element, on_size: impl Fn(Viewport) + 'static) -> Option<Self> {
-        let measured = element.clone();
-        let callback = Closure::<dyn FnMut(js_sys::Array)>::new(move |_entries: js_sys::Array| {
-            let width = f64::from(measured.client_width());
-            let height = f64::from(measured.client_height());
-            if let Some(viewport) = Viewport::from_css(width, height) {
+        // The content box of the observed element, which is fractional: `Viewport::from_css` rounds it DOWN, so a
+        // size such as 319.9 never counts as 320. (`clientWidth` rounds to nearest.)
+        let callback = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            let Ok(entry) = entries.get(0).dyn_into::<web_sys::ResizeObserverEntry>() else {
+                return;
+            };
+            let rect = entry.content_rect();
+            if let Some(viewport) = Viewport::from_css(rect.width(), rect.height()) {
                 on_size(viewport);
             }
         });

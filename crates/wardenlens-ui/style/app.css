@@ -240,3 +240,5 @@ body {
 @media (max-width: 599px) {
   .live { height: calc(100dvh - var(--bar-h) - var(--tab-h) - 3rem); }
 }
+.live .stale { margin: 0; color: #b3261e; font-weight: 600; font-size: 0.875rem; }
+:root[data-theme="dark"] .live .stale { color: #ff8a80; }

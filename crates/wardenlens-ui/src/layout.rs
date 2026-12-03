@@ -161,8 +161,12 @@ fn fit(viewport: Viewport, tiles: u32, columns: u32) -> Option<(u32, u32, u32)> 
     let rows = tiles.div_ceil(columns);
     let cell_w = cell(viewport.width, columns)?;
     let cell_h = cell(viewport.height, rows)?;
+    // The smallest width whose derived height floor(width * 9 / 16) reaches the cell height: ceil(cell_h * 16 / 9).
+    // Capped at the cell width, a tile at that width is exactly as high as the cell allows (floor would lose a pixel
+    // and could miss a minimum such as 162x91, which is a valid 16:9 tile by this rule).
     let by_height = u64::from(cell_h)
         .saturating_mul(16)
+        .saturating_add(8)
         .checked_div(9)
         .unwrap_or(0);
     let width = u64::from(cell_w).min(by_height);
@@ -329,6 +333,30 @@ mod tests {
     }
 
     #[test]
+    fn a_viewport_exactly_the_minimum_tile_holds_it_for_a_non_exact_16_9_minimum() {
+        // floor(162 * 9 / 16) = 91: a 162x91 tile is the 16:9 tile of a 162x91 cell.
+        let min = TileMin {
+            width: 162,
+            height: 91,
+        };
+        let l = layout(Viewport::new(162, 91), min, 8, 1);
+        assert_eq!(
+            (l.visible, l.tile_width, l.tile_height, l.below_minimum),
+            (1, 162, 91, false)
+        );
+    }
+
+    #[test]
+    fn the_single_tile_uses_the_full_cell_height_when_the_16_9_rule_allows() {
+        let one = TileMin {
+            width: 1,
+            height: 1,
+        };
+        let l = layout(Viewport::new(200, 100), one, 1, 1);
+        assert_eq!((l.tile_width, l.tile_height), (178, 100));
+    }
+
+    #[test]
     fn the_user_maximum_and_the_camera_count_bound_the_tiles() {
         assert_eq!(shown(DESKTOP, 4, 8).visible, 4);
         assert_eq!(shown(DESKTOP, 8, 3).visible, 3);
@@ -358,9 +386,10 @@ mod tests {
                 assert_eq!(l, Layout::EMPTY);
             }
         }
-        // A tile needs a width and a height of at least one pixel: 1x1 and 100x1 have no 16:9 tile, 3x2 has 3x1.
+        // A tile needs a width and a height of at least one pixel: 1x1 and 1x1000 have no 16:9 tile, 2x1 and 3x2 do.
         assert_eq!(shown(Viewport::new(1, 1), 8, 8), Layout::EMPTY);
-        assert_eq!(shown(Viewport::new(100, 1), 8, 8), Layout::EMPTY);
+        assert_eq!(shown(Viewport::new(2, 1), 8, 8).tile_width, 2);
+        assert_eq!(shown(Viewport::new(1, 1000), 8, 8), Layout::EMPTY);
         assert_eq!(shown(Viewport::new(3, 2), 8, 8).visible, 1);
         assert_eq!(shown(Viewport::new(1, 1000), 8, 8), Layout::EMPTY);
         // A zero minimum is read as one pixel.
@@ -442,9 +471,9 @@ mod tests {
         if cell_w <= 0 || cell_h <= 0 {
             return None;
         }
-        // The largest integer width <= cell_w with 9 * width <= 16 * cell_h, then height = floor(9 * width / 16).
+        // The smallest width (down from cell_w) whose height floor(9 * width / 16) still reaches cell_h, else cell_w.
         let mut width = cell_w;
-        while width * 9 > cell_h * 16 {
+        while width > 1 && (width - 1) * 9 / 16 >= cell_h {
             width -= 1;
         }
         let height = width * 9 / 16;

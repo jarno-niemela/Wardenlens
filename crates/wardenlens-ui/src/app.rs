@@ -237,7 +237,7 @@ fn Shell(state: RwSignal<SessionState>, info: SessionInfo) -> impl IntoView {
             </nav>
             <main id="main" class="main" tabindex="-1">
                 {move || match route.get() {
-                    Route::Section(Section::Live) => live_page().into_any(),
+                    Route::Section(Section::Live) => live_page(state).into_any(),
                     Route::Section(section) => view! { <EmptyPage section /> }.into_any(),
                     Route::NotFound => view! { <NotFound /> }.into_any(),
                     // The guard leaves the login page for the return route; nothing to show meanwhile.
