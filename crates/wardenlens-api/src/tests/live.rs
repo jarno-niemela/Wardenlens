@@ -941,3 +941,25 @@ async fn the_subscribe_wait_is_clamped_below_the_request_timeout() {
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
 }
+
+/// Only the `wlnd` is untaken (the init segment was read): the end is a chunk like the others, so
+/// the peer that does not take it is cut at the write timeout too.
+#[tokio::test(start_paused = true)]
+async fn an_untaken_wlnd_alone_is_cut_at_the_write_timeout() {
+    let rig = rig();
+    let (resp, mut end) = rig.get_on_connection(LIVE).await;
+    let mut body = resp.into_body();
+    assert!(chunk(&mut body).await.is_some());
+    rig.fake.push(0, LiveItem::End(LiveEndReason::Lagged));
+    tokio::time::sleep(Duration::from_secs(5).saturating_sub(MS)).await;
+    assert!(
+        tokio::time::timeout(Duration::ZERO, end.aborted())
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(2 * MS).await;
+    tokio::time::timeout(MS, end.aborted())
+        .await
+        .expect("an untaken wlnd was not cut");
+    drop(body);
+}
