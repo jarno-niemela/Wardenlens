@@ -44,6 +44,7 @@ mod adversary_r2;
 mod adversary_r3;
 mod bounds;
 mod bounds_paused;
+mod events_ws_300;
 mod live_tee;
 mod round2;
 mod sessions_447;

@@ -153,6 +153,15 @@ pub(crate) const ROUTES: &[Row] = &[
         Csrf::Always,
     ),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
+    // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
+    // send an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller
+    // may omit it.
+    row(
+        Method::GET,
+        "/api/v1/events/ws",
+        Access::Viewer,
+        Csrf::OriginOnly,
+    ),
 ];
 
 /// What the table says about one request.

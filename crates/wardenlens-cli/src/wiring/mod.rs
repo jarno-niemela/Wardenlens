@@ -51,6 +51,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use wardenlens_api::{EventSocketSettings, with_event_socket};
 use wardenlens_core::camera::{Camera, CameraId};
 use wardenlens_core::config::Config;
 use wardenlens_core::connection::Backoff;
@@ -407,6 +408,7 @@ where
     let ui = (config.assets_dir(), &tuning);
     let router = router_off_runtime(ui, parts, (&index, &links, &files), &stop).await;
     let stop_http = CancelToken::new();
+    let router = with_event_socket(router, event_socket_settings(config, &stop_http));
     let http = tokio::spawn(http::serve(
         listener,
         router,
@@ -425,6 +427,27 @@ where
         cancel,
     };
     shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
+}
+
+/// The event WebSocket's settings (ADR 0007 section 9): the configured caps, the wall clock and a
+/// stop signal that fires when the HTTP server is asked to stop, so each upgraded socket closes
+/// itself with `1001` (`GracefulShutdown::watch` does not see an upgraded socket). A cap that
+/// cannot be represented is `0`: fail closed, every upgrade refused.
+fn event_socket_settings(config: &Config, stop_http: &CancelToken) -> EventSocketSettings {
+    let (trigger, signal) = wardenlens_api::shutdown_channel();
+    let stop = stop_http.clone();
+    // Detached on purpose: it ends when the server is asked to stop (or with the runtime).
+    drop(tokio::spawn(async move {
+        stop.cancelled().await;
+        trigger.fire();
+    }));
+    let cap = |n: u32| usize::try_from(n).unwrap_or(0);
+    EventSocketSettings::new(
+        cap(config.event_ws_max_connections()),
+        cap(config.event_ws_per_principal()),
+        signal,
+        Arc::new(SystemClock),
+    )
 }
 
 /// [`build_router`] on the blocking pool: its session part hashes a start-up dummy password

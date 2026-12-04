@@ -224,4 +224,8 @@ pub enum ConfigError {
     /// `auth.session_idle_secs` exceeds `auth.session_absolute_secs`.
     #[error("key auth.session_idle_secs must not exceed auth.session_absolute_secs")]
     SessionIdleAboveAbsolute,
+    /// `api.event_ws_per_principal` exceeds `api.event_ws_max_connections`: it could never be
+    /// reached (ADR 0007 section 9).
+    #[error("key api.event_ws_per_principal must not exceed api.event_ws_max_connections")]
+    EventWsPerPrincipalAboveMax,
 }

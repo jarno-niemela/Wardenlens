@@ -66,7 +66,7 @@ pub(crate) struct LastFailureDto {
 }
 
 /// Why the last connection attempt failed.
-#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum FailureKindDto {
     /// Connect or read timed out.
@@ -136,7 +136,7 @@ impl std::fmt::Debug for CameraList {
     }
 }
 
-fn failure_kind_dto(kind: FailureKind) -> FailureKindDto {
+pub(crate) fn failure_kind_dto(kind: FailureKind) -> FailureKindDto {
     match kind {
         FailureKind::Timeout => FailureKindDto::Timeout,
         FailureKind::Refused => FailureKindDto::Refused,
