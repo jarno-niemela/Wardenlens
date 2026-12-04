@@ -15,6 +15,14 @@ use wardenlens_tls::{
     pinned_probe_connector,
 };
 
+/// Hang guard (TEST-5): an in-memory handshake that stops making progress fails (the unwrap of a 30 s timeout)
+/// instead of hanging.
+async fn guard<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(30), work)
+        .await
+        .unwrap()
+}
+
 struct Fixture {
     pki: Pki,
     cert_pem: String,
@@ -312,6 +320,18 @@ fn identity_names_each_unusable_input() {
         ServerIdentity::from_pem(cert, b"").unwrap_err(),
         TlsPolicyError::NoPrivateKey
     );
+    // An encrypted key is a key the crate cannot use without a passphrase, not "no key" (ERR-6).
+    let encrypted =
+        b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    assert_eq!(
+        ServerIdentity::from_pem(cert, encrypted).unwrap_err(),
+        TlsPolicyError::EncryptedPrivateKey
+    );
+    let legacy = b"-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nAAAA\n-----END EC PRIVATE KEY-----\n";
+    assert_eq!(
+        ServerIdentity::from_pem(cert, legacy).unwrap_err(),
+        TlsPolicyError::EncryptedPrivateKey
+    );
     // A certificate where a key is expected is "no private key": the block is not a key.
     assert_eq!(
         ServerIdentity::from_pem(cert, cert).unwrap_err(),
@@ -419,9 +439,10 @@ fn reload_changes_the_identity_new_connections_see() {
     // The pinned probe for the new leaf now accepts what is served, through an acceptor made before the reload.
     let connector = pinned_probe_connector(&expected).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap();
-    rt.block_on(async {
+    rt.block_on(guard(async {
         let (a, b) = duplex(16 * 1024);
         let (client, server) = tokio::join!(
             connector.connect(IpAddr::V4(Ipv4Addr::LOCALHOST), a),
@@ -429,7 +450,7 @@ fn reload_changes_the_identity_new_connections_see() {
         );
         client.unwrap();
         server.unwrap();
-    });
+    }));
 }
 
 // ---- the opaque stream types over an in-memory stream ----

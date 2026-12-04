@@ -54,6 +54,22 @@ fn accepts_the_configured_leaf() {
 }
 
 #[test]
+fn two_probes_on_one_connector_both_do_full_handshakes() {
+    // A resumed TLS 1.3 session skips certificate verification, so a reused connector would skip the pin. The probe
+    // disables resumption: the pin is checked on every probe, however often the connector is used.
+    let pki = Pki::new();
+    let leaf = pki.leaf(&[NAME]);
+    let (probe, server) = (
+        probe_pinned_to(&leaf.cert_pem),
+        server_for(&leaf.cert_pem, &leaf.key_pem),
+    );
+    for round in 0..3 {
+        let r = probe_handshake(&probe, &server, LOOPBACK).unwrap();
+        assert!(!r.resumed, "probe {round} was resumed");
+    }
+}
+
+#[test]
 fn works_for_every_address_family_and_sends_no_sni_for_an_ip() {
     // The specific-address case (ADR 0016 obligation 5): the server name is the literal IP of the address probed, and
     // rustls sends no SNI for an IP. A leaf without the address in its SAN is still accepted (no name check).

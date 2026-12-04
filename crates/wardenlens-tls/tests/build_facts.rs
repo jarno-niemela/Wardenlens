@@ -56,6 +56,8 @@ fn ring_or_default_feature(krate: &str, tree: &str) -> Vec<String> {
 }
 
 /// `cargo tree -e normal,build,dev -i ring`: ring is the HMAC of `wardenlens-api` only; no TLS crate reaches it.
+/// The A2 follow-up (ADR 0016: move that HMAC to `aws_lc_rs::hmac` and drop `ring`) removes `ring` from the graph, so
+/// this check then fails on "ring is not in the reverse tree" by design: the A2 change deletes this check with it.
 fn ring_reachable_from(tree: &str) -> Vec<String> {
     let mut found = Vec::new();
     for krate in ["rustls", "rustls-webpki", "tokio-rustls", "rcgen"] {
@@ -72,14 +74,16 @@ fn ring_reachable_from(tree: &str) -> Vec<String> {
     found
 }
 
-/// `cargo tree -e features -p wardenlens-cli --edges normal`: the CLI tree exists and never enables `testing`.
-fn testing_in_cli(tree: &str) -> Vec<String> {
+/// `cargo tree --workspace -e normal,build,features -i wardenlens-tls`: the reverse tree of the TLS crate over every
+/// workspace crate's normal and build edges (dev-dependencies are not in it). No `testing` feature edge may appear:
+/// it is for dev-dependency use only, so a crate that enables it in `[dependencies]` ships the helpers.
+fn testing_outside_dev(tree: &str) -> Vec<String> {
     let mut found = Vec::new();
     if tree.contains("wardenlens-tls feature \"testing\"") {
-        found.push("wardenlens-tls/testing is enabled in the CLI's normal build".to_owned());
+        found.push("wardenlens-tls/testing is enabled outside dev-dependencies".to_owned());
     }
-    if !tree.lines().any(|l| l.starts_with("wardenlens-cli v")) {
-        found.push("the CLI tree is missing".to_owned());
+    if !tree.lines().any(|l| l.starts_with("wardenlens-tls v")) {
+        found.push("the wardenlens-tls tree is missing".to_owned());
     }
     found
 }
@@ -190,23 +194,22 @@ fn ring_is_not_reachable_from_the_tls_stack() {
 }
 
 #[test]
-fn the_testing_feature_is_not_in_the_cli_normal_build() {
+fn the_testing_feature_is_enabled_by_no_workspace_crate_outside_dev_dependencies() {
     let tree = cargo(
         &[
             "tree",
             "--locked",
             "--offline",
+            "--workspace",
             "-e",
-            "features",
-            "-p",
-            "wardenlens-cli",
-            "--edges",
-            "normal",
+            "normal,build,features",
+            "-i",
+            "wardenlens-tls",
         ],
         &[],
     )
     .unwrap();
-    assert_eq!(testing_in_cli(&tree), Vec::<String>::new(), "{tree}");
+    assert_eq!(testing_outside_dev(&tree), Vec::<String>::new(), "{tree}");
 }
 
 const BUILD: [&str; 7] = [
@@ -292,14 +295,13 @@ fn ring_reachable_from_a_tls_crate_is_flagged() {
 }
 
 #[test]
-fn the_testing_feature_in_the_cli_is_flagged() {
-    let ok = "wardenlens-cli v0.1.0\n└── wardenlens-tls feature \"default\"\n";
-    assert_eq!(testing_in_cli(ok), Vec::<String>::new());
-    assert_eq!(
-        testing_in_cli(&format!("{ok}└── wardenlens-tls feature \"testing\"\n")).len(),
-        1
-    );
-    assert_eq!(testing_in_cli("").len(), 1);
+fn the_testing_feature_outside_dev_dependencies_is_flagged() {
+    let ok = "wardenlens-tls v0.1.0\n└── wardenlens-tls feature \"default\"\n";
+    assert_eq!(testing_outside_dev(ok), Vec::<String>::new());
+    let leaked =
+        format!("{ok}└── wardenlens-tls feature \"testing\"\n    └── wardenlens-api v0.1.0\n");
+    assert_eq!(testing_outside_dev(&leaked).len(), 1);
+    assert_eq!(testing_outside_dev("").len(), 1);
 }
 
 fn message(libs: &str, paths: &str, out: &str) -> String {

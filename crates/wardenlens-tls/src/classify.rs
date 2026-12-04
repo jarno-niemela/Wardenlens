@@ -14,9 +14,13 @@ pub(crate) fn from_rustls(error: &rustls::Error) -> TlsHandshakeError {
         rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure) => {
             TlsHandshakeError::PinnedLeafMismatch
         }
-        rustls::Error::InvalidCertificate(CertificateError::BadSignature) => {
-            TlsHandshakeError::BadSignature
-        }
+        // A signature the pinned key does not verify, including a key of another algorithm than the pinned
+        // certificate's (an impostor holding the public leaf and signing with, say, an Ed25519 or P-384 key).
+        rustls::Error::InvalidCertificate(
+            CertificateError::BadSignature
+            | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext { .. }
+            | CertificateError::UnsupportedSignatureAlgorithmContext { .. },
+        ) => TlsHandshakeError::BadSignature,
         other => TlsHandshakeError::Refused {
             cause: other.to_string(),
         },

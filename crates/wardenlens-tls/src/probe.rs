@@ -101,6 +101,9 @@ pub fn pinned_probe_connector(
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // A resumed TLS 1.3 session skips certificate verification, so a reused connector would skip the pin after its
+    // first probe (a server that rotated to another leaf would still be accepted). Every probe does a full handshake.
+    config.resumption = rustls::client::Resumption::disabled();
     Ok(TlsConnector {
         config: Arc::new(config),
     })

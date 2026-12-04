@@ -18,6 +18,28 @@ pub(crate) const MAX_PEM_BYTES: usize = 64 * 1024;
 /// The cap on certificates in one chain (ADR 0016 section 4a).
 pub(crate) const MAX_CERTIFICATES: usize = 4;
 
+/// Fixed text for a PEM parser error. **Never** the parser's `Display` or `Debug`: in rustls-pki-types 1.16.0 the
+/// `MissingSectionEnd` and `IllegalSectionStart` variants carry input bytes (a malformed key with its newlines
+/// flattened puts the whole base64 key in the message), and `Base64Decode` carries the decoder's description of the
+/// offending byte. SEC-6.
+fn pem_error_text(error: &rustls::pki_types::pem::Error) -> &'static str {
+    use rustls::pki_types::pem::Error;
+    match error {
+        Error::MissingSectionEnd { .. } => "a pem section has no end marker line",
+        Error::IllegalSectionStart { .. } => "a pem section start line is malformed",
+        Error::Base64Decode(_) => "a pem section is not valid base64",
+        Error::SectionTooLarge => "a pem section is too large",
+        Error::Io(_) => "the pem input could not be read",
+        _ => "the pem input is malformed",
+    }
+}
+
+/// Whether the PEM holds an encrypted private key (PKCS#8 `ENCRYPTED PRIVATE KEY`, or the legacy `Proc-Type` header).
+fn holds_encrypted_key(pem: &[u8]) -> bool {
+    let has = |needle: &[u8]| pem.windows(needle.len()).any(|w| w == needle);
+    has(b"-----BEGIN ENCRYPTED PRIVATE KEY-----") || has(b"Proc-Type: 4,ENCRYPTED")
+}
+
 /// Parse the certificates of a PEM input, in order, within the caps.
 pub(crate) fn parse_certificates(
     pem: &[u8],
@@ -28,7 +50,7 @@ pub(crate) fn parse_certificates(
     let mut chain = Vec::new();
     for item in CertificateDer::pem_slice_iter(pem) {
         let cert = item.map_err(|e| TlsPolicyError::BadCertificatePem {
-            cause: e.to_string(),
+            cause: pem_error_text(&e).to_owned(),
         })?;
         if chain.len() == MAX_CERTIFICATES {
             return Err(TlsPolicyError::TooManyCertificates);
@@ -45,11 +67,16 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsPolicyErro
     if pem.len() > MAX_PEM_BYTES {
         return Err(TlsPolicyError::PemTooLarge { len: pem.len() });
     }
-    PrivateKeyDer::from_pem_slice(pem).map_err(|e| match e {
-        rustls::pki_types::pem::Error::NoItemsFound => TlsPolicyError::NoPrivateKey,
-        other => TlsPolicyError::BadPrivateKeyPem {
-            cause: other.to_string(),
-        },
+    PrivateKeyDer::from_pem_slice(pem).map_err(|e| {
+        if holds_encrypted_key(pem) {
+            return TlsPolicyError::EncryptedPrivateKey;
+        }
+        match e {
+            rustls::pki_types::pem::Error::NoItemsFound => TlsPolicyError::NoPrivateKey,
+            other => TlsPolicyError::BadPrivateKeyPem {
+                cause: pem_error_text(&other).to_owned(),
+            },
+        }
     })
 }
 
@@ -133,12 +160,19 @@ impl ExpectedLeaf {
     /// # Errors
     /// [`TlsPolicyError::PemTooLarge`], [`NoCertificate`](TlsPolicyError::NoCertificate),
     /// [`TooManyCertificates`](TlsPolicyError::TooManyCertificates) or
-    /// [`BadCertificatePem`](TlsPolicyError::BadCertificatePem).
+    /// [`BadCertificatePem`](TlsPolicyError::BadCertificatePem) or
+    /// [`BadCertificate`](TlsPolicyError::BadCertificate) (the first block is not an X.509 certificate, as
+    /// [`ServerIdentity::from_pem`] would refuse it; the pin compares the DER bytes).
     pub fn from_pem(cert_pem: &[u8]) -> Result<Self, TlsPolicyError> {
         let der = parse_certificates(cert_pem)?
             .into_iter()
             .next()
             .ok_or(TlsPolicyError::NoCertificate)?;
+        rustls::server::ParsedCertificate::try_from(&der).map_err(|e| {
+            TlsPolicyError::BadCertificate {
+                cause: e.to_string(),
+            }
+        })?;
         Ok(Self { der })
     }
 }

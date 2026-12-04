@@ -23,10 +23,14 @@ tracing = "0.1.44"
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "io-util"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "io-util", "time"] }
 
 [[test]]
 name = "handshakes"
+required-features = ["testing"]
+
+[[test]]
+name = "leaks"
 required-features = ["testing"]
 
 [[test]]

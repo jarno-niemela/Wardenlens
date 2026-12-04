@@ -14,7 +14,8 @@ pub enum KxGroup {
     Secp256r1,
     /// Classical NIST P-384.
     Secp384r1,
-    /// A group outside the policy list, by its IANA code point (only seen on the peer's side of a refused handshake).
+    /// A group outside the policy list, by its IANA code point. The policy never negotiates one, so seeing it means the
+    /// provider's list and [`KxGroup::POLICY`] have drifted apart.
     Other(u16),
 }
 

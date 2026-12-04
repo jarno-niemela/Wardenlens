@@ -95,8 +95,10 @@ impl ServerTlsConfig {
         Ok(Self { resolver, config })
     }
 
-    /// Replace the identity presented to new connections. A connection already in progress keeps the one it started
-    /// with.
+    /// Replace the identity presented to new connections. A connection keeps the identity it started with once the
+    /// server has sent its first flight; a reload during a `HelloRetryRequest` exchange applies to that connection,
+    /// because rustls resolves the identity again on the second `ClientHello` (the handshake stays consistent: the
+    /// signature is made with the key of the certificate sent).
     pub fn reload(&self, identity: &ServerIdentity) {
         *self
             .resolver
@@ -118,25 +120,18 @@ impl ServerTlsConfig {
         Arc::clone(&self.config)
     }
 
-    /// The same handle with a custom rustls config over the identity of `self` (tests only).
+    /// A handle over `identity` that speaks TLS 1.2 only, with the other production rules (tests only: it is how a
+    /// TLS 1.3-only client or probe is shown to refuse a TLS 1.2 server).
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn with_config(
+    pub(crate) fn tls12_only_with_identity(
         identity: &ServerIdentity,
-        tls12_only: bool,
     ) -> Result<Self, TlsPolicyError> {
         let resolver = Arc::new(SwappableResolver {
             current: RwLock::new(Arc::clone(&identity.certified)),
         });
         let dynamic: Arc<dyn ResolvesServerCert> = resolver.clone();
-        let config = if tls12_only {
-            tls12_only_server_config(dynamic)?
-        } else {
-            server_config(dynamic)?
-        };
-        Ok(Self {
-            resolver,
-            config: Arc::new(config),
-        })
+        let config = Arc::new(tls12_only_server_config(dynamic)?);
+        Ok(Self { resolver, config })
     }
 }
 
@@ -201,8 +196,10 @@ mod tests {
         }
     }
 
+    // The explicit `max_early_data_size = 0` guards a future change of rustls's default: today the default is 0 too, so
+    // deleting the line is an equivalent mutant, and this test pins the value rather than the line.
     #[test]
-    fn server_config_sets_early_data_zero_explicitly() {
+    fn server_config_has_no_early_data() {
         let config = server_config(Arc::new(NoCert)).unwrap();
         assert_eq!(config.max_early_data_size, 0);
     }

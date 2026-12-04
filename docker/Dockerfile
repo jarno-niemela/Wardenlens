@@ -21,7 +21,8 @@ COPY third_party ./third_party
 # The camera catalogue is embedded in the CLI with include_str! (#67).
 COPY cameras ./cameras
 # wardenlens-tls is built here explicitly (ADR 0016, #497): aws-lc-sys must compile in this image (Debian's gcc) even
-# before the CLI depends on the TLS crate (#295); the CI Dockerfile job is the proof.
+# before the CLI depends on the TLS crate (#295). No CI job builds this Dockerfile: the builder-stage build is run by
+# the controller and recorded in PR #510.
 RUN cargo build --release --locked -p wardenlens-cli -p wardenlens-tls
 
 # UI bundle (#289, ADR 0010 sections 2 and 6): the wasm target and the pinned wasm-bindgen-cli, `cargo fetch --locked` (all

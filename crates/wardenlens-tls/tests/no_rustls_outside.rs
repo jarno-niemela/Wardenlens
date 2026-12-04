@@ -1,8 +1,8 @@
-//! Source scan (ADR 0016 Decision 3, layer 2): no `*.rs` file anywhere under `crates/` except `crates/wardenlens-tls`
+//! Source scan (ADR 0016 Decision 3, layer 2): no file anywhere under `crates/` except `crates/wardenlens-tls`
 //! names `rustls` or `tokio_rustls`. `tokio-rustls` re-exports rustls types, so a dependent can name them without a
 //! `rustls` dependency edge: the cargo-deny bans (layer 1) cannot see that, this scan can.
 //!
-//! Every `*.rs` file counts, not only `src/`, `tests/`, `benches/`, `examples/` and `build.rs`, so a `#[path]` module or
+//! Every file counts, whatever its extension (a `#[path]` module or an `include!` can name any file), not only `src/`, `tests/`, `benches/`, `examples/` and `build.rs`, so a `#[path]` module or
 //! an `include!` of a stray file is covered too. **Comments count**: a scan cannot tell a comment from a string literal
 //! reliably, so no mention is exempt (other crates say "the TLS crate"). The match is case-insensitive and on the
 //! substring `rustls`, which contains `tokio_rustls` and `tokio-rustls`. Symlinks are not followed and are reported.
@@ -21,7 +21,7 @@ struct Scan {
     violations: Vec<String>,
 }
 
-/// Walk `dir`, skipping exactly the directory `skip`, and record every `*.rs` file and every violation.
+/// Walk `dir`, skipping exactly the directory `skip`, and record every file and every violation.
 fn walk(dir: &Path, skip: &Path, scan: &mut Scan) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -36,7 +36,7 @@ fn walk(dir: &Path, skip: &Path, scan: &mut Scan) -> io::Result<()> {
             if path != skip {
                 walk(&path, skip, scan)?;
             }
-        } else if path.extension().is_some_and(|e| e == "rs") {
+        } else {
             // Lossy: a file that is not UTF-8 is still scanned, and a replacement character cannot hide a token.
             let text = String::from_utf8_lossy(&fs::read(&path)?).to_lowercase();
             scan.scanned.push(path.clone());
@@ -212,12 +212,21 @@ fn the_tls_crate_itself_is_exempt_but_a_same_named_directory_elsewhere_is_not() 
 }
 
 #[test]
-fn only_rust_sources_are_scanned() {
-    let dir = clean_tree();
-    let crates = dir.path().join("crates");
-    put(&crates, "wardenlens-core/README.md", "rustls\n");
-    put(&crates, "wardenlens-core/Cargo.toml", "# rustls\n");
-    assert_eq!(scan_crates(&crates).unwrap().violations.len(), 0);
+fn every_file_is_scanned_whatever_its_extension() {
+    // A `#[path]` module or an `include!` can name any file, so a source of another extension is a source too
+    // (round 2 of PR #510). A manifest or a readme that names the stack is refused as well: other crates say "the TLS
+    // crate", and a dependency would be caught by the bans anyway.
+    for rel in [
+        "wardenlens-core/README.md",
+        "wardenlens-core/Cargo.toml",
+        "wardenlens-core/src/x.inc",
+        "wardenlens-core/noext",
+    ] {
+        let dir = clean_tree();
+        let crates = dir.path().join("crates");
+        put(&crates, rel, "# rustls\n");
+        assert_eq!(scan_crates(&crates).unwrap().violations.len(), 1, "{rel}");
+    }
 }
 
 #[test]
@@ -238,4 +247,28 @@ fn a_file_that_is_not_utf8_is_still_scanned() {
     bytes.extend_from_slice(b"// rustls\n");
     fs::write(crates.join("wardenlens-core/src/bin.rs"), bytes).unwrap();
     assert_eq!(scan_crates(&crates).unwrap().violations.len(), 1);
+}
+
+// ---- adversary (PR #510 r1): a module or include whose file is not `*.rs` ----
+
+#[test]
+fn adversary_a_path_module_or_include_with_another_extension_is_caught() {
+    for (rel, include) in [
+        (
+            "wardenlens-core/src/tls.inc",
+            "#[path = \"tls.inc\"]\nmod tls;\n",
+        ),
+        ("wardenlens-core/src/gen.in", "include!(\"gen.in\");\n"),
+    ] {
+        let dir = clean_tree();
+        let crates = dir.path().join("crates");
+        put(&crates, "wardenlens-core/src/lib.rs", include);
+        put(
+            &crates,
+            rel,
+            "pub use tokio_rustls::rustls::ServerConfig;\n",
+        );
+        let scan = scan_crates(&crates).unwrap();
+        assert_eq!(scan.violations.len(), 1, "{rel}: {:?}", scan.violations);
+    }
 }

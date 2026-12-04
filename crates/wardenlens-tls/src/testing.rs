@@ -81,6 +81,8 @@ pub struct HandshakeReport {
     pub hello_retry_request: bool,
     /// Whether the negotiated protocol version is TLS 1.3.
     pub tls13: bool,
+    /// Whether the client resumed an earlier session (no certificate verification happened on this handshake).
+    pub resumed: bool,
     /// The DER of the end-entity certificate the server presented, as the client saw it.
     pub server_leaf_der: Option<Vec<u8>>,
     /// The server name the server saw in the `ClientHello` (`None` when no SNI was sent, as for an IP address).
@@ -346,10 +348,9 @@ pub fn tls12_only_server(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<ServerTlsConfig, TlsPolicyError> {
-    ServerTlsConfig::with_config(
-        &ServerIdentity::from_pem_unchecked(cert_pem, key_pem)?,
-        true,
-    )
+    ServerTlsConfig::tls12_only_with_identity(&ServerIdentity::from_pem_unchecked(
+        cert_pem, key_pem,
+    )?)
 }
 
 /// Run an in-memory handshake between the health probe's `connector` and `server`, the probe addressing `address`.
@@ -457,6 +458,7 @@ pub(crate) fn pump(
                 server_alpn: srv.alpn_protocol().map(<[u8]>::to_vec),
                 client_flights: flights,
                 hello_retry_request,
+                resumed: client.handshake_kind() == Some(rustls::HandshakeKind::Resumed),
                 tls13: client.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3),
                 server_leaf_der: client
                     .peer_certificates()

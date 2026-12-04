@@ -24,22 +24,26 @@ pub enum TlsPolicyError {
     /// The certificate PEM is not valid PEM, or a block is not a certificate.
     #[error("the certificate pem is malformed: {cause}")]
     BadCertificatePem {
-        /// The parser's description (never the input).
+        /// The parser's description (fixed text, never the input).
         cause: String,
     },
     /// A certificate was read but cannot be parsed as an X.509 certificate.
     #[error("a certificate cannot be parsed: {cause}")]
     BadCertificate {
-        /// The parser's description (never the input).
+        /// The parser's description (fixed text, never the input).
         cause: String,
     },
     /// The key PEM holds no private key.
     #[error("the key pem holds no private key")]
     NoPrivateKey,
+    /// The key PEM holds an encrypted private key (PKCS#8 `ENCRYPTED PRIVATE KEY` or a legacy `Proc-Type` header),
+    /// which this crate cannot use without a passphrase: decrypt it or provide an unencrypted key file.
+    #[error("the key pem holds an encrypted private key; provide an unencrypted key")]
+    EncryptedPrivateKey,
     /// The key PEM is not valid PEM, or its block is not a private key.
     #[error("the key pem is malformed: {cause}")]
     BadPrivateKeyPem {
-        /// The parser's description (never the input).
+        /// The parser's description (fixed text, never the input).
         cause: String,
     },
     /// The provider cannot use the private key (an unsupported algorithm, or a malformed key).
