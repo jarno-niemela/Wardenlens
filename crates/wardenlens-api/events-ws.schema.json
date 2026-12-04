@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wardenlens.invalid/schema/events-ws.schema.json",
+  "title": "Wardenlens event socket: messages the server sends (GET /api/v1/events/ws)",
+  "description": "ADR 0007 section 9. JSON text frames, UTF-8, one object per frame, each with \"v\": 1 and a \"type\". The client sends nothing in v1 (a data frame closes the socket with 1008). Clients ignore unknown \"type\" values and unknown fields. This file describes camera_health and storage_alert (task #300) and hello and resync; the event messages (snapshot, event) are added by task #313. The connect sequence is hello, then the full snapshot; resync means the same for the whole socket: replace your whole view with the full snapshot that follows. The server takes a snapshot and its subscription together, so live messages after a snapshot neither repeat nor miss a change (no sequence number is needed for camera_health and storage_alert).",
+  "oneOf": [
+    { "$ref": "#/$defs/hello" },
+    { "$ref": "#/$defs/resync" },
+    { "$ref": "#/$defs/camera_health" },
+    { "$ref": "#/$defs/storage_alert" }
+  ],
+  "$defs": {
+    "version": { "const": 1 },
+    "percent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+    "hello": {
+      "description": "First message of every connection. The epoch is new at every boot: a changed epoch on reconnect means a restarted service, so discard what you hold and use the snapshot that follows.",
+      "type": "object",
+      "required": ["v", "type", "epoch", "server_time"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "$ref": "#/$defs/version" },
+        "type": { "const": "hello" },
+        "epoch": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "server_time": { "description": "UTC Unix milliseconds; informational.", "type": "integer" }
+      }
+    },
+    "resync": {
+      "description": "The socket fell behind and missed messages. Replace your whole view with the full connect snapshot that follows, for every kind of message the socket carries (today camera_health and storage_alert; the events snapshot of task #313 joins the same sequence); drop any camera the snapshot omits. The server does not close the socket.",
+      "type": "object",
+      "required": ["v", "type", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "$ref": "#/$defs/version" },
+        "type": { "const": "resync" },
+        "reason": { "enum": ["lagged"] }
+      }
+    },
+    "camera_health": {
+      "description": "One camera's connection state, sent after hello (and after resync) for every camera (snapshot true) and then whenever the coarse state, or the failure kind while degraded, changes (snapshot false). since and attempts are absent for unsupervised and removed; error_kind is present only while degraded. A removed camera is gone from the directory: drop it.",
+      "type": "object",
+      "required": ["v", "type", "snapshot", "camera", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "$ref": "#/$defs/version" },
+        "type": { "const": "camera_health" },
+        "snapshot": { "type": "boolean" },
+        "camera": { "description": "The camera id: a lowercase slug of at most 32 characters.", "type": "string", "minLength": 1, "maxLength": 32 },
+        "state": { "enum": ["streaming", "connecting", "backoff", "degraded", "unsupervised", "removed"] },
+        "since": { "description": "When the camera entered state, in UTC Unix milliseconds.", "type": "integer" },
+        "error_kind": { "enum": ["timeout", "refused", "auth", "protocol", "other"] },
+        "attempts": { "description": "Failures since the connection was last stable.", "type": "integer", "minimum": 0 }
+      }
+    },
+    "tier": {
+      "type": "object",
+      "required": ["below_floor", "free_percent", "min_free_percent"],
+      "additionalProperties": false,
+      "properties": {
+        "below_floor": { "description": "Free space is under the floor; null while the volume cannot be measured.", "type": ["boolean", "null"] },
+        "free_percent": { "$ref": "#/$defs/percent" },
+        "min_free_percent": { "description": "The configured floor; null before the first storage tick.", "type": ["integer", "null"], "minimum": 0, "maximum": 100 }
+      }
+    },
+    "storage_alert": {
+      "description": "The storage thresholds and the archive's state, sent after hello (and after resync) (snapshot true) and then whenever a tier crosses its floor, the archive changes state or cause, or the storage loop's failure kind changes (snapshot false). The free-space numbers ride along and never trigger a message alone.",
+      "type": "object",
+      "required": ["v", "type", "snapshot", "hot", "archive", "last_error"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "$ref": "#/$defs/version" },
+        "type": { "const": "storage_alert" },
+        "snapshot": { "type": "boolean" },
+        "hot": { "$ref": "#/$defs/tier" },
+        "archive": {
+          "type": "object",
+          "required": ["below_floor", "free_percent", "min_free_percent", "state", "unavailable_cause"],
+          "additionalProperties": false,
+          "properties": {
+            "below_floor": { "type": ["boolean", "null"] },
+            "free_percent": { "$ref": "#/$defs/percent" },
+            "min_free_percent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+            "state": { "enum": ["available", "full", "unavailable"] },
+            "unavailable_cause": {
+              "description": "Present (not null) exactly when state is unavailable.",
+              "enum": [null, "missing", "same_filesystem", "read_only", "no_marker", "move_failures", "unusable", "probe_failed", "other"]
+            }
+          }
+        },
+        "last_error": { "description": "Kind of the latest storage tick's failure; null when it succeeded.", "enum": [null, "hot_volume", "index", "plan", "other"] }
+      }
+    }
+  }
+}

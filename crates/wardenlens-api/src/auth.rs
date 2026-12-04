@@ -19,7 +19,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use wardenlens_core::session::SessionId;
 use wardenlens_core::token_store::{TokenStore, TokenStoreError};
-use wardenlens_core::user::Role;
+use wardenlens_core::user::{Role, UserId};
 
 use crate::access::{Access, Csrf, Resolved, Row, is_unsafe, permits, resolve};
 use crate::error::error_response;
@@ -88,7 +88,7 @@ async fn check<S: TokenStore>(
     store: &S,
     headers: &HeaderMap,
     parsed_id: &mut Option<String>,
-) -> Result<Role, Failure> {
+) -> Result<(Role, String), Failure> {
     let token = bearer_token(headers)
         .and_then(|t| Token::parse(t).ok())
         .ok_or(Failure::Unauthorized)?;
@@ -100,7 +100,7 @@ async fn check<S: TokenStore>(
     // One `verify` on every path (a dummy digest for an unknown id), so the time is equal.
     let verified = token.verify(record.as_ref());
     match record {
-        Some(r) if verified => Ok(r.role),
+        Some(r) if verified => Ok((r.role, token.id().to_string())),
         _ => Err(Failure::Unauthorized),
     }
 }
@@ -142,6 +142,16 @@ pub(crate) trait SessionAuth: Send + Sync {
     fn touch<'a>(&'a self, caller: &'a mut Authed) -> BoxFuture<'a, ()>;
 }
 
+/// Who holds a long-lived resource of a request (ADR 0007 section 9: the one definition for every
+/// WebSocket): the token id for a bearer token, the user id for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Principal {
+    /// An API token, by its id (never the secret).
+    Token(String),
+    /// A browser session, by its user.
+    User(UserId),
+}
+
 /// Who a request acts as, inserted into the request's extensions for the handler once the layer
 /// has authenticated it, checked its role and its cookie rules.
 #[derive(Clone)]
@@ -152,14 +162,25 @@ pub(crate) enum Caller {
     Token {
         /// The token's role.
         role: Role,
+        /// The token's id (never the secret): the principal of a bearer caller.
+        id: String,
     },
 }
 
 impl Caller {
+    /// Who holds a long-lived resource of this request: the token id for a bearer token, the user
+    /// id for a session (ADR 0007 section 9: the one definition for every WebSocket).
+    pub(crate) fn principal(&self) -> Principal {
+        match self {
+            Self::Session(a) => Principal::User(a.user.id),
+            Self::Token { id, .. } => Principal::Token(id.clone()),
+        }
+    }
+
     fn role(&self) -> Role {
         match self {
             Self::Session(a) => a.user.role,
-            Self::Token { role } => *role,
+            Self::Token { role, .. } => *role,
         }
     }
 }
@@ -180,10 +201,10 @@ async fn bearer<S: TokenStore>(
     state: &AuthState<S>,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
-) -> Result<Role, Refusal> {
+) -> Result<(Role, String), Refusal> {
     let mut token_id = None;
     match check(state.store.as_ref(), headers, &mut token_id).await {
-        Ok(role) => Ok(role),
+        Ok(found) => Ok(found),
         Err(Failure::Unauthorized) => {
             if sampled(&state.auth_failures) {
                 tracing::warn!(?peer, ?token_id, "authentication failed (sampled)");
@@ -224,7 +245,7 @@ async fn identify<S: TokenStore>(
         }
         _ => bearer(state, headers, peer)
             .await
-            .map(|role| Caller::Token { role }),
+            .map(|(role, id)| Caller::Token { role, id }),
     }
 }
 

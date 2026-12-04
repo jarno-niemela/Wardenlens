@@ -20,6 +20,8 @@
 //! | `api.tls_cert_file`, `api.tls_key_file` | unset | absolute; both or neither; required unless `api.listen` is loopback |
 //! | `api.allowed_origins` | `[]` | at most 16 `scheme://host[:port]`, see [`AllowedOrigin`]; needed for a wildcard TLS listener |
 //! | `api.hsts_max_age_secs` | 86400 | 0-31536000 |
+//! | `api.event_ws_max_connections` | 16 | 1-64 (ADR 0007 section 9) |
+//! | `api.event_ws_per_principal` | `min(4, api.event_ws_max_connections)` | 1-16, at most `api.event_ws_max_connections` |
 //! | `api.trusted_proxies`, `live.local_networks` | `[]`, classifier default | at most 64 `addr/prefix`; odd entries warn, see [`ConfigWarning`] |
 //! | `auth.session_idle_secs`, `auth.session_absolute_secs` | 43200, 604800 | 600-604800, 3600-2592000, idle at most absolute |
 //! | `ui.assets_dir` | unset (no UI) | absolute, canonical, not equal to or inside a root, the database directory or the secrets directory |
@@ -74,9 +76,11 @@ pub use error::{ConfigError, ConflictKind, ListenProblem, OriginProblem, PathPro
 pub use origin::AllowedOrigin;
 pub use warning::ConfigWarning;
 pub use web::{
-    DEFAULT_HSTS_MAX_AGE_SECS, DEFAULT_SESSION_ABSOLUTE_SECS, DEFAULT_SESSION_IDLE_SECS,
-    Environment, MAX_ALLOWED_ORIGINS, MAX_HSTS_MAX_AGE_SECS, MAX_NETWORK_ENTRIES,
-    MAX_SESSION_ABSOLUTE_SECS, MAX_SESSION_IDLE_SECS, MIN_SESSION_ABSOLUTE_SECS,
+    DEFAULT_EVENT_WS_MAX_CONNECTIONS, DEFAULT_EVENT_WS_PER_PRINCIPAL, DEFAULT_HSTS_MAX_AGE_SECS,
+    DEFAULT_SESSION_ABSOLUTE_SECS, DEFAULT_SESSION_IDLE_SECS, Environment, MAX_ALLOWED_ORIGINS,
+    MAX_EVENT_WS_MAX_CONNECTIONS, MAX_EVENT_WS_PER_PRINCIPAL, MAX_HSTS_MAX_AGE_SECS,
+    MAX_NETWORK_ENTRIES, MAX_SESSION_ABSOLUTE_SECS, MAX_SESSION_IDLE_SECS,
+    MIN_EVENT_WS_MAX_CONNECTIONS, MIN_EVENT_WS_PER_PRINCIPAL, MIN_SESSION_ABSOLUTE_SECS,
     MIN_SESSION_IDLE_SECS,
 };
 
@@ -315,6 +319,19 @@ impl Config {
         &self.web.local_networks
     }
 
+    /// `api.event_ws_max_connections`: the most event sockets open at once (1 to 64, default 16).
+    #[must_use]
+    pub const fn event_ws_max_connections(&self) -> u32 {
+        self.web.event_ws_max_connections
+    }
+
+    /// `api.event_ws_per_principal`: the most event sockets one principal may hold (1 to 16,
+    /// default `min(4, api.event_ws_max_connections)`); never above the global cap.
+    #[must_use]
+    pub const fn event_ws_per_principal(&self) -> u32 {
+        self.web.event_ws_per_principal
+    }
+
     /// Whether the TLS files are set (the listener serves TLS).
     #[must_use]
     pub const fn has_tls(&self) -> bool {
@@ -401,6 +418,8 @@ fn sections(root: &Table) -> Result<[&Table; 5], ConfigError> {
             "allowed_origins",
             "hsts_max_age_secs",
             "trusted_proxies",
+            "event_ws_max_connections",
+            "event_ws_per_principal",
         ],
         "api",
     )?;

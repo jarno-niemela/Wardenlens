@@ -11,9 +11,12 @@ repository.workspace = true
 [dependencies]
 wardenlens-core = { workspace = true }
 thiserror = { workspace = true }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 tower = { version = "0.5.3", default-features = false, features = ["util", "timeout", "limit"] }
 tower-http = { version = "0.7.1", default-features = false, features = ["trace", "sensitive-headers", "limit", "timeout"] }
+# ADR 0007 section 9: tell the library's "frame over the 125 byte ceiling" error (answered `1009`)
+# from any other read error. Already in the tree through axum's `ws` feature; no feature of its own.
+tungstenite = { version = "0.29.0", default-features = false }
 tracing = "0.1.44"
 utoipa = { version = "6.0.0", default-features = false, features = ["macros"] }
 utoipa-axum = "0.3.0"
@@ -37,7 +40,8 @@ http-body-util = "0.1.5"
 
 [dev-dependencies]
 wardenlens-core = { workspace = true, features = ["test-support"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "test-util"] }
+# `net` and `io-util`: the handler tests of the event socket use a loopback listener and a raw client.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "test-util", "net", "io-util"] }
 tempfile = { workspace = true }
 secrecy = { workspace = true }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
