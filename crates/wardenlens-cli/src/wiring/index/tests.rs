@@ -741,6 +741,52 @@ async fn the_authentication_lookup_answers_503_at_the_deadline_with_retry_after(
     served.stop().await;
 }
 
+/// ADR 0007 section 9 (#490): the event socket's upgrade authenticates through the one layer, so
+/// its credential lookup takes the same 16 lookup permits as every REST route and has the same 2 s
+/// deadline: against a wedged index it answers `503` with `Retry-After: 5` (never `401`, never a
+/// hang), the permit it took goes back when the blocking closure returns (not when the request is
+/// given up: `ticket_490::a_lookup_given_up_on_keeps_its_permit_until_its_closure_returns`), and the
+/// outstanding count falls to 0. Healthy, the same request reaches the handler
+/// (`400`: the request carries no upgrade headers).
+#[tokio::test]
+async fn the_event_socket_upgrade_lookup_shares_the_permits_and_answers_503_at_the_deadline() {
+    let step = |c: &Arc<FakeClock>| -> Arc<dyn Sleeper> { Arc::new(StepSleeper::new(c)) };
+    let fx = Fixture::new(step);
+    let router = wardenlens_api::router(
+        Arc::new(fx.index.clone()),
+        Directory::new(Vec::new()),
+        Links::default(),
+        NoStorage,
+        fx.index.clone(),
+        NoFiles,
+    );
+    let served = serve(router).await;
+    let secret = fx.token.expose();
+    let (status, _) = served.get("/api/v1/events/ws", &secret).await;
+    assert_eq!(status, 400, "a healthy lookup reaches the handler");
+    assert_eq!(fx.free_permits(), super::cell::LOOKUP_PERMITS);
+    let held = fx.index.lock_background();
+    let (status, response) = served.get("/api/v1/events/ws", &secret).await;
+    assert_eq!(status, 503, "{response}");
+    assert!(response.contains("retry-after: 5"), "{response}");
+    assert!(
+        response.contains(r#"{"error":"unavailable"}"#),
+        "{response}"
+    );
+    assert!(
+        fx.peak() >= 1,
+        "the lookup did not run on the shared closure helper"
+    );
+    drop(held);
+    served.stop().await;
+    assert_eq!(fx.outstanding(), 0);
+    assert_eq!(
+        fx.free_permits(),
+        super::cell::LOOKUP_PERMITS,
+        "the permit did not come back"
+    );
+}
+
 // ---- (SEC-10) no bare lock outside the helper and the background callers ----
 
 fn wiring_sources(dir: &Path, out: &mut Vec<(String, String)>) {
@@ -996,10 +1042,34 @@ fn check_index_source(path: &str, text: &str) {
             } else {
                 ".read("
             };
-            assert!(
-                body.contains(helper),
-                "{path}: `{header}` does not use the helper `{helper}`"
-            );
+            if !header.starts_with("implTokenStore") {
+                assert!(
+                    body.contains(helper),
+                    "{path}: `{header}` does not use the helper `{helper}`"
+                );
+            }
+            if header.starts_with("implTokenStore") {
+                // Per method (#490): `find` is the pre-auth lookup and `find_authenticated` the
+                // re-validation's, on the authenticated share; a swap is the #420 regression.
+                // `code` is without white space: a method runs from `fnNAME(` to the next
+                // `asyncfn` (or the end of the impl).
+                let method = |name: &str| {
+                    let start = body
+                        .find(&format!("fn{name}("))
+                        .unwrap_or_else(|| panic!("{path}: `{header}` has no `{name}`"));
+                    let rest = &body[start + 2..];
+                    &rest[..rest.find("asyncfn").unwrap_or(rest.len())]
+                };
+                assert!(
+                    method("find").contains(".read_preauth("),
+                    "{path}: `find` does not use `.read_preauth(`"
+                );
+                let authenticated = method("find_authenticated");
+                assert!(
+                    authenticated.contains(".read(") && !authenticated.contains(".read_preauth("),
+                    "{path}: `find_authenticated` does not use `.read(` alone"
+                );
+            }
             assert!(
                 !body.contains("lock_background"),
                 "{path}: `{header}` takes the bare lock"
@@ -1146,3 +1216,9 @@ mod adversary_420;
 mod adversary_420_r2;
 
 mod adversary_420_r3;
+
+mod adversary_490;
+
+mod ticket_490;
+
+mod adversary_490_r2;

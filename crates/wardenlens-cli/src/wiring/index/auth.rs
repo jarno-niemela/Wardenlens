@@ -150,6 +150,16 @@ impl SessionStore for SharedIndex {
             .await
     }
 
+    /// The re-validation of an authenticated socket (ADR 0007 section 9): the authenticated
+    /// share, never the pre-auth one.
+    async fn find_authenticated(
+        &self,
+        digest: &SessionDigest,
+    ) -> Result<Option<SessionRecord>, AuthStoreError> {
+        let digest = digest.clone();
+        self.auth_read(move |i| i.find_session(&digest)).await
+    }
+
     async fn insert_for_login(
         &self,
         login: &LoginInsert,
