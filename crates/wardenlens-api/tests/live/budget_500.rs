@@ -578,6 +578,53 @@ async fn the_subscribe_wait_never_outlasts_the_request_timeout_whatever_came_bef
     }
 }
 
+/// Time spent before the handler is entered (here a slow credential lookup, as a wait for a
+/// concurrency slot would be) counts against the subscribe wait too: the request timeout started
+/// with the request, not with the handler.
+#[tokio::test(start_paused = true)]
+async fn time_spent_in_authentication_shortens_the_subscribe_wait() {
+    // (authentication delay, directory delay, sub_start_secs, seconds until the 503)
+    let table: &[(u64, u64, u32, u64)] = &[
+        (20, 0, 30, 25),
+        (10, 10, 30, 25),
+        (20, 0, 2, 22),
+        (5, 0, 8, 8),
+    ];
+    for &(auth, dir, sub_start, at) in table {
+        let rig = rig_built(
+            limits(|l| l.sub_start_secs = sub_start),
+            ShutdownSignal::never(),
+            Duration::from_secs(dir),
+            Duration::from_secs(auth),
+            1,
+            None,
+        );
+        rig.hub.hang(true);
+        let (app, token) = (rig.app.clone(), rig.auth[0].clone());
+        let call = tokio::spawn(async move {
+            use tower::ServiceExt as _;
+            app.oneshot(request(axum::http::Method::GET, LIVE, Some(&token)))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_secs(at).saturating_sub(MS)).await;
+        settle().await;
+        assert!(
+            !call.is_finished(),
+            "{auth}/{dir}/{sub_start}: answered before {at} s"
+        );
+        tokio::time::sleep(2 * MS).await;
+        settle().await;
+        let resp = call.await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{auth}/{dir}/{sub_start}"
+        );
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
+    }
+}
+
 // ---- stop while the pump waits for the peer ----------------------------------------------------
 
 /// The stop fires while fragment 2 waits for room behind an untaken fragment 1: fragment 2 is

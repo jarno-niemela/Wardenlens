@@ -47,16 +47,26 @@ pub(crate) const REMOTE: &str = "203.0.113.9:50000";
 
 // ---- fake ports -----------------------------------------------------------------------------
 
+/// The token registry; a lookup takes `delay` of (paused) time, like a slow credential store.
 #[derive(Default)]
-pub(crate) struct Tokens(Mutex<HashMap<String, TokenRecord>>);
+pub(crate) struct Tokens {
+    records: Mutex<HashMap<String, TokenRecord>>,
+    delay: Duration,
+}
 
 impl TokenStore for Tokens {
     fn find(
         &self,
         id: &TokenId,
     ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
-        let out = self.0.lock().unwrap().get(id.as_str()).cloned();
-        std::future::ready(Ok(out))
+        let out = self.records.lock().unwrap().get(id.as_str()).cloned();
+        let delay = self.delay;
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -235,11 +245,26 @@ pub(crate) fn rig_classified(
     tokens: usize,
     classifier: Option<ClientClassifier>,
 ) -> Rig {
-    let registry = Tokens::default();
+    rig_built(limits, shutdown, delay, Duration::ZERO, tokens, classifier)
+}
+
+/// Like [`rig_classified`], with a credential lookup that takes `auth_delay` as well.
+pub(crate) fn rig_built(
+    limits: LiveLimits,
+    shutdown: ShutdownSignal,
+    delay: Duration,
+    auth_delay: Duration,
+    tokens: usize,
+    classifier: Option<ClientClassifier>,
+) -> Rig {
+    let registry = Tokens {
+        delay: auth_delay,
+        ..Tokens::default()
+    };
     let mut auth = Vec::new();
     for _ in 0..tokens {
         let token = Token::generate().unwrap();
-        registry.0.lock().unwrap().insert(
+        registry.records.lock().unwrap().insert(
             token.id().as_str().to_owned(),
             TokenRecord {
                 digest: token.secret().digest(),
