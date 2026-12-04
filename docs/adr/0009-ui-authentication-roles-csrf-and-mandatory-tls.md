@@ -79,7 +79,7 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
    0.23.46 manifest), so the dependency **must** be declared with `default-features = false` and `ring`, or `aws-lc-rs` enters the
    tree silently.
 
-   > **Superseded by ADR 0016 (#496, 2026-12-04, proposed until the owner approves the crates):** `ring` has no ML-KEM, so it cannot
+   > **Superseded by ADR 0016 (#496, accepted 2026-12-04):** `ring` has no ML-KEM, so it cannot
    > offer the post-quantum key exchange the epic #495 needs; the chosen provider is **`aws_lc_rs`** (rustls `default-features = false`,
    > features `aws_lc_rs`, `std`, `tls12`), `ring` stays for HMAC only, and the policy lives in a new crate `wardenlens-tls`. The text
    > above is the 2026-11-29 decision and is kept for the record.
@@ -852,8 +852,8 @@ turn off TLS on a non-loopback bind, to force `Secure`, or to disable the `Origi
 **key file** follows the vault key-file rule of ADR 0006 (refuse group or world access, `mode & 0o077 != 0`, including the
 Docker-secret mode question that ADR 0006 leaves to #69); the certificate may be world-readable. Size caps (SEC-2): certificate
 chain file at most 64 KiB and 4 certificates, key file at most 16 KiB and exactly one key. PEM is parsed with `rustls-pki-types`
-(its built-in `PemObject`, observed in 1.15.1), so **`rustls-pemfile` is not needed**. Accepted keys are what the `ring`
-provider's `load_private_key` loads (PKCS#8, SEC1 `EC PRIVATE KEY`, PKCS#1; ECDSA P-256 and P-384 and RSA; an encrypted key is a
+(its built-in `PemObject`, observed in 1.15.1), so **`rustls-pemfile` is not needed**. Accepted keys are what the ~~`ring`
+provider's~~ `load_private_key` (ADR 0016: of the `aws_lc_rs` provider; #295 re-observes the facts of M2 with it) loads (PKCS#8, SEC1 `EC PRIVATE KEY`, PKCS#1; ECDSA P-256 and P-384 and RSA; an encrypted key is a
 typed error). `CertifiedKey::keys_match` must succeed (observed in M2: a mismatched key is detected). Errors name the file's
 **path** and the rule that failed, never its content.
 
@@ -942,6 +942,9 @@ https origin.
   verifying the chain**: it sends no credential, reads a status line and nothing else, over loopback, and M2 shows a leaf cannot
   be pinned as a trust anchor. Today's probe is plain HTTP/1.1 with a `Host` header and no TLS; #295 adds the TLS path. The alternative, a second plain loopback
   listener that serves only health, was rejected as extra attack surface.
+  **Amended by ADR 0016:** this probe is the **one named client that does not verify the chain**. Its TLS configuration comes only
+  from `wardenlens-tls::loopback_probe_connector()` (same group list, ALPN `http/1.1`), which refuses a non-loopback peer by type;
+  no other client in the workspace may skip verification.
 
 ### 9. What is logged and never logged
 
@@ -1107,10 +1110,13 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    > 0016 "Owner actions" (provider `aws_lc_rs`; the `deny.toml` ban on `aws-lc-rs`/`aws-lc-sys` is **not** added: it is replaced by a
    > `rustls` wrapper ban and a version ban). `ring` stays only for HMAC. ADR 0016 was accepted on 2026-12-04, when the owner approved its crates (#496).
 
-   **Feature guard (all rustls-adjacent crates):** `tokio-rustls`, `rcgen` and any other crate that selects a rustls crypto
+   ~~**Feature guard (all rustls-adjacent crates):** `tokio-rustls`, `rcgen` and any other crate that selects a rustls crypto
    provider is declared with `default-features = false` and the `ring` feature; their defaults pull in `aws-lc-rs`/`aws-lc-sys`
    (rustls itself defaults to `aws_lc_rs`, observed). **Criterion for #295:** `deny.toml` `[bans]` gains `deny` entries for
-   `aws-lc-rs` and `aws-lc-sys`, so a stray default feature fails `cargo deny`. HMAC for the CSRF token and the log digest is
+   `aws-lc-rs` and `aws-lc-sys`, so a stray default feature fails `cargo deny`.~~ **Superseded by ADR 0016:** the feature guard
+   is the other way round (`ring` is not selected for rustls; `tokio-rustls` `tls12`, `rcgen` `pem`, `crypto`, `aws_lc_rs`) and the
+   #295 criterion is **removed**: `deny.toml` instead bans `rustls` and `tokio-rustls` outside `wardenlens-tls` and `rustls <0.23.46`.
+   HMAC for the CSRF token and the log digest is
    `ring::hmac` (no `hmac` crate; `hmac` 0.12.1 and 0.13.0 are in the local cache as the alternative).
 
    Not needed: `rustls-pemfile` (PEM parsing is in `rustls-pki-types`), `aws-lc-rs`, an X.509 parser (risk 3), `arc-swap`.
@@ -1147,7 +1153,7 @@ and must be corrected there.**
 | #292 api codec and routes | Argon2id parameters and bounds (2.4), dummy verification (also for an out-of-bounds stored hash), 2-unit weighted semaphore, throttle reserve/commit wiring with the permit and the reservation moved into the blocking job, the 20-concurrent, cancelled-after-start and queue-full tests (section 5), the 4-waiter login queue (2.4), the 8-slot login admission before the body read with its pre-admission head checks, the 2 s body deadline, the **one-login-in-flight-per-peer-key counter**, **the admission peek of the hard peer bucket, the `408` peer failure and the unverified-login charge by the `LoginAdmission` drop guard** (5.1) with its 21-attempt tests, guard ownership and the 10 s request-future deadline (**restated from the measured h and L, 5.2**), the **timed lock helper with an injected clock and sleeper**, **the residual restated with the measured hash median h and the measured legacy time L (5.1 formula)**, the **0.5 s auth-path busy timeout**, the **`password_changed_at_ms`-conditional session insert**, the two-device rehash test and the best-effort rehash (5.2), 9-simultaneous and 64-slow-body wiring tests, CSRF token as HMAC with the per-install key (3.2, literal test vector), cookie exactly as 3.3 (get_all crumbs, no clearing header on a duplicate), bootstrap body 6.4, login rules (Origin required, JSON only, 4 KiB, `insecure_transport`), error codes 6.3, throttle wiring and the log line, `password`/`Cookie` never in trace |
 | #293 auth layer | **the auth-write permits shared with ADR 0007's 16, the `last_seen` flusher, the 26-thread authentication-path bound, the flusher (sessions 512 + tokens 10,000, scalar `max` session and NULL-safe `CASE` token updates keyed by id, `prune_expired` hourly, no `touch_last_used` on a request) and the 300-connection cancelled-request and flusher tests (section 7), the 503 for a too-stale snapshot before login admission**, order 6.1, route table 6.2 and its loop test (HEAD inherits, 405 with `Allow`, 404 after auth), the cache consumer and 2 s deadlines (section 7), CSRF/Origin/`Sec-Fetch-Site` (section 4), clearing the cookie, the mutation checks, adding `X-Wardenlens-Csrf` to the request sensitive list and a response-side layer for `Set-Cookie` (`Cookie` is already marked), the write-through overlay with the `last_seen` max-merge (section 7), `Public` routes matched before authentication, the login admission taken before the body (5.1): **the pre-admission head checks, the admission peek, the `408` peer failure and the unverified-login charge** (the layer owns the order, the guard is #292's), and the 2.5 s store timeouts (section 7) |
 | #294 cli users | `user add/list/passwd/disable/delete/role` (**`passwd` sets `password_changed_at_ms = max(now_ms, old + 1)`**, 5.2), `auth rotate-csrf-key`, first admin only here, stdin/TTY passwords, `token create --role`, deletion of sessions |
-| #295 TLS listener | **(provider and ban amended by ADR 0016: `aws_lc_rs`, no aws-lc ban, config from #497's `server_config`)** sections 8.1 to 8.6: loading and caps, key mode check, TLS 1.3 only, **ALPN `h2` + `http/1.1`**, handshake timeout, reload (`SIGHUP` and 60 s `fstat` fingerprint), final-component symlinks refused, health-probe TLS (no SNI, ALPN `http/1.1`, no verification), `rcgen` tests with `default-features = false` + `ring`, **criterion: `deny.toml` `[bans]` denies `aws-lc-rs` and `aws-lc-sys`**, HSTS default 86400 never sent for local hosts; shares #344's connection bounds |
+| #295 TLS listener | **(provider and ban amended by ADR 0016: `aws_lc_rs`, no aws-lc ban, config from #497's `server_config`)** sections 8.1 to 8.6: loading and caps, key mode check, TLS 1.3 only, **ALPN `h2` + `http/1.1`**, handshake timeout, reload (`SIGHUP` and 60 s `fstat` fingerprint), final-component symlinks refused, health-probe TLS (no SNI, ALPN `http/1.1`, no verification), `rcgen` tests with ~~`default-features = false` + `ring`~~ (now `aws_lc_rs`, ADR 0016), ~~**criterion: `deny.toml` `[bans]` denies `aws-lc-rs` and `aws-lc-sys`**~~ (superseded by ADR 0016: removed), HSTS default 86400 never sent for local hosts; shares #344's connection bounds |
 | #297 UI login | **the UI honours the `Retry-After` of a login `429` (peer key or username ceiling) and `503`**; the CSRF header on **every** request, the bootstrap body, `ui_bundle`, no web storage, return-route rule (ADR 0010 section 9) |
 | #410 request-path index closures | section 7 rule 4: every request-path index closure (any route: the segment listing, `GET /api/v1/me/preferences` and the other index-reading routes; **the preferences `PUT` is section 7 rule 1's, #293**) takes the 16 lookup permits of ADR 0007 section 9 plus the timed lock of 5.2 and answers `503` at its deadline; the instrumented count of ADR 0007 W1 includes them; the rule 4 test of section 7; makes 26 the bound for the request-path index closures (risk 11) |
 | #447 serve wiring | `serve` builds the session routes from the config alone: the allowed `Origin` set of section 4.2 (the implied loopback or TLS-listener origins at the **bound** port, then `api.allowed_origins`), `secure_origin` of section 8.7, `service.environment`, the session lifetimes, `tls` = the listener itself terminates TLS (false until the TLS listener of ADR 0008 ships, so a plain listener refuses a non-loopback login), the bundle id of the UI actually loaded as `ui_bundle`; the CSRF key is created on first start and loaded on every start (`Index::ensure_auth_keys`, then `Index::csrf_key`; no `IndexReader` is held). **A key that cannot be created or read** (a corrupt row, no random source, a locked database) logs one `error` line with a fixed reason code and no key material; the service still starts and records, the token API works, and the cookie routes (`/api/v1/session`, `/api/v1/me/preferences`, every method) answer `503 unavailable`, **without `Retry-After`: the stand-in 503 is permanent until the operator repairs the row and restarts, so #297 must not poll it**; a stand-in response is marked so the trace layer logs it at `DEBUG` (the one start-up `error` line is the report; every other `5xx` keeps its `ERROR` line). The accept loop gives every request the socket's own peer as `ConnectInfo<SocketAddr>` |
@@ -1192,6 +1198,9 @@ openssl verify -CAfile ca.crt server.crt        # server.crt: OK
 
 `ca.crt` goes to every client's trust store; `server.crt` and `server.key` (mode 0600) are the two config paths; `ca.key` is
 kept elsewhere. `server.key` is a SEC1 `EC PRIVATE KEY`, which the `ring` provider loads (M2).
+
+> **Amended by ADR 0016:** Appendix A's key recipe and Appendix B's prototype and the M2 facts were observed with the `ring`
+> provider. #295 re-observes them with `aws_lc_rs` (SEC1 key load, `keys_match`, TLS 1.2 refusal, ALPN, wrong name, IP SAN).
 
 ## Appendix B: rustls prototype (`proto/src/main.rs`, `Cargo.toml` as in M2; built `--offline`, deleted afterwards)
 
