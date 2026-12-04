@@ -992,6 +992,10 @@ async fn the_open_segment_header_needs_the_range_to_reach_the_bound() {
         Some("open_segment")
     );
     let _ = bytes_of(resp).await;
+    // Data that ends exactly where the request does is complete, not cut by an open segment.
+    let resp = e.clip(T0, T0 + 3_000).await;
+    assert!(resp.headers().get("wardenlens-clip-truncated").is_none());
+    let _ = bytes_of(resp).await;
     // The same request when now is far later: the data is missing, not in an open segment.
     e.now.store(T0 + 1_000_000, Ordering::SeqCst);
     let resp = e.clip(T0, T0 + 90_000).await;
@@ -1027,6 +1031,14 @@ async fn the_body_is_sent_in_bounded_chunks() {
     // Each fragment is about 300 kB; no chunk is above the 64 KiB read size.
     assert!(total > 900_000, "{total}");
     assert!(biggest <= 64 * 1024, "{biggest}");
+}
+
+/// Lets every ready task, and one round trip of the blocking pool, run.
+async fn settle() {
+    for _ in 0..5 {
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        tokio::task::yield_now().await;
+    }
 }
 
 async fn advance_until(step: Duration, mut done: impl FnMut() -> bool) {
@@ -1102,7 +1114,13 @@ async fn a_reader_just_under_the_idle_timeout_is_not_cut() {
     let mut got = 0usize;
     while let Some(frame) = resp.body_mut().frame().await {
         got += frame.unwrap().into_data().unwrap().len();
+        // Let the pump fill the slot and block on the next chunk, so that its idle timer is armed
+        // before time moves; then let it observe the timer before the next read. (A timeout polls
+        // its future first: without the second pause a pump that had already passed its deadline
+        // would still see the freed slot and succeed.) A timeout shorter than the pause fires.
+        settle().await;
         tokio::time::advance(IDLE.checked_sub(Duration::from_millis(1)).unwrap()).await;
+        settle().await;
     }
     assert_eq!(got, len);
 }
@@ -1788,4 +1806,25 @@ async fn every_planner_error_has_its_answer() {
             (_, _) => panic!("{err:?}: wrong kind of answer"),
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_reader_is_cut_at_the_idle_timeout_and_not_before() {
+    let e = env();
+    e.put(1, Tier::Hot, T0, fat(3, 300_000), 3_000);
+    let resp = e.clip(T0, T0 + 3_000).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Never read: the pump fills the slot and blocks on the next chunk with its timer armed.
+    settle().await;
+    tokio::time::advance(IDLE.checked_sub(Duration::from_millis(1)).unwrap()).await;
+    settle().await;
+    assert_eq!(
+        e.files.open_handles(),
+        1,
+        "not cut a millisecond before the timeout"
+    );
+    tokio::time::advance(Duration::from_millis(2)).await;
+    settle().await;
+    assert_eq!(e.files.open_handles(), 0, "cut once the timeout has passed");
+    drop(resp);
 }

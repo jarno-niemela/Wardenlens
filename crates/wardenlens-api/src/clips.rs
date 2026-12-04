@@ -110,8 +110,6 @@ pub(crate) const OPEN_SEGMENT_BOUND_MS: i64 = 240_000;
 pub(crate) const MAX_FRAGMENT_BYTES: u64 = 32 * 1024 * 1024;
 /// Longest query accepted (ADR 0008 section 4).
 const MAX_QUERY_BYTES: usize = 256;
-/// Longest `kind` value accepted.
-const MAX_KIND_BYTES: usize = 32;
 /// Most pages of events a recap reads looking for an eligible one.
 const MAX_EVENT_PAGES: usize = 5;
 /// Page size of those reads.
@@ -463,9 +461,8 @@ where
     };
     let kind = match params.get("kind") {
         None => None,
-        Some(v) if v.len() > MAX_KIND_BYTES || v.chars().any(char::is_control) => {
-            return refuse(StatusCode::BAD_REQUEST, "invalid_kind");
-        }
+        // A pass-list of the catalogue spellings: an overlong value or one holding a control
+        // character (`%00`) is simply not one of them.
         Some(v) => match parse_event_kind(v) {
             Ok(k) => Some(k),
             Err(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_kind"),

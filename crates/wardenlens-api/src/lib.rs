@@ -41,6 +41,13 @@
 //! router (the caps, the stop signal, the wall clock); without them every upgrade is `503`. The
 //! accept loop must serve connections with upgrades.
 //!
+//! # Clips and recaps
+//!
+//! `GET /api/v1/cameras/{id}/clip` and `/recap` (ADR 0008 section 10, `clips` module) are media
+//! `GET` rows (`Head::Reject`, CSRF header for a cookie caller). They need the settings
+//! [`with_clips`] gives a finished router (the clip caps, the wall clock and, for the recap, the
+//! event listing); without them both answer `503`. A clip takes one slot of the download cap.
+//!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
