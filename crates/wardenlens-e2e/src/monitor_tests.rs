@@ -7,8 +7,12 @@ use crate::testkit::{Peer, ok, scripted_peer};
 
 const GUARD: Duration = Duration::from_secs(30);
 
+/// Every command succeeds; a script registration answers with an identifier, as Chrome does.
 fn answer_everything(cmd: &Value) -> Vec<Value> {
-    vec![ok(cmd, &json!({}))]
+    vec![ok(
+        cmd,
+        &json!({"identifier": format!("script-{}", cmd["id"])}),
+    )]
 }
 
 fn attached(session: Option<&str>, target: &str, kind: &str, url: &str, waiting: bool) -> Value {
@@ -102,8 +106,12 @@ async fn the_adopted_page_gets_every_layer_in_order_and_is_resumed_last() {
             "Runtime.addBinding",
             "Page.addScriptToEvaluateOnNewDocument",
             "Page.addScriptToEvaluateOnNewDocument",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Emulation.setTimezoneOverride",
+            "Emulation.setLocaleOverride",
             "Page.enable",
             "Target.setAutoAttach",
+            "Page.addScriptToEvaluateOnNewDocument",
             "Runtime.runIfWaitingForDebugger",
         ]
     );
@@ -123,7 +131,25 @@ async fn the_adopted_page_gets_every_layer_in_order_and_is_resumed_last() {
         json!({"name": "__wlReport"})
     );
     let scripts = on("Page.addScriptToEvaluateOnNewDocument");
-    // Two separate registrations: the reporter and the WebRTC wrapper (never one combined script).
+    // Four separate registrations: the reporter, the WebRTC wrapper, the random shim and, after the other
+    // layers, the clock (never one combined script).
+    assert_eq!(scripts.len(), 4);
+    assert_eq!(scripts[2]["params"]["source"], random_source(RANDOM_SEED));
+    assert_eq!(
+        scripts[3]["params"]["source"],
+        crate::clock::clock_source(crate::world::START_UNIX_MS)
+    );
+    for s in &scripts {
+        assert_eq!(s["params"]["runImmediately"], true);
+    }
+    assert_eq!(
+        on("Emulation.setTimezoneOverride")[0]["params"],
+        json!({"timezoneId": "UTC"})
+    );
+    assert_eq!(
+        on("Emulation.setLocaleOverride")[0]["params"],
+        json!({"locale": "en-US"})
+    );
     assert_eq!(scripts[0]["params"]["source"], reporter_source());
     assert_eq!(
         scripts[1]["params"]["source"],
@@ -148,6 +174,52 @@ async fn the_adopted_page_gets_every_layer_in_order_and_is_resumed_last() {
     r.done();
 }
 
+/// The clock script follows an allowed target for as long as it is attached.
+#[tokio::test]
+async fn a_target_is_followed_by_the_clock_until_it_detaches() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    assert_eq!(r.layers.page_clock().sessions(), ["S1"]);
+    r.peer
+        .push(&json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S1"}}));
+    fence(&r.cdp).await;
+    assert!(r.layers.page_clock().sessions().is_empty());
+    // An event without a session id forgets nothing.
+    r.peer
+        .push(&attached(Some("S2"), "F1", "iframe", "about:blank", false));
+    // Four script registrations per target: both targets are set up when the eighth arrived.
+    r.peer
+        .expect("Page.addScriptToEvaluateOnNewDocument", 8)
+        .await;
+    r.peer
+        .push(&json!({"method": "Target.detachedFromTarget", "params": {}}));
+    fence(&r.cdp).await;
+    assert_eq!(r.layers.page_clock().sessions(), ["S2"]);
+    r.done();
+}
+
+/// A refused target gets no clock: it is inert, and is never followed.
+#[tokio::test]
+async fn a_refused_target_is_not_followed_by_the_clock() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    r.peer.push(&attached(
+        Some("S9"),
+        "X",
+        "page",
+        "http://127.0.0.1:1/popup",
+        true,
+    ));
+    r.peer.expect("Runtime.runIfWaitingForDebugger", 1).await;
+    fence(&r.cdp).await;
+    assert_eq!(r.layers.page_clock().sessions(), ["S1"]);
+    r.done();
+}
+
 #[tokio::test]
 async fn a_page_that_is_already_running_is_not_resumed() {
     let mut r = rig();
@@ -155,7 +227,7 @@ async fn a_page_that_is_already_running_is_not_resumed() {
         .push(&attached(Some("S1"), "P", "page", "about:blank", false));
     r.ready().await.unwrap();
     let methods = r.methods_on("S1");
-    assert_eq!(methods.len(), 9, "{methods:?}");
+    assert_eq!(methods.len(), 13, "{methods:?}");
     assert!(!methods.contains(&"Runtime.runIfWaitingForDebugger".to_owned()));
     r.done();
 }

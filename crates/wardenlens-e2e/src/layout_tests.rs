@@ -111,6 +111,36 @@ fn creates_the_pinned_layout_with_mode_0700() {
         assert_eq!(mode, 0o700, "{p:?}");
     }
     assert!(d.fonts_conf.is_file());
+    d.remove().unwrap();
+}
+
+/// The fontconfig file of a new directory names the bundled fonts and this browser's own cache, and the
+/// cache directory exists (0700) inside `tmp/`, so it is deleted with the directory.
+#[test]
+fn the_fontconfig_file_names_the_bundled_fonts_and_a_cache_inside_the_directory() {
+    let base = tempfile::tempdir().unwrap();
+    let d = BrowserDir::create(base.path()).unwrap();
+    assert_eq!(d.font_cache, d.tmp.join("fontconfig"));
+    assert_eq!(
+        fs::metadata(&d.font_cache).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let conf = fs::read_to_string(&d.fonts_conf).unwrap();
+    assert_eq!(
+        conf,
+        crate::fonts::fonts_conf(
+            crate::fonts::font_dir().to_str().unwrap(),
+            d.font_cache.to_str().unwrap()
+        )
+    );
+    d.remove().unwrap();
+    assert!(!d.font_cache.exists());
+}
+
+#[test]
+fn creates_harness_pid_atomically() {
+    let base = tempfile::tempdir().unwrap();
+    let d = BrowserDir::create(base.path()).unwrap();
     let (pid, start) =
         parse_pid_file(&fs::read_to_string(d.dir.join("harness.pid")).unwrap()).unwrap();
     assert_eq!(pid, std::process::id());

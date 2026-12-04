@@ -804,7 +804,7 @@ async fn join_bounded(handle: JoinHandle<()>, guard: Duration) -> bool {
     clippy::print_stderr,
     reason = "a dev-only test harness: the only channel to the developer where no error can be returned"
 )]
-fn report(message: &str) {
+pub(crate) fn report(message: &str) {
     eprintln!("wardenlens-e2e: {message}");
 }
 

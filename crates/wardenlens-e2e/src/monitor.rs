@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::cdp::{Cdp, Event};
+use crate::clock::{RANDOM_SEED, random_source};
 use crate::error::Error;
 use crate::layers::Layers;
 use crate::policy::{Verdict, judge_request, judge_websocket, target_allowed};
@@ -65,8 +66,10 @@ pub(crate) fn install(cdp: &Cdp, layers: &Layers, adopted: &str) -> Ready {
     cdp.on_event("Target.targetCreated", move |ev| m.target_created(ev));
     let m = monitor.clone();
     cdp.on_event("Network.webTransportCreated", move |ev| m.web_transport(ev));
-    let m = monitor;
+    let m = monitor.clone();
     cdp.on_event("Runtime.bindingCalled", move |ev| m.binding(ev));
+    let m = monitor;
+    cdp.on_event("Target.detachedFromTarget", move |ev| m.detached(ev));
     rx
 }
 
@@ -125,6 +128,14 @@ impl Monitor {
         }
     }
 
+    /// A target went away: its clock script is no longer followed.
+    fn detached(&self, ev: &Event) {
+        let session = text(&ev.params, &["sessionId"]);
+        if !session.is_empty() {
+            self.layers.page_clock().forget(session);
+        }
+    }
+
     fn attached(self: &Arc<Self>, ev: &Event) {
         let target_id = text(&ev.params, &["targetInfo", "targetId"]).to_owned();
         let kind = text(&ev.params, &["targetInfo", "type"]).to_owned();
@@ -167,7 +178,7 @@ impl Monitor {
     /// layer first, `Runtime.runIfWaitingForDebugger` last, so nothing of the target runs unobserved.
     async fn set_up(&self, target_id: String, kind: String, session: String, waiting: bool) {
         let ports = self.layers.ice_ports().snapshot();
-        let steps: [(&str, Value); 9] = [
+        let steps: [(&str, Value); 12] = [
             (
                 "Fetch.enable",
                 json!({ "patterns": [{ "urlPattern": "*" }] }),
@@ -184,6 +195,18 @@ impl Monitor {
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({ "source": rtc_wrapper_source(&ports), "runImmediately": true }),
             ),
+            // ADR 0011 section 5: the random source is seeded (a registration of its own, never removed).
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": random_source(RANDOM_SEED), "runImmediately": true }),
+            ),
+            // ADR 0011 section 4, "Time zone and locale": the environment already says `TZ=UTC` and no
+            // `LANG`; the overrides make the page's `Intl` independent of it.
+            (
+                "Emulation.setTimezoneOverride",
+                json!({ "timezoneId": "UTC" }),
+            ),
+            ("Emulation.setLocaleOverride", json!({ "locale": "en-US" })),
             ("Page.enable", json!({})),
             ("Target.setAutoAttach", auto_attach_params()),
         ];
@@ -192,6 +215,17 @@ impl Monitor {
                 self.setup_failed(&target_id, &kind, method.to_owned(), &e.to_string());
                 return;
             }
+        }
+        // The clock script: a registration of its own (the only one that is ever replaced), at the instant
+        // the page clock has now, running in the first document of a paused target at once.
+        if let Err(e) = crate::clock::sync_target(&self.cdp, &self.layers, &session).await {
+            self.setup_failed(
+                &target_id,
+                &kind,
+                "Page.addScriptToEvaluateOnNewDocument (the clock)".to_owned(),
+                &e.to_string(),
+            );
+            return;
         }
         if waiting
             && let Err(e) = self
