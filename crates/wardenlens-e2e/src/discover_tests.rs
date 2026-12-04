@@ -641,3 +641,145 @@ fn a_failing_version_run_with_a_helper_holding_stdout_is_a_status_error_at_once(
         "{err}"
     );
 }
+
+// ---- adversary r3 ----
+
+/// Runs `f` on its own thread under a generous hang guard (TEST-5 (a)); `None` when it did not return.
+fn within<T: Send + 'static>(guard: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _gone = tx.send(f());
+    });
+    rx.recv_timeout(guard).ok()
+}
+
+fn kill_pid_file(record: &Path) {
+    if let Ok(t) = std::fs::read_to_string(record) {
+        for pid in t.split_whitespace() {
+            let _killed = std::process::Command::new("kill").arg(pid).status();
+        }
+    }
+}
+
+/// `drain_available` claims to return at `WouldBlock` or the end of input. An input that always has
+/// more (a writer that keeps the pipe full) has neither, so the drain must still return after a bounded
+/// amount of work, or the exit guard of `run_version` is never consulted.
+#[test]
+fn adv3_draining_an_input_that_never_runs_dry_returns() {
+    let done = within(Duration::from_secs(30), || {
+        let mut out = Vec::new();
+        let r = drain_available(&mut io::repeat(b'x'), &mut out, VERSION_OUTPUT_CAP);
+        (r.is_ok(), out.len())
+    });
+    assert!(
+        done.is_some(),
+        "drain_available never returned on an endless input"
+    );
+}
+
+/// The version answer is complete and the process exited 0, but a descendant that inherited stdout keeps
+/// writing (`yes`). The final drain must not read forever: `run_version` is documented as bounded by the
+/// exit guard and must return (with the version, or a named cause).
+#[test]
+fn adv3_a_helper_that_floods_stdout_after_the_answer_does_not_hang_the_version_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("helper.pid");
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        &format!(
+            "#!/bin/sh\necho 'Google Chrome 1.2.3.4'\nfor i in 1 2 3 4; do yes &\necho $! >> '{}'; done\nexit 0\n",
+            record.display()
+        ),
+    );
+    let outcome = within(Duration::from_secs(60), move || {
+        run_version(&chrome, &BTreeMap::new(), Duration::from_secs(30)).map(|v| v.full)
+    });
+    kill_pid_file(&record);
+    let outcome =
+        outcome.expect("run_version did not return within 60 s while a helper flooded stdout");
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+/// A `--version` run that never exits and writes without pause: the exit guard (the behaviour under
+/// test, so it is short) must fire, not an unbounded read.
+#[test]
+fn adv3_a_version_run_that_floods_stdout_forever_is_killed_at_the_exit_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("self.pid");
+    let chrome = stand_in(
+        dir.path(),
+        "fake",
+        &format!("#!/bin/sh\necho $$ > '{}'\nexec yes\n", record.display()),
+    );
+    let outcome = within(Duration::from_secs(60), move || {
+        run_version(&chrome, &BTreeMap::new(), Duration::from_millis(500))
+            .map(|v| v.full)
+            .map_err(|e| e.to_string())
+    });
+    kill_pid_file(&record);
+    let outcome = outcome.expect("run_version did not return within 60 s (exit guard 500 ms)");
+    let err = outcome.unwrap_err();
+    assert!(err.contains("no answer within"), "{err}");
+}
+
+// ---- the bound of one drain, exactly (#480 item 1) ----
+
+/// An endless reader that counts what was taken from it, and a finite one that ends after `left` bytes.
+struct Counting<R> {
+    inner: R,
+    taken: std::cell::Cell<usize>,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.taken.set(self.taken.get() + n);
+        Ok(n)
+    }
+}
+
+/// An endless input is read up to exactly the cap plus one chunk and no further: `cap` is kept, the rest
+/// is discarded, and the answer is "not at the end". Kills a bound that is looser (more is read), tighter
+/// (less than the cap plus a chunk), or missing.
+#[test]
+fn a_drain_of_an_endless_input_reads_exactly_the_cap_plus_one_chunk() {
+    for cap in [0_usize, 1024, 4096] {
+        let mut r = Counting {
+            inner: io::repeat(b'x'),
+            taken: std::cell::Cell::new(0),
+        };
+        let mut out = Vec::new();
+        let at_end = drain_available(&mut r, &mut out, u64::try_from(cap).unwrap()).unwrap();
+        assert!(!at_end, "cap {cap}: an endless input has no end");
+        assert_eq!(out.len(), cap, "cap {cap}: the cap is kept");
+        assert_eq!(
+            r.taken.get(),
+            cap + DRAIN_CHUNK,
+            "cap {cap}: read exactly the cap plus one chunk"
+        );
+    }
+}
+
+/// An input that ends inside the bound is read to its end (`true`), whatever the cap: the bound only cuts
+/// what has no end. One byte under, exactly at, and one over the bound.
+#[test]
+fn a_finite_input_up_to_the_bound_is_read_to_its_end_and_one_past_it_is_cut() {
+    let cap = 4096_usize;
+    let bound = cap + DRAIN_CHUNK;
+    for (len, ends) in [(bound - 1, true), (bound, false), (bound + 1, false)] {
+        let mut r = Counting {
+            inner: io::Cursor::new(vec![b'y'; len]),
+            taken: std::cell::Cell::new(0),
+        };
+        let mut out = Vec::new();
+        let at_end = drain_available(&mut r, &mut out, u64::try_from(cap).unwrap()).unwrap();
+        assert_eq!(at_end, ends, "length {len}");
+        if ends {
+            assert_eq!(r.taken.get(), len, "length {len}: everything was read");
+        } else {
+            assert_eq!(r.taken.get(), bound, "length {len}: cut at the bound");
+        }
+        assert_eq!(out.len(), len.min(cap), "length {len}");
+    }
+}

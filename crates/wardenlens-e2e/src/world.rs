@@ -1,0 +1,445 @@
+//! The state a test's pages talk to (ADR 0011 section 4): in-memory fakes of the core ports, seeded per
+//! test through a builder, and a fake clock that moves only when the test says so. Nothing here is shared
+//! between tests: every [`World`] is its own. Users and cameras are synthetic.
+
+use std::future::Future;
+use std::num::NonZeroU16;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use wardenlens_core::auth_store::{
+    AddUserError, AuthStoreError, ChangeOutcome, NewUser, SessionStore, UserAdmin, UserStore,
+};
+use wardenlens_core::camera::{
+    Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, DisplayName, Host, LinkStatus,
+    ModelRef, RtspPath, StreamSet,
+};
+use wardenlens_core::preferences::UiPreferences;
+use wardenlens_core::session::{
+    InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
+};
+use wardenlens_core::storage::{
+    SegmentCursor, SegmentListError, SegmentLister, SegmentPage, StorageSnapshot, StorageStatus,
+    StorageStatusError,
+};
+use wardenlens_core::time::{Clock, Timestamp, UnixMs};
+use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};
+use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
+
+use crate::error::Error;
+use crate::layers::IcePorts;
+
+/// The fake clock's start: **2026-01-15T12:00:00Z** (ADR 0011 section 4), as Unix milliseconds.
+pub const START_UNIX_MS: i64 = 1_768_478_400_000;
+
+/// The documented password of the synthetic user, a credential for nothing (one trailing line ending of
+/// the committed file removed, nothing else trimmed).
+const PASSWORD_FILE: &str = include_str!("../../wardenlens-api/fixtures/synthetic-user.password");
+/// The committed PHC string of that password at `Cost::CURRENT`.
+const PHC_FILE: &str = include_str!("../../wardenlens-api/fixtures/synthetic-user.phc");
+
+/// Removes exactly one trailing line ending (`\n` or `\r\n`); nothing else is trimmed.
+pub(crate) fn one_line_ending_removed(text: &str) -> &str {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
+/// The password every seeded user has: the synthetic one. The login goes through the real
+/// `wardenlens-api` verify against [`phc`].
+#[must_use]
+pub fn password() -> &'static str {
+    one_line_ending_removed(PASSWORD_FILE)
+}
+
+/// The committed PHC string of [`password`].
+#[must_use]
+pub fn phc() -> &'static str {
+    one_line_ending_removed(PHC_FILE)
+}
+
+/// The fake clock: a fixed instant that moves only through [`World::advance`].
+#[derive(Debug)]
+struct FakeClock(AtomicI64);
+
+impl Clock for FakeClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[derive(Default)]
+struct Db {
+    users: Vec<UserRecord>,
+    sessions: Vec<SessionRecord>,
+    cameras: Vec<Camera>,
+}
+
+/// One test's backend state: the users, sessions and cameras (in memory), the fake clock and the
+/// registered ICE ports. Cheap to clone; every clone is the same world (the router takes one clone for
+/// each port it needs).
+#[derive(Clone)]
+pub struct World {
+    db: Arc<Mutex<Db>>,
+    clock: Arc<FakeClock>,
+    ice: IcePorts,
+}
+
+impl std::fmt::Debug for World {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("World").finish_non_exhaustive()
+    }
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn lock(db: &Mutex<Db>) -> MutexGuard<'_, Db> {
+    db.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn invalid(what: &str, why: impl std::fmt::Display) -> Error {
+    Error::World(format!("{what}: {why}"))
+}
+
+impl World {
+    /// An empty world at 2026-01-15T12:00:00Z with no users, no cameras and no registered ICE port.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            db: Arc::new(Mutex::new(Db::default())),
+            clock: Arc::new(FakeClock(AtomicI64::new(START_UNIX_MS))),
+            ice: IcePorts::new(),
+        }
+    }
+
+    /// Seeds a user with the synthetic password. Ids are 1, 2, ... in the order of seeding.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when `name` is not a valid login name or the user already exists.
+    pub fn with_user(self, name: &str, role: Role) -> Result<Self, Error> {
+        let username = Username::parse(name).map_err(|e| invalid("a user name", e))?;
+        let hash = PasswordHash::new(phc()).map_err(|e| invalid("the synthetic PHC string", e))?;
+        let now = UnixMs::new(START_UNIX_MS).map_err(|e| invalid("the start instant", e))?;
+        {
+            let mut db = lock(&self.db);
+            if db
+                .users
+                .iter()
+                .any(|u| u.name.as_str() == username.as_str())
+            {
+                return Err(Error::World(format!("the user {name:?} is seeded twice")));
+            }
+            let next = i64::try_from(db.users.len())
+                .unwrap_or(i64::MAX)
+                .saturating_add(1);
+            let id = UserId::new(next).ok_or_else(|| invalid("a user id", "out of range"))?;
+            db.users.push(UserRecord {
+                id,
+                name: username,
+                role,
+                password_hash: hash,
+                disabled: false,
+                created_at: now,
+                password_changed_at: now,
+                preferences: UiPreferences::default(),
+            });
+        }
+        Ok(self)
+    }
+
+    /// Seeds a synthetic camera (documentation address, a made-up model, one main stream).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when `id` or `name` is not valid for a camera, or the id is already seeded.
+    pub fn with_camera(self, id: &str, name: &str) -> Result<Self, Error> {
+        let camera_id = CameraId::new(id).map_err(|e| invalid("a camera id", e))?;
+        let camera = Camera::new(
+            camera_id,
+            DisplayName::new(name).map_err(|e| invalid("a camera name", e))?,
+            ModelRef::new("acme", "synthetic-1").map_err(|e| invalid("the model", e))?,
+            Host::new("192.0.2.10").map_err(|e| invalid("the host", e))?,
+            NonZeroU16::MIN.saturating_add(553),
+            StreamSet::new(
+                RtspPath::new("/main").map_err(|e| invalid("the stream path", e))?,
+                None,
+            ),
+        );
+        {
+            let mut db = lock(&self.db);
+            if db.cameras.iter().any(|c| c.id() == camera.id()) {
+                return Err(Error::World(format!("the camera {id:?} is seeded twice")));
+            }
+            db.cameras.push(camera);
+        }
+        Ok(self)
+    }
+
+    /// Moves the fake clock forward. The only thing that moves it.
+    pub fn advance(&self, by: Duration) {
+        let ms = i64::try_from(by.as_millis()).unwrap_or(i64::MAX);
+        // A saturating add through the atomic: a `Duration` that does not fit pins the clock at the end
+        // of time rather than wrapping it into the past.
+        let _previous = self
+            .clock
+            .0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |now| {
+                Some(now.saturating_add(ms))
+            });
+    }
+
+    /// The fake clock's instant.
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    /// The clock as the router takes it.
+    pub(crate) fn clock(&self) -> Arc<dyn Clock + Send + Sync> {
+        self.clock.clone()
+    }
+
+    /// Registers the port of a listener the harness owns as an ICE (STUN or TURN) port the WebRTC wrapper
+    /// allows. **Empty by default**: the NVR's own port, or any other local service's, is refused.
+    /// Register before the browser is launched (`Fixture::start` takes the list from the world): the
+    /// wrapper of a target is built when the target is attached.
+    pub fn allow_ice_port(&self, port: u16) {
+        self.ice.allow(port);
+    }
+
+    /// The registered ICE ports, for the [`Layers`](crate::Layers) of the browser that is launched for this
+    /// world: the wrapper of its adopted page is built from them at launch.
+    #[must_use]
+    pub fn ice_ports(&self) -> IcePorts {
+        self.ice.clone()
+    }
+
+    /// The number of sessions in the fake session store.
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        lock(&self.db).sessions.len()
+    }
+
+    /// The number of seeded users.
+    #[must_use]
+    pub fn user_count(&self) -> usize {
+        lock(&self.db).users.len()
+    }
+}
+
+// ---- the ports ----
+
+impl TokenStore for World {
+    /// No bearer token exists in a browser test: the pages use the session cookie.
+    fn find(
+        &self,
+        _id: &TokenId,
+    ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
+        std::future::ready(Ok(None))
+    }
+}
+
+impl CameraDirectory for World {
+    fn list(&self) -> impl Future<Output = Result<Vec<Camera>, DirectoryError>> + Send {
+        std::future::ready(Ok(lock(&self.db).cameras.clone()))
+    }
+
+    fn get(
+        &self,
+        id: &CameraId,
+    ) -> impl Future<Output = Result<Option<Camera>, DirectoryError>> + Send {
+        std::future::ready(Ok(lock(&self.db)
+            .cameras
+            .iter()
+            .find(|c| c.id() == id)
+            .cloned()))
+    }
+}
+
+impl CameraStatus for World {
+    fn status(&self, _id: &CameraId) -> impl Future<Output = Option<LinkStatus>> + Send {
+        std::future::ready(None)
+    }
+}
+
+impl StorageStatus for World {
+    fn snapshot(&self) -> impl Future<Output = Result<StorageSnapshot, StorageStatusError>> + Send {
+        std::future::ready(Ok(StorageSnapshot::initial()))
+    }
+}
+
+impl SegmentLister for World {
+    fn list(
+        &self,
+        _camera: &CameraId,
+        _from: Timestamp,
+        _to: Timestamp,
+        _limit: usize,
+        _cursor: Option<&SegmentCursor>,
+    ) -> impl Future<Output = Result<SegmentPage, SegmentListError>> + Send {
+        std::future::ready(Ok(SegmentPage::new(Vec::new(), None)))
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "an in-memory fake of an async port"
+)]
+impl UserStore for World {
+    async fn list(&self) -> Result<Vec<UserRecord>, AuthStoreError> {
+        Ok(lock(&self.db).users.clone())
+    }
+
+    async fn find(&self, id: UserId) -> Result<Option<UserRecord>, AuthStoreError> {
+        Ok(lock(&self.db).users.iter().find(|u| u.id == id).cloned())
+    }
+
+    async fn set_preferences(
+        &self,
+        id: UserId,
+        preferences: &UiPreferences,
+    ) -> Result<ChangeOutcome, AuthStoreError> {
+        let mut db = lock(&self.db);
+        Ok(match db.users.iter_mut().find(|u| u.id == id) {
+            Some(u) => {
+                u.preferences = *preferences;
+                ChangeOutcome::Changed
+            }
+            None => ChangeOutcome::NotFound,
+        })
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "an in-memory fake of an async port"
+)]
+impl UserAdmin for World {
+    /// Users are seeded through [`World::with_user`]; the routes never add one.
+    async fn add(&self, _user: &NewUser) -> Result<UserId, AddUserError> {
+        Err(AddUserError::Full)
+    }
+
+    async fn set_password(
+        &self,
+        _name: &Username,
+        _hash: &PasswordHash,
+        _now: UnixMs,
+    ) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+
+    /// The only write the session routes make: replace the hash while it is still `old`.
+    async fn rehash_password(
+        &self,
+        name: &Username,
+        old: &PasswordHash,
+        new: &PasswordHash,
+    ) -> Result<ChangeOutcome, AuthStoreError> {
+        let mut db = lock(&self.db);
+        Ok(
+            match db.users.iter_mut().find(|u| {
+                u.name.as_str() == name.as_str() && u.password_hash.expose() == old.expose()
+            }) {
+                Some(u) => {
+                    u.password_hash = new.clone();
+                    ChangeOutcome::Changed
+                }
+                None => ChangeOutcome::NotFound,
+            },
+        )
+    }
+
+    async fn set_role(
+        &self,
+        _name: &Username,
+        _role: Role,
+    ) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+
+    async fn disable(&self, _name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+
+    async fn delete(&self, _name: &Username) -> Result<ChangeOutcome, AuthStoreError> {
+        Ok(ChangeOutcome::NotFound)
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "an in-memory fake of an async port"
+)]
+impl SessionStore for World {
+    async fn find(&self, digest: &SessionDigest) -> Result<Option<SessionRecord>, AuthStoreError> {
+        Ok(lock(&self.db)
+            .sessions
+            .iter()
+            .find(|s| s.digest.ct_eq(digest))
+            .cloned())
+    }
+
+    async fn insert_for_login(
+        &self,
+        login: &LoginInsert,
+        _now: UnixMs,
+        _limits: &SessionLimits,
+    ) -> Result<InsertOutcome, AuthStoreError> {
+        let mut db = lock(&self.db);
+        let unchanged = db.users.iter().any(|u| {
+            u.id == login.session.user_id
+                && !u.disabled
+                && u.password_changed_at == login.expected_password_changed_at
+        });
+        if !unchanged {
+            return Ok(InsertOutcome::UserChanged);
+        }
+        if let Some(revoked) = &login.revoke {
+            db.sessions.retain(|s| !s.digest.ct_eq(revoked));
+        }
+        db.sessions.push(login.session.clone());
+        Ok(InsertOutcome::Inserted)
+    }
+
+    async fn delete(&self, digest: &SessionDigest) -> Result<bool, AuthStoreError> {
+        let mut db = lock(&self.db);
+        let before = db.sessions.len();
+        db.sessions.retain(|s| !s.digest.ct_eq(digest));
+        Ok(before != db.sessions.len())
+    }
+
+    /// `last_seen` moves forward, never back.
+    async fn flush_last_seen(
+        &self,
+        seen: &[(SessionDigest, UnixMs)],
+    ) -> Result<(), AuthStoreError> {
+        let mut db = lock(&self.db);
+        for (digest, at) in seen {
+            for s in &mut db.sessions {
+                if s.digest.ct_eq(digest) && at.as_i64() > s.last_seen.as_i64() {
+                    s.touch(*at);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn prune_expired(
+        &self,
+        _now: UnixMs,
+        _limits: &SessionLimits,
+    ) -> Result<u64, AuthStoreError> {
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+#[path = "world_tests.rs"]
+mod tests;

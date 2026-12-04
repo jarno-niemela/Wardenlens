@@ -1,4 +1,21 @@
 //! Dev-only browser and screenshot test harness (ADR 0011).
+//!
+//! # What is here
+//!
+//! - **Chrome** ([`Browser`], [`discover`], [`cdp`]): the host's headless Chrome, validated, launched with the
+//!   committed argument list over a pipe and driven by an in-crate CDP client; one adopted page ([`Session`]).
+//! - **The no-network layers** ([`Layers`], [`Report`], [`Violation`], [`IcePorts`]): the resolver rule and the
+//!   scrubbed environment (in the launch), request interception, `webSocketCreated` logging, the CSP binding,
+//!   `Page.windowOpen`, the target allow-list and the WebRTC wrapper, enabled by handlers on the CDP dispatcher
+//!   task on **every** attached target. There is no switch that turns one off. [`Browser::check_layers`] (or
+//!   [`Fixture::finish`]) fails a test whose page broke a rule, listing every entry; a test that wants to show
+//!   that a block works registers the expected entry with [`Report::expect`].
+//! - **The backend for pages** ([`World`], [`Server`], [`synthetic_bundle`], [`Fixture`]): the real
+//!   `wardenlens-api` router over in-memory fakes, one router, listener, world and fake clock per test, at most
+//!   [`E2E_BROWSERS`] Chromes at a time, planted pages served through a synthetic UI bundle so they get the
+//!   production CSP.
+//! - **Stand-ins** ([`listeners`]): loopback listeners (`127.0.0.2` is "a foreign host") that count what
+//!   reaches them, and a plain-HTTP page server for the planted tests that need a page without a CSP.
 
 #![cfg_attr(
     test,
@@ -13,19 +30,37 @@
 
 mod args;
 mod browser;
+mod bundle;
 pub mod cdp;
 mod diag;
 pub mod discover;
 pub mod error;
+mod fixture;
 mod launch;
+mod layers;
 mod layout;
+pub mod listeners;
+mod monitor;
 pub mod paths;
+mod policy;
 mod procfs;
+mod report;
+mod scripts;
+mod server;
 mod session;
 mod targets;
+#[cfg(test)]
+mod testkit;
+mod world;
 
 pub use browser::Browser;
+pub use bundle::{BundleFile, synthetic_bundle};
+pub use fixture::{BrowserPermit, Fixture};
+pub use layers::{IcePorts, Layers};
+pub use report::{Report, Violation};
+pub use server::{E2E_BROWSERS, Server};
 pub use session::Session;
+pub use world::{START_UNIX_MS, World, password, phc};
 
 use std::time::Duration;
 

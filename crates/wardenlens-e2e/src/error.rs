@@ -48,7 +48,8 @@ pub enum VersionProblem {
         /// The hang guard.
         guard: Duration,
     },
-    /// It exited successfully but printed no complete line within the guard.
+    /// It exited successfully and printed nothing but whitespace. (A final line without a newline is
+    /// accepted once the process has exited.)
     NoOutput,
     /// It exited with a failure status.
     Status(String),
@@ -256,16 +257,46 @@ pub enum Error {
         listed: String,
     },
 
-    /// A target of a type the harness does not allow was attached.
-    #[error("wardenlens-e2e: unexpected {kind} target attached: {url}")]
-    UnexpectedTarget {
-        /// The CDP target type.
-        kind: String,
-        /// Its URL.
-        url: String,
+    /// The state of a test's backend could not be built: a seeded name or id is not valid, or is seeded
+    /// twice.
+    #[error("wardenlens-e2e: cannot seed the test world: {0}")]
+    World(String),
+
+    /// The test's HTTP server could not be started or reached.
+    #[error("wardenlens-e2e: the test server: {what}: {source}")]
+    Server {
+        /// What was being done.
+        what: &'static str,
+        /// The OS error.
+        source: io::Error,
     },
 
-    /// Chrome did not exit after `Browser.close` and a kill.
+    /// The router, the session routes or the synthetic UI bundle could not be built.
+    #[error("wardenlens-e2e: cannot build the test router: {0}")]
+    Router(String),
+
+    /// The test's page broke a no-network rule (ADR 0011 section 3): the end-of-test check found entries
+    /// nobody expected, or an expected entry that never came. Every entry is listed.
+    #[error("wardenlens-e2e: {}", format_violations(.unexpected, .missing))]
+    Violations {
+        /// The entries nothing expected.
+        unexpected: Vec<String>,
+        /// The expectations nothing matched.
+        missing: Vec<String>,
+    },
+
+    /// A layer could not be enabled on the adopted page, so the test must not use it.
+    #[error("wardenlens-e2e: cannot enable the {step} layer on the {kind} target: {cause}")]
+    LayerSetup {
+        /// The step that failed, for example `Fetch.enable`.
+        step: String,
+        /// The target type.
+        kind: String,
+        /// The observed cause.
+        cause: String,
+    },
+
+    /// Chrome did not exit within the guard after the kill (SIGKILL of its process group).
     #[error("wardenlens-e2e: Chrome did not exit within {guard:?} of the kill")]
     ExitTimeout {
         /// The guard.
@@ -293,6 +324,25 @@ pub enum Error {
     },
 }
 
+fn format_violations(unexpected: &[String], missing: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !unexpected.is_empty() {
+        parts.push(format!(
+            "the page broke the no-network rules ({} entries): {}",
+            unexpected.len(),
+            unexpected.join("; ")
+        ));
+    }
+    if !missing.is_empty() {
+        parts.push(format!(
+            "expected but never reported ({} entries): {}",
+            missing.len(),
+            missing.join("; ")
+        ));
+    }
+    parts.join(" | ")
+}
+
 fn format_tried(tried: &[(PathBuf, FileProblem)]) -> String {
     tried
         .iter()
@@ -315,17 +365,63 @@ fn shell_message(problem: &FileProblem) -> String {
 }
 
 /// Text from Chrome (its stderr, protocol error messages, target types and URLs) is untrusted and ends up
-/// in failure messages printed to a terminal: every control
-/// character (C0, DEL, C1) is replaced by its Rust escape, so an escape sequence or a carriage return
-/// cannot rewrite what the developer sees.
+/// in failure messages printed to a terminal: every control character (C0, DEL, C1) and every invisible
+/// format character that can reorder or hide text (the Unicode bidi overrides, embeddings and isolates,
+/// the marks, the zero-width characters, the line and paragraph separators) is replaced by its Rust
+/// escape, so an escape sequence, a carriage return or a bidi override cannot rewrite what the developer
+/// sees.
 pub(crate) fn escape_controls(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
-            if c.is_control() {
+            if c.is_control() || is_invisible_format(c) {
                 c.escape_default().collect::<Vec<_>>()
             } else {
                 vec![c]
             }
         })
         .collect()
+}
+
+/// Every character Unicode marks `Default_Ignorable_Code_Point` or category `Cf`, plus the two line breaks
+/// (`U+2028`, `U+2029`): characters that change how text is laid out or hide it. The list is written out
+/// range by range (the standard library has no property lookup): soft hyphen, combining grapheme joiner,
+/// Arabic number signs (`U+0600..=U+0605`), end of ayah, the Syriac abbreviation mark, the Arabic
+/// pound and piastre marks, Kaithi number signs, the Egyptian hieroglyph format controls
+/// (`U+13430..=U+13440`), Arabic letter mark, Hangul fillers, Khmer inherent vowels, the Mongolian free variation selectors and
+/// vowel separator (`U+180B..=U+180F`), the zero-width and bidi marks (`U+200B..=U+200F`), the bidi
+/// embeddings and overrides (`U+202A..=U+202E`), the word joiner, invisible operators and bidi isolates
+/// and deprecated format controls (`U+2060..=U+206F`), the Hangul filler `U+3164`, the variation
+/// selectors (`U+FE00..=U+FE0F`), the byte order mark, `U+FFA0`, the specials `U+FFF0..=U+FFFB`, the
+/// shorthand format controls (`U+1BCA0..=U+1BCA3`), the musical format characters
+/// (`U+1D173..=U+1D17A`), the tag characters and the supplementary variation selectors
+/// (`U+E0000..=U+E0FFF`).
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{13440}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }

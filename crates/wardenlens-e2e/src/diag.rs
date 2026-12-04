@@ -20,13 +20,52 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A value that threads wait on: **the mutex and the condition variable that goes with it, in one
+/// value.** A `Condvar` must only ever be used with one mutex (std documents that mixing may panic), and
+/// a wake-up signalled on the wrong variable is lost; holding the pair together makes both mistakes
+/// impossible to write, not merely tested for.
+#[derive(Debug)]
+struct Signal<T> {
+    value: Mutex<T>,
+    changed: Condvar,
+}
+
+impl<T: Clone> Signal<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value: Mutex::new(value),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Replaces the value and wakes every waiter.
+    fn set(&self, value: T) {
+        *lock(&self.value) = value;
+        self.changed.notify_all();
+    }
+
+    fn get(&self) -> T {
+        lock(&self.value).clone()
+    }
+
+    /// Blocks the calling (non-async) thread while `waiting(value)` holds, at most `grace`; returns the
+    /// value then.
+    fn wait_while(&self, grace: Duration, waiting: impl FnMut(&mut T) -> bool) -> T {
+        let guard = lock(&self.value);
+        let (guard, _timeout) = self
+            .changed
+            .wait_timeout_while(guard, grace, waiting)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
+    }
+}
+
 /// Exit status and stderr tail of one Chrome process, shared by the threads that learn them.
 #[derive(Debug)]
 pub(crate) struct Diagnostics {
     tail: Mutex<VecDeque<String>>,
-    exit: Mutex<Option<String>>,
-    stderr_done: Mutex<bool>,
-    changed: Condvar,
+    exit: Signal<Option<String>>,
+    stderr_done: Signal<bool>,
     exit_watch: watch::Sender<bool>,
     /// How often `settle` ran: lets a test prove that a failure path waited for the status and the tail.
     #[cfg(test)]
@@ -37,9 +76,8 @@ impl Diagnostics {
     pub(crate) fn new() -> Self {
         Self {
             tail: Mutex::new(VecDeque::new()),
-            exit: Mutex::new(None),
-            stderr_done: Mutex::new(false),
-            changed: Condvar::new(),
+            exit: Signal::new(None),
+            stderr_done: Signal::new(false),
             exit_watch: watch::channel(false).0,
             #[cfg(test)]
             settle_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -58,14 +96,13 @@ impl Diagnostics {
 
     /// Records the exit status (the text of `ExitStatus`) and wakes everyone waiting for it.
     pub(crate) fn set_exit(&self, status: String) {
-        *lock(&self.exit) = Some(status);
-        self.changed.notify_all();
+        self.exit.set(Some(status));
         self.exit_watch.send_replace(true);
     }
 
     /// The exit status, once known.
     pub(crate) fn exit_status(&self) -> Option<String> {
-        lock(&self.exit).clone()
+        self.exit.get()
     }
 
     /// A receiver that turns `true` when the exit status is recorded (for async waiters).
@@ -75,28 +112,17 @@ impl Diagnostics {
 
     /// Blocks the calling (non-async) thread for the exit status, at most `grace`.
     pub(crate) fn wait_exit(&self, grace: Duration) -> Option<String> {
-        let guard = lock(&self.exit);
-        let (guard, _timeout) = self
-            .changed
-            .wait_timeout_while(guard, grace, |e| e.is_none())
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.clone()
+        self.exit.wait_while(grace, |e| e.is_none())
     }
 
     /// Records that the stderr pipe reached its end: every line Chrome wrote is in the tail.
     pub(crate) fn set_stderr_done(&self) {
-        *lock(&self.stderr_done) = true;
-        self.changed.notify_all();
+        self.stderr_done.set(true);
     }
 
     /// Blocks the calling (non-async) thread until the stderr drain has ended, at most `grace`.
     pub(crate) fn wait_stderr_done(&self, grace: Duration) -> bool {
-        let guard = lock(&self.stderr_done);
-        let (guard, _timeout) = self
-            .changed
-            .wait_timeout_while(guard, grace, |done| !*done)
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard
+        self.stderr_done.wait_while(grace, |done| !*done)
     }
 
     /// Waits (at most `grace` each) for the exit status and for the end of stderr, so that a failure

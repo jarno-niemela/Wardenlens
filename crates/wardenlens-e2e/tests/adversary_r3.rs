@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
-use wardenlens_e2e::Browser;
+use wardenlens_e2e::{Browser, BrowserPermit};
 
 /// Every process (any owner) whose command line names `dir`, with the owner of its `/proc/<pid>`.
 fn naming_any_owner(dir: &Path) -> Vec<(u32, u32, String)> {
@@ -49,7 +49,9 @@ async fn adv3_every_chrome_process_naming_the_directory_is_visible_to_the_uid_fi
         let uid = std::fs::metadata("/proc/self").unwrap().uid();
         let mut env = BTreeMap::new();
         env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
-        let browser = Browser::launch_with_env(env).await.unwrap();
+        let browser = Browser::launch_with_env(BrowserPermit::acquire().await.unwrap(), env)
+            .await
+            .unwrap();
         let dir = browser.dir().to_path_buf();
         // Let the page be live (a renderer exists), with a real round trip, not a sleep.
         let _v = browser.page().evaluate("1 + 1").await.unwrap();
@@ -83,7 +85,9 @@ async fn adv3_a_symlinked_tmpdir_does_not_hide_chrome_processes_from_the_scan() 
         let mut env = BTreeMap::new();
         env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
         env.insert("TMPDIR".to_owned(), link.to_str().unwrap().to_owned());
-        let browser = Browser::launch_with_env(env).await.unwrap();
+        let browser = Browser::launch_with_env(BrowserPermit::acquire().await.unwrap(), env)
+            .await
+            .unwrap();
         let spelled = browser.dir().to_path_buf();
         let real_dir = real.path().join(spelled.file_name().unwrap());
         let _v = browser.page().evaluate("1 + 1").await.unwrap();

@@ -8,21 +8,30 @@ publish.workspace = true
 repository.workspace = true
 
 # ADR 0011 section 1 and section 10: only crates that are already in Cargo.lock. A leaf crate: nothing depends on
-# it and the `wardenlens` binary does not link it (ADR 0004 section 8). `wardenlens-core` and `wardenlens-api`
-# (the fakes and the router) are added by the part that needs them (#470).
+# it and the `wardenlens` binary does not link it (ADR 0004 section 8).
 [dependencies]
+# #470 (ADR 0011 section 4): the real router over in-memory fakes of the core ports. `test-support` is the
+# core's in-memory segment files; the e2e crate is dev-only, so the feature never reaches a product build.
+wardenlens-core = { workspace = true, features = ["test-support"] }
+wardenlens-api = { path = "../wardenlens-api" }
+# `axum::serve` of the test router (already locked; the same features as the `wardenlens` binary).
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+# The sha256 of the synthetic UI bundle's files (the manifest names them); already locked through the api.
+sha2 = { version = "0.11.1", default-features = false }
 thiserror = { workspace = true }
 tempfile = { workspace = true }
 serde_json = "1.0.154"
 # geteuid (the start-up cleanup only touches our own directories) and pidfd_open / pidfd_send_signal (kill a
 # child by a descriptor that cannot name a reused pid); no unsafe needed.
 rustix = { workspace = true }
-# `rt` for spawn and the timeout of the teardown scan, `sync` for the oneshots and the bounded event channel,
-# `time` for the hang guards.
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time"] }
+# `rt` for spawn and the timeout of the teardown scan, `sync` for the oneshots, the bounded event channel and
+# the browser semaphore, `time` for the hang guards, `net` for the test listeners (the router's, the
+# recorders of the planted tests).
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time", "net", "io-util"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "test-util", "sync"] }
+secrecy = { workspace = true }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "test-util", "sync", "net", "io-util"] }
 
 [lints]
 workspace = true

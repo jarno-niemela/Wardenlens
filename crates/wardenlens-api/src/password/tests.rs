@@ -382,3 +382,117 @@ fn verify_stored_is_the_production_verdict() {
     let junk = PasswordHash::new("$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA").unwrap();
     assert!(!verify_stored(&junk, &pw));
 }
+
+// ---- the synthetic e2e user (ADR 0011 section 4, #470) ----
+
+/// The two committed files of the synthetic login of the e2e harness. The password is a credential for
+/// nothing; the PHC string is its hash at `Cost::CURRENT`, committed so a browser test never hashes at
+/// run time (about 0.2 s per login) and so the string is reviewable.
+const SYNTHETIC_PHC_FILE: &str = include_str!("../../fixtures/synthetic-user.phc");
+const SYNTHETIC_PASSWORD_FILE: &str = include_str!("../../fixtures/synthetic-user.password");
+
+/// The command that regenerates the PHC string, printed by every failure that needs it.
+const REGENERATE: &str = "cargo test -p wardenlens-api --locked -- --ignored --nocapture prints_synthetic_phc \
+(then put the printed line in crates/wardenlens-api/fixtures/synthetic-user.phc)";
+
+/// Exactly one trailing line ending (`\n` or `\r\n`) is removed; nothing else is trimmed, so a password
+/// with spaces keeps them (the e2e crate applies the same rule to the same files).
+fn one_line_ending_removed(text: &str) -> &str {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
+#[test]
+fn trimming_removes_exactly_one_trailing_line_ending_and_nothing_else() {
+    for (raw, want) in [
+        ("pw\n", "pw"),
+        ("pw\r\n", "pw"),
+        ("pw", "pw"),
+        ("pw\n\n", "pw\n"),
+        ("pw\r\n\r\n", "pw\r\n"),
+        (" a b \n", " a b "),
+        ("pw\r", "pw\r"),
+        ("\npw", "\npw"),
+        ("", ""),
+    ] {
+        assert_eq!(one_line_ending_removed(raw), want, "{raw:?}");
+    }
+}
+
+#[test]
+fn the_synthetic_password_has_no_whitespace_other_than_its_one_line_ending() {
+    let pw = one_line_ending_removed(SYNTHETIC_PASSWORD_FILE);
+    assert_ne!(pw, "");
+    assert_eq!(
+        pw,
+        pw.trim(),
+        "leading or trailing whitespace in the password file"
+    );
+    assert!(!pw.contains(['\n', '\r']), "more than one line");
+    let phc = one_line_ending_removed(SYNTHETIC_PHC_FILE);
+    assert_eq!(phc, phc.trim(), "whitespace around the PHC string");
+    assert!(!phc.contains(['\n', '\r', ' ']), "more than one line");
+}
+
+/// A `Cost::CURRENT` change must regenerate the committed string: its algorithm and `m`, `t`, `p` are the
+/// current ones.
+#[test]
+fn the_synthetic_phc_has_the_current_algorithm_and_cost() {
+    let phc = one_line_ending_removed(SYNTHETIC_PHC_FILE);
+    let prefix = format!(
+        "$argon2id$v=19$m={},t={},p={}$",
+        Cost::CURRENT.memory_kib,
+        Cost::CURRENT.iterations,
+        Cost::CURRENT.lanes
+    );
+    assert!(
+        phc.starts_with(&prefix),
+        "fixtures/synthetic-user.phc is {phc:?}, which does not start with {prefix:?}; regenerate it: {REGENERATE}"
+    );
+    assert_eq!(
+        stored_cost(phc),
+        Ok(Cost::CURRENT),
+        "the stored cost differs from Cost::CURRENT; regenerate it: {REGENERATE}"
+    );
+}
+
+/// `verify_stored` accepts the documented password against the committed string and rejects a different
+/// one, so a string that matches the parameters but not the password, or a stale password file, fails the
+/// gate and not a browser test.
+#[test]
+fn the_synthetic_password_verifies_against_the_synthetic_phc_and_another_does_not() {
+    let hash = PasswordHash::new(one_line_ending_removed(SYNTHETIC_PHC_FILE)).unwrap();
+    let pw = secret(one_line_ending_removed(SYNTHETIC_PASSWORD_FILE));
+    assert!(
+        verify_stored(&hash, &pw),
+        "the committed password does not verify against the committed PHC string; regenerate it: {REGENERATE}"
+    );
+    for wrong in [
+        "synthetic-e2e-password-2",
+        "SYNTHETIC-E2E-PASSWORD-1",
+        "synthetic-e2e-password-1 ",
+        "synthetic-e2e-password-",
+        "",
+    ] {
+        assert!(!verify_stored(&hash, &secret(wrong)), "{wrong:?} verified");
+    }
+    // The trailing newline of the file is not part of the password: with it the file does not verify.
+    assert!(SYNTHETIC_PASSWORD_FILE.ends_with('\n'));
+    assert!(!verify_stored(&hash, &secret(SYNTHETIC_PASSWORD_FILE)));
+}
+
+/// The generator of `fixtures/synthetic-user.phc`: hashes the committed password with the production
+/// `hash_new_password` and prints the PHC string. Run by a maintainer, never by the gate:
+/// `cargo test -p wardenlens-api --locked -- --ignored --nocapture prints_synthetic_phc`.
+#[test]
+#[ignore = "the generator of fixtures/synthetic-user.phc; run by hand"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the generator prints the string for the maintainer"
+)]
+fn prints_synthetic_phc() {
+    let pw = secret(one_line_ending_removed(SYNTHETIC_PASSWORD_FILE));
+    let hash = hash_new_password(&pw).unwrap();
+    println!("{}", hash.expose());
+}

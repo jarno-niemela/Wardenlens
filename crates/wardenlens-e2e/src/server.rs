@@ -1,0 +1,205 @@
+//! The real `wardenlens-api` router, served for one test (ADR 0011 section 4): **one router, one listener,
+//! one [`World`] and one fake clock per test**, on the test's own tokio runtime, listening on
+//! `127.0.0.1:0` and dying with the test. The router is the one the product builds, from
+//! `router_with_sessions`, served with `axum::serve` (the hand-written accept loop of the `cli` crate, with
+//! its connection bounds, is **not** exercised). Plain HTTP on loopback, which ADR 0009 permits: the
+//! browser's `Origin` is `http://127.0.0.1:<port>`, the same as the `Host`, so the `Origin` rule is
+//! exercised for real.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
+
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::task::JoinHandle;
+use wardenlens_api::{CsrfKey, SessionConfig, SessionPorts, UiAssets, router_with_sessions};
+use wardenlens_core::config::{AllowedOrigin, Environment};
+use wardenlens_core::session::SessionLimits;
+use wardenlens_core::storage::MemorySegmentFiles;
+
+use crate::error::Error;
+use crate::world::World;
+
+/// How many Chromes may run at once in a test process (ADR 0011 section 4). One hardened Chrome holding a
+/// 2560 px page after a screenshot measured 370 MiB of proportional set size over 16 processes (M19), so
+/// two are about 0.75 GiB on a host with 23 GiB and 4 cores whose gate shares them with cargo and other
+/// agents; determinism does not depend on the number, only wall time and memory do. A host with less
+/// memory lowers the constant by editing it; it is not an environment knob.
+pub const E2E_BROWSERS: usize = 2;
+
+/// A bound on how many holders of a resource there can be at once; a process-wide one limits the Chromes.
+#[derive(Debug, Clone)]
+pub(crate) struct Permits(Arc<Semaphore>);
+
+impl Permits {
+    pub(crate) fn new(n: usize) -> Self {
+        Self(Arc::new(Semaphore::new(n)))
+    }
+
+    /// Waits for a permit. The permit is released when it is dropped: the caller drops it only after
+    /// Chrome is killed, waited for and its directory deleted.
+    pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit, Error> {
+        self.0
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_closed| Error::Router("the browser semaphore was closed".to_owned()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available(&self) -> usize {
+        self.0.available_permits()
+    }
+}
+
+/// The process-wide permits of [`E2E_BROWSERS`] Chromes. A `tokio` semaphore belongs to no runtime, so
+/// the first test to finish does not take it away from the others (unlike a shared listener).
+pub(crate) fn browser_permits() -> &'static Permits {
+    static PERMITS: OnceLock<Permits> = OnceLock::new();
+    PERMITS.get_or_init(|| Permits::new(E2E_BROWSERS))
+}
+
+/// The CSRF key of the test router: synthetic, a key for nothing.
+const CSRF_KEY: [u8; 32] = [9; 32];
+
+/// A test's HTTP server. Dropping it stops it; [`Server::stop`] does so and waits.
+#[derive(Debug)]
+pub struct Server {
+    port: u16,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    /// Binds `127.0.0.1:0`, builds the real router over `world` with `ui` as the web UI (pass a
+    /// [`synthetic_bundle`](crate::synthetic_bundle) for a planted page) and serves it.
+    ///
+    /// The port is ephemeral and never 8080. The allowed `Origin` is `http://127.0.0.1:<port>`, the
+    /// cookie is not `Secure` (plain HTTP on loopback).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Server`] when the listener cannot be bound; [`Error::Router`] when the router cannot be
+    /// built.
+    pub async fn start(world: &World, ui: UiAssets) -> Result<Self, Error> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|source| Error::Server {
+                what: "binding 127.0.0.1:0",
+                source,
+            })?;
+        let port = listener
+            .local_addr()
+            .map_err(|source| Error::Server {
+                what: "reading the bound address",
+                source,
+            })?
+            .port();
+        let router = build_router(world, ui, port)?;
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let serve = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                // A dropped sender also ends the server: it dies with the test.
+                let _stopped = stopped.await;
+            });
+            // The only error is the listener failing; the test sees refused connections then.
+            let _ended = serve.await;
+        });
+        Ok(Self {
+            port,
+            stop: Some(stop),
+            task: Some(task),
+        })
+    }
+
+    /// The listening port.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// `http://127.0.0.1:<port>`.
+    #[must_use]
+    pub fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The URL of `path` (which starts with `/`) on this server.
+    #[must_use]
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.origin())
+    }
+
+    /// Stops the server and waits until its accept task has ended: the listener is closed when this
+    /// returns. The task is aborted, not asked to finish, because a graceful shutdown waits for every open
+    /// keep-alive connection to drain and nothing here needs them drained (Chrome is already gone when a
+    /// [`Fixture`](crate::Fixture) stops its server). **The per-connection tasks `axum::serve` spawned are
+    /// detached, not aborted**: they end when their peers close, which is at once for a dead browser, and
+    /// otherwise when the test's runtime ends. (An earlier version of this comment blamed a 20 s stop on
+    /// preloading connections; that delay was the round trip of a refused prerender session in the
+    /// end-of-test check, now bounded, not the server.)
+    pub async fn stop(mut self) {
+        self.shutdown();
+        if let Some(task) = self.task.take() {
+            task.abort();
+            // An aborted task ends as `Cancelled`; a panicked one has already printed its message.
+            let _joined = task.await;
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            // The task may be gone already.
+            let _sent = tx.send(());
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// The real router over `world`: no bearer token exists, the session routes are on, the allowed `Origin`
+/// is the one `port` makes.
+fn build_router(world: &World, ui: UiAssets, port: u16) -> Result<axum::Router, Error> {
+    let origin = AllowedOrigin::parse_header(&format!("http://127.0.0.1:{port}"))
+        .map_err(|e| Error::Router(format!("the allowed origin: {e:?}")))?;
+    let config = SessionConfig {
+        limits: SessionLimits::DEFAULT,
+        allowed_origins: vec![origin],
+        secure_origin: false,
+        tls: false,
+        environment: Environment::Production,
+        ui_bundle: Some(ui.bundle_id().to_owned()),
+        csrf_key: CsrfKey::from_bytes(&CSRF_KEY),
+    };
+    router_with_sessions(
+        Arc::new(world.clone()),
+        world.clone(),
+        world.clone(),
+        world.clone(),
+        world.clone(),
+        MemorySegmentFiles::new(),
+        SessionPorts {
+            users: world.clone(),
+            sessions: world.clone(),
+            config,
+            clock: world.clock(),
+            ui: Some(ui),
+        },
+    )
+    .map_err(|e| Error::Router(e.to_string()))
+}
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

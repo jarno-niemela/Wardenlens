@@ -255,7 +255,7 @@ utility process shows `Seccomp: 2` and `NoNewPrivs: 1`.
 --ozone-platform=headless
 --ozone-override-screen-size=800,600
 --use-angle=swiftshader-webgl
---disable-features=TranslateUI,MediaRouter
+--disable-features=TranslateUI,MediaRouter,WebRtcHideLocalIpsWithMdns,IsolateSandboxedIframes,FedCm,WebPayments,ServiceWorkerPaymentApps
 # determinism (section 5)
 --force-device-scale-factor=1
 --font-render-hinting=none
@@ -320,8 +320,9 @@ about:blank
 - **Teardown is an explicit `async fn`, never `Drop`.** Every test ends with `browser.teardown().await` (a test-scoped guard whose `Drop`
   only logs that teardown was not called). **`Drop` does best-effort work and nothing else**: it calls `Child::kill` (non-blocking), never
   waits, never calls `blocking_recv` or any other blocking call from a runtime thread, and **never panics** (ERR-1; a panic in `Drop`
-  during unwinding aborts); whatever it could not do is left to the next run's start-up cleanup. **The teardown order:** (1) send
-  `Browser.close` and give it 5 s, then kill Chrome if it is still there; (2) wait for the child; (3) close the harness's pipe ends,
+  during unwinding aborts); whatever it could not do is left to the next run's start-up cleanup. **The teardown order (changed in #470 round 5):** (1) **kill Chrome at
+  once**, SIGKILL of its process group (Chrome is spawned with `process_group(0)`; there is **no `Browser.close`**, which runs unload handlers and detaches sessions,
+  M36 and M40); (2) wait for the child, up to 5 s; (3) close the harness's pipe ends,
   join the stderr drain **and the writer thread** (each bounded by a 5 s guard, above); (4) **scan `/proc` until no process names the
   directory `<dir>` in its command line**; (5) remove `<dir>` with `std::fs::remove_dir_all` and **check that it is gone**, repeating
   the scan and the removal once if it is back; (6) **only then release the process-wide semaphore permit** (section 4). A permit released
@@ -381,7 +382,16 @@ Every test runs with **all** of the following; there is no way to turn a layer o
    `http://127.0.0.1:<test port>` are failed with `BlockedByClient` and **logged**. `data:` and `blob:` URLs are not network
    requests and are allowed (the production CSP admits `data:` images and `blob:` media and images, ADR 0010 section 5); whether
    `Fetch` pauses them was **not measured**; every other scheme (`file:`, `ftp:`, `chrome:`, `chrome-extension:`, `filesystem:`,
-   `about:` other than `about:blank`) is logged as a violation. Interception does **not** see WebSockets (table above).
+   `about:` other than `about:blank` and `about:srcdoc`, the same-origin frames the production CSP admits, which are allowed) is logged as a
+   violation (and failed). Interception does **not** see WebSockets (table above). **Nor does it see speculative network**: a
+   `<link rel=preconnect|dns-prefetch|prefetch|preload|modulepreload|prerender>` to another origin opens a connection (and an `https` one sends a
+   TLS ClientHello) that interception, the CSP and `webSocketCreated` all miss (M34). Two layers: the reporter script fails the test for every
+   such link outside the page's own origin, however it gets into the document (markup, script, `setAttribute`, `rel`/`href` setters,
+   `relList`: a `MutationObserver` from document start, wrapped setters, a scan at `DOMContentLoaded` and `load`), and the profile is started with
+   `net.network_prediction_options = 2` ("Preload pages" off), written to `profile/Default/Preferences` before Chrome starts, which stopped the
+   connections in the measurement. The reporter is **best effort** (a page that blinds it in a way not measured here would not be reported); the preference is the
+   control. **Browser-process fetchers** (FedCM, payment manifests) are not seen by `Fetch` at all and are closed by disabled features (M38); **WebTransport** is
+   denied and detected, not prevented by a switch (M37). Unload-time requests are never made: the browser is killed at the end of a test, not closed (M36).
 4. **WebSocket reporting.** `Network.webSocketCreated` is enabled; **any URL other than `ws://127.0.0.1:<test port>/...` (and
    `wss` never occurs) is a violation**. Measured (M11): without a CSP, a WebSocket to another loopback port was created, was
    reported by `webSocketCreated` and reached the other listener; interception saw nothing of it.
@@ -404,18 +414,37 @@ Every test runs with **all** of the following; there is no way to turn a layer o
      (already running, so not paused), the harness enables the layers on its session and **only then navigates it** to the test URL, so
      the init scripts apply to that navigation. Exactly **one session per target**;
    - (b) enables **browser-level auto-attach**, `Target.setAutoAttach { autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
-     filter: [{type: "page"}, {type: "iframe"}, {type: "worker"}, {type: "shared_worker"}, {type: "service_worker"}] }`, and repeats it
-     on every attached session so children are attached too. **The `filter` attaches only those five types: `browser_ui` and every
-     other `chrome://` target are never attached** (M28: without a filter the browser UI target was attached). The exact semantics of
-     an unlisted type under a `filter` without a trailing `{}` entry **must be confirmed by #285's first run** (the harness asserts
-     that no `browser_ui` session ever appears);
+     filter: [{type: "browser", exclude: true}, {type: "tab", exclude: true}, {type: "browser_ui", exclude: true}, {}] }`, and repeats it
+     on every attached session so children are attached too. **The filter is exclude-style and ends in a catch-all `{}`** (round 5 of this
+     ADR, implemented by #470): `browser` and `tab` are Chrome's own defaults and `browser_ui` is the target Chrome starts with
+     (`chrome://omnibox-popup.top-chrome/`, M28), so none of them is ever attached; **every other type, including one a later Chrome adds, is
+     attached, paused, and refused by the allow-list of item (d)**, so the filter fails closed instead of silently never seeing a type (a
+     list of five included types did not). M33: with this filter the starting Chrome attached exactly the adopted page.
    - (c) for **every attached target**, while it is paused at start, enables `Fetch`, `Network` logging (`webSocketCreated`) and the
      CSP binding with the init scripts of section 4 and item 8, **then** sends `Runtime.runIfWaitingForDebugger`; **`Page.enable` on every
      page session, and every `Page.windowOpen` event is recorded as a violation** (M21: the event reported the URL even when the
-     popup blocker refused the call);
+     popup blocker refused the call). **All of this is done by handlers that run on the CDP dispatcher task** (`Cdp::on_event`), which
+     record before they return and spawn what has to be sent, never by a consumer that reads events in the test's own task: a popup that
+     is paused holds `Input.dispatchMouseEvent` (the `mouseReleased` of its click) open, so a sequential consumer deadlocks (#469). The
+     same inline order means that once any command is answered, everything Chrome sent before it has been recorded (the end-of-test
+     check is one round trip on the browser connection and one on the page);
    - (d) applies an **allow-list, not a deny-list**: the adopted page and its `iframe` targets are allowed; **every other attached
      target fails the test** (type and URL in the message), whatever its type, so a type added in a later Chrome fails closed. (The
      production CSP has no `frame-src`, `default-src 'none'` applies, so iframes are same-origin `about:blank` or `srcdoc` at most.)
+     **A refused target is failed closed, given the wrappers, resumed, and left open** (#470; #469 asked for a close instead of a resume, and
+     M31 shows that a close does not work): `Fetch.enable` with every request of its session failed whatever its URL (without it the popup's
+     navigation sent a request to the other loopback port); the binding, the reporter and the WebRTC wrapper run **in its first document at once**
+     (`runImmediately`), because the opener can reach that document before anything else (`w.RTCPeerConnection`, M32); and
+     `Runtime.runIfWaitingForDebugger`, because the opener's `window.open` waits for the popup and a paused one holds the opener's click open even
+     after `Target.closeTarget` answered `success` (M31). It is **not closed**: a request that `Fetch` has paused and the harness has not answered
+     yet is continued by Chrome when the target goes away, so closing right after the resume let `GET /popup` through in about one run in four
+     (M31). It stays open, every request failed, until the browser is torn down. (A target with no session in its event, or one whose layers
+     cannot be enabled, can only be closed. **A target that cannot be closed either, a dedicated worker, stays paused and is not inert** (M40): the moment the harness finds one (its layers failed on a
+     non-page target, or `Target.closeTarget` errored) it records the violation **first** and then **kills Chrome at once**; the end-of-test check returns the recorded
+     violations (a transport error of the dead browser never hides them). Targets that are announced (`Target.setDiscoverTargets`, `Target.targetCreated`) and never
+     attached are recorded too. **Nothing navigates a page or closes the browser at the end of a test**: the end is the fence (round trips on the browser, the page and each
+     refused session), the verdict of the report, and a SIGKILL of Chrome's process group; the teardown always kills. A SIGKILL runs no unload handler, so the unload-time
+     requests of M36 are never made.)
    - (e) **keeps popup blocking on** (it drops `--disable-popup-blocking`, section 2) and **never turns it off to make a test pass**.
    M21: with popup blocking on, a script-only `window.open` (no user gesture) **returned `null`, the other listener received nothing
    because the popup blocker refused the call, not because of auto-attach**, and `Page.windowOpen` still reported the URL; a
@@ -479,9 +508,12 @@ port**, **with popup blocking left on** (it is never turned off to make this pas
 click driven by `Input.dispatchMouseEvent` so that it carries a **user gesture**: a target is really created, auto-attach reports it, and the
 test fails naming the target; (f2) a **script-only `window.open` with no gesture**: the blocker refuses it (M21) and the test fails through the
 `Page.windowOpen` violation, not through a target; (f3) a **`target=_blank` anchor click**: a target is created and the test fails; in all three
-the other listener receives nothing; (g) **WebRTC, configuration**: an `RTCPeerConnection` with `iceServers: [{urls:
+the other listener receives no **request** (a bare TCP connection from Chrome's navigation preconnect is not a request, M31; the tests count connections that
+sent a byte, after the browser is gone); (g) **WebRTC, configuration**: an `RTCPeerConnection` with `iceServers: [{urls:
 'stun:127.0.0.2:3478'}]`, the same through `RTCPeerConnection.prototype.constructor`, and the same from a same-origin `about:blank` iframe
-the page creates, must each throw, be reported and fail the test, and a recording UDP listener on `127.0.0.2` receives nothing; (h)
+the page creates, must each throw, be reported and fail the test, and a recording UDP listener on `127.0.0.2` receives nothing, and the same through the first document of a popup the page opens in a click
+(`new w.RTCPeerConnection(...)` on the returned window, M32), and with getters that answer differently on a second read (the wrapper copies every value
+once and passes only its copy); (h)
 **WebRTC, remote candidate**: `setRemoteDescription` with an SDP whose `a=candidate:` line is at `127.0.0.2`, and `addIceCandidate` with
 such a candidate, each rejected, reported and failing the test, with the recording listener empty; plus an unparsable `a=candidate` line,
 which must also fail closed.
@@ -1193,6 +1225,84 @@ time (`2026-12-03T03:44:48Z` in the run): hence the `navigationStart` getter and
 `<base> + 28` bytes): base 34 gave `TMPDIR` 62 and a `SingletonSocket` path of **103** bytes, base 35 gave 104, base 38 gave **107**, and
 all three started and answered (`answer=ok`). The directory entry was `com.google.Chrome.XXXXXX` (the 18-byte prefix); the 22-byte Chromium
 prefix of section 2 is from the source and is not measured here.
+
+**M31. Refused popups** (#470, Chrome 158.0.8127.36, planted tests (f1) and (f3), a counting TCP listener on another loopback port, popup blocking on).
+A `window.open` inside a click whose popup was **closed without a resume** (`Target.closeTarget` answered `success: true`): `Input.dispatchMouseEvent`
+`mouseReleased` got no answer in 20 s (the handler is inside `window.open`, which waits for the popup). With `Fetch.enable` on the popup's session
+(every request failed), then `Runtime.runIfWaitingForDebugger`, then `Target.closeTarget` straight away: the click returned, and **`GET /popup`
+reached the listener in about one run in four** (the request was paused by `Fetch`, the harness had not answered yet, and Chrome continued it when the
+target went away: no `Fetch.requestPaused` was ever seen by the harness in those runs). With the same steps and **no close**: no request in 14 runs of
+(f1) and (f3) and in every later run of the full planted set (more than 40), and `Fetch.requestPaused` for `/popup` seen with its session refused every time it was looked at; with the `Fetch.enable` step removed a
+request arrived every run. In every variant a **bare TCP connection** (no byte) may reach the listener: Chrome's navigation preconnect, which no
+interception sees, so the planted tests count requests (connections that sent a byte), after the browser is gone.
+
+**M32. The first document of a popup** (#470, planted test (g)): in a click handler, `w = window.open('about:blank'); new w.RTCPeerConnection({iceServers:
+[{urls: 'stun:127.0.0.2:<port>'}], iceCandidatePoolSize: 1})` with the target closed after a resume and no wrapper in the popup's document **constructed
+a connection and one datagram reached the recording socket**; with the reporter and the wrapper registered on the popup's session with `runImmediately`
+before the resume, the constructor threw `TypeError: wl: ice stun:127.0.0.2:<port>`, the reporter's binding reported it and no datagram arrived.
+
+**M33. The starting targets** (#470): with the exclude-style filter of section 3 item 7 (b) the starting Chrome attached the adopted `about:blank` page
+and nothing else, in every run of the planted tests.
+
+**M34. Speculative links** (#470 round 2, security probe, planted tests `speculative_links_*`): `<link rel=preconnect>` to `http://127.0.0.1:<a>` and
+`https://127.0.0.1:<b>`, in markup and made by script, with the default profile: one connection to each listener, and the `https` one received a TLS
+ClientHello (1 request); no `Fetch.requestPaused`, no CSP violation, no `webSocketCreated`. With `net.network_prediction_options` = 2 in
+`profile/Default/Preferences`: **0 connections** to all three listeners, for every one of the six `rel` values in markup and from script. The
+reporter fails the test for each of them (it is the only signal that sees them).
+
+**M35. mDNS from a candidate pool** (#470 round 2, `ss -uanp` during `new RTCPeerConnection({iceCandidatePoolSize: 1})` for 4 s): with the old
+`--disable-features` the browser process held two UDP sockets on `224.0.0.251:5353`; with `WebRtcHideLocalIpsWithMdns` added to the list, none.
+The planted tests no longer use a candidate pool where they only pass a configuration through.
+
+**M36. Teardown keepalive** (#470 round 3, planted tests `a_keepalive_*`, `a_beforeunload_*`): a `fetch(url, {keepalive: true})` fired by a `visibilitychange` handler
+(or a `sendBeacon` / keepalive fetch in `pagehide`) while `Browser.close` ran was **continued by Chrome after the sessions went away** and reached another loopback
+port in 4 of 4 runs of the security probe. The end-of-test check now navigates every page (the adopted one and each refused popup) to `about:blank` first,
+while `Fetch` still answers: the request is failed and recorded, the test fails, and the listener got no connection and no byte (with the navigation removed the
+same tests passed and the request arrived). A `beforeunload` dialog is accepted by a handler (`Page.javascriptDialogOpening`) so it cannot stop the navigation.
+`check_layers` therefore **ends the page**.
+
+**Round 5 supersedes the navigation.** That navigation itself released paused dedicated workers (M40), and a worker created a moment before it was never attached, so no
+reading of "is anything not inert" taken before it could be race-free. The quiesce was **removed**: the end of a test is the fence, the verdict and a SIGKILL of the
+process group (a real group kill since round 6: Chrome is spawned in a group of its own and the kill signals the group while the browser pid is not yet reaped, so a recycled
+group id cannot be hit), and the teardown always kills (there is no `Browser.close`). The keepalive, `pagehide` and `beforeunload` planted tests now assert that **no request is made**
+(0 connections and 0 bytes at the listeners, and the check passes: the handlers never run), instead of a recorded `BlockedRequest`.
+
+**M37. WebTransport** (#470 round 3): `new WebTransport('https://127.0.0.1:<other>/wt')` from a page without a CSP sent QUIC datagrams (4) to the other loopback
+port; no `Fetch` event, no `webSocketCreated`. `--disable-quic`, `--disable-features=WebTransport` and `--disable-blink-features=WebTransport` did not stop it.
+Two layers: the reporter replaces the `WebTransport` constructor in every frame with one that reports and throws (0 datagrams), and `Network.webTransportCreated`
+is a violation whatever its URL (the UI never uses WebTransport). Workers are refused targets and are not covered.
+
+**M38. Browser-process fetchers and sandboxed frames** (#470 round 3): requests that the **browser process** makes are outside `Fetch` interception. Measured with
+a TLS-ClientHello-counting listener: FedCM (`navigator.credentials.get({identity})`) made 2 connections and a `PaymentRequest` method manifest 1; with
+`--disable-features=FedCm` the call is rejected (`NotSupportedError`) and with `WebPayments` (and, independently, `ServiceWorkerPaymentApps`) the manifest is not
+fetched: 0 connections. **General rule: a browser-process fetcher is closed by a disabled feature, not by a layer; a new one found is added to the list.** Not
+measured, so not claimed: favicon fetching, the Reporting API and NEL endpoints, DigitalGoods, Web App Manifest. Sandboxed `srcdoc` frames are isolated in their
+own process by default and attach as `iframe` targets that are **not paused** (`waitingForDebugger: false`): the frame's script ran before any layer, with the
+native `RTCPeerConnection` and a datagram reached the stand-in. `--disable-features=IsolateSandboxedIframes` keeps them in the page's process, where the page's
+init scripts apply (the wrapper was present, 0 datagrams); `runImmediately` is also passed for the allowed targets' scripts, as for refused ones.
+
+**M39. Hiding a report** (#470 round 3): a page that defines `Object.prototype.toJSON` (returning `undefined`) made the reporter's `JSON.stringify` payload
+`undefined`, which the binding rejects and the reporter's `catch` swallowed: a CSP violation and a refused WebRTC configuration then left no entry. Both scripts now
+capture their intrinsics at document start, build every payload by hand from strings, and on any failure send a fixed `{"k":"report-failed"}` that fails the test.
+The CDP side is the authoritative signal for the CSP: `Audits.issueAdded` with a `ContentSecurityPolicyIssue` (not report-only) is a `CspIssue` entry, covered only
+by one page-side report of the same directive, so a page that hides its report fails the test.
+
+**M40. A refused dedicated worker** (#470 round 4, adversary r3 `adv470r3_*worker*`, 3 of 3 runs before the fix): a dedicated worker made from a `blob:` URL attaches
+as a `worker` target, `waitingForDebugger: true`. On its session `Fetch.enable` answers `'Fetch.enable' wasn't found (code -32601)`; `Target.closeTarget` answers
+`Specified target doesn't support closing` (code -32602). It then stays paused: with the page alive for 1.5 s, the listener had 0 connections. **When the end-of-test check
+navigated the page to `about:blank`, the worker ran**: its WebSocket handshake reached another loopback port (1 request) and its WebTransport sent 2 QUIC datagrams, with
+no `webSocketCreated` or `webTransportCreated` seen because `Network` was never enabled on that session. What releases it is the **navigation** of its owner page (its session
+is torn down with the document and the paused start then proceeds); `Browser.close` without a navigation did not release it in the one run measured. The fix: `Network` and
+`Runtime` first, any failure on a non-page target, or a `closeTarget` error, marks the target not inert, and the check then fences and kills Chrome without navigating
+(0 requests and 0 datagrams in 3 of 3 runs for the dedicated and the shared worker cases). Not measured: whether the close of a **shared** worker target works.
+**Round 5:** the round 4 design still navigated when nothing was listed yet, which the adversary showed releases a worker made 0 to 2 ms before the check (never attached, so never
+listed; 4 of 5 runs) and one whose refusal was still in flight. The navigation is gone (see M36); a target found not inert kills Chrome immediately; and
+`Target.setDiscoverTargets` records a worker that was created but never attached. With that, the race tests passed 5 of 5 runs each.
+**Round 6:** a worker that is announced by `targetCreated` and never attached was recorded but not killed, so a navigation of its own page released it (the adversary: 4 of 15 runs);
+a refused worker announced by `Target.targetCreated` now records its violation first and then kills Chrome at once, like one found not inert at attach.
+Only **worker** types kill at announce: a `rel=prerender` target is `other`, attached and refused as before (killing for it cut a test short). Because a worker created and terminated in
+the same task (its iframe removed at once) may never be announced, the reporter **watches** `Worker` and `SharedWorker` (every call is reported, then goes through to the original).
+After a deliberate kill the adopted page's `Session` answers `null` (and `navigate` succeeds) instead of a transport error, so the verdict is the check's.
 
 ## Consequences
 
