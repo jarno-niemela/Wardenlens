@@ -1049,6 +1049,18 @@ async fn settle() {
     }
 }
 
+/// Waits, with a bound, until every handle is closed. No time is advanced.
+async fn wait_handles_closed(files: &Files) {
+    for _ in 0..10_000 {
+        if files.open_handles() == 0 {
+            return;
+        }
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    panic!("a handle stayed open");
+}
+
 async fn advance_until(step: Duration, mut done: impl FnMut() -> bool) {
     for _ in 0..10_000 {
         if done() {
@@ -1832,7 +1844,9 @@ async fn a_stalled_reader_is_cut_at_the_idle_timeout_and_not_before() {
         "not cut a millisecond before the timeout"
     );
     tokio::time::advance(Duration::from_millis(2)).await;
-    settle().await;
+    // The cut goes through the blocking pool; wait on the condition, not on a fixed number of
+    // rounds, so a loaded host cannot beat the assertion (#519).
+    wait_handles_closed(&e.files).await;
     assert_eq!(e.files.open_handles(), 0, "cut once the timeout has passed");
     drop(resp);
 }
