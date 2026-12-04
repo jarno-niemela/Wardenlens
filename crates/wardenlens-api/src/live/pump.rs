@@ -1,6 +1,6 @@
 //! The pump of one HTTP live stream (ADR 0008 section 4, rule R9) and the response body it feeds.
 //!
-//! One task owns the cap [`Slot`](super::slots::Slot) and the [`LiveFeed`] (hence the hub
+//! One task owns the cap [`Slot`] and the [`LiveFeed`] (hence the hub
 //! subscription). It selects on the body being dropped by the peer, the service stop and the next
 //! feed item, and writes each chunk through a one-slot channel under the write timeout. A chunk
 //! the peer does not take in time cuts the stream the only reliable way: it aborts the

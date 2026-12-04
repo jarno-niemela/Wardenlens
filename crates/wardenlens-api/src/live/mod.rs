@@ -14,7 +14,7 @@
 //!   refusal), then the subscription, awaited for at most `live.sub_start_secs` (`503` with
 //!   `Retry-After: 5` after it). `HEAD` is `405` (the route table's `Head::Reject`).
 //! * **Bounds.** A streamed body is outside the request timeout (ADR 0004 section 9), so the
-//!   pump (see [`pump`]) has its own: a chunk the peer does not take within
+//!   pump (see the `pump` module) has its own: a chunk the peer does not take within
 //!   `live.write_timeout_secs` aborts the connection and a stream with no fragment for
 //!   `live.idle_media_secs` ends `source_lost`. The subscription is dropped at the first end.
 //! * **Reuse.** [`feed::LiveFeed`] is the transport-independent init-then-fragments loop; the
