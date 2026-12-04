@@ -1,0 +1,13 @@
+# ADR 0016 section 7 ("System AWS-LC detection"): build the vendored AWS-LC, never a system library that build-script
+# detection might find (the advisory database and `cargo deny` describe the vendored source). The target-suffixed name
+# wins over the plain one inside aws-lc-sys, so both are forced. One suffixed entry per release target: the Docker
+# builder image is x86_64 Linux, and no other release target is named in the repository.
+#
+# What this does not cover: cargo run from outside the repository (this file is then not loaded), and a cargo `links`
+# override ([target.<triple>.aws_lc_0_47_0] in a user or parent config), which replaces the build script entirely. The
+# Docker builder stage sets the same names as ENV (that is what covers release builds), and
+# crates/wardenlens-tls/tests/build_facts.rs checks that the build output shows the vendored build, and
+# scripts/tests/tls-build-pins.test.sh checks this file, the Dockerfile and deny.toml.
+[env]
+AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }
+AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu = { value = "0", force = true }
