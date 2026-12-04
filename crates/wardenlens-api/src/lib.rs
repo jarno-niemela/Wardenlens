@@ -34,6 +34,13 @@
 //! and only then does the handler run. It sits inside the layers below, so every refusal still gets
 //! the security headers and the JSON error body.
 //!
+//! # Event WebSocket
+//!
+//! `GET /api/v1/events/ws` (ADR 0007 section 9, `events_ws` module) is an upgrade route behind the
+//! same layer (row `Csrf::OriginOnly`). It needs the settings [`with_event_socket`] gives a finished
+//! router (the caps, the stop signal, the wall clock); without them every upgrade is `503`. The
+//! accept loop must serve connections with upgrades.
+//!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
@@ -73,6 +80,7 @@ mod auth;
 mod cameras;
 mod connection;
 mod error;
+mod events_ws;
 mod headers;
 mod password;
 mod recordings;
@@ -121,6 +129,9 @@ pub use crate::connection::{
     AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
 };
 use crate::error::error_response;
+pub use crate::events_ws::{
+    EventSocketSettings, ShutdownSignal, ShutdownTrigger, shutdown_channel, with_event_socket,
+};
 use crate::headers::{is_api_path, security_headers};
 pub use crate::password::{PasswordError, hash_new_password, verify_stored};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
@@ -311,6 +322,8 @@ where
         table,
     } = extra;
     let ports = Arc::new(CameraPorts { directory, status });
+    let storage = Arc::new(storage);
+    let events = events_ws::Hub::new(Arc::clone(&ports), Arc::clone(&storage));
     // `build` takes only `OpenApiRouter` fragments (`routes!` with `#[utoipa::path]`), so
     // every route is documented by construction.
     // The handlers are generic over the ports, which `routes!` cannot spell with a turbofish,
@@ -321,7 +334,10 @@ where
         .with_state(ports);
     let storage = OpenApiRouter::<Arc<T>>::new()
         .routes(routes!(storage::get_storage))
-        .with_state(Arc::new(storage));
+        .with_state(storage);
+    let events = OpenApiRouter::<Arc<events_ws::Hub<D, C, T>>>::new()
+        .routes(routes!(events_ws::events_ws))
+        .with_state(events);
     let recordings = OpenApiRouter::<Arc<RecordingPorts<R, F>>>::new()
         .routes(routes!(recordings::list_recordings))
         .routes(routes!(recordings::download_segment))
@@ -334,6 +350,7 @@ where
     let protected = OpenApiRouter::new()
         .merge(cameras)
         .merge(storage)
+        .merge(events)
         .merge(recordings)
         .routes(routes!(routes::openapi_json));
     let public = OpenApiRouter::with_openapi(ApiDoc::openapi()).routes(routes!(routes::health));

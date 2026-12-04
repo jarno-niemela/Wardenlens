@@ -879,7 +879,7 @@ is used:
 |---|---|
 | open event sockets | `api.event_ws_max_connections`, default 16, **1 to 64**; the next upgrade gets **`503` with `Retry-After: 5`** |
 | per principal | 4 sockets per principal; the next one gets **`429` with `Retry-After: 5`**; the cap is **`api.event_ws_per_principal`, default `min(4, api.event_ws_max_connections)`, range 1 to 16, and a value above `api.event_ws_max_connections` is refused at config load** (a per-principal cap above the global cap could never be reached; it is refused, as ADR 0008 section 7 refuses an inconsistent cap, not clamped; the `min` default means a small `api.event_ws_max_connections` alone never trips it and needs no warning; section 11). A **principal** is the **token id** for a bearer token and the **user id** for a session (this definition, the 429/503 split and the 1008 rule below are authoritative for every WebSocket in the service; ADR 0008 uses them). Bounds what one stolen or looping credential can hold. **UI guidance:** a browser UI shares **one** event socket across its tabs (a `SharedWorker`, or a `BroadcastChannel` with a leader tab), so tabs do not consume the cap |
-| inbound | **one number: 125 bytes**, set as both `max_message_size` and `max_frame_size` (125 is the RFC 6455 ceiling for a control frame, so pings and pongs fit and nothing else matters). A larger frame closes with **1009**. Any text or binary data frame, whatever its size, closes with **1008**: the client sends nothing in v1 |
+| inbound | **one number: 125 bytes**, set as both `max_message_size` and `max_frame_size` (125 is the RFC 6455 ceiling for a control frame, so pings and pongs fit and nothing else matters). A larger frame closes with **1009**. Any text or binary data frame, whatever its size, closes with **1008**: the client sends nothing in v1. **Two stated deviations of the library (round 2 of #300):** a text frame whose payload is not UTF-8 is refused by the library itself, so the socket is **dropped without a close frame** (not `1008`, not `1007`); and the library hands the task only a **finished** message, so the first fragment of a fragmented data message is **not seen** until the message completes: an unterminated fragment of at most 125 bytes is held until the pong rule (no pong within 10 s) or a close ends the socket, a **bounded residual** (one 125-byte buffer per socket, inside the per-socket and global caps) |
 | outbound message | at most 4 KiB, an **application check** before the send (an event message is about 250 bytes; a larger snapshot is split); not a tungstenite setting |
 | write buffer | `write_buffer_size` 4 KiB and `max_write_buffer_size` 16 KiB, so a stalled peer cannot grow a buffer; each message is sent with `send().await` **one at a time** (never `feed` batches) under a 5 s timeout |
 | ping / pong | server `Ping` every 20 s; no `Pong` within 10 s closes the socket |
@@ -921,10 +921,15 @@ under `crates/` rather than `docs/` because the test embeds it and the Docker bu
 `docs/` carries only this ADR's description. ADR 0010's contract check validates the UI's WebSocket types against this file,
 not against OpenAPI. The JSON Schema validator is a dev-dependency decision for that ticket (licence through cargo deny, as for
 every dependency). JSON text frames, UTF-8, one object per frame, each with `"v": 1` and a `"type"`. Clients ignore unknown
-`type` values and unknown fields. The type names **`camera_health`** and **`storage_alert`** are **reserved** on this socket
-(plan: "pushes events, camera health and storage alerts"). Their payloads are defined by a **later ticket** (to be filed by
-`/plan-epic #17` as "event socket: camera health and storage alerts"); until then the server never sends them, and **no other
-ADR may depend on them for correctness**.
+`type` values and unknown fields. The type names **`camera_health`** and **`storage_alert`** were reserved here for "camera health and storage alerts";
+**their payloads are now defined (task #300) in `crates/wardenlens-api/events-ws.schema.json`**, which is the contract
+(the ADR does not restate them). They are fed from the `CameraStatus` and `StorageStatus` ports and carry ids, states and
+percentages only. They have **no `seq`**: the snapshot and the subscription are taken under one lock, so a live message after a
+snapshot neither repeats nor misses a change; `seq` belongs to `snapshot` and `event` (#313). **Obligations for #313:**
+the events `snapshot` joins the connect sequence (`hello`, then the full snapshot: `camera_health` and `storage_alert` messages
+plus the events snapshot), and **`resync` is socket-wide** ("replace your whole view with the full connect snapshot that follows",
+every kind of message), so a `resync` followed by the connect snapshot is the only recovery for any message type. **No other
+ADR may depend on these two types for correctness beyond the schema file.**
 
 ```json
 {"v":1,"type":"hello","epoch":"9f3a6c2e41d07b58","server_time":1764410000123}

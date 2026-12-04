@@ -33,6 +33,11 @@ allow_cgnat_bind = false
 # Peers whose X-Forwarded-For is believed, as CIDR networks, at most 64. A network written with bits set
 # below its prefix is read with those bits cleared, and a warning is logged.
 # trusted_proxies = ["127.0.0.1/32"]
+# The event WebSocket /api/v1/events/ws (ADR 0007 section 9): most sockets open at once, 1-64, and
+# most one principal (a token or a user) may hold, 1-16, at most the first. The next upgrade over the
+# first gets 503, over the second 429, both with Retry-After: 5.
+# event_ws_max_connections = 16
+# event_ws_per_principal = 4
 
 [auth]
 # Session lifetimes, seconds. Idle 600-604800, absolute 3600-2592000, idle must not exceed absolute.
