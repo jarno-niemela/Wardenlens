@@ -1,0 +1,17 @@
+Bundled fonts of the browser e2e harness (ADR 0011 section 5, item 3)
+=====================================================================
+
+Liberation Fonts 2.1.5, SIL Open Font License 1.1 (the notice and the licence text are in LICENSE).
+Upstream: https://github.com/liberationfonts
+Taken from the Debian/Ubuntu package fonts-liberation 1:2.1.5-3build1
+(/usr/share/fonts/truetype/liberation/), unmodified, on 2026-12-04, with the owner's approval.
+
+Only these four files are committed. Liberation Sans Narrow is not (the host package ships it under
+GPL-2), and neither are the italic faces or Liberation Serif.
+
+sha256, pinned by a unit test (src/fonts_tests.rs); a changed file fails the test:
+
+b72c65e551d653b54217ffad0d1454ce0657e4e8d4a28bcc79e0acd2598f4bf3  LiberationSans-Bold.ttf
+075e71be4c58beda172ecb574a799308f04c3d054c6a5b7434954d3b0f1b28d8  LiberationSans-Regular.ttf
+50464e64aaadea741fb9516748aee296d570439406be11d63df22294e77ba867  LiberationMono-Bold.ttf
+d18235f1e874771f4eaec3ddd6ddb4db849d334bdc6930c5c2185d9344834e62  LiberationMono-Regular.ttf

@@ -14,6 +14,11 @@
 //!   `wardenlens-api` router over in-memory fakes, one router, listener, world and fake clock per test, at most
 //!   [`E2E_BROWSERS`] Chromes at a time, planted pages served through a synthetic UI bundle so they get the
 //!   production CSP.
+//! - **Determinism** ([`Fixture::advance`], [`Fixture::run`]): the bundled Liberation fonts and the private
+//!   fontconfig file that names only them, the page clock frozen at the fake clock's instant (`Date`,
+//!   `Intl`, `Temporal.Now`, `performance.timeOrigin`, `File`) with the UTC and `en-US` overrides, the
+//!   seeded `Math.random` and `crypto`, and a runner that always tears the browser down and then re-raises
+//!   a panic of the test body.
 //! - **Stand-ins** ([`listeners`]): loopback listeners (`127.0.0.2` is "a foreign host") that count what
 //!   reaches them, and a plain-HTTP page server for the planted tests that need a page without a CSP.
 
@@ -32,10 +37,12 @@ mod args;
 mod browser;
 mod bundle;
 pub mod cdp;
+mod clock;
 mod diag;
 pub mod discover;
 pub mod error;
 mod fixture;
+mod fonts;
 mod launch;
 mod layers;
 mod layout;

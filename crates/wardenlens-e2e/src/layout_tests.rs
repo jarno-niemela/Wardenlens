@@ -111,6 +111,36 @@ fn creates_the_pinned_layout_with_mode_0700() {
         assert_eq!(mode, 0o700, "{p:?}");
     }
     assert!(d.fonts_conf.is_file());
+    d.remove().unwrap();
+}
+
+/// The fontconfig file of a new directory names the bundled fonts and this browser's own cache, and the
+/// cache directory exists (0700) inside `tmp/`, so it is deleted with the directory.
+#[test]
+fn the_fontconfig_file_names_the_bundled_fonts_and_a_cache_inside_the_directory() {
+    let base = tempfile::tempdir().unwrap();
+    let d = BrowserDir::create(base.path()).unwrap();
+    assert_eq!(d.font_cache, d.tmp.join("fontconfig"));
+    assert_eq!(
+        fs::metadata(&d.font_cache).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let conf = fs::read_to_string(&d.fonts_conf).unwrap();
+    assert_eq!(
+        conf,
+        crate::fonts::fonts_conf(
+            crate::fonts::font_dir().to_str().unwrap(),
+            d.font_cache.to_str().unwrap()
+        )
+    );
+    d.remove().unwrap();
+    assert!(!d.font_cache.exists());
+}
+
+#[test]
+fn creates_harness_pid_atomically() {
+    let base = tempfile::tempdir().unwrap();
+    let d = BrowserDir::create(base.path()).unwrap();
     let (pid, start) =
         parse_pid_file(&fs::read_to_string(d.dir.join("harness.pid")).unwrap()).unwrap();
     assert_eq!(pid, std::process::id());
@@ -516,4 +546,60 @@ fn suffix_length_and_pid_digits_are_part_of_the_shape() {
     for ok in ["wl-e2e-1234567-abcdefgh", "wl-e2e-ver-1234567-abcdefgh"] {
         assert!(is_harness_dir_name(ok), "{ok}");
     }
+}
+
+// ---- the bundled font directory ----
+
+/// A font directory that lacks a bundled file is a layout error that names the step and the file.
+#[test]
+fn a_missing_bundled_font_is_a_layout_error_naming_the_file() {
+    let base = tempfile::tempdir().unwrap();
+    let fonts = tempfile::tempdir().unwrap();
+    // Every face but the last.
+    for name in &crate::fonts::FONT_FILES[..3] {
+        fs::write(fonts.path().join(name), b"x").unwrap();
+    }
+    let err = BrowserDir::create_with_fonts(base.path(), fonts.path()).unwrap_err();
+    let Error::Layout { what, path, source } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(*what, "finding the bundled font");
+    assert_eq!(path, &fonts.path().join(crate::fonts::FONT_FILES[3]));
+    assert_eq!(source.kind(), io::ErrorKind::NotFound);
+}
+
+/// A font directory whose path is not text is `NonUtf8Path` **naming that directory** (not the cache).
+#[test]
+fn a_non_utf8_font_directory_names_the_font_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let fonts = parent
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"f\xffonts"));
+    fs::create_dir(&fonts).unwrap();
+    for name in crate::fonts::FONT_FILES {
+        fs::write(fonts.join(name), b"x").unwrap();
+    }
+    let err = BrowserDir::create_with_fonts(base.path(), &fonts).unwrap_err();
+    assert!(
+        matches!(&err, Error::NonUtf8Path(p) if *p == fonts),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_complete_font_directory_is_what_the_fontconfig_names() {
+    let base = tempfile::tempdir().unwrap();
+    let fonts = tempfile::tempdir().unwrap();
+    for name in crate::fonts::FONT_FILES {
+        fs::write(fonts.path().join(name), b"x").unwrap();
+    }
+    let d = BrowserDir::create_with_fonts(base.path(), fonts.path()).unwrap();
+    let conf = fs::read_to_string(&d.fonts_conf).unwrap();
+    assert!(
+        conf.contains(&format!("<dir>{}</dir>", fonts.path().display())),
+        "{conf}"
+    );
+    d.remove().unwrap();
 }

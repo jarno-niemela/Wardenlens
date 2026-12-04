@@ -181,7 +181,9 @@ impl World {
         Ok(self)
     }
 
-    /// Moves the fake clock forward. The only thing that moves it.
+    /// Moves the fake clock forward. The only thing that moves it. This moves the **server's** clock only: a
+    /// test that wants the page's clock to follow calls [`Fixture::advance`](crate::Fixture::advance),
+    /// which does both.
     pub fn advance(&self, by: Duration) {
         let ms = i64::try_from(by.as_millis()).unwrap_or(i64::MAX);
         // A saturating add through the atomic: a `Duration` that does not fit pins the clock at the end
