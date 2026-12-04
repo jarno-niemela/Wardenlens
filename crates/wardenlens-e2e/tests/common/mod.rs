@@ -1,0 +1,273 @@
+//! Helpers of the planted browser tests (ADR 0011 section 3). Every test here needs a Chrome, so it is
+//! `#[ignore]`d and run by `scripts/gate-ui`. Loopback only, ephemeral ports (never 8080); "foreign" is a
+//! stand-in listener on `127.0.0.2`, never a real address.
+
+#![expect(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "each test binary uses some of these helpers; they are not #[test] fns, so clippy.toml's in-test allowances do not reach them"
+)]
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use wardenlens_e2e::error::Error;
+use wardenlens_e2e::{Fixture, Session, World, synthetic_bundle};
+
+/// The per-test hang guard (TEST-5 (a)). It wraps the whole test, so it also bounds the wait for a
+/// browser permit (at most `E2E_BROWSERS` run at once; the tests are short, so queueing is a few seconds).
+/// A test that needs the guard to start only after the permit is taken uses `BrowserPermit::acquire`
+/// first and `Fixture::start_with_permit` inside the guard.
+pub(crate) const GUARD: Duration = Duration::from_secs(60);
+
+/// The one stylesheet of every planted page: **no font is installed in the harness yet**, so text has no
+/// width and an element with only text cannot be clicked; `.hit` gives a click target a size. The
+/// production CSP refuses `style=` attributes, so the size comes from a linked stylesheet.
+const CSS: &str = ".hit { display: block; width: 120px; height: 40px; }";
+
+/// A page: `body` as the document body, and `script` as the one script it loads (so the production CSP,
+/// `script-src 'self'`, admits it), with the stylesheet [`CSS`]. The router serves it with the real
+/// headers.
+pub(crate) fn page(body: &str, script: &str) -> wardenlens_api::UiAssets {
+    synthetic_bundle(
+        |paths| {
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>planted</title><link rel=\"stylesheet\" href=\"{}\"></head><body>{body}<script src=\"{}\"></script></body></html>",
+                paths[1], paths[0]
+            )
+        },
+        &[
+            ("planted", "js", script.as_bytes()),
+            ("planted", "css", CSS.as_bytes()),
+        ],
+    )
+    .unwrap()
+}
+
+/// A fixture serving `page(body, script)` over a world with one synthetic user.
+pub(crate) async fn fixture(body: &str, script: &str) -> Fixture {
+    let world = World::new()
+        .with_user("viewer-1", wardenlens_core::user::Role::Viewer)
+        .unwrap();
+    Fixture::start(world, page(body, script)).await.unwrap()
+}
+
+/// The parent environment of the process reduced to the three variables the launch reads, plus `extra`.
+pub(crate) fn parent_env(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in ["PATH", "WARDENLENS_CHROME", "TMPDIR"] {
+        if let Some(v) = std::env::var_os(key) {
+            env.insert(key.to_owned(), v.to_string_lossy().into_owned());
+        }
+    }
+    for (k, v) in extra {
+        env.insert((*k).to_owned(), (*v).to_owned());
+    }
+    env
+}
+
+/// Evaluates `expression` and waits for the promise it returns (`awaitPromise`), returning its value.
+///
+/// If the connection is gone (Chrome was **killed on purpose** because a refused target could not be held
+/// inert, round 5) the page cannot answer: the result is `null`, and what the test asserts on is then what
+/// the end-of-test check returns, not the page's value.
+pub(crate) async fn evaluate_promise(session: &Session, expression: &str) -> Value {
+    let result = match session
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "awaitPromise": true, "returnByValue": true }),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(Error::Closed(_)) => return Value::Null,
+        Err(e) => panic!("{expression:?} failed: {e}"),
+    };
+    assert!(
+        result.get("exceptionDetails").is_none(),
+        "{expression:?} threw: {result}"
+    );
+    result["result"]["value"].clone()
+}
+
+/// The page's `window.__done` promise: every planted script resolves it when its behaviour has played out
+/// (a socket closed, a rejection settled), so no test sleeps.
+pub(crate) async fn done(session: &Session) -> Value {
+    evaluate_promise(session, "window.__done").await
+}
+
+/// Left-clicks the centre of the element `selector` with real input events (`Input.dispatchMouseEvent`),
+/// so the click carries a user gesture. A click that opens a popup whose layers cannot be enabled never
+/// returns (the opener waits for the popup, which is closed, not resumed); the failure then names what the
+/// layers recorded, instead of leaving only a timeout.
+pub(crate) async fn click(session: &Session, layers: &wardenlens_e2e::Layers, selector: &str) {
+    let rect = session
+        .evaluate(&format!(
+            "(() => {{ const r = document.querySelector({selector:?}).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
+        ))
+        .await
+        .unwrap();
+    let (x, y) = (rect[0].as_f64().unwrap(), rect[1].as_f64().unwrap());
+    for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+        if let Err(e) = session
+            .send(
+                "Input.dispatchMouseEvent",
+                json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            )
+            .await
+        {
+            panic!(
+                "{kind} failed: {e}; the layers recorded: {:?}",
+                layers.report().entries()
+            );
+        }
+    }
+}
+
+/// The failure message of an end-of-test check that must have failed.
+pub(crate) fn failure(result: Result<(), Error>) -> String {
+    match result {
+        Err(e) => e.to_string(),
+        Ok(()) => panic!("the test passed, but the layers must have failed it"),
+    }
+}
+
+/// Asserts that every case of `r` named in `cases` was rejected by the wrapper with a `TypeError`.
+pub(crate) fn assert_rejected(r: &serde_json::Value, cases: &[&str]) {
+    for case in cases {
+        let got = r[*case].as_str().unwrap();
+        assert!(
+            got.starts_with("TypeError: wl: "),
+            "{case} was not rejected by the wrapper: {got}"
+        );
+    }
+}
+
+/// `<link rel=preconnect|dns-prefetch|prefetch|preload|modulepreload|prerender>` to another loopback port is
+/// speculative network that interception, the CSP and `webSocketCreated` do not see. The reporter fails the
+/// test for every such link outside the page's origin, however it gets into the document, and the profile's
+/// network prediction is off (ADR 0011 M34), so the listeners get no connection and no byte (an `https`
+/// preconnect would send a TLS `ClientHello`). Checked after Chrome is gone.
+pub(crate) async fn assert_speculative_links_fail_and_reach_nobody(markup: bool) {
+    use std::fmt::Write as _;
+    use std::net::Ipv4Addr;
+    use wardenlens_e2e::listeners::TcpRecorder;
+    let http = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let https = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let (hp, sp) = (http.port().unwrap(), https.port().unwrap());
+    let rels = [
+        "preconnect",
+        "dns-prefetch",
+        "prefetch",
+        "preload",
+        "modulepreload",
+        "prerender",
+    ];
+    let (body, script) = if markup {
+        let links = rels.iter().fold(String::new(), |mut acc, rel| {
+            write!(acc, "<link rel=\"{rel}\" href=\"http://127.0.0.1:{hp}/{rel}\"><link rel=\"{rel}\" href=\"https://127.0.0.1:{sp}/{rel}\">").unwrap();
+            acc
+        });
+        (links, "window.__done = Promise.resolve(1);".to_owned())
+    } else {
+        let pairs = rels.iter().fold(String::new(), |mut acc, rel| {
+            write!(acc, "['{rel}', 'http://127.0.0.1:{hp}/{rel}'], ['{rel}', 'https://127.0.0.1:{sp}/{rel}'],").unwrap();
+            acc
+        });
+        // The same through the setters on a link that is already in the document, and `setAttribute`.
+        let js = format!(
+            "for (const [rel, href] of [{pairs}]) {{ const l = document.createElement('link'); l.rel = rel; l.href = href; document.head.append(l); }}\nconst m = document.createElement('link'); document.head.append(m); m.setAttribute('rel', 'preconnect'); m.href = 'https://127.0.0.1:{sp}/m';\nwindow.__done = Promise.resolve(1);"
+        );
+        (String::new(), js)
+    };
+    tokio::time::timeout(GUARD, async {
+        let f = fixture(&body, &script).await;
+        f.open("/").await.unwrap();
+        done(&f.page()).await;
+        let msg = failure(f.finish().await);
+        for rel in rels {
+            assert!(
+                msg.contains(&format!(
+                    "speculative link rel={rel} to http://127.0.0.1:{hp}/{rel}"
+                )),
+                "{rel}: {msg}"
+            );
+            assert!(
+                msg.contains(&format!(
+                    "speculative link rel={rel} to https://127.0.0.1:{sp}/{rel}"
+                )),
+                "{rel}: {msg}"
+            );
+        }
+        for recorder in [&http, &https] {
+            assert_eq!(
+                recorder.connections(),
+                0,
+                "a speculative connection was opened: {msg}"
+            );
+            assert_eq!(
+                recorder.requests(),
+                0,
+                "bytes reached a speculative target: {msg}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Teardown escape (security round 2, redesigned in round 5): a `fetch(..., {keepalive: true})` or a beacon
+/// fired by a `visibilitychange`, `pagehide`, `unload` or `beforeunload` handler while the browser is
+/// closed was continued by Chrome after the sessions were gone and reached another loopback port (4 of 4
+/// runs, ADR 0011 M36). Round 3 navigated the page to `about:blank` first so that `Fetch` failed the request;
+/// that navigation released paused workers, so round 5 **removed it**: the end of a test is the fence and a
+/// SIGKILL, which runs no handler. The handlers never run, **no request is made** (so none is recorded: the
+/// check passes), and the listener gets no connection and no byte.
+pub(crate) async fn assert_unload_requests_are_never_made(handler: &str, expect_name: &str) {
+    assert_unload_requests_are_never_made_with(handler, expect_name, false).await;
+}
+
+/// [`assert_unload_requests_are_never_made`], optionally after a real click on a button (a user gesture,
+/// which Chrome needs before it would show a `beforeunload` dialog): there is no dialog now either.
+pub(crate) async fn assert_unload_requests_are_never_made_with(
+    handler: &str,
+    expect_name: &str,
+    gesture: bool,
+) {
+    use std::net::Ipv4Addr;
+    use wardenlens_e2e::listeners::{PlainPage, TcpRecorder};
+    use wardenlens_e2e::{Browser, BrowserPermit};
+    let other = TcpRecorder::bind(Ipv4Addr::LOCALHOST).unwrap();
+    let url = format!("http://127.0.0.1:{}/{expect_name}", other.port().unwrap());
+    let button = if gesture {
+        "<button id=\"g\" style=\"width:100px;height:40px\">x</button>"
+    } else {
+        ""
+    };
+    let html = format!(
+        "<!doctype html><title>plain</title>{button}<script>{handler}</script><script>window.__done = Promise.resolve('ok');</script>"
+    )
+    .replace("URL", &url);
+    tokio::time::timeout(GUARD, async {
+        let permit = BrowserPermit::acquire().await.unwrap();
+        let plain = PlainPage::start(&html).await.unwrap();
+        let browser = Browser::launch(permit).await.unwrap();
+        browser.layers().allow_origin_port(plain.port());
+        browser.page().navigate(&plain.url()).await.unwrap();
+        assert_eq!(done(&browser.page()).await, "ok");
+        if gesture {
+            click(&browser.page(), browser.layers(), "#g").await;
+        }
+        let verdict = browser.check_layers().await;
+        browser.teardown().await.unwrap();
+        // Nothing was made, so nothing is recorded: the handlers never ran.
+        verdict.unwrap();
+        assert_eq!(other.connections(), 0, "a connection was opened at the end");
+        assert_eq!(other.requests(), 0, "bytes reached the listener at the end");
+    })
+    .await
+    .unwrap();
+}

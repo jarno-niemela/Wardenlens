@@ -16,8 +16,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use wardenlens_e2e::Browser;
 use wardenlens_e2e::error::Error;
+use wardenlens_e2e::{Browser, BrowserPermit};
 
 /// Answers the `--version` run like Chrome; everything after it is the "browser" body.
 const VERSION: &str = r#"for a in "$@"; do [ "$a" = "--version" ] && { echo 'Google Chrome 1.2.3.4'; exit 0; }; done"#;
@@ -57,7 +57,12 @@ async fn launch_err(base: &Path, chrome: &Path) -> Error {
         ("PATH", "/usr/bin:/bin"),
         ("TMPDIR", base.to_str().unwrap()),
     ]);
-    match guarded(Browser::launch_with_env(e)).await {
+    match guarded(Browser::launch_with_env_settled(
+        BrowserPermit::acquire().await.unwrap(),
+        e,
+    ))
+    .await
+    {
         Ok(b) => {
             b.teardown().await.unwrap();
             panic!("a stand-in passed the launch");
@@ -104,7 +109,7 @@ exit 3"#,
     assert!(leftovers(tmp.path()).is_empty());
 }
 
-/// The new `ETXTBSY` retry is "a few times, never more": a Chrome path that stays open for writing
+/// The `ETXTBSY` retry is bounded (`BUSY_RETRIES`, "a few times, never more"): a Chrome path that stays open for writing
 /// (a binary being replaced) must end as a version-run error naming the cause, not a loop, and leave
 /// nothing behind.
 #[tokio::test]

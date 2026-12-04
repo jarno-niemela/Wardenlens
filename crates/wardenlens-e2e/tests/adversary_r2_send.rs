@@ -17,7 +17,10 @@ fn adv2_teardown_future_is_send(b: Browser) {
 /// `Browser::launch()` is spawnable.
 #[expect(dead_code, reason = "a compile-time check only")]
 fn adv2_launch_future_is_send() {
-    drop(assert_send(Browser::launch()));
+    drop(assert_send(async {
+        let permit = wardenlens_e2e::BrowserPermit::acquire().await?;
+        Browser::launch(permit).await
+    }));
 }
 
 #[test]

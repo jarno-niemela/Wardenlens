@@ -251,3 +251,49 @@ fn adv_cmdline_edge_forms_are_each_refused_or_accepted_on_purpose() {
     split.insert(rule + 1, ", EXCLUDE 127.0.0.1".to_owned());
     assert!(compare_cmdline(&cmdline("/c", &split), &exp).is_err());
 }
+
+/// #480 item 9: the running command line is peer text too. A hostile argument (a terminal escape, a bidi
+/// override) must not reach the failure message raw, in either field.
+#[test]
+fn a_mismatching_argument_with_terminal_controls_is_not_printed_raw() {
+    let mut got = expected();
+    let last = got.len() - 1;
+    got[last] = "--x\u{1b}]0;pwned\u{7}\r\u{202e}y".to_owned();
+    let err = compare_cmdline(&cmdline("c", &got), &expected()).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, Error::CommandLineMismatch { .. }), "{msg}");
+    assert!(
+        !msg.chars().any(char::is_control) && !msg.contains('\u{202e}'),
+        "{msg:?}"
+    );
+    assert!(
+        msg.contains("pwned"),
+        "the text is escaped, not dropped: {msg}"
+    );
+}
+
+/// ADR 0011 M35: `WebRtcHideLocalIpsWithMdns` is disabled, so a connection with a candidate pool opens no
+/// mDNS (`224.0.0.251:5353`) socket in the browser process; and `MediaRouter` stays disabled.
+#[test]
+fn the_disabled_features_include_the_mdns_candidate_obfuscation_and_the_media_router() {
+    let list = chrome_args(Path::new("/p")).unwrap();
+    let features: Vec<&String> = list
+        .iter()
+        .filter(|a| a.starts_with("--disable-features="))
+        .collect();
+    assert_eq!(features.len(), 1);
+    let names: Vec<&str> = features[0]["--disable-features=".len()..]
+        .split(',')
+        .collect();
+    for want in [
+        "TranslateUI",
+        "MediaRouter",
+        "WebRtcHideLocalIpsWithMdns",
+        "IsolateSandboxedIframes",
+        "FedCm",
+        "WebPayments",
+        "ServiceWorkerPaymentApps",
+    ] {
+        assert!(names.contains(&want), "{want} is not disabled: {names:?}");
+    }
+}

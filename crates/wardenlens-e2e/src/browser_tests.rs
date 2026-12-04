@@ -1,59 +1,13 @@
 //! Unit tests of `browser`.
 
 use super::*;
-use crate::targets::auto_attach_params;
 use serde_json::Value;
 
 // ---- a fake CDP peer ----
 
-use crate::cdp::{MAX_FRAME, read_frame};
 use crate::discover::ChromeVersion;
-use std::io::{BufReader, Write};
+use crate::testkit::{done, fake_peer, fake_peer_with, ok};
 use std::sync::Mutex;
-
-/// A peer that answers each command with what `responder` returns (replies and events, in order).
-fn fake_peer(
-    responder: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
-) -> (Cdp, std::thread::JoinHandle<()>) {
-    fake_peer_with(Arc::new(Diagnostics::new()), responder)
-}
-
-fn fake_peer_with(
-    diag: Arc<Diagnostics>,
-    mut responder: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
-) -> (Cdp, std::thread::JoinHandle<()>) {
-    let (client_reader, mut peer_writer) = std::io::pipe().unwrap();
-    let (peer_reader, client_writer) = std::io::pipe().unwrap();
-    let config = Config {
-        exit_grace: Duration::ZERO,
-        ..Config::default()
-    };
-    let (cdp, _threads) =
-        Cdp::start(client_reader, client_writer, diag, config, Box::new(|| {})).unwrap();
-    let peer = std::thread::spawn(move || {
-        let mut reader = BufReader::new(peer_reader);
-        while let Ok(Some(frame)) = read_frame(&mut reader, MAX_FRAME) {
-            let cmd: Value = serde_json::from_slice(&frame).unwrap();
-            for reply in responder(&cmd) {
-                let mut bytes = reply.to_string().into_bytes();
-                bytes.push(0);
-                if peer_writer.write_all(&bytes).is_err() {
-                    return;
-                }
-            }
-        }
-    });
-    (cdp, peer)
-}
-
-fn done(cdp: &Cdp, peer: std::thread::JoinHandle<()>) {
-    cdp.shutdown(); // releases the writer thread, so the peer reads EOF and ends
-    peer.join().unwrap();
-}
-
-fn ok(cmd: &Value, result: &Value) -> Value {
-    json!({"id": cmd["id"], "result": result})
-}
 
 #[tokio::test]
 async fn a_starting_page_that_appears_late_is_waited_for() {
@@ -119,86 +73,6 @@ async fn two_starting_pages_fail_at_once_without_waiting() {
         .unwrap_err();
     assert!(matches!(err, Error::StartingTargets { .. }), "{err}");
     assert_eq!(*calls.lock().unwrap(), 1);
-    done(&cdp, peer);
-}
-
-fn attach_event(session: Option<&str>, target: &str, kind: &str, url: &str) -> Value {
-    let mut params = json!({"targetInfo": {"targetId": target, "type": kind, "url": url}, "waitingForDebugger": false});
-    if let Some(s) = session {
-        params["sessionId"] = json!(s);
-    }
-    json!({"method": "Target.attachedToTarget", "params": params})
-}
-
-#[tokio::test]
-async fn adoption_sets_auto_attach_once_and_never_creates_or_attaches_a_target() {
-    let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-    let s = seen.clone();
-    let (cdp, peer) = fake_peer(move |cmd| {
-        s.lock().unwrap().push((
-            cmd["method"].as_str().unwrap().to_owned(),
-            cmd["params"].clone(),
-        ));
-        vec![
-            ok(cmd, &json!({})),
-            attach_event(Some("S1"), "P", "page", "about:blank"),
-        ]
-    });
-    let session = adopt(&cdp, "P", Duration::from_secs(30)).await.unwrap();
-    assert_eq!(session.id(), "S1");
-    let seen = seen.lock().unwrap().clone();
-    assert_eq!(
-        seen,
-        [("Target.setAutoAttach".to_owned(), auto_attach_params())]
-    );
-    done(&cdp, peer);
-}
-
-#[tokio::test]
-async fn adoption_fails_closed_when_another_target_is_attached() {
-    let (cdp, peer) = fake_peer(|cmd| {
-        vec![
-            ok(cmd, &json!({})),
-            attach_event(
-                Some("S0"),
-                "U",
-                "browser_ui",
-                "chrome://omnibox-popup.top-chrome/",
-            ),
-            attach_event(Some("S1"), "P", "page", "about:blank"),
-        ]
-    });
-    let err = adopt(&cdp, "P", Duration::from_secs(30)).await.unwrap_err();
-    assert!(
-        matches!(&err, Error::UnexpectedTarget { kind, url } if kind == "browser_ui" && url.starts_with("chrome://")),
-        "{err}"
-    );
-    done(&cdp, peer);
-}
-
-#[tokio::test]
-async fn adoption_refuses_an_attach_event_without_a_session_id() {
-    let (cdp, peer) = fake_peer(|cmd| {
-        vec![
-            ok(cmd, &json!({})),
-            attach_event(None, "P", "page", "about:blank"),
-        ]
-    });
-    let err = adopt(&cdp, "P", Duration::from_secs(30)).await.unwrap_err();
-    assert!(matches!(err, Error::Protocol(_)), "{err}");
-    done(&cdp, peer);
-}
-
-#[tokio::test]
-async fn adoption_times_out_naming_the_missing_event_when_the_page_is_never_attached() {
-    let (cdp, peer) = fake_peer(|cmd| vec![ok(cmd, &json!({}))]);
-    let err = adopt(&cdp, "P", Duration::from_millis(150))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, Error::CommandTimeout { method, .. } if method == "Target.attachedToTarget"),
-        "{err}"
-    );
     done(&cdp, peer);
 }
 
@@ -319,7 +193,6 @@ fn started(tmp: &Path, chrome: &Path, guard: Duration) -> Browser {
         tmp,
         chrome,
         Guards {
-            close_grace: guard,
             kill_wait: guard,
             join: guard,
             scan: guard,
@@ -340,7 +213,6 @@ const GENEROUS: Duration = Duration::from_secs(30);
 /// Every bound generous.
 fn started_guards() -> Guards {
     Guards {
-        close_grace: GENEROUS,
         kill_wait: GENEROUS,
         join: GENEROUS,
         scan: GENEROUS,
@@ -355,7 +227,9 @@ fn started_guards() -> Guards {
 async fn a_missing_chrome_variable_fails_naming_it_and_creates_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let env = env_for(tmp.path(), Path::new("/nonexistent/chrome"));
-    let err = Browser::launch_with_env(env).await.unwrap_err();
+    let err = Browser::launch_inner(env, Guards::default())
+        .await
+        .unwrap_err();
     assert!(matches!(err, Error::ChromeVariable { .. }), "{err}");
     assert!(
         err.to_string()
@@ -410,39 +284,45 @@ async fn a_chrome_whose_command_line_differs_is_killed_and_its_directory_removed
     );
 }
 
+/// Round 5 (controller ruling): the teardown **kills** Chrome and never sends `Browser.close`, which runs
+/// unload handlers and detaches sessions (M36, M40). The stand-in copies everything written to its command
+/// pipe into a file and would exit by itself only if it read a close; it dies of SIGKILL, and the file holds
+/// no `Browser.close`.
 #[tokio::test]
-async fn teardown_asks_chrome_to_close_removes_the_directory_and_leaves_no_process() {
+async fn teardown_kills_chrome_never_sends_browser_close_removes_the_directory_and_leaves_no_process()
+ {
     let tmp = tempfile::tempdir().unwrap();
-    // Exits as soon as the first byte of Browser.close arrives on fd 3.
-    let chrome = write_script(tmp.path(), "chrome", "head -c 1 <&3 >/dev/null");
+    let record = tmp.path().join("received");
+    let chrome = write_script(
+        tmp.path(),
+        "chrome",
+        &format!("cat <&3 > '{}'", record.display()),
+    );
     let mut b = started(tmp.path(), &chrome, Duration::from_secs(30));
     let (dir, diag) = (b.dir().to_path_buf(), b.diag.clone());
     let (failure, stuck) = b.run_teardown().await;
     assert!(failure.is_none(), "{failure:?}");
     assert!(stuck.is_empty(), "every thread ended: {stuck:?}");
     assert!(!dir.exists());
-    assert_eq!(
-        diag.exit_status().as_deref(),
-        Some("exit status: 0"),
-        "it closed itself, no kill"
+    assert!(
+        diag.exit_status().unwrap().contains("signal: 9"),
+        "killed, not closed: {:?}",
+        diag.exit_status()
+    );
+    let received = std::fs::read(&record).unwrap_or_default();
+    assert!(
+        !String::from_utf8_lossy(&received).contains("Browser.close"),
+        "Browser.close was sent: {:?}",
+        String::from_utf8_lossy(&received)
     );
     assert!(crate::procfs::pids_naming(&dir).unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn teardown_kills_a_chrome_that_ignores_browser_close() {
+async fn teardown_kills_a_chrome_that_would_ignore_a_close() {
     let tmp = tempfile::tempdir().unwrap();
     let chrome = write_script(tmp.path(), "chrome", "read x <&3");
-    // The expiry of close_grace is the branch under test (Chrome ignores Browser.close); every other
-    // bound is generous.
-    let mut b = started_with(
-        tmp.path(),
-        &chrome,
-        Guards {
-            close_grace: Duration::from_millis(200),
-            ..started_guards()
-        },
-    );
+    let mut b = started_with(tmp.path(), &chrome, Guards { ..started_guards() });
     let (dir, diag) = (b.dir().to_path_buf(), b.diag.clone());
     let (failure, stuck) = b.run_teardown().await;
     assert!(failure.is_none(), "{failure:?}");
@@ -464,11 +344,11 @@ async fn teardown_fails_naming_the_directory_and_the_pid_of_a_process_that_still
         tmp.path(),
         "chrome",
         r#"mkfifo "$TMPDIR/f"
-/bin/sh -c 'read x < "$0"' "$TMPDIR/f" </dev/null >/dev/null 2>&1 3<&- 4<&- &
-head -c 1 <&3 >/dev/null"#,
+setsid /bin/sh -c 'touch "$1"; read x < "$0"' "$TMPDIR/f" "$TMPDIR/ready" </dev/null >/dev/null 2>&1 3<&- 4<&- &
+cat <&3 >/dev/null"#,
     );
-    // The scan guard expiring is the behaviour under test; the stand-in exits on Browser.close, so the
-    // close grace and the joins are success paths and stay generous.
+    // The scan guard expiring is the behaviour under test; the helper is in a session of its own (`setsid`),
+    // so the kill of Chrome does not reach it and the joins are success paths and stay generous.
     let b = started_with(
         tmp.path(),
         &chrome,
@@ -478,6 +358,18 @@ head -c 1 <&3 >/dev/null"#,
         },
     );
     let dir = b.dir().to_path_buf();
+    // The kill can land before the helper has left the stand-in's process group. The helper touches
+    // `ready` **after** its `setsid`, so the file means "the helper is in a session of its own and names the
+    // directory": wait for it (a hang guard, no sleeping, no scan of processes: scanning races the
+    // stand-in's own short-lived children, which name the directory too).
+    let ready = dir.join("tmp").join("ready");
+    tokio::time::timeout(GENEROUS, async {
+        while !ready.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the helper never became ready");
     let result = b.teardown().await;
     // Clean up the orphan the stand-in left behind before any assertion can end the test early.
     for pid in crate::procfs::pids_naming(&dir).unwrap() {
@@ -639,7 +531,6 @@ async fn a_chrome_that_never_answers_is_a_launch_timeout_naming_the_guard_and_th
         &chrome,
         Guards {
             launch: Duration::from_millis(300),
-            close_grace: Duration::from_millis(200),
             ..started_guards()
         },
     );
@@ -748,13 +639,19 @@ async fn adv_teardown_is_bounded_when_chrome_ignores_close_and_a_helper_holds_th
     let chrome = write_script(
         tmp.path(),
         "chrome",
-        &format!("sleep 30 &\necho $! > '{}'\nread x <&3", record.display()),
+        // `setsid`: the helper leaves Chrome's process group, so the group kill does not take it and it
+        // still outlives Chrome holding the pipes (the case under test). The helper writes its own pid
+        // **after** its `setsid()` (the parent's `$!` is known before the child called it), so the
+        // file means "the helper is out of the group".
+        &format!(
+            "setsid sh -c 'echo $$ > \"$1\"; exec sleep 30' sh '{}' &\nread x <&3",
+            record.display()
+        ),
     );
     let mut b = started_with(
         tmp.path(),
         &chrome,
         Guards {
-            close_grace: Duration::from_millis(200),
             join: Duration::from_millis(300),
             ..started_guards()
         },
@@ -852,21 +749,26 @@ fn prepare_runs_the_cleanup_after_the_own_directory_exists_and_removes_only_dead
     std::fs::create_dir(&young).unwrap();
     let chrome = write_script(tmp.path(), "chrome", "echo 'Google Chrome 1.2.3.4'");
     let calls = std::cell::Cell::new(0);
-    let (install, dir) = prepare_with(&env_for(tmp.path(), &chrome), started_guards(), |base| {
-        calls.set(calls.get() + 1);
-        assert_eq!(base, tmp.path());
-        let own: Vec<_> = leftovers(base)
-            .into_iter()
-            .filter(|n| n.starts_with(&format!("wl-e2e-{}-", std::process::id())))
-            .collect();
-        assert_eq!(
-            own.len(),
-            1,
-            "the own directory exists before the cleanup runs: {own:?}"
-        );
-        assert!(base.join(&own[0]).join("harness.pid").is_file());
-        crate::layout::cleanup_stale_now(base);
-    })
+    let (install, dir) = prepare_with(
+        &env_for(tmp.path(), &chrome),
+        started_guards(),
+        Path::new(crate::layout::FALLBACK_BASE),
+        |base| {
+            calls.set(calls.get() + 1);
+            assert_eq!(base, tmp.path());
+            let own: Vec<_> = leftovers(base)
+                .into_iter()
+                .filter(|n| n.starts_with(&format!("wl-e2e-{}-", std::process::id())))
+                .collect();
+            assert_eq!(
+                own.len(),
+                1,
+                "the own directory exists before the cleanup runs: {own:?}"
+            );
+            assert!(base.join(&own[0]).join("harness.pid").is_file());
+            crate::layout::cleanup_stale_now(base);
+        },
+    )
     .unwrap();
     assert_eq!(calls.get(), 1);
     assert!(!dead.exists(), "the dead harness's directory was removed");
@@ -1005,105 +907,6 @@ async fn a_directory_removed_at_the_first_pass_is_not_scanned_again_and_survivor
     assert!(!dir.dir.exists());
 }
 
-#[tokio::test(start_paused = true)]
-async fn browser_close_is_waited_for_exactly_the_close_grace_and_its_command_is_sent() {
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    let s = seen.clone();
-    let (cdp, peer) = fake_peer(move |cmd| {
-        s.lock()
-            .unwrap()
-            .push(cmd["method"].as_str().unwrap().to_owned());
-        Vec::new() // Chrome never answers
-    });
-    let began = tokio::time::Instant::now();
-    request_close(&cdp, Duration::from_millis(200)).await;
-    assert_eq!(began.elapsed(), Duration::from_millis(200));
-    done(&cdp, peer);
-    assert_eq!(*seen.lock().unwrap(), ["Browser.close"]);
-}
-
-// ---- adversary r2 ----
-
-/// SEC-10: target data from the CDP peer reaches the developer's terminal through
-/// `Error::UnexpectedTarget`; like the stderr tail it must not carry raw control characters.
-#[tokio::test]
-async fn adv2_an_unexpected_target_with_terminal_controls_in_its_url_is_not_printed_raw() {
-    let (cdp, peer) = fake_peer(|cmd| {
-        if cmd["method"] == "Target.setAutoAttach" {
-            vec![
-                ok(cmd, &json!({})),
-                json!({"method": "Target.attachedToTarget", "params": {
-                    "sessionId": "S",
-                    "targetInfo": {"targetId": "OTHER", "type": "page\u{1b}[2J", "url": "x\r\u{1b}]0;t\u{7}"}
-                }}),
-            ]
-        } else {
-            vec![ok(cmd, &json!({}))]
-        }
-    });
-    let err = adopt(&cdp, "P", Duration::from_secs(30)).await.unwrap_err();
-    let msg = err.to_string();
-    assert!(matches!(err, Error::UnexpectedTarget { .. }), "{msg:?}");
-    done(&cdp, peer);
-    assert!(
-        !msg.chars().any(char::is_control),
-        "raw control characters from the CDP peer in the message: {msg:?}"
-    );
-}
-
-/// ADR 0011 section 2 teardown step (1): "send `Browser.close` and give it 5 s, then kill Chrome if it is
-/// still there", and `Guards::close_grace` is the one budget for the answer and the exit. The adversary's
-/// real-clock test (`adv2_a_chrome_that_ignores_browser_close_is_killed_after_one_close_grace_not_two`)
-/// measured the kill instant with a 2 s grace; this is the same property on a paused clock, so it is
-/// exact and costs nothing: a Chrome that neither answers nor exits is killed after ONE close grace
-/// (200 ms), then the kill wait (300 ms) is spent, and the whole takes exactly 500 ms, not 700 ms.
-#[tokio::test(start_paused = true)]
-async fn a_chrome_that_neither_answers_nor_exits_is_killed_after_one_close_grace_not_two() {
-    let (_tx, rx) = exit_channel();
-    let (cdp, peer) = fake_peer(|_cmd| Vec::new());
-    let kills = std::cell::Cell::new(None);
-    let began = tokio::time::Instant::now();
-    let failure = close_and_stop(
-        &cdp,
-        rx,
-        || kills.set(Some(began.elapsed())),
-        Duration::from_millis(200),
-        Duration::from_millis(300),
-    )
-    .await;
-    assert_eq!(
-        kills.get(),
-        Some(Duration::from_millis(200)),
-        "killed after one close grace"
-    );
-    assert!(
-        matches!(failure, Some(Error::ExitTimeout { .. })),
-        "{failure:?}"
-    );
-    assert_eq!(began.elapsed(), Duration::from_millis(500));
-    done(&cdp, peer);
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_answered_close_leaves_only_the_rest_of_the_grace_for_the_exit() {
-    // The answer arrives at once; the exit then has the remaining grace, not a second full one.
-    let (_tx, rx) = exit_channel();
-    let (cdp, peer) = fake_peer(|cmd| vec![ok(cmd, &json!({}))]);
-    let kills = std::cell::Cell::new(None);
-    let began = tokio::time::Instant::now();
-    let _ = close_and_stop(
-        &cdp,
-        rx,
-        || kills.set(Some(began.elapsed())),
-        Duration::from_millis(200),
-        Duration::from_millis(300),
-    )
-    .await;
-    let at = kills.get().unwrap();
-    assert!(at <= Duration::from_millis(200), "killed at {at:?}");
-    done(&cdp, peer);
-}
-
 // ---- the exe wiring, hermetic base, task errors ----
 
 #[test]
@@ -1122,13 +925,21 @@ fn the_expected_exe_is_the_validated_path_for_an_elf_and_none_for_a_script() {
 #[test]
 fn prepare_without_tmpdir_in_the_map_uses_the_fallback_base_not_the_process_temp_dir() {
     let tmp = tempfile::tempdir().unwrap();
+    let fallback = tempfile::tempdir().unwrap();
     let chrome = write_script(tmp.path(), "chrome", "echo 'Google Chrome 1.2.3.4'");
     let mut env = env_for(tmp.path(), &chrome);
     env.remove("TMPDIR");
-    let (_install, dir) = prepare_with(&env, started_guards(), |_| {}).unwrap();
+    let (_install, dir) = prepare_with(&env, started_guards(), fallback.path(), |_| {}).unwrap();
     let parent = dir.dir.parent().unwrap().to_path_buf();
     dir.remove().unwrap();
-    assert_eq!(parent, Path::new(crate::layout::FALLBACK_BASE));
+    // The fallback is a directory that is neither the map's `TMPDIR` nor the process's temp dir.
+    assert_ne!(fallback.path(), std::env::temp_dir());
+    assert_eq!(parent, fallback.path());
+}
+
+#[test]
+fn the_production_fallback_base_is_tmp() {
+    assert_eq!(crate::layout::FALLBACK_BASE, "/tmp");
 }
 
 #[test]
@@ -1175,3 +986,311 @@ fn the_starting_targets_listing_escapes_controls_from_the_peer() {
     assert!(matches!(err, Error::StartingTargets { .. }), "{msg:?}");
     assert!(!msg.chars().any(char::is_control), "{msg:?}");
 }
+
+// ---- adversary r3 ----
+
+/// `/proc/<pid>/exe` names whatever file the process runs; it ends up in a failure message printed to a
+/// terminal like the peer texts that round 2 escaped, so its control characters must not reach it raw.
+#[test]
+fn adv3_an_exe_mismatch_does_not_print_control_characters_from_the_running_path_raw() {
+    let expected = Path::new("/opt/chrome/chrome");
+    let err = check_exe(
+        Some(expected),
+        Ok(std::path::PathBuf::from(
+            "/tmp/x\u{1b}]0;owned\u{7}\r\u{1b}[2Ky",
+        )),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, Error::ExeMismatch { .. }), "{msg:?}");
+    assert!(!msg.chars().any(char::is_control), "{msg:?}");
+}
+
+#[test]
+fn the_settled_guards_are_the_production_ones_except_the_two_message_waits() {
+    let (settled, production) = (Guards::settled(), Guards::default());
+    assert_eq!(settled.stderr_grace, Duration::from_secs(30));
+    assert_eq!(settled.exit_grace, Duration::from_secs(30));
+    // Every other bound is the production one: a hang would still be caught as in production.
+    assert_eq!(settled.kill_wait, production.kill_wait);
+    assert_eq!(settled.join, production.join);
+    assert_eq!(settled.scan, production.scan);
+    assert_eq!(settled.launch, production.launch);
+    assert_eq!(settled.version, production.version);
+    assert_eq!(production.stderr_grace, STDERR_GRACE);
+    assert_eq!(production.exit_grace, EXIT_GRACE);
+}
+
+#[test]
+fn an_exe_that_cannot_be_read_is_escaped_in_the_mismatch_too() {
+    let err = check_exe(
+        Some(Path::new("/opt/chrome/chrome")),
+        Err(std::io::Error::other("x\u{1b}[2Ky\u{202e}z")),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        !msg.chars().any(char::is_control) && !msg.contains('\u{202e}'),
+        "{msg:?}"
+    );
+    assert!(msg.contains("unreadable"), "{msg}");
+}
+
+// ---- the end-of-test check ----
+
+mod check_layers {
+    use super::*;
+    use crate::report::Violation;
+    use crate::session::Session;
+
+    /// The answer to the browser round trip arrives with a violation event in front of it: the check
+    /// must read the log after the round trip, so it sees the entry.
+    #[tokio::test]
+    async fn the_log_is_read_after_the_round_trips_not_before() {
+        let layers = Layers::new();
+        let handler_report = layers.report().clone();
+        let (cdp, peer) = fake_peer(|cmd| match cmd["method"].as_str() {
+            Some("Browser.getVersion") => vec![
+                json!({"method": "Test.violation", "params": {}}),
+                ok(cmd, &json!({})),
+            ],
+            _ => vec![ok(cmd, &json!({"result": {"value": 0}}))],
+        });
+        cdp.on_event("Test.violation", move |_| {
+            handler_report.add(Violation::WindowOpen {
+                url: "u".to_owned(),
+            });
+        });
+        let page = Session::new(cdp.clone(), "S".to_owned());
+        let err = fence_and_check(&cdp, &page, &layers).await.unwrap_err();
+        assert!(matches!(err, Error::Violations { .. }), "{err}");
+        done(&cdp, peer);
+    }
+
+    /// The round trips come first, in this order, on the browser connection and then on the page.
+    #[tokio::test]
+    async fn the_round_trips_are_one_on_the_browser_and_one_on_the_page() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let s = seen.clone();
+        let (cdp, peer) = fake_peer(move |cmd| {
+            s.lock().unwrap().push((
+                cmd["method"].as_str().unwrap().to_owned(),
+                cmd["sessionId"].as_str().map(str::to_owned),
+            ));
+            vec![ok(cmd, &json!({"result": {"value": 0}}))]
+        });
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        fence_and_check(&cdp, &page, &Layers::new()).await.unwrap();
+        done(&cdp, peer);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("Browser.getVersion".to_owned(), None),
+                ("Runtime.evaluate".to_owned(), Some("S1".to_owned()))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_gone_is_an_error_not_a_pass() {
+        let (cdp, peer) = fake_peer(|cmd| vec![ok(cmd, &json!({"result": {"value": 0}}))]);
+        cdp.shutdown();
+        let page = Session::new(cdp.clone(), "S".to_owned());
+        let err = fence_and_check(&cdp, &page, &Layers::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Closed(_)), "{err}");
+        done(&cdp, peer);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_cannot_answer_is_an_error_not_a_pass() {
+        let (cdp, peer) = fake_peer(|cmd| {
+            if cmd["method"] == "Runtime.evaluate" {
+                vec![ok(cmd, &json!({"exceptionDetails": {"text": "gone"}}))]
+            } else {
+                vec![ok(cmd, &json!({}))]
+            }
+        });
+        let page = Session::new(cdp.clone(), "S".to_owned());
+        let err = fence_and_check(&cdp, &page, &Layers::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err}");
+        done(&cdp, peer);
+    }
+
+    /// A refused popup is round-tripped on its own session too; one that cannot answer is not an error.
+    #[tokio::test]
+    async fn every_refused_session_is_round_tripped_and_one_that_is_gone_does_not_fail_the_check() {
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let s = seen.clone();
+        let (cdp, peer) = fake_peer(move |cmd| {
+            s.lock()
+                .unwrap()
+                .push(cmd["sessionId"].as_str().map(str::to_owned));
+            if cmd["sessionId"] == "GONE" {
+                vec![json!({"id": cmd["id"], "error": {"code": -32001, "message": "no session"}})]
+            } else {
+                vec![ok(cmd, &json!({"result": {"value": 0}}))]
+            }
+        });
+        let layers = Layers::new();
+        layers.note_refused_session("POP1");
+        layers.note_refused_session("GONE");
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        fence_and_check(&cdp, &page, &layers).await.unwrap();
+        done(&cdp, peer);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                None,
+                Some("S1".to_owned()),
+                Some("POP1".to_owned()),
+                Some("GONE".to_owned())
+            ]
+        );
+    }
+
+    /// A refused session that never answers (a prerender, a paused popup) costs the fence bound and no
+    /// more: the check still returns, and still reports what was recorded. Here the expiry **is** the
+    /// behaviour, so the bound is short (50 ms) and the success path has a generous guard.
+    #[tokio::test]
+    async fn a_refused_session_that_never_answers_costs_only_the_fence_bound() {
+        let (cdp, peer) = fake_peer(|cmd| {
+            if cmd["sessionId"] == "SILENT" {
+                Vec::new()
+            } else {
+                vec![ok(cmd, &json!({"result": {"value": 0}}))]
+            }
+        });
+        let layers = Layers::new();
+        layers.note_refused_session("SILENT");
+        layers.report().add(Violation::WindowOpen {
+            url: "u".to_owned(),
+        });
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let began = std::time::Instant::now();
+        let fence = Duration::from_millis(50);
+        let verdict = tokio::time::timeout(
+            Duration::from_secs(30),
+            fence_and_check_with(&cdp, &page, &layers, fence),
+        )
+        .await
+        .expect("the fence never returned: the silent session held it");
+        let took = began.elapsed();
+        assert!(
+            matches!(verdict, Err(Error::Violations { .. })),
+            "{verdict:?}"
+        );
+        assert!(
+            took >= fence,
+            "the silent session was not waited for at all: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(10),
+            "the 20 s command guard ran, not the fence: {took:?}"
+        );
+        done(&cdp, peer);
+    }
+
+    // ---- round 5: no navigation, kill at the end, fail closed on a target that is not inert ----
+
+    fn peer_recording() -> (Cdp, std::thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = seen.clone();
+        let (cdp, peer) = fake_peer(move |cmd| {
+            s.lock()
+                .unwrap()
+                .push(cmd["method"].as_str().unwrap().to_owned());
+            vec![ok(cmd, &json!({"result": {"value": 0}}))]
+        });
+        (cdp, peer, seen)
+    }
+
+    /// The end of a test is the fence and then the kill: the pages are never navigated (a navigation
+    /// releases paused workers and runs unload handlers, M36 and M40), and the verdict is the report's.
+    #[tokio::test]
+    async fn the_end_of_a_test_is_the_fence_then_one_kill_and_never_a_navigation() {
+        let (cdp, peer, seen) = peer_recording();
+        let layers = Layers::new();
+        layers.note_refused_session("POP1");
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let at_kill = std::cell::RefCell::new(Vec::new());
+        let kills = std::cell::Cell::new(0);
+        let seen2 = seen.clone();
+        end_of_test(&cdp, &page, &layers, || {
+            kills.set(kills.get() + 1);
+            at_kill.replace(seen2.lock().unwrap().clone());
+        })
+        .await
+        .unwrap();
+        done(&cdp, peer);
+        assert_eq!(kills.get(), 1);
+        // The kill came after every round trip, and none of them navigates anything.
+        assert_eq!(
+            *at_kill.borrow(),
+            ["Browser.getVersion", "Runtime.evaluate", "Runtime.evaluate"]
+        );
+        assert!(!seen.lock().unwrap().iter().any(|m| m == "Page.navigate"));
+    }
+
+    /// The verdict is computed before the kill, and a violation is returned.
+    #[tokio::test]
+    async fn the_recorded_violations_are_returned_and_chrome_is_killed_all_the_same() {
+        let (cdp, peer, _seen) = peer_recording();
+        let layers = Layers::new();
+        layers.report().add(Violation::WindowOpen {
+            url: "u".to_owned(),
+        });
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let kills = std::cell::Cell::new(0);
+        let verdict = end_of_test(&cdp, &page, &layers, || kills.set(kills.get() + 1)).await;
+        done(&cdp, peer);
+        assert!(
+            matches!(verdict, Err(Error::Violations { .. })),
+            "{verdict:?}"
+        );
+        assert_eq!(kills.get(), 1);
+    }
+
+    /// Chrome was already killed because a refused target was not inert: the transport error of the round
+    /// trips must not hide the recorded violations.
+    #[tokio::test]
+    async fn after_a_kill_for_an_uninert_target_the_recorded_violations_are_returned_not_the_transport_error()
+     {
+        let (cdp, peer, _seen) = peer_recording();
+        let layers = Layers::new();
+        layers.report().add(Violation::LayerSetup {
+            kind: "worker".to_owned(),
+            detail: "Fetch.enable".to_owned(),
+        });
+        layers.note_uninert("worker W1");
+        cdp.shutdown();
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let verdict = end_of_test(&cdp, &page, &layers, || {}).await;
+        done(&cdp, peer);
+        let msg = verdict.unwrap_err().to_string();
+        assert!(
+            msg.contains("a layer could not be enabled on a worker target"),
+            "{msg}"
+        );
+    }
+
+    /// Without an uninert target a lost connection stays what it is: an error, never a pass.
+    #[tokio::test]
+    async fn a_lost_connection_without_an_uninert_target_is_still_a_transport_error() {
+        let (cdp, peer, _seen) = peer_recording();
+        cdp.shutdown();
+        let page = Session::new(cdp.clone(), "S1".to_owned());
+        let kills = std::cell::Cell::new(0);
+        let verdict = end_of_test(&cdp, &page, &Layers::new(), || kills.set(1)).await;
+        done(&cdp, peer);
+        assert!(matches!(verdict, Err(Error::Closed(_))), "{verdict:?}");
+        assert_eq!(kills.get(), 1, "Chrome is killed whatever the fence found");
+    }
+}
+
+#[path = "browser_adv470_r4_tests.rs"]
+mod adv470_r4;

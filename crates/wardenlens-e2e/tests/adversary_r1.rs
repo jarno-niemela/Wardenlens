@@ -18,8 +18,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use wardenlens_e2e::Browser;
 use wardenlens_e2e::error::Error;
+use wardenlens_e2e::{Browser, BrowserPermit};
 
 /// Answers the `--version` run like Chrome; everything after it is the "browser" body.
 const VERSION: &str = r#"for a in "$@"; do [ "$a" = "--version" ] && { echo 'Google Chrome 1.2.3.4'; exit 0; }; done"#;
@@ -60,7 +60,12 @@ async fn launch_err(base: &str, chrome: &Path) -> Error {
         ("PATH", "/usr/bin:/bin"),
         ("TMPDIR", base),
     ]);
-    match guarded(Browser::launch_with_env(e)).await {
+    match guarded(Browser::launch_with_env_settled(
+        BrowserPermit::acquire().await.unwrap(),
+        e,
+    ))
+    .await
+    {
         Ok(b) => {
             b.teardown().await.unwrap();
             panic!("a stand-in passed the launch");
@@ -106,7 +111,12 @@ async fn adv_variable_naming_a_dangling_symlink_a_directory_or_a_fifo_is_an_erro
             ("PATH", "/usr/bin:/bin"),
             ("TMPDIR", tmp.path().to_str().unwrap()),
         ]);
-        let err = guarded(Browser::launch_with_env(e)).await.unwrap_err();
+        let err = guarded(Browser::launch_with_env_settled(
+            BrowserPermit::acquire().await.unwrap(),
+            e,
+        ))
+        .await
+        .unwrap_err();
         let msg = err.to_string();
         assert!(
             matches!(err, Error::ChromeVariable { .. }),
@@ -124,7 +134,7 @@ async fn adv_child_launch_with_the_process_environment() {
     if std::env::var_os("ADV_R1_CHILD").is_none() {
         return;
     }
-    match guarded(Browser::launch()).await {
+    match guarded(Browser::launch(BrowserPermit::acquire().await.unwrap())).await {
         Ok(b) => {
             b.teardown().await.unwrap();
             println!("ADV-RESULT: launched");
@@ -301,7 +311,12 @@ async fn adv_the_running_browser_gets_only_the_allow_list_whatever_the_parent_ho
         ("CHROME_WRAPPER", "x"),
     ]);
     e.insert("BASH_ENV".to_owned(), "/nonexistent/bashenv".to_owned());
-    let err = guarded(Browser::launch_with_env(e)).await.unwrap_err();
+    let err = guarded(Browser::launch_with_env_settled(
+        BrowserPermit::acquire().await.unwrap(),
+        e,
+    ))
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("exit status: 3"), "{err}");
     let text = std::fs::read_to_string(&record).unwrap();
     let mut keys: Vec<&str> = text

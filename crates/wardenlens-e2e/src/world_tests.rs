@@ -1,0 +1,379 @@
+//! Unit tests of `world`.
+
+use secrecy::SecretString;
+use wardenlens_api::verify_stored;
+
+use super::*;
+
+/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm): an oracle that does not share code
+/// with the constant it checks.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn digest(n: u8) -> SessionDigest {
+    SessionDigest::from_bytes([n; 32])
+}
+
+fn session_for(user: UserId, n: u8) -> SessionRecord {
+    SessionRecord::start(
+        digest(n),
+        user,
+        UnixMs::new(START_UNIX_MS).unwrap(),
+        &SessionLimits::DEFAULT,
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_clock_starts_at_2026_01_15_12_00_00_utc() {
+    assert_eq!(
+        START_UNIX_MS,
+        (days_from_civil(2026, 1, 15) * 86_400 + 12 * 3600) * 1000
+    );
+    assert_eq!(
+        World::new().now(),
+        Timestamp::from_unix_millis(START_UNIX_MS)
+    );
+}
+
+#[test]
+fn the_clock_moves_only_when_the_test_advances_it_and_by_exactly_that_much() {
+    let w = World::new();
+    assert_eq!(w.now(), w.now(), "reading the clock does not move it");
+    w.advance(Duration::ZERO);
+    assert_eq!(w.now(), Timestamp::from_unix_millis(START_UNIX_MS));
+    w.advance(Duration::from_millis(1));
+    assert_eq!(w.now(), Timestamp::from_unix_millis(START_UNIX_MS + 1));
+    w.advance(Duration::from_secs(300));
+    assert_eq!(
+        w.now(),
+        Timestamp::from_unix_millis(START_UNIX_MS + 300_001)
+    );
+    // Sub-millisecond parts are dropped, not rounded up.
+    w.advance(Duration::from_micros(999));
+    assert_eq!(
+        w.now(),
+        Timestamp::from_unix_millis(START_UNIX_MS + 300_001)
+    );
+}
+
+#[test]
+fn a_duration_too_big_for_the_clock_pins_it_and_never_wraps_into_the_past() {
+    let w = World::new();
+    w.advance(Duration::MAX);
+    assert_eq!(w.now(), Timestamp::from_unix_millis(i64::MAX));
+    w.advance(Duration::from_secs(1));
+    assert_eq!(w.now(), Timestamp::from_unix_millis(i64::MAX));
+}
+
+#[test]
+fn the_router_clock_is_the_worlds_clock_and_clones_share_it() {
+    let w = World::new();
+    let clone = w.clone();
+    let clock = w.clock();
+    clone.advance(Duration::from_secs(5));
+    assert_eq!(w.now(), Timestamp::from_unix_millis(START_UNIX_MS + 5000));
+    assert_eq!(clock.now(), w.now());
+}
+
+#[test]
+fn two_worlds_share_nothing() {
+    let a = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+    let b = World::new();
+    a.advance(Duration::from_secs(60));
+    a.allow_ice_port(3478);
+    assert_eq!(b.now(), Timestamp::from_unix_millis(START_UNIX_MS));
+    assert_eq!(b.user_count(), 0);
+    assert!(b.ice.snapshot().is_empty());
+}
+
+// ---- users ----
+
+#[tokio::test]
+async fn a_seeded_user_has_the_synthetic_hash_and_its_password_verifies_for_real() {
+    let w = World::new()
+        .with_user("viewer-1", Role::Viewer)
+        .unwrap()
+        .with_user("admin-1", Role::Admin)
+        .unwrap();
+    let users = UserStore::list(&w).await.unwrap();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0].id, UserId::new(1).unwrap());
+    assert_eq!(users[1].id, UserId::new(2).unwrap());
+    assert_eq!(users[0].name.as_str(), "viewer-1");
+    assert_eq!(users[0].role, Role::Viewer);
+    assert_eq!(users[1].role, Role::Admin);
+    for u in &users {
+        assert_eq!(u.password_hash.expose(), phc());
+        assert!(!u.disabled);
+        assert!(verify_stored(
+            &u.password_hash,
+            &SecretString::from(password().to_owned())
+        ));
+        assert!(!verify_stored(
+            &u.password_hash,
+            &SecretString::from("not the password".to_owned())
+        ));
+    }
+}
+
+#[test]
+fn the_password_and_the_phc_are_the_committed_files_with_one_line_ending_removed() {
+    assert_eq!(password(), "synthetic-e2e-password-1");
+    assert!(
+        phc().starts_with("$argon2id$v=19$m=65536,t=3,p=1$"),
+        "{}",
+        phc()
+    );
+    assert!(!phc().contains(['\n', '\r']));
+    assert_eq!(PASSWORD_FILE, format!("{}\n", password()));
+}
+
+#[test]
+fn one_line_ending_is_removed_and_nothing_else() {
+    for (raw, want) in [
+        ("pw\n", "pw"),
+        ("pw\r\n", "pw"),
+        ("pw", "pw"),
+        ("pw\n\n", "pw\n"),
+        ("pw\r\n\r\n", "pw\r\n"),
+        (" a b \n", " a b "),
+        ("pw\r", "pw\r"),
+        ("", ""),
+    ] {
+        assert_eq!(one_line_ending_removed(raw), want, "{raw:?}");
+    }
+}
+
+#[test]
+fn a_user_seeded_twice_or_with_a_bad_name_is_a_named_error() {
+    let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+    let err = w.clone().with_user("viewer-1", Role::Admin).unwrap_err();
+    assert!(
+        matches!(&err, Error::World(m) if m.contains("seeded twice")),
+        "{err}"
+    );
+    for bad in ["", "has space", "a\u{0}b"] {
+        let err = World::new().with_user(bad, Role::Viewer).unwrap_err();
+        assert!(
+            matches!(&err, Error::World(m) if m.contains("user name")),
+            "{bad:?}: {err}"
+        );
+    }
+    assert_eq!(w.user_count(), 1);
+}
+
+#[tokio::test]
+async fn preferences_and_rehash_write_to_the_one_user_and_a_stale_old_hash_changes_nothing() {
+    let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+    let id = UserId::new(1).unwrap();
+    let prefs = UiPreferences::default();
+    assert_eq!(
+        w.set_preferences(id, &prefs).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        w.set_preferences(UserId::new(9).unwrap(), &prefs)
+            .await
+            .unwrap(),
+        ChangeOutcome::NotFound
+    );
+    let name = Username::parse("viewer-1").unwrap();
+    let old = PasswordHash::new(phc()).unwrap();
+    let new = PasswordHash::new("$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g").unwrap();
+    assert_eq!(
+        w.rehash_password(&name, &new, &new).await.unwrap(),
+        ChangeOutcome::NotFound,
+        "the stored hash is not `old`"
+    );
+    assert_eq!(
+        w.rehash_password(&name, &old, &new).await.unwrap(),
+        ChangeOutcome::Changed
+    );
+    assert_eq!(
+        UserStore::find(&w, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose(),
+        new.expose()
+    );
+}
+
+// ---- sessions ----
+
+#[tokio::test]
+async fn a_login_inserts_a_session_and_a_changed_or_disabled_user_inserts_nothing() {
+    let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+    let id = UserId::new(1).unwrap();
+    let t0 = UnixMs::new(START_UNIX_MS).unwrap();
+    let login = |n: u8, changed: UnixMs, revoke: Option<SessionDigest>| LoginInsert {
+        session: session_for(id, n),
+        expected_password_changed_at: changed,
+        revoke,
+    };
+    let limits = SessionLimits::DEFAULT;
+    assert_eq!(
+        SessionStore::insert_for_login(&w, &login(1, t0, None), t0, &limits)
+            .await
+            .unwrap(),
+        InsertOutcome::Inserted
+    );
+    assert_eq!(w.session_count(), 1);
+    // The password changed since the verify.
+    let later = UnixMs::new(START_UNIX_MS + 1).unwrap();
+    assert_eq!(
+        SessionStore::insert_for_login(&w, &login(2, later, None), t0, &limits)
+            .await
+            .unwrap(),
+        InsertOutcome::UserChanged
+    );
+    assert_eq!(w.session_count(), 1);
+    // A login that revokes the presented session replaces it.
+    assert_eq!(
+        SessionStore::insert_for_login(&w, &login(3, t0, Some(digest(1))), t0, &limits)
+            .await
+            .unwrap(),
+        InsertOutcome::Inserted
+    );
+    assert_eq!(w.session_count(), 1);
+    assert!(SessionStore::find(&w, &digest(1)).await.unwrap().is_none());
+    assert!(SessionStore::find(&w, &digest(3)).await.unwrap().is_some());
+    assert!(SessionStore::delete(&w, &digest(3)).await.unwrap());
+    assert!(
+        !SessionStore::delete(&w, &digest(3)).await.unwrap(),
+        "already gone"
+    );
+    assert_eq!(w.session_count(), 0);
+}
+
+#[tokio::test]
+async fn last_seen_only_moves_forward_and_a_missing_session_is_not_recreated() {
+    let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+    let id = UserId::new(1).unwrap();
+    let t0 = UnixMs::new(START_UNIX_MS).unwrap();
+    let limits = SessionLimits::DEFAULT;
+    let login = LoginInsert {
+        session: session_for(id, 1),
+        expected_password_changed_at: t0,
+        revoke: None,
+    };
+    SessionStore::insert_for_login(&w, &login, t0, &limits)
+        .await
+        .unwrap();
+    let ahead = UnixMs::new(START_UNIX_MS + 10_000).unwrap();
+    let behind = UnixMs::new(START_UNIX_MS - 10_000).unwrap();
+    w.flush_last_seen(&[(digest(1), ahead), (digest(2), ahead)])
+        .await
+        .unwrap();
+    let rec = SessionStore::find(&w, &digest(1)).await.unwrap().unwrap();
+    assert_eq!(rec.last_seen, ahead);
+    w.flush_last_seen(&[(digest(1), behind)]).await.unwrap();
+    assert_eq!(
+        SessionStore::find(&w, &digest(1))
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seen,
+        ahead,
+        "never back"
+    );
+    assert!(SessionStore::find(&w, &digest(2)).await.unwrap().is_none());
+    assert_eq!(w.prune_expired(ahead, &limits).await.unwrap(), 0);
+}
+
+// ---- cameras and the other ports ----
+
+#[tokio::test]
+async fn seeded_cameras_are_listed_and_found_and_a_duplicate_is_refused() {
+    let w = World::new()
+        .with_camera("cam-a", "Synthetic camera A")
+        .unwrap()
+        .with_camera("cam-b", "Synthetic camera B")
+        .unwrap();
+    let list = CameraDirectory::list(&w).await.unwrap();
+    assert_eq!(list.len(), 2);
+    let a = CameraId::new("cam-a").unwrap();
+    let found = CameraDirectory::get(&w, &a).await.unwrap().unwrap();
+    assert_eq!(found.id(), &a);
+    assert!(
+        CameraDirectory::get(&w, &CameraId::new("cam-z").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let err = w.clone().with_camera("cam-a", "again").unwrap_err();
+    assert!(
+        matches!(&err, Error::World(m) if m.contains("seeded twice")),
+        "{err}"
+    );
+    let err = World::new().with_camera("", "x").unwrap_err();
+    assert!(
+        matches!(&err, Error::World(m) if m.contains("camera id")),
+        "{err}"
+    );
+    let err = World::new().with_camera("cam-a", "").unwrap_err();
+    assert!(
+        matches!(&err, Error::World(m) if m.contains("camera name")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_other_ports_answer_with_nothing_and_no_token_exists() {
+    let w = World::new();
+    let id = CameraId::new("cam-a").unwrap();
+    assert!(CameraStatus::status(&w, &id).await.is_none());
+    assert!(w.snapshot().await.is_ok());
+    let page = SegmentLister::list(
+        &w,
+        &id,
+        Timestamp::from_unix_millis(0),
+        Timestamp::from_unix_millis(1),
+        10,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(page.items.is_empty());
+    let token = wardenlens_api::token::Token::generate().unwrap();
+    assert!(TokenStore::find(&w, token.id()).await.unwrap().is_none());
+}
+
+// ---- ICE ports ----
+
+#[test]
+fn ice_ports_are_empty_by_default_and_the_worlds_registrations_are_the_browsers_list() {
+    let w = World::new();
+    assert!(w.ice.snapshot().is_empty());
+    assert!(w.ice_ports().snapshot().is_empty());
+    w.allow_ice_port(3478);
+    // The list handed to a browser's layers is the world's own: registrations made before launch count.
+    let layers = crate::Layers::with_ice_ports(w.ice_ports());
+    assert_eq!(
+        layers
+            .ice_ports()
+            .snapshot()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [3478]
+    );
+    w.allow_ice_port(40000);
+    assert_eq!(
+        layers
+            .ice_ports()
+            .snapshot()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [3478, 40000],
+        "one list, not a copy"
+    );
+}

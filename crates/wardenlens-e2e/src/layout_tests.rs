@@ -143,9 +143,30 @@ fn creation_fails_naming_the_base_when_it_is_missing() {
 fn remove_deletes_the_tree_and_tolerates_a_missing_directory() {
     let base = tempfile::tempdir().unwrap();
     let d = BrowserDir::create(base.path()).unwrap();
-    fs::write(d.profile.join("Default"), b"x").unwrap();
+    fs::write(d.profile.join("leftover"), b"x").unwrap();
     d.remove().unwrap();
     assert!(!d.dir.exists());
+    d.remove().unwrap();
+}
+
+/// ADR 0011 M34: Chrome's "Preload pages" is off before it starts, so a `<link rel=preconnect>` to another
+/// loopback port opens no connection. The file is exactly this preference and the directory is private.
+#[test]
+fn the_profile_starts_with_network_prediction_off() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let base = tempfile::tempdir().unwrap();
+    let d = BrowserDir::create(base.path()).unwrap();
+    let default_dir = d.profile.join("Default");
+    assert_eq!(
+        fs::metadata(&default_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let text = fs::read_to_string(default_dir.join("Preferences")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"net": {"network_prediction_options": 2}})
+    );
     d.remove().unwrap();
 }
 

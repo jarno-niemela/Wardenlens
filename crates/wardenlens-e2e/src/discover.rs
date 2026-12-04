@@ -223,19 +223,29 @@ fn spawn_version(
     }
 }
 
+/// The size of one read of [`drain_available`].
+const DRAIN_CHUNK: usize = 1024;
+
 /// Reads whatever the non-blocking `stdout` holds right now into `out` (at most `cap` bytes are kept;
 /// the rest is read and discarded so the child is never blocked or sent SIGPIPE). Returns `true` at the
-/// end of the input.
+/// end of the input, `false` when it would block **or when `cap` plus one chunk has been read in this
+/// call**: a writer that keeps the pipe full (`yes`) has neither an end nor a `WouldBlock`, and an
+/// unbounded loop here would never let the caller look at the exit guard again.
 fn drain_available<R: Read>(stdout: &mut R, out: &mut Vec<u8>, cap: u64) -> std::io::Result<bool> {
-    let mut chunk = [0_u8; 1024];
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
+    let bound = cap.saturating_add(DRAIN_CHUNK);
+    let mut read_total = 0_usize;
+    let mut chunk = [0_u8; DRAIN_CHUNK];
     loop {
         match stdout.read(&mut chunk) {
             Ok(0) => return Ok(true),
             Ok(n) => {
-                let room = usize::try_from(cap)
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(out.len());
+                let room = cap.saturating_sub(out.len());
                 out.extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
+                read_total = read_total.saturating_add(n);
+                if read_total >= bound {
+                    return Ok(false);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -245,9 +255,9 @@ fn drain_available<R: Read>(stdout: &mut R, out: &mut Vec<u8>, cap: u64) -> std:
 }
 
 /// Runs `<chrome> --version` (with the safety switches and the allow-list environment). `exit_guard`
-/// bounds how long the process may run; the output needs no bound of its own: the pipe is read without
-/// blocking, so once the process has exited everything it wrote is already there, and a descendant that
-/// keeps the pipe open cannot hold the answer back.
+/// bounds how long the process may run; the pipe is read without blocking and every read round is
+/// bounded (`drain_available`), so once the process has exited everything it wrote is already there, and
+/// a descendant that keeps the pipe open, or one that floods it, cannot hold the answer back.
 ///
 /// # Errors
 ///
