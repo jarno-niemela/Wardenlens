@@ -641,7 +641,8 @@ struct Opened<H> {
 ///
 /// The cap counts the segments the clip **uses** (ADR 0008 section 10), not listing positions: a
 /// segment the plan skips (no overlap, or only a non-sync fragment) does not count, and its handle
-/// is closed at once. The probe is the first segment after the 32nd used one. Only the probe may
+/// is closed at once (while no segment is used yet, every handle is: none can be used by a clip that
+/// starts later; the caller closes any other the final plan does not use). The probe is the first segment after the 32nd used one. Only the probe may
 /// fail to open or walk without failing the request (`probe_failed`); any other segment that cannot
 /// be read fails it with the mapping of the first one: the listing carries no codec identity, so an
 /// unreadable segment cannot be known to be one the clip would not use, and cutting there would need
@@ -704,16 +705,7 @@ fn open_tables<F: SegmentFiles>(
             }
         };
         used = plan.segment_map().len();
-        if replan_possible {
-            continue;
-        }
-        for (i, slot) in opened.handles.iter_mut().enumerate() {
-            let needed = plan.header().segment == i || plan.copies().iter().any(|c| c.segment == i);
-            if !needed {
-                *slot = None;
-            }
-        }
-        if plan.truncated().is_some() {
+        if !replan_possible && plan.truncated().is_some() {
             break;
         }
     }
