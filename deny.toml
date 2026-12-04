@@ -22,6 +22,16 @@ exceptions = [
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+  # ADR 0016 section 3: only the TLS policy crate may depend on rustls or tokio-rustls. tokio-rustls itself depends on
+  # rustls, so it is a wrapper of the first entry; the second entry restricts its own dependents to wardenlens-tls.
+  { crate = "rustls", wrappers = ["wardenlens-tls", "tokio-rustls"] },
+  { crate = "tokio-rustls", wrappers = ["wardenlens-tls"] },
+  # RUSTSEC-2026-0349 (key-share prediction downgrade) is fixed in 0.23.46. Spelt as name plus version: the
+  # `crate = "rustls@<0.23.46"` form bans 0.23.46 itself (ADR 0016 measurement M5).
+  { name = "rustls", version = "<0.23.46" },
+  # ADR 0009 banned aws-lc-rs and aws-lc-sys; ADR 0016 replaces that ban (aws_lc_rs is the provider). Do not add it back.
+]
 
 [sources]
 unknown-registry = "deny"

@@ -197,9 +197,9 @@ group first, with a free second key share for the hybrid's `X25519` component (r
      on `<0.23.46`. The `tokio-rustls` entry is **designed from the same mechanism and was not run**; #497 shows all three in
      the gate output, with a probe crate that depends on each (the gate fails) as the mutation check.
   2. **A source scan** (the required second layer, because a re-exported type needs no dependency edge): a test in
-     `wardenlens-tls` (`tests/no_rustls_outside.rs`) walks **every `*.rs` file anywhere under `crates/` except
-     `crates/wardenlens-tls`** (not only `src`, `tests`, `benches`, `examples` and `build.rs`, so a `#[path]` module or an `include!`
-     of a stray file is covered too), and fails on any
+     `wardenlens-tls` (`tests/no_rustls_outside.rs`) walks **every file, of any extension, anywhere under `crates/` except
+     `crates/wardenlens-tls`** (not only `*.rs` files in `src`, `tests`, `benches`, `examples` and `build.rs`, so a `#[path]` module or an
+     `include!` of a stray file, even one named `x.inc`, is covered too), and fails on any
      occurrence of the tokens `rustls` or `tokio_rustls` (**comments count**: a scan cannot tell a comment from a string literal
      reliably, so no mention is exempt; other crates say "the TLS crate"). Its self-test seeds a temporary tree with each token
      in code, in a comment, in a `tests/` file, in a nested module and in a stray file outside any standard directory, and expects a
@@ -348,10 +348,10 @@ with a **copy** of this repository's `deny.toml` and the cached advisory databas
 | `rcgen` (dev-dependency only) | 0.14.10 | MIT OR Apache-2.0 | new | `default-features = false`, `pem`, `crypto`, `aws_lc_rs` |
 | `rustls-webpki` | 0.103.17 (ADR 0009 observed .16) | ISC | new | resolved by the prototype |
 | `rustls-pki-types` | 1.16.0 (ADR 0009 observed 1.15.1) | MIT OR Apache-2.0 | new | |
-| `untrusted` 0.9.0, `subtle` 2.6.1, `zeroize` 1.9.2, `once_cell` 1.21.4 | | ISC; BSD-3-Clause; Apache-2.0 OR MIT; MIT OR Apache-2.0 | **already in `Cargo.lock` at these versions** | |
+| `untrusted` 0.9.0 (a second, lock-only 0.7.1 is added: see the lock-only row and the history), `subtle` 2.6.1, `zeroize` 1.9.2, `once_cell` 1.21.4 | | ISC; BSD-3-Clause; Apache-2.0 OR MIT; MIT OR Apache-2.0 | **already in `Cargo.lock` at these versions** | |
 | `cmake` 0.1.58, `dunce` 1.0.5, `fs_extra` 1.3.0, `jobserver` 0.1.35 | | MIT OR Apache-2.0; CC0-1.0 OR MIT-0 OR Apache-2.0; MIT; MIT OR Apache-2.0 | new (build-dependencies of `aws-lc-sys`) | the `cmake` *crate* compiles but no `cmake` program is run |
 | `rcgen`'s `pem` 4.0.0, `time` 0.3.55 (`deranged`, `num-conv`, `powerfmt`, `time-core`), `yasna` 0.6.0 | | MIT; MIT OR Apache-2.0; MIT OR Apache-2.0 | new | dev-only (through `rcgen`) |
-| **lock-only crates** (resolved into `Cargo.lock` by `rcgen`'s and `time`'s optional dependencies, **not compiled**), **new by name in the current lock** (re-verified against `Cargo.lock` of origin/main merged at `2720491`): `x509-parser` 0.18.1, `asn1-rs` 0.7.2 (+ `asn1-rs-derive` 0.6.0, `asn1-rs-impl` 0.2.0), `der-parser` 10.0.0, `nom` 7.1.3, `oid-registry` 0.8.1, `rusticata-macros` 4.1.0, `num-bigint` 0.4.8, `num-integer` 0.1.47, `minimal-lexical` 0.2.1, `time-macros` 0.2.32 | | not read individually (the `cargo deny` licence check passed over the whole prototype lock file) | new in `Cargo.lock` only | **already in the current lock:** `data-encoding` 2.11.1 (same version, #491), and by name `bit-vec` (lock 0.10.2, prototype 0.9.1), `synstructure` (lock 0.14.0, prototype 0.13.2), `untrusted` (lock 0.9.0, prototype 0.7.1): whether a second version is added is **not observed** (#497 records the actual `Cargo.lock` diff). Owner action 5 covers them as part of `rcgen`; #497 has **no unlisted entry** |
+| **lock-only crates** (resolved into `Cargo.lock` by `rcgen`'s and `time`'s optional dependencies, **not compiled**), **new by name in the current lock** (re-verified against `Cargo.lock` of origin/main merged at `2720491`): `x509-parser` 0.18.1, `asn1-rs` 0.7.2 (+ `asn1-rs-derive` 0.6.0, `asn1-rs-impl` 0.2.0), `der-parser` 10.0.0, `nom` 7.1.3, `oid-registry` 0.8.1, `rusticata-macros` 4.1.0, `num-bigint` 0.4.8, `num-integer` 0.1.47, `minimal-lexical` 0.2.1, `time-macros` 0.2.32 | | not read individually (the `cargo deny` licence check passed over the whole prototype lock file) | new in `Cargo.lock` only | **already in the current lock:** `data-encoding` 2.11.1 (same version, #491), and by name `bit-vec` (lock 0.10.2, prototype 0.9.1), `synstructure` (lock 0.14.0, prototype 0.13.2), `untrusted` (lock 0.9.0, prototype 0.7.1): **#497 recorded the actual `Cargo.lock` diff: a second version of each is added** (`untrusted` 0.7.1, `bit-vec` 0.9.1, `synstructure` 0.13.2), and each is **lock-only**: reachable only through optional dependencies that no enabled feature selects (`cargo tree -i untrusted@0.7.1`, `-i bit-vec@0.9.1` and `-i synstructure@0.13.2` over the workspace with `--all-features` print nothing), so none is compiled. Owner action 5 covers them as part of `rcgen` and `aws-lc-rs`; #497 has **no unlisted entry** |
 | `cc`, `find-msvc-tools` | the prototype resolved 1.12.0 and 0.1.16 (it had no lock file) | MIT OR Apache-2.0 | **already in the current `Cargo.lock`** (`cc` 1.11.3, `find-msvc-tools` 0.1.15): **no bump** | the current lock satisfies `aws-lc-sys`'s build dependency range (checked by `cargo` resolution in #497) |
 | `rustls-post-quantum` | 0.2.4 (for 0.23); 0.3.0-dev.2 (for 0.24-dev) | Apache-2.0 OR ISC OR MIT | not adopted | |
 
@@ -384,6 +384,7 @@ with a **copy** of this repository's `deny.toml` and the cached advisory databas
   `aws-lc-sys` build output shows the **vendored** build (a `cargo build -vv` of the TLS crate shows the `cc` builder compiling
   `aws-lc/crypto/...` sources and no system library link line; the exact log line is recorded by #497), and a tooling test that
   both files carry the names.
+- **History of this section:** 2026-12-04, #497 round 2: the second versions of `untrusted`, `bit-vec` and `synstructure` are recorded as lock-only (above); the claim that CI exercises the Dockerfile build is withdrawn (no such job exists; the controller records the builder-stage build in the PR of #497).
 - **Advisory history** (cached database, titles only; scope: every entry for these crates, as listed by the database on that date): `aws-lc-sys` RUSTSEC-2026-0044 to -0048 (March 2026: X.509 name
   constraints bypass, AES-CCM timing, `PKCS7_verify` bypasses, CRL scope), all patched in 0.38 or 0.39 (0.47.0 is newer);
   `aws-lc-fips-sys` two more; `aws-lc-rs`: none. `rustls`: RUSTSEC-2024-0336 (`complete_io` infinite loop, patched 0.23.5), RUSTSEC-2024-0399
@@ -506,8 +507,8 @@ detection"). Whether the unpinned build searched for and rejected a system libra
 
 **M7. Builder image (ADR 0003, `docker/Dockerfile` stage `builder`, `rust:1.100.0-slim-bookworm`): not measured in the builder
 image.** Agents never run docker, so the row cannot be measured in this spike; the controller's ruling on #496 (comment of
-2026-12-04, 09:39 UTC) **defers it to #497**, which must build `aws-lc-sys` in the builder stage (CI exercises the Dockerfile
-build) as an acceptance criterion. The Dockerfile's own comment says only that gcc and libc headers come with the slim image;
+2026-12-04, 09:39 UTC) **defers it to #497**, which must build `aws-lc-sys` in the builder stage (no CI job builds the Dockerfile: the controller runs the build and records it in the PR of #497) as an acceptance
+criterion. The Dockerfile's own comment says only that gcc and libc headers come with the slim image;
 whether `aws-lc-sys` builds with that gcc (Debian 12's, not this host's 15.2) is **not observed**.
 
 **M8. Alternatives.** `ring` provider `kx_groups`: `X25519, secp256r1, secp384r1`, no hybrid. `ring` 0.17.14: no ML-KEM text in its
@@ -572,7 +573,7 @@ Ticket edits to mirror (the controller applies them; none is applied by this ADR
   7. No-`ring` feature check (`cargo tree -e features`, Decision 1) and the build pin: `.cargo/config.toml` `[env]` with `force =
      true` for `AWS_LC_SYS_USE_SYSTEM` **and** `AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu`, the same names as `ENV` in the Docker
      builder stage, a tooling test of both files, and a check that the `aws-lc-sys` build output shows the vendored build.
-  8. **Build `aws-lc-sys` in the ADR 0003 builder stage** (CI exercises the Dockerfile build) and record the result: the deferred
+  8. **Build `aws-lc-sys` in the ADR 0003 builder stage** (there is no CI Dockerfile job: the controller runs the build and records the result in the PR of #497) and record the result: the deferred
      "builder image" row (controller ruling on #496, 2026-12-04; M7).
   9. The PR body records `cargo info` and `cargo deny` output for each new crate (SEC-8).
 - **#498 (client)**: same provider and list through the opaque connector; explicit root store; TLS 1.2 optional per ADR 0012; an
