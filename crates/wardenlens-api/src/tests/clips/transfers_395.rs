@@ -235,17 +235,22 @@ async fn a_revoked_credential_truncates_a_clip_or_recap_body() {
             T0 + 17_900,
             EndReason::Stopped,
         );
-        let resp = match route {
-            Route::Clip => {
-                e.get(&format!(
-                    "/api/v1/cameras/cam-1/clip?from={}&to={}",
-                    rfc(T0 + 10_000),
-                    rfc(T0 + 18_000)
-                ))
-                .await
-            }
-            Route::Recap => e.recap().await,
+        let conn = Conn::new();
+        let uri = match route {
+            Route::Clip => format!(
+                "/api/v1/cameras/cam-1/clip?from={}&to={}",
+                rfc(T0 + 10_000),
+                rfc(T0 + 18_000)
+            ),
+            Route::Recap => "/api/v1/cameras/cam-1/recap".to_owned(),
         };
+        let mut req = Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, &e.auth)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(conn.control.clone());
+        let resp = e.app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{route:?}");
         let declared: usize = hdr(resp.headers(), "content-length")
             .unwrap()
@@ -266,6 +271,12 @@ async fn a_revoked_credential_truncates_a_clip_or_recap_body() {
             read.elapsed
         );
         until(|| e.files.open_handles() == 0).await;
+        // A revoke truncates this body; it does not take the whole connection down.
+        settle().await;
+        assert!(
+            !conn.was_aborted(),
+            "{route:?}: a revoke aborted the connection"
+        );
     }
 }
 

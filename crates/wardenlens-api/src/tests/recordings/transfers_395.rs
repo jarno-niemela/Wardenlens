@@ -239,7 +239,8 @@ async fn a_revoked_credential_truncates_the_body_within_a_period() {
     let e = shaped(|_| {});
     let data = pattern(BIG);
     e.files.put(1, Tier::Hot, &data);
-    let resp = e.dl(&e.auth, None).await;
+    let conn = Conn::new();
+    let resp = e.dl(&e.auth, Some(&conn.control)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     e.store.revoke_all();
     let read = read_slowly(resp, |_| {}).await;
@@ -253,6 +254,9 @@ async fn a_revoked_credential_truncates_the_body_within_a_period() {
     );
     assert!(read.elapsed < Duration::from_secs(45), "{:?}", read.elapsed);
     until(|| e.files.open_handles() == 0).await;
+    // A revoke truncates this body; it does not take the whole connection down.
+    settle().await;
+    assert!(!conn.was_aborted(), "a revoke aborted the connection");
 }
 
 /// A store that fails or times out is not a revoke: two failed periods keep the body, and a
