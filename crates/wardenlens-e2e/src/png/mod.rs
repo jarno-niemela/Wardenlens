@@ -1,13 +1,13 @@
 //! A PNG decoder and encoder for the screenshot harness (ADR 0011 section 6, #520). In-crate by the owner's
 //! ruling: no `png`, `flate2` or `miniz` crate. Pure functions, bytes to pixels and pixels to bytes, no I/O.
 //!
-//! - [`decode`] reads what Chrome's `Page.captureScreenshot` and the committed baselines are: 8-bit RGB or RGBA,
+//! - [`decode()`] reads what Chrome's `Page.captureScreenshot` and the committed baselines are: 8-bit RGB or RGBA,
 //!   not interlaced, all five filter types, zlib with stored, fixed and dynamic Huffman blocks, any number of
 //!   `IDAT` chunks. Anything else is a typed [`PngError`], never a panic.
 //! - The input is untrusted (a damaged or hostile file must not take the harness down): the dimensions are
 //!   capped **before** anything is allocated, the inflated size is bounded by the size the header implies, a
 //!   chunk is bounded, and the CRC of every chunk and the Adler-32 of the data are verified ([`Limits`]).
-//! - [`encode`] writes an RGBA PNG (fixed-Huffman deflate with runs) and [`encode_stored`] one with stored
+//! - [`encode()`] writes an RGBA PNG (fixed-Huffman deflate with runs) and [`encode_stored`] one with stored
 //!   blocks; the decoder reads both back byte-exactly. They write the diff images and the blessed baselines.
 
 mod checksum;
@@ -277,7 +277,7 @@ impl Image {
     /// # Errors
     ///
     /// [`PngError::ZeroDimension`], [`PngError::DimensionTooLarge`] and [`PngError::TooManyPixels`] against the
-    /// default [`Limits`] (so that [`encode`] output can always be decoded again), and [`PngError::BadImage`]
+    /// default [`Limits`] (so that [`encode()`] output can always be decoded again), and [`PngError::BadImage`]
     /// when `rgba` is not `width * height * 4` bytes.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, PngError> {
         Limits::default().check_dimensions(width, height)?;
