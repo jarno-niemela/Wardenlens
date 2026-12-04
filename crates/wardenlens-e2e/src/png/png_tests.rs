@@ -57,6 +57,11 @@ fn ihdr(
     d
 }
 
+/// The `FLG` byte that makes `cmf` a header whose check bits are right (nothing else about it is).
+fn header_check(cmf: u8) -> u8 {
+    u8::try_from((31 - u16::from(cmf) * 256 % 31) % 31).unwrap()
+}
+
 fn zlib_stored(raw: &[u8]) -> Vec<u8> {
     let mut z = vec![0x78, 0x01];
     z.extend_from_slice(&deflate_stored(raw));
@@ -284,6 +289,18 @@ fn both_encoders_round_trip_byte_exactly_over_a_table_of_sizes() {
     let flat = Image::new(200, 100, [9, 9, 9, 9].repeat(200 * 100)).unwrap();
     assert_eq!(decode(&encode(&flat)).unwrap(), flat);
     assert!(encode(&flat).len() * 20 < encode_stored(&flat).len());
+}
+
+/// The fixed encoder really uses matches: exact sizes (a run of 3 after the literal, and the 258 limit).
+#[test]
+fn the_fixed_encoder_matches_runs_from_three_bytes_up_to_258() {
+    use super::encode::deflate_fixed;
+    // [7; 4]: 3 header bits + literal (8) + match 3 (7 + 5) + end (7) = 30 bits.
+    assert_eq!(deflate_fixed(&[7; 4]).len(), 4);
+    // [7; 3]: the run after the literal is 2: two more literals: 3 + 24 + 7 = 34 bits.
+    assert_eq!(deflate_fixed(&[7; 3]).len(), 5);
+    // [7; 260]: literal + one match of 258 (symbol 285: 8 bits, distance 5) + literal + end = 39 bits.
+    assert_eq!(deflate_fixed(&[7; 260]).len(), 5);
 }
 
 #[test]
@@ -855,13 +872,19 @@ fn zlib_header_and_checksum_errors() {
         ),
         (
             "method 7".into(),
-            [&[0x77, 0x01 + 4][..], &good[2..]].concat(),
-            PngError::BadZlibHeader { cmf: 0x77, flg: 5 },
+            [&[0x77, header_check(0x77)][..], &good[2..]].concat(),
+            PngError::BadZlibHeader {
+                cmf: 0x77,
+                flg: header_check(0x77),
+            },
         ),
         (
             "window 64 KiB".into(),
-            [&[0x88, 0x00][..], &good[2..]].concat(),
-            PngError::BadZlibHeader { cmf: 0x88, flg: 0 },
+            [&[0x88, header_check(0x88)][..], &good[2..]].concat(),
+            PngError::BadZlibHeader {
+                cmf: 0x88,
+                flg: header_check(0x88),
+            },
         ),
         (
             "check bits".into(),
@@ -1030,6 +1053,17 @@ fn each_filter_type_against_hand_worked_values() {
     assert_eq!(super::decode::paeth_for_test(5, 9, 5), 9); // pa = 4, pb = 0 (p = 9): b
     assert_eq!(super::decode::paeth_for_test(9, 5, 5), 9); // p = 9, pa = 0: a
     assert_eq!(super::decode::paeth_for_test(0, 0, 255), 0); // p = -255: pa = 255, pb = 255, pc = 510: a
+    // The order of the tie-breaks: a over b over c, each only when it is no further from p.
+    assert_eq!(
+        super::decode::paeth_for_test(30, 0, 10),
+        30,
+        "pa == pc < pb: a"
+    );
+    assert_eq!(
+        super::decode::paeth_for_test(0, 30, 10),
+        30,
+        "pb == pc < pa: b"
+    );
     let mut cur = [200_u8];
     super::decode::unfilter_for_test(1, &mut cur, &[0], 1);
     assert_eq!(cur, [200]);
