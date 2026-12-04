@@ -275,6 +275,8 @@ struct ClipLister {
     segs: Mutex<Vec<IndexedSegment>>,
     calls: Mutex<Vec<(i64, i64, usize)>>,
     fail: Mutex<Option<SegmentListError>>,
+    /// The most rows a page holds, whatever the limit asked (0: no cap).
+    page_cap: AtomicUsize,
 }
 
 struct SharedLister(Arc<ClipLister>);
@@ -313,7 +315,11 @@ impl SegmentLister for SharedLister {
                 .collect();
             rows.sort_by_key(|s| (s.record.started_at_ms.as_i64(), s.id.as_u64()));
             let skip = cursor.map_or(0, |c| c.as_token().parse::<usize>().unwrap());
-            let page: Vec<_> = rows.iter().skip(skip).take(limit).cloned().collect();
+            let cap = match l.page_cap.load(Ordering::SeqCst) {
+                0 => limit,
+                c => c.min(limit),
+            };
+            let page: Vec<_> = rows.iter().skip(skip).take(cap).cloned().collect();
             let next = (skip + page.len() < rows.len())
                 .then(|| SegmentCursor::from_token((skip + page.len()).to_string()));
             Ok(SegmentPage::new(page, next))
@@ -330,6 +336,9 @@ struct ClipEvents {
     events: Mutex<Vec<Event>>,
     /// `(camera, kinds, from)` of every listing.
     calls: Mutex<Vec<EventCall>>,
+    /// The most events a page holds (0: no cap).
+    page_cap: AtomicUsize,
+    fail: std::sync::atomic::AtomicBool,
 }
 
 struct SharedEvents(Arc<ClipEvents>);
@@ -362,7 +371,14 @@ impl EventLister for SharedEvents {
             .collect();
         rows.sort_by_key(|ev| std::cmp::Reverse((ev.started_at(), ev.id().get())));
         let skip = cursor.map_or(0, |c| c.as_token().parse::<usize>().unwrap());
-        let page: Vec<_> = rows.iter().skip(skip).take(limit.get()).cloned().collect();
+        let cap = match e.page_cap.load(Ordering::SeqCst) {
+            0 => limit.get(),
+            c => c.min(limit.get()),
+        };
+        if e.fail.load(Ordering::SeqCst) {
+            return std::future::ready(Err(EventListError::Failed));
+        }
+        let page: Vec<_> = rows.iter().skip(skip).take(cap).cloned().collect();
         let next = (skip + page.len() < rows.len())
             .then(|| EventCursor::from_token((skip + page.len()).to_string()).unwrap());
         std::future::ready(Ok(EventPage::new(page, next)))
@@ -1465,4 +1481,311 @@ async fn a_recap_whose_pre_roll_shares_the_codec_keeps_it() {
         Some(&*(T0 + 2_000).to_string())
     );
     assert_eq!(parse(&bytes_of(resp).await).frags.len(), 5);
+}
+
+// ---- boundaries and the rest of the table ----------------------------------------------------
+
+#[tokio::test]
+async fn the_open_segment_bound_is_exclusive_at_exactly_240_seconds() {
+    // A recap of an event that ended exactly 240 s ago is 404 (not 425); 1 ms later is 425.
+    let e = env();
+    e.closed(
+        1,
+        EventKind::Motion,
+        NOW - 250_000,
+        NOW - 240_000,
+        EndReason::Stopped,
+    );
+    assert_eq!(e.recap().await.status(), StatusCode::NOT_FOUND);
+    let e = env();
+    e.closed(
+        1,
+        EventKind::Motion,
+        NOW - 250_000,
+        NOW - 239_999,
+        EndReason::Stopped,
+    );
+    assert_eq!(e.recap().await.status(), StatusCode::TOO_EARLY);
+    // The same bound for the header: a short clip whose `to` is exactly 240 s old has none.
+    for (to_age, header) in [(240_000, None), (239_999, Some("open_segment"))] {
+        let e = env();
+        e.put(1, Tier::Hot, T0, seg(AVCC_A, 3), 3_000);
+        e.now.store(T0 + 90_000 + to_age, Ordering::SeqCst);
+        let resp = e.clip(T0, T0 + 90_000).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            hdr(resp.headers(), "wardenlens-clip-truncated"),
+            header,
+            "{to_age}"
+        );
+        let _ = bytes_of(resp).await;
+    }
+}
+
+/// A one-fragment segment whose fragment (`moof` + `mdat`) is exactly `total` bytes.
+fn segment_with_fragment_of(total: u64) -> Vec<u8> {
+    let probe = seg_of(AVCC_A, &[(0, vec![(90_000u32, 1000u32, true)])]);
+    let t = fragment_table(&mut SliceSource(&probe), None).unwrap();
+    let have = t.fragments[0].total_len().unwrap();
+    let want = 1000 + (total - have);
+    let bytes = seg_of(
+        AVCC_A,
+        &[(0, vec![(90_000u32, u32::try_from(want).unwrap(), true)])],
+    );
+    let t = fragment_table(&mut SliceSource(&bytes), None).unwrap();
+    assert_eq!(t.fragments[0].total_len().unwrap(), total);
+    bytes
+}
+
+#[tokio::test]
+async fn a_fragment_of_exactly_the_buffer_bound_is_served_and_one_byte_more_is_not() {
+    let wide = ClipLimits::new(300, 128 * 1024 * 1024, 20_000).unwrap();
+    let cap = 32 * 1024 * 1024u64;
+    let e = env_with(LIMITS, wide, true);
+    e.put(1, Tier::Hot, T0, segment_with_fragment_of(cap), 1_000);
+    let resp = e.clip(T0, T0 + 1_000).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(u64::try_from(bytes_of(resp).await.len()).unwrap() > cap);
+    let e = env_with(LIMITS, wide, true);
+    e.put(1, Tier::Hot, T0, segment_with_fragment_of(cap + 1), 1_000);
+    let (status, code) = error_code(e.clip(T0, T0 + 1_000).await).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "fragment_too_large")
+    );
+}
+
+#[tokio::test]
+async fn the_index_is_paged_until_a_clip_has_what_it_can_use() {
+    let e = env();
+    for i in 0..40u64 {
+        e.put(
+            i + 1,
+            Tier::Hot,
+            T0 + i64::try_from(i).unwrap() * 1_000,
+            seg(AVCC_A, 1),
+            1_000,
+        );
+    }
+    // The index answers 10 rows a page whatever the limit: the route follows the cursor.
+    e.lister.page_cap.store(10, Ordering::SeqCst);
+    let resp = e.clip(T0, T0 + 40_000).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        hdr(resp.headers(), "wardenlens-clip-truncated"),
+        Some("max_segments")
+    );
+    // Right after the head: the pump holds the 32 segments the plan uses; the 33rd, opened only to
+    // learn there is more, is already closed.
+    assert_eq!(e.files.open_handles(), 32);
+    let map = hdr(resp.headers(), "wardenlens-clip-segment-map")
+        .unwrap()
+        .to_owned();
+    assert_eq!(map.split(',').count(), 32);
+    assert!(map.len() <= 1024, "{}", map.len());
+    assert_eq!(parse(&bytes_of(resp).await).frags.len(), 32);
+    // 4 pages of 10 cover the 33 rows wanted; the cursor of each is passed on.
+    let calls = e.lister.calls.lock().unwrap().len();
+    assert_eq!(calls, 4);
+    // With few segments, one page is all it takes.
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 2), 2_000);
+    let _ = bytes_of(e.clip(T0, T0 + 2_000).await).await;
+    assert_eq!(e.lister_calls(), 1);
+}
+
+#[tokio::test]
+async fn recap_reads_a_bounded_number_of_event_pages() {
+    // Ten ineligible events (newest) then an eligible one; pages of 2: the eligible event is on
+    // page 6, past the 5 pages a recap reads, so it is not found; with 8 ineligible ones it is on
+    // page 5 and is.
+    for (ineligible, found) in [(10u64, false), (8, true), (0, true)] {
+        let e = env();
+        e.put(1, Tier::Hot, T0, seg(AVCC_A, 60), 60_000);
+        e.events.page_cap.store(2, Ordering::SeqCst);
+        e.closed(
+            1,
+            EventKind::Motion,
+            T0 + 5_000,
+            T0 + 6_000,
+            EndReason::Stopped,
+        );
+        for i in 0..ineligible {
+            let start = T0 + 10_000 + i64::try_from(i).unwrap() * 1_000;
+            e.closed(
+                100 + i,
+                EventKind::Motion,
+                start,
+                start + 500,
+                EndReason::Restart,
+            );
+        }
+        let resp = e.recap().await;
+        let want = if found {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(resp.status(), want, "{ineligible} ineligible events first");
+        let _ = bytes_of(resp).await;
+    }
+}
+
+#[tokio::test]
+async fn failing_directory_events_and_oversized_event_pages_are_500() {
+    let e = env();
+    e.events.fail.store(true, Ordering::SeqCst);
+    assert_eq!(e.recap().await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    // A directory that fails is 500 on both routes.
+    let store = FakeStore::default();
+    let token = Token::generate().unwrap();
+    store.add(&token, false);
+    let app = build(
+        Arc::new(store),
+        FakeDirectory {
+            fail: true,
+            ..FakeDirectory::default()
+        },
+        FakeStatus::default(),
+        FakeStorage::default(),
+        SharedLister(Arc::default()),
+        SharedFiles(Arc::new(Files::new())),
+        LIMITS,
+    );
+    let app = with_clips(
+        app,
+        ClipSettings::new(
+            ClipLimits::default(),
+            Arc::new(TestClock(Arc::new(AtomicI64::new(NOW)))),
+        ),
+    );
+    for route in ["clip", "recap"] {
+        let req = Request::builder()
+            .uri(format!("/api/v1/cameras/cam-1/{route}"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn a_router_without_clip_settings_answers_503() {
+    let store = FakeStore::default();
+    let token = Token::generate().unwrap();
+    store.add(&token, false);
+    let app = build(
+        Arc::new(store),
+        FakeDirectory {
+            cameras: vec![camera("cam-1")],
+            ..FakeDirectory::default()
+        },
+        FakeStatus::default(),
+        FakeStorage::default(),
+        SharedLister(Arc::default()),
+        SharedFiles(Arc::new(Files::new())),
+        LIMITS,
+    );
+    for route in ["clip", "recap"] {
+        let req = Request::builder()
+            .uri(format!("/api/v1/cameras/cam-1/{route}"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn an_undecodable_query_is_a_400() {
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 2), 2_000);
+    // Not UTF-8 after decoding: a 400 of ours, whichever code names it, and nothing is read.
+    for query in ["from=%ff&to=%fe", "from=%C0%AF&to=x"] {
+        let resp = e.get(&format!("/api/v1/cameras/cam-1/clip?{query}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
+    assert_eq!(e.lister_calls(), 0);
+}
+
+/// Every `ClipError` and the answer it gets: `None` is "no data" (404, or 425 for a recent
+/// recap); the rest is `(status, code)`.
+#[tokio::test]
+async fn every_planner_error_has_its_answer() {
+    use crate::clips::{Refusal, plan_refusal};
+    use wardenlens_core::clip::ClipError;
+    use wardenlens_core::mp4box::Mp4BoxError;
+    let table: Vec<(ClipError, Option<(StatusCode, &str)>)> = vec![
+        (ClipError::NoSegments, None),
+        (ClipError::NoFragments, None),
+        (
+            ClipError::EmptyRange {
+                from_ms: 2,
+                to_ms: 1,
+            },
+            Some((StatusCode::BAD_REQUEST, "empty_range")),
+        ),
+        (
+            ClipError::SpanTooLong {
+                span_ms: 301_000,
+                max_secs: 300,
+            },
+            Some((StatusCode::BAD_REQUEST, "span_too_long")),
+        ),
+        (
+            ClipError::NoSyncStart,
+            Some((StatusCode::UNPROCESSABLE_ENTITY, "no_sync_start")),
+        ),
+        (
+            ClipError::TooManyFragments { max: 1000 },
+            Some((StatusCode::UNPROCESSABLE_ENTITY, "too_many_fragments")),
+        ),
+        (
+            ClipError::TooLarge { bytes: 2, max: 1 },
+            Some((StatusCode::PAYLOAD_TOO_LARGE, "clip_too_large")),
+        ),
+        (
+            ClipError::TfdtBackwards { segment: 0 },
+            Some((StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_segment")),
+        ),
+        (
+            ClipError::OutOfOrder { segment: 1 },
+            Some((StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_segment")),
+        ),
+        (
+            ClipError::BadTimescale { timescale: 1000 },
+            Some((StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_segment")),
+        ),
+        (
+            ClipError::DurationTooLarge,
+            Some((StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_segment")),
+        ),
+        (
+            ClipError::BadInit(Mp4BoxError::TruncatedBox("init")),
+            Some((StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_segment")),
+        ),
+        (
+            ClipError::MissingSegment { segment: 0 },
+            Some((StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
+        ),
+        (
+            ClipError::Changed {
+                segment: 0,
+                what: "tfdt",
+            },
+            Some((StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
+        ),
+    ];
+    for (err, want) in table {
+        match (plan_refusal(&err), want) {
+            (Refusal::NoData, None) => {}
+            (Refusal::Reply(r), Some((status, code))) => {
+                let got = error_code(*r).await;
+                assert_eq!((got.0, got.1.as_str()), (status, code), "{err:?}");
+            }
+            (_, _) => panic!("{err:?}: wrong kind of answer"),
+        }
+    }
 }

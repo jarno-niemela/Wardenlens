@@ -62,7 +62,7 @@
 //! sections 4 and 7 are not here (#395); a clip takes one slot of the download cap.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,8 +120,6 @@ const EVENT_PAGE: usize = 100;
 const SEGMENT_PAGE: usize = 100;
 /// Most pages of segments read: more than a clip can use (`MAX_CLIP_SEGMENTS` + 1 per page 100).
 const MAX_SEGMENT_PAGES: usize = 4;
-/// The segment map header stops adding entries at this size (ADR 0008 section 10).
-const MAX_MAP_HEADER_BYTES: usize = 1024;
 
 /// What the clip and recap routes need beyond the recordings ports: the caps, the wall clock and,
 /// for the recap, the event listing. Give it to a finished router with [`with_clips`]; a router
@@ -233,7 +231,7 @@ pub(crate) struct ClipPorts<D, C, R, F> {
 }
 
 /// Why a request ends without a clip.
-enum Refusal {
+pub(crate) enum Refusal {
     /// No indexed data covers the range.
     NoData,
     /// A finished answer.
@@ -250,7 +248,7 @@ impl From<Response> for Refusal {
 impl Refusal {
     /// The response of a request that ends here: no data is `404` (a recap decides otherwise
     /// before it gets here).
-    fn answer(self) -> Response {
+    pub(crate) fn answer(self) -> Response {
         match self {
             Self::NoData => error_response(StatusCode::NOT_FOUND),
             Self::Reply(r) => *r,
@@ -637,7 +635,7 @@ fn open_tables<F: SegmentFiles>(
 }
 
 /// The answer for a planner refusal.
-fn plan_refusal(e: &ClipError) -> Refusal {
+pub(crate) fn plan_refusal(e: &ClipError) -> Refusal {
     match e {
         ClipError::NoSegments | ClipError::NoFragments => Refusal::NoData,
         ClipError::EmptyRange { .. } => refuse(StatusCode::BAD_REQUEST, "empty_range").into(),
@@ -796,21 +794,16 @@ fn respond(plan: &ClipPlan, download: bool, truncated: Option<&'static str>) -> 
     Some(resp)
 }
 
-/// `<media_offset_ms>@<wall_ms>` per included segment, comma separated, at most 1 KiB.
+/// `<media_offset_ms>@<wall_ms>` per included segment, comma separated. The plan holds at most
+/// [`MAX_CLIP_SEGMENTS`] (32) entries of at most 8 + 1 + 19 digits and a comma, under the 1 KiB
+/// the ADR allows; a test pins that.
 fn segment_map(plan: &ClipPlan) -> String {
-    let mut out = String::new();
-    for entry in plan.segment_map() {
-        let item = format!("{}@{}", entry.media_offset_ms, entry.wall_ms);
-        let sep = usize::from(!out.is_empty());
-        if out.len().saturating_add(sep).saturating_add(item.len()) > MAX_MAP_HEADER_BYTES {
-            break;
-        }
-        if sep == 1 {
-            out.push(',');
-        }
-        out.push_str(&item);
-    }
-    out
+    let items: Vec<String> = plan
+        .segment_map()
+        .iter()
+        .map(|e| format!("{}@{}", e.media_offset_ms, e.wall_ms))
+        .collect();
+    items.join(",")
 }
 
 /// Reads `len` bytes at `offset`, then `fix`es them. `None` on a short read or a refused fix.
@@ -822,14 +815,8 @@ fn read_piece<H: Read + Seek>(
 ) -> Option<Vec<u8>> {
     handle.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = vec![0u8; len];
-    loop {
-        // `read_exact` retries `Interrupted` and fails on a short file.
-        match handle.read_exact(&mut buf) {
-            Ok(()) => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
+    // `read_exact` retries `Interrupted` and fails on a short file.
+    handle.read_exact(&mut buf).ok()?;
     fix(&mut buf).then_some(buf)
 }
 
