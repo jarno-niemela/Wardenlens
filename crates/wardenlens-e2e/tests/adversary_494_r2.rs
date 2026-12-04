@@ -357,12 +357,13 @@ async fn a_first_view_skipped_by_the_probe_still_has_reduced_motion() {
     .unwrap();
 }
 
-/// Whether the unreadable SMIL frame makes the baseline depend on when it was taken: the same page shot after
-/// 10 and after 60 frames must give the same bytes.
+/// The unreadable SMIL frame must not make a baseline depend on when it was taken. The freeze fails closed on
+/// it, so `shoot()` at both points returns `Err(PageNotFrozen)` naming the unreadable frame (ruling, #494 round
+/// 3). Were both shots ever to succeed, the same page shot after 10 and after 60 frames must give the same bytes.
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
-async fn smil_in_an_unreadable_srcdoc_frame_does_not_make_the_shot_time_dependent() {
-    async fn shot_after(frames: u32) -> Vec<u8> {
+async fn smil_in_an_unreadable_srcdoc_frame_is_refused_rather_than_shot_time_dependent() {
+    async fn shot_after(frames: u32) -> Result<Vec<u8>, Error> {
         let script = format!(
             r#"
 const frame = document.createElement('iframe');
@@ -376,13 +377,23 @@ window.__frames = window.__loaded.then(() => new Promise((resolve) => {{ let n =
         let f = fixture_with_css(BODY, &script, CSS).await;
         f.open("/").await.unwrap();
         evaluate_promise(&f.page(), "window.__frames").await;
-        let png = f.shoot().await.unwrap();
+        let png = f.shoot().await;
         f.finish().await.unwrap();
         png
     }
     tokio::time::timeout(Duration::from_secs(55), async {
-        let early = shot_after(10).await;
-        let late = shot_after(60).await;
+        let (early, late) = (shot_after(10).await, shot_after(60).await);
+        let (early, late) = match (early, late) {
+            (Err(a), Err(b)) => {
+                for e in [&a, &b] {
+                    assert!(matches!(e, Error::PageNotFrozen { .. }), "{e}");
+                    assert!(e.to_string().contains("document cannot be read"), "{e}");
+                }
+                return;
+            }
+            (Ok(a), Ok(b)) => (a, b),
+            (a, b) => panic!("one shot was refused and the other was not: {a:?} / {b:?}"),
+        };
         assert!(
             early == late,
             "the same page frozen at another moment gave another picture ({} vs {} bytes)",
