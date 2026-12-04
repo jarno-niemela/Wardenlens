@@ -2,6 +2,12 @@
 //! Chrome with every no-network layer on, holding one of the [`E2E_BROWSERS`](crate::E2E_BROWSERS)
 //! process-wide permits from before it is launched until it is gone and its directory deleted.
 
+use std::any::Any;
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use tokio::sync::OwnedSemaphorePermit;
 use wardenlens_api::UiAssets;
 
@@ -83,6 +89,7 @@ impl Fixture {
         ui: UiAssets,
     ) -> Result<Self, Error> {
         let layers = Layers::with_ice_ports(world.ice_ports());
+        layers.page_clock().set(world.now().as_unix_millis());
         let browser = Browser::launch_with_layers_and_env(permit, parent_env, layers).await?;
         Self::with_browser(browser, world, ui).await
     }
@@ -131,6 +138,25 @@ impl Fixture {
         self.browser.page()
     }
 
+    /// Moves the fake clock by `by` **and** the page clock with it, in one call: the world's clock first,
+    /// then, in every target the browser follows, the clock script is registered anew at the new instant
+    /// (it also runs in the current document), and the old registration is removed (ADR 0011 section 4).
+    /// `World::advance` alone moves only the server's clock: a test that wants the page to follow calls
+    /// this.
+    ///
+    /// # Errors
+    ///
+    /// The CDP error of the first target that could not follow.
+    pub async fn advance(&self, by: std::time::Duration) -> Result<(), Error> {
+        self.world.advance(by);
+        crate::clock::follow(
+            self.page().cdp(),
+            self.browser.layers(),
+            self.world.now().as_unix_millis(),
+        )
+        .await
+    }
+
     /// Navigates the page to `path` (which starts with `/`) on the test's server.
     ///
     /// # Errors
@@ -138,6 +164,29 @@ impl Fixture {
     /// See [`Session::navigate`].
     pub async fn open(&self, path: &str) -> Result<(), Error> {
         self.browser.page().navigate(&self.server.url(path)).await
+    }
+
+    /// Runs `body` against this fixture and **always** runs the end of the test afterwards (the layers'
+    /// check, then the async teardown: Chrome killed, its directory deleted, the permit released), **even
+    /// when `body` panics**. A panic is then re-raised, after the teardown, with its original payload, so
+    /// the test fails as it would have without the runner. A plain `#[tokio::test]` that panics before
+    /// `finish` leaves only `Drop` to clean up, which cannot await.
+    ///
+    /// When `body` completes, the result is the check's failure, else the teardown's, else `body`'s value.
+    /// When it panics and the end of the test **also** fails, the second failure is printed (the panic is
+    /// the one that is raised).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Violations`] and the errors of [`Browser::check_layers`] and [`Browser::teardown`].
+    ///
+    /// # Panics
+    ///
+    /// Only by re-raising the panic of `body`.
+    pub async fn run<T>(self, body: impl AsyncFnOnce(&Self) -> T) -> Result<T, Error> {
+        let outcome = catch(body(&self)).await;
+        let finished = self.finish().await;
+        settle(outcome, finished)
     }
 
     /// The end of the test: the layers' check, then the teardown, which runs whatever the check found.
@@ -157,3 +206,51 @@ impl Fixture {
         verdict.and(torn_down)
     }
 }
+
+/// The payload of a panic.
+type Payload = Box<dyn Any + Send>;
+
+/// A future that turns a panic in its inner future into a value.
+struct Catch<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for Catch<F> {
+    type Output = Result<F::Output, Payload>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // The unwind safety of what a test body leaves behind is the test's own concern: nothing of the
+        // body is used after a panic except to tear the browser down.
+        match catch_unwind(AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+/// Runs `body`, catching a panic in any of its polls.
+pub(crate) async fn catch<F: Future>(body: F) -> Result<F::Output, Payload> {
+    Catch(Box::pin(body)).await
+}
+
+/// Joins a body's outcome with the result of the end of the test: a panic is re-raised (after the end of
+/// the test ran), else the end of the test's failure, else the body's value.
+pub(crate) fn settle<T>(
+    outcome: Result<T, Payload>,
+    finished: Result<(), Error>,
+) -> Result<T, Error> {
+    match outcome {
+        Ok(value) => finished.map(|()| value),
+        Err(payload) => {
+            if let Err(e) = finished {
+                crate::browser::report(&format!(
+                    "the test body panicked, and the end of the test also failed: {e}"
+                ));
+            }
+            resume_unwind(payload)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "fixture_tests.rs"]
+mod tests;

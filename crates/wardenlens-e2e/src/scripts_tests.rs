@@ -326,3 +326,115 @@ fn the_reporter_watches_the_worker_constructors_and_denies_the_unseen_network_ap
         "a watched constructor must go through to the original"
     );
 }
+
+// ---- the clock and the random shim (#471): hygiene and shape ----
+
+/// The page-reachable ways a script can be fooled: a method call on a page-reachable object by name, a
+/// descriptor literal (it inherits a page-defined `Object.prototype.get`), the prototype chain.
+const CLOCK_JS: &str = include_str!("clock.js");
+const RANDOM_JS: &str = include_str!("random.js");
+
+fn code_lines(src: &str) -> impl Iterator<Item = &str> {
+    src.lines().filter(|l| !l.trim_start().starts_with("//"))
+}
+
+#[test]
+fn neither_shim_calls_a_method_by_name_on_a_page_reachable_object_or_writes_a_descriptor_literal() {
+    for (name, src) in [("clock.js", CLOCK_JS), ("random.js", RANDOM_JS)] {
+        for line in code_lines(src) {
+            for forbidden in [
+                ".apply(",
+                ".call(",
+                ".bind(",
+                "{ value:",
+                "{ get:",
+                "{ set:",
+                "{ writable:",
+                "{ configurable:",
+                "setPrototypeOf",
+                "__proto__",
+                "Object.prototype",
+                "class ",
+                " extends ",
+                "JSON.stringify",
+                ".push(",
+                ".join(",
+                ".map(",
+                ".forEach(",
+                "...",
+            ] {
+                assert!(!line.contains(forbidden), "{name}: {forbidden} in {line:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn both_shims_capture_what_they_use_before_page_script_runs() {
+    for needle in [
+        "var apply = Reflect.apply;",
+        "var construct = Reflect.construct;",
+        "var defineProperty = Object.defineProperty;",
+        "var gopd = Object.getOwnPropertyDescriptor;",
+        "var create = Object.create;",
+    ] {
+        assert!(CLOCK_JS.contains(needle), "clock.js: {needle}");
+        assert!(RANDOM_JS.contains(needle), "random.js: {needle}");
+    }
+    assert!(RANDOM_JS.contains("var imul = Math.imul;"));
+}
+
+#[test]
+fn the_clock_replaces_every_way_to_the_original_constructors() {
+    for needle in [
+        "put(RealDate.prototype, 'constructor', Date);",
+        "put(G, 'Date', Date);",
+        "put(RealFile.prototype, 'constructor', File);",
+        "put(G, 'File', File);",
+        "Date.prototype = RealDate.prototype;",
+        "File.prototype = RealFile.prototype;",
+        "put(Date, 'now', now);",
+        "put(dtfProto, 'formatToParts', formatToParts);",
+        "tryDefine(dtfProto, 'format',",
+        "tryDefine(perfProto, 'timeOrigin',",
+        "tryDefine(TimingProto, tName,",
+        "put(TimingProto, 'toJSON', timingToJSON);",
+        "put(perfProto, 'toJSON', perfToJSON);",
+        "tryDefine(DocProto, 'lastModified',",
+    ] {
+        assert!(CLOCK_JS.contains(needle), "{needle}");
+    }
+    // The replacements do not inherit from the originals: `Object.getPrototypeOf(Date)` must stay
+    // `Function.prototype`.
+    assert!(!CLOCK_JS.contains("setPrototypeOf"));
+    // The original `now` is never called: the frozen one reads the variable.
+    assert_eq!(CLOCK_JS.matches("RealDate.now").count(), 0);
+}
+
+#[test]
+fn the_clock_is_run_again_to_move_it_and_never_installs_twice() {
+    assert!(CLOCK_JS.contains("already.value(MS);"));
+    assert!(CLOCK_JS.contains("defineProperty(G, SET, desc(set, false, false, false));"));
+}
+
+#[test]
+fn the_random_shim_keeps_the_native_checks_and_replaces_the_three_sources() {
+    for needle in [
+        "put(Math, 'random', random, false);",
+        "put(CryptoProto, 'getRandomValues', getRandomValues, true);",
+        "put(CryptoProto, 'randomUUID', randomUUID, true);",
+        "apply(realGetRandomValues, this, [array])",
+        "apply(realRandomUUID, this, [])",
+    ] {
+        assert!(RANDOM_JS.contains(needle), "{needle}");
+    }
+    // `crypto.subtle` is not a source a page renders; nothing touches it.
+    assert!(code_lines(RANDOM_JS).all(|l| !l.contains("subtle")));
+}
+
+#[test]
+fn the_clock_and_the_shim_are_not_in_the_reporter_or_the_wrapper() {
+    assert!(!REPORTER.contains("Symbol.for('wardenlens.clock.set')"));
+    assert!(!RTC_WRAPPER.contains("Symbol.for('wardenlens.clock.set')"));
+    assert!(!REPORTER.contains("imul"));
+}
