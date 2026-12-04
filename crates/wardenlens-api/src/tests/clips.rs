@@ -1911,33 +1911,56 @@ async fn a_failed_second_plan_of_the_codec_fallback_is_the_answer() {
     assert_eq!(e.recap().await.status(), StatusCode::TOO_EARLY);
 }
 
+/// (c): a needed middle segment of the same codec that cannot be opened fails the whole request
+/// with the first segment's mapping, with no partial body and no handle left open.
 #[tokio::test]
-async fn a_middle_segment_that_cannot_be_opened_ends_the_clip_before_it() {
+async fn a_needed_segment_that_cannot_be_opened_fails_the_request() {
+    for (err, status) in [
+        (
+            SegmentOpenError::ArchiveUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (SegmentOpenError::NotFound, StatusCode::NOT_FOUND),
+        (
+            SegmentOpenError::Io {
+                kind: io::ErrorKind::PermissionDenied,
+            },
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        let e = env();
+        e.put(1, Tier::Hot, T0, seg(AVCC_A, 2), 2_000);
+        e.put(2, Tier::Hot, T0 + 2_000, seg(AVCC_A, 2), 2_000);
+        e.put(3, Tier::Hot, T0 + 4_000, seg(AVCC_A, 2), 2_000);
+        e.files.fail.lock().unwrap().insert(2, err);
+        let resp = e.clip(T0, T0 + 6_000).await;
+        assert_eq!(resp.status(), status, "{err:?}");
+        assert!(resp.headers().get("wardenlens-clip-truncated").is_none());
+        assert!(
+            resp.headers()
+                .get("content-length")
+                .is_none_or(|v| v != "0")
+        );
+        let body = bytes_of(resp).await;
+        assert!(!body.starts_with(b"\0\0"), "{err:?}: no video bytes");
+        assert!(
+            String::from_utf8(body).unwrap().starts_with("{\"error\""),
+            "{err:?}"
+        );
+        assert_eq!(e.files.open_handles(), 0, "{err:?}");
+    }
+    // A readable middle segment makes the same request succeed (the fixture works).
     let e = env();
-    e.put(1, Tier::Hot, T0, seg(AVCC_A, 2), 2_000);
-    e.put(2, Tier::Hot, T0 + 2_000, seg(AVCC_A, 2), 2_000);
-    e.put(3, Tier::Hot, T0 + 4_000, seg(AVCC_A, 2), 2_000);
-    e.files.fail.lock().unwrap().insert(
-        2,
-        SegmentOpenError::Io {
-            kind: io::ErrorKind::PermissionDenied,
-        },
-    );
-    let resp = e.clip(T0, T0 + 6_000).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(resp.headers().get("wardenlens-clip-truncated").is_some());
-    assert_eq!(parse(&bytes_of(resp).await).frags.len(), 2);
-    // The first segment failing is still the request's failure.
-    e.files.fail.lock().unwrap().insert(
-        1,
-        SegmentOpenError::Io {
-            kind: io::ErrorKind::PermissionDenied,
-        },
-    );
-    assert_eq!(
-        e.clip(T0, T0 + 6_000).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
+    for i in 0..3u64 {
+        e.put(
+            i + 1,
+            Tier::Hot,
+            T0 + i64::try_from(i).unwrap() * 2_000,
+            seg(AVCC_A, 2),
+            2_000,
+        );
+    }
+    assert_eq!(e.clip(T0, T0 + 6_000).await.status(), StatusCode::OK);
 }
 
 /// The event starts exactly where codec A's segment ends and codec B's begins: the pre-roll clip

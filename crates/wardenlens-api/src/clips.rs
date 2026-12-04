@@ -604,15 +604,17 @@ enum OpenFailure {
 struct Opened<H> {
     handles: Vec<H>,
     tables: Vec<SegmentFragments>,
-    /// The index of the first segment that could not be opened or walked, when the clip had to
-    /// stop before it (it is not the first segment: that one is an error of the request).
-    stopped_at: Option<usize>,
+    /// The probe segment past the cap could not be opened or walked: the clip is cut at the cap
+    /// (`max_segments`) as it would have been had the probe been readable.
+    probe_failed: bool,
 }
 
-/// Opens segments in order. A segment after the first that cannot be opened or walked ends the
-/// clip before it (`stopped_at`), so the probe segment past the cap (opened only to learn there is
-/// more) or one after a codec change, which the clip would not use, cannot fail the request; the
-/// first segment failing is the request's failure. Blocking.
+/// Opens segments in order. Only the probe segment past the cap (opened to learn there is more,
+/// never part of the clip) may fail without failing the request (`probe_failed`). Any other segment
+/// that cannot be opened or walked fails the request with the mapping of the first one: the listing
+/// carries no codec identity, so a segment that cannot be read cannot be known to be one the clip
+/// would not use, and cutting there would need a `Wardenlens-Clip-Truncated` reason that is not
+/// true (ADR 0008 section 10 closes the list). Blocking.
 fn open_tables<F: SegmentFiles>(
     files: &F,
     segments: &[IndexedSegment],
@@ -621,7 +623,7 @@ fn open_tables<F: SegmentFiles>(
     let mut opened = Opened {
         handles: Vec::with_capacity(segments.len()),
         tables: Vec::with_capacity(segments.len()),
-        stopped_at: None,
+        probe_failed: false,
     };
     for (i, seg) in segments.iter().enumerate() {
         match open_one(files, seg, to_ms) {
@@ -629,9 +631,9 @@ fn open_tables<F: SegmentFiles>(
                 opened.handles.push(handle);
                 opened.tables.push(table);
             }
-            Err(e) if i == 0 => return Err(e),
+            Err(e) if i < MAX_CLIP_SEGMENTS => return Err(e),
             Err(_) => {
-                opened.stopped_at = Some(i);
+                opened.probe_failed = true;
                 break;
             }
         }
@@ -764,7 +766,7 @@ where
     let Opened {
         handles,
         tables,
-        stopped_at,
+        probe_failed,
     } = match opened {
         Ok(v) => v,
         Err(OpenFailure::Open(e)) => return Err(Refusal::from(open_error_response(e))),
@@ -783,16 +785,7 @@ where
     {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "fragment_too_large").into());
     }
-    // A segment that could not be opened ends the clip before it: past the cap it is the probe
-    // that would have said `max_segments`; earlier its configuration is unknown, so the clip
-    // cannot continue into it, as at a codec change.
-    let stopped = stopped_at.map(|i| {
-        if i >= MAX_CLIP_SEGMENTS {
-            "max_segments"
-        } else {
-            "codec_change"
-        }
-    });
+    let stopped = probe_failed.then_some("max_segments");
     let truncated = plan
         .truncated()
         .map(truncation_name)

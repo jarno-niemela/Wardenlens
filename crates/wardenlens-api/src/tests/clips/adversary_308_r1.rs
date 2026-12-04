@@ -513,19 +513,20 @@ async fn an_unavailable_probe_segment_does_not_fail_a_clip_of_32() {
     assert_eq!(parse(&bytes_of(resp).await).frags.len(), 32);
 }
 
-/// A segment after a codec change is never part of the clip; it failing to open must not fail the
-/// clip that ends before it.
+/// A segment after a codec change is never part of the clip, but the listing carries no codec, so
+/// an unreadable one cannot be known to be a different codec: the request fails with the mapping
+/// of the first segment (503 for an archive that is down), never a clip cut under a guessed
+/// `codec_change`. (Controller ruling, #308 round 2: this test's expectation was changed from
+/// `200 codec_change` to `503` and no body.)
 #[tokio::test]
-async fn an_unavailable_segment_after_a_codec_change_does_not_fail_the_clip() {
+async fn an_unavailable_segment_after_a_codec_change_fails_the_request() {
     let e = env();
     e.put(1, Tier::Hot, T0, seg(AVCC_A, 2), 2_000);
     e.put(2, Tier::Archive, T0 + 2_000, seg(AVCC_B, 2), 2_000);
     e.files.archive_up.store(false, Ordering::SeqCst);
     let resp = e.clip(T0, T0 + 4_000).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        hdr(resp.headers(), "wardenlens-clip-truncated"),
-        Some("codec_change")
-    );
-    assert_eq!(parse(&bytes_of(resp).await).frags.len(), 2);
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.headers().get("wardenlens-clip-truncated").is_none());
+    assert_eq!(body_string(resp).await, r#"{"error":"unavailable"}"#);
+    assert_eq!(e.files.open_handles(), 0);
 }
