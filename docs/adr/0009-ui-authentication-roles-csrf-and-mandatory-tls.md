@@ -1105,7 +1105,7 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
 
    > **Amended by ADR 0016:** the `rustls`, `ring`-feature, `tokio-rustls` and `rcgen` rows and the feature guard below are replaced by ADR
    > 0016 "Owner actions" (provider `aws_lc_rs`; the `deny.toml` ban on `aws-lc-rs`/`aws-lc-sys` is **not** added: it is replaced by a
-   > `rustls` wrapper ban and a version ban). `ring` stays only for HMAC. ADR 0016 stays proposed until the owner records approval of its crates.
+   > `rustls` wrapper ban and a version ban). `ring` stays only for HMAC. ADR 0016 was accepted on 2026-12-04, when the owner approved its crates (#496).
 
    **Feature guard (all rustls-adjacent crates):** `tokio-rustls`, `rcgen` and any other crate that selects a rustls crypto
    provider is declared with `default-features = false` and the `ring` feature; their defaults pull in `aws-lc-rs`/`aws-lc-sys`

@@ -1,6 +1,6 @@
 # 0016. Post-quantum TLS key exchange, crypto provider and crypto inventory
 
-- Status: proposed (stays proposed until the owner approves the new crates under "Owner actions")
+- Status: accepted (owner approved every "Owner actions" row on 2026-12-04, recorded on #496)
 - Date: 2026-12-04
 - Ticket: #496 (epic #495)
 - Amends: **ADR 0009 Options item 5 "Crypto provider: `ring` or `aws-lc-rs`"** (cited as section C.5 in #496 and #295), **ADR 0009
@@ -373,19 +373,18 @@ the two rustls groups, adds experimental ML-DSA only. rustls 0.24.0-dev.3 (cache
 
 ## Owner actions
 
-None of these crates is added by this ADR. Each needs the owner's recorded approval (SEC-8) and the date; the **status stays
-"proposed" until all are recorded**:
+None of these crates is added by this ADR. Each needed the owner's recorded approval (SEC-8) and the date. The owner approved all rows on 2026-12-04 (recorded on #496), so the status is **accepted**:
 
 | # | approval needed | what | recorded |
 |---|---|---|---|
-| 1 | new crate `aws-lc-rs` 1.19.0 and `aws-lc-sys` 0.47.0 (a C/asm library; composite licence in section 7, all components allowed by `deny.toml`; no exception) | provider | **pending** |
-| 2 | new build-dependencies of `aws-lc-sys`: `cmake` 0.1.58, `dunce` 1.0.5, `fs_extra` 1.3.0, `jobserver` 0.1.35 | build only | **pending** |
-| 3 | `rustls` 0.23.x (>= 0.23.46) with `aws_lc_rs`, `std`, `tls12`; `rustls-webpki` 0.103.17; `rustls-pki-types` 1.16.0 (`untrusted`, `subtle`, `zeroize` are already locked) (replaces the `ring` feature set of ADR 0009 Owner action 1) | TLS | **pending** |
-| 4 | `tokio-rustls` 0.26.6, `default-features = false`, `tls12` | accept loop (#295) | **pending** |
-| 5 | `rcgen` 0.14.10, **dev-dependency only**, `default-features = false`, `pem`, `crypto`, `aws_lc_rs`; with `pem` 4.0.0, `time` 0.3.55 and its four helper crates, `yasna` 0.6.0 | test certificates | **pending** |
-| 6 | `cc` 1.12.0 and `find-msvc-tools` 0.1.16 (version bump of locked crates) | build | **pending** |
-| 7 | **`deny.toml` changes**, made by #497: the three `[bans]` entries of Decision 3 (no licence exception) | policy | **pending** |
-| 8 | **Decisions**: option A (and the A2 follow-up), no pure or P-256 hybrid group, no `api.tls_require_pq`, TLS 1.2 on the client only when ADR 0012 asks | | **pending** |
+| 1 | new crate `aws-lc-rs` 1.19.0 and `aws-lc-sys` 0.47.0 (a C/asm library; composite licence in section 7, all components allowed by `deny.toml`; no exception) | provider | approved 2026-12-04 (#496) |
+| 2 | new build-dependencies of `aws-lc-sys`: `cmake` 0.1.58, `dunce` 1.0.5, `fs_extra` 1.3.0, `jobserver` 0.1.35 | build only | approved 2026-12-04 (#496) |
+| 3 | `rustls` 0.23.x (>= 0.23.46) with `aws_lc_rs`, `std`, `tls12`; `rustls-webpki` 0.103.17; `rustls-pki-types` 1.16.0 (`untrusted`, `subtle`, `zeroize` are already locked) (replaces the `ring` feature set of ADR 0009 Owner action 1) | TLS | approved 2026-12-04 (#496) |
+| 4 | `tokio-rustls` 0.26.6, `default-features = false`, `tls12` | accept loop (#295) | approved 2026-12-04 (#496) |
+| 5 | `rcgen` 0.14.10, **dev-dependency only**, `default-features = false`, `pem`, `crypto`, `aws_lc_rs`; with `pem` 4.0.0, `time` 0.3.55 and its four helper crates, `yasna` 0.6.0 | test certificates | approved 2026-12-04 (#496) |
+| 6 | `cc` 1.12.0 and `find-msvc-tools` 0.1.16 (version bump of locked crates) | build | approved 2026-12-04 (#496) |
+| 7 | **`deny.toml` changes**, made by #497: the three `[bans]` entries of Decision 3 (no licence exception) | policy | approved 2026-12-04 (#496) |
+| 8 | **Decisions**: option A (and the A2 follow-up), no pure or P-256 hybrid group, no `api.tls_require_pq`, TLS 1.2 on the client only when ADR 0012 asks | | approved 2026-12-04 (#496) |
 | 9 | **`rustls-post-quantum`**: not adopted (no approval requested) | | n/a |
 
 `ring` is already approved (ADR 0009) and stays for HMAC until A2. Approval of a row is recorded on #496 with its date, and this
