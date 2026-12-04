@@ -6,9 +6,7 @@
 //! `401` with `WWW-Authenticate: Bearer` and the same body. Only the `Authorization` header and
 //! the session cookie are consulted; a token in the query string is never read.
 
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,11 +16,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use wardenlens_core::session::SessionId;
-use wardenlens_core::token_store::{TokenStore, TokenStoreError};
+use wardenlens_core::token_store::{TokenId, TokenStore, TokenStoreError};
 use wardenlens_core::user::{Role, UserId};
 
 use crate::access::{Access, Csrf, Resolved, Row, is_unsafe, permits, resolve};
 use crate::error::error_response;
+use crate::revalidation::{CheckError, Credential, LookupStart, Revalidate, Verdict};
 use crate::sessions::{Authed, Refusal};
 use crate::token::{MAX_TOKEN_LEN, Token};
 
@@ -107,7 +106,7 @@ async fn check<S: TokenStore>(
 
 /// A boxed, sendable future: the shape of the async calls of [`SessionAuth`], which must be
 /// object-safe because the layer holds it behind a pointer.
-pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub(crate) use crate::revalidation::BoxFuture;
 
 /// What a cookie-authenticated request must prove, from the route row and the method.
 #[derive(Debug, Clone, Copy)]
@@ -137,6 +136,12 @@ pub(crate) trait SessionAuth: Send + Sync {
 
     /// The `Origin` rule alone, for a bearer caller: when present it must be allowed.
     fn check_origin(&self, headers: &HeaderMap) -> Result<(), Refusal>;
+
+    /// Looks the session up again for the event socket's 30 s re-validation (ADR 0007 section 9):
+    /// whether it is still active and its user still enabled. Never advances `last_seen`, so a
+    /// socket does not keep an idle session alive. A store failure is [`CheckError`], not a
+    /// verdict.
+    fn revalidate<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<Verdict, CheckError>>;
 
     /// Advances `last_seen`; called only after every check passed.
     fn touch<'a>(&'a self, caller: &'a mut Authed) -> BoxFuture<'a, ()>;
@@ -174,6 +179,15 @@ impl Caller {
         match self {
             Self::Session(a) => Principal::User(a.user.id),
             Self::Token { id, .. } => Principal::Token(id.clone()),
+        }
+    }
+
+    /// What to look up again to learn whether this caller is still good (ADR 0007 section 9): the
+    /// token id, or the session id (never a secret that is not already the credential itself).
+    pub(crate) fn credential(&self) -> Credential {
+        match self {
+            Self::Session(a) => Credential::Session(a.id.clone()),
+            Self::Token { id, .. } => Credential::Token(id.clone()),
         }
     }
 
@@ -293,6 +307,8 @@ where
         }) => return not_allowed(allow),
         _ => {}
     }
+    // ADR 0007's `L` for the event socket: the credential lookup starts here.
+    let lookup_start = LookupStart(tokio::time::Instant::now());
     let mut caller = match identify(&state, req.headers(), peer(&req)).await {
         Ok(c) => c,
         Err(refusal) => return *refusal,
@@ -336,6 +352,7 @@ where
         (Caller::Session(_), None) => return error_response(StatusCode::UNAUTHORIZED),
     }
     req.extensions_mut().insert(caller);
+    req.extensions_mut().insert(lookup_start);
     next.run(req).await
 }
 
@@ -353,6 +370,50 @@ fn peer(req: &Request) -> Option<SocketAddr> {
         .map(|c| c.0)
 }
 
+/// The production [`Revalidate`]: the token store and, when the router has sessions, the session
+/// service. Both are asked through their authenticated share (`find_authenticated`): the socket
+/// already authenticated, and an unauthenticated flood must not fail its periods (ADR 0007
+/// section 9).
+pub(crate) struct AuthRevalidator<S> {
+    store: Arc<S>,
+    sessions: Option<Arc<dyn SessionAuth>>,
+}
+
+impl<S> AuthRevalidator<S> {
+    pub(crate) fn new(store: Arc<S>, sessions: Option<Arc<dyn SessionAuth>>) -> Self {
+        Self { store, sessions }
+    }
+}
+
+impl<S: TokenStore + Send + Sync + 'static> Revalidate for AuthRevalidator<S> {
+    fn check(
+        self: Arc<Self>,
+        credential: Credential,
+    ) -> BoxFuture<'static, Result<Verdict, CheckError>> {
+        Box::pin(async move {
+            match credential {
+                Credential::Token(id) => {
+                    // An id that is not even well formed names no token.
+                    let Ok(id) = TokenId::parse(&id) else {
+                        return Ok(Verdict::Revoked);
+                    };
+                    match self.store.find_authenticated(&id).await {
+                        Ok(Some(record)) if !record.revoked => Ok(Verdict::Valid),
+                        Ok(_) => Ok(Verdict::Revoked),
+                        Err(TokenStoreError::Unavailable) => Err(CheckError::StoreBusy),
+                        Err(_) => Err(CheckError::StoreFailed),
+                    }
+                }
+                Credential::Session(id) => match &self.sessions {
+                    Some(sessions) => sessions.revalidate(&id).await,
+                    // A session socket without a session service cannot exist; fail closed.
+                    None => Ok(Verdict::Revoked),
+                },
+            }
+        })
+    }
+}
+
 /// A token store that knows no token: the session routes' tests have bearer callers only to
 /// refuse them.
 #[cfg(test)]
@@ -363,7 +424,7 @@ impl TokenStore for NoTokens {
     fn find(
         &self,
         _id: &wardenlens_core::token_store::TokenId,
-    ) -> impl Future<
+    ) -> impl std::future::Future<
         Output = Result<Option<wardenlens_core::token_store::TokenRecord>, TokenStoreError>,
     > + Send {
         std::future::ready(Ok(None))
