@@ -640,9 +640,11 @@ async fn adv_teardown_is_bounded_when_chrome_ignores_close_and_a_helper_holds_th
         tmp.path(),
         "chrome",
         // `setsid`: the helper leaves Chrome's process group, so the group kill does not take it and it
-        // still outlives Chrome holding the pipes (the case under test).
+        // still outlives Chrome holding the pipes (the case under test). The helper writes its own pid
+        // **after** its `setsid()` (the parent's `$!` is known before the child called it), so the
+        // file means "the helper is out of the group".
         &format!(
-            "setsid sleep 30 &\necho $! > '{}'\nread x <&3",
+            "setsid sh -c 'echo $$ > \"$1\"; exec sleep 30' sh '{}' &\nread x <&3",
             record.display()
         ),
     );

@@ -249,7 +249,7 @@ fn the_kill_takes_every_process_of_the_group_and_not_one_that_left_it() {
     std::fs::write(
         &chrome,
         format!(
-            "#!/bin/sh\nsleep 60 &\necho $! > '{r}.member'\nsetsid sleep 60 &\necho $! > '{r}.escaped'\ntouch '{ready}'\nexec sleep 60\n",
+            "#!/bin/sh\nsleep 60 &\necho $! > '{r}.member'\nsetsid sh -c 'echo $$ > \"$1\"; exec sleep 60' sh '{r}.escaped' &\ntouch '{ready}'\nexec sleep 60\n",
             r = records.display(),
             ready = ready.display()
         ),
@@ -259,9 +259,14 @@ fn the_kill_takes_every_process_of_the_group_and_not_one_that_left_it() {
     let Spawned {
         mut child, killer, ..
     } = spawn_chrome(&chrome, &dir, &BTreeMap::new()).unwrap();
-    // A hang guard, not a sleep: the script touches `ready` after it recorded both pids.
+    // A hang guard, not a sleep: the script touches `ready` after it recorded the member pid, and the
+    // escapee writes its own pid file **after** its `setsid()` (the parent's `$!` is known earlier), so
+    // a non-empty `.escaped` means it already left the group.
+    let escaped_file = format!("{}.escaped", records.display());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !ready.exists() {
+    while !(ready.exists()
+        && std::fs::read_to_string(&escaped_file).is_ok_and(|t| t.trim().parse::<u32>().is_ok()))
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "the stand-in never became ready"
