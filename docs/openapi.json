@@ -744,6 +744,138 @@
         "summary": "One camera with its live connection state."
       }
     },
+    "/api/v1/cameras/{id}/live": {
+      "get": {
+        "operationId": "live_stream",
+        "parameters": [
+          {
+            "description": "Camera id: a lowercase slug of at most 32 characters",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`main` or `sub`. Defaults to `sub`, or `main` when the camera has no sub stream; the answer's `Wardenlens-Live-Stream` header says which.",
+            "in": "query",
+            "name": "stream",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`all` (every access unit, the default) or `keyframes`.",
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "items": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "`video/mp4; codecs=\"...\"` with no `Content-Length`: the init segment, then one fragment per body frame, then a final `wlnd` box (9 bytes: size 9, type `wlnd`, one byte end-reason code: 1 restarted, 2 lagged, 3 source_lost, 4 auth, 5 shutdown) and a clean end. An end without `wlnd` counts as `source_lost`. Headers `Wardenlens-Live-Stream` and `Wardenlens-Live-Mode` name what was served."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A malformed camera id, or an unknown or duplicate query key, an unknown value or a query over 256 bytes"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid credential"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such camera, or an explicit `stream=sub` for a camera without a sub stream"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`HEAD` and every method but `GET`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The stream cannot be served as live video: `codec_unsupported` or `b_frames_unsupported`"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The principal already holds its share of live streams; `Retry-After: 5`"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The camera directory is unavailable"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Live video is not configured, every live stream the service allows is open, the source has no media yet, or the credential lookup did not answer in time; `Retry-After: 5`"
+          }
+        },
+        "summary": "Streams a camera's live video as fragmented MP4: the init segment, then fragments."
+      }
+    },
     "/api/v1/events/ws": {
       "get": {
         "operationId": "events_ws",

@@ -82,6 +82,7 @@ mod connection;
 mod error;
 mod events_ws;
 mod headers;
+mod live;
 mod password;
 mod recordings;
 mod rfc3339;
@@ -133,6 +134,7 @@ pub use crate::events_ws::{
     EventSocketSettings, ShutdownSignal, ShutdownTrigger, shutdown_channel, with_event_socket,
 };
 use crate::headers::{is_api_path, security_headers};
+pub use crate::live::{LiveSettings, with_live};
 pub use crate::password::{PasswordError, hash_new_password, verify_stored};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::session_codec::CsrfKey;
@@ -331,6 +333,7 @@ where
     let cameras = OpenApiRouter::<Arc<CameraPorts<D, C>>>::new()
         .routes(routes!(cameras::list_cameras))
         .routes(routes!(cameras::get_camera))
+        .routes(routes!(live::live_stream))
         .with_state(ports);
     let storage = OpenApiRouter::<Arc<T>>::new()
         .routes(routes!(storage::get_storage))

@@ -51,13 +51,6 @@ pub(crate) enum Head {
     /// The `HEAD` has the verdict of the `GET` row of the same path.
     Inherit,
     /// `405`, so a framework mapping `HEAD` to the `GET` handler can never open a stream.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the media rows of ADR 0008 (live, clip, recap) are the first to use it"
-        )
-    )]
     Reject,
 }
 
@@ -95,6 +88,19 @@ const fn row_without_touch(method: Method, path: &'static str, access: Access, c
         csrf,
         head: Head::Inherit,
         touches: false,
+    }
+}
+
+/// A media `GET` that opens a stream: a cookie caller needs the CSRF header, and a `HEAD` is `405`
+/// (ADR 0008 section 4), so a framework mapping `HEAD` to the handler can never take a stream.
+const fn stream_row(path: &'static str) -> Row {
+    Row {
+        method: Method::GET,
+        path,
+        access: Access::Viewer,
+        csrf: Csrf::Always,
+        head: Head::Reject,
+        touches: true,
     }
 }
 
@@ -152,6 +158,8 @@ pub(crate) const ROUTES: &[Row] = &[
         Access::Viewer,
         Csrf::Always,
     ),
+    // Live video (ADR 0008 section 4): a media `GET` whose `HEAD` is refused.
+    stream_row("/api/v1/cameras/{id}/live"),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
     // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
     // send an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller
