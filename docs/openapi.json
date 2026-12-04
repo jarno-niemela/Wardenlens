@@ -812,6 +812,16 @@
             },
             "description": "Missing or invalid credential"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A `remote` client may not use HTTP live (`transport_not_allowed`): it uses the WebSocket"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -870,7 +880,7 @@
                 }
               }
             },
-            "description": "Live video is not configured, every live stream the service allows is open, the source has no media yet, or the credential lookup did not answer in time; `Retry-After: 5`"
+            "description": "Live video is not configured, every live stream the service allows is open, the connection holds its share of media streams (`use_ws`), the source has no media yet, or the credential lookup did not answer in time; `Retry-After: 5`"
           }
         },
         "summary": "Streams a camera's live video as fragmented MP4: the init segment, then fragments."

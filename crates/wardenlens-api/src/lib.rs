@@ -95,6 +95,7 @@ mod rfc3339;
 mod routes;
 mod session_codec;
 mod sessions;
+mod slots;
 mod storage;
 pub mod token;
 mod trace;

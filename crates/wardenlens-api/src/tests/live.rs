@@ -9,6 +9,7 @@
     reason = "test fixtures over synthetic data; a panic is a failing test"
 )]
 
+use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt as _;
 use tokio::sync::mpsc;
@@ -284,12 +286,23 @@ fn rig() -> Rig {
     )
 }
 
+/// The peer of a loopback client: class `Local`, as the accept loop's `ConnectInfo` says it.
+fn peer(addr: &str) -> ConnectInfo<SocketAddr> {
+    ConnectInfo(addr.parse().unwrap())
+}
+
 fn request(uri: &str, auth: Option<&str>) -> Request<Body> {
+    request_from(uri, auth, "127.0.0.1:50000")
+}
+
+fn request_from(uri: &str, auth: Option<&str>, from: &str) -> Request<Body> {
     let mut b = Request::builder().uri(uri);
     if let Some(a) = auth {
         b = b.header(header::AUTHORIZATION, a);
     }
-    b.body(Body::empty()).unwrap()
+    let mut req = b.body(Body::empty()).unwrap();
+    req.extensions_mut().insert(peer(from));
+    req
 }
 
 impl Rig {

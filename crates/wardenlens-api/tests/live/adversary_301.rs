@@ -2,315 +2,16 @@
 //! only: `router` + `with_live`, driven with `oneshot` on tokio's paused clock. Synthetic data only.
 //! Slots are observed through the caps (a leaked slot turns the next request into `429`), the hub
 //! subscriptions through the fake's own count.
-#![expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "test code"
-)]
-mod common;
 
-use std::collections::HashMap;
-use std::future::Future;
-use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::http::{Method, Request, Response, StatusCode, header};
-use http_body_util::BodyExt as _;
-use tokio::sync::mpsc;
+use super::support::*;
+use axum::http::{Method, StatusCode, header};
 use tower::ServiceExt as _;
-use wardenlens_api::token::Token;
-use wardenlens_api::{
-    ConnectionEnd, LiveSettings, ShutdownSignal, connection_control, shutdown_channel, with_live,
-};
-use wardenlens_core::camera::{
-    Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, DisplayName, Host, LinkStatus,
-    ModelRef, RtspPath, StreamSet,
-};
-use wardenlens_core::live::{
-    LiveEndReason, LiveError, LiveFragment, LiveInit, LiveItem, LiveLimits, LiveLimitsInput,
-    LiveSource, LiveSubscription, Mode, Stream,
-};
-use wardenlens_core::storage::{
-    MemorySegmentFiles, StorageSnapshot, StorageStatus, StorageStatusError,
-};
-use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};
-use wardenlens_core::user::Role;
-
-const LIVE: &str = "/api/v1/cameras/cam-a/live";
-const MS: Duration = Duration::from_millis(1);
-const INIT: &[u8] = b"\0\0\0\x10ftypisom\0\0\0\0";
-
-// ---- fake ports -----------------------------------------------------------------------------
-
-#[derive(Default)]
-struct Tokens(Mutex<HashMap<String, TokenRecord>>);
-
-impl TokenStore for Tokens {
-    fn find(
-        &self,
-        id: &TokenId,
-    ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
-        let out = self.0.lock().unwrap().get(id.as_str()).cloned();
-        std::future::ready(Ok(out))
-    }
-}
-
-fn camera(id: &str, sub: bool) -> Camera {
-    Camera::new(
-        CameraId::new(id).unwrap(),
-        DisplayName::new("Synthetic Cam").unwrap(),
-        ModelRef::new("acme", "model-1").unwrap(),
-        Host::new("192.0.2.10").unwrap(),
-        NonZeroU16::new(554).unwrap(),
-        StreamSet::new(
-            RtspPath::new("/main").unwrap(),
-            sub.then(|| RtspPath::new("/sub").unwrap()),
-        ),
-    )
-}
-
-/// `cam-a` (with a sub stream); `get` takes `delay` of (paused) time, like a real index lookup.
-#[derive(Clone)]
-struct Dir {
-    delay: Duration,
-}
-
-impl CameraDirectory for Dir {
-    fn list(&self) -> impl Future<Output = Result<Vec<Camera>, DirectoryError>> + Send {
-        std::future::ready(Ok(vec![camera("cam-a", true)]))
-    }
-    fn get(
-        &self,
-        id: &CameraId,
-    ) -> impl Future<Output = Result<Option<Camera>, DirectoryError>> + Send {
-        let found = (id.as_str() == "cam-a").then(|| camera("cam-a", true));
-        let delay = self.delay;
-        async move {
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            Ok(found)
-        }
-    }
-}
-
-struct NoStatus;
-
-impl CameraStatus for NoStatus {
-    fn status(&self, _id: &CameraId) -> impl Future<Output = Option<LinkStatus>> + Send {
-        std::future::ready(None)
-    }
-}
-
-struct NoStorage;
-
-impl StorageStatus for NoStorage {
-    fn snapshot(&self) -> impl Future<Output = Result<StorageSnapshot, StorageStatusError>> + Send {
-        std::future::ready(Ok(StorageSnapshot::initial()))
-    }
-}
-
-// ---- the fake hub ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct HubInner {
-    hang: AtomicBool,
-    feeds: Mutex<Vec<mpsc::UnboundedSender<LiveItem>>>,
-    open: AtomicUsize,
-    calls: AtomicUsize,
-}
-
-#[derive(Clone, Default)]
-struct Hub(Arc<HubInner>);
-
-impl Hub {
-    fn push(&self, n: usize, item: LiveItem) {
-        self.0.feeds.lock().unwrap()[n].send(item).unwrap();
-    }
-    fn fragment(&self, n: usize, seq: u64) {
-        self.push(n, LiveItem::Fragment(fragment(seq)));
-    }
-    fn open(&self) -> usize {
-        self.0.open.load(Ordering::SeqCst)
-    }
-    fn calls(&self) -> usize {
-        self.0.calls.load(Ordering::SeqCst)
-    }
-}
-
-fn fragment(seq: u64) -> LiveFragment {
-    let mut bytes = vec![0, 0, 0, 12, b'm', b'o', b'o', b'f'];
-    bytes.extend_from_slice(&u32::try_from(seq).unwrap().to_be_bytes());
-    LiveFragment::new(seq, seq * 3000, 3000, true, Bytes::from(bytes))
-}
-
-struct HubSub {
-    init: LiveInit,
-    rx: mpsc::UnboundedReceiver<LiveItem>,
-    hub: Arc<HubInner>,
-}
-
-impl Drop for HubSub {
-    fn drop(&mut self) {
-        self.hub.open.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-impl LiveSubscription for HubSub {
-    fn init(&self) -> &LiveInit {
-        &self.init
-    }
-    async fn next(&mut self) -> LiveItem {
-        self.rx
-            .recv()
-            .await
-            .unwrap_or(LiveItem::End(LiveEndReason::SourceLost))
-    }
-}
-
-impl LiveSource for Hub {
-    type Subscription = HubSub;
-
-    async fn subscribe(
-        &self,
-        _camera: &CameraId,
-        _stream: Stream,
-        _mode: Mode,
-    ) -> Result<HubSub, LiveError> {
-        self.0.calls.fetch_add(1, Ordering::SeqCst);
-        if self.0.hang.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.0.feeds.lock().unwrap().push(tx);
-        self.0.open.fetch_add(1, Ordering::SeqCst);
-        Ok(HubSub {
-            init: LiveInit::new(
-                "video/mp4; codecs=\"avc1.42001e\"".into(),
-                Bytes::from_static(INIT),
-                640,
-                360,
-            ),
-            rx,
-            hub: Arc::clone(&self.0),
-        })
-    }
-}
-
-// ---- the rig --------------------------------------------------------------------------------
-
-struct Rig {
-    app: Router,
-    auth: Vec<String>,
-    hub: Hub,
-}
-
-fn limits(f: impl FnOnce(&mut LiveLimitsInput)) -> LiveLimits {
-    let mut input = LiveLimitsInput::default();
-    f(&mut input);
-    LiveLimits::new(input).unwrap()
-}
-
-fn rig_full(limits: LiveLimits, shutdown: ShutdownSignal, delay: Duration, tokens: usize) -> Rig {
-    let registry = Tokens::default();
-    let mut auth = Vec::new();
-    for _ in 0..tokens {
-        let token = Token::generate().unwrap();
-        registry.0.lock().unwrap().insert(
-            token.id().as_str().to_owned(),
-            TokenRecord {
-                digest: token.secret().digest(),
-                revoked: false,
-                role: Role::Viewer,
-            },
-        );
-        auth.push(format!("Bearer {}", token.expose()));
-    }
-    let app = wardenlens_api::router(
-        Arc::new(registry),
-        Dir { delay },
-        NoStatus,
-        NoStorage,
-        common::NoLister,
-        MemorySegmentFiles::new(),
-    );
-    let hub = Hub::default();
-    let app = with_live(app, LiveSettings::new(hub.clone(), limits, shutdown));
-    Rig { app, auth, hub }
-}
-
-fn rig_with(limits: LiveLimits) -> Rig {
-    rig_full(limits, ShutdownSignal::never(), Duration::ZERO, 2)
-}
-
-fn request(method: Method, uri: &str, auth: Option<&str>) -> Request<Body> {
-    let mut b = Request::builder().method(method).uri(uri);
-    if let Some(a) = auth {
-        b = b.header(header::AUTHORIZATION, a);
-    }
-    b.body(Body::empty()).unwrap()
-}
-
-impl Rig {
-    async fn get(&self, uri: &str) -> Response<Body> {
-        self.app
-            .clone()
-            .oneshot(request(Method::GET, uri, Some(&self.auth[0])))
-            .await
-            .unwrap()
-    }
-
-    async fn get_on_connection(&self, uri: &str) -> (Response<Body>, ConnectionEnd) {
-        let (control, end) = connection_control(Duration::from_secs(120));
-        let mut req = request(Method::GET, uri, Some(&self.auth[0]));
-        req.extensions_mut().insert(control);
-        (self.app.clone().oneshot(req).await.unwrap(), end)
-    }
-}
-
-async fn chunk(body: &mut Body) -> Option<Bytes> {
-    body.frame().await.map(|f| f.unwrap().into_data().unwrap())
-}
-
-async fn until(what: &str, cond: impl Fn() -> bool) {
-    for _ in 0..1000 {
-        if cond() {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("never: {what}");
-}
-
-/// Lets every ready task run (a bound on yields, not a clock).
-async fn settle() {
-    for _ in 0..200 {
-        tokio::task::yield_now().await;
-    }
-}
-
-fn wlnd(code: u8) -> Bytes {
-    Bytes::from(vec![0, 0, 0, 9, b'w', b'l', b'n', b'd', code])
-}
-
-/// A second request of the same principal: `429` when a slot of a cap of one is still held.
-async fn second_status(rig: &Rig) -> StatusCode {
-    let resp = rig.get(LIVE).await;
-    resp.status()
-}
-
-fn one_per_principal() -> LiveLimits {
-    limits(|l| {
-        l.max_streams_per_principal = 1;
-        l.remote_streams_per_principal = 1;
-    })
-}
+use wardenlens_api::{ShutdownSignal, shutdown_channel};
+use wardenlens_core::live::{LiveEndReason, LiveItem, LiveLimits, LiveLimitsInput};
 
 // ---- write timeout with a silent camera (ADR 0008 section 4 R9, ticket criterion 3) ----------
 
@@ -364,7 +65,7 @@ async fn sub_start_at_its_maximum_answers_503_retry_after_not_408() {
         MS,
         1,
     );
-    rig.hub.0.hang.store(true, Ordering::SeqCst);
+    rig.hub.hang(true);
     let resp = rig.get(LIVE).await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
@@ -372,10 +73,11 @@ async fn sub_start_at_its_maximum_answers_503_retry_after_not_408() {
 
 // ---- End while a write is blocked ---------------------------------------------------------------
 
-/// The hub ends the cursor (`lagged`) while the pump is blocked writing to a stalled peer. After
-/// the write timeout the pump has given up on the peer; the hub cursor it never read the end of is
-/// then still held through the connection grace (the ticket: "an ended cursor keeps its
-/// `max_subscribers` slot until it is dropped").
+/// The hub ends the cursor (`lagged`) while the pump is blocked writing to a stalled peer. The
+/// feed drops the hub subscription at the first end (an ended cursor keeps its hub slot until it
+/// is dropped, so it must not outlive the stall), so the cursor is already gone when the write
+/// timeout cuts the connection: the end is never delivered, the connection is aborted at the
+/// timeout, and nothing the pump holds but the cap slot waits for the connection to end.
 #[tokio::test(start_paused = true)]
 async fn an_end_queued_behind_a_stalled_write_releases_the_cursor_at_the_write_timeout() {
     let rig = rig_with(LiveLimits::new(LiveLimitsInput::default()).unwrap());
@@ -388,11 +90,7 @@ async fn an_end_queued_behind_a_stalled_write_releases_the_cursor_at_the_write_t
         .await
         .expect("aborted at the write timeout");
     settle().await;
-    assert_eq!(
-        rig.hub.open(),
-        0,
-        "an ended hub cursor is held while the pump waits for the connection to end"
-    );
+    assert_eq!(rig.hub.open(), 0, "an ended hub cursor outlived the abort");
     drop((resp, end));
 }
 
@@ -401,7 +99,7 @@ async fn an_end_queued_behind_a_stalled_write_releases_the_cursor_at_the_write_t
 #[tokio::test(start_paused = true)]
 async fn a_client_gone_during_the_subscribe_wait_frees_its_slot() {
     let rig = rig_with(one_per_principal());
-    rig.hub.0.hang.store(true, Ordering::SeqCst);
+    rig.hub.hang(true);
     let app = rig.app.clone();
     let auth = rig.auth[0].clone();
     let call = tokio::spawn(async move {
@@ -412,7 +110,7 @@ async fn a_client_gone_during_the_subscribe_wait_frees_its_slot() {
     until("subscribe called", || rig.hub.calls() == 1).await;
     call.abort();
     let _ = call.await;
-    rig.hub.0.hang.store(false, Ordering::SeqCst);
+    rig.hub.hang(false);
     assert_eq!(second_status(&rig).await, StatusCode::OK);
 }
 
@@ -452,7 +150,7 @@ async fn a_hub_that_goes_away_mid_stream_ends_source_lost_and_frees_the_slot() {
     rig.hub.fragment(0, 1);
     assert_eq!(chunk(&mut body).await.unwrap(), fragment(1).bytes);
     // The hub drops the sender: the fake's cursor ends `source_lost`.
-    rig.hub.0.feeds.lock().unwrap().clear();
+    rig.hub.drop_feeds();
     assert_eq!(chunk(&mut body).await.unwrap(), wlnd(3));
     assert!(chunk(&mut body).await.is_none());
     settle().await;
@@ -505,7 +203,7 @@ async fn a_fired_stop_is_the_next_thing_a_reader_gets_even_with_media_queued() {
 async fn a_stop_during_the_subscribe_wait_holds_no_slot_afterwards() {
     let (trigger, signal) = shutdown_channel();
     let rig = rig_full(one_per_principal(), signal, Duration::ZERO, 1);
-    rig.hub.0.hang.store(true, Ordering::SeqCst);
+    rig.hub.hang(true);
     let app = rig.app.clone();
     let auth = rig.auth[0].clone();
     let call = tokio::spawn(async move {
@@ -517,7 +215,7 @@ async fn a_stop_during_the_subscribe_wait_holds_no_slot_afterwards() {
     trigger.fire();
     let resp = call.await.unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    rig.hub.0.hang.store(false, Ordering::SeqCst);
+    rig.hub.hang(false);
     assert_eq!(second_status(&rig).await, StatusCode::OK);
 }
 

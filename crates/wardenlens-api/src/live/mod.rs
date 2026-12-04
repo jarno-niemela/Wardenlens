@@ -9,10 +9,19 @@
 //! * **Query.** `stream` defaults to `sub`, or `main` when the camera has no sub stream (the
 //!   answer's `Wardenlens-Live-Stream` says which); an explicit `sub` for a camera without one is
 //!   `404`. `mode` defaults to `all`. Anything else is `400` (see [`query`]).
-//! * **Order of refusals.** `400` (id, query), `404` (camera, stream), `503` (no settings given),
-//!   per-principal cap `429`, global cap `503` (both with `Retry-After: 5`, no slot held by a
-//!   refusal), then the subscription, awaited for at most `live.sub_start_secs` (`503` with
-//!   `Retry-After: 5` after it). `HEAD` is `405` (the route table's `Head::Reject`).
+//! * **Order of refusals** (ADR 0008 section 6 rule 4; the authentication and CSRF layers run
+//!   before the handler). The client class first: a `Remote` client is `403 transport_not_allowed`
+//!   (see [`class`]); then `400` (id, query), `404` (camera, stream), `503` (no settings given),
+//!   the per-connection media-stream budget and live sub-cap (`503 use_ws`, `Retry-After: 5`), the
+//!   per-principal cap `429`, the global cap `503` (both with `Retry-After: 5`), then the
+//!   subscription, awaited for at most `live.sub_start_secs` (`503` with `Retry-After: 5` after
+//!   it). A refusal holds no slot of any kind. `HEAD` is `405` (the route table's `Head::Reject`).
+//! * **Per-connection budget.** The accept loop's [`ConnectionControl`] carries the connection's
+//!   media-stream counter (`connection::MediaBudget`); the guard of an admitted stream lives in
+//!   the response body (see `pump`). A request with no connection handle (a router driven
+//!   without the accept loop) has no connection to count and is not budgeted.
+//! * **One slot counter.** The per-principal and global caps are the API's one [`crate::slots`]
+//!   counter, which the live WebSocket (#304) shares with this route.
 //! * **Bounds.** A streamed body is outside the request timeout (ADR 0004 section 9), so the
 //!   pump (see the `pump` module) has its own: a chunk the peer does not take within
 //!   `live.write_timeout_secs` aborts the connection and a stream with no fragment for
@@ -20,47 +29,57 @@
 //! * **Reuse.** [`feed::LiveFeed`] is the transport-independent init-then-fragments loop; the
 //!   WebSocket transport (#304) drives the same type.
 //!
-//! * **Subscribe wait.** At most `live.sub_start_secs`, clamped to the request timeout minus 5 s
-//!   (25 s): `live.sub_start_secs` may be 30, which equals the request timeout, and the outer
-//!   timeout would then answer `408` before the `503` with `Retry-After: 5` this route promises.
+//! * **Subscribe wait.** At most `live.sub_start_secs`, and never past **the request's start plus
+//!   the request timeout minus 5 s**: `live.sub_start_secs` may be 30, which equals the request
+//!   timeout, and the outer timeout would then answer `408` before the `503` with `Retry-After: 5`
+//!   this route promises. The start is stamped by a layer [`with_live`] adds outside the whole
+//!   stack ([`RequestStart`]), so time spent in authentication or the camera lookup shortens the
+//!   wait instead of adding to it.
 //!
-//! Not here: the per-connection media-stream budget and the client class (#500: they need the
-//! accept loop's connection facts), the credential re-validation every 30 s (#504) and the serve
-//! wiring (#302).
+//! Not here: the credential re-validation every 30 s (#504), the remote pool caps
+//! (`live.remote_streams`, which only the live WebSocket uses: HTTP live refuses `Remote`
+//! clients, #304) and the serve wiring (#302).
 
+mod class;
+mod facts;
 mod feed;
 mod pump;
 mod query;
-mod slots;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Extension, Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use wardenlens_core::camera::{CameraDirectory, CameraId, CameraStatus};
 use wardenlens_core::live::{
-    LiveError, LiveInit, LiveItem, LiveLimits, LiveSource, LiveSubscription, Mode, Stream,
+    ClassifierConfig, ClientClass, ClientClassifier, LiveError, LiveInit, LiveItem, LiveLimits,
+    LiveSource, LiveSubscription, Mode, Stream,
 };
 
+use self::class::client_class;
+use self::facts::{Facts, stamp_request_start};
 use self::feed::LiveFeed;
 use self::pump::{LiveBody, PumpEnds, pump};
-use self::slots::{Refusal, Slots};
 use crate::ShutdownSignal;
-use crate::auth::{BoxFuture, Caller};
+use crate::auth::{BoxFuture, Caller, Principal};
 use crate::cameras::CameraPorts;
-use crate::connection::ConnectionControl;
+use crate::connection::{ConnectionControl, MediaGuard, MediaRefusal};
 use crate::error::{ErrorBody, coded_response};
+use crate::slots::{Refusal, Slot, Slots};
 
 /// What the composition root decides about live video, and what it hands the router to follow
 /// ([`with_live`]): the hub as a [`LiveSource`], the validated limits and the service stop signal.
 #[derive(Clone)]
 pub struct LiveSettings {
     inner: Arc<SettingsInner>,
+    classifier: Arc<ClientClassifier>,
 }
 
 struct SettingsInner {
@@ -73,7 +92,11 @@ struct SettingsInner {
 impl LiveSettings {
     /// Live video from `source`, bounded by `limits` (`live.max_streams`,
     /// `live.max_streams_per_principal`, `live.sub_start_secs`, `live.write_timeout_secs`,
-    /// `live.idle_media_secs`) and ended with `wlnd` code 5 when `shutdown` fires.
+    /// `live.idle_media_secs`, `live.max_media_streams_per_connection`,
+    /// `live.max_live_streams_per_connection`) and ended with `wlnd` code 5 when `shutdown` fires.
+    ///
+    /// Clients are classed with the default [`ClassifierConfig`] (loopback and private networks
+    /// `Local`, everything else `Remote`) until [`LiveSettings::with_classifier`] says otherwise.
     #[must_use]
     pub fn new<L>(source: L, limits: LiveLimits, shutdown: ShutdownSignal) -> Self
     where
@@ -86,7 +109,26 @@ impl LiveSettings {
                 shutdown,
                 slots: Arc::default(),
             }),
+            classifier: Arc::new(ClientClassifier::new(ClassifierConfig::default())),
         }
+    }
+
+    /// Classes clients with `classifier` (built from `live.local_networks`, the tailnet prefixes
+    /// and `api.trusted_proxies`, ADR 0008 section 8) instead of the default lists.
+    #[must_use]
+    pub fn with_classifier(mut self, classifier: ClientClassifier) -> Self {
+        self.classifier = Arc::new(classifier);
+        self
+    }
+
+    /// The class of a request from `peer` carrying `headers`: the one place the class is decided,
+    /// for the HTTP route and for the live WebSocket (#304).
+    pub(crate) fn client_class(
+        &self,
+        peer: Option<SocketAddr>,
+        headers: &HeaderMap,
+    ) -> ClientClass {
+        client_class(&self.classifier, peer, headers)
     }
 }
 
@@ -107,9 +149,12 @@ impl std::fmt::Debug for LiveSettings {
 }
 
 /// Gives `router` the live route's settings. Call it once, on the finished router; a router that
-/// never gets them answers `503` to every live request (fail closed).
+/// never gets them answers `503` to every live request (fail closed). It also stamps each
+/// request's start outside every other layer (see the subscribe wait in the module docs).
 pub fn with_live(router: Router, settings: LiveSettings) -> Router {
-    router.layer(Extension(settings))
+    router
+        .layer(Extension(settings))
+        .layer(axum::middleware::from_fn(stamp_request_start))
 }
 
 // The settings hold the source behind a private object-safe trait, so the router's own type
@@ -191,8 +236,24 @@ fn subscribe_refusal(e: LiveError) -> Response {
     }
 }
 
-/// The longest subscribe wait: the request timeout less 5 s, so the `503` comes first.
-const SUBSCRIBE_CEILING: Duration = crate::REQUEST_TIMEOUT.saturating_sub(Duration::from_secs(5));
+/// How long before the request timeout the subscribe wait must end, so the `503` comes first.
+const SUBSCRIBE_MARGIN: Duration = Duration::from_secs(5);
+
+/// The subscribe wait: `sub_start`, but not past `start` plus the request timeout less
+/// [`SUBSCRIBE_MARGIN`]. Time already spent shortens it; none is left after the ceiling.
+fn subscribe_wait(sub_start: Duration, start: Instant, now: Instant) -> Duration {
+    let ceiling = crate::REQUEST_TIMEOUT.saturating_sub(SUBSCRIBE_MARGIN);
+    let spent = now.saturating_duration_since(start);
+    sub_start.min(ceiling.saturating_sub(spent))
+}
+
+/// The `503` of a budget refusal: the fixed code and `Retry-After: 5`.
+fn media_refusal(refusal: MediaRefusal) -> Response {
+    let mut resp = coded_response(StatusCode::SERVICE_UNAVAILABLE, refusal.code());
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    resp
+}
 
 fn secs(n: u32) -> Duration {
     Duration::from_secs(u64::from(n))
@@ -209,6 +270,7 @@ fn secs(n: u32) -> Duration {
     ),
     responses(
         (status = 200, description = "`video/mp4; codecs=\"...\"` with no `Content-Length`: the init segment, then one fragment per body frame, then a final `wlnd` box (9 bytes: size 9, type `wlnd`, one byte end-reason code: 1 restarted, 2 lagged, 3 source_lost, 4 auth, 5 shutdown) and a clean end. An end without `wlnd` counts as `source_lost`. Headers `Wardenlens-Live-Stream` and `Wardenlens-Live-Mode` name what was served.", content_type = "video/mp4", body = Vec<u8>),
+        (status = 403, description = "A `remote` client may not use HTTP live (`transport_not_allowed`): it uses the WebSocket", body = ErrorBody),
         (status = 400, description = "A malformed camera id, or an unknown or duplicate query key, an unknown value or a query over 256 bytes", body = ErrorBody),
         (status = 401, description = "Missing or invalid credential", body = ErrorBody),
         (status = 404, description = "No such camera, or an explicit `stream=sub` for a camera without a sub stream", body = ErrorBody),
@@ -216,7 +278,7 @@ fn secs(n: u32) -> Duration {
         (status = 422, description = "The stream cannot be served as live video: `codec_unsupported` or `b_frames_unsupported`", body = ErrorBody),
         (status = 429, description = "The principal already holds its share of live streams; `Retry-After: 5`", body = ErrorBody),
         (status = 500, description = "The camera directory is unavailable", body = ErrorBody),
-        (status = 503, description = "Live video is not configured, every live stream the service allows is open, the source has no media yet, or the credential lookup did not answer in time; `Retry-After: 5`", body = ErrorBody)
+        (status = 503, description = "Live video is not configured, every live stream the service allows is open, the connection holds its share of media streams (`use_ws`), the source has no media yet, or the credential lookup did not answer in time; `Retry-After: 5`", body = ErrorBody)
     )
 )]
 pub(crate) async fn live_stream<D, C>(
@@ -224,13 +286,18 @@ pub(crate) async fn live_stream<D, C>(
     Path(id): Path<String>,
     uri: Uri,
     Extension(caller): Extension<Caller>,
-    settings: Option<Extension<LiveSettings>>,
-    control: Option<Extension<ConnectionControl>>,
+    facts: Facts,
 ) -> Response
 where
     D: CameraDirectory + Send + Sync + 'static,
     C: CameraStatus + Send + Sync + 'static,
 {
+    // The class comes first (ADR 0008 section 6 rule 4): a refused class costs nothing else.
+    if let Some(settings) = &facts.settings
+        && settings.client_class(facts.peer, &facts.headers) != ClientClass::Local
+    {
+        return coded_response(StatusCode::FORBIDDEN, "transport_not_allowed");
+    }
     let Ok(id) = CameraId::new(&id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -249,21 +316,16 @@ where
         None if has_sub => Stream::Sub,
         None => Stream::Main,
     };
-    let Some(Extension(settings)) = settings else {
+    let Some(settings) = facts.settings else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let limits = settings.inner.limits;
-    let slot = match settings.inner.slots.try_acquire(
-        caller.principal(),
-        usize::try_from(limits.max_streams()).unwrap_or(usize::MAX),
-        usize::try_from(limits.max_streams_per_principal()).unwrap_or(usize::MAX),
-    ) {
-        Ok(slot) => slot,
-        Err(Refusal::PerPrincipal) => return retry_later(StatusCode::TOO_MANY_REQUESTS),
-        Err(Refusal::Global) => return retry_later(StatusCode::SERVICE_UNAVAILABLE),
+    let (media, slot) = match admit(&settings, facts.control.as_ref(), caller.principal()) {
+        Ok(taken) => taken,
+        Err(refusal) => return *refusal,
     };
     // The wait for the first keyframe holds the slot (and nothing else): bounded here.
-    let wait = secs(limits.sub_start_secs()).min(SUBSCRIBE_CEILING);
+    let wait = subscribe_wait(secs(limits.sub_start_secs()), facts.started, Instant::now());
     let sub = match tokio::time::timeout(
         wait,
         settings.inner.source.subscribe(&id, stream, asked.mode),
@@ -285,11 +347,11 @@ where
         PumpEnds {
             write_timeout: secs(limits.write_timeout_secs()),
             shutdown: settings.inner.shutdown.clone(),
-            control: control.map(|Extension(c)| c),
+            control: facts.control,
         },
         slot,
     ));
-    let mut resp = Response::new(axum::body::Body::new(LiveBody::new(rx)));
+    let mut resp = Response::new(axum::body::Body::new(LiveBody::new(rx, media)));
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, content_type);
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -306,4 +368,42 @@ where
         HeaderValue::from_static(asked.mode.as_str()),
     );
     resp
+}
+
+/// Takes what an admitted stream holds, in the order of ADR 0008 section 6 rule 4: the
+/// connection's media-stream guard, then the per-principal cap, then the global cap. A refusal
+/// drops what the earlier steps took, so it holds nothing. A request with no connection handle
+/// has no connection to count and takes no guard.
+fn admit(
+    settings: &LiveSettings,
+    control: Option<&ConnectionControl>,
+    who: Principal,
+) -> Result<(Option<MediaGuard>, Slot), Box<Response>> {
+    let limits = settings.inner.limits;
+    let media = match control {
+        Some(c) => Some(
+            c.media()
+                .try_live(
+                    limits.max_media_streams_per_connection(),
+                    limits.max_live_streams_per_connection(),
+                )
+                .map_err(|r| Box::new(media_refusal(r)))?,
+        ),
+        None => None,
+    };
+    let slot = settings
+        .inner
+        .slots
+        .try_acquire(
+            who,
+            usize::try_from(limits.max_streams()).unwrap_or(usize::MAX),
+            usize::try_from(limits.max_streams_per_principal()).unwrap_or(usize::MAX),
+        )
+        .map_err(|refusal| {
+            Box::new(match refusal {
+                Refusal::PerPrincipal => retry_later(StatusCode::TOO_MANY_REQUESTS),
+                Refusal::Global => retry_later(StatusCode::SERVICE_UNAVAILABLE),
+            })
+        })?;
+    Ok((media, slot))
 }
