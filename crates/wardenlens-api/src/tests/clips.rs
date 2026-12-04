@@ -219,6 +219,8 @@ struct Files {
     archive_up: std::sync::atomic::AtomicBool,
     open: Arc<AtomicUsize>,
     opened_total: AtomicUsize,
+    /// The most handles open at once.
+    peak_open: AtomicUsize,
     sabotage_from: Arc<AtomicU64>,
 }
 
@@ -230,6 +232,7 @@ impl Files {
             archive_up: std::sync::atomic::AtomicBool::new(true),
             open: Arc::default(),
             opened_total: AtomicUsize::new(0),
+            peak_open: AtomicUsize::new(0),
             sabotage_from: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
@@ -255,7 +258,8 @@ impl SegmentFiles for SharedFiles {
         if tier == Tier::Archive && !f.archive_up.load(Ordering::SeqCst) {
             return Err(SegmentOpenError::ArchiveUnavailable);
         }
-        f.open.fetch_add(1, Ordering::SeqCst);
+        let now_open = f.open.fetch_add(1, Ordering::SeqCst) + 1;
+        f.peak_open.fetch_max(now_open, Ordering::SeqCst);
         f.opened_total.fetch_add(1, Ordering::SeqCst);
         OpenedSegment::from_handle(
             MemFile {
@@ -2033,12 +2037,14 @@ fn put_skipped_then_usable(e: &Env, old: u64, usable: u64) {
 /// rows, the clip is short and says `max_segments`, though fewer than 32 segments were used.
 #[tokio::test]
 async fn a_listing_cut_by_its_bound_says_max_segments() {
-    // (skipped rows, usable rows, rows per page, whether the bound is hit)
-    for (old, usable, page, hit) in [
-        (250u64, 20u64, 100usize, true), // row bound: 256 rows read, 14 usable ones never listed
-        (60, 20, 1, true),               // page bound: 64 pages of one row
-        (250, 5, 100, false),            // 255 rows: all read, the cursor ends
-        (40, 20, 1, false),              // 60 pages: all read
+    // (skipped rows, usable rows, rows per page, whether the bound is hit, usable rows read,
+    // lister calls)
+    for (old, usable, page, hit, read, calls) in [
+        (250u64, 20u64, 100usize, true, 6u64, 3usize), // row bound: 256 rows, 14 usable never listed
+        (250, 20, 64, true, 6, 4),                     // 4 pages of 64 reach the bound exactly
+        (60, 20, 1, true, 4, 64),                      // page bound: 64 pages of one row
+        (250, 5, 100, false, 5, 3),                    // 255 rows: all read, the cursor ends
+        (40, 20, 1, false, 20, 60),                    // 60 pages: all read
     ] {
         let e = env();
         put_skipped_then_usable(&e, old, usable);
@@ -2050,9 +2056,8 @@ async fn a_listing_cut_by_its_bound_says_max_segments() {
         let want = if hit { Some("max_segments") } else { None };
         assert_eq!(truncated.as_deref(), want, "{old}/{usable}/{page}");
         assert!(n < 32 || !hit, "{n} used");
-        if !hit {
-            assert_eq!(u64::try_from(n).unwrap(), usable, "{old}/{usable}/{page}");
-        }
+        assert_eq!(u64::try_from(n).unwrap(), read, "{old}/{usable}/{page}");
+        assert_eq!(e.lister_calls(), calls, "{old}/{usable}/{page}");
         assert_eq!(e.files.open_handles(), 0);
     }
 }
@@ -2067,6 +2072,9 @@ async fn skipped_segments_are_closed_at_once() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(e.files.open_handles(), 3);
     assert_eq!(e.files.opened_total.load(Ordering::SeqCst), 23);
+    // Skipped segments are closed as they are found, not held to the end: never more than a few
+    // open at once.
+    assert!(e.files.peak_open.load(Ordering::SeqCst) <= 4);
     let _ = bytes_of(resp).await;
 }
 
@@ -2098,6 +2106,24 @@ async fn table_memory_is_bounded_by_the_fragment_cap() {
     // is never opened.
     assert_eq!(e.files.opened_total.load(Ordering::SeqCst), 3);
     assert_eq!(e.files.open_handles(), 0);
+    // Exactly at the cap is allowed: four segments of 500 entries; the 4th is read, and the 5th is
+    // not (1500 entries precede it... the check is on the entries before the one just read).
+    let e = env_with(LIMITS, few, true);
+    for i in 0..6u64 {
+        let frags: Vec<(u64, Vec<Sample>)> = (0..500)
+            .map(|j| (j * 900, vec![(900u32, 10u32, true)]))
+            .collect();
+        e.put(
+            i + 1,
+            Tier::Hot,
+            T0 + i64::try_from(i).unwrap() * 6_000,
+            seg_of(AVCC_A, &frags),
+            6_000,
+        );
+    }
+    let (status, _) = error_code(e.clip(T0, T0 + 36_000).await).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(e.files.opened_total.load(Ordering::SeqCst), 4);
 }
 
 /// A recap cut by the data's age, not by the cap, says nothing when the data is old (it is missing,
@@ -2135,8 +2161,11 @@ async fn a_codec_fallback_for_an_event_ahead_of_the_clock_is_425() {
         T0 + 6_000,
         EndReason::Stopped,
     );
-    e.now.store(T0 + 4_400, Ordering::SeqCst);
-    let resp = e.recap().await;
-    assert_eq!(resp.status(), StatusCode::TOO_EARLY);
-    assert_eq!(hdr(resp.headers(), "retry-after"), Some("5"));
+    // The clock is before the start (4.4 s), exactly at it (4.5 s).
+    for now in [T0 + 4_400, T0 + 4_500] {
+        e.now.store(now, Ordering::SeqCst);
+        let resp = e.recap().await;
+        assert_eq!(resp.status(), StatusCode::TOO_EARLY, "now {}", now - T0);
+        assert_eq!(hdr(resp.headers(), "retry-after"), Some("5"));
+    }
 }

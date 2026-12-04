@@ -690,9 +690,18 @@ fn open_tables<F: SegmentFiles>(
         });
         // An error here (no sync start yet, say) is not final: a later segment may start the clip.
         // The caller plans again over everything and reports the real error.
-        let Ok(plan) = plan_clip(&opened.tables, range, limits) else {
-            used = 0;
-            continue;
+        let plan = match plan_clip(&opened.tables, range, limits) {
+            Ok(plan) => plan,
+            Err(e) => {
+                used = 0;
+                // No segment so far overlaps the range, or only non-sync fragments do: none of
+                // them can be used by a clip that starts later, so none stays open.
+                if !replan_possible && matches!(e, ClipError::NoFragments | ClipError::NoSyncStart)
+                {
+                    opened.handles.iter_mut().for_each(|slot| *slot = None);
+                }
+                continue;
+            }
         };
         used = plan.segment_map().len();
         if replan_possible {
