@@ -9,11 +9,28 @@ fn current() -> String {
     fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wiring/index.rs")).unwrap()
 }
 
-/// The current `TokenStore` impl, verbatim.
+/// The current `TokenStore` impl, verbatim (#490 added `find_authenticated`, the re-validation's
+/// lookup on the authenticated share, to it: an input of this fixture, no expectation changed).
 const TOKEN_IMPL: &str = "impl TokenStore for SharedIndex {
     async fn find(&self, id: &TokenId) -> Result<Option<TokenRecord>, TokenStoreError> {
         let id = *id;
         self.read_preauth(move |index| index.find_token(&id))
+            .await
+            .map_err(|e| match e {
+                RequestError::Unavailable => TokenStoreError::Unavailable,
+                RequestError::Failed => TokenStoreError::Failed,
+            })?
+            .map_err(|_| TokenStoreError::Failed)
+    }
+
+    /// The re-validation of an authenticated socket: the authenticated share of the permits (the
+    /// 4 reserved included), so an unauthenticated flood cannot fail it (ADR 0007 section 9).
+    async fn find_authenticated(
+        &self,
+        id: &TokenId,
+    ) -> Result<Option<TokenRecord>, TokenStoreError> {
+        let id = *id;
+        self.read(move |index| index.find_token(&id))
             .await
             .map_err(|e| match e {
                 RequestError::Unavailable => TokenStoreError::Unavailable,
