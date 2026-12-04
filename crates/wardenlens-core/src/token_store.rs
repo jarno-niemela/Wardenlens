@@ -275,7 +275,8 @@ pub trait TokenStore {
     /// [`find`](Self::find) for a caller that has **already authenticated** and only looks its
     /// credential up again (the event socket's 30 s re-validation, ADR 0007 section 9). An
     /// adapter that limits lookups by who asks gives this the authenticated share, so a flood of
-    /// unauthenticated lookups cannot fail a re-validation. The default is `find`.
+    /// unauthenticated lookups cannot fail a re-validation. The default is `find`; an adapter that
+    /// limits lookups by caller **must** override it, or a re-validation takes the pre-auth share.
     ///
     /// # Errors
     /// Returns [`TokenStoreError`] when the backing store fails.

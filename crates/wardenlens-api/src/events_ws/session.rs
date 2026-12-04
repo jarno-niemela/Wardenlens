@@ -254,8 +254,8 @@ pub(super) async fn run<W, D, C, T>(
     T: StorageStatus + Send + Sync + 'static,
 {
     let _slot = slot;
-    // The instant the upgrade completed: the re-validation's ticks count from here. Its task is
-    // stopped when this one ends (the `Watch` is dropped).
+    // The re-validation's ticks count from `L`, the layer's `LookupStart` (carried in
+    // `revalidation`). Its task is stopped when this one ends (the `Watch` is dropped).
     let mut watch = revalidate::spawn(revalidation);
     let mut shutdown = settings.shutdown.clone();
     let connected = tokio::select! {

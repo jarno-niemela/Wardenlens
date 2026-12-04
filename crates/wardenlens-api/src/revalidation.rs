@@ -1,6 +1,7 @@
 //! What the event socket's credential re-validation needs from the authentication side (ADR 0007
-//! section 9, #490), in a module that depends on neither: `auth` implements it, `sessions` answers
-//! it for a session and `events_ws` consumes it, so no two of them depend on each other.
+//! section 9, #490), in a module that depends on none of them: `auth` implements it, `sessions`
+//! answers it for a session and `events_ws` consumes it. `auth` no longer depends on `events_ws`
+//! (ARCH-6).
 
 use std::future::Future;
 use std::pin::Pin;

@@ -142,7 +142,7 @@ pub(crate) async fn events_ws<D, C, T>(
     Extension(caller): Extension<Caller>,
     settings: Option<Extension<EventSocketSettings>>,
     checker: Option<Extension<Arc<dyn Revalidate>>>,
-    lookup_start: Option<Extension<LookupStart>>,
+    Extension(lookup_start): Extension<LookupStart>,
     ws: WebSocketUpgrade,
 ) -> Response
 where
@@ -170,9 +170,8 @@ where
         Err(Refusal::PerPrincipal) => return refusal(StatusCode::TOO_MANY_REQUESTS),
         Err(Refusal::Global) => return refusal(StatusCode::SERVICE_UNAVAILABLE),
     };
-    // `L`: the layer's start of the credential lookup; a handler reached without the layer (a
-    // test) counts from now.
-    let since = lookup_start.map_or_else(tokio::time::Instant::now, |Extension(l)| l.0);
+    // `L`: the layer's start of the credential lookup (required, like the caller: fail closed).
+    let since = lookup_start.0;
     let revalidation = revalidate::Revalidation {
         since,
         credential: caller.credential(),

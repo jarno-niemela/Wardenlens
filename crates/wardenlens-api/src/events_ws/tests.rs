@@ -2161,6 +2161,11 @@ mod handler {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("nobody")
             .to_owned();
+        // The one caller named `nostart` reaches the handler without the layer's `LookupStart`.
+        if who != "nostart" {
+            req.extensions_mut()
+                .insert(crate::revalidation::LookupStart(tokio::time::Instant::now()));
+        }
         req.extensions_mut().insert(Caller::Token {
             role: Role::Viewer,
             id: who,
@@ -2290,6 +2295,17 @@ mod handler {
         let addr = serve_with(&rig, Some(settings(2, 1)), false).await;
         assert_eq!(upgrade(addr, "a").await.status, 503);
         assert_eq!(rig.hub.slots.open(), 0);
+    }
+
+    /// Without the layer's `LookupStart` the handler cannot count `L`: fail closed like a missing
+    /// caller (the `Extension` extractor answers `500`), and take no slot.
+    #[tokio::test]
+    async fn a_request_without_the_lookup_start_is_refused_and_takes_no_slot() {
+        let rig = rig();
+        let addr = serve(&rig, Some(settings(2, 1))).await;
+        assert_eq!(upgrade(addr, "nostart").await.status, 500);
+        assert_eq!(rig.hub.slots.open(), 0);
+        assert_eq!(upgrade(addr, "a").await.status, 101);
     }
 
     #[tokio::test]

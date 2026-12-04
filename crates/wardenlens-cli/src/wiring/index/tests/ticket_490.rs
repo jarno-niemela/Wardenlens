@@ -314,12 +314,15 @@ async fn a_stall_closes_every_socket_1011_in_its_window_and_the_lookups_stay_wit
         );
     }
     for (i, ((code, at), start)) in closes.iter().zip(&starts).enumerate() {
+        // L is the first check's tick (the upgrade began at `start`; its lookup is instant on the
+        // paused clock). The close is observed at the 500 ms steps the test moves the clock in, so
+        // the upper bound has one step of slack; the lower bound is exact.
         let l = *start + Duration::from_secs(30);
         let after = at.duration_since(l);
         assert_eq!(*code, 1011, "socket {i}");
         assert!(
             after >= Duration::from_secs(90)
-                && after <= Duration::from_secs(95) + Duration::from_millis(100),
+                && after <= Duration::from_secs(95) + Duration::from_millis(500),
             "socket {i} closed at L + {after:?}"
         );
     }
@@ -396,4 +399,43 @@ async fn a_lookup_given_up_on_keeps_its_permit_until_its_closure_returns() {
     drop(held);
     settle_until("the closure returned", || fx.outstanding() == 0).await;
     settle_until("the permit came back", || fx.free_permits() == ADR_PERMITS).await;
+}
+
+/// The SEC-10 scan pins each method of the `TokenStore` impl on its own share (#490): `find` is the
+/// pre-auth lookup, `find_authenticated` the re-validation's. Each half of the rule has its own
+/// variant: both methods on the authenticated share (the #420 regression), and both on the pre-auth
+/// share (the re-validation starved by a flood).
+#[test]
+fn the_scan_pins_each_token_method_on_its_own_share() {
+    let src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wiring/index.rs"))
+        .unwrap();
+    let pre = "self.read_preauth(move |index| index.find_token(&id))";
+    let auth = "self.read(move |index| index.find_token(&id))";
+    assert_eq!(
+        (src.matches(pre).count(), src.matches(auth).count()),
+        (1, 1)
+    );
+    let rejected = |text: String| {
+        std::panic::catch_unwind(move || check_index_source("wiring/index.rs", &text)).is_err()
+    };
+    assert!(!rejected(src.clone()));
+    assert!(
+        rejected(src.replacen(pre, auth, 1)),
+        "find on the authenticated share"
+    );
+    assert!(
+        rejected(src.replacen(auth, pre, 1)),
+        "find_authenticated on the pre-auth share"
+    );
+    // One of the two methods mixing the shares, or using neither helper.
+    let mixed = format!("{{ let _ = self.read(|_| 0); {pre} }}");
+    assert!(
+        rejected(src.replacen(auth, &mixed, 1)),
+        "find_authenticated using both shares"
+    );
+    let neither = "std::future::ready(Ok(None::<TokenRecord>))";
+    assert!(
+        rejected(src.replacen(auth, neither, 1)),
+        "find_authenticated using no helper"
+    );
 }

@@ -1042,10 +1042,34 @@ fn check_index_source(path: &str, text: &str) {
             } else {
                 ".read("
             };
-            assert!(
-                body.contains(helper),
-                "{path}: `{header}` does not use the helper `{helper}`"
-            );
+            if !header.starts_with("implTokenStore") {
+                assert!(
+                    body.contains(helper),
+                    "{path}: `{header}` does not use the helper `{helper}`"
+                );
+            }
+            if header.starts_with("implTokenStore") {
+                // Per method (#490): `find` is the pre-auth lookup and `find_authenticated` the
+                // re-validation's, on the authenticated share; a swap is the #420 regression.
+                // `code` is without white space: a method runs from `fnNAME(` to the next
+                // `asyncfn` (or the end of the impl).
+                let method = |name: &str| {
+                    let start = body
+                        .find(&format!("fn{name}("))
+                        .unwrap_or_else(|| panic!("{path}: `{header}` has no `{name}`"));
+                    let rest = &body[start + 2..];
+                    &rest[..rest.find("asyncfn").unwrap_or(rest.len())]
+                };
+                assert!(
+                    method("find").contains(".read_preauth("),
+                    "{path}: `find` does not use `.read_preauth(`"
+                );
+                let authenticated = method("find_authenticated");
+                assert!(
+                    authenticated.contains(".read(") && !authenticated.contains(".read_preauth("),
+                    "{path}: `find_authenticated` does not use `.read(` alone"
+                );
+            }
             assert!(
                 !body.contains("lock_background"),
                 "{path}: `{header}` takes the bare lock"
@@ -1196,3 +1220,5 @@ mod adversary_420_r3;
 mod adversary_490;
 
 mod ticket_490;
+
+mod adversary_490_r2;

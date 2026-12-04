@@ -5,6 +5,9 @@
 //! **unauthenticated share** (the 12 of #420), so lookups an unauthenticated client can hold
 //! starve an already-authenticated socket's re-validation, while an authenticated read still
 //! finds one of the 4 reserved. Three such periods close every event socket `1011`.
+//!
+//! Fixed in #490 round 2: re-validation uses `find_authenticated` (the authenticated share), and
+//! this test calls it.
 
 use super::*;
 

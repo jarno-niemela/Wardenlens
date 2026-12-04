@@ -217,7 +217,9 @@ pub trait SessionStore {
 
     /// [`find`](Self::find) for a session that has **already authenticated** and is only looked
     /// up again (the event socket's 30 s re-validation, ADR 0007 section 9): an adapter that
-    /// limits lookups by who asks gives it the authenticated share. The default is `find`.
+    /// limits lookups by who asks gives it the authenticated share. The default is `find`; an adapter
+    /// that limits lookups by caller **must** override it, or a re-validation takes the pre-auth
+    /// share.
     ///
     /// # Errors
     /// [`AuthStoreError`] when the store fails or the row is corrupt.
