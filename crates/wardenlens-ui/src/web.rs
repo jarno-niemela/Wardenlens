@@ -131,3 +131,87 @@ pub fn set_css_property(element: &web_sys::Element, name: &str, value: &str) {
 pub fn now_ms() -> i64 {
     js_sys::Date::now().floor() as i64
 }
+
+/// Sets (`Some`) or removes (`None`) the readiness attribute `data-wl-ready` on the document element (`crate::ready`,
+/// ADR 0011 section 5 item 6). A refusal is ignored: the attribute only tells the browser tests that the page is done,
+/// and a page that cannot set it makes them fail with its name.
+pub fn set_ready(value: Option<&str>) {
+    let Some(root) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+    else {
+        return;
+    };
+    let _ = match value {
+        Some(route) => root.set_attribute(crate::ready::ATTRIBUTE, route),
+        None => root.remove_attribute(crate::ready::ATTRIBUTE),
+    };
+}
+
+/// Runs `then` after `frames` animation frames (a count, not a time); at once for 0. A browser that refuses the
+/// request, which none does, never runs it.
+pub fn after_frames(frames: u32, then: impl FnOnce() + 'static) {
+    if frames == 0 {
+        then();
+        return;
+    }
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    // `once_into_js` frees the closure when it has run.
+    let next = Closure::once_into_js(move || after_frames(frames.saturating_sub(1), then));
+    let _ = window.request_animation_frame(next.unchecked_ref());
+}
+
+/// Calls `on_change` whenever the layout or the colour scheme changes: the window's `resize` event and the
+/// `change` event of the `prefers-color-scheme: dark` media query (ADR 0011 section 5 item 6). Dropping the value
+/// stops the listening, so keep it for as long as the page lives.
+pub struct LayoutWatch {
+    window: web_sys::Window,
+    colour: Option<web_sys::MediaQueryList>,
+    on_resize: Closure<dyn FnMut(web_sys::Event)>,
+    on_colour: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl LayoutWatch {
+    /// Starts listening; `None` when the browser refuses the `resize` listener.
+    pub fn new(on_change: impl Fn() + 'static) -> Option<Self> {
+        let window = web_sys::window()?;
+        let shared = std::rc::Rc::new(on_change);
+        let for_resize = shared.clone();
+        let on_resize = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| for_resize());
+        let on_colour = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| shared());
+        window
+            .add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref())
+            .ok()?;
+        let colour = window
+            .match_media("(prefers-color-scheme: dark)")
+            .ok()
+            .flatten();
+        if let Some(query) = &colour {
+            // A browser that refuses this one still reports every resize.
+            let _ = query
+                .add_event_listener_with_callback("change", on_colour.as_ref().unchecked_ref());
+        }
+        Some(Self {
+            window,
+            colour,
+            on_resize,
+            on_colour,
+        })
+    }
+}
+
+impl Drop for LayoutWatch {
+    fn drop(&mut self) {
+        let _ = self
+            .window
+            .remove_event_listener_with_callback("resize", self.on_resize.as_ref().unchecked_ref());
+        if let Some(query) = &self.colour {
+            let _ = query.remove_event_listener_with_callback(
+                "change",
+                self.on_colour.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}

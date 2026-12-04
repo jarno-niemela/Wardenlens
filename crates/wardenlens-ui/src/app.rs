@@ -14,13 +14,14 @@ use leptos_router::hooks::{use_location, use_navigate, use_query_map};
 use crate::api::client::Client;
 use crate::api::ops::{GET_SESSION, LOGIN, LOGOUT};
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
-use crate::live::live_page;
+use crate::live::{LiveReady, live_page};
+use crate::ready::{SETTLE_FRAMES, ready_value};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
     Environment, LoginFailure, LogoutOutcome, SessionInfo, SessionState, guard, hooks,
 };
 use crate::theme::Theme;
-use crate::web::{FetchTransport, apply_theme};
+use crate::web::{FetchTransport, LayoutWatch, after_frames, apply_theme, set_ready};
 
 /// Mounts the application into the document body.
 pub(crate) fn mount() {
@@ -73,7 +74,9 @@ fn Root() -> impl IntoView {
 
     // Memos, so that moving between sections does not rebuild the shell (and reset its local state).
     let current = Memo::new(move |_| state.get());
-    let on_login = Memo::new(move |_| resolve(&location.pathname.get()) == Route::Login);
+    let route = Memo::new(move |_| resolve(&location.pathname.get()));
+    let on_login = Memo::new(move |_| route.get() == Route::Login);
+    provide_readiness(state, route);
     view! {
         <div id="app-root" data-session-state=move || current.get().name()>
             {move || match current.get() {
@@ -125,6 +128,37 @@ fn Root() -> impl IntoView {
             }}
         </div>
     }
+}
+
+/// The readiness signal for the browser tests (`crate::ready`, ADR 0011 section 5 item 6): `data-wl-ready` on `<html>`
+/// follows the session, the route, the Live page's first load and a settling period after every change of layout or
+/// colour scheme.
+fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
+    let live_ready = RwSignal::new(false);
+    provide_context(LiveReady(live_ready));
+    // The newest change owns the settling period: an older one that ends later must not end it early.
+    let changes = RwSignal::new(0_u64);
+    let settling = RwSignal::new(false);
+    let watch = StoredValue::new_local(LayoutWatch::new(move || {
+        let Some(mine) = changes.try_update(|n| {
+            *n = n.wrapping_add(1);
+            *n
+        }) else {
+            return;
+        };
+        settling.set(true);
+        after_frames(SETTLE_FRAMES, move || {
+            if changes.try_get_untracked() == Some(mine) {
+                let _ = settling.try_set(false);
+            }
+        });
+    }));
+    // The watch lives as long as the shell: a stored value is dropped with its owner.
+    let _ = watch;
+    Effect::new(move |_| {
+        let value = state.with(|s| ready_value(s, route.get(), live_ready.get(), settling.get()));
+        set_ready(value);
+    });
 }
 
 /// The login form. The password lives in a signal only until the request is sent and is cleared whatever the

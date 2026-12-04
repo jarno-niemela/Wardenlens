@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod layout;
+pub mod ready;
 pub mod routes;
 pub mod session;
 pub mod theme;
