@@ -227,19 +227,34 @@ HTTPS client. **No client in the workspace disables certificate verification**; 
 **4a. The health probe pins the certificate (ruling R6).** The ADR 0009 section 8.8 probe (`wardenlens health`) is **not** a
 non-verifying client. `wardenlens-tls` provides `pinned_probe_connector(expected_leaf)`, where `expected_leaf` is an opaque type
 parsed (inside the crate) from the **PEM bytes of `api.tls_cert_file`**, which `wardenlens health` reads **through
-`wardenlens-fsutil` with the same owner and mode checks as the server**, at each run, from the same file the server uses (the first
-certificate of the chain is the leaf). The handshake completes **only if the server's end-entity certificate is byte-equal to the
-configured leaf**. The verifier **skips the name check and the chain building, nothing else**: it still verifies the handshake
-signature with the provider's algorithms, so the server must prove it holds the leaf's key. The group list is the shared one, ALPN
+`wardenlens-fsutil` through the same ADR 0009 section 8.3 loader as the server** (owner, no final-component symlink, one opened
+descriptor, 64 KiB and 4-certificate caps), at each run, from the same file the server uses (the first certificate of the chain is
+the leaf). **`wardenlens health` must run as the service user**: the Docker `USER` 10001 does; a host monitor running as root
+would fail the owner check and report unhealthy. The handshake completes **only if the server's end-entity certificate is byte-equal to the
+configured leaf**. The verifier **skips the name, chain, validity-period and serverAuth EKU checks; the TLS 1.3
+handshake signature is still verified against the pinned key** (with the provider's algorithms), so the server must prove it holds
+the leaf's key. An **expired leaf passes the probe** (consistent with ADR 0009 risk 3: expiry is the operator's calendar). **The
+probe is pinned to TLS 1.3 only, matching the listener**, so the TLS 1.2 signature path cannot be reached. The group list is the shared one, ALPN
 is `http/1.1` only, and the server name is the literal IP of the address probed (rustls sends no SNI for an IP). Because it does not
 depend on a name or a loopback address, it works for **any bind address**: loopback, wildcard (probed through loopback) or a
 specific LAN address (the probe targets the configured address as it is, `commands/health.rs`).
-- **Rotation:** the file is read on every run. A probe that races a reload sees either the old or the new leaf; a mismatch makes
-  the probe fail once (unhealthy) and the next run reads the new file and passes. An unreadable or refused file also fails the probe.
-- **Test obligations (#497 for the connector, #295 for the command):** the probe accepts the configured leaf; it refuses a different
-  leaf **with the same name** (and a leaf that chains to the same CA); it refuses when the file is unreadable (or has a bad mode);
-  it works against a specific-address bind (a server on a non-loopback test address is not available to tests, so the specific-address
-  case is a unit test of the server-name derivation plus a loopback socket bound to `127.0.0.2`).
+- **Rotation (corrects the ruling's earlier wording):** the file is read on every run, but the **server reloads only on SIGHUP or
+  its 60 s fingerprint poll** (ADR 0009 section 8.6). So after a rotation the probe **fails until the server reloads** (up to one
+  poll interval); while a reload keeps failing (a half-written pair, a key mismatch, an invalid file), or in the section 8.6 same-tick
+  same-size residual until SIGHUP, it **fails on every run**. That is the intended signal: **what is served differs from what is on
+  disk**. An unreadable or refused file also fails the probe.
+- **Test obligations (#497 for the connector, #295 for the command):**
+  1. the probe accepts the configured leaf;
+  2. it refuses a different leaf **with the same name** (and a leaf that chains to the same CA);
+  3. **it refuses a server presenting the configured leaf with a different private key** (`BadSignature`), **at every TLS version
+     the probe allows, which is TLS 1.3 only** (a TLS 1.2 attempt is refused before any signature path); the test is the
+     adversary's reproduction (scratchpad `pq-adv/r6/src/main.rs`: an impostor `CertifiedKey::new(vec![pinned_leaf], other_key)`),
+     written through the `testing` feature of `wardenlens-tls` (an impostor-server helper);
+  4. it refuses when the file is unreadable, **has the wrong owner, is a symlink, or is over the size cap**;
+  5. it works against a specific-address bind (a server on a non-loopback test address is not available to tests, so the
+     specific-address case is a unit test of the server-name derivation plus a loopback socket bound to `127.0.0.2`);
+  6. (#295) the probe's failure message names **"pinned leaf mismatch"**, so it is distinguishable from a dead service, and the
+     compose healthcheck **interval x retries exceeds 60 s** (the reload poll), so a rotation does not restart the container.
 
 ### 5. Crypto inventory
 
@@ -362,7 +377,10 @@ with a **copy** of this repository's `deny.toml` and the cached advisory databas
   the Docker builder image is `x86_64` Linux, and no other release target is named in the repository, not observed otherwise), and
   `ENV` for the same names in the Docker builder stage. **What this does and does not guarantee, stated honestly:** the values are
   *forced* for the plain and the target-suffixed names; it is **not effective when cargo runs from outside the repository** (its
-  `.cargo/config.toml` is then not loaded); **the Docker `ENV` is what covers release builds**. #497 adds a tooling check that the
+  `.cargo/config.toml` is then not loaded); **a cargo `links` override (`[target.<triple>.aws_lc_0_47_0]` in a user or parent
+  `config.toml`) replaces the build script entirely, so `[env]` forcing does not apply to it** (the `links` key of `aws-lc-sys`
+  0.47.0 is `aws_lc_0_47_0`); **the Docker `ENV` is what covers release builds**, and #497's vendored-build output check is what
+  catches an override in CI. #497 adds a tooling check that the
   `aws-lc-sys` build output shows the **vendored** build (a `cargo build -vv` of the TLS crate shows the `cc` builder compiling
   `aws-lc/crypto/...` sources and no system library link line; the exact log line is recorded by #497), and a tooling test that
   both files carry the names.
@@ -397,8 +415,9 @@ with a **copy** of this repository's `deny.toml` and the cached advisory databas
    `pq-adv/ws2`: **six forbidden dependency shapes and one allowed dependent**) is the mutation check, so each forbidden shape
    fails `cargo deny check bans` and the allowed dependent passes.
 7. **No `ring` for rustls (#497):** the `cargo tree -e features` step of Decision 1.
-8. **Build pin (#497):** a tooling test that `.cargo/config.toml` `[env]` and the Docker builder stage both set
-   `AWS_LC_SYS_USE_SYSTEM` to `0`.
+8. **Build pin (#497):** a tooling test that `.cargo/config.toml` `[env]` (with `force = true`) and the Docker builder stage both set
+   `AWS_LC_SYS_USE_SYSTEM` **and** `AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu` to `0`, plus the check that the `aws-lc-sys`
+   build output shows the vendored build (section 7; #497 item 7).
 
 ## Measurements
 
@@ -546,8 +565,10 @@ Ticket edits to mirror (the controller applies them; none is applied by this ADR
      seeded-tree self-test; and the public-API check of Decision 3 layer 3 (its limit documented).
   5. Table test of the four-group list and its order; `max_early_data_size` 0 explicit and tested; one `debug` log field with the
      negotiated group (never a key, SEC-6).
-  6. `pinned_probe_connector` and its tests (Decision 4a): accepts the configured leaf, refuses another leaf with the same name,
-     refuses on an unreadable file.
+  6. `pinned_probe_connector`, TLS 1.3 only, and its tests (Decision 4a, obligations 1 to 5): accepts the configured leaf, refuses
+     another leaf with the same name, **refuses the configured leaf presented with a different private key** (`BadSignature`;
+     the adversary's `pq-adv/r6/src/main.rs` reproduction, through an impostor-server helper of the `testing` feature),
+     refuses on an unreadable file (wrong owner, symlink, over the size cap).
   7. No-`ring` feature check (`cargo tree -e features`, Decision 1) and the build pin: `.cargo/config.toml` `[env]` with `force =
      true` for `AWS_LC_SYS_USE_SYSTEM` **and** `AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu`, the same names as `ENV` in the Docker
      builder stage, a tooling test of both files, and a check that the `aws-lc-sys` build output shows the vendored build.
@@ -567,10 +588,13 @@ Ticket edits to mirror (the controller applies them; none is applied by this ADR
   3. **Re-observe the ADR 0009 M2 facts with `aws_lc_rs`** and add them as tests: SEC1 `EC PRIVATE KEY` loads, `keys_match` succeeds
      for the pair and detects a mismatch, a TLS 1.2-only client is refused, ALPN `h2` and `http/1.1`, a name not in the SAN is
      refused, an IP SAN is accepted, a leaf used as the trust anchor is refused (`UnknownIssuer`).
-  4. **The health probe pins the certificate** (Decision 4a): `wardenlens health` reads `api.tls_cert_file` through `wardenlens-fsutil`
-     with the server's owner and mode checks, builds `pinned_probe_connector` from its leaf and passes the stream in; tests: accepts
-     the configured leaf, refuses a different leaf with the same name, refuses when the file is unreadable, works against a specific-
-     address bind (`127.0.0.2`). `Blocked by` keeps #496 and #497.
+  4. **The health probe pins the certificate** (Decision 4a): `wardenlens health` (run as the service user) reads `api.tls_cert_file`
+     through the section 8.3 loader, builds `pinned_probe_connector` (TLS 1.3 only) from its leaf and passes the stream in; tests:
+     accepts the configured leaf; refuses a different leaf with the same name; **refuses a server presenting the configured leaf with
+     a different private key (`BadSignature`)**; refuses when the file is unreadable, has the wrong owner, is a symlink or is over the
+     size cap; works against a specific-address bind (`127.0.0.2`); the failure message names "pinned leaf mismatch"; the compose
+     healthcheck interval x retries exceeds 60 s (the section 8.6 reload poll; after a rotation the probe fails until the server
+     reloads). `Blocked by` keeps #496 and #497.
 - **#278 (ADR 0012, outbound client):** the vendor adapter crate(s) may depend on `wardenlens-tls` and use its connector; same
   provider and list; classical fallback allowed; certificate verification is never disabled; a pinned camera certificate is a
   verifier mode **inside `wardenlens-tls`**, not code in a vendor crate; `rustls` >= 0.23.46 (RUSTSEC-2026-0349).
