@@ -45,13 +45,20 @@ key_file = "/srv/wardenlens/state/secrets.key"
 // ---- fake ports -----------------------------------------------------------------------------
 
 #[derive(Default)]
-struct Tokens(Mutex<HashMap<String, TokenRecord>>);
+struct Tokens(
+    Mutex<HashMap<String, TokenRecord>>,
+    /// While set the store fails (the re-validation of #490 sees a failed period).
+    std::sync::atomic::AtomicBool,
+);
 
 impl TokenStore for Tokens {
     fn find(
         &self,
         id: &TokenId,
     ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::future::ready(Err(TokenStoreError::Failed));
+        }
         let out = self.0.lock().unwrap().get(id.as_str()).cloned();
         std::future::ready(Ok(out))
     }
@@ -187,6 +194,10 @@ struct Rig {
     stor: Stor,
     /// `Bearer ...` values, one principal each.
     bearers: Vec<String>,
+    /// The token store the router authenticates with (and re-validates against).
+    registry: Arc<Tokens>,
+    /// The ids of the tokens, in the order of `bearers`.
+    token_ids: Vec<String>,
 }
 
 fn limits(max_connections: usize, grace: Duration) -> HttpLimits {
@@ -223,8 +234,9 @@ fn rig(api_keys: &str, limits: HttpLimits, tokens: usize, cameras: &[&str], wire
         1,
     ))
     .unwrap();
-    let registry = Tokens::default();
+    let registry = Arc::new(Tokens::default());
     let mut bearers = Vec::new();
+    let mut token_ids = Vec::new();
     for _ in 0..tokens {
         let token = Token::generate().unwrap();
         registry.0.lock().unwrap().insert(
@@ -236,6 +248,7 @@ fn rig(api_keys: &str, limits: HttpLimits, tokens: usize, cameras: &[&str], wire
             },
         );
         bearers.push(format!("Bearer {}", token.expose()));
+        token_ids.push(token.id().as_str().to_owned());
     }
     let dir = Dir::default();
     let link = Link::default();
@@ -245,7 +258,7 @@ fn rig(api_keys: &str, limits: HttpLimits, tokens: usize, cameras: &[&str], wire
     }
     let disk = Stor(Arc::new(Mutex::new(storage(600))));
     let router: Router = wardenlens_api::router(
-        Arc::new(registry),
+        Arc::clone(&registry),
         dir,
         link.clone(),
         disk.clone(),
@@ -280,6 +293,8 @@ fn rig(api_keys: &str, limits: HttpLimits, tokens: usize, cameras: &[&str], wire
         link,
         stor: disk,
         bearers,
+        registry,
+        token_ids,
     }
 }
 
@@ -1007,4 +1022,79 @@ async fn sixteen_sockets_and_one_stuck_one_across_a_graceful_shutdown() {
         assert_eq!(r.stats.open(), 0, "{grace:?}: a permit was never released");
         drop(stuck);
     }
+}
+
+/// Reads until the server closes, answering its pings (an unanswered ping is its own, unrelated
+/// close); the code of the close and the virtual time it took.
+async fn until_close(c: &mut Client) -> (u16, Duration) {
+    let t0 = tokio::time::Instant::now();
+    loop {
+        match c.frame().await {
+            Some((OP_PING, _)) => c.send(&frame(true, OP_PONG, b"")).await,
+            Some((OP_CLOSE, p)) => return (u16::from_be_bytes([p[0], p[1]]), t0.elapsed()),
+            Some(_) => {}
+            None => panic!("the stream ended without a close frame"),
+        }
+    }
+}
+
+/// One connected socket of a rig with `tokens` principals, the first of them used.
+async fn one_socket(tokens: usize) -> (Rig, Client) {
+    let r = rig(
+        "",
+        limits(8, Duration::from_secs(5)),
+        tokens,
+        &["cam-a"],
+        Wiring::Run,
+    );
+    let mut c = Client::open(&r, &r.bearers[0]).await;
+    c.connected(1).await;
+    (r, c)
+}
+
+/// #490 through the real router, accept loop and settings: the 30 s re-validation looks the token
+/// up again in the same store the upgrade used. A revoked token closes the socket `4401` at the
+/// first period.
+#[tokio::test(start_paused = true)]
+async fn a_revoked_token_closes_the_socket_4401_at_the_first_period() {
+    let (r, mut c) = one_socket(1).await;
+    r.registry
+        .0
+        .lock()
+        .unwrap()
+        .get_mut(&r.token_ids[0])
+        .unwrap()
+        .revoked = true;
+    assert_eq!(until_close(&mut c).await, (4401, Duration::from_secs(30)));
+    c.finish_close().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(r.stats.open(), 0);
+}
+
+/// A store that fails is not an answer: the socket stays through two failed periods and closes
+/// `1011` at the third (90 s), never `4401`.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_keeps_failing_closes_the_socket_1011_at_the_third_period() {
+    let (r, mut c) = one_socket(1).await;
+    r.registry
+        .1
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(until_close(&mut c).await, (1011, Duration::from_secs(90)));
+    c.finish_close().await;
+}
+
+/// A store that recovers after two failed periods leaves the socket open (W2): the third period
+/// succeeds and the count starts again.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_recovers_after_two_failed_periods_leaves_the_socket_open() {
+    use std::sync::atomic::Ordering;
+    let (r, mut c) = one_socket(1).await;
+    r.registry.1.store(true, Ordering::SeqCst);
+    let heal = async {
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        r.registry.1.store(false, Ordering::SeqCst);
+    };
+    let watch = tokio::time::timeout(Duration::from_secs(300), until_close(&mut c));
+    let (closed, ()) = tokio::join!(watch, heal);
+    assert!(closed.is_err(), "the socket closed: {closed:?}");
 }

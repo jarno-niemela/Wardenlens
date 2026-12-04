@@ -6,13 +6,11 @@
 //! drops the socket **without** a close frame (the peer is not reading: a close frame would only
 //! queue behind the stuck data).
 //!
-//! **Seam for #490 (credential re-validation).** The 30 s re-validation (`4401` on a definite
-//! revoke, `1011` after three failed periods) runs on its own task, never in this loop, and ends
-//! the socket by sending into a channel this loop selects on, next to `shutdown` below. It is not
-//! implemented here. It needs the credential handle (the token id, or the session id's digest)
-//! next to the [`Slot`](super::slots::Slot): the slot's principal alone is not enough for a
-//! session (it names the user, not the session), so #490 passes the handle from the handler into
-//! [`run`] beside the slot.
+//! **Credential re-validation (#490).** The 30 s re-validation runs on a task of its own
+//! ([`revalidate`]), never in this loop, and ends the socket by sending into a channel this loop
+//! selects on next to `shutdown` ([`stopped`]): `4401` on a definite revoke, `1011` after three
+//! failed periods. The loop holds the task's [`Watch`]; dropping it (the socket ended) stops the
+//! task.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -30,6 +28,8 @@ use super::frame::{Inbound, classify, error_close};
 use super::hub::{Frame, Hub, POLL_TIMEOUT};
 use super::liveness::{Action, Liveness, PING_EVERY, PONG_WITHIN};
 use super::message::{Outbound, ResyncReason, encode};
+use super::revalidate::{self, Ended, Revalidation, Watch};
+use super::shutdown::ShutdownSignal;
 use super::slots::Slot;
 
 /// A send that does not complete in this long drops the socket (ADR 0007 section 9).
@@ -246,6 +246,7 @@ pub(super) async fn run<W, D, C, T>(
     slot: Slot,
     epoch: String,
     settings: EventSocketSettings,
+    revalidation: Revalidation,
 ) where
     W: Wire,
     D: CameraDirectory + Send + Sync + 'static,
@@ -253,18 +254,24 @@ pub(super) async fn run<W, D, C, T>(
     T: StorageStatus + Send + Sync + 'static,
 {
     let _slot = slot;
+    // The re-validation's ticks count from `L`, the layer's `LookupStart` (carried in
+    // `revalidation`). Its task is stopped when this one ends (the `Watch` is dropped).
+    let mut watch = revalidate::spawn(revalidation);
     let mut shutdown = settings.shutdown.clone();
     let connected = tokio::select! {
         biased;
-        () = shutdown.fired() => None,
+        stop = stopped(&mut shutdown, &mut watch) => Err(stop),
         c = connect(&mut wire, &hub, epoch, &settings) => match c {
-            Some(feed) => Some(feed),
+            Some(feed) => Ok(feed),
             None => return,
         },
     };
-    let Some(mut feed) = connected else {
-        close(&mut wire, close_code::AWAY, "going away").await;
-        return;
+    let mut feed = match connected {
+        Ok(feed) => feed,
+        Err(stop) => {
+            stop.close(&mut wire).await;
+            return;
+        }
     };
     let start = Instant::now();
     let mut live = Liveness::new(PING_EVERY, PONG_WITHIN);
@@ -272,8 +279,8 @@ pub(super) async fn run<W, D, C, T>(
         let due = start.checked_add(live.deadline()).unwrap_or(start);
         tokio::select! {
             biased;
-            () = shutdown.fired() => {
-                close(&mut wire, close_code::AWAY, "going away").await;
+            stop = stopped(&mut shutdown, &mut watch) => {
+                stop.close(&mut wire).await;
                 return;
             }
             () = tokio::time::sleep_until(due) => match live.on_time(start.elapsed()) {
@@ -303,8 +310,8 @@ pub(super) async fn run<W, D, C, T>(
                 Err(RecvError::Lagged(_)) => {
                     let fresh = tokio::select! {
                         biased;
-                        () = shutdown.fired() => {
-                            close(&mut wire, close_code::AWAY, "going away").await;
+                        stop = stopped(&mut shutdown, &mut watch) => {
+                            stop.close(&mut wire).await;
                             return;
                         }
                         f = resync(&mut wire, &hub, settings.feed_capacity) => f,
@@ -323,5 +330,32 @@ pub(super) async fn run<W, D, C, T>(
                 }
             },
         }
+    }
+}
+
+/// Why the task must close the socket from outside the loop: the service is stopping (`1001`), or
+/// the credential re-validation ended it (`4401` or `1011`, [`Ended`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Shutdown,
+    Credential(Ended),
+}
+
+impl Stop {
+    async fn close<W: Wire>(self, wire: &mut W) {
+        match self {
+            Self::Shutdown => close(wire, close_code::AWAY, "going away").await,
+            Self::Credential(ended) => close(wire, ended.code(), ended.reason()).await,
+        }
+    }
+}
+
+/// Resolves at the first of the stop request and the re-validation's verdict; the stop request
+/// wins a tie. Cancel safe: both halves are.
+async fn stopped(shutdown: &mut ShutdownSignal, watch: &mut Watch) -> Stop {
+    tokio::select! {
+        biased;
+        () = shutdown.fired() => Stop::Shutdown,
+        ended = watch.ended() => Stop::Credential(ended),
     }
 }
