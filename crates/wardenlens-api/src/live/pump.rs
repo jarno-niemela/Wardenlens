@@ -12,6 +12,33 @@
 //! through the handle the accept loop put in the request (hyper stops polling a body that waits
 //! for h2 capacity, so dropping a sender cannot end it), and keeps only the cap slot until the
 //! connection is gone, so what the stalled stream pins is not released before the memory is.
+//!
+//! **What "taken" means, and what it cannot see (ticket #500).** A chunk is *taken* when hyper
+//! takes it out of the one-slot channel, **not** when the peer accepts it: hyper's HTTP/1 write
+//! buffer and its HTTP/2 send buffer absorb chunks without telling the pump. The deadline above
+//! therefore catches a stalled reader only while hyper's buffers are full and the channel is not
+//! (a live camera fills them within a few fragments). When the camera goes **silent** after the
+//! last absorbed chunk, nothing the pump does can tell a stalled peer from a quiet camera, and
+//! the pump must not cut a healthy quiet stream. Three bounds end that case, in this order:
+//!
+//! 1. the accept loop's **write stall** (ADR 0008 section 4, #344): a write pending for 10 s
+//!    fails the connection, hyper drops the body, `tx.closed()` fires and the pump ends: this is
+//!    what frees the slot when the stalled reader is the only thing wrong;
+//! 2. the hub's **source stall** (`live.source_stall_secs`, default 10 s) ends the epoch, the
+//!    pump queues the final `wlnd` box and the reserve wait of the end cuts the connection one
+//!    write timeout later;
+//! 3. the pump's own idle bound (`live.idle_media_secs`, default 60 s) plus that same wait.
+//!
+//! So the slot is never held longer than `idle_media + write_timeout` (about 65 s by default)
+//! and, with the accept loop's write stall in place, about 10 s; it is not `write_timeout + 1 s`
+//! when the camera is silent. ADR 0008 section 4 R9's `write_timeout + 1 s` holds for a camera
+//! that keeps sending.
+//!
+//! **Stop.** The stop signal is watched while the pump waits for room (the send wait) and while
+//! it waits for the final chunk to be taken (the reserve wait). A stop that finds a chunk waiting
+//! for room abandons it, drops the subscription at once and sends `wlnd` 5 in its place under the
+//! same deadline; a stop that finds a non-shutdown end queued and not taken cuts the connection
+//! at once. A `wlnd` 5 is never raced against the stop it answers.
 
 use std::io;
 use std::pin::Pin;
@@ -26,9 +53,9 @@ use tokio::sync::mpsc;
 use wardenlens_core::live::{LiveEndReason, LiveSubscription};
 
 use super::feed::{Feed, LiveFeed, wlnd};
-use super::slots::Slot;
 use crate::ShutdownSignal;
-use crate::connection::ConnectionControl;
+use crate::connection::{ConnectionControl, MediaGuard};
+use crate::slots::Slot;
 
 /// How long the pump waits for the accept loop to confirm a connection abort before it lets go
 /// of its slot and subscription anyway. The accept loop hard-closes one second after an abort, so
@@ -39,11 +66,15 @@ pub(super) const ENDED_GRACE: Duration = Duration::from_secs(5);
 /// no length: an end without the final `wlnd` box counts as `source_lost` for the reader.
 pub(super) struct LiveBody {
     rx: mpsc::Receiver<Bytes>,
+    /// The connection's media-stream guard (ADR 0008 section 4): it lives in the body, so it is
+    /// released when hyper drops the body, not when the handler returns. `None` for a request
+    /// that carries no connection handle (a router driven without the accept loop).
+    _media: Option<MediaGuard>,
 }
 
 impl LiveBody {
-    pub(super) fn new(rx: mpsc::Receiver<Bytes>) -> Self {
-        Self { rx }
+    pub(super) fn new(rx: mpsc::Receiver<Bytes>, media: Option<MediaGuard>) -> Self {
+        Self { rx, _media: media }
     }
 }
 
@@ -83,6 +114,36 @@ async fn until(deadline: Option<Instant>) {
     }
 }
 
+/// How a wait for the peer ended.
+enum Got<'a> {
+    /// Room for one chunk.
+    Room(mpsc::Permit<'a, Bytes>),
+    /// The body was dropped: the peer is gone.
+    Gone,
+    /// `limit` came first.
+    TimedOut,
+    /// The stop signal fired first (only when it was watched).
+    Stop,
+}
+
+/// Waits for room in `tx` until `limit`. The stop signal is raced only when `watch_stop`.
+async fn room<'a>(
+    tx: &'a mpsc::Sender<Bytes>,
+    limit: Instant,
+    shutdown: &mut ShutdownSignal,
+    watch_stop: bool,
+) -> Got<'a> {
+    tokio::select! {
+        biased;
+        () = shutdown.fired(), if watch_stop => Got::Stop,
+        r = tokio::time::timeout_at(limit, tx.reserve()) => match r {
+            Ok(Ok(permit)) => Got::Room(permit),
+            Ok(Err(_)) => Got::Gone,
+            Err(_) => Got::TimedOut,
+        },
+    }
+}
+
 /// Feeds `tx` until the stream ends, the peer goes, or a chunk stalls; `slot` is dropped last.
 pub(super) async fn pump<S: LiveSubscription>(
     mut feed: LiveFeed<S>,
@@ -110,27 +171,42 @@ pub(super) async fn pump<S: LiveSubscription>(
             item = feed.next() => item,
         };
         let Some(item) = item else { break };
-        let (bytes, last) = match item {
-            Feed::Chunk(bytes) => (bytes, false),
-            Feed::End(reason) => (wlnd(reason), true),
+        let (mut bytes, mut end) = match item {
+            Feed::Chunk(bytes) => (bytes, None),
+            Feed::End(reason) => (wlnd(reason), Some(reason)),
         };
         // Room is waited for only until the previous chunk's deadline.
         let limit = deadline.unwrap_or_else(|| after(ends.write_timeout));
-        match tokio::time::timeout_at(limit, tx.send(bytes)).await {
-            Ok(Ok(())) => {}
-            // The body was dropped: the peer went away.
-            Ok(Err(_)) => break,
-            Err(_) => {
-                cut(&mut feed, ends.control.as_ref()).await;
-                break;
+        let permit = loop {
+            let watch_stop = end != Some(LiveEndReason::Shutdown);
+            match room(&tx, limit, &mut ends.shutdown, watch_stop).await {
+                Got::Room(permit) => break Some(permit),
+                // The body was dropped: the peer went away.
+                Got::Gone => break None,
+                Got::TimedOut => {
+                    cut(&mut feed, ends.control.as_ref()).await;
+                    break None;
+                }
+                // The stop fired while this chunk waited for room: it is abandoned, the
+                // subscription goes now, and the end the stop asks for takes its place.
+                Got::Stop => {
+                    let _ = feed.finish(LiveEndReason::Shutdown);
+                    bytes = wlnd(LiveEndReason::Shutdown);
+                    end = Some(LiveEndReason::Shutdown);
+                }
             }
-        }
+        };
+        let Some(permit) = permit else { break };
+        permit.send(bytes);
         let queued = after(ends.write_timeout);
         deadline = Some(queued);
-        if last {
-            // The end is a chunk like the others: the peer must take it in time too.
-            if tokio::time::timeout_at(queued, tx.reserve()).await.is_err() {
-                cut(&mut feed, ends.control.as_ref()).await;
+        if let Some(reason) = end {
+            // The end is a chunk like the others: the peer must take it in time too. A stop
+            // while it waits cuts the connection, unless the end is the answer to that stop.
+            let watch_stop = reason != LiveEndReason::Shutdown;
+            match room(&tx, queued, &mut ends.shutdown, watch_stop).await {
+                Got::Room(_) | Got::Gone => {}
+                Got::TimedOut | Got::Stop => cut(&mut feed, ends.control.as_ref()).await,
             }
             break;
         }
