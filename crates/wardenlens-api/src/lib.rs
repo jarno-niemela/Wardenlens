@@ -48,6 +48,12 @@
 //! [`with_clips`] gives a finished router (the clip caps, the wall clock and, for the recap, the
 //! event listing); without them both answer `503`. A clip takes one slot of the download cap.
 //!
+//! # Live video
+//!
+//! `GET /api/v1/cameras/{id}/live` (ADR 0008 section 4, `live` module) streams fragmented MP4 from
+//! a hub through the core `LiveSource` port. It needs the settings [`with_live`] gives a finished
+//! router (the source, the validated limits, the stop signal); without them every request is `503`.
+//!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
@@ -90,6 +96,7 @@ mod connection;
 mod error;
 mod events_ws;
 mod headers;
+mod live;
 mod password;
 mod recordings;
 mod rfc3339;
@@ -142,6 +149,7 @@ pub use crate::events_ws::{
     EventSocketSettings, ShutdownSignal, ShutdownTrigger, shutdown_channel, with_event_socket,
 };
 use crate::headers::{is_api_path, security_headers};
+pub use crate::live::{LiveSettings, with_live};
 pub use crate::password::{PasswordError, hash_new_password, verify_stored};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::session_codec::CsrfKey;
@@ -341,6 +349,7 @@ where
     let cameras = OpenApiRouter::<Arc<CameraPorts<D, C>>>::new()
         .routes(routes!(cameras::list_cameras))
         .routes(routes!(cameras::get_camera))
+        .routes(routes!(live::live_stream))
         .with_state(ports);
     let storage = OpenApiRouter::<Arc<T>>::new()
         .routes(routes!(storage::get_storage))

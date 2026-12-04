@@ -80,20 +80,6 @@ const fn row(method: Method, path: &'static str, access: Access, csrf: Csrf) -> 
     }
 }
 
-/// A media `GET` row (ADR 0008 section 6 rule 1, section 4): a cookie caller must send the CSRF
-/// header, and a `HEAD` is `405` so a framework mapping `HEAD` to the `GET` handler can never open
-/// a stream.
-const fn media_row(path: &'static str) -> Row {
-    Row {
-        method: Method::GET,
-        path,
-        access: Access::Viewer,
-        csrf: Csrf::Always,
-        head: Head::Reject,
-        touches: true,
-    }
-}
-
 /// A row whose request does not keep the session alive (the logout).
 const fn row_without_touch(method: Method, path: &'static str, access: Access, csrf: Csrf) -> Row {
     Row {
@@ -103,6 +89,19 @@ const fn row_without_touch(method: Method, path: &'static str, access: Access, c
         csrf,
         head: Head::Inherit,
         touches: false,
+    }
+}
+
+/// A media `GET` that opens a stream: a cookie caller needs the CSRF header, and a `HEAD` is `405`
+/// (ADR 0008 section 4), so a framework mapping `HEAD` to the handler can never take a stream.
+const fn stream_row(path: &'static str) -> Row {
+    Row {
+        method: Method::GET,
+        path,
+        access: Access::Viewer,
+        csrf: Csrf::Always,
+        head: Head::Reject,
+        touches: true,
     }
 }
 
@@ -160,9 +159,11 @@ pub(crate) const ROUTES: &[Row] = &[
         Access::Viewer,
         Csrf::Always,
     ),
-    // The clip and recap routes (ADR 0008 section 10): media `GET`s, viewer role.
-    media_row("/api/v1/cameras/{id}/clip"),
-    media_row("/api/v1/cameras/{id}/recap"),
+    // Live video (ADR 0008 section 4) and the clip and recap routes (section 10): media `GET`s
+    // whose `HEAD` is refused.
+    stream_row("/api/v1/cameras/{id}/live"),
+    stream_row("/api/v1/cameras/{id}/clip"),
+    stream_row("/api/v1/cameras/{id}/recap"),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
     // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
     // send an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller

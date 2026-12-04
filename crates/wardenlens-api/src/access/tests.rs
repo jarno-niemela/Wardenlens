@@ -160,8 +160,8 @@ fn the_table_has_the_adr_rows() {
     let r = find(Method::GET, "/api/v1/events/ws");
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::OriginOnly));
     assert!(r.touches, "an upgrade keeps the session alive");
-    // The media rows (ADR 0008) are the only ones whose `HEAD` is refused, and each is a viewer
-    // `GET` that needs the CSRF header of a cookie caller.
+    // The media rows (ADR 0008) are the only ones whose `HEAD` is refused: live, clip and recap.
+    // Each is a viewer `GET` that needs the CSRF header of a cookie caller.
     let media: Vec<_> = ROUTES
         .iter()
         .filter(|r| r.head == Head::Reject)
@@ -170,6 +170,12 @@ fn the_table_has_the_adr_rows() {
     assert_eq!(
         media,
         [
+            (
+                "GET",
+                "/api/v1/cameras/{id}/live",
+                Access::Viewer,
+                Csrf::Always
+            ),
             (
                 "GET",
                 "/api/v1/cameras/{id}/clip",
