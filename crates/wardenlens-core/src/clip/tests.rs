@@ -1553,3 +1553,63 @@ mod props {
         }
     }
 }
+
+// --- rewrite_fragment: the per-fragment step a streaming caller runs (#308) ---
+
+#[test]
+fn rewrite_fragment_equals_the_matching_slice_of_apply_plan() {
+    // Whatever apply_plan produces for fragment i, rewriting that fragment alone gives the same
+    // bytes: the streaming route and the in-memory cutter cannot drift apart.
+    let a = seg_bytes(AVCC_A, 4);
+    let segs = [frag(&a, T0)];
+    let p = plan(&segs, T0 + 1500, T0 + 3500).unwrap();
+    let whole = cut(&p, &[&a]);
+    let mut at = usize::try_from(p.header().init_len).unwrap();
+    for step in p.copies() {
+        let e = step.entry;
+        let src = usize::try_from(e.offset).unwrap();
+        let len = usize::try_from(e.total_len().unwrap()).unwrap();
+        let mut one = a[src..src + len].to_vec();
+        rewrite_fragment(step, &mut one).unwrap();
+        assert_eq!(one, whole[at..at + len], "fragment at {src}");
+        at += len;
+    }
+    assert_eq!(at, whole.len());
+}
+
+#[test]
+fn rewrite_fragment_refuses_a_changed_or_wrong_sized_slice() {
+    let a = seg_bytes(AVCC_A, 2);
+    let segs = [frag(&a, T0)];
+    let p = plan(&segs, T0, T0 + 2000).unwrap();
+    let step = p.copies()[1];
+    let e = step.entry;
+    let src = usize::try_from(e.offset).unwrap();
+    let len = usize::try_from(e.total_len().unwrap()).unwrap();
+    let good = a[src..src + len].to_vec();
+    let changed = |what: &'static str| ClipError::Changed { segment: 0, what };
+    let mut v = good.clone();
+    assert_eq!(rewrite_fragment(&step, &mut v), Ok(()));
+    // One byte short, one byte long.
+    let mut short = good[..len - 1].to_vec();
+    assert_eq!(
+        rewrite_fragment(&step, &mut short),
+        Err(changed("fragment"))
+    );
+    let mut long = good.clone();
+    long.push(0);
+    assert_eq!(rewrite_fragment(&step, &mut long), Err(changed("fragment")));
+    // moof fourcc, mdat fourcc, tfdt value.
+    let mut v = good.clone();
+    v[4] = b'x';
+    assert_eq!(rewrite_fragment(&step, &mut v), Err(changed("moof header")));
+    let mut v = good.clone();
+    v[usize::try_from(e.moof_len).unwrap() + 4] = b'x';
+    assert_eq!(rewrite_fragment(&step, &mut v), Err(changed("mdat header")));
+    let mut v = good.clone();
+    v[usize::try_from(e.tfdt_offset).unwrap() + 7] ^= 1;
+    assert_eq!(rewrite_fragment(&step, &mut v), Err(changed("tfdt")));
+    // A refused fragment is left as it was (nothing is written on a verification error).
+    let seq = usize::try_from(e.seq_offset).unwrap();
+    assert_eq!(v[seq..seq + 4], good[seq..seq + 4]);
+}

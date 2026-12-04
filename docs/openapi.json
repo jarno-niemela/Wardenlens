@@ -744,6 +744,130 @@
         "summary": "One camera with its live connection state."
       }
     },
+    "/api/v1/cameras/{id}/clip": {
+      "get": {
+        "operationId": "get_clip",
+        "parameters": [
+          {
+            "description": "Camera id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "RFC 3339 start of the range; encode `+` as `%2B`.",
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "RFC 3339 end of the range, clamped to now; after `from`, at most `clip.max_span_secs` (300 s) later.",
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`1` adds `Content-Disposition: attachment`; `0` or absent does not.",
+            "in": "query",
+            "name": "download",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "items": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "A fragmented MP4 of whole fragments. `Wardenlens-Clip-Start-Ms` and `Wardenlens-Clip-End-Ms` give the UTC milliseconds of the first and last included fragment (a clip can start up to one GOP before `from` and end up to one GOP after `to`); `Wardenlens-Clip-Segment-Map` lists `<media_offset_ms>@<wall_ms>` per included segment; `Wardenlens-Clip-Truncated` (`codec_change`, `open_segment`, `max_segments`, `clock_step`) says why the clip is shorter than asked."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A malformed camera id, a missing or malformed time (`invalid_time`), `from` not before `to` (`empty_range`), a span over the cap (`span_too_long`), an unknown (`unknown_param`) or repeated (`duplicate_param`) key, a bad `download` (`invalid_download`) or a query over 256 bytes (`query_too_long`)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid credential"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such camera, or no recording in the range"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The clip would be larger than `clip.max_bytes` (`clip_too_large`)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No fragment of the range starts with a sync sample (`no_sync_start`), too many fragments (`too_many_fragments`), a fragment too large to buffer (`fragment_too_large`) or a segment that cannot be read (`unprocessable_segment`)"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A segment could not be read or the clip could not be built"
+          },
+          "503": {
+            "description": "The archive is unavailable, the index did not answer in time, too many downloads or clips are running, or the clip settings were never given to the router"
+          }
+        },
+        "summary": "A clip of a camera's recording, `from` to `to`, cut without re-encoding."
+      }
+    },
     "/api/v1/cameras/{id}/live": {
       "get": {
         "operationId": "live_stream",
@@ -884,6 +1008,122 @@
           }
         },
         "summary": "Streams a camera's live video as fragmented MP4: the init segment, then fragments."
+      }
+    },
+    "/api/v1/cameras/{id}/recap": {
+      "get": {
+        "operationId": "get_recap",
+        "parameters": [
+          {
+            "description": "Camera id.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only events of this kind (an event kind name; `client_disconnect` is not one).",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "video/mp4": {
+                "schema": {
+                  "items": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "A fragmented MP4, as for the clip route; `Wardenlens-Clip-Truncated: max_secs` when the 30 s cap cut the end"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A malformed camera id, an invalid `kind` (`invalid_kind`), a repeated (`duplicate_param`) or unknown (`unknown_param`) key or a query over 256 bytes (`query_too_long`)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid credential"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such camera (`not_found`), no eligible closed event in the last 600 s (`no_qualifying_event`), or no recording of it"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The clip would be larger than `clip.max_bytes`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "As for the clip route"
+          },
+          "425": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The event is recent and no indexed segment covers it yet; `Retry-After: 5`"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The events or a segment could not be read"
+          },
+          "503": {
+            "description": "As for the clip route, or no event listing was given to the router"
+          }
+        },
+        "summary": "A clip of the camera's latest closed event, from 2 s before its start (at most 30 s)."
       }
     },
     "/api/v1/events/ws": {

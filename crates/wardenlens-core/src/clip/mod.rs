@@ -75,7 +75,7 @@ mod plan;
 #[cfg(test)]
 mod tests;
 
-pub use apply::{apply_plan, patch_init_duration};
+pub use apply::{apply_plan, patch_init_duration, rewrite_fragment};
 pub use error::ClipError;
 pub use plan::{
     ClipPlan, ClipRange, CopyStep, HeaderStep, MAX_CLIP_SEGMENTS, MAX_SEGMENT_OVERLAP_MS,
