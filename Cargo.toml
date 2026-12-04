@@ -24,6 +24,12 @@ tempfile = "3.27.0"
 secrecy = "0.10"
 # Already locked (via regex); the import screen uses one multi-pattern search per path.
 aho-corasick = { version = "1.1.5", default-features = false, features = ["std"] }
+# ADR 0016 (owner approved 2026-12-04): the TLS stack, used only by crates/wardenlens-tls (deny.toml [bans] enforces it).
+# rustls >= 0.23.46 (RUSTSEC-2026-0349) with the aws_lc_rs provider (the only one with X25519MLKEM768); ring is not selected.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+# Dev-dependency only: test certificates, generated at test time and never committed.
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "crypto", "aws_lc_rs"] }
 
 # ADR 0002 section 13: retina 0.4.22 plus a small patch (bounded read buffer, Basic auth refused by default).
 # The patch is third_party/retina-0.4.22.patch; delete both when upstream has the options.
