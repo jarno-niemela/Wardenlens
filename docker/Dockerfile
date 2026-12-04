@@ -4,16 +4,25 @@
 # tag with `docker buildx imagetools inspect <image:tag>`, review the change, and edit the digest below.
 
 # Builder: Rust toolchain of rust-toolchain.toml (1.100.0; rustup honours the copied file), a C compiler for
-# rusqlite `bundled` (gcc and libc headers come with the slim image).
+# rusqlite `bundled` and for the vendored AWS-LC of aws-lc-sys (gcc and libc headers come with the slim image; the
+# `cc` builder needs no CMake, NASM or Go, ADR 0016 measurement M6).
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
 WORKDIR /src
+# ADR 0016 section 7: always build the vendored AWS-LC, never a system library that build-script detection might find.
+# Both names are set because the target-suffixed one wins over the plain one inside aws-lc-sys. .cargo/config.toml
+# forces the same values, but cargo does not read it from outside the repository and a cargo `links` override bypasses
+# it; this ENV is what covers the release build (scripts/tests/tls-build-pins.test.sh checks all three files).
+ENV AWS_LC_SYS_USE_SYSTEM=0 \
+    AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu=0
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # The vendored, patched retina of [patch.crates-io] (ADR 0002 section 13, #155); the build fails without it.
 COPY third_party ./third_party
 # The camera catalogue is embedded in the CLI with include_str! (#67).
 COPY cameras ./cameras
-RUN cargo build --release --locked -p wardenlens-cli
+# wardenlens-tls is built here explicitly (ADR 0016, #497): aws-lc-sys must compile in this image (Debian's gcc) even
+# before the CLI depends on the TLS crate (#295); the CI Dockerfile job is the proof.
+RUN cargo build --release --locked -p wardenlens-cli -p wardenlens-tls
 
 # UI bundle (#289, ADR 0010 sections 2 and 6): the wasm target and the pinned wasm-bindgen-cli, `cargo fetch --locked` (all
 # targets; the network is available during an image build, the gate is not an image build) and then scripts/ui-build,
