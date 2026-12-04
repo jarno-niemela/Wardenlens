@@ -163,12 +163,19 @@ fn the_table_has_the_adr_rows() {
     // Live video (ADR 0008 section 4): a media `GET` whose `HEAD` is refused, the only such row.
     let r = find(Method::GET, "/api/v1/cameras/{id}/live");
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Always));
+    // Its WebSocket (section 5): an upgrade, so `Origin` (rule 2) and no CSRF header, and also
+    // a `HEAD` that is refused.
+    let r = find(Method::GET, "/api/v1/cameras/{id}/live/ws");
+    assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::OriginOnly));
     let rejecting: Vec<_> = ROUTES
         .iter()
         .filter(|r| r.head == Head::Reject)
         .map(|r| r.path)
         .collect();
-    assert_eq!(rejecting, ["/api/v1/cameras/{id}/live"]);
+    assert_eq!(
+        rejecting,
+        ["/api/v1/cameras/{id}/live", "/api/v1/cameras/{id}/live/ws"]
+    );
     // Only the logout does not keep a session alive.
     let no_touch: Vec<_> = ROUTES
         .iter()

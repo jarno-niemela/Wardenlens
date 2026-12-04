@@ -32,7 +32,7 @@ mod shutdown;
 mod slots;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::sync::Arc;
 
@@ -46,6 +46,10 @@ use wardenlens_core::storage::StorageStatus;
 use wardenlens_core::time::Clock;
 
 pub(crate) use self::hub::Hub;
+// The live video socket (#304) reuses the event socket's plumbing: the wire seam, the inbound
+// rules, the close and the send under a bound, and the ping schedule.
+pub(crate) use self::liveness::{Action, Liveness, PING_EVERY, PONG_WITHIN};
+pub(crate) use self::session::{Flow, Wire, close_within, drain_ready, on_inbound, send_within};
 pub use self::shutdown::{ShutdownSignal, ShutdownTrigger, shutdown_channel};
 use self::slots::Refusal;
 use crate::auth::Caller;

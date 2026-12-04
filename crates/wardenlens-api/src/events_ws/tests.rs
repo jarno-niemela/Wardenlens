@@ -1768,7 +1768,12 @@ const SCHEMA: &str = include_str!("../../events-ws.schema.json");
 /// `properties`, `required`, `additionalProperties: false`, `minimum`, `maximum`, `minLength`,
 /// `maxLength` and a hex `pattern`. Anything else in a schema node fails loudly, so the file
 /// cannot grow a keyword this test silently ignores.
-fn validate(root: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
+pub(crate) fn validate(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    at: &str,
+) -> Result<(), String> {
     const KNOWN: &[&str] = &[
         "$ref",
         "oneOf",

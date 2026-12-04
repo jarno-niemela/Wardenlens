@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wardenlens.invalid/schema/live-ws.schema.json",
+  "title": "Wardenlens live video socket: text messages the server sends (GET /api/v1/cameras/{id}/live/ws)",
+  "description": "ADR 0008 section 5. Subprotocol wardenlens.v1, no compression. After the upgrade: one init text message, then binary message 1 (ftyp and moov, the init segment), then one binary message per fragment (a message boundary is a fragment boundary; the binary messages are not described here), then one end text message and a close. Text messages are UTF-8 JSON, one object per message, each with \"v\": 1 and a \"type\", at most 4 KiB. The close code after end is 1013 for lagged, 1001 for shutdown, 4401 for auth and 1000 otherwise. The client sends only control frames (a data frame closes the socket with 1008). Clients ignore unknown \"type\" values and unknown fields.",
+  "oneOf": [
+    { "$ref": "#/$defs/init" },
+    { "$ref": "#/$defs/end" }
+  ],
+  "$defs": {
+    "version": { "const": 1 },
+    "init": {
+      "description": "First message of every connection: what the stream is. The init segment follows as binary message 1.",
+      "type": "object",
+      "required": ["v", "type", "mime", "width", "height", "stream", "mode"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "$ref": "#/$defs/version" },
+        "type": { "const": "init" },
+        "mime": { "description": "The MIME type with the codec string, for MediaSource.isTypeSupported and addSourceBuffer.", "type": "string", "minLength": 1, "maxLength": 1024 },
+        "width": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "height": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "stream": { "description": "The stream served: the answer to an absent stream parameter.", "enum": ["main", "sub"] },
+        "mode": { "enum": ["all", "keyframes"] }
+      }
+    },
+    "end": {
+      "description": "Last message before the close: why the stream ended. The codes of the HTTP route's final wlnd box are 1 restarted, 2 lagged, 3 source_lost, 4 auth, 5 shutdown. A socket that ends without end (a dropped connection) counts as source_lost.",
+      "type": "object",
+      "required": ["v", "type", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "$ref": "#/$defs/version" },
+        "type": { "const": "end" },
+        "reason": { "enum": ["restarted", "lagged", "source_lost", "auth", "shutdown"] }
+      }
+    }
+  }
+}
