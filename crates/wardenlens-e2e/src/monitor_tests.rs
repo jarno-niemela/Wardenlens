@@ -249,6 +249,58 @@ async fn a_target_that_detaches_during_its_set_up_is_not_followed_again() {
     r.done();
 }
 
+/// The clock step of a target that fails **because the target detached** is not a broken layer: nothing is
+/// recorded and nothing is closed. The same failure on a target that is still attached is a `LayerSetup`
+/// entry (the control).
+#[tokio::test]
+async fn a_clock_step_that_fails_on_a_detached_target_is_not_a_violation_and_on_an_attached_one_is()
+{
+    for detached in [true, false] {
+        let slot: std::sync::Arc<std::sync::Mutex<Option<Layers>>> = std::sync::Arc::default();
+        let s = slot.clone();
+        let adds = std::sync::atomic::AtomicUsize::new(0);
+        let mut r = rig_with(move |cmd| {
+            let on_s2 = cmd["sessionId"] == "S2";
+            if on_s2
+                && cmd["method"] == "Page.addScriptToEvaluateOnNewDocument"
+                && adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 3
+            {
+                // The fourth registration of S2 is the clock's.
+                if detached && let Some(l) = s.lock().unwrap().as_ref() {
+                    l.page_clock().forget("S2");
+                }
+                return vec![
+                    json!({"id": cmd["id"], "error": {"code": -32001, "message": "Session with given id not found."}}),
+                ];
+            }
+            answer_everything(cmd)
+        });
+        *slot.lock().unwrap() = Some(r.layers.clone());
+        r.peer
+            .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+        r.ready().await.unwrap();
+        r.peer
+            .push(&attached(Some("S2"), "F1", "iframe", "about:blank", false));
+        // Four registrations of S2 (one is the clock): wait for the fourth to have been sent.
+        r.peer
+            .expect("Page.addScriptToEvaluateOnNewDocument", 8)
+            .await;
+        fence(&r.cdp).await;
+        if detached {
+            assert!(r.peer.commands_of("Target.closeTarget").is_empty());
+        } else {
+            r.peer.expect("Target.closeTarget", 1).await;
+        }
+        assert_eq!(
+            r.layers.report().entries().len(),
+            usize::from(!detached),
+            "detached: {detached}: {:?}",
+            r.layers.report().entries()
+        );
+        r.done();
+    }
+}
+
 /// A refused target gets no clock: it is inert, and is never followed.
 #[tokio::test]
 async fn a_refused_target_is_not_followed_by_the_clock() {

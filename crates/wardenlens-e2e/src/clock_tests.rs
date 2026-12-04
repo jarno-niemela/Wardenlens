@@ -366,3 +366,25 @@ async fn an_instant_that_changes_during_a_registration_is_applied_too() {
 
 #[path = "clock_adv471_r1_tests.rs"]
 mod adv471_r1;
+
+/// A target that is forgotten **while its sync waits for the entry's lock** sends nothing when the lock is
+/// released (the re-check after the lock).
+#[tokio::test]
+async fn a_target_forgotten_while_its_sync_waits_for_the_lock_sends_nothing() {
+    let (cdp, peer) = counting_peer();
+    let layers = Layers::new();
+    sync_target(&cdp, &layers, "S1").await.unwrap();
+    let entry = layers.page_clock().existing("S1").unwrap();
+    let held = entry.lock().await;
+    let (c, l) = (cdp.clone(), layers.clone());
+    let task = tokio::spawn(async move { follow(&c, &l, START_UNIX_MS + 1).await });
+    // The follow is parked on the lock once it has nothing else to do: give it the thread, then detach.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    layers.page_clock().forget("S1");
+    drop(held);
+    task.await.unwrap().unwrap();
+    assert_eq!(peer.commands().len(), 1, "only the first registration");
+    peer.finish(&cdp);
+}

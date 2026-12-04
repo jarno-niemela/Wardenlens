@@ -36,6 +36,7 @@ const PROBE: &str = r"(async () => {
   out.timingFields = ['navigationStart', 'fetchStart', 'requestStart', 'responseEnd', 'domInteractive', 'domComplete', 'loadEventStart', 'loadEventEnd'].map((k) => performance.timing[k]);
   out.timingJson = JSON.parse(JSON.stringify(performance)).timing.navigationStart;
   out.perfToJson = performance.toJSON().timeOrigin;
+  out.timingZeros = ['redirectStart', 'redirectEnd', 'secureConnectionStart'].map((k) => performance.timing[k]);
   out.navAfterJson = performance.timing.navigationStart;
   out.navigationStart = performance.timing.navigationStart;
   out.fileDefault = new File([], 'x').lastModified;
@@ -122,6 +123,13 @@ fn assert_timing_at(p: &Value, ms: i64, who: &str) {
         .map(|v| v.as_i64().unwrap())
         .collect();
     assert_eq!(fields.first(), Some(&ms), "{who}: navigationStart");
+    // A plain HTTP page with no redirect and no TLS: these were never set, and stay 0 (a
+    // frozen instant must not turn "not available" into a date).
+    assert_eq!(
+        p["timingZeros"],
+        json!([0, 0, 0]),
+        "{who}: fields the browser did not set"
+    );
     for (i, t) in fields.iter().enumerate() {
         assert!(
             *t == 0 || (ms..=ms.saturating_add(60_000)).contains(t),
