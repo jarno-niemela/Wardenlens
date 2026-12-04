@@ -332,6 +332,11 @@ async fn the_check_freezes_then_shoots_waits_twelve_frames_and_shoots_again() {
             "freeze",
             "Page.captureScreenshot",
             "12 frames",
+            // The freeze and its check before shot B too (ADR 0011 section 5 item 4 (c)).
+            "evaluate",
+            "Animation.enable",
+            "Animation.setPlaybackRate",
+            "freeze",
             "Page.captureScreenshot",
         ]
     );

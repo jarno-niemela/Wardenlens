@@ -238,3 +238,67 @@ fn an_empty_set_lists_nothing() {
     assert!(s.listed().is_empty());
     assert_eq!(s.inserted(), 0);
 }
+
+#[test]
+fn the_summary_lists_twenty_then_counts_the_rest() {
+    let s = InFlight::default();
+    for n in 0..LISTED {
+        s.will_be_sent("S", &n.to_string(), &format!("http://h/{n}"), "Fetch");
+    }
+    assert_eq!(s.summary().len(), LISTED, "exactly the cap: no remark");
+    s.will_be_sent("S", "x", "http://h/x", "Fetch");
+    let sum = s.summary();
+    assert_eq!(sum.len(), LISTED + 1);
+    assert_eq!(sum.last().unwrap(), "and 1 more");
+    for n in 0..5 {
+        s.will_be_sent("S", &format!("y{n}"), "http://h/y", "Fetch");
+    }
+    assert_eq!(s.summary().last().unwrap(), "and 6 more");
+    assert!(InFlight::default().summary().is_empty());
+}
+
+/// Past the bound the extra requests are counted, not stored: the set is not empty until as many ends have come,
+/// and the summary says how many were not tracked.
+#[test]
+fn the_set_is_bounded_and_the_overflow_is_counted() {
+    let s = InFlight::default();
+    for n in 0..MAX_OPEN {
+        s.will_be_sent("S", &n.to_string(), "http://h/a", "Fetch");
+    }
+    assert_eq!(s.listed().len(), MAX_OPEN);
+    s.will_be_sent("S", "over1", "http://h/b", "Fetch");
+    s.will_be_sent("S", "over2", "http://h/b", "Fetch");
+    assert_eq!(
+        s.listed().len(),
+        MAX_OPEN,
+        "nothing is added past the bound"
+    );
+    assert!(
+        s.summary()
+            .last()
+            .unwrap()
+            .contains("and 2 more that were not tracked")
+    );
+    // A repeat of a tracked id (a redirect) is an update, not an overflow.
+    s.will_be_sent("S", "0", "http://h/c", "Fetch");
+    assert_eq!(
+        s.summary()
+            .iter()
+            .filter(|l| l.contains("not tracked"))
+            .count(),
+        1
+    );
+    assert_eq!(s.inserted(), u64::try_from(MAX_OPEN).unwrap());
+    // Everything ends: the tracked ones and the two that were not.
+    for n in 0..MAX_OPEN {
+        s.ended("S", &n.to_string());
+    }
+    assert!(!s.is_empty(), "two requests are still unaccounted for");
+    s.ended("S", "over1");
+    assert!(!s.is_empty());
+    s.ended("S", "over2");
+    assert!(s.is_empty());
+    // A stray end with nothing outstanding changes nothing.
+    s.ended("S", "stray");
+    assert!(s.is_empty());
+}

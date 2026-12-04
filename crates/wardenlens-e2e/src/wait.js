@@ -12,7 +12,8 @@
     var observer = new MutationObserver(function () { step(); });
     function holds() {
       try {
-        return !!(/*COND*/false/*END*/);
+        return !!(/*COND*/false/*END*/
+      );
       } catch (e) {
         try { last = String(e); } catch (e2) { last = 'an exception that has no text'; }
         return false;

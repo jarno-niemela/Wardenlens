@@ -41,6 +41,8 @@ struct Script {
     hold_removal: bool,
     /// A method that fails with a protocol error.
     fail: Option<&'static str>,
+    /// What the page says its size and scheme are (`None`: nothing known).
+    page_view: Option<Value>,
     /// What `wait_for` answers (the value of the `Runtime.evaluate` result).
     wait_answer: Value,
 }
@@ -51,6 +53,7 @@ impl Default for Script {
             probes: Vec::new(),
             hold_removal: false,
             fail: None,
+            page_view: None,
             wait_answer: json!({"ok": true}),
         }
     }
@@ -69,6 +72,10 @@ fn expression(cmd: &Value) -> &str {
 
 fn is_removal(cmd: &Value) -> bool {
     cmd["method"] == "Runtime.evaluate" && expression(cmd).contains("removeAttribute")
+}
+
+fn is_view_probe(cmd: &Value) -> bool {
+    cmd["method"] == "Runtime.evaluate" && expression(cmd).contains("innerWidth")
 }
 
 fn is_probe(cmd: &Value) -> bool {
@@ -96,6 +103,12 @@ fn rig(script: Script) -> Rig {
                 return vec![];
             }
             return vec![ok(cmd, &json!({"result": {"type": "undefined"}}))];
+        }
+        if is_view_probe(cmd) {
+            return vec![ok(
+                cmd,
+                &json!({"result": {"value": script.page_view.clone().unwrap_or(Value::Null)}}),
+            )];
         }
         if is_probe(cmd) {
             let probe = probes.lock().unwrap().pop_front().unwrap_or(GOOD);
@@ -162,7 +175,7 @@ fn the_wait_template_has_each_marker_exactly_once() {
 #[test]
 fn the_condition_and_the_deadline_go_in_and_the_markers_come_out() {
     let src = wait_source("window.x === 1", Duration::from_millis(1234));
-    assert!(src.contains("!!(window.x === 1)"), "{src}");
+    assert!(src.contains("!!(window.x === 1\n"), "{src}");
     assert!(src.contains("performance.now() + 1234;"), "{src}");
     assert!(!src.contains(MS_MARKER) && !src.contains(COND_MARKER));
 }
@@ -171,7 +184,7 @@ fn the_condition_and_the_deadline_go_in_and_the_markers_come_out() {
 fn a_condition_that_looks_like_a_marker_is_not_substituted_again() {
     let src = wait_source("a /*MS*/0/*END*/ b", Duration::from_millis(7));
     assert!(
-        src.contains("!!(a /*MS*/0/*END*/ b)"),
+        src.contains("!!(a /*MS*/0/*END*/ b\n"),
         "the condition was altered"
     );
     assert!(src.contains("performance.now() + 7;"));
@@ -295,10 +308,13 @@ async fn the_emulation_calls_wait_for_the_reply_to_the_removal() {
     });
     let page = r.page.clone();
     let task = tokio::spawn(async move { page.set_view(1000, Theme::Dark).await });
-    let removal = r.peer.expect("Runtime.evaluate", 1).await.remove(0);
+    // The first command asks the page where it is (the harness's own view is unknown); then the removal.
+    let sent = r.peer.expect("Runtime.evaluate", 2).await;
+    assert!(is_view_probe(&sent[0]), "{}", sent[0]);
+    let removal = sent[1].clone();
     assert!(
         is_removal(&removal),
-        "the first command is the removal: {removal}"
+        "the second command is the removal: {removal}"
     );
     r.cdp.send(None, "Ping", json!({})).await.unwrap();
     assert_eq!(
@@ -317,7 +333,9 @@ async fn the_emulation_calls_wait_for_the_reply_to_the_removal() {
         .iter()
         .filter(|c| c["method"] != "Ping")
         .map(|c| {
-            if is_removal(c) {
+            if is_view_probe(c) {
+                "view".to_owned()
+            } else if is_removal(c) {
                 "removal".to_owned()
             } else if is_probe(c) {
                 "probe".to_owned()
@@ -331,6 +349,7 @@ async fn the_emulation_calls_wait_for_the_reply_to_the_removal() {
     assert_eq!(
         order,
         [
+            "view",
             "removal",
             "Emulation.setDeviceMetricsOverride",
             "Emulation.setEmulatedMedia",
@@ -540,50 +559,84 @@ async fn the_in_flight_set_is_read_after_the_answer_of_each_probe() {
 
 // ---- the loop: the guard and its message ----
 
-#[tokio::test]
-async fn a_page_that_never_settles_fails_naming_each_missing_condition() {
-    let rows = [
-        (NO_READY, "`data-wl-ready` is not on <html>", true, false),
+type Row<'a> = (Seen, &'a [String], &'a [&'a str], &'a [&'a str]);
+
+/// The message of a settle that ran out of time, with no clock in the test: what is named is what the last
+/// probe found missing, and only that.
+#[test]
+fn a_page_that_never_settles_fails_naming_each_missing_condition() {
+    let seen = |ready, fonts| Seen {
+        probed: true,
+        ready,
+        fonts,
+    };
+    let busy = vec!["http://h/busy".to_owned()];
+    let rows: [Row<'_>; 5] = [
         (
-            NO_FONTS,
-            "`document.fonts.status` is not `loaded`",
-            false,
-            true,
+            seen(false, true),
+            &[],
+            &["`data-wl-ready` is not on <html>"],
+            &["fonts.status", "in flight"],
         ),
         (
-            BUSY,
-            "requests still in flight: http://h/busy",
-            false,
-            false,
+            seen(true, false),
+            &[],
+            &["`document.fonts.status` is not `loaded`"],
+            &["data-wl-ready", "in flight"],
+        ),
+        (
+            seen(true, true),
+            &busy,
+            &["requests still in flight: http://h/busy"],
+            &["data-wl-ready", "fonts.status"],
+        ),
+        (
+            seen(false, false),
+            &busy,
+            &[
+                "`data-wl-ready` is not on <html>",
+                "fonts.status",
+                "in flight",
+            ],
+            &[],
+        ),
+        (
+            Seen::default(),
+            &[],
+            &["no probe was answered"],
+            &["data-wl-ready", "fonts.status", "in flight"],
         ),
     ];
-    for (probe, expected, ready_named, fonts_named) in rows {
-        let r = rig(Script {
-            probes: vec![probe; 100_000],
-            ..Script::default()
-        });
-        let err = r
-            .page
-            .set_view_within(800, Theme::Dark, Duration::from_secs(1))
-            .await
-            .unwrap_err();
+    for (s, flight, named, not_named) in rows {
+        let err = settle_timeout(800, Theme::Dark, Duration::from_secs(20), s, flight);
         let msg = err.to_string();
-        assert!(matches!(err, Error::WaitTimeout { .. }), "{msg}");
+        assert!(matches!(err, Error::WaitTimeout { secs: 20, .. }), "{msg}");
         assert!(msg.contains("the page settling at 800 px, dark"), "{msg}");
-        assert!(msg.contains(expected), "{msg}");
-        // Only what is missing is named.
-        assert_eq!(
-            msg.contains("`data-wl-ready` is not on <html>"),
-            ready_named,
-            "{msg}"
-        );
-        assert_eq!(
-            msg.contains("`document.fonts.status` is not `loaded`"),
-            fonts_named,
-            "{msg}"
-        );
-        r.done();
+        for n in named {
+            assert!(msg.contains(n), "{n} missing from {msg}");
+        }
+        for n in not_named {
+            assert!(!msg.contains(n), "{n} should not be in {msg}");
+        }
     }
+}
+
+/// The real loop under a real guard: with a page that is never ready, the settle ends in a `WaitTimeout`, never
+/// a hang and never an `Ok`. Which condition it names depends on how many probes fit in the guard, so only the
+/// variant is asserted here (the names are `settle_timeout`'s test).
+#[tokio::test]
+async fn a_loop_that_never_settles_ends_in_a_wait_timeout() {
+    let r = rig(Script {
+        probes: vec![NO_READY; 100_000],
+        ..Script::default()
+    });
+    let err = r
+        .page
+        .set_view_within(800, Theme::Dark, Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::WaitTimeout { .. }), "{err}");
+    r.done();
 }
 
 /// The guard is real and short here, because the fake page answers the removal and the Emulation calls from
@@ -693,5 +746,91 @@ async fn after_a_deliberate_kill_the_waits_return_at_once_and_after_any_other_lo
             assert!(matches!(settled, Err(Error::Closed(_))), "{settled:?}");
         }
         peer.finish(&cdp);
+    }
+}
+
+// ---- a view the harness does not know (round 2) ----
+
+/// The page's own size and scheme decide: equal to the target, no removal and no Emulation call (a change whose
+/// Emulation took effect but whose reply was lost, or a window already at the view); otherwise the change is made.
+#[tokio::test]
+async fn an_unknown_view_that_the_page_already_has_is_not_changed_and_any_other_is() {
+    let rows = [
+        (json!([800, 800, false]), Theme::Light, 800, false),
+        (json!([800, 800, true]), Theme::Dark, 800, false),
+        (json!([800, 800, true]), Theme::Light, 800, true),
+        (json!([800, 800, false]), Theme::Dark, 800, true),
+        (json!([801, 800, false]), Theme::Light, 800, true),
+        (json!([800, 600, false]), Theme::Light, 800, true),
+        (json!([800, 801, false]), Theme::Light, 800, true),
+        (Value::Null, Theme::Light, 800, true),
+        (json!("x"), Theme::Light, 800, true),
+        (json!([800, 800]), Theme::Light, 800, true),
+    ];
+    for (page_view, theme, width, changes) in rows {
+        let r = rig(Script {
+            page_view: Some(page_view.clone()),
+            ..Script::default()
+        });
+        r.page.set_view(width, theme).await.unwrap();
+        assert_eq!(r.removals(), usize::from(changes), "{page_view} {theme:?}");
+        assert_eq!(
+            r.emulations(),
+            usize::from(changes),
+            "{page_view} {theme:?}"
+        );
+        assert_eq!(r.layers.view(), Some((width, theme)));
+        // The loop runs either way.
+        assert_eq!(r.probes(), 3);
+        r.done();
+    }
+}
+
+/// A known view is never asked of the page.
+#[tokio::test]
+async fn a_known_view_is_not_probed() {
+    let r = rig(Script::default());
+    r.layers.set_view(Some((900, Theme::Light)));
+    r.page.set_view(900, Theme::Light).await.unwrap();
+    r.page.set_view(901, Theme::Light).await.unwrap();
+    assert_eq!(r.count(is_view_probe), 0);
+    r.done();
+}
+
+/// The probe that fails is the settle's failure, and the view stays unknown.
+#[tokio::test]
+async fn a_failed_view_probe_fails_the_settle_and_changes_nothing() {
+    let r = rig(Script {
+        fail: Some("Runtime.evaluate"),
+        ..Script::default()
+    });
+    assert!(r.page.set_view(900, Theme::Light).await.is_err());
+    assert_eq!(r.layers.view(), None);
+    assert_eq!(r.emulations(), 0);
+    assert_eq!(r.removals(), 0);
+    r.done();
+}
+
+// ---- the answer of wait_for ----
+
+#[tokio::test]
+async fn an_answer_without_a_boolean_ok_is_a_protocol_error_not_a_timeout() {
+    for answer in [
+        json!({}),
+        json!({"ok": "yes"}),
+        json!({"ok": 1}),
+        json!({"okay": true}),
+        json!("done"),
+        json!(7),
+        Value::Null,
+    ] {
+        let r = rig(Script {
+            wait_answer: answer.clone(),
+            ..Script::default()
+        });
+        let err = r.page.wait_for("true").await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{answer}: {err}");
+        assert!(err.to_string().contains("no boolean `ok`"), "{err}");
+        r.done();
     }
 }

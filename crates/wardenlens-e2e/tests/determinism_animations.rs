@@ -382,3 +382,35 @@ async fn a_static_page_passes_and_gives_back_a_png() {
     .await
     .unwrap();
 }
+
+/// Scopes nested to `depth` open shadow roots, an infinite animation in the innermost.
+fn nested_shadows(depth: u32) -> String {
+    format!(
+        "let host = document.getElementById('box'); for (let i = 0; i < {depth}; i += 1) {{ const next = document.createElement('div'); host.attachShadow({{ mode: 'open' }}).append(next); host = next; }} window.__inner = host.animate([{{ opacity: 1 }}, {{ opacity: 1 }}], {{ duration: 1000, iterations: Infinity }});"
+    )
+}
+
+/// An animation in a shadow root inside a shadow root is paused at 0 (the walk is recursive), and a page nested
+/// past the walk's depth bound is a reported failure, never a silent pass.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn nested_shadow_roots_are_walked_and_past_the_depth_bound_the_freeze_fails() {
+    tokio::time::timeout(GUARD, async {
+        let f = page_fixture(&nested_shadows(8)).await;
+        f.open("/").await.unwrap();
+        f.page().freeze().await.unwrap();
+        assert_eq!(
+            count(&f, "[window.__inner.playState, window.__inner.currentTime]").await,
+            json!(["paused", 0])
+        );
+        f.finish().await.unwrap();
+        let f = page_fixture(&nested_shadows(40)).await;
+        f.open("/").await.unwrap();
+        let err = f.page().freeze().await.unwrap_err();
+        assert!(matches!(err, Error::PageNotFrozen { .. }), "{err}");
+        assert!(err.to_string().contains("not fully checked"), "{err}");
+        f.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

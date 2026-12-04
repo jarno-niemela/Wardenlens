@@ -808,14 +808,16 @@ The harness sets all of the following before each shot; M2 measures each.
   **this** document (a navigation makes a new one): `Fixture::open` installs it, and every freeze installs it if it is missing, so it is
   never installed twice. `Animation.enable` and `Animation.setPlaybackRate 0` are sent at every freeze (idempotent), not once. The live-tile mask of
   item 7 is not in the sheet yet; it comes with the video work (#473).
-- **The freeze asserts at every shot** (the problems are listed, `Error::PageNotFrozen`): every animation `finished` or `paused`, no SMIL
-  element in the light DOM or any open shadow root (a closed one cannot be seen, UI rule (iv)), every outermost `<svg>` paused.
-- **The stability check** compares the two PNGs as decoded bytes (an in-crate base64 decoder, no new dependency) and writes
+- **The freeze and its read-only check run before every shot, B included** (the problems are listed, `Error::PageNotFrozen`): every animation
+  `finished` or `paused`, no SMIL element, every outermost `<svg>` paused, in **every scope**: the document, every open shadow root and every same-origin
+  iframe document, recursively (`document.getAnimations()` does not reach a shadow tree or another document; a closed root cannot be seen, UI rule (iv);
+  a cross-origin frame is skipped). The walk is bounded (200 000 elements, 500 scopes, 16 levels): over a bound is a reported failure, never a pass.
+- **The stability check** (freeze, shot A, 12 frames, freeze, shot B) compares the two PNGs as decoded bytes (an in-crate base64 decoder, no new dependency) and writes
   `<target>/e2e/<browser directory name>-a.png` and `-b.png` through `O_NOFOLLOW` on a failure. `Error::PageNotStatic` carries the count of differing bytes.
 - **The in-flight set** is keyed by `(session, requestId)`; a target that detaches, and every request of a refused target, leave it out. A repeat of an id
   with an excluded URL (a redirect to a stream) removes it. **Measured (#494): a `fetch` whose response body the page never reads stays in the set**
   (`Network.loadingFinished` does not arrive; six requests, six runs), so the wait fails and names the URL. The UI's client reads every body.
-- **The re-wait** is `Session::set_view(width, theme)`. The view applied last is kept per browser: a step that changes neither width nor theme sends no
+- **The re-wait** is `Session::set_view(width, theme)`. The view applied last is kept per browser; when it is unknown (before the first call, or after a failed change) the page's own `innerWidth`, `innerHeight` and `prefers-color-scheme` are read first, and a page already at the view skips the change too: a step that changes neither width nor theme sends no
   removal and no Emulation call and goes straight to the loop (#469); a change that failed half way is forgotten, so it is redone, never skipped.
   `wait_for` has a page-side deadline equal to the guard (so a failed wait leaves no frame loop running) and the harness cuts the answer off
   5 s later. The UI side is `crates/wardenlens-ui/src/ready.rs` (the pure decision, tested natively) and the settling after a `resize` or a

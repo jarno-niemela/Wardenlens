@@ -15,7 +15,7 @@ use crate::api::client::Client;
 use crate::api::ops::{GET_SESSION, LOGIN, LOGOUT};
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
 use crate::live::{LiveReady, live_page};
-use crate::ready::{SETTLE_FRAMES, ready_value};
+use crate::ready::{SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
     Environment, LoginFailure, LogoutOutcome, SessionInfo, SessionState, guard, hooks,
@@ -137,18 +137,21 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
     let live_ready = RwSignal::new(false);
     provide_context(LiveReady(live_ready));
     // The newest change owns the settling period: an older one that ends later must not end it early.
-    let changes = RwSignal::new(0_u64);
+    let changes = RwSignal::new(SettleOwner::default());
     let settling = RwSignal::new(false);
     let watch = StoredValue::new_local(LayoutWatch::new(move || {
-        let Some(mine) = changes.try_update(|n| {
-            *n = n.wrapping_add(1);
-            *n
+        let Some(mine) = changes.try_update(|owner| {
+            *owner = owner.next();
+            *owner
         }) else {
             return;
         };
         settling.set(true);
         after_frames(SETTLE_FRAMES, move || {
-            if changes.try_get_untracked() == Some(mine) {
+            if changes
+                .try_get_untracked()
+                .is_some_and(|owner| owner.is_newest(mine))
+            {
                 let _ = settling.try_set(false);
             }
         });

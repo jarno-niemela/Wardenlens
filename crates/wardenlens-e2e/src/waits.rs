@@ -96,6 +96,10 @@ fn probe_source() -> String {
     )
 }
 
+/// The page's own size and colour scheme: `[innerWidth, innerHeight, dark]`.
+const VIEW_PROBE: &str =
+    "[innerWidth, innerHeight, matchMedia('(prefers-color-scheme: dark)').matches]";
+
 const FONTS_READY: &str = "document.fonts.ready.then(function () { return true; })";
 
 /// `Emulation.setEmulatedMedia`: the colour scheme and **reduced motion** (ADR 0011 section 5 item 4 (a)), always
@@ -116,6 +120,40 @@ struct Seen {
     probed: bool,
     ready: bool,
     fonts: bool,
+}
+
+/// The failure of a settle that did not finish within `guard`, naming what was missing at the last probe.
+fn settle_timeout(
+    width: u32,
+    theme: Theme,
+    guard: Duration,
+    seen: Seen,
+    flight: &[String],
+) -> Error {
+    let mut missing = Vec::new();
+    if seen.probed {
+        if !seen.ready {
+            missing.push(format!("`{READY_ATTRIBUTE}` is not on <html>"));
+        }
+        if !seen.fonts {
+            missing.push("`document.fonts.status` is not `loaded`".to_owned());
+        }
+    } else {
+        missing.push("no probe was answered".to_owned());
+    }
+    if !flight.is_empty() {
+        missing.push(format!("requests still in flight: {}", flight.join(", ")));
+    }
+    let detail = if missing.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", missing.join("; "))
+    };
+    Error::WaitTimeout {
+        what: format!("the page settling at {width} px, {}", theme.as_str()),
+        secs: guard.as_secs(),
+        detail,
+    }
 }
 
 impl Session {
@@ -154,12 +192,17 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
-        if value.get("ok").and_then(Value::as_bool) == Some(true) {
-            return Ok(());
-        }
-        // Chrome was killed on purpose: the page cannot answer, and the end-of-test check says why.
-        if value.is_null() && self.ended_on_purpose() {
-            return Ok(());
+        match value.get("ok").and_then(Value::as_bool) {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            // Chrome was killed on purpose: the page cannot answer, and the end-of-test check says why.
+            None if value.is_null() && self.ended_on_purpose() => return Ok(()),
+            None => {
+                return Err(Error::Protocol(format!(
+                    "the wait answered {}, which has no boolean `ok`",
+                    escape_controls(&value.to_string())
+                )));
+            }
         }
         let last = value.get("last").and_then(Value::as_str).unwrap_or("");
         let detail = if last.is_empty() {
@@ -177,7 +220,7 @@ impl Session {
     fn timeout(&self, what: String, guard: Duration, observed: &str) -> Error {
         let flight = self
             .layers()
-            .map_or_else(Vec::new, |l| l.in_flight().listed());
+            .map_or_else(Vec::new, |l| l.in_flight().summary());
         let listed = if flight.is_empty() {
             "no request is in flight".to_owned()
         } else {
@@ -223,7 +266,15 @@ impl Session {
                 "a width of {width} is not between 1 and {MAX_WIDTH}"
             )));
         }
-        if layers.view() != Some((width, theme)) {
+        let known = layers.view();
+        // A view the harness does not know (before the first call, or after a change that failed half way) may
+        // already be the one asked for, a change whose Emulation took effect but whose reply was lost: no
+        // `resize` would come, and a removal would hang the loop (the no-change step of #469). The page says.
+        let needs_change = match known {
+            Some(view) => view != (width, theme),
+            None => !self.page_is_at(width, theme).await?,
+        };
+        if needs_change {
             // Unknown until the change is complete: a failure half way is redone, never skipped.
             layers.set_view(None);
             // (1) and its reply, before anything else is sent.
@@ -237,6 +288,9 @@ impl Session {
             self.send("Emulation.setEmulatedMedia", emulated_media(theme))
                 .await?;
             layers.set_view(Some((width, theme)));
+        } else {
+            // Known now, whether the harness knew it or the page said so.
+            layers.set_view(Some((width, theme)));
         }
         // (3)
         let seen = Mutex::new(Seen::default());
@@ -247,33 +301,22 @@ impl Session {
                 let s = *seen
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let flight = layers.in_flight().listed();
-                let mut missing = Vec::new();
-                if s.probed {
-                    if !s.ready {
-                        missing.push(format!("`{READY_ATTRIBUTE}` is not on <html>"));
-                    }
-                    if !s.fonts {
-                        missing.push("`document.fonts.status` is not `loaded`".to_owned());
-                    }
-                } else {
-                    missing.push("no probe was answered".to_owned());
-                }
-                if !flight.is_empty() {
-                    missing.push(format!("requests still in flight: {}", flight.join(", ")));
-                }
-                let observed = if missing.is_empty() {
-                    String::new()
-                } else {
-                    format!("; {}", missing.join("; "))
-                };
-                Err(Error::WaitTimeout {
-                    what: format!("the page settling at {width} px, {}", theme.as_str()),
-                    secs: guard.as_secs(),
-                    detail: observed,
-                })
+                Err(settle_timeout(
+                    width,
+                    theme,
+                    guard,
+                    s,
+                    &layers.in_flight().summary(),
+                ))
             }
         }
+    }
+
+    /// Whether the page is already at `width` x 800 with the colour scheme `theme`.
+    async fn page_is_at(&self, width: u32, theme: Theme) -> Result<bool, Error> {
+        let now = self.evaluate(VIEW_PROBE).await?;
+        let dark = theme == Theme::Dark;
+        Ok(now == json!([width, HEIGHT, dark]))
     }
 
     /// The loop of step 3, then `document.fonts.ready`.

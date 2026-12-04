@@ -148,7 +148,7 @@ impl Session {
         })
     }
 
-    /// Freezes the page ([`Session::freeze`]), takes shot A, waits 12 animation frames, takes shot
+    /// Freezes the page ([`Session::freeze`]), takes shot A, waits 12 animation frames, freezes again, takes shot
     /// B and returns B if it is byte-identical to A.
     ///
     /// # Errors
@@ -160,6 +160,9 @@ impl Session {
         self.freeze().await?;
         let a = self.screenshot().await?;
         self.evaluate_awaited(&frames_source(STATIC_FRAMES)).await?;
+        // The freeze and its check run before **every** shot, B included (ADR 0011 section 5 item 4 (c)): an
+        // animation the page starts meanwhile is at rest in the shot that is compared.
+        self.freeze().await?;
         let b = self.screenshot().await?;
         if a == b {
             return Ok(b);

@@ -26,6 +26,26 @@ pub const ATTRIBUTE: &str = "data-wl-ready";
 /// the report causes reach the document.
 pub const SETTLE_FRAMES: u32 = 2;
 
+/// Which change of layout or colour scheme owns the settling period: the newest. Each change takes a token; when its
+/// frames are over it ends the period only if its token is still the newest, so an older change that ends later
+/// cannot end a newer one's period early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SettleOwner(u64);
+
+impl SettleOwner {
+    /// The owner after one more change; its value is the new change's token.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+
+    /// Whether `token` (an owner value taken when a change began) is still the newest.
+    #[must_use]
+    pub fn is_newest(self, token: Self) -> bool {
+        self == token
+    }
+}
+
 /// Whether the Live page has what it needs to have rendered its first data load: the camera list answered (well or
 /// not: the failure notice is what the page then shows), the preferences answered (the defaults stay when they
 /// cannot be read), and the grid measured (the layout is `EMPTY` until the `ResizeObserver` has reported).
@@ -161,6 +181,25 @@ mod tests {
                 assert_eq!(got, want, "{section:?} loads nothing");
             }
         }
+    }
+
+    #[test]
+    fn only_the_newest_change_ends_the_settling_period() {
+        let none = SettleOwner::default();
+        let first = none.next();
+        assert!(first.is_newest(first));
+        let second = first.next();
+        assert!(
+            !second.is_newest(first),
+            "an older change must not end the newer period"
+        );
+        assert!(second.is_newest(second));
+        assert_ne!(first, second);
+        // The counter wraps rather than panics, and a token from a full turn ago is not mistaken for the newest
+        // one only because the values are equal after the wrap (the period of 2^64 changes is not reachable).
+        let max = SettleOwner(u64::MAX);
+        assert_eq!(max.next(), SettleOwner(0));
+        assert!(!max.next().is_newest(max));
     }
 
     #[test]

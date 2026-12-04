@@ -89,8 +89,17 @@ pub(crate) fn is_excluded(url: &str, kind: &str) -> bool {
     })
 }
 
+/// The most requests tracked at once. A page can start requests without limit; past this the extra ones are only
+/// counted ([`InFlight::summary`] says so) and the set stays non-empty until as many ends have arrived.
+pub(crate) const MAX_OPEN: usize = 10_000;
+
+/// The most entries a failure message lists.
+pub(crate) const LISTED: usize = 20;
+
 #[derive(Debug, Default)]
 struct State {
+    /// Requests past [`MAX_OPEN`] that were not tracked and have not ended.
+    overflow: u64,
     /// `(session, requestId)` to the URL, cut and escaped for a failure message.
     open: BTreeMap<(String, String), String>,
     /// How many ids were ever inserted (a repeat of a redirect counts once).
@@ -115,16 +124,26 @@ impl InFlight {
         let mut s = self.lock();
         if is_excluded(url, kind) {
             s.open.remove(&key);
-        } else if s.open.insert(key, peer_text(url)).is_none() {
+        } else if let Some(known) = s.open.get_mut(&key) {
+            *known = peer_text(url);
+        } else if s.open.len() >= MAX_OPEN {
+            s.overflow = s.overflow.saturating_add(1);
+        } else {
+            s.open.insert(key, peer_text(url));
             s.inserted = s.inserted.saturating_add(1);
         }
     }
 
     /// `Network.loadingFinished` and `Network.loadingFailed`.
     pub(crate) fn ended(&self, session: &str, id: &str) {
-        self.lock()
-            .open
-            .remove(&(session.to_owned(), id.to_owned()));
+        let mut s = self.lock();
+        if s.open
+            .remove(&(session.to_owned(), id.to_owned()))
+            .is_none()
+        {
+            // An id that was not tracked may be one past the cap.
+            s.overflow = s.overflow.saturating_sub(1);
+        }
     }
 
     /// A target went away: its requests are not coming back.
@@ -134,7 +153,25 @@ impl InFlight {
 
     /// Nothing is in flight.
     pub(crate) fn is_empty(&self) -> bool {
-        self.lock().open.is_empty()
+        let s = self.lock();
+        s.open.is_empty() && s.overflow == 0
+    }
+
+    /// What a failure message says: the first [`LISTED`] URLs, then "and N more", then the count of requests past
+    /// [`MAX_OPEN`]. Empty when nothing is in flight.
+    pub(crate) fn summary(&self) -> Vec<String> {
+        let s = self.lock();
+        let mut out: Vec<String> = s.open.values().take(LISTED).cloned().collect();
+        if s.open.len() > LISTED {
+            out.push(format!("and {} more", s.open.len().saturating_sub(LISTED)));
+        }
+        if s.overflow > 0 {
+            out.push(format!(
+                "and {} more that were not tracked (over {MAX_OPEN})",
+                s.overflow
+            ));
+        }
+        out
     }
 
     /// The URLs still in flight, for the failure message of a wait.
