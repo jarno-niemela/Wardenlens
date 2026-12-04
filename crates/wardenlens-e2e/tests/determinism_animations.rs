@@ -159,6 +159,28 @@ async fn layer_c_script_animations_are_finished_or_paused_and_shots_are_identica
     .unwrap();
 }
 
+/// What the freeze asserts is the result, not that it tried: a page whose `Animation.prototype` methods do
+/// nothing (a script that defeats the freeze) leaves its animations running, and that is reported with the
+/// state, not passed.
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn an_animation_the_freeze_could_not_stop_is_reported_with_its_state() {
+    tokio::time::timeout(GUARD, async {
+        let f = page_fixture(
+            "Animation.prototype.pause = function () {}; Animation.prototype.finish = function () {}; document.getElementById('box').animate([{ marginLeft: '0px' }, { marginLeft: '50px' }], { duration: 700, iterations: Infinity });",
+        )
+        .await;
+        f.open("/").await.unwrap();
+        let err = f.page().freeze().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::PageNotFrozen { .. }), "{msg}");
+        assert!(msg.contains("is running, not finished or paused"), "{msg}");
+        f.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// A new animation started after the freeze, before the next shot, is frozen by that shot's own freeze: the
 /// sequence is freeze, shot, frames, shot, every time.
 #[tokio::test]

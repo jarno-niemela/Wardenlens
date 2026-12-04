@@ -63,23 +63,29 @@ async fn state(f: &wardenlens_e2e::Fixture) -> serde_json::Value {
     .await
 }
 
-/// The M13 page: the condition becomes true in a microtask after the last DOM change, so no mutation
-/// announces it. A mutation-only wait hung to its guard on it; the animation-frame re-check resolves.
+/// The M13 page: the condition becomes true in a microtask, with **no** DOM change after the wait began, so no
+/// mutation announces it. A mutation-only wait hung to its guard on it; the animation-frame re-check resolves.
+/// The order is forced without a sleep: the condition itself says when the wait has started checking
+/// (`__polled`), and only then does the test release the state.
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn wait_for_sees_state_that_no_mutation_announces() {
     tokio::time::timeout(GUARD, async {
-        let f = fixture(
-            "<p id=\"w\">?</p>",
-            "document.getElementById('w').textContent = 'a'; fetch('/api/v1/session').then(() => {}, () => {}).then(() => { window.__flag = true; });",
+        let f = fixture("<p id=\"w\">?</p>", "window.__flag = false;").await;
+        f.open("/").await.unwrap();
+        let page = f.page();
+        let waiter = tokio::spawn(async move {
+            page.wait_for("(window.__polled = true, window.__flag === true)")
+                .await
+        });
+        // The wait has made its first check: from here on nothing but the frames can see a change.
+        evaluate_promise(
+            &f.page(),
+            "new Promise((resolve) => { (function look() { if (window.__polled === true) { resolve(1); } else { requestAnimationFrame(look); } })(); })",
         )
         .await;
-        f.open("/").await.unwrap();
-        f.wait_for("window.__flag === true").await.unwrap();
-        assert_eq!(
-            evaluate_promise(&f.page(), "window.__flag").await,
-            json!(true)
-        );
+        evaluate_promise(&f.page(), "Promise.resolve().then(() => { window.__flag = true; })").await;
+        waiter.await.unwrap().unwrap();
         f.finish().await.unwrap();
     })
     .await
@@ -239,7 +245,7 @@ async fn a_page_that_never_says_it_is_ready_fails_naming_the_attribute() {
         f.open("/").await.unwrap();
         let err = f
             .page()
-            .set_view_within(800, Theme::Light, Duration::from_millis(600))
+            .set_view_within(800, Theme::Light, Duration::from_secs(3))
             .await
             .unwrap_err();
         let msg = err.to_string();

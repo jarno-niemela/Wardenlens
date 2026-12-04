@@ -564,7 +564,7 @@ async fn a_page_that_never_settles_fails_naming_each_missing_condition() {
         });
         let err = r
             .page
-            .set_view_within(800, Theme::Dark, Duration::from_millis(150))
+            .set_view_within(800, Theme::Dark, Duration::from_secs(1))
             .await
             .unwrap_err();
         let msg = err.to_string();
