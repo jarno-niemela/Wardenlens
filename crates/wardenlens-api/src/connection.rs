@@ -9,6 +9,8 @@
 //!   body error, a dropped sender or an application `RST_STREAM` cannot cut it;
 //! * **wait until the connection task has ended** ([`ConnectionControl::ended`]), so a pump can
 //!   keep its permit until the memory it pinned is certainly released;
+//! * **count the media streams of the connection** ([`ConnectionControl::media`], ADR 0008
+//!   section 4): the per-connection budget and live sub-cap;
 //! * **start the total deadline of a public asset response**
 //!   ([`ConnectionControl::start_asset_deadline`]). Live, upgraded and download responses never
 //!   start it.
@@ -26,10 +28,14 @@
 //! release, what the upgrade owner itself holds (its own buffers, its live-stream permit) is the
 //! owner's to free; its next I/O call fails with `ConnectionAborted`.
 
+mod media;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
+
+pub(crate) use self::media::{MediaBudget, MediaGuard, MediaRefusal};
 
 /// Both halves of one connection's control channel.
 ///
@@ -44,6 +50,7 @@ pub fn connection_control(asset_deadline: Duration) -> (ConnectionControl, Conne
             abort: Arc::new(abort_tx),
             ended: ended_rx,
             asset_deadline,
+            media: MediaBudget::default(),
         },
         ConnectionEnd {
             abort: AbortSignal(abort_rx),
@@ -58,9 +65,16 @@ pub struct ConnectionControl {
     abort: Arc<watch::Sender<bool>>,
     ended: watch::Receiver<()>,
     asset_deadline: Duration,
+    media: MediaBudget,
 }
 
 impl ConnectionControl {
+    /// This connection's media-stream budget (ADR 0008 section 4): shared by every request on
+    /// the connection, because every request carries a clone of this handle.
+    pub(crate) fn media(&self) -> &MediaBudget {
+        &self.media
+    }
+
     /// Asks the accept loop to abort this connection: `GOAWAY`, then a hard close after one
     /// second (HTTP/1: the connection is closed; an upgraded socket is closed by the accept loop
     /// after one second, even if its owner never polls it). Idempotent; it never blocks.
