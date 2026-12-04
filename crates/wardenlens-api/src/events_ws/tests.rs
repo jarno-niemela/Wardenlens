@@ -34,11 +34,13 @@ use super::message::{
     ArchiveAlert, CameraHealth, CameraState, EncodeError, MAX_OUTBOUND_BYTES, Outbound,
     ResyncReason, StorageAlert, TierAlert, encode, epoch_text,
 };
+use super::revalidate::Revalidation;
 use super::session::{CLOSE_WAIT, SEND_TIMEOUT, Wire, run};
 use super::shutdown::{ShutdownSignal, shutdown_channel};
 use super::slots::{Refusal, Slots};
 use crate::auth::Principal;
 use crate::cameras::{CameraPorts, FailureKindDto};
+use crate::revalidation::{CheckError, Credential, Revalidate, Verdict};
 use crate::storage::{ArchiveStateDto, TickErrorDto, UnavailableCauseDto};
 
 // ---- messages -------------------------------------------------------------------------------
@@ -904,6 +906,26 @@ impl Clock for FixedClock {
     }
 }
 
+/// A re-validation that always finds the credential good: for the tests of everything else.
+struct AlwaysValid;
+
+impl Revalidate for AlwaysValid {
+    fn check(
+        self: Arc<Self>,
+        _credential: Credential,
+    ) -> crate::auth::BoxFuture<'static, Result<Verdict, CheckError>> {
+        Box::pin(std::future::ready(Ok(Verdict::Valid)))
+    }
+}
+
+fn always_valid() -> Revalidation {
+    Revalidation {
+        since: tokio::time::Instant::now(),
+        credential: Credential::Token("t".to_owned()),
+        checker: Arc::new(AlwaysValid),
+    }
+}
+
 fn settings(shutdown: ShutdownSignal) -> EventSocketSettings {
     EventSocketSettings::new(16, 4, shutdown, Arc::new(FixedClock(1_764_410_000_123)))
 }
@@ -1197,6 +1219,7 @@ fn start(rig: Rig, shutdown: ShutdownSignal, capacity: Option<usize>) -> Running
         slot,
         "0123456789abcdef".to_owned(),
         s,
+        always_valid(),
     ));
     Running {
         peer,
@@ -1476,6 +1499,7 @@ async fn a_peer_that_never_reads_from_the_start_is_dropped_after_5_seconds() {
         slot,
         "e".to_owned(),
         settings(ShutdownSignal::never()),
+        always_valid(),
     )
     .await;
     assert_eq!(started.elapsed(), SEND_TIMEOUT);
@@ -1537,6 +1561,7 @@ async fn shutdown_during_a_stalled_connect_sequence_closes_1001() {
         held,
         "e".to_owned(),
         settings(signal),
+        always_valid(),
     ));
     tokio::time::sleep(S).await;
     trigger.fire();
@@ -1564,7 +1589,7 @@ async fn shutdown_during_a_resync_closes_1001() {
     let slots = Arc::clone(&hub.slots);
     let held = slots.try_acquire(token("t"), 16, 4).unwrap();
     let s = settings(signal).with_feed_capacity(1);
-    let task = tokio::spawn(run(w, hub, held, "e".to_owned(), s));
+    let task = tokio::spawn(run(w, hub, held, "e".to_owned(), s, always_valid()));
     for _ in 0..3 {
         peer.json().await;
     }
@@ -1621,7 +1646,14 @@ async fn a_lagging_socket_gets_resync_and_a_snapshot_while_a_fast_one_does_not()
     let s = settings(signal).with_feed_capacity(2);
     for w in [slow_wire, fast_wire] {
         let held = slots.try_acquire(token("t"), 16, 4).unwrap();
-        tokio::spawn(run(w, Arc::clone(&hub), held, "e".to_owned(), s.clone()));
+        tokio::spawn(run(
+            w,
+            Arc::clone(&hub),
+            held,
+            "e".to_owned(),
+            s.clone(),
+            always_valid(),
+        ));
     }
     for p in [&mut slow, &mut fast] {
         for kind in ["hello", "camera_health", "storage_alert"] {
@@ -1696,7 +1728,14 @@ async fn the_resync_snapshot_reflects_the_state_after_the_missed_changes() {
     let (w, mut peer) = wire();
     let slot = slots.try_acquire(token("t"), 16, 4).unwrap();
     let s = settings(ShutdownSignal::never()).with_feed_capacity(1);
-    tokio::spawn(run(w, Arc::clone(&hub), slot, "e".to_owned(), s));
+    tokio::spawn(run(
+        w,
+        Arc::clone(&hub),
+        slot,
+        "e".to_owned(),
+        s,
+        always_valid(),
+    ));
     for _ in 0..3 {
         peer.json().await;
     }
@@ -2122,6 +2161,11 @@ mod handler {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("nobody")
             .to_owned();
+        // The one caller named `nostart` reaches the handler without the layer's `LookupStart`.
+        if who != "nostart" {
+            req.extensions_mut()
+                .insert(crate::revalidation::LookupStart(tokio::time::Instant::now()));
+        }
         req.extensions_mut().insert(Caller::Token {
             role: Role::Viewer,
             id: who,
@@ -2130,12 +2174,23 @@ mod handler {
     }
 
     async fn serve(rig: &Rig, settings: Option<EventSocketSettings>) -> SocketAddr {
+        serve_with(rig, settings, true).await
+    }
+
+    async fn serve_with(
+        rig: &Rig,
+        settings: Option<EventSocketSettings>,
+        checker: bool,
+    ) -> SocketAddr {
         let mut app = Router::new()
             .route("/ws", get(events_ws::<Dir, Links, Stor>))
             .with_state(Arc::clone(&rig.hub))
             .layer(middleware::from_fn(as_caller));
         if let Some(s) = settings {
             app = app.layer(Extension(s));
+        }
+        if checker {
+            app = app.layer(Extension(always_valid().checker));
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2230,6 +2285,27 @@ mod handler {
         let addr = serve(&rig, None).await;
         assert_eq!(upgrade(addr, "a").await.status, 503);
         assert_eq!(rig.hub.slots.open(), 0);
+    }
+
+    /// With no way to re-validate a socket would never learn its credential was revoked: refuse
+    /// (fail closed), and take no slot.
+    #[tokio::test]
+    async fn a_router_without_a_revalidator_refuses_to_upgrade_and_takes_no_slot() {
+        let rig = rig();
+        let addr = serve_with(&rig, Some(settings(2, 1)), false).await;
+        assert_eq!(upgrade(addr, "a").await.status, 503);
+        assert_eq!(rig.hub.slots.open(), 0);
+    }
+
+    /// Without the layer's `LookupStart` the handler cannot count `L`: fail closed like a missing
+    /// caller (the `Extension` extractor answers `500`), and take no slot.
+    #[tokio::test]
+    async fn a_request_without_the_lookup_start_is_refused_and_takes_no_slot() {
+        let rig = rig();
+        let addr = serve(&rig, Some(settings(2, 1))).await;
+        assert_eq!(upgrade(addr, "nostart").await.status, 500);
+        assert_eq!(rig.hub.slots.open(), 0);
+        assert_eq!(upgrade(addr, "a").await.status, 101);
     }
 
     #[tokio::test]
@@ -2351,3 +2427,5 @@ async fn a_connect_that_cannot_get_a_fresh_poll_counts_the_timeout_and_still_con
     assert_eq!(run.peer.json().await["type"], "camera_health");
     assert_eq!(run.peer.json().await["type"], "storage_alert");
 }
+
+mod revalidation;

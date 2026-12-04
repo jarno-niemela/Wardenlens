@@ -248,4 +248,20 @@ impl TokenStore for SharedIndex {
             })?
             .map_err(|_| TokenStoreError::Failed)
     }
+
+    /// The re-validation of an authenticated socket: the authenticated share of the permits (the
+    /// 4 reserved included), so an unauthenticated flood cannot fail it (ADR 0007 section 9).
+    async fn find_authenticated(
+        &self,
+        id: &TokenId,
+    ) -> Result<Option<TokenRecord>, TokenStoreError> {
+        let id = *id;
+        self.read(move |index| index.find_token(&id))
+            .await
+            .map_err(|e| match e {
+                RequestError::Unavailable => TokenStoreError::Unavailable,
+                RequestError::Failed => TokenStoreError::Failed,
+            })?
+            .map_err(|_| TokenStoreError::Failed)
+    }
 }

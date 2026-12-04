@@ -3,8 +3,9 @@
 //!
 //! This task (#300) owns the socket's plumbing and the two non-event message types,
 //! `camera_health` and `storage_alert`, fed from the camera and storage ports. The event
-//! messages are #313's; credential re-validation (`4401`, `1011`) and the shared lookup
-//! semaphore are #490's (the seam is documented in [`session`]).
+//! messages are #313's. Credential re-validation (`4401`, `1011`, #490) is in [`revalidate`]; the
+//! upgrade's own lookup is the layer's, bounded by the same 16 lookup permits and 2 s deadline as
+//! every REST route (in the wiring's store adapter).
 //!
 //! * **Auth and order of refusals.** The one authentication layer runs first (the route's row
 //!   is `Csrf::OriginOnly`: a cookie upgrade requires an allowed `Origin`, a bearer client may
@@ -25,6 +26,7 @@ mod frame;
 mod hub;
 mod liveness;
 mod message;
+mod revalidate;
 mod session;
 mod shutdown;
 mod slots;
@@ -48,6 +50,7 @@ pub use self::shutdown::{ShutdownSignal, ShutdownTrigger, shutdown_channel};
 use self::slots::Refusal;
 use crate::auth::Caller;
 use crate::error::ErrorBody;
+use crate::revalidation::{LookupStart, Revalidate};
 
 /// The inbound ceiling, set as both `max_message_size` and `max_frame_size` (ADR 0007 section 9).
 const MAX_INBOUND: usize = frame::MAX_INBOUND_BYTES;
@@ -138,6 +141,8 @@ pub(crate) async fn events_ws<D, C, T>(
     State(hub): State<Arc<Hub<D, C, T>>>,
     Extension(caller): Extension<Caller>,
     settings: Option<Extension<EventSocketSettings>>,
+    checker: Option<Extension<Arc<dyn Revalidate>>>,
+    Extension(lookup_start): Extension<LookupStart>,
     ws: WebSocketUpgrade,
 ) -> Response
 where
@@ -146,6 +151,11 @@ where
     T: StorageStatus + Send + Sync + 'static,
 {
     let Some(Extension(settings)) = settings else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // Without a way to re-validate, a socket would never learn its credential was revoked: fail
+    // closed, as for missing settings.
+    let Some(Extension(checker)) = checker else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let Some(epoch) = hub.epoch.clone() else {
@@ -160,11 +170,18 @@ where
         Err(Refusal::PerPrincipal) => return refusal(StatusCode::TOO_MANY_REQUESTS),
         Err(Refusal::Global) => return refusal(StatusCode::SERVICE_UNAVAILABLE),
     };
+    // `L`: the layer's start of the credential lookup (required, like the caller: fail closed).
+    let since = lookup_start.0;
+    let revalidation = revalidate::Revalidation {
+        since,
+        credential: caller.credential(),
+        checker,
+    };
     ws.read_buffer_size(READ_BUFFER)
         .write_buffer_size(WRITE_BUFFER)
         .max_write_buffer_size(MAX_WRITE_BUFFER)
         .max_message_size(MAX_INBOUND)
         .max_frame_size(MAX_INBOUND)
         .accept_unmasked_frames(false)
-        .on_upgrade(move |socket| session::run(socket, hub, slot, epoch, settings))
+        .on_upgrade(move |socket| session::run(socket, hub, slot, epoch, settings, revalidation))
 }
