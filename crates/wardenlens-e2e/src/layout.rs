@@ -80,6 +80,11 @@ impl BrowserDir {
     ///
     /// [`Error::Layout`] naming the step and path; [`Error::NonUtf8Path`] when `base` is not UTF-8.
     pub(crate) fn create(base: &Path) -> Result<Self, Error> {
+        Self::create_with_fonts(base, &crate::fonts::font_dir())
+    }
+
+    /// [`BrowserDir::create`] with the font directory named (a test points it at a broken one).
+    pub(crate) fn create_with_fonts(base: &Path, fonts: &Path) -> Result<Self, Error> {
         if base.to_str().is_none() {
             return Err(Error::NonUtf8Path(base.to_path_buf()));
         }
@@ -108,14 +113,16 @@ impl BrowserDir {
             .map_err(layout_err("creating", &default_dir))?;
         let prefs = default_dir.join("Preferences");
         fs::write(&prefs, PREFERENCES).map_err(layout_err("writing", &prefs))?;
-        let fonts = crate::fonts::font_dir();
         for file in crate::fonts::FONT_FILES {
             let font = fonts.join(file);
             fs::metadata(&font).map_err(layout_err("finding the bundled font", &font))?;
         }
-        let (Some(fonts_text), Some(cache_text)) = (fonts.to_str(), this.font_cache.to_str())
-        else {
-            return Err(Error::NonUtf8Path(fonts));
+        // The path that cannot be text is the one named.
+        let Some(fonts_text) = fonts.to_str() else {
+            return Err(Error::NonUtf8Path(fonts.to_path_buf()));
+        };
+        let Some(cache_text) = this.font_cache.to_str() else {
+            return Err(Error::NonUtf8Path(this.font_cache.clone()));
         };
         fs::write(
             &this.fonts_conf,

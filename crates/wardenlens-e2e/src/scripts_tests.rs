@@ -397,7 +397,10 @@ fn the_clock_replaces_every_way_to_the_original_constructors() {
         "put(dtfProto, 'formatToParts', formatToParts);",
         "tryDefine(dtfProto, 'format',",
         "tryDefine(perfProto, 'timeOrigin',",
-        "tryDefine(G.PerformanceTiming.prototype, 'navigationStart',",
+        "tryDefine(TimingProto, tName,",
+        "put(TimingProto, 'toJSON', timingToJSON);",
+        "put(perfProto, 'toJSON', perfToJSON);",
+        "tryDefine(DocProto, 'lastModified',",
     ] {
         assert!(CLOCK_JS.contains(needle), "{needle}");
     }

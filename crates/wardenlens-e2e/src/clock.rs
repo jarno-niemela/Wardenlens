@@ -7,7 +7,7 @@
 //! one of them and, if both, the newer last. The reporter, the WebRTC wrapper and the random shim are
 //! separate registrations that are never removed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -53,16 +53,27 @@ struct Applied {
     id: Option<String>,
     /// The instant that registration was made at.
     ms: Option<i64>,
+    /// Registrations that were replaced but could not be removed yet (the removal failed): retried by the
+    /// next sync, so a failed removal leaks nothing and loses no identifier.
+    stale: Vec<String>,
 }
 
 type Entry = Arc<tokio::sync::Mutex<Applied>>;
+
+#[derive(Debug, Default)]
+struct Targets {
+    followed: BTreeMap<String, Entry>,
+    /// Sessions that detached. A session id is never reused, so a detach that is handled **before** the
+    /// target's set-up reaches the clock step must keep that step from registering it.
+    forgotten: BTreeSet<String>,
+}
 
 /// The instant of the page clock and the targets whose clock script follows it. It starts at the fake
 /// clock's start, [`START_UNIX_MS`].
 #[derive(Debug)]
 pub(crate) struct PageClock {
     ms: std::sync::atomic::AtomicI64,
-    targets: std::sync::Mutex<BTreeMap<String, Entry>>,
+    targets: std::sync::Mutex<Targets>,
 }
 
 impl Default for PageClock {
@@ -83,93 +94,136 @@ impl PageClock {
         self.ms.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Moves the instant forward. **Monotone**: an instant earlier than the current one is ignored, so two
+    /// overlapping advances whose calls finish in the other order still end at the later instant (the fake
+    /// clock only moves forward too).
     pub(crate) fn set(&self, unix_ms: i64) {
-        self.ms.store(unix_ms, std::sync::atomic::Ordering::SeqCst);
+        self.ms
+            .fetch_max(unix_ms, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Targets> {
         self.targets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The entry of `session`, made when it is new.
-    fn entry(&self, session: &str) -> Entry {
-        self.lock().entry(session.to_owned()).or_default().clone()
+    /// Starts following `session` (**the only place an entry is made**): the existing entry when there is
+    /// one, a new one otherwise, and `None` when the session detached already.
+    fn register(&self, session: &str) -> Option<Entry> {
+        let mut t = self.lock();
+        if t.forgotten.contains(session) {
+            return None;
+        }
+        Some(t.followed.entry(session.to_owned()).or_default().clone())
+    }
+
+    /// The entry of a session that is followed now; never makes one.
+    fn existing(&self, session: &str) -> Option<Entry> {
+        self.lock().followed.get(session).cloned()
     }
 
     fn is_registered(&self, session: &str) -> bool {
-        self.lock().contains_key(session)
+        self.lock().followed.contains_key(session)
     }
 
-    /// Forgets a target that detached.
+    /// Forgets a target that detached, for good.
     pub(crate) fn forget(&self, session: &str) {
-        self.lock().remove(session);
+        let mut t = self.lock();
+        t.followed.remove(session);
+        t.forgotten.insert(session.to_owned());
     }
 
     pub(crate) fn sessions(&self) -> Vec<String> {
-        self.lock().keys().cloned().collect()
+        self.lock().followed.keys().cloned().collect()
     }
 }
 
-/// Brings the clock script of `session` to the page clock's current instant: registers it (the first
-/// time, running it in the current document too), or replaces it. Repeats until the instant it applied is
-/// the current one, so an `advance` that ran meanwhile is not lost, and never lets two calls for one target
-/// interleave (the entry's lock).
+/// Starts following `session` and brings its clock script to the page clock's current instant: registers it
+/// (running it in the current document too). **The set-up of a target calls this once**; a session that
+/// detached before (or while) it ran is not registered, and that is success.
+///
+/// # Errors
+///
+/// See [`sync_entry`].
+pub(crate) async fn sync_target(cdp: &Cdp, layers: &Layers, session: &str) -> Result<(), Error> {
+    match layers.page_clock().register(session) {
+        Some(entry) => sync_entry(cdp, layers, session, &entry).await,
+        None => Ok(()),
+    }
+}
+
+/// Brings the clock script of a followed target to the page clock's current instant: registers the new
+/// one, then removes the old. Repeats until the instant it applied is the current one, so an `advance` that
+/// ran meanwhile is not lost, never lets two calls for one target interleave (the entry's lock), and stops
+/// quietly once the target is no longer followed (it detached while this waited for the lock or for Chrome).
 ///
 /// # Errors
 ///
 /// The CDP error of a step; [`Error::Protocol`] when `Page.addScriptToEvaluateOnNewDocument` answers no
 /// identifier.
-pub(crate) async fn sync_target(cdp: &Cdp, layers: &Layers, session: &str) -> Result<(), Error> {
-    let entry = layers.page_clock().entry(session);
+async fn sync_entry(cdp: &Cdp, layers: &Layers, session: &str, entry: &Entry) -> Result<(), Error> {
     let mut applied = entry.lock().await;
     loop {
-        let ms = layers.page_clock().ms();
-        if applied.ms == Some(ms) {
+        if !layers.page_clock().is_registered(session) {
             return Ok(());
         }
-        let added = cdp
-            .send(
-                Some(session),
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": clock_source(ms), "runImmediately": true }),
-            )
-            .await?;
-        let id = added
-            .get("identifier")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::Protocol(
-                    "Page.addScriptToEvaluateOnNewDocument returned no identifier".to_owned(),
+        let ms = layers.page_clock().ms();
+        if applied.ms == Some(ms) && applied.stale.is_empty() {
+            return Ok(());
+        }
+        if applied.ms != Some(ms) {
+            let added = cdp
+                .send(
+                    Some(session),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": clock_source(ms), "runImmediately": true }),
                 )
-            })?
-            .to_owned();
-        if let Some(old) = applied.id.take() {
+                .await?;
+            let id = added
+                .get("identifier")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::Protocol(
+                        "Page.addScriptToEvaluateOnNewDocument returned no identifier".to_owned(),
+                    )
+                })?
+                .to_owned();
+            // The new identifier is kept **before** the old one is removed: a failed removal must not
+            // lose it.
+            if let Some(old) = applied.id.replace(id) {
+                applied.stale.push(old);
+            }
+            applied.ms = Some(ms);
+        }
+        while let Some(old) = applied.stale.first().cloned() {
             cdp.send(
                 Some(session),
                 "Page.removeScriptToEvaluateOnNewDocument",
                 json!({ "identifier": old }),
             )
             .await?;
+            applied.stale.remove(0);
         }
-        applied.id = Some(id);
-        applied.ms = Some(ms);
     }
 }
 
-/// Sets the page clock to `unix_ms` and brings every registered target to it.
+/// Sets the page clock to `unix_ms` (never backwards) and brings every followed target to it. A target
+/// that is not followed any more is skipped, never re-created.
 ///
 /// A target that detached while this ran (its entry is gone) is not an error.
 ///
 /// # Errors
 ///
-/// The first error of a target that is still registered.
+/// The first error of a target that is still followed.
 pub(crate) async fn follow(cdp: &Cdp, layers: &Layers, unix_ms: i64) -> Result<(), Error> {
     layers.page_clock().set(unix_ms);
     let mut first = None;
     for session in layers.page_clock().sessions() {
-        if let Err(e) = sync_target(cdp, layers, &session).await
+        let Some(entry) = layers.page_clock().existing(&session) else {
+            continue;
+        };
+        if let Err(e) = sync_entry(cdp, layers, &session, &entry).await
             && layers.page_clock().is_registered(&session)
             && first.is_none()
         {

@@ -6,6 +6,7 @@
 //! Needs a Chrome, so every test is `#[ignore]`d and run by `scripts/gate-ui`.
 
 #![expect(
+    clippy::unwrap_used,
     clippy::panic,
     reason = "helpers outside #[test] fns; clippy.toml's in-test allowances do not reach them"
 )]
@@ -31,6 +32,11 @@ const PROBE: &str = r"(async () => {
   out.dateUtc = Date.UTC(2020, 0, 1);
   out.dateParse = Date.parse('2020-01-01T00:00:00Z');
   out.timeOrigin = performance.timeOrigin;
+  out.lastModified = document.lastModified;
+  out.timingFields = ['navigationStart', 'fetchStart', 'requestStart', 'responseEnd', 'domInteractive', 'domComplete', 'loadEventStart', 'loadEventEnd'].map((k) => performance.timing[k]);
+  out.timingJson = JSON.parse(JSON.stringify(performance)).timing.navigationStart;
+  out.perfToJson = performance.toJSON().timeOrigin;
+  out.navAfterJson = performance.timing.navigationStart;
   out.navigationStart = performance.timing.navigationStart;
   out.fileDefault = new File([], 'x').lastModified;
   out.fileUndefined = new File([], 'x', { lastModified: undefined }).lastModified;
@@ -86,26 +92,47 @@ const PROBE: &str = r"(async () => {
 const IFRAME_SETUP: &str = "(() => { const f = document.createElement('iframe'); f.id = 'f1'; document.body.appendChild(f); return true; })()";
 const IFRAME_PROBE: &str = "(() => { const w = document.querySelector('#f1').contentWindow; return { dateNow: w.Date.now(), newDate: new w.Date().getTime(), timeOrigin: w.performance.timeOrigin, file: new w.File([], 'x').lastModified, fileCtor: new (new w.File([], 'x').constructor)([], 'y').lastModified }; })()";
 
-fn text_at(ms: i64) -> (&'static str, &'static str, &'static str) {
+fn text_at(ms: i64) -> (&'static str, &'static str, &'static str, &'static str) {
     // The instants these tests use: START (2026-01-15T12:00:00Z) and START + 1 h and + 1 day 2 h 3 min 4 s.
     match ms {
         1_768_478_400_000 => (
             "Thu Jan 15 2026 12:00:00 GMT+0000 (Coordinated Universal Time)",
             "Jan 15, 2026, 12:00:00 PM",
             "2026-01-15T12:00:00",
+            "01/15/2026 12:00:00",
         ),
         1_768_482_000_000 => (
             "Thu Jan 15 2026 13:00:00 GMT+0000 (Coordinated Universal Time)",
             "Jan 15, 2026, 1:00:00 PM",
             "2026-01-15T13:00:00",
+            "01/15/2026 13:00:00",
         ),
         other => panic!("no expected text for {other}"),
     }
 }
 
+/// The `performance.timing` fields of `p`.
+fn assert_timing_at(p: &Value, ms: i64, who: &str) {
+    // Every `performance.timing` field is the instant plus the real offset: the first is the instant, the
+    // others are not before it and within a minute of it (0 is a field the browser has not set yet).
+    let fields: Vec<i64> = p["timingFields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    assert_eq!(fields.first(), Some(&ms), "{who}: navigationStart");
+    for (i, t) in fields.iter().enumerate() {
+        assert!(
+            *t == 0 || (ms..=ms.saturating_add(60_000)).contains(t),
+            "{who}: timing field {i} = {t}"
+        );
+    }
+}
+
 /// Asserts that every frozen source of `p` is the instant `ms`.
 fn assert_frozen_at(p: &Value, ms: i64, who: &str) {
-    let (date_text, intl_text, plain) = text_at(ms);
+    let (date_text, intl_text, plain, last_modified) = text_at(ms);
     // CDP answers an integral double as a JSON integer: the comparison is exact.
     let n = |k: &str| p[k].clone();
     let ms_f = json!(ms);
@@ -124,6 +151,23 @@ fn assert_frozen_at(p: &Value, ms: i64, who: &str) {
         assert_eq!(n(k), ms_f, "{who}: {k}");
     }
     assert_eq!(p["dateCall"], date_text, "{who}: Date()");
+    assert_eq!(
+        p["lastModified"], last_modified,
+        "{who}: document.lastModified"
+    );
+    assert_eq!(
+        p["timingJson"], ms_f,
+        "{who}: JSON.stringify(performance).timing"
+    );
+    assert_eq!(
+        p["perfToJson"], ms_f,
+        "{who}: performance.toJSON().timeOrigin"
+    );
+    assert_eq!(
+        p["navAfterJson"], ms_f,
+        "{who}: serialising performance must not change what the live timing object says"
+    );
+    assert_timing_at(p, ms, who);
     for k in [
         "intlFormat",
         "intlFormatExplicit",
@@ -302,11 +346,7 @@ async fn the_page_clock_follows_advance_in_the_current_document_a_new_one_and_a_
         assert_frozen_at(&p, moved, "a document loaded after advance");
         evaluate_promise(&page, IFRAME_SETUP).await;
         assert_iframe_at(&iframe_probe(&page).await, moved, "the new document's");
-
-        // And the first instant is not what a later navigation shows.
-        f.advance(Duration::ZERO).await.unwrap();
-        f.open("/").await.unwrap();
-        assert_frozen_at(&probe(&page).await, moved, "after a zero advance");
+        // (That a zero advance sends no command is pinned by `clock::tests::an_unchanged_instant_sends_nothing`.)
         f.finish().await.unwrap();
     })
     .await

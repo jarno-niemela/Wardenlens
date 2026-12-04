@@ -547,3 +547,59 @@ fn suffix_length_and_pid_digits_are_part_of_the_shape() {
         assert!(is_harness_dir_name(ok), "{ok}");
     }
 }
+
+// ---- the bundled font directory ----
+
+/// A font directory that lacks a bundled file is a layout error that names the step and the file.
+#[test]
+fn a_missing_bundled_font_is_a_layout_error_naming_the_file() {
+    let base = tempfile::tempdir().unwrap();
+    let fonts = tempfile::tempdir().unwrap();
+    // Every face but the last.
+    for name in &crate::fonts::FONT_FILES[..3] {
+        fs::write(fonts.path().join(name), b"x").unwrap();
+    }
+    let err = BrowserDir::create_with_fonts(base.path(), fonts.path()).unwrap_err();
+    let Error::Layout { what, path, source } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(*what, "finding the bundled font");
+    assert_eq!(path, &fonts.path().join(crate::fonts::FONT_FILES[3]));
+    assert_eq!(source.kind(), io::ErrorKind::NotFound);
+}
+
+/// A font directory whose path is not text is `NonUtf8Path` **naming that directory** (not the cache).
+#[test]
+fn a_non_utf8_font_directory_names_the_font_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let fonts = parent
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"f\xffonts"));
+    fs::create_dir(&fonts).unwrap();
+    for name in crate::fonts::FONT_FILES {
+        fs::write(fonts.join(name), b"x").unwrap();
+    }
+    let err = BrowserDir::create_with_fonts(base.path(), &fonts).unwrap_err();
+    assert!(
+        matches!(&err, Error::NonUtf8Path(p) if *p == fonts),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_complete_font_directory_is_what_the_fontconfig_names() {
+    let base = tempfile::tempdir().unwrap();
+    let fonts = tempfile::tempdir().unwrap();
+    for name in crate::fonts::FONT_FILES {
+        fs::write(fonts.path().join(name), b"x").unwrap();
+    }
+    let d = BrowserDir::create_with_fonts(base.path(), fonts.path()).unwrap();
+    let conf = fs::read_to_string(&d.fonts_conf).unwrap();
+    assert!(
+        conf.contains(&format!("<dir>{}</dir>", fonts.path().display())),
+        "{conf}"
+    );
+    d.remove().unwrap();
+}

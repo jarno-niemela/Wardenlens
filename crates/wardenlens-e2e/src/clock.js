@@ -7,7 +7,8 @@
   //
   // What it freezes: `Date` (`Date.now()`, `new Date()` with no argument, `Date()`), `Intl.DateTimeFormat`
   // (`format` and `formatToParts` with no or `undefined` argument), `Temporal.Now.*`,
-  // `performance.timeOrigin` (exactly the instant) and `performance.timing.navigationStart`, and `File`
+  // `performance.timeOrigin` (exactly the instant), `performance.timing` (every field, as offsets from the
+  // instant), `document.lastModified` and `File`
   // (a `File` made without `lastModified` gets the instant). **`performance.now()` is deliberately not
   // frozen**: animation-frame loops and the waits need time to move forward.
   //
@@ -133,17 +134,89 @@
     }
   }
 
-  // ---- performance.timeOrigin and performance.timing.navigationStart ----
+  // ---- performance.timeOrigin and performance.timing ----
+  // `timeOrigin` is the instant. Every `performance.timing` field is an absolute Unix time too, and is
+  // frozen as an **offset**: the instant plus (the real field minus the real `navigationStart`), so the
+  // fields stay consistent with each other and with `navigationStart` (which is the instant itself); a
+  // field the browser has not set (0) stays 0. The serialisers (`performance.toJSON()`,
+  // `performance.timing.toJSON()`, `JSON.stringify(performance)`) read the native values and are replaced
+  // to say the same.
   function timeOrigin() { return origin; }
+  var TIMING = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd',
+    'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
+    'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive',
+    'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
   var perfProto = G.Performance !== undefined ? G.Performance.prototype : undefined;
   if (perfProto !== undefined) {
     var to = gopd(perfProto, 'timeOrigin');
     tryDefine(perfProto, 'timeOrigin', accessor(timeOrigin, to === undefined ? true : to.enumerable, true));
   }
-  if (G.PerformanceTiming !== undefined) {
-    var ns = gopd(G.PerformanceTiming.prototype, 'navigationStart');
-    tryDefine(G.PerformanceTiming.prototype, 'navigationStart',
-      accessor(timeOrigin, ns === undefined ? true : ns.enumerable, true));
+  var TimingProto = G.PerformanceTiming !== undefined ? G.PerformanceTiming.prototype : undefined;
+  var realNav = 0;
+  if (TimingProto !== undefined) {
+    var navDesc = gopd(TimingProto, 'navigationStart');
+    if (navDesc !== undefined && navDesc.get !== undefined && G.performance !== undefined) {
+      try { realNav = apply(navDesc.get, G.performance.timing, []); } catch (err) { realNav = 0; }
+    }
+    var shifted = function (real) { return real === 0 ? 0 : origin + (real - realNav); };
+    for (var t = 0; t < TIMING.length; t++) {
+      var tName = TIMING[t];
+      var tDesc = gopd(TimingProto, tName);
+      if (tDesc !== undefined && tDesc.get !== undefined) {
+        // One closure per field: the native getter of this field.
+        tryDefine(TimingProto, tName, accessor((function (native) {
+          return function () { return shifted(apply(native, this, [])); };
+        })(tDesc.get), tDesc.enumerable, true));
+      }
+    }
+    // A serialiser's result is a plain object of numbers made by the browser: its own fields are shifted.
+    var shiftFields = function (obj) {
+      for (var f = 0; f < TIMING.length; f++) {
+        var v = obj[TIMING[f]];
+        if (typeof v === 'number') { defineProperty(obj, TIMING[f], desc(shifted(v), true, true, true)); }
+      }
+      return obj;
+    };
+    var realTimingJSON = TimingProto.toJSON;
+    if (typeof realTimingJSON === 'function') {
+      var timingToJSON = function toJSON() { return shiftFields(apply(realTimingJSON, this, [])); };
+      nameIt(timingToJSON, 'toJSON', 0);
+      put(TimingProto, 'toJSON', timingToJSON);
+    }
+    var realPerfJSON = perfProto !== undefined ? perfProto.toJSON : undefined;
+    if (typeof realPerfJSON === 'function') {
+      var perfToJSON = function toJSON() {
+        var out = apply(realPerfJSON, this, []);
+        defineProperty(out, 'timeOrigin', desc(origin, true, true, true));
+        var timing = out.timing;
+        // `timing` here is the live `PerformanceTiming` object, not a copy: a copy is made by its own
+        // serialiser and that is what is shifted (shifting the live object would shadow its getters).
+        if (typeof realTimingJSON === 'function' && timing !== undefined && timing !== null && typeof timing === 'object') {
+          try { defineProperty(out, 'timing', desc(shiftFields(apply(realTimingJSON, timing, [])), true, true, true)); } catch (err) { /* not a PerformanceTiming: left as it is */ }
+        }
+        return out;
+      };
+      nameIt(perfToJSON, 'toJSON', 0);
+      put(perfProto, 'toJSON', perfToJSON);
+    }
+  }
+
+  // ---- document.lastModified ----
+  // Without a `Last-Modified` header Chrome answers the current time as `MM/DD/YYYY HH:MM:SS` in the local
+  // zone, read at the moment of the call: the instant, in UTC (the zone of the harness's Chrome).
+  var DocProto = G.Document !== undefined ? G.Document.prototype : undefined;
+  var lmDesc = DocProto !== undefined ? gopd(DocProto, 'lastModified') : undefined;
+  if (lmDesc !== undefined && lmDesc.get !== undefined) {
+    var dp = RealDate.prototype;
+    var gMonth = dp.getUTCMonth; var gDay = dp.getUTCDate; var gYear = dp.getUTCFullYear;
+    var gHours = dp.getUTCHours; var gMinutes = dp.getUTCMinutes; var gSeconds = dp.getUTCSeconds;
+    var two = function (n) { return n < 10 ? '0' + n : '' + n; };
+    var lastModified = function () {
+      var d = construct(RealDate, [cur]);
+      return two(apply(gMonth, d, []) + 1) + '/' + two(apply(gDay, d, [])) + '/' + apply(gYear, d, []) + ' ' +
+        two(apply(gHours, d, [])) + ':' + two(apply(gMinutes, d, [])) + ':' + two(apply(gSeconds, d, []));
+    };
+    tryDefine(DocProto, 'lastModified', accessor(lastModified, lmDesc.enumerable, true));
   }
 
   // ---- File ----

@@ -219,6 +219,16 @@ impl Monitor {
         // The clock script: a registration of its own (the only one that is ever replaced), at the instant
         // the page clock has now, running in the first document of a paused target at once.
         if let Err(e) = crate::clock::sync_target(&self.cdp, &self.layers, &session).await {
+            // A target that detached meanwhile is gone, not broken: nothing to record or close.
+            if self
+                .layers
+                .page_clock()
+                .sessions()
+                .iter()
+                .all(|s| *s != session)
+            {
+                return;
+            }
             self.setup_failed(
                 &target_id,
                 &kind,

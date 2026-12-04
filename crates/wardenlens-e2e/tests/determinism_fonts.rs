@@ -79,6 +79,10 @@ const BODY: &str = "<span id=\"t\">Hamburgefonstiv iiii WWWW</span>";
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn only_the_bundled_fonts_are_used_whatever_the_host_has_installed() {
     tokio::time::timeout(GUARD, async {
+        assert!(
+            !host_fonts_that_are_not_bundled().is_empty(),
+            "no host font to hide"
+        );
         let f = fixture(BODY, "window.__done = Promise.resolve(1);").await;
         f.open("/").await.unwrap();
         let page = f.page();
@@ -141,6 +145,10 @@ async fn only_the_bundled_fonts_are_used_whatever_the_host_has_installed() {
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn a_text_run_has_the_width_of_the_bundled_font_for_every_family_that_is_not_bundled() {
     tokio::time::timeout(GUARD, async {
+        assert!(
+            !host_fonts_that_are_not_bundled().is_empty(),
+            "no host font to hide"
+        );
         let f = fixture(BODY, "window.__done = Promise.resolve(1);").await;
         f.open("/").await.unwrap();
         let page = f.page();
@@ -165,6 +173,72 @@ async fn a_text_run_has_the_width_of_the_bundled_font_for_every_family_that_is_n
             assert_eq!(width(&page, family).await, sans, "{family}");
         }
         assert_eq!(width(&page, "monospace").await, mono);
+        f.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Font files of the host that are not the bundled Liberation faces: the precondition of the two tests
+/// above. A host with none would pass them for nothing, so they fail instead.
+fn host_fonts_that_are_not_bundled() -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() && depth < 4 {
+                walk(&path, out, depth.saturating_add(1));
+            } else if path.extension().is_some_and(|x| {
+                ["ttf", "otf", "pfb", "ttc"].contains(&x.to_string_lossy().as_ref())
+            }) && !path.to_string_lossy().to_lowercase().contains("liberation")
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(std::path::Path::new("/usr/share/fonts"), &mut out, 0);
+    out
+}
+
+/// The precondition, and the control of M41 without a browser: with `fc-match`, the generated fontconfig
+/// answers a bundled face for a host family, and the same file with one system directory added answers the
+/// host's. So the two browser tests above can fail when a host font leaks: the host has such fonts.
+#[tokio::test]
+#[ignore = "needs Chrome and fontconfig's fc-match; run by scripts/gate-ui"]
+async fn the_host_has_fonts_the_bundled_configuration_hides() {
+    let host = host_fonts_that_are_not_bundled();
+    assert!(
+        !host.is_empty(),
+        "no non-bundled font under /usr/share/fonts: the font tests would pass for nothing (install a font package, for example fonts-dejavu-core)"
+    );
+    tokio::time::timeout(GUARD, async {
+        let f = fixture(BODY, "window.__done = Promise.resolve(1);").await;
+        let conf = std::fs::read_to_string(f.browser().dir().join("fonts.conf")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let leaky = tmp.path().join("leaky.conf");
+        std::fs::write(
+            &leaky,
+            conf.replace("</fontconfig>", "<dir>/usr/share/fonts</dir>\n</fontconfig>"),
+        )
+        .unwrap();
+        let fc_match = |file: &std::path::Path| -> String {
+            let out = std::process::Command::new("fc-match")
+                .env_clear()
+                .env("FONTCONFIG_FILE", file)
+                .args(["-f", "%{family}", "DejaVu Sans"])
+                .output()
+                .expect("fc-match must be installed for this control");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(fc_match(&f.browser().dir().join("fonts.conf")), "Liberation Sans");
+        let with_host = fc_match(&leaky);
+        assert!(
+            with_host.contains("DejaVu"),
+            "the control: with the host directory the host font is found, got {with_host:?} (is DejaVu Sans installed?)"
+        );
         f.finish().await.unwrap();
     })
     .await

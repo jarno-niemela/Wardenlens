@@ -200,6 +200,55 @@ async fn a_target_is_followed_by_the_clock_until_it_detaches() {
     r.done();
 }
 
+/// A detach that is handled before the set-up reaches the clock step, or in the middle of the set-up, must not
+/// bring the entry back (the adversary's M1): no clock script is registered for it and the next advance is
+/// clean.
+#[tokio::test]
+async fn a_target_that_detaches_during_its_set_up_is_not_followed_again() {
+    let layers_slot: std::sync::Arc<std::sync::Mutex<Option<Layers>>> = std::sync::Arc::default();
+    let slot = layers_slot.clone();
+    let mut r = rig_with(move |cmd| {
+        // The detach is handled while the set-up of S2 is between its steps.
+        if cmd["method"] == "Page.enable"
+            && cmd["sessionId"] == "S2"
+            && let Some(l) = slot.lock().unwrap().as_ref()
+        {
+            l.page_clock().forget("S2");
+        }
+        answer_everything(cmd)
+    });
+    *layers_slot.lock().unwrap() = Some(r.layers.clone());
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", false));
+    r.ready().await.unwrap();
+    r.peer
+        .push(&attached(Some("S2"), "F1", "iframe", "about:blank", true));
+    r.peer.expect("Runtime.runIfWaitingForDebugger", 1).await;
+    // S2 got its other layers and was resumed, but no clock script, and it is not followed.
+    let clock_adds = r
+        .peer
+        .commands_of("Page.addScriptToEvaluateOnNewDocument")
+        .into_iter()
+        .filter(|c| c["sessionId"] == "S2")
+        .count();
+    assert_eq!(clock_adds, 3, "reporter, wrapper and random shim only");
+    assert_eq!(r.layers.page_clock().sessions(), ["S1"]);
+    // A detach handled before the attach is as good.
+    r.peer
+        .push(&json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S3"}}));
+    fence(&r.cdp).await;
+    r.peer
+        .push(&attached(Some("S3"), "F2", "iframe", "about:blank", false));
+    r.peer.expect("Target.setAutoAttach", 3).await;
+    fence(&r.cdp).await;
+    assert_eq!(r.layers.page_clock().sessions(), ["S1"]);
+    crate::clock::follow(&r.cdp, &r.layers, crate::world::START_UNIX_MS + 1)
+        .await
+        .unwrap();
+    assert_eq!(r.layers.page_clock().sessions(), ["S1"]);
+    r.done();
+}
+
 /// A refused target gets no clock: it is inert, and is never followed.
 #[tokio::test]
 async fn a_refused_target_is_not_followed_by_the_clock() {

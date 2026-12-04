@@ -46,10 +46,10 @@ fn a_new_page_clock_starts_at_the_fake_clocks_start() {
 fn a_target_is_followed_until_it_detaches() {
     let c = PageClock::default();
     assert!(c.sessions().is_empty());
-    let first = c.entry("S1");
-    let again = c.entry("S1");
+    let first = c.register("S1").unwrap();
+    let again = c.register("S1").unwrap();
     assert!(Arc::ptr_eq(&first, &again), "one entry per target");
-    c.entry("S2");
+    c.register("S2").unwrap();
     assert_eq!(c.sessions(), ["S1", "S2"]);
     assert!(c.is_registered("S1"));
     c.forget("S1");
@@ -57,6 +57,115 @@ fn a_target_is_followed_until_it_detaches() {
     assert_eq!(c.sessions(), ["S2"]);
     c.forget("never-seen");
     assert_eq!(c.sessions(), ["S2"]);
+}
+
+/// A detach that is handled before the set-up reaches the clock step keeps the target out for good: a
+/// session id is never reused, so the entry must not be made again.
+#[test]
+fn a_session_that_detached_cannot_be_registered_again() {
+    let c = PageClock::default();
+    c.forget("S1");
+    assert!(c.register("S1").is_none());
+    assert!(c.existing("S1").is_none());
+    assert!(c.sessions().is_empty());
+    assert!(c.register("S2").is_some());
+}
+
+#[test]
+fn looking_a_target_up_never_makes_an_entry() {
+    let c = PageClock::default();
+    assert!(c.existing("S1").is_none());
+    assert!(c.sessions().is_empty());
+}
+
+/// Two overlapping advances whose calls reach the page clock in the other order end at the later instant.
+#[test]
+fn the_instant_never_moves_back() {
+    let c = PageClock::default();
+    c.set(START_UNIX_MS + 10);
+    c.set(START_UNIX_MS + 5);
+    assert_eq!(c.ms(), START_UNIX_MS + 10);
+    c.set(START_UNIX_MS + 11);
+    assert_eq!(c.ms(), START_UNIX_MS + 11);
+}
+
+#[tokio::test]
+async fn a_later_advance_that_finishes_first_is_not_undone_by_an_earlier_one() {
+    let (cdp, peer) = counting_peer();
+    let layers = Layers::new();
+    sync_target(&cdp, &layers, "S1").await.unwrap();
+    follow(&cdp, &layers, START_UNIX_MS + 10).await.unwrap();
+    follow(&cdp, &layers, START_UNIX_MS + 5).await.unwrap();
+    assert_eq!(layers.page_clock().ms(), START_UNIX_MS + 10);
+    let adds = peer.commands_of("Page.addScriptToEvaluateOnNewDocument");
+    assert_eq!(adds.len(), 2, "the earlier instant sent nothing");
+    assert_eq!(
+        adds[1]["params"]["source"],
+        clock_source(START_UNIX_MS + 10)
+    );
+    peer.finish(&cdp);
+}
+
+/// A failed removal keeps the identifier of the new script, and the old one is retried (not leaked) by the
+/// next sync.
+#[tokio::test]
+async fn a_failed_removal_loses_no_identifier_and_is_retried() {
+    let removes = std::sync::atomic::AtomicUsize::new(0);
+    let adds = std::sync::atomic::AtomicUsize::new(0);
+    let (cdp, peer) = scripted_peer(move |cmd| {
+        if cmd["method"] == "Page.addScriptToEvaluateOnNewDocument" {
+            let i = adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return vec![ok(cmd, &json!({"identifier": format!("s{i}")}))];
+        }
+        if cmd["method"] == "Page.removeScriptToEvaluateOnNewDocument"
+            && removes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+        {
+            return vec![err_reply(cmd, -32000, "cannot remove")];
+        }
+        vec![ok(cmd, &json!({}))]
+    });
+    let layers = Layers::new();
+    sync_target(&cdp, &layers, "S1").await.unwrap();
+    let e = follow(&cdp, &layers, START_UNIX_MS + 1).await.unwrap_err();
+    assert!(e.to_string().contains("cannot remove"), "{e}");
+    // The next advance removes s0 again (retry) and then s1 (replaced by s2).
+    follow(&cdp, &layers, START_UNIX_MS + 2).await.unwrap();
+    let gone: Vec<Value> = peer
+        .commands_of("Page.removeScriptToEvaluateOnNewDocument")
+        .into_iter()
+        .map(|c| c["params"]["identifier"].clone())
+        .collect();
+    assert_eq!(gone, ["s0", "s0", "s1"], "{gone:?}");
+    // Nothing is left to retry: an unchanged instant sends nothing.
+    let before = peer.commands().len();
+    follow(&cdp, &layers, START_UNIX_MS + 2).await.unwrap();
+    assert_eq!(peer.commands().len(), before);
+    peer.finish(&cdp);
+}
+
+/// `follow` never makes an entry for a session that is not followed (the adversary's M1): a session
+/// forgotten while another is synced stays forgotten and the next advance is clean.
+#[tokio::test]
+async fn follow_skips_a_session_that_was_forgotten_and_does_not_bring_it_back() {
+    let (cdp, peer) = counting_peer();
+    let layers = Layers::new();
+    sync_target(&cdp, &layers, "S1").await.unwrap();
+    layers.page_clock().forget("S1");
+    follow(&cdp, &layers, START_UNIX_MS + 1).await.unwrap();
+    assert!(layers.page_clock().sessions().is_empty());
+    assert_eq!(peer.commands().len(), 1, "only the first registration");
+    peer.finish(&cdp);
+}
+
+/// The set-up step of a session that detached before it began is a success that sends nothing.
+#[tokio::test]
+async fn syncing_a_session_that_detached_first_sends_nothing() {
+    let (cdp, peer) = counting_peer();
+    let layers = Layers::new();
+    layers.page_clock().forget("S1");
+    sync_target(&cdp, &layers, "S1").await.unwrap();
+    assert!(peer.commands().is_empty());
+    peer.finish(&cdp);
 }
 
 // ---- registering and replacing the clock script of a target ----
@@ -254,3 +363,6 @@ async fn an_instant_that_changes_during_a_registration_is_applied_too() {
     );
     peer.finish(&cdp);
 }
+
+#[path = "clock_adv471_r1_tests.rs"]
+mod adv471_r1;

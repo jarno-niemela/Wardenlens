@@ -283,7 +283,7 @@ about:blank
   The child gets **exactly** `PATH` (copied from `parent_env`), `HOME` (the profile directory `<dir>/profile`), `TMPDIR` (**`<dir>/tmp`**, inside the
   per-browser directory `<dir>`), `FONTCONFIG_FILE` (`<dir>/fonts.conf`, section 5) and **`TZ=UTC`**: nothing else, no `LANG`, `LC_*`,
   `LANGUAGE`, `http_proxy` and its relatives, `DISPLAY` or `XDG_*`. (`TZ=UTC`, a constant and never copied from the parent, makes every
-  time source Chrome reads from the system zone UTC, including `document.lastModified`, which the clock freeze does not cover:
+  time source Chrome reads from the system zone UTC, including `document.lastModified`, which the clock freeze also covers, #471:
   M23, `r1b_tz_utc.py`.) **The environment unit test asserts that the key set of the command's environment equals exactly `{PATH, HOME,
   TMPDIR, FONTCONFIG_FILE, TZ}`**, that `TZ` is `UTC`, and that `HOME`, `TMPDIR` and `FONTCONFIG_FILE` are inside the browser directory `<dir>`,
   for synthetic parent maps that hold `TZ=Pacific/Auckland`, `LANG`, `LC_ALL`, `LANGUAGE`, `http_proxy`, `https_proxy`, `all_proxy` and
@@ -587,7 +587,7 @@ plain HTTP, which ADR 0009 section 8.1 allows on loopback).
     failure message prints the generation command); (2) **`verify_stored` accepts the documented password against the PHC string and
     rejects a different one**, so a string that matches the parameters but not the password, or a stale password file, fails the gate and
     not a browser test. #285 adds all three.
-- **Clock.** `Clock` is a fake fixed at **2026-01-15T12:00:00Z** and moves only when the test calls `world.advance(d)`. The page's time is
+- **Clock.** `Clock` is a fake fixed at **2026-01-15T12:00:00Z** and moves only when the test calls `world.advance(d)` (the page's clock follows only `Fixture::advance(d)`, below). The page's time is
   frozen by a script registered with `Page.addScriptToEvaluateOnNewDocument` (in **every** target, section 3 item 7) that holds the
   instant in one variable and exposes a setter. **What the freeze covers:** `Date`, `Date.now()`, `new Date()` with no argument,
   **`Intl.DateTimeFormat`** (`format` and `formatToParts` with **no or `undefined` argument**, which read the system clock), and
@@ -597,24 +597,28 @@ plain HTTP, which ADR 0009 section 8.1 allows on loopback).
   the original) so that a `File` made without a `lastModified`, or with `lastModified: undefined`, gets the frozen instant (`File().lastModified`
   otherwise reads the real clock, M29); `Date` is replaced the same way (`Date.prototype.constructor`, and neither replacement has the original
   in its prototype chain). **Not covered, stated:** a `File` that the browser makes itself (`FormData.append(name, blob, filename)`, a file the
-  user picks), `document.timeline.currentTime`, `Event.timeStamp` and `crypto.subtle` timestamps. **On `world.advance` the setter also sets `performance.timeOrigin` to the new instant**, so
+  user picks), `document.timeline.currentTime`, `Event.timeStamp` and `crypto.subtle` timestamps. **On `Fixture::advance` the setter also sets `performance.timeOrigin` to the new instant**, so
   `timeOrigin` always equals the current instant and `timeOrigin + performance.now()` is the instant plus the real milliseconds elapsed
   **since the navigation** (`performance.now()` counts from the document's own time origin, not from the moment the setter ran, and the
   setter does not reset it): the sum drifts upwards for as long as the document lives, which is part of the stated timer limit below, so
   **a page does not compute a date from `timeOrigin + performance.now()`**; `navigationStart` and a new `File`'s `lastModified` follow the
-  same variable. **`performance.now()` is deliberately not frozen**: it stays monotonic, because
-  `requestAnimationFrame` loops, the stability check and every wait depend on time moving forward. **Known non-frozen source:
-  `document.lastModified`** (it reads the server's response time in the system zone; with `TZ=UTC` it is at least stable in format, M23),
-  **treated as a UI rule: pages do not use `document.lastModified`**, and, because the `File` wrapper and the `navigationStart` getter
-  are specified but not measured, **a page does not read `performance.timing` or `File.lastModified` for display either** (the
-  self-test below measures the wrapper). Measured (M23, adversary `r1_clock_leak.py` and `r1b_tz_utc.py`): with only the
+  same variable. **`performance.timing` (#471 round 2):** every field is frozen as an **offset** (the instant plus the real field minus the real
+  `navigationStart`, a field not set yet stays 0), so the fields stay consistent with each other and `navigationStart` is exactly the instant;
+  `performance.toJSON()`, `performance.timing.toJSON()` and `JSON.stringify(performance)` say the same (the serialisers read native values and
+  are replaced; the live `timing` object inside `performance.toJSON()` is serialised through its own `toJSON`, never changed). **`document.lastModified` is frozen too**: Chrome answers the
+  current time, in the local zone, as `MM/DD/YYYY HH:MM:SS` when the response has no `Last-Modified`; the harness answers the page clock's
+  instant at the moment of the read, in UTC, in that format (a response **with** a `Last-Modified` header is also answered with the instant: the harness's
+  server sends none). Not frozen, stated: `PerformanceNavigationTiming` and the other `PerformanceEntry` times (they are relative to the time origin and
+  do not carry a date). **`performance.now()` is deliberately not frozen**: it stays monotonic, because
+  `requestAnimationFrame` loops, the stability check and every wait depend on time moving forward. **`document.lastModified`, `performance.timing` and
+  `File().lastModified` were a UI rule in the first design** (M23, M29); they are frozen now (above) and the self-test below measures each. Measured (M23, adversary `r1_clock_leak.py` and `r1b_tz_utc.py`): with only the
   `Date` freeze of M6, `Intl.DateTimeFormat().format()` with no argument, `formatToParts()`, `Temporal.Now`, `performance.timeOrigin +
   performance.now()` and `document.lastModified` all showed the **real** date, 2026-12-03 on the day of the run, while `Date.now()`
   showed 2026-01-15 (M29: `performance.timing.navigationStart` and `new File([], 'x').lastModified` showed the real time too). **A harness self-test (`tests/determinism_clock.rs`, #471) reads every frozen source and asserts each equals the instant**
   (`Date.now`, `new Date()`, `Date()`, `Intl.DateTimeFormat().format()` and `.formatToParts()`, `Temporal.Now.instant()` and
   `.plainDateTimeISO()`, **`performance.timeOrigin === instant` exactly**, `performance.timing.navigationStart === instant`, and `new
   File([], 'x').lastModified === instant`) and that **`performance.now()` is at least 0 and strictly increasing across two frames**,
-  before and after a `world.advance` (the same assertions at the new instant). **The page clock follows the test's advance (`Fixture::advance`, #471)**: the harness, in the same call, moves the world's clock and,
+  before and after a `Fixture::advance` (the same assertions at the new instant). **The page clock follows the test's advance (`Fixture::advance`, #471)**: the harness, in the same call, moves the world's clock and,
   **in every target it follows** (an allowed target is followed from its set-up until it detaches), registers a new clock script at the new
   instant with `Page.addScriptToEvaluateOnNewDocument { runImmediately: true }` (a second run of the script in a document only moves the
   instant, through a setter that is on `window` only under a `Symbol.for` key; `runImmediately` runs the script in every same-origin frame of the document, measured: an iframe made
@@ -706,7 +710,7 @@ The harness sets all of the following before each shot; M2 measures each.
    animation lives in the image decoder or the resource document, outside `document.getAnimations()`, and the freeze cannot reach it
    (M17: a three-frame GIF and an SVG with its own CSS animation each gave four different shots in four, with the recipe applied
    in full); a **spinner is a CSS animation on a DOM element only**; (iv) **no closed shadow roots** (the SMIL walk cannot see
-   into them); (v) **no `document.lastModified`** and no other read of a time source the freeze does not cover (section 4, "Clock"). A UI that needs such a thing renders it behind a test-controlled switch and that page is not screenshotted while it
+   into them); (v) **no read of a time source the freeze does not cover** (`document.lastModified` is covered since #471) (section 4, "Clock"). A UI that needs such a thing renders it behind a test-controlled switch and that page is not screenshotted while it
    runs.
    **The generic net: a stability check.** After the freeze the harness takes shot A, waits **12 animation frames** (counted, not timed,
    M17), takes shot B, and requires **A and B byte-identical**; otherwise the test fails with `page not static: two shots 12 frames
@@ -951,7 +955,7 @@ that rounds 1 and 2 carried** (13 new crate names and 6 added copies: `chromiumo
   hostile baseline committed by mistake. #285 names its choice, and if it chooses a crate it measures it (`cargo tree`, licences,
   `cargo deny`) and asks the owner separately. #285 cannot meet its tolerance criterion without one of the two.
 - **Font files** (SIL OFL 1.1, from the host's `fonts-liberation` package, whose `copyright` file states the licence; **not `LiberationSansNarrow`, which is GPL-2**): 4 files, about
-  1.5 MB, committed under `crates/wardenlens-e2e/fonts/` with the licence text. Not a crate; the owner approves the asset and its
+  1.4 MB, committed under `crates/wardenlens-e2e/fonts/` with the licence text. Not a crate; the owner approves the asset and its
   licence.
 - **Tools, not dependencies:** `ffmpeg` with `libx264` for maintainers regenerating the fixture (section 8); `strace` and `unshare`
   for the one-off browser-traffic measurement of section 3 (neither is a gate dependency).
@@ -1344,7 +1348,7 @@ fallback pattern removed (killed: `monospace` became the first font for every un
 `performance.timing.navigationStart` and `new File([], 'x').lastModified` (also through `file.constructor`): every one equals the instant (2026-01-15T12:00:00Z), in the page and in a same-origin
 iframe, after `Fixture::advance(1 h)` in the current document, in a document loaded afterwards and in an iframe made before the advance; `performance.now()` is not negative and strictly
 increasing across two animation frames while `Date.now()` and `timeOrigin` do not move. A page that poisons `Object.prototype` descriptor keys, `Array.prototype[0]`, `Reflect.apply` and `construct`,
-`Function.prototype.apply/call/bind`, `Object.defineProperty`, `getOwnPropertyDescriptor`, `create`, `WeakMap` and `Symbol.for` after the document started cannot move any of them.
+`Function.prototype.apply/call/bind`, `Object.defineProperty`, `getOwnPropertyDescriptor`, `create`, `WeakMap` and `Symbol.for` after the document started cannot move any of them. **Round 2:** `document.lastModified` read `01/15/2026 12:00:00` (`01/15/2026 13:00:00` after the advance); the `performance.timing` fields were within 7 ms after `navigationStart` (the real offsets) and `performance.toJSON()` and `JSON.stringify(performance)` said the instant. Serialising `performance` first made a later read of `performance.timing.navigationStart` wrong (2 * the instant minus the real value), because `performance.toJSON().timing` is the live object: the fix serialises through `PerformanceTiming.prototype.toJSON`, and the self-test reads it after the serialisation.
 
 **M43. The seeded random source (#471).** The first values with the seed `0x5741524E`: `Math.random()` 0.13820281420392333, 0.680550626965763, 0.0278800821835139; the first `getRandomValues` bytes 183, 166,
 64, 187; the first `randomUUID()` `176ce13a-1b73-4149-9a26-c18dd9d0b64d`. Two browsers and two documents of one browser drew the same sequence; the poisoned page of M42, plus `Math.imul` and the typed-array
