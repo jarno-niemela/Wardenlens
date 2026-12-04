@@ -1431,3 +1431,42 @@ async fn the_no_pong_close_is_bounded_by_the_write_timeout() {
     run.dropped_within(Duration::from_secs(2)).await;
     assert!(run.released());
 }
+
+/// The `1008` found while the pong deadline drains the inbound queue is a send under the bound
+/// too: a data frame that arrived during a slow send, and a peer that then stops taking bytes,
+/// are dropped at `live.write_timeout_secs` (10 s here, not the event socket's 5 s).
+#[tokio::test(start_paused = true)]
+async fn a_policy_close_found_at_the_pong_deadline_is_bounded_by_the_write_timeout() {
+    let mut run = start(Setup {
+        auto_pong: false,
+        metered: true,
+        write_timeout: Duration::from_secs(10),
+        idle: Duration::from_secs(3600),
+        ..Setup::default()
+    });
+    run.peer.allow(2);
+    run.started().await;
+    tokio::time::sleep(PING_EVERY).await;
+    run.peer.allow(1);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(run.peer.pending(), Some(Message::Ping(_))));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    run.push(fragment(b"STUCK"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A data frame waits in the inbound queue, no pong.
+    run.peer.send(Message::Text(Utf8Bytes::from("x")));
+    // 31 s: past the pong window; the one permit lets the fragment out, then the drain finds the
+    // data frame, and its close frame has no permit: the peer takes nothing more.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    run.peer.allow(1);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(run.peer.pending(), Some(Message::Binary(_))));
+    tokio::time::sleep(Duration::from_secs(10).saturating_sub(2 * MS)).await;
+    assert!(!run.task.is_finished(), "dropped before the write timeout");
+    run.dropped_within(4 * MS).await;
+    assert!(run.released());
+}
