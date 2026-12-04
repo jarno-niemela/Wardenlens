@@ -171,7 +171,13 @@ other except `recorder -> mp4`.
                                                  core   (depends on nothing)
 
   e2e (dev-only, ADR 0011): depends on core and api; nothing depends on it; not linked into cli or the binary
+
+  tls (shared infrastructure, ADR 0016): depends on no workspace crate; cli and the ADR 0012 vendor adapter crate(s) depend on it
 ```
+
+`tls` (ADR 0016) is a **shared infrastructure crate, not an adapter**: like `core` it depends on no workspace crate, and the rule that
+adapters never depend on each other does not apply to an adapter's edge to `tls` (so the ADR 0012 vendor adapter crate(s) may
+depend on it, with `cli`); `api`, `core` and the other adapters do not.
 
 Rules: `api` does not depend on `index`, `storage` or `recorder`; it receives them from `cli` as generics, never `dyn`, so handlers are testable with in-memory fakes (ARCH-3). `ingest` and `recorder` meet only through
 core types, so neither depends on the other. Crates are created by the ticket that first needs them, not up front, and

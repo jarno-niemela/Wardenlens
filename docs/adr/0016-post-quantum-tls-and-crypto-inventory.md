@@ -5,9 +5,10 @@
 - Ticket: #496 (epic #495)
 - Amends: **ADR 0009 Options item 5 "Crypto provider: `ring` or `aws-lc-rs`"** (cited as section C.5 in #496 and #295), **ADR 0009
   Owner action 1** (the `ring` feature set of `rustls`, `tokio-rustls` and `rcgen`, the "feature guard" and the criterion that
-  `deny.toml` bans `aws-lc-rs` and `aws-lc-sys`) and the #295 row of ADR 0009's "Downstream tasks". ADR 0004 section 8 (crate
-  map: one new crate, `tls`; the back-reference is in ADR 0004). Nothing else in ADR 0009 changes except the health probe's
-  configuration (Decision 4a: it now comes from `wardenlens-tls`, still the one client that skips chain verification): TLS 1.3
+  `deny.toml` bans `aws-lc-rs` and `aws-lc-sys`), **ADR 0009 section 8.3 and Appendix A** (keys "the `ring` provider loads": the
+  facts are re-observed with `aws_lc_rs`; Appendix B's prototype likewise), **section 8.8 and open risk 4** (the health probe pins
+  the certificate instead of skipping verification) and the #295 row of ADR 0009's "Downstream tasks". ADR 0004 section 8 (crate
+  map: one new crate, `tls`; the back-reference is in ADR 0004). Nothing else in ADR 0009 changes: TLS 1.3
   only on the listener, ALPN, the certificate recipe and the `Secure`/HSTS rules stand.
 - Defers to: ADR 0012 (the first outbound TLS client, #278) and ADR 0015 (the `tailscale serve` front end, #372), which are named,
   not decided, here.
@@ -108,9 +109,12 @@ Facts that force a decision (each re-observed; see the measurements):
   `aws_lc_rs` and `logging` (observed). **#497 adds a check** that no `rustls/ring`, `tokio-rustls/ring` or `rcgen/ring` feature is
   enabled: a gate step running `cargo tree -e features --workspace --all-features` and failing on a `feature "ring"` line under
   those crates (observed in the prototype: none for the `aws` graph).
+  **The prototype also enabled `rustls/prefer-post-quantum`** (its `aws` feature), which this decided list omits. The feature only
+  decides the default group **order** at 0.23.46 (and is obsolete at 0.23.48), so it affects only the "default list" rows of M1
+  and M3's 0.23.46 row; Decision 2 sets the order explicitly, so the decided build does not depend on it.
 - **FIPS is out of scope.** The `fips` feature of `aws-lc-sys` selects the CMake builder, which needs CMake and Go
   (`builder/main.rs`, `cmake_builder.rs`, read, not built).
-- **The vendored AWS-LC is pinned** (R4, below, "Build pin"): `AWS_LC_SYS_USE_SYSTEM=0`.
+- **The vendored AWS-LC is pinned** (section 7, "System AWS-LC detection"): `AWS_LC_SYS_USE_SYSTEM=0` and its target-suffixed form.
 - **`ring` stays for HMAC** in `wardenlens-api` (`session_codec.rs`, `sessions.rs`), the only `ring` use. **Follow-up ticket
   (A2):** replace `ring::hmac` by `aws_lc_rs::hmac` (same names and shape) and drop `ring`, **after** #497 lands, so that one
   crypto library remains. It is not required for any post-quantum property and is not part of #497 or #295.
@@ -168,9 +172,10 @@ group first, with a free second key share for the hybrid's `X25519` component (r
   - a **config handle** built from an opaque server identity (certificate chain and key as bytes parsed inside the crate; no
     `ResolvesServerCert` in the public API), carrying TLS 1.3 only, ALPN `h2` then `http/1.1`, no client auth,
     `max_early_data_size` 0, and swappable for reload (#295);
-  - `loopback_probe_connector()` (Decision 4a);
+  - `pinned_probe_connector(expected_leaf)` with an opaque `expected_leaf` type parsed from the PEM bytes of `api.tls_cert_file`
+    (Decision 4a);
   - a `testing` cargo feature with helper clients and connectors for other crates' tests (dev-dependency use only), so no test
-    names rustls either.
+    names rustls either. Its exact helpers are in #497 criterion 1 (Downstream); #499 and #295 may extend it.
   `cli` passes its `TcpStream` in and gets an opaque TLS stream back (`TlsAcceptor` works over any stream, as the adversary showed).
 - **Dependents (ruling R2):** `cli` and the future ADR 0012 vendor adapter crate(s) (#278) may depend on `wardenlens-tls`, and use
   only its opaque types. `api`, `core` and the other adapters never depend on it and never name rustls.
@@ -192,40 +197,56 @@ group first, with a free second key share for the hybrid's `X25519` component (r
      on `<0.23.46`. The `tokio-rustls` entry is **designed from the same mechanism and was not run**; #497 shows all three in
      the gate output, with a probe crate that depends on each (the gate fails) as the mutation check.
   2. **A source scan** (the required second layer, because a re-exported type needs no dependency edge): a test in
-     `wardenlens-tls` (`tests/no_rustls_outside.rs`) walks every `*.rs` file under `crates/*/src/**`, `crates/*/tests/**`,
-     `crates/*/benches/**`, `crates/*/examples/**` and every `build.rs` **outside `crates/wardenlens-tls`**, and fails on any
+     `wardenlens-tls` (`tests/no_rustls_outside.rs`) walks **every `*.rs` file anywhere under `crates/` except
+     `crates/wardenlens-tls`** (not only `src`, `tests`, `benches`, `examples` and `build.rs`, so a `#[path]` module or an `include!`
+     of a stray file is covered too), and fails on any
      occurrence of the tokens `rustls` or `tokio_rustls` (**comments count**: a scan cannot tell a comment from a string literal
      reliably, so no mention is exempt; other crates say "the TLS crate"). Its self-test seeds a temporary tree with each token
-     in code, in a comment, in a `tests/` file and in a nested module, and expects a failure for each. Optionally also clippy
+     in code, in a comment, in a `tests/` file, in a nested module and in a stray file outside any standard directory, and expects a
+     failure for each. Optionally also clippy
      `disallowed-types` for `rustls::*` and `tokio_rustls::*` workspace-wide; the scan is the required part.
+  3. **A public-API check inside `wardenlens-tls`** (#497 criterion): its public API names no `rustls::` or `tokio_rustls::` path.
+     Preferred: a rustdoc-JSON test (`cargo +nightly rustdoc -- -Z unstable-options --output-format json` needs nightly, which the
+     pinned toolchain is not, so this is used only if the toolchain allows it; no new crate either way). Otherwise a source test that
+     `wardenlens-tls/src` has **no `pub use` of `rustls` or `tokio_rustls`** (also `pub extern crate`) and **no `pub fn`, `pub struct`
+     field or `pub type` whose signature mentions a rustls or tokio-rustls item**, by grep over the item text. **Limit, stated:** a grep
+     does not resolve type aliases or glob re-exports of a private module; the `pub use` check and review cover those.
 - **ADR 0004 section 8 row** (the back-reference is in ADR 0004):
 
   | crate | responsibility (one line) | depends on (workspace) |
   |---|---|---|
   | tls | rustls provider and the TLS 1.3 server and client configs behind opaque types; the only crate that may depend on rustls or tokio-rustls (ADR 0016); no sockets, no files | none; `cli` and the ADR 0012 vendor adapter crate(s) depend on it |
 
-### 4. Outbound clients (#278, #498) and 4a. the health probe
+### 4. Outbound clients (#278, #498) and 4a. the health probe (pinned certificate)
 
 The same provider and group list, an explicit root store (no `webpki-roots`: its CDLA-Permissive-2.0 licence is not in
 `deny.toml`, ADR 0009), TLS 1.2 allowed **only** when ADR 0012 names a camera that needs it (the cargo feature `tls12` is on, as
 ADR 0009 already asked). Classical fallback is allowed: cameras rarely offer the hybrid. #498 may wait until #278 builds the first
-HTTPS client. **No client in the workspace disables certificate verification, with one named exception (4a).**
+HTTPS client. **No client in the workspace disables certificate verification**; the health probe pins instead (4a).
 
-**4a. The health probe is the one client that does not verify the chain (ruling R3).** ADR 0009 section 8.8's `wardenlens
-health` speaks TLS to its own loopback address, sends no credential and reads a status line only. Its configuration comes **only**
-from `wardenlens-tls::loopback_probe_connector()`: the same group list, ALPN `http/1.1` only, no SNI (the literal IP). It is
-usable **only for a loopback address, enforced by type**: the constructor takes a `LoopbackAddr` newtype whose fallible
-constructor accepts only `IpAddr::is_loopback()` addresses (IPv4-mapped IPv6 canonicalised first) and returns a typed
-`NotLoopback` error otherwise, and `connect` takes the `TcpStream` and refuses (a typed `NotLoopbackPeer`) when its
-`peer_addr()` is not loopback. A table test covers `127.0.0.1`, `127.1.2.3`, `::1`, `::ffff:127.0.0.1` (accepted) and `0.0.0.0`, `::`,
-`10.0.0.1`, `192.0.2.1`, `::ffff:10.0.0.1`, a public address (refused). The skip-verification code lives inside this crate and
-is reachable from no other public item; the source scan and the bans keep every other crate from writing its own.
+**4a. The health probe pins the certificate (ruling R6).** The ADR 0009 section 8.8 probe (`wardenlens health`) is **not** a
+non-verifying client. `wardenlens-tls` provides `pinned_probe_connector(expected_leaf)`, where `expected_leaf` is an opaque type
+parsed (inside the crate) from the **PEM bytes of `api.tls_cert_file`**, which `wardenlens health` reads **through
+`wardenlens-fsutil` with the same owner and mode checks as the server**, at each run, from the same file the server uses (the first
+certificate of the chain is the leaf). The handshake completes **only if the server's end-entity certificate is byte-equal to the
+configured leaf**. The verifier **skips the name check and the chain building, nothing else**: it still verifies the handshake
+signature with the provider's algorithms, so the server must prove it holds the leaf's key. The group list is the shared one, ALPN
+is `http/1.1` only, and the server name is the literal IP of the address probed (rustls sends no SNI for an IP). Because it does not
+depend on a name or a loopback address, it works for **any bind address**: loopback, wildcard (probed through loopback) or a
+specific LAN address (the probe targets the configured address as it is, `commands/health.rs`).
+- **Rotation:** the file is read on every run. A probe that races a reload sees either the old or the new leaf; a mismatch makes
+  the probe fail once (unhealthy) and the next run reads the new file and passes. An unreadable or refused file also fails the probe.
+- **Test obligations (#497 for the connector, #295 for the command):** the probe accepts the configured leaf; it refuses a different
+  leaf **with the same name** (and a leaf that chains to the same CA); it refuses when the file is unreadable (or has a bad mode);
+  it works against a specific-address bind (a server on a non-loopback test address is not available to tests, so the specific-address
+  case is a unit test of the server-name derivation plus a loopback socket bound to `127.0.0.2`).
 
 ### 5. Crypto inventory
 
 The ticket's command, `git grep -nE 'Sha256|sha1|hmac::|Argon2|XChaCha20|getrandom::fill' -- 'crates/*/src'`, **returns nothing as
 typed**: a wildcard pathspec does not match recursively. The rows below come from `-- 'crates/*/src/*'` at the base commit
-`0299385` (matching lines in production code; test-only matches are summarised after the table). Key sizes were read from the
+`0299385`, **plus row 17a**, which main gained afterwards (the same command at the merged head `2720491` finds one new production
+file, `events_ws/message.rs`, and no other difference) (matching lines in production code; test-only matches are summarised after the table). Key sizes were read from the
 constants named in each row.
 
 PQ status words: **adequate** = symmetric or hash with a 256-bit key or output (Grover's algorithm halves the exponent, leaving
@@ -251,6 +272,7 @@ about 128 bits of work); **n/a** = not a secret and not authentication (an ident
 | 15 | `wardenlens-onvif/src/wsse.rs:20,46,94` | **SHA-1** `PasswordDigest` of the ONVIF WS-UsernameToken (`nonce + created + password`) over **plaintext HTTP** on the LAN; `getrandom::fill` nonce | 16-byte nonce, 160-bit digest | **classical**, and a protocol fixed by the camera: the digest of a low-entropy password can be tested offline by anyone who sees the exchange | **residual** (below); cannot change on the camera side |
 | 16 | `wardenlens-onvif/src/discovery.rs:200` | `getrandom::fill`: WS-Discovery message id (UUIDv4) | 16 bytes | n/a (an identifier) | none |
 | 17 | `wardenlens-onvif/src/transport.rs:74` | `getrandom::fill`: retry jitter (a failing source gives 0) | 8 bytes | n/a (not security-relevant) | none |
+| 17a | `wardenlens-api/src/events_ws/message.rs:181` | `getrandom::fill`: the WebSocket **epoch id** (a restarted service must not look like the one a client knew; the route refuses if the source fails) | 8 bytes (16 hex characters) | n/a (not a secret and not authentication; a collision is a correctness, not a confidentiality, matter) | none |
 
 Test-only matches (the same primitives; no production effect): `wardenlens-api` `password/tests.rs`, `sessions/tests.rs`,
 `ui/tests.rs`, `token.rs` tests; `wardenlens-cli` `wiring/index/tests/ticket_446.rs`, `wiring/tests/sessions_447.rs`,
@@ -314,12 +336,12 @@ with a **copy** of this repository's `deny.toml` and the cached advisory databas
 | `untrusted` 0.9.0, `subtle` 2.6.1, `zeroize` 1.9.2, `once_cell` 1.21.4 | | ISC; BSD-3-Clause; Apache-2.0 OR MIT; MIT OR Apache-2.0 | **already in `Cargo.lock` at these versions** | |
 | `cmake` 0.1.58, `dunce` 1.0.5, `fs_extra` 1.3.0, `jobserver` 0.1.35 | | MIT OR Apache-2.0; CC0-1.0 OR MIT-0 OR Apache-2.0; MIT; MIT OR Apache-2.0 | new (build-dependencies of `aws-lc-sys`) | the `cmake` *crate* compiles but no `cmake` program is run |
 | `rcgen`'s `pem` 4.0.0, `time` 0.3.55 (`deranged`, `num-conv`, `powerfmt`, `time-core`), `yasna` 0.6.0 | | MIT; MIT OR Apache-2.0; MIT OR Apache-2.0 | new | dev-only (through `rcgen`) |
-| **lock-only crates** (resolved into `Cargo.lock` by `rcgen`'s and `time`'s optional dependencies, **not compiled** in the prototype): `x509-parser` 0.18.1, `asn1-rs` 0.7.2 (+ `asn1-rs-derive` 0.6.0, `asn1-rs-impl` 0.2.0), `der-parser` 10.0.0, `nom` 7.1.3, `oid-registry` 0.8.1, `rusticata-macros` 4.1.0, `synstructure` 0.13.2, `untrusted` 0.7.1, `bit-vec` 0.9.1, `data-encoding` 2.11.1, `num-bigint` 0.4.8, `num-integer` 0.1.47, `minimal-lexical` 0.2.1, `time-macros` 0.2.32 | | not read individually (the `cargo deny` licence check passed over the whole lock file) | new in `Cargo.lock` only | listed so that #497's `Cargo.lock` diff has **no unlisted entry**; verified as the difference between the prototype's `Cargo.lock` and `cargo tree`'s compiled set (and absent from the workspace lock). Owner action 5 covers them as part of `rcgen` |
-| `cc` 1.12.0, `find-msvc-tools` 0.1.16 | | MIT OR Apache-2.0 | **version bump** (lock has `cc` 1.11.3) | |
+| **lock-only crates** (resolved into `Cargo.lock` by `rcgen`'s and `time`'s optional dependencies, **not compiled**), **new by name in the current lock** (re-verified against `Cargo.lock` of origin/main merged at `2720491`): `x509-parser` 0.18.1, `asn1-rs` 0.7.2 (+ `asn1-rs-derive` 0.6.0, `asn1-rs-impl` 0.2.0), `der-parser` 10.0.0, `nom` 7.1.3, `oid-registry` 0.8.1, `rusticata-macros` 4.1.0, `num-bigint` 0.4.8, `num-integer` 0.1.47, `minimal-lexical` 0.2.1, `time-macros` 0.2.32 | | not read individually (the `cargo deny` licence check passed over the whole prototype lock file) | new in `Cargo.lock` only | **already in the current lock:** `data-encoding` 2.11.1 (same version, #491), and by name `bit-vec` (lock 0.10.2, prototype 0.9.1), `synstructure` (lock 0.14.0, prototype 0.13.2), `untrusted` (lock 0.9.0, prototype 0.7.1): whether a second version is added is **not observed** (#497 records the actual `Cargo.lock` diff). Owner action 5 covers them as part of `rcgen`; #497 has **no unlisted entry** |
+| `cc`, `find-msvc-tools` | the prototype resolved 1.12.0 and 0.1.16 (it had no lock file) | MIT OR Apache-2.0 | **already in the current `Cargo.lock`** (`cc` 1.11.3, `find-msvc-tools` 0.1.15): **no bump** | the current lock satisfies `aws-lc-sys`'s build dependency range (checked by `cargo` resolution in #497) |
 | `rustls-post-quantum` | 0.2.4 (for 0.23); 0.3.0-dev.2 (for 0.24-dev) | Apache-2.0 OR ISC OR MIT | not adopted | |
 
 - **Crates the `aws_lc_rs` choice adds over the `ring` choice** (the same prototype with `ring` features): `aws-lc-rs`,
-  `aws-lc-sys`, `cmake`, `dunce`, `fs_extra`, `jobserver` (6 crates; the `ring` tree has 31 unique entries, the `aws_lc_rs`
+  `aws-lc-sys`, `cmake`, `dunce`, `fs_extra`, `jobserver` (6 crates, all new in the current lock; the `ring` tree has 31 unique entries, the `aws_lc_rs`
   tree 36).
 - **`cargo deny check`** (copy of `deny.toml`, `all-features = true`, both providers in one graph): **`advisories ok, bans ok,
   licenses ok, sources ok`**; with only the `aws` feature or only the `ringp` feature: the same. Warnings: `getrandom` has two
@@ -331,10 +353,19 @@ with a **copy** of this repository's `deny.toml` and the cached advisory databas
   suffix); then pkg-config modules `openssl`, `aws-lc`, `libcrypto`, `libcrypto-awslc`. A candidate is probed and an unsuitable one
   falls through to the source build. Observed in the prototype: `AWS_LC_SYS_USE_SYSTEM=0` builds (40.5 s) and, with
   `AWS_LC_SYS_SYSTEM_DIR` also set, the build **fails** ("AWS_LC_SYS_SYSTEM_DIR is set but AWS_LC_SYS_USE_SYSTEM=0 forbids a
-  system install"). Whether detection found anything on this host in the unpinned build: **not observed**. **Pin (decided):** #497
-  sets `AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }` in `.cargo/config.toml` `[env]` (so a developer's own environment
-  cannot override it) **and** `ENV AWS_LC_SYS_USE_SYSTEM=0` in the Docker builder stage, so the vendored AWS-LC, the one `cargo
-  deny` and the advisory database describe, is always the one built; a tooling test checks both files.
+  system install"). Whether detection found anything on this host in the unpinned build: **not observed**.
+  **The variable has a target-suffixed form that wins over the plain one** (`builder/main.rs:205-211`: `optional_env_crate_target`
+  reads `AWS_LC_SYS_USE_SYSTEM_<target>`, with `-` written `_`, **before** `AWS_LC_SYS_USE_SYSTEM`), so a developer or CI
+  environment that exports `AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu=1` would defeat a pin that sets only the plain name.
+  **Pin (decided):** #497 sets, in `.cargo/config.toml` `[env]` with `force = true`, **both** `AWS_LC_SYS_USE_SYSTEM = "0"` and
+  `AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu = "0"` (and one suffixed entry per further target the project releases for;
+  the Docker builder image is `x86_64` Linux, and no other release target is named in the repository, not observed otherwise), and
+  `ENV` for the same names in the Docker builder stage. **What this does and does not guarantee, stated honestly:** the values are
+  *forced* for the plain and the target-suffixed names; it is **not effective when cargo runs from outside the repository** (its
+  `.cargo/config.toml` is then not loaded); **the Docker `ENV` is what covers release builds**. #497 adds a tooling check that the
+  `aws-lc-sys` build output shows the **vendored** build (a `cargo build -vv` of the TLS crate shows the `cc` builder compiling
+  `aws-lc/crypto/...` sources and no system library link line; the exact log line is recorded by #497), and a tooling test that
+  both files carry the names.
 - **Advisory history** (cached database, titles only; scope: every entry for these crates, as listed by the database on that date): `aws-lc-sys` RUSTSEC-2026-0044 to -0048 (March 2026: X.509 name
   constraints bypass, AES-CCM timing, `PKCS7_verify` bypasses, CRL scope), all patched in 0.38 or 0.39 (0.47.0 is newer);
   `aws-lc-fips-sys` two more; `aws-lc-rs`: none. `rustls`: RUSTSEC-2024-0336 (`complete_io` infinite loop, patched 0.23.5), RUSTSEC-2024-0399
@@ -358,11 +389,13 @@ with a **copy** of this repository's `deny.toml` and the cached advisory databas
 4. Every build of the TLS-serving binary runs `cargo deny check` with the advisory database; the three bans of Decision 3 are
    shown in the gate output.
 5. **HelloRetryRequest pin (#499):** a client that lists `X25519MLKEM768` first but sends **only an X25519 share** (a custom
-   `ClientSessionStore::kx_hint` returning `X25519`, as in Appendix A `adv.rs`) completes against the real listener with the
-   hybrid group and takes **three** client flights (a HelloRetryRequest). A later rustls release that stops doing this fails the
-   gate. The control (a client listing `X25519` first) ends on `X25519` in two flights.
-6. **Source scan and bans (#497):** the scan of Decision 3 with its self-test; a probe crate depending on `rustls`, and one on
-   `tokio-rustls`, each fail `cargo deny check bans`.
+   `ClientSessionStore::kx_hint` returning `X25519`, as in Appendix A `adv.rs`) completes against the real listener and its
+   negotiated group is the **hybrid**: ending on the hybrid after sending only an X25519 share is the proof that a retry happened,
+   and it is the assertion that fails the gate if a later rustls stops doing it. The flight count (three client flights) is an
+   **extra** assertion only, not the sole proof. The control (a client listing `X25519` first) ends on `X25519`.
+6. **Source scan and bans (#497):** the scan of Decision 3 with its self-test; the adversary's bans matrix (scratchpad
+   `pq-adv/ws2`: **six forbidden dependency shapes and one allowed dependent**) is the mutation check, so each forbidden shape
+   fails `cargo deny check bans` and the allowed dependent passes.
 7. **No `ring` for rustls (#497):** the `cargo tree -e features` step of Decision 1.
 8. **Build pin (#497):** a tooling test that `.cargo/config.toml` `[env]` and the Docker builder stage both set
    `AWS_LC_SYS_USE_SYSTEM` to `0`.
@@ -483,15 +516,15 @@ None of these crates is added by this ADR. Each needed the owner's recorded appr
 | 3 | `rustls` 0.23.x (>= 0.23.46) with `aws_lc_rs`, `std`, `tls12`; `rustls-webpki` 0.103.17; `rustls-pki-types` 1.16.0 (`untrusted`, `subtle`, `zeroize` are already locked) (replaces the `ring` feature set of ADR 0009 Owner action 1) | TLS | approved 2026-12-04 (#496) |
 | 4 | `tokio-rustls` 0.26.6, `default-features = false`, `tls12` (only `wardenlens-tls` depends on it) | accept loop (#295) | approved 2026-12-04 (#496) |
 | 5 | `rcgen` 0.14.10, **dev-dependency only**, `default-features = false`, `pem`, `crypto`, `aws_lc_rs`; with `pem` 4.0.0, `time` 0.3.55 and its four helper crates, `yasna` 0.6.0 | test certificates | approved 2026-12-04 (#496) |
-| 6 | `cc` 1.12.0 and `find-msvc-tools` 0.1.16 (version bump of locked crates) | build | approved 2026-12-04 (#496) |
+| 6 | `cc` 1.12.0 and `find-msvc-tools` 0.1.16 (version bump of locked crates) | build | approved 2026-12-04 (#496); **not needed at the current lock** (`cc` 1.11.3 and `find-msvc-tools` 0.1.15 stay); the approval is retained if a later lock bump needs it |
 | 7 | **`deny.toml` changes**, made by #497: the three `[bans]` entries of Decision 3 (no licence exception) | policy | approved 2026-12-04 (#496) |
 | 8 | **Decisions**: option A (and the A2 follow-up), no pure or P-256 hybrid group, no `api.tls_require_pq`, TLS 1.2 on the client only when ADR 0012 asks | | approved 2026-12-04 (#496) |
 | 9 | **`rustls-post-quantum`**: not adopted (no approval requested) | | n/a |
 
 `ring` is already approved (ADR 0009) and stays for HMAC until A2. The owner's approval of rows 1 to 8 is the comment on #496 of
 2026-12-04, 07:54 UTC. Rows 4 and 5 are read with the exact lists of Decision 1; the lock-only crates of section 7 belong to
-row 5. Rulings R1 to R5 of the controller (round 2: opaque-types enforcement, dependents, the health probe, the build pin, the
-builder-image deferral) are decisions of this ADR on top of the approved crate set and add no crate.
+row 5. Rulings R1 to R6 of the controller (opaque-types enforcement, dependents, the build pin, the builder-image deferral, and R6:
+the health probe pins the certificate; R3's non-verifying probe is withdrawn) are decisions of this ADR on top of the approved crate set and add no crate.
 
 ## Downstream
 
@@ -500,24 +533,32 @@ Ticket edits to mirror (the controller applies them; none is applied by this ADR
 - **#497 (`wardenlens-tls`)**
   1. The crate is `wardenlens-tls`; it depends on no workspace crate, creates no sockets and does no file I/O; **no rustls or
      tokio-rustls type in any `pub` signature, no re-export** (acceptor, connector and config handle are newtypes over any
-     `AsyncRead + AsyncWrite + Unpin` stream; `loopback_probe_connector()`; a `testing` feature with helper clients).
-  2. Feature lists exactly as Decision 1; `Cargo.lock` gains the crates of Owner actions 1 to 6 and the lock-only crates of section 7
-     and nothing else.
-  3. `deny.toml` `[bans]` gains the three entries of Decision 3; the gate output shows them; a probe crate depending on `rustls`, and
-     one on `tokio-rustls`, each fail `cargo deny check bans`.
-  4. The source scan `tests/no_rustls_outside.rs` with its seeded-tree self-test (Decision 3).
+     `AsyncRead + AsyncWrite + Unpin` stream; `pinned_probe_connector(expected_leaf)` with an opaque leaf type). A **`testing`
+     feature** with exactly these helpers: an X25519-only client and a secp256r1-only client; a pure-`MLKEM768` client; the
+     hybrid-first client with an X25519-only share and a custom `kx_hint`, with a flight counter (obligation 8.5); a TLS 1.2-only
+     client; a leaf-as-trust-anchor client; a wrong-name client. #499 and #295 may extend it. **Check:** `cargo tree -e features
+     -p wardenlens-cli --edges normal` shows no `wardenlens-tls/testing`.
+  2. Feature lists exactly as Decision 1; `Cargo.lock` gains the crates of Owner actions 1 to 5 (6 is not needed at the current
+     lock) and the lock-only crates of section 7, and nothing else.
+  3. `deny.toml` `[bans]` gains the three entries of Decision 3; the gate output shows them; the bans matrix of obligation 8.6 is
+     the mutation check.
+  4. The source scan `tests/no_rustls_outside.rs` over every `*.rs` under `crates/` except `crates/wardenlens-tls`, with its
+     seeded-tree self-test; and the public-API check of Decision 3 layer 3 (its limit documented).
   5. Table test of the four-group list and its order; `max_early_data_size` 0 explicit and tested; one `debug` log field with the
      negotiated group (never a key, SEC-6).
-  6. `loopback_probe_connector()` with the `LoopbackAddr` type and the loopback table test of Decision 4a.
-  7. No-`ring` feature check (`cargo tree -e features`, Decision 1) and the build pin: `AWS_LC_SYS_USE_SYSTEM = { value = "0",
-     force = true }` in `.cargo/config.toml` `[env]` and in the Docker builder stage, with a tooling test of both.
+  6. `pinned_probe_connector` and its tests (Decision 4a): accepts the configured leaf, refuses another leaf with the same name,
+     refuses on an unreadable file.
+  7. No-`ring` feature check (`cargo tree -e features`, Decision 1) and the build pin: `.cargo/config.toml` `[env]` with `force =
+     true` for `AWS_LC_SYS_USE_SYSTEM` **and** `AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu`, the same names as `ENV` in the Docker
+     builder stage, a tooling test of both files, and a check that the `aws-lc-sys` build output shows the vendored build.
   8. **Build `aws-lc-sys` in the ADR 0003 builder stage** (CI exercises the Dockerfile build) and record the result: the deferred
      "builder image" row (controller ruling on #496, 2026-12-04; M7).
   9. The PR body records `cargo info` and `cargo deny` output for each new crate (SEC-8).
 - **#498 (client)**: same provider and list through the opaque connector; explicit root store; TLS 1.2 optional per ADR 0012; an
   empty root store is a typed error; may wait for #278; the same source-scan and ban rules (no rustls named in the vendor crate).
 - **#499 (end-to-end)**: clients built through `wardenlens-tls`'s `testing` feature (`cli` must not name rustls: the scan fails it);
-  the mutation run of Decision 8.2; **the HelloRetryRequest pin of Decision 8.5**; the permit-release check of 8.1.
+  the mutation run of Decision 8.2; **the HelloRetryRequest pin of Decision 8.5** (the hybrid after an X25519-only share is the
+  proof; the flight count is extra); the permit-release check of 8.1.
 - **#295 (TLS listener)**
   1. Provider is **`aws_lc_rs`, not `ring`**; the config and the acceptor come from #497; `cli/Cargo.toml` names neither `rustls`
      nor `tokio-rustls` (the bans and the scan fail it); `rcgen` (dev-dependency, Decision 1) generates test certificates.
@@ -526,7 +567,10 @@ Ticket edits to mirror (the controller applies them; none is applied by this ADR
   3. **Re-observe the ADR 0009 M2 facts with `aws_lc_rs`** and add them as tests: SEC1 `EC PRIVATE KEY` loads, `keys_match` succeeds
      for the pair and detects a mismatch, a TLS 1.2-only client is refused, ALPN `h2` and `http/1.1`, a name not in the SAN is
      refused, an IP SAN is accepted, a leaf used as the trust anchor is refused (`UnknownIssuer`).
-  4. The health probe path uses `loopback_probe_connector()` only. `Blocked by` keeps #496 and #497.
+  4. **The health probe pins the certificate** (Decision 4a): `wardenlens health` reads `api.tls_cert_file` through `wardenlens-fsutil`
+     with the server's owner and mode checks, builds `pinned_probe_connector` from its leaf and passes the stream in; tests: accepts
+     the configured leaf, refuses a different leaf with the same name, refuses when the file is unreadable, works against a specific-
+     address bind (`127.0.0.2`). `Blocked by` keeps #496 and #497.
 - **#278 (ADR 0012, outbound client):** the vendor adapter crate(s) may depend on `wardenlens-tls` and use its connector; same
   provider and list; classical fallback allowed; certificate verification is never disabled; a pinned camera certificate is a
   verifier mode **inside `wardenlens-tls`**, not code in a vendor crate; `rustls` >= 0.23.46 (RUSTSEC-2026-0349).

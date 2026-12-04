@@ -942,9 +942,11 @@ https origin.
   verifying the chain**: it sends no credential, reads a status line and nothing else, over loopback, and M2 shows a leaf cannot
   be pinned as a trust anchor. Today's probe is plain HTTP/1.1 with a `Host` header and no TLS; #295 adds the TLS path. The alternative, a second plain loopback
   listener that serves only health, was rejected as extra attack surface.
-  **Amended by ADR 0016:** this probe is the **one named client that does not verify the chain**. Its TLS configuration comes only
-  from `wardenlens-tls::loopback_probe_connector()` (same group list, ALPN `http/1.1`), which refuses a non-loopback peer by type;
-  no other client in the workspace may skip verification.
+  **Amended by ADR 0016 (ruling R6): the probe no longer skips verification; it pins the certificate.** The passage above ("without
+  verifying the chain") is superseded. `wardenlens health` reads the leaf of `api.tls_cert_file` (through `wardenlens-fsutil`, the
+  same owner and mode checks as the server) and the handshake completes only if the server's end-entity certificate is byte-equal to
+  it (`wardenlens-tls::pinned_probe_connector`; it skips the name check and the chain building, nothing else), so it works for a
+  loopback, wildcard or specific-address bind. No client in the workspace disables certificate verification.
 
 ### 9. What is logged and never logged
 
@@ -1041,8 +1043,8 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    (`AlreadyOpenInProcess`); #291 amends ADR 0005 or the fallback of section 7 ships, which still fixes the request path. **Resolved by #434:** `Index::open_reader` (a distinct read-only `IndexReader` sharing both of the `Index`'s descriptors, the registry entry's and the `flock` dup, so none closes under a live connection; ADR 0005 section 5 carries the back-reference). **A live reader keeps the registry entry, so `Index::open` in the same process returns `AlreadyOpenInProcess` until every reader is dropped** (#293 and #447 hold the reader for the life of the process and open the `Index` first) and `Index::ensure_auth_keys`; the wiring is #447.
 3. **Certificate expiry is not parsed** (no X.509 parser in the tree). A follow-up may add a parser or `rcgen`-side check and a
    warning at 21 days; until then expiry is the operator's calendar.
-4. **The health probe does not verify the chain** over loopback. Acceptable because it sends nothing secret; revisited if the
-   probe ever sends a credential.
+4. ~~**The health probe does not verify the chain** over loopback. Acceptable because it sends nothing secret; revisited if the
+   probe ever sends a credential.~~ **Superseded by ADR 0016 (R6):** the probe pins the configured leaf certificate (section 8.8 note).
 5. **Login throttling is in memory and per process**; a restart clears it. **Behind `tailscale serve` without `api.trusted_proxies`
    (ADR 0015 owns it) the peer key collapses to the one loopback key**, so: (a) the (username, peer) pair of one name is shared by
    every remote user, so a tailnet attacker can use that name's 5 failures per 15 minutes and refuse its real user; (b) the single
@@ -1119,7 +1121,7 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    HMAC for the CSRF token and the log digest is
    `ring::hmac` (no `hmac` crate; `hmac` 0.12.1 and 0.13.0 are in the local cache as the alternative).
 
-   Not needed: `rustls-pemfile` (PEM parsing is in `rustls-pki-types`), `aws-lc-rs`, an X.509 parser (risk 3), `arc-swap`.
+   Not needed: `rustls-pemfile` (PEM parsing is in `rustls-pki-types`), ~~`aws-lc-rs`~~ (superseded by ADR 0016: `aws-lc-rs` is the provider), an X.509 parser (risk 3), `arc-swap`.
    `webpki-roots` (CDLA-Permissive-2.0, **not** in the `deny.toml` allow list) must not enter the tree: no client verifier is
    built from it.
 2. **Migrate the live deployment's config** (#70 instance) to TLS (section 8.8) or to a loopback listener behind `tailscale serve`
