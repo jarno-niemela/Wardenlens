@@ -51,6 +51,8 @@ struct Inner {
     /// Why a refused target could not be held inert (a worker whose layers cannot be enabled and that
     /// cannot be closed): Chrome is killed the moment one is listed (ADR 0011 M40).
     uninert: std::sync::Mutex<Vec<String>>,
+    /// The page's clock: the instant the pages see, and the targets that follow it (ADR 0011 section 4).
+    clock: crate::clock::PageClock,
     /// Ends Chrome (SIGKILL of its process group); set by the browser after launch.
     killer: std::sync::Mutex<KillHandle>,
 }
@@ -105,6 +107,11 @@ impl Layers {
     #[must_use]
     pub fn origin_port(&self) -> u16 {
         self.inner.port.load(Ordering::SeqCst)
+    }
+
+    /// The page clock, which every allowed target's clock script follows.
+    pub(crate) fn page_clock(&self) -> &crate::clock::PageClock {
+        &self.inner.clock
     }
 
     /// The registered ICE ports.

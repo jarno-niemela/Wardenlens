@@ -4,7 +4,8 @@
 //! <base>/wl-e2e-<pid>-<random>/   0700, created exclusively
 //!     profile/   HOME and --user-data-dir
 //!     tmp/       TMPDIR
-//!     fonts.conf FONTCONFIG_FILE
+//!       fontconfig/  the fontconfig cache
+//!     fonts.conf FONTCONFIG_FILE (the bundled fonts only, `crate::fonts`)
 //!     harness.pid  "<harness pid> <start time>\n"
 //! ```
 
@@ -56,6 +57,8 @@ pub(crate) struct BrowserDir {
     pub(crate) tmp: PathBuf,
     /// `<dir>/fonts.conf`: `FONTCONFIG_FILE`.
     pub(crate) fonts_conf: PathBuf,
+    /// `<dir>/tmp/fontconfig`: the fontconfig cache, deleted with the directory.
+    pub(crate) font_cache: PathBuf,
 }
 
 impl BrowserDir {
@@ -65,6 +68,7 @@ impl BrowserDir {
             profile: dir.join("profile"),
             tmp: dir.join("tmp"),
             fonts_conf: dir.join("fonts.conf"),
+            font_cache: dir.join("tmp").join("fontconfig"),
             dir,
         }
     }
@@ -76,6 +80,11 @@ impl BrowserDir {
     ///
     /// [`Error::Layout`] naming the step and path; [`Error::NonUtf8Path`] when `base` is not UTF-8.
     pub(crate) fn create(base: &Path) -> Result<Self, Error> {
+        Self::create_with_fonts(base, &crate::fonts::font_dir())
+    }
+
+    /// [`BrowserDir::create`] with the font directory named (a test points it at a broken one).
+    pub(crate) fn create_with_fonts(base: &Path, fonts: &Path) -> Result<Self, Error> {
         if base.to_str().is_none() {
             return Err(Error::NonUtf8Path(base.to_path_buf()));
         }
@@ -91,7 +100,7 @@ impl BrowserDir {
             .map_err(layout_err("creating the browser directory in", base))?;
         // Taken out of the guard: nothing but the explicit teardown (or the next run's cleanup) removes it.
         let this = Self::at(temp.keep());
-        for sub in [&this.profile, &this.tmp] {
+        for sub in [&this.profile, &this.tmp, &this.font_cache] {
             DirBuilder::new()
                 .mode(0o700)
                 .create(sub)
@@ -104,7 +113,22 @@ impl BrowserDir {
             .map_err(layout_err("creating", &default_dir))?;
         let prefs = default_dir.join("Preferences");
         fs::write(&prefs, PREFERENCES).map_err(layout_err("writing", &prefs))?;
-        fs::write(&this.fonts_conf, FONTS_CONF).map_err(layout_err("writing", &this.fonts_conf))?;
+        for file in crate::fonts::FONT_FILES {
+            let font = fonts.join(file);
+            fs::metadata(&font).map_err(layout_err("finding the bundled font", &font))?;
+        }
+        // The path that cannot be text is the one named.
+        let Some(fonts_text) = fonts.to_str() else {
+            return Err(Error::NonUtf8Path(fonts.to_path_buf()));
+        };
+        let Some(cache_text) = this.font_cache.to_str() else {
+            return Err(Error::NonUtf8Path(this.font_cache.clone()));
+        };
+        fs::write(
+            &this.fonts_conf,
+            crate::fonts::fonts_conf(fonts_text, cache_text),
+        )
+        .map_err(layout_err("writing", &this.fonts_conf))?;
         write_pid_file(&this.dir).map_err(layout_err("writing harness.pid in", &this.dir))?;
         Ok(this)
     }
@@ -123,10 +147,6 @@ impl BrowserDir {
 /// to another loopback port is invisible to interception, the CSP and the WebSocket log, and Chrome opened
 /// the connection (and sent a TLS `ClientHello` to an `https` one) with the default (ADR 0011 M34).
 const PREFERENCES: &str = "{\"net\":{\"network_prediction_options\":2}}\n";
-
-/// A valid, empty fontconfig file. The bundled font set replaces it in the determinism part (#471, ADR
-/// 0011 section 5); until then Chrome starts with no fonts of its own.
-const FONTS_CONF: &str = "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n<fontconfig>\n</fontconfig>\n";
 
 /// Writes `harness.pid` (`<pid> <starttime>\n`) through a temporary name and a rename.
 fn write_pid_file(dir: &Path) -> io::Result<()> {

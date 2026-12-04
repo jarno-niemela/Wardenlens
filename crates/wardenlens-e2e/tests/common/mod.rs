@@ -23,9 +23,9 @@ use wardenlens_e2e::{Fixture, Session, World, synthetic_bundle};
 /// first and `Fixture::start_with_permit` inside the guard.
 pub(crate) const GUARD: Duration = Duration::from_secs(60);
 
-/// The one stylesheet of every planted page: **no font is installed in the harness yet**, so text has no
-/// width and an element with only text cannot be clicked; `.hit` gives a click target a size. The
-/// production CSP refuses `style=` attributes, so the size comes from a linked stylesheet.
+/// The one stylesheet of every planted page: `.hit` gives a click target a fixed size, so a click does not
+/// depend on the width of a text run. The production CSP refuses `style=` attributes, so the size comes from
+/// a linked stylesheet.
 const CSS: &str = ".hit { display: block; width: 120px; height: 40px; }";
 
 /// A page: `body` as the document body, and `script` as the one script it loads (so the production CSP,

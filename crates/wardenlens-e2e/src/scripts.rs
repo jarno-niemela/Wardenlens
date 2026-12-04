@@ -1,6 +1,7 @@
 //! The scripts the harness registers in every document (ADR 0011 section 3 item 8, section 4): the
-//! violation reporter and the WebRTC wrapper. **Two separate registrations** (and, in a later part, the
-//! clock as a third): only the clock is ever replaced, so a replacement can never drop the reporter.
+//! violation reporter and the WebRTC wrapper. They are **separate registrations** from the clock
+//! ([`crate::clock`]) and the random shim: only the clock is ever replaced, so a replacement can never
+//! drop the reporter.
 //!
 //! Registered with `Page.addScriptToEvaluateOnNewDocument`, they are not subject to the page's CSP and
 //! run in every frame, including a same-origin `about:blank` frame the page script creates (M27).
