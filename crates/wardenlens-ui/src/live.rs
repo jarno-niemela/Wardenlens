@@ -14,12 +14,18 @@ use crate::api::client::Client;
 use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS};
 use crate::api::types::{CameraDto, CameraList, Preferences};
 use crate::layout::{Layout, Viewport, layout, more_count};
+use crate::ready::live_data_ready;
 use crate::session::SessionState;
 use crate::tiles::{
     GridPrefs, Load, Notice, TileState, dedupe_by_id, flag, hooks, may_start_refresh,
     offline_time_text, order, stale_text, tile_state,
 };
 use crate::web::{SizeObserver, now_ms, set_css_property};
+
+/// The Live page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether
+/// its first data load has rendered (the camera list answered, the preferences answered, the grid measured).
+#[derive(Clone, Copy)]
+pub(crate) struct LiveReady(pub(crate) RwSignal<bool>);
 
 /// How often the camera list is read again, seconds. The tile states come from this until the push of task #300.
 const REFRESH_SECONDS: u64 = 10;
@@ -92,7 +98,7 @@ fn refresh_cameras(feed: Feed, force: bool) {
     });
 }
 
-fn fetch_preferences(prefs: RwSignal<GridPrefs>) {
+fn fetch_preferences(prefs: RwSignal<GridPrefs>, answered: RwSignal<bool>) {
     spawn_local(async move {
         let result = Client::new(crate::web::FetchTransport)
             .get::<Preferences>(&GET_PREFERENCES, &[], &[])
@@ -101,6 +107,8 @@ fn fetch_preferences(prefs: RwSignal<GridPrefs>) {
         if let Ok(p) = result {
             prefs.set(GridPrefs::from_preferences(&p));
         }
+        // The page may be gone by now.
+        let _ = answered.try_set(true);
     });
 }
 
@@ -193,7 +201,8 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         session,
     };
     refresh_cameras(feed, false);
-    fetch_preferences(prefs);
+    let prefs_answered = RwSignal::new(false);
+    fetch_preferences(prefs, prefs_answered);
     let timer = StoredValue::new_local(
         set_interval_with_handle(
             move || refresh_cameras(feed, false),
@@ -224,6 +233,19 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             .map_or(Layout::EMPTY, |v| layout(v, p.min_tile, p.max_tiles, total))
     });
     publish_layout(grid_ref, layout_now);
+    if let Some(LiveReady(flag)) = use_context::<LiveReady>() {
+        Effect::new(move |_| {
+            flag.set(live_data_ready(
+                load.get(),
+                prefs_answered.get(),
+                size.with(Option::is_some),
+            ));
+        });
+        on_cleanup(move || {
+            // The shell may be gone first.
+            let _ = flag.try_set(false);
+        });
+    }
     let visible_ids = Memo::new(move |_| {
         let shown = usize::try_from(layout_now.get().visible).unwrap_or(0);
         cameras.with(|c| {

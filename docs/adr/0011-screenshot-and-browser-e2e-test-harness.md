@@ -798,6 +798,32 @@ The harness sets all of the following before each shot; M2 measures each.
    workers are refused targets and get nothing; a page that wants real entropy can get it from a server. The values are not secret and the
    shim is for determinism only.
 
+**As built in #494 (items 4 and 6; `crates/wardenlens-e2e/src/{inflight,waits,freeze}.rs`, `tests/determinism_{waits,animations}.rs`):**
+
+- **Reduced motion** is emulated in every allowed target's set-up (`Emulation.setEmulatedMedia`), so the first document already has it,
+  and is sent again with the colour scheme at every change of view (the call replaces the whole feature list). The shell's stylesheet
+  carries the rule of item 4 (a), pinned by `crates/wardenlens-ui/tests/motion_and_ready.rs`.
+- **The inspector sheet** holds the animation and transition rule **unconditionally** (not inside the `@media`), so it holds whatever the
+  emulation state is, and `caret-color: transparent`. It carries `:root { --wl-e2e-sheet: 1 }`, which is how the harness knows the sheet is in
+  **this** document (a navigation makes a new one): `Fixture::open` installs it, and every freeze installs it if it is missing, so it is
+  never installed twice. `Animation.enable` and `Animation.setPlaybackRate 0` are sent at every freeze (idempotent), not once. The live-tile mask of
+  item 7 is not in the sheet yet; it comes with the video work (#473).
+- **The freeze and its read-only check run before every shot, B included** (the problems are listed, `Error::PageNotFrozen`): every animation
+  `finished` or `paused`, no SMIL element, every outermost `<svg>` paused, in **every scope**: the document, every open shadow root and every same-origin
+  iframe document, recursively (`document.getAnimations()` does not reach a shadow tree or another document; a closed root cannot be seen, UI rule (iv);
+  **an iframe or frame whose document cannot be read** (sandboxed `srcdoc`, cross-origin, not loaded) **fails the freeze**, naming it, because its animations
+  cannot be reached from here: the UI must not use sandboxed or cross-origin iframes in a screenshotted page). The walk is bounded (200 000 elements, 500 scopes, 16 levels): over a bound is a reported failure, never a pass.
+- **The stability check** (freeze, shot A, 12 frames, freeze, shot B) compares the two PNGs as decoded bytes (an in-crate base64 decoder, no new dependency) and writes
+  `<target>/e2e/<browser directory name>-a.png` and `-b.png` through `O_NOFOLLOW` on a failure. `Error::PageNotStatic` carries the count of differing bytes.
+- **The in-flight set** is keyed by `(session, requestId)`, bounded at 10 000 with a **sticky per-session overflow** (a session that overflowed keeps the set non-empty until it detaches); a target that detaches, and every request of a refused target, leave it out. A repeat of an id
+  with an excluded URL (a redirect to a stream) removes it. **Measured (#494): a `fetch` whose response body the page never reads stays in the set**
+  (`Network.loadingFinished` does not arrive; six requests, six runs), so the wait fails and names the URL. The UI's client reads every body.
+- **The re-wait** is `Session::set_view(width, theme)`. The view applied last is kept per browser; when it is unknown (before the first call, or after a failed change) the page's own `innerWidth`, `innerHeight` and `prefers-color-scheme` are read first, and a page already at the view skips only the removal and the wait for the attribute (the Emulation calls are still sent: the probe cannot see the scale factor or reduced motion): a step that changes neither width nor theme sends no
+  removal and no Emulation call and goes straight to the loop (#469); a change that failed half way is forgotten, so it is redone, never skipped.
+  `wait_for` has a page-side deadline equal to the guard (so a failed wait leaves no frame loop running) and the harness cuts the answer off
+  5 s later. The UI side is `crates/wardenlens-ui/src/ready.rs` (the pure decision, tested natively) and the settling after a `resize` or a
+  `prefers-color-scheme` change: two animation frames without a further change (`SETTLE_FRAMES`).
+
 ### 6. Baselines, tolerance, blessing
 
 - **Location.** `crates/wardenlens-e2e/baselines/<page>.<width>.<theme>.png`, for example `shell.360.light.png`, plus **one sidecar per baseline,
