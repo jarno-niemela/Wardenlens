@@ -46,11 +46,11 @@ use wardenlens_core::storage::StorageStatus;
 use wardenlens_core::time::Clock;
 
 pub(crate) use self::hub::Hub;
-pub(crate) use self::revalidate::{AuthRevalidator, CheckError, Credential, Revalidate, Verdict};
 pub use self::shutdown::{ShutdownSignal, ShutdownTrigger, shutdown_channel};
 use self::slots::Refusal;
 use crate::auth::Caller;
 use crate::error::ErrorBody;
+use crate::revalidation::{LookupStart, Revalidate};
 
 /// The inbound ceiling, set as both `max_message_size` and `max_frame_size` (ADR 0007 section 9).
 const MAX_INBOUND: usize = frame::MAX_INBOUND_BYTES;
@@ -142,6 +142,7 @@ pub(crate) async fn events_ws<D, C, T>(
     Extension(caller): Extension<Caller>,
     settings: Option<Extension<EventSocketSettings>>,
     checker: Option<Extension<Arc<dyn Revalidate>>>,
+    lookup_start: Option<Extension<LookupStart>>,
     ws: WebSocketUpgrade,
 ) -> Response
 where
@@ -169,7 +170,11 @@ where
         Err(Refusal::PerPrincipal) => return refusal(StatusCode::TOO_MANY_REQUESTS),
         Err(Refusal::Global) => return refusal(StatusCode::SERVICE_UNAVAILABLE),
     };
+    // `L`: the layer's start of the credential lookup; a handler reached without the layer (a
+    // test) counts from now.
+    let since = lookup_start.map_or_else(tokio::time::Instant::now, |Extension(l)| l.0);
     let revalidation = revalidate::Revalidation {
+        since,
         credential: caller.credential(),
         checker,
     };

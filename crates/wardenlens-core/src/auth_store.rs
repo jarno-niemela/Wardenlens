@@ -215,6 +215,19 @@ pub trait SessionStore {
         digest: &SessionDigest,
     ) -> impl Future<Output = Result<Option<SessionRecord>, AuthStoreError>> + Send;
 
+    /// [`find`](Self::find) for a session that has **already authenticated** and is only looked
+    /// up again (the event socket's 30 s re-validation, ADR 0007 section 9): an adapter that
+    /// limits lookups by who asks gives it the authenticated share. The default is `find`.
+    ///
+    /// # Errors
+    /// [`AuthStoreError`] when the store fails or the row is corrupt.
+    fn find_authenticated(
+        &self,
+        digest: &SessionDigest,
+    ) -> impl Future<Output = Result<Option<SessionRecord>, AuthStoreError>> + Send {
+        self.find(digest)
+    }
+
     /// Inserts the login's session in one transaction conditioned on the user still being the
     /// one verified: `password_changed_at` unchanged and not disabled. Together, and only when
     /// a row was inserted: the eviction of the oldest session past

@@ -84,6 +84,7 @@ mod events_ws;
 mod headers;
 mod password;
 mod recordings;
+mod revalidation;
 mod rfc3339;
 mod routes;
 mod session_codec;
@@ -370,7 +371,7 @@ where
     // credential, so a caller without one learns nothing about which routes exist.
     // What the event socket re-validates with (ADR 0007 section 9): the same store and session
     // service the layer authenticates with.
-    let revalidator: Arc<dyn events_ws::Revalidate> = Arc::new(events_ws::AuthRevalidator::new(
+    let revalidator: Arc<dyn revalidation::Revalidate> = Arc::new(auth::AuthRevalidator::new(
         Arc::clone(&store),
         session_auth.clone(),
     ));

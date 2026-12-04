@@ -34,12 +34,13 @@ use super::message::{
     ArchiveAlert, CameraHealth, CameraState, EncodeError, MAX_OUTBOUND_BYTES, Outbound,
     ResyncReason, StorageAlert, TierAlert, encode, epoch_text,
 };
-use super::revalidate::{CheckError, Credential, Revalidate, Revalidation, Verdict};
+use super::revalidate::Revalidation;
 use super::session::{CLOSE_WAIT, SEND_TIMEOUT, Wire, run};
 use super::shutdown::{ShutdownSignal, shutdown_channel};
 use super::slots::{Refusal, Slots};
 use crate::auth::Principal;
 use crate::cameras::{CameraPorts, FailureKindDto};
+use crate::revalidation::{CheckError, Credential, Revalidate, Verdict};
 use crate::storage::{ArchiveStateDto, TickErrorDto, UnavailableCauseDto};
 
 // ---- messages -------------------------------------------------------------------------------
@@ -919,6 +920,7 @@ impl Revalidate for AlwaysValid {
 
 fn always_valid() -> Revalidation {
     Revalidation {
+        since: tokio::time::Instant::now(),
         credential: Credential::Token("t".to_owned()),
         checker: Arc::new(AlwaysValid),
     }

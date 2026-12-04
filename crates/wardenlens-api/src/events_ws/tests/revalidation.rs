@@ -15,8 +15,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::*;
-use crate::auth::BoxFuture;
 use crate::events_ws::revalidate::{ATTEMPT_TIMEOUT, FAILED_PERIODS, PERIOD, Periods};
+use crate::revalidation::BoxFuture;
 
 /// What one scripted lookup does.
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +150,11 @@ struct Socket {
 }
 
 fn open_as(fake: &Arc<Fake>, id: &str, rig: &Rig) -> Socket {
+    open_since(fake, id, rig, Duration::ZERO)
+}
+
+/// A socket whose upgrade's credential lookup began `age` before it opened (ADR 0007's `L`).
+fn open_since(fake: &Arc<Fake>, id: &str, rig: &Rig, age: Duration) -> Socket {
     let (w, mut peer) = wire();
     let slots = Arc::clone(&rig.hub.slots);
     let slot = slots.try_acquire(token(id), 16, 4).unwrap();
@@ -161,6 +166,7 @@ fn open_as(fake: &Arc<Fake>, id: &str, rig: &Rig) -> Socket {
         "0123456789abcdef".to_owned(),
         settings(ShutdownSignal::never()),
         Revalidation {
+            since: Instant::now().checked_sub(age).unwrap(),
             credential: Credential::Token(id.to_owned()),
             checker,
         },
@@ -310,9 +316,15 @@ async fn every_outcome_sequence_closes_with_its_code_at_its_time() {
         let socket = open(&fake);
         let (got_code, got_at) = socket.closed(t0).await;
         assert_eq!((got_code, got_at), (*code, *at), "{name}");
-        // The window of ADR 0007 section 9: never before L + 90 and never after L + 95 for 1011.
+        // The window of ADR 0007 section 9, per case: `L` is the tick of the last success in a
+        // row from the start (the upgrade's own lookup, 0 s, when there is none).
         if *code == 1011 {
-            assert!(got_at <= secs(95) + secs(30), "{name}");
+            let lead = replies.iter().take_while(|r| matches!(r, Valid)).count();
+            let l = secs(30 * u64::try_from(lead).unwrap());
+            assert!(
+                got_at >= l + secs(90) && got_at <= l + secs(95),
+                "{name}: L = {l:?}, close at {got_at:?}"
+            );
         }
     }
 }
@@ -463,6 +475,7 @@ async fn a_hung_lookup_delays_no_frame() {
         "e".to_owned(),
         settings(ShutdownSignal::never()),
         Revalidation {
+            since: Instant::now(),
             credential: Credential::Token("tok".to_owned()),
             checker,
         },
@@ -537,6 +550,7 @@ async fn shutdown_still_closes_1001_with_the_revalidation_running() {
         "e".to_owned(),
         settings(signal),
         Revalidation {
+            since: Instant::now(),
             credential: Credential::Token("tok".to_owned()),
             checker,
         },
@@ -622,8 +636,8 @@ mod auth_revalidator {
     type Answer = Result<Option<bool>, TokenStoreError>;
 
     use super::*;
+    use crate::auth::AuthRevalidator;
     use crate::auth::{CookieChecks, SessionAuth};
-    use crate::events_ws::AuthRevalidator;
     use crate::sessions::Authed;
     use crate::sessions::Refusal;
 
@@ -631,7 +645,15 @@ mod auth_revalidator {
     struct Store(Result<Option<bool>, TokenStoreError>);
 
     impl TokenStore for Store {
+        /// The pre-auth lookup: a re-validation must never use it (ADR 0007 section 9).
         fn find(
+            &self,
+            _id: &TokenId,
+        ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
+            std::future::ready(Err(TokenStoreError::Failed))
+        }
+
+        fn find_authenticated(
             &self,
             _id: &TokenId,
         ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
@@ -769,4 +791,69 @@ fn a_caller_is_looked_up_again_by_its_token_id_or_its_session_id() {
         id: "abcdefgh".to_owned(),
     };
     assert!(matches!(token.credential(), Credential::Token(id) if id == "abcdefgh"));
+}
+
+// ---- R3: the ticks count from L, the start of the upgrade's own lookup ------------------------
+
+/// TEST-9: where the first tick falls, for an `L` of every age (a lookup that began `age` before
+/// the socket opened) and never at or before the open.
+#[test]
+fn the_first_tick_is_l_plus_30_s_and_never_at_or_before_the_open() {
+    use crate::events_ws::revalidate::first_tick;
+    let now = Instant::now();
+    let cases: &[(&str, Duration, Duration)] = &[
+        ("an L that is now", Duration::ZERO, secs(30)),
+        ("a 1.9 s upgrade lookup", millis(1900), millis(28_100)),
+        ("a 2 s upgrade lookup", secs(2), secs(28)),
+        ("an L 29.999 s old", millis(29_999), millis(1)),
+        ("an L exactly 30 s old: not at once", secs(30), secs(30)),
+        ("an L older than that: counted from now", secs(45), secs(30)),
+    ];
+    for (name, age, expected) in cases {
+        let since = now.checked_sub(*age).unwrap();
+        assert_eq!(
+            first_tick(since, now).duration_since(now),
+            *expected,
+            "{name}"
+        );
+    }
+}
+
+/// A slow upgrade lookup moves nothing: with `L` 1.9 s before the open, the first check is at
+/// `L + 30 s` and the `1011` of two failures and a timing-out third lands at `L + 95 s`, not at
+/// `L + 96.9 s` (ticks counted from the open, the bug the adversary found).
+#[tokio::test(start_paused = true)]
+async fn a_slow_upgrade_lookup_does_not_push_the_1011_past_l_plus_95() {
+    let fake = Fake::seq(&[FAILED, FAILED, Reply::Hang]);
+    let t0 = Instant::now();
+    let l = t0.checked_sub(millis(1900)).unwrap();
+    let socket = open_since(&fake, "tok", &camera_rig(), millis(1900));
+    let (code, at) = socket.closed(t0).await;
+    assert_eq!(code, 1011);
+    assert_eq!(t0 + at - l, secs(95));
+    let calls: Vec<_> = fake.calls().iter().map(|c| c.duration_since(l)).collect();
+    assert_eq!(calls, vec![secs(30), secs(60), secs(90)]);
+}
+
+// ---- a task that is gone cannot re-validate ----------------------------------------------------
+
+/// A re-validation task that ends without saying why (it panicked) leaves the socket unchecked:
+/// that is `1011`, never an open socket for ever; a verdict it did send is still the verdict.
+#[tokio::test(start_paused = true)]
+async fn a_revalidation_task_that_vanished_is_1011() {
+    use crate::events_ws::revalidate::{Ended, Watch};
+    let (tx, ended) = tokio::sync::oneshot::channel();
+    drop(tx);
+    let mut watch = Watch {
+        ended,
+        task: tokio::spawn(async {}),
+    };
+    assert_eq!(watch.ended().await, Ended::Failed);
+    let (tx, ended) = tokio::sync::oneshot::channel();
+    tx.send(Ended::Revoked).unwrap();
+    let mut watch = Watch {
+        ended,
+        task: tokio::spawn(async {}),
+    };
+    assert_eq!(watch.ended().await, Ended::Revoked);
 }

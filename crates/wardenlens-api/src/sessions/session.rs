@@ -19,7 +19,7 @@ use super::{
 };
 use crate::auth::{BoxFuture, CookieChecks, SessionAuth, session_of};
 use crate::error::{ErrorBody, coded_response};
-use crate::events_ws::{CheckError, Verdict};
+use crate::revalidation::{CheckError, Verdict};
 use crate::session_codec::{csrf_matches, digest, read_session_cookie};
 
 const CSRF_HEADER: HeaderName = HeaderName::from_static("x-wardenlens-csrf");
@@ -79,7 +79,12 @@ where
             AuthStoreError::Busy => CheckError::StoreBusy,
             _ => CheckError::StoreFailed,
         };
-        let Some(session) = self.sessions.find(&digest(id)).await.map_err(check_error)? else {
+        let Some(session) = self
+            .sessions
+            .find_authenticated(&digest(id))
+            .await
+            .map_err(check_error)?
+        else {
             return Ok(Verdict::Revoked);
         };
         let now =

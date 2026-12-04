@@ -61,6 +61,10 @@ struct Db {
     find_session_error: Option<AuthStoreError>,
     /// `UserStore::find` fails with this.
     find_user_error: Option<AuthStoreError>,
+    /// `SessionStore::find` calls, and `find_authenticated` calls (#490: a re-validation asks
+    /// through the authenticated share).
+    plain_finds: u32,
+    authenticated_finds: u32,
 }
 
 #[derive(Clone, Default)]
@@ -93,6 +97,12 @@ impl Fake {
                 preferences: UiPreferences::default(),
             });
         });
+    }
+    fn lookup(&self, d: &SessionDigest) -> Result<Option<SessionRecord>, AuthStoreError> {
+        if let Some(e) = self.with(|db| db.find_session_error) {
+            return Err(e);
+        }
+        Ok(self.with(|db| db.sessions.iter().find(|s| s.digest.ct_eq(d)).cloned()))
     }
     fn sessions(&self) -> usize {
         self.with(|d| d.sessions.len())
@@ -202,10 +212,15 @@ impl UserAdmin for Fake {
 )]
 impl SessionStore for Fake {
     async fn find(&self, d: &SessionDigest) -> Result<Option<SessionRecord>, AuthStoreError> {
-        if let Some(e) = self.with(|db| db.find_session_error) {
-            return Err(e);
-        }
-        Ok(self.with(|db| db.sessions.iter().find(|s| s.digest.ct_eq(d)).cloned()))
+        self.with(|db| db.plain_finds = db.plain_finds.saturating_add(1));
+        self.lookup(d)
+    }
+    async fn find_authenticated(
+        &self,
+        d: &SessionDigest,
+    ) -> Result<Option<SessionRecord>, AuthStoreError> {
+        self.with(|db| db.authenticated_finds = db.authenticated_finds.saturating_add(1));
+        self.lookup(d)
     }
     async fn insert_for_login(
         &self,

@@ -745,7 +745,8 @@ async fn the_authentication_lookup_answers_503_at_the_deadline_with_retry_after(
 /// its credential lookup takes the same 16 lookup permits as every REST route and has the same 2 s
 /// deadline: against a wedged index it answers `503` with `Retry-After: 5` (never `401`, never a
 /// hang), the permit it took goes back when the blocking closure returns (not when the request is
-/// given up), and the outstanding count falls to 0. Healthy, the same request reaches the handler
+/// given up: `ticket_490::a_lookup_given_up_on_keeps_its_permit_until_its_closure_returns`), and the
+/// outstanding count falls to 0. Healthy, the same request reaches the handler
 /// (`400`: the request carries no upgrade headers).
 #[tokio::test]
 async fn the_event_socket_upgrade_lookup_shares_the_permits_and_answers_503_at_the_deadline() {
@@ -1191,3 +1192,7 @@ mod adversary_420;
 mod adversary_420_r2;
 
 mod adversary_420_r3;
+
+mod adversary_490;
+
+mod ticket_490;

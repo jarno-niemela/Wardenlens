@@ -1,11 +1,12 @@
 //! Credential re-validation of one event socket (ADR 0007 section 9, #490): every 30 s, on a task
 //! of its own, never in the send loop.
 //!
-//! * **Cadence.** Fixed-rate ticks, `interval_at(open + 30 s, 30 s)` with
+//! * **Cadence.** Fixed-rate ticks, `interval_at(L + 30 s, 30 s)` with
 //!   `MissedTickBehavior::Skip`: never "sleep 30 s after the check", and never a plain `interval`
-//!   (its first tick is immediate and would double the upgrade's own lookup). `open` is the
-//!   instant the upgrade completed; the lookup that admitted the socket counts as the last
-//!   successful check.
+//!   (its first tick is immediate and would double the upgrade's own lookup). `L` is the start of
+//!   the upgrade's own credential lookup (the layer's [`LookupStart`](crate::revalidation::LookupStart)),
+//!   which counts as the last successful check; counting from the end of the upgrade instead would
+//!   push the `1011` past `L + 95 s` by as long as the lookup took (up to its 2 s deadline).
 //! * **One outstanding lookup per socket.** Each period's lookup is its own spawned task, kept
 //!   until it returns. The 5 s timeout abandons the **wait** for it, never the lookup (a blocking
 //!   store call cannot be cancelled): while the previous lookup has not returned, the next period
@@ -16,10 +17,12 @@
 //!   period closes it `1011`, which lands between `L + 90` and `L + 95 s` of the last successful
 //!   check `L` (the third tick, plus up to 5 s when that attempt itself times out). A success
 //!   resets the count.
-//! * **No permit here.** Re-validation lookups sit outside the 16 request-path lookup permits
-//!   (those belong to the wiring's store adapter and bound the upgrade's and REST's lookups): one
-//!   outstanding per socket bounds them at the number of open sockets, and a socket is never held
-//!   open for its lookup.
+//! * **Permits.** Re-validation lookups take the **authenticated share** of the 16 request-path
+//!   lookup permits (`find_authenticated` of the stores, which the wiring's adapter gives the
+//!   4 reserved permits too), so an unauthenticated flood, which can hold at most 12, cannot fail
+//!   a period. The outstanding blocking lookups of the whole service therefore stay at most 16;
+//!   one outstanding per socket and the permit wait inside the lookup's own 2 s deadline keep a
+//!   socket from being held open for its lookup.
 //!
 //! The task ends the socket by sending [`Ended`] into a channel the session loop selects on, next
 //! to the shutdown signal.
@@ -30,10 +33,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
-use wardenlens_core::session::SessionId;
-use wardenlens_core::token_store::{TokenId, TokenStore, TokenStoreError};
 
-use crate::auth::{BoxFuture, SessionAuth};
+use crate::revalidation::{CheckError, Credential, Revalidate, Verdict};
 
 /// Re-validation runs this often.
 pub(super) const PERIOD: Duration = Duration::from_secs(30);
@@ -42,89 +43,10 @@ pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// This many consecutive failed periods close the socket `1011`.
 pub(super) const FAILED_PERIODS: u32 = 3;
 
-/// What a socket was admitted with: the handle to look up again (never the secret of a token).
-#[derive(Clone)]
-pub(crate) enum Credential {
-    /// An API token, by its id.
-    Token(String),
-    /// A browser session, by its id (its digest is what the store sees).
-    Session(SessionId),
-}
-
-/// A definite answer about a credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Verdict {
-    /// Still good.
-    Valid,
-    /// Revoked, expired, ended or its user gone: the socket closes `4401`.
-    Revoked,
-}
-
-/// Why a lookup gave no answer; each is a failed period, none closes a socket by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum CheckError {
-    /// The store failed (I/O, schema, a row that is not valid, a lookup that panicked).
-    #[error("the credential store failed")]
-    StoreFailed,
-    /// The store did not answer before its own deadline (no lookup permit, the lock stayed held).
-    #[error("the credential store did not answer in time")]
-    StoreBusy,
-}
-
-/// What the re-validation needs from the authentication side. The future is `'static` because
-/// the lookup outlives the wait for it.
-pub(crate) trait Revalidate: Send + Sync {
-    /// Looks `credential` up again.
-    fn check(
-        self: Arc<Self>,
-        credential: Credential,
-    ) -> BoxFuture<'static, Result<Verdict, CheckError>>;
-}
-
-/// The production [`Revalidate`]: the token store and, when the router has sessions, the session
-/// service.
-pub(crate) struct AuthRevalidator<S> {
-    store: Arc<S>,
-    sessions: Option<Arc<dyn SessionAuth>>,
-}
-
-impl<S> AuthRevalidator<S> {
-    pub(crate) fn new(store: Arc<S>, sessions: Option<Arc<dyn SessionAuth>>) -> Self {
-        Self { store, sessions }
-    }
-}
-
-impl<S: TokenStore + Send + Sync + 'static> Revalidate for AuthRevalidator<S> {
-    fn check(
-        self: Arc<Self>,
-        credential: Credential,
-    ) -> BoxFuture<'static, Result<Verdict, CheckError>> {
-        Box::pin(async move {
-            match credential {
-                Credential::Token(id) => {
-                    // An id that is not even well formed names no token.
-                    let Ok(id) = TokenId::parse(&id) else {
-                        return Ok(Verdict::Revoked);
-                    };
-                    match self.store.find(&id).await {
-                        Ok(Some(record)) if !record.revoked => Ok(Verdict::Valid),
-                        Ok(_) => Ok(Verdict::Revoked),
-                        Err(TokenStoreError::Unavailable) => Err(CheckError::StoreBusy),
-                        Err(_) => Err(CheckError::StoreFailed),
-                    }
-                }
-                Credential::Session(id) => match &self.sessions {
-                    Some(sessions) => sessions.revalidate(&id).await,
-                    // A session socket without a session service cannot exist; fail closed.
-                    None => Ok(Verdict::Revoked),
-                },
-            }
-        })
-    }
-}
-
 /// What the loop needs to start re-validating one socket.
 pub(super) struct Revalidation {
+    /// `L`: when the upgrade's own credential lookup started.
+    pub(super) since: Instant,
     pub(super) credential: Credential,
     pub(super) checker: Arc<dyn Revalidate>,
 }
@@ -174,18 +96,16 @@ impl Periods {
 /// The handle of a socket's re-validation task; dropping it stops the task (a lookup it already
 /// started goes on to its own end).
 pub(super) struct Watch {
-    ended: oneshot::Receiver<Ended>,
-    task: JoinHandle<()>,
+    pub(super) ended: oneshot::Receiver<Ended>,
+    pub(super) task: JoinHandle<()>,
 }
 
 impl Watch {
-    /// Resolves when the re-validation ends the socket; pending for ever if the task is gone
-    /// without having said so. Cancel safe.
+    /// Resolves when the re-validation ends the socket. A task that is gone without having said
+    /// so (it panicked) can no longer re-validate: the socket must not stay open unchecked, so
+    /// that is [`Ended::Failed`] (`1011`). Cancel safe.
     pub(super) async fn ended(&mut self) -> Ended {
-        match (&mut self.ended).await {
-            Ok(ended) => ended,
-            Err(_) => std::future::pending().await,
-        }
+        (&mut self.ended).await.unwrap_or(Ended::Failed)
     }
 }
 
@@ -195,10 +115,21 @@ impl Drop for Watch {
     }
 }
 
-/// Starts the re-validation of a socket opened at `open`.
-pub(super) fn spawn(open: Instant, revalidation: Revalidation) -> Watch {
+/// When the first tick falls: `L + 30 s`; never at or before `now` (an interval whose start has
+/// passed ticks at once, which would double the upgrade's own lookup), so a `L` more than 30 s
+/// old, which an upgrade's 2 s lookup deadline rules out, counts from `now` instead.
+pub(super) fn first_tick(since: Instant, now: Instant) -> Instant {
+    let from_now = now.checked_add(PERIOD).unwrap_or(now);
+    since
+        .checked_add(PERIOD)
+        .filter(|first| *first > now)
+        .unwrap_or(from_now)
+}
+
+/// Starts the re-validation of a socket; its ticks count from `revalidation.since`.
+pub(super) fn spawn(revalidation: Revalidation) -> Watch {
     let (tx, ended) = oneshot::channel();
-    let task = tokio::spawn(watch(open, revalidation, tx));
+    let task = tokio::spawn(watch(revalidation, tx));
     Watch { ended, task }
 }
 
@@ -221,12 +152,14 @@ async fn answer(lookup: &mut Option<Lookup>) -> Result<Verdict, CheckError> {
     }
 }
 
-async fn watch(open: Instant, revalidation: Revalidation, ended: oneshot::Sender<Ended>) {
+async fn watch(revalidation: Revalidation, ended: oneshot::Sender<Ended>) {
     let Revalidation {
+        since,
         credential,
         checker,
     } = revalidation;
-    let mut ticker = interval_at(open.checked_add(PERIOD).unwrap_or(open), PERIOD);
+    let open = Instant::now();
+    let mut ticker = interval_at(first_tick(since, open), PERIOD);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut periods = Periods::default();
     let mut lookup: Option<Lookup> = None;
