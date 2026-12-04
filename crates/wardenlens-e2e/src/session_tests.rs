@@ -1,6 +1,8 @@
 //! Unit tests of `session`.
 
 use super::*;
+use std::sync::Arc;
+
 use crate::testkit::{done, fake_peer, ok};
 
 #[tokio::test]
@@ -79,4 +81,39 @@ async fn commands_after_a_deliberate_kill_answer_null_and_after_any_other_loss_f
         Err(Error::Closed(_))
     ));
     done(&cdp, peer);
+}
+
+/// The kill happens **while the command is in flight** (a refused worker is announced by the page's own script
+/// and the harness kills Chrome before the answer): whether it was on purpose is asked when the answer comes,
+/// not when the command is sent (`adversary_470_r4`).
+#[tokio::test]
+async fn a_kill_that_happens_while_a_command_is_in_flight_still_counts_as_on_purpose() {
+    for plain in [true, false] {
+        let layers = crate::layers::Layers::new();
+        let slot: std::sync::Arc<std::sync::Mutex<Option<crate::cdp::Cdp>>> = Arc::default();
+        let (l, s) = (layers.clone(), slot.clone());
+        let (cdp, peer) = fake_peer(move |_cmd| {
+            if !plain {
+                l.note_uninert("worker W1");
+            }
+            if let Some(cdp) = s.lock().unwrap().as_ref() {
+                cdp.shutdown();
+            }
+            Vec::new()
+        });
+        *slot.lock().unwrap() = Some(cdp.clone());
+        let page = Session::for_page(cdp.clone(), "S".to_owned(), layers);
+        let sent = page.send("Runtime.evaluate", json!({})).await;
+        let within = page
+            .send_within(
+                "Runtime.evaluate",
+                json!({}),
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+        for r in [&sent, &within] {
+            assert_eq!(r.is_ok(), !plain, "on purpose {}: {r:?}", !plain);
+        }
+        done(&cdp, peer);
+    }
 }

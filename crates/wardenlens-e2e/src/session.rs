@@ -62,10 +62,9 @@ impl Session {
     ///
     /// See [`Cdp::send`].
     pub async fn send(&self, method: &str, params: Value) -> Result<Value, Error> {
-        Self::settle_answer(
-            self.ended_on_purpose(),
-            self.cdp.send(Some(&self.id), method, params).await,
-        )
+        let answer = self.cdp.send(Some(&self.id), method, params).await;
+        // Asked **after** the answer: the harness kills Chrome while the command is in flight.
+        Self::settle_answer(self.ended_on_purpose(), answer)
     }
 
     /// [`Session::send`] under a hang guard of `timeout` instead of the connection's (the waits, whose guard is
@@ -80,12 +79,12 @@ impl Session {
         params: Value,
         timeout: std::time::Duration,
     ) -> Result<Value, Error> {
-        Self::settle_answer(
-            self.ended_on_purpose(),
-            self.cdp
-                .send_with_timeout(Some(&self.id), method, params, timeout)
-                .await,
-        )
+        let answer = self
+            .cdp
+            .send_with_timeout(Some(&self.id), method, params, timeout)
+            .await;
+        // Asked **after** the answer, as in `send`.
+        Self::settle_answer(self.ended_on_purpose(), answer)
     }
 
     /// Chrome was killed on purpose: the page cannot answer, and that is not a failure of the test's own
