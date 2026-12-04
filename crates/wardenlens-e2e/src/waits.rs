@@ -266,19 +266,25 @@ impl Session {
                 "a width of {width} is not between 1 and {MAX_WIDTH}"
             )));
         }
-        let known = layers.view();
-        // A view the harness does not know (before the first call, or after a change that failed half way) may
-        // already be the one asked for, a change whose Emulation took effect but whose reply was lost: no
-        // `resize` would come, and a removal would hang the loop (the no-change step of #469). The page says.
-        let needs_change = match known {
-            Some(view) => view != (width, theme),
-            None => !self.page_is_at(width, theme).await?,
+        // What has to be sent: a view the harness knows and that is the target needs nothing (#469); one it knows
+        // and that differs needs the removal and the Emulation calls; one it does not know (before the first
+        // call, or after a change that failed half way) may already be the one asked for, a change whose
+        // Emulation took effect but whose reply was lost, and then no `resize` would come, so a removal would
+        // hang the loop. The page says. The probe reads only the size and the scheme, so on a match the
+        // Emulation calls are still sent (the scale factor and reduced motion are the harness's own, and the
+        // calls are idempotent); only the removal and the re-wait for the attribute depend on a change.
+        let (removal, emulation) = match layers.view() {
+            Some(view) if view == (width, theme) => (false, false),
+            Some(_) => (true, true),
+            None => (!self.page_is_at(width, theme).await?, true),
         };
-        if needs_change {
+        if emulation {
             // Unknown until the change is complete: a failure half way is redone, never skipped.
             layers.set_view(None);
-            // (1) and its reply, before anything else is sent.
-            self.evaluate(&remove_ready_source()).await?;
+            if removal {
+                // (1) and its reply, before anything else is sent.
+                self.evaluate(&remove_ready_source()).await?;
+            }
             // (2)
             self.send(
                 "Emulation.setDeviceMetricsOverride",
@@ -287,9 +293,6 @@ impl Session {
             .await?;
             self.send("Emulation.setEmulatedMedia", emulated_media(theme))
                 .await?;
-            layers.set_view(Some((width, theme)));
-        } else {
-            // Known now, whether the harness knew it or the page said so.
             layers.set_view(Some((width, theme)));
         }
         // (3)

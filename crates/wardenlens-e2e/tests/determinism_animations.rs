@@ -414,3 +414,44 @@ async fn nested_shadow_roots_are_walked_and_past_the_depth_bound_the_freeze_fail
     .await
     .unwrap();
 }
+
+/// The other two bounds of the walk are reported too, and a page just under them passes: shadow scopes (the
+/// bound is 500 with the document) and elements (200 000; lowered to 300 here, because 200 000 elements under
+/// the inspector's DOM events take minutes).
+#[tokio::test]
+#[ignore = "needs Chrome; run by scripts/gate-ui"]
+async fn the_scope_and_element_bounds_of_the_walk_are_reported_and_a_page_under_them_passes() {
+    tokio::time::timeout(GUARD, async {
+        let scopes = |n: u32| {
+            format!(
+                "const b = document.getElementById('box'); for (let i = 0; i < {n}; i += 1) {{ b.append(document.createElement('div')); b.lastChild.attachShadow({{ mode: 'open' }}); }}"
+            )
+        };
+        for (script, expect_ok, why) in [
+            (scopes(498), true, "498 shadow scopes"),
+            (scopes(600), false, "600 shadow scopes"),
+        ] {
+            let f = page_fixture(&script).await;
+            f.open("/").await.unwrap();
+            let r = f.page().freeze().await;
+            if expect_ok {
+                r.unwrap_or_else(|e| panic!("{why}: {e}"));
+            } else {
+                let e = r.unwrap_err();
+                assert!(matches!(e, Error::PageNotFrozen { .. }), "{why}: {e}");
+                assert!(e.to_string().contains("not fully checked"), "{why}: {e}");
+            }
+            f.finish().await.unwrap();
+        }
+        let f = page_fixture("window.__x = 1;").await;
+        f.open("/").await.unwrap();
+        // The page has well under 300 elements and over 5.
+        f.page().freeze_bounded(300).await.unwrap();
+        let e = f.page().freeze_bounded(5).await.unwrap_err();
+        assert!(matches!(e, Error::PageNotFrozen { .. }), "{e}");
+        assert!(e.to_string().contains("not fully checked"), "{e}");
+        f.finish().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

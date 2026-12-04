@@ -166,7 +166,7 @@ async fn the_freeze_stops_the_playback_then_brings_every_animation_to_rest() {
         json!({"playbackRate": 0})
     );
     let evals = peer.commands_of("Runtime.evaluate");
-    assert_eq!(evals[1]["params"]["expression"], FREEZE);
+    assert_eq!(evals[1]["params"]["expression"], freeze_source(MAX_NODES));
     assert_eq!(evals[1]["params"]["returnByValue"], true);
     peer.finish(&cdp);
 }
@@ -312,7 +312,7 @@ async fn the_check_freezes_then_shoots_waits_twelve_frames_and_shoots_again() {
         .map(|c| match c["method"].as_str().unwrap() {
             "Runtime.evaluate" => {
                 let e = c["params"]["expression"].as_str().unwrap();
-                if e == FREEZE {
+                if e == freeze_source(MAX_NODES) {
                     "freeze".to_owned()
                 } else if e.contains("var left = 12;") {
                     "12 frames".to_owned()
@@ -496,4 +496,13 @@ async fn after_a_deliberate_kill_the_freeze_the_sheet_and_the_shots_are_not_fail
         );
         peer.finish(&cdp);
     }
+}
+
+#[test]
+fn the_element_bound_goes_into_the_script_once_and_the_default_is_the_adrs() {
+    assert_eq!(FREEZE.matches(NODES_MARKER).count(), 1);
+    assert_eq!(MAX_NODES, 200_000);
+    assert!(freeze_source(MAX_NODES).contains("var MAX_NODES = 200000;"));
+    assert!(freeze_source(77).contains("var MAX_NODES = 77;"));
+    assert!(!freeze_source(77).contains(NODES_MARKER));
 }

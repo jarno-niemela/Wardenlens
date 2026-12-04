@@ -98,8 +98,10 @@ pub(crate) const LISTED: usize = 20;
 
 #[derive(Debug, Default)]
 struct State {
-    /// Requests past [`MAX_OPEN`] that were not tracked and have not ended.
-    overflow: u64,
+    /// Sessions that went past [`MAX_OPEN`], with how many requests were not tracked. **Sticky**: an end of a
+    /// request that is not in the set says nothing about one that was never put in it, so the entry stays (and
+    /// the set stays non-empty) until the session detaches.
+    overflow: BTreeMap<String, u64>,
     /// `(session, requestId)` to the URL, cut and escaped for a failure message.
     open: BTreeMap<(String, String), String>,
     /// How many ids were ever inserted (a repeat of a redirect counts once).
@@ -127,34 +129,32 @@ impl InFlight {
         } else if let Some(known) = s.open.get_mut(&key) {
             *known = peer_text(url);
         } else if s.open.len() >= MAX_OPEN {
-            s.overflow = s.overflow.saturating_add(1);
+            let n = s.overflow.entry(session.to_owned()).or_insert(0);
+            *n = n.saturating_add(1);
         } else {
             s.open.insert(key, peer_text(url));
             s.inserted = s.inserted.saturating_add(1);
         }
     }
 
-    /// `Network.loadingFinished` and `Network.loadingFailed`.
+    /// `Network.loadingFinished` and `Network.loadingFailed`. Never touches the overflow.
     pub(crate) fn ended(&self, session: &str, id: &str) {
-        let mut s = self.lock();
-        if s.open
-            .remove(&(session.to_owned(), id.to_owned()))
-            .is_none()
-        {
-            // An id that was not tracked may be one past the cap.
-            s.overflow = s.overflow.saturating_sub(1);
-        }
+        self.lock()
+            .open
+            .remove(&(session.to_owned(), id.to_owned()));
     }
 
-    /// A target went away: its requests are not coming back.
+    /// A target went away: its requests are not coming back, those past the bound included.
     pub(crate) fn forget_session(&self, session: &str) {
-        self.lock().open.retain(|(s, _), _| s != session);
+        let mut s = self.lock();
+        s.open.retain(|(owner, _), _| owner != session);
+        s.overflow.remove(session);
     }
 
     /// Nothing is in flight.
     pub(crate) fn is_empty(&self) -> bool {
         let s = self.lock();
-        s.open.is_empty() && s.overflow == 0
+        s.open.is_empty() && s.overflow.is_empty()
     }
 
     /// What a failure message says: the first [`LISTED`] URLs, then "and N more", then the count of requests past
@@ -165,10 +165,10 @@ impl InFlight {
         if s.open.len() > LISTED {
             out.push(format!("and {} more", s.open.len().saturating_sub(LISTED)));
         }
-        if s.overflow > 0 {
+        let lost: u64 = s.overflow.values().fold(0, |sum, n| sum.saturating_add(*n));
+        if !s.overflow.is_empty() {
             out.push(format!(
-                "and {} more that were not tracked (over {MAX_OPEN})",
-                s.overflow
+                "the set overflowed (over {MAX_OPEN}): {lost} requests were not tracked, so it cannot say they ended"
             ));
         }
         out

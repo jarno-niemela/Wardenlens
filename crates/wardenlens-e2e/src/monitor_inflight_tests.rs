@@ -188,3 +188,21 @@ async fn reduced_motion_is_emulated_at_set_up_before_the_target_is_resumed() {
     );
     r.done();
 }
+
+/// A refused target's ends are ignored like its starts (they were never counted).
+#[tokio::test]
+async fn a_refused_targets_end_does_not_cancel_a_tracked_request_of_the_page() {
+    let mut r = rig();
+    r.peer
+        .push(&attached(Some("S1"), "P", "page", "about:blank", true));
+    r.ready().await.unwrap();
+    r.peer
+        .push(&attached(Some("S2"), "W", "other", "http://h/popup", true));
+    r.peer.expect("Runtime.runIfWaitingForDebugger", 2).await;
+    r.peer
+        .push(&will_be_sent("S1", "1", "http://h/page", "Document"));
+    r.peer.push(&finished("S2", "1"));
+    fence(&r.cdp).await;
+    assert_eq!(r.layers.requests_in_flight(), ["http://h/page"]);
+    r.done();
+}

@@ -21,10 +21,10 @@
   }
 
   // The scopes: the document, every open shadow root (recursively) and every same-origin iframe's document
-  // (recursively; a cross-origin one cannot be read and is skipped). `document.getAnimations()` does not reach
+  // (recursively; one that cannot be read is a reported failure). `document.getAnimations()` does not reach
   // the animations of a shadow tree or of another document, so each scope is frozen and checked on its own.
   // The walk is bounded: over a cap is a reported failure, never a silent pass.
-  var MAX_NODES = 200000;
+  var MAX_NODES = /*NODES*/200000/*END*/;
   var MAX_SCOPES = 500;
   var MAX_DEPTH = 16;
   var nodes = 0;
@@ -39,7 +39,14 @@
     try {
       var end = a.effect === null ? Infinity : a.effect.getComputedTiming().endTime;
       if (typeof end === 'number' && isFinite(end)) {
-        a.finish();
+        try {
+          a.finish();
+        } catch (e) {
+          // `finish()` throws on an animation whose playback rate is 0 (the page stopped it itself): put it at
+          // its end by hand and pause it there, so the result does not depend on when the shot is taken.
+          a.currentTime = end;
+          a.pause();
+        }
       } else {
         a.pause();
         a.currentTime = 0;
@@ -99,7 +106,13 @@
       if (tag === 'iframe' || tag === 'frame') {
         var inner = null;
         try { inner = el.contentDocument; } catch (e) { inner = null; }
-        if (inner !== null && inner !== undefined) { addScope(inner, scope.depth + 1); }
+        if (inner !== null && inner !== undefined) {
+          addScope(inner, scope.depth + 1);
+        } else {
+          // Sandboxed, cross-origin or not yet loaded: its animations cannot be reached from here, so the page is
+          // not known to be still. Fail closed, never skip it.
+          note('an <' + tag + '> whose document cannot be read (sandboxed, cross-origin or not loaded) was not checked');
+        }
       }
     }
     if (capped) { break; }

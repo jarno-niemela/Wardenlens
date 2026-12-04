@@ -754,7 +754,7 @@ async fn after_a_deliberate_kill_the_waits_return_at_once_and_after_any_other_lo
 /// The page's own size and scheme decide: equal to the target, no removal and no Emulation call (a change whose
 /// Emulation took effect but whose reply was lost, or a window already at the view); otherwise the change is made.
 #[tokio::test]
-async fn an_unknown_view_that_the_page_already_has_is_not_changed_and_any_other_is() {
+async fn an_unknown_view_that_the_page_already_has_skips_only_the_removal() {
     let rows = [
         (json!([800, 800, false]), Theme::Light, 800, false),
         (json!([800, 800, true]), Theme::Dark, 800, false),
@@ -774,9 +774,11 @@ async fn an_unknown_view_that_the_page_already_has_is_not_changed_and_any_other_
         });
         r.page.set_view(width, theme).await.unwrap();
         assert_eq!(r.removals(), usize::from(changes), "{page_view} {theme:?}");
+        // The Emulation calls are sent on every unknown-view path: the probe reads only size and scheme.
+        assert_eq!(r.emulations(), 1, "{page_view} {theme:?}");
         assert_eq!(
-            r.emulations(),
-            usize::from(changes),
+            r.count(|c| c["method"] == "Emulation.setEmulatedMedia"),
+            1,
             "{page_view} {theme:?}"
         );
         assert_eq!(r.layers.view(), Some((width, theme)));

@@ -139,7 +139,10 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
     // The newest change owns the settling period: an older one that ends later must not end it early.
     let changes = RwSignal::new(SettleOwner::default());
     let settling = RwSignal::new(false);
-    let watch = StoredValue::new_local(LayoutWatch::new(move || {
+    // The watch lives as long as the shell: a stored value is dropped with its owner. When the browser refuses the
+    // listener (`None`, which no browser does) nothing re-settles after a resize and the attribute stays as it
+    // was: the browser tests then fail naming `data-wl-ready`, and users see no difference, so it is not logged.
+    let _watch = StoredValue::new_local(LayoutWatch::new(move || {
         let Some(mine) = changes.try_update(|owner| {
             *owner = owner.next();
             *owner
@@ -156,8 +159,6 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
             }
         });
     }));
-    // The watch lives as long as the shell: a stored value is dropped with its owner.
-    let _ = watch;
     Effect::new(move |_| {
         let value = state.with(|s| ready_value(s, route.get(), live_ready.get(), settling.get()));
         set_ready(value);

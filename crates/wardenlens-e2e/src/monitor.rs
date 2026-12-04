@@ -180,6 +180,9 @@ impl Monitor {
         let Some(session) = ev.session_id.as_deref() else {
             return;
         };
+        if self.is_refused(session) {
+            return;
+        }
         self.layers
             .in_flight()
             .ended(session, text(&ev.params, &["requestId"]));

@@ -22,6 +22,15 @@ use crate::report::peer_text;
 use crate::session::Session;
 
 const FREEZE: &str = include_str!("freeze.js");
+const NODES_MARKER: &str = "/*NODES*/200000/*END*/";
+
+/// The most elements the freeze walks (ADR 0011 section 5 item 4 (c)); over it the freeze fails.
+pub(crate) const MAX_NODES: u32 = 200_000;
+
+/// The freeze script with the element bound `max_nodes`.
+pub(crate) fn freeze_source(max_nodes: u32) -> String {
+    FREEZE.replacen(NODES_MARKER, &max_nodes.to_string(), 1)
+}
 
 /// The animation-frame count between shot A and shot B.
 pub(crate) const STATIC_FRAMES: u32 = 12;
@@ -96,11 +105,21 @@ impl Session {
     ///
     /// [`Error::PageNotFrozen`] listing every problem; a command error.
     pub async fn freeze(&self) -> Result<(), Error> {
+        self.freeze_bounded(MAX_NODES).await
+    }
+
+    /// [`Session::freeze`] with the walk bounded to `max_nodes` elements instead of 200 000 (a test of the
+    /// bound does not have to build 200 000 elements: the inspector's DOM events make that take minutes).
+    ///
+    /// # Errors
+    ///
+    /// See [`Session::freeze`].
+    pub async fn freeze_bounded(&self, max_nodes: u32) -> Result<(), Error> {
         self.install_sheet().await?;
         self.send("Animation.enable", json!({})).await?;
         self.send("Animation.setPlaybackRate", json!({ "playbackRate": 0 }))
             .await?;
-        let verdict = self.evaluate(FREEZE).await?;
+        let verdict = self.evaluate(&freeze_source(max_nodes)).await?;
         if verdict.is_null() && self.ended_on_purpose() {
             return Ok(());
         }

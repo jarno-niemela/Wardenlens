@@ -277,7 +277,7 @@ fn the_set_is_bounded_and_the_overflow_is_counted() {
         s.summary()
             .last()
             .unwrap()
-            .contains("and 2 more that were not tracked")
+            .contains("2 requests were not tracked")
     );
     // A repeat of a tracked id (a redirect) is an update, not an overflow.
     s.will_be_sent("S", "0", "http://h/c", "Fetch");
@@ -289,16 +289,83 @@ fn the_set_is_bounded_and_the_overflow_is_counted() {
         1
     );
     assert_eq!(s.inserted(), u64::try_from(MAX_OPEN).unwrap());
-    // Everything ends: the tracked ones and the two that were not.
+    // Everything tracked ends, and so do the two that were not: the overflow is sticky for the session.
     for n in 0..MAX_OPEN {
         s.ended("S", &n.to_string());
     }
-    assert!(!s.is_empty(), "two requests are still unaccounted for");
     s.ended("S", "over1");
-    assert!(!s.is_empty());
     s.ended("S", "over2");
+    assert!(!s.is_empty(), "the set cannot say the untracked ones ended");
+    assert!(s.summary().last().unwrap().contains("overflowed"));
+    // Another session is unaffected; the detach clears this one.
+    s.will_be_sent("T", "1", "http://h/t", "Fetch");
+    s.forget_session("S");
+    assert_eq!(s.listed(), ["http://h/t"]);
+    s.ended("T", "1");
     assert!(s.is_empty());
-    // A stray end with nothing outstanding changes nothing.
-    s.ended("S", "stray");
-    assert!(s.is_empty());
+}
+
+// ---- Adversary round 2 (#494): the overflow count is not keyed, so ends and detaches that do not belong to
+// an over-the-cap request must not move it. Each test fills the set to the cap with one session, then pushes
+// one request past it, so one real request is untracked and still in flight.
+
+fn full_plus_one(s: &InFlight, session: &str) {
+    for n in 0..MAX_OPEN {
+        s.will_be_sent(session, &format!("t{n}"), "http://127.0.0.1:1/a", "Fetch");
+    }
+    s.will_be_sent(session, "over", "http://127.0.0.1:1/over", "Fetch");
+    for n in 0..MAX_OPEN {
+        s.ended(session, &format!("t{n}"));
+    }
+}
+
+/// The end of an **excluded** request (an `EventSource` that closes: its id was never inserted) is not the end
+/// of the over-the-cap request; the set must stay non-empty until `over` itself ends.
+#[test]
+fn the_end_of_an_excluded_request_does_not_cancel_an_untracked_one() {
+    let s = InFlight::default();
+    full_plus_one(&s, "S");
+    assert!(!s.is_empty(), "`over` is still in flight");
+    s.will_be_sent(
+        "S",
+        "es",
+        "http://127.0.0.1:1/api/v1/events/ws",
+        "EventSource",
+    );
+    s.ended("S", "es");
+    assert!(
+        !s.is_empty(),
+        "an EventSource's end emptied the set while `over` is still in flight: {:?}",
+        s.summary()
+    );
+}
+
+/// The end of a request that was redirected to a stream (removed from the set by the repeat of
+/// `requestWillBeSent`) is likewise not an over-the-cap request's end.
+#[test]
+fn the_end_of_a_request_redirected_to_a_stream_does_not_cancel_an_untracked_one() {
+    let s = InFlight::default();
+    full_plus_one(&s, "S");
+    s.will_be_sent("S", "r", "http://127.0.0.1:1/r", "Fetch");
+    s.will_be_sent("S", "r", "http://127.0.0.1:1/api/v1/ws", "Fetch");
+    s.ended("S", "r");
+    assert!(
+        !s.is_empty(),
+        "a redirected stream's end emptied the set while `over` is still in flight: {:?}",
+        s.summary()
+    );
+}
+
+/// A target that detaches takes its requests with it (the module's own rule), the over-the-cap ones included:
+/// their ends never arrive, so a count that survives the detach holds every later wait to its guard.
+#[test]
+fn a_detached_session_takes_its_untracked_requests_with_it() {
+    let s = InFlight::default();
+    full_plus_one(&s, "popup");
+    s.forget_session("popup");
+    assert!(
+        s.is_empty(),
+        "the popup is gone but the set is not empty for ever: {:?}",
+        s.summary()
+    );
 }
