@@ -2,7 +2,7 @@
 
 use super::CLIP_TIMESCALE;
 use super::error::ClipError;
-use super::plan::ClipPlan;
+use super::plan::{ClipPlan, CopyStep};
 use crate::live::ClipLimits;
 use crate::mp4box::{init_fields, parse_header};
 
@@ -96,37 +96,19 @@ pub fn apply_plan(
     out.extend_from_slice(init);
     patch_init_duration(&mut out, h.total_ticks)?;
     for step in &plan.copies {
-        let e = &step.entry;
         // A length that overflows is certainly above the cap.
-        let total = e.total_len().map_err(|_| ClipError::TooLarge {
+        let total = step.entry.total_len().map_err(|_| ClipError::TooLarge {
             bytes: u64::MAX,
             max: limits.max_bytes(),
         })?;
-        let frag = take(segments, step.segment, e.offset, total, "fragment")?;
-        let changed = |what| ClipError::Changed {
-            segment: step.segment,
-            what,
-        };
-        verify_box(frag, 0, *b"moof", e.moof_len).ok_or_else(|| changed("moof header"))?;
-        let moof_len = usize::try_from(e.moof_len).map_err(|_| changed("moof header"))?;
-        verify_box(frag, moof_len, *b"mdat", e.mdat_len).ok_or_else(|| changed("mdat header"))?;
-        let tfdt_at = usize::try_from(e.tfdt_offset).map_err(|_| changed("tfdt"))?;
-        let seq_at = usize::try_from(e.seq_offset).map_err(|_| changed("mfhd"))?;
-        if tfdt_at
-            .checked_add(if e.tfdt_wide { 8 } else { 4 })
-            .is_none_or(|n| n > moof_len)
-            || seq_at.checked_add(4).is_none_or(|n| n > moof_len)
-        {
-            return Err(changed("patch offsets"));
-        }
-        if read_be(frag, tfdt_at, e.tfdt_wide) != Some(e.tfdt) {
-            return Err(changed("tfdt"));
-        }
+        let frag = take(segments, step.segment, step.entry.offset, total, "fragment")?;
         let start = out.len();
         out.extend_from_slice(frag);
-        let copy = out.get_mut(start..).ok_or_else(|| changed("output"))?;
-        put_be(copy, seq_at, false, u64::from(step.new_mfhd_seq))?;
-        put_be(copy, tfdt_at, e.tfdt_wide, step.new_tfdt)?;
+        let copy = out.get_mut(start..).ok_or(ClipError::Changed {
+            segment: step.segment,
+            what: "output",
+        })?;
+        rewrite_fragment(step, copy)?;
     }
     if u64::try_from(out.len()).ok() != Some(plan.output_len) {
         return Err(ClipError::Changed {
@@ -135,6 +117,47 @@ pub fn apply_plan(
         });
     }
     Ok(out)
+}
+
+/// Verify one planned fragment in `frag` and rewrite its `mfhd` sequence number and `tfdt` in
+/// place: the per-fragment step of [`apply_plan`], for a caller that streams the clip and holds one
+/// fragment at a time. `frag` must be exactly the `moof` + `mdat` bytes the plan names (read from
+/// `step.entry.offset`, `step.entry.total_len()` bytes).
+///
+/// The `moof` and `mdat` headers (fourcc and size) and the `tfdt` must equal the plan's, and the
+/// rewrite offsets must lie inside the `moof`; anything else, or a slice of another length, is
+/// [`ClipError::Changed`]. Nothing is written on a verification error.
+///
+/// # Errors
+/// [`ClipError::Changed`], or [`ClipError::DurationTooLarge`] for a `tfdt` that does not fit its
+/// field.
+pub fn rewrite_fragment(step: &CopyStep, frag: &mut [u8]) -> Result<(), ClipError> {
+    let e = &step.entry;
+    let changed = |what| ClipError::Changed {
+        segment: step.segment,
+        what,
+    };
+    let total = e.total_len().map_err(|_| changed("fragment"))?;
+    if u64::try_from(frag.len()).ok() != Some(total) {
+        return Err(changed("fragment"));
+    }
+    verify_box(frag, 0, *b"moof", e.moof_len).ok_or_else(|| changed("moof header"))?;
+    let moof_len = usize::try_from(e.moof_len).map_err(|_| changed("moof header"))?;
+    verify_box(frag, moof_len, *b"mdat", e.mdat_len).ok_or_else(|| changed("mdat header"))?;
+    let tfdt_at = usize::try_from(e.tfdt_offset).map_err(|_| changed("tfdt"))?;
+    let seq_at = usize::try_from(e.seq_offset).map_err(|_| changed("mfhd"))?;
+    if tfdt_at
+        .checked_add(if e.tfdt_wide { 8 } else { 4 })
+        .is_none_or(|n| n > moof_len)
+        || seq_at.checked_add(4).is_none_or(|n| n > moof_len)
+    {
+        return Err(changed("patch offsets"));
+    }
+    if read_be(frag, tfdt_at, e.tfdt_wide) != Some(e.tfdt) {
+        return Err(changed("tfdt"));
+    }
+    put_be(frag, seq_at, false, u64::from(step.new_mfhd_seq))?;
+    put_be(frag, tfdt_at, e.tfdt_wide, step.new_tfdt)
 }
 
 /// `segments[index][offset..offset + len]`, or the reason it is not there.
