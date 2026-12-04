@@ -132,6 +132,8 @@ pub(crate) struct FakeInner {
     /// Subscriptions alive now.
     open: AtomicUsize,
     calls: Mutex<Vec<(String, Stream, Mode)>>,
+    /// How long a subscribe takes before it answers (#504: a stream that starts after `L`).
+    delay: Mutex<Duration>,
 }
 
 #[derive(Clone, Default)]
@@ -192,6 +194,10 @@ impl LiveSource for Fake {
             .lock()
             .unwrap()
             .push((camera.as_str().to_owned(), stream, mode));
+        let delay = *self.0.delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         if self.0.hang.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -251,19 +257,29 @@ struct Rig {
 
 /// `cam-a` has a sub stream, `cam-b` has not.
 fn rig_with(limits: LiveLimits, shutdown: ShutdownSignal) -> Rig {
-    let fake = Fake::default();
-    let settings = LiveSettings::new(fake.clone(), limits, shutdown);
     let store = FakeStore::default();
     let tokens = [Token::generate().unwrap(), Token::generate().unwrap()];
     for t in &tokens {
         store.add(t, false);
     }
+    rig_on(Arc::new(store), tokens, limits, shutdown)
+}
+
+/// The rig over a token store of the test's, whose tokens are `tokens`.
+fn rig_on<S: wardenlens_core::token_store::TokenStore + Send + Sync + 'static>(
+    store: Arc<S>,
+    tokens: [Token; 2],
+    limits: LiveLimits,
+    shutdown: ShutdownSignal,
+) -> Rig {
+    let fake = Fake::default();
+    let settings = LiveSettings::new(fake.clone(), limits, shutdown);
     let dir = FakeDirectory {
         cameras: vec![camera("cam-a", Some("/sub")), camera("cam-b", None)],
         ..FakeDirectory::default()
     };
     let app = build(
-        Arc::new(store),
+        store,
         dir,
         FakeStatus::default(),
         FakeStorage::default(),
@@ -976,3 +992,5 @@ async fn an_untaken_wlnd_alone_is_cut_at_the_write_timeout() {
         .expect("an untaken wlnd was not cut");
     drop(body);
 }
+
+mod revalidation;

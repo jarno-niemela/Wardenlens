@@ -55,6 +55,7 @@ use wardenlens_core::live::{LiveEndReason, LiveSubscription};
 use super::feed::{Feed, LiveFeed, wlnd};
 use crate::ShutdownSignal;
 use crate::connection::{ConnectionControl, MediaGuard};
+use crate::revalidation::{Ended, Watch};
 use crate::slots::Slot;
 
 /// How long the pump waits for the accept loop to confirm a connection abort before it lets go
@@ -97,6 +98,8 @@ pub(super) struct PumpEnds {
     pub(super) write_timeout: Duration,
     pub(super) shutdown: ShutdownSignal,
     pub(super) control: Option<ConnectionControl>,
+    /// The credential re-validation of this stream (ADR 0008 section 6, #504).
+    pub(super) watch: Watch,
 }
 
 /// `write` after now; a bound too large to represent is already over (fail closed).
@@ -124,6 +127,17 @@ enum Got<'a> {
     TimedOut,
     /// The stop signal fired first (only when it was watched).
     Stop,
+    /// The credential re-validation ended the stream first (only while it was watched).
+    Credential(Ended),
+}
+
+/// Resolves with the re-validation's verdict; never when it is not watched. A verdict is taken
+/// once: the caller stops watching after it (a completed receiver must not be polled again).
+async fn credential(watch: Option<&mut Watch>) -> Ended {
+    match watch {
+        Some(watch) => watch.ended().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Waits for room in `tx` until `limit`. The stop signal is raced only when `watch_stop`.
@@ -132,10 +146,12 @@ async fn room<'a>(
     limit: Instant,
     shutdown: &mut ShutdownSignal,
     watch_stop: bool,
+    watch: Option<&mut Watch>,
 ) -> Got<'a> {
     tokio::select! {
         biased;
         () = shutdown.fired(), if watch_stop => Got::Stop,
+        ended = credential(watch) => Got::Credential(ended),
         r = tokio::time::timeout_at(limit, tx.reserve()) => match r {
             Ok(Ok(permit)) => Got::Room(permit),
             Ok(Err(_)) => Got::Gone,
@@ -144,13 +160,92 @@ async fn room<'a>(
     }
 }
 
+/// The next thing to write: a chunk, or the stream's end (`end` is `Some`, `bytes` its `wlnd`).
+struct Outgoing {
+    bytes: Bytes,
+    end: Option<LiveEndReason>,
+}
+
+/// What the pump holds while one chunk waits for room.
+struct Waiting<'a> {
+    tx: &'a mpsc::Sender<Bytes>,
+    shutdown: &'a mut ShutdownSignal,
+    watch: &'a mut Option<Watch>,
+    control: Option<&'a ConnectionControl>,
+}
+
+impl Waiting<'_> {
+    /// Waits for room for `next` until `limit`. A stop or a revoke that finds it waiting
+    /// abandons it, drops the subscription at once and puts the end it asks for in its place;
+    /// a stalled peer or a third failed period cuts the connection. `None` ends the stream.
+    async fn for_room<S: LiveSubscription>(
+        &mut self,
+        feed: &mut LiveFeed<S>,
+        next: &mut Outgoing,
+        limit: Instant,
+    ) -> Option<mpsc::Permit<'_, Bytes>> {
+        loop {
+            let watch_stop = next.end != Some(LiveEndReason::Shutdown);
+            // The re-validation is not raced against the end that answers the service stop.
+            let watched = if watch_stop {
+                self.watch.as_mut()
+            } else {
+                None
+            };
+            match room(self.tx, limit, self.shutdown, watch_stop, watched).await {
+                Got::Room(permit) => return Some(permit),
+                // The body was dropped: the peer went away.
+                Got::Gone => return None,
+                Got::TimedOut => {
+                    cut(feed, self.control).await;
+                    return None;
+                }
+                // The stop fired while this chunk waited for room: it is abandoned, the
+                // subscription goes now, and the end the stop asks for takes its place.
+                Got::Stop => Self::replace(feed, next, LiveEndReason::Shutdown),
+                Got::Credential(ended) => {
+                    *self.watch = None;
+                    match ended {
+                        Ended::Revoked => Self::replace(feed, next, LiveEndReason::Auth),
+                        Ended::Failed => {
+                            cut(feed, self.control).await;
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn replace<S: LiveSubscription>(
+        feed: &mut LiveFeed<S>,
+        next: &mut Outgoing,
+        reason: LiveEndReason,
+    ) {
+        let _ = feed.finish(reason);
+        *next = Outgoing {
+            bytes: wlnd(reason),
+            end: Some(reason),
+        };
+    }
+}
+
 /// Feeds `tx` until the stream ends, the peer goes, or a chunk stalls; `slot` is dropped last.
 pub(super) async fn pump<S: LiveSubscription>(
     mut feed: LiveFeed<S>,
     tx: mpsc::Sender<Bytes>,
-    mut ends: PumpEnds,
+    ends: PumpEnds,
     slot: Slot,
 ) {
+    let PumpEnds {
+        write_timeout,
+        mut shutdown,
+        control,
+        watch,
+    } = ends;
+    // `None` once its verdict was taken (a receiver must not be polled after it completed) and
+    // while the stream's own end is the answer to the service stop.
+    let mut watch = Some(watch);
     // When the chunk last queued must have been taken; `None` once it was seen taken.
     let mut deadline: Option<Instant> = None;
     loop {
@@ -159,10 +254,22 @@ pub(super) async fn pump<S: LiveSubscription>(
             // media is queued, and the stall deadline comes before more media.
             biased;
             () = tx.closed() => break,
-            () = ends.shutdown.fired() => feed.finish(LiveEndReason::Shutdown),
+            () = shutdown.fired() => feed.finish(LiveEndReason::Shutdown),
+            // A definite revoke ends the stream with `wlnd` 4 (the peer must take it in time like
+            // any chunk); a third failed period aborts the connection (ADR 0008 section 6).
+            ended = credential(watch.as_mut()) => {
+                watch = None;
+                match ended {
+                    Ended::Revoked => feed.finish(LiveEndReason::Auth),
+                    Ended::Failed => {
+                        cut(&mut feed, control.as_ref()).await;
+                        break;
+                    }
+                }
+            }
             () = until(deadline) => {
                 if tx.capacity() == 0 {
-                    cut(&mut feed, ends.control.as_ref()).await;
+                    cut(&mut feed, control.as_ref()).await;
                     break;
                 }
                 deadline = None;
@@ -171,42 +278,34 @@ pub(super) async fn pump<S: LiveSubscription>(
             item = feed.next() => item,
         };
         let Some(item) = item else { break };
-        let (mut bytes, mut end) = match item {
+        let (bytes, end) = match item {
             Feed::Chunk(bytes) => (bytes, None),
             Feed::End(reason) => (wlnd(reason), Some(reason)),
         };
         // Room is waited for only until the previous chunk's deadline.
-        let limit = deadline.unwrap_or_else(|| after(ends.write_timeout));
-        let permit = loop {
-            let watch_stop = end != Some(LiveEndReason::Shutdown);
-            match room(&tx, limit, &mut ends.shutdown, watch_stop).await {
-                Got::Room(permit) => break Some(permit),
-                // The body was dropped: the peer went away.
-                Got::Gone => break None,
-                Got::TimedOut => {
-                    cut(&mut feed, ends.control.as_ref()).await;
-                    break None;
-                }
-                // The stop fired while this chunk waited for room: it is abandoned, the
-                // subscription goes now, and the end the stop asks for takes its place.
-                Got::Stop => {
-                    let _ = feed.finish(LiveEndReason::Shutdown);
-                    bytes = wlnd(LiveEndReason::Shutdown);
-                    end = Some(LiveEndReason::Shutdown);
-                }
-            }
+        let limit = deadline.unwrap_or_else(|| after(write_timeout));
+        let mut next = Outgoing { bytes, end };
+        let mut waiting = Waiting {
+            tx: &tx,
+            shutdown: &mut shutdown,
+            watch: &mut watch,
+            control: control.as_ref(),
         };
-        let Some(permit) = permit else { break };
-        permit.send(bytes);
-        let queued = after(ends.write_timeout);
+        let Some(permit) = waiting.for_room(&mut feed, &mut next, limit).await else {
+            break;
+        };
+        permit.send(next.bytes);
+        let queued = after(write_timeout);
         deadline = Some(queued);
-        if let Some(reason) = end {
+        if let Some(reason) = next.end {
             // The end is a chunk like the others: the peer must take it in time too. A stop
             // while it waits cuts the connection, unless the end is the answer to that stop.
             let watch_stop = reason != LiveEndReason::Shutdown;
-            match room(&tx, queued, &mut ends.shutdown, watch_stop).await {
+            match room(&tx, queued, &mut shutdown, watch_stop, None).await {
                 Got::Room(_) | Got::Gone => {}
-                Got::TimedOut | Got::Stop => cut(&mut feed, ends.control.as_ref()).await,
+                Got::TimedOut | Got::Stop | Got::Credential(_) => {
+                    cut(&mut feed, control.as_ref()).await;
+                }
             }
             break;
         }

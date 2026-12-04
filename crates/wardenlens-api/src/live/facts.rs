@@ -5,6 +5,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts, Request};
 use axum::http::HeaderMap;
@@ -15,6 +16,7 @@ use tokio::time::Instant;
 
 use super::LiveSettings;
 use crate::connection::ConnectionControl;
+use crate::revalidation::{LookupStart, Revalidate};
 
 /// When a request reached the service: stamped by the outermost layer [`with_live`] adds.
 ///
@@ -38,6 +40,10 @@ pub(crate) struct Facts {
     /// The request's start; the moment the handler was entered when no layer stamped it.
     pub(super) started: Instant,
     pub(super) headers: HeaderMap,
+    /// What re-validates the credential (ADR 0008 section 6, #504); `None` fails closed.
+    pub(super) checker: Option<Arc<dyn Revalidate>>,
+    /// `L`: when the authentication layer's credential lookup started; `None` fails closed.
+    pub(super) lookup_start: Option<LookupStart>,
 }
 
 impl<S: Sync> FromRequestParts<S> for Facts {
@@ -60,6 +66,8 @@ impl<S: Sync> FromRequestParts<S> for Facts {
                 .get::<RequestStart>()
                 .map_or(entered, |RequestStart(at)| *at),
             headers: parts.headers.clone(),
+            checker: parts.extensions.get::<Arc<dyn Revalidate>>().cloned(),
+            lookup_start: parts.extensions.get::<LookupStart>().copied(),
         }))
     }
 }
