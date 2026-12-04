@@ -12,7 +12,7 @@ use crate::testkit::{ok, scripted_peer};
 /// `127.0.0.2` stand-in and the test passed). Refused targets already pass `runImmediately: true` (M32).
 #[tokio::test]
 async fn adv470r2_the_scripts_of_a_paused_allowed_target_run_in_its_first_document() {
-    let (cdp, mut peer) = scripted_peer(|cmd| vec![ok(cmd, &json!({}))]);
+    let (cdp, mut peer) = scripted_peer(|cmd| vec![ok(cmd, &json!({"identifier": "s"}))]);
     let layers = Layers::new();
     layers.allow_origin_port(41234);
     let _ready = install(&cdp, &layers, "P");
@@ -26,7 +26,8 @@ async fn adv470r2_the_scripts_of_a_paused_allowed_target_run_in_its_first_docume
         .into_iter()
         .filter(|c| c["sessionId"] == "SF")
         .collect();
-    assert_eq!(scripts.len(), 2, "{scripts:?}");
+    // The reporter, the WebRTC wrapper, the random shim (#471) and the clock (#471): every one runs at once.
+    assert_eq!(scripts.len(), 4, "{scripts:?}");
     for s in &scripts {
         assert_eq!(
             s["params"]["runImmediately"], true,

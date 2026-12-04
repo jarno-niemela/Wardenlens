@@ -129,7 +129,7 @@ mod adoption {
             if cmd["method"] == "Target.setAutoAttach" && cmd.get("sessionId").is_none() {
                 attach_page(cmd)
             } else {
-                vec![ok(cmd, &json!({}))]
+                vec![ok(cmd, &json!({"identifier": "script"}))]
             }
         });
         let layers = Layers::new();
@@ -169,7 +169,7 @@ mod adoption {
                 out.extend(attach_page(cmd));
                 out
             } else {
-                vec![ok(cmd, &json!({}))]
+                vec![ok(cmd, &json!({"identifier": "script"}))]
             }
         });
         let layers = Layers::new();

@@ -283,7 +283,7 @@ about:blank
   The child gets **exactly** `PATH` (copied from `parent_env`), `HOME` (the profile directory `<dir>/profile`), `TMPDIR` (**`<dir>/tmp`**, inside the
   per-browser directory `<dir>`), `FONTCONFIG_FILE` (`<dir>/fonts.conf`, section 5) and **`TZ=UTC`**: nothing else, no `LANG`, `LC_*`,
   `LANGUAGE`, `http_proxy` and its relatives, `DISPLAY` or `XDG_*`. (`TZ=UTC`, a constant and never copied from the parent, makes every
-  time source Chrome reads from the system zone UTC, including `document.lastModified`, which the clock freeze does not cover:
+  time source Chrome reads from the system zone UTC, including `document.lastModified`, which the clock freeze also covers, #471:
   M23, `r1b_tz_utc.py`.) **The environment unit test asserts that the key set of the command's environment equals exactly `{PATH, HOME,
   TMPDIR, FONTCONFIG_FILE, TZ}`**, that `TZ` is `UTC`, and that `HOME`, `TMPDIR` and `FONTCONFIG_FILE` are inside the browser directory `<dir>`,
   for synthetic parent maps that hold `TZ=Pacific/Auckland`, `LANG`, `LC_ALL`, `LANGUAGE`, `http_proxy`, `https_proxy`, `all_proxy` and
@@ -587,40 +587,59 @@ plain HTTP, which ADR 0009 section 8.1 allows on loopback).
     failure message prints the generation command); (2) **`verify_stored` accepts the documented password against the PHC string and
     rejects a different one**, so a string that matches the parameters but not the password, or a stale password file, fails the gate and
     not a browser test. #285 adds all three.
-- **Clock.** `Clock` is a fake fixed at **2026-01-15T12:00:00Z** and moves only when the test calls `world.advance(d)`. The page's time is
+- **Clock.** `Clock` is a fake fixed at **2026-01-15T12:00:00Z** and moves only when the test calls `world.advance(d)` (the page's clock follows only `Fixture::advance(d)`, below). The page's time is
   frozen by a script registered with `Page.addScriptToEvaluateOnNewDocument` (in **every** target, section 3 item 7) that holds the
   instant in one variable and exposes a setter. **What the freeze covers:** `Date`, `Date.now()`, `new Date()` with no argument,
   **`Intl.DateTimeFormat`** (`format` and `formatToParts` with **no or `undefined` argument**, which read the system clock), and
   **`Temporal.Now.*`**; **`performance.timeOrigin` is defined as exactly the frozen instant** (as a number of milliseconds, on the
   `performance` object); **`performance.timing.navigationStart`** (a getter on `PerformanceTiming.prototype`) **returns the frozen
-  instant**; and **`File`** is wrapped so that a `File` made without a `lastModified` gets the frozen instant (`File().lastModified`
-  otherwise reads the real clock, M29). **On `world.advance` the setter also sets `performance.timeOrigin` to the new instant**, so
+  instant**; and **`File`** is **replaced** (not wrapped: `File.prototype.constructor` is the replacement too, so `file.constructor` does not hand out
+  the original) so that a `File` made without a `lastModified`, or with `lastModified: undefined`, gets the frozen instant (`File().lastModified`
+  otherwise reads the real clock, M29); `Date` is replaced the same way (`Date.prototype.constructor`, and neither replacement has the original
+  in its prototype chain). **Not covered, stated:** a `File` that the browser makes itself (`FormData.append(name, blob, filename)`, a file the
+  user picks), `document.timeline.currentTime`, `Event.timeStamp` and `crypto.subtle` timestamps. **On `Fixture::advance` the setter also sets `performance.timeOrigin` to the new instant**, so
   `timeOrigin` always equals the current instant and `timeOrigin + performance.now()` is the instant plus the real milliseconds elapsed
-  since the setter ran (a small, bounded drift that is part of the stated timer limit below); `navigationStart` and a new `File`'s
-  `lastModified` follow the same variable. **`performance.now()` is deliberately not frozen**: it stays monotonic, because
-  `requestAnimationFrame` loops, the stability check and every wait depend on time moving forward. **Known non-frozen source:
-  `document.lastModified`** (it reads the server's response time in the system zone; with `TZ=UTC` it is at least stable in format, M23),
-  **treated as a UI rule: pages do not use `document.lastModified`**, and, because the `File` wrapper and the `navigationStart` getter
-  are specified but not measured, **a page does not read `performance.timing` or `File.lastModified` for display either** (the
-  self-test below measures the wrapper). Measured (M23, adversary `r1_clock_leak.py` and `r1b_tz_utc.py`): with only the
+  **since the navigation** (`performance.now()` counts from the document's own time origin, not from the moment the setter ran, and the
+  setter does not reset it): the sum drifts upwards for as long as the document lives, which is part of the stated timer limit below, so
+  **a page does not compute a date from `timeOrigin + performance.now()`**; `navigationStart` and a new `File`'s `lastModified` follow the
+  same variable. **`performance.timing` (#471 round 2):** every field is frozen as an **offset** (the instant plus the real field minus the real
+  `navigationStart`, a field not set yet stays 0), so the fields stay consistent with each other and `navigationStart` is exactly the instant;
+  `performance.toJSON()`, `performance.timing.toJSON()` and `JSON.stringify(performance)` say the same (the serialisers read native values and
+  are replaced; the live `timing` object inside `performance.toJSON()` is serialised through its own `toJSON`, never changed). **`document.lastModified` is frozen too**: Chrome answers the
+  current time, in the local zone, as `MM/DD/YYYY HH:MM:SS` when the response has no `Last-Modified`; the harness answers the page clock's
+  instant at the moment of the read, in UTC, in that format (a response **with** a `Last-Modified` header is also answered with the instant: the harness's
+  server sends none). Not frozen, stated: `PerformanceNavigationTiming` and the other `PerformanceEntry` times (they are relative to the time origin and
+  do not carry a date). **`performance.now()` is deliberately not frozen**: it stays monotonic, because
+  `requestAnimationFrame` loops, the stability check and every wait depend on time moving forward. **`document.lastModified`, `performance.timing` and
+  `File().lastModified` were a UI rule in the first design** (M23, M29); they are frozen now (above) and the self-test below measures each. Measured (M23, adversary `r1_clock_leak.py` and `r1b_tz_utc.py`): with only the
   `Date` freeze of M6, `Intl.DateTimeFormat().format()` with no argument, `formatToParts()`, `Temporal.Now`, `performance.timeOrigin +
   performance.now()` and `document.lastModified` all showed the **real** date, 2026-12-03 on the day of the run, while `Date.now()`
-  showed 2026-01-15 (M29: `performance.timing.navigationStart` and `new File([], 'x').lastModified` showed the real time too). **A harness self-test (a fixture page, run by #285) reads every frozen source and asserts each equals the instant**
+  showed 2026-01-15 (M29: `performance.timing.navigationStart` and `new File([], 'x').lastModified` showed the real time too). **A harness self-test (`tests/determinism_clock.rs`, #471) reads every frozen source and asserts each equals the instant**
   (`Date.now`, `new Date()`, `Date()`, `Intl.DateTimeFormat().format()` and `.formatToParts()`, `Temporal.Now.instant()` and
   `.plainDateTimeISO()`, **`performance.timeOrigin === instant` exactly**, `performance.timing.navigationStart === instant`, and `new
   File([], 'x').lastModified === instant`) and that **`performance.now()` is at least 0 and strictly increasing across two frames**,
-  before and after a `world.advance` (the same assertions at the new instant). **The page clock follows `world.advance`**: the harness, in the same call, evaluates the setter in
-  the current document **and** replaces the init script for later navigations: `Page.addScriptToEvaluateOnNewDocument` returns an
-  **identifier**, the harness keeps it, calls `Page.removeScriptToEvaluateOnNewDocument { identifier }` for the old clock script and
-  registers a new one at the new instant (otherwise both would run, the stale one last or first by registration order). **The clock
-  script, the WebRTC wrapper (section 3 item 8) and the violation reporter are three separate registrations**; only the clock script is
-  ever removed, so a replacement can never drop the reporter. The server and the page therefore never disagree by more than the call.
+  before and after a `Fixture::advance` (the same assertions at the new instant). **The page clock follows the test's advance (`Fixture::advance`, #471)**: the harness, in the same call, moves the world's clock and,
+  **in every target it follows** (an allowed target is followed from its set-up until it detaches), registers a new clock script at the new
+  instant with `Page.addScriptToEvaluateOnNewDocument { runImmediately: true }` (a second run of the script in a document only moves the
+  instant, through a setter that is on `window` only under a `Symbol.for` key; `runImmediately` runs the script in every same-origin frame of the document, measured: an iframe made
+  before the advance followed with the setter's own walk of the frames removed) **and then** calls
+  `Page.removeScriptToEvaluateOnNewDocument { identifier }` for the old one (the identifier is kept per target). **The order is add, then remove,
+  and not the reverse:** a navigation between the two calls then runs at least one of them, and when it runs both the newer is last; remove
+  first would leave a window with no clock script at all. `World::advance` alone moves only the server's clock; a test that wants the page
+  to follow calls `Fixture::advance`. Calls for one target never interleave, and the sync repeats until the instant it applied is the current
+  one, so an advance that lands during a registration is not lost; a target that detached meanwhile is not an error. A frame in another
+  process (an out-of-process iframe) is its own target and is followed through the same registry; **unmeasured**: no test makes one.
+  **The clock script, the WebRTC wrapper (section 3 item 8), the violation reporter and the random shim (section 5 item 8) are four separate
+  registrations**; only the clock script is ever removed, so a replacement can never drop the reporter. The server and the page therefore never disagree by more than the call.
   **Timers and `requestAnimationFrame` are real, not virtualised** (CDP virtual time is experimental and ADR 0010 M1 found it flaky), so
   **a timer that reads `Date` sees a frozen clock between two `advance` calls**: a countdown or a "5 minutes ago" label updates only when
   the test advances and then waits for the DOM result, and a polling loop is not driven by elapsed time. That is a **known limit**; a
   test never asserts "after N ms".
 - **Time zone and locale.** Chrome's locale comes from its environment, which the allow-list empties of `LANG` and `LC_*`, and its time
-  zone is `TZ=UTC` from the allow-list (section 2); the harness also calls `Emulation.setTimezoneOverride { timezoneId: "UTC" }` and `Emulation.setLocaleOverride { locale: "en-US" }`.
+  zone is `TZ=UTC` from the allow-list (section 2); the harness also calls `Emulation.setTimezoneOverride { timezoneId: "UTC" }` and `Emulation.setLocaleOverride { locale: "en-US" }` on **every allowed target**,
+  among the layers of its set-up (#471; a unit test pins both commands, and the browser self-test reads `Intl...resolvedOptions().timeZone`,
+  `.locale`, `navigator.language` and `getTimezoneOffset()`; because the environment already says `TZ=UTC` and no `LANG`, **no browser test can
+  tell the overrides from the environment**, so the commands themselves are what is pinned).
   Measured (M10): with the overrides alone, `LANG=fi_FI.UTF-8` still left `navigator.language` at `fi-FI`; with the cleared
   environment and the overrides, a `TZ=Pacific/Auckland` or `TZ=America/New_York` and `LANG=fi_FI.UTF-8` parent produced the
   UTC and `en-US` rendering.
@@ -636,6 +655,13 @@ plain HTTP, which ADR 0009 section 8.1 allows on loopback).
   registers it (the planted test (e) of section 3). This replaces the round 1 design (`window.__violations`, read at the end),
   which lost every violation on a page that had been navigated away from.
 
+- **A test ends through `Fixture::run` (#471, #469).** `fixture.run(async |f| { ... })` runs the body against the fixture and **always** runs the end of the
+  test afterwards (the layers' check, then the async teardown: Chrome killed, its directory deleted, the permit released), also when the body
+  panics; a panic is then re-raised with its original payload, **after** the teardown, and wins over a violation that the check also found (that
+  one is printed). A plain `#[tokio::test]` that panics before `finish` leaves only `Drop` to clean up, which cannot await: the directory is
+  left for the next run's cleanup and the permit is released late. Measured with a panicking body (`tests/teardown_runner.rs`): Chrome gone and
+  the directory deleted when the panic arrives.
+
 ### 5. Determinism
 
 The harness sets all of the following before each shot; M2 measures each.
@@ -646,10 +672,17 @@ The harness sets all of the following before each shot; M2 measures each.
 2. **Theme.** `Emulation.setEmulatedMedia` with `prefers-color-scheme: light|dark`. The UI follows the media query by
    default; an explicit toggle, if it is ever added, gets its own test and sets `data-theme` (not decided here).
 3. **Fonts: a bundled font set through a private fontconfig file.** The harness copies nothing at run time; it writes a
-   `fonts.conf` into the temp profile that lists **only** `crates/wardenlens-e2e/fonts/` (Liberation Sans regular and bold,
-   Serif regular, Mono regular, SIL OFL 1.1; about 1.5 MB, licence file beside them; **`LiberationSansNarrow` is not copied: the host package ships it under GPL-2** (the other four are OFL-1.1)), aliases `sans-serif`, `serif` and
-   `monospace` to them, and **appends `Liberation Sans` as the last family of every pattern** so an unknown family falls back
-   to a bundled font, then starts Chrome with `FONTCONFIG_FILE=<that file>` and a `cachedir` inside the profile. Measured
+   `fonts.conf` into the browser's directory (the per-test temp directory, deleted with it) that lists **only** `crates/wardenlens-e2e/fonts/`
+   (**#471: four faces: Liberation Sans regular and bold and Liberation Mono regular and bold**, SIL OFL 1.1, 1.4 MB, `LICENSE` with the
+   Liberation notice and the licence text and `README` with the upstream version, 2.1.5, the source and the sha256 of each file beside them;
+   a unit test pins each sha256; **no Narrow, no italics, no Serif**: the owner approved committing these four on 2026-12-03, and the host package ships
+   Narrow under GPL-2), aliases `sans-serif` and `serif` (Liberation Serif is not bundled) to Liberation Sans and `monospace` to Liberation Mono, and **appends `Liberation Sans` as the last family of every pattern** so an unknown family falls back
+   to a bundled font, then starts Chrome with `FONTCONFIG_FILE=<that file>` and a `cachedir` inside the browser's `tmp/` (`tmp/fontconfig`). The file has no
+   system directory and no `<include>`, and the path text is XML-escaped, so a path cannot add configuration. **#471 measured** (M41,
+   `tests/determinism_fonts.rs`): `CSS.getPlatformFontsForNode` and the width of a text run, for families that the host has installed and the
+   harness does not bundle (`DejaVu Sans`, `Noto Sans`, `Nimbus Sans`, `Liberation Serif`, `Liberation Sans Narrow`, `Arial`, `Helvetica`,
+   `system-ui`, `DejaVu Sans Mono`, `Courier New`, a name nobody has): Liberation Sans for all of them and for `sans-serif` and `serif`,
+   Liberation Mono for `monospace`, the bold files for bold. Measured
    with `CSS.getPlatformFontsForNode`: with it, a page asking for `Noto Sans` got `Liberation Sans` and `monospace` got
    `Liberation Mono`; without it Chrome used the system `Noto Sans` and `DejaVu Sans Mono` (M3). Without the append, an
    unknown family fell to `Liberation Mono`, still host-independent but surprising; the append fixes it (measured, M3).
@@ -677,7 +710,7 @@ The harness sets all of the following before each shot; M2 measures each.
    animation lives in the image decoder or the resource document, outside `document.getAnimations()`, and the freeze cannot reach it
    (M17: a three-frame GIF and an SVG with its own CSS animation each gave four different shots in four, with the recipe applied
    in full); a **spinner is a CSS animation on a DOM element only**; (iv) **no closed shadow roots** (the SMIL walk cannot see
-   into them); (v) **no `document.lastModified`** and no other read of a time source the freeze does not cover (section 4, "Clock"). A UI that needs such a thing renders it behind a test-controlled switch and that page is not screenshotted while it
+   into them); (v) **no read of a time source the freeze does not cover** (`document.lastModified` is covered since #471) (section 4, "Clock"). A UI that needs such a thing renders it behind a test-controlled switch and that page is not screenshotted while it
    runs.
    **The generic net: a stability check.** After the freeze the harness takes shot A, waits **12 animation frames** (counted, not timed,
    M17), takes shot B, and requires **A and B byte-identical**; otherwise the test fails with `page not static: two shots 12 frames
@@ -748,6 +781,22 @@ The harness sets all of the following before each shot; M2 measures each.
      `getVideoPlaybackQuality().totalVideoFrames`) must advance by at least N frames within the 20 s wait guard; the test fails if it
      does not. A live page screenshotted at the widths of section 7 shows at most 4 tiles (section 4, HTTP/1.1 limit).
    - Masking is not used on the playback page, and seeking is not used on live tiles.
+
+8. **Random: a seeded shim (#471), not a UI rule.** `Math.random`, `crypto.getRandomValues` and `crypto.randomUUID` are replaced, in every
+   allowed target, by one **seeded generator per document** (xoshiro128**, seeded through splitmix32 from the constant `0x5741524E`), registered
+   as a script of its own that is never removed. The same values come out on every run and in every browser (`tests/determinism_random.rs`, the
+   sequence is pinned: a screenshot of a page that shows a random value depends on it). **Why a shim and not the alternative, a UI rule with a
+   source scan over `crates/wardenlens-ui`:** the UI is Rust compiled to wasm, so a scan of its source cannot see a dependency's call to
+   a random source (a wasm `getrandom` backend reaches `crypto.getRandomValues`), and a rule that a scan cannot enforce is a rule that breaks silently;
+   the shim needs no cooperation from the page, and it is hygienic in the way the reporter and the wrapper are (everything captured at document
+   start, null-prototyped descriptors, no method called by name on a page-reachable object: a page that poisons `Object.prototype`, `Reflect`,
+   `Function.prototype`, `Math.imul` and the typed-array getters draws the same values, measured). **The natives run first**: `getRandomValues`
+   and `randomUUID` call the original and discard its result, so the receiver check, the argument checks and the quota error (`TypeMismatchError`
+   for floats and a `DataView`, `QuotaExceededError` above 65 536 bytes, `TypeError` for a wrong receiver) are Chrome's own, and the generator
+   then fills exactly the bytes of the view. **Limits, stated:** a **new document starts again from the seed**, so two documents of one test (a
+   navigation, a same-origin iframe) draw the same values, and an id drawn in each can repeat; `crypto.subtle` (key generation) is not touched;
+   workers are refused targets and get nothing; a page that wants real entropy can get it from a server. The values are not secret and the
+   shim is for determinism only.
 
 ### 6. Baselines, tolerance, blessing
 
@@ -906,7 +955,7 @@ that rounds 1 and 2 carried** (13 new crate names and 6 added copies: `chromiumo
   hostile baseline committed by mistake. #285 names its choice, and if it chooses a crate it measures it (`cargo tree`, licences,
   `cargo deny`) and asks the owner separately. #285 cannot meet its tolerance criterion without one of the two.
 - **Font files** (SIL OFL 1.1, from the host's `fonts-liberation` package, whose `copyright` file states the licence; **not `LiberationSansNarrow`, which is GPL-2**): 4 files, about
-  1.5 MB, committed under `crates/wardenlens-e2e/fonts/` with the licence text. Not a crate; the owner approves the asset and its
+  1.4 MB, committed under `crates/wardenlens-e2e/fonts/` with the licence text. Not a crate; the owner approves the asset and its
   licence.
 - **Tools, not dependencies:** `ffmpeg` with `libx264` for maintainers regenerating the fixture (section 8); `strace` and `unshare`
   for the one-off browser-traffic measurement of section 3 (neither is a gate dependency).
@@ -1286,6 +1335,24 @@ init scripts apply (the wrapper was present, 0 datagrams); `runImmediately` is a
 capture their intrinsics at document start, build every payload by hand from strings, and on any failure send a fixed `{"k":"report-failed"}` that fails the test.
 The CDP side is the authoritative signal for the CSP: `Audits.issueAdded` with a `ContentSecurityPolicyIssue` (not report-only) is a `CspIssue` entry, covered only
 by one page-side report of the same directive, so a page that hides its report fails the test.
+
+**M41. The bundled fonts (#471, Chrome 158.0.8127.36).** With the generated `fonts.conf` (one `<dir>`, no `<include>`), `CSS.getPlatformFontsForNode` answered
+`Liberation Sans` for `sans-serif`, `serif`, `DejaVu Sans`, `Noto Sans`, `Nimbus Sans`, `Liberation Serif`, `Liberation Sans Narrow`, `Arial`, `Helvetica`, a name nobody has and `system-ui`
+(the host has `DejaVu`, `Noto`, `Nimbus`, `Liberation Serif` and `Liberation Sans Narrow` installed), `Liberation Mono` for `monospace`, and the postscript names `LiberationSans-Bold` and `LiberationMono-Bold`
+for bold. A run of 25 characters at 40 px was 510 px wide in Liberation Sans and 600 px in Liberation Mono (1229/2048 em per character). The control: with `<dir>/usr/share/fonts</dir>` added to
+the file the same probes answered `DejaVu Sans` (574 px for the same text): the probe sees a host font when there is one. Mutants: no system directory (killed by both browser tests), the appended
+fallback pattern removed (killed: `monospace` became the first font for every unknown family). `mode="append"` instead of `append_last` is indistinguishable here.
+
+**M42. The frozen clock (#471, Chrome 158.0.8127.36).** `Temporal` exists in this Chrome. One probe reads, in the same task, `Date.now()`, `new Date()`, `Date()`,
+`Intl.DateTimeFormat().format()` and `formatToParts()`, `Temporal.Now.instant()`, `.plainDateTimeISO()`, `.plainDateISO()`, `.plainTimeISO()`, `.zonedDateTimeISO()`, `performance.timeOrigin`,
+`performance.timing.navigationStart` and `new File([], 'x').lastModified` (also through `file.constructor`): every one equals the instant (2026-01-15T12:00:00Z), in the page and in a same-origin
+iframe, after `Fixture::advance(1 h)` in the current document, in a document loaded afterwards and in an iframe made before the advance; `performance.now()` is not negative and strictly
+increasing across two animation frames while `Date.now()` and `timeOrigin` do not move. A page that poisons `Object.prototype` descriptor keys, `Array.prototype[0]`, `Reflect.apply` and `construct`,
+`Function.prototype.apply/call/bind`, `Object.defineProperty`, `getOwnPropertyDescriptor`, `create`, `WeakMap` and `Symbol.for` after the document started cannot move any of them. **Round 2:** `document.lastModified` read `01/15/2026 12:00:00` (`01/15/2026 13:00:00` after the advance); the `performance.timing` fields were within 7 ms after `navigationStart` (the real offsets) and `performance.toJSON()` and `JSON.stringify(performance)` said the instant. Serialising `performance` first made a later read of `performance.timing.navigationStart` wrong (2 * the instant minus the real value), because `performance.toJSON().timing` is the live object: the fix serialises through `PerformanceTiming.prototype.toJSON`, and the self-test reads it after the serialisation.
+
+**M43. The seeded random source (#471).** The first values with the seed `0x5741524E`: `Math.random()` 0.13820281420392333, 0.680550626965763, 0.0278800821835139; the first `getRandomValues` bytes 183, 166,
+64, 187; the first `randomUUID()` `176ce13a-1b73-4149-9a26-c18dd9d0b64d`. Two browsers and two documents of one browser drew the same sequence; the poisoned page of M42, plus `Math.imul` and the typed-array
+`length` and `buffer` getters, drew the same values.
 
 **M40. A refused dedicated worker** (#470 round 4, adversary r3 `adv470r3_*worker*`, 3 of 3 runs before the fix): a dedicated worker made from a `blob:` URL attaches
 as a `worker` target, `waitingForDebugger: true`. On its session `Fetch.enable` answers `'Fetch.enable' wasn't found (code -32601)`; `Target.closeTarget` answers
