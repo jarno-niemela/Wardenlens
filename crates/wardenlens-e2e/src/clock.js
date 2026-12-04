@@ -170,21 +170,11 @@
   put(G, 'File', File);
 
   // ---- the setter: the harness moves the instant by running this script again ----
+  // `runImmediately` runs it in every same-origin frame of the document as well (measured, M42), so the
+  // setter does not walk the frames itself.
   function set(ms) {
     cur = ms;
     origin = ms;
-    // Same-origin frames of this document (cross-origin ones answer with an exception, and are their own
-    // targets when they are out of process).
-    try {
-      var n = G.length;
-      for (var k = 0; k < n; k++) {
-        try {
-          var w = G[k];
-          var f = w[SET];
-          if (typeof f === 'function') { f(ms); }
-        } catch (err) { /* a cross-origin frame */ }
-      }
-    } catch (err) { /* no frames */ }
   }
   defineProperty(G, SET, desc(set, false, false, false));
 })();

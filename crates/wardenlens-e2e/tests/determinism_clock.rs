@@ -51,6 +51,7 @@ const PROBE: &str = r"(async () => {
   out.intlFormatDefault = new Intl.DateTimeFormat().format();
   out.intlFormatUndefined = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'medium' }).format(undefined);
   out.intlParts = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'medium' }).formatToParts().map((p) => p.value).join('');
+  out.intlPartsExplicit = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC' }).formatToParts(new Date(0)).map((p) => p.value).join('');
   out.intlFormatIsStable = (() => { const f = new Intl.DateTimeFormat(); return f.format === f.format; })();
   out.intlFormatOfDate = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).format(new Date(0));
   out.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -221,6 +222,10 @@ fn assert_replacements_behave(p: &Value, who: &str) {
         p["dateShape"],
         json!(["Date", 7, "now", 0, "File", 2]),
         "{who}"
+    );
+    assert_eq!(
+        p["intlPartsExplicit"], "Jan 1, 1970, 12:00:00 AM",
+        "{who}: formatToParts with an explicit date"
     );
     assert_eq!(
         p["intlFormatOfDate"], "1/1/1970",

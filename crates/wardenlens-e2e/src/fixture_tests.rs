@@ -4,6 +4,7 @@
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 fn message(payload: &Payload) -> String {
     payload
@@ -20,18 +21,29 @@ async fn a_body_that_completes_gives_its_value() {
 
 #[tokio::test]
 async fn a_panic_in_the_first_poll_is_caught_with_its_payload() {
-    let err = catch(async { panic!("boom-first") }).await.unwrap_err();
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        catch(async { panic!("boom-first") }),
+    )
+    .await
+    .expect("catch never finished")
+    .unwrap_err();
     assert_eq!(message(&err), "boom-first");
 }
 
 /// The panic happens after an await that returned `Pending`: it must be caught in a later poll too.
 #[tokio::test]
 async fn a_panic_after_a_suspension_is_caught() {
-    let err = catch(async {
-        tokio::task::yield_now().await;
-        panic!("boom-later");
-    })
+    // A hang guard: a `catch` that swallows the panic and stays pending must fail, not hang.
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        catch(async {
+            tokio::task::yield_now().await;
+            panic!("boom-later");
+        }),
+    )
     .await
+    .expect("catch never finished")
     .unwrap_err();
     assert_eq!(message(&err), "boom-later");
 }
@@ -59,7 +71,10 @@ async fn the_end_runs_before_the_panic_is_raised_again_with_its_original_payload
             flag.store(true, Ordering::SeqCst);
             settle::<()>(outcome, end)
         });
-        let join = task.await.unwrap_err();
+        let join = tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the task never finished")
+            .unwrap_err();
         assert!(join.is_panic());
         assert!(ended.load(Ordering::SeqCst), "the end did not run first");
         assert_eq!(message(&join.into_panic()), "the body");
