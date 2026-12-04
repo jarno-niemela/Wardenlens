@@ -1828,3 +1828,159 @@ async fn a_stalled_reader_is_cut_at_the_idle_timeout_and_not_before() {
     assert_eq!(e.files.open_handles(), 0, "cut once the timeout has passed");
     drop(resp);
 }
+mod adversary_308_r1;
+
+// ---- round 2 ---------------------------------------------------------------------------------
+
+/// Segment [T0, T0 + 3 s) is indexed; the event starts at T0 + 4 s, in the open segment. The plan
+/// would end before the event starts, so there is no data for the event: 425 while it is recent.
+#[tokio::test]
+async fn recap_of_an_event_after_the_last_indexed_segment_is_425_then_404() {
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 3), 3_000);
+    e.now.store(T0 + 10_000, Ordering::SeqCst);
+    e.closed(
+        1,
+        EventKind::Motion,
+        T0 + 4_000,
+        T0 + 6_000,
+        EndReason::Stopped,
+    );
+    let resp = e.recap().await;
+    assert_eq!(resp.status(), StatusCode::TOO_EARLY);
+    assert_eq!(hdr(resp.headers(), "retry-after"), Some("5"));
+    // Older than the open-segment bound: the data is missing, 404.
+    e.now.store(T0 + 6_000 + OPEN_BOUND + 1, Ordering::SeqCst);
+    assert_eq!(e.recap().await.status(), StatusCode::NOT_FOUND);
+    // An event that starts exactly where the indexed data ends has none either (the end is
+    // exclusive); one millisecond inside it is served.
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 3), 3_000);
+    e.now.store(T0 + 10_000, Ordering::SeqCst);
+    e.closed(
+        1,
+        EventKind::Motion,
+        T0 + 3_000,
+        T0 + 4_000,
+        EndReason::Stopped,
+    );
+    assert_eq!(e.recap().await.status(), StatusCode::TOO_EARLY);
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 3), 3_000);
+    e.now.store(T0 + 10_000, Ordering::SeqCst);
+    e.closed(
+        1,
+        EventKind::Motion,
+        T0 + 2_999,
+        T0 + 4_000,
+        EndReason::Stopped,
+    );
+    assert_eq!(e.recap().await.status(), StatusCode::OK);
+}
+
+const OPEN_BOUND: i64 = 240_000;
+
+#[tokio::test]
+async fn an_event_ahead_of_the_clock_is_425_not_400() {
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 8), 8_000);
+    e.closed(
+        1,
+        EventKind::Motion,
+        NOW + 10_000,
+        NOW + 20_000,
+        EndReason::Stopped,
+    );
+    assert_eq!(e.recap().await.status(), StatusCode::TOO_EARLY);
+}
+
+#[tokio::test]
+async fn a_failed_second_plan_of_the_codec_fallback_is_the_answer() {
+    // A [T0, T0 + 4 s) in codec A; B is not indexed. The event starts at 4.5 s: the pre-roll is
+    // only A, which ends before the event: no data for the event itself.
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 4), 4_000);
+    e.now.store(T0 + 10_000, Ordering::SeqCst);
+    e.closed(
+        1,
+        EventKind::Motion,
+        T0 + 4_500,
+        T0 + 6_500,
+        EndReason::Stopped,
+    );
+    assert_eq!(e.recap().await.status(), StatusCode::TOO_EARLY);
+}
+
+#[tokio::test]
+async fn a_middle_segment_that_cannot_be_opened_ends_the_clip_before_it() {
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 2), 2_000);
+    e.put(2, Tier::Hot, T0 + 2_000, seg(AVCC_A, 2), 2_000);
+    e.put(3, Tier::Hot, T0 + 4_000, seg(AVCC_A, 2), 2_000);
+    e.files.fail.lock().unwrap().insert(
+        2,
+        SegmentOpenError::Io {
+            kind: io::ErrorKind::PermissionDenied,
+        },
+    );
+    let resp = e.clip(T0, T0 + 6_000).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("wardenlens-clip-truncated").is_some());
+    assert_eq!(parse(&bytes_of(resp).await).frags.len(), 2);
+    // The first segment failing is still the request's failure.
+    e.files.fail.lock().unwrap().insert(
+        1,
+        SegmentOpenError::Io {
+            kind: io::ErrorKind::PermissionDenied,
+        },
+    );
+    assert_eq!(
+        e.clip(T0, T0 + 6_000).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+/// The event starts exactly where codec A's segment ends and codec B's begins: the pre-roll clip
+/// would end at the change, at the event start, so the recap starts in B (`<=`, not `<`).
+#[tokio::test]
+async fn a_codec_change_exactly_at_the_event_start_starts_the_recap_in_the_new_codec() {
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 4), 4_000);
+    e.put(2, Tier::Hot, T0 + 4_000, seg(AVCC_B, 4), 4_000);
+    e.closed(
+        1,
+        EventKind::Motion,
+        T0 + 4_000,
+        T0 + 6_000,
+        EndReason::Stopped,
+    );
+    let resp = e.recap().await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        hdr(resp.headers(), "wardenlens-clip-start-ms"),
+        Some(&*(T0 + 4_000).to_string())
+    );
+    let _ = bytes_of(resp).await;
+}
+
+/// The second plan of the codec fallback fails for its own reason (B's only fragment is not a
+/// sync sample): that error is the answer, not the old pre-roll-only plan's "no data".
+#[tokio::test]
+async fn the_codec_fallbacks_own_error_is_reported() {
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 4), 4_000);
+    let delta = vec![(0, vec![(90_000u32, 100u32, false)])];
+    e.put(2, Tier::Hot, T0 + 4_000, seg_of(AVCC_B, &delta), 1_000);
+    e.closed(
+        1,
+        EventKind::Motion,
+        T0 + 4_500,
+        T0 + 4_800,
+        EndReason::Stopped,
+    );
+    let (status, code) = error_code(e.recap().await).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "no_sync_start")
+    );
+}

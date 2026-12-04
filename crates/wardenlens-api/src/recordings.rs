@@ -191,9 +191,7 @@ impl IntoResponse for ListError {
     fn into_response(self) -> Response {
         match self {
             Self::Status(s) => s.into_response(),
-            Self::Unavailable => {
-                (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "5")]).into_response()
-            }
+            Self::Unavailable => index_unavailable(),
         }
     }
 }
@@ -348,8 +346,33 @@ pub(crate) fn choose_range(headers: &HeaderMap, len: u64) -> RangeChoice {
 /// A response body fed by the pump task. It knows how many bytes it must deliver: a channel that
 /// closes early is an error, so a cut download is never mistaken for a complete one.
 pub(crate) struct PumpBody {
-    pub(crate) rx: mpsc::Receiver<Bytes>,
-    pub(crate) remaining: u64,
+    rx: mpsc::Receiver<Bytes>,
+    remaining: u64,
+}
+
+impl PumpBody {
+    /// A body that must deliver `remaining` bytes from `rx` (an early close is an error).
+    pub(crate) fn new(rx: mpsc::Receiver<Bytes>, remaining: u64) -> Self {
+        Self { rx, remaining }
+    }
+}
+
+/// `503` with `Retry-After: 5`: the index did not answer within the request's deadline (ADR 0009
+/// section 7). One answer for the listing, the file open and the clip routes.
+pub(crate) fn index_unavailable() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "5")]).into_response()
+}
+
+/// A slot of the shared download cap, or the `503` (`Retry-After: 1`) that says it is full. A clip
+/// takes one too. The refusal is boxed: a `Response` is large for the `Err` side.
+pub(crate) fn take_slot<L, F>(
+    ports: &RecordingPorts<L, F>,
+) -> Result<OwnedSemaphorePermit, Box<Response>> {
+    Arc::clone(&ports.downloads)
+        .try_acquire_owned()
+        .map_err(|_| {
+            Box::new((StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]).into_response())
+        })
 }
 
 impl HttpBody for PumpBody {
@@ -459,9 +482,7 @@ pub(crate) fn open_error_response(e: SegmentOpenError) -> Response {
     match e {
         SegmentOpenError::NotFound => StatusCode::NOT_FOUND.into_response(),
         SegmentOpenError::ArchiveUnavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        SegmentOpenError::IndexUnavailable => {
-            (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "5")]).into_response()
-        }
+        SegmentOpenError::IndexUnavailable => index_unavailable(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -495,8 +516,9 @@ where
     let Some(id) = parse_id(&id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(permit) = Arc::clone(&ports.downloads).try_acquire_owned() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]).into_response();
+    let permit = match take_slot(&ports) {
+        Ok(p) => p,
+        Err(refused) => return *refused,
     };
     // `open_segment` does file-system calls, so it runs on the blocking pool. The permit moves
     // into the closure: a blocked open keeps counting against the cap even when the client hangs
@@ -550,10 +572,7 @@ where
             ports.idle,
             permit,
         ));
-        Body::new(PumpBody {
-            rx,
-            remaining: count,
-        })
+        Body::new(PumpBody::new(rx, count))
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = status;

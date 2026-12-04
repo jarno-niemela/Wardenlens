@@ -58,8 +58,8 @@
 //! within the idle timeout ends the response, and a fragment that no longer matches the plan (a
 //! short read, a changed box) ends it too, never padded. Plan and copy use the same open handle.
 //!
-//! Residual: the per-connection media budget and the per-principal clip permits of ADR 0008
-//! sections 4 and 7 are not here (#395); a clip takes one slot of the download cap.
+//! Residual: the clip credential recheck, the clip permit class and the per-principal cap of ADR
+//! 0008 sections 4, 6 and 7 are not here (#395); a clip takes one slot of the download cap.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -93,7 +93,9 @@ use wardenlens_core::time::{Clock, Timestamp, UnixMs};
 
 use crate::cameras::CameraPorts;
 use crate::error::{ErrorBody, coded_response, error_response};
-use crate::recordings::{CHUNK_BYTES, PumpBody, RecordingPorts, open_error_response};
+use crate::recordings::{
+    CHUNK_BYTES, PumpBody, RecordingPorts, index_unavailable, open_error_response, take_slot,
+};
 use crate::rfc3339;
 
 /// How far before an event's start a recap begins (ADR 0008 section 10).
@@ -106,8 +108,12 @@ pub(crate) const RECAP_WINDOW_SECS: i64 = 600;
 /// How long the open segment can hide data from the index: twice the 120 s hard segment maximum
 /// (ADR 0005 section 2 rule 3a), in milliseconds.
 pub(crate) const OPEN_SEGMENT_BOUND_MS: i64 = 240_000;
-/// The largest single fragment a response buffers; a larger one is refused before any byte.
-pub(crate) const MAX_FRAGMENT_BYTES: u64 = 32 * 1024 * 1024;
+/// The largest single fragment a response buffers; a larger one is refused before any byte. The
+/// recorder flushes a fragment early at [`wardenlens_core::recording::MAX_FRAGMENT_BYTES`]
+/// (16 MiB), so twice that leaves room for the `moof` and for adopted or foreign files while still
+/// bounding the buffer (SEC-3).
+pub(crate) const MAX_FRAGMENT_BYTES: u64 =
+    wardenlens_core::recording::MAX_FRAGMENT_BYTES.saturating_mul(2);
 /// Longest query accepted (ADR 0008 section 4).
 const MAX_QUERY_BYTES: usize = 256;
 /// Most pages of events a recap reads looking for an eligible one.
@@ -320,15 +326,6 @@ fn checked_range(
     Ok(ClipRange { from_ms, to_ms })
 }
 
-/// A lookup permit of the shared download cap, or the `503` that says it is full.
-fn take_slot<R, F>(ports: &RecordingPorts<R, F>) -> Result<OwnedSemaphorePermit, Refusal> {
-    Arc::clone(&ports.downloads)
-        .try_acquire_owned()
-        .map_err(|_| {
-            Refusal::from((StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]).into_response())
-        })
-}
-
 /// A clip of a camera's recording, `from` to `to`, cut without re-encoding.
 #[utoipa::path(
     get,
@@ -397,7 +394,7 @@ where
     };
     let permit = match take_slot(&ports.recordings) {
         Ok(p) => p,
-        Err(r) => return r.answer(),
+        Err(refused) => return *refused,
     };
     let job = Job {
         camera,
@@ -489,13 +486,16 @@ where
     let cap_secs = RECAP_MAX_SECS.min(settings.limits.max_span_secs());
     let cap_to = from_ms.saturating_add(i64::from(cap_secs).saturating_mul(1000));
     let capped = event.end_ms > cap_to;
-    let range = match checked_range(from_ms, event.end_ms.min(cap_to), now_ms, &settings.limits) {
-        Ok(r) => r,
-        Err(r) => return r.answer(),
+    // A recap has no range in its query, so a range that cannot be cut (an event ahead of the
+    // clock, whose end is after now) is never the client's `400`: no indexed data covers it, which
+    // is the `NoData` answer below (`425` inside the open-segment bound, else `404`).
+    let Ok(range) = checked_range(from_ms, event.end_ms.min(cap_to), now_ms, &settings.limits)
+    else {
+        return recap_no_data(event.end_ms, now_ms);
     };
     let permit = match take_slot(&ports.recordings) {
         Ok(p) => p,
-        Err(r) => return r.answer(),
+        Err(refused) => return *refused,
     };
     let job = Job {
         camera,
@@ -508,12 +508,18 @@ where
     };
     match cut(&ports.recordings, permit, job).await {
         Ok(resp) => resp,
-        // The open segment is not indexed: a recent event with no data yet is "too early".
-        Err(Refusal::NoData) if event.end_ms > now_ms.saturating_sub(OPEN_SEGMENT_BOUND_MS) => {
-            (StatusCode::TOO_EARLY, [(RETRY_AFTER, "5")]).into_response()
-        }
-        Err(Refusal::NoData) => error_response(StatusCode::NOT_FOUND),
+        Err(Refusal::NoData) => recap_no_data(event.end_ms, now_ms),
         Err(Refusal::Reply(r)) => *r,
+    }
+}
+
+/// No indexed data covers the event. The open segment is not indexed, so an event that ended within
+/// [`OPEN_SEGMENT_BOUND_MS`] of now is "too early" (`425`, `Retry-After: 5`); an older one is `404`.
+fn recap_no_data(end_ms: i64, now_ms: i64) -> Response {
+    if end_ms > now_ms.saturating_sub(OPEN_SEGMENT_BOUND_MS) {
+        (StatusCode::TOO_EARLY, [(RETRY_AFTER, "5")]).into_response()
+    } else {
+        error_response(StatusCode::NOT_FOUND)
     }
 }
 
@@ -550,9 +556,7 @@ async fn list_segments<R: SegmentLister>(
             )
             .await
             .map_err(|e| match e {
-                SegmentListError::Unavailable => Refusal::from(
-                    (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "5")]).into_response(),
-                ),
+                SegmentListError::Unavailable => Refusal::from(index_unavailable()),
                 _ => Refusal::from(plain(StatusCode::INTERNAL_SERVER_ERROR)),
             })?;
         out.extend(page.items);
@@ -596,39 +600,75 @@ enum OpenFailure {
     Walk(Mp4BoxError),
 }
 
-/// The open handles and fragment tables of `segments`, in order. Blocking.
+/// The segments opened for a clip.
+struct Opened<H> {
+    handles: Vec<H>,
+    tables: Vec<SegmentFragments>,
+    /// The index of the first segment that could not be opened or walked, when the clip had to
+    /// stop before it (it is not the first segment: that one is an error of the request).
+    stopped_at: Option<usize>,
+}
+
+/// Opens segments in order. A segment after the first that cannot be opened or walked ends the
+/// clip before it (`stopped_at`), so the probe segment past the cap (opened only to learn there is
+/// more) or one after a codec change, which the clip would not use, cannot fail the request; the
+/// first segment failing is the request's failure. Blocking.
 fn open_tables<F: SegmentFiles>(
     files: &F,
     segments: &[IndexedSegment],
     to_ms: i64,
-) -> Result<(Vec<F::Handle>, Vec<SegmentFragments>), OpenFailure> {
-    let mut handles = Vec::with_capacity(segments.len());
-    let mut tables = Vec::with_capacity(segments.len());
-    for seg in segments {
-        let opened = files.open_segment(seg.id).map_err(OpenFailure::Open)?;
-        let len = opened.len();
-        let mut handle = opened.into_handle();
-        let started_at_ms = seg.record.started_at_ms.as_i64();
-        // The walk stops at the first fragment that starts at or after `to` (90 kHz: 90 ticks per
-        // millisecond; a later effective start only moves fragments later, never earlier).
-        let stop = u64::try_from(to_ms.saturating_sub(started_at_ms).max(0))
-            .unwrap_or(0)
-            .saturating_mul(90);
-        let table = fragment_table(
-            &mut HandleSource {
-                handle: &mut handle,
-                len,
-            },
-            Some(stop),
-        )
-        .map_err(OpenFailure::Walk)?;
-        handles.push(handle);
-        tables.push(SegmentFragments {
+) -> Result<Opened<F::Handle>, OpenFailure> {
+    let mut opened = Opened {
+        handles: Vec::with_capacity(segments.len()),
+        tables: Vec::with_capacity(segments.len()),
+        stopped_at: None,
+    };
+    for (i, seg) in segments.iter().enumerate() {
+        match open_one(files, seg, to_ms) {
+            Ok((handle, table)) => {
+                opened.handles.push(handle);
+                opened.tables.push(table);
+            }
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => {
+                opened.stopped_at = Some(i);
+                break;
+            }
+        }
+    }
+    Ok(opened)
+}
+
+/// One segment's handle and fragment table.
+fn open_one<F: SegmentFiles>(
+    files: &F,
+    seg: &IndexedSegment,
+    to_ms: i64,
+) -> Result<(F::Handle, SegmentFragments), OpenFailure> {
+    let opened = files.open_segment(seg.id).map_err(OpenFailure::Open)?;
+    let len = opened.len();
+    let mut handle = opened.into_handle();
+    let started_at_ms = seg.record.started_at_ms.as_i64();
+    // The walk stops at the first fragment that starts at or after `to` (90 kHz: 90 ticks per
+    // millisecond; a later effective start only moves fragments later, never earlier).
+    let stop = u64::try_from(to_ms.saturating_sub(started_at_ms).max(0))
+        .unwrap_or(0)
+        .saturating_mul(90);
+    let table = fragment_table(
+        &mut HandleSource {
+            handle: &mut handle,
+            len,
+        },
+        Some(stop),
+    )
+    .map_err(OpenFailure::Walk)?;
+    Ok((
+        handle,
+        SegmentFragments {
             started_at_ms,
             table,
-        });
-    }
-    Ok((handles, tables))
+        },
+    ))
 }
 
 /// The answer for a planner refusal.
@@ -666,6 +706,38 @@ fn truncation_name(t: Truncation) -> &'static str {
     }
 }
 
+/// The plan for the request: the range as asked, or for a recap one that covers the event.
+fn choose_plan(tables: &[SegmentFragments], job: &Job) -> Result<ClipPlan, Refusal> {
+    let mut plan = plan_clip(tables, job.range, &job.limits).map_err(|e| plan_refusal(&e))?;
+    // A pre-roll in an earlier codec configuration ends the clip at the change, before the event
+    // even starts: plan again from the event's own start (ADR 0008 section 10, recap). A change
+    // after the event's start keeps the pre-roll (the event's own codec) and ends there. A failure
+    // of the second plan is the answer (the event's own segment is not there).
+    if let Some(start) = job.event_start_ms
+        && plan.truncated() == Some(Truncation::CodecChange)
+        && plan.end_ms() <= start
+    {
+        plan = plan_clip(
+            tables,
+            ClipRange {
+                from_ms: start,
+                to_ms: job.range.to_ms,
+            },
+            &job.limits,
+        )
+        .map_err(|e| plan_refusal(&e))?;
+    }
+    // A recap must cover the event's start; a clip that ends before it holds only the pre-roll
+    // (the event itself is in the open segment, not indexed yet): "no data" (ADR 0008 section 10).
+    if job
+        .event_start_ms
+        .is_some_and(|start| plan.end_ms() <= start)
+    {
+        return Err(Refusal::NoData);
+    }
+    Ok(plan)
+}
+
 /// Plans, then answers with the headers and a body fed by a pump task.
 async fn cut<R, F>(
     ports: &Arc<RecordingPorts<R, F>>,
@@ -689,7 +761,11 @@ where
     .await
     .map_err(|_| Refusal::from(plain(StatusCode::INTERNAL_SERVER_ERROR)))?;
     let (permit, opened) = opened;
-    let (handles, tables) = match opened {
+    let Opened {
+        handles,
+        tables,
+        stopped_at,
+    } = match opened {
         Ok(v) => v,
         Err(OpenFailure::Open(e)) => return Err(Refusal::from(open_error_response(e))),
         Err(OpenFailure::Walk(Mp4BoxError::Source(_))) => {
@@ -699,23 +775,7 @@ where
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_segment").into());
         }
     };
-    let mut plan = plan_clip(&tables, job.range, &job.limits).map_err(|e| plan_refusal(&e))?;
-    // A pre-roll in an earlier codec configuration ends the clip at the change, before the event:
-    // plan again from the event's own start (ADR 0008 section 10, recap).
-    if let Some(start) = job.event_start_ms
-        && plan.truncated() == Some(Truncation::CodecChange)
-        && plan.start_ms() < start
-        && let Ok(own) = plan_clip(
-            &tables,
-            ClipRange {
-                from_ms: start,
-                to_ms: job.range.to_ms,
-            },
-            &job.limits,
-        )
-    {
-        plan = own;
-    }
+    let plan = choose_plan(&tables, &job)?;
     if plan
         .copies()
         .iter()
@@ -723,17 +783,31 @@ where
     {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "fragment_too_large").into());
     }
-    let truncated = plan.truncated().map(truncation_name).or_else(|| {
-        if job.capped {
-            Some("max_secs")
-        } else if plan.end_ms() < job.range.to_ms
-            && job.range.to_ms > job.now_ms.saturating_sub(OPEN_SEGMENT_BOUND_MS)
-        {
-            Some("open_segment")
+    // A segment that could not be opened ends the clip before it: past the cap it is the probe
+    // that would have said `max_segments`; earlier its configuration is unknown, so the clip
+    // cannot continue into it, as at a codec change.
+    let stopped = stopped_at.map(|i| {
+        if i >= MAX_CLIP_SEGMENTS {
+            "max_segments"
         } else {
-            None
+            "codec_change"
         }
     });
+    let truncated = plan
+        .truncated()
+        .map(truncation_name)
+        .or(stopped)
+        .or_else(|| {
+            if job.capped {
+                Some("max_secs")
+            } else if plan.end_ms() < job.range.to_ms
+                && job.range.to_ms > job.now_ms.saturating_sub(OPEN_SEGMENT_BOUND_MS)
+            {
+                Some("open_segment")
+            } else {
+                None
+            }
+        });
     let resp = respond(&plan, job.download, truncated)
         .ok_or_else(|| Refusal::from(plain(StatusCode::INTERNAL_SERVER_ERROR)))?;
     // Only the segments the plan uses stay open.
@@ -748,7 +822,7 @@ where
     let remaining = plan.output_len();
     tokio::spawn(clip_pump(handles, plan, tx, ports.idle, permit));
     let mut resp = resp;
-    *resp.body_mut() = Body::new(PumpBody { rx, remaining });
+    *resp.body_mut() = Body::new(PumpBody::new(rx, remaining));
     Ok(resp)
 }
 
