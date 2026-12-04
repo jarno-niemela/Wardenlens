@@ -272,6 +272,7 @@ async fn openapi_lists_every_route_and_declares_bearer_scheme() {
         [
             "/api/v1/cameras",
             "/api/v1/cameras/{id}",
+            "/api/v1/cameras/{id}/live",
             "/api/v1/events/ws",
             "/api/v1/health",
             "/api/v1/openapi.json",
@@ -806,5 +807,6 @@ mod adversary_118;
 mod adversary_r2;
 mod cameras;
 mod headers_288;
+pub(crate) mod live;
 mod recordings;
 mod storage;
