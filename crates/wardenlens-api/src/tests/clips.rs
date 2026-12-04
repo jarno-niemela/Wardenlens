@@ -277,6 +277,9 @@ struct ClipLister {
     fail: Mutex<Option<SegmentListError>>,
     /// The most rows a page holds, whatever the limit asked (0: no cap).
     page_cap: AtomicUsize,
+    /// Answer every row of the camera whatever the range (an index that lists segments the
+    /// planner then skips).
+    unfiltered: std::sync::atomic::AtomicBool,
 }
 
 struct SharedLister(Arc<ClipLister>);
@@ -305,11 +308,12 @@ impl SegmentLister for SharedLister {
                 .unwrap()
                 .iter()
                 .filter(|s| {
-                    s.record.camera == *camera
-                        && s.record.started_at_ms.as_i64() < t
-                        && Timestamp::from(s.record.started_at_ms).as_unix_millis()
-                            + i64::try_from(s.record.duration_ms).unwrap()
-                            > f
+                    l.unfiltered.load(Ordering::SeqCst) && s.record.camera == *camera
+                        || s.record.camera == *camera
+                            && s.record.started_at_ms.as_i64() < t
+                            && Timestamp::from(s.record.started_at_ms).as_unix_millis()
+                                + i64::try_from(s.record.duration_ms).unwrap()
+                                > f
                 })
                 .cloned()
                 .collect();
@@ -1895,7 +1899,7 @@ async fn an_event_ahead_of_the_clock_is_425_not_400() {
 }
 
 #[tokio::test]
-async fn a_failed_second_plan_of_the_codec_fallback_is_the_answer() {
+async fn a_pre_roll_only_clip_of_the_first_codec_is_425() {
     // A [T0, T0 + 4 s) in codec A; B is not indexed. The event starts at 4.5 s: the pre-roll is
     // only A, which ends before the event: no data for the event itself.
     let e = env();
@@ -2006,4 +2010,133 @@ async fn the_codec_fallbacks_own_error_is_reported() {
         (status, code.as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, "no_sync_start")
     );
+}
+mod adversary_308_r2;
+
+// ---- round 3 ---------------------------------------------------------------------------------
+
+/// `old` one-second segments well before the range (the planner skips them), then `usable` back to
+/// back from `T0`, all listed because the index answers every row of the camera.
+fn put_skipped_then_usable(e: &Env, old: u64, usable: u64) {
+    e.lister.unfiltered.store(true, Ordering::SeqCst);
+    for i in 0..old {
+        let start = T0 - 400_000 + i64::try_from(i).unwrap() * 1_000;
+        e.put(i + 1, Tier::Hot, start, seg(AVCC_A, 1), 1_000);
+    }
+    for i in 0..usable {
+        let start = T0 + i64::try_from(i).unwrap() * 1_000;
+        e.put(old + i + 1, Tier::Hot, start, seg(AVCC_A, 1), 1_000);
+    }
+}
+
+/// The listing is bounded (256 rows, 64 pages). When the bound is hit with the index still holding
+/// rows, the clip is short and says `max_segments`, though fewer than 32 segments were used.
+#[tokio::test]
+async fn a_listing_cut_by_its_bound_says_max_segments() {
+    // (skipped rows, usable rows, rows per page, whether the bound is hit)
+    for (old, usable, page, hit) in [
+        (250u64, 20u64, 100usize, true), // row bound: 256 rows read, 14 usable ones never listed
+        (60, 20, 1, true),               // page bound: 64 pages of one row
+        (250, 5, 100, false),            // 255 rows: all read, the cursor ends
+        (40, 20, 1, false),              // 60 pages: all read
+    ] {
+        let e = env();
+        put_skipped_then_usable(&e, old, usable);
+        e.lister.page_cap.store(page, Ordering::SeqCst);
+        let resp = e.clip(T0, T0 + 30_000).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{old}/{usable}/{page}");
+        let truncated = hdr(resp.headers(), "wardenlens-clip-truncated").map(str::to_owned);
+        let n = parse(&bytes_of(resp).await).frags.len();
+        let want = if hit { Some("max_segments") } else { None };
+        assert_eq!(truncated.as_deref(), want, "{old}/{usable}/{page}");
+        assert!(n < 32 || !hit, "{n} used");
+        if !hit {
+            assert_eq!(u64::try_from(n).unwrap(), usable, "{old}/{usable}/{page}");
+        }
+        assert_eq!(e.files.open_handles(), 0);
+    }
+}
+
+/// Segments the planner skips are closed at once: after the response head only the used ones (and
+/// no skipped one) are open.
+#[tokio::test]
+async fn skipped_segments_are_closed_at_once() {
+    let e = env();
+    put_skipped_then_usable(&e, 20, 3);
+    let resp = e.clip(T0, T0 + 3_000).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(e.files.open_handles(), 3);
+    assert_eq!(e.files.opened_total.load(Ordering::SeqCst), 23);
+    let _ = bytes_of(resp).await;
+}
+
+/// The tables read so far are bounded by `clip.max_fragments`: ten segments of 600 tiny fragments
+/// against a cap of 1000 are refused (422) once the tables before the one just read hold more than
+/// 1000 entries, so the later segments are never opened.
+#[tokio::test]
+async fn table_memory_is_bounded_by_the_fragment_cap() {
+    let few = ClipLimits::new(300, 512 * 1024 * 1024, 1_000).unwrap();
+    let e = env_with(LIMITS, few, true);
+    for i in 0..10u64 {
+        let frags: Vec<(u64, Vec<Sample>)> = (0..600)
+            .map(|j| (j * 900, vec![(900u32, 10u32, true)]))
+            .collect();
+        e.put(
+            i + 1,
+            Tier::Hot,
+            T0 + i64::try_from(i).unwrap() * 6_000,
+            seg_of(AVCC_A, &frags),
+            6_000,
+        );
+    }
+    let (status, code) = error_code(e.clip(T0, T0 + 60_000).await).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "too_many_fragments")
+    );
+    // Segments 1 and 2 hold 1200 entries; reading the 3rd finds more than 1000 before it. The 4th
+    // is never opened.
+    assert_eq!(e.files.opened_total.load(Ordering::SeqCst), 3);
+    assert_eq!(e.files.open_handles(), 0);
+}
+
+/// A recap cut by the data's age, not by the cap, says nothing when the data is old (it is missing,
+/// not in an open segment) and `max_secs` only when the cap really cut the plan.
+#[tokio::test]
+async fn a_recap_short_of_its_cap_by_old_missing_data_has_no_header() {
+    let e = env();
+    // Indexed 10 s from NOW - 302 s; the event [NOW - 300 s, NOW - 200 s] needs 30 s of it.
+    e.put(1, Tier::Hot, NOW - 302_000, seg(AVCC_A, 10), 10_000);
+    e.closed(
+        1,
+        EventKind::Motion,
+        NOW - 300_000,
+        NOW - 200_000,
+        EndReason::Stopped,
+    );
+    let resp = e.recap().await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("wardenlens-clip-truncated").is_none());
+    assert_eq!(parse(&bytes_of(resp).await).frags.len(), 10);
+}
+
+/// Codec A holds the pre-roll, codec B the event; the clock is before the event's start (an event
+/// engine on another clock): the second plan would be an empty range, which is "no data" (425), not
+/// a client error.
+#[tokio::test]
+async fn a_codec_fallback_for_an_event_ahead_of_the_clock_is_425() {
+    let e = env();
+    e.put(1, Tier::Hot, T0, seg(AVCC_A, 4), 4_000);
+    e.put(2, Tier::Hot, T0 + 4_000, seg(AVCC_B, 4), 4_000);
+    e.closed(
+        1,
+        EventKind::Motion,
+        T0 + 4_500,
+        T0 + 6_000,
+        EndReason::Stopped,
+    );
+    e.now.store(T0 + 4_400, Ordering::SeqCst);
+    let resp = e.recap().await;
+    assert_eq!(resp.status(), StatusCode::TOO_EARLY);
+    assert_eq!(hdr(resp.headers(), "retry-after"), Some("5"));
 }

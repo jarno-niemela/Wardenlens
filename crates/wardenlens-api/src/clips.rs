@@ -85,7 +85,9 @@ use wardenlens_core::events::{
     EventEnd, EventFilter, EventKind, EventLimit, EventListError, EventLister, parse_event_kind,
 };
 use wardenlens_core::live::ClipLimits;
-use wardenlens_core::mp4box::{ByteSource, Mp4BoxError, SourceError, fragment_table};
+use wardenlens_core::mp4box::{
+    ByteSource, FragmentTable, Mp4BoxError, SourceError, fragment_table,
+};
 use wardenlens_core::storage::{
     IndexedSegment, SegmentFiles, SegmentListError, SegmentLister, SegmentOpenError,
 };
@@ -122,8 +124,13 @@ const MAX_EVENT_PAGES: usize = 5;
 const EVENT_PAGE: usize = 100;
 /// Segments asked of the index per page.
 const SEGMENT_PAGE: usize = 100;
-/// Most pages of segments read: more than a clip can use (`MAX_CLIP_SEGMENTS` + 1 per page 100).
-const MAX_SEGMENT_PAGES: usize = 4;
+/// Most rows read from the index for one clip. A range of 900 s holds far fewer segments; if the
+/// index still has more when this is reached the clip is cut and says `max_segments`.
+const MAX_SEGMENT_ROWS: usize = 256;
+/// Most pages read: the index may answer fewer rows than asked (the port says "at most"), so this is
+/// above `MAX_SEGMENT_ROWS / SEGMENT_PAGE` and bounds a pathological index that returns one row a
+/// page.
+const MAX_SEGMENT_PAGES: usize = 64;
 
 /// What the clip and recap routes need beyond the recordings ports: the caps, the wall clock and,
 /// for the recap, the event listing. Give it to a finished router with [`with_clips`]; a router
@@ -536,15 +543,25 @@ struct Job {
     limits: ClipLimits,
 }
 
-/// Lists the segments overlapping the range, up to what a clip can use.
+/// The rows the index holds for the range, and whether it still had more when the bound was hit.
+struct Listed {
+    rows: Vec<IndexedSegment>,
+    /// The index had more rows than were read ([`MAX_SEGMENT_ROWS`] or [`MAX_SEGMENT_PAGES`]).
+    cut: bool,
+}
+
+/// Lists the segments overlapping the range, following the index's cursor until it has no more,
+/// bounded by [`MAX_SEGMENT_ROWS`] rows and [`MAX_SEGMENT_PAGES`] pages. The planner, not this
+/// function, decides how many of them the clip uses (a segment may contribute nothing), so a short
+/// page never ends the listing: only the cursor does.
 async fn list_segments<R: SegmentLister>(
     lister: &R,
     camera: &CameraId,
     range: ClipRange,
-) -> Result<Vec<IndexedSegment>, Refusal> {
-    let want = MAX_CLIP_SEGMENTS.saturating_add(1);
-    let mut out: Vec<IndexedSegment> = Vec::new();
+) -> Result<Listed, Refusal> {
+    let mut rows: Vec<IndexedSegment> = Vec::new();
     let mut cursor = None;
+    let mut cut = true;
     for _ in 0..MAX_SEGMENT_PAGES {
         let page = lister
             .list(
@@ -559,20 +576,26 @@ async fn list_segments<R: SegmentLister>(
                 SegmentListError::Unavailable => Refusal::from(index_unavailable()),
                 _ => Refusal::from(plain(StatusCode::INTERNAL_SERVER_ERROR)),
             })?;
-        out.extend(page.items);
-        if out.len() >= want {
+        let more = page.next;
+        let room = MAX_SEGMENT_ROWS.saturating_sub(rows.len());
+        let over = page.items.len() > room;
+        rows.extend(page.items.into_iter().take(room));
+        if over {
             break;
         }
-        match page.next {
-            Some(next) => cursor = Some(next),
-            None => break,
+        match more {
+            Some(next) if rows.len() < MAX_SEGMENT_ROWS => cursor = Some(next),
+            Some(_) => break,
+            None => {
+                cut = false;
+                break;
+            }
         }
     }
-    out.truncate(want);
-    if out.is_empty() {
+    if rows.is_empty() {
         return Err(Refusal::NoData);
     }
-    Ok(out)
+    Ok(Listed { rows, cut })
 }
 
 /// A [`ByteSource`] over an open handle, measured once when it was opened.
@@ -598,44 +621,91 @@ impl<H: Read + Seek> ByteSource for HandleSource<'_, H> {
 enum OpenFailure {
     Open(SegmentOpenError),
     Walk(Mp4BoxError),
+    /// The tables read so far already hold more fragments than a clip may (`clip.max_fragments`).
+    TooManyFragments,
 }
 
 /// The segments opened for a clip.
 struct Opened<H> {
-    handles: Vec<H>,
+    /// One slot per table; only the segments the plan uses stay open.
+    handles: Vec<Option<H>>,
     tables: Vec<SegmentFragments>,
-    /// The probe segment past the cap could not be opened or walked: the clip is cut at the cap
-    /// (`max_segments`) as it would have been had the probe been readable.
+    /// The probe segment, the first one after the 32nd the clip uses, could not be opened or
+    /// walked: the clip is cut at the cap (`max_segments`) as it would have been had it been
+    /// readable.
     probe_failed: bool,
 }
 
-/// Opens segments in order. Only the probe segment past the cap (opened to learn there is more,
-/// never part of the clip) may fail without failing the request (`probe_failed`). Any other segment
-/// that cannot be opened or walked fails the request with the mapping of the first one: the listing
-/// carries no codec identity, so a segment that cannot be read cannot be known to be one the clip
-/// would not use, and cutting there would need a `Wardenlens-Clip-Truncated` reason that is not
-/// true (ADR 0008 section 10 closes the list). Blocking.
+/// Opens segments in listing order, planning after each, until the plan is cut (a codec change,
+/// a clock step or the segment cap) or the rows end.
+///
+/// The cap counts the segments the clip **uses** (ADR 0008 section 10), not listing positions: a
+/// segment the plan skips (no overlap, or only a non-sync fragment) does not count, and its handle
+/// is closed at once. The probe is the first segment after the 32nd used one. Only the probe may
+/// fail to open or walk without failing the request (`probe_failed`); any other segment that cannot
+/// be read fails it with the mapping of the first one: the listing carries no codec identity, so an
+/// unreadable segment cannot be known to be one the clip would not use, and cutting there would need
+/// a `Wardenlens-Clip-Truncated` reason that is not true (the list is closed). Blocking.
+///
+/// A recap (`replan_possible`) may plan again from the event's own start if the pre-roll ends at a
+/// codec change, and that plan can use segments the first one skipped: it keeps every handle and
+/// reads on past a change (its range is at most 30 s, so that is a few segments).
+///
+/// The running count of table entries is bounded too: once the tables before the one just read hold
+/// more than `clip.max_fragments` entries the request is refused, so a range of many small
+/// fragments cannot pin an unbounded amount of table memory.
 fn open_tables<F: SegmentFiles>(
     files: &F,
     segments: &[IndexedSegment],
-    to_ms: i64,
+    range: ClipRange,
+    limits: &ClipLimits,
+    replan_possible: bool,
 ) -> Result<Opened<F::Handle>, OpenFailure> {
     let mut opened = Opened {
         handles: Vec::with_capacity(segments.len()),
         tables: Vec::with_capacity(segments.len()),
         probe_failed: false,
     };
-    for (i, seg) in segments.iter().enumerate() {
-        match open_one(files, seg, to_ms) {
-            Ok((handle, table)) => {
-                opened.handles.push(handle);
-                opened.tables.push(table);
-            }
-            Err(e) if i < MAX_CLIP_SEGMENTS => return Err(e),
-            Err(_) => {
+    let max_entries = usize::try_from(limits.max_fragments()).unwrap_or(usize::MAX);
+    let mut entries = 0usize;
+    // Segments the last successful plan uses: 32 means the next one is the probe.
+    let mut used = 0usize;
+    for seg in segments {
+        let (handle, table) = match open_one(files, seg, range.to_ms) {
+            Ok(v) => v,
+            Err(_) if used >= MAX_CLIP_SEGMENTS => {
                 opened.probe_failed = true;
                 break;
             }
+            Err(e) => return Err(e),
+        };
+        if entries > max_entries {
+            return Err(OpenFailure::TooManyFragments);
+        }
+        entries = entries.saturating_add(table.fragments.len());
+        opened.handles.push(Some(handle));
+        opened.tables.push(SegmentFragments {
+            started_at_ms: seg.record.started_at_ms.as_i64(),
+            table,
+        });
+        // An error here (no sync start yet, say) is not final: a later segment may start the clip.
+        // The caller plans again over everything and reports the real error.
+        let Ok(plan) = plan_clip(&opened.tables, range, limits) else {
+            used = 0;
+            continue;
+        };
+        used = plan.segment_map().len();
+        if replan_possible {
+            continue;
+        }
+        for (i, slot) in opened.handles.iter_mut().enumerate() {
+            let needed = plan.header().segment == i || plan.copies().iter().any(|c| c.segment == i);
+            if !needed {
+                *slot = None;
+            }
+        }
+        if plan.truncated().is_some() {
+            break;
         }
     }
     Ok(opened)
@@ -646,7 +716,7 @@ fn open_one<F: SegmentFiles>(
     files: &F,
     seg: &IndexedSegment,
     to_ms: i64,
-) -> Result<(F::Handle, SegmentFragments), OpenFailure> {
+) -> Result<(F::Handle, FragmentTable), OpenFailure> {
     let opened = files.open_segment(seg.id).map_err(OpenFailure::Open)?;
     let len = opened.len();
     let mut handle = opened.into_handle();
@@ -664,13 +734,7 @@ fn open_one<F: SegmentFiles>(
         Some(stop),
     )
     .map_err(OpenFailure::Walk)?;
-    Ok((
-        handle,
-        SegmentFragments {
-            started_at_ms,
-            table,
-        },
-    ))
+    Ok((handle, table))
 }
 
 /// The answer for a planner refusal.
@@ -719,6 +783,10 @@ fn choose_plan(tables: &[SegmentFragments], job: &Job) -> Result<ClipPlan, Refus
         && plan.truncated() == Some(Truncation::CodecChange)
         && plan.end_ms() <= start
     {
+        // The event starts at or after the end of the (clamped) range: nothing of it is indexed.
+        if start >= job.range.to_ms {
+            return Err(Refusal::NoData);
+        }
         plan = plan_clip(
             tables,
             ClipRange {
@@ -751,13 +819,16 @@ where
     F: SegmentFiles + Send + Sync + 'static,
     F::Handle: 'static,
 {
-    let segments = list_segments(&ports.lister, &job.camera, job.range).await?;
+    let Listed {
+        rows: segments,
+        cut: listing_cut,
+    } = list_segments(&ports.lister, &job.camera, job.range).await?;
     // The permit moves into the blocking work, as in the download: a blocked open keeps counting
     // against the cap even when the client has gone, and it is released when the work ends.
     let files = Arc::clone(&ports.files);
-    let to_ms = job.range.to_ms;
+    let (range, limits, replan) = (job.range, job.limits, job.event_start_ms.is_some());
     let opened = tokio::task::spawn_blocking(move || {
-        let opened = open_tables(&*files, &segments, to_ms);
+        let opened = open_tables(&*files, &segments, range, &limits, replan);
         (permit, opened)
     })
     .await
@@ -776,6 +847,9 @@ where
         Err(OpenFailure::Walk(_)) => {
             return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_segment").into());
         }
+        Err(OpenFailure::TooManyFragments) => {
+            return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "too_many_fragments").into());
+        }
     };
     let plan = choose_plan(&tables, &job)?;
     if plan
@@ -785,20 +859,22 @@ where
     {
         return Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, "fragment_too_large").into());
     }
-    let stopped = probe_failed.then_some("max_segments");
+    // The clip stops at the segment cap, or the index had more rows than were read: both are
+    // `max_segments`, never a silently short clip.
+    let stopped = (probe_failed || listing_cut).then_some("max_segments");
     let truncated = plan
         .truncated()
         .map(truncation_name)
         .or(stopped)
         .or_else(|| {
-            if job.capped {
-                Some("max_secs")
-            } else if plan.end_ms() < job.range.to_ms
-                && job.range.to_ms > job.now_ms.saturating_sub(OPEN_SEGMENT_BOUND_MS)
-            {
-                Some("open_segment")
+            // Shorter than asked: the data ends in the open segment (recent) or is missing (old,
+            // no header). Not shorter and the recap cap cut the end: `max_secs`, and only then.
+            let short = plan.end_ms() < job.range.to_ms;
+            if short {
+                (job.range.to_ms > job.now_ms.saturating_sub(OPEN_SEGMENT_BOUND_MS))
+                    .then_some("open_segment")
             } else {
-                None
+                job.capped.then_some("max_secs")
             }
         });
     let resp = respond(&plan, job.download, truncated)
@@ -809,7 +885,7 @@ where
     let handles: Vec<Option<F::Handle>> = handles
         .into_iter()
         .enumerate()
-        .map(|(i, h)| used(i).then_some(h))
+        .map(|(i, h)| h.filter(|_| used(i)))
         .collect();
     let (tx, rx) = mpsc::channel(1);
     let remaining = plan.output_len();

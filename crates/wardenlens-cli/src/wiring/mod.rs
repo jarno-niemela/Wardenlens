@@ -432,7 +432,7 @@ where
 
 /// The clip route's settings: the ADR 0008 default caps and the wall clock. The recap also needs
 /// the event lister, which the service does not have wired yet: `/recap` answers `503` until it
-/// is (the TOML keys of the caps and the lister are the wiring ticket's).
+/// is (the TOML keys of the `clip.*` and `recap.*` caps and the lister are #315's).
 fn clip_settings() -> ClipSettings {
     ClipSettings::new(
         wardenlens_core::live::ClipLimits::default(),
