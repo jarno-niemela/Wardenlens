@@ -9,7 +9,8 @@
 //! `404` after authentication and is never forwarded.
 //!
 //! The transport-class column of the ADR is not here: it belongs to the live-video routes
-//! (ADR 0008), which do not exist yet and add the column with their first row.
+//! (ADR 0008), which do not exist yet and add the column with their first row. The clip and recap
+//! rows are the first `Head::Reject` ones.
 
 use axum::http::Method;
 use wardenlens_core::user::Role;
@@ -51,13 +52,6 @@ pub(crate) enum Head {
     /// The `HEAD` has the verdict of the `GET` row of the same path.
     Inherit,
     /// `405`, so a framework mapping `HEAD` to the `GET` handler can never open a stream.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the media rows of ADR 0008 (live, clip, recap) are the first to use it"
-        )
-    )]
     Reject,
 }
 
@@ -82,6 +76,20 @@ const fn row(method: Method, path: &'static str, access: Access, csrf: Csrf) -> 
         access,
         csrf,
         head: Head::Inherit,
+        touches: true,
+    }
+}
+
+/// A media `GET` row (ADR 0008 section 6 rule 1, section 4): a cookie caller must send the CSRF
+/// header, and a `HEAD` is `405` so a framework mapping `HEAD` to the `GET` handler can never open
+/// a stream.
+const fn media_row(path: &'static str) -> Row {
+    Row {
+        method: Method::GET,
+        path,
+        access: Access::Viewer,
+        csrf: Csrf::Always,
+        head: Head::Reject,
         touches: true,
     }
 }
@@ -152,6 +160,9 @@ pub(crate) const ROUTES: &[Row] = &[
         Access::Viewer,
         Csrf::Always,
     ),
+    // The clip and recap routes (ADR 0008 section 10): media `GET`s, viewer role.
+    media_row("/api/v1/cameras/{id}/clip"),
+    media_row("/api/v1/cameras/{id}/recap"),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
     // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
     // send an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller

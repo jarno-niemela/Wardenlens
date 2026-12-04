@@ -78,6 +78,7 @@
 mod access;
 mod auth;
 mod cameras;
+mod clips;
 mod connection;
 mod error;
 mod events_ws;
@@ -125,6 +126,7 @@ use wardenlens_core::token_store::TokenStore;
 use crate::access::ROUTES;
 use crate::auth::{AuthState, authorize};
 use crate::cameras::CameraPorts;
+pub use crate::clips::{ClipSettings, with_clips};
 pub use crate::connection::{
     AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
 };
@@ -322,6 +324,7 @@ where
         table,
     } = extra;
     let ports = Arc::new(CameraPorts { directory, status });
+    let clip_cameras = Arc::clone(&ports);
     let storage = Arc::new(storage);
     let events = events_ws::Hub::new(Arc::clone(&ports), Arc::clone(&storage));
     // `build` takes only `OpenApiRouter` fragments (`routes!` with `#[utoipa::path]`), so
@@ -338,20 +341,29 @@ where
     let events = OpenApiRouter::<Arc<events_ws::Hub<D, C, T>>>::new()
         .routes(routes!(events_ws::events_ws))
         .with_state(events);
+    let recording_ports = Arc::new(RecordingPorts {
+        lister: recordings,
+        files: Arc::new(files),
+        downloads: Arc::new(Semaphore::new(limits.max_downloads)),
+        idle: limits.download_idle,
+    });
+    let clips = OpenApiRouter::<Arc<clips::ClipPorts<D, C, R, F>>>::new()
+        .routes(routes!(clips::get_clip))
+        .routes(routes!(clips::get_recap))
+        .with_state(Arc::new(clips::ClipPorts {
+            cameras: clip_cameras,
+            recordings: Arc::clone(&recording_ports),
+        }));
     let recordings = OpenApiRouter::<Arc<RecordingPorts<R, F>>>::new()
         .routes(routes!(recordings::list_recordings))
         .routes(routes!(recordings::download_segment))
-        .with_state(Arc::new(RecordingPorts {
-            lister: recordings,
-            files: Arc::new(files),
-            downloads: Arc::new(Semaphore::new(limits.max_downloads)),
-            idle: limits.download_idle,
-        }));
+        .with_state(recording_ports);
     let protected = OpenApiRouter::new()
         .merge(cameras)
         .merge(storage)
         .merge(events)
         .merge(recordings)
+        .merge(clips)
         .routes(routes!(routes::openapi_json));
     let public = OpenApiRouter::with_openapi(ApiDoc::openapi()).routes(routes!(routes::health));
     let (public, session_auth, open) = match sessions {

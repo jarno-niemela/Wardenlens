@@ -85,7 +85,7 @@ const DEFAULT_LIMIT: usize = 100;
 /// Longest cursor accepted; the index issues far shorter ones (SEC-2).
 const MAX_CURSOR_LEN: usize = 256;
 /// Bytes read and sent at a time.
-const CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
 /// Downloads streaming at once.
 pub(crate) const MAX_DOWNLOADS: usize = 8;
 /// How long a finished chunk may wait for the client before the download is cut.
@@ -347,9 +347,9 @@ pub(crate) fn choose_range(headers: &HeaderMap, len: u64) -> RangeChoice {
 
 /// A response body fed by the pump task. It knows how many bytes it must deliver: a channel that
 /// closes early is an error, so a cut download is never mistaken for a complete one.
-struct PumpBody {
-    rx: mpsc::Receiver<Bytes>,
-    remaining: u64,
+pub(crate) struct PumpBody {
+    pub(crate) rx: mpsc::Receiver<Bytes>,
+    pub(crate) remaining: u64,
 }
 
 impl HttpBody for PumpBody {
@@ -455,7 +455,7 @@ fn header_value(n: u64) -> Option<HeaderValue> {
 /// The answer for a segment that could not be opened. The index that did not answer by its
 /// deadline (ADR 0009 section 7) is `503` with `Retry-After`, as every other index-backed route;
 /// `Io`, a variant added later, and the rest are the same bare 500, no detail.
-fn open_error_response(e: SegmentOpenError) -> Response {
+pub(crate) fn open_error_response(e: SegmentOpenError) -> Response {
     match e {
         SegmentOpenError::NotFound => StatusCode::NOT_FOUND.into_response(),
         SegmentOpenError::ArchiveUnavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
