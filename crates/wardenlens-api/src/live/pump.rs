@@ -76,9 +76,10 @@ pub(super) async fn pump<S: LiveSubscription>(
             item = feed.next() => item,
         };
         let Some(item) = item else { break };
-        let (bytes, last) = match item {
-            Feed::Chunk(bytes) => (bytes, false),
-            Feed::End(reason) => (wlnd(reason), true),
+        // The end is written like any chunk; the feed yields nothing after it, so the loop ends.
+        let bytes = match item {
+            Feed::Chunk(bytes) => bytes,
+            Feed::End(reason) => wlnd(reason),
         };
         match tokio::time::timeout(ends.write_timeout, tx.send(bytes)).await {
             Ok(Ok(())) => {}
@@ -88,9 +89,6 @@ pub(super) async fn pump<S: LiveSubscription>(
                 stalled(ends.control.as_ref()).await;
                 break;
             }
-        }
-        if last {
-            break;
         }
     }
     // `feed` (the subscription) and `tx` go before the slot, which is the cap the next request sees.

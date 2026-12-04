@@ -41,6 +41,12 @@
 //! router (the caps, the stop signal, the wall clock); without them every upgrade is `503`. The
 //! accept loop must serve connections with upgrades.
 //!
+//! # Live video
+//!
+//! `GET /api/v1/cameras/{id}/live` (ADR 0008 section 4, `live` module) streams fragmented MP4 from
+//! a hub through the core `LiveSource` port. It needs the settings [`with_live`] gives a finished
+//! router (the source, the validated limits, the stop signal); without them every request is `503`.
+//!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!

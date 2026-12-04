@@ -394,6 +394,12 @@ async fn a_client_that_goes_away_frees_the_subscription_and_the_slot() {
     let rig = rig();
     let resp = rig.get(LIVE).await;
     assert_eq!((rig.fake.open(), rig.settings.open_streams()), (1, 1));
+    // Let the pump send the init segment and wait for the next fragment: the body is then dropped
+    // while the pump is idle, so only the body's closing can wake it.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.fake.open(), 1);
     drop(resp);
     until("released", || {
         rig.fake.open() == 0 && rig.settings.open_streams() == 0
