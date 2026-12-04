@@ -759,6 +759,6 @@ mod adversary_118;
 mod adversary_r2;
 mod cameras;
 mod headers_288;
-mod live;
+pub(crate) mod live;
 mod recordings;
 mod storage;

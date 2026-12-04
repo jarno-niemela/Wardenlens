@@ -54,6 +54,16 @@ impl Slots {
         })
     }
 
+    /// Principals holding at least one slot.
+    #[cfg(test)]
+    pub(super) fn principals(&self) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .per
+            .len()
+    }
+
     /// Streams holding a slot now.
     #[cfg(test)]
     pub(super) fn open(&self) -> usize {
@@ -85,5 +95,23 @@ impl Drop for Slot {
                 counts.per.remove(&self.who);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_released_slot_leaves_no_principal_entry() {
+        let slots = Arc::new(Slots::default());
+        let who = Principal::Token("t".into());
+        let a = slots.try_acquire(who.clone(), 4, 2).unwrap();
+        let b = slots.try_acquire(who, 4, 2).unwrap();
+        assert_eq!((slots.open(), slots.principals()), (2, 1));
+        drop(a);
+        assert_eq!((slots.open(), slots.principals()), (1, 1));
+        drop(b);
+        assert_eq!((slots.open(), slots.principals()), (0, 0));
     }
 }

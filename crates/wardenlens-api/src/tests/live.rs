@@ -121,9 +121,11 @@ fn live_fragment(seq: u32) -> LiveFragment {
 // ---- the fake hub ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct FakeInner {
+pub(crate) struct FakeInner {
     error: Mutex<Option<LiveError>>,
     hang: AtomicBool,
+    /// The `LiveInit.mime` of the next subscription; the default when `None`.
+    mime: Mutex<Option<String>>,
     feeds: Mutex<Vec<mpsc::UnboundedSender<LiveItem>>>,
     /// Subscriptions alive now.
     open: AtomicUsize,
@@ -131,7 +133,7 @@ struct FakeInner {
 }
 
 #[derive(Clone, Default)]
-struct Fake(Arc<FakeInner>);
+pub(crate) struct Fake(Arc<FakeInner>);
 
 impl Fake {
     fn push(&self, n: usize, item: LiveItem) {
@@ -144,12 +146,12 @@ impl Fake {
     fn open(&self) -> usize {
         self.0.open.load(Ordering::SeqCst)
     }
-    fn calls(&self) -> Vec<(String, Stream, Mode)> {
+    pub(crate) fn calls(&self) -> Vec<(String, Stream, Mode)> {
         self.0.calls.lock().unwrap().clone()
     }
 }
 
-struct FakeSub {
+pub(crate) struct FakeSub {
     init: LiveInit,
     rx: mpsc::UnboundedReceiver<LiveItem>,
     fake: Arc<FakeInner>,
@@ -199,7 +201,12 @@ impl LiveSource for Fake {
         self.0.open.fetch_add(1, Ordering::SeqCst);
         Ok(FakeSub {
             init: LiveInit::new(
-                "video/mp4; codecs=\"avc1.42001e\"".into(),
+                self.0
+                    .mime
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "video/mp4; codecs=\"avc1.42001e\"".into()),
                 Bytes::from(init_segment()),
                 640,
                 360,
@@ -226,7 +233,7 @@ fn camera(id: &str, sub: Option<&str>) -> Camera {
     )
 }
 
-fn limits(f: impl FnOnce(&mut LiveLimitsInput)) -> LiveLimits {
+pub(crate) fn limits(f: impl FnOnce(&mut LiveLimitsInput)) -> LiveLimits {
     let mut input = LiveLimitsInput::default();
     f(&mut input);
     LiveLimits::new(input).unwrap()
@@ -544,14 +551,14 @@ async fn a_stalled_write_aborts_the_connection_and_the_slot_waits_for_its_end() 
     tokio::time::timeout(MS, end.aborted())
         .await
         .expect("no abort at the write timeout");
-    // The connection is not gone yet: what the stream pins and its slot are kept.
+    // The connection is not gone yet: the slot is kept, the hub cursor is not (R9 keeps only the cap).
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
     assert_eq!(
         (rig.fake.open(), rig.settings.open_streams()),
-        (1, 1),
-        "released before the end"
+        (0, 1),
+        "the cursor is held, or the slot released before the end"
     );
     drop(end);
     until("released once the connection ended", || {
@@ -567,7 +574,7 @@ async fn an_accept_loop_that_never_reports_the_end_cannot_hold_the_slot_for_ever
     let (_resp, end) = stalled(&rig, LIVE).await;
     let _end = end.unwrap();
     tokio::time::sleep(Duration::from_secs(5 + 5).saturating_sub(MS)).await;
-    assert_eq!(rig.fake.open(), 1);
+    assert_eq!(rig.settings.open_streams(), 1);
     tokio::time::sleep(2 * MS).await;
     until("released after the grace", || {
         rig.fake.open() == 0 && rig.settings.open_streams() == 0
@@ -843,4 +850,94 @@ fn the_live_row_is_a_viewer_media_get_whose_head_is_refused() {
         (Access::Viewer, Csrf::Always, Head::Reject)
     );
     assert!(row.touches);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsendable_content_type_is_500_and_holds_nothing() {
+    let rig = rig();
+    *rig.fake.0.mime.lock().unwrap() = Some("video/mp4;\ncodecs=x".into());
+    let resp = rig.get(LIVE).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    until("subscription dropped", || rig.fake.open() == 0).await;
+    assert_eq!(rig.settings.open_streams(), 0);
+}
+
+/// The write timeout is measured on the chunk the peer has not taken, not on the camera: with the
+/// camera silent the abort still comes at the timeout (and not before), and the hub cursor is
+/// released then while the slot waits for the connection's end.
+#[tokio::test(start_paused = true)]
+async fn an_untaken_chunk_is_cut_at_the_write_timeout_while_the_camera_is_silent() {
+    let rig = rig();
+    let (resp, mut end) = rig.get_on_connection(LIVE).await;
+    let mut body = resp.into_body();
+    assert!(chunk(&mut body).await.is_some());
+    // One fragment queued and never taken; the camera says nothing more.
+    rig.fake.fragment(0, 1);
+    tokio::time::sleep(Duration::from_secs(5).saturating_sub(MS)).await;
+    assert!(
+        tokio::time::timeout(Duration::ZERO, end.aborted())
+            .await
+            .is_err(),
+        "cut early"
+    );
+    tokio::time::sleep(2 * MS).await;
+    tokio::time::timeout(MS, end.aborted())
+        .await
+        .expect("not cut at the write timeout");
+    until("cursor released", || rig.fake.open() == 0).await;
+    assert_eq!(
+        rig.settings.open_streams(),
+        1,
+        "the slot waits for the connection end"
+    );
+    drop(end);
+    until("slot released", || rig.settings.open_streams() == 0).await;
+    drop(body);
+}
+
+/// A chunk the peer takes in time clears the deadline: a silent camera afterwards never aborts
+/// before the idle bound.
+#[tokio::test(start_paused = true)]
+async fn a_taken_chunk_with_a_silent_camera_is_never_cut() {
+    let rig = rig();
+    let (resp, mut end) = rig.get_on_connection(LIVE).await;
+    let mut body = resp.into_body();
+    assert!(chunk(&mut body).await.is_some());
+    rig.fake.fragment(0, 1);
+    assert!(chunk(&mut body).await.is_some());
+    let cut = tokio::time::timeout(Duration::from_secs(30), end.aborted()).await;
+    assert!(cut.is_err(), "a taken chunk was cut");
+    assert_eq!(rig.fake.open(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_chunk_the_peer_does_not_take_is_cut_at_the_write_timeout() {
+    let rig = rig();
+    let (resp, mut end) = rig.get_on_connection(LIVE).await;
+    rig.fake.push(0, LiveItem::End(LiveEndReason::Lagged));
+    tokio::time::sleep(Duration::from_secs(5).saturating_sub(MS)).await;
+    assert!(
+        tokio::time::timeout(Duration::ZERO, end.aborted())
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(2 * MS).await;
+    tokio::time::timeout(MS, end.aborted())
+        .await
+        .expect("not cut");
+    drop((resp, end));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_subscribe_wait_is_clamped_below_the_request_timeout() {
+    let rig = rig_with(limits(|l| l.sub_start_secs = 30), ShutdownSignal::never());
+    rig.fake.0.hang.store(true, Ordering::SeqCst);
+    let (app, auth) = (rig.app.clone(), rig.auth[0].clone());
+    let call = tokio::spawn(async move { app.oneshot(request(LIVE, Some(&auth))).await.unwrap() });
+    tokio::time::sleep(Duration::from_secs(25).saturating_sub(MS)).await;
+    assert!(!call.is_finished());
+    tokio::time::sleep(2 * MS).await;
+    let resp = call.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "5");
 }

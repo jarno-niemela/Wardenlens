@@ -20,9 +20,13 @@
 //! * **Reuse.** [`feed::LiveFeed`] is the transport-independent init-then-fragments loop; the
 //!   WebSocket transport (#304) drives the same type.
 //!
-//! Not here: the per-connection media-stream budget and the client class (they need the accept
-//! loop's connection facts), the credential re-validation every 30 s (#490) and the serve wiring
-//! (#302).
+//! * **Subscribe wait.** At most `live.sub_start_secs`, clamped to the request timeout minus 5 s
+//!   (25 s): `live.sub_start_secs` may be 30, which equals the request timeout, and the outer
+//!   timeout would then answer `408` before the `503` with `Retry-After: 5` this route promises.
+//!
+//! Not here: the per-connection media-stream budget and the client class (#500: they need the
+//! accept loop's connection facts), the credential re-validation every 30 s (#504) and the serve
+//! wiring (#302).
 
 mod feed;
 mod pump;
@@ -187,6 +191,9 @@ fn subscribe_refusal(e: LiveError) -> Response {
     }
 }
 
+/// The longest subscribe wait: the request timeout less 5 s, so the `503` comes first.
+const SUBSCRIBE_CEILING: Duration = crate::REQUEST_TIMEOUT.saturating_sub(Duration::from_secs(5));
+
 fn secs(n: u32) -> Duration {
     Duration::from_secs(u64::from(n))
 }
@@ -256,7 +263,7 @@ where
         Err(Refusal::Global) => return retry_later(StatusCode::SERVICE_UNAVAILABLE),
     };
     // The wait for the first keyframe holds the slot (and nothing else): bounded here.
-    let wait = secs(limits.sub_start_secs());
+    let wait = secs(limits.sub_start_secs()).min(SUBSCRIBE_CEILING);
     let sub = match tokio::time::timeout(
         wait,
         settings.inner.source.subscribe(&id, stream, asked.mode),

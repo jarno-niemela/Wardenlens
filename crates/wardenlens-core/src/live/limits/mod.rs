@@ -199,7 +199,8 @@ limits! {
     source_stall_secs: u32 = 10;
     /// `live.sub_linger_secs`: how long the sub hub outlives its last subscriber.
     sub_linger_secs: u32 = 30;
-    /// `live.sub_start_secs`: the wait for an init segment and first keyframe.
+    /// `live.sub_start_secs`: the wait for an init segment and first keyframe. The api clamps the
+    /// wait it applies to the request timeout (30 s) minus 5 s, so a value above 25 gives 25.
     sub_start_secs: u32 = 8;
     /// `live.lag_persist_secs`.
     lag_persist_secs: u32 = 3;
