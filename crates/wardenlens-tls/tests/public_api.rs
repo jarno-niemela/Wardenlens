@@ -223,7 +223,7 @@ fn neither_stack_crate_is_reexported_from_the_crate_root() {
 
 #[test]
 fn flags_every_way_a_public_signature_can_name_rustls() {
-    let bad: [&str; 16] = [
+    let bad: [&str; 17] = [
         "pub fn f(c: rustls::ServerConfig) {}",
         "pub fn f() -> tokio_rustls::TlsStream<u8> { todo!() }",
         "use rustls::ServerConfig;\npub fn f(c: ServerConfig) {}",
@@ -240,6 +240,8 @@ fn flags_every_way_a_public_signature_can_name_rustls() {
         "pub fn f(\n    a: u8,\n    b: Vec<Box<rustls::Error>>,\n) {}",
         "pub async fn accept<S: tokio_rustls::Marker>(s: S) {}",
         "use rustls::*;\nfn private() {}",
+        // A lower-case alias of a rustls module: only the `as` alias names it.
+        "use rustls::client as tlsc;\npub fn f(c: tlsc::ClientConfig) {}",
     ];
     for src in bad {
         assert!(!violations(src).is_empty(), "not flagged: {src}");
@@ -275,6 +277,8 @@ fn an_arrow_is_not_a_closing_bracket() {
     for src in [
         "pub fn f(a: u8) -> rustls::Error { todo!() }",
         "pub fn f(a: impl Fn() -> u8) -> rustls::Error { todo!() }",
+        // After the arrow inside the parameter list: a mis-counted depth would end the item at the comma.
+        "pub fn f(a: impl Fn() -> u8, b: rustls::Error) {}",
     ] {
         assert_eq!(violations(src).len(), 1, "{src}");
     }

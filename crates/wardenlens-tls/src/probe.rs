@@ -148,3 +148,30 @@ impl fmt::Debug for TlsConnector {
         f.debug_struct("TlsConnector").finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::server_name_for;
+
+    #[test]
+    fn server_name_is_the_literal_ip_of_the_address_probed() {
+        // ADR 0016 section 4a: the name is the literal IP, whatever the bind address (loopback, wildcard probed through
+        // loopback, or a specific LAN address), so no name has to match the certificate.
+        let cases = [
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), "127.0.0.1"),
+            (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), "127.0.0.2"),
+            (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), "192.0.2.7"),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), "::1"),
+        ];
+        for (address, text) in cases {
+            let name = server_name_for(address);
+            assert_eq!(name.to_str(), text);
+            assert!(
+                matches!(name, rustls::pki_types::ServerName::IpAddress(_)),
+                "{text} must stay an IP name, not a DNS name"
+            );
+        }
+    }
+}
