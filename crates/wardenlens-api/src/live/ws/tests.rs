@@ -2,14 +2,13 @@
 //! write-buffer boundary and the whole session loop over a channel-backed [`Wire`] with a paused
 //! clock (no real time, no network). The route over a real accept loop is `tests/live_ws.rs`.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::ws::{Message, Utf8Bytes, close_code};
+use axum::extract::ws::{Message, Utf8Bytes};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -142,8 +141,9 @@ fn the_limits_are_the_adr_numbers() {
     assert_eq!(MAX_INBOUND, 4096);
     assert_eq!(WRITE_BUFFER, 128 * 1024);
     assert_eq!(MAX_TEXT, 4096);
-    // `MAX_SAMPLE_LEN` of the muxer crate (8 MiB) plus 4 KiB.
-    assert_eq!(MAX_BINARY, 8 * 1024 * 1024 + 4 * 1024);
+    // `MAX_SAMPLE_LEN` of the muxer crate (8 MiB) plus 4 KiB: this crate cannot depend on the
+    // muxer, so the equality is pinned here, where it can.
+    assert_eq!(MAX_BINARY, wardenlens_mp4::MAX_SAMPLE_LEN + 4096);
     assert_eq!(super::SUBPROTOCOL, "wardenlens.v1");
 }
 
@@ -192,32 +192,50 @@ fn queued(result: tungstenite::Result<()>) -> tungstenite::Result<()> {
     }
 }
 
+/// The bytes a queued control frame holds: a 125-byte pong, plus its 2-byte server header (the
+/// largest control frame, and the library queues one for every ping).
+const PONG_FRAME: usize = 125 + 2;
+/// The header of a server binary frame over 64 KiB.
+const BIG_HEADER: usize = 10;
+
+fn with_pong() -> tungstenite::WebSocket<Blocked> {
+    let mut ws = blocked_socket(MAX_WRITE_BUFFER);
+    queued(ws.write(tungstenite::Message::Pong(Bytes::from(vec![0u8; 125])))).unwrap();
+    ws
+}
+
 /// ADR 0008 section 5: "one maximum message fits and a second cannot queue", checked against the
-/// library as the ADR asks. A maximum message fits even with a control frame already queued, a
-/// second one is refused (`WriteBufferFull`), and the ADR's own value (no extra room) would have
-/// refused the maximum message: that is why [`MAX_WRITE_BUFFER`] carries 8 KiB more.
+/// library as the ADR asks, with the +4 KiB the ADR allows. The library refuses a frame when
+/// `frame.len() + queued > max`, and the overhead is the header (10 bytes) and one queued pong
+/// (127 bytes). Rows: the ADR's first value (no room) refuses a maximum message; the chosen value
+/// takes a maximum message with a pong queued; the exact boundary is the payload that fills the
+/// buffer to the byte (accepted) and one more (refused); a second maximum message never queues.
 #[test]
 fn a_maximum_message_fits_the_write_buffer_and_a_second_cannot_queue() {
-    let mut ws = blocked_socket(MAX_WRITE_BUFFER);
-    // A pong (the library queues one for every ping) is already waiting.
-    queued(ws.write(tungstenite::Message::Pong(Bytes::from(vec![0u8; 125])))).unwrap();
+    assert_eq!(MAX_WRITE_BUFFER, MAX_BINARY + 4096, "the ADR allows 4 KiB");
+    // No extra room (the ADR's first value) refuses a maximum message: the header is counted.
+    assert!(matches!(
+        queue(&mut blocked_socket(MAX_BINARY), MAX_BINARY),
+        Err(tungstenite::Error::WriteBufferFull(_))
+    ));
+    // A maximum message alone, and with a queued pong, fit at exactly this value.
+    queue(&mut blocked_socket(MAX_WRITE_BUFFER), MAX_BINARY).unwrap();
+    let mut ws = with_pong();
     queue(&mut ws, MAX_BINARY).unwrap();
+    // A second maximum message cannot queue behind it.
     assert!(matches!(
         queue(&mut ws, MAX_BINARY),
         Err(tungstenite::Error::WriteBufferFull(_))
     ));
-    // The value the ADR first named refuses a maximum message: the header is counted.
-    let mut tight = blocked_socket(MAX_BINARY);
+    // The boundary to the byte, with the pong queued: the largest payload that fits, and one more.
+    let fill = MAX_WRITE_BUFFER - PONG_FRAME - BIG_HEADER;
+    queue(&mut with_pong(), fill).unwrap();
     assert!(matches!(
-        queue(&mut tight, MAX_BINARY),
+        queue(&mut with_pong(), fill + 1),
         Err(tungstenite::Error::WriteBufferFull(_))
     ));
-    // And one byte over the bound, the maximum plus 8 KiB, never queues.
-    let mut over = blocked_socket(MAX_WRITE_BUFFER);
-    assert!(matches!(
-        queue(&mut over, MAX_WRITE_BUFFER),
-        Err(tungstenite::Error::WriteBufferFull(_))
-    ));
+    // A maximum message leaves room for the pong's worth of overhead and no more than 4 KiB.
+    assert!(fill >= MAX_BINARY);
 }
 
 // ---- the schema file ------------------------------------------------------------------------
@@ -1210,12 +1228,206 @@ async fn a_vanished_peer_releases_the_subscription_and_the_slot() {
     assert!(run.released());
 }
 
-// ---- unused-in-this-file guards -------------------------------------------------------------
+// ---- the check order of the caps ------------------------------------------------------------
 
+use wardenlens_core::live::ClientClass;
+
+use super::{Admitted, admit};
+use crate::live::LiveSettings;
+
+/// What a step of the admission table expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Ok,
+    PerPrincipal429,
+    Global503,
+}
+
+/// ADR 0008 section 6 rule 4 and section 7: every per-principal cap first (`429`), then every global
+/// cap (`503`), across the live counter and the remote pool; a remote pool with no room at all is
+/// closed (`503`, never `429`); a refusal holds nothing in either counter. One row per case of
+/// the enumeration (which counters are full, and with what).
 #[test]
-fn the_deque_import_is_used() {
-    // `VecDeque` keeps a fixed ordering of expectations in the row tables above.
-    let v: VecDeque<u8> = VecDeque::new();
-    assert!(v.is_empty());
-    let _ = close_code::NORMAL;
+#[expect(clippy::too_many_lines, reason = "a table, one row per case")]
+fn admission_answers_in_the_adr_order_across_both_counters() {
+    use ClientClass::{Local, Remote};
+    use Want::{Global503, Ok as Admit, PerPrincipal429};
+    // (name, [max_streams, per_principal, remote_streams, remote_per_principal], steps)
+    #[expect(clippy::type_complexity, reason = "a table")]
+    let rows: Vec<(&str, [u32; 4], Vec<(&str, ClientClass, Want)>)> = vec![
+        (
+            "remote pool full, live per-principal full: the per-principal answer",
+            [8, 1, 1, 1],
+            vec![
+                ("a", Local, Admit),
+                ("b", Remote, Admit),
+                ("a", Remote, PerPrincipal429),
+            ],
+        ),
+        (
+            "remote per-principal full, live global full: the per-principal answer",
+            [2, 2, 2, 1],
+            vec![
+                ("a", Remote, Admit),
+                ("b", Local, Admit),
+                ("a", Remote, PerPrincipal429),
+            ],
+        ),
+        (
+            "remote global only",
+            [8, 8, 1, 1],
+            vec![("a", Remote, Admit), ("b", Remote, Global503)],
+        ),
+        (
+            "live global only, for a remote client the pool has room for",
+            [1, 1, 1, 1],
+            vec![("a", Local, Admit), ("b", Remote, Global503)],
+        ),
+        (
+            "remote per-principal only",
+            [8, 8, 2, 1],
+            vec![
+                ("a", Remote, Admit),
+                ("a", Remote, PerPrincipal429),
+                ("b", Remote, Admit),
+            ],
+        ),
+        (
+            "live per-principal only",
+            [8, 1, 4, 4],
+            vec![
+                ("a", Remote, Admit),
+                ("a", Remote, PerPrincipal429),
+                ("a", Local, PerPrincipal429),
+            ],
+        ),
+        (
+            "both globals full",
+            [1, 1, 1, 1],
+            vec![("a", Remote, Admit), ("b", Remote, Global503)],
+        ),
+        (
+            "a pool of zero is closed",
+            [8, 8, 0, 0],
+            vec![("a", Remote, Global503), ("a", Local, Admit)],
+        ),
+        (
+            "a zero per-principal share is closed, not a per-principal refusal",
+            [8, 8, 4, 0],
+            vec![
+                ("a", Remote, Global503),
+                ("b", Remote, Global503),
+                ("a", Local, Admit),
+            ],
+        ),
+        (
+            "a closed pool outranks a live per-principal refusal",
+            [8, 1, 0, 0],
+            vec![("a", Local, Admit), ("a", Remote, Global503)],
+        ),
+    ];
+    for (name, [max, per, rt, rp], steps) in rows {
+        let settings = LiveSettings::new(
+            crate::tests::live::Fake::default(),
+            crate::tests::live::limits(|l| {
+                l.max_streams = max;
+                l.max_streams_per_principal = per;
+                l.remote_streams = rt;
+                l.remote_streams_per_principal = rp;
+            }),
+            ShutdownSignal::never(),
+        );
+        let mut held: Vec<Admitted> = Vec::new();
+        for (who, class, want) in steps {
+            let before = (settings.open_streams(), settings.open_remote_streams());
+            let got = match admit(&settings, class, &Principal::Token(who.into())) {
+                Ok(a) => {
+                    held.push(a);
+                    Want::Ok
+                }
+                Err(r) if r.status() == 429 => Want::PerPrincipal429,
+                Err(r) if r.status() == 503 => Want::Global503,
+                Err(r) => panic!("{name}: {}", r.status()),
+            };
+            assert_eq!(got, want, "{name}: {who} {class:?}");
+            if want != Want::Ok {
+                assert_eq!(
+                    (settings.open_streams(), settings.open_remote_streams()),
+                    before,
+                    "{name}: a refusal held a slot"
+                );
+            }
+        }
+    }
+}
+
+/// `Slots::check` answers what `try_acquire` would, and takes nothing.
+#[test]
+fn check_is_try_acquire_without_taking() {
+    use crate::slots::Refusal;
+    let slots = Arc::new(Slots::default());
+    let a = Principal::Token("a".into());
+    assert_eq!(slots.check(&a, 2, 1), Ok(()));
+    assert_eq!(slots.open(), 0);
+    let _held = slots.try_acquire(a.clone(), 2, 1).unwrap();
+    assert_eq!(slots.check(&a, 2, 1), Err(Refusal::PerPrincipal));
+    assert_eq!(slots.check(&a, 1, 5), Err(Refusal::Global));
+    // Per-principal is looked at first, as `try_acquire` does.
+    assert_eq!(slots.check(&a, 1, 1), Err(Refusal::PerPrincipal));
+    assert_eq!(slots.check(&Principal::Token("b".into()), 2, 1), Ok(()));
+    assert_eq!(slots.open(), 1);
+}
+
+// ---- every close is under the write timeout -------------------------------------------------
+
+/// The `1008` and `1009` closes are sends like any other: with `live.write_timeout_secs` of 1 s
+/// and 3 s, a peer that stopped reading is dropped (no close frame) at that bound, not at the
+/// event socket's fixed 5 s.
+#[tokio::test(start_paused = true)]
+async fn the_policy_and_size_closes_are_bounded_by_the_write_timeout() {
+    let too_big = || {
+        axum::Error::new(tungstenite::Error::Capacity(
+            tungstenite::error::CapacityError::MessageTooLong {
+                size: MAX_INBOUND + 1,
+                max_size: MAX_INBOUND,
+            },
+        ))
+    };
+    for secs in [1u64, 3] {
+        for (name, policy) in [("1008", true), ("1009", false)] {
+            let limit = Duration::from_secs(secs);
+            let mut run = start(Setup {
+                write_timeout: limit,
+                ..Setup::default()
+            });
+            run.started().await;
+            run.peer.reading.send_replace(false);
+            if policy {
+                run.peer.send(Message::Text(Utf8Bytes::from("x")));
+            } else {
+                let _ = run.peer.to_server.send(Err(too_big()));
+            }
+            tokio::time::sleep(limit.saturating_sub(MS)).await;
+            assert!(!run.task.is_finished(), "{name} {secs}s: dropped early");
+            run.dropped_within(2 * MS).await;
+            assert!(run.released(), "{name} {secs}s");
+        }
+    }
+}
+
+/// The close that follows a pong deadline missed is under the bound too.
+#[tokio::test(start_paused = true)]
+async fn the_no_pong_close_is_bounded_by_the_write_timeout() {
+    let mut run = start(Setup {
+        auto_pong: false,
+        write_timeout: Duration::from_secs(2),
+        ..Setup::default()
+    });
+    run.started().await;
+    // Ping at 20 s (taken), then the peer stops reading: the close at 30 s cannot be written.
+    tokio::time::sleep(PING_EVERY + MS).await;
+    run.peer.reading.send_replace(false);
+    tokio::time::sleep(PONG_WITHIN).await;
+    run.dropped_within(Duration::from_secs(2)).await;
+    assert!(run.released());
 }

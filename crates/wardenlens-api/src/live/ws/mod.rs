@@ -19,18 +19,19 @@
 //!   not in addition to them.
 //! * **Order of refusals** (section 6 rule 4): the layer (authentication, `Origin`), then the
 //!   upgrade (`400`, and `400` for a client that does not offer `wardenlens.v1`), then `400`
-//!   (id, query), `404`, `503` (no settings), the per-principal caps (`429`) and the global caps
-//!   (`503`), both with `Retry-After: 5`, then the subscription, awaited for at most
+//!   (id, query), `404`, `503` (no settings), every per-principal cap (`429`) and then every
+//!   global cap (`503`), both with `Retry-After: 5`, then the subscription, awaited for at most
 //!   `live.sub_start_secs`. A refusal holds no slot of any kind. `HEAD` is `405` (the route
 //!   table's `Head::Reject`).
 //! * **Caps.** The slots are the HTTP route's (one counter, SEC-10): the live total and the
-//!   per-principal live cap, plus, for a `Remote` client, the remote pool, which is checked first
-//!   (it is the narrower one, so the answer names it). WebSocket streams are separate connections
+//!   per-principal live cap, plus, for a `Remote` client, the remote pool. The caps are checked
+//!   in the ADR's order across both counters (see [`admit`]); a remote pool of zero is closed
+//!   (`503`, never `429`). WebSocket streams are separate connections
 //!   and do not count against the per-connection media-stream budget of HTTP (section 4). The
 //!   slots move into the upgraded task and are released when it ends (section 5).
 //! * **Limits** (section 5): subprotocol `wardenlens.v1`, no compression, inbound frame and
 //!   message 4 KiB, read buffer 4 KiB, write buffer 128 KiB, `max_write_buffer_size` one maximum
-//!   message plus 8 KiB (see [`MAX_WRITE_BUFFER`]), outbound binary at most [`MAX_BINARY`] and
+//!   message plus 4 KiB (see [`MAX_WRITE_BUFFER`]), outbound binary at most [`MAX_BINARY`] and
 //!   text at most [`MAX_TEXT`].
 
 mod message;
@@ -45,7 +46,7 @@ use axum::extract::{Extension, Path, State, WebSocketUpgrade};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use wardenlens_core::camera::{CameraDirectory, CameraStatus};
-use wardenlens_core::live::{ClientClass, LiveSubscription};
+use wardenlens_core::live::{ClientClass, LiveLimits, LiveSubscription};
 
 use self::message::{MAX_BINARY, MAX_TEXT, Outbound, encode};
 use self::session::Ends;
@@ -53,7 +54,7 @@ use super::{LiveSettings, Target, facts::Facts, open_subscription, resolve, retr
 use crate::auth::{Caller, Principal};
 use crate::cameras::CameraPorts;
 use crate::error::ErrorBody;
-use crate::slots::{Refusal, Slot};
+use crate::slots::{Refusal, Slot, Slots};
 
 /// The subprotocol the client must offer and the server selects (ADR 0008 section 5).
 pub(crate) const SUBPROTOCOL: &str = "wardenlens.v1";
@@ -66,48 +67,93 @@ const READ_BUFFER: usize = 4 * 1024;
 /// `write_buffer_size`: the buffer the library fills before it writes.
 const WRITE_BUFFER: usize = 128 * 1024;
 /// `max_write_buffer_size`. ADR 0008 section 5 sets it to one maximum message ([`MAX_BINARY`]) and
-/// says to raise it by 4 KiB if the library refuses a maximum message at the equal size. It does:
-/// the library counts the frame header (up to 10 bytes) and any control frame already queued, so
-/// the value is one maximum message plus 8 KiB, which holds a maximum message and a pong and still
-/// refuses a second one (a test pins both). `B_ws` of section 7 is this value.
-pub(crate) const MAX_WRITE_BUFFER: usize = MAX_BINARY + 8 * 1024;
+/// says to raise it by 4 KiB if the library refuses a maximum message at the equal size. It does
+/// (the library counts the frame header, at most 10 bytes, and any control frame already queued,
+/// at most 127 bytes), so the value is [`MAX_BINARY`] plus 4 KiB: a maximum message and a queued
+/// pong fit with room to spare, and a second maximum message cannot queue (tests pin the exact
+/// boundary). `B_ws` of section 7 is this value.
+pub(crate) const MAX_WRITE_BUFFER: usize = MAX_BINARY + 4 * 1024;
 
 /// What a stream holds: the live slot and, for a `Remote` client, a slot of the remote pool.
 /// Released together when the upgraded task ends.
 struct Admitted(Vec<Slot>);
 
-/// Takes the slots of a stream by `class`, per-principal cap first then the global cap, a
-/// `Remote` client's pool first. A refusal drops what the earlier step took.
+/// The caps a request is counted against, as (total, per principal) pairs: the live caps for
+/// everyone, then, for a `Remote` client, the remote pool.
+struct Caps {
+    live: (usize, usize),
+    remote: Option<(usize, usize)>,
+}
+
+impl Caps {
+    fn of(limits: &LiveLimits, class: ClientClass) -> Self {
+        let wide = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        Self {
+            live: (
+                wide(limits.max_streams()),
+                wide(limits.max_streams_per_principal()),
+            ),
+            remote: (class == ClientClass::Remote).then(|| {
+                (
+                    wide(limits.remote_streams()),
+                    wide(limits.remote_streams_per_principal()),
+                )
+            }),
+        }
+    }
+}
+
+/// The one answer for the answers of every counter a request met (ADR 0008 section 6 rule 4 and
+/// section 7): any per-principal refusal is `429`, else any global one is `503`.
+fn verdict(answers: [Option<Refusal>; 2]) -> Option<Refusal> {
+    if answers.contains(&Some(Refusal::PerPrincipal)) {
+        Some(Refusal::PerPrincipal)
+    } else if answers.contains(&Some(Refusal::Global)) {
+        Some(Refusal::Global)
+    } else {
+        None
+    }
+}
+
+/// Takes the slots of a stream by `class`, in the order of ADR 0008 section 6 rule 4: every
+/// per-principal cap first (the remote pool's, then the live one: any is `429`), then the global
+/// caps (remote, then live: any is `503`). A remote pool with no room at all (a total or a
+/// per-principal share of zero) is closed: `503` whoever asks, never `429` (a retry cannot help).
+/// The caps are all looked at before one is taken, so a refusal held nothing, not even for a
+/// moment.
 fn admit(
     settings: &LiveSettings,
     class: ClientClass,
     who: &Principal,
 ) -> Result<Admitted, Box<Response>> {
-    let limits = settings.inner.limits;
-    let wide = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+    let caps = Caps::of(&settings.inner.limits, class);
+    if let Some((total, per)) = caps.remote
+        && (total == 0 || per == 0)
+    {
+        return Err(Box::new(refused(Refusal::Global)));
+    }
+    let remote = &settings.inner.remote;
+    let live = &settings.inner.slots;
+    let look = |slots: &Slots, (total, per): (usize, usize)| slots.check(who, total, per).err();
+    let answers = [
+        caps.remote.and_then(|c| look(remote, c)),
+        look(live, caps.live),
+    ];
+    if let Some(refusal) = verdict(answers) {
+        return Err(Box::new(refused(refusal)));
+    }
+    // Looked at, now taken. Another request may have taken a share since: that is answered by
+    // the counter's own refusal, and what was taken before it is dropped with `held`.
     let mut held = Vec::with_capacity(2);
-    if class == ClientClass::Remote {
+    if let Some((total, per)) = caps.remote {
         held.push(
-            settings
-                .inner
-                .remote
-                .try_acquire(
-                    who.clone(),
-                    wide(limits.remote_streams()),
-                    wide(limits.remote_streams_per_principal()),
-                )
+            remote
+                .try_acquire(who.clone(), total, per)
                 .map_err(|r| Box::new(refused(r)))?,
         );
     }
     held.push(
-        settings
-            .inner
-            .slots
-            .try_acquire(
-                who.clone(),
-                wide(limits.max_streams()),
-                wide(limits.max_streams_per_principal()),
-            )
+        live.try_acquire(who.clone(), caps.live.0, caps.live.1)
             .map_err(|r| Box::new(refused(r)))?,
     );
     Ok(Admitted(held))

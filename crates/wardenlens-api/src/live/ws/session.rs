@@ -109,7 +109,7 @@ async fn drive<W: Wire, S: LiveSubscription>(wire: &mut W, feed: &mut LiveFeed<S
                 }
                 Action::Close => {
                     // A pong that arrived while a send was finishing must count.
-                    let (flow, answered) = drain_ready(wire, &mut live).await;
+                    let (flow, answered) = drain_ready(wire, &mut live, limit).await;
                     if flow == Flow::Ended {
                         return;
                     }
@@ -122,7 +122,7 @@ async fn drive<W: Wire, S: LiveSubscription>(wire: &mut W, feed: &mut LiveFeed<S
             // Before the media, so a stream that always has a fragment ready still reads its
             // peer's pongs and close frames.
             inbound = wire.recv() => {
-                if on_inbound(wire, &mut live, inbound).await == Flow::Ended {
+                if on_inbound(wire, &mut live, inbound, limit).await == Flow::Ended {
                     return;
                 }
             },

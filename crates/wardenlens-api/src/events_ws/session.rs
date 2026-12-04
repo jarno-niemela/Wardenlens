@@ -200,17 +200,19 @@ pub(crate) enum Flow {
 }
 
 /// Acts on one result of `recv`: a control frame, a data frame (closed), a library error (closed
-/// `1009` for a size error, else just dropped) or the end of the stream.
+/// `1009` for a size error, else just dropped) or the end of the stream. Each close frame is sent
+/// under `limit`: the event socket's [`SEND_TIMEOUT`], the live socket's `live.write_timeout_secs`.
 pub(crate) async fn on_inbound<W: Wire>(
     wire: &mut W,
     live: &mut Liveness,
     inbound: Option<Result<Message, axum::Error>>,
+    limit: Duration,
 ) -> Flow {
     match inbound {
         None => Flow::Ended,
         Some(Err(error)) => {
             if let Some(code) = error_close(&error) {
-                close(wire, code, "message too big").await;
+                close_within(wire, code, "message too big", limit).await;
             }
             Flow::Ended
         }
@@ -227,7 +229,7 @@ pub(crate) async fn on_inbound<W: Wire>(
                 Flow::Ended
             }
             Inbound::Close(code) => {
-                close(wire, code, "policy violation").await;
+                close_within(wire, code, "policy violation", limit).await;
                 Flow::Ended
             }
         },
@@ -240,7 +242,11 @@ const DRAIN_LIMIT: usize = 32;
 /// Reads what the peer has already sent, without waiting for more, and acts on it. Returns
 /// whether the socket goes on and whether a pong was among it. This runs before a missed pong
 /// closes the socket: a pong that arrived while a slow send was finishing must count.
-pub(crate) async fn drain_ready<W: Wire>(wire: &mut W, live: &mut Liveness) -> (Flow, bool) {
+pub(crate) async fn drain_ready<W: Wire>(
+    wire: &mut W,
+    live: &mut Liveness,
+    limit: Duration,
+) -> (Flow, bool) {
     let mut answered = false;
     for _ in 0..DRAIN_LIMIT {
         // A zero timeout polls `recv` once: ready input is taken, an idle socket gives `Err`.
@@ -248,7 +254,7 @@ pub(crate) async fn drain_ready<W: Wire>(wire: &mut W, live: &mut Liveness) -> (
             break;
         };
         answered |= matches!(&inbound, Some(Ok(m)) if classify(m) == Inbound::Pong);
-        if on_inbound(wire, live, inbound).await == Flow::Ended {
+        if on_inbound(wire, live, inbound, limit).await == Flow::Ended {
             return (Flow::Ended, answered);
         }
     }
@@ -310,7 +316,7 @@ pub(super) async fn run<W, D, C, T>(
                     }
                 }
                 Action::Close => {
-                    let (flow, answered) = drain_ready(&mut wire, &mut live).await;
+                    let (flow, answered) = drain_ready(&mut wire, &mut live, SEND_TIMEOUT).await;
                     if flow == Flow::Ended {
                         return;
                     }
@@ -344,7 +350,7 @@ pub(super) async fn run<W, D, C, T>(
                 }
             },
             inbound = wire.recv() => {
-                if on_inbound(&mut wire, &mut live, inbound).await == Flow::Ended {
+                if on_inbound(&mut wire, &mut live, inbound, SEND_TIMEOUT).await == Flow::Ended {
                     return;
                 }
             },

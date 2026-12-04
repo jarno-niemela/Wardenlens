@@ -17,5 +17,7 @@ mod support;
 
 mod adversary_301;
 mod adversary_301_r2;
+mod adversary_304;
 mod adversary_500;
 mod budget_500;
+mod c3_304;

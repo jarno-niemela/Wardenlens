@@ -30,8 +30,8 @@ use wardenlens_core::mp4box::{SliceSource, summarize};
 use super::live::{
     LIVE, Rig, chunk, init_segment, limits, live_fragment, request_from, rig, rig_with, until, wlnd,
 };
-use crate::ShutdownSignal;
 use crate::connection::connection_control;
+use crate::{LiveSettings, ShutdownSignal, with_live};
 
 const WS: &str = "/api/v1/cameras/cam-a/live/ws";
 const MIME: &str = "video/mp4; codecs=\"avc1.42001e\"";
@@ -461,6 +461,40 @@ async fn a_viewer_is_allowed_and_everyone_else_is_refused() {
     assert_eq!(rig.settings.open_streams(), 1);
 }
 
+/// A revoked token is refused `401` and subscribes nothing (the same router, a store that holds one
+/// revoked and one good token).
+#[tokio::test]
+async fn a_revoked_token_is_401_and_a_good_one_still_upgrades() {
+    use super::{FakeDirectory, FakeStatus, FakeStorage, FakeStore};
+    let store = FakeStore::default();
+    let (revoked, good) = (
+        crate::token::Token::generate().unwrap(),
+        crate::token::Token::generate().unwrap(),
+    );
+    store.add(&revoked, true);
+    store.add(&good, false);
+    let fake = super::live::Fake::default();
+    let settings = LiveSettings::new(fake.clone(), limits(|_| {}), ShutdownSignal::never());
+    let app = crate::build(
+        std::sync::Arc::new(store),
+        FakeDirectory {
+            cameras: vec![super::live::camera("cam-a", Some("/sub"))],
+            ..FakeDirectory::default()
+        },
+        FakeStatus::default(),
+        FakeStorage::default(),
+        super::FakeLister::default(),
+        wardenlens_core::storage::MemorySegmentFiles::new(),
+        crate::LIMITS,
+    );
+    let addr = serve(with_live(app, settings)).await;
+    let bad = format!("Bearer {}", revoked.expose());
+    assert_eq!(upgrade(addr, WS, &Opts::bearer(&bad)).await.status, 401);
+    assert_eq!(fake.calls().len(), 0, "a revoked token subscribed");
+    let ok = format!("Bearer {}", good.expose());
+    assert_eq!(upgrade(addr, WS, &Opts::bearer(&ok)).await.status, 101);
+}
+
 /// A router with no live settings refuses every upgrade `503`, fail closed.
 #[tokio::test]
 async fn a_router_without_live_settings_refuses_503() {
@@ -786,21 +820,29 @@ async fn the_remote_pool_caps_remote_clients_only_and_a_refusal_holds_nothing() 
 /// A remote pool of zero refuses every remote client (`503`) and nobody else.
 #[tokio::test]
 async fn a_remote_pool_of_zero_refuses_remote_clients_only() {
-    let rig = rig_with(
-        limits(|l| {
-            l.remote_streams = 0;
-            l.remote_streams_per_principal = 0;
-        }),
-        ShutdownSignal::never(),
-    );
-    let addr = served(&rig).await;
-    let r = upgrade(addr, WS, &Opts::bearer(&rig.auth[0]).remote()).await;
-    assert!(matches!(r.status, 429 | 503), "{}", r.status);
-    assert_eq!(rig.settings.open_streams(), 0);
-    assert_eq!(
-        upgrade(addr, WS, &Opts::bearer(&rig.auth[0])).await.status,
-        101
-    );
+    // A pool of zero, and a pool whose per-principal share is zero: both closed.
+    for (total, per) in [(0, 0), (4, 0)] {
+        let rig = rig_with(
+            limits(|l| {
+                l.remote_streams = total;
+                l.remote_streams_per_principal = per;
+            }),
+            ShutdownSignal::never(),
+        );
+        let addr = served(&rig).await;
+        let r = upgrade(addr, WS, &Opts::bearer(&rig.auth[0]).remote()).await;
+        // The pool is closed: `503`, never the per-principal `429` (a retry cannot help).
+        assert_eq!(
+            (r.status, r.header("retry-after")),
+            (503, Some("5")),
+            "{total}/{per}"
+        );
+        assert_eq!(rig.settings.open_streams(), 0);
+        assert_eq!(
+            upgrade(addr, WS, &Opts::bearer(&rig.auth[0])).await.status,
+            101
+        );
+    }
 }
 
 /// A remote request refused by the live cap after the pool took its slot gives the pool slot back.
