@@ -8,7 +8,7 @@ use super::SessionUsers;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::Response;
-use wardenlens_core::auth_store::SessionStore;
+use wardenlens_core::auth_store::{AuthStoreError, SessionStore};
 use wardenlens_core::session::{SessionId, SessionRecord, SessionState};
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::UserRecord;
@@ -19,6 +19,7 @@ use super::{
 };
 use crate::auth::{BoxFuture, CookieChecks, SessionAuth, session_of};
 use crate::error::{ErrorBody, coded_response};
+use crate::events_ws::{CheckError, Verdict};
 use crate::session_codec::{csrf_matches, digest, read_session_cookie};
 
 const CSRF_HEADER: HeaderName = HeaderName::from_static("x-wardenlens-csrf");
@@ -67,6 +68,33 @@ where
             session,
             user,
             now,
+        })
+    }
+
+    /// The session's standing now, without touching it: `Revoked` when the row is gone, past its
+    /// idle or absolute limit, or its user is missing or disabled (the same rules as
+    /// [`authenticate_cookie`](Self::authenticate_cookie)); a store error is [`CheckError`].
+    async fn revalidate_session(&self, id: &SessionId) -> Result<Verdict, CheckError> {
+        let check_error = |e: AuthStoreError| match e {
+            AuthStoreError::Busy => CheckError::StoreBusy,
+            _ => CheckError::StoreFailed,
+        };
+        let Some(session) = self.sessions.find(&digest(id)).await.map_err(check_error)? else {
+            return Ok(Verdict::Revoked);
+        };
+        let now =
+            UnixMs::new(self.clock.now().as_unix_millis()).map_err(|_| CheckError::StoreFailed)?;
+        if session.state(now, &self.cfg.limits) != SessionState::Active {
+            return Ok(Verdict::Revoked);
+        }
+        let user = self
+            .users
+            .find(session.user_id)
+            .await
+            .map_err(check_error)?;
+        Ok(match user {
+            Some(u) if !u.disabled => Verdict::Valid,
+            _ => Verdict::Revoked,
         })
     }
 
@@ -172,6 +200,10 @@ where
 
     fn check_origin(&self, headers: &HeaderMap) -> Result<(), Refusal> {
         Self::check_origin_rule(headers, self.origin_allowed(headers), false)
+    }
+
+    fn revalidate<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<Verdict, CheckError>> {
+        Box::pin(self.revalidate_session(id))
     }
 
     fn touch<'a>(&'a self, caller: &'a mut Authed) -> BoxFuture<'a, ()> {

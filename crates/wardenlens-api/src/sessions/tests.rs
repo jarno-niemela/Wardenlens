@@ -57,6 +57,10 @@ struct Db {
     fail_flush: bool,
     flushes: u32,
     user_changed: bool,
+    /// `SessionStore::find` fails with this (the event socket's re-validation, #490).
+    find_session_error: Option<AuthStoreError>,
+    /// `UserStore::find` fails with this.
+    find_user_error: Option<AuthStoreError>,
 }
 
 #[derive(Clone, Default)]
@@ -115,6 +119,9 @@ impl UserStore for Fake {
         })
     }
     async fn find(&self, id: UserId) -> Result<Option<UserRecord>, AuthStoreError> {
+        if let Some(e) = self.with(|d| d.find_user_error) {
+            return Err(e);
+        }
         Ok(self.with(|d| d.users.iter().find(|u| u.id == id).cloned()))
     }
     async fn set_preferences(
@@ -195,6 +202,9 @@ impl UserAdmin for Fake {
 )]
 impl SessionStore for Fake {
     async fn find(&self, d: &SessionDigest) -> Result<Option<SessionRecord>, AuthStoreError> {
+        if let Some(e) = self.with(|db| db.find_session_error) {
+            return Err(e);
+        }
         Ok(self.with(|db| db.sessions.iter().find(|s| s.digest.ct_eq(d)).cloned()))
     }
     async fn insert_for_login(
@@ -454,6 +464,7 @@ mod admission;
 mod adversary_446;
 mod layer_293;
 mod layer_293_adv_r2;
+mod revalidate_490;
 
 #[tokio::test]
 async fn a_correct_login_sets_the_adr_cookie_exactly_and_returns_the_bootstrap() {

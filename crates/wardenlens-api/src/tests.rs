@@ -420,6 +420,54 @@ async fn a_store_that_does_not_answer_in_time_is_503_with_retry_after() {
     assert_eq!(body_string(resp).await, r#"{"error":"unavailable"}"#);
 }
 
+/// ADR 0007 section 9: the upgrade's credential lookup is the layer's, bounded like every REST
+/// lookup (the 16 lookup permits and the 2 s deadline are in the store adapter, #420/#446): a
+/// lookup that does not answer is `503` with `Retry-After: 5` and never `401`, a failed one is
+/// `500`, and neither reaches the handler (so no socket-cap slot is held).
+#[tokio::test]
+async fn the_event_socket_upgrade_has_the_lookups_503_and_500() {
+    for (name, store, status, retry_after) in [
+        (
+            "no answer in time",
+            FakeStore {
+                unavailable: true,
+                ..FakeStore::default()
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("5"),
+        ),
+        (
+            "the store failed",
+            FakeStore {
+                fail: true,
+                ..FakeStore::default()
+            },
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+        ),
+    ] {
+        let (app, token) = app_with(store);
+        let req = Request::builder()
+            .uri("/api/v1/events/ws")
+            .header("authorization", format!("Bearer {}", token.expose()))
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status, "{name}");
+        assert_eq!(
+            resp.headers()
+                .get("retry-after")
+                .map(|v| v.to_str().unwrap()),
+            retry_after,
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn store_failure_is_500_without_detail() {
     let store = FakeStore {

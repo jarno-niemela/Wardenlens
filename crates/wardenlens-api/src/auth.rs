@@ -23,6 +23,7 @@ use wardenlens_core::user::{Role, UserId};
 
 use crate::access::{Access, Csrf, Resolved, Row, is_unsafe, permits, resolve};
 use crate::error::error_response;
+use crate::events_ws::{CheckError, Credential, Verdict};
 use crate::sessions::{Authed, Refusal};
 use crate::token::{MAX_TOKEN_LEN, Token};
 
@@ -138,6 +139,12 @@ pub(crate) trait SessionAuth: Send + Sync {
     /// The `Origin` rule alone, for a bearer caller: when present it must be allowed.
     fn check_origin(&self, headers: &HeaderMap) -> Result<(), Refusal>;
 
+    /// Looks the session up again for the event socket's 30 s re-validation (ADR 0007 section 9):
+    /// whether it is still active and its user still enabled. Never advances `last_seen`, so a
+    /// socket does not keep an idle session alive. A store failure is [`CheckError`], not a
+    /// verdict.
+    fn revalidate<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, Result<Verdict, CheckError>>;
+
     /// Advances `last_seen`; called only after every check passed.
     fn touch<'a>(&'a self, caller: &'a mut Authed) -> BoxFuture<'a, ()>;
 }
@@ -174,6 +181,15 @@ impl Caller {
         match self {
             Self::Session(a) => Principal::User(a.user.id),
             Self::Token { id, .. } => Principal::Token(id.clone()),
+        }
+    }
+
+    /// What to look up again to learn whether this caller is still good (ADR 0007 section 9): the
+    /// token id, or the session id (never a secret that is not already the credential itself).
+    pub(crate) fn credential(&self) -> Credential {
+        match self {
+            Self::Session(a) => Credential::Session(a.id.clone()),
+            Self::Token { id, .. } => Credential::Token(id.clone()),
         }
     }
 

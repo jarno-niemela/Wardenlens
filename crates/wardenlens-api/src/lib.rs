@@ -368,11 +368,19 @@ where
     // wraps every route of the document, public ones included, and the fallback (an unmatched path
     // is `401` or `404`, never forwarded). Everything except the health and the login needs a
     // credential, so a caller without one learns nothing about which routes exist.
+    // What the event socket re-validates with (ADR 0007 section 9): the same store and session
+    // service the layer authenticates with.
+    let revalidator: Arc<dyn events_ws::Revalidate> = Arc::new(events_ws::AuthRevalidator::new(
+        Arc::clone(&store),
+        session_auth.clone(),
+    ));
     let auth = Arc::new(AuthState::new(store, session_auth, table, open));
     let router = router.layer(middleware::from_fn_with_state(auth, authorize::<S>));
     // Known limitation: the openapi handler needs the final document, which only exists
     // after the split, hence the extension layer.
-    let api = router.layer(Extension(Arc::new(doc)));
+    let api = router
+        .layer(Extension(revalidator))
+        .layer(Extension(Arc::new(doc)));
     // `/api/` (exactly, case sensitive) is the authenticated API; every other path is the
     // public UI side, `404` when no UI is loaded (ADR 0010 section 5). One service, so the
     // layers of `with_layers` still wrap everything once.
