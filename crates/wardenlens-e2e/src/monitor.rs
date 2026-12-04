@@ -68,9 +68,22 @@ pub(crate) fn install(cdp: &Cdp, layers: &Layers, adopted: &str) -> Ready {
     cdp.on_event("Network.webTransportCreated", move |ev| m.web_transport(ev));
     let m = monitor.clone();
     cdp.on_event("Runtime.bindingCalled", move |ev| m.binding(ev));
+    // ADR 0011 section 5 item 6: the requests in flight, kept on this side (`crate::inflight`).
+    let m = monitor.clone();
+    cdp.on_event("Network.requestWillBeSent", move |ev| m.request_sent(ev));
+    let m = monitor.clone();
+    cdp.on_event("Network.loadingFinished", move |ev| m.request_ended(ev));
+    let m = monitor.clone();
+    cdp.on_event("Network.loadingFailed", move |ev| m.request_ended(ev));
     let m = monitor;
     cdp.on_event("Target.detachedFromTarget", move |ev| m.detached(ev));
     rx
+}
+
+/// `Emulation.setEmulatedMedia` with reduced motion only (ADR 0011 section 5 item 4 (a)); the colour scheme is
+/// added with every `Session::set_view`, which sends both.
+fn reduced_motion() -> Value {
+    json!({ "media": "", "features": [{ "name": "prefers-reduced-motion", "value": "reduce" }] })
 }
 
 fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
@@ -133,7 +146,43 @@ impl Monitor {
         let session = text(&ev.params, &["sessionId"]);
         if !session.is_empty() {
             self.layers.page_clock().forget(session);
+            self.layers.in_flight().forget_session(session);
         }
+    }
+
+    /// Whether `session` is a refused target's: what it requests is failed, so it never counts as in flight.
+    fn is_refused(&self, session: &str) -> bool {
+        self.refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session)
+    }
+
+    /// `Network.requestWillBeSent`: inserts the request id (a redirect repeats it with the same id).
+    fn request_sent(&self, ev: &Event) {
+        let Some(session) = ev.session_id.as_deref() else {
+            return;
+        };
+        let id = text(&ev.params, &["requestId"]);
+        if id.is_empty() || self.is_refused(session) {
+            return;
+        }
+        self.layers.in_flight().will_be_sent(
+            session,
+            id,
+            text(&ev.params, &["request", "url"]),
+            text(&ev.params, &["type"]),
+        );
+    }
+
+    /// `Network.loadingFinished` and `Network.loadingFailed`: the request is over.
+    fn request_ended(&self, ev: &Event) {
+        let Some(session) = ev.session_id.as_deref() else {
+            return;
+        };
+        self.layers
+            .in_flight()
+            .ended(session, text(&ev.params, &["requestId"]));
     }
 
     fn attached(self: &Arc<Self>, ev: &Event) {
@@ -178,7 +227,7 @@ impl Monitor {
     /// layer first, `Runtime.runIfWaitingForDebugger` last, so nothing of the target runs unobserved.
     async fn set_up(&self, target_id: String, kind: String, session: String, waiting: bool) {
         let ports = self.layers.ice_ports().snapshot();
-        let steps: [(&str, Value); 12] = [
+        let steps: [(&str, Value); 13] = [
             (
                 "Fetch.enable",
                 json!({ "patterns": [{ "urlPattern": "*" }] }),
@@ -207,6 +256,9 @@ impl Monitor {
                 json!({ "timezoneId": "UTC" }),
             ),
             ("Emulation.setLocaleOverride", json!({ "locale": "en-US" })),
+            // ADR 0011 section 5 item 4 (a): reduced motion is emulated from the first document on (the
+            // colour scheme is added with every `Session::set_view`).
+            ("Emulation.setEmulatedMedia", reduced_motion()),
             ("Page.enable", json!({})),
             ("Target.setAutoAttach", auto_attach_params()),
         ];
