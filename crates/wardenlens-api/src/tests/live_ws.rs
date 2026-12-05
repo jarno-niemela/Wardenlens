@@ -323,19 +323,23 @@ async fn the_default_stream_and_mode_are_named_in_the_init_message() {
     }
 }
 
-/// A stream whose `init` message would be over the 4 KiB text bound is refused before the
-/// upgrade and holds nothing.
+/// A stream whose `mime` is over 1024 bytes (what `live-ws.schema.json` allows) is refused before
+/// the upgrade (`500`) and holds nothing; 1024 bytes upgrades.
 #[tokio::test]
-async fn an_init_message_over_the_text_bound_is_500_and_holds_nothing() {
-    let rig = rig();
-    *rig.fake.0.mime.lock().unwrap() = Some("a".repeat(5000));
-    let addr = served(&rig).await;
-    let r = upgrade(addr, WS, &Opts::bearer(&rig.auth[0])).await;
-    assert_eq!(r.status, 500);
-    until("released", || {
-        rig.settings.open_streams() == 0 && rig.fake.open() == 0
-    })
-    .await;
+async fn an_init_mime_over_1024_bytes_is_500_and_holds_nothing() {
+    for (len, want) in [(1024usize, 101u16), (1025, 500), (5000, 500)] {
+        let rig = rig();
+        *rig.fake.0.mime.lock().unwrap() = Some("a".repeat(len));
+        let addr = served(&rig).await;
+        let r = upgrade(addr, WS, &Opts::bearer(&rig.auth[0])).await;
+        assert_eq!(r.status, want, "{len}");
+        if want == 500 {
+            until("released", || {
+                rig.settings.open_streams() == 0 && rig.fake.open() == 0
+            })
+            .await;
+        }
+    }
 }
 
 // ---- refusals -------------------------------------------------------------------------------

@@ -16,6 +16,10 @@ pub(super) const MAX_TEXT: usize = 4 * 1024;
 /// muxer crate this crate does not depend on) plus the box overhead (ADR 0008 section 5).
 pub(super) const MAX_BINARY: usize = 8 * 1024 * 1024 + 4 * 1024;
 
+/// The longest `init` `mime` (`maxLength` of `live-ws.schema.json`): the server never sends what
+/// its own schema refuses.
+pub(super) const MAX_MIME: usize = 1024;
+
 /// The version of every message (`"v"`).
 const VERSION: u8 = 1;
 
@@ -64,14 +68,26 @@ pub(super) enum EncodeError {
     /// The serialiser failed.
     #[error("the message could not be serialised: {0}")]
     Serialise(#[from] serde_json::Error),
+    /// The `mime` of an `init` message is over [`MAX_MIME`].
+    #[error("the stream's mime type is {0} bytes, over the {MAX_MIME} byte bound")]
+    MimeTooLong(usize),
     /// The encoded message is over [`MAX_TEXT`].
     #[error("the encoded message is {0} bytes, over the {MAX_TEXT} byte bound")]
     TooLong(usize),
 }
 
-/// The wire text of `message`, at most [`MAX_TEXT`] bytes.
+/// The wire text of `message`, at most [`MAX_TEXT`] bytes, an `init` `mime` at most [`MAX_MIME`].
 pub(super) fn encode(message: &Outbound<'_>) -> Result<String, EncodeError> {
-    let text = serde_json::to_string(message)?;
+    if let Outbound::Init { mime, .. } = message
+        && mime.len() > MAX_MIME
+    {
+        return Err(EncodeError::MimeTooLong(mime.len()));
+    }
+    bounded(serde_json::to_string(message)?)
+}
+
+/// `text`, if it is at most [`MAX_TEXT`] bytes.
+pub(super) fn bounded(text: String) -> Result<String, EncodeError> {
     if text.len() > MAX_TEXT {
         return Err(EncodeError::TooLong(text.len()));
     }

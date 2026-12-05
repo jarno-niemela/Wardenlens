@@ -14,7 +14,7 @@
 //!   message and then the close of [`close_for`]. The stop is watched between sends, not during
 //!   one: a send is bounded by the write timeout, and a half-written message cannot be followed
 //!   by anything.
-//! * **Credential re-validation (#504, not here).** The 30 s check of ADR 0008 section 6 plugs in
+//! * **Credential re-validation (#522, not here).** The 30 s check of ADR 0008 section 6 plugs in
 //!   as one more way for the loop to stop, like the service stop: a task of its own (never in
 //!   this loop) tells the loop, which ends with [`LiveEndReason::Auth`] (`end` `auth`, `4401`,
 //!   [`close_for`] already says so) or `1011`. The loop's `stop` arm is where it joins.

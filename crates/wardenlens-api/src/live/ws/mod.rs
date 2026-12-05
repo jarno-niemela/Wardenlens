@@ -30,8 +30,9 @@
 //!   and do not count against the per-connection media-stream budget of HTTP (section 4). The
 //!   slots move into the upgraded task and are released when it ends (section 5).
 //! * **Limits** (section 5): subprotocol `wardenlens.v1`, no compression, inbound frame and
-//!   message 4 KiB, read buffer 4 KiB, write buffer 128 KiB, `max_write_buffer_size` one maximum
-//!   message plus 4 KiB (see [`MAX_WRITE_BUFFER`]), outbound binary at most [`MAX_BINARY`] and
+//!   message 4 KiB, read buffer 4 KiB, `write_buffer_size` 128 KiB (what the library fills before
+//!   it writes, not the memory bound), `max_write_buffer_size` [`MAX_WRITE_BUFFER`] (one maximum
+//!   message plus 8 KiB: this is what bounds what one slow reader pins), outbound binary at most [`MAX_BINARY`] and
 //!   text at most [`MAX_TEXT`].
 
 mod message;
@@ -64,14 +65,17 @@ pub(crate) const SUBPROTOCOL: &str = "wardenlens.v1";
 const MAX_INBOUND: usize = 4 * 1024;
 /// The read buffer.
 const READ_BUFFER: usize = 4 * 1024;
-/// `write_buffer_size`: the buffer the library fills before it writes.
+/// `write_buffer_size`: the buffer the library fills before it writes (not the memory bound:
+/// that is [`MAX_WRITE_BUFFER`]).
 const WRITE_BUFFER: usize = 128 * 1024;
-/// `max_write_buffer_size`. ADR 0008 section 5 sets it to one maximum message ([`MAX_BINARY`]) and
-/// says to raise it by 4 KiB if the library refuses a maximum message at the equal size. It does
-/// (the library counts the frame header, at most 10 bytes, and any control frame already queued,
-/// at most 127 bytes), so the value is [`MAX_BINARY`] plus 4 KiB: a maximum message and a queued
-/// pong fit with room to spare, and a second maximum message cannot queue (tests pin the exact
-/// boundary). `B_ws` of section 7 is this value.
+/// `max_write_buffer_size` = `MAX_SAMPLE_LEN` + 8 KiB = [`MAX_BINARY`] + 4 KiB (`B_ws` of ADR 0008
+/// section 7, as amended by #304 round 2). Section 5 first said one `MAX_SAMPLE_LEN` + 4 KiB and
+/// asked for the equal-size boundary to be checked against the library: the library refuses a
+/// frame when `frame.len() + queued > max`, so a maximum message is refused at that value (the
+/// frame header is at most 10 bytes, a queued pong at most 127). At this value a maximum message
+/// and a queued pong fit and a second maximum message cannot queue; the test
+/// `a_maximum_message_fits_the_write_buffer_and_a_second_cannot_queue` pins both to the byte. It
+/// is this value, not [`WRITE_BUFFER`], that bounds what one slow reader pins.
 pub(crate) const MAX_WRITE_BUFFER: usize = MAX_BINARY + 4 * 1024;
 
 /// What a stream holds: the live slot and, for a `Remote` client, a slot of the remote pool.

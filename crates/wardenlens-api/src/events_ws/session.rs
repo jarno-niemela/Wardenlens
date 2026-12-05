@@ -225,7 +225,9 @@ pub(crate) async fn on_inbound<W: Wire>(
             Inbound::PeerClosed => {
                 // The library has queued the reply; reading once more flushes it. ERR-4: the
                 // read timing out just means the peer sent nothing more; the socket ends anyway.
-                let _ = tokio::time::timeout(CLOSE_WAIT, wire.recv()).await;
+                // The wait is the close wait, and never longer than the caller's own send bound
+                // (the live socket's `live.write_timeout_secs`; the event socket passes 5 s).
+                let _ = tokio::time::timeout(limit.min(CLOSE_WAIT), wire.recv()).await;
                 Flow::Ended
             }
             Inbound::Close(code) => {

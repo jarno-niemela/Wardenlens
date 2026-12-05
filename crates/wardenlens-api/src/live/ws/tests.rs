@@ -16,7 +16,7 @@ use wardenlens_core::live::{
     LiveEndReason, LiveFragment, LiveInit, LiveItem, LiveSubscription, Mode, Stream,
 };
 
-use super::message::{EncodeError, MAX_BINARY, MAX_TEXT, Outbound, close_for, encode};
+use super::message::{EncodeError, MAX_BINARY, MAX_MIME, MAX_TEXT, Outbound, close_for, encode};
 use super::session::{Ends, run};
 use super::{MAX_INBOUND, MAX_WRITE_BUFFER, WRITE_BUFFER};
 use crate::ShutdownSignal;
@@ -75,26 +75,40 @@ fn every_end_reason_has_the_close_code_of_the_adr() {
     }
 }
 
-/// The text bound is exact: 4096 bytes is sent, 4097 is not.
+/// The text bound is exact: 4096 bytes is sent, 4097 is not. (No `init` can reach it any more: the
+/// `mime` is held to 1024 bytes first, so the bound is tested on the text itself.)
 #[test]
 fn a_text_message_is_at_most_4_kib_exactly() {
-    let base = encode(&Outbound::init(
-        &LiveInit::new(String::new(), Bytes::new(), 1, 1),
-        Stream::Main,
-        Mode::All,
-    ))
-    .unwrap()
-    .len();
+    assert_eq!(
+        super::message::bounded("a".repeat(MAX_TEXT)).unwrap().len(),
+        MAX_TEXT
+    );
+    assert!(matches!(
+        super::message::bounded("a".repeat(MAX_TEXT + 1)),
+        Err(EncodeError::TooLong(n)) if n == MAX_TEXT + 1
+    ));
+}
+
+/// The `mime` is at most 1024 bytes, exactly: what `live-ws.schema.json` (`maxLength`) accepts is
+/// what the server sends, and nothing more. Rows at 1023, 1024 and 1025, and the schema agrees.
+#[test]
+fn the_init_mime_is_at_most_1024_bytes_exactly_as_the_schema_says() {
+    let root: Value = serde_json::from_str(SCHEMA).unwrap();
+    assert_eq!(
+        root["$defs"]["init"]["properties"]["mime"]["maxLength"],
+        json!(MAX_MIME)
+    );
     let with = |n: usize| {
         let init = LiveInit::new("a".repeat(n), Bytes::new(), 1, 1);
         encode(&Outbound::init(&init, Stream::Main, Mode::All))
     };
-    let room = MAX_TEXT - base;
-    assert_eq!(with(room).unwrap().len(), MAX_TEXT);
-    assert!(matches!(
-        with(room + 1),
-        Err(EncodeError::TooLong(n)) if n == MAX_TEXT + 1
-    ));
+    for n in [1023, 1024] {
+        let text = with(n).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        validate(&root, &root, &value, "$").unwrap();
+    }
+    assert!(matches!(with(1025), Err(EncodeError::MimeTooLong(1025))));
+    assert!(matches!(with(5000), Err(EncodeError::MimeTooLong(5000))));
 }
 
 /// The bounds a socket runs under are the configured ones, each its own key (distinct values, so
@@ -122,6 +136,10 @@ fn the_socket_runs_under_the_configured_write_timeout_and_idle_bound() {
 /// Each error names its cause (ERR-6): the length and the bound, or the serialiser's own error.
 #[test]
 fn each_encode_error_names_its_cause() {
+    assert_eq!(
+        EncodeError::MimeTooLong(1025).to_string(),
+        "the stream's mime type is 1025 bytes, over the 1024 byte bound"
+    );
     let long = EncodeError::TooLong(MAX_TEXT + 1);
     assert_eq!(
         long.to_string(),
