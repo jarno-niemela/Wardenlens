@@ -415,8 +415,18 @@ fn the_scan_pins_each_token_method_on_its_own_share() {
         (src.matches(pre).count(), src.matches(auth).count()),
         (1, 1)
     );
+    // The scan must refuse for its own reason: the panic carries the expected message.
     let rejected = |text: String| {
-        std::panic::catch_unwind(move || check_index_source("wiring/index.rs", &text)).is_err()
+        let payload =
+            std::panic::catch_unwind(move || check_index_source("wiring/index.rs", &text))
+                .err()
+                .map(|p| {
+                    p.downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                        .unwrap_or_default()
+                });
+        payload.is_some_and(|m| m.contains("wiring/index.rs: `find"))
     };
     assert!(!rejected(src.clone()));
     assert!(
@@ -432,6 +442,21 @@ fn the_scan_pins_each_token_method_on_its_own_share() {
     assert!(
         rejected(src.replacen(auth, &mixed, 1)),
         "find_authenticated using both shares"
+    );
+    // `find` mixing both shares (a fallback to the reserved permits).
+    let find_mixed = format!("{{ let _ = self.read(|_| 0); {pre} }}");
+    assert!(
+        rejected(src.replacen(pre, &find_mixed, 1)),
+        "find using both shares"
+    );
+    // `find_authenticated` through the cell as pre-auth.
+    assert!(
+        rejected(src.replacen(
+            auth,
+            "self.cell.read(Caller::PreAuth, move |index| index.find_token(&id))",
+            1
+        )),
+        "find_authenticated through cell.read(Caller::PreAuth"
     );
     let neither = "std::future::ready(Ok(None::<TokenRecord>))";
     assert!(

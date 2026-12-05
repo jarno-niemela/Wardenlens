@@ -999,6 +999,76 @@ fn without_background_impls(code: &str) -> String {
     rest
 }
 
+/// The methods of an impl `body` (code without white space) at its top level, as (name, inner
+/// body without the braces), by brace matching: a nested `fn` is part of its method's body, never
+/// a method of its own, so it cannot stand in for one.
+fn top_level_methods(body: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut i = 1; // past the impl's `{`
+    while i < body.len() {
+        if body[i..].starts_with("fn") {
+            let name_end = body[i..].find(['(', '<']).map_or(body.len(), |o| o + i);
+            let open = body[i..].find('{').map_or(body.len(), |o| o + i);
+            let end = block_end(body, open);
+            out.push((&body[i + 2..name_end], &body[open + 1..end - 1]));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The per-method SEC-10 rules of a port impl (#490, #509). `find` is the pre-auth lookup and
+/// `find_authenticated` the re-validation's, on the authenticated share; a swap or a mix is the
+/// #420 regression. A method may not reach the cell directly (`cell.read(Caller::..)` names a
+/// share without the helper), nest a `fn` (it could hide a call) or sit beside a `macro_rules!`.
+fn check_port_methods(path: &str, header: &str, body: &str) {
+    assert!(
+        !body.contains("macro_rules!"),
+        "{path}: `macro_rules!` inside `{header}`"
+    );
+    let methods = top_level_methods(body);
+    let token = header.starts_with("implTokenStore");
+    // (method, must contain, must not contain)
+    let rules: Vec<(&str, &str, &[&str])> = if token {
+        vec![
+            ("find", ".read_preauth(", &[".read(", "cell.", "Caller::"]),
+            (
+                "find_authenticated",
+                ".read(",
+                &[".read_preauth(", "Caller::PreAuth", "cell."],
+            ),
+        ]
+    } else {
+        vec![("list", ".read(", &[".read_preauth(", "cell.", "Caller::"])]
+    };
+    for (name, needed, banned) in rules {
+        let mut found = methods.iter().filter(|(n, _)| *n == name);
+        let (_, inner) = found
+            .next()
+            .unwrap_or_else(|| panic!("{path}: `{header}` has no `{name}`"));
+        assert!(
+            found.next().is_none(),
+            "{path}: `{header}` has `{name}` twice"
+        );
+        assert!(
+            inner.contains(needed),
+            "{path}: `{name}` does not contain `{needed}`"
+        );
+        for needle in banned {
+            assert!(
+                !inner.contains(needle),
+                "{path}: `{name}` contains `{needle}`"
+            );
+        }
+        assert!(
+            !inner.contains("fn"),
+            "{path}: `{name}` contains a nested `fn`"
+        );
+    }
+}
+
 /// The rules for `wiring/index.rs`: the mutex is private to `cell`, so what is left to check is
 /// that nothing here names it, and that the port impls use the helper wherever they sit.
 fn check_index_source(path: &str, text: &str) {
@@ -1035,41 +1105,7 @@ fn check_index_source(path: &str, text: &str) {
     for (header, body) in &blocks {
         if header.starts_with("implTokenStore") || header.starts_with("implSegmentLister") {
             ports += 1;
-            // The authentication lookup is the one pre-auth caller (it may not take the 4
-            // reserved permits); the listing is authenticated.
-            let helper = if header.starts_with("implTokenStore") {
-                ".read_preauth("
-            } else {
-                ".read("
-            };
-            if !header.starts_with("implTokenStore") {
-                assert!(
-                    body.contains(helper),
-                    "{path}: `{header}` does not use the helper `{helper}`"
-                );
-            }
-            if header.starts_with("implTokenStore") {
-                // Per method (#490): `find` is the pre-auth lookup and `find_authenticated` the
-                // re-validation's, on the authenticated share; a swap is the #420 regression.
-                // `code` is without white space: a method runs from `fnNAME(` to the next
-                // `asyncfn` (or the end of the impl).
-                let method = |name: &str| {
-                    let start = body
-                        .find(&format!("fn{name}("))
-                        .unwrap_or_else(|| panic!("{path}: `{header}` has no `{name}`"));
-                    let rest = &body[start + 2..];
-                    &rest[..rest.find("asyncfn").unwrap_or(rest.len())]
-                };
-                assert!(
-                    method("find").contains(".read_preauth("),
-                    "{path}: `find` does not use `.read_preauth(`"
-                );
-                let authenticated = method("find_authenticated");
-                assert!(
-                    authenticated.contains(".read(") && !authenticated.contains(".read_preauth("),
-                    "{path}: `find_authenticated` does not use `.read(` alone"
-                );
-            }
+            check_port_methods(path, header, body);
             assert!(
                 !body.contains("lock_background"),
                 "{path}: `{header}` takes the bare lock"
@@ -1222,3 +1258,7 @@ mod adversary_490;
 mod ticket_490;
 
 mod adversary_490_r2;
+
+mod adversary_490_r3;
+
+mod ticket_509;
