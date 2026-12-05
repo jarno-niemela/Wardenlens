@@ -157,13 +157,65 @@ impl Fixture {
         .await
     }
 
-    /// Navigates the page to `path` (which starts with `/`) on the test's server.
+    /// Navigates the page to `path` (which starts with `/`) on the test's server, and creates the inspector
+    /// style sheet in the new document (ADR 0011 section 5 item 4 (b)).
     ///
     /// # Errors
     ///
-    /// See [`Session::navigate`].
+    /// See [`Session::navigate`] and [`Session::install_sheet`].
     pub async fn open(&self, path: &str) -> Result<(), Error> {
-        self.browser.page().navigate(&self.server.url(path)).await
+        let page = self.browser.page();
+        page.navigate(&self.server.url(path)).await?;
+        page.install_sheet().await
+    }
+
+    /// Waits until the JavaScript `condition` holds in the page (see [`Session::wait_for`]).
+    ///
+    /// # Errors
+    ///
+    /// See [`Session::wait_for`].
+    pub async fn wait_for(&self, condition: &str) -> Result<(), Error> {
+        self.page().wait_for(condition).await
+    }
+
+    /// Puts the page at `width` px and `theme` and waits until it has settled (see [`Session::set_view`]).
+    ///
+    /// # Errors
+    ///
+    /// See [`Session::set_view`].
+    pub async fn set_view(&self, width: u32, theme: crate::Theme) -> Result<(), Error> {
+        self.page().set_view(width, theme).await
+    }
+
+    /// The end of the sequence before a screenshot: freezes the animations, takes shot A, waits 12 animation
+    /// frames, takes shot B and returns it (PNG) if the two are byte-identical (see
+    /// [`Session::capture_static`]). On a difference both shots are written to `<target>/e2e/` (the cargo
+    /// target directory) as `<this browser's directory name>-a.png` and `-b.png`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Session::capture_static`]; [`Error::NonUtf8Variable`] and [`Error::ChromeVariable`] when the
+    /// environment cannot be read.
+    pub async fn shoot(&self) -> Result<Vec<u8>, Error> {
+        let env = crate::browser::env_from_os(std::env::vars_os())?;
+        let dir = crate::paths::diff_dir(&env);
+        let stem = self
+            .browser
+            .dir()
+            .file_name()
+            .map_or_else(|| "shot".to_owned(), |n| n.to_string_lossy().into_owned());
+        self.page().capture_static(&dir, &stem).await
+    }
+
+    /// One whole shot: [`Fixture::set_view`], then [`Fixture::shoot`]. The matrix runs this for each of its
+    /// ten shots, never one wait for ten shots (ADR 0011 section 5 item 6).
+    ///
+    /// # Errors
+    ///
+    /// See [`Fixture::set_view`] and [`Fixture::shoot`].
+    pub async fn shot(&self, width: u32, theme: crate::Theme) -> Result<Vec<u8>, Error> {
+        self.set_view(width, theme).await?;
+        self.shoot().await
     }
 
     /// Runs `body` against this fixture and **always** runs the end of the test afterwards (the layers'

@@ -242,3 +242,12 @@ body {
 }
 .live .stale { margin: 0; color: #b3261e; font-weight: 600; font-size: 0.875rem; }
 :root[data-theme="dark"] .live .stale { color: #ff8a80; }
+
+/* Reduced motion (ADR 0011 section 5 item 4, also right for users who ask for it): nothing animates or eases. The browser
+   tests emulate the preference, and this rule is what the shell shows under it. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -51,7 +51,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use wardenlens_api::{EventSocketSettings, with_event_socket};
+use wardenlens_api::{ClipSettings, EventSocketSettings, with_clips, with_event_socket};
 use wardenlens_core::camera::{Camera, CameraId};
 use wardenlens_core::config::Config;
 use wardenlens_core::connection::Backoff;
@@ -409,6 +409,7 @@ where
     let router = router_off_runtime(ui, parts, (&index, &links, &files), &stop).await;
     let stop_http = CancelToken::new();
     let router = with_event_socket(router, event_socket_settings(config, &stop_http));
+    let router = with_clips(router, clip_settings());
     let http = tokio::spawn(http::serve(
         listener,
         router,
@@ -427,6 +428,16 @@ where
         cancel,
     };
     shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
+}
+
+/// The clip route's settings: the ADR 0008 default caps and the wall clock. The recap also needs
+/// the event lister, which the service does not have wired yet: `/recap` answers `503` until it
+/// is (the TOML keys of the `clip.*` and `recap.*` caps and the lister are #315's).
+fn clip_settings() -> ClipSettings {
+    ClipSettings::new(
+        wardenlens_core::live::ClipLimits::default(),
+        Arc::new(SystemClock),
+    )
 }
 
 /// The event WebSocket's settings (ADR 0007 section 9): the configured caps, the wall clock and a
