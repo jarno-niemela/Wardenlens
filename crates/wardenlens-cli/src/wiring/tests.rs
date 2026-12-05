@@ -35,6 +35,7 @@ use wardenlens_storage::{ARCHIVE_MARKER, StatvfsUsage, VolumeUsage};
 use super::*;
 
 mod accept;
+mod adv_302;
 mod adversary;
 mod adversary_344;
 mod adversary_344_r2;
@@ -45,7 +46,9 @@ mod adversary_r3;
 mod bounds;
 mod bounds_paused;
 mod events_ws_300;
+mod lease_302;
 mod live_302;
+mod live_route_302;
 mod live_tee;
 mod round2;
 mod sessions_447;

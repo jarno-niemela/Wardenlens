@@ -5,28 +5,28 @@
 //! [`LiveTee::offer`] (`try_acquire` and `try_send`: it never waits) and only then hands the frame on. The
 //! recorder can therefore never wait on live or lag out, and the recorder path buffers what it always did.
 
+mod sub;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use wardenlens_api::LiveSettings;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::catalogue::StreamRole;
 use wardenlens_core::config::Config;
-use wardenlens_core::connection::Backoff;
 use wardenlens_core::live::{
-    ClassifierConfig, ClientClassifier, LiveError, LiveLimits, LiveLimitsInput, LiveSource, Mode,
-    Stream,
+    ClassifierConfig, ClientClassifier, LiveError, LiveInit, LiveItem, LiveLimits, LiveLimitsInput,
+    LiveSource, LiveSubscription, Mode, Stream, SubSessionControl, SubSessionError,
 };
 use wardenlens_core::video::Frame;
-use wardenlens_ingest::{
-    CancelToken, ConnectionNotice, InstantClock, SplitMixJitter, StreamSource, Supervisor,
-    SupervisorConfig,
-};
+use wardenlens_ingest::{CancelToken, InstantClock, StreamSource, SupervisorConfig};
 use wardenlens_live::{HubHandle, LiveHub, LiveTee, ProducerTasks, Subscription};
 use wardenlens_recorder::FrameSource;
 
-use super::backoff_log::{LogGate, kind_name};
+pub(super) use self::sub::{SubCamera, SubSessions, SubSpec};
+use super::within;
 
 /// A recorder frame source that tees every frame to live before returning it.
 pub(super) struct TeedSource<S> {
@@ -102,124 +102,107 @@ pub(super) fn start(id: &CameraId, limits: Option<&LiveLimits>) -> Started {
     }
 }
 
-/// One camera's sub-stream session (ADR 0008 section 1): its own supervisor and its own hub. The sub stream is
-/// never recorded and its connection state never reaches the camera's status: nothing here touches the main
-/// stream's supervisor, link or recorder.
-pub(super) struct SubStarted {
-    pub(super) supervisor: JoinHandle<()>,
-    /// Moves the supervisor's frames into the tee; ends when the supervisor does.
-    pub(super) feeder: JoinHandle<()>,
-    pub(super) tasks: ProducerTasks,
-    pub(super) hub: HubHandle<InstantClock>,
-}
-
-/// Salt of the sub session's jitter seed, so it does not retry in step with the main session.
-const SUB_SEED_SALT: u64 = 0x5b5b_5b5b_5b5b_5b5b;
-
-/// Starts the sub-stream session of `id` from `source` into a new hub. `cancel` is the service's ingest token:
-/// the same stop and the same deadline as the main sessions.
-pub(super) fn start_sub<S: StreamSource>(
+/// The camera's on-demand sub-stream session actor, or `None` with the one log line that says why there is none.
+/// Nothing is connected here: the first live viewer of the sub stream starts the session ([`SubCamera`]).
+pub(super) fn spawn_sub<S: StreamSource>(
     id: &CameraId,
-    source: S,
-    limits: &LiveLimits,
+    sub: Option<S>,
+    limits: Option<&LiveLimits>,
     config: SupervisorConfig,
     cancel: CancelToken,
     seed: u64,
-) -> SubStarted {
-    let (mut tee, rx) = wardenlens_live::tee(limits);
-    let hub = LiveHub::new(id.clone(), StreamRole::Sub, *limits, InstantClock::new());
-    let handle = hub.handle();
-    let (mut frames, state, _dropped, supervisor) = Supervisor::spawn_observed(
-        source,
-        InstantClock::new(),
-        Backoff::DEFAULT,
-        SplitMixJitter::new(seed ^ SUB_SEED_SALT),
-        config,
-        cancel,
-        sub_observer(id.clone()),
-    );
-    // Nothing reads the sub stream's link state: the status API shows the main stream's only.
-    drop(state);
-    let feeder = tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
-            tee.offer(&frame);
-        }
-    });
-    SubStarted {
-        supervisor,
-        feeder,
-        tasks: wardenlens_live::spawn_producer(rx, hub),
-        hub: handle,
-    }
+    #[cfg(test)] probe: Option<super::LiveProbe>,
+) -> Option<(SubCamera, JoinHandle<()>)> {
+    let Some(source) = sub else {
+        tracing::info!(camera = %id, "no sub stream registered; live view uses the main stream");
+        return None;
+    };
+    let spec = SubSpec::new(id.clone(), source, *limits?, config, seed, cancel);
+    #[cfg(test)]
+    let spec = spec.with_probe(probe);
+    Some(SubCamera::spawn(spec))
 }
 
-/// Logs a failing sub session with the same rate limit as the main one (camera id, kind, attempt: no host or
-/// error text), and records nothing for the API.
-fn sub_observer(camera: CameraId) -> impl FnMut(ConnectionNotice) + Send + 'static {
-    let mut gate = LogGate::default();
-    move |notice| match notice {
-        ConnectionNotice::Failed(note) => {
-            if let Some(held_back) = gate.admit(note.kind, note.at) {
-                tracing::warn!(
-                    camera = %camera,
-                    stream = "sub",
-                    kind = kind_name(note.kind),
-                    attempt = note.attempt,
-                    held_back,
-                    "sub stream connection failed, backing off; the main stream is unaffected"
-                );
-            }
-        }
-        ConnectionNotice::Recovered => gate.reset(),
-        _ => {}
-    }
+/// Waits for a camera's sub-session actor until `deadline`. One that overran is aborted, which drops its
+/// session and aborts the session's tasks. `false` if it overran.
+pub(super) async fn end_sub(deadline: Instant, actor: JoinHandle<()>) -> bool {
+    let abort = actor.abort_handle();
+    let on_time = within(deadline, actor).await.is_some();
+    abort.abort();
+    on_time
 }
 
 /// The hubs of every camera that started: the service's one [`LiveSource`] (the router asks it by camera and
-/// stream).
+/// stream). The main hubs are always on; a sub stream is joined through a lease on the camera's on-demand
+/// session ([`SubSessionControl`]).
 #[derive(Clone, Default)]
-pub(super) struct Hubs(Arc<HashMap<CameraId, CameraHubs>>);
-
-struct CameraHubs {
-    main: HubHandle<InstantClock>,
-    sub: Option<HubHandle<InstantClock>>,
+pub(super) struct Hubs {
+    main: Arc<HashMap<CameraId, HubHandle<InstantClock>>>,
+    sub: SubSessions,
 }
 
 impl Hubs {
     pub(super) fn new(
-        hubs: impl IntoIterator<
-            Item = (
-                CameraId,
-                HubHandle<InstantClock>,
-                Option<HubHandle<InstantClock>>,
-            ),
-        >,
+        main: impl IntoIterator<Item = (CameraId, HubHandle<InstantClock>)>,
+        sub: SubSessions,
     ) -> Self {
-        Self(Arc::new(
-            hubs.into_iter()
-                .map(|(id, main, sub)| (id, CameraHubs { main, sub }))
-                .collect(),
-        ))
+        Self {
+            main: Arc::new(main.into_iter().collect()),
+            sub,
+        }
+    }
+}
+
+/// A subscription that keeps its sub session's lease for as long as it lives: dropped at the first end, it
+/// releases the lease, and the linger timer starts when the last one is gone.
+pub(super) struct HubSubscription {
+    inner: Subscription,
+    _lease: Option<sub::SubLease>,
+}
+
+impl LiveSubscription for HubSubscription {
+    fn init(&self) -> &LiveInit {
+        self.inner.init()
+    }
+
+    fn next(&mut self) -> impl Future<Output = LiveItem> + Send {
+        LiveSubscription::next(&mut self.inner)
     }
 }
 
 impl LiveSource for Hubs {
-    type Subscription = Subscription;
+    type Subscription = HubSubscription;
 
     async fn subscribe(
         &self,
         camera: &CameraId,
         stream: Stream,
         mode: Mode,
-    ) -> Result<Subscription, LiveError> {
-        let hubs = self.0.get(camera).ok_or(LiveError::NoSuchCamera)?;
-        let hub = match stream {
-            Stream::Main => &hubs.main,
-            Stream::Sub => hubs.sub.as_ref().ok_or(LiveError::NoSuchStream)?,
+    ) -> Result<HubSubscription, LiveError> {
+        let main = self.main.get(camera).ok_or(LiveError::NoSuchCamera)?;
+        match stream {
+            Stream::Main => Ok(HubSubscription {
+                inner: LiveSource::subscribe(main, camera, stream, mode).await?,
+                _lease: None,
+            }),
+            Stream::Sub => {
+                let lease = self.sub.acquire(camera).await.map_err(|e| match e {
+                    SubSessionError::NotConfigured => LiveError::NoSuchStream,
+                    SubSessionError::ShuttingDown => LiveError::ShuttingDown,
+                    // `SubSessionError` is non-exhaustive: a cause added later is a retry-later answer.
+                    _ => LiveError::SourceUnavailable,
+                })?;
+                // The lease is held across the wait for the first keyframe: dropped with this future when
+                // the api's subscribe wait runs out, and with the subscription at its end.
+                let inner = LiveSource::subscribe(lease.hub(), camera, stream, mode).await?;
+                Ok(HubSubscription {
+                    inner,
+                    _lease: Some(lease),
+                })
+            }
             // `Stream` is non-exhaustive: a stream added later is not served until it is wired here.
-            _ => return Err(LiveError::NoSuchStream),
-        };
-        LiveSource::subscribe(hub, camera, stream, mode).await
+            _ => Err(LiveError::NoSuchStream),
+        }
     }
 }
 
@@ -241,4 +224,31 @@ pub(super) fn settings(
     shutdown: wardenlens_api::ShutdownSignal,
 ) -> Option<LiveSettings> {
     Some(LiveSettings::new(hubs, limits?, shutdown).with_classifier(classifier(config)))
+}
+
+/// Gives the router the live route's settings: the hubs as the one live source, the configured client
+/// classifier, and a stop signal that fires with the HTTP server's (a live stream then ends `wlnd` 5). Without
+/// live limits the router stays as it is and the live route answers `503` (fail closed).
+pub(super) fn with_route(
+    router: axum::Router,
+    config: &Config,
+    hubs: Hubs,
+    limits: Option<LiveLimits>,
+    stop_http: &CancelToken,
+) -> axum::Router {
+    match settings(config, hubs, limits, stop_signal(stop_http)) {
+        Some(settings) => wardenlens_api::with_live(router, settings),
+        None => router,
+    }
+}
+
+/// A signal that fires when `stop_http` is cancelled (detached: it ends with that or with the runtime).
+pub(super) fn stop_signal(stop_http: &CancelToken) -> wardenlens_api::ShutdownSignal {
+    let (trigger, signal) = wardenlens_api::shutdown_channel();
+    let stop = stop_http.clone();
+    drop(tokio::spawn(async move {
+        stop.cancelled().await;
+        trigger.fire();
+    }));
+    signal
 }
