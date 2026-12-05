@@ -767,3 +767,67 @@ fn the_classifier_is_built_from_the_config() {
     assert_eq!(class("127.0.0.1"), Remote);
     assert_eq!(class("100.64.1.1"), Remote, "tailnet prefixes stay remote");
 }
+
+/// The router's live source maps (camera, stream) to the right hub and refuses the rest with the cause: an
+/// unknown camera, a camera with no sub hub. Table over every combination; the subscriber lands on the named
+/// hub only.
+#[tokio::test]
+async fn the_live_source_routes_each_camera_and_stream_to_its_own_hub() {
+    use wardenlens_core::catalogue::StreamRole;
+    use wardenlens_core::live::{LiveError, LiveLimits, LiveLimitsInput};
+
+    let limits = LiveLimits::new(LiveLimitsInput::default()).unwrap();
+    let hub = |id: &str, role| {
+        let hub = wardenlens_live::LiveHub::new(
+            CameraId::new(id).unwrap(),
+            role,
+            limits,
+            InstantClock::new(),
+        );
+        for f in frames(0, 3, base()) {
+            hub.publish(f);
+        }
+        hub
+    };
+    let (a_main, a_sub, b_main) = (
+        hub("cam-a", StreamRole::Main),
+        hub("cam-a", StreamRole::Sub),
+        hub("cam-b", StreamRole::Main),
+    );
+    let hubs = super::super::live::Hubs::new([
+        (
+            CameraId::new("cam-a").unwrap(),
+            a_main.handle(),
+            Some(a_sub.handle()),
+        ),
+        (CameraId::new("cam-b").unwrap(), b_main.handle(), None),
+    ]);
+    // (camera, stream, the hub that gets the subscriber: 0 a-main, 1 a-sub, 2 b-main; or the refusal)
+    let table = [
+        ("cam-a", Stream::Main, Ok(0)),
+        ("cam-a", Stream::Sub, Ok(1)),
+        ("cam-b", Stream::Main, Ok(2)),
+        ("cam-b", Stream::Sub, Err(LiveError::NoSuchStream)),
+        ("cam-c", Stream::Main, Err(LiveError::NoSuchCamera)),
+        ("cam-c", Stream::Sub, Err(LiveError::NoSuchCamera)),
+    ];
+    for (camera, stream, want) in table {
+        let id = CameraId::new(camera).unwrap();
+        let before = [&a_main, &a_sub, &b_main].map(wardenlens_live::LiveHub::subscriber_count);
+        let got = LiveSource::subscribe(&hubs, &id, stream, Mode::All).await;
+        let after = [&a_main, &a_sub, &b_main].map(wardenlens_live::LiveHub::subscriber_count);
+        match (got, want) {
+            (Ok(_held), Ok(n)) => {
+                for i in 0..3 {
+                    assert_eq!(
+                        after[i],
+                        before[i] + usize::from(i == n),
+                        "{camera} {stream:?}: hub {i}"
+                    );
+                }
+            }
+            (Err(got), Err(want)) => assert_eq!(got, want, "{camera} {stream:?}"),
+            (got, want) => panic!("{camera} {stream:?}: {:?} vs {want:?}", got.map(|_| ())),
+        }
+    }
+}
