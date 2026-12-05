@@ -4,7 +4,7 @@
 - Date: 2026-11-22
 - Ticket: #20 (epic #15)
 - Amended by ADR 0008 (#274): "Consequences", the per-camera connection budget, now includes an on-demand sub-stream session for live video (ADR 0008 section 1, open risk 1).
-- Amended by ADR 0012 (#278): section 4 (a vendor cloud account the user opts into is allowed, credentials in the vault: ADR 0012 section 7; "do not use the cloud-password API" is withdrawn) and section 2 (the HTTP-enable write is exactly ADR 0012 section 9).
+- Amended by ADR 0012 (#278): section 4 (a vendor cloud account the user opts into is allowed, credentials in the vault: ADR 0012 section 7; "do not use the cloud-password API" is withdrawn) and section 2 (the HTTP-enable write is exactly ADR 0012 section 9; the Decision's "use [neolink] as protocol reference" is **withdrawn**: clean-room, ADR 0012 section 5.1, which also governs risk 8).
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`);
 addresses and credentials are kept outside the repository. Everything below was measured against the
@@ -261,7 +261,7 @@ Option 2.
 - **Video:** RTSP over TCP with the `retina` Rust crate (or ffmpeg as a fallback), main plus sub per camera. A second client is
   safe in all measured cases. Use a camera-clock-independent arrival timestamp (DTS noise on Tapo and Dahua sub).
 - **Reolink:** Baichuan (port 9000) for events and for reading/writing service ports. Implement the small subset
-  needed (login, MSG 31/33, MSG 36/37) natively in Rust. Do not link neolink (AGPL); use it as protocol reference.
+  needed (login, MSG 31/33, MSG 36/37) natively in Rust. Do not link neolink (AGPL), and **do not read its source** either: the code is clean-room (ADR 0012 section 5.1).
   Enable the HTTP API only through the approve/revert flow, and only if a feature needs it.
 - **Dahua:** CGI `eventManager.cgi?action=attach` long-poll with digest auth, reconnect with backoff, TCP
   keepalive and a read-idle timeout; `configManager.cgi` for config reads. AI person events need a different
