@@ -164,15 +164,41 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 - **Self-test.** The table has one row per element of the written enumeration and fails before the fix. Review it for completeness: for each form git, JSON, percent-encoding or Unicode allows, is there a row? For each optimisation, is there a row where the skipped case is the bad one (an old subtree at a new path)?
 
 ## P12. Integrity of a reviewed file proven by a heuristic (SEC-11)
-- **Rule.** SEC-11 is the rule: to show file B differs from trusted file A only by reviewed changes, pin sha256(A) and sha256(B), or require B == A. Never a normaliser, a diff filter or an allow-list of added text. Changing a pin needs a review of the full `diff -u`.
-- **Example.** #128 (PR #256) r1-r5, proving "the staged hook weakens nothing": r1 a `refuse "` relaxation let a removed condition through; r2 a greedy `".*"` regex swallowed code and a line moved into dead code; r3 added lines were unconstrained (`if false`, `continue`, `function refuse`, trap, alias); r4 a hash over only the `-`/`+` lines let blocks move (the controller's brief prescribed it); r5 pinned the raw sha256 of both files; the pre-commit hook was left unpinned (#268).
-- **Rule.** Every file under `scripts/hooks-staged/` (minus its README and the pin file; the exclusion list lives in the checking code) is byte-identical to its `.githooks/` counterpart or has both sha256 values pinned and matching. A staged file with neither fails, and so does one with no installed counterpart. The installed files in `.githooks/` are the trusted side: they need no pin, but a change to them is a privilege change. The staged pre-commit does not meet this yet (#268 open). A pin for a file not in the set, and a malformed, duplicate or unknown-key pin line, also fail. The enforcement set is: the pinned files, the pin file, and the code that checks them, e.g. `scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs the tooling tests. A change to ANY of these is a privilege change and gets a full `diff -u` review.
-- **Self-test.** A one-byte change, a moved block and an inserted line each fail the check; a staged file with neither a pin nor a byte-identical installed counterpart fails; a change to the checking code triggers the review.
+- **Rule.** SEC-11 is the rule: to show file B differs from trusted file A only by reviewed changes,
+  pin sha256(A) and sha256(B), or require B == A. Never a normaliser, a diff filter or an allow-list
+  of added text. Changing a pin needs a review of the full `diff -u`.
+- **Example.** #128 (PR #256) r1-r5, proving "the staged hook weakens nothing": r1 a `refuse "`
+  relaxation let a removed condition through; r2 a greedy `".*"` regex swallowed code and a line
+  moved into dead code; r3 added lines were unconstrained (`if false`, `continue`, `function
+  refuse`, trap, alias); r4 a hash over only the `-`/`+` lines let blocks move (the controller's
+  brief prescribed it); r5 pinned the raw sha256 of both files; the pre-commit hook was left
+  unpinned until #268 (PR #296).
+- **Rule.** Every file under `scripts/hooks-staged/` (minus its README and the pin file; the
+  exclusion list lives in the checking code) is byte-identical to its `.githooks/` counterpart or
+  has both sha256 values pinned and matching. A staged file with neither fails, and so does one with
+  no installed counterpart. The installed files in `.githooks/` are the trusted side: they need no
+  pin, but a change to them is a privilege change. A pin for a file not in the set, and a malformed,
+  duplicate or unknown-key pin line, also fail. The enforcement set is: the pinned files, the pin
+  file, and the code that checks them, e.g. `scripts/tests/lib/hook-pairing.sh`,
+  `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs the tooling tests. A
+  change to ANY of these is a privilege change and gets a full `diff -u` review.
+- **Self-test.** A one-byte change, a moved block and an inserted line each fail the check; a staged
+  file with neither a pin nor a byte-identical installed counterpart fails; a change to the checking
+  code triggers the review.
 
 ## P13. Confirming a racy verdict without a fingerprint
-- **Rule.** Retrying a verdict counts only if a real fingerprint is unchanged across the judgement: (dev, ino, size, mtime_ns, ctime_ns) for every file whose content the verdict reads; the presence of every sidecar; identity (dev, ino) only for files every reader writes (the `-shm`, as in the merged #261 design). Presence alone ("the file still exists") cannot see an open-modify-close cycle. Residual to state: a same-size write within the filesystem's timestamp granularity. Prefer the consumer's own lock (SQLite WAL read lock) over retries.
-- **Example.** #260 (PR #261) r2: presence-only change detection; the churn test failed 4 of 6 runs at load 13-16.
-- **Self-test.** A hook that runs a full create-write-delete cycle between two observations must reset the confirmation.
+- **Rule.** Retrying a verdict counts only if a real fingerprint is unchanged across the judgement:
+  (dev, ino, size, mtime_ns, ctime_ns) for every file whose content the verdict reads; the presence
+  of every sidecar; identity (dev, ino) only for files every reader writes (the `-shm`, as in the
+  merged #261 design); also the main file's change-counter field (header bytes 24..28), as in
+  `Fingerprint` in `crates/wardenlens-index/src/open.rs`. Presence alone ("the file still exists")
+  cannot see an open-modify-close cycle. Residual to state: a same-size write within the
+  filesystem's timestamp granularity. Prefer the consumer's own lock (SQLite WAL read lock) over
+  retries.
+- **Example.** #260 (PR #261) r2: presence-only change detection; the churn test failed 4 of 6 runs
+  at load 13-16.
+- **Self-test.** A hook that runs a full create-write-delete cycle between two observations must
+  reset the confirmation.
 
 ## Checklist (run before reporting DONE)
 1. **P8:** the ticket has been reread, including amendments, and every criterion maps to a named test.
@@ -185,8 +211,11 @@ No major recurred in #75, #117, #32, #43, so this is compact. P3 minors did recu
 8. **P7:** for each new branch, loop or guard, is every applicable mutant (pre-fix behaviour, one fewer iteration, retry or confirmation, forced false and true, removed `?`/arm/early return, two steps swapped) killed by a named test? Is each assertion independent of the code under test? Do the generators reach the interesting branches? Are boundaries covered at -1, exact and +1?
 9. **P10:** for each policy, is it enforced at one choke point, by a pass-list or an exact match, and tested over every entry point? Do two components that must agree share one predicate?
 10. **P11:** for an invariant over an open input space, is the enumeration written and table-tested, and is every skip-optimisation proven in both directions? Are all config and env sources of a decision enumerated?
-11. **P12/P13:** is a reviewed enforcement file proven by pinned sha256, not a filter? Does a retried verdict compare a full fingerprint?
+11. **P12/P13:** is a reviewed enforcement file proven by pinned sha256, not a filter? Does a
+   retried verdict compare a full fingerprint?
 12. **ARCH-7:** does the diff hardcode anything about one site's cameras (a count, a model mix, an id such as `front-door` used as an identifier, a per-camera stream choice, a host or LAN address, a path)? Site facts come from the registry, config or vault; vendor and model facts live in `cameras/*.toml`; only vendor protocols may be named in code.
 13. Are deviations, assumptions and anything left undone listed in NOTES FOR VERIFIERS?
 
-Last retro: 2026-11-28, PRs #254, #256 and #261 (retro #265). Earlier: 2026-11-25, PRs #71 (rework), #122, #125, #127 (retro #130). P10 recurred; P12 is new (proof by heuristic) and is promoted to SEC-11; P6 is now ERR-6; P7 and P11 recurred.
+Last retro: 2026-11-28, PRs #254, #256 and #261 (retro #265). Earlier: 2026-11-25, PRs #71 (rework),
+#122, #125, #127 (retro #130). P10 recurred; P12 is new (proof by heuristic) and is promoted to
+SEC-11; P6 is now ERR-6; P7 and P11 recurred.
