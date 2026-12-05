@@ -241,7 +241,15 @@ async fn a_body_aborted_by_a_changed_fragment_frees_its_slot() {
         settle().await;
     }
     assert_eq!(e.files.open_handles(), 0);
-    let resp = e.clip(T0, T0 + 3_000).await;
+    // The slot goes when the pump has seen the body dropped (#395): a few turns after the handles.
+    let mut resp = e.clip(T0, T0 + 3_000).await;
+    for _ in 0..100 {
+        if resp.status() == StatusCode::OK {
+            break;
+        }
+        settle().await;
+        resp = e.clip(T0, T0 + 3_000).await;
+    }
     assert_eq!(
         resp.status(),
         StatusCode::OK,
