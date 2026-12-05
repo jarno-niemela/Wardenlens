@@ -1,10 +1,11 @@
-//! Credential re-validation of one event socket (ADR 0007 section 9, #490): every 30 s, on a task
-//! of its own, never in the send loop.
+//! Credential re-validation of one long-lived response (ADR 0007 section 9, #490; ADR 0008
+//! section 6, #504): every 30 s, on a task of its own, never in the send loop or the pump. The
+//! event socket and the HTTP live stream share this one implementation.
 //!
 //! * **Cadence.** Fixed-rate ticks, `interval_at(L + 30 s, 30 s)` with
 //!   `MissedTickBehavior::Skip`: never "sleep 30 s after the check", and never a plain `interval`
 //!   (its first tick is immediate and would double the upgrade's own lookup). `L` is the start of
-//!   the upgrade's own credential lookup (the layer's [`LookupStart`](crate::revalidation::LookupStart)),
+//!   the upgrade's own credential lookup (the layer's [`LookupStart`](super::LookupStart)),
 //!   which counts as the last successful check; counting from the end of the upgrade instead would
 //!   push the `1011` past `L + 95 s` by as long as the lookup took (up to its 2 s deadline).
 //! * **One outstanding lookup per socket.** Each period's lookup is its own spawned task, kept
@@ -24,8 +25,8 @@
 //!   one outstanding per socket and the permit wait inside the lookup's own 2 s deadline keep a
 //!   socket from being held open for its lookup.
 //!
-//! The task ends the socket by sending [`Ended`] into a channel the session loop selects on, next
-//! to the shutdown signal.
+//! The task ends the response by sending [`Ended`] into a channel the owner selects on, next to
+//! the shutdown signal.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,26 +35,26 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
 
-use crate::revalidation::{CheckError, Credential, Revalidate, Verdict};
+use super::{CheckError, Credential, Revalidate, Verdict};
 
 /// Re-validation runs this often.
-pub(super) const PERIOD: Duration = Duration::from_secs(30);
+pub(crate) const PERIOD: Duration = Duration::from_secs(30);
 /// One attempt is waited for this long.
-pub(super) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// This many consecutive failed periods close the socket `1011`.
-pub(super) const FAILED_PERIODS: u32 = 3;
+pub(crate) const FAILED_PERIODS: u32 = 3;
 
 /// What the loop needs to start re-validating one socket.
-pub(super) struct Revalidation {
+pub(crate) struct Revalidation {
     /// `L`: when the upgrade's own credential lookup started.
-    pub(super) since: Instant,
-    pub(super) credential: Credential,
-    pub(super) checker: Arc<dyn Revalidate>,
+    pub(crate) since: Instant,
+    pub(crate) credential: Credential,
+    pub(crate) checker: Arc<dyn Revalidate>,
 }
 
 /// Why the re-validation ended the socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ended {
+pub(crate) enum Ended {
     /// A definite negative answer: `4401`.
     Revoked,
     /// Three consecutive failed periods: `1011`.
@@ -61,14 +62,14 @@ pub(super) enum Ended {
 }
 
 impl Ended {
-    pub(super) fn code(self) -> u16 {
+    pub(crate) fn code(self) -> u16 {
         match self {
             Self::Revoked => 4401,
             Self::Failed => axum::extract::ws::close_code::ERROR,
         }
     }
 
-    pub(super) fn reason(self) -> &'static str {
+    pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Revoked => "credential revoked",
             Self::Failed => "server busy",
@@ -78,16 +79,16 @@ impl Ended {
 
 /// The count of consecutive failed periods.
 #[derive(Debug, Default)]
-pub(super) struct Periods(u32);
+pub(crate) struct Periods(u32);
 
 impl Periods {
     /// A period succeeded: the count starts again.
-    pub(super) fn succeeded(&mut self) {
+    pub(crate) fn succeeded(&mut self) {
         self.0 = 0;
     }
 
     /// A period failed; `true` when this was the [`FAILED_PERIODS`]th in a row.
-    pub(super) fn failed(&mut self) -> bool {
+    pub(crate) fn failed(&mut self) -> bool {
         self.0 = self.0.saturating_add(1);
         self.0 >= FAILED_PERIODS
     }
@@ -95,16 +96,16 @@ impl Periods {
 
 /// The handle of a socket's re-validation task; dropping it stops the task (a lookup it already
 /// started goes on to its own end).
-pub(super) struct Watch {
-    pub(super) ended: oneshot::Receiver<Ended>,
-    pub(super) task: JoinHandle<()>,
+pub(crate) struct Watch {
+    pub(crate) ended: oneshot::Receiver<Ended>,
+    pub(crate) task: JoinHandle<()>,
 }
 
 impl Watch {
     /// Resolves when the re-validation ends the socket. A task that is gone without having said
     /// so (it panicked) can no longer re-validate: the socket must not stay open unchecked, so
     /// that is [`Ended::Failed`] (`1011`). Cancel safe.
-    pub(super) async fn ended(&mut self) -> Ended {
+    pub(crate) async fn ended(&mut self) -> Ended {
         (&mut self.ended).await.unwrap_or(Ended::Failed)
     }
 }
@@ -118,7 +119,7 @@ impl Drop for Watch {
 /// When the first tick falls: `L + 30 s`; never at or before `now` (an interval whose start has
 /// passed ticks at once, which would double the upgrade's own lookup), so a `L` more than 30 s
 /// old, which an upgrade's 2 s lookup deadline rules out, counts from `now` instead.
-pub(super) fn first_tick(since: Instant, now: Instant) -> Instant {
+pub(crate) fn first_tick(since: Instant, now: Instant) -> Instant {
     let from_now = now.checked_add(PERIOD).unwrap_or(now);
     since
         .checked_add(PERIOD)
@@ -127,7 +128,7 @@ pub(super) fn first_tick(since: Instant, now: Instant) -> Instant {
 }
 
 /// Starts the re-validation of a socket; its ticks count from `revalidation.since`.
-pub(super) fn spawn(revalidation: Revalidation) -> Watch {
+pub(crate) fn spawn(revalidation: Revalidation) -> Watch {
     let (tx, ended) = oneshot::channel();
     let task = tokio::spawn(watch(revalidation, tx));
     Watch { ended, task }
@@ -176,7 +177,7 @@ async fn watch(revalidation: Revalidation, ended: oneshot::Sender<Ended>) {
                     }
                     Ok(Verdict::Revoked) => break Ended::Revoked,
                     Err(error) => {
-                        tracing::warn!(%error, "an event socket's re-validation got no answer");
+                        tracing::warn!(%error, "a re-validation got no answer");
                         true
                     }
                 }
@@ -186,7 +187,7 @@ async fn watch(revalidation: Revalidation, ended: oneshot::Sender<Ended>) {
                 if let Some(l) = lookup.as_mut() {
                     l.wait_until = None;
                 }
-                tracing::warn!("an event socket's re-validation timed out");
+                tracing::warn!("a re-validation timed out");
                 true
             }
             _ = ticker.tick() => {
