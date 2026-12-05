@@ -3,7 +3,7 @@
 //!
 //! This task (#300) owns the socket's plumbing and the two non-event message types,
 //! `camera_health` and `storage_alert`, fed from the camera and storage ports. The event
-//! messages are #313's. Credential re-validation (`4401`, `1011`, #490) is in [`revalidate`]; the
+//! messages are #313's. Credential re-validation (`4401`, `1011`, #490) is in [`crate::revalidation`]; the
 //! upgrade's own lookup is the layer's, bounded by the same 16 lookup permits and 2 s deadline as
 //! every REST route (in the wiring's store adapter).
 //!
@@ -26,7 +26,6 @@ mod frame;
 mod hub;
 mod liveness;
 mod message;
-mod revalidate;
 mod session;
 mod shutdown;
 mod slots;
@@ -176,7 +175,7 @@ where
     };
     // `L`: the layer's start of the credential lookup (required, like the caller: fail closed).
     let since = lookup_start.0;
-    let revalidation = revalidate::Revalidation {
+    let revalidation = crate::revalidation::Revalidation {
         since,
         credential: caller.credential(),
         checker,

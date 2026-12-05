@@ -232,7 +232,11 @@ async fn a_body_aborted_by_a_changed_fragment_frees_its_slot() {
     assert!(failed);
     drop(body);
     e.files.sabotage_from.store(u64::MAX, Ordering::SeqCst);
-    for _ in 0..10 {
+    // No idle timer is involved: wait, bounded, for the pump to give its handles back.
+    for _ in 0..10_000 {
+        if e.files.open_handles() == 0 {
+            break;
+        }
         settle().await;
     }
     assert_eq!(e.files.open_handles(), 0);

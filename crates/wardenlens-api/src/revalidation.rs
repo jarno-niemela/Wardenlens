@@ -1,7 +1,10 @@
-//! What the event socket's credential re-validation needs from the authentication side (ADR 0007
-//! section 9, #490), in a module that depends on none of them: `auth` implements it, `sessions`
-//! answers it for a session and `events_ws` consumes it. `auth` no longer depends on `events_ws`
-//! (ARCH-6).
+//! What the credential re-validation of a long-lived response needs from the authentication side
+//! (ADR 0007 section 9, #490; ADR 0008 section 6, #504), in a module that depends on none of them:
+//! `auth` implements it, `sessions` answers it for a session and `events_ws` and `live` consume
+//! it. The tick and failure logic they share is in [`watch`]. `auth` does not depend on
+//! `events_ws` (ARCH-6).
+
+pub(crate) mod watch;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -9,6 +12,8 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 use wardenlens_core::session::SessionId;
+
+pub(crate) use self::watch::{Ended, Revalidation, Watch, spawn};
 
 /// A boxed, sendable future: the shape of the object-safe async calls of `SessionAuth` and
 /// [`Revalidate`].

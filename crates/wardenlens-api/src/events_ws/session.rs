@@ -28,9 +28,9 @@ use super::frame::{Inbound, classify, error_close};
 use super::hub::{Frame, Hub, POLL_TIMEOUT};
 use super::liveness::{Action, Liveness, PING_EVERY, PONG_WITHIN};
 use super::message::{Outbound, ResyncReason, encode};
-use super::revalidate::{self, Ended, Revalidation, Watch};
 use super::shutdown::ShutdownSignal;
 use super::slots::Slot;
+use crate::revalidation::{self, Ended, Revalidation, Watch};
 
 /// A send that does not complete in this long drops the socket (ADR 0007 section 9).
 pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -281,7 +281,7 @@ pub(super) async fn run<W, D, C, T>(
     let _slot = slot;
     // The re-validation's ticks count from `L`, the layer's `LookupStart` (carried in
     // `revalidation`). Its task is stopped when this one ends (the `Watch` is dropped).
-    let mut watch = revalidate::spawn(revalidation);
+    let mut watch = revalidation::spawn(revalidation);
     let mut shutdown = settings.shutdown.clone();
     let connected = tokio::select! {
         biased;
