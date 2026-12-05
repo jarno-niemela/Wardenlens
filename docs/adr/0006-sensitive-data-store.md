@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-23
 - Ticket: #42 (epic #16)
+- Amended by ADR 0012 (#278): section 10 (the service may write vault entries of the `vendor:<vendor>:<label>:credential` and `:secret` id family, through one admin-only route; ADR 0012 section 7).
 
 Examples use only synthetic values: TEST-NET-1 `192.0.2.x`, `*.invalid`, made-up MACs (`00:00:5e:00:53:xx`-style
 documentation values and `02:...` locally administered ones), made-up serials and passwords. None of them is, or is

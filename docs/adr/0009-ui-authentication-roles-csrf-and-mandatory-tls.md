@@ -11,6 +11,7 @@
 - Owns: cross-ADR rulings R1 (the `Origin` rule and its keys), R6 (`Secure` and HSTS) and the CSRF header of R2. ADR 0007, 0008 and
   0010 cite them. Defers to: ADR 0014 (operating modes, spike #345) and ADR 0015 (Tailscale, spike #372), which are named, not
   decided, here.
+- Filled in by ADR 0012 (#278): the section 6.2 row "camera-change and vendor-account routes" is the route list of ADR 0012 section 10 (all `Admin`, CSRF `Always`).
 
 Examples use `*.example` / `*.invalid` names and `192.0.2.x` (TEST-NET-1) only; the Tailscale address ranges are named by
 reference to ADR 0015 and Tailscale's documentation, never written out (ARCH-7). Crate facts marked "observed" were read from the
