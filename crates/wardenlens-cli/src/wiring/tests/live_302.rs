@@ -39,6 +39,8 @@ enum Script {
     Fails,
     /// `open` never completes.
     Hangs,
+    /// `open` blocks its worker thread for this long and so cannot see the stop (a stalled driver).
+    Blocks(Duration),
     /// Delivers these frames, then the stream fails.
     ErrAfter(VecDeque<Frame>),
 }
@@ -113,6 +115,10 @@ impl StreamSource for Src {
             ),
             Script::Fails => Some(Err(IngestError::OpenFailed)),
             Script::Hangs => None,
+            Script::Blocks(d) => {
+                std::thread::sleep(*d);
+                Some(Err(IngestError::OpenFailed))
+            }
             Script::ErrAfter(q) => Some(Ok(SrcStream::Err(std::mem::take(q)))),
         };
         async move {
@@ -507,6 +513,40 @@ async fn shutdown_stops_sub_sessions_within_the_deadline() {
             "hangs = {hangs}: the sub session was still holding its source"
         );
     }
+}
+
+/// A sub session that cannot see the stop (its `open` blocks a worker for 3 s) overruns the 1 s deadline, and
+/// the service says so: the sub session counts in the verdict of `run` like every other part. With the main
+/// stream healthy, only the sub session can be the overrun.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sub_session_that_overruns_the_deadline_fails_the_shutdown() {
+    let site = Site::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (sub, counters) = Src::new(Script::Blocks(Duration::from_secs(3)));
+    let mut tuning = quick();
+    tuning.shutdown_deadline = Duration::from_secs(1);
+    let svc = site
+        .start(
+            vec![CameraInput {
+                camera: camera_with_sub("cam-ok"),
+                source: Src::live(rx),
+                sub: Some(sub),
+            }],
+            tuning,
+        )
+        .await;
+    for f in frames(0, 3, base()) {
+        tx.send(f).unwrap();
+    }
+    eventually("the sub session is stuck in open", || async {
+        counters.opens.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    let (_, result) = svc.shutdown().await;
+    assert!(
+        matches!(result, Err(ServeError::ShutdownTimeout(_))),
+        "{result:?}"
+    );
 }
 
 /// A sub session that does not stop in time is reported as an overrun and aborted, whichever of its tasks it
