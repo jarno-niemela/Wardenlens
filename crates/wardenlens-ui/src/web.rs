@@ -7,6 +7,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestCredentials, RequestInit, RequestMode, RequestRedirect};
 
 use crate::api::client::{MAX_BODY, Request, Response, Transport, TransportError};
+use crate::api::resilience::Sleeper;
 use crate::layout::Viewport;
 use crate::theme::Theme;
 
@@ -59,7 +60,27 @@ impl Transport for FetchTransport {
         Ok(Response {
             status: response.status(),
             body: bytes.to_vec(),
+            retry_after: response.headers().get("retry-after").ok().flatten(),
         })
+    }
+}
+
+/// The browser timer behind `resilience::Sleeper`: resolves after `secs` seconds. A window that is not there, which no
+/// browser page lacks, resolves at once, so a retry is never stuck.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BrowserSleeper;
+
+impl Sleeper for BrowserSleeper {
+    async fn sleep(&self, secs: u32) {
+        let millis = i32::try_from(secs.saturating_mul(1000)).unwrap_or(i32::MAX);
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            let Some(window) = web_sys::window() else {
+                let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+                return;
+            };
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis);
+        });
+        let _ = JsFuture::from(promise).await;
     }
 }
 

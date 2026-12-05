@@ -12,7 +12,8 @@ use leptos_router::components::{A, Router};
 use leptos_router::hooks::{use_location, use_navigate, use_query_map};
 
 use crate::api::client::Client;
-use crate::api::ops::{GET_SESSION, LOGIN, LOGOUT};
+use crate::api::ops::{LOGIN, LOGOUT};
+use crate::api::resilience::{call_with_csrf_refresh, fetch_bootstrap};
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
 use crate::live::{LiveReady, live_page};
 use crate::ready::{SETTLE_FRAMES, SettleOwner, ready_value};
@@ -21,7 +22,9 @@ use crate::session::{
     Environment, LoginFailure, LogoutOutcome, SessionInfo, SessionState, guard, hooks,
 };
 use crate::theme::Theme;
-use crate::web::{FetchTransport, LayoutWatch, after_frames, apply_theme, set_ready};
+use crate::web::{
+    BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme, set_ready,
+};
 
 /// Mounts the application into the document body.
 pub(crate) fn mount() {
@@ -41,9 +44,8 @@ fn App() -> impl IntoView {
 fn fetch_session(state: RwSignal<SessionState>) {
     state.set(SessionState::Loading);
     spawn_local(async move {
-        let result = Client::new(FetchTransport)
-            .get::<Bootstrap>(&GET_SESSION, &[], &[])
-            .await;
+        // A transient 503 is retried once after its Retry-After; the permanent stand-in is not (api::resilience).
+        let result = fetch_bootstrap(&FetchTransport, &BrowserSleeper).await;
         state.set(SessionState::from_bootstrap(result));
     });
 }
@@ -297,11 +299,21 @@ fn TopBar(state: RwSignal<SessionState>, user: String, environment: Environment)
         };
         logout_failed.set(false);
         spawn_local(async move {
-            let result = Client::new(FetchTransport)
-                .with_csrf(token)
-                .call::<(), ()>(&LOGOUT, &[], &[], None)
-                .await;
-            match LogoutOutcome::from_result(&result) {
+            // On 403 csrf_failed the bootstrap is fetched once for a new token; the logout is not replayed
+            // (ADR 0009 section 3.2), so the failure is shown and the next click uses the new token.
+            let refreshed = call_with_csrf_refresh::<_, (), ()>(
+                &FetchTransport,
+                &token,
+                &LOGOUT,
+                &[],
+                &[],
+                None,
+            )
+            .await;
+            if let Some(fresh) = &refreshed.new_csrf {
+                let _ = state.try_update(|s| *s = s.with_csrf(fresh));
+            }
+            match LogoutOutcome::from_result(&refreshed.result) {
                 LogoutOutcome::SignedOut => state.set(SessionState::Anonymous),
                 LogoutOutcome::Failed => logout_failed.set(true),
             }

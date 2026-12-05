@@ -40,6 +40,7 @@ impl Transport for &Fake {
         std::future::ready(Ok(Response {
             status: 200,
             body: br#"{"status":"ok"}"#.to_vec(),
+            retry_after: None,
         }))
     }
 }

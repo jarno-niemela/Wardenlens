@@ -176,6 +176,19 @@ impl SessionState {
         }
     }
 
+    /// The state with a fresh CSRF token (from a bootstrap fetched after `403 csrf_failed`, ADR 0009 section 3.2):
+    /// only a signed-in state holds one, so any other state is returned unchanged.
+    #[must_use]
+    pub fn with_csrf(&self, token: &str) -> Self {
+        match self {
+            Self::Active(info) => Self::Active(SessionInfo {
+                csrf: Secret::new(token.to_owned()),
+                ..info.clone()
+            }),
+            other => other.clone(),
+        }
+    }
+
     /// The CSRF token, while signed in.
     pub fn csrf_token(&self) -> Option<String> {
         match self {
@@ -318,6 +331,30 @@ mod tests {
         }
         assert_eq!(SessionState::Anonymous.csrf_token(), None);
         assert_eq!(SessionState::Unavailable.csrf_token(), None);
+    }
+
+    #[test]
+    fn a_fresh_csrf_token_replaces_only_the_token_of_a_signed_in_state() {
+        let fresh = active().with_csrf("NEW");
+        assert_eq!(fresh.csrf_token().as_deref(), Some("NEW"));
+        match (&fresh, &active()) {
+            (SessionState::Active(a), SessionState::Active(b)) => {
+                assert_eq!(
+                    (&a.user, &a.role, a.environment),
+                    (&b.user, &b.role, b.environment)
+                );
+            }
+            _ => panic!("still signed in"),
+        }
+        assert!(!format!("{fresh:?}").contains("NEW"));
+        for other in [
+            SessionState::Loading,
+            SessionState::Anonymous,
+            SessionState::Unavailable,
+            SessionState::Failed,
+        ] {
+            assert_eq!(other.with_csrf("NEW"), other);
+        }
     }
 
     #[test]
