@@ -36,7 +36,7 @@
 //!   the bare JSON error, with no path or OS text.
 //! - Admission (see [`crate::transfer`], ADR 0008 sections 4, 6 and 7): the connection's media-stream
 //!   budget (`503 connection_busy`, `Retry-After: 5`), then the per-principal cap (`429`,
-//!   `Retry-After: 5`), then the global cap (`503`, `Retry-After: 1`). A refusal holds nothing.
+//!   `Retry-After: 5`), then the global cap (`503`, `Retry-After: 5`). A refusal holds nothing.
 //! - `HEAD` follows ADR 0009 section 6: this is not a media route, so it inherits its `GET` row (the
 //!   same authentication, role and CSRF verdict) and the handler answers it as it answers the `GET`;
 //!   hyper drops the body of a `HEAD` response, which releases every slot it took.
@@ -85,10 +85,9 @@ use wardenlens_core::storage::{
 use wardenlens_core::time::Timestamp;
 
 use crate::auth::Caller;
-use crate::connection::MediaGuard;
 use crate::error::ErrorBody;
 use crate::rfc3339;
-use crate::transfer::{Admission, Class, Conn, Outflow, Transfers};
+use crate::transfer::{Admission, Class, Conn, Lease, Outflow, Transfers};
 
 /// Page size when `limit` is absent.
 const DEFAULT_LIMIT: usize = 100;
@@ -360,24 +359,20 @@ pub(crate) fn choose_range(headers: &HeaderMap, len: u64) -> RangeChoice {
 pub(crate) struct PumpBody {
     rx: mpsc::Receiver<Bytes>,
     remaining: u64,
-    /// The connection's media-stream guard (ADR 0008 section 4): it lives in the body, so it is
-    /// released when hyper drops the body, not when the handler returns. `None` for a request
-    /// that carries no connection handle.
-    _media: Option<MediaGuard>,
+    /// The connection's media-stream guard (ADR 0008 section 4) and the signal the pump's
+    /// [`Outflow::finish`] waits for: both live in the body, so they are released when hyper drops
+    /// the body, not when the handler or the pump ends.
+    _lease: Lease,
 }
 
 impl PumpBody {
     /// A body that must deliver `remaining` bytes from `rx` (an early close is an error) and holds
-    /// `media` until it is dropped.
-    pub(crate) fn new(
-        rx: mpsc::Receiver<Bytes>,
-        remaining: u64,
-        media: Option<MediaGuard>,
-    ) -> Self {
+    /// `lease` until it is dropped.
+    pub(crate) fn new(rx: mpsc::Receiver<Bytes>, remaining: u64, lease: Lease) -> Self {
         Self {
             rx,
             remaining,
-            _media: media,
+            _lease: lease,
         }
     }
 }
@@ -445,7 +440,16 @@ fn read_chunk<H: Read>(handle: &mut H, want: usize) -> io::Result<Vec<u8>> {
 /// slot, when the bytes are sent, the client goes away, the credential is revoked, a chunk waits
 /// longer than the idle timeout, the reader is below the floor, or a read fails or comes up
 /// short. The body notices the early end by its byte count.
-async fn pump<H>(mut handle: H, start: u64, len: u64, mut flow: Outflow)
+async fn pump<H>(handle: H, start: u64, len: u64, mut flow: Outflow)
+where
+    H: Read + Seek + Send + 'static,
+{
+    send_all(handle, start, len, &mut flow).await;
+    // Whatever ended the sending, the slot lasts until the body is gone (see `Outflow::finish`).
+    flow.finish().await;
+}
+
+async fn send_all<H>(mut handle: H, start: u64, len: u64, flow: &mut Outflow)
 where
     H: Read + Seek + Send + 'static,
 {
@@ -508,7 +512,7 @@ pub(crate) fn open_error_response(e: SegmentOpenError) -> Response {
         (status = 416, description = "The range selects no byte", body = ErrorBody),
         (status = 500, description = "The segment could not be read", body = ErrorBody),
         (status = 429, description = "The principal already holds its share of downloads; `Retry-After: 5`", body = ErrorBody),
-        (status = 503, description = "The archive is unavailable, every download the service allows is running (`Retry-After: 1`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the token store or the index did not answer in time", body = ErrorBody)
+        (status = 503, description = "The archive is unavailable, every download the service allows is running (`Retry-After: 5`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the token store or the index did not answer in time", body = ErrorBody)
     )
 )]
 pub(crate) async fn download_segment<L, F>(
@@ -575,9 +579,9 @@ where
         Body::empty()
     } else {
         let (tx, rx) = mpsc::channel(1);
-        let flow = seed.start(slot, tx, ports.idle, count);
+        let (flow, lease) = seed.start(slot, media, tx, ports.idle, count);
         tokio::spawn(pump(opened.into_handle(), start, count, flow));
-        Body::new(PumpBody::new(rx, count, media))
+        Body::new(PumpBody::new(rx, count, lease))
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = status;

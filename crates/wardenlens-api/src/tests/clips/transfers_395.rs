@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::connection::ConnectionControl;
-use crate::tests::transfer_support::{Conn, read_slowly, settle, until};
+use crate::tests::transfer_support::{Conn, assert_cut_at, read_slowly, settle, until};
 use crate::tests::{OUTAGE_FAILED, OUTAGE_NONE, OUTAGE_UNAVAILABLE};
 
 /// The two routes that stream a clip.
@@ -112,13 +112,13 @@ async fn clips_and_recaps_take_one_budget_place_and_the_next_is_connection_busy(
                 assert_eq!(error_text(refused).await, r#"{"error":"connection_busy"}"#);
             }
             assert_eq!(e.files.open_handles(), n, "a refusal opened a segment");
-            // No download permit was taken either: the single download slot is free on another
-            // connection (the budget of this one is full).
-            let other = Conn::new();
+            // No download permit was taken either: the single download slot is free (this request
+            // carries no connection handle, so the full budget of the clip connection is not in
+            // its way).
             let mut dl = e.download().await;
             assert_eq!(dl.status(), StatusCode::OK, "{route:?} {budget}");
             let _ = dl.body_mut().frame().await;
-            drop((dl, other));
+            drop(dl);
             // Freeing one place admits exactly one more clip.
             drop(held.pop());
             until(|| e.files.open_handles() == n - 1).await;
@@ -155,7 +155,7 @@ async fn eight_stalled_clips_do_not_refuse_a_download() {
     assert!(held.iter().all(|r| r.status() == StatusCode::OK));
     let ninth = e.stream(Route::Clip, &e.auth, None).await;
     assert_eq!(ninth.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(hdr(ninth.headers(), "retry-after"), Some("1"));
+    assert_eq!(hdr(ninth.headers(), "retry-after"), Some("5"));
     let dl = e.download().await;
     assert_eq!(
         dl.status(),
@@ -404,6 +404,7 @@ async fn a_clip_reader_below_the_floor_is_cut() {
                 }
                 None => break,
             }
+            settle().await;
             tokio::time::advance(Duration::from_secs(period)).await;
             if !cut && started.elapsed() > Duration::from_secs(120) {
                 break;
@@ -421,6 +422,32 @@ async fn a_clip_reader_below_the_floor_is_cut() {
             assert!(!conn.was_aborted(), "period {period} s");
         }
     }
+}
+
+/// The maximum duration for a clip: not cut a second before the limit, cut at it.
+#[tokio::test(start_paused = true)]
+async fn a_clip_is_cut_at_its_maximum_duration_and_not_a_second_before() {
+    let e = shaped(|l| {
+        l.max_transfer = Duration::from_secs(100);
+        l.download_idle = Duration::from_secs(30);
+    });
+    e.put(2, Tier::Hot, T0 + 10_000, fat(30, 300_000), 30_000);
+    let conn = Conn::new();
+    let uri = format!(
+        "/api/v1/cameras/cam-1/clip?from={}&to={}",
+        rfc(T0 + 10_000),
+        rfc(T0 + 40_000)
+    );
+    let mut req = Request::builder()
+        .uri(&uri)
+        .header(header::AUTHORIZATION, &e.auth)
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(conn.control.clone());
+    let mut resp = e.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_cut_at(&mut resp, &conn, 100).await;
+    drop(resp);
 }
 
 // ---- documentation -----------------------------------------------------------------------------

@@ -210,7 +210,7 @@ async fn a_body_aborted_by_a_changed_fragment_frees_its_slot() {
         Limits {
             download_idle: IDLE,
             clip_max_concurrent: 1,
-            clip_max_concurrent_per_principal: 1,
+            clip_max_concurrent_per_principal: 2,
             ..LIMITS
         },
         ClipLimits::default(),

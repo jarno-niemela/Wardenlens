@@ -1083,7 +1083,7 @@ async fn a_slow_reader_is_dropped_after_the_idle_timeout_and_counts_against_the_
     // recordings download is not: clips have a permit class of their own (#395).
     let second = e.clip(T0, T0 + 3_000).await;
     assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(hdr(second.headers(), "retry-after"), Some("1"));
+    assert_eq!(hdr(second.headers(), "retry-after"), Some("5"));
     assert_eq!(e.files.open_handles(), 1);
     let dl = e.get("/api/v1/recordings/1/file").await;
     assert_eq!(dl.status(), StatusCode::OK);

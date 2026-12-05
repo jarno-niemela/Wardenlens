@@ -89,6 +89,7 @@ pub(super) async fn read_slowly(mut resp: Response<Body>, mut each: impl FnMut(D
             break;
         };
         got.extend(f.into_data().unwrap());
+        settle().await;
         tokio::time::advance(STEP).await;
         each(started.elapsed());
     }
@@ -97,4 +98,28 @@ pub(super) async fn read_slowly(mut resp: Response<Body>, mut each: impl FnMut(D
         failed,
         elapsed: started.elapsed(),
     }
+}
+
+/// Reads `resp` above the floor (one frame every 4 s) for `limit - 1` seconds, one clock second at
+/// a time, and asserts the connection is not aborted; then one more second and asserts it is.
+pub(super) async fn assert_cut_at(resp: &mut Response<Body>, conn: &Conn, limit: u64) {
+    for second in 1..limit {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        if second % 4 == 0 {
+            let frame = resp.body_mut().frame().await.unwrap().unwrap();
+            drop(frame);
+        }
+        assert!(
+            !conn.was_aborted(),
+            "cut {} s before the limit",
+            limit.saturating_sub(second)
+        );
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert!(
+        conn.was_aborted(),
+        "not cut at the maximum duration of {limit} s"
+    );
 }

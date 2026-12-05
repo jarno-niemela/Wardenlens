@@ -11,8 +11,11 @@
 //!    released when hyper drops it. A request with no connection handle (a router driven without
 //!    the accept loop) has no connection to count and takes none;
 //! 2. the **per-principal cap** of the route's permit class: `429` with `Retry-After: 5`;
-//! 3. the **global cap** of that class: `503` with `Retry-After: 1` (the download's answer since
-//!    ADR 0004).
+//! 3. the **global cap** of that class: `503` with `Retry-After: 5` (ADR 0008 section 7).
+//!
+//! The caps are the validated core `LiveLimits` of the router's [`LiveSettings`] (one per-connection
+//! budget for live, clips, recaps and downloads); a router without live settings uses
+//! [`DEFAULT_CAPS`], which a test pins equal to the `LiveLimits` defaults.
 //!
 //! Downloads and clips are two classes with their own [`Slots`]: eight stalled clips never make a
 //! download answer `503`. A refusal drops what the earlier steps took, so it holds nothing. A
@@ -27,17 +30,25 @@
 //!
 //! * **Revoke.** A definite revoke ends the pump; the body then fails, so the client sees a
 //!   truncated body, never a clean end (ADR 0008 section 6).
+//! * **The body's lifetime, not the pump's.** After the last chunk is queued, and after a revoke or
+//!   any other end of the pump, [`Outflow::finish`] keeps the class slot until the **body** is
+//!   dropped, and cuts (R9) when that does not happen within the idle timeout: a reader that
+//!   stops before the last chunk is still bounded, and still counts against the per-principal
+//!   cap until then. The [`Lease`] in the body is what `finish` waits for.
+//! * **Maximum duration.** A transfer is cut (R9) when it has lasted [`MAX_TRANSFER`] (1 h), however
+//!   well the reader keeps up: the worst case a principal can hold is its caps times that.
 //! * **Three failed periods, a stall.** Each aborts the **connection** through the handle the
 //!   accept loop put in the request (R9: hyper stops polling a body that waits for h2 capacity,
 //!   so dropping the sender cannot end it) and keeps the slot until the connection is gone.
 //! * **Stall.** A chunk the client does not take within the idle timeout aborts the connection.
 //! * **Slow-reader floor.** Any accepted byte resets the idle timeout, so a reader taking one chunk
-//!   every 29 s would hold a slot for hours. In every [`FLOOR_WINDOW`] the reader must take at
+//!   every 29 s would hold a slot for hours. The time the producer spends reading (a slow disk,
+//!   a clip fragment being built) does not count against the reader. In every [`FLOOR_WINDOW`] the reader must take at
 //!   least [`FLOOR_BYTES`] (or everything that is left, when that is less), about 8.5 KiB/s;
 //!   a window that falls short aborts the connection. The first window can be met by what hyper's
 //!   buffers absorb, so a hold is cut within two windows. **Residual:** a reader exactly at the
-//!   floor holds a slot for `size / floor` (a 512 MiB clip: about 17 hours); the caps (per principal
-//!   and global, per class) and the per-connection budget bound how many, not how long.
+//!   floor holds a slot until [`MAX_TRANSFER`]; the caps (per principal and global, per class) and
+//!   the per-connection budget bound how many.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -49,19 +60,23 @@ use axum::http::header::RETRY_AFTER;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::auth::Caller;
 use crate::connection::{ConnectionControl, MediaGuard};
 use crate::error::coded_response;
+use crate::live::LiveSettings;
 use crate::revalidation::{self, Ended, LookupStart, Revalidate, Revalidation, Watch};
 use crate::slots::{Refusal, Slot, Slots};
+use wardenlens_core::live::LiveLimits;
 
 /// The window of the slow-reader floor.
 pub(crate) const FLOOR_WINDOW: Duration = Duration::from_secs(30);
 /// What a reader must take in each window: 256 KiB (about 8.5 KiB/s).
 pub(crate) const FLOOR_BYTES: u64 = 256 * 1024;
+/// The longest a transfer may last (owner ruling 2026-12-05). TODO(#315): a validated config key.
+pub(crate) const MAX_TRANSFER: Duration = Duration::from_secs(3600);
 /// How long a pump waits for the accept loop to confirm an abort before it lets go of its slot
 /// anyway. The accept loop hard-closes one second after an abort, so this bounds a defect.
 const ENDED_GRACE: Duration = Duration::from_secs(5);
@@ -88,16 +103,35 @@ pub(crate) struct Caps {
     pub(crate) clips_per_principal: usize,
     /// `live.max_media_streams_per_connection`.
     pub(crate) media_budget: u32,
+    /// The longest a transfer may last.
+    pub(crate) max_transfer: Duration,
 }
 
-/// ADR 0008's defaults.
+/// ADR 0008's defaults: what a router without live settings uses. A test pins every field but
+/// `max_transfer` equal to the `LiveLimits` defaults.
 pub(crate) const DEFAULT_CAPS: Caps = Caps {
     downloads: 8,
     downloads_per_principal: 4,
     clips: 4,
     clips_per_principal: 2,
     media_budget: 12,
+    max_transfer: MAX_TRANSFER,
 };
+
+impl Caps {
+    /// The caps of validated `limits`; a value that does not fit `usize` is `0` (fail closed).
+    pub(crate) fn from_limits(limits: &LiveLimits, max_transfer: Duration) -> Self {
+        let cap = |n: u32| usize::try_from(n).unwrap_or(0);
+        Self {
+            downloads: cap(limits.max_downloads()),
+            downloads_per_principal: cap(limits.max_downloads_per_principal()),
+            clips: cap(limits.clip_max_concurrent()),
+            clips_per_principal: cap(limits.clip_max_concurrent_per_principal()),
+            media_budget: limits.max_media_streams_per_connection(),
+            max_transfer,
+        }
+    }
+}
 
 /// The counters of both classes.
 pub(crate) struct Transfers {
@@ -112,6 +146,8 @@ pub(crate) struct Conn {
     control: Option<ConnectionControl>,
     checker: Option<Arc<dyn Revalidate>>,
     lookup_start: Option<LookupStart>,
+    /// The router's validated live limits, when it has live settings.
+    live: Option<LiveLimits>,
 }
 
 impl<S: Sync> FromRequestParts<S> for Conn {
@@ -125,6 +161,10 @@ impl<S: Sync> FromRequestParts<S> for Conn {
             control: parts.extensions.get::<ConnectionControl>().cloned(),
             checker: parts.extensions.get::<Arc<dyn Revalidate>>().cloned(),
             lookup_start: parts.extensions.get::<LookupStart>().copied(),
+            live: parts
+                .extensions
+                .get::<LiveSettings>()
+                .map(LiveSettings::limits),
         }))
     }
 }
@@ -142,6 +182,14 @@ pub(crate) struct Admission {
 pub(crate) struct Seed {
     revalidation: Revalidation,
     control: Option<ConnectionControl>,
+    max_transfer: Duration,
+}
+
+/// What the response body holds, so that it is released when hyper drops the body: the
+/// connection's media-stream guard and the signal [`Outflow::finish`] waits for.
+pub(crate) struct Lease {
+    _media: Option<MediaGuard>,
+    _gone: oneshot::Sender<()>,
 }
 
 impl Transfers {
@@ -166,30 +214,29 @@ impl Transfers {
         conn: &Conn,
         caller: &Caller,
     ) -> Result<Admission, Box<Response>> {
+        let caps = conn.live.as_ref().map_or(self.caps, |live| {
+            Caps::from_limits(live, self.caps.max_transfer)
+        });
         let (Some(checker), Some(LookupStart(since))) = (conn.checker.clone(), conn.lookup_start)
         else {
             return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
         };
-        let media =
-            match &conn.control {
-                Some(c) => Some(c.media().try_other(self.caps.media_budget).map_err(
-                    |refusal| {
-                        let mut resp =
-                            coded_response(StatusCode::SERVICE_UNAVAILABLE, refusal.code());
-                        resp.headers_mut()
-                            .insert(RETRY_AFTER, HeaderValue::from_static("5"));
-                        Box::new(resp)
-                    },
-                )?),
-                None => None,
-            };
+        let media = match &conn.control {
+            Some(c) => Some(c.media().try_other(caps.media_budget).map_err(|refusal| {
+                let mut resp = coded_response(StatusCode::SERVICE_UNAVAILABLE, refusal.code());
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+                Box::new(resp)
+            })?),
+            None => None,
+        };
         let (slots, total, per) = match class {
             Class::Download => (
                 &self.downloads,
-                self.caps.downloads,
-                self.caps.downloads_per_principal,
+                caps.downloads,
+                caps.downloads_per_principal,
             ),
-            Class::Clip => (&self.clips, self.caps.clips, self.caps.clips_per_principal),
+            Class::Clip => (&self.clips, caps.clips, caps.clips_per_principal),
         };
         let slot = slots
             .try_acquire(caller.principal(), total, per)
@@ -199,7 +246,7 @@ impl Transfers {
                         (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "5")]).into_response()
                     }
                     Refusal::Global => {
-                        (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]).into_response()
+                        (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "5")]).into_response()
                     }
                 })
             })?;
@@ -213,6 +260,7 @@ impl Transfers {
                     checker,
                 },
                 control: conn.control.clone(),
+                max_transfer: caps.max_transfer,
             },
         })
     }
@@ -228,23 +276,37 @@ impl Transfers {
 }
 
 impl Seed {
-    /// Starts the credential re-validation and builds the pump's outflow. `total` is the number
-    /// of bytes the body will carry; the floor is measured against it.
+    /// Starts the credential re-validation and builds the pump's outflow and the body's lease.
+    /// `total` is the number of bytes the body will carry; the floor is measured against it.
     pub(crate) fn start(
         self,
         slot: Slot,
+        media: Option<MediaGuard>,
         tx: mpsc::Sender<Bytes>,
         idle: Duration,
         total: u64,
-    ) -> Outflow {
-        Outflow {
+    ) -> (Outflow, Lease) {
+        let now = Instant::now();
+        let (gone_tx, gone) = oneshot::channel();
+        let flow = Outflow {
             tx,
             idle,
             watch: revalidation::spawn(self.revalidation),
-            floor: Floor::new(total, Instant::now()),
+            floor: Floor::new(total, now),
             control: self.control,
+            last_sent: now,
+            limit: now.checked_add(self.max_transfer).unwrap_or(now),
+            cut: false,
+            gone,
             _slot: slot,
-        }
+        };
+        (
+            flow,
+            Lease {
+                _media: media,
+                _gone: gone_tx,
+            },
+        )
     }
 }
 
@@ -265,6 +327,11 @@ impl Floor {
             need: total.min(FLOOR_BYTES),
             remaining: total,
         }
+    }
+
+    /// The producer spent `gap` reading: that is not the reader's time, so the window waits.
+    fn shift(&mut self, gap: Duration) {
+        self.window_end = self.window_end.checked_add(gap).unwrap_or(self.window_end);
     }
 
     /// `n` more bytes were taken by the body.
@@ -297,31 +364,48 @@ pub(crate) struct Outflow {
     watch: Watch,
     floor: Floor,
     control: Option<ConnectionControl>,
+    /// When the last chunk was queued (or the transfer began): what lies between that and the next
+    /// `send` is the producer's time.
+    last_sent: Instant,
+    /// When the transfer reaches [`MAX_TRANSFER`].
+    limit: Instant,
+    /// The connection was aborted: there is nothing left to wait for.
+    cut: bool,
+    gone: oneshot::Receiver<()>,
     _slot: Slot,
 }
 
 impl Outflow {
     /// Sends one chunk. `false` ends the pump: the client is gone, the credential was revoked, a
     /// period of the re-validation failed for the third time, the chunk waited longer than the idle
-    /// timeout or the reader is below the floor (the last three have aborted the connection and
-    /// waited, bounded, for it to end). The body then fails: the client sees a truncated body.
+    /// timeout, the reader is below the floor or the transfer reached its maximum duration (the
+    /// last four have aborted the connection and waited, bounded, for it to end). The body then
+    /// fails: the client sees a truncated body.
     pub(crate) async fn send(&mut self, chunk: Bytes) -> bool {
         let n = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let idle_end = Instant::now()
-            .checked_add(self.idle)
-            .unwrap_or_else(Instant::now);
+        let entered = Instant::now();
+        self.floor
+            .shift(entered.saturating_duration_since(self.last_sent));
+        let idle_end = entered.checked_add(self.idle).unwrap_or(entered);
         let permit = loop {
             let window = self.floor.window_end;
             tokio::select! {
                 biased;
                 ended = self.watch.ended() => {
                     if ended == Ended::Failed {
+                        self.cut = true;
                         cut(self.control.as_ref()).await;
                     }
                     return false;
                 }
+                () = sleep_until(self.limit) => {
+                    self.cut = true;
+                    cut(self.control.as_ref()).await;
+                    return false;
+                }
                 () = sleep_until(window) => {
                     if !self.floor.met(Instant::now()) {
+                        self.cut = true;
                         cut(self.control.as_ref()).await;
                         return false;
                     }
@@ -331,6 +415,7 @@ impl Outflow {
                     // The body was dropped: the client is gone.
                     Ok(Err(_)) => return false,
                     Err(_) => {
+                        self.cut = true;
                         cut(self.control.as_ref()).await;
                         return false;
                     }
@@ -339,7 +424,37 @@ impl Outflow {
         };
         permit.send(chunk);
         self.floor.taken(n);
+        self.last_sent = Instant::now();
         true
+    }
+
+    /// Ends the pump's part and keeps the slot until the **body** is gone. The channel closes, so
+    /// the body ends (cleanly after every byte, with an error otherwise); if it is not dropped
+    /// within the idle timeout (a reader that stopped, whose h2 stream window is at zero) or the
+    /// transfer reaches its maximum duration, the connection is aborted (R9) and the slot is
+    /// kept until it has ended. Nothing to wait for after an abort that already happened.
+    pub(crate) async fn finish(self) {
+        let Self {
+            tx,
+            idle,
+            watch,
+            control,
+            limit,
+            cut: already,
+            mut gone,
+            _slot,
+            ..
+        } = self;
+        drop((tx, watch));
+        if already {
+            return;
+        }
+        let now = Instant::now();
+        let by = now.checked_add(idle).unwrap_or(now).min(limit);
+        // The sender is dropped with the body: `Err` is the answer.
+        if timeout_at(by, &mut gone).await.is_err() {
+            cut(control.as_ref()).await;
+        }
     }
 }
 
@@ -353,252 +468,4 @@ async fn cut(control: Option<&ConnectionControl>) {
 }
 
 #[cfg(test)]
-#[expect(clippy::arithmetic_side_effects, reason = "test code")]
-mod tests {
-    use super::*;
-
-    fn at(secs: u64) -> Instant {
-        Instant::now() + Duration::from_secs(secs)
-    }
-
-    /// The floor over every `(total, taken in the window, window over?)`: a window that is not
-    /// over never fails; one that is over fails exactly when fewer than `min(total, floor)` were
-    /// taken, and a met window starts the next with `min(remaining, floor)` to take.
-    #[tokio::test(start_paused = true)]
-    async fn the_floor_is_met_exactly_at_min_of_total_and_floor_bytes() {
-        let totals = [
-            0,
-            1,
-            FLOOR_BYTES - 1,
-            FLOOR_BYTES,
-            FLOOR_BYTES + 1,
-            u64::MAX,
-        ];
-        for total in totals {
-            let need = total.min(FLOOR_BYTES);
-            for taken in [0, need.saturating_sub(1), need, need.saturating_add(1)] {
-                let mut floor = Floor::new(total, Instant::now());
-                floor.taken(taken.min(total));
-                let got = taken.min(total);
-                assert!(
-                    floor.met(Instant::now()),
-                    "an open window never fails ({total}, {taken})"
-                );
-                assert_eq!(
-                    floor.met(at(30)),
-                    got >= need,
-                    "total {total}, taken {taken}"
-                );
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_met_window_starts_the_next_with_what_is_left() {
-        let total = FLOOR_BYTES + 10;
-        let mut floor = Floor::new(total, Instant::now());
-        floor.taken(FLOOR_BYTES);
-        assert!(floor.met(at(30)));
-        // 10 bytes are left: the next window needs those 10, no more.
-        assert_eq!(floor.need, 10);
-        assert!(!floor.met(at(60)), "nothing taken in the second window");
-        floor.taken(10);
-        assert!(floor.met(at(60)));
-    }
-
-    use axum::body::to_bytes;
-    use wardenlens_core::user::Role;
-
-    use crate::connection::connection_control;
-    use crate::revalidation::{BoxFuture, CheckError, Credential, Verdict};
-
-    struct AlwaysValid;
-
-    impl Revalidate for AlwaysValid {
-        fn check(
-            self: Arc<Self>,
-            _credential: Credential,
-        ) -> BoxFuture<'static, Result<Verdict, CheckError>> {
-            Box::pin(std::future::ready(Ok(Verdict::Valid)))
-        }
-    }
-
-    fn caller(n: u8) -> Caller {
-        Caller::Token {
-            role: Role::Viewer,
-            id: format!("t{n}"),
-        }
-    }
-
-    fn conn(control: Option<&ConnectionControl>) -> Conn {
-        Conn {
-            control: control.cloned(),
-            checker: Some(Arc::new(AlwaysValid)),
-            lookup_start: Some(LookupStart(Instant::now())),
-        }
-    }
-
-    const CAPS: Caps = Caps {
-        downloads: 3,
-        downloads_per_principal: 1,
-        clips: 2,
-        clips_per_principal: 1,
-        media_budget: 1,
-    };
-
-    async fn answer(resp: Response) -> (StatusCode, Option<String>, String) {
-        let status = resp.status();
-        let retry = resp
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
-        (status, retry, String::from_utf8(body.to_vec()).unwrap())
-    }
-
-    /// The order of refusals of ADR 0008 section 6 rule 4 over every combination of the three
-    /// limits being reached: the connection budget first, then the per-principal cap, then the
-    /// global cap; a refusal changes no count of any kind.
-    #[tokio::test(start_paused = true)]
-    async fn refusals_come_in_the_adr_order_and_hold_nothing() {
-        for class in [Class::Download, Class::Clip] {
-            let (total, _) = match class {
-                Class::Download => (CAPS.downloads, 0),
-                Class::Clip => (CAPS.clips, 0),
-            };
-            for (budget_full, per_full, global_full) in [
-                (false, false, false),
-                (true, false, false),
-                (false, true, false),
-                (false, false, true),
-                (true, true, false),
-                (true, false, true),
-                (false, true, true),
-                (true, true, true),
-            ] {
-                let t = Transfers::new(CAPS);
-                let (control, _end) = connection_control(Duration::from_secs(120));
-                let mut held = Vec::new();
-                if budget_full {
-                    held.push(control.media().try_other(CAPS.media_budget).unwrap());
-                }
-                let mut slots = Vec::new();
-                if per_full {
-                    slots.push(t.admit(class, &conn(None), &caller(0)).ok().unwrap());
-                }
-                let mut other = 1;
-                while global_full && slots.len() < total {
-                    slots.push(t.admit(class, &conn(None), &caller(other)).ok().unwrap());
-                    other += 1;
-                }
-                let (open, counts) = (t.open(class), control.media().counts());
-                let got = t.admit(class, &conn(Some(&control)), &caller(0));
-                let label =
-                    format!("{class:?} budget {budget_full} per {per_full} global {global_full}");
-                let want = if budget_full {
-                    Some((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "5",
-                        r#"{"error":"connection_busy"}"#,
-                    ))
-                } else if per_full {
-                    Some((StatusCode::TOO_MANY_REQUESTS, "5", ""))
-                } else if global_full {
-                    Some((StatusCode::SERVICE_UNAVAILABLE, "1", ""))
-                } else {
-                    None
-                };
-                match (got, want) {
-                    (Ok(_), None) => {}
-                    (Err(resp), Some((status, retry, body))) => {
-                        let (s, r, b) = answer(*resp).await;
-                        assert_eq!((s, r.as_deref()), (status, Some(retry)), "{label}");
-                        if !body.is_empty() {
-                            assert_eq!(b, body, "{label}");
-                        }
-                        assert_eq!(t.open(class), open, "{label}: a refusal took a slot");
-                        assert_eq!(
-                            control.media().counts(),
-                            counts,
-                            "{label}: a refusal took a place"
-                        );
-                    }
-                    (Ok(_), Some(_)) => panic!("{label}: admitted"),
-                    (Err(_), None) => panic!("{label}: refused"),
-                }
-            }
-        }
-    }
-
-    /// Downloads and clips are two permit classes: a full class never refuses the other.
-    #[tokio::test(start_paused = true)]
-    async fn a_full_class_does_not_refuse_the_other() {
-        let caps = Caps {
-            downloads_per_principal: 8,
-            clips_per_principal: 8,
-            ..CAPS
-        };
-        for (full, other) in [
-            (Class::Clip, Class::Download),
-            (Class::Download, Class::Clip),
-        ] {
-            let t = Transfers::new(caps);
-            let total = if full == Class::Clip {
-                caps.clips
-            } else {
-                caps.downloads
-            };
-            let held: Vec<_> = (0..total)
-                .map(|_| t.admit(full, &conn(None), &caller(0)).ok().unwrap())
-                .collect();
-            assert!(
-                t.admit(full, &conn(None), &caller(0)).is_err(),
-                "{full:?} is full"
-            );
-            assert!(
-                t.admit(other, &conn(None), &caller(0)).is_ok(),
-                "{other:?} was refused"
-            );
-            drop(held);
-            assert_eq!(t.open(full), 0);
-        }
-    }
-
-    /// With no way to re-validate the request is `503` before anything is taken: no checker, no
-    /// `LookupStart`, or neither.
-    #[tokio::test(start_paused = true)]
-    async fn a_request_that_cannot_be_revalidated_is_refused_and_holds_nothing() {
-        let t = Transfers::new(CAPS);
-        let (control, _end) = connection_control(Duration::from_secs(120));
-        for (checker, start) in [(false, true), (true, false), (false, false)] {
-            let checker: Option<Arc<dyn Revalidate>> = if checker {
-                Some(Arc::new(AlwaysValid))
-            } else {
-                None
-            };
-            let c = Conn {
-                control: Some(control.clone()),
-                checker,
-                lookup_start: start.then(|| LookupStart(Instant::now())),
-            };
-            let resp = t.admit(Class::Download, &c, &caller(0)).err().unwrap();
-            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(t.open(Class::Download), 0);
-            assert_eq!(control.media().counts(), (0, 0));
-        }
-    }
-
-    /// A request with no connection handle takes no place of any budget, and the principal is the
-    /// credential's own: another principal is not counted against it.
-    #[tokio::test(start_paused = true)]
-    async fn no_connection_handle_means_no_budget_guard() {
-        let t = Transfers::new(CAPS);
-        let a = t
-            .admit(Class::Download, &conn(None), &caller(0))
-            .ok()
-            .unwrap();
-        assert!(a.media.is_none());
-        assert!(t.admit(Class::Download, &conn(None), &caller(1)).is_ok());
-    }
-}
+mod tests;

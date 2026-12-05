@@ -872,7 +872,7 @@
             "description": "A segment could not be read or the clip could not be built"
           },
           "503": {
-            "description": "The archive is unavailable, the index did not answer in time, every clip the service allows is running (`Retry-After: 1`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the clip settings were never given to the router"
+            "description": "The archive is unavailable, the index did not answer in time, every clip the service allows is running (`Retry-After: 5`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the clip settings were never given to the router"
           }
         },
         "summary": "A clip of a camera's recording, `from` to `to`, cut without re-encoding."
@@ -1645,7 +1645,7 @@
                 }
               }
             },
-            "description": "The archive is unavailable, every download the service allows is running (`Retry-After: 1`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the token store or the index did not answer in time"
+            "description": "The archive is unavailable, every download the service allows is running (`Retry-After: 5`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the token store or the index did not answer in time"
           }
         },
         "summary": "Streams a recorded segment (`video/mp4`), whole or as one byte range."

@@ -63,7 +63,7 @@
 //! [`crate::transfer`]): one slot of the connection's media-stream budget (`503 connection_busy`,
 //! `Retry-After: 5`), then the per-principal cap of its own permit class (`clip.max_concurrent_per_principal`,
 //! default 2: `429`, `Retry-After: 5`), then the class's global cap (`clip.max_concurrent`, default 4:
-//! `503`, `Retry-After: 1`). The class is its own, so stalled clips never make a download `503`. The
+//! `503`, `Retry-After: 5`). The class is its own, so stalled clips never make a download `503`. The
 //! credential is re-validated every 30 s on a task of its own (ADR 0008 section 6): a revoke
 //! truncates the body, a third failed period aborts the connection. A reader below the floor of
 //! the outflow is cut. A refusal holds no slot of any kind.
@@ -360,7 +360,7 @@ fn checked_range(
         (status = 422, description = "No fragment of the range starts with a sync sample (`no_sync_start`), too many fragments (`too_many_fragments`), a fragment too large to buffer (`fragment_too_large`) or a segment that cannot be read (`unprocessable_segment`)", body = ErrorBody),
         (status = 500, description = "A segment could not be read or the clip could not be built", body = ErrorBody),
         (status = 429, description = "The principal already holds its share of clips and recaps; `Retry-After: 5`", body = ErrorBody),
-        (status = 503, description = "The archive is unavailable, the index did not answer in time, every clip the service allows is running (`Retry-After: 1`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the clip settings were never given to the router")
+        (status = 503, description = "The archive is unavailable, the index did not answer in time, every clip the service allows is running (`Retry-After: 5`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the clip settings were never given to the router")
     )
 )]
 pub(crate) async fn get_clip<D, C, R, F>(
@@ -913,10 +913,10 @@ where
         .collect();
     let (tx, rx) = mpsc::channel(1);
     let remaining = plan.output_len();
-    let flow = seed.start(slot, tx, ports.idle, remaining);
+    let (flow, lease) = seed.start(slot, media, tx, ports.idle, remaining);
     tokio::spawn(clip_pump(handles, plan, flow));
     let mut resp = resp;
-    *resp.body_mut() = Body::new(PumpBody::new(rx, remaining, media));
+    *resp.body_mut() = Body::new(PumpBody::new(rx, remaining, lease));
     Ok(resp)
 }
 
@@ -1027,7 +1027,16 @@ async fn send_chunks(flow: &mut Outflow, bytes: Vec<u8>) -> bool {
 /// one at a time. Ends, dropping the handles and the slot, when everything is sent, the client
 /// goes away, the outflow ends it (see [`Outflow::send`]), or a piece no longer matches the plan.
 /// The body notices the early end by its byte count.
-async fn clip_pump<H>(mut handles: Vec<Option<H>>, plan: ClipPlan, mut flow: Outflow)
+async fn clip_pump<H>(handles: Vec<Option<H>>, plan: ClipPlan, mut flow: Outflow)
+where
+    H: Read + Seek + Send + 'static,
+{
+    send_clip(handles, &plan, &mut flow).await;
+    // Whatever ended the sending, the slot lasts until the body is gone (see `Outflow::finish`).
+    flow.finish().await;
+}
+
+async fn send_clip<H>(mut handles: Vec<Option<H>>, plan: &ClipPlan, flow: &mut Outflow)
 where
     H: Read + Seek + Send + 'static,
 {
@@ -1040,7 +1049,7 @@ where
     else {
         return;
     };
-    if !send_chunks(&mut flow, init).await {
+    if !send_chunks(flow, init).await {
         return;
     }
     for step in plan.copies() {
@@ -1059,7 +1068,7 @@ where
         else {
             return;
         };
-        if !send_chunks(&mut flow, piece).await {
+        if !send_chunks(flow, piece).await {
             return;
         }
     }

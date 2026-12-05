@@ -7,7 +7,7 @@ use tokio::task::JoinSet;
 
 use super::*;
 use crate::connection::ConnectionControl;
-use crate::tests::transfer_support::{BIG, Conn, read_slowly, settle, until};
+use crate::tests::transfer_support::{BIG, Conn, assert_cut_at, read_slowly, settle, until};
 use crate::tests::{OUTAGE_FAILED, OUTAGE_NONE, OUTAGE_UNAVAILABLE};
 
 fn shaped(f: impl FnOnce(&mut Limits)) -> Env {
@@ -206,7 +206,7 @@ async fn the_per_principal_cap_is_429_at_limit_plus_one_for_every_cap() {
     }
 }
 
-/// The global cap is still `503` with `Retry-After: 1` (a principal under its own cap), and the
+/// The global cap is still `503` with `Retry-After: 5` (a principal under its own cap), and the
 /// per-principal cap is checked first when both are reached.
 #[tokio::test(start_paused = true)]
 async fn the_global_cap_is_503_and_the_per_principal_cap_comes_first() {
@@ -227,7 +227,7 @@ async fn the_global_cap_is_503_and_the_per_principal_cap_comes_first() {
     // A third principal only meets the global cap.
     let third = e.dl(&e.another_auth(), None).await;
     assert_eq!(third.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(header_str(third.headers(), header::RETRY_AFTER), Some("1"));
+    assert_eq!(header_str(third.headers(), header::RETRY_AFTER), Some("5"));
 }
 
 // ---- credential re-validation --------------------------------------------------------------------
@@ -371,15 +371,13 @@ async fn a_reader_below_the_floor_is_cut_and_one_above_it_is_not() {
                 }
                 None => break,
             }
+            // The pump's read lands before the clock moves: producer time is not the reader's.
+            settle().await;
             tokio::time::advance(Duration::from_secs(period)).await;
         }
         assert_eq!(failed, cut, "period {period} s");
-        assert_eq!(
-            conn.was_aborted() || cut && failed,
-            cut,
-            "period {period} s"
-        );
         if cut {
+            until(|| conn.was_aborted()).await;
             assert!(got < data.len(), "period {period} s");
             // Two windows, the grace for the connection to end, and the reader's own pace.
             assert!(
@@ -393,6 +391,21 @@ async fn a_reader_below_the_floor_is_cut_and_one_above_it_is_not() {
             assert!(!conn.was_aborted(), "period {period} s");
         }
     }
+}
+
+/// The maximum duration: a reader that keeps well above the floor is not cut a second before the
+/// limit and is cut at it, and the slot comes back.
+#[tokio::test(start_paused = true)]
+async fn a_download_is_cut_at_its_maximum_duration_and_not_a_second_before() {
+    let e = shaped(|l| {
+        l.max_transfer = Duration::from_secs(100);
+        l.download_idle = Duration::from_secs(30);
+    });
+    e.files.put(1, Tier::Hot, &pattern(BIG));
+    let conn = Conn::new();
+    let mut resp = e.dl(&e.auth, Some(&conn.control)).await;
+    assert_cut_at(&mut resp, &conn, 100).await;
+    drop(resp);
 }
 
 // ---- HEAD ----------------------------------------------------------------------------------------

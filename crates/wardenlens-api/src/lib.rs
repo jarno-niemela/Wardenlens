@@ -221,6 +221,8 @@ struct Limits {
     clip_max_concurrent_per_principal: usize,
     /// Media streams one connection may hold (`live.max_media_streams_per_connection`).
     max_media_streams_per_connection: u32,
+    /// The longest a download or clip may last.
+    max_transfer: Duration,
 }
 
 const LIMITS: Limits = Limits {
@@ -233,6 +235,7 @@ const LIMITS: Limits = Limits {
     clip_max_concurrent: DEFAULT_CAPS.clips,
     clip_max_concurrent_per_principal: DEFAULT_CAPS.clips_per_principal,
     max_media_streams_per_connection: DEFAULT_CAPS.media_budget,
+    max_transfer: DEFAULT_CAPS.max_transfer,
 };
 
 /// Replaces non-JSON error responses (from the limit layers, `404`, `405`) with the
@@ -340,6 +343,7 @@ fn recording_ports<R, F>(lister: R, files: F, limits: Limits) -> Arc<RecordingPo
             clips: limits.clip_max_concurrent,
             clips_per_principal: limits.clip_max_concurrent_per_principal,
             media_budget: limits.max_media_streams_per_connection,
+            max_transfer: limits.max_transfer,
         }),
         idle: limits.download_idle,
     })
