@@ -3,6 +3,7 @@
 - Status: accepted (owner approved every "Owner actions" row on 2026-12-04, recorded on #496)
 - Date: 2026-12-04
 - Ticket: #496 (epic #495)
+- Consumed by ADR 0013 (#279): the staging restream client (new adapter crate `restream`) uses the pinned connector of section 4a, TLS 1.3 only, and may depend on `tls` like the vendor adapters (section 3); no new verifier code.
 - Amends: **ADR 0009 Options item 5 "Crypto provider: `ring` or `aws-lc-rs`"** (cited as section C.5 in #496 and #295), **ADR 0009
   Owner action 1** (the `ring` feature set of `rustls`, `tokio-rustls` and `rcgen`, the "feature guard" and the criterion that
   `deny.toml` bans `aws-lc-rs` and `aws-lc-sys`), **ADR 0009 section 8.3 and Appendix A** (keys "the `ring` provider loads": the
