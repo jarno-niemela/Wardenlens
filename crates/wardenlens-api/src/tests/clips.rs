@@ -2012,6 +2012,7 @@ async fn the_codec_fallbacks_own_error_is_reported() {
     );
 }
 mod adversary_308_r2;
+mod adversary_519_r1;
 
 // ---- round 3 ---------------------------------------------------------------------------------
 
