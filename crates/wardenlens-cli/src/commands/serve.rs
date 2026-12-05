@@ -10,6 +10,8 @@
 //!   inside the hot root refuses two instances over one hot root (see `wiring`). `Index::open`'s
 //!   own `flock` is released after the open, so `token` and `import` (which do not take the process
 //!   lock) serialise with the service only through that open. There is one `Index` per process.
+//! * A camera with a registered sub path also gets a sub-stream source (same host, login and Basic
+//!   opt-in as its main stream) for live view; it is never recorded (see `wiring`).
 //! * A camera whose host is missing from the vault, or whose vault entries cannot be read, is
 //!   logged **by id** and skipped; the others run. Its login is decrypted here into the stream
 //!   source and goes nowhere else.
@@ -28,7 +30,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use wardenlens_core::camera::{
-    Camera, CameraError, CameraId, Credential, DisplayName, Host, StreamRole,
+    Camera, CameraError, CameraId, Credential, DisplayName, Host, RtspPath, StreamRole,
 };
 use wardenlens_core::config::Config;
 use wardenlens_core::entry::EntryKind;
@@ -240,18 +242,32 @@ pub(super) fn camera_inputs(
                 if record.allow_basic_auth() {
                     tracing::warn!(camera = %record.id(), "Basic authentication is allowed for this camera: its password may cross the network in base64 cleartext");
                 }
-                let source = RetinaSource::new(
-                    secrets.host,
-                    record.port(),
-                    record.streams().main.clone(),
-                    secrets.credential,
-                    StreamRole::Main,
-                    SystemClock,
-                )
-                .with_open_options(
-                    OpenOptions::default().allow_basic_auth(record.allow_basic_auth()),
-                );
-                inputs.push(CameraInput { camera, source });
+                // The sub session has the same host, login and Basic opt-in as the main (ADR 0008 section 1);
+                // its credential copy stays in-process like the main's.
+                let source_for = |path: &RtspPath, role| {
+                    RetinaSource::new(
+                        secrets.host.clone(),
+                        record.port(),
+                        path.clone(),
+                        secrets.credential.clone(),
+                        role,
+                        SystemClock,
+                    )
+                    .with_open_options(
+                        OpenOptions::default().allow_basic_auth(record.allow_basic_auth()),
+                    )
+                };
+                let source = source_for(&record.streams().main, StreamRole::Main);
+                let sub = record
+                    .streams()
+                    .sub
+                    .as_ref()
+                    .map(|path| source_for(path, StreamRole::Sub));
+                inputs.push(CameraInput {
+                    camera,
+                    source,
+                    sub,
+                });
             }
             Err(reason) => {
                 tracing::error!(camera = %record.id(), reason, "camera skipped: vault entries unusable");
@@ -348,13 +364,28 @@ mod tests {
 
         /// Registers `id` in the index and, per `parts`, writes its vault entries.
         fn add(&self, id: &str, host: bool, name: bool, login: Option<(&str, &str)>) {
+            self.add_with_sub(id, host, name, login, None);
+        }
+
+        /// As `add`, with the registry's sub path of the camera.
+        fn add_with_sub(
+            &self,
+            id: &str,
+            host: bool,
+            name: bool,
+            login: Option<(&str, &str)>,
+            sub: Option<&str>,
+        ) {
             let id = CameraId::new(id).unwrap();
             let mut index = Index::open(self.config.database_path()).unwrap();
             let record = CameraRecord::new(
                 id.clone(),
                 ModelRef::new("acme", "c1").unwrap(),
                 NonZeroU16::new(554).unwrap(),
-                StreamSet::new(RtspPath::new("/s1").unwrap(), None),
+                StreamSet::new(
+                    RtspPath::new("/s1").unwrap(),
+                    sub.map(|p| RtspPath::new(p).unwrap()),
+                ),
             );
             index
                 .upsert_camera(&record, &[], UnixMs::new(1_700_000_000_000).unwrap())
@@ -413,6 +444,31 @@ mod tests {
 
     /// One camera with a missing entry is skipped; the others are kept. A camera without a login
     /// entry is anonymous, not an error.
+    /// A registered sub path gives the camera a sub source (same vault entries, so the same login); a camera
+    /// without one has none, and the camera shown to the API carries the registry's stream set.
+    #[test]
+    fn a_registered_sub_path_gives_the_camera_a_sub_source() {
+        let site = Site::new();
+        site.add_with_sub("cam-a", true, true, Some(("u", "p")), Some("/s2"));
+        site.add("cam-b", true, true, Some(("u", "p")));
+        let index = Index::open(site.config.database_path()).unwrap();
+        let inputs = camera_inputs(&site.config, &index, site.key()).unwrap();
+        let has_sub: Vec<(&str, bool)> = inputs
+            .iter()
+            .map(|i| (i.camera.id().as_str(), i.sub.is_some()))
+            .collect();
+        assert_eq!(has_sub, [("cam-a", true), ("cam-b", false)]);
+        assert_eq!(
+            inputs[0]
+                .camera
+                .streams()
+                .sub
+                .as_ref()
+                .map(RtspPath::as_str),
+            Some("/s2")
+        );
+    }
+
     #[test]
     fn an_incomplete_camera_is_skipped_and_the_others_run() {
         let site = Site::new();

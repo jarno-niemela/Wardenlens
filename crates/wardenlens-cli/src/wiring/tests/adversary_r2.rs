@@ -58,6 +58,7 @@ fn a_clean_stop_does_not_wait_for_a_hung_dns_lookup() {
                 vec![CameraInput {
                     camera: camera("cam-dns", "camera.invalid"),
                     source,
+                    sub: None,
                 }],
                 quick(),
             )
