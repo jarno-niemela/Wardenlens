@@ -58,6 +58,7 @@ mod layout;
 pub mod listeners;
 mod monitor;
 pub mod paths;
+pub mod png;
 mod policy;
 mod procfs;
 mod report;
