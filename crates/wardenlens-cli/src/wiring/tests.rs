@@ -45,6 +45,7 @@ mod adversary_r3;
 mod bounds;
 mod bounds_paused;
 mod events_ws_300;
+mod live_302;
 mod live_tee;
 mod round2;
 mod sessions_447;
@@ -149,7 +150,21 @@ impl Site {
 
     /// As `new`, with `ui.assets_dir` set to `assets` (a canonical absolute path outside the site).
     fn with_ui(assets: Option<&Path>) -> Self {
+        Self::build(assets, "", "")
+    }
+
+    /// As `new`, with `api_extra` lines added to `[api]` and a `[live]` section holding `live_extra`.
+    fn with_net(api_extra: &str, live_extra: &str) -> Self {
+        Self::build(None, api_extra, live_extra)
+    }
+
+    fn build(assets: Option<&Path>, api_extra: &str, live_extra: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let live = if live_extra.is_empty() {
+            String::new()
+        } else {
+            format!("[live]\n{live_extra}\n")
+        };
         let ui = assets.map_or_else(String::new, |a| {
             format!("[ui]\nassets_dir = \"{}\"\n", a.display())
         });
@@ -159,9 +174,9 @@ impl Site {
         }
         fs::write(dir.path().join("archive").join(ARCHIVE_MARKER), b"").unwrap();
         let config = Config::from_toml_str(&format!(
-            "[api]\nlisten = \"127.0.0.1:8080\"\n[storage]\nhot_root = \"{t}/hot\"\n\
+            "[api]\nlisten = \"127.0.0.1:8080\"\n{api_extra}\n[storage]\nhot_root = \"{t}/hot\"\n\
              archive_root = \"{t}/archive\"\n[recording]\nsegment_target_secs = 10\n\
-             [database]\npath = \"{t}/state/index.db\"\n[secrets]\nkey_file = \"{t}/keys/k\"\n{ui}"
+             [database]\npath = \"{t}/state/index.db\"\n[secrets]\nkey_file = \"{t}/keys/k\"\n{ui}{live}"
         ))
         .unwrap();
         let mut index = Index::open(config.database_path()).unwrap();
@@ -355,10 +370,12 @@ async fn e2e_recordings_are_listed_both_tiers_are_shown_and_a_failing_camera_is_
                 CameraInput {
                     camera: camera("cam-bad", "192.0.2.20"),
                     source: Fake::Fails,
+                    sub: None,
                 },
                 CameraInput {
                     camera: camera("cam-ok", "192.0.2.10"),
                     source: Fake::Live(Some(rx)),
+                    sub: None,
                 },
             ],
             quick(),
@@ -427,6 +444,7 @@ async fn shutdown_flushes_and_indexes_the_open_segment_within_the_deadline() {
             vec![CameraInput {
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
+                sub: None,
             }],
             quick(),
         )

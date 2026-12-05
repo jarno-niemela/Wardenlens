@@ -83,10 +83,12 @@ pub(crate) const STORAGE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long shutdown may take (ticket #68: exit 0 within 10 s).
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
-/// One camera to run: what the API shows of it and the source its main stream is read from.
+/// One camera to run: what the API shows of it, the source its main stream is read from and, when the camera
+/// has a sub stream, the source of that (same credentials and Basic opt-in as the main; never recorded).
 pub(crate) struct CameraInput<S> {
     pub(crate) camera: Camera,
     pub(crate) source: S,
+    pub(crate) sub: Option<S>,
 }
 
 /// The hub handles of the cameras that started (a test hook).
@@ -109,6 +111,9 @@ pub(crate) struct Tuning {
     /// Test hook: every camera's live hub handle is pushed here when it starts.
     #[cfg(test)]
     pub(crate) live_probe: Option<LiveProbe>,
+    /// Test hook: every camera's sub-stream hub handle is pushed here when its session starts.
+    #[cfg(test)]
+    pub(crate) sub_probe: Option<LiveProbe>,
     /// Two directories of one filesystem as hot and archive (storage's test switch).
     #[cfg(test)]
     pub(crate) allow_same_filesystem: bool,
@@ -123,6 +128,7 @@ pub(crate) struct Tuning {
 struct Hooks {
     before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
     live_probe: Option<LiveProbe>,
+    sub_probe: Option<LiveProbe>,
 }
 
 #[cfg(test)]
@@ -131,6 +137,7 @@ impl Tuning {
         Hooks {
             before_recorder: self.before_recorder.clone(),
             live_probe: self.live_probe.clone(),
+            sub_probe: self.sub_probe.clone(),
         }
     }
 }
@@ -148,6 +155,8 @@ impl Default for Tuning {
             before_recorder: None,
             #[cfg(test)]
             live_probe: None,
+            #[cfg(test)]
+            sub_probe: None,
             #[cfg(test)]
             allow_same_filesystem: false,
             #[cfg(test)]
@@ -209,7 +218,10 @@ impl wardenlens_core::time::Clock for SystemClock {
 
 /// A camera whose tasks are running.
 struct Running {
+    id: CameraId,
     supervisor: JoinHandle<()>,
+    /// The sub-stream session; `None` for a camera without a sub stream, or with live off.
+    sub: Option<live::SubStarted>,
     /// The hub's pump and ticker; `None` when the live limits were refused (the recorder runs regardless). The
     /// pump ends when the recorder's frame source (which owns the tee) is dropped.
     live: Option<wardenlens_live::ProducerTasks>,
@@ -385,6 +397,7 @@ where
 
     let links = Links::default();
     let cancel = CancelToken::new();
+    let live_limits = live::limits();
     let (running, directory) = start_cameras(
         cameras,
         &Shared {
@@ -396,6 +409,7 @@ where
             stop: stop.clone(),
             links: links.clone(),
             reconciled: &reconciled,
+            live_limits,
             #[cfg(test)]
             hooks: tuning.hooks(),
         },
@@ -410,6 +424,7 @@ where
     let stop_http = CancelToken::new();
     let router = with_event_socket(router, event_socket_settings(config, &stop_http));
     let router = with_clips(router, clip_settings());
+    let router = with_live_route(router, config, &running, live_limits, &stop_http);
     let http = tokio::spawn(http::serve(
         listener,
         router,
@@ -430,6 +445,37 @@ where
     shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
 }
 
+/// Gives the router the live route's settings: every started camera's hubs as the one live source, the
+/// configured client classifier, and a stop signal that fires with the HTTP server's (a live stream then ends
+/// `wlnd` 5). Without live limits the router stays as it is and the live route answers `503` (fail closed).
+fn with_live_route(
+    router: axum::Router,
+    config: &Config,
+    running: &[Running],
+    limits: Option<wardenlens_core::live::LiveLimits>,
+    stop_http: &CancelToken,
+) -> axum::Router {
+    let hubs = live::Hubs::new(running.iter().filter_map(|r| {
+        let main = r.live_hub.clone()?;
+        Some((r.id.clone(), main, r.sub.as_ref().map(|s| s.hub.clone())))
+    }));
+    let Some(settings) = live::settings(config, hubs, limits, stop_signal(stop_http)) else {
+        return router;
+    };
+    wardenlens_api::with_live(router, settings)
+}
+
+/// A signal that fires when `stop_http` is cancelled (detached: it ends with that or with the runtime).
+fn stop_signal(stop_http: &CancelToken) -> wardenlens_api::ShutdownSignal {
+    let (trigger, signal) = wardenlens_api::shutdown_channel();
+    let stop = stop_http.clone();
+    drop(tokio::spawn(async move {
+        stop.cancelled().await;
+        trigger.fire();
+    }));
+    signal
+}
+
 /// The clip route's settings: the ADR 0008 default caps and the wall clock. The recap also needs
 /// the event lister, which the service does not have wired yet: `/recap` answers `503` until it
 /// is (the TOML keys of the `clip.*` and `recap.*` caps and the lister are #315's).
@@ -445,13 +491,7 @@ fn clip_settings() -> ClipSettings {
 /// itself with `1001` (`GracefulShutdown::watch` does not see an upgraded socket). A cap that
 /// cannot be represented is `0`: fail closed, every upgrade refused.
 fn event_socket_settings(config: &Config, stop_http: &CancelToken) -> EventSocketSettings {
-    let (trigger, signal) = wardenlens_api::shutdown_channel();
-    let stop = stop_http.clone();
-    // Detached on purpose: it ends when the server is asked to stop (or with the runtime).
-    drop(tokio::spawn(async move {
-        stop.cancelled().await;
-        trigger.fire();
-    }));
+    let signal = stop_signal(stop_http);
     let cap = |n: u32| usize::try_from(n).unwrap_or(0);
     EventSocketSettings::new(
         cap(config.event_ws_max_connections()),
@@ -662,7 +702,7 @@ async fn start_cameras<S: StreamSource>(
             wake: storage.waker(),
             seed: u64::try_from(position).unwrap_or(0),
         };
-        if let Ok(r) = setup.start(&id, input.source).await {
+        if let Ok(r) = setup.start(&id, input.source, input.sub).await {
             running.push(r);
             directory.push(input.camera);
         } else if !shared.stop.is_cancelled() {
@@ -681,6 +721,10 @@ async fn stop_all(
 ) -> bool {
     let mut on_time = true;
     for r in running {
+        // The sub session first: it has no recorder to flush, and it ends with the same cancel.
+        if let Some(sub) = r.sub {
+            on_time &= end_sub(deadline, sub).await;
+        }
         on_time &= within(deadline, r.supervisor).await.is_some();
         if let Some(health) = within(deadline, r.recorder).await {
             tracing::info!(
@@ -717,6 +761,20 @@ async fn end_live(deadline: Instant, live: wardenlens_live::ProducerTasks) -> bo
     // The ticker ends within a tick of the hub closing; make sure either way.
     live.ticks.abort();
     done
+}
+
+/// Waits for a camera's sub-stream session until `deadline`: its supervisor (which owns the source and its
+/// credentials), the feeder and the hub's tasks. Whatever overran the deadline is aborted, so that no sub task
+/// outlives the stop. `false` if any part overran.
+async fn end_sub(deadline: Instant, sub: live::SubStarted) -> bool {
+    let supervisor = sub.supervisor.abort_handle();
+    let feeder = sub.feeder.abort_handle();
+    let mut on_time = within(deadline, sub.supervisor).await.is_some();
+    on_time &= within(deadline, sub.feeder).await.is_some();
+    on_time &= end_live(deadline, sub.tasks).await;
+    supervisor.abort();
+    feeder.abort();
+    on_time
 }
 
 /// Awaits `handle` until `deadline`. `None` when it did not finish in time or panicked.
@@ -761,6 +819,8 @@ struct Shared<'a> {
     hooks: Hooks,
     /// The start-up reconciliation: the newest key it saw per camera is the recorder's seed.
     reconciled: &'a Reconciled,
+    /// The live limits; `None` when live is off.
+    live_limits: Option<wardenlens_core::live::LiveLimits>,
 }
 
 /// What one camera's tasks need.
@@ -774,7 +834,12 @@ impl Setup<'_> {
     /// Builds the recorder first (so a failure leaves nothing running), then the ingest
     /// supervisor and the watchers. The recorder's set-up reads the index and clones a
     /// descriptor, so it runs on the blocking pool. The error is logged here without detail.
-    async fn start<S: StreamSource>(self, id: &CameraId, source: S) -> Result<Running, ()> {
+    async fn start<S: StreamSource>(
+        self,
+        id: &CameraId,
+        source: S,
+        sub: Option<S>,
+    ) -> Result<Running, ()> {
         let shared = self.shared;
         let built = {
             let (id, hot, index) = (id.clone(), Arc::clone(&shared.hot), shared.index.clone());
@@ -824,10 +889,11 @@ impl Setup<'_> {
             shared.links.clone(),
             wall_now,
         ));
+        let sub = self.start_sub(id, sub);
         let wake_watcher = wire_storage_wake(health, self.wake);
         // The recorder's own thread offers each frame it takes to the live tee, without waiting, before it
         // processes it (ADR 0008 section 1): the supervisor sends straight into the recorder's channel as before.
-        let live::Started { tee, tasks, hub } = live::start(id);
+        let live::Started { tee, tasks, hub } = live::start(id, shared.live_limits.as_ref());
         #[cfg(test)]
         if let (Some(probe), Some(hub)) = (&shared.hooks.live_probe, &hub) {
             probe
@@ -839,12 +905,47 @@ impl Setup<'_> {
             recorder.run(live::TeedSource::new(ChannelSource::new(frames), tee))
         });
         Ok(Running {
+            id: id.clone(),
             supervisor,
+            sub,
             live: tasks,
             live_hub: hub,
             recorder,
             wake_watcher,
         })
+    }
+}
+
+impl Setup<'_> {
+    /// The camera's sub-stream session, or the one log line that says it has none. Live off: no session (the
+    /// source is dropped unopened).
+    fn start_sub<S: StreamSource>(
+        &self,
+        id: &CameraId,
+        sub: Option<S>,
+    ) -> Option<live::SubStarted> {
+        let shared = self.shared;
+        let Some(source) = sub else {
+            tracing::info!(camera = %id, "no sub stream registered; live view uses the main stream");
+            return None;
+        };
+        let limits = shared.live_limits.as_ref()?;
+        let started = live::start_sub(
+            id,
+            source,
+            limits,
+            shared.supervisor,
+            shared.cancel.clone(),
+            self.seed,
+        );
+        #[cfg(test)]
+        if let Some(probe) = &shared.hooks.sub_probe {
+            probe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(started.hub.clone());
+        }
+        Some(started)
     }
 }
 

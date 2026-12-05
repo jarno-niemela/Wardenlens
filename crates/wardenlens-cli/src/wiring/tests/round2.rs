@@ -323,6 +323,7 @@ async fn a_stop_signal_during_camera_start_up_does_not_wait_for_the_camera() {
             vec![CameraInput {
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Counting(Arc::clone(&opens)),
+                sub: None,
             }],
             tuning,
         )

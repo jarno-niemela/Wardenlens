@@ -49,7 +49,7 @@ impl LogGate {
 }
 
 /// The fixed name of a failure kind, as the API spells it.
-fn kind_name(kind: FailureKind) -> &'static str {
+pub(super) fn kind_name(kind: FailureKind) -> &'static str {
     match kind {
         FailureKind::Timeout => "timeout",
         FailureKind::Refused => "refused",
