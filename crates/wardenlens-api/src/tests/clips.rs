@@ -1122,13 +1122,10 @@ async fn a_reader_just_under_the_idle_timeout_is_not_cut() {
     let mut got = 0usize;
     while let Some(frame) = resp.body_mut().frame().await {
         got += frame.unwrap().into_data().unwrap().len();
-        // Let the pump fill the slot and block on the next chunk, so that its idle timer is armed
-        // before time moves; then let it observe the timer before the next read. (A timeout polls
-        // its future first: without the second pause a pump that had already passed its deadline
-        // would still see the freed slot and succeed.) A timeout shorter than the pause fires.
-        settle().await;
-        tokio::time::advance(IDLE.checked_sub(Duration::from_millis(1)).unwrap()).await;
-        settle().await;
+        // Pause just under the timeout. Paused time auto-advances only once the pump is idle with
+        // its timer armed, so the pump has blocked on the next chunk before time moves, and it
+        // observes the elapsed pause before the next read. A timeout shorter than the pause fires.
+        tokio::time::sleep(IDLE.checked_sub(Duration::from_millis(1)).unwrap()).await;
     }
     assert_eq!(got, len);
 }
@@ -1822,17 +1819,16 @@ async fn a_stalled_reader_is_cut_at_the_idle_timeout_and_not_before() {
     e.put(1, Tier::Hot, T0, fat(3, 300_000), 3_000);
     let resp = e.clip(T0, T0 + 3_000).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    // Never read: the pump fills the slot and blocks on the next chunk with its timer armed.
-    settle().await;
-    tokio::time::advance(IDLE.checked_sub(Duration::from_millis(1)).unwrap()).await;
-    settle().await;
+    // Never read. Under paused time the clock only auto-advances once every task is idle and no
+    // blocking read is in flight, so `sleep` returns only after the pump has finished its read and
+    // armed its idle timer at t = 0 (a fixed `settle()` does not guarantee that: #519).
+    tokio::time::sleep(IDLE.checked_sub(Duration::from_millis(1)).unwrap()).await;
     assert_eq!(
         e.files.open_handles(),
         1,
         "not cut a millisecond before the timeout"
     );
-    tokio::time::advance(Duration::from_millis(2)).await;
-    settle().await;
+    tokio::time::sleep(Duration::from_millis(2)).await;
     assert_eq!(e.files.open_handles(), 0, "cut once the timeout has passed");
     drop(resp);
 }
@@ -2016,6 +2012,7 @@ async fn the_codec_fallbacks_own_error_is_reported() {
     );
 }
 mod adversary_308_r2;
+mod adversary_519_r1;
 
 // ---- round 3 ---------------------------------------------------------------------------------
 
