@@ -209,7 +209,8 @@ async fn a_body_aborted_by_a_changed_fragment_frees_its_slot() {
     let e = env_with(
         Limits {
             download_idle: IDLE,
-            max_downloads: 1,
+            clip_max_concurrent: 1,
+            clip_max_concurrent_per_principal: 1,
             ..LIMITS
         },
         ClipLimits::default(),

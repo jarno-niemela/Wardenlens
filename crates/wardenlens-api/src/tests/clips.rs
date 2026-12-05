@@ -426,10 +426,11 @@ struct Env {
     lister: Arc<ClipLister>,
     events: Arc<ClipEvents>,
     now: Arc<AtomicI64>,
+    store: Arc<FakeStore>,
 }
 
 fn env_with(limits: Limits, clip: ClipLimits, with_events: bool) -> Env {
-    let store = FakeStore::default();
+    let store = Arc::new(FakeStore::default());
     let token = Token::generate().unwrap();
     store.add(&token, false);
     let files = Arc::new(Files::new());
@@ -441,7 +442,7 @@ fn env_with(limits: Limits, clip: ClipLimits, with_events: bool) -> Env {
         ..FakeDirectory::default()
     };
     let app = build(
-        Arc::new(store),
+        Arc::clone(&store),
         directory,
         FakeStatus::default(),
         FakeStorage::default(),
@@ -460,6 +461,7 @@ fn env_with(limits: Limits, clip: ClipLimits, with_events: bool) -> Env {
         lister,
         events,
         now,
+        store,
     }
 }
 
@@ -1066,7 +1068,8 @@ async fn a_slow_reader_is_dropped_after_the_idle_timeout_and_counts_against_the_
     let e = env_with(
         Limits {
             download_idle: IDLE,
-            max_downloads: 1,
+            clip_max_concurrent: 1,
+            clip_max_concurrent_per_principal: 2,
             ..LIMITS
         },
         ClipLimits::default(),
@@ -1076,13 +1079,18 @@ async fn a_slow_reader_is_dropped_after_the_idle_timeout_and_counts_against_the_
     let mut first = e.clip(T0, T0 + 3_000).await;
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(e.files.open_handles(), 1);
-    // The one slot is taken: a second clip and a recordings download are both refused, and the
-    // refusal opens nothing.
+    // The one clip slot is taken: a second clip is refused, and the refusal opens nothing. A
+    // recordings download is not: clips have a permit class of their own (#395).
     let second = e.clip(T0, T0 + 3_000).await;
     assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(hdr(second.headers(), "retry-after"), Some("1"));
+    assert_eq!(e.files.open_handles(), 1);
     let dl = e.get("/api/v1/recordings/1/file").await;
-    assert_eq!(dl.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(dl.status(), StatusCode::OK);
+    drop(dl);
+    for _ in 0..10 {
+        settle().await;
+    }
     assert_eq!(e.files.open_handles(), 1);
     // The reader never polls: the pump drops the handle after the idle timeout.
     advance_until(IDLE, || e.files.open_handles() == 0).await;
@@ -2169,3 +2177,5 @@ async fn a_codec_fallback_for_an_event_ahead_of_the_clock_is_425() {
         assert_eq!(hdr(resp.headers(), "retry-after"), Some("5"));
     }
 }
+
+mod transfers_395;

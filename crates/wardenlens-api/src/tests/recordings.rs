@@ -168,16 +168,17 @@ struct Env {
     auth: String,
     files: Arc<DirFiles>,
     lister: Arc<FakeLister>,
+    store: Arc<FakeStore>,
 }
 
 fn env_with(lister: FakeLister, limits: Limits) -> Env {
-    let store = FakeStore::default();
+    let store = Arc::new(FakeStore::default());
     let token = Token::generate().unwrap();
     store.add(&token, false);
     let files = Arc::new(DirFiles::new());
     let lister = Arc::new(lister);
     let app = build(
-        Arc::new(store),
+        Arc::clone(&store),
         FakeDirectory::default(),
         FakeStatus::default(),
         FakeStorage::default(),
@@ -190,6 +191,7 @@ fn env_with(lister: FakeLister, limits: Limits) -> Env {
         auth: format!("Bearer {}", token.expose()),
         files,
         lister,
+        store,
     }
 }
 
@@ -1159,3 +1161,5 @@ async fn an_index_that_does_not_answer_is_503_with_retry_after_and_frees_its_slo
         wait_for_slot(&get).await;
     }
 }
+
+mod transfers_395;

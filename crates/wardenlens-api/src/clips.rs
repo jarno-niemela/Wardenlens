@@ -53,19 +53,25 @@
 //! from the tables alone, and then a pump task reads **one fragment at a time**, verifies and
 //! rewrites it, and sends it in 64 KiB chunks through the one-slot channel of the recordings
 //! download. At most one fragment (at most [`MAX_FRAGMENT_BYTES`]) is in memory per response. The
-//! pump shares the download semaphore (a clip counts against the same cap as a download), the
-//! idle timeout and the truncated-body behaviour of the download: a chunk the client does not take
+//! pump shares the idle timeout and the truncated-body behaviour of the download: a chunk the client does not take
 //! within the idle timeout ends the response, and a fragment that no longer matches the plan (a
 //! short read, a changed box) ends it too, never padded. Plan and copy use the same open handle.
 //!
-//! Residual: the clip credential recheck, the clip permit class and the per-principal cap of ADR
-//! 0008 sections 4, 6 and 7 are not here (#395); a clip takes one slot of the download cap.
+//! # Admission, recheck and slow readers (#395)
+//!
+//! A clip or recap shares its admission and its outflow with the recordings download (see
+//! [`crate::transfer`]): one slot of the connection's media-stream budget (`503 connection_busy`,
+//! `Retry-After: 5`), then the per-principal cap of its own permit class (`clip.max_concurrent_per_principal`,
+//! default 2: `429`, `Retry-After: 5`), then the class's global cap (`clip.max_concurrent`, default 4:
+//! `503`, `Retry-After: 1`). The class is its own, so stalled clips never make a download `503`. The
+//! credential is re-validated every 30 s on a task of its own (ADR 0008 section 6): a revoke
+//! truncates the body, a third failed period aborts the connection. A reader below the floor of
+//! the outflow is cut. A refusal holds no slot of any kind.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -75,7 +81,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 use wardenlens_core::camera::{CameraDirectory, CameraId, CameraStatus};
 use wardenlens_core::clip::{
     ClipError, ClipPlan, ClipRange, MAX_CLIP_SEGMENTS, SegmentFragments, Truncation,
@@ -93,12 +99,14 @@ use wardenlens_core::storage::{
 };
 use wardenlens_core::time::{Clock, Timestamp, UnixMs};
 
+use crate::auth::Caller;
 use crate::cameras::CameraPorts;
 use crate::error::{ErrorBody, coded_response, error_response};
 use crate::recordings::{
-    CHUNK_BYTES, PumpBody, RecordingPorts, index_unavailable, open_error_response, take_slot,
+    CHUNK_BYTES, PumpBody, RecordingPorts, index_unavailable, open_error_response,
 };
 use crate::rfc3339;
+use crate::transfer::{Admission, Class, Conn, Outflow};
 
 /// How far before an event's start a recap begins (ADR 0008 section 10).
 pub(crate) const RECAP_PRE_ROLL_MS: i64 = 2_000;
@@ -351,7 +359,8 @@ fn checked_range(
         (status = 413, description = "The clip would be larger than `clip.max_bytes` (`clip_too_large`)", body = ErrorBody),
         (status = 422, description = "No fragment of the range starts with a sync sample (`no_sync_start`), too many fragments (`too_many_fragments`), a fragment too large to buffer (`fragment_too_large`) or a segment that cannot be read (`unprocessable_segment`)", body = ErrorBody),
         (status = 500, description = "A segment could not be read or the clip could not be built", body = ErrorBody),
-        (status = 503, description = "The archive is unavailable, the index did not answer in time, too many downloads or clips are running, or the clip settings were never given to the router")
+        (status = 429, description = "The principal already holds its share of clips and recaps; `Retry-After: 5`", body = ErrorBody),
+        (status = 503, description = "The archive is unavailable, the index did not answer in time, every clip the service allows is running (`Retry-After: 1`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the clip settings were never given to the router")
     )
 )]
 pub(crate) async fn get_clip<D, C, R, F>(
@@ -359,6 +368,8 @@ pub(crate) async fn get_clip<D, C, R, F>(
     Path(id): Path<String>,
     uri: Uri,
     settings: Option<Extension<ClipSettings>>,
+    Extension(caller): Extension<Caller>,
+    conn: Conn,
 ) -> Response
 where
     D: CameraDirectory + Send + Sync + 'static,
@@ -399,8 +410,12 @@ where
         Ok(r) => r,
         Err(r) => return r.answer(),
     };
-    let permit = match take_slot(&ports.recordings) {
-        Ok(p) => p,
+    let admission = match ports
+        .recordings
+        .transfers
+        .admit(Class::Clip, &conn, &caller)
+    {
+        Ok(admitted) => admitted,
         Err(refused) => return *refused,
     };
     let job = Job {
@@ -412,7 +427,7 @@ where
         event_start_ms: None,
         limits: settings.limits,
     };
-    match cut(&ports.recordings, permit, job).await {
+    match cut(&ports.recordings, admission, job).await {
         Ok(resp) => resp,
         Err(Refusal::NoData) => error_response(StatusCode::NOT_FOUND),
         Err(Refusal::Reply(r)) => *r,
@@ -436,7 +451,8 @@ where
         (status = 422, description = "As for the clip route", body = ErrorBody),
         (status = 425, description = "The event is recent and no indexed segment covers it yet; `Retry-After: 5`", body = ErrorBody),
         (status = 500, description = "The events or a segment could not be read", body = ErrorBody),
-        (status = 503, description = "As for the clip route, or no event listing was given to the router")
+        (status = 429, description = "As for the clip route; `Retry-After: 5`", body = ErrorBody),
+        (status = 503, description = "As for the clip route (including `connection_busy`, `Retry-After: 5`), or no event listing was given to the router")
     )
 )]
 pub(crate) async fn get_recap<D, C, R, F>(
@@ -444,6 +460,8 @@ pub(crate) async fn get_recap<D, C, R, F>(
     Path(id): Path<String>,
     uri: Uri,
     settings: Option<Extension<ClipSettings>>,
+    Extension(caller): Extension<Caller>,
+    conn: Conn,
 ) -> Response
 where
     D: CameraDirectory + Send + Sync + 'static,
@@ -500,8 +518,12 @@ where
     else {
         return recap_no_data(event.end_ms, now_ms);
     };
-    let permit = match take_slot(&ports.recordings) {
-        Ok(p) => p,
+    let admission = match ports
+        .recordings
+        .transfers
+        .admit(Class::Clip, &conn, &caller)
+    {
+        Ok(admitted) => admitted,
         Err(refused) => return *refused,
     };
     let job = Job {
@@ -513,7 +535,7 @@ where
         event_start_ms: Some(event.start_ms),
         limits: settings.limits,
     };
-    match cut(&ports.recordings, permit, job).await {
+    match cut(&ports.recordings, admission, job).await {
         Ok(resp) => resp,
         Err(Refusal::NoData) => recap_no_data(event.end_ms, now_ms),
         Err(Refusal::Reply(r)) => *r,
@@ -812,7 +834,7 @@ fn choose_plan(tables: &[SegmentFragments], job: &Job) -> Result<ClipPlan, Refus
 /// Plans, then answers with the headers and a body fed by a pump task.
 async fn cut<R, F>(
     ports: &Arc<RecordingPorts<R, F>>,
-    permit: OwnedSemaphorePermit,
+    admission: Admission,
     job: Job,
 ) -> Result<Response, Refusal>
 where
@@ -824,17 +846,18 @@ where
         rows: segments,
         cut: listing_cut,
     } = list_segments(&ports.lister, &job.camera, job.range).await?;
-    // The permit moves into the blocking work, as in the download: a blocked open keeps counting
+    // The slot moves into the blocking work, as in the download: a blocked open keeps counting
     // against the cap even when the client has gone, and it is released when the work ends.
+    let Admission { slot, media, seed } = admission;
     let files = Arc::clone(&ports.files);
     let (range, limits, replan) = (job.range, job.limits, job.event_start_ms.is_some());
     let opened = tokio::task::spawn_blocking(move || {
         let opened = open_tables(&*files, &segments, range, &limits, replan);
-        (permit, opened)
+        (slot, opened)
     })
     .await
     .map_err(|_| Refusal::from(plain(StatusCode::INTERNAL_SERVER_ERROR)))?;
-    let (permit, opened) = opened;
+    let (slot, opened) = opened;
     let Opened {
         handles,
         tables,
@@ -890,9 +913,10 @@ where
         .collect();
     let (tx, rx) = mpsc::channel(1);
     let remaining = plan.output_len();
-    tokio::spawn(clip_pump(handles, plan, tx, ports.idle, permit));
+    let flow = seed.start(slot, tx, ports.idle, remaining);
+    tokio::spawn(clip_pump(handles, plan, flow));
     let mut resp = resp;
-    *resp.body_mut() = Body::new(PumpBody::new(rx, remaining));
+    *resp.body_mut() = Body::new(PumpBody::new(rx, remaining, media));
     Ok(resp)
 }
 
@@ -985,13 +1009,14 @@ where
     piece
 }
 
-/// Sends `bytes` in chunks of at most [`CHUNK_BYTES`]; false when the client is gone or a chunk
-/// waited longer than `idle`.
-async fn send_chunks(tx: &mpsc::Sender<Bytes>, bytes: Vec<u8>, idle: Duration) -> bool {
+/// Sends `bytes` in chunks of at most [`CHUNK_BYTES`] through `flow`; false when the outflow ended
+/// the pump (the client is gone, the credential was revoked, a chunk stalled or the reader is
+/// below the floor).
+async fn send_chunks(flow: &mut Outflow, bytes: Vec<u8>) -> bool {
     let mut rest = Bytes::from(bytes);
     while !rest.is_empty() {
         let chunk = rest.split_to(rest.len().min(CHUNK_BYTES));
-        if !matches!(tokio::time::timeout(idle, tx.send(chunk)).await, Ok(Ok(()))) {
+        if !flow.send(chunk).await {
             return false;
         }
     }
@@ -999,16 +1024,11 @@ async fn send_chunks(tx: &mpsc::Sender<Bytes>, bytes: Vec<u8>, idle: Duration) -
 }
 
 /// Feeds the body: the patched init segment, then each planned fragment, verified and rewritten,
-/// one at a time. Ends, dropping the handles and the permit, when everything is sent, the client
-/// goes away, a chunk waits longer than `idle`, or a piece no longer matches the plan. The body
-/// notices the early end by its byte count.
-async fn clip_pump<H>(
-    mut handles: Vec<Option<H>>,
-    plan: ClipPlan,
-    tx: mpsc::Sender<Bytes>,
-    idle: Duration,
-    _permit: OwnedSemaphorePermit,
-) where
+/// one at a time. Ends, dropping the handles and the slot, when everything is sent, the client
+/// goes away, the outflow ends it (see [`Outflow::send`]), or a piece no longer matches the plan.
+/// The body notices the early end by its byte count.
+async fn clip_pump<H>(mut handles: Vec<Option<H>>, plan: ClipPlan, mut flow: Outflow)
+where
     H: Read + Seek + Send + 'static,
 {
     let head = *plan.header();
@@ -1020,7 +1040,7 @@ async fn clip_pump<H>(
     else {
         return;
     };
-    if !send_chunks(&tx, init, idle).await {
+    if !send_chunks(&mut flow, init).await {
         return;
     }
     for step in plan.copies() {
@@ -1039,7 +1059,7 @@ async fn clip_pump<H>(
         else {
             return;
         };
-        if !send_chunks(&tx, piece, idle).await {
+        if !send_chunks(&mut flow, piece).await {
             return;
         }
     }

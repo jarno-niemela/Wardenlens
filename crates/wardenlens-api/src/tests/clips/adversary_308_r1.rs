@@ -26,7 +26,8 @@ fn one_slot() -> Env {
     env_with(
         Limits {
             download_idle: IDLE,
-            max_downloads: 1,
+            clip_max_concurrent: 1,
+            clip_max_concurrent_per_principal: 1,
             ..LIMITS
         },
         ClipLimits::default(),
