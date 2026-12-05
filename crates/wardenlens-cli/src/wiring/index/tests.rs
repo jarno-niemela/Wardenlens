@@ -999,9 +999,9 @@ fn without_background_impls(code: &str) -> String {
     rest
 }
 
-/// The methods of an impl `body` (code without white space) at its top level, as (name, inner
-/// body without the braces), by brace matching: a nested `fn` is part of its method's body, never
-/// a method of its own, so it cannot stand in for one.
+/// The methods of an impl `body` (code without white space) at its top level, as (name, text from
+/// `fn` to the closing brace), by brace matching: a nested `fn` is part of its method's text,
+/// never a method of its own, so it cannot stand in for one.
 fn top_level_methods(body: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let mut i = 1; // past the impl's `{`
@@ -1010,7 +1010,7 @@ fn top_level_methods(body: &str) -> Vec<(&str, &str)> {
             let name_end = body[i..].find(['(', '<']).map_or(body.len(), |o| o + i);
             let open = body[i..].find('{').map_or(body.len(), |o| o + i);
             let end = block_end(body, open);
-            out.push((&body[i + 2..name_end], &body[open + 1..end - 1]));
+            out.push((&body[i + 2..name_end], &body[i..end]));
             i = end;
         } else {
             i += 1;
@@ -1019,52 +1019,204 @@ fn top_level_methods(body: &str) -> Vec<(&str, &str)> {
     out
 }
 
-/// The per-method SEC-10 rules of a port impl (#490, #509). `find` is the pre-auth lookup and
-/// `find_authenticated` the re-validation's, on the authenticated share; a swap or a mix is the
-/// #420 regression. A method may not reach the cell directly (`cell.read(Caller::..)` names a
-/// share without the helper), nest a `fn` (it could hide a call) or sit beside a `macro_rules!`.
+/// The expected source of each pinned method (the pass list, #509). Each is the one form the
+/// real file has, compared as `code_only` text, so white space and comments do not matter but
+/// every token does. A change to `index.rs` that is meant must change these too, on review.
+const PIN_FIND: &str =
+    "fn find(&self, id: &TokenId) -> Result<Option<TokenRecord>, TokenStoreError> {
+        let id = *id;
+        self.read_preauth(move |index| index.find_token(&id))
+            .await
+            .map_err(|e| match e {
+                RequestError::Unavailable => TokenStoreError::Unavailable,
+                RequestError::Failed => TokenStoreError::Failed,
+            })?
+            .map_err(|_| TokenStoreError::Failed)
+    }";
+const PIN_FIND_AUTHENTICATED: &str = "fn find_authenticated(
+        &self,
+        id: &TokenId,
+    ) -> Result<Option<TokenRecord>, TokenStoreError> {
+        let id = *id;
+        self.read(move |index| index.find_token(&id))
+            .await
+            .map_err(|e| match e {
+                RequestError::Unavailable => TokenStoreError::Unavailable,
+                RequestError::Failed => TokenStoreError::Failed,
+            })?
+            .map_err(|_| TokenStoreError::Failed)
+    }";
+const PIN_LIST: &str = "fn list(
+        &self,
+        camera: &CameraId,
+        from: Timestamp,
+        to: Timestamp,
+        limit: usize,
+        cursor: Option<&SegmentCursor>,
+    ) -> Result<SegmentPage, SegmentListError> {
+        let camera = camera.clone();
+        let cursor = cursor.cloned();
+        let result = self
+            .read(move |index| index.list(&camera, from, to, limit, cursor.as_ref()))
+            .await
+            .map_err(|e| match e {
+                RequestError::Unavailable => SegmentListError::Unavailable,
+                RequestError::Failed => SegmentListError::Failed,
+            })?;
+        result.map_err(|e| match e {
+            IndexError::InvalidCursor(_) => SegmentListError::InvalidCursor,
+            _ => SegmentListError::Failed,
+        })
+    }";
+const PIN_READ: &str = "fn read<R, F>(&self, work: F) -> Result<R, RequestError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Index) -> R + Send + 'static,
+    {
+        self.cell.read(Caller::Authenticated, work).await
+    }";
+const PIN_READ_PREAUTH: &str = "fn read_preauth<R, F>(&self, work: F) -> Result<R, RequestError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Index) -> R + Send + 'static,
+    {
+        self.cell.read(Caller::PreAuth, work).await
+    }";
+const PIN_USE_CELL: &str =
+    "use self::cell::{Caller, IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};";
+
+/// The pass list for a port impl (#490, #509). `body` (code without white space) must hold exactly
+/// the pinned methods, each in its one expected form: `find` on the pre-auth share, the
+/// re-validation and the listing on the authenticated one. A swap, a mix, a respelling of a call
+/// (`Self::read(self, ..)`, `<Caller>::PreAuth`, a wrapper, an alias, a macro) or any extra item
+/// is refused, whatever the spelling, because only the one form passes.
 fn check_port_methods(path: &str, header: &str, body: &str) {
-    assert!(
-        !body.contains("macro_rules!"),
-        "{path}: `macro_rules!` inside `{header}`"
-    );
-    let methods = top_level_methods(body);
-    let token = header.starts_with("implTokenStore");
-    // (method, must contain, must not contain)
-    let rules: Vec<(&str, &str, &[&str])> = if token {
-        vec![
-            ("find", ".read_preauth(", &[".read(", "cell.", "Caller::"]),
-            (
-                "find_authenticated",
-                ".read(",
-                &[".read_preauth(", "Caller::PreAuth", "cell."],
-            ),
+    let pins: &[(&str, &str)] = if header == "implTokenStoreforSharedIndex" {
+        &[
+            ("find", PIN_FIND),
+            ("find_authenticated", PIN_FIND_AUTHENTICATED),
         ]
     } else {
-        vec![("list", ".read(", &[".read_preauth(", "cell.", "Caller::"])]
+        &[("list", PIN_LIST)]
     };
-    for (name, needed, banned) in rules {
-        let mut found = methods.iter().filter(|(n, _)| *n == name);
-        let (_, inner) = found
+    let methods = top_level_methods(body);
+    for (name, pin) in pins {
+        let mut found = methods.iter().filter(|(n, _)| n == name);
+        let (_, text) = found
             .next()
             .unwrap_or_else(|| panic!("{path}: `{header}` has no `{name}`"));
         assert!(
             found.next().is_none(),
             "{path}: `{header}` has `{name}` twice"
         );
-        assert!(
-            inner.contains(needed),
-            "{path}: `{name}` does not contain `{needed}`"
+        assert_eq!(
+            *text,
+            code_only(pin),
+            "{path}: `{name}` is not its pinned form"
         );
-        for needle in banned {
-            assert!(
-                !inner.contains(needle),
-                "{path}: `{name}` contains `{needle}`"
-            );
+    }
+    let mut expected = String::new();
+    for (_, pin) in pins {
+        expected.push_str("async");
+        expected.push_str(&code_only(pin));
+    }
+    assert_eq!(
+        body,
+        format!("{{{expected}}}"),
+        "{path}: `{header}` holds more than its pinned methods"
+    );
+    assert!(
+        !body.contains("lock_background"),
+        "{path}: `{header}` takes the bare lock"
+    );
+}
+
+/// Every `impl` header of `code` that names a port trait, as (position, header, body), wherever it
+/// sits: after any character, in a nested module, path-qualified, behind an attribute.
+fn port_impls(code: &str) -> Vec<(usize, &str, &str)> {
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("impl") {
+        let Some(open) = code[at..].find('{').map(|o| o + at) else {
+            continue;
+        };
+        let header = &code[at..open];
+        if header.contains("TokenStore") || header.contains("SegmentLister") {
+            out.push((at, header, &code[open..block_end(code, open)]));
         }
+    }
+    out
+}
+
+/// The start of every definition `fn NAME` followed by `<` or `(` (`code` without white space).
+fn fn_defs<'a>(code: &'a str, name: &str) -> Vec<&'a str> {
+    let key = format!("fn{name}");
+    code.match_indices(&key)
+        .filter(|(at, _)| code[at + key.len()..].starts_with(['<', '(']))
+        .filter_map(|(at, _)| {
+            let open = code[at..].find('{')? + at;
+            Some(&code[at..block_end(code, open)])
+        })
+        .collect()
+}
+
+/// The port impls and the helpers they call, as a pass list (#509): exactly one `impl TokenStore
+/// for SharedIndex` and one `impl SegmentLister for SharedIndex`, at the top level of the file with
+/// no attribute (so no `cfg`), no `macro_rules!` anywhere, `Caller` named only by its import and
+/// the two helpers, and each helper exactly its pinned body, defined once.
+///
+/// Gap that remains: `cfg(test)`-only code in other crates or in `wiring/` files other than
+/// `index.rs` is judged by `check_other_source` (no port impl at all), not here; a source of a
+/// build script or a procedural macro that rewrites `index.rs` is out of scope for a text scan.
+fn check_ports(path: &str, code: &str) {
+    assert!(
+        !code.contains("macro_rules!"),
+        "{path}: `macro_rules!` in index.rs"
+    );
+    assert!(
+        !code.contains("cfg!(") && !code.contains("cfg_attr"),
+        "{path}: `cfg!(` or `cfg_attr` in index.rs"
+    );
+    let ports = port_impls(code);
+    for (at, header, _) in &ports {
+        let depth = code[..*at].bytes().fold(0_i64, |d, b| {
+            d + i64::from(b == b'{') - i64::from(b == b'}')
+        });
         assert!(
-            !inner.contains("fn"),
-            "{path}: `{name}` contains a nested `fn`"
+            depth == 0 && !code[..*at].ends_with([']', ')']),
+            "{path}: `{header}` is nested or behind an attribute (cfg)"
+        );
+    }
+    for (name, header) in [
+        ("TokenStore", "implTokenStoreforSharedIndex"),
+        ("SegmentLister", "implSegmentListerforSharedIndex"),
+    ] {
+        let named: Vec<_> = ports.iter().filter(|(_, h, _)| h.contains(name)).collect();
+        assert!(
+            named.iter().all(|(_, h, _)| *h == header),
+            "{path}: a `{name}` impl other than `{header}`"
+        );
+        assert_eq!(named.len(), 1, "{path}: `{header}` count");
+    }
+    for (header, body) in ports.iter().map(|(_, h, b)| (h, b)) {
+        check_port_methods(path, header, body);
+    }
+    assert_eq!(
+        code.matches(code_only(PIN_USE_CELL).as_str()).count(),
+        1,
+        "{path}: the `cell` import"
+    );
+    assert_eq!(
+        code.matches("Caller").count(),
+        3,
+        "{path}: `Caller` is named only by its import and the two helpers"
+    );
+    for (name, pin) in [("read", PIN_READ), ("read_preauth", PIN_READ_PREAUTH)] {
+        let defs = fn_defs(code, name);
+        assert_eq!(defs.len(), 1, "{path}: `{name}` is defined once");
+        assert_eq!(
+            defs[0],
+            code_only(pin),
+            "{path}: `{name}` is not its pinned form"
         );
     }
 }
@@ -1072,6 +1224,7 @@ fn check_port_methods(path: &str, header: &str, body: &str) {
 /// The rules for `wiring/index.rs`: the mutex is private to `cell`, so what is left to check is
 /// that nothing here names it, and that the port impls use the helper wherever they sit.
 fn check_index_source(path: &str, text: &str) {
+    assert!(text.is_ascii(), "{path}: the source is not ASCII");
     let code = code_only(text);
     check_banned(path, &code, false, false);
     assert_eq!(
@@ -1101,18 +1254,7 @@ fn check_index_source(path: &str, text: &str) {
         !code.contains("SegmentIndexforSharedIndex"),
         "{path}: `SharedIndex` implements `SegmentIndex`"
     );
-    let mut ports = 0;
-    for (header, body) in &blocks {
-        if header.starts_with("implTokenStore") || header.starts_with("implSegmentLister") {
-            ports += 1;
-            check_port_methods(path, header, body);
-            assert!(
-                !body.contains("lock_background"),
-                "{path}: `{header}` takes the bare lock"
-            );
-        }
-    }
-    assert_eq!(ports, 2, "{path}: the port impls were found");
+    check_ports(path, &code);
 }
 
 /// The rules for `wiring/index/cell.rs`, the one home of the mutex: no child modules (a child
@@ -1170,6 +1312,10 @@ fn check_other_source(path: &str, code: &str) {
         "{path} calls the background lock"
     );
     check_banned(path, code, false, false);
+    assert!(
+        port_impls(code).is_empty(),
+        "{path}: a port impl (`TokenStore`, `SegmentLister`) outside wiring/index.rs"
+    );
     // `Storage::open` and `open_with` build a `StorageFiles` that reads rows through the
     // background handle's bare lock; the service uses `open_on`, which requires a lookup.
     // These are `test-support`-only in `wardenlens-storage`, so the type system keeps them out of a
@@ -1262,3 +1408,5 @@ mod adversary_490_r2;
 mod adversary_490_r3;
 
 mod ticket_509;
+
+mod adversary_509_r1;
