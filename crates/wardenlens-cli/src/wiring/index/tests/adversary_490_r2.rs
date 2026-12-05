@@ -1,7 +1,8 @@
 //! Adversary round 2 (#490): `impl TokenStore for SharedIndex` now has two methods, the pre-auth
 //! `find` and the re-validation's `find_authenticated`. The SEC-10 scan (`check_index_source`)
-//! asks only that the impl's body contains `.read_preauth(` somewhere; these variants of the real
-//! source probe whether it still pins which lookup is the pre-auth one.
+//! asked only that the impl's body contains `.read_preauth(` somewhere (it now checks each method
+//! on its own, see round 3); these variants of the real source probe whether it pins which lookup
+//! is the pre-auth one.
 
 use super::*;
 
