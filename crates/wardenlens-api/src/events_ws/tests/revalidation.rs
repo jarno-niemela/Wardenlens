@@ -15,8 +15,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::*;
-use crate::events_ws::revalidate::{ATTEMPT_TIMEOUT, FAILED_PERIODS, PERIOD, Periods};
 use crate::revalidation::BoxFuture;
+use crate::revalidation::watch::{ATTEMPT_TIMEOUT, FAILED_PERIODS, PERIOD, Periods};
 
 /// What one scripted lookup does.
 #[derive(Debug, Clone, Copy)]
@@ -799,7 +799,7 @@ fn a_caller_is_looked_up_again_by_its_token_id_or_its_session_id() {
 /// the socket opened) and never at or before the open.
 #[test]
 fn the_first_tick_is_l_plus_30_s_and_never_at_or_before_the_open() {
-    use crate::events_ws::revalidate::first_tick;
+    use crate::revalidation::watch::first_tick;
     let now = Instant::now();
     let cases: &[(&str, Duration, Duration)] = &[
         ("an L that is now", Duration::ZERO, secs(30)),
@@ -841,7 +841,7 @@ async fn a_slow_upgrade_lookup_does_not_push_the_1011_past_l_plus_95() {
 /// that is `1011`, never an open socket for ever; a verdict it did send is still the verdict.
 #[tokio::test(start_paused = true)]
 async fn a_revalidation_task_that_vanished_is_1011() {
-    use crate::events_ws::revalidate::{Ended, Watch};
+    use crate::revalidation::{Ended, Watch};
     let (tx, ended) = tokio::sync::oneshot::channel();
     drop(tx);
     let mut watch = Watch {
