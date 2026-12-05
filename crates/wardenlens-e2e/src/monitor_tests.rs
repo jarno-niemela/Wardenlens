@@ -109,6 +109,7 @@ async fn the_adopted_page_gets_every_layer_in_order_and_is_resumed_last() {
             "Page.addScriptToEvaluateOnNewDocument",
             "Emulation.setTimezoneOverride",
             "Emulation.setLocaleOverride",
+            "Emulation.setEmulatedMedia",
             "Page.enable",
             "Target.setAutoAttach",
             "Page.addScriptToEvaluateOnNewDocument",
@@ -328,7 +329,7 @@ async fn a_page_that_is_already_running_is_not_resumed() {
         .push(&attached(Some("S1"), "P", "page", "about:blank", false));
     r.ready().await.unwrap();
     let methods = r.methods_on("S1");
-    assert_eq!(methods.len(), 13, "{methods:?}");
+    assert_eq!(methods.len(), 14, "{methods:?}");
     assert!(!methods.contains(&"Runtime.runIfWaitingForDebugger".to_owned()));
     r.done();
 }
@@ -999,6 +1000,9 @@ mod adv470;
 
 #[path = "monitor_adv470_r2_tests.rs"]
 mod adv470r2;
+
+#[path = "monitor_inflight_tests.rs"]
+mod inflight;
 
 // ---- round 3: the browser-side signals ----
 

@@ -55,6 +55,10 @@ struct Inner {
     clock: crate::clock::PageClock,
     /// Ends Chrome (SIGKILL of its process group); set by the browser after launch.
     killer: std::sync::Mutex<KillHandle>,
+    /// The requests the page has in flight (ADR 0011 section 5 item 6).
+    in_flight: crate::inflight::InFlight,
+    /// The width and theme the page was last put at, `None` before the first and while a change is half done.
+    view: std::sync::Mutex<Option<(u32, crate::waits::Theme)>>,
 }
 
 /// The way to end Chrome, with a `Debug` of its own (a closure has none).
@@ -112,6 +116,43 @@ impl Layers {
     /// The page clock, which every allowed target's clock script follows.
     pub(crate) fn page_clock(&self) -> &crate::clock::PageClock {
         &self.inner.clock
+    }
+
+    /// The requests in flight, as the page's `Network` events report them.
+    pub(crate) fn in_flight(&self) -> &crate::inflight::InFlight {
+        &self.inner.in_flight
+    }
+
+    /// The URLs of the requests the page has in flight now (ADR 0011 section 5 item 6): what a wait that does not
+    /// settle lists. Long-lived requests (streams, `WebSocket`s, `EventSource`) are never in it.
+    #[must_use]
+    pub fn requests_in_flight(&self) -> Vec<String> {
+        self.inner.in_flight.listed()
+    }
+
+    /// How many requests were ever counted in flight, a repeat of a redirect once: a diagnostic that shows
+    /// the `Network` events reach the harness.
+    #[must_use]
+    pub fn requests_counted(&self) -> u64 {
+        self.inner.in_flight.inserted()
+    }
+
+    /// The width and theme last applied, `None` when none was or a change did not finish.
+    pub(crate) fn view(&self) -> Option<(u32, crate::waits::Theme)> {
+        *self
+            .inner
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the width and theme the page is at (`None` before a change starts).
+    pub(crate) fn set_view(&self, view: Option<(u32, crate::waits::Theme)>) {
+        *self
+            .inner
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = view;
     }
 
     /// The registered ICE ports.

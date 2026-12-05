@@ -19,6 +19,12 @@
 //!   `Intl`, `Temporal.Now`, `performance.timeOrigin`, `File`) with the UTC and `en-US` overrides, the
 //!   seeded `Math.random` and `crypto`, and a runner that always tears the browser down and then re-raises
 //!   a panic of the test body.
+//! - **Waits and the animation freeze** ([`Session::wait_for`], [`Session::set_view`], [`Session::freeze`],
+//!   [`Session::capture_static`], [`Fixture::shot`]): conditions and animation frames, never sleeps. The
+//!   combined re-wait before every screenshot (the readiness attribute removed before the Emulation calls, `K = 3`
+//!   consecutive settled iterations, a step that changes nothing skips the removal), the requests in flight kept
+//!   as a set keyed by request id with the long-lived routes excluded, the animations frozen in three layers
+//!   with the SMIL and `animationsPaused` assertions at every shot, and the 12-frame stability check.
 //! - **Stand-ins** ([`listeners`]): loopback listeners (`127.0.0.2` is "a foreign host") that count what
 //!   reaches them, and a plain-HTTP page server for the planted tests that need a page without a CSP.
 
@@ -34,6 +40,7 @@
 )]
 
 mod args;
+mod b64;
 mod browser;
 mod bundle;
 pub mod cdp;
@@ -43,6 +50,8 @@ pub mod discover;
 pub mod error;
 mod fixture;
 mod fonts;
+mod freeze;
+mod inflight;
 mod launch;
 mod layers;
 mod layout;
@@ -58,6 +67,7 @@ mod session;
 mod targets;
 #[cfg(test)]
 mod testkit;
+mod waits;
 mod world;
 
 pub use browser::Browser;
@@ -67,6 +77,7 @@ pub use layers::{IcePorts, Layers};
 pub use report::{Report, Violation};
 pub use server::{E2E_BROWSERS, Server};
 pub use session::Session;
+pub use waits::{MAX_WIDTH, Theme};
 pub use world::{START_UNIX_MS, World, password, phc};
 
 use std::time::Duration;

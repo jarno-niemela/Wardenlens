@@ -1,0 +1,209 @@
+//! The readiness signal the browser tests wait on (ADR 0011 section 5 item 6, task #494): `data-wl-ready="<route>"`
+//! on `<html>`, a plain attribute (the CSP blocks only the `style` attribute, ADR 0010 M1).
+//!
+//! **The rule, binding on every page from #283 on:** the attribute is set only when the route has rendered its first
+//! data load **and nothing is scheduled for a later frame**: no fetch the page still waits for, no layout it has not
+//! applied, no deferred render. After a change of layout (a `resize`) or of the colour scheme
+//! (`prefers-color-scheme`) the shell takes the attribute off at once, finishes its re-render and its fetches, and
+//! sets it again only when [`SETTLE_FRAMES`] animation frames have passed without a further change. The harness
+//! removes the attribute **before** it changes the layout and waits for it to come back; a page that never sets it
+//! again fails the wait with the attribute's name. The harness requires three consecutive frames of it
+//! (`K = 3`) as a margin for a page that breaks this rule by a frame or two, not as part of the rule.
+//!
+//! Everything that decides is here and is tested natively; the browser side (`web.rs`, `app.rs`, `live.rs`) only
+//! reads and writes the attribute and times the frames.
+
+use crate::routes::{Route, Section};
+use crate::session::SessionState;
+use crate::tiles::Load;
+
+/// The attribute on `<html>`. The harness reads the same name (`wardenlens-e2e`, `waits.rs`).
+pub const ATTRIBUTE: &str = "data-wl-ready";
+
+/// The animation frames the shell lets pass after a change of layout or colour scheme before it says it is ready
+/// again. The first frame lets the `ResizeObserver` report the new size (it is delivered in the frame's rendering
+/// steps, after the `resize` event and the `requestAnimationFrame` callbacks); the second lets the re-render that
+/// the report causes reach the document.
+pub const SETTLE_FRAMES: u32 = 2;
+
+/// Which change of layout or colour scheme owns the settling period: the newest. Each change takes a token; when its
+/// frames are over it ends the period only if its token is still the newest, so an older change that ends later
+/// cannot end a newer one's period early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SettleOwner(u64);
+
+impl SettleOwner {
+    /// The owner after one more change; its value is the new change's token.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+
+    /// Whether `token` (an owner value taken when a change began) is still the newest.
+    #[must_use]
+    pub fn is_newest(self, token: Self) -> bool {
+        self == token
+    }
+}
+
+/// Whether the Live page has what it needs to have rendered its first data load: the camera list answered (well or
+/// not: the failure notice is what the page then shows), the preferences answered (the defaults stay when they
+/// cannot be read), and the grid measured (the layout is `EMPTY` until the `ResizeObserver` has reported).
+pub fn live_data_ready(cameras: Load, preferences_answered: bool, measured: bool) -> bool {
+    cameras != Load::Loading && preferences_answered && measured
+}
+
+/// The value of the attribute for what the shell shows now, or `None` for "not ready: the attribute is absent".
+///
+/// - `session` is the session state, `route` what the path resolves to, `live_ready` is [`live_data_ready`] of the
+///   Live page (ignored for every other route: they load nothing), and `settling` is true from a change of layout
+///   or colour scheme until [`SETTLE_FRAMES`] frames have passed.
+/// - The bootstrap (`Loading`) is never ready. The two status pages and the login page are ready at once. A
+///   signed-in user on `/login` and an anonymous one anywhere else are being redirected: not ready, the guard's
+///   navigation will lead to a page that is.
+pub fn ready_value(
+    session: &SessionState,
+    route: Route,
+    live_ready: bool,
+    settling: bool,
+) -> Option<&'static str> {
+    if settling {
+        return None;
+    }
+    match session {
+        SessionState::Loading => None,
+        SessionState::Unavailable => Some("signin-unavailable"),
+        SessionState::Failed => Some("session-failed"),
+        SessionState::Anonymous => (route == Route::Login).then_some("login"),
+        SessionState::Active(_) => match route {
+            Route::Login => None,
+            Route::NotFound => Some("not-found"),
+            Route::Section(Section::Live) => live_ready.then_some(Section::Live.root()),
+            Route::Section(section) => Some(section.root()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::types::{Bootstrap, BootstrapUser, Secret};
+
+    fn active() -> SessionState {
+        SessionState::from_bootstrap(Ok(Bootstrap {
+            user: BootstrapUser {
+                name: "ann".into(),
+                role: "viewer".into(),
+            },
+            csrf_token: Secret::new("T".into()),
+            environment: "production".into(),
+            idle_expires_at_ms: 1,
+            absolute_expires_at_ms: 2,
+            ui_bundle: None,
+        }))
+    }
+
+    #[test]
+    fn the_attribute_is_data_wl_ready() {
+        assert_eq!(ATTRIBUTE, "data-wl-ready");
+    }
+
+    #[test]
+    fn the_live_page_is_ready_only_when_all_three_have_happened() {
+        for cameras in [Load::Loading, Load::Ready, Load::Failed] {
+            for prefs in [false, true] {
+                for measured in [false, true] {
+                    let want = cameras != Load::Loading && prefs && measured;
+                    assert_eq!(live_data_ready(cameras, prefs, measured), want);
+                }
+            }
+        }
+        // A failed first read is a rendered answer (the page shows its notice), so it is ready.
+        assert!(live_data_ready(Load::Failed, true, true));
+    }
+
+    /// Every combination of session, route, the Live page's state and settling, one row each (TEST-9).
+    #[test]
+    fn the_value_for_every_state_of_the_shell() {
+        let routes = [
+            Route::Login,
+            Route::NotFound,
+            Route::Section(Section::Live),
+            Route::Section(Section::Recent),
+            Route::Section(Section::Archive),
+            Route::Section(Section::Cameras),
+            Route::Section(Section::Settings),
+        ];
+        for settling in [false, true] {
+            for live_ready in [false, true] {
+                for route in routes {
+                    let expect = |value: Option<&'static str>| if settling { None } else { value };
+                    assert_eq!(
+                        ready_value(&SessionState::Loading, route, live_ready, settling),
+                        None
+                    );
+                    assert_eq!(
+                        ready_value(&SessionState::Unavailable, route, live_ready, settling),
+                        expect(Some("signin-unavailable"))
+                    );
+                    assert_eq!(
+                        ready_value(&SessionState::Failed, route, live_ready, settling),
+                        expect(Some("session-failed"))
+                    );
+                    assert_eq!(
+                        ready_value(&SessionState::Anonymous, route, live_ready, settling),
+                        expect((route == Route::Login).then_some("login"))
+                    );
+                    let signed_in = match route {
+                        Route::Login => None,
+                        Route::NotFound => Some("not-found"),
+                        Route::Section(Section::Live) => live_ready.then_some("live"),
+                        Route::Section(s) => Some(s.root()),
+                    };
+                    assert_eq!(
+                        ready_value(&active(), route, live_ready, settling),
+                        expect(signed_in),
+                        "{route:?} live_ready {live_ready} settling {settling}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_value_is_its_root_and_the_live_flag_does_not_gate_other_sections() {
+        for section in Section::ALL {
+            let want = Some(section.root());
+            let got = ready_value(&active(), Route::Section(section), false, false);
+            if section == Section::Live {
+                assert_eq!(got, None, "Live waits for its data");
+            } else {
+                assert_eq!(got, want, "{section:?} loads nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_newest_change_ends_the_settling_period() {
+        let none = SettleOwner::default();
+        let first = none.next();
+        assert!(first.is_newest(first));
+        let second = first.next();
+        assert!(
+            !second.is_newest(first),
+            "an older change must not end the newer period"
+        );
+        assert!(second.is_newest(second));
+        assert_ne!(first, second);
+        // The counter wraps rather than panics, and a token from a full turn ago is not mistaken for the newest
+        // one only because the values are equal after the wrap (the period of 2^64 changes is not reachable).
+        let max = SettleOwner(u64::MAX);
+        assert_eq!(max.next(), SettleOwner(0));
+        assert!(!max.next().is_newest(max));
+    }
+
+    #[test]
+    fn two_frames_are_what_the_resize_observer_and_its_render_need() {
+        assert_eq!(SETTLE_FRAMES, 2);
+    }
+}
