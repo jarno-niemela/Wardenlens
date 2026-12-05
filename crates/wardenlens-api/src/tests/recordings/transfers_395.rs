@@ -408,6 +408,30 @@ async fn a_download_is_cut_at_its_maximum_duration_and_not_a_second_before() {
     drop(resp);
 }
 
+/// After the last chunk is queued the body's deadline is the idle timeout or the maximum duration,
+/// whichever comes first: with a 10 s limit and a 30 s idle timeout a reader that stops one chunk
+/// short is cut at 10 s.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_last_chunk_is_cut_at_the_maximum_duration_when_that_comes_first() {
+    let e = shaped(|l| {
+        l.max_transfer = Duration::from_secs(10);
+        l.download_idle = Duration::from_secs(30);
+    });
+    e.files.put(1, Tier::Hot, &pattern(3 * 64 * 1024));
+    let conn = Conn::new();
+    let mut resp = e.dl(&e.auth, Some(&conn.control)).await;
+    for _ in 0..2 {
+        let _ = resp.body_mut().frame().await.unwrap().unwrap();
+    }
+    settle().await;
+    tokio::time::advance(Duration::from_secs(9)).await;
+    settle().await;
+    assert!(!conn.was_aborted(), "cut before the limit");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    until(|| conn.was_aborted()).await;
+    drop(resp);
+}
+
 // ---- HEAD ----------------------------------------------------------------------------------------
 
 /// `HEAD` inherits the `GET` row (ADR 0009 section 6): the same `401` without a credential, and an
