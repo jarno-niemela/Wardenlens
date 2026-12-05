@@ -9,7 +9,7 @@ use wardenlens_core::live::{
 };
 use wardenlens_ingest::{CancelToken, InstantClock, SupervisorConfig};
 
-use super::super::live::{Hubs, SubCamera, SubSessions, SubSpec};
+use super::super::live::{Hubs, SubCamera, SubSessions, SubSpec, end_sub};
 use super::live_302::{Counters, Script, Src};
 use super::*;
 
@@ -281,5 +281,31 @@ async fn shutdown_ends_the_session_while_connecting_streaming_and_lingering() {
             "{phase}"
         );
         drop(held);
+    }
+}
+
+/// `end_sub` reports an actor that did not end by the deadline (and aborts it), and an actor that did as on
+/// time. The verdict is the shutdown's: an overrun sub session fails it.
+#[tokio::test(start_paused = true)]
+async fn end_sub_reports_and_aborts_an_actor_that_overran_the_deadline() {
+    let id = CameraId::new("cam-ok").unwrap();
+    for stuck in [true, false] {
+        let actor = if stuck {
+            tokio::spawn(std::future::pending::<()>())
+        } else {
+            tokio::spawn(async {})
+        };
+        let probe = actor.abort_handle();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            end_sub(deadline, &id, actor).await,
+            !stuck,
+            "stuck = {stuck}"
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            probe.is_finished(),
+            "stuck = {stuck}: the actor was left running"
+        );
     }
 }

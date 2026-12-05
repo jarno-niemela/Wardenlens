@@ -125,10 +125,11 @@ pub(super) fn spawn_sub<S: StreamSource>(
 
 /// Waits for a camera's sub-session actor until `deadline`. One that overran is aborted, which drops its
 /// session and aborts the session's tasks. `false` if it overran.
-pub(super) async fn end_sub(deadline: Instant, actor: JoinHandle<()>) -> bool {
+pub(super) async fn end_sub(deadline: Instant, id: &CameraId, actor: JoinHandle<()>) -> bool {
     let abort = actor.abort_handle();
     let on_time = within(deadline, actor).await.is_some();
     abort.abort();
+    tracing::info!(camera = %id, on_time, "sub session joined at shutdown");
     on_time
 }
 

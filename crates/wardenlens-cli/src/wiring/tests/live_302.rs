@@ -33,8 +33,9 @@ pub(super) enum Script {
     Fails,
     /// `open` never completes.
     Hangs,
-    /// `open` blocks its worker thread until the test releases it (a stalled driver that cannot see the stop).
-    Blocks(std_mpsc::Receiver<()>),
+    /// Connects and delivers these frames, then blocks its worker thread in the stream until the test releases
+    /// it (a stalled driver that cannot see the stop); `blocked` is set once it is blocked.
+    StallAfter(VecDeque<Frame>, std_mpsc::Receiver<()>),
     /// Delivers these frames, then the stream fails.
     ErrAfter(VecDeque<Frame>),
 }
@@ -52,6 +53,8 @@ pub(super) struct Counters {
     pub(super) opens: Arc<AtomicUsize>,
     pub(super) streams_dropped: Arc<AtomicUsize>,
     pub(super) dropped: Arc<AtomicBool>,
+    /// A stalled stream is blocked in its worker thread (see [`Script::StallAfter`]).
+    pub(super) blocked: Arc<AtomicBool>,
 }
 
 impl Src {
@@ -86,6 +89,7 @@ enum Kind {
     Live(FakeStream),
     Idle,
     Err(VecDeque<Frame>),
+    Stall(VecDeque<Frame>, std_mpsc::Receiver<()>, Arc<AtomicBool>),
 }
 
 impl Drop for SrcStream {
@@ -102,6 +106,15 @@ impl FrameSource for SrcStream {
             Kind::Err(q) => q
                 .pop_front()
                 .map_or(Err(IngestError::OpenFailed), |f| Ok(Some(f))),
+            Kind::Stall(q, release, blocked) => {
+                if let Some(f) = q.pop_front() {
+                    return Ok(Some(f));
+                }
+                blocked.store(true, Ordering::SeqCst);
+                // Released by the test (or by its sender dropping); the guard bounds a test that forgot.
+                let _ = release.recv_timeout(GUARD);
+                Err(IngestError::OpenFailed)
+            }
         }
     }
 }
@@ -125,10 +138,15 @@ impl StreamSource for Src {
             Script::Idle => Some(Ok(stream(Kind::Idle))),
             Script::Fails => Some(Err(IngestError::OpenFailed)),
             Script::Hangs => None,
-            Script::Blocks(release) => {
-                // Released by the test (or by its sender dropping); the guard bounds a test that forgot.
-                let _ = release.recv_timeout(GUARD);
-                Some(Err(IngestError::OpenFailed))
+            Script::StallAfter(q, release) => {
+                // The receiver moves into the one stream this source opens; a reopen fails.
+                let (_, dead) = std_mpsc::channel();
+                let release = std::mem::replace(release, dead);
+                Some(Ok(stream(Kind::Stall(
+                    std::mem::take(q),
+                    release,
+                    Arc::clone(&self.c.blocked),
+                ))))
             }
             Script::ErrAfter(q) => Some(Ok(stream(Kind::Err(std::mem::take(q))))),
         };
@@ -191,6 +209,26 @@ pub(super) async fn open_viewer_of(
     );
     s.write_all(req.as_bytes()).await.unwrap();
     s
+}
+
+/// Reads the head of a response; the status, the head text and what followed it in the same reads.
+pub(super) async fn read_head(s: &mut TcpStream) -> (u16, String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = buf.split_off(at + 4);
+            let head = String::from_utf8_lossy(&buf).into_owned();
+            let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+            return (status, head, rest);
+        }
+        let n = tokio::time::timeout(GUARD, s.read(&mut chunk))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert!(n > 0, "closed before the head");
+        buf.extend_from_slice(&chunk[..n]);
+    }
 }
 
 /// What a test does with the live side while the camera records.
@@ -468,16 +506,16 @@ async fn shutdown_stops_sub_sessions_within_the_deadline() {
     }
 }
 
-/// A sub session that cannot see the stop (its `open` blocks a worker) overruns the 1 s deadline and the
-/// service says so, but only after every main stream was stopped: the main's open segment is closed and
-/// indexed (no `.part`, listed after a restart). The sub session is joined last, so it cannot cost any camera
-/// its final flush.
+/// A sub session that cannot see the stop (its stream blocks a worker thread) overruns the 1 s deadline and the
+/// service says so, but the main stream's open segment is closed and indexed (no `.part`, listed after a
+/// restart). The viewer of the sub stream got its `200` first, so it ends with the HTTP stop and only the sub
+/// session is the overrun.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_blocked_sub_session_fails_the_shutdown_but_not_the_mains_flush() {
     let site = Site::new();
     let (tx, rx) = mpsc::unbounded_channel();
-    let (release, blocked) = std_mpsc::channel();
-    let (sub, counters) = Src::new(Script::Blocks(blocked));
+    let (release, stalled) = std_mpsc::channel();
+    let (sub, counters) = Src::new(Script::StallAfter(frames(0, 8, base()).into(), stalled));
     let mut tuning = quick();
     tuning.shutdown_deadline = Duration::from_secs(1);
     let svc = site
@@ -490,12 +528,17 @@ async fn a_blocked_sub_session_fails_the_shutdown_but_not_the_mains_flush() {
             tuning,
         )
         .await;
-    let _viewer = open_viewer(svc.addr, &svc.token, "?stream=sub").await;
+    let mut viewer = open_viewer(svc.addr, &svc.token, "?stream=sub").await;
+    assert_eq!(
+        read_head(&mut viewer).await.0,
+        200,
+        "the sub stream is live"
+    );
     for f in frames(0, 3, base()) {
         tx.send(f).unwrap();
     }
-    eventually("the sub session is stuck in open", || async {
-        counters.opens.load(Ordering::SeqCst) >= 1
+    eventually("the sub stream is stuck", || async {
+        counters.blocked.load(Ordering::SeqCst)
     })
     .await;
     eventually("the main segment is open", || async {
@@ -520,4 +563,45 @@ async fn a_blocked_sub_session_fails_the_shutdown_but_not_the_mains_flush() {
     assert_eq!(status, 200);
     assert_eq!(list["segments"].as_array().unwrap().len(), 1);
     svc.shutdown().await.1.unwrap();
+}
+
+/// The order of the stop: every camera's recorder is joined before any sub session (a sub session that cannot
+/// stop must not cost a later camera its final flush). Read from the log of two cameras with a sub each.
+#[tokio::test]
+async fn every_main_stream_is_stopped_before_any_sub_session_is_joined() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.subscriber());
+    let site = Site::new();
+    let mut inputs = Vec::new();
+    let mut keep = Vec::new();
+    for id in ["cam-a", "cam-b"] {
+        let (tx, rx) = mpsc::unbounded_channel();
+        keep.push(tx);
+        inputs.push(CameraInput {
+            camera: camera_with_sub(id),
+            source: Src::live(rx),
+            sub: Some(Src::new(Script::Idle).0),
+        });
+    }
+    let svc = site.start(inputs, quick()).await;
+    let mut viewers = Vec::new();
+    for (id, tx) in ["cam-a", "cam-b"].into_iter().zip(&keep) {
+        viewers.push(open_viewer_of(svc.addr, &svc.token, id, "?stream=sub").await);
+        for f in frames(0, 3, base()) {
+            tx.send(f).unwrap();
+        }
+    }
+    eventually("both cameras record", || async { site.files(".part") == 2 }).await;
+    svc.shutdown().await.1.unwrap();
+    let log = capture.text();
+    let at = |what: &str| -> Vec<usize> {
+        log.lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(what))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let (recorders, subs) = (at("recorder stopped"), at("sub session joined"));
+    assert_eq!((recorders.len(), subs.len()), (2, 2), "{log}");
+    assert!(recorders.iter().max() < subs.iter().min(), "{log}");
 }

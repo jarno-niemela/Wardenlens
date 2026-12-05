@@ -738,12 +738,12 @@ async fn stop_all(
         if let Some(hub) = r.live_hub {
             tracing::info!(live_hub = ?hub.closed_reason(), "live hub ended");
         }
-        subs.extend(r.sub.map(|(_, actor)| actor));
+        subs.extend(r.sub.map(|(_, actor)| (r.id.clone(), actor)));
         // It ends by itself with the recorder's health channel; make sure either way.
         r.wake_watcher.abort();
     }
-    for actor in subs {
-        on_time &= live::end_sub(deadline, actor).await;
+    for (id, actor) in subs {
+        on_time &= live::end_sub(deadline, &id, actor).await;
     }
     let storage_stopped = tokio::task::spawn_blocking(move || storage.stop());
     on_time &= within(deadline, storage_stopped).await.is_some();

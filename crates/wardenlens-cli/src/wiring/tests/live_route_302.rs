@@ -9,7 +9,7 @@ use wardenlens_ingest::SupervisorConfig;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 
 use super::super::live::{Hubs, SubCamera, SubSessions, SubSpec};
-use super::live_302::{GUARD, Src, base, camera_with_sub, open_viewer};
+use super::live_302::{GUARD, Src, base, camera_with_sub, open_viewer, read_head};
 use super::*;
 use axum::body::Body as AxumBody;
 use axum::http::Request;
@@ -226,26 +226,6 @@ fn the_classifier_is_built_from_the_config() {
     assert_eq!(class("100.64.1.1"), Remote, "tailnet prefixes stay remote");
 }
 
-/// Reads the head of a response; the status, the head text and what followed it in the same reads.
-async fn read_head(s: &mut TcpStream) -> (u16, String, Vec<u8>) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
-        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let rest = buf.split_off(at + 4);
-            let head = String::from_utf8_lossy(&buf).into_owned();
-            let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-            return (status, head, rest);
-        }
-        let n = tokio::time::timeout(GUARD, s.read(&mut chunk))
-            .await
-            .expect("an answer")
-            .unwrap();
-        assert!(n > 0, "closed before the head");
-        buf.extend_from_slice(&chunk[..n]);
-    }
-}
-
 /// A camera WITH a sub path, through the real accept loop: no `stream` parameter and `?stream=sub` both serve
 /// the sub stream (the API's default for such a camera) and `?stream=main` the main one, each named in
 /// `Wardenlens-Live-Stream`. The sub hub is wired to the router: without it the default answers `404`.
@@ -326,6 +306,10 @@ async fn a_live_response_held_across_shutdown_ends_with_wlnd_5() {
 /// unknown camera, a camera with no sub session. Table over every combination; the viewer lands on the named
 /// hub only, and a sub viewer holds a lease (released when its subscription is dropped).
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table over every camera and stream"
+)]
 async fn the_live_source_routes_each_camera_and_stream_to_its_own_hub() {
     use wardenlens_core::catalogue::StreamRole;
 
@@ -395,6 +379,9 @@ async fn the_live_source_routes_each_camera_and_stream_to_its_own_hub() {
                         before[i] + usize::from(i == n),
                         "{camera} {stream:?}: hub {i}"
                     );
+                }
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
                 }
                 assert_eq!(a_sub.leases(), usize::from(n == 1), "{camera} {stream:?}");
             }
