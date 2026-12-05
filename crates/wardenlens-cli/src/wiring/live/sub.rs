@@ -46,7 +46,7 @@ pub(in crate::wiring) struct SubSpec<S> {
     source: Arc<Mutex<S>>,
     limits: LiveLimits,
     config: SupervisorConfig,
-    /// The camera's jitter seed, mixed with the wall clock like the main session's.
+    /// The camera's jitter seed, already mixed with the wall clock (the main session's own).
     seed: u64,
     /// The service's ingest token: the same stop as the main sessions.
     cancel: CancelToken,
@@ -283,8 +283,7 @@ async fn run<S: StreamSource>(
     leases: Arc<AtomicUsize>,
 ) {
     let linger = std::time::Duration::from_secs(u64::from(spec.limits.sub_linger_secs()));
-    let wall = u64::try_from(crate::wiring::wall_now().as_unix_millis()).unwrap_or(0);
-    let seed = (spec.seed ^ wall) ^ SUB_SEED_SALT;
+    let seed = spec.seed ^ SUB_SEED_SALT;
     let mut session: Option<Session> = None;
     let mut stop_at: Option<Instant> = None;
     loop {
