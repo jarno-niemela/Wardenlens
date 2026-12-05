@@ -18,6 +18,15 @@
 //! that cannot be opened refuses to start. All of this blocking work runs on the blocking pool and
 //! is raced against the stop signal, so a SIGTERM during a long walk exits at once ([`Stopped::Abandoned`]).
 //!
+//! **Live** (ADR 0008, #302): per camera the recorder's own thread tees each main-stream frame into the
+//! camera's main hub, and a camera with a registered sub path also runs a second, separately supervised session
+//! (same host, login and Basic opt-in) into a sub hub. The sub session is never recorded and has no link in the
+//! status API: its failures are logged by camera id and nothing else, so it cannot touch the main stream's
+//! connection state, failure record or recording. The hubs of the cameras that started are the router's one
+//! live source (`with_live`), classed by `live.local_networks` and `api.trusted_proxies`; the live WebSocket
+//! (#304) will reuse the same settings. Live limits are the validated defaults; the TOML keys of the rest are
+//! #315's. Shutdown cancels the sub sessions with the main ones and waits for them inside the same deadline.
+//!
 //! Per camera: a recorder (on a blocking thread), an ingest supervisor (async), and two small
 //! watcher tasks (connection state for the API, a full-volume wake for the storage loop). A camera
 //! that cannot be set up is logged by id and skipped; the others run. Decrypted credentials exist
@@ -225,7 +234,7 @@ struct Running {
     /// The hub's pump and ticker; `None` when the live limits were refused (the recorder runs regardless). The
     /// pump ends when the recorder's frame source (which owns the tee) is dropped.
     live: Option<wardenlens_live::ProducerTasks>,
-    /// Read at shutdown for the log; #301 serves subscribers from it.
+    /// Read at shutdown for the log; the router's live source serves subscribers from it.
     live_hub: Option<wardenlens_live::HubHandle<InstantClock>>,
     recorder: JoinHandle<RecorderHealth>,
     /// Wakes the storage loop on `ENOSPC`; ends with the recorder's health channel. Kept here so

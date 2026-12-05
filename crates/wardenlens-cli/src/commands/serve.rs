@@ -10,6 +10,8 @@
 //!   inside the hot root refuses two instances over one hot root (see `wiring`). `Index::open`'s
 //!   own `flock` is released after the open, so `token` and `import` (which do not take the process
 //!   lock) serialise with the service only through that open. There is one `Index` per process.
+//! * A camera with a registered sub path also gets a sub-stream source (same host, login and Basic
+//!   opt-in as its main stream) for live view; it is never recorded (see `wiring`).
 //! * A camera whose host is missing from the vault, or whose vault entries cannot be read, is
 //!   logged **by id** and skipped; the others run. Its login is decrypted here into the stream
 //!   source and goes nowhere else.
