@@ -21,3 +21,4 @@ mod adversary_304;
 mod adversary_500;
 mod budget_500;
 mod c3_304;
+mod compose_308_r4;

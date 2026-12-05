@@ -296,6 +296,43 @@ pub enum Error {
         cause: String,
     },
 
+    /// A wait did not hold within the hang guard (ADR 0011 section 5 item 6). The message lists what the page was
+    /// still waiting for.
+    #[error("wardenlens-e2e: {what} did not hold within {secs} s (hang guard){detail}")]
+    WaitTimeout {
+        /// What was waited for: the condition's text, or the settling of a width and a theme.
+        what: String,
+        /// The guard, in seconds.
+        secs: u64,
+        /// What was observed: the requests still in flight and the last error of the condition, already
+        /// escaped and ready to follow the guard (empty when nothing is known).
+        detail: String,
+    },
+
+    /// The page cannot be put at the width and theme asked for, or settled: a width outside what a viewport can
+    /// be, or a session that is not the adopted page (only that one has the layers whose state a wait reads).
+    #[error("wardenlens-e2e: cannot settle the page: {0}")]
+    Settle(String),
+
+    /// The page still moves after the freeze: an animation that is neither finished nor paused, a SMIL element,
+    /// or an `<svg>` that does not pause (ADR 0011 section 5 item 4). Every problem is listed.
+    #[error("wardenlens-e2e: the page is not frozen: {}", .problems.join("; "))]
+    PageNotFrozen {
+        /// What was found, escaped.
+        problems: Vec<String>,
+    },
+
+    /// Two shots of the frozen page, 12 animation frames apart, differ (ADR 0011 section 5 item 4).
+    #[error(
+        "wardenlens-e2e: page not static: two shots 12 frames apart differ ({differing} bytes); {saved}"
+    )]
+    PageNotStatic {
+        /// How many bytes differ (the longer shot's extra bytes count).
+        differing: usize,
+        /// Where both shots were written, or why they could not be.
+        saved: String,
+    },
+
     /// Chrome did not exit within the guard after the kill (SIGKILL of its process group).
     #[error("wardenlens-e2e: Chrome did not exit within {guard:?} of the kill")]
     ExitTimeout {

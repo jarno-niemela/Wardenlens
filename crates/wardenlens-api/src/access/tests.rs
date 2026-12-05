@@ -160,21 +160,42 @@ fn the_table_has_the_adr_rows() {
     let r = find(Method::GET, "/api/v1/events/ws");
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::OriginOnly));
     assert!(r.touches, "an upgrade keeps the session alive");
-    // Live video (ADR 0008 section 4): a media `GET` whose `HEAD` is refused, the only such row.
-    let r = find(Method::GET, "/api/v1/cameras/{id}/live");
-    assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Always));
-    // Its WebSocket (section 5): an upgrade, so `Origin` (rule 2) and no CSRF header, and also
-    // a `HEAD` that is refused.
-    let r = find(Method::GET, "/api/v1/cameras/{id}/live/ws");
-    assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::OriginOnly));
-    let rejecting: Vec<_> = ROUTES
+    // The media rows (ADR 0008) are the only ones whose `HEAD` is refused: live, its WebSocket,
+    // clip and recap. The HTTP ones are viewer `GET`s that need the CSRF header of a cookie
+    // caller; the WebSocket is an upgrade, so `Origin` (rule 2) and no CSRF header.
+    let media: Vec<_> = ROUTES
         .iter()
         .filter(|r| r.head == Head::Reject)
-        .map(|r| r.path)
+        .map(|r| (r.method.as_str(), r.path, r.access, r.csrf))
         .collect();
     assert_eq!(
-        rejecting,
-        ["/api/v1/cameras/{id}/live", "/api/v1/cameras/{id}/live/ws"]
+        media,
+        [
+            (
+                "GET",
+                "/api/v1/cameras/{id}/live",
+                Access::Viewer,
+                Csrf::Always
+            ),
+            (
+                "GET",
+                "/api/v1/cameras/{id}/live/ws",
+                Access::Viewer,
+                Csrf::OriginOnly
+            ),
+            (
+                "GET",
+                "/api/v1/cameras/{id}/clip",
+                Access::Viewer,
+                Csrf::Always
+            ),
+            (
+                "GET",
+                "/api/v1/cameras/{id}/recap",
+                Access::Viewer,
+                Csrf::Always
+            ),
+        ]
     );
     // Only the logout does not keep a session alive.
     let no_touch: Vec<_> = ROUTES

@@ -9,7 +9,8 @@
 //! `404` after authentication and is never forwarded.
 //!
 //! The transport-class column of the ADR is not here: it belongs to the live-video routes
-//! (ADR 0008), which do not exist yet and add the column with their first row.
+//! (ADR 0008), which do not exist yet and add the column with their first row. The clip and recap
+//! rows are the first `Head::Reject` ones.
 
 use axum::http::Method;
 use wardenlens_core::user::Role;
@@ -172,9 +173,12 @@ pub(crate) const ROUTES: &[Row] = &[
         Access::Viewer,
         Csrf::Always,
     ),
-    // Live video (ADR 0008 section 4): a media `GET` whose `HEAD` is refused.
+    // Live video (ADR 0008 section 4) and the clip and recap routes (section 10): media `GET`s
+    // whose `HEAD` is refused.
     stream_row("/api/v1/cameras/{id}/live"),
     ws_stream_row("/api/v1/cameras/{id}/live/ws"),
+    stream_row("/api/v1/cameras/{id}/clip"),
+    stream_row("/api/v1/cameras/{id}/recap"),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
     // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
     // send an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller

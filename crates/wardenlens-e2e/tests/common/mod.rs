@@ -32,6 +32,12 @@ const CSS: &str = ".hit { display: block; width: 120px; height: 40px; }";
 /// `script-src 'self'`, admits it), with the stylesheet [`CSS`]. The router serves it with the real
 /// headers.
 pub(crate) fn page(body: &str, script: &str) -> wardenlens_api::UiAssets {
+    page_with_css(body, script, CSS)
+}
+
+/// [`page`] with the stylesheet `css` instead of [`CSS`] (the production CSP refuses a `style` element and a
+/// `style` attribute, so a page that needs a rule links it).
+pub(crate) fn page_with_css(body: &str, script: &str, css: &str) -> wardenlens_api::UiAssets {
     synthetic_bundle(
         |paths| {
             format!(
@@ -41,7 +47,7 @@ pub(crate) fn page(body: &str, script: &str) -> wardenlens_api::UiAssets {
         },
         &[
             ("planted", "js", script.as_bytes()),
-            ("planted", "css", CSS.as_bytes()),
+            ("planted", "css", css.as_bytes()),
         ],
     )
     .unwrap()
@@ -53,6 +59,16 @@ pub(crate) async fn fixture(body: &str, script: &str) -> Fixture {
         .with_user("viewer-1", wardenlens_core::user::Role::Viewer)
         .unwrap();
     Fixture::start(world, page(body, script)).await.unwrap()
+}
+
+/// A fixture serving `page_with_css(body, script, css)` over a world with one synthetic user.
+pub(crate) async fn fixture_with_css(body: &str, script: &str, css: &str) -> Fixture {
+    let world = World::new()
+        .with_user("viewer-1", wardenlens_core::user::Role::Viewer)
+        .unwrap();
+    Fixture::start(world, page_with_css(body, script, css))
+        .await
+        .unwrap()
 }
 
 /// The parent environment of the process reduced to the three variables the launch reads, plus `extra`.
