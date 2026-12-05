@@ -66,7 +66,7 @@ pub fn parse_retry_after(value: &str) -> Option<u32> {
     if ok { value.parse().ok() } else { None }
 }
 
-/// Reads the `code` of an error body `{"error":"<code>"}` (ADR 0009 section 6.3): at most [`MAX_CODE_LEN`] bytes of
+/// Reads the `code` of an error body `{"error":"<code>"}` (ADR 0009 section 6.3): at most 64 bytes of
 /// `a-z`, `0-9` and `_`. A body that is not that, or a code that is not that, is `None`; the body is never shown.
 pub fn parse_error_code(body: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
