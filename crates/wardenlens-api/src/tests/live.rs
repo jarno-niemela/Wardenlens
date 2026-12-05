@@ -45,7 +45,7 @@ fn mk_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 }
 
 /// `ftyp` + `moov` with one video track at 90 kHz.
-fn init_segment() -> Vec<u8> {
+pub(super) fn init_segment() -> Vec<u8> {
     let mut mvhd = vec![0u8; 4];
     mvhd.extend_from_slice(&[0; 8]);
     mvhd.extend_from_slice(&90_000u32.to_be_bytes());
@@ -109,7 +109,7 @@ fn fragment_bytes(seq: u32, tfdt: u64, len: u32) -> Vec<u8> {
     [moof, mk_box(b"mdat", &vec![7u8; len as usize])].concat()
 }
 
-fn live_fragment(seq: u32) -> LiveFragment {
+pub(super) fn live_fragment(seq: u32) -> LiveFragment {
     let tfdt = u64::from(seq) * 3000;
     LiveFragment::new(
         u64::from(seq),
@@ -124,30 +124,30 @@ fn live_fragment(seq: u32) -> LiveFragment {
 
 #[derive(Default)]
 pub(crate) struct FakeInner {
-    error: Mutex<Option<LiveError>>,
-    hang: AtomicBool,
+    pub(crate) error: Mutex<Option<LiveError>>,
+    pub(crate) hang: AtomicBool,
     /// The `LiveInit.mime` of the next subscription; the default when `None`.
-    mime: Mutex<Option<String>>,
-    feeds: Mutex<Vec<mpsc::UnboundedSender<LiveItem>>>,
+    pub(crate) mime: Mutex<Option<String>>,
+    pub(crate) feeds: Mutex<Vec<mpsc::UnboundedSender<LiveItem>>>,
     /// Subscriptions alive now.
-    open: AtomicUsize,
-    calls: Mutex<Vec<(String, Stream, Mode)>>,
+    pub(crate) open: AtomicUsize,
+    pub(crate) calls: Mutex<Vec<(String, Stream, Mode)>>,
     /// How long a subscribe takes before it answers (#504: a stream that starts after `L`).
     delay: Mutex<Duration>,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Fake(Arc<FakeInner>);
+pub(crate) struct Fake(pub(crate) Arc<FakeInner>);
 
 impl Fake {
-    fn push(&self, n: usize, item: LiveItem) {
+    pub(super) fn push(&self, n: usize, item: LiveItem) {
         let feeds = self.0.feeds.lock().unwrap();
         feeds[n].send(item).unwrap();
     }
-    fn fragment(&self, n: usize, seq: u32) {
+    pub(super) fn fragment(&self, n: usize, seq: u32) {
         self.push(n, LiveItem::Fragment(live_fragment(seq)));
     }
-    fn open(&self) -> usize {
+    pub(super) fn open(&self) -> usize {
         self.0.open.load(Ordering::SeqCst)
     }
     pub(crate) fn calls(&self) -> Vec<(String, Stream, Mode)> {
@@ -227,7 +227,7 @@ impl LiveSource for Fake {
 
 // ---- the rig --------------------------------------------------------------------------------
 
-fn camera(id: &str, sub: Option<&str>) -> Camera {
+pub(super) fn camera(id: &str, sub: Option<&str>) -> Camera {
     Camera::new(
         CameraId::new(id).unwrap(),
         DisplayName::new("Synthetic Cam").unwrap(),
@@ -247,16 +247,16 @@ pub(crate) fn limits(f: impl FnOnce(&mut LiveLimitsInput)) -> LiveLimits {
     LiveLimits::new(input).unwrap()
 }
 
-struct Rig {
-    app: Router,
+pub(super) struct Rig {
+    pub(super) app: Router,
     /// Two principals.
-    auth: [String; 2],
-    fake: Fake,
-    settings: LiveSettings,
+    pub(super) auth: [String; 2],
+    pub(super) fake: Fake,
+    pub(super) settings: LiveSettings,
 }
 
 /// `cam-a` has a sub stream, `cam-b` has not.
-fn rig_with(limits: LiveLimits, shutdown: ShutdownSignal) -> Rig {
+pub(super) fn rig_with(limits: LiveLimits, shutdown: ShutdownSignal) -> Rig {
     let store = FakeStore::default();
     let tokens = [Token::generate().unwrap(), Token::generate().unwrap()];
     for t in &tokens {
@@ -295,7 +295,7 @@ fn rig_on<S: wardenlens_core::token_store::TokenStore + Send + Sync + 'static>(
     }
 }
 
-fn rig() -> Rig {
+pub(super) fn rig() -> Rig {
     rig_with(
         LiveLimits::new(LiveLimitsInput::default()).unwrap(),
         ShutdownSignal::never(),
@@ -311,7 +311,7 @@ fn request(uri: &str, auth: Option<&str>) -> Request<Body> {
     request_from(uri, auth, "127.0.0.1:50000")
 }
 
-fn request_from(uri: &str, auth: Option<&str>, from: &str) -> Request<Body> {
+pub(super) fn request_from(uri: &str, auth: Option<&str>, from: &str) -> Request<Body> {
     let mut b = Request::builder().uri(uri);
     if let Some(a) = auth {
         b = b.header(header::AUTHORIZATION, a);
@@ -322,10 +322,19 @@ fn request_from(uri: &str, auth: Option<&str>, from: &str) -> Request<Body> {
 }
 
 impl Rig {
-    async fn get(&self, uri: &str) -> Response<Body> {
+    pub(super) async fn get(&self, uri: &str) -> Response<Body> {
         self.app
             .clone()
             .oneshot(request(uri, Some(&self.auth[0])))
+            .await
+            .unwrap()
+    }
+
+    /// `uri` as principal `who`, from a loopback peer.
+    pub(super) async fn get_as(&self, who: usize, uri: &str) -> Response<Body> {
+        self.app
+            .clone()
+            .oneshot(request(uri, Some(&self.auth[who])))
             .await
             .unwrap()
     }
@@ -339,15 +348,15 @@ impl Rig {
     }
 }
 
-const LIVE: &str = "/api/v1/cameras/cam-a/live";
+pub(super) const LIVE: &str = "/api/v1/cameras/cam-a/live";
 
 /// The next data chunk, `None` at the end of the body.
-async fn chunk(body: &mut Body) -> Option<Bytes> {
+pub(super) async fn chunk(body: &mut Body) -> Option<Bytes> {
     body.frame().await.map(|f| f.unwrap().into_data().unwrap())
 }
 
 /// Yields until `cond` holds; fails after a bound of yields (a condition, not a clock).
-async fn until(what: &str, cond: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, cond: impl Fn() -> bool) {
     for _ in 0..1000 {
         if cond() {
             return;
@@ -357,7 +366,7 @@ async fn until(what: &str, cond: impl Fn() -> bool) {
     panic!("never: {what}");
 }
 
-fn wlnd(code: u8) -> Bytes {
+pub(super) fn wlnd(code: u8) -> Bytes {
     Bytes::from(vec![0, 0, 0, 9, b'w', b'l', b'n', b'd', code])
 }
 
