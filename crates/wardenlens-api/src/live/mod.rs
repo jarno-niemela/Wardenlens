@@ -36,7 +36,13 @@
 //!   stack ([`RequestStart`]), so time spent in authentication or the camera lookup shortens the
 //!   wait instead of adding to it.
 //!
-//! Not here: the credential re-validation every 30 s (#504), the remote pool caps
+//! * **Credential re-validation (ADR 0008 section 6, #504).** Every 30 s, on its own task and
+//!   through the shared [`crate::revalidation`] logic (ticks from `L`, three failed periods): a
+//!   definite revoke ends the stream with `wlnd` 4 (an end the peer must take like any chunk, or the
+//!   connection is aborted, R9); the third failed period aborts the connection. A router with no
+//!   checker or no `LookupStart` answers `503` (fail closed).
+//!
+//! Not here: the remote pool caps
 //! (`live.remote_streams`, which only the live WebSocket uses: HTTP live refuses `Remote`
 //! clients, #304) and the serve wiring (#302).
 
@@ -72,6 +78,7 @@ use crate::auth::{BoxFuture, Caller, Principal};
 use crate::cameras::CameraPorts;
 use crate::connection::{ConnectionControl, MediaGuard, MediaRefusal};
 use crate::error::{ErrorBody, coded_response};
+use crate::revalidation::{self as revalidation, LookupStart, Revalidation};
 use crate::slots::{Refusal, Slot, Slots};
 
 /// What the composition root decides about live video, and what it hands the router to follow
@@ -325,6 +332,11 @@ where
     let Some(settings) = facts.settings else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Without a way to re-validate, a stream would never learn its credential was revoked: fail
+    // closed, holding nothing, as for missing settings.
+    let (Some(checker), Some(LookupStart(since))) = (facts.checker, facts.lookup_start) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let limits = settings.inner.limits;
     let (media, slot) = match admit(&settings, facts.control.as_ref(), caller.principal()) {
         Ok(taken) => taken,
@@ -345,6 +357,12 @@ where
     let Ok(content_type) = HeaderValue::from_str(&sub.init().mime) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    // The re-validation's ticks count from `L`; its task stops when the pump ends (ADR 0008 section 6).
+    let watch = revalidation::spawn(Revalidation {
+        since,
+        credential: caller.credential(),
+        checker,
+    });
     let feed = LiveFeed::new(sub, secs(limits.idle_media_secs()));
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(pump(
@@ -354,10 +372,21 @@ where
             write_timeout: secs(limits.write_timeout_secs()),
             shutdown: settings.inner.shutdown.clone(),
             control: facts.control,
+            watch,
         },
         slot,
     ));
-    let mut resp = Response::new(axum::body::Body::new(LiveBody::new(rx, media)));
+    stream_response(LiveBody::new(rx, media), content_type, stream, asked.mode)
+}
+
+/// The `200` of an admitted stream: the body and the headers that say what it carries.
+fn stream_response(
+    body: LiveBody,
+    content_type: HeaderValue,
+    stream: Stream,
+    mode: Mode,
+) -> Response {
+    let mut resp = Response::new(axum::body::Body::new(body));
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, content_type);
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -371,7 +400,7 @@ where
     );
     h.insert(
         "wardenlens-live-mode",
-        HeaderValue::from_static(asked.mode.as_str()),
+        HeaderValue::from_static(mode.as_str()),
     );
     resp
 }
