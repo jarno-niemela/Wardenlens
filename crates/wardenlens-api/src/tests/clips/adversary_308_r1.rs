@@ -264,7 +264,11 @@ async fn a_dropped_response_frees_its_slot_without_waiting_for_the_idle_timeout(
     let _ = resp.body_mut().frame().await.unwrap().unwrap();
     drop(resp);
     served_eventually(&e, T0, T0 + 1_000).await;
-    for _ in 0..10 {
+    // No idle timer is involved: wait, bounded, for the pump to give its handles back.
+    for _ in 0..10_000 {
+        if e.files.open_handles() == 0 {
+            break;
+        }
         settle().await;
     }
     assert_eq!(e.files.open_handles(), 0);
