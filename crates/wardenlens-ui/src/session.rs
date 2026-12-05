@@ -176,16 +176,14 @@ impl SessionState {
         }
     }
 
-    /// The state with a fresh CSRF token (from a bootstrap fetched after `403 csrf_failed`, ADR 0009 section 3.2):
-    /// only a signed-in state holds one, so any other state is returned unchanged.
+    /// The state after a bootstrap was re-fetched because of `403 csrf_failed`. A signed-in state is rebuilt from the
+    /// whole bootstrap: the cookie may now belong to another user (a sign-in in another tab), and the old user, role
+    /// and environment must not stay beside the new session's token. A state that is not signed in keeps itself.
     #[must_use]
-    pub fn with_csrf(&self, token: &str) -> Self {
-        match self {
-            Self::Active(info) => Self::Active(SessionInfo {
-                csrf: Secret::new(token.to_owned()),
-                ..info.clone()
-            }),
-            other => other.clone(),
+    pub fn after_refresh(&self, refetched: Option<&Bootstrap>) -> Self {
+        match (self, refetched) {
+            (Self::Active(_), Some(boot)) => Self::from_bootstrap(Ok(boot.clone())),
+            _ => self.clone(),
         }
     }
 
@@ -334,26 +332,44 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_csrf_token_replaces_only_the_token_of_a_signed_in_state() {
-        let fresh = active().with_csrf("NEW");
-        assert_eq!(fresh.csrf_token().as_deref(), Some("NEW"));
-        match (&fresh, &active()) {
-            (SessionState::Active(a), SessionState::Active(b)) => {
-                assert_eq!(
-                    (&a.user, &a.role, a.environment),
-                    (&b.user, &b.role, b.environment)
-                );
+    fn a_refetched_bootstrap_rebuilds_a_signed_in_state_whole() {
+        let mut other = body("staging");
+        other.user.name = "bob".into();
+        other.user.role = "admin".into();
+        other.csrf_token = Secret::new("BOB-TOKEN".into());
+        let after = active().after_refresh(Some(&other));
+        assert_eq!(after, SessionState::from_bootstrap(Ok(other.clone())));
+        match &after {
+            SessionState::Active(i) => {
+                assert_eq!((i.user.as_str(), i.role.as_str()), ("bob", "admin"));
+                assert_eq!(i.environment, Environment::Staging);
             }
             _ => panic!("still signed in"),
         }
-        assert!(!format!("{fresh:?}").contains("NEW"));
+        assert_eq!(after.csrf_token().as_deref(), Some("BOB-TOKEN"));
+        assert!(!format!("{after:?}").contains("BOB-TOKEN"));
+    }
+
+    #[test]
+    fn a_refetch_for_the_same_user_keeps_the_state_and_takes_the_new_token() {
+        let mut same = body("production");
+        same.csrf_token = Secret::new("NEW".into());
+        let after = active().after_refresh(Some(&same));
+        assert_eq!(after, SessionState::from_bootstrap(Ok(same)));
+        assert_eq!(after.csrf_token().as_deref(), Some("NEW"));
+        assert!(matches!(after, SessionState::Active(ref i) if i.user == "ann"));
+    }
+
+    #[test]
+    fn no_refetch_or_no_session_changes_nothing() {
+        assert_eq!(active().after_refresh(None), active());
         for other in [
             SessionState::Loading,
             SessionState::Anonymous,
             SessionState::Unavailable,
             SessionState::Failed,
         ] {
-            assert_eq!(other.with_csrf("NEW"), other);
+            assert_eq!(other.after_refresh(Some(&body("production"))), other);
         }
     }
 

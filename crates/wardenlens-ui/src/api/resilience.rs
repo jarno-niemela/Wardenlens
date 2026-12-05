@@ -84,19 +84,19 @@ pub async fn fetch_bootstrap<T: Transport + Clone, S: Sleeper>(
 pub enum CsrfNext {
     /// Not a CSRF failure (any other status, `origin_not_allowed`, a plain `403`, no code at all).
     No,
-    /// `403 csrf_failed`: fetch the bootstrap once. `replay` is true for a safe method only: the call is then
-    /// repeated once with the new token.
-    Refetch {
-        /// Whether to repeat the call.
-        replay: bool,
-    },
+    /// `403 csrf_failed` on a safe method: fetch the bootstrap once, then repeat the call once with the new token.
+    RefetchAndReplay,
+    /// `403 csrf_failed` on an unsafe method: fetch the bootstrap once for the new token; the call is not repeated.
+    RefetchOnly,
 }
 
 /// The decision for the failure of a call made with method `method`.
 pub fn csrf_next(method: Method, failure: &CallFailure) -> CsrfNext {
     if failure.error == ApiError::Status(403) && failure.code.as_deref() == Some(CODE_CSRF_FAILED) {
-        CsrfNext::Refetch {
-            replay: method == Method::Get,
+        if method == Method::Get {
+            CsrfNext::RefetchAndReplay
+        } else {
+            CsrfNext::RefetchOnly
         }
     } else {
         CsrfNext::No
@@ -108,8 +108,17 @@ pub fn csrf_next(method: Method, failure: &CallFailure) -> CsrfNext {
 pub struct Refreshed<R> {
     /// The result of the call (of its repeat, when there was one).
     pub result: Result<R, ApiError>,
-    /// A new CSRF token from the bootstrap fetched after a `csrf_failed`; the caller keeps it for later calls.
-    pub new_csrf: Option<String>,
+    /// The bootstrap fetched after a `csrf_failed`: the session's truth now (the cookie may belong to another user
+    /// after a sign-in in another tab), so the caller rebuilds its state from all of it, not from the token alone
+    /// (`SessionState::after_refresh`). Its token is a `Secret`, so `Debug` never prints it.
+    pub refetched: Option<Bootstrap>,
+}
+
+impl<R> Refreshed<R> {
+    /// The CSRF token of [`Refreshed::refetched`].
+    pub fn new_csrf(&self) -> Option<&str> {
+        self.refetched.as_ref().map(|b| b.csrf_token.expose())
+    }
 }
 
 /// Calls `op` with `csrf`. On `403 csrf_failed` fetches the bootstrap once; a `GET` is repeated once with the new
@@ -128,7 +137,7 @@ pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B
         Ok(value) => {
             return Refreshed {
                 result: Ok(value),
-                new_csrf: None,
+                refetched: None,
             };
         }
         Err(failure) => failure,
@@ -136,46 +145,50 @@ pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B
     let OpKind::Http(method) = op.kind else {
         return Refreshed {
             result: Err(failure.error),
-            new_csrf: None,
+            refetched: None,
         };
     };
-    let CsrfNext::Refetch { replay } = csrf_next(method, &failure) else {
-        return Refreshed {
-            result: Err(failure.error),
-            new_csrf: None,
-        };
+    let replay = match csrf_next(method, &failure) {
+        CsrfNext::No => {
+            return Refreshed {
+                result: Err(failure.error),
+                refetched: None,
+            };
+        }
+        CsrfNext::RefetchAndReplay => true,
+        CsrfNext::RefetchOnly => false,
     };
     let fresh = match Client::new(transport.clone())
         .get::<Bootstrap>(&GET_SESSION, &[], &[])
         .await
     {
-        Ok(boot) => boot.csrf_token.expose().to_owned(),
+        Ok(boot) => boot,
         Err(ApiError::Unauthenticated) => {
             return Refreshed {
                 result: Err(ApiError::Unauthenticated),
-                new_csrf: None,
+                refetched: None,
             };
         }
         Err(_) => {
             return Refreshed {
                 result: Err(failure.error),
-                new_csrf: None,
+                refetched: None,
             };
         }
     };
     if !replay {
         return Refreshed {
             result: Err(failure.error),
-            new_csrf: Some(fresh),
+            refetched: Some(fresh),
         };
     }
     let result = Client::new(transport.clone())
-        .with_csrf(fresh.clone())
+        .with_csrf(fresh.csrf_token.expose().to_owned())
         .call(op, path_params, query, body)
         .await;
     Refreshed {
         result,
-        new_csrf: Some(fresh),
+        refetched: Some(fresh),
     }
 }
 
@@ -544,8 +557,10 @@ mod tests {
             for status in [200u16, 400, 401, 403, 404, 429, 500, 503] {
                 for code in codes {
                     let want = if status == 403 && code == Some("csrf_failed") {
-                        CsrfNext::Refetch {
-                            replay: method == Method::Get,
+                        if method == Method::Get {
+                            CsrfNext::RefetchAndReplay
+                        } else {
+                            CsrfNext::RefetchOnly
                         }
                     } else {
                         CsrfNext::No
@@ -578,7 +593,7 @@ mod tests {
             ),
         );
         assert!(r.result.is_ok());
-        assert_eq!(r.new_csrf.as_deref(), Some("NEW"));
+        assert_eq!(r.new_csrf(), Some("NEW"));
         assert_eq!(
             s.urls(),
             [LIST_CAMERAS.path, GET_SESSION.path, LIST_CAMERAS.path]
@@ -606,9 +621,12 @@ mod tests {
                 None,
             ),
         );
-        assert_eq!(r.result.map(|_| ()), Err(ApiError::Status(403)));
+        assert_eq!(
+            r.result.as_ref().map(|_| ()).map_err(Clone::clone),
+            Err(ApiError::Status(403))
+        );
         assert_eq!(s.urls().len(), 3, "one refetch, one repeat, then stop");
-        assert_eq!(r.new_csrf.as_deref(), Some("NEW"));
+        assert_eq!(r.new_csrf(), Some("NEW"));
     }
 
     #[test]
@@ -627,7 +645,7 @@ mod tests {
             None,
         ));
         assert_eq!(r.result, Err(ApiError::Status(403)));
-        assert_eq!(r.new_csrf.as_deref(), Some("NEW"));
+        assert_eq!(r.new_csrf(), Some("NEW"));
         assert_eq!(s.urls(), [GET_SESSION.path, GET_SESSION.path]);
         assert_eq!(
             s.seen
@@ -655,8 +673,11 @@ mod tests {
                 &[],
                 None,
             ));
-            assert_eq!(r.result.map(|_| ()), Err(ApiError::Status(403)));
-            assert_eq!(r.new_csrf, None);
+            assert_eq!(
+                r.result.as_ref().map(|_| ()).map_err(Clone::clone),
+                Err(ApiError::Status(403))
+            );
+            assert_eq!(r.new_csrf(), None);
             assert_eq!(s.urls().len(), 1, "{}", method_op.id);
         }
     }
@@ -685,8 +706,11 @@ mod tests {
                     None,
                 ),
             );
-            assert_eq!(r.result.map(|_| ()), Err(want));
-            assert_eq!(r.new_csrf, None);
+            assert_eq!(
+                r.result.as_ref().map(|_| ()).map_err(Clone::clone),
+                Err(want)
+            );
+            assert_eq!(r.new_csrf(), None);
             assert_eq!(s.urls().len(), 2, "no repeat after a failed refetch");
         }
     }
@@ -704,8 +728,27 @@ mod tests {
                 None,
             ));
             assert_eq!(r.result.is_ok(), status == 200);
-            assert_eq!(r.new_csrf, None);
+            assert_eq!(r.new_csrf(), None);
             assert_eq!(s.urls().len(), 1, "{status}");
         }
+    }
+
+    #[test]
+    fn a_refreshed_result_never_prints_the_token() {
+        let s = Script::new(vec![reply(403, CSRF, None), boot("SECRET-NEW-TOKEN")]);
+        let r = block_on(call_with_csrf_refresh::<_, (), ()>(
+            &&s,
+            "SECRET-OLD",
+            &LOGOUT,
+            &[],
+            &[],
+            None,
+        ));
+        assert_eq!(r.new_csrf(), Some("SECRET-NEW-TOKEN"));
+        let shown = format!("{r:?}");
+        assert!(
+            !shown.contains("SECRET-NEW-TOKEN") && !shown.contains("SECRET-OLD"),
+            "{shown}"
+        );
     }
 }

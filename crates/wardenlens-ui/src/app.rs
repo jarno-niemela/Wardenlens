@@ -310,8 +310,10 @@ fn TopBar(state: RwSignal<SessionState>, user: String, environment: Environment)
                 None,
             )
             .await;
-            if let Some(fresh) = &refreshed.new_csrf {
-                let _ = state.try_update(|s| *s = s.with_csrf(fresh));
+            // The re-fetched bootstrap is the session's truth: rebuild the whole state from it, not only the token.
+            // `try_update` fails only when the app is gone, and then there is no state left to update.
+            if refreshed.refetched.is_some() {
+                let _ = state.try_update(|s| *s = s.after_refresh(refreshed.refetched.as_ref()));
             }
             match LogoutOutcome::from_result(&refreshed.result) {
                 LogoutOutcome::SignedOut => state.set(SessionState::Anonymous),

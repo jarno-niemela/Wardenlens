@@ -221,7 +221,9 @@ entry() { # entry <name>
 } >"$work/manifest.json"
 [[ $(stat -c %s "$work/manifest.json") -le 65536 ]] || fail "manifest.json is over 65536 bytes" 4
 
-# Size budget: the measured raw wasm size plus about 5 percent (ADR 0010 section 3); a warning, never a failure.
+# Size budget: the measured raw wasm size plus about 5 percent; a warning, never a failure. This follows the
+# measurement; ADR 0010 section 3 still says 1.5 times. TODO: follow-up ticket (ADR 0010 budget rule and an
+# opt-level = "s" trial); until it lands the ADR text and this number differ.
 wasm_budget=850000 # 808534 bytes measured on 2026-12-05 (#476) with the router, app shell and Live page, plus 5%
 wasm_size=$(stat -c %s "$work/$wasm_name")
 if [[ $wasm_size -gt $wasm_budget ]]; then

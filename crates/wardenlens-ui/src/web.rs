@@ -74,12 +74,23 @@ impl Sleeper for BrowserSleeper {
     async fn sleep(&self, secs: u32) {
         let millis = i32::try_from(secs.saturating_mul(1000)).unwrap_or(i32::MAX);
         let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-            let Some(window) = web_sys::window() else {
+            // `call0` on a promise resolver does not throw; the result carries nothing to act on.
+            let resolve_now = || {
                 let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+            };
+            let Some(window) = web_sys::window() else {
+                resolve_now();
                 return;
             };
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis);
+            // A refused timer would leave the promise pending for ever and the retry hung: resolve at once instead.
+            if window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis)
+                .is_err()
+            {
+                resolve_now();
+            }
         });
+        // The promise only resolves (it is never rejected), so the await has no error to report.
         let _ = JsFuture::from(promise).await;
     }
 }
