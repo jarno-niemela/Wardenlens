@@ -25,6 +25,9 @@
 //!   consecutive settled iterations, a step that changes nothing skips the removal), the requests in flight kept
 //!   as a set keyed by request id with the long-lived routes excluded, the animations frozen in three layers
 //!   with the SMIL and `animationsPaused` assertions at every shot, and the 12-frame stability check.
+//! - **Baselines** ([`baseline`], [`compare`], [`dist`], [`Fixture::matrix`]): committed PNGs with one Chrome
+//!   version sidecar each, the per-channel tolerance of 2 with no bad pixel, diff images under `<target>/e2e`,
+//!   `WARDENLENS_BLESS=1` (refused in CI) and the ten-shot matrix of a page, over the real UI bundle.
 //! - **Stand-ins** ([`listeners`]): loopback listeners (`127.0.0.2` is "a foreign host") that count what
 //!   reaches them, and a plain-HTTP page server for the planted tests that need a page without a CSP.
 
@@ -41,12 +44,15 @@
 
 mod args;
 mod b64;
+pub mod baseline;
 mod browser;
 mod bundle;
 pub mod cdp;
 mod clock;
+pub mod compare;
 mod diag;
 pub mod discover;
+pub mod dist;
 pub mod error;
 mod fixture;
 mod fonts;
@@ -56,6 +62,7 @@ mod launch;
 mod layers;
 mod layout;
 pub mod listeners;
+mod matrix;
 mod monitor;
 pub mod paths;
 pub mod png;
@@ -75,6 +82,7 @@ pub use browser::Browser;
 pub use bundle::{BundleFile, synthetic_bundle};
 pub use fixture::{BrowserPermit, Fixture};
 pub use layers::{IcePorts, Layers};
+pub use matrix::report_blessed;
 pub use report::{Report, Violation};
 pub use server::{E2E_BROWSERS, Server};
 pub use session::Session;
