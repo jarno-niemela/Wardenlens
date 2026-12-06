@@ -19,8 +19,10 @@
   - **ADR 0016 section 4** (outbound clients): for **one** connector only, the camera **enrolment** connector (section 6), which accepts any
     end-entity certificate but still verifies the handshake signature against the leaf it shows. ADR 0016 section 4a (the pinned probe) is
     unchanged, and the pinned connector keeps its TLS 1.3 only rule unless a recorded measurement says otherwise (section 6.2).
-- Fills in, does not amend: ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here
-  lists them); ADR 0016 sections 4 and 5 (the first outbound TLS client; new inventory rows 24 to 30, section 4 here).
+- Fills in, does not amend: ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
+  them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do).
+  ADR 0016 section 5 is **extended** (inventory rows 24 to 30, section 4.4 here); ADR 0016 section 4 is **amended** (above). Every
+  back-reference in the other ADRs says the same (ADR 0002, 0004, 0006, 0009 and 0016 headers; ADR 0009's `tls12` line 1105).
 - Defers to: ADR 0013 (#279, restreaming: **not merged**; open risk 11), ADR 0014 (operating modes and the egress connector port, spike #345, **not merged**: section 8 states what this ADR
   needs from it and nothing more).
 
@@ -102,7 +104,7 @@ camera; and the owner wants any future vendor cloud-backed driver to be a driver
 |---|---|---|---|
 | `baichuan` | Baichuan client: login, subscribe, push parse (`SignalSource`), service-port read and write (`CameraConfigurator`); written clean-room (5.1) | core | `aws-lc-rs`, `md-5`, `quick-xml`, `tokio`, `bytes`, `getrandom` |
 | `dahua` | CGI `eventManager` long-poll with HTTP Digest (`SignalSource`); `configManager` reads (no writes in this ADR) | core | `aws-lc-rs`, `md-5`, `hyper`, `hyper-util`, `http-body-util`, `tokio`, `getrandom` |
-| `tapo` | Tapo local API client over HTTPS (`CameraConfigurator`, device-state read); **no event source** (events stay ONVIF PullPoint, ADR 0002 section 4) | core, **`tls`** | `aws-lc-rs`, `md-5`, `hyper`, `hyper-util`, `http-body-util`, `serde_json`, `tokio` |
+| `tapo` | Tapo local API client over HTTPS (`CameraConfigurator`, device-state read); **no event source** (events stay ONVIF PullPoint, ADR 0002 section 4) | core, **`tls`** | `aws-lc-rs`, `md-5`, `hyper`, `hyper-util`, `http-body-util`, `serde_json`, `tokio`, `getrandom` |
 | `cli` | composition: the driver registry (3.2), the `VendorAccountStore`, `VendorCredentials` and `ChangeJournal` implementations over vault and index, the mode check (8) | all | |
 
 - ADR 0004's rule "adapters never depend on each other" holds: the three crates depend on neither each other nor `onvif`. `onvif`
@@ -168,7 +170,8 @@ only. Today's four entries pass (a) to (e) by inspection; the tests make it perm
 short-lived **auxiliary** session at a time (opened per operation, closed after, never held): a configurator operation (Baichuan, Tapo), the
 Dahua liveness request (5.2) or a Dahua `configManager` read. The auxiliary slot is **one lock per camera**, so these never overlap: a
 vendor driver adds at most **2** concurrent sessions on a camera, and a configurator or read operation waits (up to 15 s, then
-`unreachable`) while the liveness request holds it. Whether a cheap SoC tolerates
+`unreachable`) while the liveness request holds it. **A liveness request that cannot take the lock is skipped, not counted as a failure** (the
+lock is held by an operation that is itself proof the camera answers); only a liveness request that ran and failed counts. Whether a cheap SoC tolerates
 that next to RTSP main, sub and a live session is **not measured here** (ADR 0002 risk 4); the implementing tasks measure it on a camera
 the owner lends and record it.
 
@@ -192,7 +195,7 @@ edge). `getrandom` is the **same version the `onvif` crate uses (`0.4.3`)**, `de
 | crate | version | licence | in `Cargo.lock` | use | verdict |
 |---|---|---|---|---|---|
 | `aws-lc-rs` | 1.19.0 | ISC AND (Apache-2.0 OR ISC) | **yes** (ADR 0016, approved 2026-12-04) | AES-CFB128, AES-CBC, SHA-1/256, HMAC | **use** (new direct edges from the 3 crates, no new lock entry) |
-| `aws-lc-sys` | 0.47.0 | see ADR 0016 section 7 | **yes** | the library underneath | unchanged; the `AWS_LC_SYS_USE_SYSTEM` pins of ADR 0016 section 7 cover these crates too |
+| `aws-lc-sys` | 0.47.0 | `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` (copied from ADR 0016 section 7, which also records the file-level breakdown) | **yes** | the library underneath | unchanged; the `AWS_LC_SYS_USE_SYSTEM` pins of ADR 0016 section 7 cover these crates too |
 | `md-5` | 0.10.6 (latest 0.11.0) | MIT OR Apache-2.0 | **yes** (through `http-auth`, `retina`) | MD5 only (`aws-lc-rs` 1.19.0 has no MD5: `digest.rs` names none; M2) | **use** (a new direct edge; the version already in the lock) |
 | `sha2` / `sha1` | 0.11.1 / 0.11.0 | MIT OR Apache-2.0 | yes | alternative for SHA-256 / SHA-1 | not used here: one library for hashes and AES |
 | `aes` / `cfb-mode` | 0.8.4 / 0.8.2 | MIT OR Apache-2.0 | **no** | Option B | not adopted (fall-back) |
@@ -218,9 +221,9 @@ these rows to it in their PRs):
 
 | # | call site | primitive | key / output | PQ status | action |
 |---|---|---|---|---|---|
-| 24 | `baichuan` login | MD5 digest of the camera's credentials and a camera nonce | 128-bit | **classical and weak**, a protocol fixed by the camera, over plaintext TCP on the LAN | residual (like item 15) |
+| 24 | `baichuan` login | MD5 digest of the camera's credentials and a camera nonce | 128-bit | **classical and weak**, a protocol fixed by the camera, over plaintext TCP on the LAN; **a LAN impersonator who chooses the nonce can mount an offline dictionary attack on the camera password** from one captured response (as for item 15) | residual (like item 15); a strong camera password is the only mitigation |
 | 25 | `baichuan` body | AES-128-CFB or a table XOR, **as the protocol note establishes** (width, IV and key derivation are not asserted here) | 128-bit key | classical; any IV the protocol fixes is a protocol fact, **not our choice** | residual |
-| 26 | `dahua` | HTTP Digest, MD5 and SHA-256 (RFC 7616), `qop=auth` only | 128 / 256-bit | classical; on plaintext HTTP the responses are replayable per nonce | residual; SHA-256 preferred when offered (5.2) |
+| 26 | `dahua` | HTTP Digest, MD5 and SHA-256 (RFC 7616), `qop=auth` only | 128 / 256-bit | classical; on plaintext HTTP the responses are replayable per nonce, **and a LAN impersonator that issues the challenge can mount an offline dictionary attack on the camera password** (a chosen nonce) | residual; SHA-256 preferred when offered (5.2); a strong camera password |
 | 27 | `tapo` | SHA-256, SHA-1, MD5, AES-128-CBC over TLS | 128 / 256-bit | classical; **inside** the pinned TLS of section 6 | residual |
 | 28 | `tapo` TLS | pinned-leaf client, ADR 0016 provider and groups | | hybrid offered, classical accepted (ADR 0016 section 2) | none |
 | 29 | `dahua`, `tapo` | `getrandom::fill` client nonce, 16 bytes | | n/a | none |
@@ -232,11 +235,13 @@ these rows to it in their PRs):
 
 - **Clean-room (owner ruling).** The implementer **must not open or copy the neolink source, its tests or its patches**
   (`spikes/s1-cameras/baichuan-probe/neolink-debug.patch` is neolink code: do not read it either). The first deliverable of the crate's
-  task is a protocol note `docs/protocols/baichuan.md` (no site data, synthetic values) written from (a) this ADR and ADR 0002's measured
-  facts, (b) Reolink's own published material, and (c) **byte captures of the owner's cameras taken on the LAN with the owner's
+  task is a protocol note `docs/protocols/baichuan.md` (no site data, synthetic values) written from (a) **only facts observed on the wire**: this ADR's text is
+  *not* an input, and **ADR 0002's Baichuan statements are not inputs either where they were produced with `neolink_core` or attributed to neolink
+  (its section 2: the tool paragraph, `MSG_ID_*` names, the `set_http` remark, the `AItype` remark)**; (b) Reolink's own published material, and (c) **byte captures of the owner's cameras taken on the LAN with the owner's
   approval**; a layout that cannot be established that way is **a question to the owner (`BLOCKED`)**, not a reason to read neolink. This
   ADR fixes **no byte layout**: none is measured in this repository, and writing one from memory would be an unchecked claim.
-- **Message subset** (ids from ADR 0002 section 2, measured there): 1 login, 31 motion subscribe, 33 motion push (read-only to us),
+- **Message subset** (ids as ADR 0002 section 2 reports them; that tool was `neolink_core`, so the numbers are **hypotheses the captures must
+  confirm**, not clean-room inputs): 1 login, 31 motion subscribe, 33 motion push (read-only to us),
   37 get service ports, 36 set service ports. **Nothing else is sent.** A message id outside the set in a camera reply is ignored and
   counted; it never reaches a parser.
 - **Events:** `SignalSource` on the `Baichuan` channel: MSG 33 `AlarmEventList/AlarmEvent` `status` `MD`/`none` mapped to `Motion`
@@ -280,8 +285,10 @@ these rows to it in their PRs):
 - **Liveness:** `heartbeat=` is not honoured (ADR 0002 risk 3), a quiet scene held 330 s with no event, so read-idle is not a signal.
   TCP keepalive **30/10/3** plus **one** short request `GET /cgi-bin/magicBox.cgi?action=getSystemInfo` every **60 s** (5 s timeout,
   one connection, the second budget slot of 3.4): **two consecutive failures** emit `Lost` and reconnect. A refusal (above) ends the
-  session as `CredentialsRefused`: **no retry until the camera credential changes or an admin asks**, and never more than **one login per
-  camera per 60 s** (the lockout rule of 5.3 applies to Dahua too; the camera's account lock-out is the risk).
+  session as `CredentialsRefused`: **no retry until the camera credential changes or an admin asks**. **The limiter counts failed
+  authentications only** (a response computed from a fresh challenge that earned a `401`): challenges, the challenge-less first request,
+  `stale=true` re-answers, the liveness connection and successful reconnects **do not count**, so event reconnects are never throttled by it.
+  The budget is **one failed authentication per `credential_rev`** (the first stops the driver, which is also the lock-out protection).
 - **`RtspSessionDisconnect`** is the free client-presence signal of ADR 0002 section 3 and maps to `ClientDisconnect` (never stored).
   AI person events: none (ADR 0002 section 3). Config: `configManager.cgi?action=getConfig` reads only; no Dahua write is in scope.
 
@@ -297,8 +304,13 @@ these rows to it in their PRs):
   would otherwise receive a replayable password hash from the first message. The exact request names, the key derivation and the hashed-password forms are
   **community-sourced and not verified** (ADR 0002 section 4); the task proves them against a camera the owner lends, within the lockout rule
   below, and records the observed responses as synthetic test vectors.
-- **Lockout rule (ADR 0002 section 4: "account lockout risk"):** **at most one login attempt per camera per 60 s**; a response meaning
-  "credentials refused" makes the session **permanent-failed** (`CredentialsRefused`) until the account's `credential_rev` (7.1) changes or
+- **Sessions and the login budget (ADR 0002 section 4: "account lockout risk"; the change flow of 9.3 needs more than one login a minute):**
+  **one session per operation**: a *propose* is one session (login, read, close); an *apply* is one session (login, re-read, write,
+  read-backs, close); a *revert* likewise. The per-camera **login budget is 4 logins in any 60 s** (a sliding window, counted by the driver
+  for the account and camera): propose plus apply is 2, a revert a third, one spare. An operation the budget would exceed **waits up to 20 s**
+  for a slot and otherwise fails with `vendor_rate_limited` (HTTP `429` with `Retry-After`, retryable) **before the apply's CAS and before any
+  write** (9.3 step 2). A response meaning
+  "credentials refused" (the camera's own lock-out counter is the risk, so this part is unchanged) makes the session **permanent-failed** (`CredentialsRefused`) until the account's `credential_rev` (7.1) changes or
   an admin asks for a retry; no automatic retry loop on a refusal, ever. Transient failures (timeout, reset) retry with `Backoff` (base 5 s,
   cap 60 s).
 - **Limits:** response body at most **256 KiB**; JSON depth **16** (`serde_json` with a depth guard, not the default recursion limit
@@ -337,11 +349,12 @@ provider and groups are the shared ones, **verification is never disabled**, and
    seconds (a changing impostor is caught); **what it does not:** that the first one was the camera's. An attacker who is already on the
    path at enrolment (ARP spoofing on the LAN) is pinned. That is the **residual (open risk 2)**, stated and not mitigated here.
    **A pin mismatch is never repaired automatically.** Re-enrolment after `tls_pin_mismatch` is a **separate action**
-   (`PUT .../tls-pin` with `"replace":true` and the old fingerprint in the body), whose confirmation text says that a changed certificate
+   (`PUT .../tls-pin` with `"replace":true` and the old fingerprint in the body; **a `PUT` without `replace` over an existing pin is
+   `409 pin_exists`, and with `replace` the posted `old_sha256` must equal the stored one, else `409 pin_old_mismatch`**; one test per case), whose confirmation text says that a changed certificate
    may mean the camera was reset **or that something else is answering at the camera's address**; it writes a journal line (who, old and new
    fingerprint, time). Because no password-derived byte is ever sent before the camera has proved knowledge of the secret (5.3), a wrongly
    pinned impostor receives no password hash.
-4. **Store:** index table `camera_tls_pins (camera_id TEXT PRIMARY KEY, sha256 BLOB NOT NULL CHECK (length(sha256) = 32), pinned_at_ms,
+4. **Store:** index table `camera_tls_pins (camera_id TEXT PRIMARY KEY REFERENCES cameras (id) ON DELETE CASCADE, sha256 BLOB NOT NULL CHECK (length(sha256) = 32), pinned_at_ms,
    pinned_by TEXT)` (a public fact about a device, not a secret; ADR 0006 keeps only sensitive values out of the index).
 5. **Behaviour:** the Tapo driver sends a credential-derived value **only** over the pinned connector (and, per 5.3, only after the camera's
    proof); no pin means the Tapo driver does not start (health `tls_pin_missing`); a pin mismatch means `degraded: tls_pin_mismatch`,
@@ -371,17 +384,18 @@ provider and groups are the shared ones, **verification is never disabled**, and
       pub egress: &'static [&'static str],                                 // exact host names a Cloud purpose may reach (8); empty for LAN-only
   }
   pub struct PurposeDescriptor { pub name: &'static str, pub text: &'static str, pub network: Network,    // Network::Lan | Network::Cloud
-                               pub transport: Transport }                                              // Transport::Pinned | Transport::ProofFirst | Transport::Egress
+                               pub tls: bool, pub transport: Transport }                              // Transport::Pinned | PinnedProofFirst | ProofFirst | Egress
   ```
   `name` is `[a-z][a-z0-9_]{0,31}`; `text` is at most 200 bytes of plain text the UI shows next to the checkbox, so **the consent text is
   in the descriptor, not in a UI component**. **Initial content:** `tapo`, `UserPassword`, one purpose `local_api` (`Network::Lan`: "Log in
-  to this camera's local API with the account's credentials. Nothing leaves the local network."), `egress: []`.
+  to this camera's local API with the account's credentials. Nothing leaves the local network."), `tls: true`, `transport: PinnedProofFirst` (the pinned connector of 6 **and** the proof-first handshake of 5.3), `egress: []`.
 - A drift test (TEST-9) over `DESCRIPTORS`: unique `vendor`; every `name` and `vendor` in its charset; every `Cloud` purpose has a
   non-empty `egress` list of **exact** lower-case host names (no wildcard, no IP literal, no scheme); a `Lan`-only descriptor has an empty
-  list; `text` within 200 bytes and free of control characters; **every purpose that makes a driver read a vault credential is carried over
-  the pinned `wardenlens-tls` connector (a `Lan` purpose on a TLS camera) or, when the descriptor says `Transport::ProofFirst`, only
-  after the peer has proved knowledge of the secret (5.3)**: a purpose with neither is a drift-test failure. A `Cloud` purpose uses the
-  egress connector (8.3) and TLS.
+  list; `text` within 200 bytes and free of control characters; **every purpose that makes a driver read a vault credential obeys one decidable rule on the descriptor
+  alone: `tls == true` requires `transport` in {`Pinned`, `PinnedProofFirst`, `Egress`}; `tls == false` requires `ProofFirst` (a plain
+  protocol sends nothing password-derived before the peer's proof, 5.3); a `Cloud` purpose requires `tls == true` and `Egress`; a `Lan` purpose
+  with `tls == true` on a self-signed camera requires `PinnedProofFirst`** (the pin alone does not authenticate a first-use certificate, 6.3). A
+  purpose that fails any clause is a drift-test failure; the test needs no knowledge of the driver.
 
 **7.2 Storage (no new storage for a new driver).**
 
@@ -391,6 +405,7 @@ provider and groups are the shared ones, **verification is never disabled**, and
 | the account's non-secret record | index `vendor_accounts` | below |
 | the opt-ins | index `vendor_grants` | below |
 | the recorded uses | index `vendor_uses` | below |
+| the service's own in-flight writes | index `vendor_pending` | below |
 
 ```sql
 -- migration N (the next free number at implementation time; append-only)
@@ -406,6 +421,9 @@ CREATE TABLE vendor_grants (
   granted_at_ms INTEGER NOT NULL, granted_by TEXT NOT NULL CHECK (length(granted_by) BETWEEN 1 AND 64),
   PRIMARY KEY (camera_id, vendor, account, purpose),
   FOREIGN KEY (vendor, account) REFERENCES vendor_accounts (vendor, account) ON DELETE CASCADE) STRICT;
+CREATE TABLE vendor_pending (                                              -- a marker for a write the service started and has not finished
+  vendor TEXT NOT NULL, account TEXT NOT NULL, op INTEGER NOT NULL CHECK (op IN (1, 2)),   -- 1 put, 2 delete
+  started_at_ms INTEGER NOT NULL, PRIMARY KEY (vendor, account)) STRICT;
 CREATE TABLE vendor_uses (                                              -- one row per grant (FK, cascade): bounded by the 256 grants
   camera_id TEXT NOT NULL, vendor TEXT NOT NULL, account TEXT NOT NULL, purpose TEXT NOT NULL,
   first_used_at_ms INTEGER NOT NULL, last_used_at_ms INTEGER NOT NULL, uses INTEGER NOT NULL CHECK (uses >= 1),
@@ -425,11 +443,19 @@ the count limits are **checked before any vault write**, so a refused request le
 
 **7.3 The ports** (core, ARCH-3 generics; `cli` implements them over vault and index; `api` never depends on `vault`):
 
-- `VendorAccountStore`: `put(vendor, label, secret)` (vault write **then** index upsert, in that order, so a crash leaves a vault entry the
-  admin can overwrite and never an account row without a credential; the value is wrapped in `SecretString` from the request parser on and
-  never `Debug`-printed), `delete` (**index rows first, in one transaction, then the vault entry, then the driver told**: a crash leaves at worst a vault entry with no
-  account row, which the next PUT overwrites and a start-up sweep of `vendor:` ids without an account row removes and logs; never an account
-  row without a credential), `list` (metadata only).
+- `VendorAccountStore` (**all writes serialised under one per-service async lock**, so the 32 and 8 count limits of 7.2 are checked and
+  acted on atomically; a PUT and a DELETE of the same account, and two PUTs that would together exceed a limit, cannot interleave; **test
+  obligation:** two concurrent PUTs at 31 accounts leave 32, a PUT racing a DELETE of the same account leaves either both or neither).
+  `put(vendor, label, secret)`: under the lock, count check, **transaction 1** (insert the `vendor_pending` row, op 1), vault write,
+  **transaction 2** (upsert the account row, `credential_rev` + 1, delete the pending row); the value is wrapped in `SecretString` from the
+  request parser on and never `Debug`-printed. `delete`: under the lock, **transaction 1** (delete the account, grant and use rows by cascade
+  and insert the pending row, op 2), vault removal, **transaction 2** (delete the pending row), then the driver is told. **The start-up
+  sweep completes only what the service itself left mid-write, identified by a `vendor_pending` row**: op 1 with no account row removes the
+  vault entry (the PUT never finished), op 2 removes the vault entry (the DELETE never finished); in both cases it deletes the marker and logs.
+  **A `vendor:` vault entry with no account row and no pending row** (an operator's `vault set`, an index restored from backup, ADR 0005's
+  rebuild) **is never deleted by the service**: it is logged once at start-up (id only) and left for an explicit admin action (the route or
+  `vault rm`). Test obligations: a crash after each of the four steps of PUT and of DELETE (kill points) leaves a consistent state after the
+  sweep; an operator-made entry survives a sweep. `list` is metadata only.
 - `VendorCredentials`: `credential(camera, vendor, label, purpose) -> Result<Credential, VendorError>`; **the one function that opens the
   vault for a vendor id.** It checks, in this order, each with its own typed error and test (P6): (1) the mode permits vendor accounts (8);
   (2) a grant row exists for `(camera, vendor, label, purpose)` and the purpose is in the descriptor; (3) the vault entry exists; and only then
@@ -465,7 +491,7 @@ requirements below stand and ADR 0014 wins on names.
    `GET` of the list (never a secret), work in every mode** (an owner who leaves `full` must still be able to remove a credential), and a
    test loops over every mode for those routes.
    **ONVIF events and camera changes that use the camera's own credential are not affected** by this rule; **a change whose driver needs a
-   vendor account (Tapo) is**: 9.1 rule 5.
+   vendor account (Tapo) is**: 9.1 rule 5a (and, for a revert, its disclosed exception).
 3. **Egress.** A purpose with `Network::Cloud` reaches a host **only** through ADR 0014's egress connector port. This ADR requires of it:
    **E1** the vendor crate gets a socket to a non-camera host **only** from the connector, and the request names `(vendor, account,
    purpose, host, port)`; **E2** the connector refuses unless the mode permits and the host is **exactly** in the descriptor's `egress` list
@@ -481,16 +507,28 @@ requirements below stand and ADR 0014 wins on names.
 
 ### 9. Camera changes (D4, plan rules)
 
-**9.1 Refusal policy** (pure, core, evaluated in this order for **propose, apply and revert**; each refusal a distinct typed error and HTTP code, each with a test):
+**9.1 Refusal policy** (pure, core; each refusal a distinct typed error and HTTP code, each with a test; the table says which operation each
+rule gates, **and the policy-table test enumerates every (rule, operation) cell**):
 
-| # | rule | refusal |
-|---|---|---|
-| 1 | `cameras.allow_changes` is true **or** the camera id is in `cameras.lent` (staging lends a camera explicitly) | `changes_disabled` (403) |
-| 2 | the principal is an admin (ADR 0009 route table: `Admin`, CSRF `Always`) | `forbidden` (403, the route table) |
-| 3 | the model's catalogue entry lists the feature in `configurable` | `feature_not_configurable` (422) |
-| 4 | the intent is allowed for the feature: `Service` has no `baichuan`; **disabling a service Wardenlens uses for this camera** (`rtsp`; `onvif` while an ONVIF source is planned) is refused | `would_break_ingest` (422) |
-| 5 | the driver for the camera's vendor-native protocol exists and the camera's credential resolves; **when the driver needs a vendor account (Tapo), the mode permits vendor accounts (8.1) and the grant exists (7.3)** | `driver_unavailable` (503); `mode_forbids` (409) for the mode, `grant_missing` (409) for the opt-in |
-| 6 | fewer than **8** open changes for the camera, **counting only `proposed` rows with `expires_at_ms > now`** (stale proposals are expired lazily first) | `too_many_proposals` (409) |
+| # | rule | refusal | propose | apply | revert |
+|---|---|---|---|---|---|
+| 1 | `cameras.allow_changes` is true **or** the camera id is in `cameras.lent` | `changes_disabled` (403) | yes | yes | **no** |
+| 2 | the principal is an admin (ADR 0009 route table: `Admin`, CSRF `Always`) | `forbidden` (403) | yes | yes | yes |
+| 2a | the camera exists, and its **identity is unchanged** (9.5: host fingerprint and generation) | `camera_identity_changed` / `camera_replaced` (409) | yes | yes | yes |
+| 3 | the model's catalogue entry lists the feature in `configurable` | `feature_not_configurable` (422) | yes | yes | **no** |
+| 4 | the intent is allowed: `Service` has no `baichuan`; **disabling a service Wardenlens uses** for the camera (`rtsp`; `onvif` while an ONVIF source is planned) is refused; **an intent whose `after` equals `before` is refused** | `would_break_ingest` (422); `no_change` (422) | yes | yes (re-checked) | **no** |
+| 5 | the driver exists and the camera's own credential resolves | `driver_unavailable` (503) | yes | yes | yes (a revert needs the driver) |
+| 5a | **when the driver needs a vendor account (Tapo): the mode permits vendor accounts (8.1) and the grant exists (7.3)** | `mode_forbids`, `grant_missing` (409) | yes | yes | **yes, the one exception below** |
+| 6 | fewer than **8 live proposals** (`proposed`, `expires_at_ms > now`; stale ones are expired lazily first), and the **rates** of 9.6 | `too_many_proposals` (429) | yes | **no** | **no** |
+| 7 | the drift check of 9.3 (the camera still holds `after`) | `drifted` (409, failure code 8) | no | no | yes |
+
+**Why a revert is gated only by the safety rules.** A change that turned out harmful must always be revertible: ADR 0012 section 8.2
+guarantees that vendor accounts can be deleted in every mode, and a revert that rules 1, 3, 4 or 6 could block (staging un-lent the
+camera, a feature dropped from the catalogue, the proposal cap) would strand the change. **The one exception is 5a, disclosed:** a revert
+through a driver that needs a vendor credential (Tapo) cannot read it outside `full` (owner ruling, 8.1) or after the grant or the account
+was deleted; it is refused `mode_forbids` or `grant_missing`, **the change stays `applied` and nothing is written**, and the UI says to
+restore the mode or the account, or to undo the setting on the camera itself (open risk 15). A driver that uses only the camera's own
+credential (Baichuan) is never affected.
 
 **9.2 States and transitions** (stable codes; a pure table in core, exhaustively tested including every illegal pair):
 
@@ -507,36 +545,44 @@ requirements below stand and ADR 0014 wins on names.
 `reverted` and `expired` are terminal; `failed` is terminal **except** for the recovery of 9.3a. `apply` and `revert` are idempotent on a retry that finds the target state already
 reached (a repeated `apply` of an `applied` change returns it, 200).
 
-**9.3 Apply, step by step.** (1) policy 9.1; (2) CAS `proposed -> applying` **only while `expires_at_ms > now`** (an expired proposal becomes `expired` and is refused,
+**9.3 Apply, step by step.** (1) policy 9.1; (1a) **obtain the driver's session permit** (5.3: for a vendor-account driver, the login budget; wait up to 20 s, else `429
+vendor_rate_limited`, retryable, **state unchanged**, so a refusal here is not a failure); (2) CAS `proposed -> applying` **only while `expires_at_ms > now`** (an expired proposal becomes `expired` and is refused,
 `409 proposal_expired`) and **only while the camera's generation (9.5) equals the change's** (else `failed(camera_replaced)`, nothing
-written); **one `applying` or `reverting` change per camera**: a partial unique index, else `409 change_in_progress`; (3) **re-read** the camera: if the value is not equal to the stored `before` the change
-is `failed(stale)` and **nothing is written** (someone changed the camera since the preview); (4) `write(after)`; (5) read back with up to
+written) **and only while the host fingerprint (9.5) equals the one taken at propose** (else `failed(identity_changed)`, nothing written);
+**one `applying` or `reverting` change per camera**: a partial unique index, else `409 change_in_progress`; (3) **re-read** the camera: if the value is not equal to the stored `before` the change
+is `failed(stale)` and **nothing is written** (someone changed the camera since the preview); **(3a) in the same transaction as the step-4 start, set
+`wrote = 1`** (the marker "a write may have reached the camera"; before it, no failure can have changed the camera); (4) `write(after)`; (5) read back with up to
 3 attempts 2 s apart, extended by `cameras.change_verify_deadline_secs` (default **120 s**) when the connection drops (a camera that
 reboots after a write; ADR 0002 risk 9: whether it does is untested): equal to `after` is `applied`; not equal is `failed(verify_mismatch)`
 **and an automatic restore write of `before` is tried once, its outcome recorded**; no answer in time is `failed(verify_timeout)` with **no
 restore** (the camera may be rebooting; the state says "needs attention"). Every transition is one journal transaction with the actor.
-**Revert** is the mirror image: allowed from `applied` (and from `failed` as in 9.3a); the same generation check; re-read; if the current value is not `after` it is `failed(drifted)` and
+**Revert** is the mirror image: allowed from `applied` (and from `failed` as in 9.3a), gated by 9.1's revert column; the same identity checks (generation and host fingerprint, recomputed **before any write**); re-read; if the current value is not `after` it is `failed(drifted)` and
 **nothing is written** (a later change made by someone else is not overwritten); otherwise write `before` (from `before_raw` when present,
 re-parsed), read back, `reverted`.
-**A crash** mid-write leaves `applying` or `reverting`: `serve` resolves each at start-up by one read (**refused with `failed(camera_replaced)`
-and no read at all when the generation differs**): equal to the target is `applied` or
+**A crash** mid-write leaves `applying` or `reverting`: `serve` resolves each at start-up by one read (**refused with `failed(camera_replaced)` or `failed(identity_changed)`
+and no read at all when the generation or the host fingerprint differs**): equal to the target is `applied` or
 `reverted`; equal to the origin is `failed(interrupted)`; neither is `failed(interrupted)` and a health flag (the same read is the
 only action; it **never writes**).
 
 **9.3a Recovery from `failed` (a route back to the camera's old value).** A failure can leave `after` on the camera with the journal saying
-`failed` (a write whose read-back timed out because the camera rebooted, a read-back that differs and whose restore also failed, a crash
-that wrote, an unreachable camera during revert). So **`failed -> reverting` is allowed for the codes 3 `verify_mismatch`, 4
-`verify_timeout`, 5 `unreachable` and 7 `interrupted` only**, by the same `POST .../revert`, and **only if a fresh re-read equals `after`**
-(the same drift rule as a revert from `applied`) and the generation check holds; otherwise the request is refused (`409 not_applied`, nothing
-written, state unchanged) and the admin proposes a new change from the camera's actual value. The codes 1 `stale`, 2 `write_refused`, 6
-`credentials_refused`, 8 `drifted`, 9 `camera_replaced` and 10 `vendor_unavailable` never wrote and are **not** recoverable. A recovery that
-fails is again `failed` (a log row each time). **State-table test obligation:** the table test of 9.2 enumerates every (state, failure code,
-action) triple and asserts exactly the transitions above, including that `failed(stale)` cannot be reverted and `failed(verify_timeout)`
-can, and an integration test runs: apply, camera reboots past the deadline, `failed(verify_timeout)`, revert after the camera returns.
+`failed`. The split is **by phase, not by code**: the change row's `wrote` marker (9.3 step 3a) says whether a write **may have reached the
+camera**. **`failed -> reverting` is allowed exactly when `wrote = 1`** (whatever the code: `verify_mismatch`, `verify_timeout`,
+`unreachable`, `interrupted`, and also `credentials_refused`, `vendor_unavailable` or `write_refused` met **after** the write started, for
+example a session that lost its credential between the write and the read-back), by the same `POST .../revert`, **only if a fresh re-read
+equals `after`** (the drift rule of a revert from `applied`) and the identity checks hold; otherwise it is refused (`409 not_applied`,
+nothing written, state unchanged) and the admin proposes a new change from the camera's actual value. **`wrote = 0` is never
+recoverable** (nothing was written; the same codes met **before** the write, at the permit, the CAS, the re-read or the login, are
+"never wrote"), and neither are `stale`, `drifted`, `camera_replaced` or `identity_changed`, which are decided before step 3a. A recovery
+that fails is again `failed` (a log row each time). **State-table test obligation:** the table test of 9.2 enumerates every (state, `wrote`,
+failure code, action) triple and asserts exactly the transitions above, including that `failed(stale, wrote=0)` cannot be reverted,
+`failed(credentials_refused, wrote=0)` cannot, `failed(credentials_refused, wrote=1)` can when the re-read equals `after`, and
+`failed(verify_timeout, wrote=1)` can; and an integration test runs apply, camera reboots past the deadline, `failed(verify_timeout)`,
+revert after the camera returns.
 
 **9.4 Failure codes** (stable, `failure` column): 1 `stale`, 2 `write_refused`, 3 `verify_mismatch`, 4 `verify_timeout`, 5 `unreachable`,
 6 `credentials_refused`, 7 `interrupted`, 8 `drifted`, 9 `camera_replaced` (the camera id now names another device or host: 9.5),
-10 `vendor_unavailable` (the mode or the grant stopped a vendor-account driver mid-change). A change never carries a credential, host or raw camera payload in a failure.
+10 `vendor_unavailable` (the mode or the grant stopped a vendor-account driver mid-change), 11 `identity_changed` (the camera's host fingerprint
+differs from the one taken at propose, 9.5). `vendor_rate_limited` is **not** a failure code: it is a refusal before the CAS (9.3 step 1a). A change never carries a credential, host or raw camera payload in a failure.
 
 **9.5 Journal (index; append-only history, mutable current row).**
 
@@ -545,6 +591,8 @@ CREATE TABLE camera_changes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   camera_id TEXT NOT NULL CHECK (length(camera_id) BETWEEN 1 AND 32),          -- no FK: removing a camera keeps its journal
   camera_gen INTEGER NOT NULL CHECK (camera_gen >= 1),                         -- the camera's generation when proposed (below)
+  host_fp BLOB NOT NULL CHECK (length(host_fp) = 32),                          -- keyed hash of the resolved host and port at propose (below)
+  wrote INTEGER NOT NULL DEFAULT 0 CHECK (wrote IN (0, 1)),                    -- 1 once a write may have reached the camera (9.3 step 3a)
   feature INTEGER NOT NULL CHECK (feature BETWEEN 1 AND 255),                  -- ConfigFeature::code
   driver INTEGER NOT NULL CHECK (driver IN (1, 2, 3)),
   state INTEGER NOT NULL CHECK (state BETWEEN 1 AND 7),
@@ -561,34 +609,59 @@ CREATE TABLE camera_change_log (                                                
   from_state INTEGER NOT NULL, to_state INTEGER NOT NULL, actor_kind INTEGER NOT NULL, actor_ref TEXT NOT NULL, failure INTEGER,
   PRIMARY KEY (change_id, seq)) STRICT;
 CREATE TRIGGER camera_change_log_no_update BEFORE UPDATE ON camera_change_log BEGIN SELECT RAISE(ABORT, 'append-only'); END;
-CREATE TRIGGER camera_change_log_retention BEFORE DELETE ON camera_change_log
-  WHEN NOT EXISTS (SELECT 1 FROM camera_changes c WHERE c.id = OLD.change_id AND c.state IN (5, 6, 7)
-                   AND c.updated_at_ms < unixepoch() * 1000 - 31536000000)
+CREATE TRIGGER camera_change_log_delete BEFORE DELETE ON camera_change_log                      -- only the log of a terminal change may go
+  WHEN NOT EXISTS (SELECT 1 FROM camera_changes c WHERE c.id = OLD.change_id AND c.state IN (5, 6, 7))
   BEGIN SELECT RAISE(ABORT, 'retention'); END;
-CREATE TRIGGER camera_changes_retention BEFORE DELETE ON camera_changes
-  WHEN OLD.state NOT IN (5, 6, 7) OR OLD.updated_at_ms >= unixepoch() * 1000 - 31536000000
+CREATE TRIGGER camera_changes_delete BEFORE DELETE ON camera_changes WHEN OLD.state NOT IN (5, 6, 7)
   BEGIN SELECT RAISE(ABORT, 'retention'); END;
+CREATE TRIGGER camera_changes_terminal BEFORE UPDATE ON camera_changes                          -- a closed row stays as it was
+  WHEN OLD.state IN (5, 7) OR (OLD.state = 6 AND NEW.state NOT IN (4, 6))
+  BEGIN SELECT RAISE(ABORT, 'terminal'); END;
 ```
 
-**Camera generation (a re-used or re-pointed camera id must never receive another device's revert).** `camera_generations.gen` is
-incremented by the registry writer **on every create of a camera id and on every change of its host, port or model** (including a
-delete followed by an add of the same id, which the table survives because it is not tied to `cameras` by a foreign key). A change records
-the generation current when it was proposed; apply, revert, the 9.3a recovery and the start-up resolution all compare it with the current
-one and refuse on a mismatch (`camera_replaced`, nothing written, no read). The host itself lives in the vault (ADR 0006), so the registry
-writer's host changes are the only place the counter can be bumped: **a test per writer entry point** (`camera add`, `camera set`, `import`)
-shows the bump, and a missed entry point is a finding. Residual: a camera whose address is re-assigned by DHCP to another device without any
-Wardenlens-side edit is not detected here (the stale check 9.3 step 3 is the remaining defence).
+**Camera identity (a re-used or re-pointed camera id must never receive another device's write or revert).** Two guards, because the
+camera's host lives in the **vault** (`cam:<id>:host`, ADR 0006), changed by `vault set`, `vault rm` and `import-legacy`, none of which can
+touch the index:
+1. **Host fingerprint (the guard that cannot be bypassed from the vault side).** At propose, `cli` resolves the camera's host and port and
+   stores `host_fp = HMAC-SHA256(key, "wl-camera-host-v1" || 0x00 || host || 0x00 || port_be16)` (an `aws_lc_rs::hmac` call; `cli`
+   therefore gains the `aws-lc-rs` edge, Owner action 1). **`key` is a 32-byte random `secret` vault entry `service:camera-fp-key`, created by
+   `serve` on first need**, so the index holds no plaintext host and no value that can be brute-forced from the small IPv4 space. **Apply
+   (step 2), revert, the 9.3a recovery and the start-up resolution recompute it and refuse before any write (and, at start-up, before any read)
+   when it differs**: `camera_identity_changed` (409) for apply and revert, `failed(identity_changed)` for a change in flight. **Test
+   obligation:** apply a change, re-point the host with `vault set cam:<id>:host`, then revert: refused, nothing written (a fake camera counts
+   bytes); the same for the port; and a missing `service:camera-fp-key` is a typed error, never a silent pass.
+2. **Generation (delete and re-add).** `camera_generations.gen` is incremented on **every create of a camera id** (an id deleted and added
+   again gets the next number, because the table is not tied to `cameras` by a foreign key) and on a change of the camera's **model or RTSP port
+   in the index**. A change records the generation at propose; apply, revert, recovery and start-up resolution refuse on a mismatch
+   (`camera_replaced`). A test per registry writer entry point (`camera add`, `camera set`, `import`) shows the bump.
+Residual: a DHCP re-assignment to another device **with an unchanged configured host** is not detected by either guard; the stale check of
+9.3 step 3 (the camera must still hold `before`) and the drift check of a revert are the remaining defences (open risk 13).
 
-**Retention.** `updated_at_ms` is the time of the last transition. **Prune** (one transaction, run by the existing event prune cadence)
-deletes, for changes in a terminal state (5 `reverted`, 6 `failed`, 7 `expired`) whose `updated_at_ms` is older than **365 days**: **the
-`camera_change_log` rows first, then the `camera_changes` row**; the two `BEFORE DELETE` triggers abort a delete of anything younger or in a
-non-terminal state, so the log stays append-only for everything else, and raw SQL cannot shorten history. At most **10,000** `camera_changes`
-rows; beyond that a new proposal is refused (`journal_full`, 507) **until the prune frees rows**. **Test obligations:** a row at 365 d + 1 ms
-in each terminal state is pruned with its log; at 365 d - 1 ms it is not; a non-terminal row of any age is not; deleting a log row by
-itself, or updating one, aborts; a journal at the 10,000 cap accepts a proposal after the prune ran on aged terminal rows (a mutation that
-drops the log-first order, the state condition or the age condition fails a named test). `before_json`/`after_json` are the typed values of 2 (no secrets by construction); `before_raw` is the camera's
+**Retention and the cap.** `updated_at_ms` is the time of the last transition. **The 365-day selection is the prune's, not a trigger's:**
+`prune(now: UnixMs)` (the same shape as every index statement: `now` is a bound parameter, never read inside SQL) deletes, **in one
+transaction, the `camera_change_log` rows first and then the `camera_changes` row**, for changes in a **terminal state** (5 `reverted`,
+6 `failed`, 7 `expired`) with `updated_at_ms < now - 365 days` **if `wrote = 1`**, or `updated_at_ms < now - 7 days` **if `wrote = 0`** (a
+proposal that expired or failed before any write: it never touched a camera and keeps no evidence worth a year). The triggers above
+carry **only** structural guarantees: the log changes only by append, a non-terminal change and its log cannot be deleted, a closed change
+(5, 7) cannot be updated and a `failed` one only into `reverting` (recovery). **They guard against service bugs, not against a writer with
+access to the database file**, who can update then delete: they claim nothing about the clock or the age. Test obligations (in the prune's
+tests): at **`now - updated_at_ms` = 365 d - 1 ms** the row is kept, at **exactly 365 d** it is kept (`<`, not `<=`), at **+ 1 ms** it is
+pruned with its log; the same three for 7 d with `wrote = 0`; a non-terminal row of any age is kept; the log is deleted before the parent (a
+mutation that swaps the order fails on the foreign key); deleting a log row alone, or of a live change, aborts; updating a closed row aborts.
+**The cap counts rows that touched a camera:** at most **10,000** `camera_changes` rows with `wrote = 1`; `wrote = 0` rows are not counted
+(they are bounded by the rates below and pruned after 7 d). At the cap a new **proposal** is refused (`journal_full`, 507) naming the
+remedy: the owner runs `wardenlens camera-changes prune --older-than <days>` (at least **30**), which prunes terminal `wrote = 1` rows
+older than that through the same prune statement, **never touching a non-terminal row**. `before_json`/`after_json` are the typed values of 2 (no secrets by construction); `before_raw` is the camera's
 own bytes, driver-private and bounded, used only for exact restore. The leak scan (ADR 0006 section 7) is run over a journal export in
 the tests.
+
+**9.6 Rates and the arithmetic (so the journal cannot be filled by a script).** Propose is limited to **12 per camera per hour** and
+**120 per hour in total** (`429 too_many_proposals`, `Retry-After`); apply and revert are gated by the proposals they follow and by the login
+budget of 5.3. Arithmetic: `wrote = 0` rows are at most 120 x 24 x 7 = **20,160** live at any time (pruned after 7 d); a `wrote = 1` row
+needs an apply, so at the total maximum of 120 per hour the 10,000 cap is reached in 10,000 / 120 = **83 hours**. **The cap is therefore
+reachable in under 365 d at the maximum rate**, and this ADR does not pretend otherwise: it bounds disk (a row is at most 4 + 4 + 8 KiB of
+values plus its log, about **165 MiB** at 10,000), the cap's refusal names a remedy, and a human making changes (tens a day at most) reaches
+it in about **a year or more**. The prune is the owner's tool, not an automatic deletion of recent evidence.
 
 ### 10. Routes (ADR 0009 section 6.2 rows; all `Admin`, CSRF `Always` for unsafe methods and `Never` for `GET`, session or bearer token)
 
@@ -604,9 +677,9 @@ the tests.
 | `DELETE /api/v1/cameras/{id}/vendor-grants/{vendor}/{label}` | opt out | |
 | `POST /api/v1/cameras/{id}/tls-pin/preview`, `PUT /api/v1/cameras/{id}/tls-pin` | section 6.3 | `{"sha256":"<64 hex>"}`; after a mismatch `{"sha256":"..","replace":true,"old_sha256":".."}` (6.3) |
 | `GET /api/v1/cameras/{id}/changes` | list (`limit` 1..=100, default 20, `cursor`) | |
-| `POST /api/v1/cameras/{id}/changes` | propose: `{"feature":"service_ports","intent":{"set_service_enabled":{"service":"http","enabled":true}}}` | 1 KiB; `201` with the change |
+| `POST /api/v1/cameras/{id}/changes` | propose: `{"feature":"service_ports","intent":{"set_service_enabled":{"service":"http","enabled":true}}}` | 1 KiB; `201` with the change; `422 no_change` when `after` equals `before` |
 | `GET /api/v1/cameras/{id}/changes/{change}` | one change | |
-| `POST /api/v1/cameras/{id}/changes/{change}/apply`, `.../revert` | 9.3 | empty body; `200` with the change; `409` for `stale`, `drifted`, `change_in_progress`, `proposal_expired`, `not_applied`, `camera_replaced`, `mode_forbids`, `grant_missing`; `revert` also accepts a `failed` change in the recoverable codes of 9.3a |
+| `POST /api/v1/cameras/{id}/changes/{change}/apply`, `.../revert` | 9.3 | empty body; `200` with the change; `409` for `stale`, `drifted`, `change_in_progress`, `proposal_expired`, `camera_identity_changed`, `pin_exists`, `pin_old_mismatch`; `429` for `vendor_rate_limited` and `too_many_proposals`; `507 journal_full`; `not_applied`, `camera_replaced`, `mode_forbids`, `grant_missing`; `revert` also accepts a `failed` change in the recoverable codes of 9.3a |
 
 A change is returned as `{"id":17,"camera":"cam-a","feature":"service_ports","state":"proposed","before":{...},"after":{...},
 "diff":[{"path":"http.enable","before":false,"after":true}],"actor":{"kind":"user","name":"admin1"},"created_at":"2026-12-05T10:00:00Z",
@@ -685,7 +758,7 @@ has `cipher` 0.5.2 and `inout` 0.2.6, and no `aes`, `cfb-mode`, `cbc`, `hmac` or
 4. **RSA-1024 handshakes are unsupported** (4.3). **Decision rule:** if the owner's camera needs RSA, a separate ticket proposes a crate (the
    RustCrypto `rsa` line, advisory `RUSTSEC-2023-0071`, patched `>= 0.10.0` in the cached database, which must be re-checked) and needs the
    owner's approval; **this ADR does not authorise it.**
-5. **Lockout:** a wrong cloud password retried would lock the account; the rules of 5.3 (one attempt per 60 s, no retry after a refusal) are
+5. **Lockout:** a wrong cloud password retried would lock the account; the rules of 5.3 (4 logins per 60 s, one session per operation, no retry after a refusal) are
    the mitigation, and a refusal needs a human.
 6. **Reboot after a write is untested** (ADR 0002 risk 9): 9.3's deadline and "no restore while rebooting" assume it can happen.
 7. **A Cloud purpose is hypothetical today** (8.4): E1 to E4 are untested against a real connector until ADR 0014 and a first cloud-backed
@@ -700,9 +773,17 @@ has `cipher` 0.5.2 and `inout` 0.2.6, and no `aes`, `cfb-mode`, `cbc`, `hmac` or
     capture (ARP spoofing on the LAN at enrolment). Mitigations that exist: no password-derived byte before the camera's proof (5.3); a
     mismatch is never auto-repaired and re-enrolment is a separate warned action with a journal line. Residual accepted; a better anchor (a
     fingerprint the camera or its app shows) would replace it if one exists.
-13. **A camera id's generation covers Wardenlens-side edits only** (9.5): a DHCP re-assignment is caught only by the stale check.
-14. **`unixepoch()` in the retention triggers** reads the host clock; a clock set far into the future would let a prune delete young
-    terminal rows. The prune task bounds the clock the same way ADR 0007's prune does (it refuses a clock step beyond its own sanity bound).
+13. **Camera identity is the configured host, port and id** (9.5): a DHCP re-assignment to another device with an unchanged configured host is caught only by the stale and drift checks.
+14. **The prune trusts the service clock.** `prune(now)` takes the injected `now` (9.5); a clock stepped far into the future would prune
+    young terminal rows early. **No ADR bounds the clock today** (ADR 0007 does not), so this is a residual, not a mitigation: the prune
+    runs on the existing cadence, never deletes a non-terminal row, and the `wrote = 1` rows a step could remove are the journal, not the
+    camera. A clock-sanity bound would be one shared decision for every prune (a follow-up).
+15. **A revert through a vendor-account driver outside `full`, or after the account's deletion, is refused** (9.1 rule 5a): the one place
+    the "a harmful change must always be revertible" principle yields to the owner's ruling that vendor credentials are used only in `full`.
+    The change stays `applied`; the remedy is to restore the mode or the account, or to undo the setting on the camera.
+16. **The camera fingerprint key** (`service:camera-fp-key`, 9.5) is a vault entry the service creates; losing the vault loses the key and
+    every in-flight and recent change then fails `identity_changed` on its next apply or revert (safe, noisy, recoverable by a new
+    proposal).
 
 ## Owner actions
 
@@ -710,10 +791,10 @@ None is applied by this ADR; nothing was installed.
 
 | # | needs the owner's approval (SEC-8) | what | status |
 |---|---|---|---|
-| 1 | **new direct dependency edges, no new `Cargo.lock` entry:** `aws-lc-rs` 1.19.0 (ISC AND (Apache-2.0 OR ISC)) and `md-5` 0.10.6 (MIT OR Apache-2.0) from `wardenlens-baichuan`, `wardenlens-dahua` and `wardenlens-tapo`; `aws-lc-rs` with `default-features = false` and a minimal feature list the task records (4.1a); plus `quick-xml`, `hyper`, `hyper-util`, `http-body-util`, `serde_json`, `tokio`, `bytes` and `getrandom` 0.4.3 edges (all locked, MIT or Apache-2.0) | the vendor crates | requested |
+| 1 | **new direct dependency edges, no new `Cargo.lock` entry:** `aws-lc-rs` 1.19.0 (ISC AND (Apache-2.0 OR ISC)) and `md-5` 0.10.6 (MIT OR Apache-2.0) from `wardenlens-baichuan`, `wardenlens-dahua` and `wardenlens-tapo`, **and `aws-lc-rs` (HMAC-SHA256 only) from `wardenlens-cli` for the host fingerprint of 9.5**; `aws-lc-rs` with `default-features = false` and a minimal feature list the task records (4.1a); plus `quick-xml`, `hyper`, `hyper-util`, `http-body-util`, `serde_json`, `tokio`, `bytes` and `getrandom` 0.4.3 edges (all locked, MIT or Apache-2.0) | the vendor crates | requested |
 | 2 | **the two `wardenlens-tls` modes** of section 6 (`camera_enrol_connector`, `camera_pinned_connector`), **TLS 1.3 only**; **TLS 1.2 is not approved**: it needs a recorded `openssl s_client` measurement on a camera the owner lends and a later amendment naming the model. This row also records the one amendment of ADR 0016 section 4 (the enrolment connector): a decision, no crate | #498 | requested |
 | 3 | **the descriptor model, the `vendor:` vault id family and the service write** (ADR 0006 section 10 amendment) | policy | requested (rulings of 2026-11-28 already cover the intent) |
-| 4 | **`cameras.allow_changes` default `false`** and `lent` | policy | requested |
+| 4 | **`cameras.allow_changes` default `false`** and `lent`; **the proposal rates (12 per camera and 120 in total per hour), the 10,000-row cap and the `wardenlens camera-changes prune` command of 9.5 and 9.6** | policy | requested |
 | 5 | **a lent camera and an owner-approved LAN capture** for the Baichuan note, the Tapo handshake and TLS version, and the connection-budget measurement (open risks 1 to 3) | tasks, after this ADR | requested |
 | 6 | **not requested:** the RustCrypto `aes`, `cfb-mode`, `cbc` and `rsa` crates (4.2, 4.3) | | none |
 
@@ -725,14 +806,14 @@ criteria below**. Every task also carries ADR 0016 Decision 8's gate steps where
 | task (new ticket) | what this ADR fixes for it |
 |---|---|
 | core: `camera::change` and `vendor` | the types, ports and state table of 2 and 9.2; `plan_drivers` and its catalogue tests 3.3 (a) to (e); `ConfigFeature::code`; the policy 9.1 as a pure function with one test per refusal and a mutation check for each (a removed `?`, a forced-true `allow_changes`); `VendorDescriptor` and its drift test (7.1, including the `Transport` rule); `mode_permits_vendor_accounts` as an exhaustive `match` with a table test; **the state-table test of 9.3a** (every state, failure code and action triple); `plan_drivers` with the `restreamed` input |
-| index: migrations | the DDL of 7.2 and 9.5 (one migration each, append-only), the partial unique index test (two `applying` rows for one camera refused), the append-only triggers (UPDATE and DELETE on the log abort), the retention triggers, prune order and the 10,000 cap with the test obligations of 9.5, `camera_generations` and its bump at every registry writer entry point, the `vendor_uses` cascade test (7.2), `camera_tls_pins`; a read-only open of an older index reports `NeedsMigration` |
+| index: migrations | the DDL of 7.2 and 9.5 (one migration each, append-only), the partial unique index test (two `applying` rows for one camera refused), the structural triggers of 9.5 (log update aborts; delete of a non-terminal change or its log aborts; a closed row cannot be updated), the **structural** triggers and the prune (`prune(now)`, 365 d with `wrote = 1`, 7 d with `wrote = 0`, log first) with the +/-1 ms test obligations of 9.5, the `wrote`-based cap and `camera-changes prune`, the proposal rates of 9.6, `host_fp` and `wrote` columns, `vendor_pending`, `camera_generations` and its bump at every registry writer entry point, the `vendor_uses` cascade test (7.2), `camera_tls_pins`; a read-only open of an older index reports `NeedsMigration` |
 | `wardenlens-tls`: camera modes | section 6 in full (1 to 6) |
 | `wardenlens-baichuan` | 5.1: the protocol note first; the message subset, limits and timeouts as numbers; `SignalSource` with reset-on-reconnect; `CameraConfigurator` for `ServicePorts`; tests with a fake camera: a truncated frame, `body_len` 1 MiB + 1, an unknown message id, an XML bomb (depth 65, 4,097 elements), a flooding peer (65 frames/s), a refused login (no retry), a quiet connection then a dead one (liveness) |
 | `wardenlens-dahua` | 5.2: Digest (MD5 and SHA-256 vectors from RFC 7616; `auth-int`, `-sess`, `userhash`, Basic refused; `stale=true` answered once), parser limits, liveness, the auxiliary-session lock (3.4), `CredentialsRefused` ends the session and the one-login-per-60 s rule |
-| `wardenlens-tapo` | 5.3 and 6: handshake variants without RSA and **proof-first only** (`UnsupportedHandshake` for RSA and for hash-first, one test each), the lockout rule, limits, pinned transport; first features `privacy_mode`, `person_detection` |
-| cli: wiring | the driver registry from `plan_drivers`; `VendorAccountStore`, `VendorCredentials` (the order of 7.3 with one test per error variant, **a mutation that swaps (1) and (3) fails**) and `ChangeJournal` over vault and index; start-up resolution of `applying`/`reverting` (9.3, it never writes); the mode check at the driver registry |
+| `wardenlens-tapo` | 5.3 and 6: the login budget (4 per 60 s, propose plus apply fits, `vendor_rate_limited` before the CAS), handshake variants without RSA and **proof-first only** (`UnsupportedHandshake` for RSA and for hash-first, one test each), the lockout rule, limits, pinned transport; first features `privacy_mode`, `person_detection` |
+| cli: wiring | the driver registry from `plan_drivers`; `VendorAccountStore`, `VendorCredentials` (the order of 7.3 with one test per error variant, **a mutation that swaps (1) and (3) fails**) and `ChangeJournal` over vault and index; the **host fingerprint** (9.5) with the re-point test, the per-service vendor-account lock, `vendor_pending` and the start-up sweep (7.3, kill-point tests); start-up resolution of `applying`/`reverting` (9.3, it never writes); the mode check at the driver registry |
 | API: vendor and change routes | section 10, the route-table rows, the 409 codes, the seeded-secret leak test (7.5), the descriptor-driven UI test (7.4); `GET` never returns a value; **a mode loop: DELETE and GET of accounts and grants succeed in every mode, PUT is `409` outside `full`, on the real paths of section 10** |
-| catalogue: `cameras/tp-link/tapo-c110.toml` | its quirk "Wardenlens does not use that API" is replaced by the ADR 0012 text (local API used for settings with the vendor account, events stay ONVIF); the tests of 3.3 still pass |
+| catalogue: `cameras/tp-link/tapo-c110.toml` | its quirk "Wardenlens does not use that API" is replaced by the ADR 0012 text (local API used for settings with the vendor account, events stay ONVIF); **a `configurable = [...]` entry for each feature the Tapo task implements, the matching `ConfigFeature` variants (with `code`s) in core, and the `DriverKind -> [ConfigFeature]` table entry of 3.3 c**; the tests of 3.3 still pass |
 | UI: Settings, Vendor accounts and camera changes | rendered from the descriptors only; the preview diff, the confirm step, revert; no vendor name in a UI source file |
 | end-to-end verification | the full flow against fakes for each driver: propose, apply, stale (a changed camera), verify mismatch with restore, crash during apply (resolved at start-up), revert, drifted revert |
 
