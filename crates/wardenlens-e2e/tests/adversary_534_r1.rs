@@ -41,6 +41,7 @@ fn read_bounded(path: &PathBuf, size: u64) -> Vec<u8> {
     bytes
 }
 
+/// TODO(#472): the same bundle loader is duplicated in several e2e tests; share one helper.
 /// The bundle `scripts/ui-build` wrote (`$WARDENLENS_UI_DIST`, default `<workspace>/target/ui/dist`).
 fn dist() -> UiAssets {
     let dir = std::env::var_os("WARDENLENS_UI_DIST").map_or_else(

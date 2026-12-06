@@ -54,6 +54,7 @@ fn read_bounded(path: &PathBuf, size: u64) -> Vec<u8> {
     bytes
 }
 
+/// TODO(#472): the same bundle loader is duplicated in several e2e tests; share one helper.
 /// The bundle `scripts/ui-build` wrote (`$WARDENLENS_UI_DIST`, default `<workspace>/target/ui/dist`).
 fn dist() -> UiAssets {
     let dir = std::env::var_os("WARDENLENS_UI_DIST").map_or_else(
@@ -173,7 +174,7 @@ async fn a_click_on_every_section_updates_the_address_bar_and_pushes_one_entry()
 
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
-async fn tab_and_enter_on_every_section_updates_the_address_bar() {
+async fn focus_and_enter_on_every_section_updates_the_address_bar() {
     tokio::time::timeout(GUARD, async {
         let world = World::new()
             .with_user(USER, wardenlens_core::user::Role::Viewer)

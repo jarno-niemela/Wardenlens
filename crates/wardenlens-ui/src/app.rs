@@ -8,8 +8,9 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
-use leptos_router::components::{A, Router, Routes};
+use leptos_router::components::{A, Router};
 use leptos_router::hooks::{use_location, use_navigate, use_query_map};
+use leptos_router::location::{BrowserUrl, LocationProvider};
 
 use crate::api::client::Client;
 use crate::api::ops::{LOGIN, LOGOUT};
@@ -31,19 +32,11 @@ pub(crate) fn mount() {
     leptos::mount::mount_to_body(App);
 }
 
-/// The route definitions of `Routes`: none (the unit type is the empty set of routes).
-const NO_ROUTES: () = ();
-
 #[component]
 fn App() -> impl IntoView {
     view! {
         <Router>
             <Root />
-            // No route is defined: the pages are chosen by `routes::resolve`. `Routes` is here only because the
-            // router completes a link navigation (the `pushState` of the address bar, and with it back, forward
-            // and reload) when the routes have been matched; without it a pending navigation never ends (#534).
-            // Every path is unmatched, so the fallback runs, which renders nothing.
-            <Routes fallback=|| ()>{NO_ROUTES}</Routes>
         </Router>
     }
 }
@@ -67,6 +60,18 @@ fn Root() -> impl IntoView {
     let location = use_location();
     let query = use_query_map();
     let navigate = use_navigate();
+    // The router holds a link navigation pending until something reports it ready, and only then does the
+    // `pushState` of the address bar (and with it back, forward and reload) happen. The usual reporter is a matched
+    // `Routes`, which this app does not use (the pages are chosen by `routes::resolve`, and an empty `Routes` costs
+    // about 150 KB of wasm). So each change of the path reports ready here; popstate navigations have no pending
+    // entry, so the call is then a no-op (#534).
+    let browser_url = use_context::<BrowserUrl>();
+    Effect::new(move |_| {
+        location.pathname.track();
+        if let Some(url) = &browser_url {
+            url.ready_to_complete();
+        }
+    });
     Effect::new(move |_| {
         let current = state.get();
         let path = location.pathname.get();
