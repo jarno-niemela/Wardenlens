@@ -851,6 +851,16 @@
             },
             "description": "No fragment of the range starts with a sync sample (`no_sync_start`), too many fragments (`too_many_fragments`), a fragment too large to buffer (`fragment_too_large`) or a segment that cannot be read (`unprocessable_segment`)"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The principal already holds its share of clips and recaps; `Retry-After: 5`"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -862,7 +872,7 @@
             "description": "A segment could not be read or the clip could not be built"
           },
           "503": {
-            "description": "The archive is unavailable, the index did not answer in time, too many downloads or clips are running, or the clip settings were never given to the router"
+            "description": "The archive is unavailable, the index did not answer in time, every clip the service allows is running (`Retry-After: 5`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the clip settings were never given to the router"
           }
         },
         "summary": "A clip of a camera's recording, `from` to `to`, cut without re-encoding."
@@ -1109,6 +1119,16 @@
             },
             "description": "The event is recent and no indexed segment covers it yet; `Retry-After: 5`"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "As for the clip route; `Retry-After: 5`"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -1120,7 +1140,7 @@
             "description": "The events or a segment could not be read"
           },
           "503": {
-            "description": "As for the clip route, or no event listing was given to the router"
+            "description": "As for the clip route (including `connection_busy`, `Retry-After: 5`), or no event listing was given to the router"
           }
         },
         "summary": "A clip of the camera's latest closed event, from 2 s before its start (at most 30 s)."
@@ -1597,6 +1617,16 @@
             },
             "description": "The range selects no byte"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The principal already holds its share of downloads; `Retry-After: 5`"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -1615,7 +1645,7 @@
                 }
               }
             },
-            "description": "The archive is unavailable, too many downloads are running, or the token store or the index did not answer in time"
+            "description": "The archive is unavailable, every download the service allows is running (`Retry-After: 5`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the token store or the index did not answer in time"
           }
         },
         "summary": "Streams a recorded segment (`video/mp4`), whole or as one byte range."
