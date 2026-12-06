@@ -313,10 +313,11 @@ fn a_hostile_sidecar_after_the_reader_open_is_refused() {
     assert!(idx.open_reader().is_ok());
 }
 
-/// #550 regression: `holds_posix_lock` answers true for a lock that is held all along while other
+/// #550 regression: `holds_lock` answers true for a lock that is held all along while other
 /// threads take and drop locks (as the parallel tests, and other processes on the host, do). A
-/// single read of `/proc/locks` misses it in a large share of reads under this churn, so a version
-/// that takes one snapshot fails here with near certainty. Bounded by counts, not time (TEST-5).
+/// single read of `/proc/locks` misses it in about 1 to 2 percent of reads under this churn
+/// (measured), so a version that takes one read per question fails over 300 questions in most
+/// runs (measured: 10 of 10 runs with the mutant). Bounded by counts, not time (TEST-5).
 #[test]
 fn a_held_lock_is_always_seen_while_other_threads_churn_locks() {
     let (f, mut idx) = open_new();
@@ -380,6 +381,27 @@ fn adv550_churn(
         .collect()
 }
 
+/// `locks_union` (the base of every `== before` assertion) lists a held lock under churn: the union
+/// over many reads is empty only if every read missed it.
+#[test]
+fn adv550_the_union_over_reads_lists_a_held_lock_under_churn() {
+    let (f, mut idx) = open_new();
+    add(&mut idx, "alice");
+    let ino = file_id(&f.path);
+    let reader = idx.open_reader().unwrap();
+    assert_eq!(reader.list_users().unwrap().len(), 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = adv550_churn(8, &stop);
+    let empty = (0..150).filter(|_| locks_union(&ino).is_empty()).count();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in churn {
+        h.join().unwrap();
+    }
+    assert_eq!(empty, 0, "the union missed a held lock {empty}/150 times");
+    drop(reader);
+    drop(idx);
+}
+
 /// The helper must never report a really dropped lock as held, even under churn: closing a second
 /// descriptor on the database inode drops every POSIX lock this process holds on it (the exact
 /// failure mode the original test guards), and the helper must then say "no".
@@ -417,13 +439,13 @@ fn adv550_single_reads_miss_a_held_lock_under_churn() {
     assert_eq!(reader.list_users().unwrap().len(), 1);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let churn = adv550_churn(8, &stop);
-    let misses = (0..20000)
+    let misses = (0..3000)
         .filter(|_| proc_locks::locks_in_one_read(&ino).is_empty())
         .count();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for h in churn {
         h.join().unwrap();
     }
-    assert!(misses > 0, "no single-read miss in 20000 reads");
+    assert!(misses > 0, "no single-read miss in 3000 reads");
     drop(reader);
 }

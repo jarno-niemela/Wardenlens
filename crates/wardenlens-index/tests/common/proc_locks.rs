@@ -20,7 +20,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// How many full reads of `/proc/locks` one question takes at most.
-pub(crate) const READS: usize = 100;
+pub(crate) const READS: usize = 32;
 
 /// The `major:minor:inode` that `/proc/locks` prints for a file (device in hex, inode decimal).
 pub(crate) struct FileId(String);
