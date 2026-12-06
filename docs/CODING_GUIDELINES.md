@@ -168,9 +168,9 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   kinds: (a) a hang guard, a thread plus `recv_timeout`, or
   `tokio::time::timeout` in async tests, generous (for example 30 s), catching
   only a hang, so the test fails instead of hanging the gate, and at least 10x
-  the slowest run measured under the (b) load (4x nproc) where that load may be
-  created; on a shared host, at least 10x the slowest idle run and at least 30
-  s, or measured on another host; (b) a cost bound that sits below the smallest
+  the slowest run under the (b) load (4x nproc) where it may be created, and at
+  least 30 s; on a shared host, at least 10x the slowest idle run and at least
+  30 s, or measured on another host; report the measurement; (b) a cost bound that sits below the smallest
   plausible regression (state it and measure the mutant) AND above a run under
   heavy load, measured under same-priority CPU-bound load of at least 4x nproc,
   taking at least 10 loaded runs; the bound is at least 2x the slowest time
