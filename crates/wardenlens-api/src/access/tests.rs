@@ -198,3 +198,27 @@ fn the_table_has_the_adr_rows() {
         .collect();
     assert_eq!(no_touch, [("DELETE", "/api/v1/session")]);
 }
+
+/// ADR 0009 section 6: the recordings download is not a media route, so its `HEAD` is the verdict
+/// of its `GET` row (the same row, with its CSRF rule), while the four media rows refuse `HEAD`
+/// (#395).
+#[test]
+fn head_of_the_download_is_its_get_row_and_head_of_the_media_routes_is_refused() {
+    let path = "/api/v1/recordings/{id}/file";
+    let get = resolve(ROUTES, &Method::GET, path);
+    assert!(matches!(get, Resolved::Row(r) if r.head == Head::Inherit && r.csrf == Csrf::Always));
+    assert_eq!(resolve(ROUTES, &Method::HEAD, path), get);
+    for media in [
+        "/api/v1/cameras/{id}/live",
+        "/api/v1/cameras/{id}/clip",
+        "/api/v1/cameras/{id}/recap",
+    ] {
+        assert!(
+            matches!(
+                resolve(ROUTES, &Method::HEAD, media),
+                Resolved::MethodNotAllowed { .. }
+            ),
+            "{media}"
+        );
+    }
+}
