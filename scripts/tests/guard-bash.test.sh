@@ -27,7 +27,13 @@ allow "git commit -m 'feat: add parser'"
 allow "git -C x commit -am wip"
 allow "gh pr merge 7 --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"
 allow 'gh pr merge 7 --squash --match-head-commit="${sha:?}"'
-allow 'gh pr merge 7 --squash --match-head-commit ${sha:?}'
+deny  'gh pr merge 7 --squash --match-head-commit ${sha:?}'
+deny  'gh pr merge 7 --squash --match-head-commit=${IFS:?}'
+deny  'gh pr merge 7 --squash --match-head-commit ${IFS:?} '"''"
+deny  'gh pr merge 7 --squash --match-head-commit ${sha:?} ""'
+deny  "gh pr merge 7 --squash --match-head-commit \${sha:?}''"
+deny  "gh pr merge 7 --squash --match-head-commit '\${sha:?}'"
+deny  'gh pr merge 7 --squash --match-head-commit \${sha:?}'
 allow 'gh pr merge 7 --squash --match-head-commit "${sha:?no-verified-sha}"'
 allow 'gh -R o/r pr merge 7 --squash --match-head-commit "${sha:?}"'
 allow 'gh pr merge 7 --squash --delete-branch --match-head-commit "${sha:?}"'
