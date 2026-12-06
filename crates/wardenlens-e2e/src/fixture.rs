@@ -207,8 +207,9 @@ impl Fixture {
         self.page().capture_static(&dir, &stem).await
     }
 
-    /// One whole shot: [`Fixture::set_view`], then [`Fixture::shoot`]. The matrix runs this for each of its
-    /// ten shots, never one wait for ten shots (ADR 0011 section 5 item 6).
+    /// One whole shot: [`Fixture::set_view`], then [`Fixture::shoot`]. The matrix does its own sequence for
+    /// each of its ten shots (view, the page's checks, shot; never one wait for ten shots, ADR 0011 section 5
+    /// item 6); this is the same pair for a single shot outside a matrix.
     ///
     /// # Errors
     ///
