@@ -233,8 +233,15 @@ fn a_stored_key_of_the_wrong_length_is_a_corrupt_row_not_a_panic() {
 
 // --- round 2: descriptors, generation, random, sidecars, symlink ------------------------------
 
-/// The POSIX (fcntl) locks this process holds on inode `ino`, from `/proc/locks`.
-fn posix_locks_on(ino: u64) -> usize {
+/// How many snapshots of `/proc/locks` `holds_posix_lock` takes before it says "no".
+const SNAPSHOT_ATTEMPTS: usize = 200;
+
+/// The POSIX (fcntl) locks this process holds on inode `ino`, from one read of `/proc/locks`.
+///
+/// One read is **not** a reliable snapshot (#550): the kernel renders `/proc/locks` a page at a
+/// time and resumes each page by position, so when any thread or process on the host takes or
+/// drops a lock between two pages, a lock that is held all along can be missing from that read.
+fn posix_locks_in_one_read(ino: u64) -> usize {
     let pid = std::process::id().to_string();
     let suffix = format!(":{ino}");
     std::fs::read_to_string("/proc/locks")
@@ -249,6 +256,15 @@ fn posix_locks_on(ino: u64) -> usize {
         .count()
 }
 
+/// Whether this process holds a POSIX lock on inode `ino`: true when any of up to
+/// `SNAPSHOT_ATTEMPTS` consecutive reads of `/proc/locks` lists one. A read can miss a held lock
+/// (see `posix_locks_in_one_read`) but never invents one for this process and inode, and a lock
+/// that is really gone is missing from every read, so the answer is exact. Bounded by a count,
+/// not a clock (TEST-5).
+fn holds_posix_lock(ino: u64) -> bool {
+    (0..SNAPSHOT_ATTEMPTS).any(|_| posix_locks_in_one_read(ino) > 0)
+}
+
 #[test]
 fn dropping_the_index_keeps_the_readers_posix_lock_without_any_further_read() {
     use std::os::unix::fs::MetadataExt;
@@ -257,13 +273,10 @@ fn dropping_the_index_keeps_the_readers_posix_lock_without_any_further_read() {
     let ino = std::fs::metadata(&f.path).unwrap().ino();
     let reader = idx.open_reader().unwrap();
     assert_eq!(reader.list_users().unwrap().len(), 1);
-    assert!(
-        posix_locks_on(ino) > 0,
-        "WAL connections hold a shared lock"
-    );
+    assert!(holds_posix_lock(ino), "WAL connections hold a shared lock");
     drop(idx);
     // No read in between: a close of the `flock` dup would have dropped the lock already.
-    assert!(posix_locks_on(ino) > 0);
+    assert!(holds_posix_lock(ino));
     drop(reader);
 }
 
@@ -326,4 +339,46 @@ fn a_hostile_sidecar_after_the_reader_open_is_refused() {
     ));
     std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(mode & 0o777)).unwrap();
     assert!(idx.open_reader().is_ok());
+}
+
+/// #550 regression: `holds_posix_lock` answers true for a lock that is held all along while other
+/// threads take and drop locks (as the parallel tests, and other processes on the host, do). A
+/// single read of `/proc/locks` misses it in a large share of reads under this churn, so a version
+/// that takes one snapshot fails here with near certainty. Bounded by counts, not time (TEST-5).
+#[test]
+fn a_held_lock_is_always_seen_while_other_threads_churn_locks() {
+    use std::os::unix::fs::MetadataExt;
+    let (f, mut idx) = open_new();
+    add(&mut idx, "alice");
+    let ino = std::fs::metadata(&f.path).unwrap().ino();
+    let reader = idx.open_reader().unwrap();
+    assert_eq!(reader.list_users().unwrap().len(), 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn: Vec<_> = (0..8)
+        .map(|_| {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                // Enough entries that the table spans several pages of the kernel's output.
+                let files: Vec<_> = (0..24).map(|_| tempfile::tempfile().unwrap()).collect();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for file in &files {
+                        file.lock().unwrap();
+                    }
+                    for file in &files {
+                        file.unlock().unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    let unseen = (0..300).filter(|_| !holds_posix_lock(ino)).count();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in churn {
+        h.join().unwrap();
+    }
+    assert_eq!(unseen, 0, "a held lock went unseen {unseen} times");
+    // A lock that is gone is reported gone: no snapshot invents one.
+    drop(reader);
+    drop(idx);
+    assert!(!holds_posix_lock(ino));
 }
