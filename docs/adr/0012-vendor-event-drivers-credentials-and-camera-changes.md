@@ -518,16 +518,17 @@ rule gates, **and the policy-table test enumerates every (rule, operation) cell*
 | 3 | the model's catalogue entry lists the feature in `configurable` | `feature_not_configurable` (422) | yes | yes | **no** |
 | 4 | the intent is allowed: `Service` has no `baichuan`; **disabling a service Wardenlens uses** for the camera (`rtsp`; `onvif` while an ONVIF source is planned) is refused; **an intent whose `after` equals `before` is refused** | `would_break_ingest` (422); `no_change` (422) | yes | yes (re-checked) | **no** |
 | 5 | the driver exists and the camera's own credential resolves | `driver_unavailable` (503) | yes | yes | yes (a revert needs the driver) |
-| 5a | **when the driver needs a vendor account (Tapo): the mode permits vendor accounts (8.1) and the grant exists (7.3)** | `mode_forbids`, `grant_missing` (409) | yes | yes | **yes, the one exception below** |
+| 5a | **when the driver needs a vendor account (Tapo): the mode permits vendor accounts (8.1) and the grant exists (7.3)** | `mode_forbids`, `grant_missing` (409) | yes | yes | **yes: the owner-ruled exception below** |
 | 6 | fewer than **8 live proposals** (`proposed`, `expires_at_ms > now`; stale ones are expired lazily first), and the **rates** of 9.6 | `too_many_proposals` (429) | yes | **no** | **no** |
 | 7 | the drift check of 9.3 (the camera still holds `after`) | `drifted` (409, failure code 8) | no | no | yes |
 
 **Why a revert is gated only by the safety rules.** A change that turned out harmful must always be revertible: ADR 0012 section 8.2
 guarantees that vendor accounts can be deleted in every mode, and a revert that rules 1, 3, 4 or 6 could block (staging un-lent the
-camera, a feature dropped from the catalogue, the proposal cap) would strand the change. **The one exception is 5a, disclosed:** a revert
+camera, a feature dropped from the catalogue, the proposal cap) would strand the change. **The one exception is 5a, an owner ruling of 2026-12-06 ("Accept, refuse revert"), not an open question:** a revert
 through a driver that needs a vendor credential (Tapo) cannot read it outside `full` (owner ruling, 8.1) or after the grant or the account
-was deleted; it is refused `mode_forbids` or `grant_missing`, **the change stays `applied` and nothing is written**, and the UI says to
-restore the mode or the account, or to undo the setting on the camera itself (open risk 15). A driver that uses only the camera's own
+was deleted; it is refused with **`409 mode_forbids`** (mode not `full`) or **`409 grant_missing`** (grant or account gone), **the change stays `applied` and nothing is written**, and the UI shows the
+fixed message **"This change cannot be reverted now: it needs the vendor account, which is unavailable (the mode is not full, or the account
+or its opt-in was removed). Restore it, or undo the setting on the camera itself."** (open risk 15). Vendor credentials stay `full`-only. A driver that uses only the camera's own
 credential (Baichuan) is never affected.
 
 **9.2 States and transitions** (stable codes; a pure table in core, exhaustively tested including every illegal pair):
@@ -778,9 +779,10 @@ has `cipher` 0.5.2 and `inout` 0.2.6, and no `aes`, `cfb-mode`, `cbc`, `hmac` or
     young terminal rows early. **No ADR bounds the clock today** (ADR 0007 does not), so this is a residual, not a mitigation: the prune
     runs on the existing cadence, never deletes a non-terminal row, and the `wrote = 1` rows a step could remove are the journal, not the
     camera. A clock-sanity bound would be one shared decision for every prune (a follow-up).
-15. **A revert through a vendor-account driver outside `full`, or after the account's deletion, is refused** (9.1 rule 5a): the one place
-    the "a harmful change must always be revertible" principle yields to the owner's ruling that vendor credentials are used only in `full`.
-    The change stays `applied`; the remedy is to restore the mode or the account, or to undo the setting on the camera.
+15. **A revert through a vendor-account driver outside `full`, or after the account's deletion, is refused** (9.1 rule 5a). **Owner ruling of
+    2026-12-06 ("Accept, refuse revert"), recorded, not open:** the one place the "a harmful change must always be revertible" principle
+    yields to the ruling that vendor credentials are used only in `full`. The refusal is `409 mode_forbids` or `409 grant_missing`; the change
+    stays `applied`, nothing is written, and the UI shows the message of 9.1; a test per code and a test that no byte reaches a fake camera.
 16. **The camera fingerprint key** (`service:camera-fp-key`, 9.5) is a vault entry the service creates; losing the vault loses the key and
     every in-flight and recent change then fails `identity_changed` on its next apply or revert (safe, noisy, recoverable by a new
     proposal).
