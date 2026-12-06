@@ -162,7 +162,7 @@ other except `recorder -> mp4`.
 | api | axum routes, OpenAPI, token authentication; talks to core traits only | core |
 | cli | Binary `wardenlens`: config loading, wiring, runtime, logging, `token create`, `list`, `revoke` (#65) | every crate in this table except `e2e` |
 | e2e | Dev-only browser and screenshot test harness (ADR 0011, #285): drives the host's headless Chrome against the real `api` router over in-memory fakes; nothing depends on it, it is not linked into the binary (*added by ADR 0011*) | core, api |
-| tls | rustls provider (`aws_lc_rs`) and the TLS 1.3 server and client configs; the only crate that may depend on rustls or tokio-rustls (`deny.toml` `wrappers` bans and a source scan), exposing opaque types only; no sockets, no files (*added by ADR 0016, accepted 2026-12-04*) | none; `cli` and the ADR 0012 vendor adapter crate(s) depend on it and use only its opaque types |
+| tls | rustls provider (`aws_lc_rs`) and the TLS 1.3 server and client configs; the only crate that may depend on rustls or tokio-rustls (`deny.toml` `wrappers` bans and a source scan), exposing opaque types only; no sockets, no files (*added by ADR 0016, accepted 2026-12-04*) | none; `cli`, the ADR 0012 vendor adapter crate(s) and `restream` (ADR 0013, owner ruling 2026-12-06) depend on it and use only its opaque types |
 
 ```
           cli  (composition root: anyhow, clap, tracing-subscriber, tokio::main)
@@ -178,7 +178,7 @@ other except `recorder -> mp4`.
 
 `tls` (ADR 0016) is a **shared infrastructure crate, not an adapter**: like `core` it depends on no workspace crate, and the rule that
 adapters never depend on each other does not apply to an adapter's edge to `tls` (so the ADR 0012 vendor adapter crate(s) may
-depend on it, with `cli`); `api`, `core` and the other adapters do not.
+depend on it, with `cli`, and so may `restream`, by the owner's ruling of 2026-12-06 extending ADR 0016 R2); `api`, `core` and the other adapters do not.
 
 Rules: `api` does not depend on `index`, `storage` or `recorder`; it receives them from `cli` as generics, never `dyn`, so handlers are testable with in-memory fakes (ARCH-3). `ingest` and `recorder` meet only through
 core types, so neither depends on the other. Crates are created by the ticket that first needs them, not up front, and

@@ -4,7 +4,9 @@
 - Date: 2026-12-05
 - Ticket: #279 (epic #17)
 - Amends: ADR 0002 "Consequences" (what the camera-side client count is after cut-over), ADR 0004 section 8 (one new adapter crate,
-  `restream`), ADR 0005 sections 6 and 8 (an optional archive, a byte cap and an age limit on the hot tier, both only without an archive).
+  `restream`, and the `tls` row of the crate map), ADR 0005 sections 6, 8 and 11 (an optional archive, a byte cap and an age limit on the
+  hot tier, both only without an archive; `fsutil` gains the dependent `restream`), **ADR 0016 section 3, ruling R2** (the dependents of
+  `wardenlens-tls` gain `wardenlens-restream`, pinned connector only, no new verifier code; **approved by the owner on 2026-12-06**).
   Builds on ADR 0008 (the live endpoint staging reads, sections 1, 4, 6, 7, 8), ADR 0009 (TLS, tokens, roles, cookie names, section 3.3 and
   section 8), ADR 0016 (the TLS provider and the pinned connector, section 4a) and ADR 0012 (`cameras.allow_changes`, `cameras.lent`,
   section 11; on the #278 branch, not merged when this was written). ADR 0014 (operating modes, #345) and ADR 0015 (Tailscale, #372) are
@@ -14,7 +16,7 @@
 
 Cameras are never named (ARCH-7). Rates come from ADR 0005 section 10 by reference. Examples use `*.example` names and RFC 1918 example
 addresses where the address class matters (a TEST-NET address is not `Local` in ADR 0008 section 8, so it would be a wrong example).
-Facts about the code are from the tree at `origin/main` f049aaf, read on 2026-12-05. **Nothing was installed or downloaded, no docker command
+Facts about the code are from the tree at `origin/main` f049aaf, read on 2026-12-05 (round 2 revised on 2026-12-06). **Nothing was installed or downloaded, no docker command
 was run, and `/srv/wardenlens`, `/etc/wardenlens`, the real config and port 8080 were not touched.** The one measurement (Measurements)
 uses synthetic frames only.
 
@@ -115,27 +117,37 @@ STAGING.
 |---|---|---|
 | file | `compose.yaml` | `compose.staging.yaml` |
 | `name:` and `-p` | `wardenlens-prod` | `wardenlens-staging` |
-| env file | `.env` | `.env.staging` (both match `.env*`, git-ignored and `.dockerignore`d) |
+| env file | `.env` | `.env.staging` (both match `.env*`, git-ignored and `.dockerignore`d); **every** staging compose call carries `--env-file .env.staging` |
 | image | `wardenlens:${WARDENLENS_TAG:?}` | `wardenlens:${WARDENLENS_TAG:?}` |
 | `build:` | none | none |
 | published port | `${WARDENLENS_LAN_ADDR}:443` to container `8080` | `${WARDENLENS_LAN_ADDR}:8443` to container `8080` |
 | GPU | `deploy.resources.reservations.devices` (all, as today) | **none** (Phase 1 and 2 code does not use the GPU; sharing with a VRAM cap is Phase 3) |
-| `mem_limit`, `memswap_limit` | none (as today) | `4g`, `4g` |
+| `mem_limit`, `memswap_limit` | none (as today) | `4g`, `4g` (derivation in Decision 1, last bullet) |
 | `cpus`, `pids_limit` | none | `2.0`, `512` |
 | `oom_score_adj` | `0` | `500` (a host OOM kills staging first) |
-| `restart`, `stop_grace_period`, `user`, `read_only`, `cap_drop`, `security_opt`, `tmpfs`, `ulimits`, `logging`, `healthcheck` | as the current `compose.yaml` | **identical** (a tooling test compares the two files on exactly this list) |
+| `user` | `${WARDENLENS_UID:-10001}` | `${WARDENLENS_UID:?}` with `10002` in `.env.staging` (**a different uid**; #329 asserts the two uids differ) |
+| `restart`, `stop_grace_period`, `read_only`, `cap_drop`, `security_opt`, `tmpfs`, `ulimits`, `logging`, `healthcheck` | as the current `compose.yaml` | **identical** (a tooling test compares the two files on exactly this list) |
 
 - **No `:latest`, no `:local`, no default for the tag**: `${WARDENLENS_TAG:?set WARDENLENS_TAG}`. A production tag matches
   `^v[0-9]+\.[0-9]+\.[0-9]+$`, a staging tag `^main-[0-9a-f]{12}$` (12 hex digits of the commit); compose cannot check this, the promote
   script does (Decision 8).
-- **Always pass `-p`** (the file's `name:` is the second line of defence): a mistyped command without `-p` would otherwise use the
-  directory name.
+- **Always pass `-p` and, for staging, `--env-file .env.staging`** (the file's `name:` is the second line of defence): a call without
+  `-p` would use the directory name, and a staging call without the env file would read the production `.env` (compose loads `.env`
+  from the project directory by default) and point staging at production paths. The scripts of #329 add both flags themselves and refuse
+  to run without them. Every host path, uid and address variable in `compose.staging.yaml` is written `${VAR:?set VAR}` **with no
+  default**, so a missing `.env.staging` is a compose error, never a silent production path; the production file keeps today's defaults.
 - The current `name: wardenlens` project becomes `wardenlens-prod`. There are no named volumes (all bind mounts), so the rename moves no
   data; the live deployment must be taken down under its old project name first (Owner actions).
 - Production gains the two TLS secrets (`wardenlens_tls_cert`, `wardenlens_tls_key`) that `docs/config.docker.toml` already names and ADR 0009
   section 8.8 requires; both projects get them from their own files.
 - **The healthcheck is the container's own** (`wardenlens health`, ADR 0016 section 4a). It must **never** depend on the restream:
   production down means degraded cameras in staging, not an unhealthy staging container in a restart loop.
+- **`mem_limit` for staging (derived, not guessed).** ADR 0008 section 7: `M <= H x (W + T) + S x P` with `W = T = 24 MiB`. Staging has
+  at most 16 main hubs plus on-demand sub hubs (`H <= 32`: 1.5 GiB), a handful of viewers (`S <= 4` with `P_h2` 40 MiB: 160 MiB), the
+  recorder's open segments and channel (the supervisor channel holds up to 64 frames per camera, ADR 0005 section 2; at typical frame
+  sizes under 100 MiB in all), the restream reader (one box, at most 8 MiB, per stream: 256 MiB) and SQLite's cache and the process
+  itself (about 300 MiB). The sum is about 2.4 GiB at 16 cameras with sub hubs; `4g` leaves headroom. It is a starting value; an OOM kill of
+  staging is visible as a restart and is the signal to raise it, never to remove the limit.
 - **Dependency is one-way.** Staging reads production; production never reads staging and never `depends_on`s it. Either can start
   first; staging's cameras stay degraded until production serves.
 
@@ -148,28 +160,44 @@ STAGING.
 | state (index and vault) | `/srv/wardenlens/state` | `/srv/wardenlens-staging/state` |
 | config file | `/etc/wardenlens/wardenlens.toml` | `/etc/wardenlens-staging/wardenlens.toml` |
 | vault key | `/etc/wardenlens/key/vault.key` | `/etc/wardenlens-staging/key/vault.key` (a **different** key) |
-| TLS pair | `/etc/wardenlens/tls/{cert,key}.pem` | `/etc/wardenlens-staging/tls/{cert,key}.pem` (own key, same local CA, same SAN names) |
-| restream token | none | `/etc/wardenlens-staging/key/restream.token` |
-| restream pin | none | `/etc/wardenlens-staging/tls/production-leaf.pem` (a **copy** of production's certificate) |
+| TLS pair | `/etc/wardenlens/tls/{cert,key}.pem` | `/etc/wardenlens-staging/tls/{cert,key}.pem` (own key; **SANs only staging's own host name**, never production's) |
+| restream token | none | `/etc/wardenlens-staging/restream-token/token` (a **directory** mount, see below) |
+| restream pin | none | `/etc/wardenlens-staging/restream-pin/production-leaf.pem` (a **copy** of production's certificate; a **directory** mount) |
+| service uid | `10001` | `10002` |
 | in-container paths | as `docs/config.docker.toml` | same mount points, so one image and one config shape |
 | in-container API port | `8080` (TLS) | `8080` (TLS) |
-| browser origin | `https://nvr.example` (port 443 implied) | `https://nvr.example:8443` |
-| `allowed_origins` | `["https://nvr.example"]` | `["https://nvr.example:8443"]` |
+| browser origin | `https://nvr.example` (port 443 implied) | `https://staging.nvr.example:8443` (**its own host name**, own DNS or hosts entry for the same LAN address) |
+| `allowed_origins` | `["https://nvr.example"]` | `["https://staging.nvr.example:8443"]` and nothing else |
 
-- **The isolation rule (tooling-testable, #329).** The staging file mounts **no** path that equals or lies under `/srv/wardenlens` or
-  `/etc/wardenlens` **by path component**, and mounts no archive. A string-prefix test is wrong: `/srv/wardenlens-staging` starts with
-  `/srv/wardenlens`. The test splits on `/`, compares components, and has a case with exactly this pair. Production mounts nothing under
-  the staging roots. Production's certificate reaches staging only as the copy above (a public file; staging mounts nothing from
-  production's directories); the operator's deploy hook copies it after every rotation.
+- **The isolation rule (tooling-testable, #329).** The rule is over **every host source** in the staging file, after interpolation with
+  `.env.staging`: each `volumes` bind `source`, each `secrets.*.file`, each `env_file`, and any other host path. None of them equals or
+  lies under `/srv/wardenlens` or `/etc/wardenlens` **by path component**, and none is an archive. A string-prefix test is wrong:
+  `/srv/wardenlens-staging` starts with `/srv/wardenlens`. The test splits on `/`, compares components, and has a case with exactly this
+  pair. Production mounts nothing under the staging roots. Production's certificate reaches staging only as the copy above (a public
+  file; staging mounts nothing from production's directories); the operator's deploy hook copies it after every rotation.
+- **Own host name, own certificate (round 2; owner-level security finding).** Cookies are scoped by host, not port (ADR 0009 risk 8).
+  With production and staging on one host name, the browser sends production's `__Host-wl_session` (admin) to staging's port, so
+  staging's code, logs and traces would see a production admin session, and a staging certificate with production's SANs would let the
+  staging key impersonate production. Therefore staging has **its own host name** (example `staging.nvr.example`, resolving to the same
+  LAN address), its own certificate whose SANs are **only staging's** names, and `allowed_origins` of that origin only. The browser
+  never attaches a production cookie to `staging.nvr.example`; HSTS is per host name, so the two are no longer pinned together either.
+  **Runbook and tooling check (#329):** the SAN sets of the two certificates must not overlap (extracted with `openssl x509 -ext
+  subjectAltName` on the files, compared as sets of lower-cased names and addresses), and `allowed_origins` of each config must contain
+  only origins of that instance's own names. The cookie name of ADR 0009 section 3.3 stays as a second layer.
 - **Ports.** Published by Docker on `${WARDENLENS_LAN_ADDR}` (default `127.0.0.1`, never `0.0.0.0` by default, as today). The container
   keeps the wildcard bind and `api.allow_unspecified_bind = true` (ADR 0004 section 9 as amended; ADR 0015 owns whether that survives).
   Because the WebSocket `Origin` comparison includes the effective port (ADR 0009 section 4.2), staging's `allowed_origins` names `:8443`.
-  Cookies are per host, not per port; the staging cookie name differs already (ADR 0009 section 3.3). HSTS is per host name and covers
-  both ports, which is harmless because both are https (ADR 0009 section 8.7).
 - **Staging is LAN-only.** It is not part of the remote-access setup (no `tailscale serve` mapping, no forwarded port) unless the owner
   adds one by hand; ADR 0015 should list it as not exposed.
-- **One secret, one owner.** Staging's vault key, TLS key and restream token are separate files with the ADR 0006 / ADR 0009 section 8.3
-  rules (regular file, owned by the service uid, no group or other bits).
+- **One secret, one owner, a separate uid.** Staging's vault key, TLS key and restream token are separate files with the ADR 0006 /
+  ADR 0009 section 8.3 rules (regular file, owned by **staging's** uid `10002`, no group or other bits). A different uid means a
+  compromised staging container cannot read production's state or keys even if a mount were wrong.
+- **Secrets are mounted as directories where they are re-read.** The token and the pin are re-read at every connection attempt (3.3,
+  3.4). A single-file bind mount keeps pointing at the old inode after the file is replaced by a rename (how `install` and most deploy
+  hooks write), so the running container would never see the new content. Staging therefore bind-mounts the **directories**
+  `restream-token/` and `restream-pin/` read-only and the config names the file inside. A replaced file is then seen on the next attempt
+  with no container recreation. (The vault key and TLS pair are not re-read this way; ADR 0006 section 6 and ADR 0009 section 8.6
+  govern them, including the recreate after a key rotation.)
 
 ### 3. The restream: what staging reads, and from where
 
@@ -207,26 +235,35 @@ protocol failure), no proxy (the client reads no `*_proxy` variable), no DNS (th
 **3.3 Trust: a pinned certificate, never an unverified one.** The client uses the pinned connector of ADR 0016 section 4a: TLS 1.3 only,
 the handshake completes only if the server's end-entity certificate is byte-equal to the pinned leaf, the TLS 1.3 handshake signature is
 still verified against the pinned key, name, chain, validity and EKU are skipped, the server name is the literal IP. **The leaf comes from
-`restream.pin_file`**, read through `wardenlens-fsutil` by the ADR 0009 section 8.3 loader (owner, no final-component symlink, one opened
-descriptor, 64 KiB and 4-certificate caps) **at every connection attempt**, so a rotated production certificate needs only the deploy
-hook's copy, not a staging restart. `wardenlens-tls` exposes the existing `pinned_probe_connector` for this; #328 may add the neutral name
+`restream.pin_file`**, read through `wardenlens-fsutil` by the certificate loader of ADR 0009 section 8.3 (owner, no final-component
+symlink, one opened descriptor, 64 KiB and 4-certificate caps). That loader is built by the TLS-listener tasks (#287, #295) on
+`open_regular_nofollow` and is **not in the tree yet**; the restream adapter reuses it, and `wardenlens-restream` therefore becomes a
+dependent of `fsutil` (ADR 0005 section 11, amended above). The file is read **at every connection attempt** from a directory mount (Decision
+2), so a rotated production certificate needs only the deploy hook's copy, with no staging restart and no container recreation.
+**Dependency ruling (owner, 2026-12-06):** ADR 0016 section 3, ruling R2, is extended so `wardenlens-restream` may depend on
+`wardenlens-tls` (the pinned connector and its opaque types only; it names no `rustls` item). The amendment is written into ADR 0016
+and ADR 0004 section 8. `wardenlens-tls` exposes the existing `pinned_probe_connector` for this; #328 may add the neutral name
 `pinned_leaf_connector` and keep the old one as a one-line wrapper. **No new verifier code is written**, so no new BadSignature surface;
 #328 repeats ADR 0016 section 4a obligations 1 to 3 at the restream level (accepts the configured leaf, refuses another leaf with the same
 name, refuses the right leaf presented with another private key).
 
 **3.4 Authorisation: a viewer-role token.** On the production host the operator creates one token for staging:
 `wardenlens token create --name <label> --role viewer` (ADR 0009 section 1: tokens keep working; there is no API to mint tokens). The
-plaintext is shown once and goes into `/etc/wardenlens-staging/key/restream.token` (mode 0400 or 0600, owned by the service uid, at most
+plaintext is shown once and goes into `/etc/wardenlens-staging/restream-token/token` (mode 0400 or 0600, owned by staging's uid, at most
 256 bytes, one optional trailing newline, printable ASCII, begins `wl_`). It never appears in argv, the environment, a compose file, a
 shell history or a log (SEC-6, ADR 0006 section 6); the exact command sequence is #329's, with the requirement stated. The file is **read
-at every connection attempt**, so a rotated token needs no restart. Revocation (`wardenlens token revoke <id>`) stops a running stream
-within 30 s (ADR 0008 section 6); staging sees `wlnd` code 4 or a `401` and reports `restream_auth`.
+at every connection attempt** from a directory mount, so a rotated token needs neither a restart nor a recreate. Revocation
+(`wardenlens token revoke <id>`) ends a running stream on the 30 s recheck of ADR 0008 section 6 **only while the principal cache is
+healthy**: with a stalled refresher a revocation can take up to 300 s to reach a new request and **390 s** to end an open stream
+(ADR 0009 section 7 and risk 7). Staging sees `wlnd` code 4 or a `401` and reports `restream_auth`.
 
-- **What the token can do, stated.** A `viewer` token reads everything a viewer reads (cameras, recordings, events, live), not only live
-  video. Staging runs newer, less-verified code than production, so a compromised staging can read production video. Mitigations: one
-  dedicated token for staging (revoke it alone), the internal network (no route to the LAN from that path), pinned TLS, and the caps
-  below. The proper fix is a narrower scope (open risk 1, follow-up F1); ADR 0009 has only the two roles, so this ADR does not invent a
-  third.
+- **What the token can do, stated.** A `viewer` token reads everything a viewer reads (cameras, recordings, events, live), **writes that
+  principal's own preferences**, and can take its share of the per-principal caps (clips, recordings downloads and event sockets, ADR 0008
+  section 7, ADR 0007 section 9), not only live video. Staging runs newer, less-verified code than production, so a compromised staging
+  can read production video and use those shares. Mitigations: one dedicated token for staging (revoke it alone), the internal network (no
+  route to the LAN from that path), pinned TLS, staging's own uid, host name and certificate, and the caps below. The proper fix is a
+  narrower scope (open risk 1; follow-up "token scope narrower than a role", `279-followups.md` item 1); ADR 0009 has only the two roles,
+  so this ADR does not invent a third.
 - **Caps it consumes on production.** Each staging stream is one live stream of `live.max_streams` (default 32) and of the token's
   `live.max_streams_per_principal` (default 16), and one of the 256 connection permits. **Rule: staging cameras (main streams plus any
   sub leases) must not exceed `live.max_streams_per_principal`, and production's `live.max_streams` must leave room for the people who
@@ -238,16 +275,22 @@ within 30 s (ADR 0008 section 6); staging sees `wlnd` code 4 or a `401` and repo
 
 | rule | value |
 |---|---|
-| box header | 8 bytes, size and type; **size 0, size 1 (largesize) and sizes 2 to 7 are refused**; the maximum box size is `MAX_SAMPLE_LEN + 4 KiB` (8 MiB + 4 KiB, ADR 0008 section 4) |
+| box header | 8 bytes, size and type; **size 0, size 1 (largesize) and sizes 2 to 7 are refused**; the maximum box size is 8 MiB + 4 KiB (`MAX_SAMPLE_LEN + 4 KiB`, ADR 0008 section 4) |
 | order | `ftyp`, `moov` once, then `moof` + `mdat` pairs, then `wlnd`; anything else out of order (a second `moov`, an `mdat` without `moof`, a `moof` before `moov`) is a protocol failure |
 | unknown boxes | skipped (never passed on) provided the size is within the bound; the same refusals apply to their sizes |
-| `ftyp` + `moov` | together at most 64 KiB; must hold a single H.264 video track with `mdhd` timescale 90 000 (`wardenlens_mp4::TIMESCALE`); the `avcC` must have a 4-byte length prefix (`lengthSizeMinusOne` 3) and exactly one SPS and one PPS, each at most `MAX_PARAM_SET_BYTES` (4096) |
+| `ftyp` + `moov` | together at most 64 KiB; must hold a single H.264 video track with `mdhd` timescale 90 000; the `avcC` must have a 4-byte length prefix (`lengthSizeMinusOne` 3) and exactly one SPS and one PPS, each at most 4096 bytes |
 | `moof` | at most 4 KiB; exactly one `mfhd`, one `traf`, one `tfhd`, one `tfdt`, **one sample**, no base data offset (the checks `fragment_table` already makes); `mfhd` numbers must increase by one |
-| `mdat` | the sample's AVCC bytes: at most `MAX_FRAME_BYTES` (8 MiB); the payload is the access unit with no parameter sets, as the recorder writes it |
+| `mdat` | the sample's AVCC bytes: at most 8 MiB (`MAX_FRAME_BYTES`); the payload is the access unit with no parameter sets, as the recorder writes it |
 | `wlnd` | size exactly 9 and code 1 to 5; **after it only EOF**: a trailing byte of any kind, a size other than 9 or a code outside 1 to 5 is a protocol failure |
 | EOF without `wlnd` | `source_lost` (a connection abort, R9, or a crash) |
 | buffering | the reader holds at most one box plus the chunk in hand; never the body |
-| time | connect (TCP, TLS and response head together) at most the supervisor's `connect_timeout` (10 s); no byte for the supervisor's `idle_timeout` (10 s, `FrameTimeout`) reconnects |
+| time | connect (TCP, TLS and response head together) at most **15 s** (`SupervisorConfig::connect_timeout`, which `cli` sets for restream sources; the default 10 s is too short for a first `stream=sub` request: production waits up to `live.sub_start_secs` = 8 s for its sub session before it sends the response head, ADR 0008 section 1, plus the TLS handshake and a scheduling margin); no byte for the supervisor's `idle_timeout` (10 s, `FrameTimeout`) reconnects |
+
+**Constants live in core, not in the adapters.** `core::mp4box::live` cannot import `wardenlens_mp4::TIMESCALE` or `MAX_SAMPLE_LEN`, or
+`ingest`'s `MAX_PARAM_SET_BYTES`/`MAX_FRAME_BYTES` (the dependency direction forbids it). Core therefore defines
+`LIVE_TIMESCALE` (90 000), `LIVE_MAX_BOX_BYTES` (8 MiB + 4 KiB), `LIVE_MAX_PARAM_SET_BYTES` (4096) and `LIVE_MAX_AU_BYTES` (8 MiB); a
+**drift test in the crate that sees both sides** (`ingest` for the last two, `mp4` for the first two) asserts each equals its
+counterpart, so a change on either side fails a test.
 
 **Mapping to core `Frame`** (the staging recorder is unchanged):
 
@@ -269,11 +312,13 @@ within 30 s (ADR 0008 section 6); staging sees `wlnd` code 4 or a `401` and repo
   pressure, ADR 0008 section 1), and a loss on production shows in staging as one long-duration frame (the hub spans the gap) rather than a
   flagged discontinuity. Staging proves the release works; it is not a second archive.
 
-**3.6 Failures, reasons and retry.** One reason code per observed cause (ERR-6); the code is the only thing the camera state and the log
+**3.6 Failures, reasons and retry.** One `RestreamError` variant per observed cause (ERR-6); the **reason code** groups causes the
+operator treats alike (two variants may share a code); the code is the only thing the camera state and the log
 carry (no URL, no token, no address, SEC-6); the camera id may appear. `IngestError` gains one variant, `Restream(RestreamError)`, with
 the `Copy` enum below (`#[non_exhaustive]`, one test per variant). `failure_kind` maps it as the last column. The supervisor's
 `ConnectionPolicy::DEFAULT` applies unchanged: 2 s growing to 5 s, `Degraded` after 180 s of failures, background retries at the cap
-afterwards, no fallback to a direct connection.
+afterwards, no fallback to a direct connection. **There is no per-error delay.** The supervisor has no hook for one, and the policy's
+5 s cap already respects the `Retry-After: 5` production sends with `429` and `503`; a longer `Retry-After` is not honoured in v1.
 
 | observation | `RestreamError` | reason code | `FailureKind` |
 |---|---|---|---|
@@ -284,9 +329,13 @@ afterwards, no fallback to a direct connection.
 | token or pin file unreadable, wrong owner or mode, over the cap, malformed | `Secret` | `restream_config` | `Other` |
 | `401`, or `wlnd` 4 (`auth`) | `Auth` | `restream_auth` | `Auth` |
 | `403 transport_not_allowed` | `Class` | `restream_class` | `Auth` |
+| any other `403` (origin, CSRF header or a role refusal; a bearer caller should see none of them) | `Forbidden` | `restream_auth` | `Auth` |
+| `400` (bad query: a bug in this client or a version mismatch) | `BadRequest` | `restream_protocol` | `Protocol` |
+| `405` | `BadRequest` | `restream_protocol` | `Protocol` |
 | `404` | `UnknownCamera` | `restream_camera_unknown` | `Protocol` |
 | `422 codec_unsupported` or `b_frames_unsupported` | `Unsupported` | `restream_unsupported` | `Protocol` |
-| `429` or `503` (caps, `use_ws`, `source_unavailable`) | `Busy` | `restream_busy` | `Refused` (the delay is at least `Retry-After`, at most 60 s) |
+| `429` or `503` (caps, `use_ws`, `source_unavailable`) | `Busy` | `restream_busy` | `Refused` |
+| any other `5xx` | `UpstreamError` | `restream_unreachable` | `Refused` |
 | `wlnd` 1 (`restarted`) or 2 (`lagged`) | `Restarted` | `restream_restarted` | `Other` |
 | `wlnd` 3, or EOF without `wlnd` | `SourceLost` | `restream_source_lost` | `Other` |
 | `wlnd` 5 (`shutdown`) | `UpstreamShutdown` | `restream_unreachable` | `Refused` |
@@ -294,8 +343,9 @@ afterwards, no fallback to a direct connection.
 
 **Production down.** Staging's cameras go `Backoff` and, after 180 s, `Degraded` with `restream_unreachable`; recording has gaps for
 that time; staging's own health stays green (Decision 1). When production returns staging reconnects within the 5 s cap; the first frame is
-flagged. A production promote or rollback (a restart of a few tens of seconds) stays under the budget: staging never shows `Degraded` for it.
-**There is no automatic fallback to direct**: it would silently double the client count and hide the outage. `restream.direct` is a manual
+flagged. A plain production promote (a stop and start of a few tens of seconds, Decision 8) stays under the 180 s budget, so staging only shows
+`Backoff` for it. **A rollback that restores a snapshot can take longer than 180 s** (the copy of a large index, then the start), and
+then staging does show `Degraded` for the excess; nothing is lost beyond the recording gap. **There is no automatic fallback to direct**: it would silently double the client count and hide the outage. `restream.direct` is a manual
 per-camera switch.
 
 ### 4. Configuration of the restream (core config, owner: a core task, filed before #329; Downstream)
@@ -306,8 +356,8 @@ environment = "staging"
 
 [restream]                        # the table is optional
 upstream   = "https://10.254.0.2:8080"                      # production, on the restream network
-token_file = "/run/secrets/wardenlens_restream_token"
-pin_file   = "/run/secrets/wardenlens_restream_pin"
+token_file = "/run/restream-token/token"     # inside a read-only directory mount (Decision 2)
+pin_file   = "/run/restream-pin/production-leaf.pem"
 direct     = []                   # camera ids that connect to their camera themselves
 
 [cameras]
@@ -317,7 +367,7 @@ lent = []                         # camera ids staging may change; each must als
 
 | key | default | rule (typed error each, names the key and the observed cause, no value echoed) |
 |---|---|---|
-| `restream.upstream` | unset | `https://<IP literal>:<port>`: IPv4, or IPv6 in brackets; an explicit port 1 to 65535; no path, query, fragment or userinfo; at most 64 bytes. The address must be loopback, RFC 1918, unique-local or link-local (the default `Local` list of ADR 0008 section 8): a public, CGNAT, unspecified or multicast address is refused **in every operating mode** |
+| `restream.upstream` | unset | `https://<IP literal>:<port>`: IPv4, or IPv6 in brackets; an explicit port 1 to 65535; no path, query, fragment or userinfo; at most 64 bytes. The address must be loopback, RFC 1918, unique-local or link-local (the default `Local` list of ADR 0008 section 8): a public, unspecified or multicast address is refused **in every operating mode**. **The Tailscale ranges are refused too, both the IPv4 CGNAT block and the tailnet IPv6 prefix** (named by reference to ADR 0015, not repeated), and the tailnet prefixes are tested **first**, before the unique-local range that contains the IPv6 one (the ordering of ADR 0008 section 8): the restream is host-internal traffic and never has a reason to cross a tailnet |
 | `restream.token_file`, `restream.pin_file` | unset | absolute canonical paths (the config path rules); `upstream`, `token_file` and `pin_file` are all set or all unset; the file rules of 3.3 and 3.4 apply when opened, not at config load |
 | `restream.direct` | `[]` | at most 64 valid camera ids, no duplicates |
 | `[restream]` with `service.environment = "production"` | refused | production never reads another instance (no loop, no inverted dependency) |
@@ -331,8 +381,12 @@ lent = []                         # camera ids staging may change; each must als
   secret for a restreamed camera. Only a `direct` camera gets drivers, a credential entered by hand in staging's own vault, and the
   possibility of a change when it is also in `cameras.lent`. The Phase 2 native-event features are therefore exercised in staging
   only on `direct` cameras (open risk 4).
-- **Staging without `[restream]`** (a lone instance, for example before the cut-over) treats every camera as direct and logs one warning
-  naming the effect ("every camera connects directly"); it is not an error.
+- **No silent direct fallback.** A staging instance **refuses to start** unless every camera is either restreamed or named in
+  `restream.direct`. A `[restream]` table with `upstream`, `token_file` and `pin_file` unset is legal (a lone staging, for example before
+  the cut-over) but then **every camera must be listed in `direct`**; the check runs at start-up against the camera store (a pure
+  function in core, input: the camera ids), and the refusal names the first camera id and the key (`restream.direct`) in a typed error.
+  A staging config with no `[restream]` table at all is a config error naming the table. A direct connection is therefore always an
+  explicit per-camera opt-in (a `lent` camera is one, since `lent` must be in `direct`), never the result of a missing section.
 - **The camera ids must match** production's (the seed keeps them). An id production does not know gives `404`, `restream_camera_unknown`.
 - **`GET /api/v1/cameras/{id}`** gains a `source` field (`"direct"` or `"restream"`) beside the existing connection state, whose
   degraded reason is one of the codes in 3.6 (ADR 0008 section 4 already points clients to that endpoint for causes). OpenAPI is
@@ -346,15 +400,15 @@ lent = []                         # camera ids staging may change; each must als
 
 | where | what | depends on |
 |---|---|---|
-| `core::mp4box::live` | `LiveBoxReader`, `LiveBox`, `LiveReadError` (one variant per refusal of 3.5), `avcc_param_sets` (SPS and PPS out of an `avcC`) | nothing new (extends `table.rs` helpers) |
+| `core::mp4box::live` | `LiveBoxReader`, `LiveBox`, `LiveReadError` (one variant per refusal of 3.5), `avcc_param_sets` (SPS and PPS out of an `avcC`), the four `LIVE_*` constants of 3.5 | nothing new (extends `table.rs` helpers) |
 | `core::restream` | `RestreamConfig`, `RestreamError`, the reason codes, the pure checks of Decision 4 (including the address-class check) | core only |
 | `core::connection` | the `Upstream` and `UpstreamBody` ports: `fn open(&mut self, &UpstreamRequest) -> impl Future<Output = Result<Self::Body, RestreamError>> + Send`; `fn next_chunk(&mut self) -> impl Future<Output = Result<Option<Bytes>, RestreamError>> + Send` | core only |
 | `ingest::restream` | `RestreamSource<U: Upstream, C: Clock>` implementing `StreamSource`; the `LiveBoxReader` to `Frame` mapping of 3.5; **no HTTP and no TLS here** | core only (unchanged rule) |
-| **new crate `wardenlens-restream`** | the HTTPS adapter: implements `Upstream` with the hyper client, `wardenlens-tls` pinned connector, `fsutil` for the two files | core, `tls`, `fsutil`; third-party: `hyper`, `hyper-util`, `http-body-util`, `tokio`, `bytes`, all already in `Cargo.lock` |
+| **new crate `wardenlens-restream`** | the HTTPS adapter: implements `Upstream` with the hyper client, `wardenlens-tls` pinned connector, `fsutil` for the two files | core, `tls` (**owner ruling 2026-12-06: ADR 0016 R2 extended**), `fsutil` (ADR 0005 section 11 extended); third-party: `hyper`, `hyper-util`, `http-body-util`, `tokio`, `bytes`, all already in `Cargo.lock` |
 | `cli` | wiring: builds one `RestreamSource` per restreamed camera, the staging `SubSessionControl` over it, refuses to start drivers for restreamed cameras | all |
 
-The new crate does not depend on `ingest` (adapters never depend on each other; the port lives in core). It may depend on `tls` like the
-vendor adapters (ADR 0016 section 3); it names no `rustls` or `tokio_rustls` item, so the `deny.toml` wrappers and the source scan need no
+The new crate does not depend on `ingest` (adapters never depend on each other; the port lives in core). It depends on `tls` like the
+vendor adapters, under the owner's extension of ADR 0016 ruling R2 on 2026-12-06 (the pinned connector and opaque types only); it names no `rustls` or `tokio_rustls` item, so the `deny.toml` wrappers and the source scan need no
 change. **No new third-party crate** (so no `cargo deny` change).
 
 ### 6. Authorisation and isolation summary
@@ -374,7 +428,7 @@ catalogue ids; **no address-bound secrets, no credential reference, no user data
 file is forbidden by the runbook. The export lives in a task of its own (Downstream); until it exists staging cameras are created with the
 existing import or by hand.
 
-### 7. Staging storage (amends ADR 0005 sections 6 and 8)
+### 7. Staging storage (amends ADR 0005 sections 6, 8 and 11)
 
 New keys, validated by pure core code (SEC-2), all refused with a typed error naming the keys:
 
@@ -391,7 +445,11 @@ New keys, validated by pure core code (SEC-2), all refused with a typed error na
   today, which always win; (2) delete every hot segment with `ended_at_ms < now - hot_retention_secs`, oldest first; (3) while the indexed
   hot bytes exceed `hot_max_bytes`, delete oldest first until they are at most `hot_max_bytes - 1 %` of it (the 1 pp headroom idea of the
   floor, so the loop does not delete one segment per tick). All deletes use the ADR 0005 section 7 protocol and count toward
-  `max_actions_per_tick` after the floor actions, as the row cap does. The counted bytes are the closed segments the index holds. **The
+  `max_actions_per_tick` after the floor actions, as the row cap does. **The retention clock** (a wall-clock rule must not be erased by a
+  clock step, ADR 0005 section 2): step (2) uses `now_retention = min(wall_now, wall_at_start + monotonic_elapsed_since_start)`, both read
+  by the adapter and passed to the pure planner as one input. A forward wall step then does not age segments (the monotonic term stays
+  behind), and a backward step does not either (the wall term is the smaller); a step while the service is stopped is accepted at the
+  next start (stated residual). A test per direction of step, and one for the restart, are required. The counted bytes are the closed segments the index holds. **The
   cap is retention, not a hard disk limit**: the hard limit is still the floor. The overshoot is bounded by the recording rate times (one
   30 s tick plus the 120 s hard segment maximum, ADR 0005 section 2), about 360 MB at the reference rate, under 1 % of 50 GB.
 - **Staging values:** `hot_max_bytes = 50000000000`, `hot_retention_secs = 86400`, `hot_min_free_percent = 30`. At the reference
@@ -399,8 +457,8 @@ New keys, validated by pure core code (SEC-2), all refused with a typed error na
   lower rates; both limits stay because the plan states both.
 - **The floor is higher in staging than in production (30 against 25).** Both instances plan against the **same** SSD, so if the volume
   drops under a floor, staging, with the higher floor, deletes its own video first and production's video is kept. The operator's
-  check at deploy time: `capacity x floor + production hot peak + hot_max_bytes + foreign data <= capacity`. At the ADR 0005 section 10
-  numbers: 233 GB + 102.5 GB (12 h) + 50 GB = 385.5 GB against 932 GB.
+  check at deploy time uses the **binding** floor, staging's 30 %: `capacity x 0.30 + production hot peak + hot_max_bytes + foreign data <=
+  capacity`. At the ADR 0005 section 10 numbers: 279.7 GB (932.3 x 0.30) + 102.5 GB (12 h) + 50 GB = 432.2 GB against 932.3 GB.
 - Each instance has its own hot root and takes its own `flock` on `<hot_root>/.wardenlens.lock` (ADR 0005 section 8), so two instances
   on different roots do not collide.
 
@@ -409,26 +467,62 @@ New keys, validated by pure core code (SEC-2), all refused with a typed error na
 - **One image, retagged, never rebuilt.** CI or the owner builds `wardenlens:main-<sha12>` (`docker build --target runtime`), it
   runs in staging, and promotion is `docker tag wardenlens:main-<sha12> wardenlens:vX.Y.Z`: production runs the **exact image staging
   tested**. The ADR does not choose a registry (CI auto-deploy and the registry are human work, Phase 3).
-- **State.** `.env` of production holds `WARDENLENS_TAG` (running) and `WARDENLENS_TAG_PREVIOUS`; `.env.staging` holds `WARDENLENS_TAG`.
-- **Promote** (`scripts/promote vX.Y.Z`, #329): (1) the tag matches the production pattern and the image exists locally; (2) stop
-  production (`stop_grace_period` 15 s), a recording gap of tens of seconds (staging does not go `Degraded`, 3.6); (3) **snapshot the
-  state**: copy `index.db` (with its `-wal` and `-shm`) and `vault.db` to `<state>/../state-snapshots/<tag>/`, directory mode 0700,
-  owned by the service uid, **the last two kept**, excluded from backups like the key (ADR 0006 section 6: the snapshot holds the vault);
-  (4) write `.env` atomically with the previous tag moved to `WARDENLENS_TAG_PREVIOUS`; (5) `docker compose up -d --no-build --wait
-  --wait-timeout 120`. Exit non-zero if not healthy in 120 s; **no automatic rollback** (a human decides).
-- **Rollback** (`scripts/rollback`, one command): (1) refuse without `WARDENLENS_TAG_PREVIOUS` or without that image; (2) stop
-  production; (3) swap the two variables; (4) start. **If the older image refuses the index** (ADR 0005 section 5 migrations are forward
-  only and a newer `user_version` is refused as `SchemaTooNew`, never downgraded), the command restores the snapshot of the promotion and
-  starts again once. Recordings are never touched: files are the truth and the reconciliation walk adopts what the restored index
-  lacks (ADR 0005 section 9). **The cost, printed by the command:** rows written since the promotion (sessions, events, and **any token
-  revoked since**) are gone with the index copy, so the operator re-runs `wardenlens token revoke` for tokens revoked in that window.
+- **Tags are not identities; image IDs are.** The env files record the **image ID** (`sha256:...`, `docker image inspect --format
+  '{{.Id}}'`) next to every tag: production's `.env` holds `WARDENLENS_TAG`, `WARDENLENS_IMAGE_ID`, `WARDENLENS_TAG_PREVIOUS` and
+  `WARDENLENS_IMAGE_ID_PREVIOUS`; `.env.staging` holds `WARDENLENS_TAG` and `WARDENLENS_IMAGE_ID`. `scripts/promote` (1) requires that
+  the ID of the staging tag equals the **running** staging container's image ID (what was tested is what is promoted); (2) **refuses to
+  tag an existing `vX.Y.Z` that points at a different ID** (a release tag is never moved); (3) after tagging, checks that
+  `wardenlens:vX.Y.Z` resolves to the recorded ID. `scripts/rollback` checks that `wardenlens:<previous tag>` still resolves to the
+  recorded previous ID and refuses otherwise (a retag or a prune must not silently change what "previous" runs).
+- **Promote** (`scripts/promote vX.Y.Z`, #329): (1) the tag matches the production pattern, the image exists, the ID checks above pass;
+  (2) stop production (`stop_grace_period` 15 s), a recording gap of tens of seconds (staging shows `Backoff`, not `Degraded`, 3.6);
+  (3) **snapshot the state** (below); (4) write `.env` atomically with the previous tag and ID moved to the `_PREVIOUS` variables;
+  (5) `docker compose -p wardenlens-prod up -d --no-build --wait --wait-timeout 120`. Exit non-zero if not healthy in 120 s; **no
+  automatic rollback** (a human decides).
+- **Snapshot and restore copies are done as the service uid, never as root, and never follow a link.** The state directory is
+  writable by the container (a compromised service could plant a symlink in it), so a root-run `cp` would write or read arbitrary host
+  files. The copy therefore runs as production's service uid (`setpriv --reuid=10001 --regid=10001 --clear-groups`, as `docs/deploy.md`
+  does, or the same step inside a one-off container as that uid); opens every source with `O_NOFOLLOW` and `fstat`s it as a **regular
+  file** (a symlink, a directory, a device or a hard-link count above one is refused); writes each destination as a **new file**
+  (`O_EXCL`, mode 0600), `fsync`s it and `rename`s it into place without replacing an existing name; and works only inside the
+  snapshot directory `/srv/wardenlens/state-snapshots/<tag>/` (mode 0700, owned by the uid, created by the uid), whose real path is
+  checked by component to be strictly inside `/srv/wardenlens/state-snapshots/`, the same component and real-path rule as
+  `scripts/staging-reset`. The files are `index.db`, its `-wal` and `-shm`, and `vault.db`, copied only while the service is stopped.
+  The last two snapshots are kept; they hold the vault, so they are excluded from backups like the key (ADR 0006 section 6).
+  **#329 tests it:** a planted symlink (and a planted directory, and a hard link) in place of each source and of the destination
+  directory is refused with a typed message and nothing is copied. The `fsutil` calls (`open_regular_nofollow`, `create_new`,
+  `rename_noreplace`) are the intended implementation, as a `wardenlens state snapshot` and `state restore` subcommand pair run as the
+  uid, rather than shell `cp`.
+- **Rollback** (`scripts/rollback`, one command): (1) refuse without `WARDENLENS_TAG_PREVIOUS` or if its image ID check fails; (2) stop
+  production; (3) swap the two sets of variables; (4) start the previous image. **If the older image starts, nothing else happens:** the
+  index is kept as it is. **If it refuses the index** (ADR 0005 section 5 migrations are forward only and a newer `user_version` is
+  refused as `SchemaTooNew`, never downgraded), restoring the snapshot is the only way back, and **the command never does it by
+  itself when anything security-relevant changed since the promotion**:
+  - Before any restore it runs a read-only comparison (`wardenlens state diff --snapshot <dir>`, by the **newer** image, which opens
+    both files without migrating or writing) over: **users** (added, removed, disabled or enabled, role changed, password hash or
+    `password_changed_at` changed), **sessions** (revoked or logged out since), **API tokens** (created, revoked), the **CSRF key**
+    (rotated) and **vault entries** (camera credentials added, changed or removed; ids and kinds only). It prints each difference by
+    category and id, **never a hash, key or secret**.
+  - **No difference:** the command restores and starts the previous image once. (Sessions created since are lost; users log in again.)
+  - **Any difference:** it exits non-zero, restores nothing, and prints the list and what restoring would undo (a revoked token and a
+    revoked session come back to life, a changed or reset password reverts, a removed or demoted user returns, a rotated CSRF key
+    reverts, camera credentials added or rotated since the promotion vanish from the vault). The operator may decide to proceed with
+    the explicit flag `--accept-restore-loses-security-changes`, and must then redo each listed change by hand (revoke, reset,
+    re-enter credentials).
+  - Recordings are never touched: files are the truth and the reconciliation walk adopts what a restored index lacks (ADR 0005
+    section 9).
 - **Staging is disposable.** `scripts/staging-reset` stops staging and deletes only its own recordings and state; it resolves real
-  paths and refuses any path not strictly inside `/srv/wardenlens-staging/` (component comparison, as in Decision 2).
+  paths and refuses any path not strictly inside `/srv/wardenlens-staging/` (component comparison, as in Decision 2), and refuses a
+  symlink anywhere on the path.
 
 ### 9. What the tooling test (#329) asserts, as a list
 
-`docker compose -f <file> config` (no daemon) succeeds for both files; the staging file mounts nothing under `/srv/wardenlens` or
-`/etc/wardenlens` (component comparison) and no archive; neither file has a `latest` or `local` tag or a default for `WARDENLENS_TAG`;
+`docker compose -f <file> config` (no daemon; the staging one with `--env-file .env.staging`) succeeds for both files; **every host
+source of the staging file** (bind `source`, `secrets.*.file`, `env_file`) after interpolation is outside `/srv/wardenlens` and
+`/etc/wardenlens` by component comparison (the `/srv/wardenlens-staging` case included) and is no archive; every host path, uid and
+address variable in the staging file is written `${VAR:?...}` with no default, and `compose config` **without** the env file fails;
+the two uids differ (`10001` and `10002`); the two certificates' SAN sets do not overlap and each `allowed_origins` names only its own
+instance's host; the token and pin are directory mounts; neither file has a `latest` or `local` tag or a default for `WARDENLENS_TAG`;
 the project names, ports (`443` and `8443` on `${WARDENLENS_LAN_ADDR}`), the `restream` network (`external`, one fixed address each),
 `mem_limit` and `oom_score_adj` match the tables above; the hardening keys of Decision 1 are identical in both files; the staging file
 publishes no port other than `8443`; the staging file requests no GPU device.
@@ -450,7 +544,7 @@ reuses.
 
 | result | value |
 |---|---|
-| init segment | 669 bytes |
+| init segment | 669 bytes (printed by the first run; the Appendix listing no longer prints it) |
 | wire overhead | 0.98 % over the payload (1111 MB against 1100 MB) |
 | mux | 534 ms, 5 345 ns per frame |
 | demux | 222 ms, **2 218 ns per frame**, 4 965 MB/s of payload |
@@ -476,24 +570,32 @@ recording rate: at the reference rate 18.89 Mbit/s for five main streams across 
 - The storage planner gains an optional archive and two deletion rules. They are unused in production (refused together with an
   archive), so production behaviour does not change.
 - Compose is duplicated by design: two files, a tooling test comparing the hardening keys, and no override magic.
+- Staging has its own host name, certificate, uid and env file; the two instances share a LAN address but no cookie, key or path.
 - The current compose project is renamed; the live deployment migrates by the owner (Owner actions).
-- Rollback restores the index snapshot when the older image refuses the newer schema, at a stated cost (Decision 8).
+- Rollback restores the index snapshot only when the older image refuses the newer schema **and** nothing security-relevant changed since
+  the promotion, or a human passes the explicit flag (Decision 8).
 - A restreamed camera in staging runs no driver, so driver features are only exercised on `direct` cameras (open risk 4).
 
 ## Open risks
 
-1. **The viewer token is read-wide** (3.4). A compromised staging can read production's cameras, recordings and events. Follow-up F1:
-   a token scope narrower than a role (live of named cameras), which ADR 0009 does not have.
+1. **The viewer token is read-wide, and staging is less trusted than production** (3.4). A compromised staging can read production's
+   cameras, recordings and events, write that principal's preferences and use its share of the clip, download and event-socket caps.
+   (With a shared host name the impact would have been **production admin**, through the cookie leak of ADR 0009 risk 8; the separate
+   host name, certificate and uid of Decision 2 remove that, which is why they are decisions and not options.) Follow-up: a token scope
+   narrower than a role (`279-followups.md` item 1), which ADR 0009 does not have.
 2. **One token means at most `live.max_streams_per_principal` (16) staging streams.** A site with more restreamed streams needs
    several tokens and a list in the config; not in v1.
 3. **No measurement of TLS, h1 framing or a real reconnect storm** was made (Measurements). The 180 s budget and the 5 s retry cap are
-   the supervisor's existing, measured-in-test values; a production restart under the restream is the acceptance test of #328.
+   the supervisor's existing values, and the 15 s connect timeout for the first `stream=sub` request is derived from ADR 0008's 8 s, not measured; a production restart under the restream is the acceptance test of #328.
 4. **Staging exercises no driver on restreamed cameras** (4). Event features (ADR 0007) are tested in staging only on `direct` cameras
    and then add the camera sessions this ADR avoided. A staging-side event source from analysis (Phase 3) is the real answer.
-5. **A rotated production certificate breaks staging until the deploy hook copies it** (`restream_pin_mismatch`, retried; recovers by
-   itself after the copy). The operator calendar is the same as for expiry (ADR 0009 open risk 3).
-6. **Rollback loses token revocations made after the promotion** when it restores the snapshot (Decision 8). The command prints it; a
-   revocation list outside the index would remove the risk and is not proposed here.
+5. **A rotated production certificate breaks staging until the deploy hook copies it** (`restream_pin_mismatch`, retried; recovers on
+   the next attempt after the copy, with no restart or recreate because the pin is a directory mount). The operator calendar is the
+   same as for expiry (ADR 0009 open risk 3).
+6. **A rollback that restores the snapshot undoes security changes** made since the promotion: users added, removed, demoted or with a
+   changed password, revoked sessions and tokens, a rotated CSRF key, and **camera credentials added or rotated in the vault**. The
+   command refuses to restore on any such difference and prints it; only the explicit flag proceeds, and the operator must redo every
+   change (Decision 8). A revocation list outside the index would remove the risk and is not proposed here.
 7. **Both instances share one SSD** and, in Phase 3, one GPU. The floors (Decision 7) keep staging deleting first; GPU sharing needs
    its own decision and measurement (out of scope, ticket).
 8. **Staging's drift from production is not detected by the tooling test beyond the listed keys.** A new hardening key added to
@@ -506,7 +608,7 @@ recording rate: at the reference rate 18.89 Mbit/s for five main streams across 
 ## Constraints on other ADRs and tickets
 
 - **ADR 0014 (#345, operating modes, egress choke point).** The inventory needs one row: *staging restream from production*,
-  **minimum mode `privacy`**, peer classes **loopback, RFC 1918, unique-local and link-local only** (enforced at config load by
+  **minimum mode `privacy`**, peer classes **loopback, RFC 1918, unique-local and link-local only, the Tailscale ranges excluded** (enforced at config load by
   `restream.upstream`, in every mode), owner crate `wardenlens-restream` (ticket #328). The choke point's `Connector` port must be usable
   with a vetted IP literal and no DNS. If it is not in the tree when #328 lands, #328 connects through the plain `TcpStream` after the
   config-time class check and a follow-up replaces that line with the connector (the row is then true by config check alone).
@@ -514,6 +616,10 @@ recording rate: at the reference rate 18.89 Mbit/s for five main streams across 
   bind-rules table need not carry a staging row.
 - **ADR 0012 (#278, on its branch).** Two additions to section 9.1 and 11: `cameras.allow_changes = true` is a config error when
   `service.environment = "staging"`, and every `cameras.lent` id must be in `restream.direct`. Neither changes production.
+- **ADR 0016 and ADR 0004 section 8 (owner ruling, 2026-12-06).** "Extend R2 to restream": ADR 0016 section 3, ruling R2, is amended so
+  `wardenlens-restream` may depend on `wardenlens-tls` (pinned connector and opaque types only, no new verifier code). The amendment is
+  written into ADR 0016 (header line, the R2 text and the crate-map row) and into ADR 0004 section 8 (the `tls` row and the paragraph
+  below the diagram). Recorded as an owner ruling, not as an owner action.
 - **ADR 0009.** No change; section 3.3 already cites this ADR for the cookie name. A line in its header records that this ADR consumes
   sections 3.3, 6.4 and 8.
 - **ADR 0008.** No change to the endpoint. The restream row of its Downstream table is now specified by this ADR (3.2 to 3.6); the
@@ -527,12 +633,15 @@ None is needed for the ADR. Before the first staging instance runs (for tickets 
    `wardenlens-prod` project starts, and migrate it to TLS as ADR 0009 section 8.8 already requires (this ADR adds no new migration).
 2. **Create the restream network once:** `docker network create --internal --subnet <an unused RFC 1918 /29> wardenlens-restream`, and
    put two addresses from it in the two env files.
-3. **Create the staging directories** (`/srv/wardenlens-staging/{recordings,state}`, `/etc/wardenlens-staging/{key,tls}`) owned by the
-   service uid with the modes of `docs/deploy.md`; generate staging's own vault key and TLS pair (ADR 0009 Appendix A recipe, same CA,
-   same SAN names).
+3. **Create the staging directories** (`/srv/wardenlens-staging/{recordings,state}`,
+   `/etc/wardenlens-staging/{key,tls,restream-token,restream-pin}`) owned by **staging's own uid** (`10002`) with the modes of
+   `docs/deploy.md`; add a DNS or hosts entry for `staging.nvr.example` (the same LAN address); generate staging's own vault key and its
+   TLS pair with **SANs for the staging name only** (ADR 0009 Appendix A recipe, same CA is fine, no shared names).
 4. **Mint the restream token on production** (`wardenlens token create --name <label> --role viewer`), write it to the staging
-   token file with mode 0400, and copy production's certificate to `production-leaf.pem`; re-copy after every certificate renewal.
+   token file (`restream-token/token`) with mode 0400 owned by uid 10002, and copy production's certificate to
+   `restream-pin/production-leaf.pem`; re-copy after every certificate renewal (a rename into the directory is enough).
 5. **Approve the ADR 0005 amendment** (optional archive, `hot_max_bytes`, `hot_retention_secs`) and the two ADR 0012 additions above.
+   (The extension of ADR 0016 R2 is already approved, 2026-12-06.)
 6. **Decide the registry and the build trigger** for the staging image (human CI work, Phase 3); until then the owner builds locally.
 
 ## Downstream tasks
@@ -542,20 +651,23 @@ None is needed for the ADR. Before the first staging instance runs (for tickets 
 | task | what this ADR fixes for it |
 |---|---|
 | core: `[restream]` config, `RestreamError`, reason codes, `Upstream` port, the address-class check, `allow_changes` and `lent` rules (**filed before #329**) | Decision 4 and 5 tables; one test and one mutation-check per refusal; production refuses `[restream]` |
-| core: `LiveBoxReader`, `avcc_param_sets` | 3.5 table; a refusal test per size (0, 1, 2 to 7, over the bound), order violation, second `moov`, `wlnd` size and code, trailing byte after `wlnd`; proptest: arbitrary bytes never panic and buffering stays under one box |
+| core: `LiveBoxReader`, `avcc_param_sets`, `LIVE_*` constants | 3.5 table and the drift tests; a refusal test per size (0, 1, 2 to 7, over the bound), order violation, second `moov`, `wlnd` size and code, trailing byte after `wlnd`; proptest: arbitrary bytes never panic and buffering stays under one box |
 | ingest: **restream source (#328)** | `RestreamSource` as in 3.5 and 3.6; the three obligations of ADR 0016 section 4a at restream level; a 401 maps to `Auth`; a dropped connection reconnects with the supervisor's `Backoff`; SPS change on reconnect delivers `params` with `discontinuity`; no real clock, sleep or network in tests (TEST-5) |
 | restream: HTTPS adapter crate | 3.2 and 3.3: request shape, header and size checks, the file reads at every attempt (owner, symlink, size), IP-literal only, no redirect, no proxy; a fake peer counts bytes (a pin mismatch sends none) |
 | core + index: optional archive, `hot_max_bytes`, `hot_retention_secs` | Decision 7; planner order; one test per rule including "the floor wins", the overshoot bound, refusal with an archive; status `archive: "disabled"` |
 | cli: camera export and import | Decision 6; no credential reference, no user data; round trip test |
 | cli: wiring | one source per restreamed camera; no driver, discovery or vendor session for it; staging `SubSessionControl` over the restream |
 | api + ui: environment badge, `source` field | Decision 4 last bullets; the screenshot harness covers the badge at 360, 768, 1280, 1920 and 2560 px |
-| deploy (#329) | Decisions 1, 2, 8, 9; `compose.yaml` and `compose.staging.yaml`, `docker/env.example` and `docker/env.staging.example`, `docs/deploy.md` (promotion, rollback, staging reset), `scripts/promote`, `scripts/rollback`, `scripts/staging-reset`, the tooling test; shellcheck as CI runs it |
+| cli: `state snapshot`, `state restore`, `state diff` | Decision 8: uid-run, no-follow, regular files only, write-new-and-rename, the security diff categories, the explicit flag; tests with a planted symlink, directory and hard link |
+| deploy (#329) | Decisions 1, 2, 8, 9 (own host name, SAN-overlap check, uids, `--env-file` and `:?` rules, directory secret mounts, image IDs); `compose.yaml` and `compose.staging.yaml`, `docker/env.example` and `docker/env.staging.example`, `docs/deploy.md` (promotion, rollback, staging reset), `scripts/promote`, `scripts/rollback`, `scripts/staging-reset`, the tooling test; shellcheck as CI runs it |
 | human: on-host run (#330) | Owner actions 1 to 4 |
 
 ## Proposed follow-ups
 
-F1 token scope narrower than a role (open risk 1); F2 `wardenlens token create --secret-file <path>` that writes the plaintext to a new
-0600 file and never prints it (so Owner action 4 and #329's command avoid terminal output); F3 several restream tokens (open risk 2).
+Both are written as ticket bodies in `279-followups.md` (kept with the controller's carry files, filed by the controller):
+(follow-up 1) a token scope narrower than a role, such as live video of named cameras only (open risk 1); (follow-up 2) `wardenlens
+token create --secret-file <path>`, which writes the plaintext to a new 0600 file and never prints it (so Owner action 4 and #329's
+command avoid terminal output). A third, several restream tokens for more than 16 streams (open risk 2), is not filed until needed.
 
 ## Appendix A: measurement program (synthetic data only)
 
@@ -613,4 +725,4 @@ fn main() {
 ```
 
 (The run that produced the table also timed the mux loop and counted the wire bytes; the lines are omitted here to keep the program
-short. The numbers are the table's.)
+short. **The mux, wire-overhead, init-size and `avcC` rows come from that first run and are not reproduced by the listing**; the demux and equality rows are. #328 re-measures with the real reader.)

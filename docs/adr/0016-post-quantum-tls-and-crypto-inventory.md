@@ -3,7 +3,7 @@
 - Status: accepted (owner approved every "Owner actions" row on 2026-12-04, recorded on #496)
 - Date: 2026-12-04
 - Ticket: #496 (epic #495)
-- Consumed by ADR 0013 (#279): the staging restream client (new adapter crate `restream`) uses the pinned connector of section 4a, TLS 1.3 only, and may depend on `tls` like the vendor adapters (section 3); no new verifier code.
+- Amended by ADR 0013 (#279): section 3, ruling R2 (the dependents of `wardenlens-tls` gain `wardenlens-restream`, the staging restream client, pinned connector only, TLS 1.3 only, no new verifier code; **approved by the owner on 2026-12-06**) and the `tls` row of the crate map.
 - Amends: **ADR 0009 Options item 5 "Crypto provider: `ring` or `aws-lc-rs`"** (cited as section C.5 in #496 and #295), **ADR 0009
   Owner action 1** (the `ring` feature set of `rustls`, `tokio-rustls` and `rcgen`, the "feature guard" and the criterion that
   `deny.toml` bans `aws-lc-rs` and `aws-lc-sys`), **ADR 0009 section 8.3 and Appendix A** (keys "the `ring` provider loads": the
@@ -178,7 +178,7 @@ group first, with a free second key share for the hybrid's `X25519` component (r
   - a `testing` cargo feature with helper clients and connectors for other crates' tests (dev-dependency use only), so no test
     names rustls either. Its exact helpers are in #497 criterion 1 (Downstream); #499 and #295 may extend it.
   `cli` passes its `TcpStream` in and gets an opaque TLS stream back (`TlsAcceptor` works over any stream, as the adversary showed).
-- **Dependents (ruling R2):** `cli` and the future ADR 0012 vendor adapter crate(s) (#278) may depend on `wardenlens-tls`, and use
+- **Dependents (ruling R2, extended by ADR 0013 on 2026-12-06 with the owner's approval):** `cli`, the future ADR 0012 vendor adapter crate(s) (#278) and `wardenlens-restream` (ADR 0013, the staging restream client; the pinned connector only) may depend on `wardenlens-tls`, and use
   only its opaque types. `api`, `core` and the other adapters never depend on it and never name rustls.
 - **Two enforcement layers, both required:**
   1. **`deny.toml` `[bans]`** (added by #497; the ADR 0009 aws-lc ban is replaced by these):
@@ -216,7 +216,7 @@ group first, with a free second key share for the hybrid's `X25519` component (r
 
   | crate | responsibility (one line) | depends on (workspace) |
   |---|---|---|
-  | tls | rustls provider and the TLS 1.3 server and client configs behind opaque types; the only crate that may depend on rustls or tokio-rustls (ADR 0016); no sockets, no files | none; `cli` and the ADR 0012 vendor adapter crate(s) depend on it |
+  | tls | rustls provider and the TLS 1.3 server and client configs behind opaque types; the only crate that may depend on rustls or tokio-rustls (ADR 0016); no sockets, no files | none; `cli`, the ADR 0012 vendor adapter crate(s) and `restream` (ADR 0013, 2026-12-06) depend on it |
 
 ### 4. Outbound clients (#278, #498) and 4a. the health probe (pinned certificate)
 
