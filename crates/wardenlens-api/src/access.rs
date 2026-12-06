@@ -105,6 +105,20 @@ const fn stream_row(path: &'static str) -> Row {
     }
 }
 
+/// The live video WebSocket upgrade (ADR 0008 sections 5 and 6 rule 2): a cookie caller must send
+/// an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller may omit
+/// it, and a `HEAD` is `405` so a framework mapping it to the handler can never take a stream.
+const fn ws_stream_row(path: &'static str) -> Row {
+    Row {
+        method: Method::GET,
+        path,
+        access: Access::Viewer,
+        csrf: Csrf::OriginOnly,
+        head: Head::Reject,
+        touches: true,
+    }
+}
+
 /// Every route of the API. Adding a route means adding its row here.
 pub(crate) const ROUTES: &[Row] = &[
     row(Method::GET, "/api/v1/health", Access::Public, Csrf::Never),
@@ -162,6 +176,7 @@ pub(crate) const ROUTES: &[Row] = &[
     // Live video (ADR 0008 section 4) and the clip and recap routes (section 10): media `GET`s
     // whose `HEAD` is refused.
     stream_row("/api/v1/cameras/{id}/live"),
+    ws_stream_row("/api/v1/cameras/{id}/live/ws"),
     stream_row("/api/v1/cameras/{id}/clip"),
     stream_row("/api/v1/cameras/{id}/recap"),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
