@@ -73,6 +73,11 @@ pub fn parse_error_code(body: &[u8]) -> Option<String> {
     struct Body {
         error: String,
     }
+    // An object only: a derived struct also reads the array `["csrf_failed"]` in field order. (Unlike a `Map`, the
+    // struct refuses a repeated `error` key, so `{"error":"a","error":"csrf_failed"}` stays `None`.)
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
     let code = serde_json::from_slice::<Body>(body).ok()?.error;
     let ok = !code.is_empty()
         && code.len() <= MAX_CODE_LEN

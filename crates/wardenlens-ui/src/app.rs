@@ -19,7 +19,7 @@ use crate::live::{LiveReady, live_page};
 use crate::ready::{SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
-    Environment, LoginFailure, LogoutOutcome, SessionInfo, SessionState, guard, hooks,
+    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, guard, hooks,
 };
 use crate::theme::Theme;
 use crate::web::{
@@ -74,18 +74,27 @@ fn Root() -> impl IntoView {
         }
     });
 
-    // Memos, so that moving between sections does not rebuild the shell (and reset its local state).
-    let current = Memo::new(move |_| state.get());
+    // Memos, so that moving between sections does not rebuild the shell (and reset its local state). The key is the
+    // identity, not the state: a new CSRF token for the same user (after `403 csrf_failed`) must not rebuild the
+    // shell or the Live page, nor drop the logout error (`SessionState::view_key`).
+    let current = Memo::new(move |_| state.get().view_key());
+    // Held here, above the rebuilt subtree, so that even a rebuild cannot drop a pending error.
+    let logout_failed = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !matches!(current.get(), ViewKey::Active { .. }) {
+            logout_failed.set(false);
+        }
+    });
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     let on_login = Memo::new(move |_| route.get() == Route::Login);
     provide_readiness(state, route);
     view! {
-        <div id="app-root" data-session-state=move || current.get().name()>
+        <div id="app-root" data-session-state=move || state.get().name()>
             {move || match current.get() {
-                SessionState::Loading => {
+                ViewKey::Loading => {
                     view! { <p class="status" role="status">"Loading\u{2026}"</p> }.into_any()
                 }
-                SessionState::Unavailable => {
+                ViewKey::Unavailable => {
                     view! {
                         <main class="status-page" id=hooks::SIGNIN_UNAVAILABLE>
                             <h1>"Sign-in unavailable"</h1>
@@ -97,7 +106,7 @@ fn Root() -> impl IntoView {
                     }
                         .into_any()
                 }
-                SessionState::Failed => {
+                ViewKey::Failed => {
                     view! {
                         <main class="status-page" id=hooks::SESSION_FAILED>
                             <h1>"Could not read the session"</h1>
@@ -113,18 +122,18 @@ fn Root() -> impl IntoView {
                     }
                         .into_any()
                 }
-                SessionState::Anonymous => {
+                ViewKey::Anonymous => {
                     if on_login.get() {
                         view! { <LoginPage state /> }.into_any()
                     } else {
                         ().into_any()
                     }
                 }
-                SessionState::Active(info) => {
+                ViewKey::Active { user, environment, .. } => {
                     if on_login.get() {
                         ().into_any()
                     } else {
-                        view! { <Shell state info /> }.into_any()
+                        view! { <Shell state user environment logout_failed /> }.into_any()
                     }
                 }
             }}
@@ -255,13 +264,18 @@ const fn icon(section: Section) -> &'static str {
 }
 
 #[component]
-fn Shell(state: RwSignal<SessionState>, info: SessionInfo) -> impl IntoView {
+fn Shell(
+    state: RwSignal<SessionState>,
+    user: String,
+    environment: Environment,
+    logout_failed: RwSignal<bool>,
+) -> impl IntoView {
     let location = use_location();
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     view! {
         <a class="skip-link" href="#main">"Skip to content"</a>
         <div class="shell">
-            <TopBar state user=info.user environment=info.environment />
+            <TopBar state user environment logout_failed />
             <nav class="nav" aria-label="Sections">
                 {Section::ALL
                     .into_iter()
@@ -289,9 +303,13 @@ fn Shell(state: RwSignal<SessionState>, info: SessionInfo) -> impl IntoView {
 }
 
 #[component]
-fn TopBar(state: RwSignal<SessionState>, user: String, environment: Environment) -> impl IntoView {
+fn TopBar(
+    state: RwSignal<SessionState>,
+    user: String,
+    environment: Environment,
+    logout_failed: RwSignal<bool>,
+) -> impl IntoView {
     let theme = RwSignal::new(Theme::default());
-    let logout_failed = RwSignal::new(false);
     let on_logout = move |_| {
         // Every request carries the CSRF token of the session, the logout included.
         let Some(token) = state.get_untracked().csrf_token() else {

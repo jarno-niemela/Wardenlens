@@ -393,7 +393,7 @@ fn the_error_code_of_a_huge_body_is_rejected() {
 
 /// After a `csrf_failed`, the bootstrap the UI refetches is the session's truth. When it names another user or role
 /// (the cookie changed in another tab), the UI state after applying it must match that bootstrap, not keep the old
-/// user with the new user's token. `app.rs` applies `new_csrf` with `SessionState::with_csrf`, as here.
+/// user with the new user's token. `app.rs` applies the refetched bootstrap with `SessionState::after_refresh`, as here.
 #[test]
 fn the_state_after_a_csrf_refetch_matches_the_refetched_bootstrap() {
     let refetched = boot_body("bob", "admin", "BOBTOKEN", "staging");
