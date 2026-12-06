@@ -198,8 +198,8 @@ STAGING.
   **Runbook and tooling check (#329):** the SAN sets of the two certificates must not overlap (extracted with `openssl x509 -ext
   subjectAltName` on the files, compared as sets of lower-cased names and addresses; **a wildcard SAN in either certificate is refused**, so that `*.example` can never match the other instance's name, and a name that equals or is a subdomain of another's is reported as an overlap), and `allowed_origins` of each config must contain
   only origins of that instance's own names. The cookie name of ADR 0009 section 3.3 stays as a second layer.
-  **What stops a compromised staging page from acting on production (stated):** the two names are one *site*, so `SameSite` does **not**
-  separate them (a request from `nvr-staging.example` to `nvr.example` is same-site). The barrier is production's **`Origin` check and
+  **What stops a compromised staging page from acting on production (stated):** the two names **may be one site (whenever both share a
+  registrable domain)**, so `SameSite` is **not relied on** to separate them (a request between them may be same-site). The barrier is production's **`Origin` check and
   the CSRF header** (ADR 0009 section 4): a staging page has neither an allowed `Origin` nor production's CSRF value, and the
   separate host name keeps production's cookies off staging in the first place.
 - **Ports.** Published by Docker on `${WARDENLENS_LAN_ADDR}` for production (default `127.0.0.1`) and `${WARDENLENS_STAGING_LAN_ADDR}` for staging (no default); never `0.0.0.0` by default, as today. The container
@@ -283,7 +283,7 @@ healthy**: with a stalled refresher a revocation can take up to 300 s to reach a
   section 7, ADR 0007 section 9), not only live video. Staging runs newer, less-verified code than production, so a compromised staging
   can read production video and use those shares. Mitigations: one dedicated token for staging (revoke it alone), the internal network (no
   route to the LAN from that path), pinned TLS, staging's own uid, host name and certificate, and the caps below. The proper fix is a
-  narrower scope (open risk 1; follow-up "token scope narrower than a role", `279-followups.md` item 1); ADR 0009 has only the two roles,
+  narrower scope (open risk 1; the follow-up "token scope narrower than a role", one of the follow-up tickets filed when this ADR merges); ADR 0009 has only the two roles,
   so this ADR does not invent a third.
 - **Caps it consumes on production.** Each staging stream is one live stream of `live.max_streams` (default 32) and of the token's
   `live.max_streams_per_principal` (default 16), and one of the 256 connection permits. **Rule: staging cameras (main streams plus any
@@ -305,7 +305,7 @@ healthy**: with a stalled refresher a revocation can take up to 300 s to reach a
 | `wlnd` | size exactly 9 and code 1 to 5; **after it only EOF**: a trailing byte of any kind, a size other than 9 or a code outside 1 to 5 is a protocol failure |
 | EOF without `wlnd` | `source_lost` (a connection abort, R9, or a crash) |
 | buffering | the reader holds at most one box plus the chunk in hand; never the body |
-| time | connect (TCP, TLS and response head together) at most `connect_timeout = restream.production_sub_start_secs + 7 s` (default 8 + 7 = **15 s**; at most 25 s, derived below; `cli` sets `SupervisorConfig::connect_timeout`; the default 10 s is too short for a first `stream=sub` request, because production waits up to its `live.sub_start_secs` for its sub session before it sends the response head, ADR 0008 section 1, and the margin covers the TLS handshake and scheduling); no byte for the supervisor's `idle_timeout` (10 s, `FrameTimeout`) reconnects |
+| time | connect (TCP, TLS and response head together) at most `connect_timeout = restream.production_sub_start_secs + 7 s` (default 8 + 7 = **15 s**; at most 22 s, because the largest restreamable production value is 15 (derived below); `cli` sets `SupervisorConfig::connect_timeout`; the default 10 s is too short for a first `stream=sub` request, because production waits up to its `live.sub_start_secs` for its sub session before it sends the response head, ADR 0008 section 1, and the margin covers the TLS handshake and scheduling); no byte for the supervisor's `idle_timeout` (10 s, `FrameTimeout`) reconnects |
 
 **Constants live in core, not in the adapters.** `core::mp4box::live` cannot import `wardenlens_mp4::TIMESCALE` or `MAX_SAMPLE_LEN`, or
 `ingest`'s `MAX_PARAM_SET_BYTES`/`MAX_FRAME_BYTES` (the dependency direction forbids it). Core therefore defines
@@ -370,7 +370,7 @@ capacity (Decision 1, memory bullet).
 | `405` | `BadRequest` | `restream_protocol` | `Protocol` |
 | `404` (unknown camera id, **or** `stream=sub` for a camera with no sub stream mapped) | `UnknownCamera` | `restream_camera_unknown` | `Protocol` |
 | `422 codec_unsupported` or `b_frames_unsupported` | `Unsupported` | `restream_unsupported` | `Protocol` |
-| `429` or `503` (caps, `use_ws`, `source_unavailable`) | `Busy` | `restream_busy` | `Refused` |
+| **any `429` or `503`**, coded or not (caps, `use_ws`, `source_unavailable`, and the uncoded `503` with `Retry-After: 5` of a subscribe timeout, `crates/wardenlens-api/src/live/mod.rs:465`) | `Busy` | `restream_busy` | `Refused` |
 | any other `5xx` | `UpstreamError` | `restream_unreachable` | `Refused` |
 | `wlnd` 1 (`restarted`) | `Restarted` | `restream_restarted` | `Other` |
 | `wlnd` 2 (`lagged`: the hub dropped this subscriber) | `Lagged` | `restream_restarted` | `Other` |
@@ -394,11 +394,11 @@ upstream   = "https://10.254.0.2:8080"                      # production, on the
 token_file = "/run/restream-token/token"     # inside a read-only directory mount (Decision 2)
 pin_file   = "/run/restream-pin/production-leaf.pem"
 direct     = []                   # camera ids that connect to their camera themselves
-production_sub_start_secs = 8      # production's live.sub_start_secs (2 to 30, copied); the connect timeout is this plus 7 s, at most 25 s
+production_sub_start_secs = 8      # production's live.sub_start_secs (copied; 2 to 15 is restreamable, 16 to 30 is refused); connect timeout = this + 7 s
 
 [live]
 max_streams = 4                   # staging has few viewers (memory bound, Decision 1)
-sub_start_secs = 20               # above production's 8 s and above the 15 s restream connect timeout (at least connect_timeout + 3 s)
+sub_start_secs = 20               # at least the 15 s restream connect timeout + 3 s = 18; at most 25 (the server's own ceiling, below)
 
 [cameras]
 allow_changes = false             # the default; `true` is refused in staging
@@ -410,23 +410,25 @@ lent = []                         # camera ids staging may change; each must als
 | `restream.upstream` | unset | `https://<IP literal>:<port>`: IPv4, or IPv6 in brackets; an explicit port 1 to 65535; no path, query, fragment or userinfo; at most 64 bytes. The address must be loopback, RFC 1918, unique-local or link-local (the default `Local` list of ADR 0008 section 8): a public, unspecified or multicast address is refused **in every operating mode**. **The Tailscale ranges are refused too, both the IPv4 CGNAT block and the tailnet IPv6 prefix** (named by reference to ADR 0015, not repeated), and the tailnet prefixes are tested **first**, before the unique-local range that contains the IPv6 one (the ordering of ADR 0008 section 8): the restream is host-internal traffic and never has a reason to cross a tailnet |
 | `restream.token_file`, `restream.pin_file` | unset | absolute canonical paths (the config path rules); `upstream`, `token_file` and `pin_file` are all set or all unset; the file rules of 3.3 and 3.4 apply when opened, not at config load |
 | `restream.direct` | `[]` | at most 64 valid camera ids, no duplicates |
-| `restream.production_sub_start_secs` | 8 | 2 to 30, **the range of production's `live.sub_start_secs`** (ADR 0008 section 1), which the operator copies; the requirement `connect_timeout = value + 7 s` must not exceed 25 s, so **18 is the largest restreamable value**; 19 to 30 is refused at config load with a fixed typed error naming the key (`ProductionSubStartTooLong`) and the observed value class, never silently clamped (see below) |
-| `live.sub_start_secs` in staging | must be at least `connect_timeout + 3 s` | staging's own sub-hub wait (ADR 0008 section 1, range 2 to 30) covers a restream open: with the default 8 + 7 it is at least 18, the example sets 20; a smaller value is refused when `[restream]` is set |
+| `restream.production_sub_start_secs` | 8 | 2 to 30 is the range of production's `live.sub_start_secs` (ADR 0008 section 1), which the operator copies; **2 to 15 is accepted, 16 to 30 is refused at config load** with a fixed typed error naming the key (`ProductionSubStartTooLong`) and the observed value class, never silently clamped; the arithmetic is below (`value + 7 + 3 <= 25`) |
+| `live.sub_start_secs` in staging | at least `connect_timeout + 3 s`, at most 25 | staging's own sub-hub wait (ADR 0008 section 1, range 2 to 30) covers a restream open **and staging's own handler never waits longer than 25 s** (below): with the default 8 + 7 the minimum is 18 and the example sets 20; a value under the minimum is refused when `[restream]` is set, and a value over 25 is refused too (it could never take effect) |
 | staging with **no `[restream]` table** | refused | the typed error names the table; there is no silent direct fallback |
 | a camera that is **neither restreamed nor in `restream.direct`** (a staging with `upstream` unset and a camera not listed) | refused at start-up | names the first camera id and `restream.direct` |
 | `[restream]` with `service.environment = "production"` | refused | production never reads another instance (no loop, no inverted dependency) |
 | `cameras.allow_changes = true` with `service.environment = "staging"` | refused | ADR 0012 section 11 defaults to `false` everywhere and production sets `true`; this ADR makes `true` **an error in staging**, so "never unless explicitly lent" cannot be undone by one key |
 | `cameras.lent` id not in `restream.direct` | refused (staging) | a camera change needs a camera connection; a restreamed camera has none |
 
-- **Where 25 s and 18 come from (derived from the code).** Production's `live.sub_start_secs` is 2 to 30, but its handler waits for the
-  subscribe only `min(sub_start, REQUEST_TIMEOUT - SUBSCRIBE_MARGIN - time already spent)` = at most **30 s - 5 s = 25 s**
-  (`api/src/lib.rs` `REQUEST_TIMEOUT`, `api/src/live/mod.rs` `subscribe_wait`), after which it answers `503` before the 30 s request
-  deadline. The first `stream=sub` request can thus wait up to `min(value, 25)` s before the response head; staging adds 7 s for TCP,
-  TLS and scheduling, and caps the connect timeout at 25 s so that it is not longer than a wait production itself would ever grant
-  plus the margin it keeps. The arithmetic: `value + 7 <= 25` gives `value <= 18`. A production value of 19 to 30 (which production
-  accepts, and for 25 to 30 serves only a 25 s wait) therefore **cannot be restreamed**: staging refuses the key at config load with
-  the fixed error, and the operator lowers production's `live.sub_start_secs` to at most 18 or lists the camera in `restream.direct`.
-  The staging `live.sub_start_secs` of at least `connect_timeout + 3 s` is at most 28, inside its own 2 to 30.
+- **Where 25 s and 15 come from (derived from the code; the arithmetic is the rule).** There are **two** servers with the same ceiling.
+  Each handler waits for its subscribe only `min(sub_start, REQUEST_TIMEOUT - SUBSCRIBE_MARGIN - time already spent)`, at most
+  **30 s - 5 s = 25 s** (`REQUEST_TIMEOUT` at `crates/wardenlens-api/src/lib.rs:178`; `SUBSCRIBE_MARGIN` and `subscribe_wait` at
+  `crates/wardenlens-api/src/live/mod.rs:265-271`), after which it answers `503`. (1) **Production** serves the restream's first
+  `stream=sub` request after up to `value` s (its `live.sub_start_secs`, capped at 25). (2) **Staging** waits for the restream open
+  through its own sub-hub, so staging's `live.sub_start_secs` is capped by the **same 25 s** and must cover the connect timeout plus a
+  margin. With `connect_timeout = value + 7 s` (7 s for TCP, TLS and scheduling) and staging's margin of 3 s:
+  `value + 7 + 3 <= 25`, so `value <= 15`. **15 is the largest restreamable production value.** A value of 16 to 30 is refused at
+  config load (`ProductionSubStartTooLong`); the operator lowers production's `live.sub_start_secs` to at most 15 or lists the camera
+  in `restream.direct`. The staging `live.sub_start_secs` is then between `value + 10` and 25 (18 to 25 for the default 8; the example
+  20); the earlier "at most 28" could never take effect, because the server caps the wait at 25.
 - **Which cameras use the restream.** In staging with a `[restream]` table, **every camera not in `restream.direct`** takes the restream
   for video, and **no driver of any kind is started for it**: no ONVIF PullPoint, Baichuan, Dahua or Tapo session, no discovery
   (ADR 0012 drivers, ADR 0007 native events). That is what makes "one client" true for events as well as video, and it is a second
@@ -524,15 +526,15 @@ New keys, validated by pure core code (SEC-2), all refused with a typed error na
   runs in staging, and promotion is `docker tag wardenlens:main-<sha12> wardenlens:vX.Y.Z`: production runs the **exact image staging
   tested**. The ADR does not choose a registry (CI auto-deploy and the registry are human work, Phase 3).
 - **Tags are not identities; image IDs are.** The env files record the **image ID** (`sha256:...`, `docker image inspect --format
-  '{{.Id}}'`) next to every tag: production's `.env` holds `WARDENLENS_TAG`, `WARDENLENS_IMAGE_ID`, `WARDENLENS_TAG_PREVIOUS` and
-  `WARDENLENS_IMAGE_ID_PREVIOUS`; `deploy/staging/.env` holds `WARDENLENS_STAGING_TAG` and `WARDENLENS_STAGING_IMAGE_ID`. `scripts/promote` (1) requires that
+  '{{.Id}}'`) next to every tag: production's `.env` holds `WARDENLENS_TAG`, `WARDENLENS_IMAGE_ID`, `WARDENLENS_TAG_PREVIOUS`,
+  `WARDENLENS_IMAGE_ID_PREVIOUS` and **`WARDENLENS_SNAPSHOT_PREVIOUS`** (the name of the snapshot directory that the promotion wrote, below); `deploy/staging/.env` holds `WARDENLENS_STAGING_TAG` and `WARDENLENS_STAGING_IMAGE_ID`. `scripts/promote` (1) requires that
   the ID of the staging tag equals the **running** staging container's image ID (what was tested is what is promoted); (2) **refuses to
   tag an existing `vX.Y.Z` that points at a different ID** (a release tag is never moved); (3) after tagging, checks that
   `wardenlens:vX.Y.Z` resolves to the recorded ID. `scripts/rollback` checks that `wardenlens:<previous tag>` still resolves to the
   recorded previous ID and refuses otherwise (a retag or a prune must not silently change what "previous" runs).
-- **Promote** (`scripts/promote vX.Y.Z`, #329): (1) the tag matches the production pattern, the image exists, the ID checks above pass;
+- **Promote** (`scripts/promote vX.Y.Z`, #329): (1) the tag matches the production pattern, the image exists, the ID checks above pass, **and the requested tag is not equal to the current `WARDENLENS_TAG`** (otherwise it exits non-zero with the fixed message `tag is already the running tag; use scripts/rollback or a new tag`, changing nothing: a re-run after a failed step 5 would otherwise move the broken tag into `_PREVIOUS`, lose the rollback target and snapshot an already migrated state);
   (2) stop production (`stop_grace_period` 15 s); (3) **snapshot the state** (below); (4) write `.env` atomically with the previous tag
-  and ID moved to the `_PREVIOUS` variables; (5) `docker compose -p wardenlens-prod up -d --no-build --wait --wait-timeout 120`. Exit
+  and ID moved to the `_PREVIOUS` variables **and `WARDENLENS_SNAPSHOT_PREVIOUS` set to the final (renamed) name of the snapshot step 3 wrote**; (5) `docker compose -p wardenlens-prod up -d --no-build --wait --wait-timeout 120`. Exit
   non-zero if not healthy in 120 s; **no automatic rollback** (a human decides). **The recording gap is the whole of steps 2 to 5,
   including the snapshot copy, whose time grows with the size of the index** (up to the 1 000 000 segment rows of ADR 0005 section 6); it
   is not "tens of seconds" and is **not measured here** (#330 measures it on the host). Staging shows `Backoff` for a gap under 180 s and
@@ -554,22 +556,32 @@ New keys, validated by pure core code (SEC-2), all refused with a typed error na
   does not collide with its earlier snapshot; an existing name is still refused. Only a complete (renamed) directory is ever restored from. The real path of the snapshot directory is
   checked by component to be strictly inside `/srv/wardenlens/state-snapshots/`, the same component and real-path rule as
   `scripts/staging-reset`. **Who prunes:** the same `state snapshot` subcommand, run as the uid at the end of a
-  successful promote (never by shell `rm`, never as root): it keeps the **last two complete** snapshots and removes older complete ones
+  successful promote (never by shell `rm`, never as root): it keeps the **last two complete** snapshots and **never removes the directory named by `WARDENLENS_SNAPSHOT_PREVIOUS`** (read from `.env`, validated as a single path component), and removes other older complete ones
   and every `.incomplete-*` directory, opening the parent and each entry with no-follow, requiring the real path of each victim to be
   **strictly inside** `/srv/wardenlens/state-snapshots/` by component, refusing a symlink or a non-directory and never leaving the
   parent. **Quarantine directories (`quarantine-*`, below) are never pruned** (an operator removes them by hand). Snapshots and
   quarantine directories hold the vault, so both are **excluded from backups** like the key (ADR 0006 section 6).
 - **If promote fails before the new image starts (steps 2 to 4).** The `.env` is not written until the snapshot is complete (step 4
   follows step 3), so a failed snapshot (disk full, a refused source, a signal) leaves the `.env` as it was and an `.incomplete-*`
-  directory. The script then **starts the old image again** with the old `.env` (this is recovery of the state that was running, not a
+  directory (the `.env`, including `WARDENLENS_SNAPSHOT_PREVIOUS`, is untouched, so the equal-tag refusal does not apply to the retry). The script then **starts the old image again** with the old `.env` (this is recovery of the state that was running, not a
   rollback) and exits non-zero naming the failed step; if that start fails too it says plainly that **production is stopped**. A failure at
   step 4 (the atomic `.env` write) is the same. The operator fixes the cause and re-runs `scripts/promote`; the timestamped snapshot name
   means the retry never meets a stale directory. A failure at step 5 is the existing "no automatic rollback" case.
 - **Restore (the other endpoint) is a move-aside and then a place, never an overwrite.** The service must be stopped (the script checks
-  that no container of the project runs **and** that it can take the two locks the service itself takes: the exclusive `flock` on the
-  verified `index.db` descriptor that `Index::open` takes, and the exclusive `flock` on `<hot_root>/.wardenlens.lock` (ADR 0005 section 8);
-  if either is held the script **refuses to restore** and names the lock. **Limit, stated:** the `index.db` `flock` excludes other
-  openers only, not connections already open (`open.rs`), which is why the container check comes first). As the same uid, with the **same no-follow, regular-file, link-count and real-path rules applied to both endpoints** (the
+  that no container of the project runs). **Locks, taken and held for the whole operation** (the move-aside, the place and the verify;
+  `state snapshot` takes and holds the same three for the whole snapshot): (a) the **state-directory process lock `wardenlens.lock`**
+  that a running `serve` holds for its whole life (`crates/wardenlens-cli/src/commands/serve.rs:178`, an exclusive `flock` held until
+  exit, `serve.rs:6-8`), which is what excludes a live service; (b) the **hot-root lock `<hot_root>/.wardenlens.lock`**
+  (`crates/wardenlens-storage/src/probe.rs:20`, ADR 0005 section 8); (c) the **vault key-directory lock**
+  (`DirLock`, `crates/wardenlens-cli/src/vault_cmd/session.rs:19-75`), so no `vault` write command or rekey runs. If any is held the
+  script **refuses** and names the lock; nothing is moved. **The `index.db` `flock` is named only for what it is:** `Index::open`
+  takes it and releases it after the open (`crates/wardenlens-cli/src/wiring/index.rs:5`), so it covers **concurrent openers during an
+  open** and nothing else; it is not a restore lock, and a running `serve` does not hold it. **Limit, stated, and the check for it:**
+  `wardenlens token` and `import` take **no** process lock (`serve.rs:11-12`), so a CLI process may have the index open while none of
+  the three locks is held, and a token created after the move-aside began would be lost into the quarantine. Restore therefore also
+  **requires that no process has the index open**: before taking the locks it runs a read-only holder check on `index.db`,
+  `index.db-wal` and `index.db-shm` (`fuser`, run through `sudo` because it reads other users' descriptors and changes nothing; the
+  script refuses if the check cannot run or reports any holder, and names the pid). As the same uid, with the **same no-follow, regular-file, link-count and real-path rules applied to both endpoints** (the
   state directory and the snapshot directory, whose real paths are checked by component):
   1. create the **quarantine directory** `<parent>/quarantine-<UTC yyyymmddThhmmssZ>-<tag>/` (mode 0700, by the uid, `mkdir` that must not
      already exist; a symlink anywhere on its path is refused);
@@ -584,17 +596,19 @@ New keys, validated by pure core code (SEC-2), all refused with a typed error na
      can move the files back. The quarantine is kept for the operator to inspect and remove by hand.
   **#329 tests it:** a planted stale `index.db-wal` and `-shm` (absent from the snapshot) are gone after a restore and sit in the
   quarantine; a hot `vault.db-journal` and a stale `index.db-journal` likewise (the opener would refuse it as `PendingJournal`/`StraySidecar`); **a lock holder
-  makes restore refuse, one test per lock** (a held `index.db` `flock`, a held `.wardenlens.lock`: nothing moved, the lock named); a planted symlink in the quarantine path, in the state directory and in the snapshot
+  makes restore refuse and a snapshot refuse, one test per lock** (a held state-dir `wardenlens.lock`, a held `<hot_root>/.wardenlens.lock`, a held vault key-directory lock: nothing moved, the lock named); **a process holding `index.db` open** (a fake holder, no lock) makes restore refuse naming the pid; the three locks are still held **after** the place step finishes and until the command exits (a probe from a second process at the end); a planted symlink in the quarantine path, in the state directory and in the snapshot
   directory is refused with nothing moved; a state directory on another filesystem than the snapshot parent is refused; an existing
   quarantine name is refused. The `fsutil` calls (`open_regular_nofollow`, `create_new`, `rename_noreplace`) are the intended
   implementation, as a `wardenlens state snapshot` and `state restore` subcommand pair run as the uid, rather than shell `cp`.
-- **Rollback** (`scripts/rollback`, one command): (1) refuse without `WARDENLENS_TAG_PREVIOUS` or if its image ID check fails; (2) stop
+- **Rollback** (`scripts/rollback`, one command): (1) refuse without `WARDENLENS_TAG_PREVIOUS` or if its image ID check fails (a missing `WARDENLENS_SNAPSHOT_PREVIOUS` only matters if the restore below is needed); (2) stop
   production; (3) swap the two sets of variables; (4) start the previous image. **If the older image starts, nothing else happens:** the
   index is kept as it is. **If it refuses the index** (ADR 0005 section 5 migrations are forward only and a newer `user_version` is
-  refused as `SchemaTooNew`, never downgraded), restoring the snapshot is the only way back, and **the command never does it by
+  refused as `SchemaTooNew`, never downgraded), restoring the snapshot is the only way back, and **exactly the directory named by `WARDENLENS_SNAPSHOT_PREVIOUS` is restored** (rollback refuses without it, or if it is not a complete directory strictly inside the snapshot parent; it never picks "the newest for the tag", because several `<tag>-<timestamp>` directories can exist), and **the command never does it by
   itself when anything security-relevant changed since the promotion**:
   - Before any restore it runs a read-only comparison (`wardenlens state diff --snapshot <dir>`, by the **newer** image, which opens
-    both files without migrating or writing) over: **users** (added, removed, disabled or enabled, role changed, password hash or
+    the current files without migrating or writing and the snapshot **only through a private copy**: the snapshot's files are copied into a
+    fresh 0700 temporary directory and opened read-only there, so the snapshot directory gets no `-shm`, `-wal` or any other new or changed
+    file (SQLite's `immutable` mode alone is not used because it ignores a `-wal`); the copy is removed at the end. **Test:** the snapshot directory's listing and the sha256 of every file are identical before and after a diff, including a snapshot that has a `-wal`) over: **users** (added, removed, disabled or enabled, role changed, password hash or
     `password_changed_at` changed), **sessions** (revoked or logged out since), **API tokens** (created, revoked, **role changed**), the
     **CSRF key** (rotated), the vault **`keycheck`** (the key was rekeyed, ADR 0006 `vault rekey`) and **vault entries** (camera credentials added, changed or removed; ids and kinds only). It prints each
     difference by category and id, **never a hash, key or secret**.
@@ -631,6 +645,7 @@ instance's host; the token and pin are directory mounts; neither file has a `lat
 the project names, ports (`443` and `8443` on each instance's own LAN address variable), the `restream` network (`external`, one fixed address each),
 `mem_limit` and `oom_score_adj` match the tables above; the hardening keys of Decision 1 are identical in both files; the staging file
 publishes no port other than `8443`; the staging file requests no GPU device.
+**Promotion tests (#329, with the `state` tasks):** `promote` of the tag already in `WARDENLENS_TAG` is refused with the fixed message and changes no file; after a simulated step-5 failure a re-run is refused and `_PREVIOUS` still holds the old tag; `.env` after a promote holds `WARDENLENS_SNAPSHOT_PREVIOUS` equal to the directory written; with several `<tag>-<timestamp>` directories for one tag, `rollback` restores exactly the named one; `prune` never removes the named directory (including when it is older than the two newest); `rollback` without the variable, or with a name that is not a single component or not a complete directory, refuses. Each is mutation-checked (drop the equality check, restore the newest, prune the named one).
 
 ## Measurements
 
@@ -695,7 +710,7 @@ recording rate: at the reference rate 18.89 Mbit/s for five main streams across 
    names under one private parent zone that browsers accept cookies for (for example both under `home.example`) still share that
    exposure, which is a **stated residual** whose cure is clearing the site's cookies. (With a shared host name the impact would have
    been **production admin**, through the cookie leak of ADR 0009 risk 8; the separate host name, certificate and uid of Decision 2
-   remove that, so they are decisions and not options.) **The barrier against a compromised staging page acting on production is production's `Origin` check and CSRF header, not `SameSite`** (the two names are one site, Decision 2). Follow-up: a token scope narrower than a role (`279-followups.md` item 1).
+   remove that, so they are decisions and not options.) **The barrier against a compromised staging page acting on production is production's `Origin` check and CSRF header, not `SameSite`** (the two names may be one site, so `SameSite` is not relied on, Decision 2). Follow-up: a token scope narrower than a role (one of the follow-up tickets filed when this ADR merges).
 2. **One token means at most `live.max_streams_per_principal` (16) staging streams.** A site with more restreamed streams needs
    several tokens and a list in the config; not in v1.
 3. **No measurement of TLS, h1 framing or a real reconnect storm** was made (Measurements). The 180 s budget and the 5 s retry cap are
@@ -776,13 +791,13 @@ None is needed for the ADR. Before the first staging instance runs (for tickets 
 | cli: camera export and import | Decision 6; no credential reference, no user data; round trip test |
 | cli: wiring | one source per restreamed camera; no driver, discovery or vendor session for it; staging `SubSessionControl` over the restream |
 | api + ui: environment badge, `source` field | Decision 4 last bullets; the screenshot harness covers the badge at 360, 768, 1280, 1920 and 2560 px |
-| cli: `state snapshot` (with its prune), `state restore`, `state diff` | Decision 8: uid-run, no-follow, regular files only, write-new-and-rename, the `.incomplete-` then rename naming, the prune inside the parent only, the security diff categories (including token role and `keycheck`), the explicit flag (which does not cover a rekey), the move-aside restore with quarantine, both locks; tests with a planted stale `-wal`, `-journal`, a hot vault journal, a planted symlink, directory and hard link at every endpoint, and a lock holder per lock |
+| cli: `state snapshot` (with its prune), `state restore`, `state diff` | Decision 8: uid-run, no-follow, regular files only, write-new-and-rename, the `.incomplete-` then rename naming, the prune inside the parent only, the security diff categories (including token role and `keycheck`), the explicit flag (which does not cover a rekey), the move-aside restore with quarantine, all three locks and the no-open-holder check, the equal-tag refusal of promote, `WARDENLENS_SNAPSHOT_PREVIOUS` (written by promote, restored exactly by rollback, never pruned), the immutable private-copy `state diff`; tests with a planted stale `-wal`, `-journal`, a hot vault journal, a planted symlink, directory and hard link at every endpoint, and a lock holder per lock (state-dir `wardenlens.lock`, hot-root `.wardenlens.lock`, vault key-directory lock) |
 | deploy (#329) | Decisions 1, 2, 8, 9 (own host name, SAN-overlap check, uids, own project directory and variable names, directory secret mounts, image IDs); `compose.yaml`, `deploy/staging/compose.yaml`, `docker/env.example` and `deploy/staging/env.example`, `docs/deploy.md` (promotion, rollback, staging reset), `scripts/promote`, `scripts/rollback`, `scripts/staging-reset`, the tooling test; shellcheck as CI runs it |
 | human: on-host run (#330) | Owner actions 1 to 4 |
 
 ## Proposed follow-ups
 
-Both are written as ticket bodies in `279-followups.md` (kept with the controller's carry files, filed by the controller):
+Both are filed as tickets when this ADR merges (the controller files them; the numbers are not known here):
 (follow-up 1) a token scope narrower than a role, such as live video of named cameras only (open risk 1); (follow-up 2) `wardenlens
 token create --secret-file <path>`, which writes the plaintext to a new 0600 file and never prints it (so Owner action 4 and #329's
 command avoid terminal output). A third, several restream tokens for more than 16 streams (open risk 2), is not filed until needed.
