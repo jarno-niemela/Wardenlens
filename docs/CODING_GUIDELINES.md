@@ -168,7 +168,9 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   kinds: (a) a hang guard, a thread plus `recv_timeout`, or
   `tokio::time::timeout` in async tests, generous (for example 30 s), catching
   only a hang, so the test fails instead of hanging the gate, and at least 10x
-  the slowest loaded run; (b) a cost bound that sits below the smallest
+  the slowest run measured under the (b) load (4x nproc) where that load may be
+  created; on a shared host, at least 10x the slowest idle run and at least 30
+  s, or measured on another host; (b) a cost bound that sits below the smallest
   plausible regression (state it and measure the mutant) AND above a run under
   heavy load, measured under same-priority CPU-bound load of at least 4x nproc,
   taking at least 10 loaded runs; the bound is at least 2x the slowest time
@@ -181,11 +183,12 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   quadratic mutant fails within seconds. Samples alternate between the sizes;
   take the minimum of at least 5 runs of each; floor the denominator at 1 ms (as
   in `crates/wardenlens-agentdvr/tests/adversary_252.rs`). The threshold sits
-  between the linear ratio and the mutant's ratio; report both. A bound raised
-  until it passes lets a partial regression through. On a shared host (for
-  example one running a live test), do not create that load: use (a) or (c), or
-  measure (b) on another host. A real clock never orders events or picks a
-  branch. Example: #252 r1-r3.
+  between the linear ratio and the mutant's ratio; report both, each measured as
+  the minimum of at least 5 runs, taken under the (b) load where it may be
+  created, else idle on a shared host. A bound raised until it passes lets a
+  partial regression through. On a shared host (for example one running a live
+  test), do not create that load: use (a) or (c), or measure (b) on another
+  host. A real clock never orders events or picks a branch. Example: #252 r1-r3.
 - **TEST-6 Test the edges**: empty, one, max, max+1, unicode, invalid UTF-8,
   negative/zero, duplicate, concurrent.
 - **TEST-7 Doc examples compile and run** (`cargo test` runs doc-tests); they
