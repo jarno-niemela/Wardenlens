@@ -161,6 +161,7 @@ other except `recorder -> mp4`.
 | storage | Volumes, hot-to-archive mover, per-volume free-space floor, file I/O | core |
 | api | axum routes, OpenAPI, token authentication; talks to core traits only | core |
 | cli | Binary `wardenlens`: config loading, wiring, runtime, logging, `token create`, `list`, `revoke` (#65) | every crate in this table except `e2e` |
+| restream | HTTPS client of the staging restream: implements core's `Upstream` port over hyper and the pinned `tls` connector; reads two secret files through `fsutil` (*added by ADR 0013, #279*) | core, tls, fsutil |
 | e2e | Dev-only browser and screenshot test harness (ADR 0011, #285): drives the host's headless Chrome against the real `api` router over in-memory fakes; nothing depends on it, it is not linked into the binary (*added by ADR 0011*) | core, api |
 | tls | rustls provider (`aws_lc_rs`) and the TLS 1.3 server and client configs; the only crate that may depend on rustls or tokio-rustls (`deny.toml` `wrappers` bans and a source scan), exposing opaque types only; no sockets, no files (*added by ADR 0016, accepted 2026-12-04*) | none; `cli`, the ADR 0012 vendor adapter crate(s) and `restream` (ADR 0013, owner ruling 2026-12-06) depend on it and use only its opaque types |
 
@@ -173,7 +174,7 @@ other except `recorder -> mp4`.
 
   e2e (dev-only, ADR 0011): depends on core and api; nothing depends on it; not linked into cli or the binary
 
-  tls (shared infrastructure, ADR 0016): depends on no workspace crate; cli and the ADR 0012 vendor adapter crate(s) depend on it
+  tls (shared infrastructure, ADR 0016): depends on no workspace crate; cli, the ADR 0012 vendor adapter crate(s) and restream (ADR 0013) depend on it
 ```
 
 `tls` (ADR 0016) is a **shared infrastructure crate, not an adapter**: like `core` it depends on no workspace crate, and the rule that
