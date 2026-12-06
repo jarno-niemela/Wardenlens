@@ -38,7 +38,7 @@ We need durable state, independent verification and neglect detection.
   `.claude/settings.json` need explicit security-auditor attention (a PR could redefine the
   workflow named "CI").
 - **Guard hook (best effort)**: a fail-closed Bash hook blocks force pushes, pushes to main, hook
-  bypass, `gh pr merge` without `--match-head-commit <sha|$var>`, merge/delete calls, GraphQL
+  bypass, `gh pr merge` without `--match-head-commit <sha|"${var:?}">` (see #512, #463), merge/delete calls, GraphQL
   mutations and status writes through `gh api`, and piping into a shell. It is a safety net against
   mistakes, not a security boundary; because git spells a push in too many ways to match as text,
   the pre-push hook is what actually stops pushes. Accepted limitations (the guard does not catch

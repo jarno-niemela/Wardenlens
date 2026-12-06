@@ -87,7 +87,7 @@ A PR may be merged only when **all** hold:
      names in `ci.yml`, so renaming a job cannot silently stop gating. Missing, pending and
      failing all count as failing; `verify/*` contexts are not part of the CI evaluation.
 2. The merge pins that SHA, so a push after verification cannot slip in:
-   `sha=$(scripts/verify check PR) && gh pr merge PR --squash --delete-branch --match-head-commit "$sha"`.
+   `sha=$(scripts/verify check PR) && gh pr merge PR --squash --delete-branch --match-head-commit "${sha:?}"`.
    The Bash guard hook blocks `gh pr merge` without `--match-head-commit`, and always blocks `--admin`.
 3. The PR body has `Closes #N` for its ticket and ticks every acceptance criterion, except a
    criterion deferred under an owner override at the cap (below).
