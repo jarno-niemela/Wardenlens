@@ -166,23 +166,27 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   injection. No sleeping in tests. Prefer operation counts or an injected or
   paused clock. A real clock is allowed only as an upper bound, of one of three
   kinds: (a) a hang guard, a thread plus `recv_timeout`, or
-  `tokio::time::timeout` in async tests, generous (for example 30 s), catching
-  only a hang, so the test fails instead of hanging the gate, and at least 10x
-  the slowest run under the (b) load (4x nproc) where it may be created, and at
-  least 30 s; on a shared host, at least 10x the slowest idle run and at least
-  30 s, or measured on another host; report the measurement; (b) a cost bound that sits below the smallest
-  plausible regression (state it and measure the mutant) AND above a run under
-  heavy load, measured under same-priority CPU-bound load of at least 4x nproc,
-  taking at least 10 loaded runs; the bound is at least 2x the slowest time
-  observed there; state the load, nproc, observed time and bound in the PR. Also
-  measure the mutant on an idle host: its time must exceed the bound, so a bound
-  set under load still catches a regression on an idle CI host; report it as a
-  fifth number. A (b) claim without those five numbers is a finding (#252 broke
-  at 2.75x and #260 r2 at 3.25-4x). (c) an equal-work ratio test, when no
-  absolute bound satisfies (b): equal work per sample, at sizes where the
-  quadratic mutant fails within seconds. Samples alternate between the sizes;
-  take the minimum of at least 5 runs of each; floor the denominator at 1 ms (as
-  in `crates/wardenlens-agentdvr/tests/adversary_252.rs`). The threshold sits
+  `tokio::time::timeout` in async tests, generous, catching only a hang, so the
+  test fails instead of hanging the gate. For a real-clock guard written after
+  this rule it is at least 30 s and at least 10x the slowest run under the (b)
+  load (4x nproc) where it may be created; if no such run exists, measure one
+  under that load. On a shared host, use at least 10x the slowest idle run and
+  at least 30 s, or measure on another host; report the measurement. Exempt: a
+  paused-clock timeout (`start_paused`, virtual time) is no hang guard, and a
+  guard an ADR fixes explicitly (ADR 0011: 8 s and 20 s) follows that ADR; (b) a
+  cost bound that sits below the smallest plausible regression (state it and
+  measure the mutant) AND above a run under heavy load, measured under
+  same-priority CPU-bound load of at least 4x nproc, taking at least 10 loaded
+  runs; the bound is at least 2x the slowest time observed there; state the
+  load, nproc, observed time and bound in the PR. Also measure the mutant on an
+  idle host: its time must exceed the bound, so a bound set under load still
+  catches a regression on an idle CI host; report it as a fifth number. A (b)
+  claim without those five numbers is a finding (#252 broke at 2.75x and #260 r2
+  at 3.25-4x). (c) an equal-work ratio test, when no absolute bound satisfies
+  (b): equal work per sample, at sizes where the quadratic mutant fails within
+  seconds. Samples alternate between the sizes; take the minimum of at least 5
+  runs of each; floor the denominator at 1 ms (as in
+  `crates/wardenlens-agentdvr/tests/adversary_252.rs`). The threshold sits
   between the linear ratio and the mutant's ratio; report both, each measured as
   the minimum of at least 5 runs, taken under the (b) load where it may be
   created, else idle on a shared host. A bound raised until it passes lets a

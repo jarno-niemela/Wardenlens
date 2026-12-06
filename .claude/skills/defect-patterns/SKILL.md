@@ -39,7 +39,7 @@ finding was **found**; the fix lands in round N+1.
 - **Example.** #44 (PR #101): a fixed budget left hot video at 0 B free.
 - **Self-test.** A proptest of **minimality** (without the last delete the goal is not met); no
   delete unless the end state meets its floor; a **multi-tick** simulation (50-100 ticks) with
-  foreign growth.
+  mixed segment sizes and foreign growth.
 
 ## P3. Touching what is not yours (foreign files, sidecars, recovery)
 - **Rule.** Before any write-capable operation (read-write open, pragma, `CREATE`, SQLite
@@ -70,7 +70,8 @@ finding was **found**; the fix lands in round N+1.
 - **Rule.** Stream, do not collect every match (#54: 22 MB on 8 MiB). One source of truth for
   enumerations shared by a parser and a writer.
 - **Rule.** A line-oriented input contract (stdin, key files) is a table of forms (no newline, LF,
-  CRLF, blank line, one line too few or many), each a test row (#94).
+  CRLF, blank line, one line too few or many), each accepted or refused on purpose and a test row
+  (#94).
 - **Self-test.** A proptest building **well-formed** inputs with arbitrary (multibyte) characters in
   each component; truncation sweeps over every prefix length.
 
@@ -80,7 +81,7 @@ finding was **found**; the fix lands in round N+1.
   A hostile source can freeze or reverse its clock: bound the result in a second dimension (wall
   clock, bytes) and amend the ADR (#103).
 - **Self-test.** A proptest over cadences and failure latencies from 1 ms to 60 s asserting
-  liveness.
+  liveness: the camera degrades, and retries keep coming.
 
 ## P6. Error typing that lies (promoted to ERR-6)
 - **Rule.** ERR-6: a variant and its message name the observed cause; after mixed evidence return a
@@ -94,14 +95,14 @@ finding was **found**; the fix lands in round N+1.
 
 ## P7. Tests that cannot fail (promoted to TEST-8)
 - **Rule.** TEST-8: compute expected values independently, make generators reach the target branch,
-  mutation-check, never depend on timing. Fix doc comments when behaviour changes. Caps are tested
-  at -1, exact and +1.
+  mutation-check, never depend on timing. Fix or rename tests and doc comments when behaviour
+  changes. Caps are tested at -1, exact and +1.
 - **Example.** #60 r2: slot-wait test passed with the layers swapped. #260 r1, r3: new branches no
   test killed.
 - **Self-test.** Mutation-check every new branch, loop or guard (mutants listed in TEST-8) and name
   the test that kills each; a mutant nobody kills is a finding. Ask of each assertion: "would it
   fail if the function returned a constant or its input?" Count how often each proptest hits its
-  target branch.
+  target branch and require more than 0.
 
 ## P8. Missing acceptance criteria and spec drift
 - **Rule.** Read the **whole** ticket: "Amended by ADR ..." sections override the text above them
@@ -116,7 +117,7 @@ finding was **found**; the fix lands in round N+1.
 ## P9. Workflow traps (controller and implementer; the gate and CI catch these)
 - **Tests and CI:** run `cargo fmt --all` on copied adversary tests; give a new `Policy` field a
   neutral value. The controller dismisses CodeQL alerts on synthetic test keys with a reason; a
-  non-test alert is a security finding.
+  non-test alert is a security finding. Never weaken the test.
 - **Guard hook:** it cannot resolve git after `cd $VAR` or a relative `cd` (use `cd /abs &&` or `git
   -C /abs`, one worktree per Bash call); text with the merge command lacking `--match-head-commit`
   is blocked even in a heredoc (use the Write tool); only dangerous `git -c` keys are blocked
@@ -137,15 +138,16 @@ finding was **found**; the fix lands in round N+1.
 ## P10. A rule that must hold everywhere, enforced in only some places (promoted to SEC-10)
 - **Rule.** SEC-10: one choke point; a pass-list where the good set can be listed (exact match over
   every rendering otherwise); every entry point tested; one shared predicate for components that
-  must agree. A shape heuristic is only a secondary layer (soft lint, ADR 0006 §7); never answer a
-  finding by growing it. Know how the framework applies a layer: wrap the finished axum router, not
-  each route.
+  must agree. A shape heuristic is only a secondary layer (a soft lint, ADR 0006 §7, or defence in
+  depth behind unconditional redaction); never answer a finding by growing it. Know how the
+  framework applies a layer: wrap the finished axum router, not each route.
 - **Example.** #94 r1-r3: a refusal lived only in `Env::paths()`. #60 r1: `Router::layer` gave each
   route its own pool of 64. #32 r1-r5: a denylist guard re-found each round.
 - **Self-test.** Loop over **every** entry point (each subcommand, route, method, error kind, input
-  form, one that matches nothing); assert `shared_set(a) == shared_set(b)` for two components; for
-  every type holding a camera URL, RTSP path or credential, assert the raw value never appears in
-  `Debug` or `Display`, whatever it contains (unconditional redaction). Not for filesystem paths.
+  form, one that matches nothing); assert `shared_set(a) == shared_set(b)` for two components, or
+  feed one generated input through both; for every type holding a camera URL, RTSP path or
+  credential, assert the raw value never appears in `Debug` or `Display`, whatever it contains
+  (unconditional redaction). Not for filesystem paths.
 
 ## P11. An open-ended input space fixed one instance per round (promoted to TEST-9)
 - **Rule.** TEST-9: write the full enumeration and a table test before fixing, and check any "skip
@@ -165,8 +167,8 @@ finding was **found**; the fix lands in round N+1.
   counterpart or has both hashes pinned and matching; a file with neither, one with no installed
   counterpart, a stray pin, or a malformed, duplicate or unknown-key pin line fails. The
   `.githooks/` files are the trusted side (no pin needed, but a change to them is a privilege
-  change). So is a change to the pin file, `hook-pairing.sh`, `hooks-staged.test.sh` or the
-  `scripts/gate` line.
+  change). So is a change to the pinned files, the pin file or the code that checks them (e.g.
+  `hook-pairing.sh`, `hooks-staged.test.sh`, the `scripts/gate` line that runs them).
 - **Example.** #128 (PR #256) r1-r5: relaxed `refuse "`, a greedy regex, a hash over only `-`/`+`
   lines (the brief prescribed it), until r5 pinned raw sha256; pre-commit unpinned until #268 (PR
   #296).
@@ -199,9 +201,9 @@ finding was **found**; the fix lands in round N+1.
 7. **P6 (ERR-6):** every new error variant tested and named for the observed cause? No
    `unwrap_or`/`is_err` collapsing an I/O error?
 8. **P7:** every applicable mutant of each new branch, loop or guard (pre-fix behaviour, one fewer
-   iteration or retry, forced false and true, removed `?`/arm/early return, swapped steps) killed by
-   a named test? Assertions independent of the code? Do the generators reach the interesting
-   branches? Boundaries at -1, exact and +1?
+   iteration, retry or confirmation, forced false and true, removed `?`/arm/early return, swapped
+   steps) killed by a named test? Assertions independent of the code? Do the generators reach the
+   interesting branches? Boundaries at -1, exact and +1?
 9. **P10:** each policy enforced at one choke point, by a pass-list or exact match, and tested over
    every entry point? Do components that must agree share one predicate?
 10. **P11:** open input space enumerated and table-tested? Skip-optimisations proven in both
@@ -213,5 +215,5 @@ finding was **found**; the fix lands in round N+1.
    a path)? Site facts come from registry, config or vault; vendor facts from `cameras/*.toml`.
 13. Are deviations, assumptions and anything left undone listed in NOTES FOR VERIFIERS?
 
-Last retro: 2026-11-28 (PRs #254, #256, #261; retro #265); earlier 2026-11-25 (retro #130). P10, P7,
-P11 recurred; P12 is new (SEC-11); P6 is ERR-6.
+Last retro: 2026-11-28 (PRs #254, #256, #261; retro #265); earlier 2026-11-25 (PRs #71 rework, #122,
+#125, #127; retro #130). P10, P7, P11 recurred; P12 is new (SEC-11); P6 is ERR-6.
