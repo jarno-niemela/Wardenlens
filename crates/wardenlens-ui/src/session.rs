@@ -128,6 +128,30 @@ impl SessionInfo {
     }
 }
 
+/// What decides which view is built for a session state. The shell and the pages under it are rebuilt only when this
+/// changes, so a change of the CSRF token alone (after `403 csrf_failed`, ADR 0009 section 3.2) keeps them, and with
+/// them the page's own state and a pending `#logout-error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewKey {
+    /// The bootstrap is in flight.
+    Loading,
+    /// The login page (or the redirect to it).
+    Anonymous,
+    /// The "sign-in unavailable" page.
+    Unavailable,
+    /// The "session failed" page.
+    Failed,
+    /// The shell of a signed-in user: the identity it shows, never the token.
+    Active {
+        /// The login name.
+        user: String,
+        /// `admin` or `viewer`.
+        role: String,
+        /// The deployment.
+        environment: Environment,
+    },
+}
+
 /// What the UI knows about the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionState {
@@ -165,6 +189,23 @@ impl SessionState {
         }
     }
 
+    /// The key of the view this state builds: equal keys mean "keep the view", different keys mean "rebuild it". A
+    /// signed-in state's key is its user, role and environment, so a new token for the same identity keeps the view
+    /// and another identity rebuilds it.
+    pub fn view_key(&self) -> ViewKey {
+        match self {
+            Self::Loading => ViewKey::Loading,
+            Self::Anonymous => ViewKey::Anonymous,
+            Self::Unavailable => ViewKey::Unavailable,
+            Self::Failed => ViewKey::Failed,
+            Self::Active(info) => ViewKey::Active {
+                user: info.user.clone(),
+                role: info.role.clone(),
+                environment: info.environment,
+            },
+        }
+    }
+
     /// The value of [`hooks::STATE_ATTRIBUTE`].
     pub const fn name(&self) -> &'static str {
         match self {
@@ -173,6 +214,17 @@ impl SessionState {
             Self::Active(_) => "active",
             Self::Unavailable => "unavailable",
             Self::Failed => "failed",
+        }
+    }
+
+    /// The state after a bootstrap was re-fetched because of `403 csrf_failed`. A signed-in state is rebuilt from the
+    /// whole bootstrap: the cookie may now belong to another user (a sign-in in another tab), and the old user, role
+    /// and environment must not stay beside the new session's token. A state that is not signed in keeps itself.
+    #[must_use]
+    pub fn after_refresh(&self, refetched: Option<&Bootstrap>) -> Self {
+        match (self, refetched) {
+            (Self::Active(_), Some(boot)) => Self::from_bootstrap(Ok(boot.clone())),
+            _ => self.clone(),
         }
     }
 
@@ -318,6 +370,101 @@ mod tests {
         }
         assert_eq!(SessionState::Anonymous.csrf_token(), None);
         assert_eq!(SessionState::Unavailable.csrf_token(), None);
+    }
+
+    #[test]
+    fn a_refetched_bootstrap_rebuilds_a_signed_in_state_whole() {
+        let mut other = body("staging");
+        other.user.name = "bob".into();
+        other.user.role = "admin".into();
+        other.csrf_token = Secret::new("BOB-TOKEN".into());
+        let after = active().after_refresh(Some(&other));
+        assert_eq!(after, SessionState::from_bootstrap(Ok(other.clone())));
+        match &after {
+            SessionState::Active(i) => {
+                assert_eq!((i.user.as_str(), i.role.as_str()), ("bob", "admin"));
+                assert_eq!(i.environment, Environment::Staging);
+            }
+            _ => panic!("still signed in"),
+        }
+        assert_eq!(after.csrf_token().as_deref(), Some("BOB-TOKEN"));
+        assert!(!format!("{after:?}").contains("BOB-TOKEN"));
+    }
+
+    #[test]
+    fn a_refetch_for_the_same_user_keeps_the_state_and_takes_the_new_token() {
+        let mut same = body("production");
+        same.csrf_token = Secret::new("NEW".into());
+        let after = active().after_refresh(Some(&same));
+        assert_eq!(after, SessionState::from_bootstrap(Ok(same)));
+        assert_eq!(after.csrf_token().as_deref(), Some("NEW"));
+        assert!(matches!(after, SessionState::Active(ref i) if i.user == "ann"));
+    }
+
+    /// Whether the view is rebuilt between two states is `view_key` inequality (TEST-9: the field that changes).
+    #[test]
+    fn only_a_change_of_identity_rebuilds_the_view() {
+        let base = body("production");
+        let key = |b: &Bootstrap| SessionState::from_bootstrap(Ok(b.clone())).view_key();
+        let mut token = base.clone();
+        token.csrf_token = Secret::new("OTHER".into());
+        assert_eq!(key(&base), key(&token), "a new token keeps the view");
+        let mut expiry = base.clone();
+        expiry.idle_expires_at_ms = 99;
+        assert_eq!(key(&base), key(&expiry), "an expiry keeps the view");
+        let mut user = base.clone();
+        user.user.name = "bob".into();
+        assert_ne!(key(&base), key(&user));
+        let mut role = base.clone();
+        role.user.role = "admin".into();
+        assert_ne!(key(&base), key(&role));
+        let env = body("staging");
+        assert_ne!(key(&base), key(&env));
+        // Every state has its own key, and none equals a signed-in one.
+        let keys = [
+            SessionState::Loading.view_key(),
+            SessionState::Anonymous.view_key(),
+            SessionState::Unavailable.view_key(),
+            SessionState::Failed.view_key(),
+            key(&base),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate() {
+                assert_eq!(a == b, i == j, "{a:?} {b:?}");
+            }
+        }
+        // The key never holds the token.
+        assert!(!format!("{:?}", key(&token)).contains("OTHER"));
+    }
+
+    /// A refresh for the same user (token-only change) must not change the view key; another user's must.
+    #[test]
+    fn a_csrf_refresh_for_the_same_user_keeps_the_view_and_another_user_rebuilds_it() {
+        let mut same = body("production");
+        same.csrf_token = Secret::new("NEW".into());
+        assert_eq!(
+            active().after_refresh(Some(&same)).view_key(),
+            active().view_key()
+        );
+        let mut bob = body("production");
+        bob.user.name = "bob".into();
+        assert_ne!(
+            active().after_refresh(Some(&bob)).view_key(),
+            active().view_key()
+        );
+    }
+
+    #[test]
+    fn no_refetch_or_no_session_changes_nothing() {
+        assert_eq!(active().after_refresh(None), active());
+        for other in [
+            SessionState::Loading,
+            SessionState::Anonymous,
+            SessionState::Unavailable,
+            SessionState::Failed,
+        ] {
+            assert_eq!(other.after_refresh(Some(&body("production"))), other);
+        }
     }
 
     #[test]
