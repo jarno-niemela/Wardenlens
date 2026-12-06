@@ -8,7 +8,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
-use leptos_router::components::{A, Router};
+use leptos_router::components::{A, Router, Routes};
 use leptos_router::hooks::{use_location, use_navigate, use_query_map};
 
 use crate::api::client::Client;
@@ -31,11 +31,19 @@ pub(crate) fn mount() {
     leptos::mount::mount_to_body(App);
 }
 
+/// The route definitions of `Routes`: none (the unit type is the empty set of routes).
+const NO_ROUTES: () = ();
+
 #[component]
 fn App() -> impl IntoView {
     view! {
         <Router>
             <Root />
+            // No route is defined: the pages are chosen by `routes::resolve`. `Routes` is here only because the
+            // router completes a link navigation (the `pushState` of the address bar, and with it back, forward
+            // and reload) when the routes have been matched; without it a pending navigation never ends (#534).
+            // Every path is unmatched, so the fallback runs, which renders nothing.
+            <Routes fallback=|| ()>{NO_ROUTES}</Routes>
         </Router>
     }
 }
