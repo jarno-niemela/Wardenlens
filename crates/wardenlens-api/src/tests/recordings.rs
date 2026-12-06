@@ -168,16 +168,17 @@ struct Env {
     auth: String,
     files: Arc<DirFiles>,
     lister: Arc<FakeLister>,
+    store: Arc<FakeStore>,
 }
 
 fn env_with(lister: FakeLister, limits: Limits) -> Env {
-    let store = FakeStore::default();
+    let store = Arc::new(FakeStore::default());
     let token = Token::generate().unwrap();
     store.add(&token, false);
     let files = Arc::new(DirFiles::new());
     let lister = Arc::new(lister);
     let app = build(
-        Arc::new(store),
+        Arc::clone(&store),
         FakeDirectory::default(),
         FakeStatus::default(),
         FakeStorage::default(),
@@ -190,6 +191,7 @@ fn env_with(lister: FakeLister, limits: Limits) -> Env {
         auth: format!("Bearer {}", token.expose()),
         files,
         lister,
+        store,
     }
 }
 
@@ -919,7 +921,7 @@ async fn downloads_are_capped_and_a_cut_one_frees_its_slot() {
     assert_eq!((a.status(), b.status()), (StatusCode::OK, StatusCode::OK));
     let c = e.file(1, None).await;
     assert_eq!(c.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(header_str(c.headers(), header::RETRY_AFTER), Some("1"));
+    assert_eq!(header_str(c.headers(), header::RETRY_AFTER), Some("5"));
     assert_eq!(body_string(c).await, r#"{"error":"unavailable"}"#);
     assert_eq!(
         e.files.open_handles(),
@@ -963,6 +965,10 @@ async fn a_finished_download_frees_its_slot() {
             let probe = e.file(1, Some("bytes=0-0")).await;
             if probe.status() == StatusCode::PARTIAL_CONTENT {
                 let _ = bytes_of(probe).await;
+                // The probe's own slot goes when its body is gone: a few turns later.
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
                 freed = true;
                 break;
             }
@@ -1034,6 +1040,10 @@ where
         let resp = get(1).await.unwrap();
         if resp.status() == StatusCode::OK {
             let _ = bytes_of(resp).await;
+            // The probe's own slot goes when its body is gone: a few turns later.
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
             return;
         }
         tokio::task::yield_now().await;
@@ -1156,6 +1166,11 @@ async fn an_index_that_does_not_answer_is_503_with_retry_after_and_frees_its_slo
         // The single slot is free again, so the next download is served, not refused.
         let resp = get(1).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        // The slot lasts as long as the body (#395): an unread response still holds it.
+        drop(resp);
         wait_for_slot(&get).await;
     }
 }
+
+mod adversary_395;
+mod transfers_395;
