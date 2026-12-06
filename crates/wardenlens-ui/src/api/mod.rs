@@ -6,4 +6,5 @@
 
 pub mod client;
 pub mod ops;
+pub mod resilience;
 pub mod types;
