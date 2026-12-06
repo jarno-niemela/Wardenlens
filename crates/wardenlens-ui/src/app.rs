@@ -24,7 +24,8 @@ use crate::session::{
 };
 use crate::theme::Theme;
 use crate::web::{
-    BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme, set_ready,
+    BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme, push_path_if_absent,
+    set_ready,
 };
 
 /// Mounts the application into the document body.
@@ -66,11 +67,30 @@ fn Root() -> impl IntoView {
     // about 150 KB of wasm). So each change of the path reports ready here; popstate navigations have no pending
     // entry, so the call is then a no-op (#534).
     let browser_url = use_context::<BrowserUrl>();
+    if browser_url.is_none() {
+        leptos::logging::error!(
+            "no BrowserUrl in context: link navigations will not update the address bar"
+        );
+    }
+    // Workaround for leptos_router 0.8.17 (location/history.rs): its `path_stack` is popped on back but never pushed
+    // on forward, so after back then forward the stack's top is stale, and a link click to the path that is on top
+    // computes `add_to_stack == false` in `complete_navigation` and skips `pushState`: the page changes, the address
+    // bar and history do not. This also happens with `<Routes>`. The router completes a navigation within the
+    // microtasks that follow `ready_to_complete`, so one animation frame later the address bar either shows the new
+    // path (the router pushed or replaced, and popstate arrives already showing it: nothing to do) or does not, and
+    // then this pushes it once. Remove it when a router release pushes on every non-replace, non-popstate navigation
+    // whose path differs from the address bar (check with adversary_534_r2.rs, which then passes without it).
     Effect::new(move |_| {
-        location.pathname.track();
+        let path = location.pathname.get();
         if let Some(url) = &browser_url {
             url.ready_to_complete();
         }
+        after_frames(1, move || {
+            // Judged against the newest path, so a navigation superseded meanwhile pushes nothing stale.
+            if location.pathname.try_get_untracked().as_deref() == Some(path.as_str()) {
+                push_path_if_absent(&path);
+            }
+        });
     });
     Effect::new(move |_| {
         let current = state.get();

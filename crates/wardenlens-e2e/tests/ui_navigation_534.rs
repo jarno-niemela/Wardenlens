@@ -17,13 +17,8 @@
 
 mod common;
 
-use std::fs;
-use std::io::Read;
-use std::path::PathBuf;
-
 use common::GUARD;
 use serde_json::json;
-use wardenlens_api::{MAX_MANIFEST_BYTES, UiAssets, UiFile};
 use wardenlens_e2e::{Fixture, Session, World, password};
 
 const UI_ROUTES: &str = include_str!("../../wardenlens-api/ui-routes.txt");
@@ -36,50 +31,6 @@ fn sections() -> Vec<&'static str> {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#') && *l != "login")
         .collect()
-}
-
-fn read_bounded(path: &PathBuf, size: u64) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{}: {e}; build the bundle with scripts/ui-build",
-                path.display()
-            )
-        })
-        .take(size.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .unwrap();
-    assert_eq!(u64::try_from(bytes.len()), Ok(size), "{}", path.display());
-    bytes
-}
-
-/// TODO(#472): the same bundle loader is duplicated in several e2e tests; share one helper.
-/// The bundle `scripts/ui-build` wrote (`$WARDENLENS_UI_DIST`, default `<workspace>/target/ui/dist`).
-fn dist() -> UiAssets {
-    let dir = std::env::var_os("WARDENLENS_UI_DIST").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ui/dist"),
-        PathBuf::from,
-    );
-    let mut manifest = Vec::new();
-    fs::File::open(dir.join("manifest.json"))
-        .unwrap()
-        .take(u64::try_from(MAX_MANIFEST_BYTES).unwrap().saturating_add(1))
-        .read_to_end(&mut manifest)
-        .unwrap();
-    let mut files = Vec::new();
-    for spec in UiAssets::plan(&manifest).unwrap() {
-        let raw = read_bounded(&dir.join(&spec.name), spec.size);
-        let gzip = spec
-            .gzip_size
-            .map(|size| read_bounded(&dir.join(format!("{}.gz", spec.name)), size));
-        files.push(UiFile {
-            name: spec.name,
-            raw: raw.into(),
-            gzip: gzip.map(Into::into),
-        });
-    }
-    UiAssets::new(&manifest, files).unwrap()
 }
 
 fn ready_is(value: &str) -> String {
@@ -144,11 +95,14 @@ async fn a_click_on_every_section_updates_the_address_bar_and_pushes_one_entry()
         let world = World::new()
             .with_user(USER, wardenlens_core::user::Role::Viewer)
             .unwrap();
-        let f = Fixture::start(world, dist()).await.unwrap();
+        let f = Fixture::start(world, wardenlens_e2e::dist::load_default().unwrap())
+            .await
+            .unwrap();
         f.run(async |f| {
             sign_in(f).await;
-            // Live is the start; the file's order puts it after two other roots, so each root is reached from a
-            // different one.
+            // Live is the start. Clicking the section already shown is no navigation, so it adds no entry; every
+            // other click adds exactly one, whatever the order of the roots.
+            let mut shown = "live";
             for root in sections() {
                 let before = history_length(f).await;
                 let click = format!("{}.click()", link(root));
@@ -156,7 +110,9 @@ async fn a_click_on_every_section_updates_the_address_bar_and_pushes_one_entry()
                 assert_path(f, &format!("/{root}")).await;
                 f.wait_for(&ready_is(root)).await.unwrap();
                 // One entry per visit: a push, not a replace and not two.
-                assert_eq!(history_length(f).await, before + 1, "{root}");
+                let added = u64::from(shown != root);
+                assert_eq!(history_length(f).await, before + added, "{root}");
+                shown = root;
                 f.wait_for(&format!(
                     "{}.getAttribute('aria-current') === 'page'",
                     link(root)
@@ -179,7 +135,9 @@ async fn focus_and_enter_on_every_section_updates_the_address_bar() {
         let world = World::new()
             .with_user(USER, wardenlens_core::user::Role::Viewer)
             .unwrap();
-        let f = Fixture::start(world, dist()).await.unwrap();
+        let f = Fixture::start(world, wardenlens_e2e::dist::load_default().unwrap())
+            .await
+            .unwrap();
         f.run(async |f| {
             sign_in(f).await;
             for root in sections() {
@@ -208,7 +166,9 @@ async fn back_and_forward_walk_the_visited_sections_and_a_reload_stays_on_the_cu
         let world = World::new()
             .with_user(USER, wardenlens_core::user::Role::Viewer)
             .unwrap();
-        let f = Fixture::start(world, dist()).await.unwrap();
+        let f = Fixture::start(world, wardenlens_e2e::dist::load_default().unwrap())
+            .await
+            .unwrap();
         f.run(async |f| {
             sign_in(f).await;
             let visited = sections();

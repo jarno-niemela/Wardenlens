@@ -195,6 +195,25 @@ pub fn after_frames(frames: u32, then: impl FnOnce() + 'static) {
     let _ = window.request_animation_frame(next.unchecked_ref());
 }
 
+/// Pushes `path` onto the browser history when the address bar is not showing it yet; returns whether it pushed.
+/// A window or history the browser refuses, which none does, pushes nothing.
+pub fn push_path_if_absent(path: &str) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    if window
+        .location()
+        .pathname()
+        .is_ok_and(|shown| shown == path)
+    {
+        return false;
+    }
+    window.history().is_ok_and(|h| {
+        h.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(path))
+            .is_ok()
+    })
+}
+
 /// Calls `on_change` whenever the layout or the colour scheme changes: the window's `resize` event and the
 /// `change` event of the `prefers-color-scheme: dark` media query (ADR 0011 section 5 item 6). Dropping the value
 /// stops the listening, so keep it for as long as the page lives.
