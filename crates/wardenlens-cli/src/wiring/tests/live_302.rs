@@ -55,6 +55,8 @@ pub(super) struct Counters {
     pub(super) dropped: Arc<AtomicBool>,
     /// A stalled stream is blocked in its worker thread (see [`Script::StallAfter`]).
     pub(super) blocked: Arc<AtomicBool>,
+    /// Lets a stalled stream block (see [`Script::StallAfter`]); a permit stored before it asks is kept.
+    pub(super) arm: Arc<tokio::sync::Notify>,
 }
 
 impl Src {
@@ -89,7 +91,12 @@ enum Kind {
     Live(FakeStream),
     Idle,
     Err(VecDeque<Frame>),
-    Stall(VecDeque<Frame>, std_mpsc::Receiver<()>, Arc<AtomicBool>),
+    Stall(
+        VecDeque<Frame>,
+        std_mpsc::Receiver<()>,
+        Arc<AtomicBool>,
+        Arc<tokio::sync::Notify>,
+    ),
 }
 
 impl Drop for SrcStream {
@@ -106,10 +113,14 @@ impl FrameSource for SrcStream {
             Kind::Err(q) => q
                 .pop_front()
                 .map_or(Err(IngestError::OpenFailed), |f| Ok(Some(f))),
-            Kind::Stall(q, release, blocked) => {
+            Kind::Stall(q, release, blocked, arm) => {
                 if let Some(f) = q.pop_front() {
                     return Ok(Some(f));
                 }
+                // Blocking inside a poll starves the tasks that poll queued on this worker (tokio's LIFO
+                // slot is not stolen), so the frames already sent must have been taken first: wait for the
+                // test to say they were.
+                arm.notified().await;
                 blocked.store(true, Ordering::SeqCst);
                 // Released by the test (or by its sender dropping); the guard bounds a test that forgot.
                 let _ = release.recv_timeout(GUARD);
@@ -146,6 +157,7 @@ impl StreamSource for Src {
                     std::mem::take(q),
                     release,
                     Arc::clone(&self.c.blocked),
+                    Arc::clone(&self.c.arm),
                 ))))
             }
             Script::ErrAfter(q) => Some(Ok(stream(Kind::Err(std::mem::take(q))))),
@@ -534,6 +546,8 @@ async fn a_blocked_sub_session_fails_the_shutdown_but_not_the_mains_flush() {
         200,
         "the sub stream is live"
     );
+    // The viewer has its frames: now the stream may block its worker thread.
+    counters.arm.notify_one();
     for f in frames(0, 3, base()) {
         tx.send(f).unwrap();
     }
