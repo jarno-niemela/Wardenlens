@@ -133,6 +133,12 @@ impl LiveSettings {
         self
     }
 
+    /// The validated limits, for the transfer routes that share the per-connection budget and
+    /// the download and clip caps (#395).
+    pub(crate) fn limits(&self) -> LiveLimits {
+        self.inner.limits
+    }
+
     /// The class of a request from `peer` carrying `headers`: the one place the class is decided,
     /// for the HTTP route and for the live WebSocket (#304).
     pub(crate) fn client_class(

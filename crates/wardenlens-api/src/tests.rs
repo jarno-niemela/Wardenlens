@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -33,9 +34,34 @@ struct FakeStore {
     fail: bool,
     /// The store did not answer within the request's deadline.
     unavailable: bool,
+    /// A fault the test switches on and off while a response streams (#395): `OUTAGE_NONE`,
+    /// `OUTAGE_FAILED` or `OUTAGE_UNAVAILABLE`. Only lookups made after the request was admitted
+    /// see it, because a test sets it once the response has started.
+    outage: AtomicU8,
 }
 
+/// No fault.
+const OUTAGE_NONE: u8 = 0;
+/// Every lookup fails (`TokenStoreError::Failed`).
+const OUTAGE_FAILED: u8 = 1;
+/// Every lookup times out (`TokenStoreError::Unavailable`).
+const OUTAGE_UNAVAILABLE: u8 = 2;
+
 impl FakeStore {
+    /// Revokes every token the store holds.
+    fn revoke_all(&self) {
+        if let Ok(mut m) = self.records.lock() {
+            for rec in m.values_mut() {
+                rec.revoked = true;
+            }
+        }
+    }
+
+    fn set_outage(&self, outage: u8) {
+        self.outage
+            .store(outage, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn add(&self, token: &Token, revoked: bool) {
         let rec = TokenRecord {
             digest: token.secret().digest(),
@@ -53,9 +79,10 @@ impl TokenStore for FakeStore {
         &self,
         id: &TokenId,
     ) -> impl Future<Output = Result<Option<TokenRecord>, TokenStoreError>> + Send {
-        let out = if self.unavailable {
+        let outage = self.outage.load(std::sync::atomic::Ordering::SeqCst);
+        let out = if self.unavailable || outage == OUTAGE_UNAVAILABLE {
             Err(TokenStoreError::Unavailable)
-        } else if self.fail {
+        } else if self.fail || outage == OUTAGE_FAILED {
             Err(TokenStoreError::Failed)
         } else {
             self.records
@@ -815,3 +842,4 @@ pub(crate) mod live;
 mod live_ws;
 mod recordings;
 mod storage;
+mod transfer_support;

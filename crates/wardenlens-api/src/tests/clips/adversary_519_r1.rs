@@ -88,7 +88,7 @@ impl SegmentFiles for GatedFiles {
 fn gated_env(bytes: Vec<u8>) -> (Env, Arc<Gate>) {
     let table = fragment_table(&mut SliceSource(&bytes), None).unwrap();
     let gate = Gate::new(table.fragments[0].offset);
-    let store = FakeStore::default();
+    let store = Arc::new(FakeStore::default());
     let token = Token::generate().unwrap();
     store.add(&token, false);
     let files = Arc::new(Files::new());
@@ -100,7 +100,7 @@ fn gated_env(bytes: Vec<u8>) -> (Env, Arc<Gate>) {
         ..FakeDirectory::default()
     };
     let app = build(
-        Arc::new(store),
+        Arc::clone(&store),
         directory,
         FakeStatus::default(),
         FakeStorage::default(),
@@ -120,6 +120,7 @@ fn gated_env(bytes: Vec<u8>) -> (Env, Arc<Gate>) {
         lister,
         events,
         now,
+        store,
     };
     e.put(1, Tier::Hot, T0, bytes, 3_000);
     (e, gate)

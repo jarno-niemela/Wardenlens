@@ -20,6 +20,7 @@ mod adversary_301_r2;
 mod adversary_304;
 mod adversary_304_r2;
 mod adversary_304_r3;
+mod adversary_395;
 mod adversary_500;
 mod budget_500;
 mod c3_304;
