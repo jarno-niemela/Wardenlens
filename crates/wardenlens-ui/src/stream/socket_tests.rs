@@ -1,0 +1,370 @@
+//! The WebSocket message state machine: every frame kind in every phase (TEST-9), the bounds, and the close codes.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test code over small synthetic constants; a failing helper must fail the test loudly"
+)]
+
+use super::*;
+
+const INIT: &str = r#"{"v":1,"type":"init","mime":"video/mp4; codecs=\"avc1.42c01e\"","width":320,"height":180,"stream":"sub","mode":"all"}"#;
+
+fn end(reason: &str) -> String {
+    format!(r#"{{"v":1,"type":"end","reason":"{reason}"}}"#)
+}
+
+/// A binary message the reader sees as a keyframe fragment: a `moof` with a `traf` that has a `trun` of flags 0.
+fn fragment_bytes() -> Vec<u8> {
+    let trun = [
+        &0x0000_0005_u32.to_be_bytes()[..],
+        &1_u32.to_be_bytes(),
+        &0_u32.to_be_bytes(),
+        &0_u32.to_be_bytes(),
+    ]
+    .concat();
+    let mk = |k: &[u8; 4], p: &[u8]| {
+        let mut v = u32::try_from(p.len() + 8).unwrap().to_be_bytes().to_vec();
+        v.extend_from_slice(k);
+        v.extend_from_slice(p);
+        v
+    };
+    let moof = mk(b"moof", &mk(b"traf", &mk(b"trun", &trun)));
+    [moof, mk(b"mdat", b"d")].concat()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Start,
+    AfterInitText,
+    Media,
+    Over,
+}
+
+fn session_at(at: At) -> Session {
+    let mut s = Session::new();
+    if at != At::Start {
+        assert!(matches!(s.on_text(INIT), Event::Info(_)));
+    }
+    if matches!(at, At::Media | At::Over) {
+        assert!(matches!(s.on_binary(vec![1, 2, 3]), Event::Unit(_)));
+    }
+    if at == At::Over {
+        assert!(matches!(s.on_text(&end("shutdown")), Event::Ended(_)));
+    }
+    s
+}
+
+fn violation(v: Violation) -> Event {
+    Event::Ended(Ended {
+        reason: EndReason::SourceLost,
+        cause: Cause::Violation(v),
+    })
+}
+
+fn ended(reason: EndReason) -> Event {
+    Event::Ended(Ended {
+        reason,
+        cause: Cause::EndMessage,
+    })
+}
+
+#[test]
+fn the_init_message_describes_the_stream() {
+    let mut s = Session::new();
+    let Event::Info(info) = s.on_text(INIT) else {
+        panic!("not an info");
+    };
+    assert_eq!(info.mime, "video/mp4; codecs=\"avc1.42c01e\"");
+    assert_eq!((info.width, info.height), (320, 180));
+    assert_eq!((info.stream, info.mode), (Role::Sub, Mode::All));
+    // Every stream and mode value of the schema.
+    for (stream, role) in [("main", Role::Main), ("sub", Role::Sub)] {
+        for (mode, m) in [("all", Mode::All), ("keyframes", Mode::Keyframes)] {
+            let text = format!(
+                r#"{{"v":1,"type":"init","mime":"video/mp4","width":1,"height":2,"stream":"{stream}","mode":"{mode}"}}"#
+            );
+            let Event::Info(info) = Session::new().on_text(&text) else {
+                panic!("{text}");
+            };
+            assert_eq!((info.stream, info.mode), (role, m));
+        }
+    }
+}
+
+#[test]
+fn the_frame_kind_table_in_every_phase() {
+    // (phase, message, expected) over every frame kind: init text, end text (each reason), unknown type, garbage,
+    // oversize text, binary (init segment or fragment), empty binary, oversize binary.
+    let big_text = format!(r#"{{"v":1,"type":"x","pad":"{}"}}"#, "a".repeat(MAX_TEXT));
+    let phases = [At::Start, At::AfterInitText, At::Media, At::Over];
+    for at in phases {
+        // end, every reason
+        for reason in EndReason::ALL {
+            let got = session_at(at).on_text(&end(reason.name()));
+            let want = if at == At::Over {
+                Event::Nothing
+            } else {
+                ended(reason)
+            };
+            assert_eq!(got, want, "{at:?} end {reason:?}");
+        }
+        // an end with an unknown reason
+        let got = session_at(at).on_text(&end("because"));
+        let want = if at == At::Over {
+            Event::Nothing
+        } else {
+            violation(Violation::BadEndReason)
+        };
+        assert_eq!(got, want, "{at:?} end because");
+        // an unknown type is ignored
+        assert_eq!(
+            session_at(at).on_text(r#"{"v":1,"type":"stats","n":1}"#),
+            Event::Nothing,
+            "{at:?} unknown type"
+        );
+        // garbage text
+        for garbage in [
+            "",
+            "x",
+            "[]",
+            "null",
+            r#"{"v":1}"#,
+            r#"{"type":"init"}"#,
+            r#"{"v":"1","type":"end"}"#,
+        ] {
+            let got = session_at(at).on_text(garbage);
+            let want = if at == At::Over {
+                Event::Nothing
+            } else {
+                violation(Violation::BadText)
+            };
+            assert_eq!(got, want, "{at:?} {garbage:?}");
+        }
+        // text over the bound
+        let got = session_at(at).on_text(&big_text);
+        let want = if at == At::Over {
+            Event::Nothing
+        } else {
+            violation(Violation::TextTooLarge(big_text.len()))
+        };
+        assert_eq!(got, want, "{at:?} big text");
+        // a version other than 1
+        let got = session_at(at).on_text(r#"{"v":2,"type":"end","reason":"lagged"}"#);
+        let want = if at == At::Over {
+            Event::Nothing
+        } else {
+            violation(Violation::BadVersion(2))
+        };
+        assert_eq!(got, want, "{at:?} v2");
+    }
+    // init text: the first one is the description; later ones are ignored
+    assert!(matches!(
+        session_at(At::Start).on_text(INIT),
+        Event::Info(_)
+    ));
+    for at in [At::AfterInitText, At::Media, At::Over] {
+        assert_eq!(
+            session_at(at).on_text(INIT),
+            Event::Nothing,
+            "{at:?} init again"
+        );
+    }
+}
+
+#[test]
+fn binary_messages_by_phase() {
+    // Before the init message: a violation.
+    assert_eq!(
+        session_at(At::Start).on_binary(vec![1]),
+        violation(Violation::BinaryBeforeInit)
+    );
+    assert_eq!(
+        session_at(At::Start).on_binary(Vec::new()),
+        violation(Violation::BinaryBeforeInit)
+    );
+    // The first binary message after it is the init segment, whatever it holds.
+    assert_eq!(
+        session_at(At::AfterInitText).on_binary(vec![9, 9]),
+        Event::Unit(Unit {
+            kind: UnitKind::Init,
+            bytes: vec![9, 9]
+        })
+    );
+    // Then fragments, with the keyframe flag read from the moof.
+    let frag = fragment_bytes();
+    assert_eq!(
+        session_at(At::Media).on_binary(frag.clone()),
+        Event::Unit(Unit {
+            kind: UnitKind::Fragment { keyframe: true },
+            bytes: frag
+        })
+    );
+    assert_eq!(
+        session_at(At::Media).on_binary(vec![1, 2, 3]),
+        Event::Unit(Unit {
+            kind: UnitKind::Fragment { keyframe: false },
+            bytes: vec![1, 2, 3]
+        })
+    );
+    // Empty.
+    for at in [At::AfterInitText, At::Media] {
+        assert_eq!(
+            session_at(at).on_binary(Vec::new()),
+            violation(Violation::EmptyBinary),
+            "{at:?}"
+        );
+    }
+    // Over the bound: exact at the bound, one over refused; the init segment and a fragment alike.
+    for at in [At::AfterInitText, At::Media] {
+        let at_bound = session_at(at).on_binary(vec![0; MAX_BOX]);
+        assert!(matches!(at_bound, Event::Unit(_)), "{at:?} at the bound");
+        assert_eq!(
+            session_at(at).on_binary(vec![0; MAX_BOX + 1]),
+            violation(Violation::BinaryTooBig(MAX_BOX + 1)),
+            "{at:?} over the bound"
+        );
+    }
+    // After the end nothing counts, not even a huge message.
+    assert_eq!(
+        session_at(At::Over).on_binary(vec![0; MAX_BOX + 1]),
+        Event::Nothing
+    );
+    assert_eq!(session_at(At::Over).on_binary(vec![1]), Event::Nothing);
+}
+
+#[test]
+fn a_bad_init_names_the_field() {
+    let base = |patch: &str| format!(r#"{{"v":1,"type":"init",{patch}}}"#);
+    let cases = [
+        (
+            "mime",
+            base(r#""width":1,"height":1,"stream":"sub","mode":"all""#),
+        ),
+        (
+            "mime",
+            base(r#""mime":"","width":1,"height":1,"stream":"sub","mode":"all""#),
+        ),
+        (
+            "mime",
+            base(&format!(
+                r#""mime":"{}","width":1,"height":1,"stream":"sub","mode":"all""#,
+                "m".repeat(1025)
+            )),
+        ),
+        (
+            "width",
+            base(r#""mime":"v","height":1,"stream":"sub","mode":"all""#),
+        ),
+        (
+            "width",
+            base(r#""mime":"v","width":65536,"height":1,"stream":"sub","mode":"all""#),
+        ),
+        (
+            "height",
+            base(r#""mime":"v","width":1,"height":-1,"stream":"sub","mode":"all""#),
+        ),
+        (
+            "stream",
+            base(r#""mime":"v","width":1,"height":1,"stream":"both","mode":"all""#),
+        ),
+        (
+            "mode",
+            base(r#""mime":"v","width":1,"height":1,"stream":"sub","mode":"ALL""#),
+        ),
+    ];
+    for (field, text) in cases {
+        let got = Session::new().on_text(&text);
+        let want = violation(Violation::BadInit(field));
+        // A negative or fractional number is not valid JSON for the struct at all.
+        let alt = violation(Violation::BadText);
+        assert!(got == want || got == alt, "{field}: {got:?} for {text}");
+    }
+    // 1024 bytes of mime is allowed.
+    let ok = base(&format!(
+        r#""mime":"{}","width":0,"height":65535,"stream":"sub","mode":"all""#,
+        "m".repeat(1024)
+    ));
+    assert!(matches!(Session::new().on_text(&ok), Event::Info(_)));
+}
+
+#[test]
+fn unknown_fields_are_ignored() {
+    let text = r#"{"v":1,"type":"end","reason":"lagged","extra":{"a":[1,2]},"more":null}"#;
+    assert_eq!(
+        session_at(At::Media).on_text(text),
+        ended(EndReason::Lagged)
+    );
+}
+
+#[test]
+fn the_close_code_table() {
+    // (code, reason when no end message came)
+    let table = [
+        (1000_u16, EndReason::SourceLost),
+        (1001, EndReason::Shutdown),
+        (1006, EndReason::SourceLost),
+        (1008, EndReason::SourceLost),
+        (1009, EndReason::SourceLost),
+        (1011, EndReason::SourceLost),
+        (1013, EndReason::Lagged),
+        (4401, EndReason::Auth),
+        (4000, EndReason::SourceLost),
+        (0, EndReason::SourceLost),
+    ];
+    for at in [At::Start, At::AfterInitText, At::Media] {
+        for (code, reason) in table {
+            let got = session_at(at).on_close(code);
+            assert_eq!(
+                got,
+                Ended {
+                    reason,
+                    cause: Cause::Close(code)
+                },
+                "{at:?} {code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_end_message_wins_over_the_close_code() {
+    // "lagged" then 1013, "shutdown" then 1001 and the 60 s idle case "source_lost" then 1000 all agree; a mismatch
+    // follows the message.
+    for (reason, code) in [
+        (EndReason::Lagged, 1013_u16),
+        (EndReason::Shutdown, 1001),
+        (EndReason::Auth, 4401),
+        (EndReason::SourceLost, 1000),
+        (EndReason::Restarted, 1000),
+        (EndReason::Lagged, 1000),
+    ] {
+        let mut s = session_at(At::Media);
+        assert_eq!(s.on_text(&end(reason.name())), ended(reason));
+        assert_eq!(
+            s.on_close(code),
+            Ended {
+                reason,
+                cause: Cause::EndMessage
+            },
+            "{reason:?} then {code}"
+        );
+    }
+    // A violation's close keeps the violation.
+    let mut s = session_at(At::Media);
+    s.on_text("not json");
+    assert_eq!(
+        s.on_close(1000),
+        Ended {
+            reason: EndReason::SourceLost,
+            cause: Cause::Violation(Violation::BadText)
+        }
+    );
+}
+
+#[test]
+fn a_session_that_is_over_reports_over() {
+    let mut s = session_at(At::Media);
+    assert!(!s.is_over());
+    s.on_text(&end("lagged"));
+    assert!(s.is_over());
+}

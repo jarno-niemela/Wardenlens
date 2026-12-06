@@ -72,27 +72,32 @@ pub struct BrowserSleeper;
 
 impl Sleeper for BrowserSleeper {
     async fn sleep(&self, secs: u32) {
-        let millis = i32::try_from(secs.saturating_mul(1000)).unwrap_or(i32::MAX);
-        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-            // `call0` on a promise resolver does not throw; the result carries nothing to act on.
-            let resolve_now = || {
-                let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
-            };
-            let Some(window) = web_sys::window() else {
-                resolve_now();
-                return;
-            };
-            // A refused timer would leave the promise pending for ever and the retry hung: resolve at once instead.
-            if window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis)
-                .is_err()
-            {
-                resolve_now();
-            }
-        });
-        // The promise only resolves (it is never rejected), so the await has no error to report.
-        let _ = JsFuture::from(promise).await;
+        sleep_ms(i32::try_from(secs.saturating_mul(1000)).unwrap_or(i32::MAX)).await;
     }
+}
+
+/// Resolves after `millis` milliseconds (at once for a window that is not there, or a timer the browser refuses, so a
+/// caller is never stuck).
+pub async fn sleep_ms(millis: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        // `call0` on a promise resolver does not throw; the result carries nothing to act on.
+        let resolve_now = || {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+        };
+        let Some(window) = web_sys::window() else {
+            resolve_now();
+            return;
+        };
+        // A refused timer would leave the promise pending for ever and the retry hung: resolve at once instead.
+        if window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis)
+            .is_err()
+        {
+            resolve_now();
+        }
+    });
+    // The promise only resolves (it is never rejected), so the await has no error to report.
+    let _ = JsFuture::from(promise).await;
 }
 
 /// Applies the theme to the document element's `data-theme` attribute. Failures are ignored: the theme is cosmetic.
@@ -246,4 +251,120 @@ impl Drop for LayoutWatch {
             );
         }
     }
+}
+
+/// A monotonic millisecond count (`performance.now()`), for the player's windows and delays; 0 when the browser has no
+/// `performance`, which no page lacks.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "performance.now() is a non-negative finite number of milliseconds, far below 2^63"
+)]
+pub fn monotonic_ms() -> u64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or(0, |p| p.now().max(0.0).floor() as u64)
+}
+
+/// Whether the page is visible (`document.visibilityState`). A page with no document counts as hidden.
+pub fn page_visible() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|d| d.visibility_state() == web_sys::VisibilityState::Visible)
+}
+
+/// Calls `on_change` when the page is hidden, shown or frozen: `visibilitychange` and `freeze` on the document (ADR 0008
+/// section 8). Dropping the value stops the listening.
+pub struct VisibilityWatch {
+    document: web_sys::Document,
+    on_event: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl VisibilityWatch {
+    /// Starts listening; `None` when the browser refuses the listener.
+    pub fn new(on_change: impl Fn() + 'static) -> Option<Self> {
+        let document = web_sys::window()?.document()?;
+        let on_event = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| on_change());
+        document
+            .add_event_listener_with_callback("visibilitychange", on_event.as_ref().unchecked_ref())
+            .ok()?;
+        // A browser that has no `freeze` event still reports `visibilitychange`.
+        let _ =
+            document.add_event_listener_with_callback("freeze", on_event.as_ref().unchecked_ref());
+        Some(Self { document, on_event })
+    }
+}
+
+impl Drop for VisibilityWatch {
+    fn drop(&mut self) {
+        for name in ["visibilitychange", "freeze"] {
+            let _ = self
+                .document
+                .remove_event_listener_with_callback(name, self.on_event.as_ref().unchecked_ref());
+        }
+    }
+}
+
+/// Calls `on_change(true)` when an element enters the viewport and `on_change(false)` when it leaves (an
+/// `IntersectionObserver`). Dropping the value stops the observation.
+pub struct ViewObserver {
+    observer: web_sys::IntersectionObserver,
+    _callback: Closure<dyn FnMut(js_sys::Array)>,
+}
+
+impl ViewObserver {
+    /// Starts observing `element`; `None` when the browser refuses an `IntersectionObserver`.
+    pub fn new(element: &web_sys::Element, on_change: impl Fn(bool) + 'static) -> Option<Self> {
+        let callback = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            // The newest entry is the last one.
+            let last = entries.length().checked_sub(1).map(|i| entries.get(i));
+            if let Some(Ok(entry)) =
+                last.map(wasm_bindgen::JsCast::dyn_into::<web_sys::IntersectionObserverEntry>)
+            {
+                on_change(entry.is_intersecting());
+            }
+        });
+        let observer =
+            web_sys::IntersectionObserver::new(callback.as_ref().unchecked_ref()).ok()?;
+        observer.observe(element);
+        Some(Self {
+            observer,
+            _callback: callback,
+        })
+    }
+}
+
+impl Drop for ViewObserver {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+    }
+}
+
+/// How far the page is scrolled down, CSS pixels.
+pub fn scroll_y() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.scroll_y().ok())
+        .unwrap_or(0.0)
+}
+
+/// Scrolls the page to `y` (the horizontal offset stays).
+pub fn scroll_to_y(y: f64) {
+    if let Some(window) = web_sys::window() {
+        let x = window.scroll_x().unwrap_or(0.0);
+        window.scroll_to_with_x_and_y(x, y);
+    }
+}
+
+/// Goes one step back in the session history (the same as the browser's back button).
+pub fn history_back() {
+    if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+        let _ = history.back();
+    }
+}
+
+/// `location.protocol` and `location.host` of the page, for a URL to the page's own origin.
+pub fn page_origin() -> Option<(String, String)> {
+    let location = web_sys::window()?.location();
+    Some((location.protocol().ok()?, location.host().ok()?))
 }

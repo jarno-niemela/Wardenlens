@@ -28,7 +28,7 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
 # Only the features the code uses (SEC-8); reviewed in each PR.
-web-sys = { version = "0.3.107", features = ["Window", "Document", "Element", "Headers", "Request", "RequestCredentials", "RequestInit", "RequestMode", "RequestRedirect", "Response", "ResizeObserver", "ResizeObserverEntry", "DomRectReadOnly", "HtmlElement", "CssStyleDeclaration", "Event", "EventTarget", "MediaQueryList"] }
+web-sys = { version = "0.3.107", features = ["Window", "Document", "Element", "Headers", "Request", "RequestCredentials", "RequestInit", "RequestMode", "RequestRedirect", "Response", "ResizeObserver", "ResizeObserverEntry", "DomRectReadOnly", "HtmlElement", "CssStyleDeclaration", "Event", "EventTarget", "MediaQueryList", "HtmlVideoElement", "HtmlMediaElement", "MediaSource", "MediaSourceReadyState", "SourceBuffer", "SourceBufferAppendMode", "TimeRanges", "Url", "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader", "WebSocket", "BinaryType", "MessageEvent", "CloseEvent", "IntersectionObserver", "IntersectionObserverEntry", "VisibilityState", "Performance", "History", "Location", "PointerEvent", "MouseEvent", "KeyboardEvent"] }
 
 [lints]
 workspace = true

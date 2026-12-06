@@ -1,0 +1,255 @@
+//! The player's decisions, as pure functions (ADR 0008 sections 1, 4 and 8): which transport, what an HTTP answer
+//! means, how long to wait before a reconnect, when a tile falls back to a cheaper stream, and when a tile streams at all.
+
+use super::{EndReason, Mode, Role};
+
+/// How a tile receives video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// A long-lived `fetch` of the HTTP route (a client classed `local`; h2 multiplexes the tiles).
+    Http,
+    /// fMP4 over the WebSocket (a client classed `remote`, or a tile the HTTP budget has no room for).
+    Ws,
+}
+
+/// Why the server refused the request for good: retrying the same request cannot help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// No such camera, or no such stream (`404`).
+    NotFound,
+    /// The codec or the stream cannot be played (`422`: `codec_unsupported`, `b_frames_unsupported`).
+    Unsupported,
+    /// Another `403` (not the transport class): the request is not allowed.
+    Forbidden,
+    /// Another `4xx`: the request is wrong.
+    Rejected,
+}
+
+/// What an answer to the HTTP live request means for the player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// `200`: read the body.
+    Stream,
+    /// The client may not (`403 transport_not_allowed`) or cannot (`503 use_ws`, the connection's stream budget is
+    /// spent) use HTTP: open the WebSocket. Never shown to the user (ADR 0008 section 4).
+    UseWs,
+    /// Try again after this many seconds (`429`, `503`, and a server error), which the section 1 backoff may stretch.
+    Retry {
+        /// The delay the server asked for (`Retry-After`), or a default, bounded.
+        after_secs: u32,
+    },
+    /// `401`: the session is over.
+    SessionEnded,
+    /// Do not retry.
+    Refused(Why),
+}
+
+/// The delay when a retryable answer names none, seconds.
+pub const DEFAULT_RETRY_SECS: u32 = 5;
+/// The longest delay the server can make the player wait, seconds.
+pub const MAX_RETRY_SECS: u32 = 60;
+
+/// Reads an HTTP answer: the status, the `code` of the JSON error body when there is one, and `Retry-After`.
+#[must_use]
+pub fn answer(status: u16, code: Option<&str>, retry_after: Option<u32>) -> Answer {
+    let retry = || Answer::Retry {
+        after_secs: retry_after
+            .unwrap_or(DEFAULT_RETRY_SECS)
+            .clamp(1, MAX_RETRY_SECS),
+    };
+    match (status, code) {
+        (200, _) => Answer::Stream,
+        (401, _) => Answer::SessionEnded,
+        (403, Some("transport_not_allowed")) | (503, Some("use_ws")) => Answer::UseWs,
+        (403, _) => Answer::Refused(Why::Forbidden),
+        (404, _) => Answer::Refused(Why::NotFound),
+        (422, _) => Answer::Refused(Why::Unsupported),
+        (429 | 503 | 500..=599, _) => retry(),
+        (400..=499, _) => Answer::Refused(Why::Rejected),
+        // A `2xx` other than 200, a `3xx` (the transport refuses redirects) or a status no server sends.
+        _ => retry(),
+    }
+}
+
+/// The first delay of the reconnect backoff, milliseconds.
+pub const BACKOFF_FIRST_MS: u32 = 500;
+/// The longest delay of the reconnect backoff, milliseconds.
+pub const BACKOFF_MAX_MS: u32 = 8_000;
+/// A connection that delivered media for this long (milliseconds) resets the backoff.
+pub const BACKOFF_RESET_MEDIA_MS: u64 = 10_000;
+
+/// The reconnect backoff of ADR 0008 section 1: 0.5 s doubling to 8 s, jittered, and reset once a connection has
+/// delivered media for at least 10 s (and not otherwise).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Backoff {
+    failures: u32,
+}
+
+impl Backoff {
+    /// A backoff at its first step.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { failures: 0 }
+    }
+
+    /// The delay before the next attempt, in milliseconds, and the step after it. `jitter` is a number of
+    /// thousandths (0 to 1000, larger is clamped) that scales the delay between half and the whole of its step, so
+    /// tiles that failed together do not retry together.
+    pub fn next_delay_ms(&mut self, jitter: u32) -> u32 {
+        let step = BACKOFF_FIRST_MS
+            .checked_shl(self.failures.min(16))
+            .unwrap_or(BACKOFF_MAX_MS)
+            .min(BACKOFF_MAX_MS);
+        self.failures = self.failures.saturating_add(1);
+        let jitter = jitter.min(1000);
+        // half the step plus up to half again: never longer than the step, never shorter than half of it.
+        let half = step / 2;
+        half.saturating_add(half.saturating_mul(jitter) / 1000)
+    }
+
+    /// A connection ended after delivering media for `media_ms`.
+    pub fn connection_ended(&mut self, media_ms: u64) {
+        if media_ms >= BACKOFF_RESET_MEDIA_MS {
+            self.failures = 0;
+        }
+    }
+}
+
+/// What a tile asks the server for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    /// Which stream.
+    pub stream: Role,
+    /// Which mode.
+    pub mode: Mode,
+}
+
+/// Lagged ends that trigger a fallback.
+pub const LAG_LIMIT: usize = 3;
+/// The window of those lagged ends, milliseconds (5 minutes).
+pub const LAG_WINDOW_MS: u64 = 300_000;
+/// Restarted ends that trigger the keyframes mode.
+pub const RESTART_LIMIT: usize = 3;
+/// The window of those restarted ends, milliseconds.
+pub const RESTART_WINDOW_MS: u64 = 60_000;
+
+/// Counts a tile's ends and moves it to a cheaper profile (ADR 0008 section 8): after three `lagged` within five
+/// minutes the main stream falls back to the sub stream, then the sub stream to keyframes only; after three
+/// `restarted` within 60 seconds the tile switches to keyframes only. Time is a monotonic millisecond count.
+#[derive(Debug, Clone)]
+pub struct Escalation {
+    profile: Profile,
+    lagged: Vec<u64>,
+    restarted: Vec<u64>,
+}
+
+impl Escalation {
+    /// Starts at `profile`.
+    #[must_use]
+    pub const fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            lagged: Vec::new(),
+            restarted: Vec::new(),
+        }
+    }
+
+    /// The profile to ask for now.
+    #[must_use]
+    pub const fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// Records that the stream ended with `reason` at `now_ms`. Returns the new profile when this end changed it.
+    pub fn on_end(&mut self, reason: EndReason, now_ms: u64) -> Option<Profile> {
+        let before = self.profile;
+        match reason {
+            EndReason::Lagged => {
+                if hit(&mut self.lagged, now_ms, LAG_WINDOW_MS, LAG_LIMIT) {
+                    self.profile = match self.profile {
+                        Profile {
+                            stream: Role::Main,
+                            mode,
+                        } => Profile {
+                            stream: Role::Sub,
+                            mode,
+                        },
+                        Profile {
+                            stream,
+                            mode: Mode::All,
+                        } => Profile {
+                            stream,
+                            mode: Mode::Keyframes,
+                        },
+                        keep => keep,
+                    };
+                }
+            }
+            EndReason::Restarted => {
+                if hit(
+                    &mut self.restarted,
+                    now_ms,
+                    RESTART_WINDOW_MS,
+                    RESTART_LIMIT,
+                ) {
+                    self.profile.mode = Mode::Keyframes;
+                }
+            }
+            EndReason::SourceLost | EndReason::Auth | EndReason::Shutdown => {}
+        }
+        (self.profile != before).then_some(self.profile)
+    }
+}
+
+/// Records an event at `now` among `times`, forgets those older than `window`, and says whether `limit` of them are
+/// now within it. The list is cleared when the limit is reached, so the next fallback needs `limit` new events.
+fn hit(times: &mut Vec<u64>, now: u64, window: u64, limit: usize) -> bool {
+    times.retain(|&t| now.saturating_sub(t) <= window);
+    times.push(now);
+    if times.len() >= limit {
+        times.clear();
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether a tile holds a live stream: it is in the viewport, the page is visible, and nothing covers it (the
+/// full-screen view). Anything else closes the request (ADR 0008 section 8: a hidden tab must not hold live permits).
+#[must_use]
+pub const fn should_stream(in_view: bool, page_visible: bool, covered: bool) -> bool {
+    in_view && page_visible && !covered
+}
+
+/// The least distance a downward swipe travels to close the full-screen view, in CSS pixels.
+pub const SWIPE_MIN_PX: f64 = 80.0;
+
+/// Whether a touch that moved `dx` and `dy` pixels (down is positive) is a swipe down: far enough, and more vertical
+/// than horizontal by a factor of two.
+#[must_use]
+pub fn is_swipe_down(dx: f64, dy: f64) -> bool {
+    dx.is_finite() && dy.is_finite() && dy >= SWIPE_MIN_PX && dy > 2.0 * dx.abs()
+}
+
+/// The WebSocket URL for a page at `protocol` (`location.protocol`) on `host` (`location.host`) and a
+/// `path_and_query` that starts with `/`: `wss` for `https:`, `ws` for `http:`, nothing for anything else, and nothing
+/// for a host that is not a plain `host[:port]` (the socket is always to the page's own origin).
+#[must_use]
+pub fn ws_url(protocol: &str, host: &str, path_and_query: &str) -> Option<String> {
+    let scheme = match protocol {
+        "https:" => "wss",
+        "http:" => "ws",
+        _ => return None,
+    };
+    let plain_host = !host.is_empty()
+        && host.len() <= 255
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    (plain_host && path_and_query.starts_with('/'))
+        .then(|| format!("{scheme}://{host}{path_and_query}"))
+}
+
+#[cfg(test)]
+#[path = "plan_tests.rs"]
+mod tests;

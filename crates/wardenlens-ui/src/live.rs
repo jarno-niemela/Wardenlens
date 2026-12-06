@@ -4,28 +4,65 @@
 //! fetches the cameras (and the user's grid preferences), measures the grid area with a `ResizeObserver` and renders
 //! what the pure functions return. Video in tiles is task #305.
 
+use std::rc::Rc;
 use std::time::Duration;
 
-use leptos::leptos_dom::helpers::{IntervalHandle, set_interval_with_handle};
+use leptos::leptos_dom::helpers::{
+    IntervalHandle, WindowListenerHandle, set_interval_with_handle, window_event_listener,
+};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos_router::NavigateOptions;
+use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::api::client::Client;
 use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS};
 use crate::api::types::{CameraDto, CameraList, Preferences};
 use crate::layout::{Layout, Viewport, layout, more_count};
+use crate::player::{Status, TileStream};
 use crate::ready::live_data_ready;
+use crate::routes::{Section, fullscreen_camera, fullscreen_path};
 use crate::session::SessionState;
+use crate::stream::plan::{Profile, is_swipe_down, should_stream};
+use crate::stream::{Mode, Role};
 use crate::tiles::{
     GridPrefs, Load, Notice, TileState, dedupe_by_id, flag, hooks, may_start_refresh,
     offline_time_text, order, stale_text, tile_state,
 };
-use crate::web::{SizeObserver, now_ms, set_css_property};
+use crate::web::{
+    SizeObserver, ViewObserver, VisibilityWatch, after_frames, history_back, now_ms, page_visible,
+    scroll_to_y, scroll_y, set_css_property,
+};
 
 /// The Live page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether
 /// its first data load has rendered (the camera list answered, the preferences answered, the grid measured).
 #[derive(Clone, Copy)]
 pub(crate) struct LiveReady(pub(crate) RwSignal<bool>);
+
+/// What the tiles and the full-screen view share about playing video (task #305).
+#[derive(Clone, Copy)]
+struct Playback {
+    /// The page is visible (`visibilitychange`, `freeze`): a hidden page holds no live request.
+    visible: RwSignal<bool>,
+    /// The full-screen view is open: the tiles under it hold no live request.
+    covered: Memo<bool>,
+    /// The session, for the CSRF token of the HTTP live request.
+    session: RwSignal<SessionState>,
+    /// The full-screen view was opened from the grid, so closing it is a step back in the history.
+    from_grid: RwSignal<bool>,
+    /// The scroll offset when the full-screen view was opened, restored when it closes.
+    saved_scroll: RwSignal<Option<f64>>,
+}
+
+impl Playback {
+    fn csrf(self) -> Rc<dyn Fn() -> Option<String>> {
+        Rc::new(move || {
+            self.session
+                .try_get_untracked()
+                .and_then(|state| state.csrf_token())
+        })
+    }
+}
 
 /// How often the camera list is read again, seconds. The tile states come from this until the push of task #300.
 const REFRESH_SECONDS: u64 = 10;
@@ -190,6 +227,38 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     let now = RwSignal::new(now_ms());
     let grid_ref = NodeRef::<leptos::html::Div>::new();
 
+    let location = use_location();
+    let selected =
+        Memo::new(move |_| fullscreen_camera(&location.pathname.get()).map(str::to_owned));
+    let covered = Memo::new(move |_| selected.with(Option::is_some));
+    let visible = RwSignal::new(page_visible());
+    let watch = StoredValue::new_local(VisibilityWatch::new(move || {
+        // The page may be gone by the time the browser reports.
+        let _ = visible.try_set(page_visible());
+    }));
+    let playback = Playback {
+        visible,
+        covered,
+        session,
+        from_grid: RwSignal::new(false),
+        saved_scroll: RwSignal::new(None),
+    };
+    provide_context(playback);
+    // When the full-screen view closes the page is where it was: the router may have moved the scroll, the browser
+    // restores its own, and this puts the offset of the moment the view opened back in any case.
+    Effect::new(move |was_covered: Option<bool>| {
+        let now = covered.get();
+        if was_covered == Some(true) && !now {
+            playback.from_grid.set(false);
+            if let Some(y) = playback.saved_scroll.get_untracked() {
+                playback.saved_scroll.set(None);
+                scroll_to_y(y);
+                after_frames(2, move || scroll_to_y(y));
+            }
+        }
+        now
+    });
+
     let feed = Feed {
         cameras,
         load,
@@ -217,6 +286,8 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         }
         // Dropping the observer disconnects it.
         let _ = observer.try_update_value(|o| *o = None);
+        // Dropping the watch stops its listeners.
+        let _ = watch.try_update_value(|w| *w = None);
     });
     Effect::new(move |_| {
         if let Some(grid) = grid_ref.get() {
@@ -274,6 +345,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
                 data-tile-width=move || layout_now.get().tile_width
                 data-tile-height=move || layout_now.get().tile_height
                 data-below-minimum=move || flag(layout_now.get().below_minimum)
+                inert=move || covered.get()
             >
                 <For
                     each=move || visible_ids.get()
@@ -287,12 +359,15 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
                     (n > 0).then(|| format!("+{n} more"))
                 }}
             </p>
+            {move || selected.get().map(|id| view! { <FullScreen id cameras playback /> })}
         </section>
     }
 }
 
 #[component]
 fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> impl IntoView {
+    let playback = expect_context::<Playback>();
+    let navigate = use_navigate();
     let camera = {
         let id = id.clone();
         Memo::new(move |_| cameras.with(|c| c.iter().find(|x| x.id == id).cloned()))
@@ -300,11 +375,103 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
     let state = Memo::new(move |_| {
         camera.with(|c| tile_state(c.as_ref().and_then(|c| c.connection.as_ref())))
     });
+
+    // Live video (task #305): the sub stream while the tile is in the viewport, the page is visible, nothing covers it
+    // and the camera is not offline.
+    let article_ref = NodeRef::<leptos::html::Article>::new();
+    let video_ref = NodeRef::<leptos::html::Video>::new();
+    let in_view = RwSignal::new(true);
+    let status = RwSignal::new(Status::Stopped);
+    let transport = RwSignal::new("none");
+    let view_observer = StoredValue::new_local(None::<ViewObserver>);
+    let stream = StoredValue::new_local(None::<TileStream>);
+    Effect::new(move |_| {
+        if let Some(article) = article_ref.get() {
+            let element: &web_sys::Element = article.as_ref();
+            view_observer.set_value(ViewObserver::new(element, move |inside| {
+                let _ = in_view.try_set(inside);
+            }));
+        }
+    });
+    {
+        let id = id.clone();
+        Effect::new(move |_| {
+            let Some(video) = video_ref.get() else {
+                return;
+            };
+            let want = should_stream(
+                in_view.get(),
+                playback.visible.get(),
+                playback.covered.get(),
+            ) && state.get() == TileState::Idle;
+            stream.update_value(|slot| {
+                let tile = slot.get_or_insert_with(|| {
+                    TileStream::new(
+                        video,
+                        id.clone(),
+                        Profile {
+                            stream: Role::Sub,
+                            mode: Mode::All,
+                        },
+                        playback.csrf(),
+                        status,
+                        transport,
+                    )
+                });
+                if want {
+                    tile.start();
+                } else {
+                    tile.stop();
+                }
+            });
+        });
+    }
+    on_cleanup(move || {
+        // Dropping the stream aborts its request and closes its socket.
+        let _ = stream.try_update_value(|s| *s = None);
+        let _ = view_observer.try_update_value(|o| *o = None);
+    });
+
+    let href = fullscreen_path(&id).unwrap_or_default();
+    let open = {
+        let href = href.clone();
+        move |ev: leptos::ev::MouseEvent| {
+            // A modified click or another button is the browser's own (a new tab, a download).
+            if ev.default_prevented()
+                || ev.button() != 0
+                || ev.ctrl_key()
+                || ev.meta_key()
+                || ev.shift_key()
+                || ev.alt_key()
+            {
+                return;
+            }
+            ev.prevent_default();
+            playback.saved_scroll.set(Some(scroll_y()));
+            playback.from_grid.set(true);
+            navigate(
+                &href,
+                NavigateOptions {
+                    scroll: false,
+                    ..NavigateOptions::default()
+                },
+            );
+        }
+    };
+    let label = move || {
+        camera.with(|c| {
+            c.as_ref()
+                .map(|c| format!("Open {} full screen", c.display_name))
+        })
+    };
     view! {
         <article
             class=hooks::TILE_CLASS
+            node_ref=article_ref
             data-camera-id=id
             data-tile-state=move || state.get().attribute()
+            data-stream-state=move || status.get().attribute()
+            data-transport=move || transport.get()
             data-offline-reason=move || match state.get() {
                 TileState::Offline { reason, .. } => Some(reason.attribute()),
                 TileState::Idle => None,
@@ -317,6 +484,7 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
             <h2 class="tile-name" data-hook=hooks::HOOK_NAME>
                 {move || camera.with(|c| c.as_ref().map(|c| c.display_name.clone()))}
             </h2>
+            <video class="tile-video" node_ref=video_ref muted playsinline aria-hidden="true"></video>
             {move || match state.get() {
                 TileState::Idle => ().into_any(),
                 TileState::Offline { reason, .. } => {
@@ -339,6 +507,156 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
                         .into_any()
                 }
             }}
+            <a
+                class=hooks::OPEN_CLASS
+                href=href
+                aria-label=label
+                data-hook=hooks::HOOK_OPEN
+                on:click=open
+            ></a>
         </article>
+    }
+}
+
+/// The full-screen view of one camera (task #305): the main stream over the grid, which stays mounted underneath so the
+/// page keeps its scroll offset. Esc, the close button, the browser's back and a swipe down close it.
+#[component]
+fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback) -> impl IntoView {
+    let navigate = use_navigate();
+    let name = {
+        let id = id.clone();
+        Memo::new(move |_| {
+            cameras.with(|c| {
+                c.iter()
+                    .find(|x| x.id == id)
+                    .map(|c| c.display_name.clone())
+            })
+        })
+    };
+    let video_ref = NodeRef::<leptos::html::Video>::new();
+    let close_ref = NodeRef::<leptos::html::Button>::new();
+    let status = RwSignal::new(Status::Stopped);
+    let transport = RwSignal::new("none");
+    let stream = StoredValue::new_local(None::<TileStream>);
+    {
+        let id = id.clone();
+        Effect::new(move |_| {
+            let Some(video) = video_ref.get() else {
+                return;
+            };
+            let want = playback.visible.get();
+            stream.update_value(|slot| {
+                let full = slot.get_or_insert_with(|| {
+                    TileStream::new(
+                        video,
+                        id.clone(),
+                        Profile {
+                            stream: Role::Main,
+                            mode: Mode::All,
+                        },
+                        playback.csrf(),
+                        status,
+                        transport,
+                    )
+                });
+                if want {
+                    full.start();
+                } else {
+                    full.stop();
+                }
+            });
+        });
+    }
+    // Focus moves into the view, so Esc and the keyboard act on it.
+    Effect::new(move |_| {
+        if let Some(button) = close_ref.get() {
+            let _ = button.focus();
+        }
+    });
+    let close = {
+        let navigate = navigate.clone();
+        move || {
+            if playback.from_grid.get_untracked() {
+                history_back();
+            } else {
+                navigate(
+                    Section::Live.path(),
+                    NavigateOptions {
+                        replace: true,
+                        scroll: false,
+                        ..NavigateOptions::default()
+                    },
+                );
+            }
+        }
+    };
+    let key_listener = StoredValue::new_local(Some(window_event_listener(leptos::ev::keydown, {
+        let close = close.clone();
+        move |ev: leptos::ev::KeyboardEvent| {
+            if ev.key() == "Escape" {
+                close();
+            }
+        }
+    })));
+    on_cleanup(move || {
+        let _ = key_listener.try_update_value(|h: &mut Option<WindowListenerHandle>| {
+            if let Some(handle) = h.take() {
+                handle.remove();
+            }
+        });
+        // Dropping the stream aborts its request and closes its socket.
+        let _ = stream.try_update_value(|s| *s = None);
+    });
+    let swipe_from = RwSignal::new(None::<(f64, f64)>);
+    let on_down = move |ev: leptos::ev::PointerEvent| {
+        if ev.pointer_type() != "mouse" {
+            swipe_from.set(Some((f64::from(ev.client_x()), f64::from(ev.client_y()))));
+        }
+    };
+    let on_up = {
+        let close = close.clone();
+        move |ev: leptos::ev::PointerEvent| {
+            if let Some((x, y)) = swipe_from.get_untracked() {
+                swipe_from.set(None);
+                if is_swipe_down(f64::from(ev.client_x()) - x, f64::from(ev.client_y()) - y) {
+                    close();
+                }
+            }
+        }
+    };
+    view! {
+        <div
+            class="live-full"
+            id=hooks::FULL
+            role="dialog"
+            aria-modal="true"
+            aria-label=move || name.get().map(|n| format!("{n}, live"))
+            data-camera-id=id
+            data-stream-state=move || status.get().attribute()
+            data-transport=move || transport.get()
+            on:pointerdown=on_down
+            on:pointerup=on_up
+            on:pointercancel=move |_| swipe_from.set(None)
+        >
+            <video
+                class="live-full-video"
+                id=hooks::FULL_VIDEO
+                node_ref=video_ref
+                muted
+                playsinline
+                aria-hidden="true"
+            ></video>
+            <p class="live-full-name">{move || name.get()}</p>
+            <button
+                class="live-full-close"
+                id=hooks::FULL_CLOSE
+                type="button"
+                node_ref=close_ref
+                aria-label="Back to the grid"
+                on:click=move |_| close()
+            >
+                "\u{d7}"
+            </button>
+        </div>
     }
 }

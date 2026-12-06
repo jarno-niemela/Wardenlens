@@ -131,6 +131,18 @@ pub fn resolve(path: &str) -> Route {
     }
 }
 
+/// The camera id of a full-screen live path `/live/<id>` (task #305), or `None` for any other path. The id is a path
+/// segment that passes [`is_valid_segment`]; `/live`, `/live/<a>/<b>` and every other section are `None`.
+pub fn fullscreen_camera(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/live/")?;
+    is_valid_segment(id).then_some(id)
+}
+
+/// The path of the full-screen view of camera `id`, or `None` when `id` is not a valid path segment.
+pub fn fullscreen_path(id: &str) -> Option<String> {
+    is_valid_segment(id).then(|| format!("{}/{id}", Section::Live.path()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +249,50 @@ mod tests {
     fn reserved_roots_have_no_page_yet() {
         for root in RESERVED_ROOTS {
             assert_eq!(resolve(&format!("/{root}")), Route::NotFound);
+        }
+    }
+
+    #[test]
+    fn the_fullscreen_path_names_one_valid_camera() {
+        assert_eq!(fullscreen_camera("/live/cam-a"), Some("cam-a"));
+        assert_eq!(fullscreen_camera("/live/a.b_c~d:e+f"), Some("a.b_c~d:e+f"));
+        for path in [
+            "/live",
+            "/live/",
+            "/live/a/b",
+            "/live/..",
+            "/live/.",
+            "/live/%2e",
+            "/live/a b",
+            "/recent/cam-a",
+            "/cameras/cam-a",
+            "live/cam-a",
+            "/Live/cam-a",
+            "/live/cam-a/",
+            "/live/cam?x=1",
+            "",
+        ] {
+            assert_eq!(fullscreen_camera(path), None, "{path:?}");
+        }
+        assert_eq!(
+            fullscreen_camera(&format!("/live/{}", "a".repeat(64))).map(str::len),
+            Some(64)
+        );
+        assert_eq!(
+            fullscreen_camera(&format!("/live/{}", "a".repeat(65))),
+            None
+        );
+    }
+
+    #[test]
+    fn the_fullscreen_path_round_trips_and_resolves_to_the_live_section() {
+        for id in ["cam-a", "a.b", "x~y"] {
+            let path = fullscreen_path(id).expect("valid");
+            assert_eq!(fullscreen_camera(&path), Some(id));
+            assert_eq!(resolve(&path), Route::Section(Section::Live));
+        }
+        for id in ["", "..", "a/b", "a b", "%2e"] {
+            assert_eq!(fullscreen_path(id), None, "{id:?}");
         }
     }
 }

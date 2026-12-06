@@ -40,8 +40,22 @@ pub mod hooks {
     /// `data-hook` of the offline time text inside an offline tile.
     pub const HOOK_SINCE: &str = "tile-offline-since";
 
+    /// The full-screen live view (task #305): a dialog over the grid. Carries `data-camera-id`, `data-stream-state`
+    /// (`stopped`, `connecting`, `playing`, `retrying` or `failed`) and `data-transport` (`none`, `http` or `ws`).
+    pub const FULL: &str = "live-full";
+    /// The `<video>` of the full-screen view.
+    pub const FULL_VIDEO: &str = "live-full-video";
+    /// The close button of the full-screen view.
+    pub const FULL_CLOSE: &str = "live-full-close";
+    /// The class of the link that covers a tile and opens it full screen.
+    pub const OPEN_CLASS: &str = "tile-open";
+    /// `data-hook` of that link.
+    pub const HOOK_OPEN: &str = "tile-open";
+
     /// Every id above, for the uniqueness test.
-    pub const IDS: &[&str] = &[PAGE, GRID, MORE, NOTICE, RETRY, STALE];
+    pub const IDS: &[&str] = &[
+        PAGE, GRID, MORE, NOTICE, RETRY, STALE, FULL, FULL_VIDEO, FULL_CLOSE,
+    ];
 }
 
 /// How far the first read of the camera list has come.

@@ -8,6 +8,7 @@ pub mod layout;
 pub mod ready;
 pub mod routes;
 pub mod session;
+pub mod stream;
 pub mod theme;
 pub mod tiles;
 
@@ -15,6 +16,8 @@ pub mod tiles;
 mod app;
 #[cfg(target_arch = "wasm32")]
 mod live;
+#[cfg(target_arch = "wasm32")]
+mod player;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 
