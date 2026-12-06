@@ -29,7 +29,8 @@
 #    is followed. Any other cd/pushd/popd (later, in a subshell, pipeline, background job, backticks,
 #    nested shell scan, if/{/case body), `env -C`, and GIT_DIR/GIT_WORK_TREE assignments make the
 #    working directory unknown, and a bare push with an unknown directory is refused.
-#  - gh pr merge only with --match-head-commit <40-hex SHA or one $variable>, never --admin; no
+#  - gh pr merge only with --match-head-commit <40-hex SHA or "${var:?}">, never --admin (a bare $var
+#    is refused: an empty value merges unpinned, as #463 did; ${var:?} makes the shell refuse it); no
 #    repo/issue deletion; gh workflow run only on main; gh api: no merges, no DELETE on repos, no
 #    branch-protection/ruleset changes, no writes to */statuses/* (forging verification; scripts/verify
 #    is the only writer and its internal calls are not inspected), no writes to */actions/* (workflow
@@ -637,8 +638,8 @@ check_git() {  # check_git INDEX ; reads seg_t, seg_q, cwd
 
 # --- gh -----------------------------------------------------------------------------------------
 
-valid_head_val() {  # a 40-hex SHA or a single shell variable reference
-  [[ "$1" =~ ^[0-9a-f]{40}$ || "$1" =~ ^\$[A-Za-z_][A-Za-z0-9_]*$ || "$1" =~ ^\$\{[A-Za-z_][A-Za-z0-9_]*\}$ ]]
+valid_head_val() {  # a 40-hex SHA, or ${NAME:?} / ${NAME:?word}: the shell aborts the command when NAME is empty or unset
+  [[ "$1" =~ ^[0-9a-f]{40}$ || "$1" =~ ^\$\{[A-Za-z_][A-Za-z0-9_]*:\?[A-Za-z0-9_.-]*\}$ ]]
 }
 
 check_gh() {  # check_gh INDEX ; reads seg_t
@@ -660,17 +661,17 @@ check_gh() {  # check_gh INDEX ; reads seg_t
         [[ "$a" == --admin ]] && block "--admin bypasses required checks" || true
         if ((want)); then
           want=0
-          if valid_head_val "$a"; then have=1; else block "--match-head-commit needs a 40-hex SHA or one \$variable (sha=\$(scripts/verify check PR))"; fi
+          if valid_head_val "$a"; then have=1; else block "--match-head-commit needs a 40-hex SHA or \"\${sha:?}\" (sha=\$(scripts/verify check PR)); a bare \$sha may be empty"; fi
           continue
         fi
         case "$a" in
           --match-head-commit) want=1 ;;
           --match-head-commit=*)
-            if valid_head_val "${a#--match-head-commit=}"; then have=1; else block "--match-head-commit needs a 40-hex SHA or one \$variable (sha=\$(scripts/verify check PR))"; fi ;;
+            if valid_head_val "${a#--match-head-commit=}"; then have=1; else block "--match-head-commit needs a 40-hex SHA or \"\${sha:?}\" (sha=\$(scripts/verify check PR)); a bare \$sha may be empty"; fi ;;
           --disable-auto) have=1 ;;
         esac
       done
-      ((have)) || block "gh pr merge needs --match-head-commit \"\$sha\" with sha=\$(scripts/verify check PR) so only the verified SHA merges" ;;
+      ((have)) || block "gh pr merge needs --match-head-commit \"\${sha:?}\" with sha=\$(scripts/verify check PR) so only the verified SHA merges" ;;
     "repo delete"|"issue delete") block "deleting repos/issues requires the user" ;;
     "workflow run")
       local wk=0 wv wmsg="gh workflow run may only run on main (--ref main or no --ref): a branch can carry an edited workflow"

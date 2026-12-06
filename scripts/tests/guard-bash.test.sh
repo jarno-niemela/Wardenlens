@@ -26,11 +26,12 @@ allow "git -C $tmp/onfeat push"
 allow "git commit -m 'feat: add parser'"
 allow "git -C x commit -am wip"
 allow "gh pr merge 7 --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567"
-allow 'gh pr merge 7 --squash --match-head-commit="$sha"'
-allow 'gh pr merge 7 --squash --match-head-commit ${sha}'
-allow 'gh -R o/r pr merge 7 --squash --match-head-commit "$sha"'
-allow 'gh pr merge 7 --squash --delete-branch --match-head-commit "$sha"'
-allow 'sha=$(scripts/verify check 7) && gh pr merge 7 --squash --match-head-commit "$sha"'
+allow 'gh pr merge 7 --squash --match-head-commit="${sha:?}"'
+allow 'gh pr merge 7 --squash --match-head-commit ${sha:?}'
+allow 'gh pr merge 7 --squash --match-head-commit "${sha:?no-verified-sha}"'
+allow 'gh -R o/r pr merge 7 --squash --match-head-commit "${sha:?}"'
+allow 'gh pr merge 7 --squash --delete-branch --match-head-commit "${sha:?}"'
+allow 'sha=$(scripts/verify check 7) && gh pr merge 7 --squash --match-head-commit "${sha:?}"'
 allow "gh api repos/o/r/issues/7/labels"
 allow "gh api repos/o/r/commits/abc/statuses"
 allow "cargo test --workspace"
@@ -106,6 +107,14 @@ deny  "gh pr merge 7 --squash"
 deny  "gh pr merge 7 --squash --match-head-commit abc"
 deny  'gh pr merge 7 --squash --match-head-commit $(git rev-parse HEAD)'
 deny  'gh pr merge 7 --squash --match-head-commit "$sha$x"'
+deny  'gh pr merge 7 --squash --match-head-commit "$sha"'
+deny  'gh pr merge 7 --squash --match-head-commit=$sha'
+deny  'gh pr merge 7 --squash --match-head-commit ${sha}'
+deny  'gh pr merge 7 --squash --match-head-commit "${sha:-0123456789abcdef0123456789abcdef01234567}"'
+deny  'gh pr merge 7 --squash --match-head-commit "${sha:=x}"'
+deny  'gh pr merge 7 --squash --match-head-commit "${sha:?$(id)}"'
+deny  'gh pr merge 7 --squash --match-head-commit "${sha?}"'
+deny  'gh pr merge 7 --squash --match-head-commit ""'
 deny  "gh api -X POST repos/o/r/statuses/abc -f state=success"
 deny  "gh pr merge 3 --squash --delete-branch"
 deny  "gh pr merge 3 --auto --squash"
