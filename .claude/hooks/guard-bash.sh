@@ -30,7 +30,14 @@
 #    nested shell scan, if/{/case body), `env -C`, and GIT_DIR/GIT_WORK_TREE assignments make the
 #    working directory unknown, and a bare push with an unknown directory is refused.
 #  - gh pr merge only with --match-head-commit <40-hex SHA or "${var:?}">, never --admin (a bare $var
-#    is refused: an empty value merges unpinned, as #463 did; ${var:?} makes the shell refuse it); no
+#    is refused: an empty value merges unpinned, as #463 did; ${var:?} makes the shell refuse it). The
+#    variable form is accepted ONLY as the exact, whole, double-quoted text "${NAME:?word}" (word in
+#    [A-Za-z0-9_.-]*), as its own argument or as --match-head-commit="${NAME:?word}". Unquoted is refused:
+#    ${NAME:?} passes :? for a whitespace-only value (${IFS:?}, sha=" ") and then word-splits to no word,
+#    so a following '' becomes the value and gh merges unpinned. Single-quoted, backslash-escaped and
+#    joined forms ("${sha:?}"'', ${sha:?}'', "${sha:?}$x") are refused too: the tokeniser marks a token
+#    "d" only when it holds exactly one quoted section, double-quoted, without escapes, ending the
+#    token; anything it cannot prove that way is refused rather than reasoned about. No
 #    repo/issue deletion; gh workflow run only on main; gh api: no merges, no DELETE on repos, no
 #    branch-protection/ruleset changes, no writes to */statuses/* (forging verification; scripts/verify
 #    is the only writer and its internal calls are not inspected), no writes to */actions/* (workflow
@@ -148,26 +155,35 @@ strip_heredocs() {
     END { if (bad) exit 3 }' <<<"$1"
 }
 
-# Quote-aware tokeniser. Emits one line per token ("t"+text, or "q"+text if any part was quoted) and an
+# Quote-aware tokeniser. Emits one line per token ("t"+text, or "q"+text if any part was quoted; "d"+N+":"+text
+# when the token has exactly one quoted section, double-quoted, with no escape inside it, ending the token and
+# opening at text offset N) and an
 # "s" line at every simple-command separator (; && || newline), "s&" for a single & (background), "s`" at
 # a backtick, "o"/"c" at ( and ), "p" at a pipe (| or |&). A redirection operator (2>, {fd}>, >>, >|, &>,
 # <>, >&, <<<, ...) is emitted as "r"+operator and split from its neighbours; the next token is its target.
 # Unquoted # starts a comment.
 tokenize() {
   CMD=$1 awk '
-    function flush() { if (intok) { print (quoted ? "q" : "t") tok }; tok = ""; intok = 0; quoted = 0 }
+    function flush() {
+      if (intok) {
+        if (quoted && nsec == 1 && !sq && !dqesc && qend == length(tok)) print "d" qstart ":" tok
+        else print (quoted ? "q" : "t") tok
+      }
+      tok = ""; intok = 0; quoted = 0; nsec = 0; sq = 0; dqesc = 0; qstart = 0; qend = -1
+    }
     BEGIN {
       s = ENVIRON["CMD"]; len = length(s); q = ""; tok = ""; intok = 0; quoted = 0
+      nsec = 0; sq = 0; dqesc = 0; qstart = 0; qend = -1
       for (i = 1; i <= len; i++) {
         c = substr(s, i, 1)
         if (q == "\047") { if (c == "\047") q = ""; else tok = tok (c == "\n" ? " " : c); continue }
         if (q == "\"") {
-          if (c == "\"") q = ""
-          else if (c == "\\" && i < len && index("\"\\$`", substr(s, i + 1, 1))) { i++; tok = tok substr(s, i, 1) }
+          if (c == "\"") { q = ""; qend = length(tok) }
+          else if (c == "\\" && i < len && index("\"\\$`", substr(s, i + 1, 1))) { i++; dqesc = 1; tok = tok substr(s, i, 1) }
           else tok = tok (c == "\n" ? " " : c)
           continue
         }
-        if (c == "\047" || c == "\"") { q = c; intok = 1; quoted = 1; continue }
+        if (c == "\047" || c == "\"") { q = c; intok = 1; quoted = 1; nsec++; if (c == "\047") sq = 1; else qstart = length(tok); continue }
         if (c == "\\") { if (i < len) { i++; if (substr(s, i, 1) != "\n") { tok = tok substr(s, i, 1); intok = 1 } } continue }
         if (c == "#" && !intok) { while (i < len && substr(s, i + 1, 1) != "\n") i++; continue }
         if (c == " " || c == "\t") { flush(); continue }
@@ -638,11 +654,18 @@ check_git() {  # check_git INDEX ; reads seg_t, seg_q, cwd
 
 # --- gh -----------------------------------------------------------------------------------------
 
-valid_head_val() {  # a 40-hex SHA, or ${NAME:?} / ${NAME:?word}: the shell aborts the command when NAME is empty or unset
-  [[ "$1" =~ ^[0-9a-f]{40}$ || "$1" =~ ^\$\{[A-Za-z_][A-Za-z0-9_]*:\?[A-Za-z0-9_.-]*\}$ ]]
+valid_head_val() {  # valid_head_val TOKEN QKIND PREFIX: a 40-hex SHA, or the whole value exactly "${NAME:?word}", double-quoted
+  # TOKEN is the token text; PREFIX is the text before the value ("" or --match-head-commit=). QKIND is the
+  # tokeniser kind: d<N> means exactly one double-quoted section, opening at offset N and ending the token,
+  # so the value is that whole section and the shell aborts the command when NAME is empty or unset.
+  local t=$1 qk=$2 pre=$3
+  [[ "${t:0:${#pre}}" == "$pre" ]] || return 1
+  [[ "${t:${#pre}}" =~ ^[0-9a-f]{40}$ ]] && return 0
+  [[ "$qk" == "d${#pre}" ]] || return 1
+  [[ "${t:${#pre}}" =~ ^\$\{[A-Za-z_][A-Za-z0-9_]*:\?[A-Za-z0-9_.-]*\}$ ]]
 }
 
-check_gh() {  # check_gh INDEX ; reads seg_t
+check_gh() {  # check_gh INDEX ; reads seg_t, seg_q
   local n=${#seg_t[@]} k a a1="" a2="" skip=0 idx1=-1
   for ((k = $1 + 1; k < n; k++)); do
     a=${seg_t[k]}
@@ -661,13 +684,13 @@ check_gh() {  # check_gh INDEX ; reads seg_t
         [[ "$a" == --admin ]] && block "--admin bypasses required checks" || true
         if ((want)); then
           want=0
-          if valid_head_val "$a"; then have=1; else block "--match-head-commit needs a 40-hex SHA or \"\${sha:?}\" (sha=\$(scripts/verify check PR)); a bare \$sha may be empty"; fi
+          if valid_head_val "$a" "${seg_q[k]}" ""; then have=1; else block "--match-head-commit needs a 40-hex SHA or \"\${sha:?}\" (sha=\$(scripts/verify check PR)); a bare \$sha may be empty"; fi
           continue
         fi
         case "$a" in
           --match-head-commit) want=1 ;;
           --match-head-commit=*)
-            if valid_head_val "${a#--match-head-commit=}"; then have=1; else block "--match-head-commit needs a 40-hex SHA or \"\${sha:?}\" (sha=\$(scripts/verify check PR)); a bare \$sha may be empty"; fi ;;
+            if valid_head_val "$a" "${seg_q[k]}" "--match-head-commit="; then have=1; else block "--match-head-commit needs a 40-hex SHA or \"\${sha:?}\" (sha=\$(scripts/verify check PR)); a bare \$sha may be empty"; fi ;;
           --disable-auto) have=1 ;;
         esac
       done
@@ -831,7 +854,7 @@ check_git_env() {  # GIT_CONFIG_* and editor assignments in a segment that runs 
 }
 
 scan() {  # scan TEXT DEPTH
-  local text=$1 depth=$2 line kind code had pending=0 subdepth=0 bt=0 insub cond=0
+  local text=$1 depth=$2 line kind rest code had pending=0 subdepth=0 bt=0 insub cond=0
   local -a seg_t=() seg_q=()
   if ! code=$(strip_heredocs "$text"); then
     block "ambiguous heredoc delimiter (mixed quoted and unquoted parts); use a plain <<'EOF'"
@@ -853,7 +876,11 @@ scan() {  # scan TEXT DEPTH
         s) [[ "$line" == 's`' ]] && bt=$((1 - bt)) || true ;;
       esac
     else
-      seg_t+=("${line:1}"); seg_q+=("$kind")
+      if [[ "$kind" == d ]]; then   # d<offset>:<text>
+        rest=${line:1}; seg_t+=("${rest#*:}"); seg_q+=("d${rest%%:*}")
+      else
+        seg_t+=("${line:1}"); seg_q+=("$kind")
+      fi
     fi
   done < <(tokenize "$code")
   check_segment "$depth" "$pending" $((subdepth > 0 || bt))
@@ -864,7 +891,7 @@ scan_redirects() {  # scan_redirects DEPTH WRAPPED: here-strings fed to a shell 
   ((depth < 4)) || return 0
   for ((i = 0; i < ${#rd_op[@]}; i++)); do
     t=${rd_tgt[i]}
-    [[ "${rd_q[i]}" == q ]] || continue
+    [[ "${rd_q[i]}" == [qd]* ]] || continue
     # shellcheck disable=SC2016  # matching the literal text $(
     if [[ "$t" == *'$('* || "$t" == *'`'* ]]; then scan "$t" $((depth + 1))
     elif [[ "${rd_op[i]}" == *'<<<' ]] && ((wrapped)); then scan "$t" $((depth + 1)); fi
@@ -908,7 +935,7 @@ check_segment() {  # check_segment DEPTH PIPED SUB ; reads seg_t, seg_q (SUB=1: 
     # the names as a word in any segment (=, +=, read, export, declare, ...). A quoted mention in the text
     # of a git/gh command (commit message, PR body) is data and stays allowed.
     if [[ "$t" =~ (^|[^A-Za-z0-9_])WARDENLENS_ALLOW_(REWRITE|WORKFLOWS)($|[^A-Za-z0-9_]) ]]; then
-      if [[ "${seg_q[i]}" != q || ( "${seg_t[0]}" != git && "${seg_t[0]}" != gh ) ]]; then
+      if [[ "${seg_q[i]}" == t || ( "${seg_t[0]}" != git && "${seg_t[0]}" != gh ) ]]; then
         block "WARDENLENS_ALLOW_REWRITE / WARDENLENS_ALLOW_WORKFLOWS are human-only switches (history rewrites, workflow changes); agents never set them"
       fi
     fi
@@ -918,7 +945,7 @@ check_segment() {  # check_segment DEPTH PIPED SUB ; reads seg_t, seg_q (SUB=1: 
              case "${seg_t[k]}" in -C|-C?*|--chdir|--chdir=*) cwd_unknown=1 ;; -*|*=*) ;; *) break ;; esac
            done ;;
     esac
-    if [[ "${seg_q[i]}" == q && "$depth" -lt 4 ]]; then
+    if [[ "${seg_q[i]}" == [qd]* && "$depth" -lt 4 ]]; then
       # shellcheck disable=SC2016  # matching the literal text $(
       if ((wrapped)) || [[ "$t" == *'$('* || "$t" == *'`'* ]]; then scan "$t" $((depth + 1)); fi
     fi
