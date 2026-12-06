@@ -971,12 +971,20 @@ fn check_banned(path: &str, code: &str, home: bool, index_rs: bool) {
         // The type that reads rows through the background handle's bare lock: `Storage::open`
         // builds it, and an alias of `Storage` would hide that call, not this name.
         "StorageFiles",
+        // A macro defined in one module and expanded in another can write a helper that no scan of
+        // the expansion site sees; none exists in `wiring/`, so none may be added (#509).
+        "macro_rules!",
+        // A raw identifier (`r#read`) is a definition the name matches below would not see.
+        "r#",
+        // A module file chosen by path would put a source outside the scan.
+        "#[path",
     ] {
         assert!(
             !code.contains(needle),
             "{path}: `{needle}` is banned in wiring/"
         );
     }
+    check_test_mods(path, code);
     assert!(
         home || !code.contains("try_lock"),
         "{path}: `try_lock` outside the timed-lock module"
@@ -1082,6 +1090,55 @@ const PIN_READ_PREAUTH: &str = "fn read_preauth<R, F>(&self, work: F) -> Result<
     {
         self.cell.read(Caller::PreAuth, work).await
     }";
+const PIN_WRITE: &str = "fn write<R, F>(&self, work: F) -> Result<R, RequestError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Index) -> R + Send + 'static,
+    {
+        self.cell.write(work).await
+    }";
+const PIN_STRUCT: &str = "#[derive(Clone)]
+pub(crate) struct SharedIndex {
+    cell: Arc<IndexCell>,
+}";
+const PIN_WITH_TIMING: &str = "fn with_timing(
+    index: Index,
+    clock: Arc<dyn MonotonicClock>,
+    sleeper: Arc<dyn Sleeper>,
+) -> (SharedIndex, BackgroundIndex) {
+    let cell = Arc::new(IndexCell::new(index, clock, sleeper));
+    (
+        SharedIndex {
+            cell: Arc::clone(&cell),
+        },
+        BackgroundIndex { cell },
+    )
+}";
+const PIN_USE_TOKEN: &str =
+    "use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};";
+const PIN_USE_STORAGE: &str = "use wardenlens_core::storage::{
+    IndexedSegment, SegmentCursor, SegmentId, SegmentIndex, SegmentListError, SegmentLister,
+    SegmentPage, StoredSegment, Tier, TierTotals,
+};";
+/// The cfg attributes `index.rs` has (and the only ones it may have).
+const PIN_CFGS: [&str; 2] = [
+    "#[cfg(test)]modtests;",
+    "#[cfg(test)]useself::cell::{LockTimeout,lock_until};",
+];
+/// Every `impl .. SharedIndex` header of `index.rs`, and of its child `auth.rs`.
+const INDEX_IMPLS: [&str; 5] = [
+    "implstd::fmt::DebugforSharedIndex",
+    "implSegmentLookupforSharedIndex",
+    "implSegmentListerforSharedIndex",
+    "implTokenStoreforSharedIndex",
+    "implSharedIndex",
+];
+const AUTH_IMPLS: [&str; 4] = [
+    "implSharedIndex",
+    "implUserStoreforSharedIndex",
+    "implUserAdminforSharedIndex",
+    "implSessionStoreforSharedIndex",
+];
 const PIN_USE_CELL: &str =
     "use self::cell::{Caller, IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};";
 
@@ -1131,8 +1188,18 @@ fn check_port_methods(path: &str, header: &str, body: &str) {
     );
 }
 
-/// Every `impl` header of `code` that names a port trait, as (position, header, body), wherever it
-/// sits: after any character, in a nested module, path-qualified, behind an attribute.
+/// True when `header` has `word` as a whole word directly followed by `for` (`implTokenStorefor..`,
+/// `impl<T>TokenStorefor..`), not `TokenStoreError`.
+fn names_port(header: &str, word: &str) -> bool {
+    header.match_indices(word).any(|(i, _)| {
+        header[i + word.len()..].starts_with("for")
+            && (header[..i].ends_with("impl")
+                || !header[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Every `impl` header of `code` that implements a port trait, as (position, header, body),
+/// wherever it sits: after any character, in a nested module, path-qualified, behind an attribute.
 fn port_impls(code: &str) -> Vec<(usize, &str, &str)> {
     let mut out = Vec::new();
     for (at, _) in code.match_indices("impl") {
@@ -1140,11 +1207,102 @@ fn port_impls(code: &str) -> Vec<(usize, &str, &str)> {
             continue;
         };
         let header = &code[at..open];
-        if header.contains("TokenStore") || header.contains("SegmentLister") {
+        if names_port(header, "TokenStore") || names_port(header, "SegmentLister") {
             out.push((at, header, &code[open..block_end(code, open)]));
         }
     }
     out
+}
+
+/// Every `impl` header of `code` that names `SharedIndex` at all (any trait, any spelling), as
+/// (position, header, body).
+fn shared_index_impls(code: &str) -> Vec<(usize, &str, &str)> {
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("impl") {
+        let Some(open) = code[at..].find('{').map(|o| o + at) else {
+            continue;
+        };
+        let header = &code[at..open];
+        if header.contains("SharedIndex") {
+            out.push((at, header, &code[open..block_end(code, open)]));
+        }
+    }
+    out
+}
+
+/// Every impl naming `SharedIndex` in `code` is one of `allowed`, once each, at the top level.
+fn check_shared_index_impls(path: &str, code: &str, allowed: &[&str]) {
+    let found = shared_index_impls(code);
+    for (_, header, _) in &found {
+        assert!(
+            allowed.contains(header),
+            "{path}: `{header}` is not an allowed impl for `SharedIndex`"
+        );
+    }
+    for header in allowed {
+        let n = found.iter().filter(|(_, h, _)| h == header).count();
+        assert_eq!(n, 1, "{path}: `{header}` count");
+    }
+    for (at, header, _) in &found {
+        assert!(
+            depth_at(code, *at) == 0,
+            "{path}: `{header}` is nested (cfg)"
+        );
+    }
+}
+
+/// `mod tests;` is skipped by the scan (it is test code), so every one must be test-only.
+fn check_test_mods(path: &str, code: &str) {
+    for (at, _) in code.match_indices("modtests;") {
+        let before = &code[..at];
+        // Past a visibility: `pub` or `pub(in crate::wiring)`.
+        let before = if before.ends_with(')') {
+            before.rfind("pub(").map_or(before, |p| &before[..p])
+        } else {
+            before.strip_suffix("pub").unwrap_or(before)
+        };
+        assert!(
+            before.ends_with("#[cfg(test)]"),
+            "{path}: `mod tests;` without `#[cfg(test)]` (the scan skips it)"
+        );
+    }
+}
+
+/// The rules for a source outside `wiring/` (`code` is [`code_only`] of it): it may not implement
+/// anything for `SharedIndex` or a port, nor rename the handle, nor hide a `mod tests;`.
+fn check_cli_source(path: &str, code: &str) {
+    assert!(
+        shared_index_impls(code).is_empty() && port_impls(code).is_empty(),
+        "{path}: an impl for `SharedIndex` or a port outside wiring/"
+    );
+    assert!(!code.contains("SharedIndexas"), "{path}: `SharedIndexas`");
+    assert!(!code.contains("#[path"), "{path}: `#[path`");
+    check_test_mods(path, code);
+}
+
+/// Every source of the CLI outside `wiring/`, test modules aside (`mod tests;` is gated above).
+fn cli_sources(dir: &Path, out: &mut Vec<(String, String)>) {
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name != "tests" && name != "wiring" {
+                cli_sources(&path, out);
+            }
+        } else if Path::new(&name).extension().is_some_and(|e| e == "rs") && name != "tests.rs" {
+            out.push((
+                path.display().to_string(),
+                fs::read_to_string(&path).unwrap(),
+            ));
+        }
+    }
+}
+
+/// The brace depth at byte `at` of `code`.
+fn depth_at(code: &str, at: usize) -> i64 {
+    code[..at].bytes().fold(0_i64, |d, b| {
+        d + i64::from(b == b'{') - i64::from(b == b'}')
+    })
 }
 
 /// The start of every definition `fn NAME` followed by `<` or `(` (`code` without white space).
@@ -1159,31 +1317,40 @@ fn fn_defs<'a>(code: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The port impls and the helpers they call, as a pass list (#509): exactly one `impl TokenStore
-/// for SharedIndex` and one `impl SegmentLister for SharedIndex`, at the top level of the file with
-/// no attribute (so no `cfg`), no `macro_rules!` anywhere, `Caller` named only by its import and
-/// the two helpers, and each helper exactly its pinned body, defined once.
+/// The structure of `index.rs` that decides which permit share a request takes, as pass lists
+/// (#509). Threat model: the scan guards against ACCIDENTAL regressions of the #420 kind (a
+/// lookup moved onto the wrong share) and against a single-file edit a reviewer could miss.
+/// A deliberate multi-file evasion (a decoy trait, a production-only alias or helper, a macro
+/// defined in another module) is caught because it must change the pinned structure in a visible
+/// way, and every such change is refused here:
 ///
-/// Gap that remains: `cfg(test)`-only code in other crates or in `wiring/` files other than
-/// `index.rs` is judged by `check_other_source` (no port impl at all), not here; a source of a
-/// build script or a procedural macro that rewrites `index.rs` is out of scope for a text scan.
+/// - each port method, the three inherent helpers (`read`, `read_preauth`, `write`), the whole
+///   inherent `impl SharedIndex`, `with_timing`, `struct SharedIndex` and the two `use` lines that
+///   import the port traits are pinned to their exact `code_only` text;
+/// - every `impl .. SharedIndex` (whatever the trait is called) is in the allowed set, once each,
+///   at the top level; `type` aliases and inline modules are refused; `Caller` is named 3 times;
+/// - the only `cfg` in the file are the two it has today; `macro_rules!`, raw identifiers (`r#`)
+///   and `#[path` are refused in every `wiring/` source, `Caller`, `IndexCell` and the port trait
+///   renames (`as`) in every other one, and no other source implements anything for `SharedIndex`
+///   except the allowed set of `auth.rs` (`check_other_source`, `cli_sources_do_not_impl_shared`).
+///
+/// Out of scope, stated: macros from other crates; `cfg_attr(path = ..)` on `mod index` in
+/// `wiring/mod.rs` or any edit that makes `index.rs` not the file scanned; a build script or
+/// proc macro; the share `auth.rs`'s own helpers pick (behavioural tests, and `auth.rs` may
+/// contain no `cfg`); `cfg(test)`-only code in other crates.
 fn check_ports(path: &str, code: &str) {
     assert!(
-        !code.contains("macro_rules!"),
-        "{path}: `macro_rules!` in index.rs"
+        PIN_CFGS.iter().all(|c| code.matches(c).count() == 1) && code.matches("cfg").count() == 2,
+        "{path}: a `cfg` other than the two `index.rs` has"
     );
-    assert!(
-        !code.contains("cfg!(") && !code.contains("cfg_attr"),
-        "{path}: `cfg!(` or `cfg_attr` in index.rs"
-    );
+    check_shared_index_impls(path, code, &INDEX_IMPLS);
+    check_structure(path, code);
+    check_use_lines(path, code);
     let ports = port_impls(code);
     for (at, header, _) in &ports {
-        let depth = code[..*at].bytes().fold(0_i64, |d, b| {
-            d + i64::from(b == b'{') - i64::from(b == b'}')
-        });
         assert!(
-            depth == 0 && !code[..*at].ends_with([']', ')']),
-            "{path}: `{header}` is nested or behind an attribute (cfg)"
+            !code[..*at].ends_with([']', ')']),
+            "{path}: `{header}` is behind an attribute (cfg)"
         );
     }
     for (name, header) in [
@@ -1201,11 +1368,6 @@ fn check_ports(path: &str, code: &str) {
         check_port_methods(path, header, body);
     }
     assert_eq!(
-        code.matches(code_only(PIN_USE_CELL).as_str()).count(),
-        1,
-        "{path}: the `cell` import"
-    );
-    assert_eq!(
         code.matches("Caller").count(),
         3,
         "{path}: `Caller` is named only by its import and the two helpers"
@@ -1217,6 +1379,100 @@ fn check_ports(path: &str, code: &str) {
             defs[0],
             code_only(pin),
             "{path}: `{name}` is not its pinned form"
+        );
+    }
+}
+
+/// `struct SharedIndex`, the inherent impl and `with_timing` as pinned; no `type` alias at the top
+/// level and no inline module.
+fn check_structure(path: &str, code: &str) {
+    let pin_struct = code_only(PIN_STRUCT);
+    assert_eq!(
+        code.matches("structSharedIndex").count(),
+        1,
+        "{path}: `struct SharedIndex` count"
+    );
+    assert_eq!(
+        code.matches(pin_struct.as_str()).count(),
+        1,
+        "{path}: `struct SharedIndex` is not its pinned form"
+    );
+    let inherent: Vec<_> = shared_index_impls(code)
+        .into_iter()
+        .filter(|(_, h, _)| *h == "implSharedIndex")
+        .collect();
+    let mut expected = String::from("{");
+    for pin in [PIN_READ, PIN_READ_PREAUTH, PIN_WRITE] {
+        expected.push_str("pub(crate)async");
+        expected.push_str(&code_only(pin));
+    }
+    expected.push('}');
+    assert_eq!(
+        inherent.first().map(|(_, _, b)| *b),
+        Some(expected.as_str()),
+        "{path}: `impl SharedIndex` is not its pinned form"
+    );
+    let with_timing = fn_defs(code, "with_timing");
+    assert_eq!(
+        with_timing.first().copied(),
+        Some(code_only(PIN_WITH_TIMING).as_str()),
+        "{path}: `with_timing` is not its pinned form"
+    );
+    assert_eq!(with_timing.len(), 1, "{path}: `with_timing` count");
+    for (at, _) in code.match_indices("type") {
+        let item = at == 0 || code[..at].ends_with([';', '}', ']']);
+        let named = code[at + 4..].starts_with(|c: char| c.is_alphabetic() || c == '_');
+        assert!(
+            !(item && named && depth_at(code, at) == 0),
+            "{path}: a `type` alias"
+        );
+    }
+    for (at, _) in code.match_indices("mod") {
+        let item = at == 0 || code[..at].ends_with([';', '{', '}', ']', ')']);
+        let rest = &code[at + 3..];
+        if item && rest.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'));
+            assert!(
+                end.is_some_and(|e| rest[e..].starts_with(';')),
+                "{path}: an inline module"
+            );
+        }
+    }
+}
+
+/// Every `use` that names a port trait is one of the two pinned lines (no `as`, no other path).
+fn check_use_lines(path: &str, code: &str) {
+    let pins = [code_only(PIN_USE_TOKEN), code_only(PIN_USE_STORAGE)];
+    assert!(
+        !code.contains("TokenStoreas") && !code.contains("SegmentListeras"),
+        "{path}: a port trait renamed with `as`"
+    );
+    assert!(
+        !code.contains("SharedIndexas") && !code.contains("IndexCellas"),
+        "{path}: `SharedIndex` or `IndexCell` renamed with `as`"
+    );
+    for pin in &pins {
+        assert_eq!(
+            code.matches(pin.as_str()).count(),
+            1,
+            "{path}: `{pin}` count"
+        );
+    }
+    assert_eq!(
+        code.matches(code_only(PIN_USE_CELL).as_str()).count(),
+        1,
+        "{path}: the `cell` import"
+    );
+    for (at, _) in code.match_indices("use") {
+        let item = at == 0
+            || code[..at].ends_with([';', '{', '}', ']', ')'])
+            || code[..at].ends_with("pub");
+        let stmt = code[at..].find(';').map_or(code.len(), |e| e + at + 1);
+        let stmt = &code[at..stmt];
+        let names = stmt.contains("TokenStore") || stmt.contains("SegmentLister");
+        assert!(
+            !(item && names) || pins.iter().any(|p| p == stmt),
+            "{path}: a `use` of a port trait other than the pinned lines"
         );
     }
 }
@@ -1305,6 +1561,19 @@ fn storage_type_alias(code: &str) -> bool {
     })
 }
 
+/// `auth.rs` implements the auth ports for `SharedIndex` (its allowed set); no other source
+/// implements anything for it.
+fn check_shared_index_impls_elsewhere(path: &str, code: &str) {
+    if path.ends_with("index/auth.rs") {
+        check_shared_index_impls(path, code, &AUTH_IMPLS);
+    } else {
+        assert!(
+            shared_index_impls(code).is_empty(),
+            "{path}: an impl for `SharedIndex` outside index.rs and auth.rs"
+        );
+    }
+}
+
 /// The rules for every other wiring source (`code` is [`code_only`] of it).
 fn check_other_source(path: &str, code: &str) {
     assert!(
@@ -1315,6 +1584,23 @@ fn check_other_source(path: &str, code: &str) {
     assert!(
         port_impls(code).is_empty(),
         "{path}: a port impl (`TokenStore`, `SegmentLister`) outside wiring/index.rs"
+    );
+    check_shared_index_impls_elsewhere(path, code);
+    for needle in [
+        "Caller",
+        "IndexCell",
+        "TokenStoreas",
+        "SegmentListeras",
+        "SharedIndexas",
+    ] {
+        assert!(
+            !code.contains(needle),
+            "{path}: `{needle}` outside index.rs and cell.rs"
+        );
+    }
+    assert!(
+        !path.ends_with("index/auth.rs") || !code.contains("cfg"),
+        "{path}: `cfg` in auth.rs (its helpers pick the share)"
     );
     // `Storage::open` and `open_with` build a `StorageFiles` that reads rows through the
     // background handle's bare lock; the service uses `open_on`, which requires a lookup.
@@ -1339,6 +1625,19 @@ fn check_other_source(path: &str, code: &str) {
         path.ends_with("wiring/mod.rs") || !code.contains("BackgroundIndex"),
         "{path} names `BackgroundIndex`"
     );
+}
+
+#[test]
+fn no_source_outside_wiring_implements_for_the_shared_index() {
+    let mut files = Vec::new();
+    cli_sources(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    assert!(files.len() > 10, "the scan found the sources");
+    for (path, text) in &files {
+        check_cli_source(path, &code_only(text));
+    }
 }
 
 #[test]
@@ -1410,3 +1709,5 @@ mod adversary_490_r3;
 mod ticket_509;
 
 mod adversary_509_r1;
+
+mod adversary_509_r2;

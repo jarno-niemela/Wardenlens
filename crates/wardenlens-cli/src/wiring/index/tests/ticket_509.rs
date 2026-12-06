@@ -34,14 +34,17 @@ fn the_real_source_passes() {
 
 /// Every (label, variant, message) row differs from the real source and is refused with the message.
 pub(super) fn assert_refused(src: &str, rows: &[(&str, String, &str)]) {
+    let mut wrong = Vec::new();
     for (label, variant, message) in rows {
-        assert!(variant != src, "{label}: the variant changed nothing");
         let got = refusal(variant);
-        assert!(
-            got.as_deref().is_some_and(|m| m.contains(message)),
-            "{label}: expected a refusal containing {message:?}, got {got:?}"
-        );
+        if variant == src || !got.as_deref().is_some_and(|m| m.contains(message)) {
+            wrong.push(format!(
+                "{label}: expected a refusal containing {message:?}, got {:?}",
+                got.map(|g| g.chars().take(160).collect::<String>())
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -114,7 +117,7 @@ fn the_find_authenticated_clauses_each_refuse_their_variant() {
                 &format!("    macro_rules! m {{ () => {{}}; }}\n{FIND_AUTH_FN}"),
                 1,
             ),
-            "`macro_rules!` in index.rs",
+            "`macro_rules!` is banned",
         ),
     ];
     assert_refused(&src, &rows);
@@ -162,7 +165,7 @@ fn the_lister_clauses_each_refuse_their_variant() {
                 &format!("{LIST_ANCHOR} macro_rules! m {{ () => {{}}; }}"),
                 1,
             ),
-            "`macro_rules!` in index.rs",
+            "`macro_rules!` is banned",
         ),
     ];
     assert_refused(&src, &rows);
@@ -211,7 +214,7 @@ fn the_port_impls_are_found_anywhere_and_refused_with_cfg_or_beside_a_second() {
         (
             "a cfg attribute on the impl",
             src.replacen(PORT_IMPL, &format!("#[cfg(not(test))]\n{PORT_IMPL}"), 1),
-            "nested or behind an attribute",
+            "a `cfg` other than the two",
         ),
         (
             "a cfg_attr on the impl",
@@ -220,12 +223,12 @@ fn the_port_impls_are_found_anywhere_and_refused_with_cfg_or_beside_a_second() {
                 &format!("#[cfg_attr(test, allow(unused))]\n{PORT_IMPL}"),
                 1,
             ),
-            "`cfg!(` or `cfg_attr`",
+            "a `cfg` other than the two",
         ),
         (
             "the impl inside a module",
             src.replacen(&real, &format!("mod m {{\nuse super::*;\n{real}\n}}"), 1),
-            "nested or behind an attribute",
+            "is nested (cfg)",
         ),
         (
             "a second impl of the same port",
@@ -238,7 +241,7 @@ fn the_port_impls_are_found_anywhere_and_refused_with_cfg_or_beside_a_second() {
         (
             "a path-qualified header",
             src.replacen(PORT_IMPL, "impl self::TokenStore for SharedIndex {", 1),
-            "a `TokenStore` impl other than",
+            "is not an allowed impl for `SharedIndex`",
         ),
         (
             "a header after `unsafe`",
@@ -282,7 +285,7 @@ fn the_helpers_and_the_rest_of_the_file_are_pinned() {
                 "self.cell.read(Caller::PreAuth, work)",
                 1,
             ),
-            "`read` is not its pinned form",
+            "`impl SharedIndex` is not its pinned form",
         ),
         (
             "an extra mention of Caller",
@@ -292,12 +295,12 @@ fn the_helpers_and_the_rest_of_the_file_are_pinned() {
         (
             "a module-level macro",
             format!("{src}\nmacro_rules! m {{ () => {{}}; }}"),
-            "`macro_rules!` in index.rs",
+            "`macro_rules!` is banned",
         ),
         (
             "a cfg! call",
             format!("{src}\nconst C: bool = cfg!(test);"),
-            "`cfg!(` or `cfg_attr`",
+            "a `cfg` other than the two",
         ),
         (
             "a macro call inside a port method",
@@ -338,5 +341,321 @@ fn a_port_impl_in_another_wiring_source_is_refused() {
             .and_then(|e| e.downcast_ref::<String>().cloned())
             .unwrap_or_default();
         assert!(err.contains("a port impl"), "{header}: {err:?}");
+    }
+}
+
+const CELL_USE: &str = "use self::cell::{Caller, IndexCell,";
+const INHERENT: &str = "impl SharedIndex {\n";
+const READ_PRE: &str = "pub(crate) async fn read_preauth<R, F>(&self, work: F) -> Result<R, RequestError>\n    where\n        R: Send + 'static,\n        F: FnOnce(&Index) -> R + Send + 'static,\n    {\n        self.cell.read(Caller::PreAuth, work).await\n    }";
+
+fn auth_source() -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wiring/index/auth.rs"))
+        .unwrap()
+}
+
+/// Round 3: the structure around the pinned bodies (cfg, raw identifiers, renamed traits, the
+/// handle's own type, aliases, modules) is a pass list too.
+#[test]
+fn the_structure_around_the_pinned_bodies_is_pinned() {
+    let src = current();
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "a raw identifier on a cfg(not(test)) helper",
+            format!(
+                "{src}\n#[cfg(not(test))]\nimpl SharedIndex {{ {} }}",
+                READ_PRE.replace("fn read_preauth", "fn r#read_preauth")
+            ),
+            "`r#` is banned",
+        ),
+        (
+            "a raw identifier alone",
+            src.replacen("self.read_preauth(move", "self.r#read_preauth(move", 1),
+            "`r#` is banned",
+        ),
+        (
+            "cfg on the inherent impl",
+            src.replacen(INHERENT, &format!("#[cfg(not(test))]\n{INHERENT}"), 1),
+            "a `cfg` other than the two",
+        ),
+        (
+            "cfg on the struct",
+            src.replacen(
+                "pub(crate) struct SharedIndex",
+                "#[cfg(test)]\npub(crate) struct SharedIndex",
+                1,
+            ),
+            "a `cfg` other than the two",
+        ),
+        (
+            "cfg on with_timing",
+            src.replacen("fn with_timing(", "#[cfg(not(test))]\nfn with_timing(", 1),
+            "a `cfg` other than the two",
+        ),
+        (
+            "one of the two known cfg removed",
+            src.replacen("#[cfg(test)]\nmod tests;", "mod tests;", 1),
+            "without `#[cfg(test)]`",
+        ),
+    ];
+    assert_refused(&src, &rows);
+}
+
+/// Round 3: impls for the handle, and the port trait imports.
+#[test]
+fn every_impl_for_the_handle_and_every_port_import_is_pinned() {
+    let src = current();
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "an impl of a renamed trait for the handle",
+            format!("{src}\nimpl Port for SharedIndex {{}}"),
+            "is not an allowed impl for `SharedIndex`",
+        ),
+        (
+            "an impl with a where clause for the handle",
+            format!("{src}\nimpl<T> Port<T> for SharedIndex where T: Send {{}}"),
+            "is not an allowed impl for `SharedIndex`",
+        ),
+        (
+            "the token trait renamed on import",
+            src.replacen(
+                "TokenRecord, TokenStore, TokenStoreError",
+                "TokenRecord, TokenStore as Port, TokenStoreError",
+                1,
+            ),
+            "renamed with `as`",
+        ),
+        (
+            "the lister trait renamed on import",
+            src.replacen("SegmentLister,\n", "SegmentLister as Lister,\n", 1),
+            "renamed with `as`",
+        ),
+        (
+            "another path for a port trait",
+            src.replacen(
+                CELL_USE,
+                &format!("use self::auth::TokenStore;\n{CELL_USE}"),
+                1,
+            ),
+            "a `use` of a port trait other than the pinned lines",
+        ),
+        (
+            "an alias of the handle",
+            src.replacen(
+                CELL_USE,
+                &format!("use self::cell::IndexCell as Cell2;\n{CELL_USE}"),
+                1,
+            ),
+            "renamed with `as`",
+        ),
+    ];
+    assert_refused(&src, &rows);
+}
+
+/// Round 3: the handle's own type, aliases, modules and the pinned helper impl.
+#[test]
+fn the_handle_struct_aliases_modules_and_helper_impl_are_pinned() {
+    let src = current();
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "a type alias",
+            format!("{src}\ntype CellHandle = Arc<IndexCell>;"),
+            "a `type` alias",
+        ),
+        (
+            "the handle's cell of another type",
+            src.replacen("cell: Arc<IndexCell>,", "cell: CellHandle,", 1),
+            "`struct SharedIndex` is not its pinned form",
+        ),
+        (
+            "a second struct SharedIndex",
+            format!("{src}\nstruct SharedIndex;"),
+            "`struct SharedIndex` count",
+        ),
+        (
+            "a second with_timing",
+            format!("{src}\nfn with_timing() {{}}"),
+            "`with_timing` count",
+        ),
+        (
+            "a second inherent impl",
+            format!("{src}\nimpl SharedIndex {{}}"),
+            "`implSharedIndex` count",
+        ),
+        (
+            "with_timing changed",
+            src.replacen(
+                "let cell = Arc::new(IndexCell::new(index, clock, sleeper));",
+                "let cell = Arc::new(IndexCell::new(index, clock, sleeper)); let _x = 1;",
+                1,
+            ),
+            "`with_timing` is not its pinned form",
+        ),
+        (
+            "an inline module",
+            format!("{src}\nmod extra {{}}"),
+            "an inline module",
+        ),
+        (
+            "a macro expanded inside the inherent impl",
+            src.replacen(INHERENT, &format!("{INHERENT}    auth::helpers!();\n"), 1),
+            "`impl SharedIndex` is not its pinned form",
+        ),
+        (
+            "the write helper changed",
+            src.replacen(
+                "self.cell.write(work).await",
+                "self.cell.write(work).await.map_err(|e| e)",
+                1,
+            ),
+            "`impl SharedIndex` is not its pinned form",
+        ),
+    ];
+    assert_refused(&src, &rows);
+}
+
+/// The panic message of `check_other_source` on `text` as the source at `path`, or `None`.
+fn other_refusal(path: &'static str, text: &str) -> Option<String> {
+    let code = code_only(text);
+    std::panic::catch_unwind(move || check_other_source(path, &code))
+        .err()
+        .map(|e| e.downcast_ref::<String>().cloned().unwrap_or_default())
+}
+
+/// Every row (label, path, source, message) is refused by `check_other_source` with the message.
+fn check_rows(rows: &[(&str, &'static str, String, &str)]) {
+    for (label, path, text, message) in rows {
+        let got = other_refusal(path, text);
+        assert!(
+            got.as_deref().is_some_and(|m| m.contains(message)),
+            "{label}: {got:?}"
+        );
+    }
+}
+
+/// The other sources: `macro_rules!`, `Caller`, `cfg` in `auth.rs`, a hidden `mod tests;`, and the
+/// port-trait word rule (`TokenStoreError` is not the port).
+#[test]
+fn the_other_wiring_sources_are_pinned_too() {
+    let auth = auth_source();
+    let rows: Vec<(&str, &'static str, String, &str)> = vec![
+        (
+            "macro_rules! in auth.rs",
+            "wiring/index/auth.rs",
+            format!("{auth}\nmacro_rules! m {{ () => {{}}; }}"),
+            "`macro_rules!` is banned",
+        ),
+        (
+            "macro_rules! in another source",
+            "wiring/x.rs",
+            "macro_rules! m { () => {}; }".to_owned(),
+            "`macro_rules!` is banned",
+        ),
+        (
+            "#[path in a wiring source",
+            "wiring/x.rs",
+            "#[path = \"y.rs\"]\nmod y;".to_owned(),
+            "`#[path` is banned",
+        ),
+        (
+            "an extra impl for the handle in auth.rs",
+            "wiring/index/auth.rs",
+            format!("{auth}\nimpl Port for SharedIndex {{}}"),
+            "is not an allowed impl for `SharedIndex`",
+        ),
+        (
+            "an auth impl missing from auth.rs",
+            "wiring/index/auth.rs",
+            auth.replacen(
+                "impl UserAdmin for SharedIndex",
+                "impl UserAdmin for Other",
+                1,
+            ),
+            "`implUserAdminforSharedIndex` count",
+        ),
+        (
+            "a raw identifier elsewhere",
+            "wiring/x.rs",
+            "fn r#read() {}".to_owned(),
+            "`r#` is banned",
+        ),
+    ];
+    check_rows(&rows);
+}
+
+/// Round 3: `Caller`, `IndexCell`, trait renames, `cfg` in `auth.rs` and impls elsewhere.
+#[test]
+fn the_other_sources_may_not_name_the_cell_or_the_handle_impls() {
+    let auth = auth_source();
+    let rows: Vec<(&str, &'static str, String, &str)> = vec![
+        (
+            "Caller outside index.rs",
+            "wiring/x.rs",
+            "fn f(_: Caller) {}".to_owned(),
+            "`Caller` outside",
+        ),
+        (
+            "IndexCell outside index.rs",
+            "wiring/index/auth.rs",
+            format!("{auth}\nstruct W(IndexCell);"),
+            "`IndexCell` outside",
+        ),
+        (
+            "a trait rename elsewhere",
+            "wiring/x.rs",
+            "use a::TokenStore as P;".to_owned(),
+            "`TokenStoreas`",
+        ),
+        (
+            "cfg in auth.rs",
+            "wiring/index/auth.rs",
+            format!("{auth}\n#[cfg(not(test))]\nfn f() {{}}"),
+            "`cfg` in auth.rs",
+        ),
+        (
+            "mod tests; without cfg",
+            "wiring/x.rs",
+            "mod tests;".to_owned(),
+            "without `#[cfg(test)]`",
+        ),
+        (
+            "an impl for the handle in another source",
+            "wiring/x.rs",
+            "impl Port for SharedIndex {}".to_owned(),
+            "an impl for `SharedIndex` outside",
+        ),
+    ];
+    check_rows(&rows);
+    // Accepted: the real auth.rs, a gated `mod tests;`, and an impl for the error type.
+    assert_eq!(other_refusal("wiring/index/auth.rs", &auth), None);
+    assert_eq!(
+        other_refusal(
+            "wiring/x.rs",
+            "#[cfg(test)]\npub(in crate::wiring) mod tests;"
+        ),
+        None
+    );
+    assert_eq!(
+        other_refusal("wiring/x.rs", "impl From<X> for TokenStoreError { }"),
+        None
+    );
+}
+
+/// A source outside `wiring/` is scanned too (`no_source_outside_wiring_implements_for_the_shared
+/// _index` walks them all): these are what it refuses.
+#[test]
+fn a_source_outside_wiring_may_not_implement_for_the_shared_index() {
+    for (text, message) in [
+        ("impl Port for SharedIndex {}", "an impl for `SharedIndex`"),
+        ("impl TokenStore for Other {}", "an impl for `SharedIndex`"),
+        ("use a::SharedIndex as S;", "`SharedIndexas`"),
+        ("#[path = \"x.rs\"]\nmod m;", "`#[path`"),
+        ("mod tests;", "without `#[cfg(test)]`"),
+    ] {
+        let code = code_only(text);
+        let err = std::panic::catch_unwind(move || check_cli_source("src/x.rs", &code))
+            .err()
+            .and_then(|e| e.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(err.contains(message), "{text}: {err:?}");
     }
 }
