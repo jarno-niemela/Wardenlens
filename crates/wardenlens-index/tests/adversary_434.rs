@@ -7,7 +7,7 @@
     reason = "adversary tests: a failed setup step is a test failure"
 )]
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,6 +15,9 @@ use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, Username};
 use wardenlens_index::{Index, IndexError};
+
+mod common;
+use common::proc_locks::{file_id, holds_lock, locks_union};
 
 const T0: i64 = 1_700_000_000_000;
 const HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g";
@@ -42,35 +45,6 @@ fn add(idx: &mut Index, name: &str) {
         now: UnixMs::new(T0).unwrap(),
     })
     .unwrap();
-}
-
-/// The POSIX (fcntl) locks this process holds on the file `ino`, from `/proc/locks`.
-fn posix_locks_on(ino: u64) -> Vec<String> {
-    let pid = std::process::id().to_string();
-    let suffix = format!(":{ino}");
-    // #434 r2 (controller): one read(2) of /proc/locks; read_to_string takes
-    // several reads and can double or drop a line if another process locks
-    // in between.
-    let mut buf = vec![0u8; 1 << 20];
-    let n =
-        std::io::Read::read(&mut std::fs::File::open("/proc/locks").unwrap(), &mut buf).unwrap();
-    buf.truncate(n);
-    String::from_utf8(buf)
-        .unwrap()
-        .lines()
-        .filter(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            f.contains(&"POSIX")
-                && f.contains(&pid.as_str())
-                && f.iter().any(|w| w.ends_with(&suffix))
-        })
-        .map(|l| {
-            l.split_once(':')
-                .map_or(l, |(_, rest)| rest)
-                .trim()
-                .to_owned()
-        })
-        .collect()
 }
 
 /// Descriptors of this process that name `path`.
@@ -161,10 +135,10 @@ fn dropping_the_index_keeps_the_live_readers_posix_lock_on_the_index_file() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
     add(&mut idx, "alice");
-    let ino = std::fs::metadata(&f.path).unwrap().ino();
+    let ino = file_id(&f.path);
     let reader = idx.open_reader().unwrap();
     assert_eq!(reader.list_users().unwrap().len(), 1);
-    let before = posix_locks_on(ino);
+    let before = locks_union(&ino);
     assert!(!before.is_empty(), "WAL connections hold a shared lock");
     drop(idx);
     // The reader's SQLite connection still believes it holds its shared lock on the file; a
@@ -172,7 +146,7 @@ fn dropping_the_index_keeps_the_live_readers_posix_lock_on_the_index_file() {
     // have dropped it.
     assert_eq!(reader.list_users().unwrap().len(), 1);
     assert!(
-        !posix_locks_on(ino).is_empty(),
+        holds_lock(&ino),
         "the reader outlives the Index with no POSIX lock on the file (was {before:?})"
     );
 }
@@ -206,16 +180,16 @@ fn another_process_cannot_take_the_exclusive_lock_under_a_live_reader() {
 fn dropping_the_reader_keeps_the_index_posix_lock() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
-    let ino = std::fs::metadata(&f.path).unwrap().ino();
-    let before = posix_locks_on(ino);
+    let ino = file_id(&f.path);
+    let before = locks_union(&ino);
     for _ in 0..50 {
         let r = idx.open_reader().unwrap();
         r.auth_generation().unwrap();
         drop(r);
     }
-    assert_eq!(posix_locks_on(ino), before);
+    assert_eq!(locks_union(&ino), before);
     add(&mut idx, "alice");
-    assert_eq!(posix_locks_on(ino), before);
+    assert_eq!(locks_union(&ino), before);
 }
 
 #[test]

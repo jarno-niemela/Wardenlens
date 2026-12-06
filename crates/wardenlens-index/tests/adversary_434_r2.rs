@@ -9,7 +9,7 @@
     reason = "adversary tests: a failed setup step is a test failure"
 )]
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -18,6 +18,9 @@ use wardenlens_core::auth_store::NewUser;
 use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, Username};
 use wardenlens_index::{Index, IndexError};
+
+mod common;
+use common::proc_locks::{file_id, holds_lock, locks_union};
 
 const T0: i64 = 1_700_000_000_000;
 const HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g";
@@ -45,41 +48,6 @@ fn add(idx: &mut Index, name: &str) {
         now: UnixMs::new(T0).unwrap(),
     })
     .unwrap();
-}
-
-/// `/proc/locks` in **one** `read(2)`. `std::fs::read_to_string` reads a proc file in several
-/// calls (a small probe first), and the `seq_file` restarts its walk of the global lock list on each
-/// call, so a lock taken or released by any process in between duplicates or hides a line.
-fn proc_locks() -> String {
-    use std::io::Read;
-    let mut buf = vec![0u8; 1 << 20];
-    let n = std::fs::File::open("/proc/locks")
-        .unwrap()
-        .read(&mut buf)
-        .unwrap();
-    buf.truncate(n);
-    String::from_utf8(buf).unwrap()
-}
-
-/// The POSIX (fcntl) locks this process holds on inode `ino`, from `/proc/locks`.
-fn posix_locks_on(ino: u64) -> Vec<String> {
-    let pid = std::process::id().to_string();
-    let suffix = format!(":{ino}");
-    proc_locks()
-        .lines()
-        .filter(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            f.contains(&"POSIX")
-                && f.contains(&pid.as_str())
-                && f.iter().any(|w| w.ends_with(&suffix))
-        })
-        .map(|l| {
-            l.split_once(':')
-                .map_or(l, |(_, rest)| rest)
-                .trim()
-                .to_owned()
-        })
-        .collect()
 }
 
 fn wait_child(mut child: std::process::Child) -> std::process::ExitStatus {
@@ -171,8 +139,8 @@ fn a_refused_reader_open_keeps_the_index_posix_lock() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
     add(&mut idx, "alice");
-    let ino = std::fs::metadata(&f.path).unwrap().ino();
-    let before = posix_locks_on(ino);
+    let ino = file_id(&f.path);
+    let before = locks_union(&ino);
     assert!(!before.is_empty(), "a WAL connection holds a shared lock");
     // 1. A stray -journal: refused after the SQLite open.
     let journal = f.path.with_file_name("index.db-journal");
@@ -180,14 +148,14 @@ fn a_refused_reader_open_keeps_the_index_posix_lock() {
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(matches!(idx.open_reader(), Err(IndexError::PendingJournal)));
     std::fs::remove_file(&journal).unwrap();
-    assert_eq!(posix_locks_on(ino), before, "after the -journal refusal");
+    assert_eq!(locks_union(&ino), before, "after the -journal refusal");
     // 2. An insecure -shm: refused after the SQLite open.
     let shm = f.path.with_file_name("index.db-shm");
     let mode = std::fs::metadata(&shm).unwrap().permissions().mode() & 0o777;
     std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(idx.open_reader().is_err());
     std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(mode)).unwrap();
-    assert_eq!(posix_locks_on(ino), before, "after the -shm refusal");
+    assert_eq!(locks_union(&ino), before, "after the -shm refusal");
     // 3. A symlink at the path: SQLite's NOFOLLOW refuses (no descriptor of the inode at all).
     let real = f.path.with_file_name("real.db");
     std::fs::hard_link(&f.path, &real).unwrap();
@@ -196,7 +164,7 @@ fn a_refused_reader_open_keeps_the_index_posix_lock() {
     assert!(idx.open_reader().is_err());
     std::fs::remove_file(&f.path).unwrap();
     std::fs::rename(&real, &f.path).unwrap();
-    assert_eq!(posix_locks_on(ino), before, "after the symlink refusal");
+    assert_eq!(locks_union(&ino), before, "after the symlink refusal");
     // The consequence that matters: another process still cannot take the file.
     assert!(!child_exclusive_write(&f.path));
     // And the main handle and a fresh reader still work.
@@ -211,11 +179,11 @@ fn refused_opens_by_any_name_keep_a_lone_readers_lock() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
     add(&mut idx, "alice");
-    let ino = std::fs::metadata(&f.path).unwrap().ino();
+    let ino = file_id(&f.path);
     let reader = idx.open_reader().unwrap();
     assert_eq!(names(&reader), ["alice"]);
     drop(idx);
-    let before = posix_locks_on(ino);
+    let before = locks_union(&ino);
     assert!(!before.is_empty(), "a WAL connection holds a shared lock");
     let dir = f.path.parent().unwrap();
     let link = dir.join("alias.db");
@@ -234,7 +202,7 @@ fn refused_opens_by_any_name_keep_a_lone_readers_lock() {
         assert!(rw.is_err(), "{p:?} opened read-write");
         let ro = Index::open_read_only(p);
         assert!(ro.is_err(), "{p:?} opened read-only");
-        assert_eq!(posix_locks_on(ino), before, "after {p:?}");
+        assert_eq!(locks_union(&ino), before, "after {p:?}");
     }
     std::fs::remove_file(&link).unwrap();
     assert!(!child_exclusive_write(&f.path));
@@ -257,8 +225,8 @@ fn a_reader_that_never_read_before_the_index_dropped_stays_current() {
     assert_eq!(reader.auth_generation().unwrap(), 2);
     assert!(run_child(&f.path, "carol"));
     assert_eq!(names(&reader), ["alice", "bob", "carol"]);
-    let ino = std::fs::metadata(&f.path).unwrap().ino();
-    assert!(!posix_locks_on(ino).is_empty(), "WAL reader holds its lock");
+    let ino = file_id(&f.path);
+    assert!(holds_lock(&ino), "WAL reader holds its lock");
     assert!(!child_exclusive_write(&f.path));
     assert_eq!(names(&reader), ["alice", "bob", "carol"]);
     drop(reader);
@@ -301,7 +269,7 @@ fn a_reader_on_another_thread_sees_each_commit_and_survives_the_index_drop() {
     let f = fixture();
     let mut idx = Index::open(&f.path).unwrap();
     let reader = idx.open_reader().unwrap();
-    let ino = std::fs::metadata(&f.path).unwrap().ino();
+    let ino = file_id(&f.path);
     let (to_reader, from_main) = mpsc::channel::<Option<u64>>();
     let (to_main, from_reader) = mpsc::channel::<(u64, usize)>();
     let t = std::thread::spawn(move || {
@@ -325,7 +293,7 @@ fn a_reader_on_another_thread_sees_each_commit_and_survives_the_index_drop() {
     drop(idx);
     to_reader.send(Some(0)).unwrap();
     assert_eq!(from_reader.recv_timeout(hang).unwrap(), (20, 20));
-    assert!(!posix_locks_on(ino).is_empty(), "the reader keeps its lock");
+    assert!(holds_lock(&ino), "the reader keeps its lock");
     assert!(!child_exclusive_write(&f.path));
     assert!(run_child(&f.path, "late"));
     to_reader.send(None).unwrap();
