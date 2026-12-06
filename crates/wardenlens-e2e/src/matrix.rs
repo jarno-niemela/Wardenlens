@@ -51,7 +51,7 @@ impl Fixture {
     /// # Errors
     ///
     /// The first error of `each`, the view or the shot ends the run at once (the browser is not in a state to
-    /// go on); the baseline failures of the ten are joined into one [`BaselineError::Differs`].
+    /// go on); the baseline failures of the ten are collected into one [`BaselineError::Several`].
     pub async fn matrix(
         &self,
         page: &str,
@@ -72,17 +72,14 @@ impl Fixture {
                         }
                         outcomes.push(outcome);
                     }
-                    Err(e) => failures.push(e.to_string()),
+                    Err(e) => failures.push(e),
                 }
             }
         }
         if failures.is_empty() {
             Ok(outcomes)
         } else {
-            Err(BaselineError::Differs {
-                message: failures.join("\n"),
-            }
-            .into())
+            Err(BaselineError::Several { errors: failures }.into())
         }
     }
 }

@@ -14,6 +14,7 @@ pub const MAX_BAD_PIXELS: u64 = 0;
 
 /// The pixels that did not match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Mismatch {
     /// How many pixels are outside the tolerance.
     pub count: u64,
@@ -23,6 +24,7 @@ pub struct Mismatch {
 
 /// The outcome of [`compare`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Verdict {
     /// Same size and within the tolerance.
     Match,

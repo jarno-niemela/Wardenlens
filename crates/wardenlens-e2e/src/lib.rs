@@ -45,6 +45,8 @@
 mod args;
 mod b64;
 pub mod baseline;
+mod baseline_audit;
+mod baseline_io;
 mod browser;
 mod bundle;
 pub mod cdp;

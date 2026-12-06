@@ -47,7 +47,7 @@ fn every_bad_directory_is_a_named_error_with_the_build_command() {
     for (what, e) in cases {
         let m = e.to_string();
         assert!(
-            m.contains("scripts/ui-build") && m.contains("manifest.json"),
+            m.contains("scripts/ui-build") && m.contains("cannot open manifest.json"),
             "{what}: {m}"
         );
     }
@@ -57,10 +57,8 @@ fn every_bad_directory_is_a_named_error_with_the_build_command() {
         let d = tempfile::tempdir().unwrap();
         write_dist(d.path(), script, claimed);
         let m = load_ui_dist(d.path()).unwrap_err().to_string();
-        assert!(
-            m.contains("bytes the manifest names") || m.contains("size"),
-            "{m}"
-        );
+        let want = format!("is not the {claimed} bytes the manifest names");
+        assert!(m.contains(&want) && m.contains("app-"), "{m}");
     }
 
     // A file whose bytes changed (same size): the router's own hash check refuses it.
@@ -69,7 +67,7 @@ fn every_bad_directory_is_a_named_error_with_the_build_command() {
     let name = asset_name("app", "js", b"1;");
     std::fs::write(d.path().join(&name), b"2;").unwrap();
     let m = load_ui_dist(d.path()).unwrap_err().to_string();
-    assert!(m.contains("scripts/ui-build"), "{m}");
+    assert!(m.contains("scripts/ui-build") && m.contains("app-"), "{m}");
 
     // A file the manifest names that is not there.
     let d = tempfile::tempdir().unwrap();
@@ -81,11 +79,10 @@ fn every_bad_directory_is_a_named_error_with_the_build_command() {
     // A manifest that is not JSON.
     let d = tempfile::tempdir().unwrap();
     std::fs::write(d.path().join("manifest.json"), b"{").unwrap();
+    let m = load_ui_dist(d.path()).unwrap_err().to_string();
     assert!(
-        load_ui_dist(d.path())
-            .unwrap_err()
-            .to_string()
-            .contains("manifest.json")
+        m.contains("manifest.json:") && m.contains("scripts/ui-build"),
+        "{m}"
     );
 }
 
@@ -97,5 +94,9 @@ fn an_oversized_manifest_is_refused_without_being_read_whole() {
         vec![b' '; MAX_MANIFEST_BYTES + 10],
     )
     .unwrap();
-    assert!(load_ui_dist(d.path()).is_err());
+    let m = load_ui_dist(d.path()).unwrap_err().to_string();
+    assert!(
+        m.contains("manifest.json:") && m.contains("scripts/ui-build"),
+        "{m}"
+    );
 }

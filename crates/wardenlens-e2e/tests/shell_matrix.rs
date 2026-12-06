@@ -24,6 +24,7 @@ mod common;
 
 use common::GUARD;
 use serde_json::{Value, json};
+use wardenlens_e2e::baseline::BASELINE_PAGES;
 use wardenlens_e2e::{Fixture, Session, Theme, World, dist, password};
 
 /// The roots of the client routes, one per line (the api's file is the source; a root added there is
@@ -93,8 +94,8 @@ async fn assert_layout(f: &Fixture, width: u32) {
     if width < 768 {
         // The bottom tab bar: from the left edge, below the page, labels shown. Its width is not asserted:
         // measured at 360 px it is 459 px (the top bar's unbreakable slots widen the grid's `1fr` column, so
-        // the phone layout scrolls sideways); a defect of the shell filed as a follow-up. The baseline
-        // records what the shell does today and is re-blessed when that is fixed.
+        // the phone layout scrolls sideways); a defect of the shell (#535). The baselines
+        // record what the shell does today and are re-blessed when that is fixed.
         assert!(n("nl").abs() < 1.0, "{width}: {m}");
         assert!(
             n("nt") > n("mt"),
@@ -125,7 +126,7 @@ async fn assert_layout(f: &Fixture, width: u32) {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
 async fn the_shell_matches_its_ten_baselines() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
@@ -133,7 +134,7 @@ async fn the_shell_matches_its_ten_baselines() {
             sign_in_and_open(f, "/settings", "settings").await;
             let baselines = f.baselines().unwrap();
             let outcomes = f
-                .matrix("shell", &baselines, async |f, width, theme| {
+                .matrix(BASELINE_PAGES[0], &baselines, async |f, width, theme| {
                     assert_layout(f, width).await;
                     let dark = f
                         .page()
@@ -236,10 +237,10 @@ async fn heading(page: &Session) -> Option<String> {
 ///
 /// Measured while writing this: a client-side navigation does **not** update the address bar (the router
 /// is used without `<Routes>`, so `leptos_router` never completes the pending navigation and never calls
-/// `history.pushState`); that is a defect of the shell, filed as a follow-up, so the test follows the
+/// `history.pushState`); that is a defect of the shell (#534), so the test follows the
 /// router's own state (`aria-current`, the heading) and not `location`.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
 async fn keyboard_only_navigation_reaches_every_section() {
     // The sections in navigation order and the heading each page shows (`routes::Section::label`).
     const SECTIONS: [(&str, &str); 5] = [
@@ -312,7 +313,7 @@ async fn fetched(f: &Fixture, path: &str) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
 async fn a_deep_link_reload_of_every_root_returns_the_application_and_lands_on_the_route() {
     let roots = roots();
     assert!(roots.contains(&"login") && roots.len() >= 6, "{roots:?}");
@@ -377,7 +378,7 @@ async fn a_deep_link_reload_of_every_root_returns_the_application_and_lands_on_t
 // ---- CSS-only styling ----
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
 async fn styling_is_css_only_on_every_page() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;

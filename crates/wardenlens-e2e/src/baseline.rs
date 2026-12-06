@@ -6,11 +6,12 @@
 //! comparison failed or that does not exist (never one inside the tolerance), the PNG first and the sidecar
 //! last, each by temporary file and rename, and is refused when `CI` or `GITHUB_ACTIONS` is set.
 
-use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
+pub use crate::baseline_audit::audit;
+use crate::baseline_io::{io_err, read_bounded, write_atomic};
 use crate::compare::{Mismatch, Verdict, compare, diff_image};
 use crate::error::escape_controls;
 use crate::png::{self, Image, PngError};
@@ -124,6 +125,18 @@ pub enum BaselineError {
         /// The bound.
         max: u64,
     },
+    /// A baseline or sidecar path that is not a regular file (a FIFO, a device, a directory).
+    #[error("wardenlens-e2e: {path:?} is not a regular file; remove it")]
+    NotRegular {
+        /// The path.
+        path: PathBuf,
+    },
+    /// Several baselines of one matrix failed; each is reported as it would be alone.
+    #[error("{}", .errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
+    Several {
+        /// The failures, in the order of the shots.
+        errors: Vec<BaselineError>,
+    },
     /// The screenshot is not a PNG the decoder accepts.
     #[error("wardenlens-e2e: the screenshot for {name} is not a PNG the harness can read: {cause}")]
     ActualUnreadable {
@@ -217,15 +230,19 @@ pub fn parse_sidecar(bytes: &[u8]) -> Result<String, SidecarProblem> {
 ///
 /// # Errors
 ///
-/// [`BaselineError::BlessInCi`] when it blesses and `CI` or `GITHUB_ACTIONS` is set to anything non-empty.
+/// [`BaselineError::BlessInCi`] when it blesses and `GITHUB_ACTIONS` is set at all (ADR 0011 section 6: set,
+/// even to the empty string) or `CI` is set to anything non-empty.
 pub fn bless_requested(get: impl Fn(&str) -> Option<String>) -> Result<bool, BaselineError> {
     if get("WARDENLENS_BLESS").as_deref() != Some("1") {
         return Ok(false);
     }
-    for variable in ["CI", "GITHUB_ACTIONS"] {
-        if get(variable).is_some_and(|v| !v.is_empty()) {
-            return Err(BaselineError::BlessInCi { variable });
-        }
+    if get("CI").is_some_and(|v| !v.is_empty()) {
+        return Err(BaselineError::BlessInCi { variable: "CI" });
+    }
+    if get("GITHUB_ACTIONS").is_some() {
+        return Err(BaselineError::BlessInCi {
+            variable: "GITHUB_ACTIONS",
+        });
     }
     Ok(true)
 }
@@ -241,60 +258,17 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
 }
 
-fn io_err(what: &'static str, path: &Path, source: io::Error) -> BaselineError {
-    BaselineError::Io {
-        what,
-        path: path.to_owned(),
-        source,
-    }
-}
-
-/// Reads `path` bounded by `max`; `None` when it does not exist.
-fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, BaselineError> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_err("reading", path, e)),
-    };
-    let mut bytes = Vec::new();
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| io_err("reading", path, e))?;
-    if u64::try_from(bytes.len()).map_or(true, |n| n > max) {
-        return Err(BaselineError::TooLarge {
-            path: path.to_owned(),
-            max,
-        });
-    }
-    Ok(Some(bytes))
-}
-
-/// Writes `bytes` to `path` by a temporary file in the same directory and a rename.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BaselineError> {
-    let name = path
-        .file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if let Err(e) = result {
-        // The error of the write is the one that matters; a leftover temporary file is only noise.
-        let _removed = fs::remove_file(&tmp);
-        return Err(io_err("writing", path, e));
-    }
-    Ok(())
+fn join_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| escape_controls(&p.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// What a check did.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     /// The screenshot matches the baseline.
     Matched,
@@ -363,16 +337,16 @@ impl Baselines {
 
     /// The sidecar of `name`: `Ok(None)` when it does not exist.
     fn sidecar(&self, name: &str) -> Result<Option<String>, BaselineError> {
-        match read_bounded(&self.sidecar_path(name), MAX_SIDECAR_BYTES)? {
-            None => Ok(None),
-            Some(bytes) => {
-                parse_sidecar(&bytes)
-                    .map(Some)
-                    .map_err(|problem| BaselineError::SidecarInvalid {
-                        name: name.to_owned(),
-                        problem,
-                    })
-            }
+        let invalid = |problem| BaselineError::SidecarInvalid {
+            name: name.to_owned(),
+            problem,
+        };
+        match read_bounded(&self.sidecar_path(name), MAX_SIDECAR_BYTES) {
+            // A sidecar over the bound is an invalid sidecar like any other (a bless repairs it).
+            Err(BaselineError::TooLarge { .. }) => Err(invalid(SidecarProblem::TooLong)),
+            Err(e) => Err(e),
+            Ok(None) => Ok(None),
+            Ok(Some(bytes)) => parse_sidecar(&bytes).map(Some).map_err(invalid),
         }
     }
 
@@ -440,14 +414,26 @@ impl Baselines {
         if !self.bless {
             return Err(why);
         }
-        let mut written = vec![self.write_sidecar(name)?];
+        let text = self.sidecar_text(name)?;
+        let mut written = vec![self.write_sidecar(name, &text)?];
         written.extend(self.remove_orphans()?);
         Ok(Outcome::Blessed(written))
     }
 
-    fn write_sidecar(&self, name: &str) -> Result<PathBuf, BaselineError> {
+    /// The text this run writes into every sidecar, checked the way a sidecar is read back: a Chrome version
+    /// that would write an unreadable sidecar is refused before any file is touched.
+    fn sidecar_text(&self, name: &str) -> Result<String, BaselineError> {
+        let text = format_sidecar(&self.chrome);
+        parse_sidecar(text.as_bytes()).map_err(|problem| BaselineError::SidecarInvalid {
+            name: name.to_owned(),
+            problem,
+        })?;
+        Ok(text)
+    }
+
+    fn write_sidecar(&self, name: &str, text: &str) -> Result<PathBuf, BaselineError> {
         let path = self.sidecar_path(name);
-        write_atomic(&path, format_sidecar(&self.chrome).as_bytes())?;
+        write_atomic(&path, text.as_bytes())?;
         Ok(path)
     }
 
@@ -461,10 +447,11 @@ impl Baselines {
         if !self.bless {
             return Err(why);
         }
+        let text = self.sidecar_text(name)?;
         fs::create_dir_all(&self.dir).map_err(|e| io_err("creating", &self.dir, e))?;
         let png_path = self.png_path(name);
         write_atomic(&png_path, actual_png)?;
-        let mut written = vec![png_path, self.write_sidecar(name)?];
+        let mut written = vec![png_path, self.write_sidecar(name, &text)?];
         written.extend(self.remove_orphans()?);
         Ok(Outcome::Blessed(written))
     }
@@ -476,10 +463,18 @@ impl Baselines {
         actual: &Image,
         cause: &PngError,
     ) -> Result<Outcome, BaselineError> {
+        // A bless replaces the baseline and writes no failure picture.
+        let files = if self.bless {
+            String::new()
+        } else {
+            match self.write_actual(name, actual_png, actual, None) {
+                Ok(paths) => format!("; the screenshot is in {}", join_paths(&paths)),
+                Err(e) => format!("; the screenshot could not be written: {e}"),
+            }
+        };
         let message = format!(
-            "wardenlens-e2e: baseline {name}.png is not a readable PNG ({cause}); run the blessing command: {BLESS_COMMAND}"
+            "wardenlens-e2e: baseline {name}.png is not a readable PNG ({cause}){files}; run the blessing command: {BLESS_COMMAND}"
         );
-        let _written = self.write_actual(name, actual_png, actual, None);
         self.bless_or(name, actual_png, BaselineError::Differs { message })
     }
 
@@ -520,11 +515,7 @@ impl Baselines {
         let files = match written {
             Ok(paths) => format!(
                 "; the screenshot and the diff are in {}",
-                paths
-                    .iter()
-                    .map(|p| escape_controls(&p.display().to_string()))
-                    .collect::<Vec<_>>()
-                    .join(" and ")
+                join_paths(&paths)
             ),
             Err(e) => format!("; the diff could not be written: {e}"),
         };
@@ -592,63 +583,6 @@ impl Baselines {
     /// [`BaselineError::Audit`].
     pub fn audit(&self, used: &[String]) -> Result<(), BaselineError> {
         audit(&self.dir, used)
-    }
-}
-
-/// Lists `dir` and fails on a `.png` no test names, a `.chrome` without its `.png`, a `.png` without its
-/// `.chrome`, a name a test uses that has no file, and any other entry (a renamed test cannot leave stale
-/// baselines or sidecars behind, ADR 0011 section 6).
-///
-/// # Errors
-///
-/// [`BaselineError::Audit`] listing every problem, or [`BaselineError::Io`].
-pub fn audit(dir: &Path, used: &[String]) -> Result<(), BaselineError> {
-    let mut pngs = BTreeSet::new();
-    let mut sidecars = BTreeSet::new();
-    let mut problems = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| io_err("listing", dir, e))? {
-        let entry = entry.map_err(|e| io_err("listing", dir, e))?;
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        let is_file = entry
-            .file_type()
-            .map_err(|e| io_err("inspecting", &entry.path(), e))?
-            .is_file();
-        match file_name.rsplit_once('.') {
-            Some((stem, "png")) if is_file => {
-                pngs.insert(stem.to_owned());
-            }
-            Some((stem, "chrome")) if is_file => {
-                sidecars.insert(stem.to_owned());
-            }
-            _ => problems.push(format!(
-                "{} is not a baseline or a sidecar",
-                escape_controls(&file_name)
-            )),
-        }
-    }
-    let used: BTreeSet<&String> = used.iter().collect();
-    for stem in &pngs {
-        if !used.contains(stem) {
-            problems.push(format!("{stem}.png is used by no test"));
-        }
-        if !sidecars.contains(stem) {
-            problems.push(format!("{stem}.png has no {stem}.chrome"));
-        }
-    }
-    for stem in &sidecars {
-        if !pngs.contains(stem) {
-            problems.push(format!("{stem}.chrome has no {stem}.png"));
-        }
-    }
-    for name in used {
-        if !pngs.contains(name) {
-            problems.push(format!("{name}.png is named by a test and does not exist"));
-        }
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(BaselineError::Audit { problems })
     }
 }
 

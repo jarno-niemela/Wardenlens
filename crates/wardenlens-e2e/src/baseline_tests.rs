@@ -161,7 +161,7 @@ fn bless_is_exactly_one_and_refused_in_ci() {
         Option<&'static str>,
         Option<&'static str>,
     );
-    let cases: [(Case, Result<bool, &str>); 16] = [
+    let cases: [(Case, Result<bool, &str>); 17] = [
         ((None, None, None), Ok(false)),
         ((Some("1"), None, None), Ok(true)),
         ((Some("0"), None, None), Ok(false)),
@@ -175,7 +175,9 @@ fn bless_is_exactly_one_and_refused_in_ci() {
         ((Some("1"), None, Some("true")), Err("GITHUB_ACTIONS")),
         ((Some("1"), Some("true"), Some("true")), Err("CI")),
         ((Some("1"), Some(""), None), Ok(true)),
-        ((Some("1"), None, Some("")), Ok(true)),
+        // Set at all is set (ADR 0011 section 6); `CI` is only refused when non-empty.
+        ((Some("1"), None, Some("")), Err("GITHUB_ACTIONS")),
+        ((Some("1"), Some(""), Some("")), Err("GITHUB_ACTIONS")),
         // Without the bless switch CI changes nothing: the run only compares.
         ((None, Some("true"), Some("true")), Ok(false)),
         ((Some("0"), Some("true"), None), Ok(false)),
@@ -728,4 +730,163 @@ fn the_committed_baselines_are_exactly_the_ones_the_tests_use() {
             }
         }
     }
+}
+
+// ---- #472 round 2: hostile files, oversized sidecars, the version that cannot be written ----
+
+fn mkfifo(path: &Path) {
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .unwrap();
+}
+
+/// A sidecar of 257 bytes is `SidecarInvalid { TooLong }` (not `TooLarge`), names the command, and a bless
+/// repairs it; 256 bytes is still read. Killed mutants: the `TooLarge` arm of `sidecar` removed (the variant
+/// would be `TooLarge`), and `>` turned into `>=` in `read_bounded` (the 256-byte case fails).
+#[test]
+fn a_257_byte_sidecar_is_an_invalid_sidecar_and_a_bless_repairs_it() {
+    let rig = Rig::new();
+    let bytes = png::encode(&base());
+    for (len, ok) in [(256_usize, true), (257, false)] {
+        let line = format!("{}\n", "v".repeat(len - 1));
+        rig.put("p.1.light", &bytes, Some(&line));
+        let plain = rig.store(false, V1).check("p.1.light", &bytes);
+        if ok {
+            assert_eq!(plain.unwrap(), Outcome::Matched, "{len}");
+        } else {
+            let e = plain.unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    BaselineError::SidecarInvalid {
+                        problem: SidecarProblem::TooLong,
+                        ..
+                    }
+                ),
+                "{e:?}"
+            );
+            assert!(e.to_string().contains(BLESS_COMMAND), "{e}");
+            let r = rig.store(true, V1).check("p.1.light", &bytes).unwrap();
+            assert!(matches!(r, Outcome::Blessed(_)));
+            assert_eq!(
+                fs::read_to_string(rig.baselines().join("p.1.light.chrome")).unwrap(),
+                format_sidecar(V1)
+            );
+        }
+    }
+}
+
+/// A Chrome version that would write an unreadable sidecar is refused before any file is touched.
+#[test]
+fn a_chrome_version_that_cannot_be_a_sidecar_blesses_nothing() {
+    let long = "x".repeat(300);
+    for version in [long.as_str(), "", "two\nlines", "bell\u{7}"] {
+        let rig = Rig::new();
+        let bytes = png::encode(&base());
+        let e = rig
+            .store(true, version)
+            .check("p.1.light", &bytes)
+            .unwrap_err();
+        assert!(matches!(e, BaselineError::SidecarInvalid { .. }), "{e:?}");
+        assert_eq!(Rig::files(&rig.baselines()), Vec::<String>::new());
+    }
+}
+
+/// A FIFO where a baseline or a sidecar belongs is `NotRegular`, at once (killed mutant: the regular-file
+/// check removed, which makes the read of a FIFO with a writer return empty bytes and fail elsewhere; and the
+/// `O_NONBLOCK` removed, which hangs this test's open).
+#[test]
+fn a_fifo_is_not_a_regular_file() {
+    let rig = Rig::new();
+    let bytes = png::encode(&base());
+    mkfifo(&rig.baselines().join("p.1.light.png"));
+    let e = rig.store(false, V1).check("p.1.light", &bytes).unwrap_err();
+    assert!(matches!(e, BaselineError::NotRegular { .. }), "{e:?}");
+    assert!(e.to_string().contains("not a regular file"), "{e}");
+
+    fs::remove_file(rig.baselines().join("p.1.light.png")).unwrap();
+    rig.put("p.1.light", &bytes, None);
+    mkfifo(&rig.baselines().join("p.1.light.chrome"));
+    let e = rig.store(false, V1).check("p.1.light", &bytes).unwrap_err();
+    assert!(matches!(e, BaselineError::NotRegular { .. }), "{e:?}");
+}
+
+/// A symlink at the temporary name is unlinked, never written through, and the write then succeeds; a
+/// directory at that name is an error and the target of nothing. Killed mutants: `create_new` replaced by
+/// `create + truncate` (the victim changes), the unlink-and-retry removed (the write fails).
+#[test]
+fn a_planted_temporary_name_is_replaced_not_followed() {
+    let rig = Rig::new();
+    let victim = rig.dir.path().join("victim");
+    fs::write(&victim, b"precious").unwrap();
+    let target = rig.baselines().join("f.png");
+    let tmp = rig
+        .baselines()
+        .join(format!(".f.png.tmp-{}", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+    write_atomic(&target, b"new").unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"precious");
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    assert!(!tmp.exists() && tmp.symlink_metadata().is_err());
+
+    // A stale regular temporary file of a crashed run is replaced too.
+    fs::write(&tmp, b"stale").unwrap();
+    write_atomic(&target, b"newer").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"newer");
+
+    // A directory at the name cannot be unlinked as a file: an error, and nothing is written elsewhere.
+    fs::create_dir(&tmp).unwrap();
+    let e = write_atomic(&target, b"third").unwrap_err();
+    assert!(matches!(e, BaselineError::Io { .. }), "{e:?}");
+    assert_eq!(fs::read(&target).unwrap(), b"newer");
+}
+
+/// A failure while reporting the diff is named in the message of the unreadable-baseline failure, and a bless
+/// writes no failure picture at all.
+#[test]
+fn an_unreadable_baseline_reports_its_picture_and_a_bless_writes_none() {
+    let rig = Rig::new();
+    let bytes = png::encode(&base());
+    rig.put("p.1.light", b"garbage", Some(&format_sidecar(V1)));
+    let m = message(rig.store(false, V1).check("p.1.light", &bytes));
+    assert!(m.contains("p.1.light.actual.png"), "{m}");
+    assert!(rig.diffs().join("p.1.light.actual.png").is_file());
+    fs::remove_dir_all(rig.diffs()).unwrap();
+    let r = rig.store(true, V1).check("p.1.light", &bytes).unwrap();
+    assert!(matches!(r, Outcome::Blessed(_)));
+    assert!(!rig.diffs().exists(), "a bless wrote a failure picture");
+
+    // A diff directory that cannot be created is said, not swallowed.
+    let rig = Rig::new();
+    rig.put("p.1.light", b"garbage", Some(&format_sidecar(V1)));
+    fs::write(rig.diffs(), b"a file where the directory belongs").unwrap();
+    let m = message(rig.store(false, V1).check("p.1.light", &bytes));
+    assert!(m.contains("could not be written"), "{m}");
+}
+
+/// `Several` prints each failure on its own line, in order.
+#[test]
+fn several_failures_are_one_error_with_every_message() {
+    let e = BaselineError::Several {
+        errors: vec![
+            BaselineError::Missing {
+                name: "a.1.light".into(),
+            },
+            BaselineError::Missing {
+                name: "b.1.dark".into(),
+            },
+        ],
+    };
+    let text = e.to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].contains("a.1.light") && lines[1].contains("b.1.dark"),
+        "{text}"
+    );
 }
