@@ -92,36 +92,6 @@ pub fn synthetic_bundle(
         .map_err(|e| Error::Router(format!("the synthetic UI bundle: {e}")))
 }
 
-/// The built UI bundle (`scripts/ui-build` writes it to `target/ui/dist`, see [`crate::paths::ui_dist`]) as the
-/// [`UiAssets`] the product serves: the manifest and every file it names, validated by the router's own loader. The page
-/// then runs the real wasm application under the production CSP and headers.
-///
-/// # Errors
-///
-/// [`Error::Router`] naming what is missing (run `scripts/ui-build` first) or what the loader refused.
-pub fn real_bundle(dist: &std::path::Path) -> Result<UiAssets, Error> {
-    let fail = |what: String| Error::Router(format!("the UI bundle in {}: {what}", dist.display()));
-    let manifest = std::fs::read(dist.join("manifest.json"))
-        .map_err(|e| fail(format!("manifest.json: {e} (run scripts/ui-build)")))?;
-    let plan = UiAssets::plan(&manifest).map_err(|e| fail(e.to_string()))?;
-    let mut files = Vec::with_capacity(plan.len());
-    for spec in plan {
-        let read =
-            |name: &str| std::fs::read(dist.join(name)).map_err(|e| fail(format!("{name}: {e}")));
-        let raw = read(&spec.name)?;
-        let gzip = match spec.gzip_size {
-            Some(_) => Some(read(&format!("{}.gz", spec.name))?),
-            None => None,
-        };
-        files.push(UiFile {
-            name: spec.name,
-            raw: raw.into(),
-            gzip: gzip.map(Into::into),
-        });
-    }
-    UiAssets::new(&manifest, files).map_err(|e| fail(e.to_string()))
-}
-
 #[cfg(test)]
 #[path = "bundle_tests.rs"]
 mod tests;

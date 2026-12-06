@@ -1,7 +1,5 @@
 //! Unit tests of `bundle`.
 
-use serde_json::json;
-
 use super::*;
 
 #[test]
@@ -93,80 +91,4 @@ fn every_extension_of_the_probe_is_accepted_and_one_the_router_does_not_know_is_
             "{ext:?}"
         );
     }
-}
-
-// ---- real_bundle: the built bundle on disk ----------------------------------------------------------------------
-
-/// A dist directory as `scripts/ui-build` writes it: `manifest.json`, `index.html`, one script with a gzip variant.
-fn write_dist(dir: &std::path::Path) -> String {
-    let script = b"console.log(1);";
-    let name = asset_name("probe", "js", script);
-    let gz = b"not really gzip, the loader checks sizes and hashes";
-    let index = b"<!doctype html><title>t</title>";
-    let manifest = json!({
-        "schema": 1,
-        "index": "index.html",
-        "openapi_sha256": sha256_hex(b"x"),
-        "files": [
-            { "name": "index.html", "size": index.len(), "sha256": sha256_hex(index) },
-            {
-                "name": name,
-                "size": script.len(),
-                "sha256": sha256_hex(script),
-                "gzip": { "size": gz.len(), "sha256": sha256_hex(gz) },
-            },
-        ],
-    });
-    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
-    std::fs::write(dir.join("index.html"), index).unwrap();
-    std::fs::write(dir.join(&name), script).unwrap();
-    std::fs::write(dir.join(format!("{name}.gz")), gz).unwrap();
-    name
-}
-
-#[test]
-fn the_built_bundle_is_read_from_disk_with_its_gzip_variants() {
-    let dir = tempfile::tempdir().unwrap();
-    write_dist(dir.path());
-    let bundle = real_bundle(dir.path()).unwrap();
-    assert_eq!(bundle.bundle_id().len(), 16);
-}
-
-#[test]
-fn a_missing_manifest_names_the_file_and_the_command_that_builds_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let err = real_bundle(dir.path()).unwrap_err().to_string();
-    assert!(err.contains("manifest.json"), "{err}");
-    assert!(err.contains("scripts/ui-build"), "{err}");
-}
-
-#[test]
-fn a_file_the_manifest_names_but_the_directory_lacks_is_named() {
-    let dir = tempfile::tempdir().unwrap();
-    let name = write_dist(dir.path());
-    std::fs::remove_file(dir.path().join(&name)).unwrap();
-    let err = real_bundle(dir.path()).unwrap_err().to_string();
-    assert!(err.contains(&name), "{err}");
-    // And its gzip variant.
-    let dir = tempfile::tempdir().unwrap();
-    let name = write_dist(dir.path());
-    std::fs::remove_file(dir.path().join(format!("{name}.gz"))).unwrap();
-    let err = real_bundle(dir.path()).unwrap_err().to_string();
-    assert!(err.contains(&format!("{name}.gz")), "{err}");
-}
-
-#[test]
-fn a_file_that_is_not_what_the_manifest_hashed_is_refused_by_the_loader() {
-    let dir = tempfile::tempdir().unwrap();
-    let name = write_dist(dir.path());
-    // Same length, other bytes: the size passes, the hash does not.
-    std::fs::write(dir.path().join(&name), b"console.log(2);").unwrap();
-    assert!(real_bundle(dir.path()).is_err());
-}
-
-#[test]
-fn a_manifest_that_is_not_a_manifest_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("manifest.json"), b"{}").unwrap();
-    assert!(real_bundle(dir.path()).is_err());
 }

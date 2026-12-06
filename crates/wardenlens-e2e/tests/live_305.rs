@@ -13,14 +13,13 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::{GUARD, click};
 use serde_json::json;
 use wardenlens_core::live::{ClientClass, Mode, Stream};
 use wardenlens_core::user::Role;
-use wardenlens_e2e::{Fixture, LiveHub, Theme, World, password, paths, real_bundle};
+use wardenlens_e2e::{Fixture, LiveHub, Theme, World, dist, password};
 
 /// The hub waits' own guard (a hang guard, not a pause): the page conditions have their own.
 const HUB_GUARD: Duration = Duration::from_secs(20);
@@ -41,8 +40,7 @@ fn world() -> World {
 
 async fn start(class: ClientClass) -> (Fixture, LiveHub) {
     let hub = LiveHub::new().unwrap();
-    let dist = paths::ui_dist(&BTreeMap::new());
-    let ui = real_bundle(&dist).unwrap();
+    let ui = dist::load_default().unwrap();
     let live = hub.settings(class).unwrap();
     let f = Fixture::start_live(world(), ui, live).await.unwrap();
     (f, hub)
@@ -418,12 +416,10 @@ async fn hiding_the_page_closes_every_live_request() {
     .expect("the test hung");
 }
 
-/// Criterion 5, ready for the baseline framework of #472 (not on main yet): the full-screen view at 360, 768, 1280, 1920
-/// and 2560 px, light and dark. The page is hidden first, which closes the stream and leaves the video element empty, so
-/// the picture is the same on every run (a frame of live video is not). Until #472 lands this takes each shot through
-/// the harness's own settle-and-freeze sequence and checks it is a PNG of the viewport's size; **the controller wires
-/// the baseline comparison in after #472 merges** (`Shot::matrix` over this setup, `WARDENLENS_BLESS=1` to write the ten
-/// baselines).
+/// Criterion 5: the full-screen view at 360, 768, 1280, 1920 and 2560 px, light and dark, each compared with its
+/// committed baseline (`live-full.<width>.<theme>`, ADR 0011 sections 6 and 7). The page is hidden first, which closes the
+/// stream and leaves the video element empty, so the picture is the same on every run (a frame of live video is not).
+/// `WARDENLENS_BLESS=1` writes a baseline whose comparison failed (refused in CI).
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn the_full_screen_view_shots_at_every_width_and_theme() {
@@ -442,17 +438,19 @@ async fn the_full_screen_view_shots_at_every_width_and_theme() {
             hub.wait_until("no stream while shooting", HUB_GUARD, |s| s.open == 0)
                 .await
                 .unwrap();
-            for width in [360_u32, 768, 1280, 1920, 2560] {
-                for theme in [Theme::Light, Theme::Dark] {
-                    let png = f.shot(width, theme).await.unwrap();
-                    assert_eq!(
-                        png.get(..8),
-                        Some(b"\x89PNG\r\n\x1a\n".as_slice()),
-                        "{width} {}",
-                        theme.as_str()
-                    );
-                }
-            }
+            let baselines = f.baselines().unwrap();
+            // Each shot: the view covers the window and holds no stream (read from the DOM, so a baseline blessed
+            // with the wrong layout cannot pass quietly).
+            f.matrix("live-full", &baselines, async |f, width, _theme| {
+                let covers = f
+                    .page()
+                    .evaluate(&format!("(() => {{ const r = document.querySelector('#live-full').getBoundingClientRect(); return r.x === 0 && r.y === 0 && r.width === innerWidth && r.height === innerHeight && innerWidth === {width}; }})()"))
+                    .await?;
+                assert_eq!(covers, true, "the full-screen view must cover the window at {width} px");
+                Ok(())
+            })
+            .await
+            .unwrap();
         })
         .await
         .unwrap();
