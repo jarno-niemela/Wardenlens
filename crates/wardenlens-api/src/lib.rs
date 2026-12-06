@@ -108,6 +108,7 @@ mod slots;
 mod storage;
 pub mod token;
 mod trace;
+mod transfer;
 mod ui;
 
 use std::sync::Arc;
@@ -121,7 +122,6 @@ use axum::http::header::{
 use axum::http::{HeaderName, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use tokio::sync::Semaphore;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::{ServiceBuilder, ServiceExt as _};
 use tower_http::limit::RequestBodyLimitLayer;
@@ -157,6 +157,7 @@ use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
 pub use crate::session_codec::CsrfKey;
 use crate::sessions::Sessions;
 pub use crate::sessions::{SessionConfig, SessionSetupError, SessionUsers};
+use crate::transfer::{Caps, DEFAULT_CAPS, Transfers};
 pub use crate::ui::{
     MAX_ENTRIES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, UiAssets, UiAssetsError,
     UiFile, UiFileSpec,
@@ -210,8 +211,18 @@ struct Limits {
     timeout: Duration,
     /// How long a streamed chunk may wait for the client before the download is cut.
     download_idle: Duration,
-    /// Downloads streaming at once.
+    /// Downloads streaming at once (`api.max_downloads`).
     max_downloads: usize,
+    /// Of which one principal may hold (`api.max_downloads_per_principal`).
+    max_downloads_per_principal: usize,
+    /// Clips and recaps streaming at once (`clip.max_concurrent`), a permit class of their own.
+    clip_max_concurrent: usize,
+    /// Of which one principal may hold (`clip.max_concurrent_per_principal`).
+    clip_max_concurrent_per_principal: usize,
+    /// Media streams one connection may hold (`live.max_media_streams_per_connection`).
+    max_media_streams_per_connection: u32,
+    /// The longest a download or clip may last.
+    max_transfer: Duration,
 }
 
 const LIMITS: Limits = Limits {
@@ -220,6 +231,11 @@ const LIMITS: Limits = Limits {
     timeout: REQUEST_TIMEOUT,
     download_idle: DOWNLOAD_IDLE,
     max_downloads: MAX_DOWNLOADS,
+    max_downloads_per_principal: DEFAULT_CAPS.downloads_per_principal,
+    clip_max_concurrent: DEFAULT_CAPS.clips,
+    clip_max_concurrent_per_principal: DEFAULT_CAPS.clips_per_principal,
+    max_media_streams_per_connection: DEFAULT_CAPS.media_budget,
+    max_transfer: DEFAULT_CAPS.max_transfer,
 };
 
 /// Replaces non-JSON error responses (from the limit layers, `404`, `405`) with the
@@ -316,6 +332,23 @@ struct Extra {
     table: &'static [access::Row],
 }
 
+/// The recordings routes' ports: the lister, the files and the transfer caps of `limits`.
+fn recording_ports<R, F>(lister: R, files: F, limits: Limits) -> Arc<RecordingPorts<R, F>> {
+    Arc::new(RecordingPorts {
+        lister,
+        files: Arc::new(files),
+        transfers: Transfers::new(Caps {
+            downloads: limits.max_downloads,
+            downloads_per_principal: limits.max_downloads_per_principal,
+            clips: limits.clip_max_concurrent,
+            clips_per_principal: limits.clip_max_concurrent_per_principal,
+            media_budget: limits.max_media_streams_per_connection,
+            max_transfer: limits.max_transfer,
+        }),
+        idle: limits.download_idle,
+    })
+}
+
 fn build_with<S, D, C, T, R, F>(
     store: Arc<S>,
     directory: D,
@@ -359,12 +392,7 @@ where
     let events = OpenApiRouter::<Arc<events_ws::Hub<D, C, T>>>::new()
         .routes(routes!(events_ws::events_ws))
         .with_state(events);
-    let recording_ports = Arc::new(RecordingPorts {
-        lister: recordings,
-        files: Arc::new(files),
-        downloads: Arc::new(Semaphore::new(limits.max_downloads)),
-        idle: limits.download_idle,
-    });
+    let recording_ports = recording_ports(recordings, files, limits);
     let clips = OpenApiRouter::<Arc<clips::ClipPorts<D, C, R, F>>>::new()
         .routes(routes!(clips::get_clip))
         .routes(routes!(clips::get_recap))
