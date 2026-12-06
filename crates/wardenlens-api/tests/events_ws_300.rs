@@ -667,3 +667,41 @@ async fn error_code(resp: Response<Body>) -> String {
     let v: Value = serde_json::from_str(&body_of(resp).await).unwrap();
     v["error"].as_str().unwrap_or_default().to_owned()
 }
+
+/// The live video WebSocket's route is behind the same layer and the same `Origin` rule (ADR 0008
+/// section 6 rule 2, #304): a cookie upgrade with no `Origin` or a foreign one is `403`, an
+/// allowed one gets past the layer into the handler.
+#[tokio::test]
+async fn a_live_ws_cookie_upgrade_requires_an_allowed_origin() {
+    const LIVE_WS: &str = "/api/v1/cameras/cam-a/live/ws";
+    let a = app();
+    let s = log_in(&a).await;
+    let rows = [
+        ("no origin", upgrade(LIVE_WS).h("cookie", cookie(&s)), None),
+        (
+            "foreign origin",
+            upgrade(LIVE_WS)
+                .h("cookie", cookie(&s))
+                .h("origin", "https://evil.example"),
+            None,
+        ),
+        (
+            "allowed origin",
+            upgrade(LIVE_WS)
+                .h("cookie", cookie(&s))
+                .h("origin", ORIGIN_OK),
+            Some(()),
+        ),
+    ];
+    for (name, r, passes) in rows {
+        let resp = send(&a, r).await;
+        match passes {
+            None => assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{name}"),
+            Some(()) => assert!(
+                reached_the_handler(resp.status()),
+                "{name}: {}",
+                resp.status()
+            ),
+        }
+    }
+}

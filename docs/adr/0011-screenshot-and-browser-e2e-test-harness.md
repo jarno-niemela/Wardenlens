@@ -850,19 +850,20 @@ The harness sets all of the following before each shot; M2 measures each.
 - **Blessing.** `WARDENLENS_BLESS=1` (**exactly `1`**, the convention of the OpenAPI snapshot test, ADR 0004 section 3) rewrites
   a baseline **only when its comparison failed or it does not exist** (so Chrome noise inside the tolerance never churns a
   commit), writes atomically (temp file, rename), and prints each file it wrote. A bless writes the **PNG first and its sidecar last**, each by temp file and rename: a crash between the two
-  leaves a new PNG with the **old** sidecar, which the next compare treats as a version-string difference (message only) and the next
-  bless rewrites; the reverse order would leave a new sidecar describing an old PNG. **A bless also deletes a sidecar whose PNG no longer
+  leaves a new PNG with the **old** sidecar, which the next compare treats as a version-string difference (message only); the bless
+  rule above leaves a baseline inside the tolerance alone, so that sidecar is corrected when the baseline is next re-blessed
+  (or deleted so that a bless writes it); the reverse order would leave a new sidecar describing an old PNG. **A bless also deletes a sidecar whose PNG no longer
   exists** (an orphan). Partial blessing needs nothing special: each baseline is described by its own sidecar, so a set may mix Chrome
   builds and says so file by file. Without it a
   missing baseline fails and names the command; **the harness never writes a baseline otherwise.** Blessing is refused when
-  `CI=true` or `GITHUB_ACTIONS` is set.
+  `CI` is set to a non-empty value or `GITHUB_ACTIONS` is set at all (even to the empty string).
 
 ### 7. The matrix
 
 Widths **360, 768, 1280, 1920, 2560** at height 800, device scale factor 1, **light and dark** (ten shots per page). A
 `Shot::matrix(page, setup)` helper runs the ten in one browser in order, so one launch (0.2 to 0.3 s warm, up to 0.9 s cold, M1 and M15) is shared. Measured on the
 synthetic page (M2): 10 shots in 0.98 s, 143 253 bytes of PNG for the five light shots and 145 095 for the dark ones, between
-20 and 37 KB per shot. Pages beyond the shell and the login page add baselines only through their own tickets; the 360 and 768
+20 and 37 KB per shot. Pages beyond the shell and the login page add baselines only through their own tickets; the 360 px
 shots check the bottom tab bar, the others the rail (ticket #285).
 
 ### 8. The video fixture

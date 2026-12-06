@@ -54,6 +54,13 @@
 //! a hub through the core `LiveSource` port. It needs the settings [`with_live`] gives a finished
 //! router (the source, the validated limits, the stop signal); without them every request is `503`.
 //!
+//! `GET /api/v1/cameras/{id}/live/ws` (ADR 0008 section 5, `live::ws` module) is the same stream over
+//! a WebSocket (subprotocol `wardenlens.v1`): a `Remote` client's only transport, any client's
+//! choice. It is its own route, not the event socket, behind the same layer (row
+//! `Csrf::OriginOnly`), with the HTTP route's caps (one counter) plus the remote pool
+//! (`live.remote_streams`), and it needs the same [`with_live`] settings. Its text messages are
+//! described by `crates/wardenlens-api/live-ws.schema.json`.
+//!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
@@ -385,6 +392,7 @@ where
         .routes(routes!(cameras::list_cameras))
         .routes(routes!(cameras::get_camera))
         .routes(routes!(live::live_stream))
+        .routes(routes!(live::ws::live_ws))
         .with_state(ports);
     let storage = OpenApiRouter::<Arc<T>>::new()
         .routes(routes!(storage::get_storage))

@@ -21,13 +21,13 @@
 //!   the response body (see `pump`). A request with no connection handle (a router driven
 //!   without the accept loop) has no connection to count and is not budgeted.
 //! * **One slot counter.** The per-principal and global caps are the API's one [`crate::slots`]
-//!   counter, which the live WebSocket (#304) shares with this route.
+//!   counter, which the live WebSocket (see [`ws`], #304) shares with this route.
 //! * **Bounds.** A streamed body is outside the request timeout (ADR 0004 section 9), so the
 //!   pump (see the `pump` module) has its own: a chunk the peer does not take within
 //!   `live.write_timeout_secs` aborts the connection and a stream with no fragment for
 //!   `live.idle_media_secs` ends `source_lost`. The subscription is dropped at the first end.
 //! * **Reuse.** [`feed::LiveFeed`] is the transport-independent init-then-fragments loop; the
-//!   WebSocket transport (#304) drives the same type.
+//!   WebSocket transport (#304, [`ws`]) drives the same type, from the same hub subscription.
 //!
 //! * **Subscribe wait.** At most `live.sub_start_secs`, and never past **the request's start plus
 //!   the request timeout minus 5 s**: `live.sub_start_secs` may be 30, which equals the request
@@ -42,15 +42,16 @@
 //!   connection is aborted, R9); the third failed period aborts the connection. A router with no
 //!   checker or no `LookupStart` answers `503` (fail closed).
 //!
-//! Not here: the remote pool caps
-//! (`live.remote_streams`, which only the live WebSocket uses: HTTP live refuses `Remote`
-//! clients, #304) and the serve wiring (#302).
+//! Not here: the serve wiring (#302). The remote pool caps (`live.remote_streams`, which only the
+//! live WebSocket uses: HTTP live refuses `Remote` clients) are the WebSocket's, in [`ws`]; its
+//! credential re-validation is #522, not wired yet.
 
 mod class;
 mod facts;
 mod feed;
 mod pump;
 mod query;
+pub(crate) mod ws;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -93,7 +94,10 @@ struct SettingsInner {
     source: Box<dyn ErasedSource>,
     limits: LiveLimits,
     shutdown: ShutdownSignal,
+    /// The live caps, every transport together (ADR 0008 section 7).
     slots: Arc<Slots>,
+    /// The `remote` clients' share of them (`live.remote_streams`): taken by the WebSocket only.
+    remote: Arc<Slots>,
 }
 
 impl LiveSettings {
@@ -115,6 +119,7 @@ impl LiveSettings {
                 limits,
                 shutdown,
                 slots: Arc::default(),
+                remote: Arc::default(),
             }),
             classifier: Arc::new(ClientClassifier::new(ClassifierConfig::default())),
         }
@@ -150,6 +155,11 @@ impl LiveSettings {
     /// Streams holding a cap slot now.
     pub(crate) fn open_streams(&self) -> usize {
         self.inner.slots.open()
+    }
+
+    /// Streams holding a slot of the remote pool now.
+    pub(crate) fn open_remote_streams(&self) -> usize {
+        self.inner.remote.open()
     }
 }
 
@@ -311,23 +321,9 @@ where
     {
         return coded_response(StatusCode::FORBIDDEN, "transport_not_allowed");
     }
-    let Ok(id) = CameraId::new(&id) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Ok(asked) = query::parse(uri.query()) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let camera = match ports.directory.get(&id).await {
-        Ok(Some(camera)) => camera,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let has_sub = camera.streams().sub.is_some();
-    let stream = match asked.stream {
-        Some(Stream::Sub) if !has_sub => return StatusCode::NOT_FOUND.into_response(),
-        Some(stream) => stream,
-        None if has_sub => Stream::Sub,
-        None => Stream::Main,
+    let target = match resolve(&ports, &id, &uri).await {
+        Ok(target) => target,
+        Err(refusal) => return *refusal,
     };
     let Some(settings) = facts.settings else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -342,17 +338,10 @@ where
         Ok(taken) => taken,
         Err(refusal) => return *refusal,
     };
-    // The wait for the first keyframe holds the slot (and nothing else): bounded here.
-    let wait = subscribe_wait(secs(limits.sub_start_secs()), facts.started, Instant::now());
-    let sub = match tokio::time::timeout(
-        wait,
-        settings.inner.source.subscribe(&id, stream, asked.mode),
-    )
-    .await
-    {
-        Ok(Ok(sub)) => sub,
-        Ok(Err(e)) => return subscribe_refusal(e),
-        Err(_) => return retry_later(StatusCode::SERVICE_UNAVAILABLE),
+    let (stream, mode) = (target.stream, target.mode);
+    let sub = match open_subscription(&settings, &target, facts.started).await {
+        Ok(sub) => sub,
+        Err(refusal) => return *refusal,
     };
     let Ok(content_type) = HeaderValue::from_str(&sub.init().mime) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -376,7 +365,7 @@ where
         },
         slot,
     ));
-    stream_response(LiveBody::new(rx, media), content_type, stream, asked.mode)
+    stream_response(LiveBody::new(rx, media), content_type, stream, mode)
 }
 
 /// The `200` of an admitted stream: the body and the headers that say what it carries.
@@ -403,6 +392,78 @@ fn stream_response(
         HeaderValue::from_static(mode.as_str()),
     );
     resp
+}
+
+/// What a live request asks for, resolved against the camera directory.
+struct Target {
+    id: CameraId,
+    stream: Stream,
+    mode: Mode,
+}
+
+/// The camera, stream and mode of a request, or the refusal: `400` (id, query), `404` (camera,
+/// or an explicit `sub` for a camera without one), `500` (directory). The HTTP route and the
+/// live WebSocket decide these the same way, here.
+async fn resolve<D, C>(
+    ports: &CameraPorts<D, C>,
+    id: &str,
+    uri: &Uri,
+) -> Result<Target, Box<Response>>
+where
+    D: CameraDirectory + Send + Sync + 'static,
+    C: CameraStatus + Send + Sync + 'static,
+{
+    let status = |s: StatusCode| Box::new(s.into_response());
+    let Ok(id) = CameraId::new(id) else {
+        return Err(status(StatusCode::BAD_REQUEST));
+    };
+    let Ok(asked) = query::parse(uri.query()) else {
+        return Err(status(StatusCode::BAD_REQUEST));
+    };
+    let camera = match ports.directory.get(&id).await {
+        Ok(Some(camera)) => camera,
+        Ok(None) => return Err(status(StatusCode::NOT_FOUND)),
+        Err(_) => return Err(status(StatusCode::INTERNAL_SERVER_ERROR)),
+    };
+    let has_sub = camera.streams().sub.is_some();
+    let stream = match asked.stream {
+        Some(Stream::Sub) if !has_sub => return Err(status(StatusCode::NOT_FOUND)),
+        Some(stream) => stream,
+        None if has_sub => Stream::Sub,
+        None => Stream::Main,
+    };
+    Ok(Target {
+        id,
+        stream,
+        mode: asked.mode,
+    })
+}
+
+/// The hub subscription for `target`, awaited for at most the subscribe wait (a holder of a slot
+/// waits here and for nothing else); the refusal when there is none.
+async fn open_subscription(
+    settings: &LiveSettings,
+    target: &Target,
+    started: Instant,
+) -> Result<BoxedSub, Box<Response>> {
+    let wait = subscribe_wait(
+        secs(settings.inner.limits.sub_start_secs()),
+        started,
+        Instant::now(),
+    );
+    match tokio::time::timeout(
+        wait,
+        settings
+            .inner
+            .source
+            .subscribe(&target.id, target.stream, target.mode),
+    )
+    .await
+    {
+        Ok(Ok(sub)) => Ok(sub),
+        Ok(Err(e)) => Err(Box::new(subscribe_refusal(e))),
+        Err(_) => Err(Box::new(retry_later(StatusCode::SERVICE_UNAVAILABLE))),
+    }
 }
 
 /// Takes what an admitted stream holds, in the order of ADR 0008 section 6 rule 4: the

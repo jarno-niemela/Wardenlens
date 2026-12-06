@@ -271,6 +271,10 @@ pub enum Error {
         source: io::Error,
     },
 
+    /// A screenshot did not pass its baseline check, or the baselines directory is inconsistent.
+    #[error(transparent)]
+    Baseline(#[from] crate::baseline::BaselineError),
+
     /// The router, the session routes or the synthetic UI bundle could not be built.
     #[error("wardenlens-e2e: cannot build the test router: {0}")]
     Router(String),
