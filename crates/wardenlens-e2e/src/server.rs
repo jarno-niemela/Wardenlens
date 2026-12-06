@@ -12,7 +12,9 @@ use std::sync::{Arc, OnceLock};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
-use wardenlens_api::{CsrfKey, SessionConfig, SessionPorts, UiAssets, router_with_sessions};
+use wardenlens_api::{
+    CsrfKey, LiveSettings, SessionConfig, SessionPorts, UiAssets, router_with_sessions, with_live,
+};
 use wardenlens_core::config::{AllowedOrigin, Environment};
 use wardenlens_core::session::SessionLimits;
 use wardenlens_core::storage::MemorySegmentFiles;
@@ -82,6 +84,21 @@ impl Server {
     /// [`Error::Server`] when the listener cannot be bound; [`Error::Router`] when the router cannot be
     /// built.
     pub async fn start(world: &World, ui: UiAssets) -> Result<Self, Error> {
+        Self::start_with_live(world, ui, None).await
+    }
+
+    /// [`Server::start`] with live video: `live` (a [`LiveHub`](crate::LiveHub)'s settings) is given to the router with
+    /// `with_live`, so the HTTP and WebSocket live routes serve the hub. `None` is the router without live settings
+    /// (every live request is `503`).
+    ///
+    /// # Errors
+    ///
+    /// See [`Server::start`].
+    pub async fn start_with_live(
+        world: &World,
+        ui: UiAssets,
+        live: Option<LiveSettings>,
+    ) -> Result<Self, Error> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|source| Error::Server {
@@ -95,7 +112,7 @@ impl Server {
                 source,
             })?
             .port();
-        let router = build_router(world, ui, port)?;
+        let router = build_router(world, ui, port, live)?;
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let serve = axum::serve(
@@ -170,7 +187,12 @@ impl Drop for Server {
 
 /// The real router over `world`: no bearer token exists, the session routes are on, the allowed `Origin`
 /// is the one `port` makes.
-fn build_router(world: &World, ui: UiAssets, port: u16) -> Result<axum::Router, Error> {
+fn build_router(
+    world: &World,
+    ui: UiAssets,
+    port: u16,
+    live: Option<LiveSettings>,
+) -> Result<axum::Router, Error> {
     let origin = AllowedOrigin::parse_header(&format!("http://127.0.0.1:{port}"))
         .map_err(|e| Error::Router(format!("the allowed origin: {e:?}")))?;
     let config = SessionConfig {
@@ -182,7 +204,7 @@ fn build_router(world: &World, ui: UiAssets, port: u16) -> Result<axum::Router, 
         ui_bundle: Some(ui.bundle_id().to_owned()),
         csrf_key: CsrfKey::from_bytes(&CSRF_KEY),
     };
-    router_with_sessions(
+    let router = router_with_sessions(
         Arc::new(world.clone()),
         world.clone(),
         world.clone(),
@@ -197,7 +219,11 @@ fn build_router(world: &World, ui: UiAssets, port: u16) -> Result<axum::Router, 
             ui: Some(ui),
         },
     )
-    .map_err(|e| Error::Router(e.to_string()))
+    .map_err(|e| Error::Router(e.to_string()))?;
+    Ok(match live {
+        Some(settings) => with_live(router, settings),
+        None => router,
+    })
 }
 
 #[cfg(test)]

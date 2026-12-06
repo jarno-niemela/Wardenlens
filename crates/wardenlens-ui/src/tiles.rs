@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::types::{CameraDto, ConnectionDto, ConnectionState, FailureKind, Preferences};
 use crate::layout::{DEFAULT_MAX_TILES, DEFAULT_MIN_TILE, TileMin};
+use crate::stream::plan::Profile;
+use crate::stream::{Mode, Role};
 
 /// Element ids and `data-` hooks of the live page that browser tests (#485) drive. A rename is a breaking change for
 /// those tests.
@@ -56,6 +58,24 @@ pub mod hooks {
     pub const IDS: &[&str] = &[
         PAGE, GRID, MORE, NOTICE, RETRY, STALE, FULL, FULL_VIDEO, FULL_CLOSE,
     ];
+}
+
+/// What a tile asks the server for (task #305, ADR 0008 sections 3 and 8): the sub stream, every access unit, when the
+/// camera has a sub stream; otherwise the main stream in `keyframes` mode, a still per GOP that costs a few percent of
+/// the bitrate and needs no second RTSP session ("cheap idle tiles from the main hub's keyframes").
+#[must_use]
+pub const fn tile_profile(has_sub_stream: bool) -> Profile {
+    if has_sub_stream {
+        Profile {
+            stream: Role::Sub,
+            mode: Mode::All,
+        }
+    } else {
+        Profile {
+            stream: Role::Main,
+            mode: Mode::Keyframes,
+        }
+    }
 }
 
 /// How far the first read of the camera list has come.
@@ -366,6 +386,25 @@ pub fn order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tile_asks_for_the_sub_stream_or_for_main_keyframes() {
+        assert_eq!(
+            tile_profile(true),
+            Profile {
+                stream: Role::Sub,
+                mode: Mode::All
+            }
+        );
+        assert_eq!(
+            tile_profile(false),
+            Profile {
+                stream: Role::Main,
+                mode: Mode::Keyframes
+            }
+        );
+    }
+
     use crate::api::types::{LastFailureDto, ModelDto, StreamsDto};
 
     fn cam(id: &str) -> CameraDto {

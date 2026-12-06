@@ -201,6 +201,7 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
             return;
         }
         inner.set_status(Status::Connecting);
+        inner.set_transport(inner.transport.get());
         let profile = inner.escalation.borrow().profile();
         let outcome = match inner.transport.get() {
             Transport::Http => run_http(&inner, generation, profile).await,

@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::sync::OwnedSemaphorePermit;
-use wardenlens_api::UiAssets;
+use wardenlens_api::{LiveSettings, UiAssets};
 
 use crate::browser::Browser;
 use crate::error::Error;
@@ -88,14 +88,41 @@ impl Fixture {
         world: World,
         ui: UiAssets,
     ) -> Result<Self, Error> {
+        Self::start_inner(permit, parent_env, world, ui, None).await
+    }
+
+    /// [`Fixture::start`] with live video: the router serves `live` (see
+    /// [`LiveHub::settings`](crate::LiveHub::settings)) on its HTTP and WebSocket live routes.
+    ///
+    /// # Errors
+    ///
+    /// See [`Fixture::start`].
+    pub async fn start_live(world: World, ui: UiAssets, live: LiveSettings) -> Result<Self, Error> {
+        let parent_env = crate::browser::env_from_os(std::env::vars_os())?;
+        let permit = BrowserPermit::acquire().await?;
+        Self::start_inner(permit, parent_env, world, ui, Some(live)).await
+    }
+
+    async fn start_inner(
+        permit: BrowserPermit,
+        parent_env: std::collections::BTreeMap<String, String>,
+        world: World,
+        ui: UiAssets,
+        live: Option<LiveSettings>,
+    ) -> Result<Self, Error> {
         let layers = Layers::with_ice_ports(world.ice_ports());
         layers.page_clock().set(world.now().as_unix_millis());
         let browser = Browser::launch_with_layers_and_env(permit, parent_env, layers).await?;
-        Self::with_browser(browser, world, ui).await
+        Self::with_browser(browser, world, ui, live).await
     }
 
-    async fn with_browser(browser: Browser, world: World, ui: UiAssets) -> Result<Self, Error> {
-        let server = match Server::start(&world, ui).await {
+    async fn with_browser(
+        browser: Browser,
+        world: World,
+        ui: UiAssets,
+        live: Option<LiveSettings>,
+    ) -> Result<Self, Error> {
+        let server = match Server::start_with_live(&world, ui, live).await {
             Ok(s) => s,
             Err(e) => {
                 if let Err(secondary) = browser.teardown().await {

@@ -368,3 +368,18 @@ fn a_session_that_is_over_reports_over() {
     s.on_text(&end("lagged"));
     assert!(s.is_over());
 }
+
+#[test]
+fn a_text_message_of_exactly_the_bound_is_read_and_one_byte_more_is_not() {
+    let head = r#"{"v":1,"type":"end","reason":"lagged","pad":""#;
+    let tail = r#""}"#;
+    let fill = MAX_TEXT - head.len() - tail.len();
+    let at_bound = format!("{head}{}{tail}", "a".repeat(fill));
+    assert_eq!(at_bound.len(), MAX_TEXT);
+    assert_eq!(Session::new().on_text(&at_bound), ended(EndReason::Lagged));
+    let over = format!("{head}{}{tail}", "a".repeat(fill + 1));
+    assert_eq!(
+        Session::new().on_text(&over),
+        violation(Violation::TextTooLarge(MAX_TEXT + 1))
+    );
+}

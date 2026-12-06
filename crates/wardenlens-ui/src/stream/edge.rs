@@ -83,81 +83,111 @@ mod tests {
         }
     }
 
+    type Case<'a> = (&'a str, f64, &'a [(f64, f64)], Option<f64>, f64);
+
+    /// `(name, current, buffered, seek, rate)`.
+    const CASES: [Case<'static>; 18] = [
+        ("nothing buffered", 3.0, &[], None, 1.0),
+        ("at the edge", 10.0, &[(5.0, 10.0)], None, 1.0),
+        (
+            "0.375 behind is not yet fast",
+            9.625,
+            &[(5.0, 10.0)],
+            None,
+            1.0,
+        ),
+        (
+            "0.4375 behind plays fast",
+            9.5625,
+            &[(5.0, 10.0)],
+            None,
+            CATCH_UP_RATE,
+        ),
+        (
+            "1.0 behind is not yet a seek",
+            9.0,
+            &[(5.0, 10.0)],
+            None,
+            CATCH_UP_RATE,
+        ),
+        (
+            "over 1.0 behind seeks",
+            8.99,
+            &[(5.0, 10.0)],
+            Some(9.85),
+            1.0,
+        ),
+        (
+            "before the buffer seeks",
+            3.0,
+            &[(5.0, 10.0)],
+            Some(9.85),
+            1.0,
+        ),
+        (
+            "past the buffer seeks",
+            11.0,
+            &[(5.0, 10.0)],
+            Some(9.85),
+            1.0,
+        ),
+        (
+            "in an older range hops the gap",
+            6.0,
+            &[(5.0, 7.0), (9.0, 10.0)],
+            Some(9.85),
+            1.0,
+        ),
+        (
+            "in the gap seeks",
+            8.0,
+            &[(5.0, 7.0), (9.0, 10.0)],
+            Some(9.85),
+            1.0,
+        ),
+        (
+            "a short newest range seeks to its start",
+            0.0,
+            &[(1.0, 1.1)],
+            Some(1.0),
+            1.0,
+        ),
+        ("at the start of the buffer", 5.0, &[(5.0, 5.2)], None, 1.0),
+        ("negative current", -1.0, &[(0.0, 2.0)], Some(1.85), 1.0),
+        ("a zero-length range", 5.0, &[(5.0, 5.0)], None, 1.0),
+        (
+            "exactly 0.4 behind is not yet fast",
+            0.0,
+            &[(0.0, 0.4)],
+            None,
+            1.0,
+        ),
+        (
+            "just over 0.4 behind is fast",
+            0.0,
+            &[(0.0, 0.5)],
+            None,
+            CATCH_UP_RATE,
+        ),
+        (
+            "in an older range within 1.0 s of the edge: no seek yet",
+            6.4,
+            &[(5.0, 6.5), (7.0, 7.4)],
+            None,
+            CATCH_UP_RATE,
+        ),
+        (
+            "in an older range once the edge is over 1.0 s away: seek",
+            6.4,
+            &[(5.0, 6.5), (7.0, 7.5)],
+            Some(7.35),
+            1.0,
+        ),
+    ];
+
     #[test]
     fn the_decision_table() {
-        // (name, current, buffered, seek, rate)
-        type Case<'a> = (&'a str, f64, &'a [(f64, f64)], Option<f64>, f64);
-        let cases: [Case<'_>; 14] = [
-            ("nothing buffered", 3.0, &[], None, 1.0),
-            ("at the edge", 10.0, &[(5.0, 10.0)], None, 1.0),
-            (
-                "0.375 behind is not yet fast",
-                9.625,
-                &[(5.0, 10.0)],
-                None,
-                1.0,
-            ),
-            (
-                "0.4375 behind plays fast",
-                9.5625,
-                &[(5.0, 10.0)],
-                None,
-                CATCH_UP_RATE,
-            ),
-            (
-                "1.0 behind is not yet a seek",
-                9.0,
-                &[(5.0, 10.0)],
-                None,
-                CATCH_UP_RATE,
-            ),
-            (
-                "over 1.0 behind seeks",
-                8.99,
-                &[(5.0, 10.0)],
-                Some(9.85),
-                1.0,
-            ),
-            (
-                "before the buffer seeks",
-                3.0,
-                &[(5.0, 10.0)],
-                Some(9.85),
-                1.0,
-            ),
-            (
-                "past the buffer seeks",
-                11.0,
-                &[(5.0, 10.0)],
-                Some(9.85),
-                1.0,
-            ),
-            (
-                "in an older range hops the gap",
-                6.0,
-                &[(5.0, 7.0), (9.0, 10.0)],
-                Some(9.85),
-                1.0,
-            ),
-            (
-                "in the gap seeks",
-                8.0,
-                &[(5.0, 7.0), (9.0, 10.0)],
-                Some(9.85),
-                1.0,
-            ),
-            (
-                "a short newest range seeks to its start",
-                0.0,
-                &[(1.0, 1.1)],
-                Some(1.0),
-                1.0,
-            ),
-            ("at the start of the buffer", 5.0, &[(5.0, 5.2)], None, 1.0),
-            ("negative current", -1.0, &[(0.0, 2.0)], Some(1.85), 1.0),
-            ("a zero-length range", 5.0, &[(5.0, 5.0)], None, 1.0),
-        ];
-        for (name, current, buffered, seek, rate) in cases {
+        for (name, current, buffered, seek, rate) in CASES {
             let got = decide(current, buffered);
             assert!(near(got.seek_to, seek), "{name}: {got:?}");
             assert!((got.rate - rate).abs() < EPS, "{name}: {got:?}");

@@ -27,7 +27,7 @@ use crate::stream::plan::{Profile, is_swipe_down, should_stream};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
     GridPrefs, Load, Notice, TileState, dedupe_by_id, flag, hooks, may_start_refresh,
-    offline_time_text, order, stale_text, tile_state,
+    offline_time_text, order, stale_text, tile_profile, tile_state,
 };
 use crate::web::{
     SizeObserver, ViewObserver, VisibilityWatch, after_frames, history_back, now_ms, page_visible,
@@ -406,13 +406,12 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
             ) && state.get() == TileState::Idle;
             stream.update_value(|slot| {
                 let tile = slot.get_or_insert_with(|| {
+                    let has_sub = camera
+                        .with_untracked(|c| c.as_ref().is_some_and(|c| c.streams.sub.is_some()));
                     TileStream::new(
                         video,
                         id.clone(),
-                        Profile {
-                            stream: Role::Sub,
-                            mode: Mode::All,
-                        },
+                        tile_profile(has_sub),
                         playback.csrf(),
                         status,
                         transport,
