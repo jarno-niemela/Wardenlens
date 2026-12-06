@@ -429,7 +429,6 @@ pub(super) fn trait_candidates(header: &str) -> Vec<&str> {
         }
         rest = &rest[end..];
     }
-    let rest = rest.strip_prefix('!').unwrap_or(rest);
     let run = rest
         .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
         .map_or(rest, |e| &rest[..e]);

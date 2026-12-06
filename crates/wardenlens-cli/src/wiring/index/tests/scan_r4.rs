@@ -342,6 +342,7 @@ async fn a_router_built_by_build_router_takes_the_pre_auth_share_for_token_looku
         ADR_PREAUTH_PERMITS,
         "the router's token lookups took more than the pre-auth share"
     );
+    assert_eq!(fx.peak(), ADR_PREAUTH_PERMITS, "while the lock is held");
     assert_eq!(fx.free_permits(), ADR_AUTH_RESERVE, "4 permits stay free");
     drop(held);
     for r in requests {
@@ -350,7 +351,6 @@ async fn a_router_built_by_build_router_takes_the_pre_auth_share_for_token_looku
     }
     until("everything ends", || fx.outstanding() == 0).await;
     assert_eq!(fx.free_permits(), ADR_PERMITS);
-    assert_eq!(fx.peak(), ADR_PREAUTH_PERMITS);
     let served = Arc::into_inner(served).expect("every request ended");
     served.stop().await;
 }
