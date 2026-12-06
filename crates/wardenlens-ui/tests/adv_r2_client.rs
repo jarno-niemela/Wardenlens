@@ -33,6 +33,7 @@ impl Transport for &Fake {
         std::future::ready(Ok(Response {
             status: self.status,
             body: self.body.clone(),
+            retry_after: None,
         }))
     }
 }
