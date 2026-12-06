@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::types::{CameraDto, ConnectionDto, ConnectionState, FailureKind, Preferences};
 use crate::layout::{DEFAULT_MAX_TILES, DEFAULT_MIN_TILE, TileMin};
-use crate::stream::plan::Profile;
+use crate::stream::plan::{Profile, should_stream};
 use crate::stream::{Mode, Role};
 
 /// Element ids and `data-` hooks of the live page that browser tests (#485) drive. A rename is a breaking change for
@@ -76,6 +76,13 @@ pub const fn tile_profile(has_sub_stream: bool) -> Profile {
             mode: Mode::Keyframes,
         }
     }
+}
+
+/// Whether a tile holds a live request: the pure `should_stream` (in the viewport, page visible, nothing covering it) and a
+/// camera that is not offline (an offline camera has no stream to ask for; the tile shows why instead).
+#[must_use]
+pub fn tile_streams(in_view: bool, page_visible: bool, covered: bool, state: &TileState) -> bool {
+    should_stream(in_view, page_visible, covered) && matches!(state, TileState::Idle)
 }
 
 /// How far the first read of the camera list has come.
@@ -386,6 +393,26 @@ pub fn order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offline_tile_holds_no_request_and_an_idle_one_follows_the_pure_rule() {
+        let offline = TileState::Offline {
+            reason: OfflineReason::Timeout,
+            since_ms: 1,
+        };
+        for in_view in [false, true] {
+            for visible in [false, true] {
+                for covered in [false, true] {
+                    let want = in_view && visible && !covered;
+                    assert_eq!(
+                        tile_streams(in_view, visible, covered, &TileState::Idle),
+                        want
+                    );
+                    assert!(!tile_streams(in_view, visible, covered, &offline));
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_tile_asks_for_the_sub_stream_or_for_main_keyframes() {

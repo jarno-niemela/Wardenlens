@@ -29,7 +29,7 @@ use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{Answer, Backoff, Escalation, Profile, Transport, answer, ws_url};
 use crate::stream::queue::AppendQueue;
 use crate::stream::socket::{Event, Session};
-use crate::stream::{EndReason, Unit};
+use crate::stream::{EndReason, MAX_BOX, Unit};
 use crate::web::{monotonic_ms, page_origin, sleep_ms};
 
 /// The subprotocol of the live video socket (ADR 0008 section 5).
@@ -265,6 +265,24 @@ fn live_path(op: &Op, camera: &str, profile: Profile) -> Option<String> {
 
 // ---- HTTP ---------------------------------------------------------------------------------------------------------
 
+/// The `fetch` options of a live request: same origin, same-origin credentials, no redirect, the CSRF header of the
+/// session (ADR 0008 section 6: HTTP routes need it for a cookie caller) and the abort signal that closes it.
+fn request_init(controller: &AbortController, csrf: Option<String>) -> RequestInit {
+    let init = RequestInit::new();
+    init.set_method("GET");
+    init.set_mode(RequestMode::SameOrigin);
+    init.set_credentials(RequestCredentials::SameOrigin);
+    init.set_redirect(RequestRedirect::Error);
+    init.set_signal(Some(&controller.signal()));
+    if let Some(token) = csrf
+        && let Ok(headers) = web_sys::Headers::new()
+        && headers.set(CSRF_HEADER, &token).is_ok()
+    {
+        init.set_headers(&headers);
+    }
+    init
+}
+
 async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome {
     let (Some(url), Some(window)) = (
         live_path(&LIVE_STREAM, &inner.camera, profile),
@@ -275,18 +293,7 @@ async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outco
     let Ok(controller) = AbortController::new() else {
         return Outcome::Stop;
     };
-    let init = RequestInit::new();
-    init.set_method("GET");
-    init.set_mode(RequestMode::SameOrigin);
-    init.set_credentials(RequestCredentials::SameOrigin);
-    init.set_redirect(RequestRedirect::Error);
-    init.set_signal(Some(&controller.signal()));
-    if let Some(token) = (inner.csrf)()
-        && let Ok(headers) = web_sys::Headers::new()
-        && headers.set(CSRF_HEADER, &token).is_ok()
-    {
-        init.set_headers(&headers);
-    }
+    let init = request_init(&controller, (inner.csrf)());
     *inner.abort.borrow_mut() = Some(controller);
     let response = JsFuture::from(window.fetch_with_str_and_init(&url, &init)).await;
     if !inner.current(generation) {
@@ -479,9 +486,15 @@ async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome
                 let e = shared.session.borrow_mut().on_text(&text);
                 handle_socket_event(&inner, &shared, e)
             } else if data.is_instance_of::<js_sys::ArrayBuffer>() {
-                let bytes = js_sys::Uint8Array::new(&data).to_vec();
-                let e = shared.session.borrow_mut().on_binary(bytes);
-                handle_socket_event(&inner, &shared, e)
+                // Over the bound: refused before it is copied into the module's memory.
+                let size = js_sys::ArrayBuffer::from(data.clone()).byte_length();
+                if usize::try_from(size).map_or(true, |n| n > MAX_BOX) {
+                    Some(lost(shared.media.borrow().elapsed()))
+                } else {
+                    let bytes = js_sys::Uint8Array::new(&data).to_vec();
+                    let e = shared.session.borrow_mut().on_binary(bytes);
+                    handle_socket_event(&inner, &shared, e)
+                }
             } else {
                 None
             };

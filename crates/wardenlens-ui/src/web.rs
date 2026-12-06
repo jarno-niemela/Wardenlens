@@ -341,21 +341,6 @@ impl Drop for ViewObserver {
     }
 }
 
-/// How far the page is scrolled down, CSS pixels.
-pub fn scroll_y() -> f64 {
-    web_sys::window()
-        .and_then(|w| w.scroll_y().ok())
-        .unwrap_or(0.0)
-}
-
-/// Scrolls the page to `y` (the horizontal offset stays).
-pub fn scroll_to_y(y: f64) {
-    if let Some(window) = web_sys::window() {
-        let x = window.scroll_x().unwrap_or(0.0);
-        window.scroll_to_with_x_and_y(x, y);
-    }
-}
-
 /// Goes one step back in the session history (the same as the browser's back button).
 pub fn history_back() {
     if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {

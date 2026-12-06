@@ -23,15 +23,15 @@ use crate::player::{Status, TileStream};
 use crate::ready::live_data_ready;
 use crate::routes::{Section, fullscreen_camera, fullscreen_path};
 use crate::session::SessionState;
-use crate::stream::plan::{Profile, is_swipe_down, should_stream};
+use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
     GridPrefs, Load, Notice, TileState, dedupe_by_id, flag, hooks, may_start_refresh,
-    offline_time_text, order, stale_text, tile_profile, tile_state,
+    offline_time_text, order, stale_text, tile_profile, tile_state, tile_streams,
 };
 use crate::web::{
-    SizeObserver, ViewObserver, VisibilityWatch, after_frames, history_back, now_ms, page_visible,
-    scroll_to_y, scroll_y, set_css_property,
+    SizeObserver, ViewObserver, VisibilityWatch, history_back, now_ms, page_visible,
+    set_css_property,
 };
 
 /// The Live page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether
@@ -50,8 +50,6 @@ struct Playback {
     session: RwSignal<SessionState>,
     /// The full-screen view was opened from the grid, so closing it is a step back in the history.
     from_grid: RwSignal<bool>,
-    /// The scroll offset when the full-screen view was opened, restored when it closes.
-    saved_scroll: RwSignal<Option<f64>>,
 }
 
 impl Playback {
@@ -241,24 +239,8 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         covered,
         session,
         from_grid: RwSignal::new(false),
-        saved_scroll: RwSignal::new(None),
     };
     provide_context(playback);
-    // When the full-screen view closes the page is where it was: the router may have moved the scroll, the browser
-    // restores its own, and this puts the offset of the moment the view opened back in any case.
-    Effect::new(move |was_covered: Option<bool>| {
-        let now = covered.get();
-        if was_covered == Some(true) && !now {
-            playback.from_grid.set(false);
-            if let Some(y) = playback.saved_scroll.get_untracked() {
-                playback.saved_scroll.set(None);
-                scroll_to_y(y);
-                after_frames(2, move || scroll_to_y(y));
-            }
-        }
-        now
-    });
-
     let feed = Feed {
         cameras,
         load,
@@ -399,11 +381,12 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
             let Some(video) = video_ref.get() else {
                 return;
             };
-            let want = should_stream(
+            let want = tile_streams(
                 in_view.get(),
                 playback.visible.get(),
                 playback.covered.get(),
-            ) && state.get() == TileState::Idle;
+                &state.get(),
+            );
             stream.update_value(|slot| {
                 let tile = slot.get_or_insert_with(|| {
                     let has_sub = camera
@@ -446,7 +429,6 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
                 return;
             }
             ev.prevent_default();
-            playback.saved_scroll.set(Some(scroll_y()));
             playback.from_grid.set(true);
             navigate(
                 &href,
@@ -605,6 +587,8 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
         });
         // Dropping the stream aborts its request and closes its socket.
         let _ = stream.try_update_value(|s| *s = None);
+        // The next opening decides again whether it is a step in the history.
+        let _ = playback.from_grid.try_set(false);
     });
     let swipe_from = RwSignal::new(None::<(f64, f64)>);
     let on_down = move |ev: leptos::ev::PointerEvent| {
