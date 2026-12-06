@@ -14,7 +14,7 @@
 # its description starts with "Opus <dim> verification". Everything else is ignored. The latest status
 # per context is the one with the highest id. CI must be real: every REQUIRED_CHECKS name must pass,
 # reported by the workflow named "CI" (same-named checks from other workflows do not count).
-# Merge with: sha=$(scripts/verify check PR) && gh pr merge PR --squash --delete-branch --match-head-commit "$sha"
+# Merge with: sha=$(scripts/verify check PR) && gh pr merge PR --squash --delete-branch --match-head-commit "${sha:?}"
 set -euo pipefail
 export LC_ALL=C
 

@@ -57,7 +57,7 @@ deny  "gh api graphql -f query='mutation { updateRef(input: {refId: \"X\", oid: 
 deny  "gh -R o/r pr merge 7 --squash"
 deny  "gh pr -R o/r merge 7"
 deny  "gh pr merge --repo=o/r 7 --match-head-commit HEAD"
-allow "gh -R o/r pr merge 7 --match-head-commit \"\$sha\""
+allow "gh -R o/r pr merge 7 --match-head-commit \"\${sha:?}\""
 allow "gh pr merge 7 --match-head-commit=0123456789abcdef0123456789abcdef01234567"
 # pipes into shells through wrappers with arguments (timeout, sudo -u, nice, busybox, tee >(...)), xargs ... git:
 # accepted limitation, ADR 0001

@@ -32,24 +32,31 @@
 //!   issued, so no validator can match (RFC 9110 section 13.1.5).
 //! - The id is a canonical decimal (digits only, no sign, no leading zero, at most `i64::MAX`);
 //!   anything else is `400`.
-//! - Errors from the port: not found `404`, archive unavailable `503`, I/O `500`. At the download
-//!   cap, `503` with `Retry-After`. Error bodies are the bare JSON error, with no path or OS text.
+//! - Errors from the port: not found `404`, archive unavailable `503`, I/O `500`. Error bodies are
+//!   the bare JSON error, with no path or OS text.
+//! - Admission (see [`crate::transfer`], ADR 0008 sections 4, 6 and 7): the connection's media-stream
+//!   budget (`503 connection_busy`, `Retry-After: 5`), then the per-principal cap (`429`,
+//!   `Retry-After: 5`), then the global cap (`503`, `Retry-After: 5`). A refusal holds nothing.
+//! - `HEAD` follows ADR 0009 section 6: this is not a media route, so it inherits its `GET` row (the
+//!   same authentication, role and CSRF verdict) and the handler answers it as it answers the `GET`;
+//!   hyper drops the body of a `HEAD` response, which releases every slot it took.
 //!
 //! # Streaming and limits (ADR 0004 section 9)
 //!
 //! The file is read in 64 KiB chunks on the blocking pool (`spawn_blocking`), never held in
 //! memory. A pump task sends the chunks through a one-slot channel, so at most two chunks wait.
-//! **A chunk that the client does not take within the idle timeout ends the download** (the pump
-//! drops the handle and the body fails, so the client sees a truncated body, never a clean end).
-//! That is the write timeout: the time the *client* leaves the response unread. A read that hangs
-//! in the kernel cannot be interrupted and is not covered. At most [`MAX_DOWNLOADS`] downloads
-//! run at once; each holds its permit until the pump ends. The open handle survives a move of the
-//! segment to the other tier (POSIX semantics).
+//! **A chunk that the client does not take within the idle timeout ends the download**: the pump
+//! aborts the connection (R9) and the client sees a truncated body, never a clean end. That is the
+//! write timeout: the time the *client* leaves the response unread. A read that hangs in the kernel
+//! cannot be interrupted and is not covered. At most [`MAX_DOWNLOADS`] downloads run at once
+//! (`api.max_downloads_per_principal` of them per principal); each holds its slot until the pump
+//! ends. Each also holds the credential re-validation of ADR 0008 section 6 and the slow-reader
+//! floor, both in [`crate::transfer`]: a revoked credential truncates the body within 30 s. The
+//! open handle survives a move of the segment to the other tier (POSIX semantics).
 //!
-//! The permit is taken before the open and moves into the blocking open, so a blocked open counts
-//! against the cap even if the client hangs up. Residual: a reader that takes one chunk per idle
-//! period is never cut and can hold a slot for the whole file; the cap of [`MAX_DOWNLOADS`]
-//! bounds the impact.
+//! The slot is taken before the open and moves into the blocking open, so a blocked open counts
+//! against the cap even if the client hangs up. Residual: a reader at the floor holds a slot for
+//! the size of the file over the floor rate (see [`crate::transfer`]).
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
@@ -59,7 +66,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE,
     RETRY_AFTER,
@@ -68,7 +75,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::mpsc;
 use utoipa::ToSchema;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::storage::{
@@ -77,8 +84,10 @@ use wardenlens_core::storage::{
 };
 use wardenlens_core::time::Timestamp;
 
+use crate::auth::Caller;
 use crate::error::ErrorBody;
 use crate::rfc3339;
+use crate::transfer::{Admission, Class, Conn, Lease, Outflow, Transfers};
 
 /// Page size when `limit` is absent.
 const DEFAULT_LIMIT: usize = 100;
@@ -95,7 +104,9 @@ pub(crate) const DOWNLOAD_IDLE: Duration = Duration::from_secs(30);
 pub(crate) struct RecordingPorts<L, F> {
     pub(crate) lister: L,
     pub(crate) files: Arc<F>,
-    pub(crate) downloads: Arc<Semaphore>,
+    /// The permit classes of downloads and clips and the connection budget (see
+    /// [`crate::transfer`]).
+    pub(crate) transfers: Transfers,
     pub(crate) idle: Duration,
 }
 
@@ -348,12 +359,21 @@ pub(crate) fn choose_range(headers: &HeaderMap, len: u64) -> RangeChoice {
 pub(crate) struct PumpBody {
     rx: mpsc::Receiver<Bytes>,
     remaining: u64,
+    /// The connection's media-stream guard (ADR 0008 section 4) and the signal the pump's
+    /// [`Outflow::finish`] waits for: both live in the body, so they are released when hyper drops
+    /// the body, not when the handler or the pump ends.
+    _lease: Lease,
 }
 
 impl PumpBody {
-    /// A body that must deliver `remaining` bytes from `rx` (an early close is an error).
-    pub(crate) fn new(rx: mpsc::Receiver<Bytes>, remaining: u64) -> Self {
-        Self { rx, remaining }
+    /// A body that must deliver `remaining` bytes from `rx` (an early close is an error) and holds
+    /// `lease` until it is dropped.
+    pub(crate) fn new(rx: mpsc::Receiver<Bytes>, remaining: u64, lease: Lease) -> Self {
+        Self {
+            rx,
+            remaining,
+            _lease: lease,
+        }
     }
 }
 
@@ -361,18 +381,6 @@ impl PumpBody {
 /// section 7). One answer for the listing, the file open and the clip routes.
 pub(crate) fn index_unavailable() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "5")]).into_response()
-}
-
-/// A slot of the shared download cap, or the `503` (`Retry-After: 1`) that says it is full. A clip
-/// takes one too. The refusal is boxed: a `Response` is large for the `Err` side.
-pub(crate) fn take_slot<L, F>(
-    ports: &RecordingPorts<L, F>,
-) -> Result<OwnedSemaphorePermit, Box<Response>> {
-    Arc::clone(&ports.downloads)
-        .try_acquire_owned()
-        .map_err(|_| {
-            Box::new((StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")]).into_response())
-        })
 }
 
 impl HttpBody for PumpBody {
@@ -428,17 +436,21 @@ fn read_chunk<H: Read>(handle: &mut H, want: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Reads `len` bytes from `start` and feeds them to `tx`. Ends, dropping the handle and the
-/// permit, when the bytes are sent, the client goes away, a chunk waits longer than `idle`, or a
-/// read fails or comes up short. The body notices the early end by its byte count.
-async fn pump<H>(
-    mut handle: H,
-    start: u64,
-    len: u64,
-    tx: mpsc::Sender<Bytes>,
-    idle: Duration,
-    _permit: OwnedSemaphorePermit,
-) where
+/// Reads `len` bytes from `start` and feeds them through `flow`. Ends, dropping the handle and the
+/// slot, when the bytes are sent, the client goes away, the credential is revoked, a chunk waits
+/// longer than the idle timeout, the reader is below the floor, or a read fails or comes up
+/// short. The body notices the early end by its byte count.
+async fn pump<H>(handle: H, start: u64, len: u64, mut flow: Outflow)
+where
+    H: Read + Seek + Send + 'static,
+{
+    send_all(handle, start, len, &mut flow).await;
+    // Whatever ended the sending, the slot lasts until the body is gone (see `Outflow::finish`).
+    flow.finish().await;
+}
+
+async fn send_all<H>(mut handle: H, start: u64, len: u64, flow: &mut Outflow)
+where
     H: Read + Seek + Send + 'static,
 {
     let mut remaining = len;
@@ -464,9 +476,8 @@ async fn pump<H>(
             return;
         }
         remaining = remaining.saturating_sub(n);
-        match tokio::time::timeout(idle, tx.send(Bytes::from(chunk))).await {
-            Ok(Ok(())) => {}
-            _ => return,
+        if !flow.send(Bytes::from(chunk)).await {
+            return;
         }
     }
 }
@@ -500,13 +511,16 @@ pub(crate) fn open_error_response(e: SegmentOpenError) -> Response {
         (status = 404, description = "No such segment", body = ErrorBody),
         (status = 416, description = "The range selects no byte", body = ErrorBody),
         (status = 500, description = "The segment could not be read", body = ErrorBody),
-        (status = 503, description = "The archive is unavailable, too many downloads are running, or the token store or the index did not answer in time", body = ErrorBody)
+        (status = 429, description = "The principal already holds its share of downloads; `Retry-After: 5`", body = ErrorBody),
+        (status = 503, description = "The archive is unavailable, every download the service allows is running (`Retry-After: 5`), the connection holds its share of media streams (`connection_busy`, `Retry-After: 5`), or the token store or the index did not answer in time", body = ErrorBody)
     )
 )]
 pub(crate) async fn download_segment<L, F>(
     State(ports): State<Arc<RecordingPorts<L, F>>>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    Extension(caller): Extension<Caller>,
+    conn: Conn,
 ) -> Response
 where
     L: Send + Sync + 'static,
@@ -516,22 +530,23 @@ where
     let Some(id) = parse_id(&id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let permit = match take_slot(&ports) {
-        Ok(p) => p,
-        Err(refused) => return *refused,
-    };
-    // `open_segment` does file-system calls, so it runs on the blocking pool. The permit moves
+    let Admission { slot, media, seed } =
+        match ports.transfers.admit(Class::Download, &conn, &caller) {
+            Ok(admitted) => admitted,
+            Err(refused) => return *refused,
+        };
+    // `open_segment` does file-system calls, so it runs on the blocking pool. The slot moves
     // into the closure: a blocked open keeps counting against the cap even when the client hangs
-    // up and this future is dropped, and the permit is released only when the blocking work has
+    // up and this future is dropped, and the slot is released only when the blocking work has
     // really ended (on a panic, by unwinding).
     let files = Arc::clone(&ports.files);
-    let (permit, opened) = match tokio::task::spawn_blocking(move || {
+    let (slot, opened) = match tokio::task::spawn_blocking(move || {
         let opened = files.open_segment(id);
-        (permit, opened)
+        (slot, opened)
     })
     .await
     {
-        Ok((permit, Ok(opened))) => (permit, opened),
+        Ok((slot, Ok(opened))) => (slot, opened),
         Ok((_, Err(e))) => return open_error_response(e),
         // A panicked task: a bare 500, no detail.
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -564,15 +579,9 @@ where
         Body::empty()
     } else {
         let (tx, rx) = mpsc::channel(1);
-        tokio::spawn(pump(
-            opened.into_handle(),
-            start,
-            count,
-            tx,
-            ports.idle,
-            permit,
-        ));
-        Body::new(PumpBody::new(rx, count))
+        let (flow, lease) = seed.start(slot, media, tx, ports.idle, count);
+        tokio::spawn(pump(opened.into_handle(), start, count, flow));
+        Body::new(PumpBody::new(rx, count, lease))
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = status;

@@ -28,13 +28,6 @@ pub(crate) enum MediaRefusal {
     UseWs,
     /// A clip, recap or download over the budget: `503 connection_busy`.
     #[error("the connection holds the most media streams it may")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed by clips, recaps and downloads (#308, #395)"
-        )
-    )]
     ConnectionBusy,
 }
 
@@ -70,10 +63,6 @@ impl MediaBudget {
     }
 
     /// Admits a clip, recap or download when `total < budget`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by clips, recaps and downloads (#308, #395)")
-    )]
     pub(crate) fn try_other(&self, budget: u32) -> Result<MediaGuard, MediaRefusal> {
         self.admit(false, budget, u32::MAX)
             .map_err(|()| MediaRefusal::ConnectionBusy)

@@ -118,7 +118,7 @@ scripts/verify carry <pr> $SHA        # refuses unless the diff since $SHA touch
 Then merge only on the exact verified head:
 ```bash
 gh pr checks <pr> --watch --fail-fast
-sha=$(scripts/verify check <pr>) && gh pr merge <pr> --squash --delete-branch --match-head-commit "$sha"
+sha=$(scripts/verify check <pr>) && gh pr merge <pr> --squash --delete-branch --match-head-commit "${sha:?}"
 git worktree remove .claude/worktrees/N && git fetch -q origin
 ```
 Run `cargo fmt --all` after copying adversary files; the pre-commit hook rejects unformatted test files. If an adversary test fails only because of an accepted **minor** or a deferred item, mark it `#[ignore = "follow-up #N"]` and file #N; never delete it. A test showing a blocker, a major or any security finding is never ignored (WORKFLOW merge rule 4); it must pass before merge. The only exception is an owner override at the cap, where the failing tests go to the follow-up ticket instead of the branch.

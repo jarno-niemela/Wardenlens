@@ -12,16 +12,19 @@ use leptos_router::components::{A, Router};
 use leptos_router::hooks::{use_location, use_navigate, use_query_map};
 
 use crate::api::client::Client;
-use crate::api::ops::{GET_SESSION, LOGIN, LOGOUT};
+use crate::api::ops::{LOGIN, LOGOUT};
+use crate::api::resilience::{call_with_csrf_refresh, fetch_bootstrap};
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
 use crate::live::{LiveReady, live_page};
 use crate::ready::{SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
-    Environment, LoginFailure, LogoutOutcome, SessionInfo, SessionState, guard, hooks,
+    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, guard, hooks,
 };
 use crate::theme::Theme;
-use crate::web::{FetchTransport, LayoutWatch, after_frames, apply_theme, set_ready};
+use crate::web::{
+    BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme, set_ready,
+};
 
 /// Mounts the application into the document body.
 pub(crate) fn mount() {
@@ -41,9 +44,8 @@ fn App() -> impl IntoView {
 fn fetch_session(state: RwSignal<SessionState>) {
     state.set(SessionState::Loading);
     spawn_local(async move {
-        let result = Client::new(FetchTransport)
-            .get::<Bootstrap>(&GET_SESSION, &[], &[])
-            .await;
+        // A transient 503 is retried once after its Retry-After; the permanent stand-in is not (api::resilience).
+        let result = fetch_bootstrap(&FetchTransport, &BrowserSleeper).await;
         state.set(SessionState::from_bootstrap(result));
     });
 }
@@ -72,18 +74,27 @@ fn Root() -> impl IntoView {
         }
     });
 
-    // Memos, so that moving between sections does not rebuild the shell (and reset its local state).
-    let current = Memo::new(move |_| state.get());
+    // Memos, so that moving between sections does not rebuild the shell (and reset its local state). The key is the
+    // identity, not the state: a new CSRF token for the same user (after `403 csrf_failed`) must not rebuild the
+    // shell or the Live page, nor drop the logout error (`SessionState::view_key`).
+    let current = Memo::new(move |_| state.get().view_key());
+    // Held here, above the rebuilt subtree, so that even a rebuild cannot drop a pending error.
+    let logout_failed = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !matches!(current.get(), ViewKey::Active { .. }) {
+            logout_failed.set(false);
+        }
+    });
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     let on_login = Memo::new(move |_| route.get() == Route::Login);
     provide_readiness(state, route);
     view! {
-        <div id="app-root" data-session-state=move || current.get().name()>
+        <div id="app-root" data-session-state=move || state.get().name()>
             {move || match current.get() {
-                SessionState::Loading => {
+                ViewKey::Loading => {
                     view! { <p class="status" role="status">"Loading\u{2026}"</p> }.into_any()
                 }
-                SessionState::Unavailable => {
+                ViewKey::Unavailable => {
                     view! {
                         <main class="status-page" id=hooks::SIGNIN_UNAVAILABLE>
                             <h1>"Sign-in unavailable"</h1>
@@ -95,7 +106,7 @@ fn Root() -> impl IntoView {
                     }
                         .into_any()
                 }
-                SessionState::Failed => {
+                ViewKey::Failed => {
                     view! {
                         <main class="status-page" id=hooks::SESSION_FAILED>
                             <h1>"Could not read the session"</h1>
@@ -111,18 +122,18 @@ fn Root() -> impl IntoView {
                     }
                         .into_any()
                 }
-                SessionState::Anonymous => {
+                ViewKey::Anonymous => {
                     if on_login.get() {
                         view! { <LoginPage state /> }.into_any()
                     } else {
                         ().into_any()
                     }
                 }
-                SessionState::Active(info) => {
+                ViewKey::Active { user, environment, .. } => {
                     if on_login.get() {
                         ().into_any()
                     } else {
-                        view! { <Shell state info /> }.into_any()
+                        view! { <Shell state user environment logout_failed /> }.into_any()
                     }
                 }
             }}
@@ -253,13 +264,18 @@ const fn icon(section: Section) -> &'static str {
 }
 
 #[component]
-fn Shell(state: RwSignal<SessionState>, info: SessionInfo) -> impl IntoView {
+fn Shell(
+    state: RwSignal<SessionState>,
+    user: String,
+    environment: Environment,
+    logout_failed: RwSignal<bool>,
+) -> impl IntoView {
     let location = use_location();
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     view! {
         <a class="skip-link" href="#main">"Skip to content"</a>
         <div class="shell">
-            <TopBar state user=info.user environment=info.environment />
+            <TopBar state user environment logout_failed />
             <nav class="nav" aria-label="Sections">
                 {Section::ALL
                     .into_iter()
@@ -287,9 +303,13 @@ fn Shell(state: RwSignal<SessionState>, info: SessionInfo) -> impl IntoView {
 }
 
 #[component]
-fn TopBar(state: RwSignal<SessionState>, user: String, environment: Environment) -> impl IntoView {
+fn TopBar(
+    state: RwSignal<SessionState>,
+    user: String,
+    environment: Environment,
+    logout_failed: RwSignal<bool>,
+) -> impl IntoView {
     let theme = RwSignal::new(Theme::default());
-    let logout_failed = RwSignal::new(false);
     let on_logout = move |_| {
         // Every request carries the CSRF token of the session, the logout included.
         let Some(token) = state.get_untracked().csrf_token() else {
@@ -297,11 +317,23 @@ fn TopBar(state: RwSignal<SessionState>, user: String, environment: Environment)
         };
         logout_failed.set(false);
         spawn_local(async move {
-            let result = Client::new(FetchTransport)
-                .with_csrf(token)
-                .call::<(), ()>(&LOGOUT, &[], &[], None)
-                .await;
-            match LogoutOutcome::from_result(&result) {
+            // On 403 csrf_failed the bootstrap is fetched once for a new token; the logout is not replayed
+            // (ADR 0009 section 3.2), so the failure is shown and the next click uses the new token.
+            let refreshed = call_with_csrf_refresh::<_, (), ()>(
+                &FetchTransport,
+                &token,
+                &LOGOUT,
+                &[],
+                &[],
+                None,
+            )
+            .await;
+            // The re-fetched bootstrap is the session's truth: rebuild the whole state from it, not only the token.
+            // `try_update` fails only when the app is gone, and then there is no state left to update.
+            if refreshed.refetched.is_some() {
+                let _ = state.try_update(|s| *s = s.after_refresh(refreshed.refetched.as_ref()));
+            }
+            match LogoutOutcome::from_result(&refreshed.result) {
                 LogoutOutcome::SignedOut => state.set(SessionState::Anonymous),
                 LogoutOutcome::Failed => logout_failed.set(true),
             }
