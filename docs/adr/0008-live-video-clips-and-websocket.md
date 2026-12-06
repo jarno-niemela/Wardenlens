@@ -402,9 +402,13 @@ self-observed shutdown (the task watches the stop token and ends its stream).
   `accept_unmasked_frames` false. The client may send only control frames (pong, close). **Any client data message
   (text, binary, or a continuation) closes with `1008`**, matching ADR 0007 section 9.
 - **Outbound limits.** One send at a time: the task awaits each `send` (write + flush) before taking the next fragment.
-  `write_buffer_size` **128 KiB**; `max_write_buffer_size` **1 x (MAX_SAMPLE_LEN + 4 KiB)** (about 8 MiB: one maximum
-  message fits and a second cannot queue; the task checks the equal-size boundary against the library and, if a maximum message
-  is refused, raises the value by 4 KiB and updates `B_ws` in section 7 to match). Outbound binary is at most `MAX_SAMPLE_LEN + 4 KiB`
+  `write_buffer_size` **128 KiB** (the buffer the library fills before it writes; not the memory bound); `max_write_buffer_size`
+  **`MAX_SAMPLE_LEN` + 8 KiB** (= the outbound binary bound + 4 KiB; about 8 MiB: one maximum message fits and a second cannot
+  queue). *Amended by #304 round 2:* the first text (one `MAX_SAMPLE_LEN` + 4 KiB) was checked against the library as it asked,
+  and the library **refuses a maximum message at that value**: it refuses a frame when `frame.len() + queued > max`, and the
+  overhead is the frame header (at most 10 bytes) plus one queued pong (at most 127 bytes). The value is therefore raised by 4 KiB,
+  and `B_ws` in section 7 follows. The test `a_maximum_message_fits_the_write_buffer_and_a_second_cannot_queue` pins both
+  sides to the byte. Outbound binary is at most `MAX_SAMPLE_LEN + 4 KiB`
   (8 MiB + 4 KiB); outbound text at most 4 KiB. This write buffer is the one place a fragment is **copied** (the library
   copies the message into its buffer), so the per-socket term of the memory formula uses it. The pump holds one fragment `Bytes` in hand while it
   sends.
@@ -511,8 +515,10 @@ value outside the ranges in this ADR, is refused at config load with an error na
   - **h1 (loopback tools, and an h1 client on the TLS listener):** it queues the same way: pump in hand, channel slot, the
     body frame hyper is writing, the chunk in hyper's write queue: `P_h1` = 4 x `MAX_SAMPLE_LEN` = 32 MiB.
   - **ws:** the pump's fragment in hand (`MAX_SAMPLE_LEN`) + the library's write buffer, a **copy**,
-    `max_write_buffer_size` = `B_ws` = `MAX_SAMPLE_LEN` + 4 KiB: `P_ws` = 2 x `MAX_SAMPLE_LEN` + 4 KiB, about 16 MiB (the two
-    are set to agree in section 5).
+    `max_write_buffer_size` = `B_ws` = `MAX_SAMPLE_LEN` + 8 KiB: `P_ws` = 2 x `MAX_SAMPLE_LEN` + 8 KiB, about 16 MiB (the two
+    are set to agree in section 5; amended by #304 round 2, was 4 KiB). It is `max_write_buffer_size`, not the 128 KiB
+    `write_buffer_size`, that bounds what one slow reader pins. `P_ws` stays below `P_h2` and `P_h1`, so the totals of this
+    section that take the largest transport are unchanged.
   - `P` = the largest of the transports in use (`P_h2` when h2 is on).
 
 `M <= H x (W + T) + S x P`
@@ -1210,3 +1216,6 @@ Amendment #393, round 3 (PR #394, head fb0851d: security PASS; reviewer BLOCK an
 | `started_at_ms` is `UnixMs` (2000-2099): the table tests a pure `i64` helper; reachable row `MAX_WALL_CLOCK_MS` + `u64::MAX` ticks is `Ok` (adversary) | section 11 Clips table and its premise |
 | Classing (4): "or `429` then backoff" (adversary) | section 11 Classing (4) |
 | Risk 5: the multi-tab case (adversary) | risk 5 |
+
+Amended 2026-12-06 (task #304, round 2): `max_write_buffer_size` and `B_ws` are `MAX_SAMPLE_LEN` + 8 KiB and `P_ws` is 2 x
+`MAX_SAMPLE_LEN` + 8 KiB, because the library refuses a maximum message at `MAX_SAMPLE_LEN` + 4 KiB (section 5, section 7).
