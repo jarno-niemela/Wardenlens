@@ -38,7 +38,7 @@ pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// The socket as the task uses it.
-pub(super) trait Wire: Send {
+pub(crate) trait Wire: Send {
     /// The next message; `None` when the peer is gone.
     fn recv(&mut self) -> impl Future<Output = Option<Result<Message, axum::Error>>> + Send;
     /// Writes and flushes one message.
@@ -57,8 +57,15 @@ impl Wire for WebSocket {
 
 /// A send under the timeout; `false` means the socket must be dropped now.
 async fn send<W: Wire>(wire: &mut W, message: Message) -> bool {
+    send_within(wire, message, SEND_TIMEOUT).await
+}
+
+/// A send under `limit`: the event socket's [`SEND_TIMEOUT`], or the live socket's
+/// `live.write_timeout_secs` (ticket #304). `false` means the socket must be dropped now, with
+/// no close frame.
+pub(crate) async fn send_within<W: Wire>(wire: &mut W, message: Message, limit: Duration) -> bool {
     matches!(
-        tokio::time::timeout(SEND_TIMEOUT, wire.send(message)).await,
+        tokio::time::timeout(limit, wire.send(message)).await,
         Ok(Ok(()))
     )
 }
@@ -80,13 +87,25 @@ async fn send_message<W: Wire>(wire: &mut W, message: &Outbound) -> bool {
 }
 
 /// Sends a close frame and waits (bounded) for the peer's reply, discarding anything else it
-/// sends meanwhile (each message is at most 125 bytes, so this is bounded too).
+/// sends meanwhile (each message is at most as large as the library's inbound ceiling, so this
+/// is bounded too).
 async fn close<W: Wire>(wire: &mut W, code: u16, reason: &'static str) {
+    close_within(wire, code, reason, SEND_TIMEOUT).await;
+}
+
+/// [`close`] with the close frame's own send bounded by `limit` (the live socket's
+/// `live.write_timeout_secs`, ticket #304).
+pub(crate) async fn close_within<W: Wire>(
+    wire: &mut W,
+    code: u16,
+    reason: &'static str,
+    limit: Duration,
+) {
     let frame = CloseFrame {
         code,
         reason: Utf8Bytes::from_static(reason),
     };
-    if !send(wire, Message::Close(Some(frame))).await {
+    if !send_within(wire, Message::Close(Some(frame)), limit).await {
         return;
     }
     let drain = async { while let Some(Ok(_)) = wire.recv().await {} };
@@ -175,23 +194,25 @@ where
 
 /// Whether the socket goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Flow {
+pub(crate) enum Flow {
     Continue,
     Ended,
 }
 
 /// Acts on one result of `recv`: a control frame, a data frame (closed), a library error (closed
-/// `1009` for a size error, else just dropped) or the end of the stream.
-async fn on_inbound<W: Wire>(
+/// `1009` for a size error, else just dropped) or the end of the stream. Each close frame is sent
+/// under `limit`: the event socket's [`SEND_TIMEOUT`], the live socket's `live.write_timeout_secs`.
+pub(crate) async fn on_inbound<W: Wire>(
     wire: &mut W,
     live: &mut Liveness,
     inbound: Option<Result<Message, axum::Error>>,
+    limit: Duration,
 ) -> Flow {
     match inbound {
         None => Flow::Ended,
         Some(Err(error)) => {
             if let Some(code) = error_close(&error) {
-                close(wire, code, "message too big").await;
+                close_within(wire, code, "message too big", limit).await;
             }
             Flow::Ended
         }
@@ -204,11 +225,13 @@ async fn on_inbound<W: Wire>(
             Inbound::PeerClosed => {
                 // The library has queued the reply; reading once more flushes it. ERR-4: the
                 // read timing out just means the peer sent nothing more; the socket ends anyway.
-                let _ = tokio::time::timeout(CLOSE_WAIT, wire.recv()).await;
+                // The wait is the close wait, and never longer than the caller's own send bound
+                // (the live socket's `live.write_timeout_secs`; the event socket passes 5 s).
+                let _ = tokio::time::timeout(limit.min(CLOSE_WAIT), wire.recv()).await;
                 Flow::Ended
             }
             Inbound::Close(code) => {
-                close(wire, code, "policy violation").await;
+                close_within(wire, code, "policy violation", limit).await;
                 Flow::Ended
             }
         },
@@ -221,7 +244,11 @@ const DRAIN_LIMIT: usize = 32;
 /// Reads what the peer has already sent, without waiting for more, and acts on it. Returns
 /// whether the socket goes on and whether a pong was among it. This runs before a missed pong
 /// closes the socket: a pong that arrived while a slow send was finishing must count.
-async fn drain_ready<W: Wire>(wire: &mut W, live: &mut Liveness) -> (Flow, bool) {
+pub(crate) async fn drain_ready<W: Wire>(
+    wire: &mut W,
+    live: &mut Liveness,
+    limit: Duration,
+) -> (Flow, bool) {
     let mut answered = false;
     for _ in 0..DRAIN_LIMIT {
         // A zero timeout polls `recv` once: ready input is taken, an idle socket gives `Err`.
@@ -229,7 +256,7 @@ async fn drain_ready<W: Wire>(wire: &mut W, live: &mut Liveness) -> (Flow, bool)
             break;
         };
         answered |= matches!(&inbound, Some(Ok(m)) if classify(m) == Inbound::Pong);
-        if on_inbound(wire, live, inbound).await == Flow::Ended {
+        if on_inbound(wire, live, inbound, limit).await == Flow::Ended {
             return (Flow::Ended, answered);
         }
     }
@@ -291,7 +318,7 @@ pub(super) async fn run<W, D, C, T>(
                     }
                 }
                 Action::Close => {
-                    let (flow, answered) = drain_ready(&mut wire, &mut live).await;
+                    let (flow, answered) = drain_ready(&mut wire, &mut live, SEND_TIMEOUT).await;
                     if flow == Flow::Ended {
                         return;
                     }
@@ -325,7 +352,7 @@ pub(super) async fn run<W, D, C, T>(
                 }
             },
             inbound = wire.recv() => {
-                if on_inbound(&mut wire, &mut live, inbound).await == Flow::Ended {
+                if on_inbound(&mut wire, &mut live, inbound, SEND_TIMEOUT).await == Flow::Ended {
                     return;
                 }
             },

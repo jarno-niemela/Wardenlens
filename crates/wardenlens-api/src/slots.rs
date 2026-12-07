@@ -60,6 +60,25 @@ impl Slots {
         })
     }
 
+    /// What [`Slots::try_acquire`] would answer now, taking nothing: the same order (per-principal
+    /// first, then global). A caller that must answer for several counters at once peeks them all,
+    /// so that its answer follows the order of the ADR and a refusal never held a slot.
+    pub(super) fn check(
+        &self,
+        who: &Principal,
+        max_total: usize,
+        max_per_principal: usize,
+    ) -> Result<(), Refusal> {
+        let counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if counts.per.get(who).copied().unwrap_or(0) >= max_per_principal {
+            return Err(Refusal::PerPrincipal);
+        }
+        if counts.total >= max_total {
+            return Err(Refusal::Global);
+        }
+        Ok(())
+    }
+
     /// Principals holding at least one slot.
     #[cfg(test)]
     pub(super) fn principals(&self) -> usize {
