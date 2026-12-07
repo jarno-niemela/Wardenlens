@@ -1,7 +1,9 @@
 //! Adversary round 4 for #534: `routes::same_address` must compare in the encoding JavaScript's `decodeURI`
 //! produces (ECMA-262 `Decode`, reserved set `;/?:@&=+$,#`), as its doc claims. An independent oracle of
 //! `decodeURI` is written here from the specification and compared against the crate, by table and by proptest.
-
+//!
+//! Host only: proptest is a host-only dev-dependency of this crate.
+#![cfg(not(target_arch = "wasm32"))]
 #![expect(
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
