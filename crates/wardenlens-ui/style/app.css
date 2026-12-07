@@ -63,7 +63,7 @@ body {
 .shell {
   display: grid;
   grid-template-columns: var(--rail-w) minmax(0, 1fr);
-  grid-template-rows: var(--bar-h) 1fr;
+  grid-template-rows: minmax(var(--bar-h), auto) 1fr;
   grid-template-areas: "rail top" "rail main";
   min-height: 100vh;
 }
@@ -71,20 +71,24 @@ body {
 .topbar {
   grid-area: top;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 1rem;
+  gap: 0.25rem 1rem;
   min-width: 0;
   padding: 0 1rem;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
-.topbar .brand { font-weight: 600; margin-right: auto; min-width: 0; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar .brand { font-weight: 600; margin-right: auto; flex-shrink: 0; white-space: nowrap; }
 .topbar .slot.health,
 .topbar .theme-toggle,
 .topbar .logout { flex-shrink: 0; white-space: nowrap; }
+/* The bar wraps at every width: no item is squeezed or leaves it, and the grid row grows with it. A badge
+   or the sign-out error that does not fit goes to a row below; the error always has a row of its own. */
+.topbar .error { flex: 1 0 100%; padding-bottom: 0.25rem; }
 /* Narrow bars (phone and small tablet): a tighter gap, so the brand and the health slot stay whole. */
 @media (max-width: 767px) {
-  .topbar { gap: 0.5rem; padding: 0 0.5rem; }
+  .topbar { gap: 0.25rem 0.5rem; padding: 0 0.5rem; }
 }
 .slot {
   color: var(--muted);
@@ -168,16 +172,12 @@ body {
     clip-path: none;
   }
   /* The top bar on a phone: the brand and the camera health are what it is for, so they never shrink; the
-     user name (shown on Settings, and in full as the title at every width) and the disk slot are hidden. The
-     controls stay on one line; an environment badge or the sign-out error wraps onto a row below rather
-     than past the edge (the bar grows to hold it). */
-  .topbar { flex-wrap: wrap; }
+     disk slot and the signed-in user name are hidden. Settings is still empty, so the name is not readable on
+     a phone yet (#327 will show the signed-in user there); from 600 px the slot shows it in full. */
   .slot.disk,
   .slot.user { display: none; }
   .topbar .theme-toggle .prefix { display: none; }
-  .topbar .theme-toggle,
-  .topbar .logout { padding: 0.25rem 0.5rem; }
-  .topbar .error { flex: 1 0 100%; padding-bottom: 0.25rem; }
+  .topbar .theme-toggle { padding: 0.25rem 0.5rem; }
 }
 
 /* Session (#297): the environment badge, the login page and the status pages. Colours are never inline. */
@@ -200,6 +200,9 @@ body {
   background: var(--surface);
   color: var(--text);
   cursor: pointer;
+}
+@media (max-width: 599px) {
+  .topbar .logout { padding: 0.25rem 0.5rem; }
 }
 .login, .status-page { max-width: 24rem; margin: 4rem auto; padding: 0 1rem; }
 .login h1, .status-page h1 { font-size: 1.5rem; }
@@ -236,8 +239,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
-  /* The main area minus its padding; the grid measures the room that is left. */
-  height: calc(100dvh - var(--bar-h) - 3rem);
+  /* The main area minus its padding, whatever the height of the bar's grid row; the grid measures the room
+     that is left. */
+  height: 100%;
 }
 .live-grid {
   flex: 1;
@@ -262,9 +266,6 @@ body {
 :root[data-theme="dark"] .tile-offline,
 :root[data-theme="dark"] .live-tile[data-tile-state="offline"] { color: #ff8a80; border-color: #ff8a80; }
 .live-more { margin: 0; min-height: 1.5rem; text-align: center; color: var(--muted); font-weight: 600; }
-@media (max-width: 599px) {
-  .live { height: calc(100dvh - var(--bar-h) - var(--tab-h) - 3rem); }
-}
 .live .stale { margin: 0; color: #b3261e; font-weight: 600; font-size: 0.875rem; }
 :root[data-theme="dark"] .live .stale { color: #ff8a80; }
 

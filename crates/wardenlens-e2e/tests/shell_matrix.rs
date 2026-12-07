@@ -80,7 +80,7 @@ async fn sign_in_and_open(f: &Fixture, path: &str, ready: &str) {
     f.wait_for(&ready_is(ready)).await.unwrap();
 }
 
-/// The top bar shows the brand and the camera health in full, is one row from 360 px, and every item of it
+/// The top bar shows the brand and the camera health in full, is one row from 360 px (a long user name may wrap it), and every item of it
 /// lies inside the bar.
 fn assert_top_bar(m: &Value, width: u32) {
     for c in m["cut"].as_array().unwrap() {
@@ -104,8 +104,9 @@ fn assert_top_bar(m: &Value, width: u32) {
             "{width}: a top-bar item lies outside the bar: {k} in {bar:?}"
         );
     }
-    if width >= 360 {
-        // From 360 px the whole bar is one row (48 px); at 320 px the controls may wrap into a second row.
+    if width >= 360 && m["longUser"] != true {
+        // From 360 px the usual bar is one row (48 px); at 320 px the controls may wrap into a second row, and
+        // so may any bar from 600 px that holds a long user name (the bar wraps at every width).
         assert!(
             edge(3) - edge(1) <= 48.5,
             "{width}: the top bar is one row: {bar:?}"
@@ -118,7 +119,7 @@ async fn assert_layout(f: &Fixture, width: u32) {
     let m = f
         .page()
         .evaluate(
-            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width, sw: document.documentElement.scrollWidth, bar: (() => { const b = document.querySelector('header.topbar').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; })(), kids: Array.from(document.querySelectorAll('header.topbar > *')).filter(e => getComputedStyle(e).display !== 'none').map(e => { const r = e.getBoundingClientRect(); return { cls: e.className, l: r.left, t: r.top, r: r.right, b: r.bottom }; }), cut: ['slot-health', 'brand'].map(k => { const e = k === 'brand' ? document.querySelector('.topbar .brand') : document.getElementById(k); return [k, e.scrollWidth, e.clientWidth]; }), tabs: Array.from(document.querySelectorAll('nav.nav a')).map(a => { const r = a.getBoundingClientRect(); return [r.left, r.right]; }) }; })()",
+            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { longUser: ((document.getElementById('session-user') || {}).textContent || '').length > 16, w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width, sw: document.documentElement.scrollWidth, bar: (() => { const b = document.querySelector('header.topbar').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; })(), kids: Array.from(document.querySelectorAll('header.topbar > *')).filter(e => getComputedStyle(e).display !== 'none').map(e => { const r = e.getBoundingClientRect(); return { cls: e.className, l: r.left, t: r.top, r: r.right, b: r.bottom }; }), cut: ['slot-health', 'brand'].map(k => { const e = k === 'brand' ? document.querySelector('.topbar .brand') : document.getElementById(k); return [k, e.scrollWidth, e.clientWidth]; }), tabs: Array.from(document.querySelectorAll('nav.nav a')).map(a => { const r = a.getBoundingClientRect(); return [r.left, r.right]; }) }; })()",
         )
         .await
         .unwrap();
@@ -196,8 +197,9 @@ async fn the_shell_holds_at_the_narrow_widths_and_the_breakpoint() {
     .unwrap();
 }
 
-/// A 64-character user name (the longest accepted) at the tablet widths: the user slot is the one that is cut,
-/// the brand and the camera health stay whole (they do not shrink), and nothing leaves the bar.
+/// A 32-character user name (the longest accepted, `MAX_USERNAME_LEN`) at the tablet widths: the user slot is
+/// the one that is cut, the brand and the camera health stay whole (they do not shrink), and nothing leaves
+/// the bar.
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
 async fn a_long_user_name_is_cut_before_the_brand_and_the_health_slot() {
@@ -206,7 +208,7 @@ async fn a_long_user_name_is_cut_before_the_brand_and_the_health_slot() {
         f.run(async |f| {
             sign_in_and_open(f, "/settings", "settings").await;
             f.page()
-                .evaluate("(() => { document.getElementById('session-user').textContent = 'a'.repeat(64); return true; })()")
+                .evaluate("(() => { document.getElementById('session-user').textContent = 'a'.repeat(32); return true; })()")
                 .await
                 .unwrap();
             for width in [600, 700, 767, 768] {
@@ -535,4 +537,105 @@ async fn assert_css_only(f: &Fixture, what: &str) {
             "{what}: a sheet that is not the bundle's: {v}"
         );
     }
+}
+
+// ---- The top bar grows with its content (#535 r3) ----
+
+/// The markup the app renders for `Environment::Staging` and for a failed sign-out, added through DOM APIs.
+const ADD_BADGE_AND_ERROR: &str = "(() => { const h = document.querySelector('header.topbar'); const b = document.createElement('span'); b.className = 'env-badge'; b.textContent = 'STAGING'; h.querySelector('.brand').after(b); const e = document.createElement('span'); e.className = 'error'; e.setAttribute('role', 'alert'); e.textContent = 'Could not sign out. Try again.'; h.appendChild(e); return true; })()";
+
+/// The live page is exactly as tall as the room under the top bar, however tall the bar is (a staging badge
+/// and a failed sign-out wrap it onto more rows, at every width): the document never scrolls sideways or
+/// down, and the page ends where the main area ends.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn the_live_page_fits_under_a_taller_top_bar_at_every_width() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/live", "live").await;
+            f.page().evaluate(ADD_BADGE_AND_ERROR).await.unwrap();
+            let mut bad = Vec::new();
+            for width in [320, 360, 599, 600, 700, 767, 768, 1099, 1100, 1280] {
+                f.set_view(width, Theme::Light).await.unwrap();
+                let m = f
+                    .page()
+                    .evaluate(
+                        "(() => { const root = document.documentElement; const live = document.querySelector('.live').getBoundingClientRect(); const main = document.getElementById('main').getBoundingClientRect(); \
+                         const bar = document.querySelector('header.topbar').getBoundingClientRect(); \
+                         return { w: innerWidth, h: innerHeight, sw: root.scrollWidth, sh: root.scrollHeight, barH: bar.height, liveBottom: live.bottom, mainBottom: main.bottom }; })()",
+                    )
+                    .await
+                    .unwrap();
+                let n = |k: &str| m[k].as_f64().unwrap();
+                if n("sw") > n("w") || n("sh") > n("h") + 0.5 || n("liveBottom") > n("mainBottom") + 0.5 {
+                    bad.push(format!("{width}: {m}"));
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The compact padding of the sign-out button on phones applies (it is declared after the base rule, so it
+/// wins), and the base padding applies from 600 px.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn the_sign_out_button_is_compact_on_phones_only() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/settings", "settings").await;
+            for (width, left, top) in [(360, 8.0, 4.0), (599, 8.0, 4.0), (600, 12.0, 4.0), (1280, 12.0, 4.0)] {
+                f.set_view(width, Theme::Light).await.unwrap();
+                let pad = f
+                    .page()
+                    .evaluate("(() => { const s = getComputedStyle(document.querySelector('.topbar .logout')); return [parseFloat(s.paddingLeft), parseFloat(s.paddingTop)]; })()")
+                    .await
+                    .unwrap();
+                assert_eq!(pad[0].as_f64().unwrap(), left, "{width}: {pad}");
+                assert_eq!(pad[1].as_f64().unwrap(), top, "{width}: {pad}");
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The failed sign-out alert has a row of its own below the other items of the bar, at every width (never
+/// squeezed beside them).
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn the_sign_out_error_has_its_own_row_below_the_bar_items() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/settings", "settings").await;
+            f.page().evaluate(ADD_BADGE_AND_ERROR).await.unwrap();
+            for width in [320, 360, 599, 600, 700, 767, 768, 1099, 1100, 1280] {
+                f.set_view(width, Theme::Light).await.unwrap();
+                let v = f
+                    .page()
+                    .evaluate(
+                        "(() => { const e = document.querySelector('.topbar .error').getBoundingClientRect(); \
+                         const others = Array.from(document.querySelectorAll('header.topbar > *')).filter(k => !k.classList.contains('error') && getComputedStyle(k).display !== 'none'); \
+                         return [e.top, Math.max(...others.map(k => k.getBoundingClientRect().bottom))]; })()",
+                    )
+                    .await
+                    .unwrap();
+                let (top, above) = (v[0].as_f64().unwrap(), v[1].as_f64().unwrap());
+                assert!(top >= above - 0.5, "{width}: the error starts at {top}, the items end at {above}");
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
 }
