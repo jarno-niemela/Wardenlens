@@ -243,6 +243,62 @@ body {
 .live .stale { margin: 0; color: #b3261e; font-weight: 600; font-size: 0.875rem; }
 :root[data-theme="dark"] .live .stale { color: #ff8a80; }
 
+/* Live video (#305). The tile is a column: the name, then the picture. The link covers the tile, so a click anywhere
+   opens the full-screen view and the tile is one tab stop. */
+.live-tile { display: flex; flex-direction: column; }
+.tile-video {
+  display: block;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  object-fit: contain;
+  background: #000;
+}
+.tile-open { position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
+.live-tile[data-tile-state="offline"] .tile-video { visibility: hidden; }
+
+/* The full-screen view: over the whole window, above the shell. The page behind it stays mounted, so its scroll offset
+   is kept. `touch-action: none` lets the swipe down reach the pointer events instead of scrolling. */
+.live-full {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  background: #000;
+  color: #fff;
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+.live-full-video { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
+.live-full-name {
+  position: absolute;
+  left: 0.75rem;
+  top: 0.5rem;
+  margin: 0;
+  padding: 0.125rem 0.5rem;
+  border-radius: 0.25rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  font-weight: 600;
+}
+.live-full-close {
+  position: absolute;
+  right: 0.75rem;
+  top: 0.5rem;
+  width: 2.75rem;
+  height: 2.75rem;
+  font: inherit;
+  font-size: 1.5rem;
+  line-height: 1;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
 /* Reduced motion (ADR 0011 section 5 item 4, also right for users who ask for it): nothing animates or eases. The browser
    tests emulate the preference, and this rule is what the shell shows under it. */
 @media (prefers-reduced-motion: reduce) {
