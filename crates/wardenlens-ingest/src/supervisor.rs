@@ -132,6 +132,18 @@ impl<C> RetinaSource<C> {
         self
     }
 
+    /// The path this source opens.
+    #[must_use]
+    pub const fn path(&self) -> &RtspPath {
+        &self.path
+    }
+
+    /// Which stream of the camera this source opens.
+    #[must_use]
+    pub const fn role(&self) -> StreamRole {
+        self.role
+    }
+
     /// The per-camera [`OpenOptions`] this source opens its sessions with.
     #[must_use]
     pub fn open_options(&self) -> OpenOptions {

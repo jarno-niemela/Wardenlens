@@ -161,10 +161,12 @@ async fn a_camera_hung_in_open_does_not_hold_shutdown() {
                 CameraInput {
                     camera: camera("cam-hung", "192.0.2.30"),
                     source: Either::Hung(Hangs),
+                    sub: None,
                 },
                 CameraInput {
                     camera: camera("cam-ok", "192.0.2.10"),
                     source: Either::Live(Fake::Live(Some(rx))),
+                    sub: None,
                 },
             ],
             quick(),
