@@ -35,6 +35,7 @@ fn a_stop_during_the_first_cameras_set_up_builds_no_later_camera() {
             cams.push(CameraInput {
                 camera: camera(&format!("cam-{i}"), "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
+                sub: None,
             });
         }
         let svc = site.start(cams, tuning).await;
