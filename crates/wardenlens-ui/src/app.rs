@@ -10,6 +10,7 @@ use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
 use leptos_router::components::{A, Router};
 use leptos_router::hooks::{use_location, use_navigate, use_query_map};
+use leptos_router::location::{BrowserUrl, Location, LocationProvider};
 
 use crate::api::client::Client;
 use crate::api::ops::{LOGIN, LOGOUT};
@@ -23,7 +24,8 @@ use crate::session::{
 };
 use crate::theme::Theme;
 use crate::web::{
-    BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme, set_ready,
+    BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme,
+    is_plain_click_on_shown_link, push_path_if_absent, set_ready,
 };
 
 /// Mounts the application into the document body.
@@ -50,6 +52,22 @@ fn fetch_session(state: RwSignal<SessionState>) {
     });
 }
 
+/// The router's full path (pathname, search, hash) as `Url::to_full_path` builds it; `None` once disposed.
+fn router_full_path(location: &Location) -> Option<String> {
+    let mut path = location.pathname.try_get_untracked()?;
+    let search = location.search.try_get_untracked()?;
+    let hash = location.hash.try_get_untracked()?;
+    if !search.is_empty() {
+        path.push('?');
+        path.push_str(search.trim_start_matches('?'));
+    }
+    if !hash.is_empty() && !hash.starts_with('#') {
+        path.push('#');
+    }
+    path.push_str(&hash);
+    Some(path)
+}
+
 /// Owns the session state, applies the redirect rule of `session::guard` and picks the page.
 #[component]
 fn Root() -> impl IntoView {
@@ -59,6 +77,50 @@ fn Root() -> impl IntoView {
     let location = use_location();
     let query = use_query_map();
     let navigate = use_navigate();
+    // The router holds a link navigation pending until something reports it ready, and only then does the
+    // `pushState` of the address bar (and with it back, forward and reload) happen. The usual reporter is a matched
+    // `Routes`, which this app does not use (the pages are chosen by `routes::resolve`, and an empty `Routes` costs
+    // about 150 KB of wasm). So each change of the path reports ready here; popstate navigations have no pending
+    // entry, so the call is then a no-op (#534).
+    let browser_url = use_context::<BrowserUrl>();
+    if browser_url.is_none() {
+        leptos::logging::error!(
+            "no BrowserUrl in context: link navigations will not update the address bar"
+        );
+    }
+    // Workaround for leptos_router 0.8.17 (location/history.rs): its `path_stack` is popped on back but never pushed
+    // on forward, so after back then forward the stack's top is stale, and a link click to the path that is on top
+    // computes `add_to_stack == false` in `complete_navigation` and skips `pushState`: the page changes, the address
+    // bar and history do not. This also happens with `<Routes>`. The router completes a navigation within the
+    // microtasks that follow `ready_to_complete`, so one animation frame later the address bar either shows the new
+    // path (the router pushed or replaced, and popstate arrives already showing it: nothing to do) or does not, and
+    // then this pushes it once (pathname, search and hash). Remove it when a router release pushes on every non-replace,
+    // non-popstate navigation whose path differs from the address bar (adversary_534_r2.rs passes without it).
+    //
+    // Second form of the same fault: a click on the link of the path already shown (after back then forward) takes
+    // the router's `same_path` branch (location/history.rs:123-131), whose `complete_navigation` compares with the
+    // stale stack top and pushes a duplicate entry (history.rs:222-236). The nav's click handler (`Shell`) prevents
+    // the default of such a plain primary click before the router's window listener sees it, and that listener
+    // returns early for a prevented event (location/mod.rs:311). Remove that handler under the same condition, when
+    // adversary_534_r3.rs passes without it.
+    let tracked = location.clone();
+    Effect::new(move |_| {
+        let location = tracked.clone();
+        location.pathname.track();
+        location.search.track();
+        location.hash.track();
+        let path = router_full_path(&location).unwrap_or_default();
+        if let Some(url) = &browser_url {
+            url.ready_to_complete();
+        }
+        let location = location.clone();
+        after_frames(1, move || {
+            // Judged against the newest path, so a navigation superseded meanwhile pushes nothing stale.
+            if router_full_path(&location).as_deref() == Some(path.as_str()) {
+                push_path_if_absent(&path);
+            }
+        });
+    });
     Effect::new(move |_| {
         let current = state.get();
         let path = location.pathname.get();
@@ -276,7 +338,19 @@ fn Shell(
         <a class="skip-link" href="#main">"Skip to content"</a>
         <div class="shell">
             <TopBar state user environment logout_failed />
-            <nav class="nav" aria-label="Sections">
+            // A click on the link of the section already shown, by the address bar and by the router (a click made in the same
+            // task as an earlier one has not reached the address bar yet), is a no-op: see the workaround in `Root`.
+            <nav
+                class="nav"
+                aria-label="Sections"
+                on:click=move |ev| {
+                    if router_full_path(&location)
+                        .is_some_and(|router| is_plain_click_on_shown_link(&ev, &router))
+                    {
+                        ev.prevent_default();
+                    }
+                }
+            >
                 {Section::ALL
                     .into_iter()
                     .map(|section| {
