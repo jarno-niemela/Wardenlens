@@ -78,7 +78,14 @@ body {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
-.topbar .brand { font-weight: 600; margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar .brand { font-weight: 600; margin-right: auto; min-width: 0; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar .slot.health,
+.topbar .theme-toggle,
+.topbar .logout { flex-shrink: 0; white-space: nowrap; }
+/* Narrow bars (phone and small tablet): a tighter gap, so the brand and the health slot stay whole. */
+@media (max-width: 767px) {
+  .topbar { gap: 0.5rem; padding: 0 0.5rem; }
+}
 .slot {
   color: var(--muted);
   font-size: 0.875rem;
@@ -141,7 +148,7 @@ body {
 @media (max-width: 599px) {
   .shell {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: var(--bar-h) 1fr var(--tab-h);
+    grid-template-rows: minmax(var(--bar-h), auto) 1fr var(--tab-h);
     grid-template-areas: "top" "main" "rail";
   }
   .nav {
@@ -160,7 +167,17 @@ body {
     height: auto;
     clip-path: none;
   }
-  .slot.disk { display: none; }
+  /* The top bar on a phone: the brand and the camera health are what it is for, so they never shrink; the
+     user name (shown on Settings, and in full as the title at every width) and the disk slot are hidden. The
+     controls stay on one line; an environment badge or the sign-out error wraps onto a row below rather
+     than past the edge (the bar grows to hold it). */
+  .topbar { flex-wrap: wrap; }
+  .slot.disk,
+  .slot.user { display: none; }
+  .topbar .theme-toggle .prefix { display: none; }
+  .topbar .theme-toggle,
+  .topbar .logout { padding: 0.25rem 0.5rem; }
+  .topbar .error { flex: 1 0 100%; padding-bottom: 0.25rem; }
 }
 
 /* Session (#297): the environment badge, the login page and the status pages. Colours are never inline. */

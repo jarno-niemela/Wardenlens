@@ -33,6 +33,15 @@ impl Theme {
         }
     }
 
+    /// The short name of the choice (the visible part of the toggle on a phone).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Theme::Auto => "auto",
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+        }
+    }
+
     /// The label of the toggle button.
     pub const fn label(self) -> &'static str {
         match self {
@@ -56,6 +65,13 @@ mod tests {
             seen.push(t);
         }
         assert_eq!(seen, [Theme::Auto, Theme::Dark, Theme::Light, Theme::Auto]);
+    }
+
+    #[test]
+    fn the_label_is_the_prefix_and_the_name_for_every_theme() {
+        for t in [Theme::Auto, Theme::Dark, Theme::Light] {
+            assert_eq!(t.label(), format!("Theme: {}", t.name()));
+        }
     }
 
     #[test]

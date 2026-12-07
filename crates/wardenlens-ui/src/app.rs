@@ -413,6 +413,7 @@ fn TopBar(
             }
         });
     };
+    let user_title = user.clone();
     view! {
         <header class="topbar">
             <span class="brand">"Wardenlens"</span>
@@ -439,10 +440,12 @@ fn TopBar(
                     theme.set(next);
                     apply_theme(next);
                 }
+                aria-label=move || theme.get().label()
             >
-                {move || theme.get().label()}
+                <span class="prefix">"Theme: "</span>
+                {move || theme.get().name()}
             </button>
-            <span class="slot user" id=hooks::SESSION_USER>{user}</span>
+            <span class="slot user" id=hooks::SESSION_USER title=user_title>{user}</span>
             <button class="logout" id=hooks::LOGOUT_BUTTON type="button" on:click=on_logout>
                 "Sign out"
             </button>

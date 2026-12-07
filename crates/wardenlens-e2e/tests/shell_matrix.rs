@@ -2,7 +2,7 @@
 //!
 //! - **The ten-shot matrix of the shell** (widths 360, 768, 1280, 1920, 2560 at height 800, light and dark): each
 //!   shot is compared with its committed baseline within the tolerance, and the layout is asserted from the
-//!   DOM as well (the bottom tab bar below 768 px, the rail from 768 px), so a baseline blessed with the wrong
+//!   DOM as well (the bottom tab bar below 600 px, the rail from 600 px), so a baseline blessed with the wrong
 //!   layout cannot pass quietly. `WARDENLENS_BLESS=1` rewrites a baseline whose comparison failed (refused in
 //!   CI); the committed set is the one the unit test of `baseline` audits.
 //! - **Keyboard-only navigation** reaches every section with Tab and Enter, read from the accessibility tree.
@@ -80,12 +80,45 @@ async fn sign_in_and_open(f: &Fixture, path: &str, ready: &str) {
     f.wait_for(&ready_is(ready)).await.unwrap();
 }
 
+/// The top bar shows the brand and the camera health in full, is one row from 360 px, and every item of it
+/// lies inside the bar.
+fn assert_top_bar(m: &Value, width: u32) {
+    for c in m["cut"].as_array().unwrap() {
+        let (sw, cw) = (c[1].as_f64().unwrap(), c[2].as_f64().unwrap());
+        assert!(sw <= cw, "{width}: {} is truncated: {m}", c[0]);
+    }
+    let bar = m["bar"].as_array().unwrap();
+    let edge = |i: usize| bar[i].as_f64().unwrap();
+    for k in m["kids"].as_array().unwrap() {
+        let (left, top, right, bottom) = (
+            k["l"].as_f64().unwrap(),
+            k["t"].as_f64().unwrap(),
+            k["r"].as_f64().unwrap(),
+            k["b"].as_f64().unwrap(),
+        );
+        assert!(
+            left >= edge(0) - 0.5
+                && top >= edge(1) - 0.5
+                && right <= edge(2) + 0.5
+                && bottom <= edge(3) + 0.5,
+            "{width}: a top-bar item lies outside the bar: {k} in {bar:?}"
+        );
+    }
+    if width >= 360 {
+        // From 360 px the whole bar is one row (48 px); at 320 px the controls may wrap into a second row.
+        assert!(
+            edge(3) - edge(1) <= 48.5,
+            "{width}: the top bar is one row: {bar:?}"
+        );
+    }
+}
+
 /// Where the shell puts its navigation at `width`: asserted from the DOM next to the picture.
 async fn assert_layout(f: &Fixture, width: u32) {
     let m = f
         .page()
         .evaluate(
-            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width, sw: document.documentElement.scrollWidth, tabs: Array.from(document.querySelectorAll('nav.nav a')).map(a => { const r = a.getBoundingClientRect(); return [r.left, r.right]; }) }; })()",
+            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width, sw: document.documentElement.scrollWidth, bar: (() => { const b = document.querySelector('header.topbar').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; })(), kids: Array.from(document.querySelectorAll('header.topbar > *')).filter(e => getComputedStyle(e).display !== 'none').map(e => { const r = e.getBoundingClientRect(); return { cls: e.className, l: r.left, t: r.top, r: r.right, b: r.bottom }; }), cut: ['slot-health', 'brand'].map(k => { const e = k === 'brand' ? document.querySelector('.topbar .brand') : document.getElementById(k); return [k, e.scrollWidth, e.clientWidth]; }), tabs: Array.from(document.querySelectorAll('nav.nav a')).map(a => { const r = a.getBoundingClientRect(); return [r.left, r.right]; }) }; })()",
         )
         .await
         .unwrap();
@@ -105,10 +138,11 @@ async fn assert_layout(f: &Fixture, width: u32) {
             "{width}: a tab lies outside the viewport: {m}"
         );
     }
-    if width < 768 {
+    assert_top_bar(&m, width);
+    if width < 600 {
         // The bottom tab bar: from the left edge, below the page, labels shown, as wide as the viewport.
         assert!(
-            n("nw") <= n("w") + 0.5,
+            (n("nw") - n("w")).abs() < 1.0,
             "{width}: the tab bar fits the viewport: {m}"
         );
         assert!(n("nl").abs() < 1.0, "{width}: {m}");
@@ -138,6 +172,53 @@ async fn assert_layout(f: &Fixture, width: u32) {
             assert!(n("lw") <= 1.0, "{width}: the icon rail hides labels: {m}");
         }
     }
+}
+
+/// The layout and overflow facts at the phone widths and the breakpoint, in both themes (no baselines).
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn the_shell_holds_at_the_narrow_widths_and_the_breakpoint() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/settings", "settings").await;
+            for width in [320, 360, 599, 600, 768] {
+                for theme in [Theme::Light, Theme::Dark] {
+                    f.set_view(width, theme).await.unwrap();
+                    assert_layout(f, width).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A 64-character user name (the longest accepted) at the tablet widths: the user slot is the one that is cut,
+/// the brand and the camera health stay whole (they do not shrink), and nothing leaves the bar.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn a_long_user_name_is_cut_before_the_brand_and_the_health_slot() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/settings", "settings").await;
+            f.page()
+                .evaluate("(() => { document.getElementById('session-user').textContent = 'a'.repeat(64); return true; })()")
+                .await
+                .unwrap();
+            for width in [600, 700, 767, 768] {
+                f.set_view(width, Theme::Light).await.unwrap();
+                assert_layout(f, width).await;
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
