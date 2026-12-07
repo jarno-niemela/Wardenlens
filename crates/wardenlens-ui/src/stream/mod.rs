@@ -71,6 +71,35 @@ impl<T> Latch<T> {
     }
 }
 
+/// Counts the media time of a connection: from its first fragment to now. An init segment is not media: a connection
+/// that delivered only its init (a server that accepts and then stalls) has delivered no media, so it must not reset the
+/// reconnect backoff (ADR 0008 section 1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaClock {
+    first: Option<u64>,
+}
+
+impl MediaClock {
+    /// A clock that has seen no media.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { first: None }
+    }
+
+    /// Records a unit that arrived at `now_ms` (a monotonic millisecond count).
+    pub fn unit(&mut self, unit: &Unit, now_ms: u64) {
+        if !unit.is_init() {
+            self.first.get_or_insert(now_ms);
+        }
+    }
+
+    /// The media time at `now_ms`: 0 before the first fragment.
+    #[must_use]
+    pub fn elapsed(&self, now_ms: u64) -> u64 {
+        self.first.map_or(0, |first| now_ms.saturating_sub(first))
+    }
+}
+
 /// Why a live stream ended (the end-reason table of ADR 0008 section 5): the same five causes on both transports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EndReason {
@@ -264,6 +293,41 @@ mod tests {
         // Taken is still settled: a late callback cannot start a second outcome.
         assert!(!latch.settle(3));
         assert_eq!(latch.take(), None);
+    }
+
+    #[test]
+    fn only_a_fragment_starts_the_media_clock() {
+        let unit = |kind| Unit {
+            kind,
+            bytes: Vec::new(),
+        };
+        let init = unit(UnitKind::Init);
+        let delta = unit(UnitKind::Fragment { keyframe: false });
+        let key = unit(UnitKind::Fragment { keyframe: true });
+        let mut clock = MediaClock::new();
+        assert_eq!(clock.elapsed(5_000), 0);
+        clock.unit(&init, 1_000);
+        assert_eq!(
+            clock.elapsed(60_000),
+            0,
+            "an init-only connection has no media time"
+        );
+        clock.unit(&delta, 2_000);
+        assert_eq!(clock.elapsed(12_000), 10_000);
+        clock.unit(&key, 9_000);
+        assert_eq!(
+            clock.elapsed(12_000),
+            10_000,
+            "the first fragment starts it, no later unit moves it"
+        );
+        assert_eq!(
+            clock.elapsed(1_000),
+            0,
+            "a clock that went backwards saturates"
+        );
+        let mut keyed = MediaClock::new();
+        keyed.unit(&key, 100);
+        assert_eq!(keyed.elapsed(150), 50);
     }
 
     #[test]

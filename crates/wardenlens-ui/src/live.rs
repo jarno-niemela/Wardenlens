@@ -314,7 +314,11 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     let more = Memo::new(move |_| more_count(cameras.with(Vec::len), layout_now.get().visible));
 
     view! {
-        <section class="live" id=hooks::PAGE>
+        <section
+            class="live"
+            id=hooks::PAGE
+            data-ws-sessions=crate::player::ws_sessions()
+        >
             <h1 class="sr-only">"Live"</h1>
             <Notices feed />
             <div
@@ -535,6 +539,10 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
             let want = playback.visible.get();
             stream.update_value(|slot| {
                 let full = slot.get_or_insert_with(|| {
+                    // Known limit: `has_sub` is read once, untracked. On a deep link (`/live/<id>` opened before the camera
+                    // list has loaded) the list is empty, so `has_sub` is false and a camera that has a sub stream
+                    // falls back from main straight to keyframes instead of to its sub stream. It costs only that
+                    // fallback step; filed as a follow-up.
                     TileStream::new(
                         video,
                         id.clone(),

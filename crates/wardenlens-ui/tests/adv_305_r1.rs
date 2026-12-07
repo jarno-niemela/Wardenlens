@@ -143,9 +143,8 @@ fn a_body_that_repeats_its_init_segment_cannot_grow_the_queue_without_bound() {
     );
 }
 
-/// The reader accepts an `ftyp` and a `moov` of up to `MAX_BOX` each and joins them into one init unit of about
-/// 16 MiB; the queue takes it although it is over `MAX_QUEUE_BYTES` (the doc says the largest unit a stream carries
-/// fits in an empty queue).
+/// The reader accepts an `ftyp` and a `moov` of up to `MAX_BOX` each and joins them into one init unit of up to
+/// `MAX_UNIT`; `MAX_QUEUE_BYTES` is two of those, so the largest unit the reader can emit always fits an empty queue.
 #[test]
 fn the_largest_init_unit_the_reader_emits_fits_the_queue_bound() {
     let mut reader = BoxReader::new();

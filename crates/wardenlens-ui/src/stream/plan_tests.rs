@@ -387,3 +387,57 @@ const SUB_KEYS_FROM_MAIN: Profile = Profile {
     stream: Role::Sub,
     mode: Mode::Keyframes,
 };
+
+#[test]
+fn the_protocol_is_read_from_the_next_hop_string() {
+    let table = [
+        ("h2", Protocol::Multiplexed),
+        ("h3", Protocol::Multiplexed),
+        ("http/1.1", Protocol::Http1),
+        ("http/1.0", Protocol::Http1),
+        ("", Protocol::Http1),
+        ("H2", Protocol::Http1),
+        ("h2c", Protocol::Http1),
+        ("h3-29", Protocol::Http1),
+        ("spdy/3.1", Protocol::Http1),
+        ("quic", Protocol::Http1),
+        (" h2", Protocol::Http1),
+    ];
+    for (hop, want) in table {
+        assert_eq!(Protocol::from_next_hop(hop), want, "{hop:?}");
+    }
+}
+
+/// ADR 0008 section 8: HTTP only for a local client on a multiplexed connection and only up to the per-connection
+/// budget; everything else (an HTTP/1.1 page, loopback included; a remote client) is a WebSocket.
+#[test]
+fn the_transport_table_by_protocol_class_and_open_http_tiles() {
+    use Class::{Local, Remote};
+    use Protocol::{Http1, Multiplexed};
+    use Transport::{Http, Ws};
+    let last = LIVE_STREAMS_PER_CONNECTION - 1;
+    let full = LIVE_STREAMS_PER_CONNECTION;
+    let table = [
+        (Multiplexed, Local, 0, Http),
+        (Multiplexed, Local, last, Http),
+        (Multiplexed, Local, full, Ws),
+        (Multiplexed, Local, full + 1, Ws),
+        (Multiplexed, Local, usize::MAX, Ws),
+        (Multiplexed, Remote, 0, Ws),
+        (Multiplexed, Remote, last, Ws),
+        (Multiplexed, Remote, full, Ws),
+        (Http1, Local, 0, Ws),
+        (Http1, Local, last, Ws),
+        (Http1, Local, full, Ws),
+        (Http1, Remote, 0, Ws),
+        (Http1, Remote, full, Ws),
+    ];
+    for (protocol, class, open, want) in table {
+        assert_eq!(
+            pick_transport(protocol, class, open),
+            want,
+            "{protocol:?} {class:?} {open}"
+        );
+    }
+    assert_eq!(LIVE_STREAMS_PER_CONNECTION, 10);
+}

@@ -23,7 +23,7 @@ use wardenlens_core::live::{
 use crate::error::Error;
 
 /// The committed fixture: 2 s, 20 frames, 10 fps, 320x180, Constrained Baseline level 3.0, two keyframes, fragmented
-/// MP4 (`frag_keyframe`), 27 002 bytes. The generation command is in ADR 0011 section 8 and `fixtures/README`.
+/// MP4 (`frag_keyframe`), 27 002 bytes. The generation command is in ADR 0011 section 8.
 pub const FIXTURE_MP4: &[u8] = include_bytes!("../fixtures/testpattern-320x180.mp4");
 
 /// What one subscribe asked for.

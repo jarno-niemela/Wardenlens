@@ -90,6 +90,15 @@ fn plays(selector: &str) -> String {
     )
 }
 
+/// Waits until the page counts `want` running WebSocket sessions (`data-ws-sessions`), a condition, not a sleep.
+async fn sessions(page: &wardenlens_e2e::Session, want: usize) {
+    page.wait_for(&format!(
+        "document.getElementById('live-page')?.dataset.wsSessions === '{want}'"
+    ))
+    .await
+    .unwrap();
+}
+
 fn tile(camera: &str) -> String {
     format!(".live-tile[data-camera-id=\"{camera}\"]")
 }
@@ -114,14 +123,80 @@ async fn press_escape(f: &Fixture) {
     }
 }
 
-/// Criterion 1 and 6 (local): the tiles of a client classed local play over HTTP streaming; the sub-stream tile asks for
-/// `sub` and the camera without a sub stream asks for `main` in keyframes mode.
+/// ADR 0008 section 8: on an HTTP/1.1 page every tile uses a `WebSocket`, a local client on loopback included (a browser
+/// opens about six connections per host, so HTTP tiles would starve the API). Changed from the round 2 test that
+/// expected HTTP for a local client on this HTTP/1.1 harness: that was the defect. The sub-stream tile asks for `sub`
+/// and the camera without a sub stream asks for `main` in keyframes mode, as before.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
-async fn a_local_clients_tiles_play_over_http() {
+async fn a_local_clients_tiles_on_an_http1_page_play_over_the_websocket() {
     tokio::time::timeout(GUARD, async {
         let (f, hub) = start(ClientClass::Local).await;
         f.run(async |f| {
+            open_live(f).await;
+            let page = f.page();
+            page.wait_for(&plays(&format!("{} video", tile("cam-sub"))))
+                .await
+                .unwrap();
+            page.wait_for(&plays(&format!("{} video", tile("cam-main"))))
+                .await
+                .unwrap();
+            for camera in ["cam-sub", "cam-main"] {
+                let transport = page
+                    .evaluate(&format!(
+                        "document.querySelector({:?}).dataset.transport",
+                        tile(camera)
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(transport, "ws", "{camera}");
+            }
+            let snap = hub.snapshot();
+            assert_eq!(snap.asked("cam-sub", Stream::Sub), 1, "{snap:?}");
+            assert_eq!(snap.asked("cam-sub", Stream::Main), 0, "{snap:?}");
+            assert!(
+                snap.requests.iter().any(|r| r.camera == "cam-main"
+                    && r.stream == Stream::Main
+                    && r.mode == Mode::Keyframes),
+                "{snap:?}"
+            );
+            assert!(
+                snap.requests.iter().any(|r| r.camera == "cam-sub"
+                    && r.stream == Stream::Sub
+                    && r.mode == Mode::All),
+                "{snap:?}"
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// Makes the page believe its connection is HTTP/2 (`PerformanceNavigationTiming.nextHopProtocol`), before any page script
+/// runs. The e2e server speaks plain HTTP/1.1, so this is the only way to reach the HTTP transport in a browser: the
+/// decision itself is in `stream::plan::pick_transport` (table-tested), and the player reads the protocol once per page.
+async fn pretend_http2(f: &Fixture) {
+    f.page()
+        .send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": "(() => { const real = performance.getEntriesByType.bind(performance); performance.getEntriesByType = (t) => (t === 'navigation' ? [{ nextHopProtocol: 'h2' }] : real(t)); })();" }),
+        )
+        .await
+        .unwrap();
+}
+
+/// Criterion 1 and 6 (local, multiplexed page): the tiles of a client classed local on an HTTP/2 page play over HTTP
+/// streaming (ADR 0008 section 8); the sub-stream tile asks for `sub` and the camera without a sub stream asks for `main`
+/// in keyframes mode. The harness is HTTP/1.1, so the protocol is forced (see `pretend_http2`).
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_local_clients_tiles_on_an_http2_page_play_over_http() {
+    tokio::time::timeout(GUARD, async {
+        let (f, hub) = start(ClientClass::Local).await;
+        f.run(async |f| {
+            pretend_http2(f).await;
             open_live(f).await;
             let page = f.page();
             page.wait_for(&plays(&format!("{} video", tile("cam-sub"))))
@@ -474,8 +549,11 @@ async fn tiles_that_leave_the_viewport_close_their_requests() {
 
 /// The same three ways a stream is closed (a hidden page, a tile leaving the viewport, Esc out of full screen), for a
 /// client classed remote: its streams are `WebSockets`, and stopping one must end the session task and free the socket,
-/// so the hub's open count drops to 0 and returns each time (task #305 round 2: a stopped WebSocket session used to
-/// wait forever on handlers that the stop had removed).
+/// so the hub's open count drops to 0 and returns each time. The hub's count alone cannot see a leaked session task
+/// (the socket is closed either way), so the page's own count of running WebSocket sessions (`data-ws-sessions` on the
+/// live section, an RAII counter of `run_ws` calls) is asserted after every step too: removing
+/// `shared.finish(Outcome::Stop)` from `close_connection` leaves it above zero after a hide and fails this test (task
+/// #305 round 3; in round 2 this test passed with that line removed).
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_remote_clients_websocket_streams_close_and_reopen() {
@@ -502,10 +580,12 @@ async fn a_remote_clients_websocket_streams_close_and_reopen() {
             hub.wait_until("hidden: every socket closed", HUB_GUARD, |s| s.open == 0)
                 .await
                 .unwrap();
+            sessions(&page, 0).await;
             page.evaluate(show_page()).await.unwrap();
             hub.wait_until("shown: both sockets open again", HUB_GUARD, |s| s.open == 2)
                 .await
                 .unwrap();
+            sessions(&page, 2).await;
             page.wait_for(&plays(&format!("{} video", tile("cam-sub")))).await.unwrap();
 
             // Tiles scrolled out of the viewport close, and return.
@@ -517,10 +597,12 @@ async fn a_remote_clients_websocket_streams_close_and_reopen() {
             hub.wait_until("out of view: every socket closed", HUB_GUARD, |s| s.open == 0)
                 .await
                 .unwrap();
+            sessions(&page, 0).await;
             page.evaluate("window.scrollTo(0, 0)").await.unwrap();
             hub.wait_until("back in view: both sockets open again", HUB_GUARD, |s| s.open == 2)
                 .await
                 .unwrap();
+            sessions(&page, 2).await;
 
             // Full screen holds one socket (the tiles are covered and closed); Esc closes it and the tiles return.
             click(&page, f.browser().layers(), &format!("{} .tile-open", tile("cam-sub"))).await;
@@ -529,6 +611,7 @@ async fn a_remote_clients_websocket_streams_close_and_reopen() {
             })
             .await
             .unwrap();
+            sessions(&page, 1).await;
             assert_eq!(page.evaluate("document.querySelector('#live-full').dataset.transport").await.unwrap(), "ws");
             press_escape(f).await;
             page.wait_for("!document.querySelector('#live-full')").await.unwrap();
@@ -537,8 +620,143 @@ async fn a_remote_clients_websocket_streams_close_and_reopen() {
             })
             .await
             .unwrap();
+            sessions(&page, 2).await;
             // One Esc is one step back: the page is still the live page.
             assert_eq!(page.evaluate("location.pathname").await.unwrap(), "/live");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A stop and a start in the same turn of the event loop (the page hidden and shown at once) must leave the new
+/// connection owning its socket: the old session task finishes after the new one has stored its socket, and must clear
+/// only its own slots. If it cleared the new one's, the next hide could not close that socket and the hub would keep it.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_stop_and_a_start_in_one_turn_leave_the_new_websocket_closable() {
+    tokio::time::timeout(GUARD, async {
+        let (f, hub) = start(ClientClass::Remote).await;
+        f.run(async |f| {
+            open_live(f).await;
+            let page = f.page();
+            hub.wait_until("both tiles open", HUB_GUARD, |s| s.open == 2).await.unwrap();
+            // Hide and show with 0 to 5 microtask turns between them, several times: the reactive effect that stops
+            // the stream runs in a microtask, and the turn on which the old session task resumes depends on how many
+            // turns pass before the show. Some of these cycles put the stop, the start and the old task's end in
+            // the order that matters.
+            page.evaluate_awaited(&format!(
+                "(async () => {{ for (let i = 0; i < 24; i++) {{ {} for (let k = 0; k < i % 6; k++) await Promise.resolve(); {} for (let k = 0; k < 3; k++) await Promise.resolve(); }} return true; }})()",
+                "Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange'));",
+                "Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); document.dispatchEvent(new Event('visibilitychange'));",
+            ))
+            .await
+            .unwrap();
+            hub.wait_until("both tiles open again", HUB_GUARD, |s| s.open == 2).await.unwrap();
+            sessions(&page, 2).await;
+            page.evaluate(hide_page()).await.unwrap();
+            hub.wait_until("hidden: every socket closed", HUB_GUARD, |s| s.open == 0).await.unwrap();
+            sessions(&page, 0).await;
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// ADR 0008 section 8: on a multiplexed page at most `LIVE_STREAMS_PER_CONNECTION` (10) tiles hold an HTTP stream and the
+/// rest use the socket. Twelve cameras at 1920 px show more than ten tiles; the HTTP/2 protocol is forced (see
+/// `pretend_http2`), and only the tiles' `data-transport` is read (the plain HTTP/1.1 harness cannot carry ten HTTP
+/// streams for real, and the decision, which is what this covers, is made before any connection opens).
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn at_most_ten_tiles_use_http_on_a_multiplexed_page_and_the_rest_use_the_websocket() {
+    tokio::time::timeout(GUARD, async {
+        let mut w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+        for i in 0..12 {
+            w = w.with_camera_and_sub(&format!("cam-{i}"), &format!("Camera {i}")).unwrap();
+        }
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(w, ui, live).await.unwrap();
+        f.run(async |f| {
+            pretend_http2(f).await;
+            f.open("/login").await.unwrap();
+            f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+            let body = json!({ "username": "viewer-1", "password": password() }).to_string();
+            // Log in, then raise the grid's maximum to 16 tiles (the default 8 never reaches the HTTP budget).
+            let status = f
+                .page()
+                .evaluate_awaited(&format!(
+                    "fetch('/api/v1/session', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: {body:?} }}).then((r) => r.json().then((j) => fetch('/api/v1/me/preferences', {{ method: 'PUT', headers: {{ 'Content-Type': 'application/json', 'X-Wardenlens-Csrf': j.csrf_token }}, body: JSON.stringify({{ grid_max: 16, tile_min_width: 160, tile_min_height: 90, recent_motion_minutes: 15, recap_speed: 1 }}) }})).then((r) => r.text().then(() => r.status)))"
+                ))
+                .await
+                .unwrap();
+            assert_eq!(status, 200, "the login and the preference");
+            // The view is set before the tiles open: `set_view` waits for the page's requests to finish, and on this
+            // HTTP/1.1 harness a forced-HTTP/2 page parks them behind its own streams.
+            f.set_view(2560, Theme::Light).await.unwrap();
+            f.open("/live").await.unwrap();
+            f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+            let page = f.page();
+            let count = |transport: &str| {
+                format!(
+                    "Array.from(document.querySelectorAll('.live-tile')).filter((t) => t.dataset.transport === '{transport}' && t.dataset.streamState !== 'stopped').length"
+                )
+            };
+            let seen = page.wait_for(&format!("{} + {} > 10", count("http"), count("ws"))).await;
+            let dump = page.evaluate("Array.from(document.querySelectorAll('.live-tile')).map((t) => t.dataset.transport + ':' + t.dataset.streamState).join(' ')").await.unwrap();
+            assert!(seen.is_ok(), "{dump}");
+            // Settled: every streaming tile has chosen. Exactly ten are HTTP, however many more there are.
+            page.wait_for(&format!("{} === 10 && {} >= 1", count("http"), count("ws"))).await.unwrap();
+            assert_eq!(page.evaluate(&count("http")).await.unwrap(), 10);
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A remote client on a multiplexed page tries HTTP first (the page cannot know its class), is refused
+/// `403 transport_not_allowed`, and from then on uses the socket for that tile: it plays, over `ws`, and the refused
+/// requests never reached the hub.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_remote_client_on_an_http2_page_is_refused_http_and_plays_over_the_websocket() {
+    tokio::time::timeout(GUARD, async {
+        let (f, hub) = start(ClientClass::Remote).await;
+        f.run(async |f| {
+            pretend_http2(f).await;
+            open_live(f).await;
+            let page = f.page();
+            page.wait_for(&plays(&format!("{} video", tile("cam-sub"))))
+                .await
+                .unwrap();
+            page.wait_for(&plays(&format!("{} video", tile("cam-main"))))
+                .await
+                .unwrap();
+            for camera in ["cam-sub", "cam-main"] {
+                assert_eq!(
+                    page.evaluate(&format!(
+                        "document.querySelector({:?}).dataset.transport",
+                        tile(camera)
+                    ))
+                    .await
+                    .unwrap(),
+                    "ws",
+                    "{camera}"
+                );
+            }
+            assert_eq!(
+                hub.snapshot().requests.len(),
+                2,
+                "one subscription per tile, over the socket"
+            );
         })
         .await
         .unwrap();

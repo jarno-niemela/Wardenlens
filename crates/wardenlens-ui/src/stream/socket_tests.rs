@@ -469,3 +469,31 @@ fn the_type_decides_which_fields_are_strict() {
         violation(Violation::BadText)
     );
 }
+
+/// The mime bound is 1024 characters (JSON Schema `maxLength`), not bytes: 1024 two-byte characters are accepted, 1025
+/// are refused, in the same way as plain ASCII.
+#[test]
+fn the_mime_bound_counts_characters_at_its_edge() {
+    let init = |mime: &str| {
+        format!(
+            r#"{{"v":1,"type":"init","mime":"{mime}","width":1,"height":1,"stream":"sub","mode":"all"}}"#
+        )
+    };
+    for ch in ["m", "\u{e9}", "\u{4e2d}"] {
+        let mut ok = Session::new();
+        let text = init(&ch.repeat(1024));
+        if text.len() <= MAX_TEXT {
+            assert!(matches!(ok.on_text(&text), Event::Info(_)), "{ch:?} x 1024");
+        }
+        let mut over = Session::new();
+        let text = init(&ch.repeat(1025));
+        if text.len() <= MAX_TEXT {
+            assert!(
+                matches!(over.on_text(&text), Event::Ended(_)),
+                "{ch:?} x 1025"
+            );
+        }
+    }
+    // The three rows above are all within the text bound, so every one of them ran.
+    assert!(init(&"\u{4e2d}".repeat(1025)).len() <= MAX_TEXT);
+}

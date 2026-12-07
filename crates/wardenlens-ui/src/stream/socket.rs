@@ -14,7 +14,7 @@ use super::{EndReason, MAX_BOX, Mode, Role, Unit, UnitKind};
 /// The largest text message the player reads (ADR 0008 section 5: outbound text is at most 4 KiB).
 pub const MAX_TEXT: usize = 4096;
 
-/// The longest `mime` the schema allows.
+/// The longest `mime` the schema allows, in characters (`maxLength` counts characters, not bytes).
 const MAX_MIME: usize = 1024;
 
 /// The only protocol version.
@@ -171,7 +171,7 @@ fn parse_text(text: &str) -> Result<Parsed, Violation> {
             let message: InitText = serde_json::from_str(text).map_err(|_| Violation::BadText)?;
             let mime = message
                 .mime
-                .filter(|m| !m.is_empty() && m.len() <= MAX_MIME)
+                .filter(|m| !m.is_empty() && m.chars().count() <= MAX_MIME)
                 .ok_or(Violation::BadInit("mime"))?;
             let dimension = |value: Option<u64>, name| {
                 value

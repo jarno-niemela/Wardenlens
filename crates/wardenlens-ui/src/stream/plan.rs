@@ -12,6 +12,51 @@ pub enum Transport {
     Ws,
 }
 
+/// The live streams one connection may carry over HTTP at once (ADR 0008 section 8's default); the rest use `WebSockets`.
+pub const LIVE_STREAMS_PER_CONNECTION: usize = 10;
+
+/// What the page's connection to the server multiplexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// HTTP/2 or HTTP/3: many live requests share the connection.
+    Multiplexed,
+    /// HTTP/1.x, or a protocol the page does not know: a browser opens about six connections per host, so a few HTTP
+    /// live tiles would starve every other request.
+    Http1,
+}
+
+impl Protocol {
+    /// Reads `PerformanceNavigationTiming.nextHopProtocol`: only `h2` and `h3` are multiplexed; empty or unknown is not.
+    #[must_use]
+    pub fn from_next_hop(next_hop: &str) -> Self {
+        match next_hop {
+            "h2" | "h3" => Protocol::Multiplexed,
+            _ => Protocol::Http1,
+        }
+    }
+}
+
+/// The class of the client, as far as the page can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Not refused HTTP (the page cannot know more: the server answers `403 transport_not_allowed` to a remote client).
+    Local,
+    /// Refused HTTP live.
+    Remote,
+}
+
+/// The transport of a tile that opens a stream now, with `open_http` tiles holding an HTTP stream already (ADR 0008
+/// section 8): HTTP only on a multiplexed connection, for a local client, and within the per-connection budget.
+#[must_use]
+pub const fn pick_transport(protocol: Protocol, class: Class, open_http: usize) -> Transport {
+    match (protocol, class) {
+        (Protocol::Multiplexed, Class::Local) if open_http < LIVE_STREAMS_PER_CONNECTION => {
+            Transport::Http
+        }
+        _ => Transport::Ws,
+    }
+}
+
 /// Why the server refused the request for good: retrying the same request cannot help.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {

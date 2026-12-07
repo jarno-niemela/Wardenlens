@@ -3,7 +3,8 @@
 //! Everything that is a decision lives in the pure [`crate::stream`] modules and is tested natively; this file moves
 //! bytes: a long-lived `fetch` (a client classed `local`) or a WebSocket (`remote`, or when HTTP says `use_ws`) into the
 //! box reader or the message state machine, those into the bounded append queue, and the queue into a `SourceBuffer`
-//! behind a `<video>`. It stops a stream by aborting its `fetch` (never by pausing the reader) or closing its socket.
+//! behind a `<video>`. Which transport a tile uses is decided by `stream::plan::pick_transport` (ADR 0008 section 8): HTTP
+//! only on a multiplexed (h2 or h3) page and within the connection's budget, a WebSocket otherwise. It stops a stream by aborting its `fetch` (never by pausing the reader) or closing its socket.
 //!
 //! No JavaScript is written: only `web-sys` (ADR 0010 section 3). The video comes from the page's own origin
 //! only (`mode: "same-origin"`, a same-origin WebSocket URL, CSP `connect-src 'self'` and `media-src blob:`).
@@ -26,10 +27,13 @@ use crate::api::client::{CSRF_HEADER, MAX_BODY, build_url, parse_error_code, par
 use crate::api::ops::{LIVE_STREAM, LIVE_STREAM_WS, Op};
 use crate::stream::boxes::BoxReader;
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
-use crate::stream::plan::{Answer, Backoff, Escalation, Profile, Transport, answer, ws_url};
+use crate::stream::plan::{
+    Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, pick_transport,
+    ws_url,
+};
 use crate::stream::queue::AppendQueue;
 use crate::stream::socket::{Event, MAX_TEXT, Session};
-use crate::stream::{EndReason, Latch, MAX_BOX, Unit};
+use crate::stream::{EndReason, Latch, MAX_BOX, MediaClock, Unit};
 use crate::web::{monotonic_ms, page_origin, sleep_ms};
 
 /// The subprotocol of the live video socket (ADR 0008 section 5).
@@ -63,6 +67,83 @@ impl Status {
     }
 }
 
+thread_local! {
+    /// The page's protocol, read once (`None` until first asked).
+    static PROTOCOL: Cell<Option<Protocol>> = const { Cell::new(None) };
+    /// Tiles that hold an HTTP live stream now.
+    static HTTP_OPEN: Cell<usize> = const { Cell::new(0) };
+    /// `run_ws` calls that have not returned: a stopped stream whose session task never ends shows here.
+    static WS_SESSIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The negotiated protocol of the page, `performance.getEntriesByType('navigation')[0].nextHopProtocol`, read once.
+/// Anything unreadable is HTTP/1.1, the conservative answer (every tile then uses a WebSocket).
+fn page_protocol() -> Protocol {
+    if let Some(known) = PROTOCOL.with(Cell::get) {
+        return known;
+    }
+    let next_hop = web_sys::window()
+        .and_then(|w| w.performance())
+        .and_then(|p| {
+            let entries = p.get_entries_by_type("navigation");
+            js_sys::Reflect::get(&entries.get(0), &"nextHopProtocol".into()).ok()
+        })
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let protocol = Protocol::from_next_hop(&next_hop);
+    PROTOCOL.with(|p| p.set(Some(protocol)));
+    protocol
+}
+
+/// One tile's place among the HTTP live streams of the page; released when dropped.
+struct HttpSlot;
+
+impl HttpSlot {
+    fn take() -> Self {
+        HTTP_OPEN.with(|n| n.set(n.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for HttpSlot {
+    fn drop(&mut self) {
+        HTTP_OPEN.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+/// A live `run_ws` call: counted while it runs, on every way out of it.
+struct WsSession;
+
+impl WsSession {
+    fn open() -> Self {
+        WS_SESSIONS.with(|n| n.set(n.get().saturating_add(1)));
+        publish_ws_sessions();
+        Self
+    }
+}
+
+impl Drop for WsSession {
+    fn drop(&mut self) {
+        WS_SESSIONS.with(|n| n.set(n.get().saturating_sub(1)));
+        publish_ws_sessions();
+    }
+}
+
+/// The number of WebSocket sessions that are running, for the `data-ws-sessions` attribute of the live section.
+pub(crate) fn ws_sessions() -> usize {
+    WS_SESSIONS.with(Cell::get)
+}
+
+/// Writes the count to the live section, if the page has one (the browser tests read it).
+fn publish_ws_sessions() {
+    if let Some(section) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(crate::tiles::hooks::PAGE))
+    {
+        let _ = section.set_attribute("data-ws-sessions", &ws_sessions().to_string());
+    }
+}
+
 /// How one connection ended.
 enum Outcome {
     /// Open the WebSocket instead, at once.
@@ -82,6 +163,8 @@ struct Inner {
     status: RwSignal<Status>,
     transport_attr: RwSignal<&'static str>,
     transport: Cell<Transport>,
+    /// The server refused HTTP for this tile (`403 transport_not_allowed`, `503 use_ws`): it uses the socket from now on.
+    forced_ws: Cell<bool>,
     escalation: RefCell<Escalation>,
     backoff: RefCell<Backoff>,
     /// Bumped by every `start` and `stop`: work for an older generation is stale and ends itself.
@@ -158,7 +241,8 @@ impl TileStream {
                 csrf,
                 status,
                 transport_attr,
-                transport: Cell::new(Transport::Http),
+                transport: Cell::new(Transport::Ws),
+                forced_ws: Cell::new(false),
                 escalation: RefCell::new(if has_sub {
                     Escalation::new(profile)
                 } else {
@@ -215,10 +299,18 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
             return;
         }
         inner.set_status(Status::Connecting);
-        inner.set_transport(inner.transport.get());
+        // Decided afresh for every connection (a tile that lost HTTP room may get it back), and the HTTP slot is taken
+        // here, with no await between the decision and the take, so tiles that start together count each other.
+        let class = if inner.forced_ws.get() {
+            Class::Remote
+        } else {
+            Class::Local
+        };
+        let transport = pick_transport(page_protocol(), class, HTTP_OPEN.with(Cell::get));
+        inner.set_transport(transport);
         let profile = inner.escalation.borrow().profile();
-        let outcome = match inner.transport.get() {
-            Transport::Http => run_http(&inner, generation, profile).await,
+        let outcome = match transport {
+            Transport::Http => run_http(&inner, generation, profile, HttpSlot::take()).await,
             Transport::Ws => run_ws(&inner, generation, profile).await,
         };
         // A stop or a newer start owns the stream now.
@@ -228,7 +320,7 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
         inner.close_connection();
         let wait_ms = match outcome {
             Outcome::UseWs => {
-                inner.set_transport(Transport::Ws);
+                inner.forced_ws.set(true);
                 continue;
             }
             Outcome::Stop => {
@@ -297,7 +389,13 @@ fn request_init(controller: &AbortController, csrf: Option<String>) -> RequestIn
     init
 }
 
-async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome {
+/// `_slot` is this stream's place among the page's HTTP streams, held until it returns.
+async fn run_http(
+    inner: &Rc<Inner>,
+    generation: u32,
+    profile: Profile,
+    _slot: HttpSlot,
+) -> Outcome {
     let (Some(url), Some(window)) = (
         live_path(&LIVE_STREAM, &inner.camera, profile),
         web_sys::window(),
@@ -336,7 +434,7 @@ async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outco
     *inner.pipe.borrow_mut() = Some(pipe);
     let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
     let mut boxes = BoxReader::new();
-    let mut media = MediaClock::default();
+    let mut media = MediaClock::new();
     loop {
         let read = JsFuture::from(reader.read()).await;
         if !inner.current(generation) {
@@ -350,21 +448,21 @@ async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outco
         }
         let pushed = boxes.push(&bytes);
         for unit in pushed.units {
-            media.unit();
+            media.unit(&unit, monotonic_ms());
             if !feed(inner, unit) {
-                return lost(media.elapsed());
+                return lost(media.elapsed(monotonic_ms()));
             }
         }
         if let Some(ended) = pushed.ended {
             return Outcome::Ended {
                 reason: ended.reason,
-                media_ms: media.elapsed(),
+                media_ms: media.elapsed(monotonic_ms()),
             };
         }
     }
     Outcome::Ended {
         reason: boxes.finish().reason,
-        media_ms: media.elapsed(),
+        media_ms: media.elapsed(monotonic_ms()),
     }
 }
 
@@ -424,23 +522,6 @@ fn lost(media_ms: u64) -> Outcome {
     }
 }
 
-/// Counts the media time of a connection: from its first unit to now.
-#[derive(Default)]
-struct MediaClock {
-    first: Option<u64>,
-}
-
-impl MediaClock {
-    fn unit(&mut self) {
-        self.first.get_or_insert_with(monotonic_ms);
-    }
-
-    fn elapsed(&self) -> u64 {
-        self.first
-            .map_or(0, |first| monotonic_ms().saturating_sub(first))
-    }
-}
-
 /// Hands a unit to the media pipe. `false` when the pipe has failed (the stream is then restarted).
 fn feed(inner: &Inner, unit: Unit) -> bool {
     let is_fragment = !unit.is_init();
@@ -477,6 +558,7 @@ impl SocketShared {
 }
 
 async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome {
+    let _session = WsSession::open();
     let Some(path) = live_path(&LIVE_STREAM_WS, &inner.camera, profile) else {
         return Outcome::Stop;
     };
@@ -492,7 +574,7 @@ async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome
         session: RefCell::new(Session::new()),
         done: RefCell::new(Latch::new()),
         resolve: RefCell::new(None),
-        media: RefCell::new(MediaClock::default()),
+        media: RefCell::new(MediaClock::new()),
     });
     *inner.ws.borrow_mut() = Some(Rc::clone(&shared));
     let waiting = js_sys::Promise::new(&mut |resolve, _reject| {
@@ -522,7 +604,7 @@ async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome
                 // Over the bound: refused before it is copied into the module's memory.
                 let size = js_sys::ArrayBuffer::from(data.clone()).byte_length();
                 if usize::try_from(size).map_or(true, |n| n > MAX_BOX) {
-                    Some(lost(shared.media.borrow().elapsed()))
+                    Some(lost(shared.media.borrow().elapsed(monotonic_ms())))
                 } else {
                     let bytes = js_sys::Uint8Array::new(&data).to_vec();
                     let e = shared.session.borrow_mut().on_binary(bytes);
@@ -541,7 +623,7 @@ async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome
         let shared = Rc::clone(&shared);
         Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
             let ended = shared.session.borrow().on_close(event.code());
-            let media_ms = shared.media.borrow().elapsed();
+            let media_ms = shared.media.borrow().elapsed(monotonic_ms());
             shared.finish(Outcome::Ended {
                 reason: ended.reason,
                 media_ms,
@@ -557,10 +639,24 @@ async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome
     socket.set_onmessage(None);
     socket.set_onclose(None);
     let _ = socket.close();
-    inner.socket.borrow_mut().take();
-    inner.ws.borrow_mut().take();
+    release_slots(inner, &socket, &shared);
     let outcome = shared.done.borrow_mut().take();
     outcome.unwrap_or(Outcome::Stop)
+}
+
+/// Clears the stream's socket and shared-state slots, only if they are this task's own: a stop and a start while the task
+/// waited have put a newer connection's socket and state there.
+fn release_slots(inner: &Inner, socket: &WebSocket, shared: &Rc<SocketShared>) {
+    {
+        let mut slot = inner.socket.borrow_mut();
+        if slot.as_ref().is_some_and(|s| s == socket) {
+            slot.take();
+        }
+    }
+    let mut slot = inner.ws.borrow_mut();
+    if slot.as_ref().is_some_and(|s| Rc::ptr_eq(s, shared)) {
+        slot.take();
+    }
 }
 
 /// Acts on one message of the socket. `Some(outcome)` when the connection is over.
@@ -574,16 +670,16 @@ fn handle_socket_event(inner: &Inner, shared: &SocketShared, event: Event) -> Op
             None => Some(Outcome::Stop),
         },
         Event::Unit(unit) => {
-            shared.media.borrow_mut().unit();
+            shared.media.borrow_mut().unit(&unit, monotonic_ms());
             if feed(inner, unit) {
                 None
             } else {
-                Some(lost(shared.media.borrow().elapsed()))
+                Some(lost(shared.media.borrow().elapsed(monotonic_ms())))
             }
         }
         Event::Ended(ended) => Some(Outcome::Ended {
             reason: ended.reason,
-            media_ms: shared.media.borrow().elapsed(),
+            media_ms: shared.media.borrow().elapsed(monotonic_ms()),
         }),
         Event::Nothing => None,
     }
