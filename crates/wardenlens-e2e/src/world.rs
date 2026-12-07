@@ -29,6 +29,7 @@ use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
 
 use crate::error::Error;
 use crate::layers::IcePorts;
+use crate::recordings::{ClipRequest, Recordings, RequestLog, Run, SharedFiles};
 
 /// The fake clock's start: **2026-01-15T12:00:00Z** (ADR 0011 section 4), as Unix milliseconds.
 pub const START_UNIX_MS: i64 = 1_768_478_400_000;
@@ -84,6 +85,8 @@ pub struct World {
     db: Arc<Mutex<Db>>,
     clock: Arc<FakeClock>,
     ice: IcePorts,
+    recordings: Recordings,
+    requests: RequestLog,
 }
 
 impl std::fmt::Debug for World {
@@ -114,6 +117,8 @@ impl World {
             db: Arc::new(Mutex::new(Db::default())),
             clock: Arc::new(FakeClock(AtomicI64::new(START_UNIX_MS))),
             ice: IcePorts::new(),
+            recordings: Recordings::new(),
+            requests: RequestLog::default(),
         }
     }
 
@@ -196,6 +201,54 @@ impl World {
             db.cameras.push(camera);
         }
         Ok(self)
+    }
+
+    /// Seeds recordings of the camera `camera` (which must be seeded too): each [`Run`] is a stretch of back-to-back
+    /// segments of the synthetic fixture, relative to the start of the world. The recordings listing and the clip route
+    /// of the router serve them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when `camera` is not a valid id, is not a seeded camera, or a run does not fit the recorder's time range.
+    pub fn with_recordings(self, camera: &str, runs: &[Run]) -> Result<Self, Error> {
+        let id = CameraId::new(camera).map_err(|e| invalid("the camera id", e))?;
+        if !lock(&self.db).cameras.iter().any(|c| *c.id() == id) {
+            return Err(invalid(
+                "recordings",
+                format!("camera {camera} is not seeded"),
+            ));
+        }
+        for run in runs {
+            self.recordings.add_run(&id, START_UNIX_MS, *run)?;
+        }
+        Ok(self)
+    }
+
+    /// Every request the server has seen, as `path?query`, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.all()
+    }
+
+    /// The requests to the clip route so far, in order: what range the page asked for and whether it asked for a
+    /// download.
+    #[must_use]
+    pub fn clip_requests(&self) -> Vec<ClipRequest> {
+        self.requests
+            .all()
+            .iter()
+            .filter_map(|r| ClipRequest::parse(r))
+            .collect()
+    }
+
+    /// The request log the server writes to.
+    pub(crate) fn request_log(&self) -> RequestLog {
+        self.requests.clone()
+    }
+
+    /// The segment files of the recordings, for the router.
+    pub(crate) fn segment_files(&self) -> SharedFiles {
+        self.recordings.files()
     }
 
     /// Moves the fake clock forward. The only thing that moves it. This moves the **server's** clock only: a
@@ -296,13 +349,13 @@ impl StorageStatus for World {
 impl SegmentLister for World {
     fn list(
         &self,
-        _camera: &CameraId,
-        _from: Timestamp,
-        _to: Timestamp,
-        _limit: usize,
-        _cursor: Option<&SegmentCursor>,
+        camera: &CameraId,
+        from: Timestamp,
+        to: Timestamp,
+        limit: usize,
+        cursor: Option<&SegmentCursor>,
     ) -> impl Future<Output = Result<SegmentPage, SegmentListError>> + Send {
-        std::future::ready(Ok(SegmentPage::new(Vec::new(), None)))
+        std::future::ready(self.recordings.list(camera, from, to, limit, cursor))
     }
 }
 
