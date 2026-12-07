@@ -143,6 +143,45 @@ pub fn fullscreen_path(id: &str) -> Option<String> {
     is_valid_segment(id).then(|| format!("{}/{id}", Section::Live.path()))
 }
 
+/// Decodes percent escapes the way JavaScript's `decodeURI` does: every `%XX` except one that stands for a reserved
+/// character (`; / ? : @ & = + $ , #`), which stays as written; an escape sequence that is not valid UTF-8 (or a `%`
+/// not followed by two hex digits) leaves the whole text unchanged, as `decodeURI` would throw and the router then
+/// keeps the text.
+fn decode_uri(text: &str) -> String {
+    const RESERVED: &[u8] = b";/?:@&=+$,#";
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b != b'%' {
+            out.push(b);
+            i = i.saturating_add(1);
+            continue;
+        }
+        let hex = bytes.get(i.saturating_add(1)..i.saturating_add(3));
+        let value = hex
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        let (Some(value), Some(hex)) = (value, hex) else {
+            return text.to_owned();
+        };
+        if RESERVED.contains(&value) {
+            out.push(b'%');
+            out.extend_from_slice(hex);
+        } else {
+            out.push(value);
+        }
+        i = i.saturating_add(3);
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+/// Whether two full paths (`pathname + search + hash`) name the same address. The router keeps and pushes the path
+/// after `decodeURI` while the address bar reports it encoded, so both sides are compared decoded (#534).
+pub fn same_address(a: &str, b: &str) -> bool {
+    a == b || decode_uri(a) == decode_uri(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +191,32 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wardenlens-api/ui-routes.txt");
         let text = std::fs::read_to_string(path).expect("ui-routes.txt is committed");
         text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn same_address_compares_the_full_path_in_the_encoding_the_router_uses() {
+        let table: [(&str, &str, bool); 12] = [
+            ("/live", "/live", true),
+            ("/live", "/recent", false),
+            // The query and the hash are part of the address.
+            ("/recordings?camera=x", "/recordings", false),
+            ("/recordings?camera=x", "/recordings?camera=x", true),
+            ("/recordings#a", "/recordings#b", false),
+            ("/recordings#a", "/recordings#a", true),
+            // decodeURI: a `%25` and a unicode escape decode, so the encoded and decoded forms are the same address.
+            ("/a%25b", "/a%b", true),
+            ("/caf%C3%A9", "/caf\u{e9}", true),
+            // A reserved character stays escaped, so `%2F` is not `/`.
+            ("/a%2Fb", "/a/b", false),
+            ("/a%2Fb", "/a%2Fb", true),
+            // Malformed escapes never match something else.
+            ("/a%zz", "/a", false),
+            ("/%C3", "/", false),
+        ];
+        for (a, b, want) in table {
+            assert_eq!(same_address(a, b), want, "{a} vs {b}");
+            assert_eq!(same_address(b, a), want, "{b} vs {a}");
+        }
     }
 
     #[test]
