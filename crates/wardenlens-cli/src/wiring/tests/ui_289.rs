@@ -37,6 +37,7 @@ async fn started(site: &Site) -> Running_ {
         vec![CameraInput {
             camera: camera("cam-ok", "192.0.2.10"),
             source: Fake::Fails,
+            sub: None,
         }],
         quick(),
     )
@@ -170,6 +171,7 @@ async fn recording_continues_when_the_bundle_is_refused() {
             vec![CameraInput {
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
+                sub: None,
             }],
             quick(),
         )
@@ -196,6 +198,7 @@ async fn a_stalled_bundle_load_does_not_delay_shutdown() {
             vec![CameraInput {
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Fails,
+                sub: None,
             }],
             Tuning {
                 stall_ui_load: true,

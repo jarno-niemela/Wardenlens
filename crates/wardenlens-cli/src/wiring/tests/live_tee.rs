@@ -163,6 +163,7 @@ async fn a_cameras_frames_reach_its_live_hub() {
             vec![CameraInput {
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
+                sub: None,
             }],
             tuning,
         )

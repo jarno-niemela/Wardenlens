@@ -336,6 +336,7 @@ async fn a_corrupt_auth_keys_row_disables_only_the_session_routes() {
             vec![CameraInput {
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
+                sub: None,
             }],
             quick(),
         )
