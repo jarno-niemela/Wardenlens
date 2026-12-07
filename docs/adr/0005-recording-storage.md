@@ -4,6 +4,7 @@
 - Date: 2026-11-23
 - Ticket: #41 (epic #16)
 - Referred to by ADR 0008 (#274): clips and recaps copy the whole fragments of section 3's segment layout, rebasing `mfhd` and `tfdt` only; the layout must stay readable by that cutter.
+- Amended by ADR 0013 (#279): sections 6, 8 and 11 (`storage.archive_root` becomes optional: no archive means no archive tier, status `disabled`; two new hot-tier rules, `storage.hot_max_bytes` and `storage.hot_retention_secs`, valid only without an archive, applied after the floor rules; ADR 0013 section 7).
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`, see ADR 0002); no
 addresses or names appear here. Crate facts were observed on 2026-11-23 with `cargo info <crate>`, the crates.io API
@@ -1079,7 +1080,7 @@ documents are not edited here.**
      descriptors opened the same way, and **single-component** `renameat2`, `unlinkat` and `mkdirat` on them (sections 3
      and 7), plus `fstat`/`fstatvfs` helpers for the probe (section 8);
   3. the **quarantine rename** (`RENAME_NOREPLACE`, numeric suffix, bound of 1,000, section 9).
-  `index`, `vault`, `storage` and `recorder` may depend on `fsutil`; it is a leaf, so the rule "adapters do not depend on
+  `index`, `vault`, `storage` and `recorder` may depend on `fsutil` (and, by ADR 0013, the `restream` adapter, for the two secret files it re-reads); it is a leaf, so the rule "adapters do not depend on
   each other except `recorder` to `mp4`" gains one allowed edge target, not a cycle.
 - **The API reaches segment files only through a core port**, `SegmentFiles` (open a segment for reading **by id**,
   returning a read-only handle, its length and its tier). `storage` implements it with the archive handle of the latest

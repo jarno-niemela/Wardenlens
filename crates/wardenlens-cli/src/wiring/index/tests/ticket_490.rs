@@ -415,27 +415,47 @@ fn the_scan_pins_each_token_method_on_its_own_share() {
         (src.matches(pre).count(), src.matches(auth).count()),
         (1, 1)
     );
-    let rejected = |text: String| {
-        std::panic::catch_unwind(move || check_index_source("wiring/index.rs", &text)).is_err()
-    };
-    assert!(!rejected(src.clone()));
-    assert!(
-        rejected(src.replacen(pre, auth, 1)),
-        "find on the authenticated share"
-    );
-    assert!(
-        rejected(src.replacen(auth, pre, 1)),
-        "find_authenticated on the pre-auth share"
-    );
-    // One of the two methods mixing the shares, or using neither helper.
+    let pinned = |name: &str| format!("`{name}` is not its pinned form");
+    assert_eq!(super::ticket_509::refusal(&src), None);
     let mixed = format!("{{ let _ = self.read(|_| 0); {pre} }}");
-    assert!(
-        rejected(src.replacen(auth, &mixed, 1)),
-        "find_authenticated using both shares"
-    );
-    let neither = "std::future::ready(Ok(None::<TokenRecord>))";
-    assert!(
-        rejected(src.replacen(auth, neither, 1)),
-        "find_authenticated using no helper"
-    );
+    let neither = "std::future::ready(Ok(None::<TokenRecord>))".to_owned();
+    let rows: Vec<(&str, String, String)> = vec![
+        (
+            "find on the authenticated share",
+            src.replacen(pre, auth, 1),
+            pinned("find"),
+        ),
+        (
+            "find_authenticated on the pre-auth share",
+            src.replacen(auth, pre, 1),
+            pinned("find_authenticated"),
+        ),
+        (
+            "find_authenticated using both shares",
+            src.replacen(auth, &mixed, 1),
+            pinned("find_authenticated"),
+        ),
+        (
+            "find using both shares (a fallback to the reserved permits)",
+            src.replacen(pre, &mixed, 1),
+            pinned("find"),
+        ),
+        (
+            "find_authenticated through cell.read(Caller::PreAuth",
+            src.replacen(
+                auth,
+                "self.cell.read(Caller::PreAuth, move |index| index.find_token(&id))",
+                1,
+            ),
+            pinned("find_authenticated"),
+        ),
+        (
+            "find_authenticated using no helper",
+            src.replacen(auth, &neither, 1),
+            pinned("find_authenticated"),
+        ),
+    ];
+    for (label, variant, message) in &rows {
+        super::ticket_509::assert_refused(&src, &[(*label, variant.clone(), message.as_str())]);
+    }
 }
