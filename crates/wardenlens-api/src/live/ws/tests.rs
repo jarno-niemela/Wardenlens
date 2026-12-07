@@ -20,9 +20,10 @@ use super::message::{EncodeError, MAX_BINARY, MAX_MIME, MAX_TEXT, Outbound, clos
 use super::session::{Ends, run};
 use super::{MAX_INBOUND, MAX_WRITE_BUFFER, WRITE_BUFFER};
 use crate::ShutdownSignal;
-use crate::auth::Principal;
+use crate::auth::{BoxFuture, Principal};
 use crate::events_ws::tests::validate;
 use crate::events_ws::{PING_EVERY, PONG_WITHIN, Wire, shutdown_channel};
+use crate::revalidation::{CheckError, Credential, Revalidate, Revalidation, Verdict};
 use crate::slots::{Slot, Slots};
 
 const MS: Duration = Duration::from_millis(1);
@@ -515,7 +516,22 @@ struct Running {
     slots: Arc<Slots>,
 }
 
+/// A checker that finds the credential good, for the tests of everything but the re-validation.
+struct Valid;
+
+impl Revalidate for Valid {
+    fn check(
+        self: Arc<Self>,
+        _credential: Credential,
+    ) -> BoxFuture<'static, Result<Verdict, CheckError>> {
+        Box::pin(std::future::ready(Ok(Verdict::Valid)))
+    }
+}
+
 struct Setup {
+    checker: Arc<dyn Revalidate>,
+    /// How long before the session starts the upgrade's credential lookup began (`L`).
+    lookup_ago: Duration,
     write_timeout: Duration,
     idle: Duration,
     shutdown: ShutdownSignal,
@@ -526,6 +542,8 @@ struct Setup {
 impl Default for Setup {
     fn default() -> Self {
         Self {
+            checker: Arc::new(Valid),
+            lookup_ago: Duration::ZERO,
             write_timeout: Duration::from_secs(5),
             idle: Duration::from_secs(60),
             shutdown: ShutdownSignal::never(),
@@ -560,7 +578,13 @@ fn start_on(setup: Setup, open: &Arc<AtomicUsize>, slots: &Arc<Slots>) -> Runnin
         idle: setup.idle,
         shutdown: setup.shutdown,
     };
-    let task = tokio::spawn(run(w, sub, ends, vec![slot]));
+    let now = tokio::time::Instant::now();
+    let revalidation = Revalidation {
+        since: now.checked_sub(setup.lookup_ago).unwrap_or(now),
+        credential: Credential::Token("t".into()),
+        checker: setup.checker,
+    };
+    let task = tokio::spawn(run(w, sub, ends, vec![slot], revalidation));
     Running {
         peer,
         task,
@@ -1488,3 +1512,5 @@ async fn a_policy_close_found_at_the_pong_deadline_is_bounded_by_the_write_timeo
     run.dropped_within(4 * MS).await;
     assert!(run.released());
 }
+
+mod revalidation;
