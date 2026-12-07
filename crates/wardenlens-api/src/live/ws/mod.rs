@@ -29,6 +29,11 @@
 //!   (`503`, never `429`). WebSocket streams are separate connections
 //!   and do not count against the per-connection media-stream budget of HTTP (section 4). The
 //!   slots move into the upgraded task and are released when it ends (section 5).
+//! * **Credential re-validation** (section 6, #522). The upgrade needs the layer's checker and
+//!   `LookupStart` (`L`) as the HTTP route does, else `503` before any slot is taken or any
+//!   subscription made. The session re-validates every 30 s on a task of its own (the shared
+//!   [`crate::revalidation`]): a revoke is `end` `auth` and `4401`, the third failed period `1011`;
+//!   the loop's stop arm is in [`session`].
 //! * **Limits** (section 5): subprotocol `wardenlens.v1`, no compression, inbound frame and
 //!   message 4 KiB, read buffer 4 KiB, `write_buffer_size` 128 KiB (what the library fills before
 //!   it writes, not the memory bound), `max_write_buffer_size` [`MAX_WRITE_BUFFER`] (one maximum
@@ -55,6 +60,7 @@ use super::{LiveSettings, Target, facts::Facts, open_subscription, resolve, retr
 use crate::auth::{Caller, Principal};
 use crate::cameras::CameraPorts;
 use crate::error::ErrorBody;
+use crate::revalidation::{LookupStart, Revalidation};
 use crate::slots::{Refusal, Slot, Slots};
 
 /// The subprotocol the client must offer and the server selects (ADR 0008 section 5).
@@ -224,6 +230,11 @@ where
     let Some(settings) = facts.settings else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Without a way to re-validate, a stream would never learn its credential was revoked: fail
+    // closed, holding nothing, as for missing settings (and as the HTTP route does).
+    let (Some(checker), Some(LookupStart(since))) = (facts.checker, facts.lookup_start) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let class = settings.client_class(facts.peer, &facts.headers);
     let admitted = match admit(&settings, class, &caller.principal()) {
         Ok(admitted) => admitted,
@@ -248,5 +259,11 @@ where
         &settings.inner.limits,
         settings.inner.shutdown.clone(),
     );
-    ws.on_upgrade(move |socket| session::run(socket, sub, ends, admitted.0))
+    // `L`, the layer's start of the credential lookup: the first check is due 30 s after it.
+    let revalidation = Revalidation {
+        since,
+        credential: caller.credential(),
+        checker,
+    };
+    ws.on_upgrade(move |socket| session::run(socket, sub, ends, admitted.0, revalidation))
 }

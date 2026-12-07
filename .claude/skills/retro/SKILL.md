@@ -37,7 +37,7 @@ For each finding, ask four questions:
 - Keep the change **small and concrete**: rules in the imperative, examples with ticket numbers, self-tests that can be run.
 - Never add generic advice such as "be careful" or "write good tests".
 - Merge duplicate patterns.
-- Keep `defect-patterns` under about 200 lines. When a pattern has been prevented by tooling for 5 or more PRs, shrink it to one line.
+- Keep `defect-patterns` at about 200 lines; that is a soft target and rules are never cut to meet it (cut examples, history and true duplicates first). When a pattern has been prevented by tooling for 5 or more PRs, shrink it to one line.
 - Promote a pattern into `docs/CODING_GUIDELINES.md` (with a new rule ID) once it has recurred in 3 or more PRs. Verifiers cite guideline IDs, so a promoted rule gets enforced.
 - Update the `Last retro` line: date, and the PRs covered.
 
