@@ -1,0 +1,794 @@
+//! Tests of the pure playback module (task #309). Host only: the property tests need proptest, which is not a wasm32
+//! dependency (see `Cargo.toml`).
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::expect_used,
+    reason = "test arithmetic on small bounded values; the oracles are written as plainly as possible on purpose"
+)]
+
+use proptest::prelude::*;
+
+use super::*;
+
+/// A `(from, to)` window, or none.
+type Window = Option<(i64, i64)>;
+/// An `(x, width)` rectangle.
+type Rect = (u32, u32);
+/// A segment map as read: `(media offset ms, wall ms)` per entry.
+type MapEntries = Vec<(i64, i64)>;
+use crate::stream::plan::{Why, answer};
+
+/// The widths the view is built and shot at (task #285's matrix).
+const WIDTHS: [u32; 5] = [360, 768, 1280, 1920, 2560];
+/// 2026-01-15T12:00:00Z, the e2e world's start.
+const NOON: i64 = 1_768_478_400_000;
+
+fn axis(width: u32) -> Axis {
+    Axis::new(NOON - WINDOW_MS, NOON, width).expect("a valid axis")
+}
+
+// ---- pixels and time ----
+
+#[test]
+fn a_degenerate_axis_is_refused() {
+    let t = NOON;
+    assert!(Axis::new(t, t, 100).is_none(), "empty span");
+    assert!(Axis::new(t, t - 1, 100).is_none(), "reversed span");
+    assert!(Axis::new(t - 10, t, 0).is_none(), "no width");
+    assert!(Axis::new(MIN_WALL_MS - 1, t, 100).is_none(), "before 2000");
+    assert!(Axis::new(t, MAX_WALL_MS + 1, 100).is_none(), "after 2099");
+    assert!(
+        Axis::new(MIN_WALL_MS, MAX_WALL_MS, 100).is_some(),
+        "the whole range"
+    );
+}
+
+#[test]
+fn the_ends_of_the_axis_are_the_ends_of_the_window() {
+    for w in WIDTHS {
+        let a = axis(w);
+        assert_eq!(a.px_to_ms(0.0), NOON - WINDOW_MS, "{w}");
+        assert_eq!(a.px_to_ms(f64::from(w)), NOON, "{w}");
+        assert!((a.ms_to_px(NOON - WINDOW_MS)).abs() < 1e-9, "{w}");
+        assert!((a.ms_to_px(NOON) - f64::from(w)).abs() < 1e-9, "{w}");
+    }
+}
+
+#[test]
+fn positions_and_times_outside_the_axis_are_clamped_and_a_nan_is_the_start() {
+    let a = axis(1280);
+    let start = NOON - WINDOW_MS;
+    for px in [-1.0, -1e300, f64::NEG_INFINITY, f64::NAN] {
+        assert_eq!(a.px_to_ms(px), start, "{px}");
+    }
+    for px in [1280.5, 1e300, f64::INFINITY] {
+        assert_eq!(a.px_to_ms(px), NOON, "{px}");
+    }
+    assert!((a.ms_to_px(start - 1) - 0.0).abs() < 1e-9);
+    assert!((a.ms_to_px(i64::MIN) - 0.0).abs() < 1e-9);
+    assert!((a.ms_to_px(NOON + 1) - 1280.0).abs() < 1e-9);
+    assert!((a.ms_to_px(i64::MAX) - 1280.0).abs() < 1e-9);
+}
+
+#[test]
+fn one_pixel_is_the_window_over_the_width() {
+    assert_eq!(axis(360).ms_per_px(), 10_000);
+    assert_eq!(axis(1280).ms_per_px(), 2_813);
+    assert_eq!(axis(2560).ms_per_px(), 1_406);
+    // Never zero, even for a span shorter than the width.
+    let tiny = Axis::new(NOON, NOON + 1, 2560).expect("axis");
+    assert_eq!(tiny.ms_per_px(), 1);
+}
+
+#[test]
+fn rectangles_are_whole_pixels_inside_the_axis_and_never_thinner_than_the_minimum() {
+    // An axis of 1000 pixels over 1000 s: one pixel is one second.
+    let a = Axis::new(NOON, NOON + 1_000_000, 1000).expect("axis");
+    let at = |s: i64| NOON + s * 1000;
+    // (start s, end s, minimum) -> (x, width)
+    let table: [(&str, i64, i64, u32, Rect); 9] = [
+        ("a span", 100, 300, 2, (100, 200)),
+        ("the whole axis", 0, 1000, 2, (0, 1000)),
+        ("thinner than the minimum", 100, 100, 2, (100, 2)),
+        ("one second long", 100, 101, 2, (100, 2)),
+        ("at the right edge", 999, 1000, 2, (998, 2)),
+        ("starting at the right edge", 1000, 1000, 2, (998, 2)),
+        ("before the axis", -50, 10, 2, (0, 10)),
+        ("after the axis", 990, 5000, 2, (990, 10)),
+        ("a wider minimum", 500, 501, 6, (500, 6)),
+    ];
+    for (name, start, end, min, want) in table {
+        assert_eq!(a.span_rect(at(start), at(end), min), want, "{name}");
+    }
+    // Rounded to the nearest pixel, half up.
+    assert_eq!(a.whole_px(NOON + 499), 0);
+    assert_eq!(a.whole_px(NOON + 500), 1);
+    assert_eq!(a.whole_px(NOON + 1_000_000), 1000);
+    assert_eq!(a.whole_px(i64::MAX), 1000);
+    assert_eq!(a.whole_px(i64::MIN), 0);
+    // A mark centred on its time, inside the axis.
+    let marks: [(&str, i64, u32); 6] = [
+        ("the middle", 500, 498),
+        ("the start", 0, 0),
+        ("one in", 1, 0),
+        ("the end", 1000, 996),
+        ("past the end", 5000, 996),
+        ("before the start", -5, 0),
+    ];
+    for (name, s, want) in marks {
+        assert_eq!(a.mark_x(at(s), 4), want, "{name}");
+    }
+    // An axis narrower than the mark: the mark starts at 0 and is clipped by the drawing.
+    let narrow = Axis::new(NOON, NOON + 1000, 3).expect("axis");
+    assert_eq!(narrow.mark_x(NOON + 500, 4), 0);
+    assert_eq!(narrow.span_rect(NOON, NOON + 1000, 4), (0, 4));
+}
+
+proptest! {
+    #[test]
+    fn rectangles_stay_inside_the_axis_and_in_order(
+        width in prop_oneof![Just(360_u32), Just(1000), Just(2560), 1_u32..=4000],
+        a in 0_i64..=1_000_000,
+        b in 0_i64..=1_000_000,
+        min in 1_u32..=8,
+    ) {
+        let axis = Axis::new(NOON, NOON + 1_000_000, width).expect("axis");
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let (x, w) = axis.span_rect(NOON + lo, NOON + hi, min);
+        prop_assert!(w >= min);
+        // Inside the axis whenever the axis can hold the minimum.
+        if width >= min {
+            prop_assert!(x + w <= width);
+        }
+        // Monotonic: a later start is not drawn further left.
+        let (x2, _) = axis.span_rect(NOON + hi, NOON + hi, min);
+        prop_assert!(x2 >= x);
+        prop_assert!(axis.mark_x(NOON + lo, 4) <= axis.mark_x(NOON + hi, 4));
+    }
+}
+
+/// The two mappings are monotonic and round-trip within one pixel at every supported width: every whole pixel and a
+/// quarter step between (the pointer reports fractions at a zoom), then every millisecond sampled across the window.
+#[test]
+fn the_mapping_is_monotonic_and_round_trips_within_one_pixel_at_every_width() {
+    for w in WIDTHS {
+        let a = axis(w);
+        let mut last_ms = i64::MIN;
+        let steps = w * 4;
+        for i in 0..=steps {
+            let px = f64::from(i) / 4.0;
+            let ms = a.px_to_ms(px);
+            assert!(ms >= last_ms, "px_to_ms went back at {px} px, width {w}");
+            last_ms = ms;
+            assert!(
+                (a.ms_to_px(ms) - px).abs() <= 1.0,
+                "px {px} -> {ms} -> {} at width {w}",
+                a.ms_to_px(ms)
+            );
+        }
+        let mut last_px = f64::NEG_INFINITY;
+        let mut ms = NOON - WINDOW_MS;
+        while ms <= NOON {
+            let px = a.ms_to_px(ms);
+            assert!(px >= last_px, "ms_to_px went back at {ms}, width {w}");
+            last_px = px;
+            assert!(
+                (a.px_to_ms(px) - ms).abs() <= a.ms_per_px(),
+                "ms {ms} -> {px} px -> {} at width {w}",
+                a.px_to_ms(px)
+            );
+            ms += 997;
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn the_mapping_holds_for_any_window_and_width(
+        start in MIN_WALL_MS..(MAX_WALL_MS - 1_000_000_000),
+        span in 1_i64..=1_000_000_000,
+        width in prop_oneof![Just(360_u32), Just(768), Just(1280), Just(1920), Just(2560), 1_u32..=4000],
+        frac_a in 0.0_f64..=1.0,
+        frac_b in 0.0_f64..=1.0,
+    ) {
+        let a = Axis::new(start, start + span, width).expect("a valid axis");
+        let (lo, hi) = if frac_a <= frac_b { (frac_a, frac_b) } else { (frac_b, frac_a) };
+        let (p_lo, p_hi) = (lo * f64::from(width), hi * f64::from(width));
+        // Monotonic.
+        prop_assert!(a.px_to_ms(p_lo) <= a.px_to_ms(p_hi));
+        prop_assert!(a.ms_to_px(a.px_to_ms(p_lo)) <= a.ms_to_px(a.px_to_ms(p_hi)) + 1e-6);
+        // Inside the window.
+        prop_assert!((start..=start + span).contains(&a.px_to_ms(p_lo)));
+        // Round trip within one pixel, both ways.
+        prop_assert!((a.ms_to_px(a.px_to_ms(p_lo)) - p_lo).abs() <= 1.0);
+        let ms = start + (frac_a * span as f64) as i64;
+        prop_assert!((a.px_to_ms(a.ms_to_px(ms)) - ms).abs() <= a.ms_per_px());
+    }
+}
+
+// ---- spans ----
+
+fn rec(start: i64, end: i64) -> Recorded {
+    Recorded {
+        start_ms: start,
+        end_ms: end,
+    }
+}
+
+fn span(start: i64, end: i64) -> Span {
+    Span {
+        start_ms: start,
+        end_ms: end,
+    }
+}
+
+#[test]
+fn segments_merge_into_spans() {
+    let g = MERGE_GAP_MS;
+    let m = 100_000_i64;
+    let table: Vec<(&str, Vec<Recorded>, Vec<Span>)> = vec![
+        ("none", vec![], vec![]),
+        ("one", vec![rec(0, m)], vec![span(0, m)]),
+        (
+            "touching",
+            vec![rec(0, m), rec(m, 2 * m)],
+            vec![span(0, 2 * m)],
+        ),
+        (
+            "a small gap",
+            vec![rec(0, m), rec(m + g, 2 * m)],
+            vec![span(0, 2 * m)],
+        ),
+        (
+            "a gap one past the tolerance",
+            vec![rec(0, m), rec(m + 1 + g, 2 * m)],
+            vec![span(0, m), span(m + 1 + g, 2 * m)],
+        ),
+        (
+            "overlapping",
+            vec![rec(0, 2 * m), rec(m, 3 * m)],
+            vec![span(0, 3 * m)],
+        ),
+        (
+            "contained",
+            vec![rec(0, 10 * m), rec(m, 2 * m)],
+            vec![span(0, 10 * m)],
+        ),
+        (
+            "unsorted",
+            vec![rec(5 * m, 6 * m), rec(0, m), rec(m, 2 * m)],
+            vec![span(0, 2 * m), span(5 * m, 6 * m)],
+        ),
+        (
+            "a reversed segment is dropped",
+            vec![rec(100, 50), rec(0, 10)],
+            vec![span(0, 10)],
+        ),
+        (
+            "a zero-length segment is kept",
+            vec![rec(7, 7)],
+            vec![span(7, 7)],
+        ),
+        (
+            "saturating",
+            vec![rec(i64::MAX - 1, i64::MAX), rec(0, 1)],
+            vec![span(0, 1), span(i64::MAX - 1, i64::MAX)],
+        ),
+    ];
+    for (name, input, want) in table {
+        assert_eq!(merge_spans(&input), want, "{name}");
+    }
+}
+
+#[test]
+fn a_position_is_on_a_span_or_plays_the_next_one() {
+    let spans = [span(100, 200), span(400, 500)];
+    let table: [(i64, Option<usize>, Option<i64>); 9] = [
+        (50, None, Some(100)),
+        (100, Some(0), Some(100)),
+        (150, Some(0), Some(150)),
+        (200, Some(0), Some(200)),
+        (201, None, Some(400)),
+        (399, None, Some(400)),
+        (400, Some(1), Some(400)),
+        (500, Some(1), Some(500)),
+        (501, None, None),
+    ];
+    for (at, contained, plays) in table {
+        assert_eq!(span_containing(&spans, at), contained, "containing {at}");
+        assert_eq!(play_from(&spans, at), plays, "play from {at}");
+    }
+    assert_eq!(span_containing(&[], 5), None);
+    assert_eq!(play_from(&[], 5), None);
+}
+
+#[test]
+fn a_finished_clip_goes_on_to_the_next_recording_or_live() {
+    let g = MERGE_GAP_MS;
+    let spans = [span(100_000, 200_000), span(400_000, 500_000)];
+    // (end of the clip, where it goes on)
+    let table: [(&str, i64, Option<i64>); 10] = [
+        ("inside the first span", 150_000, Some(150_001)),
+        ("at the end of the first span", 200_000, Some(400_000)),
+        (
+            "one ms before the end of the first span",
+            199_999,
+            Some(200_000),
+        ),
+        ("in the gap", 300_000, Some(400_000)),
+        (
+            "inside the last span, well before its end",
+            400_000,
+            Some(400_001),
+        ),
+        (
+            "one ms before the live margin",
+            500_000 - g - 1,
+            Some(500_000 - g),
+        ),
+        ("at the live margin", 500_000 - g, None),
+        ("at the end of the last span", 500_000, None),
+        ("after everything", 900_000, None),
+        ("before everything", 1, Some(100_000)),
+    ];
+    for (name, end, want) in table {
+        assert_eq!(continue_after(&spans, end), want, "{name}");
+    }
+    assert_eq!(continue_after(&[], 5), None, "no recordings: live");
+}
+
+#[test]
+fn previous_and_next_segment() {
+    let starts = [30_000, 0, 90_000, 60_000];
+    let g = PREVIOUS_GRACE_MS;
+    // (playhead, previous, next)
+    let table: [(i64, Option<i64>, Option<i64>); 11] = [
+        (-5, None, Some(0)),
+        (0, None, Some(30_000)),
+        (g, None, Some(30_000)),
+        (g + 1, Some(0), Some(30_000)),
+        (29_999, Some(0), Some(30_000)),
+        (30_000, Some(0), Some(60_000)),
+        (30_000 + g, Some(0), Some(60_000)),
+        (30_000 + g + 1, Some(30_000), Some(60_000)),
+        (89_999, Some(60_000), Some(90_000)),
+        (90_000, Some(60_000), None),
+        (i64::MAX, Some(90_000), None),
+    ];
+    for (at, prev, next) in table {
+        assert_eq!(previous_start(&starts, at), prev, "previous of {at}");
+        assert_eq!(next_start(&starts, at), next, "next of {at}");
+    }
+    assert_eq!(previous_start(&[], 5), None);
+    assert_eq!(next_start(&[], 5), None);
+    // Saturating at the minimum.
+    assert_eq!(previous_start(&[i64::MIN], i64::MIN), None);
+}
+
+// ---- the clip request ----
+
+#[test]
+fn the_clip_window_is_a_minute_ending_no_later_than_now() {
+    let now = NOON;
+    let table: [(&str, i64, Window); 9] = [
+        (
+            "a minute fits",
+            now - 120_000,
+            Some((now - 120_000, now - 60_000)),
+        ),
+        (
+            "exactly a minute before now",
+            now - CLIP_SPAN_MS,
+            Some((now - CLIP_SPAN_MS, now)),
+        ),
+        ("clamped to now", now - 10_000, Some((now - 10_000, now))),
+        ("one ms before now", now - 1, Some((now - 1, now))),
+        ("now itself is empty", now, None),
+        ("the future", now + 1, None),
+        ("before 2000", MIN_WALL_MS - 1, None),
+        (
+            "the first instant",
+            MIN_WALL_MS,
+            Some((MIN_WALL_MS, MIN_WALL_MS + CLIP_SPAN_MS)),
+        ),
+        ("negative", -5, None),
+    ];
+    for (name, from, want) in table {
+        assert_eq!(clip_window(from, now), want, "{name}");
+    }
+    assert_eq!(clip_window(MAX_WALL_MS, i64::MAX), None, "after 2099");
+    assert_eq!(
+        clip_window(NOON, i64::MIN),
+        None,
+        "a clock before everything"
+    );
+}
+
+// ---- date text ----
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm), the oracle for the loop-based formatter.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn from_text(text: &str) -> i64 {
+    let n = |a: usize, b: usize| text[a..b].parse::<i64>().expect("digits");
+    let days = days_from_civil(n(0, 4), n(5, 7), n(8, 10));
+    ((days * 24 + n(11, 13)) * 60 + n(14, 16)) * 60_000 + n(17, 19) * 1000 + n(20, 23)
+}
+
+#[test]
+fn dates_are_written_the_way_the_api_reads_them() {
+    let table: [(i64, &str); 9] = [
+        (MIN_WALL_MS, "2000-01-01T00:00:00.000Z"),
+        (MIN_WALL_MS + 59_999, "2000-01-01T00:00:59.999Z"),
+        (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+        (NOON, "2026-01-15T12:00:00.000Z"),
+        (NOON + 1, "2026-01-15T12:00:00.001Z"),
+        (1_709_164_800_000, "2024-02-29T00:00:00.000Z"),
+        (1_709_251_199_999, "2024-02-29T23:59:59.999Z"),
+        (4_070_908_800_000, "2099-01-01T00:00:00.000Z"),
+        (MAX_WALL_MS - 1, "2099-12-31T23:59:59.999Z"),
+    ];
+    for (ms, text) in table {
+        assert_eq!(rfc3339(ms).as_deref(), Some(text), "{ms}");
+    }
+    // 1900 and 2100 are not leap years in the table of month lengths; the range stops before 2100.
+    assert_eq!(rfc3339(MIN_WALL_MS - 1), None);
+    assert_eq!(rfc3339(MAX_WALL_MS), None);
+    assert_eq!(rfc3339(i64::MIN), None);
+    assert_eq!(rfc3339(i64::MAX), None);
+    assert_eq!(rfc3339(-1), None);
+}
+
+#[test]
+fn the_clock_text_is_hours_minutes_seconds_in_utc() {
+    assert_eq!(clock_text(NOON).as_deref(), Some("12:00:00"));
+    assert_eq!(clock_text(NOON + 3_723_999).as_deref(), Some("13:02:03"));
+    assert_eq!(clock_text(MIN_WALL_MS - 1), None);
+    assert_eq!(clock_text(MAX_WALL_MS), None);
+}
+
+proptest! {
+    #[test]
+    fn the_date_text_reads_back_to_the_same_instant_and_sorts_like_it(
+        a in MIN_WALL_MS..MAX_WALL_MS,
+        b in MIN_WALL_MS..MAX_WALL_MS,
+    ) {
+        let (ta, tb) = (rfc3339(a).expect("in range"), rfc3339(b).expect("in range"));
+        prop_assert_eq!(ta.len(), 24);
+        prop_assert_eq!(from_text(&ta), a);
+        prop_assert_eq!(a.cmp(&b), ta.cmp(&tb));
+    }
+}
+
+// ---- the clip's headers ----
+
+#[test]
+fn the_segment_map_is_read_strictly() {
+    let long_ok = (0..32)
+        .map(|i| format!("{i}@{}", NOON + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    let one_too_many = (0..33)
+        .map(|i| format!("{i}@{}", NOON + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    let too_long = format!("0@{NOON},{}", "1".repeat(1030));
+    let table: Vec<(&str, String, Option<MapEntries>)> = vec![
+        ("one", "0@1768478400000".into(), Some(vec![(0, NOON)])),
+        (
+            "two",
+            "0@1768478400000,60000@1768478520000".into(),
+            Some(vec![(0, NOON), (60_000, NOON + 120_000)]),
+        ),
+        (
+            "equal offsets and walls",
+            "5@10,5@10".into(),
+            Some(vec![(5, 10), (5, 10)]),
+        ),
+        (
+            "32 entries",
+            long_ok,
+            Some((0..32).map(|i| (i, NOON + i)).collect()),
+        ),
+        ("33 entries", one_too_many, None),
+        ("over 1 KiB", too_long, None),
+        ("empty", String::new(), None),
+        ("no at", "12".into(), None),
+        ("two ats", "1@2@3".into(), None),
+        ("a missing offset", "@5".into(), None),
+        ("a missing wall", "5@".into(), None),
+        ("a sign", "-1@5".into(), None),
+        ("a plus", "+1@5".into(), None),
+        ("a space", "1@ 5".into(), None),
+        ("a hex number", "0x1@5".into(), None),
+        ("a fraction", "1.5@5".into(), None),
+        ("a trailing comma", "1@2,".into(), None),
+        ("a leading comma", ",1@2".into(), None),
+        ("offsets that go down", "10@5,9@6".into(), None),
+        ("walls that go back", "1@10,2@9".into(), None),
+        ("20 digits", "1@18446744073709551615".into(), None),
+        ("past i64", "1@9223372036854775808".into(), None),
+        ("a non-ascii digit", "1@\u{0665}".into(), None),
+    ];
+    for (name, text, want) in table {
+        assert_eq!(parse_segment_map(&text), want, "{name}");
+    }
+}
+
+/// The 1 KiB bound is on the text: exactly 1024 bytes is read, 1025 is not (ADR 0008 section 10).
+#[test]
+fn the_segment_map_bound_is_exactly_one_kib() {
+    // 32 entries `<zeros>@<wall>` whose offsets (all 0) are zero-padded, at most 19 digits each, so that the whole text is
+    // `total` bytes long.
+    let build = |total: usize| {
+        let wall = NOON.to_string();
+        let base = 32 * (2 + wall.len()) + 31;
+        let mut extra = total - base;
+        let parts: Vec<String> = (0..32)
+            .map(|_| {
+                let pad = extra.min(18);
+                extra -= pad;
+                format!("{}@{wall}", "0".repeat(pad + 1))
+            })
+            .collect();
+        assert_eq!(extra, 0, "the padding fits");
+        parts.join(",")
+    };
+    let at = build(MAX_MAP_BYTES);
+    assert_eq!(at.len(), MAX_MAP_BYTES);
+    assert_eq!(parse_segment_map(&at).map(|m| m.len()), Some(32));
+    let over = build(MAX_MAP_BYTES + 1);
+    assert_eq!(over.len(), MAX_MAP_BYTES + 1);
+    assert_eq!(parse_segment_map(&over), None);
+}
+
+#[test]
+fn the_clip_headers_are_read_and_checked() {
+    let s = NOON.to_string();
+    let e = (NOON + 60_000).to_string();
+    let ok = ClipInfo::parse(Some(&s), Some(&e), Some("0@1768478400000"));
+    assert_eq!(
+        ok,
+        Some(ClipInfo {
+            start_ms: NOON,
+            end_ms: NOON + 60_000,
+            map: vec![(0, NOON)],
+        })
+    );
+    // A malformed or absent map is empty, not an error: the start and end still say where the clip is.
+    for map in [None, Some("garbage"), Some("")] {
+        let got = ClipInfo::parse(Some(&s), Some(&e), map).expect("clip info");
+        assert!(got.map.is_empty(), "{map:?}");
+    }
+    let table: [(&str, Option<&str>, Option<&str>); 9] = [
+        ("no start", None, Some(&e)),
+        ("no end", Some(&s), None),
+        ("end before start", Some(&e), Some(&s)),
+        ("a start that is not a number", Some("soon"), Some(&e)),
+        ("an end that is not a number", Some(&s), Some("-1")),
+        ("a start before 2000", Some("5"), Some(&e)),
+        ("an end after 2099", Some(&s), Some("4102444800001")),
+        ("empty", Some(""), Some("")),
+        (
+            "a start of 20 digits",
+            Some("00000000000000000001"),
+            Some(&e),
+        ),
+    ];
+    for (name, start, end) in table {
+        assert_eq!(ClipInfo::parse(start, end, None), None, "{name}");
+    }
+    // Equal start and end is a clip of nothing but is well-formed.
+    assert!(ClipInfo::parse(Some(&s), Some(&s), None).is_some());
+}
+
+#[test]
+fn the_playhead_is_mapped_to_wall_time_through_the_segment_map() {
+    let info = ClipInfo {
+        start_ms: NOON,
+        end_ms: NOON + 200_000,
+        // Two segments; the second starts 100 s of wall time after the first ended (a gap that the contiguous media
+        // time hides).
+        map: vec![(0, NOON), (60_000, NOON + 160_000)],
+    };
+    let table: [(i64, i64); 7] = [
+        (-1_000, NOON),
+        (0, NOON),
+        (1, NOON + 1),
+        (59_999, NOON + 59_999),
+        (60_000, NOON + 160_000),
+        (75_500, NOON + 175_500),
+        (i64::MAX, i64::MAX),
+    ];
+    for (media, want) in table {
+        assert_eq!(info.wall_at(media), want, "media {media}");
+    }
+    // No map: the clip start plus the media time.
+    let bare = ClipInfo {
+        start_ms: NOON,
+        end_ms: NOON + 10,
+        map: vec![],
+    };
+    assert_eq!(bare.wall_at(2_500), NOON + 2_500);
+    // A map entry that is earlier than the clip start (a header pair that disagree) never puts the playhead before the clip.
+    let early = ClipInfo {
+        start_ms: NOON,
+        end_ms: NOON + 10,
+        map: vec![(0, NOON - 5_000)],
+    };
+    assert_eq!(
+        early.wall_at(1_000),
+        NOON,
+        "the playhead is not before the clip start"
+    );
+    assert_eq!(early.wall_at(9_000), NOON + 4_000);
+    // A map whose first entry is later than the playhead is not used before it.
+    let late = ClipInfo {
+        start_ms: NOON,
+        end_ms: NOON + 10,
+        map: vec![(5_000, NOON + 5_000)],
+    };
+    assert_eq!(late.wall_at(1_000), NOON + 1_000);
+}
+
+// ---- speeds and notices ----
+
+#[test]
+fn the_speed_button_steps_through_every_speed_and_wraps() {
+    let mut at = SPEEDS[0];
+    let mut seen = vec![at];
+    for _ in 0..SPEEDS.len() {
+        at = next_speed(at);
+        seen.push(at);
+    }
+    let mut want = SPEEDS.to_vec();
+    want.push(SPEEDS[0]);
+    assert_eq!(seen, want);
+    // An unknown speed is real time.
+    for odd in [0, 1, 999, 1001, u32::MAX] {
+        assert_eq!(next_speed(odd), 1000, "{odd}");
+    }
+    assert!(SPEEDS.windows(2).all(|w| w[0] < w[1]), "slowest first");
+    assert!(SPEEDS.contains(&1000));
+}
+
+#[test]
+fn speeds_read_as_multiples() {
+    let table: [(u32, &str); 6] = [
+        (500, "0.5x"),
+        (1000, "1x"),
+        (1500, "1.5x"),
+        (2000, "2x"),
+        (4000, "4x"),
+        (0, "0x"),
+    ];
+    for (p, text) in table {
+        assert_eq!(speed_text(p), text, "{p}");
+    }
+}
+
+#[test]
+fn every_answer_to_a_clip_request_has_a_notice() {
+    let a = |status: u16, code: Option<&str>| {
+        let ans = answer(status, code, None);
+        notice_for(status, code, ans)
+    };
+    let table: [(u16, Option<&str>, Notice); 17] = [
+        (404, None, Notice::NoRecording),
+        (404, Some("not_found"), Notice::NoRecording),
+        (400, Some("empty_range"), Notice::NoRecording),
+        (400, Some("span_too_long"), Notice::Unplayable),
+        (400, None, Notice::Unplayable),
+        (401, None, Notice::Failed),
+        (403, None, Notice::Unplayable),
+        (413, Some("clip_too_large"), Notice::TooLarge),
+        (413, None, Notice::TooLarge),
+        (422, Some("no_sync_start"), Notice::Unplayable),
+        (429, None, Notice::Busy),
+        (503, Some("connection_busy"), Notice::Busy),
+        (503, None, Notice::Busy),
+        (500, None, Notice::Failed),
+        (502, None, Notice::Failed),
+        (302, None, Notice::Failed),
+        (204, None, Notice::Failed),
+    ];
+    for (status, code, want) in table {
+        assert_eq!(a(status, code), want, "{status} {code:?}");
+    }
+}
+
+#[test]
+fn a_clip_is_asked_for_again_only_after_a_429_or_503_and_at_most_three_times() {
+    let busy = |secs: u32| Answer::Retry { after_secs: secs };
+    for retries in 0..=MAX_CLIP_RETRIES.saturating_add(2) {
+        let allowed = retries < MAX_CLIP_RETRIES;
+        for status in [429_u16, 503] {
+            let got = retry_after_secs(status, busy(7), retries);
+            assert_eq!(
+                got,
+                allowed.then_some(7),
+                "{status} after {retries} repeats"
+            );
+        }
+        // Retryable by the live player's table, but not for a clip: a server error and a timeout are final here.
+        for status in [408_u16, 500, 502, 504, 302, 204] {
+            assert_eq!(retry_after_secs(status, busy(7), retries), None, "{status}");
+        }
+        // Whatever the answer says, a final answer is not repeated.
+        for reply in [
+            Answer::Stream,
+            Answer::UseWs,
+            Answer::SessionEnded,
+            Answer::Refused(Why::NotFound),
+            Answer::Refused(Why::Unsupported),
+            Answer::Refused(Why::Forbidden),
+            Answer::Refused(Why::Rejected),
+        ] {
+            assert_eq!(retry_after_secs(503, reply, retries), None, "{reply:?}");
+        }
+    }
+    assert_eq!(MAX_CLIP_RETRIES, 3);
+    // The wait is the answer's own, which `answer` has already bounded.
+    assert_eq!(
+        retry_after_secs(429, answer(429, None, Some(9)), 0),
+        Some(9)
+    );
+    assert_eq!(retry_after_secs(503, answer(503, None, None), 2), Some(5));
+    assert_eq!(
+        retry_after_secs(503, answer(503, None, Some(9999)), 0),
+        Some(60)
+    );
+}
+
+#[test]
+fn a_declared_length_over_the_clip_cap_is_refused_before_a_byte_is_read() {
+    let over = (MAX_CLIP_BYTES + 1).to_string();
+    let at = MAX_CLIP_BYTES.to_string();
+    let table: [(&str, Option<&str>, bool); 11] = [
+        ("absent", None, false),
+        ("zero", Some("0"), false),
+        ("small", Some("27002"), false),
+        ("exactly the cap", Some(&at), false),
+        ("one over", Some(&over), true),
+        ("far over", Some("9223372036854775807"), true),
+        ("past u64", Some("99999999999999999999"), true),
+        ("a sign", Some("-1"), false),
+        ("a plus", Some("+999999999999"), false),
+        ("text", Some("big"), false),
+        ("empty", Some(""), false),
+    ];
+    for (name, header, want) in table {
+        assert_eq!(declared_too_large(header), want, "{name}");
+    }
+    assert_eq!(MAX_CLIP_BYTES, 512 * 1024 * 1024);
+}
+
+#[test]
+fn notices_have_distinct_attributes_and_the_text_is_there_exactly_when_something_is_wrong() {
+    let all = [
+        Notice::None,
+        Notice::Loading,
+        Notice::NoRecording,
+        Notice::Busy,
+        Notice::TooLarge,
+        Notice::Unplayable,
+        Notice::Failed,
+    ];
+    let attrs: std::collections::BTreeSet<&str> = all.iter().map(|n| n.attribute()).collect();
+    assert_eq!(attrs.len(), all.len());
+    for n in all {
+        assert_eq!(n.text().is_none(), n == Notice::None, "{n:?}");
+    }
+}

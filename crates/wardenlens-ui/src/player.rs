@@ -421,7 +421,7 @@ fn live_path(op: &Op, camera: &str, profile: Profile) -> Option<String> {
 
 /// The `fetch` options of a live request: same origin, same-origin credentials, no redirect, the CSRF header of the
 /// session (ADR 0008 section 6: HTTP routes need it for a cookie caller) and the abort signal that closes it.
-fn request_init(controller: &AbortController, csrf: Option<String>) -> RequestInit {
+pub(crate) fn request_init(controller: &AbortController, csrf: Option<String>) -> RequestInit {
     let init = RequestInit::new();
     init.set_method("GET");
     init.set_mode(RequestMode::SameOrigin);
@@ -525,9 +525,10 @@ fn read_result(result: &wasm_bindgen::JsValue) -> (bool, Vec<u8>) {
     (done, bytes)
 }
 
-/// What a non-200 answer means (`stream::plan::answer`). The error body is read only up to [`MAX_BODY`], like every other
-/// API response (`web.rs`): over it, or of a length the answer does not declare, the status alone decides.
-async fn refused(response: &web_sys::Response) -> Outcome {
+/// The `code` of the error body and the `Retry-After` of a non-200 answer. The error body is read only up to
+/// [`MAX_BODY`], like every other API response (`web.rs`): over it, or of a length the answer does not declare, the
+/// status alone decides.
+pub(crate) async fn read_refusal(response: &web_sys::Response) -> (Option<String>, Option<u32>) {
     let declared_too_large = response
         .headers()
         .get("content-length")
@@ -551,6 +552,12 @@ async fn refused(response: &web_sys::Response) -> Outcome {
         .ok()
         .flatten()
         .and_then(|v| parse_retry_after(&v));
+    (code, retry_after)
+}
+
+/// What a non-200 answer means (`stream::plan::answer`).
+async fn refused(response: &web_sys::Response) -> Outcome {
+    let (code, retry_after) = read_refusal(response).await;
     match answer(response.status(), code.as_deref(), retry_after) {
         Answer::UseWs => Outcome::UseWs,
         Answer::Retry { after_secs } => Outcome::Retry { after_secs },
