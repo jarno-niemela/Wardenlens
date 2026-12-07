@@ -36,6 +36,8 @@ pub struct Response {
     pub status: u16,
     /// The body, at most [`MAX_BODY`] bytes.
     pub body: Vec<u8>,
+    /// The raw value of the `Retry-After` header, if the response had one (see [`parse_retry_after`]).
+    pub retry_after: Option<String>,
 }
 
 /// Why a transport failed.
@@ -47,6 +49,42 @@ pub enum TransportError {
     /// The body was larger than [`MAX_BODY`].
     #[error("the response body is larger than {MAX_BODY} bytes")]
     TooLarge,
+}
+
+/// The longest error code kept from a response body, in bytes.
+const MAX_CODE_LEN: usize = 64;
+
+/// The most digits of a `Retry-After` delay that are read; more is not a delay a page may honour.
+const MAX_RETRY_AFTER_DIGITS: usize = 9;
+
+/// Reads the delay-seconds form of a `Retry-After` value (RFC 9110 section 10.2.3): 1 to 9 ASCII digits and nothing
+/// else. The HTTP-date form, a sign, a fraction, a space or an empty value is `None`: the caller then has no delay
+/// to honour, which it treats as "do not retry" (the server in this project only ever sends delay-seconds).
+pub fn parse_retry_after(value: &str) -> Option<u32> {
+    let ok = (1..=MAX_RETRY_AFTER_DIGITS).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_digit());
+    if ok { value.parse().ok() } else { None }
+}
+
+/// Reads the `code` of an error body `{"error":"<code>"}` (ADR 0009 section 6.3): at most 64 bytes of
+/// `a-z`, `0-9` and `_`. A body that is not that, or a code that is not that, is `None`; the body is never shown.
+pub fn parse_error_code(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        error: String,
+    }
+    // An object only: a derived struct also reads the array `["csrf_failed"]` in field order. (Unlike a `Map`, the
+    // struct refuses a repeated `error` key, so `{"error":"a","error":"csrf_failed"}` stays `None`.)
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    let code = serde_json::from_slice::<Body>(body).ok()?.error;
+    let ok = !code.is_empty()
+        && code.len() <= MAX_CODE_LEN
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    ok.then_some(code)
 }
 
 /// Sends one request. Single-threaded by design (the browser), so no `Send` bound.
@@ -119,6 +157,37 @@ pub enum ApiError {
     /// The success body was not the expected JSON.
     #[error("the response body is not the expected JSON")]
     Decode,
+}
+
+/// A failed call with what the response said besides its status: the error `code` of the body and the `Retry-After`
+/// delay. [`Client::call_detailed`] returns it; [`Client::call`] drops it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallFailure {
+    /// The error, exactly as [`Client::call`] returns it.
+    pub error: ApiError,
+    /// The `code` of an error body (`csrf_failed`, `origin_not_allowed`, ...), for a non-success response only.
+    pub code: Option<String>,
+    /// The `Retry-After` delay in seconds, uncapped; the caller caps it (`resilience::MAX_RETRY_AFTER_SECS`).
+    pub retry_after: Option<u32>,
+}
+
+impl CallFailure {
+    fn bare(error: ApiError) -> Self {
+        Self {
+            error,
+            code: None,
+            retry_after: None,
+        }
+    }
+
+    /// The status of a non-success response, if that is what failed.
+    pub fn status(&self) -> Option<u16> {
+        match self.error {
+            ApiError::Status(s) => Some(s),
+            ApiError::Unauthenticated => Some(401),
+            _ => None,
+        }
+    }
 }
 
 /// The upper-case hex digit of a nibble.
@@ -291,10 +360,27 @@ impl<T: Transport> Client<T> {
         query: &[(&str, &str)],
         body: Option<&B>,
     ) -> Result<R, ApiError> {
+        self.call_detailed(op, path_params, query, body)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// As [`Client::call`], and a failure also carries the error `code` and the `Retry-After` delay.
+    ///
+    /// # Errors
+    ///
+    /// A [`CallFailure`] whose `error` is what [`Client::call`] returns.
+    pub async fn call_detailed<R: DeserializeOwned, B: Serialize>(
+        &self,
+        op: &Op,
+        path_params: &[(&str, &str)],
+        query: &[(&str, &str)],
+        body: Option<&B>,
+    ) -> Result<R, CallFailure> {
         let OpKind::Http(method) = op.kind else {
-            return Err(ApiError::NotHttp(op.id));
+            return Err(CallFailure::bare(ApiError::NotHttp(op.id)));
         };
-        let url = build_url(op, path_params, query)?;
+        let url = build_url(op, path_params, query).map_err(CallFailure::bare)?;
         let mut headers = vec![("Accept", "application/json".to_owned())];
         if let Some(token) = &self.csrf {
             headers.push((CSRF_HEADER, token.clone()));
@@ -302,7 +388,7 @@ impl<T: Transport> Client<T> {
         let body = match body {
             Some(b) => {
                 headers.push(("Content-Type", "application/json".to_owned()));
-                Some(serde_json::to_vec(b).map_err(|_| ApiError::Encode)?)
+                Some(serde_json::to_vec(b).map_err(|_| CallFailure::bare(ApiError::Encode))?)
             }
             None => None,
         };
@@ -314,9 +400,10 @@ impl<T: Transport> Client<T> {
                 headers,
                 body,
             })
-            .await?;
+            .await
+            .map_err(|e| CallFailure::bare(ApiError::Transport(e)))?;
         if response.body.len() > MAX_BODY {
-            return Err(ApiError::TooLarge);
+            return Err(CallFailure::bare(ApiError::TooLarge));
         }
         match response.status {
             200..=299 => {
@@ -326,10 +413,17 @@ impl<T: Transport> Client<T> {
                 } else {
                     &response.body
                 };
-                serde_json::from_slice(bytes).map_err(|_| ApiError::Decode)
+                serde_json::from_slice(bytes).map_err(|_| CallFailure::bare(ApiError::Decode))
             }
-            401 => Err(ApiError::Unauthenticated),
-            other => Err(ApiError::Status(other)),
+            status => Err(CallFailure {
+                error: if status == 401 {
+                    ApiError::Unauthenticated
+                } else {
+                    ApiError::Status(status)
+                },
+                code: parse_error_code(&response.body),
+                retry_after: response.retry_after.as_deref().and_then(parse_retry_after),
+            }),
         }
     }
 
@@ -380,6 +474,7 @@ mod tests {
                 reply: Ok(Response {
                     status,
                     body: body.as_bytes().to_vec(),
+                    retry_after: None,
                 }),
             }
         }

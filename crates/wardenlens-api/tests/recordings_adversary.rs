@@ -579,16 +579,38 @@ async fn abandoned_requests_cannot_push_blocked_opens_past_the_download_cap() {
         gate: gate.clone(),
         blocked_now: AtomicUsize::new(0),
     };
-    let (app, auth) = app_with(common::NoLister, files);
+    // Three principals in turn: each is under its own cap of 4 (#395) when the global cap of 8
+    // is reached, so the global cap is what this test observes.
+    let (store, first) = token();
+    let mut tokens = vec![first];
+    for _ in 0..2 {
+        let t = Token::generate().unwrap();
+        store.0.lock().unwrap().insert(
+            t.id().to_string(),
+            TokenRecord {
+                digest: t.secret().digest(),
+                revoked: false,
+                role: wardenlens_core::user::Role::Viewer,
+            },
+        );
+        tokens.push(format!("Bearer {}", t.expose()));
+    }
+    let app = router(Arc::new(store), Dir, St, NoStorage, common::NoLister, files);
     let rounds = 3 * CAP;
     let mut accepted_opens = 0;
-    for _ in 0..rounds {
+    for round in 0..rounds {
         let app2 = app.clone();
-        let auth2 = auth.clone();
+        let caller = tokens[round % tokens.len()].clone();
         let mut task = tokio::spawn(async move {
-            req(&app2, &auth2, Method::GET, "/api/v1/recordings/1/file", &[])
-                .await
-                .status()
+            req(
+                &app2,
+                &caller,
+                Method::GET,
+                "/api/v1/recordings/1/file",
+                &[],
+            )
+            .await
+            .status()
         });
         // Either the open starts (and blocks), or the request is refused at the cap.
         let entered = gate.wait_entered(accepted_opens + 1);

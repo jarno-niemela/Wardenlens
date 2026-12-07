@@ -11,12 +11,14 @@ async fn served_eventually(e: &Env, from: i64, to: i64) {
         settle().await;
         let resp = e.clip(from, to).await;
         if resp.status() == StatusCode::SERVICE_UNAVAILABLE
-            && hdr(resp.headers(), "retry-after") == Some("1")
+            && hdr(resp.headers(), "retry-after") == Some("5")
         {
             continue;
         }
         assert_eq!(resp.status(), StatusCode::OK);
         let _ = bytes_of(resp).await;
+        // The slot of this probe goes when its body is gone: a few turns later.
+        settle().await;
         return;
     }
     panic!("the download slot was never released");
@@ -26,7 +28,8 @@ fn one_slot() -> Env {
     env_with(
         Limits {
             download_idle: IDLE,
-            max_downloads: 1,
+            clip_max_concurrent: 1,
+            clip_max_concurrent_per_principal: 2,
             ..LIMITS
         },
         ClipLimits::default(),

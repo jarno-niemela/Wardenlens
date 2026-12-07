@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-29 (revised round 6, owner-authorised extra round; amended by #393, see Appendix B)
 - Ticket: #274 (epic #17)
+- Consumed by ADR 0013 (#279): the staging restream reads the HTTP live endpoint of section 4 (one HTTP/1.1 connection per stream, a viewer-role bearer token, the `wlnd` rules); ADR 0013 section 3 specifies the client for the "ingest: restream source (#328)" row and changes nothing in the endpoint.
 - Amends: ADR 0004 section 2 (HTTP/2 is now negotiated on the TLS listener), section 8 (a new `wardenlens-live` crate; the
   clip planner goes into core, so the api crate gains no new dependency edge), section 9 (accept loop,
   connection budget, streamed bodies, `Origin`, and the pre-authentication bound of an HTTP/2 listener), and ADR 0002 "Consequences" (per-camera connection budget). Builds on
@@ -401,9 +402,13 @@ self-observed shutdown (the task watches the stop token and ends its stream).
   `accept_unmasked_frames` false. The client may send only control frames (pong, close). **Any client data message
   (text, binary, or a continuation) closes with `1008`**, matching ADR 0007 section 9.
 - **Outbound limits.** One send at a time: the task awaits each `send` (write + flush) before taking the next fragment.
-  `write_buffer_size` **128 KiB**; `max_write_buffer_size` **1 x (MAX_SAMPLE_LEN + 4 KiB)** (about 8 MiB: one maximum
-  message fits and a second cannot queue; the task checks the equal-size boundary against the library and, if a maximum message
-  is refused, raises the value by 4 KiB and updates `B_ws` in section 7 to match). Outbound binary is at most `MAX_SAMPLE_LEN + 4 KiB`
+  `write_buffer_size` **128 KiB** (the buffer the library fills before it writes; not the memory bound); `max_write_buffer_size`
+  **`MAX_SAMPLE_LEN` + 8 KiB** (= the outbound binary bound + 4 KiB; about 8 MiB: one maximum message fits and a second cannot
+  queue). *Amended by #304 round 2:* the first text (one `MAX_SAMPLE_LEN` + 4 KiB) was checked against the library as it asked,
+  and the library **refuses a maximum message at that value**: it refuses a frame when `frame.len() + queued > max`, and the
+  overhead is the frame header (at most 10 bytes) plus one queued pong (at most 127 bytes). The value is therefore raised by 4 KiB,
+  and `B_ws` in section 7 follows. The test `a_maximum_message_fits_the_write_buffer_and_a_second_cannot_queue` pins both
+  sides to the byte. Outbound binary is at most `MAX_SAMPLE_LEN + 4 KiB`
   (8 MiB + 4 KiB); outbound text at most 4 KiB. This write buffer is the one place a fragment is **copied** (the library
   copies the message into its buffer), so the per-socket term of the memory formula uses it. The pump holds one fragment `Bytes` in hand while it
   sends.
@@ -510,8 +515,10 @@ value outside the ranges in this ADR, is refused at config load with an error na
   - **h1 (loopback tools, and an h1 client on the TLS listener):** it queues the same way: pump in hand, channel slot, the
     body frame hyper is writing, the chunk in hyper's write queue: `P_h1` = 4 x `MAX_SAMPLE_LEN` = 32 MiB.
   - **ws:** the pump's fragment in hand (`MAX_SAMPLE_LEN`) + the library's write buffer, a **copy**,
-    `max_write_buffer_size` = `B_ws` = `MAX_SAMPLE_LEN` + 4 KiB: `P_ws` = 2 x `MAX_SAMPLE_LEN` + 4 KiB, about 16 MiB (the two
-    are set to agree in section 5).
+    `max_write_buffer_size` = `B_ws` = `MAX_SAMPLE_LEN` + 8 KiB: `P_ws` = 2 x `MAX_SAMPLE_LEN` + 8 KiB, about 16 MiB (the two
+    are set to agree in section 5; amended by #304 round 2, was 4 KiB). It is `max_write_buffer_size`, not the 128 KiB
+    `write_buffer_size`, that bounds what one slow reader pins. `P_ws` stays below `P_h2` and `P_h1`, so the totals of this
+    section that take the largest transport are unchanged.
   - `P` = the largest of the transports in use (`P_h2` when h2 is on).
 
 `M <= H x (W + T) + S x P`
@@ -708,7 +715,7 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   - *Segments.* The index is read through the cursor until it has no more rows, bounded by 256 rows and 64 pages; if the bound is hit with rows left the clip is cut and says `max_segments`. Segments are opened in listing order and planned after each; the cap counts the segments the clip **uses** (a skipped segment does not count and its handle is closed at once). The **probe** is the first segment after the 32nd used one, opened to learn there is more: only the probe may fail to open silently (`max_segments`); any other segment that cannot be opened or walked fails the request with the recordings-download mapping (archive unavailable `503`, index unavailable `503` with `Retry-After`, not found `404`, I/O `500`), because the listing carries no codec identity and a guessed `codec_change` would be untrue. The tables read are bounded: more than `clip.max_fragments` entries before the segment just read is `422 too_many_fragments`.
   - *Refusals.* A fragment above 32 MiB (twice the recorder's 16 MiB early-flush bound) is `422 fragment_too_large` before any byte, so one fragment at most is buffered per response; a segment the box walk cannot read is `422 unprocessable_segment`; over `clip.max_bytes` is `413 clip_too_large`. `Wardenlens-Clip-Truncated: other` is sent for a truncation reason a later core version adds (the type is non-exhaustive); it is not in the closed list above and is not produced today.
   - *Recap.* The latest eligible event is searched in at most 5 pages of 100 events, newest first. A recap whose plan ends at or before the event's start (the event is in the open segment) is "no data": `425` inside the open-segment bound, else `404`; so is an event ahead of the API's clock. The re-plan from the event's own start (pre-roll in another codec) happens only when the codec change is at or before that start. `max_secs` is sent only when the cap really cut the plan; a plan that ends early for recent data says `open_segment`, for old data nothing.
-  - *Limits.* A clip takes one slot of the download cap; the clip credential recheck, the clip permit class and the per-principal cap are #395.
+  - *Limits (#395).* Clips and recaps share their admission and outflow with the recordings download (`crates/wardenlens-api/src/transfer.rs`): one slot of the per-connection media-stream budget (`503 connection_busy`, `Retry-After: 5`), then the per-principal cap of the **clip permit class** (`clip.max_concurrent_per_principal`, default 2: `429`, `Retry-After: 5`), then the class's global cap (`clip.max_concurrent`, default 4: `503`, `Retry-After: 5`). A clip no longer takes a download slot, so stalled clips never make `/recordings/{id}/file` answer `503`. The caps are the validated `LiveLimits` of the router's `LiveSettings` (one per-connection budget with live), with the ADR defaults (pinned equal to the `LiveLimits` defaults by a test) for a router without live settings; the serve configuration keys are #315's. The credential is re-validated every 30 s on a task of its own through the shared `revalidation::watch` (section 6): a definite revoke truncates the body, a third failed period aborts the connection (R9). A chunk the client does not take within the idle timeout aborts the connection and the slot is kept until it has ended. **The slot and the deadlines last as long as the body, not the pump:** after the last chunk is queued, after a revoke and after any other end of the pump, the class slot is kept until hyper drops the body, and the connection is aborted when that does not happen within the idle timeout (a reader that stopped, whose h2 stream window is at zero, is still bounded and still counts against the per-principal cap). **Slow-reader floor:** in every 30 s window the reader must take 256 KiB (or what is left, when less; about 8.5 KiB/s), else the connection is aborted; the time the producer spends reading does not count against the reader; the first window can be met by what hyper's buffers absorb, so a hold is cut within two windows. **Maximum duration (owner ruling 2026-12-05):** a transfer is cut (R9) when it has lasted 1 h, however well the reader keeps up (a const, `transfer::MAX_TRANSFER`, until #315 adds the key). Reason: a reader exactly at the floor would hold a slot for size over rate (a 512 MiB clip: about 17 hours); the duration bounds the hold time, and the worst case a principal can hold is its caps times 1 h (2 principals x caps x 1 h).
 - **Range playback / export in the UI** uses the same route, so a timeline scrub is a new clip request. HLS over the
   recorded fMP4 is possible later and is not decided.
 
@@ -1209,3 +1216,6 @@ Amendment #393, round 3 (PR #394, head fb0851d: security PASS; reviewer BLOCK an
 | `started_at_ms` is `UnixMs` (2000-2099): the table tests a pure `i64` helper; reachable row `MAX_WALL_CLOCK_MS` + `u64::MAX` ticks is `Ok` (adversary) | section 11 Clips table and its premise |
 | Classing (4): "or `429` then backoff" (adversary) | section 11 Classing (4) |
 | Risk 5: the multi-tab case (adversary) | risk 5 |
+
+Amended 2026-12-06 (task #304, round 2): `max_write_buffer_size` and `B_ws` are `MAX_SAMPLE_LEN` + 8 KiB and `P_ws` is 2 x
+`MAX_SAMPLE_LEN` + 8 KiB, because the library refuses a maximum message at `MAX_SAMPLE_LEN` + 4 KiB (section 5, section 7).
