@@ -11,7 +11,7 @@ repository.workspace = true
 # test on the host; everything that needs a browser is a wasm32-only target dependency.
 [dependencies]
 serde = { workspace = true, features = ["std"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 thiserror = { workspace = true }
 
 # Host only: proptest pulls getrandom, which does not build for wasm32-unknown-unknown without a JS backend, and

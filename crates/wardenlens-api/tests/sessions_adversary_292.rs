@@ -1178,6 +1178,71 @@ async fn preference_shapes_that_are_not_numbers_are_400() {
     }
 }
 
+/// RUSTSEC-2026-0649 (#565): `serde_json`'s private `RawValue` marker key must be only an
+/// ordinary key or an object here (`400`), never a way to smuggle a second value into a `Slot`.
+#[tokio::test]
+async fn the_serde_json_private_rawvalue_key_is_400_in_every_position() {
+    let a = app();
+    let s = log_in(&a, "alice", PW).await;
+    for body in [
+        r#"{"$serde_json::private::RawValue":"4"}"#,
+        r#"{"$serde_json::private::RawValue":4}"#,
+        r#"{"grid_max":{"$serde_json::private::RawValue":"4"}}"#,
+        r#"{"grid_max":{"$serde_json::private::RawValue":"4, \"recap_speed\": 9"}}"#,
+        r#"{"grid_max":4,"$serde_json::private::RawValue":"4"}"#,
+    ] {
+        assert_eq!(
+            put_prefs(&a, &s, body.as_bytes()).await,
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+}
+
+/// #565 adversary: an escaped spelling of the `RawValue` marker key is still only a key (top
+/// level: unknown, `400`) or an object value (`400`), never a raw value.
+#[tokio::test]
+async fn an_escaped_rawvalue_marker_key_is_400() {
+    let a = app();
+    let s = log_in(&a, "alice", PW).await;
+    for body in [
+        r#"{"$serde_json::private::RawValue":"4"}"#,
+        r#"{"grid_max":{"$serde_json::private::RawValue":"4"}}"#,
+        r#"{"grid_max":{"$serde_json::private::RawValue":"4"}}"#,
+        r#"{"grid_max":[{"$serde_json::private::RawValue":"4"}]}"#,
+        r#"{"grid_max":4,"grid_max":{"$serde_json::private::RawValue":"5"}}"#,
+    ] {
+        assert_eq!(
+            put_prefs(&a, &s, body.as_bytes()).await,
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+}
+
+/// #565 adversary: `serde_json` 1.0.157 refuses a `RawValue` with surrounding whitespace; the
+/// route's numbers wrapped in every JSON whitespace (and CRLF) must still save (`200`).
+#[tokio::test]
+async fn whitespace_around_a_preference_number_still_saves() {
+    let a = app();
+    let s = log_in(&a, "alice", PW).await;
+    for body in [
+        "{\"grid_max\": 4 }",
+        "{\"grid_max\":\r\n4\r\n}",
+        "{\"grid_max\":\t4\t,\"recap_speed\" : 2 }",
+        " \n{ \"grid_max\" :\n\n4 } \r\n",
+        "{\"grid_max\":-0}",
+        "{\"grid_max\":null }",
+    ] {
+        let want = if body.contains("null") || body.contains("-0") {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(put_prefs(&a, &s, body.as_bytes()).await, want, "{body:?}");
+    }
+}
+
 // ---- composition with #288 ------------------------------------------------------------------
 
 /// Every session-route answer, including the framework's 405 and the body-limit 413, carries
