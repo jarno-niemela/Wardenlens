@@ -319,3 +319,71 @@ fn the_websocket_url_follows_the_page_origin() {
         }
     }
 }
+
+#[test]
+fn a_camera_without_a_sub_stream_never_falls_back_to_one() {
+    // Main -> Sub would be a 404 forever for such a camera: it goes straight to keyframes of the main stream.
+    let l = EndReason::Lagged;
+    let lagged = |n: u64| (0..n).map(move |i| (l, i * 1000)).collect::<Vec<_>>();
+    let mut e = Escalation::new(MAIN_ALL).without_sub();
+    let changes: Vec<_> = lagged(9).iter().map(|&(r, t)| e.on_end(r, t)).collect();
+    let main_keyframes = Profile {
+        stream: Role::Main,
+        mode: Mode::Keyframes,
+    };
+    assert_eq!(
+        changes,
+        [
+            None,
+            None,
+            Some(main_keyframes),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+    assert_eq!(e.profile(), main_keyframes);
+    // The same tile with a sub stream still goes main -> sub first.
+    let mut e = Escalation::new(MAIN_ALL);
+    let changes: Vec<_> = lagged(3).iter().map(|&(r, t)| e.on_end(r, t)).collect();
+    assert_eq!(changes, [None, None, Some(SUB_ALL)]);
+}
+
+#[test]
+fn the_fallback_table_by_start_profile_and_sub_stream() {
+    let keys = |stream| Profile {
+        stream,
+        mode: Mode::Keyframes,
+    };
+    // (start, has_sub, profile after three lagged ends, profile after six)
+    let table = [
+        (MAIN_ALL, true, SUB_ALL, keys(Role::Sub)),
+        (MAIN_ALL, false, keys(Role::Main), keys(Role::Main)),
+        (SUB_ALL, true, keys(Role::Sub), keys(Role::Sub)),
+        (keys(Role::Main), false, keys(Role::Main), keys(Role::Main)),
+        (keys(Role::Main), true, SUB_KEYS_FROM_MAIN, keys(Role::Sub)),
+    ];
+    for (start, has_sub, after3, after6) in table {
+        let mut e = Escalation::new(start);
+        if !has_sub {
+            e = e.without_sub();
+        }
+        for i in 0..3 {
+            e.on_end(EndReason::Lagged, i);
+        }
+        assert_eq!(e.profile(), after3, "{start:?} sub={has_sub}");
+        for i in 3..6 {
+            e.on_end(EndReason::Lagged, i);
+        }
+        assert_eq!(e.profile(), after6, "{start:?} sub={has_sub}");
+    }
+}
+
+/// Main keyframes with a sub stream available: the first fallback is to the sub stream, in the same mode.
+const SUB_KEYS_FROM_MAIN: Profile = Profile {
+    stream: Role::Sub,
+    mode: Mode::Keyframes,
+};

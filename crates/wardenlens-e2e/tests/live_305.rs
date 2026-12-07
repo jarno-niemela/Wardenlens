@@ -471,3 +471,78 @@ async fn tiles_that_leave_the_viewport_close_their_requests() {
     .await
     .expect("the test hung");
 }
+
+/// The same three ways a stream is closed (a hidden page, a tile leaving the viewport, Esc out of full screen), for a
+/// client classed remote: its streams are `WebSockets`, and stopping one must end the session task and free the socket,
+/// so the hub's open count drops to 0 and returns each time (task #305 round 2: a stopped WebSocket session used to
+/// wait forever on handlers that the stop had removed).
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_remote_clients_websocket_streams_close_and_reopen() {
+    tokio::time::timeout(GUARD, async {
+        let (f, hub) = start(ClientClass::Remote).await;
+        f.run(async |f| {
+            open_live(f).await;
+            let page = f.page();
+            hub.wait_until("both tiles open over the socket", HUB_GUARD, |s| s.open == 2)
+                .await
+                .unwrap();
+            for camera in ["cam-sub", "cam-main"] {
+                assert_eq!(
+                    page.evaluate(&format!("document.querySelector({:?}).dataset.transport", tile(camera)))
+                        .await
+                        .unwrap(),
+                    "ws",
+                    "{camera}"
+                );
+            }
+
+            // A hidden page closes both sockets, and showing it opens them again.
+            page.evaluate(hide_page()).await.unwrap();
+            hub.wait_until("hidden: every socket closed", HUB_GUARD, |s| s.open == 0)
+                .await
+                .unwrap();
+            page.evaluate(show_page()).await.unwrap();
+            hub.wait_until("shown: both sockets open again", HUB_GUARD, |s| s.open == 2)
+                .await
+                .unwrap();
+            page.wait_for(&plays(&format!("{} video", tile("cam-sub")))).await.unwrap();
+
+            // Tiles scrolled out of the viewport close, and return.
+            page.evaluate(
+                "(() => { const d = document.createElement('div'); d.style.height = '4000px'; document.body.appendChild(d); window.scrollTo(0, 3000); return true; })()",
+            )
+            .await
+            .unwrap();
+            hub.wait_until("out of view: every socket closed", HUB_GUARD, |s| s.open == 0)
+                .await
+                .unwrap();
+            page.evaluate("window.scrollTo(0, 0)").await.unwrap();
+            hub.wait_until("back in view: both sockets open again", HUB_GUARD, |s| s.open == 2)
+                .await
+                .unwrap();
+
+            // Full screen holds one socket (the tiles are covered and closed); Esc closes it and the tiles return.
+            click(&page, f.browser().layers(), &format!("{} .tile-open", tile("cam-sub"))).await;
+            hub.wait_until("full screen: one main socket", HUB_GUARD, |s| {
+                s.open_of("cam-sub", Stream::Main) == 1 && s.open == 1
+            })
+            .await
+            .unwrap();
+            assert_eq!(page.evaluate("document.querySelector('#live-full').dataset.transport").await.unwrap(), "ws");
+            press_escape(f).await;
+            page.wait_for("!document.querySelector('#live-full')").await.unwrap();
+            hub.wait_until("Esc: the main socket closed and the tiles are back", HUB_GUARD, |s| {
+                s.open_of("cam-sub", Stream::Main) == 0 && s.open == 2
+            })
+            .await
+            .unwrap();
+            // One Esc is one step back: the page is still the live page.
+            assert_eq!(page.evaluate("location.pathname").await.unwrap(), "/live");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}

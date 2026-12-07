@@ -7,7 +7,8 @@
 //! Every refusal ends the stream as `source_lost` (ADR 0008 section 4, "Unknown boxes and bounds"): a box of size 0
 //! (to end of file), size 1 (a 64-bit `largesize`), any size from 2 to 7 (smaller than the header), a size above
 //! [`MAX_BOX`], a `wlnd` of another size than 9 or with a code outside 1 to 5, a byte after `wlnd`, and boxes in an
-//! order no server sends. A box of another type within the bound is skipped.
+//! order no server sends. A box of another type within the bound is skipped. A unit joins at most two boxes, so it is
+//! at most [`MAX_UNIT`](super::MAX_UNIT) bytes, which the append queue holds twice over.
 
 use super::{EndReason, MAX_BOX, Unit, UnitKind};
 
@@ -132,28 +133,48 @@ impl BoxReader {
         }
         self.buf.extend_from_slice(chunk);
         let mut units = Vec::new();
-        while let Some((size, kind)) = self.header() {
+        // A cursor into the buffer: each box costs its own size, and the consumed bytes leave the buffer once per chunk
+        // (draining the front per box would move the rest of the chunk every time, quadratic in the box count).
+        let mut at = 0_usize;
+        let mut failure = None;
+        while let Some((size, kind)) = self.header(at) {
             let size = match Self::check_size(size, kind) {
                 Ok(size) => size,
-                Err(refusal) => return self.fail(refusal, units),
+                Err(refusal) => {
+                    failure = Some(refusal);
+                    break;
+                }
             };
-            if self.buf.len() < size {
+            let Some(end) = at.checked_add(size).filter(|&end| end <= self.buf.len()) else {
                 break;
-            }
-            let body: Vec<u8> = self.buf.drain(..size).collect();
+            };
+            // A box this player does not know is skipped without a copy; the others are copied once.
+            let body = if is_known(kind) {
+                self.buf.get(at..end).unwrap_or_default().to_vec()
+            } else {
+                Vec::new()
+            };
+            at = end;
             match self.take_box(kind, body) {
                 Ok(Some(unit)) => units.push(unit),
                 Ok(None) => {}
-                Err(refusal) => return self.fail(refusal, units),
+                Err(refusal) => {
+                    failure = Some(refusal);
+                    break;
+                }
             }
             if self.end_box.is_some() {
                 // The end box must be the last bytes of the body: anything buffered after it is trailing.
-                if !self.buf.is_empty() {
-                    return self.fail(Refusal::TrailingAfterEnd, units);
+                if at < self.buf.len() {
+                    failure = Some(Refusal::TrailingAfterEnd);
                 }
                 break;
             }
         }
+        if let Some(refusal) = failure {
+            return self.fail(refusal, units);
+        }
+        self.buf.drain(..at.min(self.buf.len()));
         Pushed { units, ended: None }
     }
 
@@ -185,9 +206,9 @@ impl BoxReader {
         refused(refusal, units)
     }
 
-    /// The size and type of the box at the front of the buffer, once its header is complete.
-    fn header(&self) -> Option<(u32, [u8; 4])> {
-        let head = self.buf.get(..HEADER)?;
+    /// The size and type of the box at `at` in the buffer, once its header is complete.
+    fn header(&self, at: usize) -> Option<(u32, [u8; 4])> {
+        let head = self.buf.get(at..at.checked_add(HEADER)?)?;
         let size = u32::from_be_bytes(head.get(..4)?.try_into().ok()?);
         let kind: [u8; 4] = head.get(4..8)?.try_into().ok()?;
         Some((size, kind))
@@ -275,6 +296,11 @@ impl BoxReader {
     }
 }
 
+/// The box types the reader acts on; every other type is skipped.
+const fn is_known(kind: [u8; 4]) -> bool {
+    matches!(&kind, b"ftyp" | b"moov" | b"moof" | b"mdat" | b"wlnd")
+}
+
 fn refused(refusal: Refusal, units: Vec<Unit>) -> Pushed {
     Pushed {
         units,
@@ -313,8 +339,15 @@ fn be32(data: &[u8], at: usize) -> Option<u32> {
 ///
 /// The first sample's flags come, in this order, from the `trun`'s first-sample flags, the first sample's own
 /// flags, the `tfhd`'s default sample flags; with none of them present the flags are 0, which is a sync sample
-/// (ISO/IEC 14496-12 8.8.8). A fragment that cannot be parsed is **not** a keyframe: the append queue then waits for the
-/// next one rather than feeding a decoder a fragment it may not start from.
+/// (ISO/IEC 14496-12 8.8.8). A fragment that cannot be parsed, a `trun` cut short before the flags it announces
+/// included, is **not** a keyframe: the append queue then waits for the next one rather than feeding a decoder a
+/// fragment it may not start from.
+///
+/// **Limits.** Only the first `traf` is read (the hub writes one track per fragment). The `trex` defaults of the
+/// `moov` are not consulted: a `tfhd` that carries no default flags and a `trun` that carries no flags are read as flags
+/// 0, a sync sample, as the `tfhd` rule above says. A muxer that relies on `trex` defaults for non-sync samples (ffmpeg
+/// with `default_base_moof` and no per-sample flags) would read as all keyframes, so the queue could start on a delta.
+/// The hub always writes per-sample flags (`trun` 0x701), which is the only producer of these bodies.
 #[must_use]
 pub fn fragment_is_keyframe(data: &[u8]) -> bool {
     let Some(moof) = boxes(data)
@@ -341,7 +374,11 @@ fn traf_is_keyframe(traf: &[u8]) -> Option<bool> {
             _ => {}
         }
     }
-    let flags = first?.unwrap_or(default_flags);
+    let flags = match first? {
+        FirstFlags::Says(flags) => flags,
+        FirstFlags::Silent => default_flags,
+        FirstFlags::Cut => return Some(false),
+    };
     Some(flags & NON_SYNC == 0)
 }
 
@@ -367,28 +404,46 @@ fn tfhd_default_flags(payload: &[u8]) -> Option<u32> {
     Some(0)
 }
 
-/// The flags of the first sample according to the `trun` alone, or `None` when it says nothing (the `tfhd` default
-/// then applies). `Some(Some(_))` is never needed: the outer `Option` of the caller is "a `trun` was seen".
-fn trun_first_flags(payload: &[u8]) -> Option<u32> {
-    let flags = be32(payload, 0)? & 0x00ff_ffff;
-    let mut at = 8_usize;
+/// What a `trun` says about its first sample's flags.
+enum FirstFlags {
+    /// The flags.
+    Says(u32),
+    /// Nothing (the `tfhd` default then applies).
+    Silent,
+    /// The `trun` is cut short before the flags it announces, or is not even a `trun` header: not a keyframe.
+    Cut,
+}
+
+fn trun_first_flags(payload: &[u8]) -> FirstFlags {
+    let says = |at: Option<usize>| {
+        at.and_then(|at| be32(payload, at))
+            .map_or(FirstFlags::Cut, FirstFlags::Says)
+    };
+    let Some(flags) = be32(payload, 0).map(|f| f & 0x00ff_ffff) else {
+        return FirstFlags::Cut;
+    };
+    // Version and flags, then the sample count: a `trun` shorter than that is not one.
+    if be32(payload, 4).is_none() {
+        return FirstFlags::Cut;
+    }
+    let mut at = Some(8_usize);
     if flags & 0x01 != 0 {
-        at = at.checked_add(4)?;
+        at = at.and_then(|a| a.checked_add(4));
     }
     if flags & 0x04 != 0 {
-        return be32(payload, at);
+        return says(at);
     }
     if flags & 0x400 != 0 {
         // The first sample's own record: duration, size, flags, composition offset, each if present.
         if flags & 0x100 != 0 {
-            at = at.checked_add(4)?;
+            at = at.and_then(|a| a.checked_add(4));
         }
         if flags & 0x200 != 0 {
-            at = at.checked_add(4)?;
+            at = at.and_then(|a| a.checked_add(4));
         }
-        return be32(payload, at);
+        return says(at);
     }
-    None
+    FirstFlags::Silent
 }
 
 #[cfg(test)]

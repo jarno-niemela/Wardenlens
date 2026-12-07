@@ -1,7 +1,7 @@
 //! The append queue: bounded, and when full it drops to the next init segment or keyframe (ticket #305, criterion 4).
 
 use super::*;
-use crate::stream::MAX_BOX;
+use crate::stream::{MAX_BOX, MAX_UNIT};
 
 fn unit(kind: UnitKind, len: usize) -> Unit {
     Unit {
@@ -106,9 +106,9 @@ fn the_byte_bound_is_exact() {
 fn the_largest_unit_a_stream_can_carry_fits_an_empty_queue() {
     // A sample is at most MAX_SAMPLE_LEN; the moof and the mdat header add about 120 bytes (ADR 0008 section 4), and
     // MAX_BOX allows 4 KiB for them. A keyframe of that size must be queued, or the stream could never start.
-    const { assert!(MAX_QUEUE_BYTES >= MAX_BOX) };
+    const { assert!(MAX_QUEUE_BYTES >= MAX_UNIT && MAX_UNIT >= MAX_BOX) };
     let mut q = AppendQueue::new();
-    assert_eq!(q.push(key(MAX_BOX)), Pushed::Queued);
+    assert_eq!(q.push(key(MAX_UNIT)), Pushed::Queued);
 }
 
 #[test]
@@ -130,24 +130,61 @@ fn a_full_queue_in_units_drops_to_the_next_keyframe() {
 }
 
 #[test]
-fn a_new_init_segment_ends_a_skip_and_replaces_what_was_queued() {
+fn a_new_init_segment_ends_a_skip_and_replaces_everything_that_was_queued() {
     let mut q = AppendQueue::new();
     q.push(init(5));
     q.push(key(MAX_QUEUE_BYTES - 5));
     q.push(delta(10));
     assert!(q.is_skipping());
-    // The new init is queued even while skipping; the old init is not a fragment and stays (both are appended in
-    // order; the second one starts the new stream).
-    assert_eq!(q.push(init(7)), Pushed::Queued);
+    // The new init is queued even while skipping, and the old init goes with the old stream's fragments: at most one
+    // init waits.
+    // (the overflow already dropped the fragments; the old init is what the new one replaces)
+    assert_eq!(q.push(init(7)), Pushed::OverflowResumed { dropped: 1 });
     assert!(!q.is_skipping());
+    assert_eq!((q.len(), q.bytes()), (1, 7));
     assert_eq!(q.push(delta(1)), Pushed::Queued);
     // An init arriving over fragments drops them, and says so.
     let mut q = AppendQueue::new();
     q.push(init(5));
     q.push(key(5));
     q.push(delta(5));
-    assert_eq!(q.push(init(9)), Pushed::OverflowResumed { dropped: 2 });
-    assert_eq!(drain(&mut q), [UnitKind::Init, UnitKind::Init]);
+    assert_eq!(q.push(init(9)), Pushed::OverflowResumed { dropped: 3 });
+    assert_eq!(drain(&mut q), [UnitKind::Init]);
+}
+
+#[test]
+fn many_inits_into_an_unopened_queue_leave_one() {
+    // The player queues without appending until the `MediaSource` opens: N inits (and fragments between them) must not
+    // pile up.
+    let mut q = AppendQueue::new();
+    for i in 0..(MAX_QUEUE_UNITS * 4) {
+        q.push(init(100 + i));
+        q.push(key(10));
+        assert!(q.len() <= 2, "{} units after {i}", q.len());
+        assert!(q.bytes() <= MAX_QUEUE_BYTES);
+    }
+    assert_eq!(q.push(init(1)), Pushed::OverflowResumed { dropped: 2 });
+    assert_eq!((q.len(), q.bytes()), (1, 1));
+}
+
+#[test]
+fn an_init_after_an_init_with_nothing_between_replaces_it() {
+    let mut q = AppendQueue::new();
+    assert_eq!(q.push(init(3)), Pushed::Queued);
+    assert_eq!(q.push(init(4)), Pushed::OverflowResumed { dropped: 1 });
+    assert_eq!(q.pop().map(|u| u.bytes.len()), Some(4));
+    assert_eq!(q.pop(), None);
+}
+
+#[test]
+fn the_largest_unit_fits_beside_a_waiting_init_segment() {
+    // The reader emits an init of up to MAX_UNIT bytes and a fragment of up to MAX_UNIT bytes; a keyframe that large
+    // must be queued behind a waiting init, or a stream whose init is slow to append could never start.
+    const { assert!(MAX_QUEUE_BYTES >= 2 * MAX_UNIT) };
+    let mut q = AppendQueue::new();
+    q.push(init(MAX_UNIT));
+    assert_eq!(q.push(key(MAX_UNIT)), Pushed::Queued);
+    assert!(q.bytes() <= MAX_QUEUE_BYTES);
 }
 
 #[test]

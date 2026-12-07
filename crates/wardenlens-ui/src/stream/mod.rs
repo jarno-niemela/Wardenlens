@@ -19,6 +19,58 @@ pub const MAX_SAMPLE_LEN: usize = 8 * 1024 * 1024;
 /// (ADR 0008 section 4: `MAX_SAMPLE_LEN + 4 KiB`).
 pub const MAX_BOX: usize = MAX_SAMPLE_LEN + 4096;
 
+/// The largest unit the reader or the socket hands out: an init segment is an `ftyp` and a `moov`, a fragment a `moof`
+/// and an `mdat`, each box at most [`MAX_BOX`]. The append queue holds two of them (an init waiting and a keyframe
+/// behind it), see `queue::MAX_QUEUE_BYTES`.
+pub const MAX_UNIT: usize = 2 * MAX_BOX;
+
+/// A value that is set once: the first [`Latch::settle`] wins and later ones are ignored. It is how the one task that
+/// waits for a connection learns how it ended, whichever of the several callbacks (a message, the close, a stop) comes
+/// first.
+#[derive(Debug)]
+pub struct Latch<T> {
+    value: Option<T>,
+    settled: bool,
+}
+
+impl<T> Default for Latch<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Latch<T> {
+    /// An unsettled latch.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            value: None,
+            settled: false,
+        }
+    }
+
+    /// Settles the latch with `value` unless it is settled already. Returns whether this call settled it.
+    pub fn settle(&mut self, value: T) -> bool {
+        if self.settled {
+            return false;
+        }
+        self.settled = true;
+        self.value = Some(value);
+        true
+    }
+
+    /// Whether a value was ever set (taking it does not unsettle the latch).
+    #[must_use]
+    pub const fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Takes the value, once.
+    pub fn take(&mut self) -> Option<T> {
+        self.value.take()
+    }
+}
+
 /// Why a live stream ended (the end-reason table of ADR 0008 section 5): the same five causes on both transports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EndReason {
@@ -197,6 +249,26 @@ mod tests {
         assert!(!unit(UnitKind::Fragment { keyframe: false }).is_entry_point());
         assert!(unit(UnitKind::Init).is_init());
         assert!(!unit(UnitKind::Fragment { keyframe: true }).is_init());
+    }
+
+    #[test]
+    fn a_latch_keeps_the_first_value_and_gives_it_once() {
+        let mut latch = Latch::new();
+        assert!(!latch.is_settled());
+        assert_eq!(latch.take(), None::<u8>);
+        assert!(latch.settle(1));
+        assert!(!latch.settle(2));
+        assert!(latch.is_settled());
+        assert_eq!(latch.take(), Some(1));
+        assert_eq!(latch.take(), None);
+        // Taken is still settled: a late callback cannot start a second outcome.
+        assert!(!latch.settle(3));
+        assert_eq!(latch.take(), None);
+    }
+
+    #[test]
+    fn the_unit_bound_is_two_boxes() {
+        assert_eq!(MAX_UNIT, 2 * MAX_BOX);
     }
 
     #[test]

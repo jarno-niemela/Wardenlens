@@ -22,14 +22,14 @@ use web_sys::{
     RequestRedirect, SourceBuffer, SourceBufferAppendMode, WebSocket,
 };
 
-use crate::api::client::{CSRF_HEADER, build_url, parse_error_code, parse_retry_after};
+use crate::api::client::{CSRF_HEADER, MAX_BODY, build_url, parse_error_code, parse_retry_after};
 use crate::api::ops::{LIVE_STREAM, LIVE_STREAM_WS, Op};
 use crate::stream::boxes::BoxReader;
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{Answer, Backoff, Escalation, Profile, Transport, answer, ws_url};
 use crate::stream::queue::AppendQueue;
-use crate::stream::socket::{Event, Session};
-use crate::stream::{EndReason, MAX_BOX, Unit};
+use crate::stream::socket::{Event, MAX_TEXT, Session};
+use crate::stream::{EndReason, Latch, MAX_BOX, Unit};
 use crate::web::{monotonic_ms, page_origin, sleep_ms};
 
 /// The subprotocol of the live video socket (ADR 0008 section 5).
@@ -89,6 +89,8 @@ struct Inner {
     running: Cell<bool>,
     abort: RefCell<Option<AbortController>>,
     socket: RefCell<Option<WebSocket>>,
+    /// The open socket's shared state, so that a stop can settle the session that waits for it.
+    ws: RefCell<Option<Rc<SocketShared>>>,
     pipe: RefCell<Option<Pipe>>,
 }
 
@@ -115,6 +117,11 @@ impl Inner {
         if let Some(controller) = self.abort.borrow_mut().take() {
             controller.abort();
         }
+        // The session waits on a promise that only the socket's handlers resolve, and they are removed below: settle it
+        // first, or `run_ws` never returns and its closures, socket and shared state are never freed.
+        if let Some(shared) = self.ws.borrow_mut().take() {
+            shared.finish(Outcome::Stop);
+        }
         if let Some(socket) = self.socket.borrow_mut().take() {
             socket.set_onmessage(None);
             socket.set_onclose(None);
@@ -131,11 +138,13 @@ pub(crate) struct TileStream {
 }
 
 impl TileStream {
-    /// A stream for `video` that asks for `profile` of `camera`. Nothing is requested until [`TileStream::start`].
+    /// A stream for `video` that asks for `profile` of `camera`, a camera that has a sub stream or not (a fallback never
+    /// goes to a stream that is not there). Nothing is requested until [`TileStream::start`].
     pub(crate) fn new(
         video: HtmlVideoElement,
         camera: String,
         profile: Profile,
+        has_sub: bool,
         csrf: Rc<dyn Fn() -> Option<String>>,
         status: RwSignal<Status>,
         transport_attr: RwSignal<&'static str>,
@@ -150,12 +159,17 @@ impl TileStream {
                 status,
                 transport_attr,
                 transport: Cell::new(Transport::Http),
-                escalation: RefCell::new(Escalation::new(profile)),
+                escalation: RefCell::new(if has_sub {
+                    Escalation::new(profile)
+                } else {
+                    Escalation::new(profile).without_sub()
+                }),
                 backoff: RefCell::new(Backoff::new()),
                 generation: Cell::new(0),
                 running: Cell::new(false),
                 abort: RefCell::new(None),
                 socket: RefCell::new(None),
+                ws: RefCell::new(None),
                 pipe: RefCell::new(None),
             }),
         }
@@ -367,14 +381,25 @@ fn read_result(result: &wasm_bindgen::JsValue) -> (bool, Vec<u8>) {
     (done, bytes)
 }
 
-/// What a non-200 answer means (`stream::plan::answer`).
+/// What a non-200 answer means (`stream::plan::answer`). The error body is read only up to [`MAX_BODY`], like every other
+/// API response (`web.rs`): over it, or of a length the answer does not declare, the status alone decides.
 async fn refused(response: &web_sys::Response) -> Outcome {
+    let declared_too_large = response
+        .headers()
+        .get("content-length")
+        .ok()
+        .flatten()
+        .is_some_and(|len| len.parse::<usize>().is_ok_and(|n| n > MAX_BODY));
     let code = match response.array_buffer() {
-        Ok(promise) => JsFuture::from(promise)
-            .await
-            .ok()
-            .and_then(|b| parse_error_code(&js_sys::Uint8Array::new(&b).to_vec())),
-        Err(_) => None,
+        Ok(promise) if !declared_too_large => JsFuture::from(promise).await.ok().and_then(|b| {
+            let bytes = js_sys::Uint8Array::new(&b);
+            if usize::try_from(bytes.length()).map_or(true, |n| n > MAX_BODY) {
+                None
+            } else {
+                parse_error_code(&bytes.to_vec())
+            }
+        }),
+        Ok(_) | Err(_) => None,
     };
     let retry_after = response
         .headers()
@@ -435,17 +460,16 @@ fn feed(inner: &Inner, unit: Unit) -> bool {
 /// What the socket's handlers share with the task that waits for its end.
 struct SocketShared {
     session: RefCell<Session>,
-    done: RefCell<Option<Outcome>>,
+    done: RefCell<Latch<Outcome>>,
     resolve: RefCell<Option<js_sys::Function>>,
     media: RefCell<MediaClock>,
 }
 
 impl SocketShared {
     fn finish(&self, outcome: Outcome) {
-        if self.done.borrow().is_some() {
+        if !self.done.borrow_mut().settle(outcome) {
             return;
         }
-        *self.done.borrow_mut() = Some(outcome);
         if let Some(resolve) = self.resolve.borrow_mut().take() {
             let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
         }
@@ -466,10 +490,11 @@ async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome
     socket.set_binary_type(BinaryType::Arraybuffer);
     let shared = Rc::new(SocketShared {
         session: RefCell::new(Session::new()),
-        done: RefCell::new(None),
+        done: RefCell::new(Latch::new()),
         resolve: RefCell::new(None),
         media: RefCell::new(MediaClock::default()),
     });
+    *inner.ws.borrow_mut() = Some(Rc::clone(&shared));
     let waiting = js_sys::Promise::new(&mut |resolve, _reject| {
         *shared.resolve.borrow_mut() = Some(resolve);
     });
@@ -482,8 +507,16 @@ async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome
                 return;
             }
             let data = event.data();
-            let outcome = if let Some(text) = data.as_string() {
-                let e = shared.session.borrow_mut().on_text(&text);
+            let outcome = if let Some(text) = data.dyn_ref::<js_sys::JsString>() {
+                // Over the bound: refused before it is copied into the module's memory (a code unit is at least one
+                // byte of UTF-8, so a longer string is over the bound whatever it holds).
+                let len = usize::try_from(text.length()).unwrap_or(usize::MAX);
+                let e = if len > MAX_TEXT {
+                    shared.session.borrow_mut().on_text_too_large(len)
+                } else {
+                    let text = String::from(text.clone());
+                    shared.session.borrow_mut().on_text(&text)
+                };
                 handle_socket_event(&inner, &shared, e)
             } else if data.is_instance_of::<js_sys::ArrayBuffer>() {
                 // Over the bound: refused before it is copied into the module's memory.
@@ -525,6 +558,7 @@ async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome
     socket.set_onclose(None);
     let _ = socket.close();
     inner.socket.borrow_mut().take();
+    inner.ws.borrow_mut().take();
     let outcome = shared.done.borrow_mut().take();
     outcome.unwrap_or(Outcome::Stop)
 }
@@ -578,6 +612,7 @@ struct Pipe {
     _on_open: Closure<dyn FnMut()>,
     _on_update: Closure<dyn FnMut()>,
     _on_tick: Closure<dyn FnMut()>,
+    _on_error: Closure<dyn FnMut()>,
 }
 
 impl Pipe {
@@ -602,8 +637,18 @@ impl Pipe {
             let shared = Rc::clone(&shared);
             Closure::<dyn FnMut()>::new(move || pump(&shared))
         };
+        // A `SourceBuffer` or `<video>` error ends the stream: the next push finds the pipe failed and the session loop
+        // reconnects, rather than the tile freezing on its last frame with the stream counted as playing.
+        let on_error = {
+            let shared = Rc::clone(&shared);
+            Closure::<dyn FnMut()>::new(move || shared.failed.set(true))
+        };
         let on_open = {
             let shared = Rc::clone(&shared);
+            let on_error_fn: js_sys::Function = on_error
+                .as_ref()
+                .unchecked_ref::<js_sys::Function>()
+                .clone();
             let update: js_sys::Function = on_update
                 .as_ref()
                 .unchecked_ref::<js_sys::Function>()
@@ -615,6 +660,7 @@ impl Pipe {
                         Ok(buffer) => {
                             buffer.set_mode(SourceBufferAppendMode::Segments);
                             buffer.set_onupdateend(Some(&update));
+                            buffer.set_onerror(Some(&on_error_fn));
                             *shared.source_buffer.borrow_mut() = Some(buffer);
                         }
                         Err(_) => shared.failed.set(true),
@@ -630,6 +676,7 @@ impl Pipe {
         shared
             .media_source
             .set_onsourceopen(Some(on_open.as_ref().unchecked_ref()));
+        video.set_onerror(Some(on_error.as_ref().unchecked_ref()));
         video.set_src(&url);
         let timer = web_sys::window().and_then(|w| {
             w.set_interval_with_callback_and_timeout_and_arguments_0(
@@ -645,6 +692,7 @@ impl Pipe {
             _on_open: on_open,
             _on_update: on_update,
             _on_tick: on_tick,
+            _on_error: on_error,
         })
     }
 
@@ -664,9 +712,12 @@ impl Drop for Pipe {
         if let (Some(timer), Some(window)) = (self.timer, web_sys::window()) {
             window.clear_interval_with_handle(timer);
         }
+        // Handlers off first: detaching the video below must not report an error of its own.
+        self.shared.video.set_onerror(None);
         self.shared.media_source.set_onsourceopen(None);
         if let Some(buffer) = self.shared.source_buffer.borrow().as_ref() {
             buffer.set_onupdateend(None);
+            buffer.set_onerror(None);
         }
         let _ = web_sys::Url::revoke_object_url(&self.url);
         // Detach the video: the stream is closed, the element keeps no stale source.

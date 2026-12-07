@@ -4,6 +4,7 @@
 //! fetches the cameras (and the user's grid preferences), measures the grid area with a `ResizeObserver` and renders
 //! what the pure functions return. Video in tiles is task #305.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -362,7 +363,9 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
     // and the camera is not offline.
     let article_ref = NodeRef::<leptos::html::Article>::new();
     let video_ref = NodeRef::<leptos::html::Video>::new();
-    let in_view = RwSignal::new(true);
+    // Not in view until the observer says so: a tile below the fold must never open a request on its way to being
+    // reported out of view (the observer reports once on `observe`).
+    let in_view = RwSignal::new(false);
     let status = RwSignal::new(Status::Stopped);
     let transport = RwSignal::new("none");
     let view_observer = StoredValue::new_local(None::<ViewObserver>);
@@ -389,12 +392,16 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
             );
             stream.update_value(|slot| {
                 let tile = slot.get_or_insert_with(|| {
+                    // Read once, untracked, on purpose: the stream is created with the tile and keeps its profile and its
+                    // fallbacks for the tile's life, so a camera list refresh never swaps a playing stream. A camera that
+                    // gains or loses its sub stream is picked up when the page next builds its tiles.
                     let has_sub = camera
                         .with_untracked(|c| c.as_ref().is_some_and(|c| c.streams.sub.is_some()));
                     TileStream::new(
                         video,
                         id.clone(),
                         tile_profile(has_sub),
+                        has_sub,
                         playback.csrf(),
                         status,
                         transport,
@@ -535,6 +542,11 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
                             stream: Role::Main,
                             mode: Mode::All,
                         },
+                        cameras.with_untracked(|c| {
+                            c.iter()
+                                .find(|x| x.id == id)
+                                .is_some_and(|c| c.streams.sub.is_some())
+                        }),
                         playback.csrf(),
                         status,
                         transport,
@@ -554,9 +566,15 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
             let _ = button.focus();
         }
     });
+    // Closing acts once per view: a second Esc (or a key repeat) before the view is gone must not step back again, out of
+    // the page.
+    let closing = Rc::new(Cell::new(false));
     let close = {
         let navigate = navigate.clone();
         move || {
+            if closing.replace(true) {
+                return;
+            }
             if playback.from_grid.get_untracked() {
                 history_back();
             } else {
@@ -574,7 +592,7 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
     let key_listener = StoredValue::new_local(Some(window_event_listener(leptos::ev::keydown, {
         let close = close.clone();
         move |ev: leptos::ev::KeyboardEvent| {
-            if ev.key() == "Escape" {
+            if ev.key() == "Escape" && !ev.repeat() {
                 close();
             }
         }

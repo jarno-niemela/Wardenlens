@@ -383,3 +383,89 @@ fn a_text_message_of_exactly_the_bound_is_read_and_one_byte_more_is_not() {
         violation(Violation::TextTooLarge(MAX_TEXT + 1))
     );
 }
+
+#[test]
+fn a_text_message_the_page_refused_to_copy_ends_the_stream_in_every_phase() {
+    // The player checks the JavaScript string's length before copying it into the module (a code unit is at least one
+    // UTF-8 byte, so a longer string is over the bound whatever it holds).
+    for at in [At::Start, At::AfterInitText, At::Media] {
+        let mut s = session_at(at);
+        assert_eq!(
+            s.on_text_too_large(MAX_TEXT + 1),
+            violation(Violation::TextTooLarge(MAX_TEXT + 1)),
+            "{at:?}"
+        );
+        assert!(s.is_over(), "{at:?}");
+    }
+    // After the end the stream is over already: nothing more to say.
+    let mut s = session_at(At::Over);
+    assert_eq!(s.on_text_too_large(MAX_TEXT + 1), Event::Nothing);
+    assert_eq!(s.on_close(1000).cause, Cause::EndMessage);
+}
+
+#[test]
+fn json_escapes_are_read_in_every_string_the_player_uses() {
+    // Valid JSON may spell any string with escapes; the schema does not forbid it.
+    let init = "{\"v\":1,\"type\":\"in\\u0069t\",\"mime\":\"video\\/mp4; codecs=\\\"avc1.42c01e\\\"\",\"width\":320,\"height\":180,\"stream\":\"ma\\u0069n\",\"mode\":\"keyf\\u0072ames\"}";
+    match Session::new().on_text(init) {
+        Event::Info(info) => {
+            assert_eq!(info.mime, "video/mp4; codecs=\"avc1.42c01e\"");
+            assert_eq!((info.stream, info.mode), (Role::Main, Mode::Keyframes));
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut s = session_at(At::Media);
+    assert_eq!(
+        s.on_text("{\"v\":1,\"type\":\"\\u0065nd\",\"reason\":\"sourc\\u0065_lost\"}"),
+        ended(EndReason::SourceLost)
+    );
+}
+
+#[test]
+fn an_unknown_type_is_ignored_whatever_its_other_fields_hold() {
+    // Known field names with other JSON types, nested values, escapes in the type: all ignored, in every phase.
+    let messages = [
+        r#"{"v":1,"type":"stats","width":"wide"}"#,
+        r#"{"v":1,"type":"stats","reason":5}"#,
+        r#"{"v":1,"type":"stats","mime":{"a":[1,2]}}"#,
+        r#"{"v":1,"type":"stats","stream":null,"mode":true,"height":-1}"#,
+        "{\"v\":1,\"type\":\"stat\\u0073\"}",
+    ];
+    for at in [At::Start, At::AfterInitText, At::Media] {
+        for msg in messages {
+            let mut s = session_at(at);
+            assert_eq!(s.on_text(msg), Event::Nothing, "{at:?} {msg}");
+            assert!(!s.is_over(), "{at:?} {msg}");
+        }
+    }
+}
+
+#[test]
+fn the_type_decides_which_fields_are_strict() {
+    // A known type still has its fields checked.
+    assert_eq!(
+        Session::new().on_text(r#"{"v":1,"type":"end","reason":5}"#),
+        violation(Violation::BadText)
+    );
+    assert_eq!(
+        Session::new().on_text(r#"{"v":1,"type":"end","reason":"later"}"#),
+        violation(Violation::BadEndReason)
+    );
+    assert_eq!(
+        Session::new().on_text(r#"{"v":1,"type":"init","width":"x"}"#),
+        violation(Violation::BadText)
+    );
+    // The version and the type are required of every message, known type or not.
+    assert_eq!(
+        Session::new().on_text(r#"{"v":2,"type":"stats"}"#),
+        violation(Violation::BadVersion(2))
+    );
+    assert_eq!(
+        Session::new().on_text(r#"{"v":1}"#),
+        violation(Violation::BadText)
+    );
+    assert_eq!(
+        Session::new().on_text(r#"{"v":1,"type":7}"#),
+        violation(Violation::BadText)
+    );
+}

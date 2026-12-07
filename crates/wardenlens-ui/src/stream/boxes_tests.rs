@@ -445,6 +445,39 @@ fn the_sync_sample_table() {
 }
 
 #[test]
+fn a_trun_cut_short_is_not_a_keyframe_whatever_the_default_says() {
+    const SYNC: u32 = 0x0200_0000;
+    let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+        (
+            "first-sample flags announced but the trun ends before them: not a keyframe, whatever the default says",
+            moof_of(&[tfhd(0x02_0020, &words(&[SYNC])), trun(0x05, &words(&[0]))]),
+            false,
+        ),
+        (
+            "a sample record's flags announced but cut short: not a keyframe",
+            moof_of(&[
+                tfhd(0x02_0020, &words(&[SYNC])),
+                trun(0x300 | 0x400, &words(&[0, 0])),
+            ]),
+            false,
+        ),
+        (
+            "the hub's trun cut inside the flags word: not a keyframe",
+            moof_of(&[tfhd(0x02_0000, &[]), trun(0x701, &words(&[0, 0, 0]))]),
+            false,
+        ),
+        (
+            "a trun of fewer than 8 bytes: not a keyframe",
+            moof_of(&[tfhd(0x02_0020, &words(&[SYNC])), mk(b"trun", &[0, 0, 0, 0])]),
+            false,
+        ),
+    ];
+    for (name, data, want) in cases {
+        assert_eq!(fragment_is_keyframe(&data), want, "{name}");
+    }
+}
+
+#[test]
 fn a_sweep_of_every_prefix_of_a_fragment_never_panics() {
     for keyframe in [true, false] {
         let data = frag(keyframe);
@@ -482,4 +515,59 @@ fn the_flag_bit_decides_not_the_whole_word() {
         ]);
         assert!(!fragment_is_keyframe(&data), "{word:#x}");
     }
+}
+
+// ---- bounds of a unit, and the cost of a chunk -----------------------------------------------------------------------
+
+use crate::stream::queue::{AppendQueue, MAX_QUEUE_BYTES, Pushed as Queued};
+use crate::stream::{MAX_BOX, MAX_UNIT};
+
+#[test]
+fn the_largest_units_the_reader_emits_fit_the_queue_beside_each_other() {
+    // ftyp and moov at the box bound make the largest init; moof and mdat at the bound make the largest fragment.
+    let big = MAX_BOX - HEADER;
+    let mut reader = BoxReader::new();
+    let mut units = reader.push(&mk(b"ftyp", &vec![0; big])).units;
+    let pushed = reader.push(&mk(b"moov", &vec![0; big]));
+    assert_eq!(pushed.ended, None);
+    units.extend(pushed.units);
+    // A fragment of two boxes at the bound: its moof is padded to the bound after a real traf.
+    let mut moof_payload = mk(b"traf", &[]);
+    moof_payload.resize(big, 0);
+    let pushed = reader.push(&mk(b"moof", &moof_payload));
+    assert_eq!(pushed.ended, None);
+    units.extend(pushed.units);
+    let pushed = reader.push(&mk(b"mdat", &vec![0; big]));
+    assert_eq!(pushed.ended, None);
+    units.extend(pushed.units);
+    assert_eq!(units.len(), 2);
+    let sizes: Vec<usize> = units.iter().map(|u| u.bytes.len()).collect();
+    assert_eq!(sizes, [2 * MAX_BOX, 2 * MAX_BOX]);
+    assert!(units.iter().all(|u| u.bytes.len() <= MAX_UNIT));
+    let mut q = AppendQueue::new();
+    let mut units = units.into_iter();
+    assert_eq!(q.push(units.next().unwrap()), Queued::Queued);
+    // The fragment is not a keyframe (its traf is empty): it is queued behind the init all the same.
+    assert_eq!(q.push(units.next().unwrap()), Queued::Queued);
+    assert!(q.bytes() <= MAX_QUEUE_BYTES);
+}
+
+#[test]
+fn many_boxes_in_one_chunk_leave_only_the_partial_box_buffered() {
+    // The reader consumes a chunk with a cursor: afterwards the buffer holds exactly the bytes of the incomplete box.
+    let partial = &mk(b"free", &[7; 20])[..13];
+    let mut chunk = [init(), frag(true)].concat();
+    for _ in 0..1000 {
+        chunk.extend_from_slice(&mk(b"free", &[1; 5]));
+    }
+    chunk.extend_from_slice(partial);
+    let mut reader = BoxReader::new();
+    let pushed = reader.push(&chunk);
+    assert_eq!(pushed.ended, None);
+    assert_eq!(pushed.units.len(), 2);
+    assert_eq!(reader.buf, partial);
+    // Completing it consumes it.
+    let rest = &mk(b"free", &[7; 20])[13..];
+    assert_eq!(reader.push(rest).ended, None);
+    assert!(reader.buf.is_empty());
 }

@@ -134,24 +134,35 @@ pub const RESTART_LIMIT: usize = 3;
 pub const RESTART_WINDOW_MS: u64 = 60_000;
 
 /// Counts a tile's ends and moves it to a cheaper profile (ADR 0008 section 8): after three `lagged` within five
-/// minutes the main stream falls back to the sub stream, then the sub stream to keyframes only; after three
+/// minutes the main stream falls back to the sub stream (a camera with none: straight to keyframes), then the sub
+/// stream to keyframes only; after three
 /// `restarted` within 60 seconds the tile switches to keyframes only. Time is a monotonic millisecond count.
 #[derive(Debug, Clone)]
 pub struct Escalation {
     profile: Profile,
+    has_sub: bool,
     lagged: Vec<u64>,
     restarted: Vec<u64>,
 }
 
 impl Escalation {
-    /// Starts at `profile`.
+    /// Starts at `profile`, for a camera that has a sub stream.
     #[must_use]
     pub const fn new(profile: Profile) -> Self {
         Self {
             profile,
+            has_sub: true,
             lagged: Vec::new(),
             restarted: Vec::new(),
         }
+    }
+
+    /// For a camera with no sub stream: the main stream never falls back to a sub stream that answers `404` forever; it
+    /// goes straight to keyframes of the main stream.
+    #[must_use]
+    pub const fn without_sub(mut self) -> Self {
+        self.has_sub = false;
+        self
     }
 
     /// The profile to ask for now.
@@ -170,7 +181,7 @@ impl Escalation {
                         Profile {
                             stream: Role::Main,
                             mode,
-                        } => Profile {
+                        } if self.has_sub => Profile {
                             stream: Role::Sub,
                             mode,
                         },

@@ -4,15 +4,17 @@
 //! bytes and in units. **When it is full it drops to the next init segment or keyframe**: every queued fragment goes
 //! (they could only be decoded by a client that has them all), and fragments are refused until a keyframe or a new
 //! init segment arrives, so what is appended next can always start a decoder. An init segment still waiting to be
-//! appended is never dropped: nothing plays without it.
+//! appended survives an overflow of fragments: nothing plays without it. A **new** init segment starts a new stream
+//! and replaces everything queued, older init segments included, so at most one init segment ever waits.
 
 use std::collections::VecDeque;
 
-use super::{Unit, UnitKind};
+use super::{MAX_UNIT, Unit, UnitKind};
 
-/// The most bytes the queue holds: above [`MAX_BOX`](super::MAX_BOX), so the largest unit a stream can carry always
-/// fits in an empty queue.
-pub const MAX_QUEUE_BYTES: usize = 10 * 1024 * 1024;
+/// The most bytes the queue holds: two of the largest unit a stream can carry ([`MAX_UNIT`]), so the largest init
+/// segment and a keyframe of the largest size fit together, and a unit that is refused is refused for the stream's
+/// state and never for its own size.
+pub const MAX_QUEUE_BYTES: usize = 2 * MAX_UNIT;
 
 /// The most units the queue holds.
 pub const MAX_QUEUE_UNITS: usize = 256;
@@ -84,8 +86,11 @@ impl AppendQueue {
     pub fn push(&mut self, unit: Unit) -> Pushed {
         match unit.kind {
             UnitKind::Init => {
-                // A new init segment starts a new stream: what is queued belongs to the old one.
-                let dropped = self.drop_fragments();
+                // A new init segment starts a new stream: everything queued, an older init included, belongs to the
+                // old one. At most one init waits, whatever a body or a socket sends.
+                let dropped = self.items.len();
+                self.items.clear();
+                self.bytes = 0;
                 self.skipping = false;
                 self.enqueue(unit);
                 if dropped > 0 {

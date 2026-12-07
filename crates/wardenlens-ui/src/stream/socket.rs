@@ -128,17 +128,28 @@ impl Default for Session {
     }
 }
 
+/// What every message has: the version and the type. Other fields are read only once the type says what they are.
 #[derive(Deserialize)]
-struct Text<'a> {
+struct Head {
     v: u64,
     #[serde(rename = "type")]
-    kind: &'a str,
+    kind: String,
+}
+
+/// The fields of an `init` message (owned strings: a JSON escape cannot be borrowed from the text).
+#[derive(Deserialize)]
+struct InitText {
     mime: Option<String>,
     width: Option<u64>,
     height: Option<u64>,
-    stream: Option<&'a str>,
-    mode: Option<&'a str>,
-    reason: Option<&'a str>,
+    stream: Option<String>,
+    mode: Option<String>,
+}
+
+/// The fields of an `end` message.
+#[derive(Deserialize)]
+struct EndText {
+    reason: Option<String>,
 }
 
 enum Parsed {
@@ -151,12 +162,13 @@ fn parse_text(text: &str) -> Result<Parsed, Violation> {
     if text.len() > MAX_TEXT {
         return Err(Violation::TextTooLarge(text.len()));
     }
-    let message: Text<'_> = serde_json::from_str(text).map_err(|_| Violation::BadText)?;
-    if message.v != VERSION {
-        return Err(Violation::BadVersion(message.v));
+    let head: Head = serde_json::from_str(text).map_err(|_| Violation::BadText)?;
+    if head.v != VERSION {
+        return Err(Violation::BadVersion(head.v));
     }
-    match message.kind {
+    match head.kind.as_str() {
         "init" => {
+            let message: InitText = serde_json::from_str(text).map_err(|_| Violation::BadText)?;
             let mime = message
                 .mime
                 .filter(|m| !m.is_empty() && m.len() <= MAX_MIME)
@@ -166,12 +178,12 @@ fn parse_text(text: &str) -> Result<Parsed, Violation> {
                     .and_then(|n| u16::try_from(n).ok())
                     .ok_or(Violation::BadInit(name))
             };
-            let stream = match message.stream {
+            let stream = match message.stream.as_deref() {
                 Some("main") => Role::Main,
                 Some("sub") => Role::Sub,
                 _ => return Err(Violation::BadInit("stream")),
             };
-            let mode = match message.mode {
+            let mode = match message.mode.as_deref() {
                 Some("all") => Mode::All,
                 Some("keyframes") => Mode::Keyframes,
                 _ => return Err(Violation::BadInit("mode")),
@@ -184,12 +196,16 @@ fn parse_text(text: &str) -> Result<Parsed, Violation> {
                 mode,
             }))
         }
-        "end" => message
-            .reason
-            .and_then(EndReason::from_name)
-            .map(Parsed::End)
-            .ok_or(Violation::BadEndReason),
-        // A type this player does not know: ignored, as the schema says.
+        "end" => {
+            let message: EndText = serde_json::from_str(text).map_err(|_| Violation::BadText)?;
+            message
+                .reason
+                .as_deref()
+                .and_then(EndReason::from_name)
+                .map(Parsed::End)
+                .ok_or(Violation::BadEndReason)
+        }
+        // A type this player does not know: ignored with all its fields, as the schema says.
         _ => Ok(Parsed::Ignored),
     }
 }
@@ -217,6 +233,15 @@ impl Session {
 
     fn violate(&mut self, violation: Violation) -> Event {
         self.end(EndReason::SourceLost, Cause::Violation(violation))
+    }
+
+    /// A text message the page did not copy because its JavaScript string is longer than [`MAX_TEXT`] code units (each is
+    /// at least one UTF-8 byte, so the text is over the bound whatever it holds): ends the stream with `len`.
+    pub fn on_text_too_large(&mut self, len: usize) -> Event {
+        if self.is_over() {
+            return Event::Nothing;
+        }
+        self.violate(Violation::TextTooLarge(len))
     }
 
     /// A text message.
