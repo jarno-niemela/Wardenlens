@@ -198,6 +198,56 @@ pub const GET_PREFERENCES: Op = Op {
     response: Some("Preferences"),
 };
 
+/// `GET /api/v1/cameras/{id}/live`: the live fMP4 stream over HTTP (ADR 0008 section 4). The body is read as a stream
+/// by the player, never as JSON, so there is no response type. `stream` and `mode` take the values of
+/// `crate::stream::Role` and `crate::stream::Mode`.
+pub const LIVE_STREAM: Op = Op {
+    id: "live_stream",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/cameras/{id}/live",
+    path_params: &["id"],
+    query: &[
+        QueryParam {
+            name: "stream",
+            kind: QueryKind::String,
+            required: false,
+        },
+        QueryParam {
+            name: "mode",
+            kind: QueryKind::String,
+            required: false,
+        },
+    ],
+    request: None,
+    response: None,
+};
+
+/// `GET /api/v1/cameras/{id}/live/ws`: the same stream over a WebSocket (ADR 0008 section 5). The upgrade is a `GET`
+/// with the same query; the table row is `OpKind::Http` because the contract test fails closed on `OpKind::Ws` until the
+/// message-schema check exists (ADR 0010 section 7, check 7). The player builds the URL with `build_url` and turns the
+/// scheme into `ws` or `wss` (`stream::plan::ws_url`); the text messages are tested against their schema in
+/// `stream::socket`.
+pub const LIVE_STREAM_WS: Op = Op {
+    id: "live_ws",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/cameras/{id}/live/ws",
+    path_params: &["id"],
+    query: &[
+        QueryParam {
+            name: "stream",
+            kind: QueryKind::String,
+            required: false,
+        },
+        QueryParam {
+            name: "mode",
+            kind: QueryKind::String,
+            required: false,
+        },
+    ],
+    request: None,
+    response: None,
+};
+
 /// Every operation the UI may call. A page task adds its rows here and nowhere else.
 pub const OPS: &[Op] = &[
     HEALTH,
@@ -208,4 +258,6 @@ pub const OPS: &[Op] = &[
     LOGIN,
     LOGOUT,
     GET_PREFERENCES,
+    LIVE_STREAM,
+    LIVE_STREAM_WS,
 ];

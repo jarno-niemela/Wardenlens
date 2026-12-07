@@ -377,3 +377,33 @@ fn ice_ports_are_empty_by_default_and_the_worlds_registrations_are_the_browsers_
         "one list, not a copy"
     );
 }
+
+#[tokio::test]
+async fn a_camera_with_a_sub_stream_has_one_and_the_plain_one_does_not() {
+    let w = World::new()
+        .with_camera("cam-main", "Main only")
+        .unwrap()
+        .with_camera_and_sub("cam-sub", "With sub")
+        .unwrap();
+    let get = |id: &str| {
+        let w = w.clone();
+        let id = CameraId::new(id).unwrap();
+        async move { CameraDirectory::get(&w, &id).await.unwrap().unwrap() }
+    };
+    assert!(get("cam-main").await.streams().sub.is_none());
+    assert!(get("cam-sub").await.streams().sub.is_some());
+    // The same rules as `with_camera`: a duplicate id and a bad name are refused.
+    let err = w
+        .clone()
+        .with_camera_and_sub("cam-sub", "again")
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::World(m) if m.contains("seeded twice")),
+        "{err}"
+    );
+    let err = World::new().with_camera_and_sub("cam-a", "").unwrap_err();
+    assert!(
+        matches!(&err, Error::World(m) if m.contains("camera name")),
+        "{err}"
+    );
+}

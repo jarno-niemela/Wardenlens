@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::types::{CameraDto, ConnectionDto, ConnectionState, FailureKind, Preferences};
 use crate::layout::{DEFAULT_MAX_TILES, DEFAULT_MIN_TILE, TileMin};
+use crate::stream::plan::{Profile, should_stream};
+use crate::stream::{Mode, Role};
 
 /// Element ids and `data-` hooks of the live page that browser tests (#485) drive. A rename is a breaking change for
 /// those tests.
@@ -40,8 +42,47 @@ pub mod hooks {
     /// `data-hook` of the offline time text inside an offline tile.
     pub const HOOK_SINCE: &str = "tile-offline-since";
 
+    /// The full-screen live view (task #305): a dialog over the grid. Carries `data-camera-id`, `data-stream-state`
+    /// (`stopped`, `connecting`, `playing`, `retrying` or `failed`) and `data-transport` (`none`, `http` or `ws`).
+    pub const FULL: &str = "live-full";
+    /// The `<video>` of the full-screen view.
+    pub const FULL_VIDEO: &str = "live-full-video";
+    /// The close button of the full-screen view.
+    pub const FULL_CLOSE: &str = "live-full-close";
+    /// The class of the link that covers a tile and opens it full screen.
+    pub const OPEN_CLASS: &str = "tile-open";
+    /// `data-hook` of that link.
+    pub const HOOK_OPEN: &str = "tile-open";
+
     /// Every id above, for the uniqueness test.
-    pub const IDS: &[&str] = &[PAGE, GRID, MORE, NOTICE, RETRY, STALE];
+    pub const IDS: &[&str] = &[
+        PAGE, GRID, MORE, NOTICE, RETRY, STALE, FULL, FULL_VIDEO, FULL_CLOSE,
+    ];
+}
+
+/// What a tile asks the server for (task #305, ADR 0008 sections 3 and 8): the sub stream, every access unit, when the
+/// camera has a sub stream; otherwise the main stream in `keyframes` mode, a still per GOP that costs a few percent of
+/// the bitrate and needs no second RTSP session ("cheap idle tiles from the main hub's keyframes").
+#[must_use]
+pub const fn tile_profile(has_sub_stream: bool) -> Profile {
+    if has_sub_stream {
+        Profile {
+            stream: Role::Sub,
+            mode: Mode::All,
+        }
+    } else {
+        Profile {
+            stream: Role::Main,
+            mode: Mode::Keyframes,
+        }
+    }
+}
+
+/// Whether a tile holds a live request: the pure `should_stream` (in the viewport, page visible, nothing covering it) and a
+/// camera that is not offline (an offline camera has no stream to ask for; the tile shows why instead).
+#[must_use]
+pub fn tile_streams(in_view: bool, page_visible: bool, covered: bool, state: &TileState) -> bool {
+    should_stream(in_view, page_visible, covered) && matches!(state, TileState::Idle)
 }
 
 /// How far the first read of the camera list has come.
@@ -352,6 +393,45 @@ pub fn order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offline_tile_holds_no_request_and_an_idle_one_follows_the_pure_rule() {
+        let offline = TileState::Offline {
+            reason: OfflineReason::Timeout,
+            since_ms: 1,
+        };
+        for in_view in [false, true] {
+            for visible in [false, true] {
+                for covered in [false, true] {
+                    let want = in_view && visible && !covered;
+                    assert_eq!(
+                        tile_streams(in_view, visible, covered, &TileState::Idle),
+                        want
+                    );
+                    assert!(!tile_streams(in_view, visible, covered, &offline));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tile_asks_for_the_sub_stream_or_for_main_keyframes() {
+        assert_eq!(
+            tile_profile(true),
+            Profile {
+                stream: Role::Sub,
+                mode: Mode::All
+            }
+        );
+        assert_eq!(
+            tile_profile(false),
+            Profile {
+                stream: Role::Main,
+                mode: Mode::Keyframes
+            }
+        );
+    }
+
     use crate::api::types::{LastFailureDto, ModelDto, StreamsDto};
 
     fn cam(id: &str) -> CameraDto {

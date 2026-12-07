@@ -159,6 +159,19 @@ impl World {
     ///
     /// [`Error::World`] when `id` or `name` is not valid for a camera, or the id is already seeded.
     pub fn with_camera(self, id: &str, name: &str) -> Result<Self, Error> {
+        self.seed_camera(id, name, false)
+    }
+
+    /// [`World::with_camera`] with a sub stream as well, so a client that asks for `stream=sub` finds it.
+    ///
+    /// # Errors
+    ///
+    /// See [`World::with_camera`].
+    pub fn with_camera_and_sub(self, id: &str, name: &str) -> Result<Self, Error> {
+        self.seed_camera(id, name, true)
+    }
+
+    fn seed_camera(self, id: &str, name: &str, sub: bool) -> Result<Self, Error> {
         let camera_id = CameraId::new(id).map_err(|e| invalid("a camera id", e))?;
         let camera = Camera::new(
             camera_id,
@@ -168,7 +181,11 @@ impl World {
             NonZeroU16::MIN.saturating_add(553),
             StreamSet::new(
                 RtspPath::new("/main").map_err(|e| invalid("the stream path", e))?,
-                None,
+                if sub {
+                    Some(RtspPath::new("/sub").map_err(|e| invalid("the stream path", e))?)
+                } else {
+                    None
+                },
             ),
         );
         {

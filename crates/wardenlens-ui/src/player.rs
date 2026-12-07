@@ -1,0 +1,924 @@
+//! The live video player of a tile and of the full-screen view (wasm only, task #305; ADR 0008 sections 4, 5 and 8).
+//!
+//! Everything that is a decision lives in the pure [`crate::stream`] modules and is tested natively; this file moves
+//! bytes: a long-lived `fetch` (a client classed `local`) or a WebSocket (`remote`, or when HTTP says `use_ws`) into the
+//! box reader or the message state machine, those into the bounded append queue, and the queue into a `SourceBuffer`
+//! behind a `<video>`. Which transport a tile uses is decided by `stream::plan::pick_transport` (ADR 0008 section 8): HTTP
+//! only on a multiplexed (h2 or h3) page and within the connection's budget, a WebSocket otherwise. It stops a stream by aborting its `fetch` (never by pausing the reader) or closing its socket.
+//!
+//! No JavaScript is written: only `web-sys` (ADR 0010 section 3). The video comes from the page's own origin
+//! only (`mode: "same-origin"`, a same-origin WebSocket URL, CSP `connect-src 'self'` and `media-src blob:`).
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::Closure;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{
+    AbortController, BinaryType, CloseEvent, HtmlVideoElement, MediaSource, MediaSourceReadyState,
+    MessageEvent, ReadableStreamDefaultReader, RequestCredentials, RequestInit, RequestMode,
+    RequestRedirect, SourceBuffer, SourceBufferAppendMode, WebSocket,
+};
+
+use crate::api::client::{CSRF_HEADER, MAX_BODY, build_url, parse_error_code, parse_retry_after};
+use crate::api::ops::{LIVE_STREAM, LIVE_STREAM_WS, Op};
+use crate::stream::boxes::BoxReader;
+use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
+use crate::stream::plan::{
+    Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, pick_transport,
+    retry_wait_ms, ws_url,
+};
+use crate::stream::queue::AppendQueue;
+use crate::stream::socket::{Event, MAX_TEXT, Session};
+use crate::stream::{EndReason, Latch, MAX_BOX, MediaClock, Unit};
+use crate::web::{monotonic_ms, page_origin, sleep_ms};
+
+/// The subprotocol of the live video socket (ADR 0008 section 5).
+const SUBPROTOCOL: &str = "wardenlens.v1";
+
+/// Where a stream is, for the page and for the browser tests (`data-stream-state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// Not streaming: the tile is out of view, covered, offline, or the page is hidden.
+    Stopped,
+    /// A request or a socket is open and no media has arrived yet.
+    Connecting,
+    /// Media is arriving.
+    Playing,
+    /// The stream ended; the next attempt waits out its backoff.
+    Retrying,
+    /// The stream cannot work and is not retried: refused by the server, no MSE, an unplayable codec.
+    Failed,
+}
+
+impl Status {
+    /// The `data-stream-state` value.
+    pub(crate) const fn attribute(self) -> &'static str {
+        match self {
+            Status::Stopped => "stopped",
+            Status::Connecting => "connecting",
+            Status::Playing => "playing",
+            Status::Retrying => "retrying",
+            Status::Failed => "failed",
+        }
+    }
+}
+
+thread_local! {
+    /// The page's protocol, read once (`None` until first asked).
+    static PROTOCOL: Cell<Option<Protocol>> = const { Cell::new(None) };
+    /// Tiles that hold an HTTP live stream now.
+    static HTTP_OPEN: Cell<usize> = const { Cell::new(0) };
+    /// `run_ws` calls that have not returned: a stopped stream whose session task never ends shows here.
+    static WS_SESSIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The negotiated protocol of the page, `performance.getEntriesByType('navigation')[0].nextHopProtocol`, read once.
+/// Anything unreadable is HTTP/1.1, the conservative answer (every tile then uses a WebSocket).
+fn page_protocol() -> Protocol {
+    if let Some(known) = PROTOCOL.with(Cell::get) {
+        return known;
+    }
+    let next_hop = web_sys::window()
+        .and_then(|w| w.performance())
+        .and_then(|p| {
+            let entries = p.get_entries_by_type("navigation");
+            js_sys::Reflect::get(&entries.get(0), &"nextHopProtocol".into()).ok()
+        })
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let protocol = Protocol::from_next_hop(&next_hop);
+    PROTOCOL.with(|p| p.set(Some(protocol)));
+    protocol
+}
+
+/// One tile's place among the HTTP live streams. Released once, by whichever comes first: `close_connection` (a stop
+/// frees the slot at once) or the drop of the last holder (the backstop for a request that ends by itself).
+struct HttpSlot {
+    released: Rc<Cell<bool>>,
+}
+
+impl HttpSlot {
+    fn take() -> Self {
+        HTTP_OPEN.with(|n| n.set(n.get().saturating_add(1)));
+        publish_count("data-http-open", http_open());
+        Self {
+            released: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// A second handle to the same place: releasing either releases it, and only once.
+    fn share(&self) -> Self {
+        Self {
+            released: Rc::clone(&self.released),
+        }
+    }
+
+    fn release(&self) {
+        if self.released.replace(true) {
+            return;
+        }
+        HTTP_OPEN.with(|n| {
+            debug_assert!(n.get() > 0, "an HTTP slot released that was never taken");
+            n.set(n.get().saturating_sub(1));
+        });
+        publish_count("data-http-open", http_open());
+    }
+}
+
+impl Drop for HttpSlot {
+    fn drop(&mut self) {
+        // Handles share the flag: the place is released when the first of them is dropped or told to, never twice.
+        self.release();
+    }
+}
+
+/// A live `run_ws` call: counted while it runs, on every way out of it.
+struct WsSession;
+
+impl WsSession {
+    fn open() -> Self {
+        WS_SESSIONS.with(|n| n.set(n.get().saturating_add(1)));
+        publish_ws_sessions();
+        Self
+    }
+}
+
+impl Drop for WsSession {
+    fn drop(&mut self) {
+        WS_SESSIONS.with(|n| n.set(n.get().saturating_sub(1)));
+        publish_ws_sessions();
+    }
+}
+
+/// The number of WebSocket sessions that are running, for the `data-ws-sessions` attribute of the live section.
+pub(crate) fn ws_sessions() -> usize {
+    WS_SESSIONS.with(Cell::get)
+}
+
+/// Writes the count to the live section, if the page has one (the browser tests read it).
+fn publish_ws_sessions() {
+    if let Some(section) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(crate::tiles::hooks::PAGE))
+    {
+        let _ = section.set_attribute("data-ws-sessions", &ws_sessions().to_string());
+    }
+}
+
+/// The HTTP streams that hold a slot, for the `data-http-open` attribute of the live section.
+fn http_open() -> usize {
+    HTTP_OPEN.with(Cell::get)
+}
+
+/// Writes `count` to attribute `name` of the live section, if the page has one (the browser tests read it).
+fn publish_count(name: &str, count: usize) {
+    if let Some(section) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(crate::tiles::hooks::PAGE))
+    {
+        let _ = section.set_attribute(name, &count.to_string());
+    }
+}
+
+/// How one connection ended.
+enum Outcome {
+    /// Open the WebSocket instead, at once.
+    UseWs,
+    /// Try again after the server's `Retry-After` or the backoff, whichever is longer.
+    Retry { after_secs: u32 },
+    /// Never try again.
+    Stop,
+    /// The stream ended after `media_ms` of media.
+    Ended { reason: EndReason, media_ms: u64 },
+}
+
+struct Inner {
+    video: HtmlVideoElement,
+    camera: String,
+    csrf: Rc<dyn Fn() -> Option<String>>,
+    status: RwSignal<Status>,
+    transport_attr: RwSignal<&'static str>,
+    transport: Cell<Transport>,
+    /// The server refused HTTP for this tile (`403 transport_not_allowed`, `503 use_ws`): it uses the socket from now on.
+    forced_ws: Cell<bool>,
+    escalation: RefCell<Escalation>,
+    backoff: RefCell<Backoff>,
+    /// Bumped by every `start` and `stop`: work for an older generation is stale and ends itself.
+    generation: Cell<u32>,
+    running: Cell<bool>,
+    abort: RefCell<Option<AbortController>>,
+    socket: RefCell<Option<WebSocket>>,
+    /// The open socket's shared state, so that a stop can settle the session that waits for it.
+    ws: RefCell<Option<Rc<SocketShared>>>,
+    pipe: RefCell<Option<Pipe>>,
+    /// The HTTP slot the open request holds, so that `close_connection` frees it at once.
+    http_slot: RefCell<Option<HttpSlot>>,
+}
+
+impl Inner {
+    fn current(&self, generation: u32) -> bool {
+        self.running.get() && self.generation.get() == generation
+    }
+
+    fn set_status(&self, status: Status) {
+        // The page may be gone.
+        let _ = self.status.try_set(status);
+    }
+
+    fn set_transport(&self, transport: Transport) {
+        self.transport.set(transport);
+        let _ = self.transport_attr.try_set(match transport {
+            Transport::Http => "http",
+            Transport::Ws => "ws",
+        });
+    }
+
+    /// Closes the request, the socket and the media pipe of the connection that is open.
+    fn close_connection(&self) {
+        if let Some(controller) = self.abort.borrow_mut().take() {
+            controller.abort();
+        }
+        if let Some(slot) = self.http_slot.borrow_mut().take() {
+            slot.release();
+        }
+        // The session waits on a promise that only the socket's handlers resolve, and they are removed below: settle it
+        // first, or `run_ws` never returns and its closures, socket and shared state are never freed.
+        if let Some(shared) = self.ws.borrow_mut().take() {
+            shared.finish(Outcome::Stop);
+        }
+        if let Some(socket) = self.socket.borrow_mut().take() {
+            socket.set_onmessage(None);
+            socket.set_onclose(None);
+            socket.set_onerror(None);
+            let _ = socket.close();
+        }
+        self.pipe.borrow_mut().take();
+    }
+}
+
+/// One tile's (or the full-screen view's) live stream.
+pub(crate) struct TileStream {
+    inner: Rc<Inner>,
+}
+
+impl TileStream {
+    /// A stream for `video` that asks for `profile` of `camera`, a camera that has a sub stream or not (a fallback never
+    /// goes to a stream that is not there). Nothing is requested until [`TileStream::start`].
+    pub(crate) fn new(
+        video: HtmlVideoElement,
+        camera: String,
+        profile: Profile,
+        has_sub: bool,
+        csrf: Rc<dyn Fn() -> Option<String>>,
+        status: RwSignal<Status>,
+        transport_attr: RwSignal<&'static str>,
+    ) -> Self {
+        video.set_muted(true);
+        let _ = video.set_attribute("playsinline", "");
+        Self {
+            inner: Rc::new(Inner {
+                video,
+                camera,
+                csrf,
+                status,
+                transport_attr,
+                transport: Cell::new(Transport::Ws),
+                forced_ws: Cell::new(false),
+                escalation: RefCell::new(if has_sub {
+                    Escalation::new(profile)
+                } else {
+                    Escalation::new(profile).without_sub()
+                }),
+                backoff: RefCell::new(Backoff::new()),
+                generation: Cell::new(0),
+                running: Cell::new(false),
+                abort: RefCell::new(None),
+                socket: RefCell::new(None),
+                ws: RefCell::new(None),
+                pipe: RefCell::new(None),
+                http_slot: RefCell::new(None),
+            }),
+        }
+    }
+
+    /// Opens the stream. Does nothing when it is open already.
+    pub(crate) fn start(&self) {
+        let inner = &self.inner;
+        if inner.running.get() {
+            return;
+        }
+        inner.running.set(true);
+        let generation = inner.generation.get().wrapping_add(1);
+        inner.generation.set(generation);
+        inner.set_status(Status::Connecting);
+        let inner = Rc::clone(inner);
+        spawn_local(async move { session_loop(inner, generation).await });
+    }
+
+    /// Closes every request, socket and buffer of the stream. Does nothing when it is closed already.
+    pub(crate) fn stop(&self) {
+        let inner = &self.inner;
+        if !inner.running.get() && inner.pipe.borrow().is_none() {
+            return;
+        }
+        inner.running.set(false);
+        inner.generation.set(inner.generation.get().wrapping_add(1));
+        inner.close_connection();
+        inner.set_status(Status::Stopped);
+    }
+}
+
+impl Drop for TileStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Connects, reads until the stream ends, waits, and connects again, until the stream is stopped or cannot work.
+async fn session_loop(inner: Rc<Inner>, generation: u32) {
+    loop {
+        if !inner.current(generation) {
+            return;
+        }
+        inner.set_status(Status::Connecting);
+        // Decided afresh for every connection (a tile that lost HTTP room may get it back), and the HTTP slot is taken
+        // here, with no await between the decision and the take, so tiles that start together count each other.
+        let class = if inner.forced_ws.get() {
+            Class::Remote
+        } else {
+            Class::Local
+        };
+        let transport = pick_transport(page_protocol(), class, HTTP_OPEN.with(Cell::get));
+        inner.set_transport(transport);
+        let profile = inner.escalation.borrow().profile();
+        let outcome = match transport {
+            Transport::Http => run_http(&inner, generation, profile, HttpSlot::take()).await,
+            Transport::Ws => run_ws(&inner, generation, profile).await,
+        };
+        // A stop or a newer start owns the stream now.
+        if !inner.current(generation) {
+            return;
+        }
+        inner.close_connection();
+        let wait_ms = match outcome {
+            Outcome::UseWs => {
+                inner.forced_ws.set(true);
+                continue;
+            }
+            Outcome::Stop => {
+                inner.set_status(Status::Failed);
+                return;
+            }
+            Outcome::Retry { after_secs } => {
+                // The backoff advances on every retry; the wait is the longer of it and the server's ask.
+                retry_wait_ms(after_secs, jittered(&inner))
+            }
+            Outcome::Ended { reason, media_ms } => {
+                inner.backoff.borrow_mut().connection_ended(media_ms);
+                inner.escalation.borrow_mut().on_end(reason, monotonic_ms());
+                if reason == EndReason::Auth {
+                    // The credential is gone: the camera list's own refresh meets the 401 and ends the session.
+                    inner.set_status(Status::Failed);
+                    return;
+                }
+                jittered(&inner)
+            }
+        };
+        inner.set_status(Status::Retrying);
+        sleep_ms(i32::try_from(wait_ms).unwrap_or(i32::MAX)).await;
+    }
+}
+
+/// The next backoff delay, jittered with `Math.random`.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Math.random() is in [0, 1), so the product is in [0, 1000)"
+)]
+fn jittered(inner: &Inner) -> u32 {
+    let jitter = (js_sys::Math::random() * 1000.0) as u32;
+    inner.backoff.borrow_mut().next_delay_ms(jitter)
+}
+
+fn live_path(op: &Op, camera: &str, profile: Profile) -> Option<String> {
+    build_url(
+        op,
+        &[("id", camera)],
+        &[
+            ("stream", profile.stream.query()),
+            ("mode", profile.mode.query()),
+        ],
+    )
+    .ok()
+}
+
+// ---- HTTP ---------------------------------------------------------------------------------------------------------
+
+/// The `fetch` options of a live request: same origin, same-origin credentials, no redirect, the CSRF header of the
+/// session (ADR 0008 section 6: HTTP routes need it for a cookie caller) and the abort signal that closes it.
+fn request_init(controller: &AbortController, csrf: Option<String>) -> RequestInit {
+    let init = RequestInit::new();
+    init.set_method("GET");
+    init.set_mode(RequestMode::SameOrigin);
+    init.set_credentials(RequestCredentials::SameOrigin);
+    init.set_redirect(RequestRedirect::Error);
+    init.set_signal(Some(&controller.signal()));
+    if let Some(token) = csrf
+        && let Ok(headers) = web_sys::Headers::new()
+        && headers.set(CSRF_HEADER, &token).is_ok()
+    {
+        init.set_headers(&headers);
+    }
+    init
+}
+
+/// `slot` is this stream's place among the page's HTTP streams, held until it returns.
+async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile, slot: HttpSlot) -> Outcome {
+    // Two handles of one place: `close_connection` releases it at once, and the drop at return is the backstop.
+    *inner.http_slot.borrow_mut() = Some(slot.share());
+    let _slot = slot;
+    let (Some(url), Some(window)) = (
+        live_path(&LIVE_STREAM, &inner.camera, profile),
+        web_sys::window(),
+    ) else {
+        return Outcome::Stop;
+    };
+    let Ok(controller) = AbortController::new() else {
+        return Outcome::Stop;
+    };
+    let init = request_init(&controller, (inner.csrf)());
+    *inner.abort.borrow_mut() = Some(controller);
+    let response = JsFuture::from(window.fetch_with_str_and_init(&url, &init)).await;
+    if !inner.current(generation) {
+        return Outcome::Stop;
+    }
+    let Some(response) = response
+        .ok()
+        .and_then(|v| v.dyn_into::<web_sys::Response>().ok())
+    else {
+        return lost(0);
+    };
+    let status = response.status();
+    if status != 200 {
+        return refused(&response).await;
+    }
+    let mime = response.headers().get("content-type").ok().flatten();
+    let (Some(mime), Some(body)) = (mime, response.body()) else {
+        return lost(0);
+    };
+    if !inner.current(generation) {
+        return Outcome::Stop;
+    }
+    let Some(pipe) = Pipe::new(&inner.video, &mime) else {
+        return Outcome::Stop;
+    };
+    *inner.pipe.borrow_mut() = Some(pipe);
+    let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
+    let mut boxes = BoxReader::new();
+    let mut media = MediaClock::new();
+    loop {
+        let read = JsFuture::from(reader.read()).await;
+        if !inner.current(generation) {
+            return Outcome::Stop;
+        }
+        let Some((done, bytes)) = read.ok().map(|r| read_result(&r)) else {
+            break;
+        };
+        if done {
+            break;
+        }
+        let pushed = boxes.push(&bytes);
+        for unit in pushed.units {
+            media.unit(&unit, monotonic_ms());
+            if !feed(inner, unit) {
+                return lost(media.elapsed(monotonic_ms()));
+            }
+        }
+        if let Some(ended) = pushed.ended {
+            return Outcome::Ended {
+                reason: ended.reason,
+                media_ms: media.elapsed(monotonic_ms()),
+            };
+        }
+    }
+    Outcome::Ended {
+        reason: boxes.finish().reason,
+        media_ms: media.elapsed(monotonic_ms()),
+    }
+}
+
+/// Reads `{done, value}` of a `ReadableStreamDefaultReader.read()` result.
+fn read_result(result: &wasm_bindgen::JsValue) -> (bool, Vec<u8>) {
+    let done = js_sys::Reflect::get(result, &"done".into())
+        .ok()
+        .and_then(|d| d.as_bool())
+        .unwrap_or(true);
+    let bytes = js_sys::Reflect::get(result, &"value".into())
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Uint8Array>().ok())
+        .map_or_default(|a| a.to_vec());
+    (done, bytes)
+}
+
+/// What a non-200 answer means (`stream::plan::answer`). The error body is read only up to [`MAX_BODY`], like every other
+/// API response (`web.rs`): over it, or of a length the answer does not declare, the status alone decides.
+async fn refused(response: &web_sys::Response) -> Outcome {
+    let declared_too_large = response
+        .headers()
+        .get("content-length")
+        .ok()
+        .flatten()
+        .is_some_and(|len| len.parse::<usize>().is_ok_and(|n| n > MAX_BODY));
+    let code = match response.array_buffer() {
+        Ok(promise) if !declared_too_large => JsFuture::from(promise).await.ok().and_then(|b| {
+            let bytes = js_sys::Uint8Array::new(&b);
+            if usize::try_from(bytes.length()).map_or(true, |n| n > MAX_BODY) {
+                None
+            } else {
+                parse_error_code(&bytes.to_vec())
+            }
+        }),
+        Ok(_) | Err(_) => None,
+    };
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .ok()
+        .flatten()
+        .and_then(|v| parse_retry_after(&v));
+    match answer(response.status(), code.as_deref(), retry_after) {
+        Answer::UseWs => Outcome::UseWs,
+        Answer::Retry { after_secs } => Outcome::Retry { after_secs },
+        // `Stream` cannot come back for a non-200; every other answer is final.
+        Answer::Stream | Answer::SessionEnded | Answer::Refused(_) => Outcome::Stop,
+    }
+}
+
+fn lost(media_ms: u64) -> Outcome {
+    Outcome::Ended {
+        reason: EndReason::SourceLost,
+        media_ms,
+    }
+}
+
+/// Hands a unit to the media pipe. `false` when the pipe has failed (the stream is then restarted).
+fn feed(inner: &Inner, unit: Unit) -> bool {
+    let is_fragment = !unit.is_init();
+    let ok = inner
+        .pipe
+        .borrow()
+        .as_ref()
+        .is_some_and(|pipe| pipe.push(unit));
+    if ok && is_fragment {
+        inner.set_status(Status::Playing);
+    }
+    ok
+}
+
+// ---- WebSocket ----------------------------------------------------------------------------------------------------
+
+/// What the socket's handlers share with the task that waits for its end.
+struct SocketShared {
+    session: RefCell<Session>,
+    done: RefCell<Latch<Outcome>>,
+    resolve: RefCell<Option<js_sys::Function>>,
+    media: RefCell<MediaClock>,
+}
+
+impl SocketShared {
+    fn finish(&self, outcome: Outcome) {
+        if !self.done.borrow_mut().settle(outcome) {
+            return;
+        }
+        if let Some(resolve) = self.resolve.borrow_mut().take() {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+        }
+    }
+}
+
+async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome {
+    let _session = WsSession::open();
+    let Some(path) = live_path(&LIVE_STREAM_WS, &inner.camera, profile) else {
+        return Outcome::Stop;
+    };
+    let Some(url) = page_origin().and_then(|(protocol, host)| ws_url(&protocol, &host, &path))
+    else {
+        return Outcome::Stop;
+    };
+    let Ok(socket) = WebSocket::new_with_str(&url, SUBPROTOCOL) else {
+        return lost(0);
+    };
+    socket.set_binary_type(BinaryType::Arraybuffer);
+    let shared = Rc::new(SocketShared {
+        session: RefCell::new(Session::new()),
+        done: RefCell::new(Latch::new()),
+        resolve: RefCell::new(None),
+        media: RefCell::new(MediaClock::new()),
+    });
+    *inner.ws.borrow_mut() = Some(Rc::clone(&shared));
+    let waiting = js_sys::Promise::new(&mut |resolve, _reject| {
+        *shared.resolve.borrow_mut() = Some(resolve);
+    });
+
+    let on_message = {
+        let (inner, shared, socket) = (Rc::clone(inner), Rc::clone(&shared), socket.clone());
+        Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+            if !inner.current(generation) {
+                shared.finish(Outcome::Stop);
+                return;
+            }
+            let data = event.data();
+            let outcome = if let Some(text) = data.dyn_ref::<js_sys::JsString>() {
+                // Over the bound: refused before it is copied into the module's memory (a code unit is at least one
+                // byte of UTF-8, so a longer string is over the bound whatever it holds).
+                let len = usize::try_from(text.length()).unwrap_or(usize::MAX);
+                let e = if len > MAX_TEXT {
+                    shared.session.borrow_mut().on_text_too_large(len)
+                } else {
+                    let text = String::from(text.clone());
+                    shared.session.borrow_mut().on_text(&text)
+                };
+                handle_socket_event(&inner, &shared, e)
+            } else if data.is_instance_of::<js_sys::ArrayBuffer>() {
+                // Over the bound: refused before it is copied into the module's memory.
+                let size = js_sys::ArrayBuffer::from(data.clone()).byte_length();
+                if usize::try_from(size).map_or(true, |n| n > MAX_BOX) {
+                    Some(lost(shared.media.borrow().elapsed(monotonic_ms())))
+                } else {
+                    let bytes = js_sys::Uint8Array::new(&data).to_vec();
+                    let e = shared.session.borrow_mut().on_binary(bytes);
+                    handle_socket_event(&inner, &shared, e)
+                }
+            } else {
+                None
+            };
+            if let Some(outcome) = outcome {
+                shared.finish(outcome);
+                let _ = socket.close();
+            }
+        })
+    };
+    let on_close = {
+        let shared = Rc::clone(&shared);
+        Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
+            let ended = shared.session.borrow().on_close(event.code());
+            let media_ms = shared.media.borrow().elapsed(monotonic_ms());
+            shared.finish(Outcome::Ended {
+                reason: ended.reason,
+                media_ms,
+            });
+        })
+    };
+    socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+    *inner.socket.borrow_mut() = Some(socket.clone());
+
+    let _ = JsFuture::from(waiting).await;
+
+    socket.set_onmessage(None);
+    socket.set_onclose(None);
+    let _ = socket.close();
+    release_slots(inner, &socket, &shared);
+    let outcome = shared.done.borrow_mut().take();
+    outcome.unwrap_or(Outcome::Stop)
+}
+
+/// Clears the stream's socket and shared-state slots, only if they are this task's own: a stop and a start while the task
+/// waited have put a newer connection's socket and state there.
+fn release_slots(inner: &Inner, socket: &WebSocket, shared: &Rc<SocketShared>) {
+    {
+        let mut slot = inner.socket.borrow_mut();
+        if slot.as_ref().is_some_and(|s| s == socket) {
+            slot.take();
+        }
+    }
+    let mut slot = inner.ws.borrow_mut();
+    if slot.as_ref().is_some_and(|s| Rc::ptr_eq(s, shared)) {
+        slot.take();
+    }
+}
+
+/// Acts on one message of the socket. `Some(outcome)` when the connection is over.
+fn handle_socket_event(inner: &Inner, shared: &SocketShared, event: Event) -> Option<Outcome> {
+    match event {
+        Event::Info(info) => match Pipe::new(&inner.video, &info.mime) {
+            Some(pipe) => {
+                *inner.pipe.borrow_mut() = Some(pipe);
+                None
+            }
+            None => Some(Outcome::Stop),
+        },
+        Event::Unit(unit) => {
+            shared.media.borrow_mut().unit(&unit, monotonic_ms());
+            if feed(inner, unit) {
+                None
+            } else {
+                Some(lost(shared.media.borrow().elapsed(monotonic_ms())))
+            }
+        }
+        Event::Ended(ended) => Some(Outcome::Ended {
+            reason: ended.reason,
+            media_ms: shared.media.borrow().elapsed(monotonic_ms()),
+        }),
+        Event::Nothing => None,
+    }
+}
+
+// ---- The media pipe -----------------------------------------------------------------------------------------------
+
+/// Everything the media pipe's callbacks share.
+struct PipeShared {
+    video: HtmlVideoElement,
+    media_source: MediaSource,
+    mime: String,
+    source_buffer: RefCell<Option<SourceBuffer>>,
+    queue: RefCell<AppendQueue>,
+    opened: Cell<bool>,
+    failed: Cell<bool>,
+    ticks: Cell<u32>,
+}
+
+/// A `MediaSource` attached to a `<video>`, its `SourceBuffer`, the bounded queue in front of it and the live-edge
+/// timer. Dropping it detaches everything.
+struct Pipe {
+    shared: Rc<PipeShared>,
+    url: String,
+    timer: Option<i32>,
+    _on_open: Closure<dyn FnMut()>,
+    _on_update: Closure<dyn FnMut()>,
+    _on_tick: Closure<dyn FnMut()>,
+    _on_error: Closure<dyn FnMut()>,
+}
+
+impl Pipe {
+    /// A pipe for `mime`, attached to `video`; `None` when the browser has no `MediaSource` or cannot play `mime`.
+    fn new(video: &HtmlVideoElement, mime: &str) -> Option<Self> {
+        if !MediaSource::is_type_supported(mime) {
+            return None;
+        }
+        let media_source = MediaSource::new().ok()?;
+        let url = web_sys::Url::create_object_url_with_source(&media_source).ok()?;
+        let shared = Rc::new(PipeShared {
+            video: video.clone(),
+            media_source,
+            mime: mime.to_owned(),
+            source_buffer: RefCell::new(None),
+            queue: RefCell::new(AppendQueue::new()),
+            opened: Cell::new(false),
+            failed: Cell::new(false),
+            ticks: Cell::new(0),
+        });
+        let on_update = {
+            let shared = Rc::clone(&shared);
+            Closure::<dyn FnMut()>::new(move || pump(&shared))
+        };
+        // A `SourceBuffer` or `<video>` error ends the stream: the next push finds the pipe failed and the session loop
+        // reconnects, rather than the tile freezing on its last frame with the stream counted as playing.
+        let on_error = {
+            let shared = Rc::clone(&shared);
+            Closure::<dyn FnMut()>::new(move || shared.failed.set(true))
+        };
+        let on_open = {
+            let shared = Rc::clone(&shared);
+            let on_error_fn: js_sys::Function = on_error
+                .as_ref()
+                .unchecked_ref::<js_sys::Function>()
+                .clone();
+            let update: js_sys::Function = on_update
+                .as_ref()
+                .unchecked_ref::<js_sys::Function>()
+                .clone();
+            Closure::<dyn FnMut()>::new(move || {
+                shared.opened.set(true);
+                if shared.source_buffer.borrow().is_none() {
+                    match shared.media_source.add_source_buffer(&shared.mime) {
+                        Ok(buffer) => {
+                            buffer.set_mode(SourceBufferAppendMode::Segments);
+                            buffer.set_onupdateend(Some(&update));
+                            buffer.set_onerror(Some(&on_error_fn));
+                            *shared.source_buffer.borrow_mut() = Some(buffer);
+                        }
+                        Err(_) => shared.failed.set(true),
+                    }
+                }
+                pump(&shared);
+            })
+        };
+        let on_tick = {
+            let shared = Rc::clone(&shared);
+            Closure::<dyn FnMut()>::new(move || tick(&shared))
+        };
+        shared
+            .media_source
+            .set_onsourceopen(Some(on_open.as_ref().unchecked_ref()));
+        video.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        video.set_src(&url);
+        let timer = web_sys::window().and_then(|w| {
+            w.set_interval_with_callback_and_timeout_and_arguments_0(
+                on_tick.as_ref().unchecked_ref(),
+                POLL_MS,
+            )
+            .ok()
+        });
+        Some(Self {
+            shared,
+            url,
+            timer,
+            _on_open: on_open,
+            _on_update: on_update,
+            _on_tick: on_tick,
+            _on_error: on_error,
+        })
+    }
+
+    /// Queues a unit and appends if the buffer is idle. `false` when the pipe has failed.
+    fn push(&self, unit: Unit) -> bool {
+        if self.shared.failed.get() {
+            return false;
+        }
+        self.shared.queue.borrow_mut().push(unit);
+        pump(&self.shared);
+        !self.shared.failed.get()
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        if let (Some(timer), Some(window)) = (self.timer, web_sys::window()) {
+            window.clear_interval_with_handle(timer);
+        }
+        // Handlers off first: detaching the video below must not report an error of its own.
+        self.shared.video.set_onerror(None);
+        self.shared.media_source.set_onsourceopen(None);
+        if let Some(buffer) = self.shared.source_buffer.borrow().as_ref() {
+            buffer.set_onupdateend(None);
+            buffer.set_onerror(None);
+        }
+        let _ = web_sys::Url::revoke_object_url(&self.url);
+        // Detach the video: the stream is closed, the element keeps no stale source.
+        self.shared.video.remove_attribute("src").ok();
+        self.shared.video.load();
+    }
+}
+
+/// Appends the next queued unit when the buffer is free.
+fn pump(shared: &PipeShared) {
+    if shared.failed.get() || !shared.opened.get() {
+        return;
+    }
+    let buffer_ref = shared.source_buffer.borrow();
+    let Some(buffer) = buffer_ref.as_ref() else {
+        return;
+    };
+    if buffer.updating() || shared.media_source.ready_state() != MediaSourceReadyState::Open {
+        return;
+    }
+    let Some(mut unit) = shared.queue.borrow_mut().pop() else {
+        return;
+    };
+    // A refused append (a full buffer, a bad segment) ends the stream; the session loop reconnects.
+    if buffer.append_buffer_with_u8_array(&mut unit.bytes).is_err() {
+        shared.failed.set(true);
+    }
+}
+
+/// The live-edge policy, every [`POLL_MS`]; and every [`TRIM_EVERY_MS`] the removal of old media.
+fn tick(shared: &PipeShared) {
+    let video = &shared.video;
+    let current = video.current_time();
+    let ranges = video.buffered();
+    let buffered: Vec<(f64, f64)> = (0..ranges.length())
+        .filter_map(|i| Some((ranges.start(i).ok()?, ranges.end(i).ok()?)))
+        .collect();
+    let decision = decide(current, &buffered);
+    if let Some(target) = decision.seek_to {
+        video.set_current_time(target);
+    }
+    if (video.playback_rate() - decision.rate).abs() > 1e-6 {
+        video.set_playback_rate(decision.rate);
+    }
+    // Autoplay is allowed for a muted video, but a browser may still have paused it: play whenever there is data.
+    if video.paused()
+        && video.ready_state() >= 2
+        && let Ok(promise) = video.play()
+    {
+        spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
+    }
+    let ticks = shared.ticks.get().wrapping_add(1);
+    shared.ticks.set(ticks);
+    let every = u32::try_from(TRIM_EVERY_MS / POLL_MS).unwrap_or(100).max(1);
+    if ticks.is_multiple_of(every)
+        && let Some(end) = trim_before(current)
+        && let Some(buffer) = shared.source_buffer.borrow().as_ref()
+        && !buffer.updating()
+    {
+        let _ = buffer.remove(0.0, end);
+    }
+}

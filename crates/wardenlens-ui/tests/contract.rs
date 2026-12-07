@@ -737,7 +737,11 @@ fn check_op(spec: &Value, types: &[TypeInfo], op: &Op) -> Res {
         .get("responses")
         .and_then(Value::as_object)
         .ok_or("no responses")?;
-    let success: Vec<&String> = responses.keys().filter(|k| k.starts_with('2')).collect();
+    // A WebSocket upgrade (`GET .../live/ws`, #305) has no `2xx`: its success is `101 Switching Protocols`.
+    let success: Vec<&String> = responses
+        .keys()
+        .filter(|k| k.starts_with('2') || k.as_str() == "101")
+        .collect();
     let code = if success.iter().any(|k| k.as_str() == "200") {
         "200"
     } else if let [only] = success.as_slice() {
