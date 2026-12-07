@@ -85,17 +85,32 @@ async fn assert_layout(f: &Fixture, width: u32) {
     let m = f
         .page()
         .evaluate(
-            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width }; })()",
+            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width, sw: document.documentElement.scrollWidth, tabs: Array.from(document.querySelectorAll('nav.nav a')).map(a => { const r = a.getBoundingClientRect(); return [r.left, r.right]; }) }; })()",
         )
         .await
         .unwrap();
     let n = |k: &str| m[k].as_f64().unwrap();
     assert_eq!(n("w"), f64::from(width), "viewport width: {m}");
+    // No sideways scroll at any width, and every navigation link lies inside the viewport (#535).
+    assert!(
+        n("sw") <= n("w"),
+        "{width}: the document overflows sideways: {m}"
+    );
+    let tabs = m["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 5, "{width}: five section links: {m}");
+    for t in tabs {
+        let (left, right) = (t[0].as_f64().unwrap(), t[1].as_f64().unwrap());
+        assert!(
+            left >= -0.5 && right <= n("w") + 0.5,
+            "{width}: a tab lies outside the viewport: {m}"
+        );
+    }
     if width < 768 {
-        // The bottom tab bar: from the left edge, below the page, labels shown. Its width is not asserted:
-        // measured at 360 px it is 459 px (the top bar's unbreakable slots widen the grid's `1fr` column, so
-        // the phone layout scrolls sideways); a defect of the shell (#535). The baselines
-        // record what the shell does today and are re-blessed when that is fixed.
+        // The bottom tab bar: from the left edge, below the page, labels shown, as wide as the viewport.
+        assert!(
+            n("nw") <= n("w") + 0.5,
+            "{width}: the tab bar fits the viewport: {m}"
+        );
         assert!(n("nl").abs() < 1.0, "{width}: {m}");
         assert!(
             n("nt") > n("mt"),

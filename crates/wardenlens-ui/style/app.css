@@ -62,7 +62,7 @@ body {
 
 .shell {
   display: grid;
-  grid-template-columns: var(--rail-w) 1fr;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
   grid-template-rows: var(--bar-h) 1fr;
   grid-template-areas: "rail top" "rail main";
   min-height: 100vh;
@@ -73,12 +73,20 @@ body {
   display: flex;
   align-items: center;
   gap: 1rem;
+  min-width: 0;
   padding: 0 1rem;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
-.topbar .brand { font-weight: 600; margin-right: auto; }
-.slot { color: var(--muted); font-size: 0.875rem; white-space: nowrap; }
+.topbar .brand { font-weight: 600; margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slot {
+  color: var(--muted);
+  font-size: 0.875rem;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .theme-toggle {
   font: inherit;
   color: var(--text);
@@ -111,7 +119,7 @@ body {
 .nav a[aria-current="page"] { background: var(--accent); color: var(--accent-text); }
 .nav .icon { width: 1.5rem; text-align: center; flex: none; }
 
-.main { grid-area: main; padding: 1.5rem; }
+.main { grid-area: main; padding: 1.5rem; min-width: 0; }
 .main h1 { margin-top: 0; font-size: 1.5rem; }
 .empty { color: var(--muted); }
 
@@ -132,7 +140,7 @@ body {
 /* Phones: a bottom tab bar. */
 @media (max-width: 599px) {
   .shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: var(--bar-h) 1fr var(--tab-h);
     grid-template-areas: "top" "main" "rail";
   }
@@ -145,7 +153,7 @@ body {
     position: sticky;
     bottom: 0;
   }
-  .nav a { flex: 1; flex-direction: column; gap: 0; padding: 0.25rem 0; font-size: 0.75rem; }
+  .nav a { flex: 1; min-width: 0; flex-direction: column; gap: 0; padding: 0.25rem 0; font-size: 0.75rem; }
   .nav .label {
     position: static;
     width: auto;
