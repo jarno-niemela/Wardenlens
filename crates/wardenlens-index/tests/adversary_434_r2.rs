@@ -19,6 +19,7 @@ use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, Username};
 use wardenlens_index::{Index, IndexError};
 
+#[expect(dead_code, reason = "this test does not use `own_lines_union`")]
 mod common;
 use common::proc_locks::{file_id, holds_lock, locks_union};
 

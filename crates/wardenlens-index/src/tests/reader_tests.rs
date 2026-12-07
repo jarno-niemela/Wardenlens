@@ -235,6 +235,7 @@ fn a_stored_key_of_the_wrong_length_is_a_corrupt_row_not_a_panic() {
 
 // The bounded multi-read of `/proc/locks`, shared with the integration tests (#550).
 #[path = "../../tests/common/proc_locks.rs"]
+#[expect(dead_code, reason = "these tests do not use `own_lines_union`")]
 mod proc_locks;
 use proc_locks::{file_id, holds_lock, locks_union};
 
@@ -326,23 +327,7 @@ fn a_held_lock_is_always_seen_while_other_threads_churn_locks() {
     let reader = idx.open_reader().unwrap();
     assert_eq!(reader.list_users().unwrap().len(), 1);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let churn: Vec<_> = (0..8)
-        .map(|_| {
-            let stop = std::sync::Arc::clone(&stop);
-            std::thread::spawn(move || {
-                // Enough entries that the table spans several pages of the kernel's output.
-                let files: Vec<_> = (0..24).map(|_| tempfile::tempfile().unwrap()).collect();
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    for file in &files {
-                        file.lock().unwrap();
-                    }
-                    for file in &files {
-                        file.unlock().unwrap();
-                    }
-                }
-            })
-        })
-        .collect();
+    let churn = adv550_churn(8, &stop);
     let unseen = (0..300).filter(|_| !holds_lock(&ino)).count();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for h in churn {

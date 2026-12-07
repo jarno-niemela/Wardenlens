@@ -16,6 +16,7 @@ use wardenlens_core::time::UnixMs;
 use wardenlens_core::user::{PasswordHash, Role, Username};
 use wardenlens_index::{Index, IndexError};
 
+#[expect(dead_code, reason = "this test does not use `own_lines_union`")]
 mod common;
 use common::proc_locks::{file_id, holds_lock, locks_union};
 
@@ -182,6 +183,7 @@ fn dropping_the_reader_keeps_the_index_posix_lock() {
     let mut idx = Index::open(&f.path).unwrap();
     let ino = file_id(&f.path);
     let before = locks_union(&ino);
+    assert!(!before.is_empty(), "the index holds a lock");
     for _ in 0..50 {
         let r = idx.open_reader().unwrap();
         r.auth_generation().unwrap();

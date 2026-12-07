@@ -10,8 +10,23 @@
 //!
 //! - "held" (`holds_lock`): `true` is always right; `false` is wrong only if every one of
 //!   `READS` reads missed a lock that is held (a bounded residual, not a clock: TEST-5).
-//! - "the set of lock lines" (`locks_union`): the deduplicated union over `READS` reads, so a
-//!   line missed by some reads is still in. It lacks a held line only if every read missed it.
+//! - "the set of lock lines" (`locks_union`, `own_lines_union`): the deduplicated union over
+//!   `READS` reads, so a line missed by some reads is still in. It lacks a held line only if every
+//!   read missed it.
+//!
+//! Further facts the reasoning rests on:
+//!
+//! - Closing a file descriptor releases this process's POSIX locks on that file synchronously, so
+//!   after `close` returns no later read lists them. A lock dropped *during* a read can still
+//!   appear in that read (the table is rendered a page at a time), so "gone" is asserted only
+//!   after the dropping call has returned.
+//! - A line with a `->` field is a *blocked waiter* (a thread in `F_SETLKW`), not a hold. It
+//!   carries the waiter's pid and file, so it is skipped: it would otherwise read as held.
+//! - The file is identified by `major:minor:inode` from `st_dev`/`st_ino`. That is the device the
+//!   kernel prints only where `st_dev` is the lock's superblock device; on btrfs subvolumes and
+//!   overlayfs the two can differ, and then nothing matches. The tests assert "held" first, so
+//!   such a mismatch fails visibly rather than passing silently. tmpfs and ext4 (the temp dir and
+//!   the cargo target dir) match.
 //!
 //! A single `read(2)` into a big buffer is no help: `seq_file` returns about a page per call.
 
@@ -40,7 +55,7 @@ pub(crate) fn file_id(path: &Path) -> FileId {
 }
 
 /// The lines of one complete read of `/proc/locks` that are locks of `kind` (`POSIX`, `FLOCK`)
-/// of this process, without the leading lock number (it changes from read to read).
+/// of this process (blocked waiters excluded), without the leading lock number (it changes from read to read).
 pub(crate) fn own_lines_in_one_read(kind: &str) -> Vec<String> {
     let pid = std::process::id().to_string();
     std::fs::read_to_string("/proc/locks")
@@ -48,7 +63,7 @@ pub(crate) fn own_lines_in_one_read(kind: &str) -> Vec<String> {
         .lines()
         .filter(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            f.contains(&kind) && f.contains(&pid.as_str())
+            f.contains(&kind) && f.contains(&pid.as_str()) && !f.contains(&"->")
         })
         .map(|l| {
             l.split_once(':')
@@ -57,6 +72,15 @@ pub(crate) fn own_lines_in_one_read(kind: &str) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+/// The deduplicated union of `READS` reads of [`own_lines_in_one_read`] for `kind`.
+pub(crate) fn own_lines_union(kind: &str) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    for _ in 0..READS {
+        all.extend(own_lines_in_one_read(kind));
+    }
+    all
 }
 
 /// The POSIX locks of this process on `id` in one complete read of `/proc/locks`.
