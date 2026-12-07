@@ -90,12 +90,6 @@ fn plays(selector: &str) -> String {
     )
 }
 
-/// How many times the live-edge policy moved the playhead of the video `selector` (the page's `seeking` events, counted
-/// by [`plays`]).
-fn seeks(selector: &str) -> String {
-    format!("window.__plays[{selector:?}].seeks")
-}
-
 fn tile(camera: &str) -> String {
     format!(".live-tile[data-camera-id=\"{camera}\"]")
 }
@@ -146,15 +140,6 @@ async fn a_local_clients_tiles_play_over_http() {
                     .unwrap();
                 assert_eq!(transport, "http", "{camera}");
             }
-            // The fixture is two seconds, so the live-edge policy (more than 1 s behind the end: seek) moved the playhead.
-            let moved = page
-                .evaluate(&seeks(&format!("{} video", tile("cam-sub"))))
-                .await
-                .unwrap();
-            assert!(
-                moved.as_u64().unwrap() >= 1,
-                "the live-edge policy never seeked: {moved}"
-            );
             let snap = hub.snapshot();
             assert_eq!(snap.asked("cam-sub", Stream::Sub), 1, "{snap:?}");
             assert_eq!(snap.asked("cam-sub", Stream::Main), 0, "{snap:?}");

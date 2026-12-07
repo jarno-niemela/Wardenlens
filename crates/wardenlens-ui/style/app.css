@@ -278,7 +278,9 @@ body {
   margin: 0;
   padding: 0.125rem 0.5rem;
   border-radius: 0.25rem;
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
   font-weight: 600;
 }
 .live-full-close {
@@ -290,9 +292,9 @@ body {
   font: inherit;
   font-size: 1.5rem;
   line-height: 1;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.6);
-  border: 1px solid rgba(255, 255, 255, 0.6);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
   border-radius: 50%;
   cursor: pointer;
 }
