@@ -173,6 +173,48 @@ pub(super) fn impl_blocks(code: &str) -> Vec<(&str, &str)> {
     out
 }
 
+/// Every `cfg_attr(` attribute of `code` (without white space) that sets a `path` or includes a
+/// file: `#[cfg_attr(all(), path = "x.rs")] mod m;` loads a module the walkers never read, though
+/// no `#[path` appears.
+pub(super) fn cfg_attr_loads_a_file(code: &str) -> bool {
+    code.match_indices("cfg_attr(").any(|(at, _)| {
+        let mut depth = 0_usize;
+        let end = code[at..]
+            .bytes()
+            .position(|b| {
+                match b {
+                    b'[' => depth += 1,
+                    b']' if depth == 0 => return true,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                false
+            })
+            .map_or(code.len(), |e| at + e);
+        let attr = &code[at..end];
+        attr.contains("path=") || attr.contains("include!")
+    })
+}
+
+/// The statements of `code` (without white space) that name `wardenlens_api` and a router in the
+/// same path: from the crate name to the next `;` or `(`, so a call
+/// (`wardenlens_api::router_with_sessions(`), an import with or without a group
+/// (`use wardenlens_api::{x, router};`) and a rename (`.. as r;`) each count once. A glob import
+/// of the crate and a rename of the crate itself are counted as one each, because they would
+/// hide a router builder from the names.
+pub(super) fn api_router_uses(code: &str) -> Vec<&str> {
+    code.match_indices("wardenlens_api")
+        .filter_map(|(at, _)| {
+            let end = code[at..].find([';', '(']).map_or(code.len(), |e| at + e);
+            let stmt = &code[at..end];
+            (stmt.contains("router")
+                || stmt.contains("::*")
+                || stmt.starts_with("wardenlens_apias"))
+            .then_some(stmt)
+        })
+        .collect()
+}
+
 /// What no `wiring/` source may contain, whoever it is (`code` is without white space). `home`
 /// is the timed-lock module, which defines `lock_until` and `try_lock`.
 pub(super) fn check_banned(path: &str, code: &str, home: bool, index_rs: bool) {
@@ -201,6 +243,10 @@ pub(super) fn check_banned(path: &str, code: &str, home: bool, index_rs: bool) {
             "{path}: `{needle}` is banned in wiring/"
         );
     }
+    assert!(
+        !cfg_attr_loads_a_file(code),
+        "{path}: a `cfg_attr` that sets a `path` or includes a file is banned in wiring/"
+    );
     check_test_mods(path, code);
     assert!(
         home || !code.contains("try_lock"),
@@ -413,9 +459,13 @@ pub(super) fn trait_candidates(header: &str) -> Vec<&str> {
     let mut rest = header.strip_prefix("impl").unwrap_or(header);
     if rest.starts_with('<') {
         // Skip the generics by angle matching; the `>` of a `->` does not close one.
-        let (mut depth, mut end) = (0_usize, rest.len());
+        let (mut depth, mut end, mut brace) = (0_usize, rest.len(), 0_usize);
         for (i, b) in rest.bytes().enumerate() {
             match b {
+                // A const argument `{ N < 2 }` has angle brackets of its own.
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                _ if brace > 0 => {}
                 b'<' => depth += 1,
                 b'>' if !rest[..i].ends_with('-') => {
                     depth -= 1;
@@ -446,40 +496,86 @@ pub(super) fn names_port(header: &str, word: &str) -> bool {
         .any(|path| path.rsplit("::").next() == Some(word))
 }
 
-/// Every `impl` header of `code` that implements a port trait, as (position, header, body),
-/// wherever it sits: after any character, in a nested module, path-qualified, behind an attribute.
-pub(super) fn port_impls(code: &str) -> Vec<(usize, &str, &str)> {
+/// True when the `impl` at `at` of `code` (without white space) is a type, not an item: it
+/// follows a `:`, `(`, `,`, `&`, `&mut`, `<`, `=` or `->` (`fn f(x: impl Trait)`, `Vec<impl Trait>`,
+/// `-> impl Trait`), where no impl block can start.
+pub(super) fn impl_is_a_type(code: &str, at: usize) -> bool {
+    let before = &code[..at];
+    before.ends_with("->")
+        || before.ends_with("&mut")
+        || before.ends_with([':', '(', ',', '&', '<', '='])
+}
+
+/// Where the header of the `impl` at `at` ends: the `{` of its body, found by matching `<>`, `()`,
+/// `[]` and `{}` together. A `{` inside open angle brackets, parentheses or brackets (a const
+/// argument `Width<{ 2 - 1 }>`, an array length) is part of the header. `Err` holds the text
+/// scanned when the header cannot be parsed: a `;` or the end of the text comes first, or a `}`
+/// closes nothing.
+pub(super) fn header_end(code: &str, at: usize) -> Result<usize, &str> {
+    let bytes = code.as_bytes();
+    let (mut angle, mut group, mut brace) = (0_usize, 0_usize, 0_usize);
+    for (i, b) in bytes.iter().enumerate().skip(at) {
+        match b {
+            b'{' if angle == 0 && group == 0 && brace == 0 => return Ok(i),
+            b'{' => brace += 1,
+            b'}' if brace > 0 => brace -= 1,
+            b'}' => return Err(&code[at..=i]),
+            _ if brace > 0 => {}
+            b'(' | b'[' => group += 1,
+            b')' | b']' => group = group.saturating_sub(1),
+            b'<' => angle += 1,
+            // The `>` of a `->` closes nothing.
+            b'>' if !code[..i].ends_with('-') => angle = angle.saturating_sub(1),
+            // The `;` of an array type `[u8; N]` is inside a group.
+            b';' if group == 0 => return Err(&code[at..=i]),
+            _ => {}
+        }
+    }
+    Err(&code[at..])
+}
+
+/// Every `impl` item of `code`, as (position, header, position of the `{` that opens its body).
+/// A header that cannot be parsed and names a port trait or `SharedIndex` is refused here (fail
+/// closed); one that names neither (`fn implement();`) cannot be an impl of either.
+pub(super) fn impl_headers(code: &str) -> Vec<(usize, &str, usize)> {
     let mut out = Vec::new();
     for (at, _) in code.match_indices("impl") {
-        let Some(open) = code[at..].find('{').map(|o| o + at) else {
-            continue;
-        };
-        let header = &code[at..open];
-        // `-> impl Trait` is a type, not an impl block.
-        if code[..at].ends_with("->") {
+        if impl_is_a_type(code, at) {
             continue;
         }
-        if names_port(header, "TokenStore") || names_port(header, "SegmentLister") {
-            out.push((at, header, &code[open..block_end(code, open)]));
+        match header_end(code, at) {
+            Ok(open) => out.push((at, &code[at..open], open)),
+            Err(scanned) => assert!(
+                !["TokenStore", "SegmentLister", "SharedIndex"]
+                    .iter()
+                    .any(|n| scanned.contains(n)),
+                "an `impl` header that cannot be parsed names a port or `SharedIndex`: {scanned:?}"
+            ),
         }
     }
     out
 }
 
+/// Every `impl` header of `code` that implements a port trait, as (position, header, body),
+/// wherever it sits: after any character, in a nested module, path-qualified, behind an attribute.
+pub(super) fn port_impls(code: &str) -> Vec<(usize, &str, &str)> {
+    impl_headers(code)
+        .into_iter()
+        .filter(|(_, header, _)| {
+            names_port(header, "TokenStore") || names_port(header, "SegmentLister")
+        })
+        .map(|(at, header, open)| (at, header, &code[open..block_end(code, open)]))
+        .collect()
+}
+
 /// Every `impl` header of `code` that names `SharedIndex` at all (any trait, any spelling), as
 /// (position, header, body).
 pub(super) fn shared_index_impls(code: &str) -> Vec<(usize, &str, &str)> {
-    let mut out = Vec::new();
-    for (at, _) in code.match_indices("impl") {
-        let Some(open) = code[at..].find('{').map(|o| o + at) else {
-            continue;
-        };
-        let header = &code[at..open];
-        if header.contains("SharedIndex") {
-            out.push((at, header, &code[open..block_end(code, open)]));
-        }
-    }
-    out
+    impl_headers(code)
+        .into_iter()
+        .filter(|(_, header, _)| header.contains("SharedIndex"))
+        .map(|(at, header, open)| (at, header, &code[open..block_end(code, open)]))
+        .collect()
 }
 
 /// Every impl naming `SharedIndex` in `code` is one of `allowed`, once each, at the top level.
@@ -570,13 +666,29 @@ pub(super) fn check_cli_source(path: &str, code: &str) {
     for needle in ["SharedIndexas", "TokenStoreas", "SegmentListeras"] {
         assert!(!code.contains(needle), "{path}: `{needle}`");
     }
-    for needle in ["macro_rules!", "r#", "#[path"] {
+    for needle in ["macro_rules!", "r#", "#[path", "include!"] {
         assert!(
             !code.contains(needle),
             "{path}: `{needle}` is banned in the CLI"
         );
     }
+    assert!(
+        !cfg_attr_loads_a_file(code),
+        "{path}: a `cfg_attr` that sets a `path` or includes a file is banned in the CLI"
+    );
+    check_no_router(path, code);
     check_test_mods(path, code);
+}
+
+/// Only `wiring/mod.rs` builds a router (`check_router_store` pins its two calls): any other
+/// source naming a `wardenlens_api` router builder (a call, an import, a group import, a rename of
+/// the crate or a glob) could hand the API its own token store.
+pub(super) fn check_no_router(path: &str, code: &str) {
+    let uses = api_router_uses(code);
+    assert!(
+        uses.is_empty(),
+        "{path}: a `wardenlens_api` router builder outside wiring/mod.rs: {uses:?}"
+    );
 }
 
 /// Every source of the CLI outside `src/wiring` (the top-level directory only: a nested module
@@ -636,26 +748,32 @@ pub(super) fn fn_defs<'a>(code: &'a str, name: &str) -> Vec<&'a str> {
 ///   `impl .. SharedIndex` (whatever the trait is called) is in the allowed set, once each, at the
 ///   top level; `type` aliases and inline modules (with or without a visibility) are refused;
 ///   `Caller` is named 3 times; the only `cfg` are the two the file has today;
-/// - in every `wiring/` source: `macro_rules!`, `r#`, `#[path`, `include!` are refused; `Caller`,
-///   `IndexCell` and the `as` renames of the port traits and the handle are refused outside
-///   `index.rs`/`cell.rs`; no port impl outside `index.rs`; the allowed set of `auth.rs`; and in
-///   `wiring/mod.rs` the token store handed to the router is pinned (`check_router_store`);
-/// - in every other CLI source (`src/` but `src/wiring`, found by path): no impl of a trait whose
-///   path ends in `TokenStore` or `SegmentLister` (any generics, any `where`), no impl for
-///   `SharedIndex`, no `as` rename of the port traits or the handle, `macro_rules!`, `r#` or
-///   `#[path`;
+/// - in every `wiring/` source, `index.rs` and `cell.rs` included: `macro_rules!`, `r#`, `#[path`,
+///   `include!` and a `cfg_attr` that sets a `path` or includes a file are refused; no port impl
+///   and no impl naming `SharedIndex` outside `index.rs` (`auth.rs` has its allowed set); the `as`
+///   renames of the port traits and the handle; no `wardenlens_api` router builder outside
+///   `wiring/mod.rs`; `Caller` and `IndexCell` are refused outside `index.rs`/`cell.rs`; and in
+///   `wiring/mod.rs` the token store handed to the router is pinned (`check_router_store`), the
+///   two router calls being the whole count of router uses (an import or rename adds one);
+/// - impl headers are cut at the `{` that opens the body, matching `<>`, `()`, `[]` and `{}`
+///   together (a braced const argument is part of the header); a header that cannot be parsed and
+///   names a port or `SharedIndex` is refused; `impl Trait` after `:`, `(`, `,`, `&`, `<`, `=` or
+///   `->` is a type;
+/// - in every other CLI source (`src/` but `src/wiring`, found by path): the same bans, and
+///   `include!` / `cfg_attr(.. path ..)` crate-wide;
 /// - every test module (`mod tests;`, `mod tests {`, `mod r#tests`) in a CLI source carries
 ///   `#[cfg(test)]`, which is why the walkers may skip the files and directories they load;
 /// - the behaviour: `a_router_built_by_build_router_takes_the_pre_auth_share_for_token_lookups`
-///   floods the router `build_router` builds, so a wrapper handed to the router that picks the
-///   wrong share fails whatever its spelling.
+///   floods the router `build_router` builds, for both `Sessions` variants, so a wrapper handed to
+///   the router that picks the wrong share fails whatever its spelling.
 ///
-/// Out of scope, stated: a macro from another crate; a build script or proc macro; a wrapper
-/// type from another crate passed to the router in `build_router` (caught only by the behavioural
-/// test above); `cfg_attr(path = ..)` or any edit that makes `index.rs` not the file scanned
-/// (`#[path` is refused in the text, but an attribute spelled through another macro is not
-/// seen); the share `auth.rs`'s own helpers pick (behavioural tests; `auth.rs` may contain no
-/// `cfg`); `cfg(test)`-only code in other crates; anything the compiler rejects.
+/// Out of scope, stated: a macro from another crate; a build script or proc macro; a share change
+/// made inside `wardenlens_api` itself (a wrapper from another crate passed to the router is
+/// caught by `check_router_store` and the behavioural test above); an attribute that loads a
+/// module file and is spelled through another macro (`#[path`, `include!` and `cfg_attr` with a
+/// `path` are refused in the text); the share `auth.rs`'s own helpers pick (behavioural tests;
+/// `auth.rs` may contain no `cfg`); `cfg(test)`-only code in other crates; anything the compiler
+/// rejects.
 pub(super) fn check_ports(path: &str, code: &str) {
     assert!(
         PIN_CFGS.iter().all(|c| code.matches(c).count() == 1) && code.matches("cfg").count() == 2,
@@ -803,6 +921,7 @@ pub(super) fn check_index_source(path: &str, text: &str) {
     assert!(text.is_ascii(), "{path}: the source is not ASCII");
     let code = code_only(text);
     check_banned(path, &code, false, false);
+    check_no_router(path, &code);
     assert_eq!(
         without_background_impls(&code)
             .matches("lock_background")
@@ -839,6 +958,15 @@ pub(super) fn check_index_source(path: &str, text: &str) {
 pub(super) fn check_cell_source(path: &str, text: &str) {
     let code = code_only(text);
     check_banned(path, &code, true, true);
+    assert!(
+        port_impls(&code).is_empty(),
+        "{path}: a port impl (`TokenStore`, `SegmentLister`) outside wiring/index.rs"
+    );
+    check_shared_index_impls_elsewhere(path, &code);
+    check_no_router(path, &code);
+    for needle in ["TokenStoreas", "SegmentListeras", "SharedIndexas"] {
+        assert!(!code.contains(needle), "{path}: `{needle}` in cell.rs");
+    }
     for (at, _) in code.match_indices("mod") {
         let item = at == 0
             || code[..at].ends_with([';', '{', '}', ']', ')'])
@@ -922,8 +1050,9 @@ pub(super) fn check_router_store(path: &str, code: &str) {
     for needle in ["router_with_sessions(", "router_with_sessions_unavailable("] {
         assert_eq!(code.matches(needle).count(), 1, "{path}: `{needle}` count");
     }
+    // The two calls, and nothing else: an import, a group import or a rename counts too.
     assert_eq!(
-        code.matches("wardenlens_api::router").count(),
+        api_router_uses(code).len(),
         2,
         "{path}: a router built outside `build_router`"
     );
@@ -941,6 +1070,9 @@ pub(super) fn check_other_source(path: &str, code: &str) {
         "{path}: a port impl (`TokenStore`, `SegmentLister`) outside wiring/index.rs"
     );
     check_shared_index_impls_elsewhere(path, code);
+    if !path.ends_with("wiring/mod.rs") {
+        check_no_router(path, code);
+    }
     for needle in [
         "Caller",
         "IndexCell",

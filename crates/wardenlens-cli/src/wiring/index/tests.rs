@@ -835,3 +835,5 @@ mod adversary_509_r2;
 mod adversary_509_r3;
 
 mod scan_r4;
+
+mod adversary_509_r4;
