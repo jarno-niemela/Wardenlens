@@ -89,7 +89,7 @@ async fn history_length(f: &Fixture) -> u64 {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn a_click_on_every_section_updates_the_address_bar_and_pushes_one_entry() {
     tokio::time::timeout(GUARD, async {
         let world = World::new()
@@ -129,7 +129,7 @@ async fn a_click_on_every_section_updates_the_address_bar_and_pushes_one_entry()
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn focus_and_enter_on_every_section_updates_the_address_bar() {
     tokio::time::timeout(GUARD, async {
         let world = World::new()
@@ -160,7 +160,7 @@ async fn focus_and_enter_on_every_section_updates_the_address_bar() {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn back_and_forward_walk_the_visited_sections_and_a_reload_stays_on_the_current_one() {
     tokio::time::timeout(GUARD, async {
         let world = World::new()
@@ -213,6 +213,48 @@ async fn back_and_forward_walk_the_visited_sections_and_a_reload_stays_on_the_cu
             .await
             .unwrap();
             assert_path(f, &format!("/{last}")).await;
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A click on the link of the section already shown is made a no-op by preventing its default before the router's
+/// window listener (location/mod.rs:311) sees it; a ctrl click, a shift click and a middle click on it keep their
+/// normal behaviour (default not prevented). A window listener registered at the end of the bubbling records the
+/// flag and then prevents the default itself, so that no new tab opens.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+async fn only_a_plain_primary_click_on_the_shown_section_is_made_a_no_op() {
+    tokio::time::timeout(GUARD, async {
+        let world = World::new()
+            .with_user(USER, wardenlens_core::user::Role::Viewer)
+            .unwrap();
+        let f = Fixture::start(world, wardenlens_e2e::dist::load_default().unwrap())
+            .await
+            .unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            // Live is the shown section after sign-in.
+            let js = format!(
+                "(() => {{ const a = {}; const out = {{}}; \
+                 const rec = (name, init) => {{ let seen = null; \
+                   const h = (e) => {{ seen = e.defaultPrevented; e.preventDefault(); }}; \
+                   window.addEventListener('click', h); \
+                   a.dispatchEvent(new MouseEvent('click', Object.assign({{ bubbles: true, cancelable: true }}, init))); \
+                   window.removeEventListener('click', h); out[name] = seen; }}; \
+                 rec('plain', {{}}); rec('ctrl', {{ ctrlKey: true }}); rec('shift', {{ shiftKey: true }}); \
+                 rec('middle', {{ button: 1 }}); return JSON.stringify(out); }})()",
+                link("live")
+            );
+            let out = f.page().evaluate(&js).await.unwrap();
+            let out: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+            assert_eq!(
+                out,
+                json!({"plain": true, "ctrl": false, "shift": false, "middle": false})
+            );
         })
         .await
         .unwrap();

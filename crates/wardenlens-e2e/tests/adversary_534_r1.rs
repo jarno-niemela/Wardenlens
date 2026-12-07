@@ -102,7 +102,7 @@ async fn shown(f: &Fixture, root: &str) {
 
 /// A click on the link of the section already shown is a same-path navigation: no new entry.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn a_click_on_the_current_section_pushes_no_entry() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -129,7 +129,7 @@ async fn a_click_on_the_current_section_pushes_no_entry() {
 /// Two clicks in one task (the second before the router reacts to the first): the address bar ends on the second
 /// section, and back returns to a section that is consistent with the address bar.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn two_clicks_in_one_task_end_on_the_second_section() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -157,7 +157,7 @@ async fn two_clicks_in_one_task_end_on_the_second_section() {
 /// Away and back in one task (archive then live): the router is left with a pending navigation that no route
 /// match completes. The next click must still update the address bar, and back must still work.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn away_and_back_in_one_task_leaves_navigation_working() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -190,7 +190,7 @@ async fn away_and_back_in_one_task_leaves_navigation_working() {
 
 /// The skip link is a same-path hash navigation; after it, a section click and back still agree with the page.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn the_skip_link_then_a_section_then_back_stay_consistent() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -221,7 +221,7 @@ async fn the_skip_link_then_a_section_then_back_stay_consistent() {
 /// Opening a protected section anonymously: the guard replaces it with login, the login replaces it with the
 /// section. No extra entry, and the address bar shows the section.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn a_deep_link_through_login_lands_on_the_section_without_extra_entries() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -257,7 +257,7 @@ async fn a_deep_link_through_login_lands_on_the_section_without_extra_entries() 
 /// After sign-out on a section, the address bar shows login with the section as `next`; back to an earlier
 /// section while signed out lands on login again (never shows a section).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn sign_out_then_back_returns_to_login() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -266,6 +266,13 @@ async fn sign_out_then_back_returns_to_login() {
                 sign_in(f).await;
                 click(f, "archive").await;
                 shown(f, "archive").await;
+                // The page's animation frames are held in a queue the test flushes, so that the frame callback of
+                // the sign-out's path change (the workaround of `Root` runs one frame after a path change) is still
+                // pending when back is pressed: that is the superseded path the newest-path check must refuse.
+                f.page()
+                    .evaluate("window.__q = []; window.requestAnimationFrame = (cb) => { window.__q.push(cb); return window.__q.length; }; window.__flush = () => { const q = window.__q.splice(0); q.forEach((cb) => cb(0)); return q.length; }; true")
+                    .await
+                    .unwrap();
                 f.page()
                     .evaluate("document.getElementById('logout-button').click()")
                     .await
@@ -275,12 +282,37 @@ async fn sign_out_then_back_returns_to_login() {
                 )
                 .await
                 .unwrap();
-                f.wait_for(&ready_is("login")).await.unwrap();
+                // Logs every history write (method, target, and the address when it ran) from here on.
+                f.page().evaluate("window.__push = []; for (const m of ['pushState','replaceState']) { const o = history[m].bind(history); history[m] = (s, t, u) => { window.__push.push(m + ' ' + u + ' @' + location.pathname + location.search); return o(s, t, u); }; } true").await.unwrap();
+                let before = history_length(f).await;
                 f.page().evaluate("history.back()").await.unwrap();
                 f.wait_for("location.pathname === '/login' && location.search === '?next=%2Flive'")
                     .await
                     .unwrap();
+                // Three flushes (a callback queued by a flush runs in the next): every frame callback has run.
+                for _ in 0..3 {
+                    f.page().evaluate("window.__flush()").await.unwrap();
+                }
+                f.wait_for("location.pathname + location.search === '/login?next=%2Flive'")
+                    .await
+                    .unwrap();
+                // Every history write since the back: the router's one replace (the guard's redirect) and no push.
+                // Mutant "newest-path check removed" pushes the superseded `/login?next=%2Farchive`.
+                let log = f
+                    .page()
+                    .evaluate("JSON.stringify(window.__push)")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    log.as_str().unwrap(),
+                    r#"["replaceState /login?next=%2Flive @/live"]"#
+                );
+                // The settle frames of the readiness marker are queued too; running them reports login ready.
+                for _ in 0..4 {
+                    f.page().evaluate("window.__flush()").await.unwrap();
+                }
                 f.wait_for(&ready_is("login")).await.unwrap();
+                assert_eq!(history_length(f).await, before);
             })
             .await
             .unwrap();
@@ -292,7 +324,7 @@ async fn sign_out_then_back_returns_to_login() {
 /// From the root path `/` and from a detail path of a section (both Live), a click still updates the address bar, and back
 /// returns to the path the page was opened at.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn from_the_root_and_from_a_detail_path_a_click_pushes() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -322,7 +354,7 @@ async fn from_the_root_and_from_a_detail_path_a_click_pushes() {
 
 /// A reload after keyboard navigation and after back lands on the section shown.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
 async fn a_reload_after_back_lands_on_the_section_shown() {
     tokio::time::timeout(GUARD, async {
         start()

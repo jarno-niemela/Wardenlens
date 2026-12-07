@@ -9,6 +9,7 @@ use web_sys::{Headers, RequestCredentials, RequestInit, RequestMode, RequestRedi
 use crate::api::client::{MAX_BODY, Request, Response, Transport, TransportError};
 use crate::api::resilience::Sleeper;
 use crate::layout::Viewport;
+use crate::routes::same_address;
 use crate::theme::Theme;
 
 /// The same-origin `fetch` transport: `mode: "same-origin"` (a cross-origin URL is refused by the browser, so the
@@ -195,22 +196,55 @@ pub fn after_frames(frames: u32, then: impl FnOnce() + 'static) {
     let _ = window.request_animation_frame(next.unchecked_ref());
 }
 
-/// Pushes `path` onto the browser history when the address bar is not showing it yet; returns whether it pushed.
-/// A window or history the browser refuses, which none does, pushes nothing.
+/// The address bar's full path: pathname, search and hash (empty when there is no window).
+fn shown_full_path() -> String {
+    let Some(location) = web_sys::window().map(|w| w.location()) else {
+        return String::new();
+    };
+    let part = |value: Result<String, wasm_bindgen::JsValue>| value.unwrap_or_default();
+    format!(
+        "{}{}{}",
+        part(location.pathname()),
+        part(location.search()),
+        part(location.hash())
+    )
+}
+
+/// Pushes `path` (pathname, search and hash) onto the browser history when the address bar is not showing it yet,
+/// compared with [`same_address`] (the router's path is decoded, the address bar's is not); returns whether it
+/// pushed. A window or history the browser refuses, which none does, pushes nothing.
 pub fn push_path_if_absent(path: &str) -> bool {
     let Some(window) = web_sys::window() else {
         return false;
     };
-    if window
-        .location()
-        .pathname()
-        .is_ok_and(|shown| shown == path)
-    {
+    if same_address(&shown_full_path(), path) {
         return false;
     }
     window.history().is_ok_and(|h| {
         h.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(path))
             .is_ok()
+    })
+}
+
+/// Whether `ev` is a plain primary click on a link whose target is the address the address bar already shows and
+/// that is also the router's current path (`router_path`; an earlier click of the same task may have moved the router
+/// on before the address bar follows). The
+/// router's document-level handler skips events whose default is prevented (`leptos_router` 0.8.17
+/// location/mod.rs:311), so the caller prevents the default of such a click to make it a no-op; any modifier key or
+/// other button keeps its normal behaviour.
+pub fn is_plain_click_on_shown_link(ev: &web_sys::MouseEvent, router_path: &str) -> bool {
+    if ev.button() != 0 || ev.meta_key() || ev.alt_key() || ev.ctrl_key() || ev.shift_key() {
+        return false;
+    }
+    let Some(anchor) = ev
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|e| e.closest("a").ok().flatten())
+    else {
+        return false;
+    };
+    anchor.get_attribute("href").is_some_and(|href| {
+        same_address(&shown_full_path(), &href) && same_address(router_path, &href)
     })
 }
 
