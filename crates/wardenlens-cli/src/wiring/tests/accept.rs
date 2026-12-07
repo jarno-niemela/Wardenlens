@@ -50,6 +50,7 @@ async fn partial_header_and_idle_connections_are_closed_and_recording_continues(
             vec![CameraInput {
                 camera: camera("cam-ok", "192.0.2.10"),
                 source: Fake::Live(Some(rx)),
+                sub: None,
             }],
             short(Duration::from_secs(2)),
         )

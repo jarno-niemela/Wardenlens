@@ -13,6 +13,7 @@
   only on the listener, ALPN, the certificate recipe and the `Secure`/HSTS rules stand.
 - Defers to: ADR 0012 (the first outbound TLS client, #278) and ADR 0015 (the `tailscale serve` front end, #372), which are named,
   not decided, here.
+- Amended by ADR 0012 (#278), **section 4** only: the Tapo client gets two camera-pin connectors (TLS 1.3 only unless a recorded measurement says otherwise), and the **enrolment connector** accepts any end-entity certificate while still verifying the handshake signature against the leaf it shows (ADR 0012 section 6). Extended by ADR 0012, **section 5**: inventory rows 24 to 30 (ADR 0012 section 4.4).
 
 Cameras are referred to by inventory id only; this ADR needs none. Hosts in examples are `*.example.test`. Every number below was
 observed on this host on 2026-12-04 unless it says "not observed". The prototype of Appendix A lives outside the workspace

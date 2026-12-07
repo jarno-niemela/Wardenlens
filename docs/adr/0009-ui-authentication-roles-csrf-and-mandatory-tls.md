@@ -12,6 +12,7 @@
 - Owns: cross-ADR rulings R1 (the `Origin` rule and its keys), R6 (`Secure` and HSTS) and the CSRF header of R2. ADR 0007, 0008 and
   0010 cite them. Defers to: ADR 0014 (operating modes, spike #345) and ADR 0015 (Tailscale, spike #372), which are named, not
   decided, here.
+- Filled in by ADR 0012 (#278): the section 6.2 row "camera-change and vendor-account routes" is the route list of ADR 0012 section 10 (all `Admin`; CSRF `Always` on unsafe methods and `Never` on `GET`, the same reading as the table's other rows). The `tls12` remark of Owner action 1 (the Tapo client needs `tls12`) is superseded: ADR 0012 section 6.2 makes the Tapo connector TLS 1.3 only unless a recorded measurement says otherwise (the cargo feature stays for that case).
 
 Examples use `*.example` / `*.invalid` names and `192.0.2.x` (TEST-NET-1) only; the Tailscale address ranges are named by
 reference to ADR 0015 and Tailscale's documentation, never written out (ARCH-7). Crate facts marked "observed" were read from the
@@ -1103,7 +1104,7 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    | crate | version | licence | status |
    |---|---|---|---|
    | `argon2` (RustCrypto) with `password-hash` and `zeroize` features | not observed (not in the local cache); the 0.5 line is expected | MIT OR Apache-2.0 expected, not observed | #292 records version, licence, transitive crates, owners; `deny.toml` allows both expected licences |
-   | `rustls`, `default-features = false`, features `ring`, `std`, `tls12` (the Tapo client of ADR 0012 needs `tls12`; the server pins 1.3) | 0.23.46 observed (a 0.24.0-dev line also exists; use the stable one) | Apache-2.0 OR ISC OR MIT, observed; allowed | the stable line; shared with the Tapo client |
+   | `rustls`, `default-features = false`, features `ring`, `std`, `tls12` (the Tapo client of ADR 0012 needs `tls12`; the server pins 1.3) *[ADR 0012 section 6.2: TLS 1.3 only by default; `tls12` only after a recorded measurement]* | 0.23.46 observed (a 0.24.0-dev line also exists; use the stable one) | Apache-2.0 OR ISC OR MIT, observed; allowed | the stable line; shared with the Tapo client |
    | `ring` | 0.17.14 observed | `Apache-2.0 AND ISC` observed; both allowed | needs a C compiler in the build |
    | `rustls-webpki` | 0.103.16 observed | ISC, allowed | |
    | `rustls-pki-types` | 1.15.1 observed | MIT OR Apache-2.0, allowed | |
