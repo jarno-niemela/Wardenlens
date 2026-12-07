@@ -233,37 +233,23 @@ fn a_stored_key_of_the_wrong_length_is_a_corrupt_row_not_a_panic() {
 
 // --- round 2: descriptors, generation, random, sidecars, symlink ------------------------------
 
-/// The POSIX (fcntl) locks this process holds on inode `ino`, from `/proc/locks`.
-fn posix_locks_on(ino: u64) -> usize {
-    let pid = std::process::id().to_string();
-    let suffix = format!(":{ino}");
-    std::fs::read_to_string("/proc/locks")
-        .unwrap()
-        .lines()
-        .filter(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            f.contains(&"POSIX")
-                && f.contains(&pid.as_str())
-                && f.iter().any(|w| w.ends_with(&suffix))
-        })
-        .count()
-}
+// The bounded multi-read of `/proc/locks`, shared with the integration tests (#550).
+#[path = "../../tests/common/proc_locks.rs"]
+#[expect(dead_code, reason = "these tests do not use `own_lines_union`")]
+mod proc_locks;
+use proc_locks::{file_id, holds_lock, locks_union};
 
 #[test]
 fn dropping_the_index_keeps_the_readers_posix_lock_without_any_further_read() {
-    use std::os::unix::fs::MetadataExt;
     let (f, mut idx) = open_new();
     add(&mut idx, "alice");
-    let ino = std::fs::metadata(&f.path).unwrap().ino();
+    let ino = file_id(&f.path);
     let reader = idx.open_reader().unwrap();
     assert_eq!(reader.list_users().unwrap().len(), 1);
-    assert!(
-        posix_locks_on(ino) > 0,
-        "WAL connections hold a shared lock"
-    );
+    assert!(holds_lock(&ino), "WAL connections hold a shared lock");
     drop(idx);
     // No read in between: a close of the `flock` dup would have dropped the lock already.
-    assert!(posix_locks_on(ino) > 0);
+    assert!(holds_lock(&ino));
     drop(reader);
 }
 
@@ -326,4 +312,125 @@ fn a_hostile_sidecar_after_the_reader_open_is_refused() {
     ));
     std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(mode & 0o777)).unwrap();
     assert!(idx.open_reader().is_ok());
+}
+
+/// #550 regression: `holds_lock` answers true for a lock that is held all along while other
+/// threads take and drop locks (as the parallel tests, and other processes on the host, do). A
+/// single read of `/proc/locks` misses it in about 1 to 2 percent of reads under this churn
+/// (measured), so a version that takes one read per question fails over 300 questions in most
+/// runs (measured: 10 of 10 runs with the mutant). Bounded by counts, not time (TEST-5).
+#[test]
+fn a_held_lock_is_always_seen_while_other_threads_churn_locks() {
+    let (f, mut idx) = open_new();
+    add(&mut idx, "alice");
+    let ino = file_id(&f.path);
+    let reader = idx.open_reader().unwrap();
+    assert_eq!(reader.list_users().unwrap().len(), 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = adv550_churn(8, &stop);
+    let unseen = (0..300).filter(|_| !holds_lock(&ino)).count();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in churn {
+        h.join().unwrap();
+    }
+    assert_eq!(unseen, 0, "a held lock went unseen {unseen} times");
+    // A lock that is gone is reported gone: no snapshot invents one.
+    drop(reader);
+    drop(idx);
+    assert!(!holds_lock(&ino));
+    assert!(locks_union(&ino).is_empty());
+}
+
+// --- #550 adversary -----------------------------------------------------------------------------
+
+/// Spawns `n` threads that flock/unlock 24 tempfiles each until `stop` is set.
+fn adv550_churn(
+    n: usize,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    (0..n)
+        .map(|_| {
+            let stop = std::sync::Arc::clone(stop);
+            std::thread::spawn(move || {
+                let files: Vec<_> = (0..24).map(|_| tempfile::tempfile().unwrap()).collect();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for file in &files {
+                        file.lock().unwrap();
+                    }
+                    for file in &files {
+                        file.unlock().unwrap();
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// `locks_union` (the base of every `== before` assertion) lists a held lock under churn: the union
+/// over many reads is empty only if every read missed it.
+#[test]
+fn adv550_the_union_over_reads_lists_a_held_lock_under_churn() {
+    let (f, mut idx) = open_new();
+    add(&mut idx, "alice");
+    let ino = file_id(&f.path);
+    let reader = idx.open_reader().unwrap();
+    assert_eq!(reader.list_users().unwrap().len(), 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = adv550_churn(8, &stop);
+    let empty = (0..150).filter(|_| locks_union(&ino).is_empty()).count();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in churn {
+        h.join().unwrap();
+    }
+    assert_eq!(empty, 0, "the union missed a held lock {empty}/150 times");
+    drop(reader);
+    drop(idx);
+}
+
+/// The helper must never report a really dropped lock as held, even under churn: closing a second
+/// descriptor on the database inode drops every POSIX lock this process holds on it (the exact
+/// failure mode the original test guards), and the helper must then say "no".
+#[test]
+fn adv550_a_lock_dropped_by_closing_a_dup_descriptor_is_reported_gone_under_churn() {
+    let (f, mut idx) = open_new();
+    add(&mut idx, "alice");
+    let ino = file_id(&f.path);
+    let reader = idx.open_reader().unwrap();
+    assert_eq!(reader.list_users().unwrap().len(), 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = adv550_churn(8, &stop);
+    assert!(holds_lock(&ino), "held before the close");
+    // POSIX semantics: closing any fd of the inode drops all of the process's locks on it.
+    drop(std::fs::File::open(&f.path).unwrap());
+    let seen = (0..5).filter(|_| holds_lock(&ino)).count();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in churn {
+        h.join().unwrap();
+    }
+    assert_eq!(seen, 0, "a dropped lock was reported held {seen} times");
+    drop(reader);
+    drop(idx);
+}
+
+/// Evidence for the root cause: one `read_to_string` of `/proc/locks` misses a held lock under
+/// churn. Timing-dependent by nature, so ignored; run with `--ignored` to reproduce.
+#[test]
+#[ignore = "evidence: reproduces the #550 root cause"]
+fn adv550_single_reads_miss_a_held_lock_under_churn() {
+    let (f, mut idx) = open_new();
+    add(&mut idx, "alice");
+    let ino = file_id(&f.path);
+    let reader = idx.open_reader().unwrap();
+    assert_eq!(reader.list_users().unwrap().len(), 1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = adv550_churn(8, &stop);
+    let misses = (0..3000)
+        .filter(|_| proc_locks::locks_in_one_read(&ino).is_empty())
+        .count();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in churn {
+        h.join().unwrap();
+    }
+    assert!(misses > 0, "no single-read miss in 3000 reads");
+    drop(reader);
 }
