@@ -133,7 +133,7 @@ pub(crate) struct FakeInner {
     pub(crate) open: AtomicUsize,
     pub(crate) calls: Mutex<Vec<(String, Stream, Mode)>>,
     /// How long a subscribe takes before it answers (#504: a stream that starts after `L`).
-    delay: Mutex<Duration>,
+    pub(in crate::tests) delay: Mutex<Duration>,
 }
 
 #[derive(Clone, Default)]
@@ -1002,4 +1002,4 @@ async fn an_untaken_wlnd_alone_is_cut_at_the_write_timeout() {
     drop(body);
 }
 
-mod revalidation;
+pub(in crate::tests) mod revalidation;

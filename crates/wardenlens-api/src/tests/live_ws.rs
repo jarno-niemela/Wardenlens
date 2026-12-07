@@ -18,6 +18,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::http::header;
+use axum::serve::ListenerExt as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -41,6 +42,11 @@ const MIME: &str = "video/mp4; codecs=\"avc1.42001e\"";
 async fn serve(app: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    // No Nagle: with it a small frame sent while the previous one is unacknowledged waits for the
+    // peer's delayed ACK, a timer of the kernel's own, which a paused test clock cannot move.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     tokio::spawn(async move {
         let _ = axum::serve(
             listener,
@@ -185,6 +191,38 @@ impl Client {
         let payload = self.buf[header..header + len].to_vec();
         self.buf.drain(..header + len);
         Some((opcode, payload))
+    }
+
+    /// The next whole server frame already received, without waiting; `None` when there is none.
+    fn try_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        loop {
+            if self.buf.len() >= 2 {
+                let (len, header) = match self.buf[1] & 0x7f {
+                    126 if self.buf.len() >= 4 => (
+                        usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]])),
+                        4,
+                    ),
+                    127 if self.buf.len() >= 10 => {
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(&self.buf[2..10]);
+                        (usize::try_from(u64::from_be_bytes(b)).unwrap(), 10)
+                    }
+                    126 | 127 => (usize::MAX, 0),
+                    n => (usize::from(n), 2),
+                };
+                if header != 0 && self.buf.len() >= header + len {
+                    let opcode = self.buf[0] & 0x0f;
+                    let payload = self.buf[header..header + len].to_vec();
+                    self.buf.drain(..header + len);
+                    return Some((opcode, payload));
+                }
+            }
+            let mut chunk = vec![0_u8; 64 * 1024];
+            match self.stream.try_read(&mut chunk) {
+                Ok(n) if n > 0 => self.buf.extend_from_slice(&chunk[..n]),
+                _ => return None,
+            }
+        }
     }
 
     async fn text(&mut self) -> Value {
@@ -1074,3 +1112,5 @@ async fn the_remote_pool_total_and_per_principal_keys_are_distinct() {
     assert_eq!(upgrade(addr, WS, &remote(1)).await.status, 429);
     drop((a, b));
 }
+
+mod revalidation;
