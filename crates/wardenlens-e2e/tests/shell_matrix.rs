@@ -235,10 +235,8 @@ async fn heading(page: &Session) -> Option<String> {
 /// Tab and Enter only (no pointer): the first stop is the skip link, then the top bar, then the five section
 /// links in order; each Enter shows that section's page (its `<h1>`, read from the accessibility tree).
 ///
-/// Measured while writing this: a client-side navigation does **not** update the address bar (the router
-/// is used without `<Routes>`, so `leptos_router` never completes the pending navigation and never calls
-/// `history.pushState`); that is a defect of the shell (#534), so the test follows the
-/// router's own state (`aria-current`, the heading) and not `location`.
+/// Each Enter must also move the address bar: after it the test waits for `location.pathname` to be the section's
+/// path (a link navigation pushes its history entry, #534), as well as for `aria-current` and the settled route.
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
 async fn keyboard_only_navigation_reaches_every_section() {
@@ -276,10 +274,10 @@ async fn keyboard_only_navigation_reaches_every_section() {
                     press(&page, "Tab", "Tab", 9, None).await;
                 }
                 press(&page, "Enter", "Enter", 13, Some("\r")).await;
-                // The section is current when the nav marks its link `aria-current=page` and the route has
-                // settled. (Not the address bar: see the note above the test.)
+                // The section is current when the address bar shows it, the nav marks its link
+                // `aria-current=page` and the route has settled.
                 f.wait_for(&format!(
-                    "document.querySelector('nav.nav a[aria-current=\"page\"]')?.getAttribute('href') === '/{root}' && {}",
+                    "location.pathname === '/{root}' && document.querySelector('nav.nav a[aria-current=\"page\"]')?.getAttribute('href') === '/{root}' && {}",
                     ready_is(root)
                 ))
                 .await
