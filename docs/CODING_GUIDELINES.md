@@ -136,21 +136,20 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   To show file B differs from trusted file A only by reviewed changes, pin
   sha256(A) and sha256(B), or require B == A. Never by a normaliser, a diff
   filter or an allow-list of added text. Changing a pin needs a review of the
-  full `diff -u`. Every file under `scripts/hooks-staged/` (minus its README
-  and the pin file; the exclusion list lives in the checking code) is
-  byte-identical to its `.githooks/` counterpart or has both sha256 values
-  pinned. A staged file with neither fails, and so does one with no installed
+  full `diff -u`. Every file under `scripts/hooks-staged/` (minus its README and
+  the pin file; the exclusion list lives in the checking code) is byte-identical
+  to its `.githooks/` counterpart or has both sha256 values pinned and matching.
+  A staged file with neither fails, and so does one with no installed
   counterpart. The installed files in `.githooks/` are the trusted side: they
-  need no pin, but a change to them is a privilege change. The staged
-  pre-commit does not meet this yet (#268 open). A pin for a file not in the
-  set, and a malformed, duplicate or unknown-key pin line, also fail. The
+  need no pin, but a change to them is a privilege change. A pin for a file not
+  in the set, and a malformed, duplicate or unknown-key pin line, also fail. The
   enforcement set is: the pinned files, the pin file, and the code that checks
   them, e.g. `scripts/tests/lib/hook-pairing.sh`,
-  `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs
-  the tooling tests. A change to ANY of these is a privilege change and gets a
-  full `diff -u` review. A design ruling on an enforcement check is checked
-  against this rule before it goes into a brief. Example: #128 r1-r5
-  (`defect-patterns` P12).
+  `scripts/tests/hooks-staged.test.sh` and the `scripts/gate` line that runs the
+  tooling tests. A change to ANY of these is a privilege change and gets a full
+  `diff -u` review. A design ruling on an enforcement check is checked against
+  this rule before it goes into a brief. Example: #128 r1-r5 (`defect-patterns`
+  P12).
 
 ## 5. Testing (`TEST`)
 
@@ -167,22 +166,33 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   injection. No sleeping in tests. Prefer operation counts or an injected or
   paused clock. A real clock is allowed only as an upper bound, of one of three
   kinds: (a) a hang guard, a thread plus `recv_timeout`, or
-  `tokio::time::timeout` in async tests, generous (for example 30 s), catching
-  only a hang so the test fails instead of hanging the gate; (b) a cost bound
-  that sits below the smallest plausible regression (state it and measure the
-  mutant) AND above a run under heavy load, measured under same-priority
-  CPU-bound load of at least 4x nproc; the bound is at least 2x the slowest
-  time observed there; state the load, nproc, observed time and bound in the
-  PR. A (b) claim without those four numbers is a finding (#252 broke at 2.75x
-  and #260 r2 at 3.25-4x). (c) an equal-work ratio test, when no absolute
-  bound satisfies (b): equal work per sample, at sizes where the quadratic
-  mutant fails within seconds. Samples alternate between the sizes; take the
-  minimum of at least 5 runs of each; floor the denominator at 1 ms (as in
-  `crates/wardenlens-agentdvr/tests/adversary_252.rs`). A bound raised until
-  it passes lets a partial regression through. On a shared host (for example
-  one running a live test), do not create that load: use (a) or (c), or
-  measure (b) on another host. A real clock never orders events or picks a
-  branch. Example: #252 r1-r3.
+  `tokio::time::timeout` in async tests, generous, catching only a hang, so the
+  test fails instead of hanging the gate. For a real-clock guard written after
+  this rule it is at least 30 s and at least 10x the slowest run under the (b)
+  load (4x nproc) where it may be created; if no such run exists, measure one
+  under that load. On a shared host, use at least 10x the slowest idle run and
+  at least 30 s, or measure on another host; report the measurement. Exempt: a
+  paused-clock timeout (`start_paused`, virtual time) is no hang guard, and a
+  guard an ADR fixes explicitly (ADR 0011: 8 s and 20 s) follows that ADR; (b) a
+  cost bound that sits below the smallest plausible regression (state it and
+  measure the mutant) AND above a run under heavy load, measured under
+  same-priority CPU-bound load of at least 4x nproc, taking at least 10 loaded
+  runs; the bound is at least 2x the slowest time observed there; state the
+  load, nproc, observed time and bound in the PR. Also measure the mutant on an
+  idle host: its time must exceed the bound, so a bound set under load still
+  catches a regression on an idle CI host; report it as a fifth number. A (b)
+  claim without those five numbers is a finding (#252 broke at 2.75x and #260 r2
+  at 3.25-4x). (c) an equal-work ratio test, when no absolute bound satisfies
+  (b): equal work per sample, at sizes where the quadratic mutant fails within
+  seconds. Samples alternate between the sizes; take the minimum of at least 5
+  runs of each; floor the denominator at 1 ms (as in
+  `crates/wardenlens-agentdvr/tests/adversary_252.rs`). The threshold sits
+  between the linear ratio and the mutant's ratio; report both, each measured as
+  the minimum of at least 5 runs, taken under the (b) load where it may be
+  created, else idle on a shared host. A bound raised until it passes lets a
+  partial regression through. On a shared host (for example one running a live
+  test), do not create that load: use (a) or (c), or measure (b) on another
+  host. A real clock never orders events or picks a branch. Example: #252 r1-r3.
 - **TEST-6 Test the edges**: empty, one, max, max+1, unicode, invalid UTF-8,
   negative/zero, duplicate, concurrent.
 - **TEST-7 Doc examples compile and run** (`cargo test` runs doc-tests); they
@@ -193,12 +203,12 @@ Goals, in priority order: **correct → secure → clear → maintainable → fa
   generator must reach the branch it targets. A test of a guard, an ordering or
   a redaction must fail when that guard is removed or reordered. A test that
   passes only because of scheduler timing is not deterministic (TEST-5).
-  Mutation-check every new branch, loop or guard before DONE. Apply EACH
-  mutant that fits: the pre-fix behaviour; one fewer iteration, retry or
-  confirmation; the condition forced false and forced true; a removed `?`,
-  match arm or early return; two steps swapped. Name the test that kills each one in the PR or
-  report. A mutant nobody kills is a finding. This covers changed conditions
-  on existing guards as well as new ones. Example: #260 r1, where the
+  Mutation-check every new branch, loop or guard before DONE. Apply EACH mutant
+  that fits: the pre-fix behaviour; one fewer iteration, retry or confirmation;
+  the condition forced false and forced true; a removed `?`, match arm or early
+  return; two steps swapped. Name the test that kills each one in the PR or
+  report. A mutant nobody kills is a finding. This covers changed conditions on
+  existing guards as well as new ones. Example: #260 r1, where the
   one-confirmation mutant is the one that matters (#260 r3 too).
 - **TEST-9 Enumerate the whole surface before fixing.** For an invariant over an
   open-ended input space (every path a push publishes, every spelling a scanner

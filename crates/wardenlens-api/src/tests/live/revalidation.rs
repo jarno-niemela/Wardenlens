@@ -33,7 +33,7 @@ const fn secs(n: u64) -> Duration {
 
 /// How the store answers one re-validation lookup.
 #[derive(Debug, Clone, Copy)]
-enum Reply {
+pub(in crate::tests) enum Reply {
     Valid,
     Revoked,
     Fail,
@@ -47,15 +47,15 @@ enum Reply {
 /// A token store whose first lookup per request (the layer's `find`) always succeeds and whose
 /// re-validations (`find_authenticated`, the authenticated share) answer from a script: each
 /// reply once, the last one for ever.
-struct Scripted {
+pub(in crate::tests) struct Scripted {
     records: Mutex<HashMap<String, TokenRecord>>,
     script: Mutex<Vec<Reply>>,
-    finds: AtomicUsize,
+    pub(in crate::tests) finds: AtomicUsize,
     rechecks: Mutex<Vec<Instant>>,
 }
 
 impl Scripted {
-    fn new(tokens: &[Token], script: &[Reply]) -> Self {
+    pub(in crate::tests) fn new(tokens: &[Token], script: &[Reply]) -> Self {
         let records = tokens
             .iter()
             .map(|t| {
@@ -91,7 +91,7 @@ impl Scripted {
     }
 
     /// When each re-validation lookup was made, as offsets from `t0`.
-    fn rechecks_since(&self, t0: Instant) -> Vec<Duration> {
+    pub(in crate::tests) fn rechecks_since(&self, t0: Instant) -> Vec<Duration> {
         let at = self.rechecks.lock().unwrap();
         at.iter().map(|i| i.duration_since(t0)).collect()
     }
@@ -130,7 +130,7 @@ impl TokenStore for Scripted {
     }
 }
 
-fn scripted(
+pub(in crate::tests) fn scripted(
     script: &[Reply],
     limits: LiveLimits,
     shutdown: ShutdownSignal,
@@ -142,12 +142,12 @@ fn scripted(
 }
 
 /// A long idle bound, so a silent camera does not end the streams these tests watch.
-fn long_idle() -> LiveLimits {
+pub(in crate::tests) fn long_idle() -> LiveLimits {
     limits(|l| l.idle_media_secs = 300)
 }
 
 /// Streams and slots are all released.
-fn released(rig: &Rig) -> bool {
+pub(in crate::tests) fn released(rig: &Rig) -> bool {
     rig.fake.open() == 0 && rig.settings.open_streams() == 0
 }
 

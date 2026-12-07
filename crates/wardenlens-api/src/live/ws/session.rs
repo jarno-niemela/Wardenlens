@@ -14,10 +14,14 @@
 //!   message and then the close of [`close_for`]. The stop is watched between sends, not during
 //!   one: a send is bounded by the write timeout, and a half-written message cannot be followed
 //!   by anything.
-//! * **Credential re-validation (#522, not here).** The 30 s check of ADR 0008 section 6 plugs in
-//!   as one more way for the loop to stop, like the service stop: a task of its own (never in
-//!   this loop) tells the loop, which ends with [`LiveEndReason::Auth`] (`end` `auth`, `4401`,
-//!   [`close_for`] already says so) or `1011`. The loop's `stop` arm is where it joins.
+//! * **Credential re-validation (#522).** The 30 s check of ADR 0008 section 6 is one more way for
+//!   the loop to stop, like the service stop: a task of its own (`crate::revalidation`, never
+//!   this loop; its ticks count from the upgrade's lookup) tells the loop through [`Watch`]. A
+//!   revoke ends with [`LiveEndReason::Auth`] (`end` `auth`, then `4401`); the third failed
+//!   period closes `1011` with no `end` message. Both release the subscription first, and both
+//!   are sends under the write timeout. Like the stop it is watched between sends, so a verdict
+//!   that arrives during one waits for it (bounded by the write timeout), and the service stop
+//!   wins a tie with it.
 
 use std::time::Duration;
 
@@ -34,6 +38,7 @@ use crate::events_ws::{
 };
 use crate::live::feed::{Feed, LiveFeed};
 use crate::live::secs;
+use crate::revalidation::{self, Ended, Revalidation, Watch};
 use crate::slots::Slot;
 
 /// What the task needs besides the socket and the subscription.
@@ -70,15 +75,24 @@ pub(super) async fn run<W: Wire, S: LiveSubscription>(
     sub: S,
     ends: Ends,
     slots: Vec<Slot>,
+    revalidation: Revalidation,
 ) {
     // The feed, and with it the idle bound, starts when the upgrade has completed.
     let mut feed = LiveFeed::new(sub, ends.idle);
-    drive(&mut wire, &mut feed, ends).await;
+    // The re-validation's ticks count from `L`, carried in `revalidation`; its task stops when
+    // this one ends (the `Watch` is dropped).
+    let watch = revalidation::spawn(revalidation);
+    drive(&mut wire, &mut feed, ends, watch).await;
     drop(feed);
     drop(slots);
 }
 
-async fn drive<W: Wire, S: LiveSubscription>(wire: &mut W, feed: &mut LiveFeed<S>, ends: Ends) {
+async fn drive<W: Wire, S: LiveSubscription>(
+    wire: &mut W,
+    feed: &mut LiveFeed<S>,
+    ends: Ends,
+    mut watch: Watch,
+) {
     let Ends {
         init,
         write_timeout: limit,
@@ -98,6 +112,22 @@ async fn drive<W: Wire, S: LiveSubscription>(wire: &mut W, feed: &mut LiveFeed<S
             () = shutdown.fired() => {
                 let _ = feed.finish(LiveEndReason::Shutdown);
                 end(wire, LiveEndReason::Shutdown, limit).await;
+                return;
+            }
+            // The credential re-validation (ADR 0008 section 6): a definite revoke ends the stream
+            // `auth` (the `end` message, then `4401`), the third failed period closes `1011`.
+            // After the service stop (which wins a tie) and before everything else.
+            ended = watch.ended() => {
+                match ended {
+                    Ended::Revoked => {
+                        let _ = feed.finish(LiveEndReason::Auth);
+                        end(wire, LiveEndReason::Auth, limit).await;
+                    }
+                    Ended::Failed => {
+                        let _ = feed.finish(LiveEndReason::SourceLost);
+                        close_within(wire, ended.code(), ended.reason(), limit).await;
+                    }
+                }
                 return;
             }
             () = tokio::time::sleep_until(due) => match live.on_time(start.elapsed()) {
