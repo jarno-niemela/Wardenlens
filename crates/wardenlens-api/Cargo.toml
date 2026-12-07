@@ -21,7 +21,7 @@ tracing = "0.1.44"
 utoipa = { version = "6.0.0", default-features = false, features = ["macros"] }
 utoipa-axum = "0.3.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = { version = "0.11.1", default-features = false }
 subtle = "2.6.1"
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
