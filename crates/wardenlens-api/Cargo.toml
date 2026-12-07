@@ -42,6 +42,9 @@ http-body-util = "0.1.5"
 wardenlens-core = { workspace = true, features = ["test-support"] }
 # Only to pin the live socket's outbound bound to the muxer's `MAX_SAMPLE_LEN` (ADR 0008 section 5).
 wardenlens-mp4 = { path = "../wardenlens-mp4" }
+# #580: the contract test decodes a real `/recordings` response with the UI's own response types. Dev only: the UI
+# stays free of workspace dependencies (ADR 0010 section 1) and the API never links it.
+wardenlens-ui = { path = "../wardenlens-ui" }
 # `net` and `io-util`: the handler tests of the event socket use a loopback listener and a raw client.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "test-util", "net", "io-util"] }
 tempfile = { workspace = true }

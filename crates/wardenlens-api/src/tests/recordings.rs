@@ -163,7 +163,7 @@ impl SegmentLister for SharedLister {
     }
 }
 
-struct Env {
+pub(super) struct Env {
     app: Router,
     auth: String,
     files: Arc<DirFiles>,
@@ -195,7 +195,7 @@ fn env_with(lister: FakeLister, limits: Limits) -> Env {
     }
 }
 
-fn env() -> Env {
+pub(super) fn env() -> Env {
     env_with(
         FakeLister::default(),
         Limits {
@@ -206,7 +206,7 @@ fn env() -> Env {
 }
 
 impl Env {
-    async fn get(&self, uri: &str, range: Option<&str>) -> Response<Body> {
+    pub(super) async fn get(&self, uri: &str, range: Option<&str>) -> Response<Body> {
         let mut b = Request::builder()
             .uri(uri)
             .header(header::AUTHORIZATION, &self.auth);
@@ -326,6 +326,37 @@ async fn list_returns_every_field_and_the_cursor() {
         e.lister.calls.lock().unwrap().as_slice(),
         [("cam-1".to_owned(), i64::MIN, i64::MAX, 100, None)]
     );
+}
+
+/// #580: the UI's generated `SegmentList` decodes the real `/recordings` answer. Both tiers are listed, so each
+/// wire value of the tier is decoded, and the cursor is present once and absent once.
+#[tokio::test]
+async fn the_ui_segment_list_decodes_a_real_recordings_response() {
+    use wardenlens_ui::api::types::{SegmentList, StorageTier};
+    for (cursor, want) in [
+        (Some("abcd"), Some("abcd".to_owned())),
+        (None::<&str>, None),
+    ] {
+        let page = SegmentPage::new(
+            vec![
+                seg(7, Tier::Archive, T0, 2_000, 500),
+                seg(9, Tier::Hot, T0 + 2_000, 1, 42),
+            ],
+            cursor.map(|c| SegmentCursor::from_token(c.to_owned())),
+        );
+        let e = env_with(lister_with(page), LIMITS);
+        let resp = e.get("/api/v1/recordings?camera=cam-1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        let list: SegmentList = serde_json::from_str(&body).unwrap_or_else(|err| {
+            panic!("the UI cannot decode the real response: {err}: {body}");
+        });
+        assert_eq!(list.next_cursor, want);
+        let got: Vec<(u64, StorageTier)> = list.segments.iter().map(|s| (s.id, s.tier)).collect();
+        assert_eq!(got, [(7, StorageTier::Archive), (9, StorageTier::Hot)]);
+        assert_eq!(list.segments[0].camera, "cam-1");
+        assert_eq!(list.segments[0].ended_at, T0 + 2_000);
+    }
 }
 
 #[tokio::test]

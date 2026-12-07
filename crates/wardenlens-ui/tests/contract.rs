@@ -2732,6 +2732,28 @@ fn adv4_every_api_type_is_registered_once() {
 // ---------------------------------------------------------------------------------------------------------------
 
 #[test]
+fn adv5_a_u32_over_an_int64_usage_property_fails() {
+    // The former `list_recordings` row, which reached `TierDto` only through the name clash fixed in #580: the
+    // usage struct is now checked directly.
+    let tier = TYPES
+        .iter()
+        .find(|t| t.schema == "TierDto")
+        .expect("TierDto");
+    check_type(
+        &load_spec(),
+        TYPES,
+        tier.schema,
+        tier.fields,
+        Direction::Response,
+    )
+    .expect("the committed spec passes");
+    let mut spec = load_spec();
+    spec["components"]["schemas"]["TierDto"]["properties"]["free_percent"]["format"] =
+        json!("int64");
+    assert!(check_type(&spec, TYPES, tier.schema, tier.fields, Direction::Response).is_err());
+}
+
+#[test]
 fn adv5_real_spec_response_drifts_all_fail() {
     // Each drift is one edit of the committed spec that makes a real server answer undecodable by the client.
     type Edit = fn(&mut Value);
@@ -2744,9 +2766,12 @@ fn adv5_real_spec_response_drifts_all_fail() {
             s["components"]["schemas"]["CameraList"]["properties"]["cameras"]["type"] =
                 json!(["array", "null"]);
         }),
-        ("list_recordings", "u32 over int64", |s| {
-            s["components"]["schemas"]["TierDto"]["properties"]["free_percent"]["format"] =
-                json!("int64");
+        // #580: the tier of a segment is the `StorageTierDto` enum; a value the client lacks must fail.
+        ("list_recordings", "a new storage tier value", |s| {
+            s["components"]["schemas"]["StorageTierDto"]["enum"]
+                .as_array_mut()
+                .expect("array")
+                .push(json!("frozen"));
         }),
         (
             "list_recordings",
