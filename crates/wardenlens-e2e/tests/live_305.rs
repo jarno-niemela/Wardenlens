@@ -99,6 +99,15 @@ async fn sessions(page: &wardenlens_e2e::Session, want: usize) {
     .unwrap();
 }
 
+/// Waits until the page counts `want` HTTP live streams holding a slot (`data-http-open`), a condition, not a sleep.
+async fn http_slots(page: &wardenlens_e2e::Session, want: usize) {
+    page.wait_for(&format!(
+        "document.getElementById('live-page')?.dataset.httpOpen === '{want}'"
+    ))
+    .await
+    .unwrap();
+}
+
 fn tile(camera: &str) -> String {
     format!(".live-tile[data-camera-id=\"{camera}\"]")
 }
@@ -631,9 +640,102 @@ async fn a_remote_clients_websocket_streams_close_and_reopen() {
     .expect("the test hung");
 }
 
+/// The HTTP counterpart of `a_remote_clients_websocket_streams_close_and_reopen`: a client classed local on a page that
+/// believes it is HTTP/2 (`pretend_http2`) streams over `fetch`, and each way a stream is closed (a hidden page, a tile
+/// scrolled out of the viewport, Esc out of full screen) must abort that request, so the hub's open count drops to 0 and
+/// returns, and free the tile's HTTP slot (`data-http-open`, asserted after every step). Mutation record (task #305
+/// round 4): deleting `controller.abort()` from `Inner::close_connection` leaves the hub's count at 2 after a hide and
+/// fails this test at "hidden: every request closed" (the hub still counts 2). Deleting only the slot release there is not
+/// killed: the abort makes the request's task return at once and its drop frees the slot (the backstop), and the
+/// assertions wait on conditions, so the difference is a few microtasks; the `released` flag and a `debug_assert` on
+/// the counter guard against a double release.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_local_clients_http_streams_close_and_reopen() {
+    tokio::time::timeout(GUARD, async {
+        let (f, hub) = start(ClientClass::Local).await;
+        f.run(async |f| {
+            pretend_http2(f).await;
+            open_live(f).await;
+            let page = f.page();
+            hub.wait_until("both tiles open over HTTP", HUB_GUARD, |s| s.open == 2)
+                .await
+                .unwrap();
+            for camera in ["cam-sub", "cam-main"] {
+                assert_eq!(
+                    page.evaluate(&format!("document.querySelector({:?}).dataset.transport", tile(camera)))
+                        .await
+                        .unwrap(),
+                    "http",
+                    "{camera}"
+                );
+            }
+            http_slots(&page, 2).await;
+            sessions(&page, 0).await;
+
+            // A hidden page aborts both requests, and showing it opens them again.
+            page.evaluate(hide_page()).await.unwrap();
+            hub.wait_until("hidden: every request closed", HUB_GUARD, |s| s.open == 0)
+                .await
+                .unwrap();
+            http_slots(&page, 0).await;
+            page.evaluate(show_page()).await.unwrap();
+            hub.wait_until("shown: both requests open again", HUB_GUARD, |s| s.open == 2)
+                .await
+                .unwrap();
+            http_slots(&page, 2).await;
+            page.wait_for(&plays(&format!("{} video", tile("cam-sub")))).await.unwrap();
+
+            // Tiles scrolled out of the viewport abort, and return.
+            page.evaluate(
+                "(() => { const d = document.createElement('div'); d.style.height = '4000px'; document.body.appendChild(d); window.scrollTo(0, 3000); return true; })()",
+            )
+            .await
+            .unwrap();
+            hub.wait_until("out of view: every request closed", HUB_GUARD, |s| s.open == 0)
+                .await
+                .unwrap();
+            http_slots(&page, 0).await;
+            page.evaluate("window.scrollTo(0, 0)").await.unwrap();
+            hub.wait_until("back in view: both requests open again", HUB_GUARD, |s| s.open == 2)
+                .await
+                .unwrap();
+            http_slots(&page, 2).await;
+
+            // Full screen holds one request (the tiles are covered and closed); Esc aborts it and the tiles return.
+            click(&page, f.browser().layers(), &format!("{} .tile-open", tile("cam-sub"))).await;
+            hub.wait_until("full screen: one main request", HUB_GUARD, |s| {
+                s.open_of("cam-sub", Stream::Main) == 1 && s.open == 1
+            })
+            .await
+            .unwrap();
+            http_slots(&page, 1).await;
+            assert_eq!(page.evaluate("document.querySelector('#live-full').dataset.transport").await.unwrap(), "http");
+            press_escape(f).await;
+            page.wait_for("!document.querySelector('#live-full')").await.unwrap();
+            hub.wait_until("Esc: the main request closed and the tiles are back", HUB_GUARD, |s| {
+                s.open_of("cam-sub", Stream::Main) == 0 && s.open == 2
+            })
+            .await
+            .unwrap();
+            http_slots(&page, 2).await;
+            sessions(&page, 0).await;
+            assert_eq!(page.evaluate("location.pathname").await.unwrap(), "/live");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
 /// A stop and a start in the same turn of the event loop (the page hidden and shown at once) must leave the new
 /// connection owning its socket: the old session task finishes after the new one has stored its socket, and must clear
 /// only its own slots. If it cleared the new one's, the next hide could not close that socket and the hub would keep it.
+/// Mutation record (task #305 round 4): with both ownership guards of `release_slots` removed (the slots cleared
+/// unconditionally) this test failed 10 of 10 runs (10/10), at the hub's open count after the final hide. It is a
+/// timing-dependent race (the 24 cycles with 0 to 5 microtask gaps are what reach the bad order), so a single guard
+/// removed or a different build could in principle pass a run; the 10/10 is for that mutant on this build.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_stop_and_a_start_in_one_turn_leave_the_new_websocket_closable() {

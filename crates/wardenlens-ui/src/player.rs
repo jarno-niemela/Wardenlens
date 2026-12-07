@@ -29,7 +29,7 @@ use crate::stream::boxes::BoxReader;
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{
     Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, pick_transport,
-    ws_url,
+    retry_wait_ms, ws_url,
 };
 use crate::stream::queue::AppendQueue;
 use crate::stream::socket::{Event, MAX_TEXT, Session};
@@ -95,19 +95,44 @@ fn page_protocol() -> Protocol {
     protocol
 }
 
-/// One tile's place among the HTTP live streams of the page; released when dropped.
-struct HttpSlot;
+/// One tile's place among the HTTP live streams. Released once, by whichever comes first: `close_connection` (a stop
+/// frees the slot at once) or the drop of the last holder (the backstop for a request that ends by itself).
+struct HttpSlot {
+    released: Rc<Cell<bool>>,
+}
 
 impl HttpSlot {
     fn take() -> Self {
         HTTP_OPEN.with(|n| n.set(n.get().saturating_add(1)));
-        Self
+        publish_count("data-http-open", http_open());
+        Self {
+            released: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// A second handle to the same place: releasing either releases it, and only once.
+    fn share(&self) -> Self {
+        Self {
+            released: Rc::clone(&self.released),
+        }
+    }
+
+    fn release(&self) {
+        if self.released.replace(true) {
+            return;
+        }
+        HTTP_OPEN.with(|n| {
+            debug_assert!(n.get() > 0, "an HTTP slot released that was never taken");
+            n.set(n.get().saturating_sub(1));
+        });
+        publish_count("data-http-open", http_open());
     }
 }
 
 impl Drop for HttpSlot {
     fn drop(&mut self) {
-        HTTP_OPEN.with(|n| n.set(n.get().saturating_sub(1)));
+        // Handles share the flag: the place is released when the first of them is dropped or told to, never twice.
+        self.release();
     }
 }
 
@@ -144,12 +169,27 @@ fn publish_ws_sessions() {
     }
 }
 
+/// The HTTP streams that hold a slot, for the `data-http-open` attribute of the live section.
+fn http_open() -> usize {
+    HTTP_OPEN.with(Cell::get)
+}
+
+/// Writes `count` to attribute `name` of the live section, if the page has one (the browser tests read it).
+fn publish_count(name: &str, count: usize) {
+    if let Some(section) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(crate::tiles::hooks::PAGE))
+    {
+        let _ = section.set_attribute(name, &count.to_string());
+    }
+}
+
 /// How one connection ended.
 enum Outcome {
     /// Open the WebSocket instead, at once.
     UseWs,
-    /// Wait this long, then try again (the server's `Retry-After`).
-    Retry { after_ms: i32 },
+    /// Try again after the server's `Retry-After` or the backoff, whichever is longer.
+    Retry { after_secs: u32 },
     /// Never try again.
     Stop,
     /// The stream ended after `media_ms` of media.
@@ -175,6 +215,8 @@ struct Inner {
     /// The open socket's shared state, so that a stop can settle the session that waits for it.
     ws: RefCell<Option<Rc<SocketShared>>>,
     pipe: RefCell<Option<Pipe>>,
+    /// The HTTP slot the open request holds, so that `close_connection` frees it at once.
+    http_slot: RefCell<Option<HttpSlot>>,
 }
 
 impl Inner {
@@ -199,6 +241,9 @@ impl Inner {
     fn close_connection(&self) {
         if let Some(controller) = self.abort.borrow_mut().take() {
             controller.abort();
+        }
+        if let Some(slot) = self.http_slot.borrow_mut().take() {
+            slot.release();
         }
         // The session waits on a promise that only the socket's handlers resolve, and they are removed below: settle it
         // first, or `run_ws` never returns and its closures, socket and shared state are never freed.
@@ -255,6 +300,7 @@ impl TileStream {
                 socket: RefCell::new(None),
                 ws: RefCell::new(None),
                 pipe: RefCell::new(None),
+                http_slot: RefCell::new(None),
             }),
         }
     }
@@ -327,7 +373,10 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
                 inner.set_status(Status::Failed);
                 return;
             }
-            Outcome::Retry { after_ms } => after_ms,
+            Outcome::Retry { after_secs } => {
+                // The backoff advances on every retry; the wait is the longer of it and the server's ask.
+                retry_wait_ms(after_secs, jittered(&inner))
+            }
             Outcome::Ended { reason, media_ms } => {
                 inner.backoff.borrow_mut().connection_ended(media_ms);
                 inner.escalation.borrow_mut().on_end(reason, monotonic_ms());
@@ -340,7 +389,7 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
             }
         };
         inner.set_status(Status::Retrying);
-        sleep_ms(wait_ms).await;
+        sleep_ms(i32::try_from(wait_ms).unwrap_or(i32::MAX)).await;
     }
 }
 
@@ -351,10 +400,9 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
     clippy::cast_sign_loss,
     reason = "Math.random() is in [0, 1), so the product is in [0, 1000)"
 )]
-fn jittered(inner: &Inner) -> i32 {
+fn jittered(inner: &Inner) -> u32 {
     let jitter = (js_sys::Math::random() * 1000.0) as u32;
-    let ms = inner.backoff.borrow_mut().next_delay_ms(jitter);
-    i32::try_from(ms).unwrap_or(i32::MAX)
+    inner.backoff.borrow_mut().next_delay_ms(jitter)
 }
 
 fn live_path(op: &Op, camera: &str, profile: Profile) -> Option<String> {
@@ -389,13 +437,11 @@ fn request_init(controller: &AbortController, csrf: Option<String>) -> RequestIn
     init
 }
 
-/// `_slot` is this stream's place among the page's HTTP streams, held until it returns.
-async fn run_http(
-    inner: &Rc<Inner>,
-    generation: u32,
-    profile: Profile,
-    _slot: HttpSlot,
-) -> Outcome {
+/// `slot` is this stream's place among the page's HTTP streams, held until it returns.
+async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile, slot: HttpSlot) -> Outcome {
+    // Two handles of one place: `close_connection` releases it at once, and the drop at return is the backstop.
+    *inner.http_slot.borrow_mut() = Some(slot.share());
+    let _slot = slot;
     let (Some(url), Some(window)) = (
         live_path(&LIVE_STREAM, &inner.camera, profile),
         web_sys::window(),
@@ -507,9 +553,7 @@ async fn refused(response: &web_sys::Response) -> Outcome {
         .and_then(|v| parse_retry_after(&v));
     match answer(response.status(), code.as_deref(), retry_after) {
         Answer::UseWs => Outcome::UseWs,
-        Answer::Retry { after_secs } => Outcome::Retry {
-            after_ms: i32::try_from(after_secs.saturating_mul(1000)).unwrap_or(i32::MAX),
-        },
+        Answer::Retry { after_secs } => Outcome::Retry { after_secs },
         // `Stream` cannot come back for a non-200; every other answer is final.
         Answer::Stream | Answer::SessionEnded | Answer::Refused(_) => Outcome::Stop,
     }

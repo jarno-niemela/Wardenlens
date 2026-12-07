@@ -7,7 +7,7 @@ fn the_answer_table() {
     use Answer::{Refused, Retry, SessionEnded, Stream, UseWs};
     let r = |s| Retry { after_secs: s };
     // (status, code, Retry-After, expected)
-    let table: [(u16, Option<&str>, Option<u32>, Answer); 24] = [
+    let table: [(u16, Option<&str>, Option<u32>, Answer); 26] = [
         (200, None, None, Stream),
         (200, Some("anything"), None, Stream),
         (401, None, None, SessionEnded),
@@ -37,6 +37,8 @@ fn the_answer_table() {
             Refused(Why::Unsupported),
         ),
         (400, None, None, Refused(Why::Rejected)),
+        (408, None, None, r(DEFAULT_RETRY_SECS)),
+        (408, Some("request_timeout"), Some(7), r(7)),
         (405, None, None, Refused(Why::Rejected)),
         (500, None, None, r(DEFAULT_RETRY_SECS)),
         (502, None, Some(9), r(9)),
@@ -294,7 +296,14 @@ fn the_websocket_url_follows_the_page_origin() {
     for (proto, host, path, want) in ok {
         assert_eq!(ws_url(proto, host, path).as_deref(), Some(want));
     }
-    let long = "a".repeat(256);
+    // Any host of the page's own origin gets its socket: underscores, the longest DNS name with a port.
+    let longest = format!("{}:65535", "a".repeat(253));
+    for host in ["nvr_1.lan", "wardenlens_api:8080", longest.as_str()] {
+        assert_eq!(
+            ws_url("http:", host, "/p").as_deref(),
+            Some(format!("ws://{host}/p").as_str())
+        );
+    }
     let bad = [
         ("ftp:", "h", "/p"),
         ("", "h", "/p"),
@@ -304,19 +313,40 @@ fn the_websocket_url_follows_the_page_origin() {
         ("http:", "a@b", "/p"),
         ("http:", "a b", "/p"),
         ("http:", "a\\b", "/p"),
-        ("http:", &long, "/p"),
+        ("http:", "a?b", "/p"),
+        ("http:", "a#b", "/p"),
+        ("http:", "a%40b", "/p"),
+        ("http:", "a\nb", "/p"),
         ("http:", "h", "p"),
         ("http:", "h", ""),
-        ("http:", "h", "//evil/p"),
     ];
     for (proto, host, path) in bad {
-        let got = ws_url(proto, host, path);
-        // `//evil/p` begins with '/', and joined to a plain host it is still a path on that host.
-        if path == "//evil/p" {
-            assert_eq!(got.as_deref(), Some("ws://h//evil/p"));
-        } else {
-            assert_eq!(got, None, "{proto:?} {host:?} {path:?}");
-        }
+        assert_eq!(
+            ws_url(proto, host, path),
+            None,
+            "{proto:?} {host:?} {path:?}"
+        );
+    }
+    // `//evil/p` begins with '/', and joined to the host it is still a path on that host.
+    assert_eq!(
+        ws_url("http:", "h", "//evil/p").as_deref(),
+        Some("ws://h//evil/p")
+    );
+}
+
+#[test]
+fn a_retry_waits_for_the_longer_of_retry_after_and_the_backoff() {
+    // (Retry-After seconds, backoff delay ms, wait ms)
+    let table = [
+        (1, 4_000, 4_000),
+        (1, 1_000, 1_000),
+        (5, 4_000, 5_000),
+        (60, 8_000, 60_000),
+        (0, 250, 250),
+        (u32::MAX, 8_000, u32::MAX),
+    ];
+    for (secs, backoff, want) in table {
+        assert_eq!(retry_wait_ms(secs, backoff), want, "{secs} {backoff}");
     }
 }
 

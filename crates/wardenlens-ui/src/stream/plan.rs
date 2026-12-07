@@ -78,7 +78,7 @@ pub enum Answer {
     /// The client may not (`403 transport_not_allowed`) or cannot (`503 use_ws`, the connection's stream budget is
     /// spent) use HTTP: open the WebSocket. Never shown to the user (ADR 0008 section 4).
     UseWs,
-    /// Try again after this many seconds (`429`, `503`, and a server error), which the section 1 backoff may stretch.
+    /// Try again after this many seconds (`408`, `429`, `503`, and a server error), which the section 1 backoff may stretch.
     Retry {
         /// The delay the server asked for (`Retry-After`), or a default, bounded.
         after_secs: u32,
@@ -109,7 +109,8 @@ pub fn answer(status: u16, code: Option<&str>, retry_after: Option<u32>) -> Answ
         (403, _) => Answer::Refused(Why::Forbidden),
         (404, _) => Answer::Refused(Why::NotFound),
         (422, _) => Answer::Refused(Why::Unsupported),
-        (429 | 503 | 500..=599, _) => retry(),
+        // `408` is the API's own request timeout (a slow handler): transient, not a wrong request.
+        (408 | 429 | 503 | 500..=599, _) => retry(),
         (400..=499, _) => Answer::Refused(Why::Rejected),
         // A `2xx` other than 200, a `3xx` (the transport refuses redirects) or a status no server sends.
         _ => retry(),
@@ -288,8 +289,12 @@ pub fn is_swipe_down(dx: f64, dy: f64) -> bool {
 }
 
 /// The WebSocket URL for a page at `protocol` (`location.protocol`) on `host` (`location.host`) and a
-/// `path_and_query` that starts with `/`: `wss` for `https:`, `ws` for `http:`, nothing for anything else, and nothing
-/// for a host that is not a plain `host[:port]` (the socket is always to the page's own origin).
+/// `path_and_query` that starts with `/`: `wss` for `https:`, `ws` for `http:`, nothing for anything else. The two come
+/// from `location`, so the socket is always to the page's own origin whatever the host is called (a LAN or container
+/// name with an underscore, or the longest DNS name with a port, is a host the browser loaded the page from); only an
+/// empty host and one with a character that no host can hold and that would move the URL's authority (the WHATWG
+/// forbidden host code points: controls, space and `# / < > ? @ \ ^ | %`) are refused. That is a deny-list of
+/// separators, not an allow-list of names, and it has no length cap.
 #[must_use]
 pub fn ws_url(protocol: &str, host: &str, path_and_query: &str) -> Option<String> {
     let scheme = match protocol {
@@ -297,13 +302,24 @@ pub fn ws_url(protocol: &str, host: &str, path_and_query: &str) -> Option<String
         "http:" => "ws",
         _ => return None,
     };
-    let plain_host = !host.is_empty()
-        && host.len() <= 255
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
-    (plain_host && path_and_query.starts_with('/'))
-        .then(|| format!("{scheme}://{host}{path_and_query}"))
+    let sound = !host.is_empty()
+        && !host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "#/<>?@\\^|%".contains(c));
+    (sound && path_and_query.starts_with('/')).then(|| format!("{scheme}://{host}{path_and_query}"))
+}
+
+/// How long to wait after a retryable HTTP answer, milliseconds: the server's `Retry-After` (`after_secs`) or the
+/// reconnect backoff's next jittered delay, whichever is longer (ADR 0008 sections 1 and 4), so a server that asks for
+/// little never gets a tighter loop than the backoff, and one that asks for much is obeyed.
+#[must_use]
+pub const fn retry_wait_ms(after_secs: u32, backoff_ms: u32) -> u32 {
+    let asked = after_secs.saturating_mul(1000);
+    if asked > backoff_ms {
+        asked
+    } else {
+        backoff_ms
+    }
 }
 
 #[cfg(test)]
