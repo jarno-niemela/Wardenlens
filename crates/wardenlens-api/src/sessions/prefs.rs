@@ -141,6 +141,11 @@ where
 /// (a float, or an integer beyond `i64`: out of range, `422`) or JSON `null` (refused, `422`: a
 /// client must omit a key to get its default). A string, a boolean, an array or an object is a
 /// parse error, `400`.
+///
+/// RUSTSEC-2026-0649: `RawValue` read from a `serde_json::Map`/`Value` skips validation. A `Slot`
+/// is only ever fed by `serde_json::from_slice` on the request bytes (`put_preferences`), the
+/// text deserializer, never a `Value`/`Map`, so the advisory does not apply; the route test
+/// `the_serde_json_private_rawvalue_key_is_400_in_every_position` pins it.
 #[derive(Default)]
 enum Slot {
     #[default]
