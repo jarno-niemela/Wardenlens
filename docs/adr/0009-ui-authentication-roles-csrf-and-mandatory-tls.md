@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-29
 - Ticket: #275 (epic #17)
+- Consumed by ADR 0013 (#279): sections 1 (a viewer token for the staging restream), 3.3 (staging cookie name), 6.4 (`environment` badge) and 8 (TLS, `allowed_origins` with the staging port); no change to this ADR, except that risk 8 now points to ADR 0013, which gives staging **its own host name** (not a subdomain of production's) so the shared-host-name cookie exposure does not arise between the two instances.
 - Amended by: #420 (request-path busy timeout, pre-auth reserve, download deadline), #404 (login admission charge, store-step bounds, timed lock, rehash, blocking-thread bound; Appendix C, "Amendment #404" rounds 1 to 5)
 - Amended by: **ADR 0016 (#496)**: Options item 5 "Crypto provider" (section C.5 of the tickets) and Owner action 1 (the rustls provider, its feature
   guard and the `aws-lc-rs`/`aws-lc-sys` ban) are superseded: the provider is `aws_lc_rs`, because only it has the hybrid group `X25519MLKEM768`.
@@ -1071,7 +1072,8 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    set, overwrite or delete this cookie, `__Host-` included** (the prefix guarantees `Secure`, `Path=/` and no `Domain`, not
    port isolation): at best a denial of service (a planted duplicate makes the request unauthenticated, and section 3.3 does not
    answer with a clearing `Set-Cookie`), at worst a fixation of an attacker's own session. Do not host services an
-   untrusted party controls on other ports of the NVR's host name.
+   untrusted party controls on other ports of the NVR's host name. (ADR 0013: the staging instance has its own host name and
+   certificate, not a port of this one, precisely so it is not such a service.)
 9. **`tailscale serve` header trust** (what it forwards, whether `Origin` and `Host` pass unchanged) is ADR 0015's to verify; this
    ADR assumes `Origin` passes through, which is what browsers send and a proxy normally does not rewrite. **ADR 0015's checks
    must include that `Host` reaches the listener unchanged**: the HSTS rule of section 8.7 reads the request host, and a proxy

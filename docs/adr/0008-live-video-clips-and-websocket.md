@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-29 (revised round 6, owner-authorised extra round; amended by #393, see Appendix B)
 - Ticket: #274 (epic #17)
+- Consumed by ADR 0013 (#279): the staging restream reads the HTTP live endpoint of section 4 (one HTTP/1.1 connection per stream, a viewer-role bearer token, the `wlnd` rules); ADR 0013 section 3 specifies the client for the "ingest: restream source (#328)" row and changes nothing in the endpoint.
 - Amends: ADR 0004 section 2 (HTTP/2 is now negotiated on the TLS listener), section 8 (a new `wardenlens-live` crate; the
   clip planner goes into core, so the api crate gains no new dependency edge), section 9 (accept loop,
   connection budget, streamed bodies, `Origin`, and the pre-authentication bound of an HTTP/2 listener), and ADR 0002 "Consequences" (per-camera connection budget). Builds on
