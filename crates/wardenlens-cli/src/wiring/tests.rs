@@ -36,6 +36,8 @@ use super::*;
 
 mod accept;
 mod adv_302;
+mod adv_302_r2;
+mod adv_302_r3;
 mod adversary;
 mod adversary_344;
 mod adversary_344_r2;
