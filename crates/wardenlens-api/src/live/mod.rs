@@ -43,8 +43,9 @@
 //!   checker or no `LookupStart` answers `503` (fail closed).
 //!
 //! Not here: the serve wiring (#302). The remote pool caps (`live.remote_streams`, which only the
-//! live WebSocket uses: HTTP live refuses `Remote` clients) are the WebSocket's, in [`ws`]; its
-//! credential re-validation is #522, not wired yet.
+//! live WebSocket uses: HTTP live refuses `Remote` clients) are the WebSocket's, in [`ws`], as is
+//! its credential re-validation (#522: `end` `auth` and `4401`, `1011`, the same fail-closed
+//! `503`).
 
 mod class;
 mod facts;
