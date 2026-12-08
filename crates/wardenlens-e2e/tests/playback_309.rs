@@ -225,6 +225,47 @@ async fn clicking_a_recorded_span_plays_from_that_time() {
     .expect("the test hung");
 }
 
+/// A click at the drawn left edge of a span (one CSS pixel inside its rectangle) plays that span from its start, not the
+/// span before it or nothing: the click is mapped through the drawing's own box, not the bordered timeline around it.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_click_at_the_drawn_left_edge_of_a_span_plays_that_span() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_full(f, "/live/cam-sub").await;
+            let page = f.page();
+            assert_eq!(attr(&page, "#live-timeline", "spans").await, "2");
+            let px = ms_per_px(&page).await;
+            let at = page
+                .evaluate("(() => { const r = document.querySelectorAll('.timeline-span')[1].getBoundingClientRect(); return [r.left + 1, r.top + r.height / 2]; })()")
+                .await
+                .unwrap();
+            let (x, y) = (at[0].as_f64().unwrap(), at[1].as_f64().unwrap());
+            for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+                page.send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                )
+                .await
+                .unwrap();
+            }
+            page.wait_for("location.search.startsWith('?t=')").await.unwrap();
+            page.wait_for("document.querySelector('#live-playback').dataset.clipState === 'none' && !!document.querySelector('#live-playback').dataset.clipStart").await.unwrap();
+            let asked = clip_requests(f);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            // Run B, from its start or within a few pixels of it (the rectangle's edge is a rounded drawing unit).
+            let off = f64::from(i32::try_from(asked[0].from_ms - B_START).unwrap());
+            assert!(off >= 0.0 && off <= 4.0 * px, "from {} is {off} ms after run B's start ({px} ms per px)", asked[0].from_ms);
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
 /// Criterion 3: the download asks the clip route for the same range with `download=1`; "Go live" goes back to the live
 /// stream.
 #[tokio::test]

@@ -40,6 +40,24 @@ pub const MAX_SEGMENTS: usize = 5_000;
 pub const MAX_CLIP_BYTES: u64 = 512 * 1024 * 1024;
 /// How many times a clip request that was answered `429` or `503` is repeated (ADR 0008 section 4).
 pub const MAX_CLIP_RETRIES: u32 = 3;
+/// The longest `Retry-After` the clip request waits out, seconds. A server that asks for more is treated as busy and the
+/// request is given up (`Notice::Busy`), so a page never sits in "Loading" for minutes or days.
+pub const MAX_RETRY_WAIT_SECS: u32 = 60;
+/// How long the object URL of a download stays valid after the link was clicked: the browser has long since read it.
+pub const DOWNLOAD_URL_LIFETIME_MS: i32 = 60_000;
+
+/// The width of the timeline's drawing, in its own units (the SVG `viewBox`): the SVG scales to the element, so a
+/// rectangle's position is a time mapped onto this many units, whatever the element's width in CSS pixels.
+pub const DRAW_WIDTH: u32 = 1000;
+/// The narrowest a span is drawn, in drawing units: a recording shorter than that stays visible and clickable.
+pub const MIN_SPAN_UNITS: u32 = 2;
+/// How far from a span a click still counts as on it, milliseconds: what the drawing can show of a span beyond its true
+/// ends. A span is drawn from its start rounded to a drawing unit, at least [`MIN_SPAN_UNITS`] wide, so its rectangle
+/// reaches at most half a unit before its start and `MIN_SPAN_UNITS` and a half after it; one more unit of margin covers
+/// the rounding of the click itself. A drawing unit is `WINDOW_MS / DRAW_WIDTH` ms.
+pub const CLICK_SLACK_MS: i64 = 3 * WINDOW_MS / 1000;
+
+const _: () = assert!(DRAW_WIDTH == 1000 && MIN_SPAN_UNITS == 2);
 
 // ---- pixels and time ----------------------------------------------------------------------------------------------
 
@@ -112,7 +130,8 @@ impl Axis {
             .min(self.width)
     }
 
-    /// The rectangle `(x, width)`, in whole pixels, that draws `start_ms..end_ms`: at least `min_width` wide (a recording
+    /// The rectangle `(x, width)`, in whole units of this axis (the page's axis is [`DRAW_WIDTH`] units wide, which the
+    /// SVG stretches to the element: a rectangle edge is a whole drawing unit, not a whole CSS pixel), that draws `start_ms..end_ms`: at least `min_width` wide (a recording
     /// shorter than a pixel stays visible) and inside the axis.
     #[must_use]
     pub fn span_rect(&self, start_ms: i64, end_ms: i64, min_width: u32) -> (u32, u32) {
@@ -204,18 +223,52 @@ pub fn span_containing(spans: &[Span], ms: i64) -> Option<usize> {
         .position(|s| s.start_ms <= ms && ms <= s.end_ms)
 }
 
-/// Where a click at `ms` plays from: `ms` itself inside a span (an end included), otherwise the start of the next span
-/// (a click in a gap plays what follows), and `None` after the last one. `spans` is in time order, as [`merge_spans`]
-/// returns it.
+/// The distance in milliseconds from `ms` to `span`: nothing inside it, an end included.
+fn distance_to(span: &Span, ms: i64) -> i64 {
+    if ms < span.start_ms {
+        span.start_ms.saturating_sub(ms)
+    } else {
+        ms.saturating_sub(span.end_ms).max(0)
+    }
+}
+
+/// Where a click at `ms` plays from, agreeing with what the timeline draws. A click on a span, or within
+/// [`CLICK_SLACK_MS`] of one (the rectangle of a short recording is drawn wider than the recording), plays that span from
+/// `ms` clamped into it; where two spans are in reach, the nearer. Anywhere else a click in a gap plays the start of the
+/// next span, and after the last one it plays nothing. `spans` is in time order, as [`merge_spans`] returns it.
 #[must_use]
 pub fn play_from(spans: &[Span], ms: i64) -> Option<i64> {
+    let near = spans
+        .iter()
+        .map(|s| (distance_to(s, ms), s))
+        .filter(|&(d, _)| d <= CLICK_SLACK_MS)
+        .min_by_key(|&(d, s)| (d, s.start_ms));
+    match near {
+        Some((_, s)) => Some(ms.clamp(s.start_ms, s.end_ms)),
+        None => play_at_or_after(spans, ms),
+    }
+}
+
+/// Where playback goes on from `ms`, exactly: `ms` itself inside a span (an end included), otherwise the start of the
+/// next span, and `None` after the last one. No slack: a position that is not on a span is not pulled back onto it. For
+/// the keyboard and the clip that follows a clip, which move forward from a known time.
+#[must_use]
+pub fn play_at_or_after(spans: &[Span], ms: i64) -> Option<i64> {
     spans
         .iter()
         .find(|s| s.end_ms >= ms)
         .map(|s| s.start_ms.max(ms))
 }
 
-/// Where playback goes on when a clip that ended at `end_ms` is over: the recording that follows it (`play_from` the
+/// Where an arrow key moves the playhead `here`: a step of [`SEEK_STEP_MS`] in `direction` (positive: forward), to the
+/// recording at or after it. A step back that lands in a gap does not jump forward past `here`; `None` is no move.
+#[must_use]
+pub fn step_target(spans: &[Span], here: i64, direction: i64) -> Option<i64> {
+    let target = here.saturating_add(direction.signum().saturating_mul(SEEK_STEP_MS));
+    play_at_or_after(spans, target).filter(|&from| direction > 0 || from <= here)
+}
+
+/// Where playback goes on when a clip that ended at `end_ms` is over: the recording that follows it (`play_at_or_after` the
 /// next millisecond: inside the same span, or across a gap the start of the next one), or `None` (go live) when the clip
 /// reached the end of the last recorded span, so there is nothing recorded left to ask for.
 #[must_use]
@@ -224,7 +277,7 @@ pub fn continue_after(spans: &[Span], end_ms: i64) -> Option<i64> {
     if end_ms >= last.end_ms.saturating_sub(MERGE_GAP_MS) {
         return None;
     }
-    play_from(spans, end_ms.saturating_add(1))
+    play_at_or_after(spans, end_ms.saturating_add(1))
 }
 
 /// The start of the segment before the playhead `ms`: the latest start more than [`PREVIOUS_GRACE_MS`] before it.
@@ -416,6 +469,29 @@ impl ClipInfo {
     }
 }
 
+/// Where in the clip's media, milliseconds, the wall time `from_ms` is: the inverse of [`ClipInfo::wall_at`]. The clip
+/// starts at a fragment boundary at or before the time asked for (a GOP of 10 s or more starts that far early), so the
+/// player seeks here after loading it to start where the click was. `None` when `from_ms` is not after the clip's start
+/// or not before its end: no seek, the clip plays from its start.
+#[must_use]
+pub fn seek_offset_ms(info: &ClipInfo, from_ms: i64) -> Option<i64> {
+    if from_ms <= info.start_ms || from_ms >= info.end_ms {
+        return None;
+    }
+    let index = info.map.iter().rposition(|&(_, wall)| wall <= from_ms);
+    let Some(i) = index else {
+        return Some(from_ms.saturating_sub(info.start_ms));
+    };
+    let &(offset, wall) = info.map.get(i)?;
+    let at = offset.saturating_add(from_ms.saturating_sub(wall));
+    // Inside a gap between two segments the time is before the next one's media offset, not past it.
+    let limit = info
+        .map
+        .get(i.saturating_add(1))
+        .map_or(i64::MAX, |&(next, _)| next);
+    Some(at.min(limit))
+}
+
 // ---- speeds -------------------------------------------------------------------------------------------------------
 
 /// The playback speeds, in thousandths (1000 is real time), slowest first. A button steps through them.
@@ -448,7 +524,7 @@ pub fn speed_text(permille: u32) -> String {
 
 // ---- what a clip request came to ---------------------------------------------------------------------------------
 
-/// Where recorded playback is, for the page and the browser tests (`data-playback`).
+/// Where recorded playback is, for the page and the browser tests (`data-clip-state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
     /// Nothing to say: live, or a clip is playing.
@@ -509,6 +585,34 @@ pub fn retry_after_secs(status: u16, reply: Answer, retries: u32) -> Option<u32>
             Some(after_secs)
         }
         _ => None,
+    }
+}
+
+/// [`retry_after_secs`] for a request whose answer carried the raw `Retry-After` `raw_secs`: a server that asks to wait
+/// longer than [`MAX_RETRY_WAIT_SECS`] is given up on (the caller shows [`Notice::Busy`]) instead of waited for.
+#[must_use]
+pub fn retry_wait_secs(
+    status: u16,
+    reply: Answer,
+    retries: u32,
+    raw_secs: Option<u32>,
+) -> Option<u32> {
+    if raw_secs.is_some_and(|raw| raw > MAX_RETRY_WAIT_SECS) {
+        return None;
+    }
+    retry_after_secs(status, reply, retries).map(|secs| secs.min(MAX_RETRY_WAIT_SECS))
+}
+
+/// What a `200` clip answer's `Content-Length` says before the body is read: `Some(Notice::TooLarge)` for a length over
+/// [`MAX_CLIP_BYTES`], `Some(Notice::Failed)` for no length or one that is not a plain decimal number (the body would
+/// then be buffered without a bound), `None` for a length the page may read.
+#[must_use]
+pub fn clip_length_refusal(content_length: Option<&str>) -> Option<Notice> {
+    let plain = content_length.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+    match plain {
+        None => Some(Notice::Failed),
+        Some(_) if declared_too_large(plain) => Some(Notice::TooLarge),
+        Some(_) => None,
     }
 }
 

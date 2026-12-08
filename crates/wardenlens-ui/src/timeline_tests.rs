@@ -300,10 +300,10 @@ fn a_position_is_on_a_span_or_plays_the_next_one() {
     ];
     for (at, contained, plays) in table {
         assert_eq!(span_containing(&spans, at), contained, "containing {at}");
-        assert_eq!(play_from(&spans, at), plays, "play from {at}");
+        assert_eq!(play_at_or_after(&spans, at), plays, "play from {at}");
     }
     assert_eq!(span_containing(&[], 5), None);
-    assert_eq!(play_from(&[], 5), None);
+    assert_eq!(play_at_or_after(&[], 5), None);
 }
 
 #[test]
@@ -791,4 +791,295 @@ fn notices_have_distinct_attributes_and_the_text_is_there_exactly_when_something
     for n in all {
         assert_eq!(n.text().is_none(), n == Notice::None, "{n:?}");
     }
+}
+
+// ---- the click agrees with the drawing (round 2) ----
+
+/// One drawing unit in ms: the window over the drawing.
+const UNIT_MS: i64 = WINDOW_MS / 1000;
+
+#[test]
+fn a_click_within_the_slack_of_a_span_plays_that_span_from_a_time_inside_it() {
+    let spans = [span(10_000_000, 10_001_000), span(10_600_000, 10_700_000)];
+    let s0 = spans[0];
+    // (click, what it plays): on the span, past either end within the slack, just out of reach, between, past the last.
+    let table: [(&str, i64, Option<i64>); 12] = [
+        ("inside", 10_000_500, Some(10_000_500)),
+        ("exactly the end", 10_001_000, Some(10_001_000)),
+        (
+            "slack past the end",
+            s0.end_ms + CLICK_SLACK_MS,
+            Some(s0.end_ms),
+        ),
+        (
+            "one past the slack",
+            s0.end_ms + CLICK_SLACK_MS + 1,
+            Some(10_600_000),
+        ),
+        ("a unit past the end", s0.end_ms + UNIT_MS, Some(s0.end_ms)),
+        (
+            "two and a half units past",
+            s0.end_ms + UNIT_MS * 5 / 2,
+            Some(s0.end_ms),
+        ),
+        (
+            "before the start, in reach",
+            s0.start_ms - UNIT_MS,
+            Some(s0.start_ms),
+        ),
+        ("far before the first", 9_000_000, Some(s0.start_ms)),
+        ("in the gap, nearer the next", 10_590_000, Some(10_600_000)),
+        ("inside the next", 10_650_000, Some(10_650_000)),
+        (
+            "past the last, in reach",
+            10_700_000 + CLICK_SLACK_MS,
+            Some(10_700_000),
+        ),
+        (
+            "past the last, out of reach",
+            10_700_000 + CLICK_SLACK_MS + 1,
+            None,
+        ),
+    ];
+    for (name, at, want) in table {
+        assert_eq!(play_from(&spans, at), want, "{name}");
+    }
+    assert_eq!(play_from(&[], 5), None);
+}
+
+#[test]
+fn of_two_spans_in_reach_the_nearer_wins_and_a_containing_span_beats_a_near_one() {
+    // Two short spans 6 s apart (not merged: the gap is over MERGE_GAP_MS).
+    let spans = [span(1_000_000, 1_001_000), span(1_007_000, 1_008_000)];
+    assert_eq!(
+        play_from(&spans, 1_002_000),
+        Some(1_001_000),
+        "nearer the first"
+    );
+    assert_eq!(
+        play_from(&spans, 1_005_000),
+        Some(1_007_000),
+        "nearer the second"
+    );
+    // A tie goes to the earlier span.
+    assert_eq!(play_from(&spans, 1_004_000), Some(1_001_000), "tie");
+    // Inside the second wins over the first's slack.
+    assert_eq!(play_from(&spans, 1_007_500), Some(1_007_500), "inside");
+}
+
+#[test]
+fn every_click_on_a_drawn_rectangle_plays_that_span_at_every_width_and_position() {
+    let draw = axis(DRAW_WIDTH);
+    // Short and long spans, at the very start, the middle and the very end of the window.
+    let lens = [0_i64, 1, 999, 1_000, 3_599, 3_600, 7_200, 60_000];
+    let offsets = [
+        0_i64,
+        1,
+        1_799_000,
+        WINDOW_MS / 2,
+        WINDOW_MS - 61_000,
+        WINDOW_MS - 1_000,
+    ];
+    for len in lens {
+        for offset in offsets {
+            let s = span(NOON - WINDOW_MS + offset, NOON - WINDOW_MS + offset + len);
+            let (x, w) = draw.span_rect(s.start_ms, s.end_ms, MIN_SPAN_UNITS);
+            for width in WIDTHS {
+                let click = axis(width);
+                let scale = f64::from(width) / f64::from(DRAW_WIDTH);
+                let first = (f64::from(x) * scale).ceil() as i64;
+                let last = (f64::from(x + w) * scale).floor() as i64 - 1;
+                for px in first..=last {
+                    let ms = click.px_to_ms(px as f64 + 0.5);
+                    let from = play_from(&[s], ms);
+                    assert!(
+                        from.is_some_and(|f| s.start_ms <= f && f <= s.end_ms),
+                        "span {s:?} width {width} px {px} ms {ms}: {from:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gap_after_a_clip_is_still_crossed_to_the_next_span_not_pulled_back() {
+    // `continue_after` must move forward whatever the click slack says.
+    let spans = [span(1_000_000, 1_100_000), span(1_104_000, 1_200_000)];
+    assert_eq!(continue_after(&spans, 1_100_000), Some(1_104_000));
+    let far = [span(1_000_000, 1_100_000), span(1_300_000, 1_400_000)];
+    assert_eq!(continue_after(&far, 1_100_000), Some(1_300_000));
+}
+
+#[test]
+fn an_arrow_step_goes_ten_seconds_in_its_direction_and_never_the_wrong_way() {
+    let spans = [span(100_000, 200_000), span(400_000, 500_000)];
+    let table: [(&str, i64, i64, Option<i64>); 9] = [
+        ("forward inside", 120_000, 1, Some(130_000)),
+        ("forward to the end", 195_000, 1, Some(400_000)),
+        ("forward off the last", 495_000, 1, None),
+        ("back inside", 150_000, -1, Some(140_000)),
+        ("back lands in a gap, next start ahead", 310_000, -1, None),
+        ("back before the first", 105_000, -1, Some(100_000)),
+        ("back to the start exactly", 110_000, -1, Some(100_000)),
+        ("forward from nothing recorded after", 600_000, 1, None),
+        ("forward lands on the next start", 392_000, 1, Some(402_000)),
+    ];
+    for (name, here, dir, want) in table {
+        assert_eq!(step_target(&spans, here, dir), want, "{name}");
+    }
+}
+
+/// A model of the clip route: the clip starts at the start of the `gop`-long fragment holding `from`.
+fn clip_start(from: i64, gop: i64, origin: i64) -> i64 {
+    origin + (from - origin).div_euclid(gop) * gop
+}
+
+#[test]
+fn the_seek_offset_inverts_the_playhead_for_every_map_shape() {
+    let start = NOON;
+    let plain = ClipInfo {
+        start_ms: start,
+        end_ms: start + 60_000,
+        map: vec![],
+    };
+    let mapped = ClipInfo {
+        start_ms: start,
+        end_ms: start + 60_000,
+        map: vec![(0, start), (20_000, start + 25_000)],
+    };
+    let table: [(&str, &ClipInfo, i64, Option<i64>); 11] = [
+        ("before the clip", &plain, start - 1, None),
+        ("at the start", &plain, start, None),
+        ("one in", &plain, start + 1, Some(1)),
+        ("middle", &plain, start + 30_000, Some(30_000)),
+        ("last ms", &plain, start + 59_999, Some(59_999)),
+        ("at the end", &plain, start + 60_000, None),
+        ("past the end", &plain, start + 90_000, None),
+        ("mapped, first segment", &mapped, start + 5_000, Some(5_000)),
+        (
+            "mapped, in the gap stays before the next segment",
+            &mapped,
+            start + 22_000,
+            Some(20_000),
+        ),
+        (
+            "mapped, second segment",
+            &mapped,
+            start + 30_000,
+            Some(25_000),
+        ),
+        (
+            "mapped, at the second segment's wall start",
+            &mapped,
+            start + 25_000,
+            Some(20_000),
+        ),
+    ];
+    for (name, info, from, want) in table {
+        let got = seek_offset_ms(info, from);
+        assert_eq!(got, want, "{name}");
+        if let Some(offset) = got
+            && info.map.is_empty()
+        {
+            assert_eq!(info.wall_at(offset), from, "{name}: round trip");
+        }
+    }
+}
+
+#[test]
+fn with_the_seek_arrow_right_advances_for_a_long_gop_and_without_it_does_not() {
+    for gop in [2_000_i64, 10_000, 30_000] {
+        let spans = [span(NOON - 1_800_000, NOON - 60_000)];
+        let mut here = NOON - 1_700_123;
+        let mut moves = 0;
+        for _ in 0..8 {
+            let Some(from) = step_target(&spans, here, 1) else {
+                break;
+            };
+            let start = clip_start(from, gop, NOON - 1_800_000);
+            let info = ClipInfo {
+                start_ms: start,
+                end_ms: start + 60_000,
+                map: vec![],
+            };
+            // The playhead after load: with the seek, the time asked for; without it, the clip start.
+            let seeked = seek_offset_ms(&info, from).map_or(start, |o| info.wall_at(o));
+            let unseeked = start;
+            assert_eq!(seeked, from, "gop {gop}: the playhead starts where asked");
+            assert!(
+                seeked > here,
+                "gop {gop}: the key advanced from {here} to {seeked}"
+            );
+            if gop >= SEEK_STEP_MS {
+                assert!(unseeked <= here + SEEK_STEP_MS, "model");
+            }
+            if gop >= 2 * SEEK_STEP_MS && unseeked <= here {
+                moves += 1;
+            }
+            here = seeked;
+        }
+        if gop >= 2 * SEEK_STEP_MS {
+            assert!(
+                moves > 0,
+                "gop {gop}: without the seek the playhead stalls at least once"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_clip_without_a_plain_length_is_refused_and_one_over_the_cap_is_too_large() {
+    let at = MAX_CLIP_BYTES.to_string();
+    let over = (MAX_CLIP_BYTES + 1).to_string();
+    let table: [(&str, Option<&str>, Option<Notice>); 12] = [
+        ("absent", None, Some(Notice::Failed)),
+        ("empty", Some(""), Some(Notice::Failed)),
+        ("text", Some("big"), Some(Notice::Failed)),
+        ("a sign", Some("-1"), Some(Notice::Failed)),
+        ("a plus", Some("+5"), Some(Notice::Failed)),
+        ("a list", Some("5, 5"), Some(Notice::Failed)),
+        ("hex", Some("0x10"), Some(Notice::Failed)),
+        ("zero", Some("0"), None),
+        ("small", Some("27002"), None),
+        ("exactly the cap", Some(&at), None),
+        ("one over", Some(&over), Some(Notice::TooLarge)),
+        (
+            "past u64",
+            Some("99999999999999999999"),
+            Some(Notice::TooLarge),
+        ),
+    ];
+    for (name, header, want) in table {
+        assert_eq!(clip_length_refusal(header), want, "{name}");
+    }
+}
+
+#[test]
+fn a_retry_after_over_a_minute_is_given_up_and_one_up_to_it_is_waited_out() {
+    let status = 503;
+    for retries in 0..=MAX_CLIP_RETRIES.saturating_add(1) {
+        let allowed = retries < MAX_CLIP_RETRIES;
+        for (raw, want) in [
+            (None, Some(5)),
+            (Some(1), Some(1)),
+            (Some(60), Some(60)),
+            (Some(61), None),
+            (Some(999_999_999), None),
+            (Some(u32::MAX), None),
+        ] {
+            let reply = answer(status, None, raw);
+            assert_eq!(
+                retry_wait_secs(status, reply, retries, raw),
+                if allowed { want } else { None },
+                "raw {raw:?} after {retries}"
+            );
+        }
+    }
+    // Given up means busy.
+    let reply = answer(429, None, Some(61));
+    assert_eq!(retry_wait_secs(429, reply, 0, Some(61)), None);
+    assert_eq!(notice_for(429, None, reply), Notice::Busy);
+    assert_eq!(MAX_RETRY_WAIT_SECS, 60);
+    assert_eq!(DOWNLOAD_URL_LIFETIME_MS, 60_000);
 }

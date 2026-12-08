@@ -12,7 +12,8 @@
 //!
 //! The address says where the view is: `/live/<id>` is live, `/live/<id>?t=<UTC ms>` plays from `t`
 //! ([`crate::routes::playback_time`]). Every change goes through the router with `replace`, so the browser's back
-//! button and Esc still leave the full-screen view in one step, and a reload plays from the same place.
+//! button and Esc still leave the full-screen view in one step. A reload plays the clip that was on again from its own
+//! start (`?t` is where that clip began, not where the playhead was; #581 tracks resuming from the playhead).
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -36,19 +37,15 @@ use crate::stream::plan::{Answer, answer};
 use crate::tiles::hooks;
 use crate::timeline;
 use crate::timeline::{
-    Axis, ClipInfo, MAX_PAGES, MAX_SEGMENTS, Notice, PAGE_LIMIT, Recorded, SEEK_STEP_MS, WINDOW_MS,
-    clip_window, clock_text, continue_after, declared_too_large, merge_spans, next_speed,
-    next_start, notice_for, play_from, previous_start, retry_after_secs, rfc3339, speed_text,
+    Axis, ClipInfo, DOWNLOAD_URL_LIFETIME_MS, DRAW_WIDTH, MAX_PAGES, MAX_SEGMENTS, MIN_SPAN_UNITS,
+    Notice, PAGE_LIMIT, Recorded, WINDOW_MS, clip_length_refusal, clip_window, clock_text,
+    continue_after, merge_spans, next_speed, next_start, notice_for, play_from, previous_start,
+    retry_wait_secs, rfc3339, seek_offset_ms, speed_text, step_target,
 };
 use crate::web::{now_ms, sleep_ms};
 
-/// The width of the timeline's drawing, in its own units (the `viewBox`): the SVG scales to the element, so a rectangle's
-/// position is a time mapped onto this many units, whatever the element's width in CSS pixels.
-const DRAW_WIDTH: u32 = 1000;
 /// The height of the timeline's drawing, in the same units.
 const DRAW_HEIGHT: u32 = 24;
-/// The narrowest a span is drawn, in drawing units: a recording shorter than a pixel stays visible and clickable.
-const MIN_SPAN_UNITS: u32 = 2;
 /// The width of the playhead mark, in drawing units.
 const PLAYHEAD_UNITS: u32 = 4;
 /// The most a clip's `Blob` may hold, as the float `Blob::size` returns.
@@ -119,7 +116,7 @@ impl Inner {
         self.video.set_playback_rate(rate);
     }
 
-    fn attach(&self, blob: &web_sys::Blob, info: ClipInfo) {
+    fn attach(&self, blob: &web_sys::Blob, info: ClipInfo, from_ms: i64) {
         let Ok(url) = web_sys::Url::create_object_url_with_blob(blob) else {
             let _ = self.signals.notice.try_set(Notice::Failed);
             return;
@@ -127,7 +124,22 @@ impl Inner {
         *self.url.borrow_mut() = Some(url.clone());
         self.video.set_src(&url);
         self.apply_speed();
-        let _ = self.signals.head.try_set(Some(info.start_ms));
+        // The clip starts at a fragment boundary at or before the time asked for: seek to the time asked for (before
+        // the metadata is there the browser keeps it as the start position), so the playhead and the playback start
+        // where the click was and a step of an arrow key advances however long the GOP is.
+        let head = match seek_offset_ms(&info, from_ms) {
+            Some(offset) => {
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_precision_loss,
+                    reason = "an offset into a clip of at most the one-minute window is far inside an f64's exact range"
+                )]
+                self.video.set_current_time(offset as f64 / 1000.0);
+                from_ms
+            }
+            None => info.start_ms,
+        };
+        let _ = self.signals.head.try_set(Some(head));
         let _ = self.signals.info.try_set(Some(info));
         let _ = self.signals.notice.try_set(Notice::None);
         // A refused or interrupted `play()` is not an error of the page: the controls are the user's.
@@ -251,7 +263,7 @@ impl ClipPlayer {
                 Err(notice) => {
                     let _ = inner.signals.notice.try_set(notice);
                 }
-                Ok((blob, info)) => inner.attach(&blob, info),
+                Ok((blob, info)) => inner.attach(&blob, info, from),
             }
         });
     }
@@ -334,7 +346,7 @@ fn media_ms(seconds: f64) -> i64 {
 }
 
 /// Hands `blob` to the browser as a download named `name`.
-fn save(inner: &Inner, blob: &web_sys::Blob, name: &str) {
+fn save(inner: &Rc<Inner>, blob: &web_sys::Blob, name: &str) {
     let Ok(url) = web_sys::Url::create_object_url_with_blob(blob) else {
         let _ = inner.signals.notice.try_set(Notice::Failed);
         return;
@@ -352,10 +364,23 @@ fn save(inner: &Inner, blob: &web_sys::Blob, name: &str) {
     link.set_download(name);
     link.click();
     let _ = inner.signals.saved.try_update(|n| *n = n.saturating_add(1));
-    // The browser reads the URL after the click: it is revoked at the next download or when the player goes.
-    if let Some(old) = inner.download_url.borrow_mut().replace(url) {
+    // The browser reads the URL right after the click: it is revoked a minute later, at the next download or when the
+    // player goes, whichever is first.
+    if let Some(old) = inner.download_url.borrow_mut().replace(url.clone()) {
         let _ = web_sys::Url::revoke_object_url(&old);
     }
+    let weak = Rc::downgrade(inner);
+    spawn_local(async move {
+        sleep_ms(DOWNLOAD_URL_LIFETIME_MS).await;
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let mut held = inner.download_url.borrow_mut();
+        if held.as_deref() == Some(url.as_str()) {
+            held.take();
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    });
 }
 
 /// Fetches the clip `from..to` (`download` adds `download=1`) into a `Blob`. A `429` or `503` is asked again after its
@@ -394,7 +419,15 @@ async fn fetch_clip(
             .ok_or(Notice::Failed)?;
         let status = response.status();
         if status == 200 {
-            return read_clip(&response, current).await;
+            let read = read_clip(&response, current).await;
+            // A clip refused before or while it was read must not keep one of the server's few clip slots busy until
+            // its idle timeout: the request is ended (not when superseded: the slot then holds the newer request).
+            if matches!(&read, Err(notice) if *notice != Notice::None)
+                && let Some(controller) = slot.borrow_mut().take()
+            {
+                controller.abort();
+            }
+            return read;
         }
         let (code, retry_after) = read_refusal(&response).await;
         if !current() {
@@ -408,7 +441,7 @@ async fn fetch_clip(
                 .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
             return Err(Notice::Failed);
         }
-        if let Some(after_secs) = retry_after_secs(status, reply, retries) {
+        if let Some(after_secs) = retry_wait_secs(status, reply, retries, retry_after) {
             retries = retries.saturating_add(1);
             sleep_ms(i32::try_from(after_secs.saturating_mul(1000)).unwrap_or(i32::MAX)).await;
             if !current() {
@@ -420,15 +453,16 @@ async fn fetch_clip(
     }
 }
 
-/// The body and the headers of a `200` answer. A clip over [`MAX_CLIP_BYTES`] is refused from its declared length
-/// before a byte is read, and again from the bytes read.
+/// The body and the headers of a `200` answer. A clip with no plain `Content-Length`, or one over [`MAX_CLIP_BYTES`], is
+/// refused from the headers before a byte is read, and again from the bytes read.
 async fn read_clip(
     response: &web_sys::Response,
     current: &dyn Fn() -> bool,
 ) -> Result<(web_sys::Blob, ClipInfo), Notice> {
     let header = |name: &str| response.headers().get(name).ok().flatten();
-    if declared_too_large(header("content-length").as_deref()) {
-        return Err(Notice::TooLarge);
+    // No plain length would leave `blob()` to buffer without a bound: refused before a byte is read.
+    if let Some(notice) = clip_length_refusal(header("content-length").as_deref()) {
+        return Err(notice);
     }
     let info = ClipInfo::parse(
         header("wardenlens-clip-start-ms").as_deref(),
@@ -716,7 +750,7 @@ fn PlaybackBar(
         let _ = player.try_update_value(|p| *p = None);
     });
 
-    let timeline_ref = NodeRef::<leptos::html::Div>::new();
+    let svg_ref = NodeRef::<leptos::svg::Svg>::new();
     let draw = move || {
         let (start, end) = feed.window.get();
         Axis::new(start, end, DRAW_WIDTH)
@@ -724,10 +758,11 @@ fn PlaybackBar(
     let on_click = {
         let go = Rc::clone(&go);
         move |ev: leptos::ev::MouseEvent| {
-            let Some(track) = timeline_ref.get_untracked() else {
+            // The drawing's own box, not the bordered `.timeline` around it: the drawing is what the click is on.
+            let Some(svg) = svg_ref.get_untracked() else {
                 return;
             };
-            let rect = track.get_bounding_client_rect();
+            let rect = svg.get_bounding_client_rect();
             let (start, end) = feed.window.get_untracked();
             let Some(axis) = whole_width(rect.width()).and_then(|w| Axis::new(start, end, w))
             else {
@@ -750,10 +785,7 @@ fn PlaybackBar(
             ev.prevent_default();
             let (_, end) = feed.window.get_untracked();
             let here = playhead.get_untracked().unwrap_or(end);
-            let target = here.saturating_add(direction.saturating_mul(SEEK_STEP_MS));
-            let from = spans.with_untracked(|s| play_from(s, target));
-            // A step back that lands in a gap must not jump forward over where the playhead is.
-            if let Some(from) = from.filter(|f| direction > 0 || *f <= here) {
+            if let Some(from) = spans.with_untracked(|s| step_target(s, here, direction)) {
                 go(Some(from));
             }
         }
@@ -820,7 +852,6 @@ fn PlaybackBar(
             <div
                 class="timeline"
                 id=hooks::TIMELINE
-                node_ref=timeline_ref
                 role="slider"
                 tabindex="0"
                 aria-label="Recording timeline"
@@ -841,6 +872,7 @@ fn PlaybackBar(
                 on:keydown=on_key
             >
                 <svg
+                    node_ref=svg_ref
                     class="timeline-svg"
                     viewBox=format!("0 0 {DRAW_WIDTH} {DRAW_HEIGHT}")
                     preserveAspectRatio="none"
