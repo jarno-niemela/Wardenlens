@@ -21,7 +21,7 @@ use wardenlens_core::session::{
 };
 use wardenlens_core::storage::{
     SegmentCursor, SegmentListError, SegmentLister, SegmentPage, StorageSnapshot, StorageStatus,
-    StorageStatusError,
+    StorageStatusError, Tier,
 };
 use wardenlens_core::time::{Clock, Timestamp, UnixMs};
 use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreError};
@@ -222,6 +222,35 @@ impl World {
             self.recordings.add_run(&id, START_UNIX_MS, *run)?;
         }
         Ok(self)
+    }
+
+    /// Seeds recordings of `camera` on the **archive** tier: as [`World::with_recordings`], but the rows say `archive` and the
+    /// files are on the archive volume, so the listing reports the tier and [`World::set_archive_available`] decides whether
+    /// their clips can be served (task #310).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] as for [`World::with_recordings`].
+    pub fn with_archive_recordings(self, camera: &str, runs: &[Run]) -> Result<Self, Error> {
+        let id = CameraId::new(camera).map_err(|e| invalid("the camera id", e))?;
+        if !lock(&self.db).cameras.iter().any(|c| *c.id() == id) {
+            return Err(invalid(
+                "archive recordings",
+                format!("camera {camera} is not seeded"),
+            ));
+        }
+        for run in runs {
+            self.recordings
+                .add_run_on(&id, START_UNIX_MS, *run, Tier::Archive)?;
+        }
+        Ok(self)
+    }
+
+    /// Makes the archive volume answer (`true`, the default) or not (`false`): while it does not, a clip that reaches an
+    /// archive-tier segment is the real route's `503` with no `Retry-After`. It can be flipped at any time, and takes effect
+    /// for the next request.
+    pub fn set_archive_available(&self, available: bool) {
+        self.recordings.set_archive_available(available);
     }
 
     /// Every request the server has seen, as `path?query`, in order.

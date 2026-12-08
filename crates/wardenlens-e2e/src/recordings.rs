@@ -63,8 +63,19 @@ impl Recordings {
         Ok(file)
     }
 
-    /// Adds `run` for `camera`, relative to `now_ms`.
+    /// Adds `run` for `camera` on the hot tier, relative to `now_ms`.
     pub(crate) fn add_run(&self, camera: &CameraId, now_ms: i64, run: Run) -> Result<(), Error> {
+        self.add_run_on(camera, now_ms, run, Tier::Hot)
+    }
+
+    /// Adds `run` for `camera` on `tier`, relative to `now_ms`: the rows and the files are on that tier.
+    pub(crate) fn add_run_on(
+        &self,
+        camera: &CameraId,
+        now_ms: i64,
+        run: Run,
+        tier: Tier,
+    ) -> Result<(), Error> {
         let bad = |what: &str| Error::World(format!("a recorded run: {what}"));
         let file = Self::segment_file()?;
         let first = now_ms
@@ -92,8 +103,8 @@ impl Recordings {
                 bytes,
                 20,
             );
-            self.files.insert(id, Tier::Hot, &file);
-            lock(&self.rows).push(IndexedSegment::new(id, Tier::Hot, record));
+            self.files.insert(id, tier, &file);
+            lock(&self.rows).push(IndexedSegment::new(id, tier, record));
         }
         Ok(())
     }
@@ -129,6 +140,12 @@ impl Recordings {
         let taken = skip.saturating_add(page.len());
         let next = (taken < matching.len()).then(|| SegmentCursor::from_token(taken.to_string()));
         Ok(SegmentPage::new(page, next))
+    }
+
+    /// Whether the archive volume answers: while it does not, opening a segment of the archive tier is the real route's `503`
+    /// (the listing, which reads the index, is not affected).
+    pub(crate) fn set_archive_available(&self, available: bool) {
+        self.files.set_archive_available(available);
     }
 
     pub(crate) fn files(&self) -> SharedFiles {
