@@ -209,8 +209,22 @@ pub enum FeedError {
 /// One subscriber's view of the live transitions.
 ///
 /// ADR 0007 section 2.
+///
+/// # What a consumer may rely on, and what it must not
+///
+/// `recv` is **not** required to be cancel safe: an implementation may dequeue a transition and
+/// then await (a lock, a lookup, a filter) before it returns it, and dropping the future in that
+/// window loses the transition. A consumer therefore drives each `recv` to completion and never
+/// races it in a `select!` or under a timeout. The event socket owns the feed in a task that does
+/// exactly that and hands the results to the socket through a bounded channel (whose receive is
+/// cancel safe). An implementation may be cancel safe, but nothing depends on it.
+///
+/// What the consumer does require: transitions come in `seq` order, a slow consumer sees
+/// [`FeedError::Lagged`] (never an unbounded buffer), and [`FeedError::Closed`] is final.
 pub trait EventFeed {
     /// Waits for the next transition.
+    ///
+    /// Need not be cancel safe; see the trait documentation.
     ///
     /// # Errors
     /// [`FeedError::Lagged`] (call again to continue after the gap) or [`FeedError::Closed`].

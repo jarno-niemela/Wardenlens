@@ -2,15 +2,59 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://wardenlens.invalid/schema/events-ws.schema.json",
   "title": "Wardenlens event socket: messages the server sends (GET /api/v1/events/ws)",
-  "description": "ADR 0007 section 9. JSON text frames, UTF-8, one object per frame, each with \"v\": 1 and a \"type\". The client sends nothing in v1 (a data frame closes the socket with 1008). Clients ignore unknown \"type\" values and unknown fields. This file describes camera_health and storage_alert (task #300) and hello and resync; the event messages (snapshot, event) are added by task #313. The connect sequence is hello, then the full snapshot; resync means the same for the whole socket: replace your whole view with the full snapshot that follows. The server takes a snapshot and its subscription together, so live messages after a snapshot neither repeat nor miss a change (no sequence number is needed for camera_health and storage_alert).",
+  "description": "ADR 0007 section 9. JSON text frames, UTF-8, one object per frame, each with \"v\": 1 and a \"type\". The client sends nothing in v1 (a data frame closes the socket with 1008). Clients ignore unknown \"type\" values and unknown fields. This file describes hello, resync, camera_health and storage_alert (task #300) and snapshot and event (task #313). The connect sequence is hello, then the full snapshot (every camera_health, the storage_alert, then the snapshot of open events); resync means the same for the whole socket: replace your whole view with the full snapshot that follows, and drop any event you hold as open that the snapshot omits. Closed events are never replayed: read GET /api/v1/events?from= (the last started_at you saw minus 3,600,000 ms) and page with next_cursor. The server takes a snapshot and its subscription together, so live messages after a snapshot neither repeat nor miss a change (no sequence number is needed for camera_health and storage_alert; seq belongs to snapshot and event). Payloads carry ids, kinds and times only, never camera-sent text.",
   "oneOf": [
     { "$ref": "#/$defs/hello" },
     { "$ref": "#/$defs/resync" },
     { "$ref": "#/$defs/camera_health" },
-    { "$ref": "#/$defs/storage_alert" }
+    { "$ref": "#/$defs/storage_alert" },
+    { "$ref": "#/$defs/snapshot" },
+    { "$ref": "#/$defs/event" }
   ],
   "$defs": {
     "version": { "const": 1 },
+    "event_record": {
+      "description": "One event, the same object as GET /api/v1/events.",
+      "type": "object",
+      "required": ["id", "camera", "kind", "sources", "started_at", "ended_at", "end_reason", "truncated"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "camera": { "description": "The camera id: a lowercase slug of at most 32 characters.", "type": "string", "minLength": 1, "maxLength": 32 },
+        "kind": { "enum": ["motion", "person", "vehicle", "animal", "intrusion", "line_cross", "tamper", "smart_event"] },
+        "sources": { "description": "The channels that were active at any time in the event.", "type": "array", "minItems": 1, "maxItems": 3, "items": { "enum": ["onvif", "baichuan", "cgi"] } },
+        "started_at": { "description": "UTC Unix milliseconds.", "type": "integer" },
+        "ended_at": { "description": "UTC Unix milliseconds; null while open.", "type": ["integer", "null"] },
+        "end_reason": { "description": "Null while open.", "enum": [null, "stopped", "max_duration", "source_lost", "restart", "abandoned"] },
+        "truncated": { "description": "True when ended_at is not the end of the activity (any reason but stopped).", "type": "boolean" }
+      }
+    },
+    "snapshot": {
+      "description": "The events open as of seq, sent after hello (and after resync) and split into parts of at most 10 events, more true on all but the last; an empty open set is one part with no events. seq is the seq of the last transition already reflected in the open set (0 if none since boot): apply only event messages with a larger seq. A changed epoch means seq restarted.",
+      "type": "object",
+      "required": ["v", "type", "seq", "events", "more"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "$ref": "#/$defs/version" },
+        "type": { "const": "snapshot" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "events": { "type": "array", "maxItems": 10, "items": { "$ref": "#/$defs/event_record" } },
+        "more": { "type": "boolean" }
+      }
+    },
+    "event": {
+      "description": "One change to an event, carrying the whole event after it. change is opened, updated or closed.",
+      "type": "object",
+      "required": ["v", "type", "seq", "change", "event"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "$ref": "#/$defs/version" },
+        "type": { "const": "event" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "change": { "enum": ["opened", "updated", "closed"] },
+        "event": { "$ref": "#/$defs/event_record" }
+      }
+    },
     "percent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
     "hello": {
       "description": "First message of every connection. The epoch is new at every boot: a changed epoch on reconnect means a restarted service, so discard what you hold and use the snapshot that follows.",
@@ -25,7 +69,7 @@
       }
     },
     "resync": {
-      "description": "The socket fell behind and missed messages. Replace your whole view with the full connect snapshot that follows, for every kind of message the socket carries (today camera_health and storage_alert; the events snapshot of task #313 joins the same sequence); drop any camera the snapshot omits. The server does not close the socket.",
+      "description": "The socket fell behind and missed messages. Replace your whole view with the full connect snapshot that follows, for every kind of message the socket carries (camera_health, storage_alert and the events snapshot); drop any camera the snapshot omits. The server does not close the socket.",
       "type": "object",
       "required": ["v", "type", "reason"],
       "additionalProperties": false,

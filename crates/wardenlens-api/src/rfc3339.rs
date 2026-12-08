@@ -12,8 +12,28 @@ use wardenlens_core::time::Timestamp;
 /// Longest accepted text: `YYYY-MM-DDTHH:MM:SS.fffffffff+HH:MM`.
 const MAX_LEN: usize = 35;
 
-/// Parses `text`; `None` for anything that is not a valid RFC 3339 timestamp.
+/// Parses `text`; `None` for anything that is not a valid RFC 3339 timestamp. A fraction finer
+/// than a millisecond is truncated.
 pub(crate) fn parse(text: &str) -> Option<Timestamp> {
+    parse_with_remainder(text).map(|(ts, _)| ts)
+}
+
+/// Like [`parse`], but a fraction finer than a millisecond rounds UP to the next whole
+/// millisecond (`.0005` is `.001`; `.0000` stays). The event list uses it for `from` and `to`, so
+/// no instant inside a millisecond is read as the one before it.
+pub(crate) fn parse_ceil(text: &str) -> Option<Timestamp> {
+    let (ts, has_remainder) = parse_with_remainder(text)?;
+    if has_remainder {
+        Some(Timestamp::from_unix_millis(
+            ts.as_unix_millis().checked_add(1)?,
+        ))
+    } else {
+        Some(ts)
+    }
+}
+
+/// The timestamp (sub-millisecond digits truncated) and whether any truncated digit was not zero.
+fn parse_with_remainder(text: &str) -> Option<(Timestamp, bool)> {
     if !text.is_ascii() || text.len() > MAX_LEN {
         return None;
     }
@@ -31,25 +51,7 @@ pub(crate) fn parse(text: &str) -> Option<Timestamp> {
     let minute = num(b.get(14..16)?)?;
     expect(b, 16, b':')?;
     let second = num(b.get(17..19)?)?;
-    let mut at = 19;
-    let mut millis: i64 = 0;
-    if b.get(at) == Some(&b'.') {
-        at = at.checked_add(1)?;
-        let start = at;
-        while b.get(at).is_some_and(u8::is_ascii_digit) {
-            at = at.checked_add(1)?;
-        }
-        let digits = b.get(start..at)?;
-        if digits.is_empty() || digits.len() > 9 {
-            return None;
-        }
-        // The first three digits are the milliseconds; the rest is truncated.
-        let mut scale: i64 = 100;
-        for d in digits.iter().take(3) {
-            millis = millis.checked_add(i64::from(d.checked_sub(b'0')?).checked_mul(scale)?)?;
-            scale /= 10;
-        }
-    }
+    let (mut at, millis, remainder) = fraction(b, 19)?;
     let offset_secs: i64 = match b.get(at)? {
         b'Z' | b'z' => {
             at = at.checked_add(1)?;
@@ -92,9 +94,36 @@ pub(crate) fn parse(text: &str) -> Option<Timestamp> {
         .checked_mul(86_400)?
         .checked_add(time_of_day)?
         .checked_sub(offset_secs)?;
-    Some(Timestamp::from_unix_millis(
-        secs.checked_mul(1000)?.checked_add(millis)?,
+    Some((
+        Timestamp::from_unix_millis(secs.checked_mul(1000)?.checked_add(millis)?),
+        remainder,
     ))
+}
+
+/// The optional fraction at `at`: the index after it, its milliseconds, and whether a digit
+/// finer than a millisecond (truncated) was not zero.
+fn fraction(b: &[u8], at: usize) -> Option<(usize, i64, bool)> {
+    if b.get(at) != Some(&b'.') {
+        return Some((at, 0, false));
+    }
+    let start = at.checked_add(1)?;
+    let mut end = start;
+    while b.get(end).is_some_and(u8::is_ascii_digit) {
+        end = end.checked_add(1)?;
+    }
+    let digits = b.get(start..end)?;
+    if digits.is_empty() || digits.len() > 9 {
+        return None;
+    }
+    // The first three digits are the milliseconds; the rest is truncated.
+    let mut millis: i64 = 0;
+    let mut scale: i64 = 100;
+    for d in digits.iter().take(3) {
+        millis = millis.checked_add(i64::from(d.checked_sub(b'0')?).checked_mul(scale)?)?;
+        scale /= 10;
+    }
+    let remainder = digits.iter().skip(3).any(|d| *d != b'0');
+    Some((end, millis, remainder))
 }
 
 fn expect(b: &[u8], at: usize, c: u8) -> Option<()> {
@@ -248,6 +277,29 @@ mod tests {
             let mut s = good.to_owned();
             s.insert(i, '\u{e9}');
             assert_eq!(parse(&s), None, "splice at {i}");
+        }
+    }
+
+    #[test]
+    fn parse_ceil_rounds_a_finer_fraction_up_and_leaves_whole_milliseconds() {
+        let ceil = |s: &str| parse_ceil(s).map(Timestamp::as_unix_millis);
+        let rows: &[(&str, Option<i64>)] = &[
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("1970-01-01T00:00:00.001Z", Some(1)),
+            ("1970-01-01T00:00:00.0010Z", Some(1)),
+            ("1970-01-01T00:00:00.001000000Z", Some(1)),
+            ("1970-01-01T00:00:00.0005Z", Some(1)),
+            ("1970-01-01T00:00:00.000000001Z", Some(1)),
+            ("1970-01-01T00:00:00.0010001Z", Some(2)),
+            ("1970-01-01T00:00:00.999999999Z", Some(1000)),
+            ("1970-01-01T00:00:00.0000Z", Some(0)),
+            ("1970-01-01T00:00:00.000000000Z", Some(0)),
+            ("1970-01-01T00:00:00.5+01:00", Some(-3_599_500)),
+            ("1970-01-01T00:00:00.0005+01:00", Some(-3_599_999)),
+            ("nonsense", None),
+        ];
+        for (text, want) in rows {
+            assert_eq!(ceil(text), *want, "{text}");
         }
     }
 }

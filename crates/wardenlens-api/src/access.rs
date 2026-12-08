@@ -180,6 +180,7 @@ pub(crate) const ROUTES: &[Row] = &[
     stream_row("/api/v1/cameras/{id}/clip"),
     stream_row("/api/v1/cameras/{id}/recap"),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
+    row(Method::GET, "/api/v1/events", Access::Viewer, Csrf::Never),
     // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
     // send an allowed `Origin` (a browser cannot set a header on a `WebSocket`), a bearer caller
     // may omit it.

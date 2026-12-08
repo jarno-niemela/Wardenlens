@@ -39,7 +39,14 @@
 //! `GET /api/v1/events/ws` (ADR 0007 section 9, `events_ws` module) is an upgrade route behind the
 //! same layer (row `Csrf::OriginOnly`). It needs the settings [`with_event_socket`] gives a finished
 //! router (the caps, the stop signal, the wall clock); without them every upgrade is `503`. The
-//! accept loop must serve connections with upgrades.
+//! accept loop must serve connections with upgrades. The `snapshot` and `event` messages need the
+//! events port [`with_events`] gives the finished router (see the `events` module); without it the
+//! socket carries `camera_health` and `storage_alert` only.
+//!
+//! # Event list
+//!
+//! `GET /api/v1/events` (ADR 0007 section 12, `events` module) lists events newest first through
+//! the same events port; without [`with_events`] it answers `503`.
 //!
 //! # Clips and recaps
 //!
@@ -101,6 +108,7 @@ mod cameras;
 mod clips;
 mod connection;
 mod error;
+mod events;
 mod events_ws;
 mod headers;
 mod live;
@@ -154,6 +162,7 @@ pub use crate::connection::{
     AbortSignal, AssetDeadline, ConnectionControl, ConnectionEnd, connection_control,
 };
 use crate::error::error_response;
+pub use crate::events::{EventSettings, with_events};
 pub use crate::events_ws::{
     EventSocketSettings, ShutdownSignal, ShutdownTrigger, shutdown_channel, with_event_socket,
 };
@@ -416,6 +425,7 @@ where
         .merge(cameras)
         .merge(storage)
         .merge(events)
+        .routes(routes!(events::list_events))
         .merge(recordings)
         .merge(clips)
         .routes(routes!(routes::openapi_json));
