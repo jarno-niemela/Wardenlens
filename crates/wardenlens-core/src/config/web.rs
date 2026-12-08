@@ -105,7 +105,11 @@ pub(super) fn parse(root: &Table, api: &Table, ctx: &Context<'_>) -> Result<Web,
     )?;
     reject_unknown(ui, &["assets_dir"], "ui")?;
     reject_unknown(service, &["environment"], "service")?;
-    reject_unknown(live, &["local_networks"], "live")?;
+    reject_unknown(
+        live,
+        &["local_networks", "max_media_streams_per_connection"],
+        "live",
+    )?;
 
     let tls = tls_files(api)?;
     let allowed_origins = origins(api)?;

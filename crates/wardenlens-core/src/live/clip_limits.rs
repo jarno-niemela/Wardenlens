@@ -5,6 +5,8 @@
 //! | `clip.max_span_secs` | 300 | 10-900 |
 //! | `clip.max_bytes` | 512 MiB | 16 MiB-2 GiB |
 //! | `clip.max_fragments` | 20000 | 1000-100000 |
+//! | `recap.max_secs` | 30 | 5-120 |
+//! | `recap.window_secs` | 600 | 60-3600 |
 //!
 //! The other `clip.*` keys (`clip.max_concurrent` and `_per_principal`) are permit classes and
 //! live in [`LiveLimits`](super::LiveLimits) with the cap-sum invariant. The TOML wiring of these
@@ -20,6 +22,8 @@ pub struct ClipLimits {
     span_secs: u32,
     bytes: u64,
     fragments: u32,
+    recap_max_secs: u32,
+    recap_window_secs: u32,
 }
 
 impl Default for ClipLimits {
@@ -29,6 +33,8 @@ impl Default for ClipLimits {
             span_secs: 300,
             bytes: 512 * MIB,
             fragments: 20_000,
+            recap_max_secs: 30,
+            recap_window_secs: 600,
         }
     }
 }
@@ -56,7 +62,36 @@ impl ClipLimits {
             span_secs: max_span_secs,
             bytes: max_bytes,
             fragments: max_fragments,
+            recap_max_secs: Self::default().recap_max_secs,
+            recap_window_secs: Self::default().recap_window_secs,
         })
+    }
+
+    /// These caps with the recap's two bounds (ADR 0008 section 10), checking `recap.max_secs`
+    /// then `recap.window_secs`.
+    ///
+    /// # Errors
+    /// [`LimitsError::OutOfRange`] naming the first key outside its range.
+    pub fn with_recap(self, max_secs: u32, window_secs: u32) -> Result<Self, LimitsError> {
+        range("recap.max_secs", u64::from(max_secs), 5, 120)?;
+        range("recap.window_secs", u64::from(window_secs), 60, 3600)?;
+        Ok(Self {
+            recap_max_secs: max_secs,
+            recap_window_secs: window_secs,
+            ..self
+        })
+    }
+
+    /// `recap.max_secs`: the longest recap, seconds; the cap cuts the end.
+    #[must_use]
+    pub const fn recap_max_secs(&self) -> u32 {
+        self.recap_max_secs
+    }
+
+    /// `recap.window_secs`: a recap considers events that ended within this many seconds of now.
+    #[must_use]
+    pub const fn recap_window_secs(&self) -> u32 {
+        self.recap_window_secs
     }
 
     /// `clip.max_span_secs`: the longest requested range, seconds.
@@ -154,6 +189,37 @@ mod tests {
         );
         assert_eq!(new(D.0, D.1, 999), Err(oor(k, 999, 1000, 100_000)));
         assert_eq!(new(D.0, D.1, 100_001), Err(oor(k, 100_001, 1000, 100_000)));
+    }
+
+    #[test]
+    fn recap_defaults_and_bounds() {
+        let d = ClipLimits::default();
+        assert_eq!((d.recap_max_secs(), d.recap_window_secs()), (30, 600));
+        assert_eq!(Ok(d), d.with_recap(30, 600));
+        let ok = |m, w| {
+            d.with_recap(m, w)
+                .map(|l| (l.recap_max_secs(), l.recap_window_secs()))
+        };
+        assert_eq!(ok(5, 60), Ok((5, 60)));
+        assert_eq!(ok(120, 3600), Ok((120, 3600)));
+        assert_eq!(ok(4, 600), Err(oor("recap.max_secs", 4, 5, 120)));
+        assert_eq!(ok(121, 600), Err(oor("recap.max_secs", 121, 5, 120)));
+        assert_eq!(ok(30, 59), Err(oor("recap.window_secs", 59, 60, 3600)));
+        assert_eq!(ok(30, 3601), Err(oor("recap.window_secs", 3601, 60, 3600)));
+        // The first bad key is reported, and the other caps are kept.
+        assert_eq!(ok(0, 0), Err(oor("recap.max_secs", 0, 5, 120)));
+        let tight = ClipLimits::new(10, 16 * MIB, 1000)
+            .unwrap()
+            .with_recap(5, 60)
+            .unwrap();
+        assert_eq!(
+            (
+                tight.max_span_secs(),
+                tight.max_bytes(),
+                tight.max_fragments()
+            ),
+            (10, 16 * MIB, 1000)
+        );
     }
 
     #[test]

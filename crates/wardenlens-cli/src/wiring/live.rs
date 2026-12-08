@@ -17,8 +17,8 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::catalogue::StreamRole;
 use wardenlens_core::config::Config;
 use wardenlens_core::live::{
-    ClassifierConfig, ClientClassifier, LiveError, LiveInit, LiveItem, LiveLimits, LiveLimitsInput,
-    LiveSource, LiveSubscription, Mode, Stream, SubSessionControl, SubSessionError,
+    ClassifierConfig, ClientClassifier, LiveError, LiveInit, LiveItem, LiveLimits, LiveSource,
+    LiveSubscription, Mode, Stream, SubSessionControl, SubSessionError,
 };
 use wardenlens_core::video::Frame;
 use wardenlens_ingest::{CancelToken, InstantClock, StreamSource, SupervisorConfig};
@@ -59,18 +59,6 @@ impl<S> Drop for TeedSource<S> {
                 live_frames_lost = tee.lost(),
                 "recorder stopped; the live tee ends"
             );
-        }
-    }
-}
-
-/// The live limits every hub of the service uses: the validated defaults. A refusal (the defaults are valid)
-/// turns live off for the whole service and is logged once; recording is unaffected.
-pub(super) fn limits() -> Option<LiveLimits> {
-    match LiveLimits::new(LiveLimitsInput::default()) {
-        Ok(l) => Some(l),
-        Err(e) => {
-            tracing::error!(error = %e, "live is off: the limits are refused");
-            None
         }
     }
 }

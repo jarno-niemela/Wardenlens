@@ -684,6 +684,14 @@ fn example_file_documents_every_key_and_the_documented_values_parse() {
         "assets_dir",
         "environment",
         "local_networks",
+        "max_downloads_per_principal",
+        "max_transfer_secs",
+        "max_media_streams_per_connection",
+        "max_concurrent_per_principal",
+        "max_span_secs",
+        "max_bytes",
+        "max_fragments",
+        "window_secs",
     ] {
         assert!(text.contains(key), "{key}");
     }
@@ -709,6 +717,9 @@ fn example_file_documents_every_key_and_the_documented_values_parse() {
     assert_eq!(c.trusted_proxies().len(), 1);
     assert_eq!(c.local_networks().len(), 1);
     assert_eq!(c.warnings(), []);
+    // The documented limit values are the defaults.
+    assert_eq!(c.clip_limits(), ClipLimits::default());
+    assert_eq!(c.live_limits().max_transfer_secs(), 3600);
     for line in text
         .lines()
         .filter(|l| l.contains("/srv/") || l.contains("/run/"))

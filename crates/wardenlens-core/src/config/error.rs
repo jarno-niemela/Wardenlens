@@ -228,4 +228,24 @@ pub enum ConfigError {
     /// reached (ADR 0007 section 9).
     #[error("key api.event_ws_per_principal must not exceed api.event_ws_max_connections")]
     EventWsPerPrincipalAboveMax,
+    /// A per-principal limit is above its total, so it could never be reached.
+    #[error("key {key} must not exceed {total_key}")]
+    AboveTotal {
+        /// The per-principal key.
+        key: &'static str,
+        /// The total it is checked against.
+        total_key: &'static str,
+    },
+    /// The live streams, event sockets, clips and downloads together exceed the connection
+    /// budget (ADR 0008 section 7).
+    #[error(
+        "live.max_streams, api.event_ws_max_connections, clip.max_concurrent and api.max_downloads sum to more than {max}"
+    )]
+    CapSumTooLarge {
+        /// The largest legal sum.
+        max: u32,
+    },
+    /// The live, clip or transfer limits are refused for a cause this loader does not name.
+    #[error("the live, clip and transfer limits are refused")]
+    LimitsRefused,
 }
