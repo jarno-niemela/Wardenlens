@@ -111,6 +111,36 @@ struct MotionLink {
     again: Cell<bool>,
 }
 
+/// Takes the answer of the listing. A plain function, not part of the async block: the page may be gone by the time the answer
+/// comes, so every reactive access is a `try_*` form (`tests/source_scan.rs`).
+fn finish_listing(
+    link: &Rc<MotionLink>,
+    m: Motions,
+    session: RwSignal<SessionState>,
+    result: Result<EventList, crate::api::client::ApiError>,
+) {
+    link.running.set(false);
+    if !link.alive.get() {
+        return;
+    }
+    match result {
+        Ok(list) => {
+            let synced = link.synced.get();
+            let _ = m
+                .store
+                .try_update(|s| s.apply_listing(&list.events, synced));
+        }
+        Err(error) => {
+            // A `401` ends the session, which sends the user to the login page. Any other failure leaves the store as it is.
+            let _ = session.try_update(|state| *state = state.after_error(&error));
+        }
+    }
+    let _ = m.answered.try_set(true);
+    if link.again.replace(false) {
+        list_motion(link, m, session);
+    }
+}
+
 /// Reads the listing that seeds (and, after a gap, completes) the motion store: one page, newest first. One at a time: a request
 /// made while one runs is run once more after it. Every reactive access after the `.await` is a `try_*` form.
 fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState>) {
@@ -129,26 +159,7 @@ fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState
         let result = Client::new(crate::web::FetchTransport)
             .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
             .await;
-        link.running.set(false);
-        if !link.alive.get() {
-            return;
-        }
-        match result {
-            Ok(list) => {
-                let synced = link.synced.get();
-                let _ = m
-                    .store
-                    .try_update(|s| s.apply_listing(&list.events, synced));
-            }
-            Err(error) => {
-                // A `401` ends the session, which sends the user to the login page. Any other failure leaves the store as it is.
-                let _ = session.try_update(|state| *state = state.after_error(&error));
-            }
-        }
-        let _ = m.answered.try_set(true);
-        if link.again.replace(false) {
-            list_motion(&link, m, session);
-        }
+        finish_listing(&link, m, session, result);
     });
 }
 
