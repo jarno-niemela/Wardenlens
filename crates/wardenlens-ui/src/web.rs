@@ -426,3 +426,71 @@ pub fn page_origin() -> Option<(String, String)> {
     let location = web_sys::window()?.location();
     Some((location.protocol().ok()?, location.host().ok()?))
 }
+
+/// A WebSocket the page only listens to (the event socket, task #325): calls `on_text` with every text frame and `on_close`
+/// when the socket ends. Dropping the value removes the handlers and closes the socket, so keep it for as long as the page
+/// wants events, and do not drop it from inside `on_close` (a closure must not be freed while it runs).
+pub struct EventSocket {
+    socket: web_sys::WebSocket,
+    _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
+    _on_close: Closure<dyn FnMut(web_sys::CloseEvent)>,
+}
+
+impl EventSocket {
+    /// Opens `url` (a same-origin `ws` or `wss` address); `None` when the browser refuses it. A frame whose text is longer
+    /// than `max_text` code units is dropped before it is copied into the module's memory, and a binary frame is ignored.
+    pub fn open(
+        url: &str,
+        max_text: usize,
+        on_text: impl Fn(String) + 'static,
+        on_close: impl Fn() + 'static,
+    ) -> Option<Self> {
+        let socket = web_sys::WebSocket::new(url).ok()?;
+        let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+            move |event: web_sys::MessageEvent| {
+                let data = event.data();
+                let Some(text) = data.dyn_ref::<js_sys::JsString>() else {
+                    return;
+                };
+                if usize::try_from(text.length()).map_or(true, |n| n > max_text) {
+                    return;
+                }
+                on_text(String::from(text.clone()));
+            },
+        );
+        let on_close = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_| on_close());
+        socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        Some(Self {
+            socket,
+            _on_message: on_message,
+            _on_close: on_close,
+        })
+    }
+}
+
+impl Drop for EventSocket {
+    fn drop(&mut self) {
+        self.socket.set_onmessage(None);
+        self.socket.set_onclose(None);
+        // A socket already closing or closed errors here; there is nothing left to do about it in a destructor.
+        let _ = self.socket.close();
+    }
+}
+
+/// How far below the window an element may be and still count as near it, CSS pixels: infinite scroll starts a page a little
+/// before its end is reached.
+const NEAR_MARGIN_PX: f64 = 200.0;
+
+/// Whether `element` is in the window or within [`NEAR_MARGIN_PX`] below it, by its position now (a forced layout, so it is
+/// never older than the DOM). `false` when the window is not there.
+pub fn near_viewport(element: &web_sys::Element) -> bool {
+    let Some(height) = web_sys::window()
+        .and_then(|w| w.inner_height().ok())
+        .and_then(|h| h.as_f64())
+    else {
+        return false;
+    };
+    let rect = element.get_bounding_client_rect();
+    rect.bottom() >= 0.0 && rect.top() <= height + NEAR_MARGIN_PX
+}
