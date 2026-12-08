@@ -6,8 +6,10 @@
 pub mod api;
 pub mod archive;
 pub mod day;
+pub mod event_stream;
 pub mod layout;
 pub mod ready;
+pub mod recent;
 pub mod routes;
 pub mod selection;
 pub mod session;
@@ -24,6 +26,8 @@ mod archive_view;
 mod live;
 #[cfg(target_arch = "wasm32")]
 mod player;
+#[cfg(target_arch = "wasm32")]
+mod recent_page;
 #[cfg(target_arch = "wasm32")]
 mod recorded;
 #[cfg(target_arch = "wasm32")]

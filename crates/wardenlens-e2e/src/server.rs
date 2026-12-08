@@ -13,8 +13,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use wardenlens_api::{
-    ClipSettings, CsrfKey, LiveSettings, SessionConfig, SessionPorts, UiAssets,
-    router_with_sessions, with_clips, with_live,
+    ClipSettings, CsrfKey, EventSettings, EventSocketSettings, LiveSettings, SessionConfig,
+    SessionPorts, ShutdownSignal, UiAssets, router_with_sessions, with_clips, with_event_socket,
+    with_events, with_live,
 };
 use wardenlens_core::config::{AllowedOrigin, Environment};
 use wardenlens_core::live::ClipLimits;
@@ -61,6 +62,10 @@ pub(crate) fn browser_permits() -> &'static Permits {
     static PERMITS: OnceLock<Permits> = OnceLock::new();
     PERMITS.get_or_init(|| Permits::new(E2E_BROWSERS))
 }
+
+/// How many event sockets the test router allows at all, and per user: a page reconnects while its old socket is closing.
+const EVENT_SOCKETS: usize = 8;
+const EVENT_SOCKETS_PER_USER: usize = 4;
 
 /// The CSRF key of the test router: synthetic, a key for nothing.
 const CSRF_KEY: [u8; 32] = [9; 32];
@@ -228,6 +233,20 @@ fn build_router(
     );
     let router = match live {
         Some(settings) => with_live(router, settings),
+        None => router,
+    };
+    // The events list and the event socket (task #325), only for a world that serves events: the same router without them
+    // answers `503` on both, which `events_ws_adversary_300_r3` keeps checking.
+    let router = match world.events_port() {
+        Some(events) => with_event_socket(
+            with_events(router, EventSettings::new(events)),
+            EventSocketSettings::new(
+                EVENT_SOCKETS,
+                EVENT_SOCKETS_PER_USER,
+                ShutdownSignal::never(),
+                world.clock(),
+            ),
+        ),
         None => router,
     };
     // The outermost layer: every request the server sees is logged, so a test can read what the page asked for.
