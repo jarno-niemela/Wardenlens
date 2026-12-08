@@ -291,11 +291,11 @@ fn a_position_is_on_a_span_or_plays_the_next_one() {
         (50, None, Some(100)),
         (100, Some(0), Some(100)),
         (150, Some(0), Some(150)),
-        (200, Some(0), Some(200)),
+        (200, Some(0), Some(100)),
         (201, None, Some(400)),
         (399, None, Some(400)),
         (400, Some(1), Some(400)),
-        (500, Some(1), Some(500)),
+        (500, Some(1), Some(400)),
         (501, None, None),
     ];
     for (at, contained, plays) in table {
@@ -317,7 +317,7 @@ fn a_finished_clip_goes_on_to_the_next_recording_or_live() {
         (
             "one ms before the end of the first span",
             199_999,
-            Some(200_000),
+            Some(400_000),
         ),
         ("in the gap", 300_000, Some(400_000)),
         (
@@ -804,23 +804,27 @@ fn a_click_within_the_slack_of_a_span_plays_that_span_from_a_time_inside_it() {
     let s0 = spans[0];
     // (click, what it plays): on the span, past either end within the slack, just out of reach, between, past the last.
     let table: [(&str, i64, Option<i64>); 12] = [
-        ("inside", 10_000_500, Some(10_000_500)),
-        ("exactly the end", 10_001_000, Some(10_001_000)),
+        ("inside a short span", 10_000_500, Some(10_000_500)),
+        ("exactly the end", 10_001_000, Some(s0.start_ms)),
         (
             "slack past the end",
             s0.end_ms + CLICK_SLACK_MS,
-            Some(s0.end_ms),
+            Some(s0.start_ms),
         ),
         (
             "one past the slack",
             s0.end_ms + CLICK_SLACK_MS + 1,
             Some(10_600_000),
         ),
-        ("a unit past the end", s0.end_ms + UNIT_MS, Some(s0.end_ms)),
+        (
+            "a unit past the end",
+            s0.end_ms + UNIT_MS,
+            Some(s0.start_ms),
+        ),
         (
             "two and a half units past",
             s0.end_ms + UNIT_MS * 5 / 2,
-            Some(s0.end_ms),
+            Some(s0.start_ms),
         ),
         (
             "before the start, in reach",
@@ -833,7 +837,7 @@ fn a_click_within_the_slack_of_a_span_plays_that_span_from_a_time_inside_it() {
         (
             "past the last, in reach",
             10_700_000 + CLICK_SLACK_MS,
-            Some(10_700_000),
+            Some(10_700_000 - PLAY_TAIL_MS),
         ),
         (
             "past the last, out of reach",
@@ -842,7 +846,14 @@ fn a_click_within_the_slack_of_a_span_plays_that_span_from_a_time_inside_it() {
         ),
     ];
     for (name, at, want) in table {
-        assert_eq!(play_from(&spans, at), want, "{name}");
+        let from = play_from(&spans, at);
+        assert_eq!(from, want, "{name}");
+        // Every row that plays a span plays from before the span's end: the clip route is half-open.
+        if let Some(f) = from
+            && let Some(i) = spans.iter().position(|s| s.start_ms <= f && f <= s.end_ms)
+        {
+            assert!(f < spans[i].end_ms, "{name}: from {f} is the end");
+        }
     }
     assert_eq!(play_from(&[], 5), None);
 }
@@ -853,7 +864,7 @@ fn of_two_spans_in_reach_the_nearer_wins_and_a_containing_span_beats_a_near_one(
     let spans = [span(1_000_000, 1_001_000), span(1_007_000, 1_008_000)];
     assert_eq!(
         play_from(&spans, 1_002_000),
-        Some(1_001_000),
+        Some(1_000_000),
         "nearer the first"
     );
     assert_eq!(
@@ -862,7 +873,7 @@ fn of_two_spans_in_reach_the_nearer_wins_and_a_containing_span_beats_a_near_one(
         "nearer the second"
     );
     // A tie goes to the earlier span.
-    assert_eq!(play_from(&spans, 1_004_000), Some(1_001_000), "tie");
+    assert_eq!(play_from(&spans, 1_004_000), Some(1_000_000), "tie");
     // Inside the second wins over the first's slack.
     assert_eq!(play_from(&spans, 1_007_500), Some(1_007_500), "inside");
 }
@@ -902,6 +913,238 @@ fn every_click_on_a_drawn_rectangle_plays_that_span_at_every_width_and_position(
     }
 }
 
+/// A model of the clip route's selection (`wardenlens-core` `clip::plan_clip`; ADR 0010 section 1 keeps this crate off
+/// workspace crates, so the real planner is exercised by `crates/wardenlens-core/tests/clip_from_span_end_adversary_309.rs`
+/// and this model is faithful to it): the range is `[from, to)` and a fragment `[start, end)`, `gop` ms long back to back
+/// over each recording, is in the clip when `end > from && start < to`. The clip's start, or `None` (no recording).
+fn serve_start(recordings: &[Span], gop: i64, from: i64, to: i64) -> Option<i64> {
+    let mut first: Option<i64> = None;
+    for r in recordings {
+        let mut f = r.start_ms;
+        while f < r.end_ms {
+            let fe = (f + gop).min(r.end_ms);
+            if fe > from && f < to {
+                first = Some(first.map_or(f, |x: i64| x.min(f)));
+            }
+            f = fe;
+        }
+    }
+    first
+}
+
+#[test]
+fn every_click_on_a_drawn_rectangle_asks_for_a_clip_that_holds_the_span_clicked() {
+    let draw = axis(DRAW_WIDTH);
+    let lens = [1_i64, 999, 1_000, 3_599, 9_999, 10_000, 10_001, 60_000];
+    let offsets = [
+        0_i64,
+        1,
+        WINDOW_MS / 2,
+        WINDOW_MS - 61_000,
+        WINDOW_MS - 1_000,
+    ];
+    for len in lens {
+        for offset in offsets {
+            let sp = span(NOON - WINDOW_MS + offset, NOON - WINDOW_MS + offset + len);
+            // The recording after it, 30 s on (not merged), must not be what a click on this span plays.
+            let later = span(sp.end_ms + 30_000, sp.end_ms + 90_000);
+            let spans = [sp, later];
+            let (left, wide) = draw.span_rect(sp.start_ms, sp.end_ms, MIN_SPAN_UNITS);
+            for width in WIDTHS {
+                let click = axis(width);
+                let scale = f64::from(width) / f64::from(DRAW_WIDTH);
+                let first = (f64::from(left) * scale).ceil() as i64;
+                let last = (f64::from(left + wide) * scale).floor() as i64 - 1;
+                for px in first..=last {
+                    let ms = click.px_to_ms(px as f64 + 0.5);
+                    let from = play_from(&spans, ms).expect("a click on a drawn span plays");
+                    assert!(
+                        from < sp.end_ms,
+                        "span {sp:?} width {width} px {px}: from {from}"
+                    );
+                    let (win_from, win_to) = clip_window(from, NOON).expect("a window");
+                    for gop in [1_000, 10_000] {
+                        let start = serve_start(&spans, gop, win_from, win_to);
+                        assert!(
+                            start.is_some_and(|c| c < sp.end_ms),
+                            "span {sp:?} width {width} px {px} gop {gop}: clip starts at {start:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_span_shorter_than_the_tail_plays_from_its_start_and_a_longer_one_keeps_a_tail() {
+    let long = span(1_000_000, 1_100_000);
+    let tail = long.end_ms - PLAY_TAIL_MS;
+    for (name, spans, at, want) in [
+        (
+            "short, at its end",
+            [span(1_000_000, 1_001_000)],
+            1_001_000,
+            1_000_000,
+        ),
+        (
+            "exactly the tail",
+            [span(1_000_000, 1_000_000 + PLAY_TAIL_MS)],
+            1_000_000 + PLAY_TAIL_MS,
+            1_000_000,
+        ),
+        ("long, at its end", [long], long.end_ms, tail),
+        ("long, past its end", [long], long.end_ms + 500, tail),
+        (
+            "long, inside the tail: the click is kept",
+            [long],
+            long.end_ms - 1,
+            long.end_ms - 1,
+        ),
+        ("long, just before the tail", [long], tail - 1, tail - 1),
+    ] {
+        assert_eq!(play_from(&spans, at), Some(want), "{name}");
+    }
+    // `play_at_or_after` at the end: the tail; before the end: the time itself.
+    assert_eq!(
+        play_at_or_after(&[long], long.end_ms),
+        Some(long.end_ms - PLAY_TAIL_MS)
+    );
+    assert_eq!(
+        play_at_or_after(&[long], long.end_ms - 1),
+        Some(long.end_ms - 1)
+    );
+    assert_eq!(play_at_or_after(&[span(5, 6)], 6), Some(5));
+}
+
+#[test]
+fn an_arrow_left_at_a_span_start_goes_to_the_span_before_at_its_playable_tail() {
+    let g = PREVIOUS_GRACE_MS;
+    let long = span(100_000, 400_000);
+    let short = span(500_000, 503_000);
+    let b = span(600_000, 700_000);
+    // (name, spans, here, direction, want)
+    let table: [ArrowRow; 8] = [
+        (
+            "at the start, long span before",
+            vec![long, b],
+            b.start_ms,
+            -1,
+            Some(long.end_ms - PLAY_TAIL_MS),
+        ),
+        (
+            "within the grace",
+            vec![long, b],
+            b.start_ms + g,
+            -1,
+            Some(long.end_ms - PLAY_TAIL_MS),
+        ),
+        (
+            "one ms past the grace: a plain step into the gap",
+            vec![long, b],
+            b.start_ms + g + 1,
+            -1,
+            Some(b.start_ms),
+        ),
+        (
+            "short span before: its start",
+            vec![short, b],
+            b.start_ms,
+            -1,
+            Some(short.start_ms),
+        ),
+        (
+            "never the end of the one before",
+            vec![long, b],
+            b.start_ms,
+            -1,
+            Some(390_000),
+        ),
+        (
+            "at the very first start: no move",
+            vec![long, b],
+            long.start_ms,
+            -1,
+            Some(long.start_ms),
+        ),
+        (
+            "the key forward is unchanged",
+            vec![long, b],
+            b.start_ms,
+            1,
+            Some(b.start_ms + SEEK_STEP_MS),
+        ),
+        (
+            "forward from the tail goes to the next span",
+            vec![long, b],
+            long.end_ms - 5_000,
+            1,
+            Some(b.start_ms),
+        ),
+    ];
+    for (name, spans, here, dir, want) in table {
+        let got = step_target(&spans, here, dir);
+        assert_eq!(got, want, "{name}");
+        if dir < 0 && here == b.start_ms {
+            let prev_end = spans.first().map(|s| s.end_ms);
+            assert!(
+                got.is_none_or(|t| Some(t) != prev_end),
+                "{name}: never the previous end"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_retry_after_that_is_present_and_not_a_plain_number_up_to_a_minute_is_given_up_on() {
+    let reply = |secs| answer(503, None, secs);
+    // (raw header, what the wait is)
+    let table: [(Option<&str>, Option<u32>); 16] = [
+        (None, Some(5)),
+        (Some("1"), Some(1)),
+        (Some("0"), Some(1)),
+        (Some("60"), Some(60)),
+        (Some("060"), Some(60)),
+        (Some("61"), None),
+        (Some("999999999"), None),
+        (Some("1000000000"), None),
+        (Some("99999999999999999999"), None),
+        (Some("Wed, 21 Oct 2026 07:28:00 GMT"), None),
+        (Some(""), None),
+        (Some("-1"), None),
+        (Some("+5"), None),
+        (Some("1.5"), None),
+        (Some(" 5"), None),
+        (Some("5s"), None),
+    ];
+    for (raw, want) in table {
+        let secs = retry_header_secs(raw);
+        assert_eq!(retry_wait_secs(503, reply(secs), 0, secs), want, "{raw:?}");
+        // Given up is busy.
+        if want.is_none() {
+            assert_eq!(notice_for(503, None, reply(secs)), Notice::Busy, "{raw:?}");
+        }
+    }
+}
+
+#[test]
+fn a_clip_with_a_content_encoding_other_than_identity_is_refused_before_it_is_read() {
+    let table: [(Option<&str>, Option<Notice>); 9] = [
+        (None, None),
+        (Some("identity"), None),
+        (Some("Identity"), None),
+        (Some(" identity "), None),
+        (Some("gzip"), Some(Notice::Failed)),
+        (Some("br"), Some(Notice::Failed)),
+        (Some("identity, gzip"), Some(Notice::Failed)),
+        (Some(""), Some(Notice::Failed)),
+        (Some("deflate"), Some(Notice::Failed)),
+    ];
+    for (header, want) in table {
+        assert_eq!(clip_encoding_refusal(header), want, "{header:?}");
+    }
+}
+
 #[test]
 fn a_gap_after_a_clip_is_still_crossed_to_the_next_span_not_pulled_back() {
     // `continue_after` must move forward whatever the click slack says.
@@ -914,10 +1157,17 @@ fn a_gap_after_a_clip_is_still_crossed_to_the_next_span_not_pulled_back() {
 #[test]
 fn an_arrow_step_goes_ten_seconds_in_its_direction_and_never_the_wrong_way() {
     let spans = [span(100_000, 200_000), span(400_000, 500_000)];
-    let table: [(&str, i64, i64, Option<i64>); 9] = [
+    let table: [(&str, i64, i64, Option<i64>); 11] = [
         ("forward inside", 120_000, 1, Some(130_000)),
         ("forward to the end", 195_000, 1, Some(400_000)),
         ("forward off the last", 495_000, 1, None),
+        (
+            "forward onto a span end goes to the next span",
+            190_000,
+            1,
+            Some(400_000),
+        ),
+        ("forward onto the last end: nothing", 490_000, 1, None),
         ("back inside", 150_000, -1, Some(140_000)),
         ("back lands in a gap, next start ahead", 310_000, -1, None),
         ("back before the first", 105_000, -1, Some(100_000)),
@@ -929,6 +1179,9 @@ fn an_arrow_step_goes_ten_seconds_in_its_direction_and_never_the_wrong_way() {
         assert_eq!(step_target(&spans, here, dir), want, "{name}");
     }
 }
+
+/// One row of the arrow-key table: name, spans, here, direction, target.
+type ArrowRow = (&'static str, Vec<Span>, i64, i64, Option<i64>);
 
 /// A model of the clip route: the clip starts at the start of the `gop`-long fragment holding `from`.
 fn clip_start(from: i64, gop: i64, origin: i64) -> i64 {

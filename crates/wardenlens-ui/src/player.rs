@@ -525,10 +525,10 @@ fn read_result(result: &wasm_bindgen::JsValue) -> (bool, Vec<u8>) {
     (done, bytes)
 }
 
-/// The `code` of the error body and the `Retry-After` of a non-200 answer. The error body is read only up to
+/// The `code` of the error body and the raw `Retry-After` of a non-200 answer. The error body is read only up to
 /// [`MAX_BODY`], like every other API response (`web.rs`): over it, or of a length the answer does not declare, the
 /// status alone decides.
-pub(crate) async fn read_refusal(response: &web_sys::Response) -> (Option<String>, Option<u32>) {
+pub(crate) async fn read_refusal(response: &web_sys::Response) -> (Option<String>, Option<String>) {
     let declared_too_large = response
         .headers()
         .get("content-length")
@@ -546,18 +546,14 @@ pub(crate) async fn read_refusal(response: &web_sys::Response) -> (Option<String
         }),
         Ok(_) | Err(_) => None,
     };
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .ok()
-        .flatten()
-        .and_then(|v| parse_retry_after(&v));
+    let retry_after = response.headers().get("retry-after").ok().flatten();
     (code, retry_after)
 }
 
 /// What a non-200 answer means (`stream::plan::answer`).
 async fn refused(response: &web_sys::Response) -> Outcome {
     let (code, retry_after) = read_refusal(response).await;
+    let retry_after = retry_after.as_deref().and_then(parse_retry_after);
     match answer(response.status(), code.as_deref(), retry_after) {
         Answer::UseWs => Outcome::UseWs,
         Answer::Retry { after_secs } => Outcome::Retry { after_secs },

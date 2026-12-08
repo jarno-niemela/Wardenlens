@@ -6,6 +6,7 @@
 //! Nothing here touches a browser type, so the native tests run exactly the code the wasm view runs (`live.rs`,
 //! `recorded.rs`). Every time is UTC Unix milliseconds (`i64`), the unit of the API.
 
+use crate::api::client::parse_retry_after;
 use crate::stream::plan::{Answer, Why};
 
 /// The first instant the UI shows or asks for: 2000-01-01T00:00:00Z. A time before it is never a recording (the
@@ -23,6 +24,10 @@ pub const WINDOW_MS: i64 = 3_600_000;
 pub const CLIP_SPAN_MS: i64 = 60_000;
 /// What an arrow key moves the playhead by.
 pub const SEEK_STEP_MS: i64 = 10_000;
+/// How much of a span's end is kept playable: a click or a step that would play from the span's end (or past it) plays
+/// from this far before it instead. The clip route is half-open, so a clip from exactly a span's end holds none of it
+/// (it is "no recording", or the recording after it); a span shorter than this plays from its start.
+pub const PLAY_TAIL_MS: i64 = SEEK_STEP_MS;
 /// Two recorded segments that are no further apart than this are one span on the timeline: the recorder's segments
 /// follow each other within a second or two, and the clip planner joins segments up to
 /// `MAX_SEGMENT_OVERLAP_MS` (5 s) before the end of the previous one.
@@ -130,9 +135,9 @@ impl Axis {
             .min(self.width)
     }
 
-    /// The rectangle `(x, width)`, in whole units of this axis (the page's axis is [`DRAW_WIDTH`] units wide, which the
-    /// SVG stretches to the element: a rectangle edge is a whole drawing unit, not a whole CSS pixel), that draws `start_ms..end_ms`: at least `min_width` wide (a recording
-    /// shorter than a pixel stays visible) and inside the axis.
+    /// The rectangle `(x, width)`, in whole units of this axis, that draws `start_ms..end_ms`: at least `min_width` wide
+    /// (a recording shorter than a pixel stays visible) and inside the axis. The page's axis is [`DRAW_WIDTH`] units wide,
+    /// which the SVG stretches to the element: a rectangle edge is a whole drawing unit, not a whole CSS pixel.
     #[must_use]
     pub fn span_rect(&self, start_ms: i64, end_ms: i64, min_width: u32) -> (u32, u32) {
         let x = self
@@ -223,6 +228,28 @@ pub fn span_containing(spans: &[Span], ms: i64) -> Option<usize> {
         .position(|s| s.start_ms <= ms && ms <= s.end_ms)
 }
 
+/// The latest time that can be played from in `span`: [`PLAY_TAIL_MS`] before its end, never before its start (a span
+/// shorter than that plays from its start). Before the end for every span that is not empty.
+const fn playable_end(span: &Span) -> i64 {
+    let latest = span.end_ms.saturating_sub(PLAY_TAIL_MS);
+    if latest > span.start_ms {
+        latest
+    } else {
+        span.start_ms
+    }
+}
+
+/// Where playing `span` from `ms` starts: `ms` itself when it is on the span before its end (the click is honoured, down to
+/// the last millisecond), the span's start when it is before it, and [`playable_end`] when it is at or past the end.
+/// Never the span's exclusive end, for a span that is not empty.
+fn play_in(span: &Span, ms: i64) -> i64 {
+    if ms >= span.end_ms {
+        playable_end(span)
+    } else {
+        span.start_ms.max(ms)
+    }
+}
+
 /// The distance in milliseconds from `ms` to `span`: nothing inside it, an end included.
 fn distance_to(span: &Span, ms: i64) -> i64 {
     if ms < span.start_ms {
@@ -234,7 +261,7 @@ fn distance_to(span: &Span, ms: i64) -> i64 {
 
 /// Where a click at `ms` plays from, agreeing with what the timeline draws. A click on a span, or within
 /// [`CLICK_SLACK_MS`] of one (the rectangle of a short recording is drawn wider than the recording), plays that span from
-/// `ms` clamped into it; where two spans are in reach, the nearer. Anywhere else a click in a gap plays the start of the
+/// `ms` clamped into the span (a time at or past its end is [`playable_end`], never the exclusive end: the clip route has nothing there); where two spans are in reach, the nearer. Anywhere else a click in a gap plays the start of the
 /// next span, and after the last one it plays nothing. `spans` is in time order, as [`merge_spans`] returns it.
 #[must_use]
 pub fn play_from(spans: &[Span], ms: i64) -> Option<i64> {
@@ -244,31 +271,55 @@ pub fn play_from(spans: &[Span], ms: i64) -> Option<i64> {
         .filter(|&(d, _)| d <= CLICK_SLACK_MS)
         .min_by_key(|&(d, s)| (d, s.start_ms));
     match near {
-        Some((_, s)) => Some(ms.clamp(s.start_ms, s.end_ms)),
+        Some((_, s)) => Some(play_in(s, ms)),
         None => play_at_or_after(spans, ms),
     }
 }
 
-/// Where playback goes on from `ms`, exactly: `ms` itself inside a span (an end included), otherwise the start of the
-/// next span, and `None` after the last one. No slack: a position that is not on a span is not pulled back onto it. For
-/// the keyboard and the clip that follows a clip, which move forward from a known time.
+/// Where playback goes on from `ms`, exactly: `ms` itself inside a span, otherwise the start of the next span, and
+/// `None` after the last one. At a span's end exactly, the span's [`playable_end`] (the end holds nothing to play). No
+/// slack: a position that is not on a span is not pulled back onto it. For the keyboard and the clip that follows a
+/// clip, which move forward from a known time.
 #[must_use]
 pub fn play_at_or_after(spans: &[Span], ms: i64) -> Option<i64> {
     spans
         .iter()
         .find(|s| s.end_ms >= ms)
+        .map(|s| play_in(s, ms))
+}
+
+/// Where playback goes on forward from `ms`: `ms` itself inside a span (its end excluded: nothing is left to play
+/// there), otherwise the start of the next span, `None` after the last one.
+fn forward_from(spans: &[Span], ms: i64) -> Option<i64> {
+    spans
+        .iter()
+        .find(|s| s.end_ms > ms)
         .map(|s| s.start_ms.max(ms))
 }
 
 /// Where an arrow key moves the playhead `here`: a step of [`SEEK_STEP_MS`] in `direction` (positive: forward), to the
-/// recording at or after it. A step back that lands in a gap does not jump forward past `here`; `None` is no move.
+/// recording at or after it. A step back that lands in a gap does not jump forward past `here`; a step forward does not
+/// go back (the last [`PLAY_TAIL_MS`] of a span is the furthest it plays from); `None` is no move. A step back at (or
+/// within [`PREVIOUS_GRACE_MS`] after) the start of a span goes to the playable tail of the span before it.
 #[must_use]
 pub fn step_target(spans: &[Span], here: i64, direction: i64) -> Option<i64> {
+    if direction < 0
+        && let Some(i) = span_containing(spans, here)
+        && let Some(s) = spans.get(i)
+        && here.saturating_sub(s.start_ms) <= PREVIOUS_GRACE_MS
+        && let Some(prev) = i.checked_sub(1).and_then(|p| spans.get(p))
+    {
+        return Some(playable_end(prev)).filter(|&from| from < here);
+    }
     let target = here.saturating_add(direction.signum().saturating_mul(SEEK_STEP_MS));
-    play_at_or_after(spans, target).filter(|&from| direction > 0 || from <= here)
+    if direction > 0 {
+        forward_from(spans, target)
+    } else {
+        play_at_or_after(spans, target).filter(|&from| from <= here)
+    }
 }
 
-/// Where playback goes on when a clip that ended at `end_ms` is over: the recording that follows it (`play_at_or_after` the
+/// Where playback goes on when a clip that ended at `end_ms` is over: the recording that follows it (`forward_from` the
 /// next millisecond: inside the same span, or across a gap the start of the next one), or `None` (go live) when the clip
 /// reached the end of the last recorded span, so there is nothing recorded left to ask for.
 #[must_use]
@@ -277,7 +328,7 @@ pub fn continue_after(spans: &[Span], end_ms: i64) -> Option<i64> {
     if end_ms >= last.end_ms.saturating_sub(MERGE_GAP_MS) {
         return None;
     }
-    play_at_or_after(spans, end_ms.saturating_add(1))
+    forward_from(spans, end_ms.saturating_add(1))
 }
 
 /// The start of the segment before the playhead `ms`: the latest start more than [`PREVIOUS_GRACE_MS`] before it.
@@ -601,6 +652,25 @@ pub fn retry_wait_secs(
         return None;
     }
     retry_after_secs(status, reply, retries).map(|secs| secs.min(MAX_RETRY_WAIT_SECS))
+}
+
+/// What the raw `Retry-After` header of a clip answer comes to, in seconds: `None` when the header is absent (the default
+/// wait applies), the delay when it is a plain decimal number of at most nine digits, and [`u32::MAX`] when it is present
+/// but is anything else (an HTTP-date, a sign, a fraction, more digits, junk): a delay that cannot be honoured, which
+/// [`retry_wait_secs`] gives up on (`Notice::Busy`) like one over [`MAX_RETRY_WAIT_SECS`].
+#[must_use]
+pub fn retry_header_secs(raw: Option<&str>) -> Option<u32> {
+    raw.map(|value| parse_retry_after(value).unwrap_or(u32::MAX))
+}
+
+/// What a `200` clip answer's `Content-Encoding` says before the body is read: `None` for no encoding or `identity`
+/// (case-insensitive), `Some(Notice::Failed)` for any other (the bytes read would not be the `Content-Length` counted,
+/// so the size bound would mean nothing).
+#[must_use]
+pub fn clip_encoding_refusal(content_encoding: Option<&str>) -> Option<Notice> {
+    content_encoding
+        .filter(|v| !v.trim().eq_ignore_ascii_case("identity"))
+        .map(|_| Notice::Failed)
 }
 
 /// What a `200` clip answer's `Content-Length` says before the body is read: `Some(Notice::TooLarge)` for a length over

@@ -38,9 +38,10 @@ use crate::tiles::hooks;
 use crate::timeline;
 use crate::timeline::{
     Axis, ClipInfo, DOWNLOAD_URL_LIFETIME_MS, DRAW_WIDTH, MAX_PAGES, MAX_SEGMENTS, MIN_SPAN_UNITS,
-    Notice, PAGE_LIMIT, Recorded, WINDOW_MS, clip_length_refusal, clip_window, clock_text,
-    continue_after, merge_spans, next_speed, next_start, notice_for, play_from, previous_start,
-    retry_wait_secs, rfc3339, seek_offset_ms, speed_text, step_target,
+    Notice, PAGE_LIMIT, Recorded, WINDOW_MS, clip_encoding_refusal, clip_length_refusal,
+    clip_window, clock_text, continue_after, merge_spans, next_speed, next_start, notice_for,
+    play_from, previous_start, retry_header_secs, retry_wait_secs, rfc3339, seek_offset_ms,
+    speed_text, step_target,
 };
 use crate::web::{now_ms, sleep_ms};
 
@@ -406,11 +407,17 @@ async fn fetch_clip(
     let window = web_sys::window().ok_or(Notice::Failed)?;
     let mut retries = 0;
     loop {
+        // A request that was superseded before it was sent is not sent.
+        if !current() {
+            return Err(Notice::None);
+        }
         let controller = AbortController::new().map_err(|_| Notice::Failed)?;
         let init = request_init(&controller, (inner.csrf)());
-        *slot.borrow_mut() = Some(controller);
+        *slot.borrow_mut() = Some(controller.clone());
         let fetched = JsFuture::from(window.fetch_with_str_and_init(&url, &init)).await;
         if !current() {
+            // This pass's own request is ended, not the slot's: the slot then holds the newer request.
+            controller.abort();
             return Err(Notice::None);
         }
         let response = fetched
@@ -420,19 +427,19 @@ async fn fetch_clip(
         let status = response.status();
         if status == 200 {
             let read = read_clip(&response, current).await;
-            // A clip refused before or while it was read must not keep one of the server's few clip slots busy until
-            // its idle timeout: the request is ended (not when superseded: the slot then holds the newer request).
-            if matches!(&read, Err(notice) if *notice != Notice::None)
-                && let Some(controller) = slot.borrow_mut().take()
-            {
+            // A clip refused before or while it was read (or superseded meanwhile) must not keep one of the server's
+            // few clip slots busy until its idle timeout: this pass's request is ended.
+            if read.is_err() {
                 controller.abort();
             }
             return read;
         }
-        let (code, retry_after) = read_refusal(&response).await;
+        let (code, retry_header) = read_refusal(&response).await;
         if !current() {
+            controller.abort();
             return Err(Notice::None);
         }
+        let retry_after = retry_header_secs(retry_header.as_deref());
         let reply = answer(status, code.as_deref(), retry_after);
         if reply == Answer::SessionEnded {
             // A `401` ends the session, which sends the user to the login page.
@@ -444,9 +451,6 @@ async fn fetch_clip(
         if let Some(after_secs) = retry_wait_secs(status, reply, retries, retry_after) {
             retries = retries.saturating_add(1);
             sleep_ms(i32::try_from(after_secs.saturating_mul(1000)).unwrap_or(i32::MAX)).await;
-            if !current() {
-                return Err(Notice::None);
-            }
             continue;
         }
         return Err(notice_for(status, code.as_deref(), reply));
@@ -461,7 +465,9 @@ async fn read_clip(
 ) -> Result<(web_sys::Blob, ClipInfo), Notice> {
     let header = |name: &str| response.headers().get(name).ok().flatten();
     // No plain length would leave `blob()` to buffer without a bound: refused before a byte is read.
-    if let Some(notice) = clip_length_refusal(header("content-length").as_deref()) {
+    if let Some(notice) = clip_encoding_refusal(header("content-encoding").as_deref())
+        .or_else(|| clip_length_refusal(header("content-length").as_deref()))
+    {
         return Err(notice);
     }
     let info = ClipInfo::parse(
