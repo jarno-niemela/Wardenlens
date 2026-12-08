@@ -4,9 +4,12 @@
 //! for `wasm32` only, so the host build compiles no Leptos crate.
 
 pub mod api;
+pub mod archive;
+pub mod day;
 pub mod layout;
 pub mod ready;
 pub mod routes;
+pub mod selection;
 pub mod session;
 pub mod stream;
 pub mod theme;
@@ -15,6 +18,8 @@ pub mod timeline;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
+#[cfg(target_arch = "wasm32")]
+mod archive_view;
 #[cfg(target_arch = "wasm32")]
 mod live;
 #[cfg(target_arch = "wasm32")]

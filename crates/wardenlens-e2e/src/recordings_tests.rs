@@ -344,6 +344,11 @@ async fn signed_in() -> (World, Server, [(&'static str, String); 2]) {
             }],
         )
         .unwrap();
+    signed_in_with(world).await
+}
+
+/// [`signed_in`] over `world`, which must hold the user `viewer-1`.
+async fn signed_in_with(world: World) -> (World, Server, [(&'static str, String); 2]) {
     let ui = crate::bundle::synthetic_bundle(
         |paths| format!("<!doctype html><script src=\"{}\"></script>", paths[0]),
         &[("planted", "js", b"1")],
@@ -469,4 +474,121 @@ async fn the_real_clip_route_serves_a_complete_mp4_and_the_log_records_what_was_
         world.requests()
     );
     server.stop().await;
+}
+
+// ---- the archive tier and its outage (task #310) ----
+
+/// A world with a hot run (ten minutes ago, four segments) and an archive run (two days ago, four segments) of `cam-1`.
+fn tiered_world() -> World {
+    World::new()
+        .with_user("viewer-1", Role::Viewer)
+        .unwrap()
+        .with_camera("cam-1", "Door")
+        .unwrap()
+        .with_recordings(
+            "cam-1",
+            &[Run {
+                ago_ms: 600_000,
+                segments: 4,
+            }],
+        )
+        .unwrap()
+        .with_archive_recordings(
+            "cam-1",
+            &[Run {
+                ago_ms: 172_800_000,
+                segments: 4,
+            }],
+        )
+        .unwrap()
+}
+
+const ARCHIVE_CLIP: &str = "/api/v1/cameras/cam-1/clip?from=2026-01-13T12%3A00%3A00.000Z&to=2026-01-13T12%3A00%3A04.000Z&download=1";
+const HOT_CLIP: &str = "/api/v1/cameras/cam-1/clip?from=2026-01-15T11%3A50%3A00.000Z&to=2026-01-15T11%3A50%3A04.000Z&download=1";
+
+#[tokio::test]
+async fn an_archive_run_is_listed_on_the_archive_tier_and_its_clip_is_served() {
+    let (_world, server, headers) = signed_in_with(tiered_world()).await;
+    let list = get(
+        &server,
+        &headers,
+        "/api/v1/recordings?camera=cam-1&from=2026-01-13T00%3A00%3A00.000Z&to=2026-01-16T00%3A00%3A00.000Z&limit=1000",
+    )
+    .await;
+    assert_eq!(list.status, 200, "{}", list.text());
+    let body: Value = serde_json::from_slice(&list.body).unwrap();
+    let tiers: Vec<&str> = body["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["tier"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tiers,
+        [
+            "archive", "archive", "archive", "archive", "hot", "hot", "hot", "hot"
+        ]
+    );
+    let clip = get(&server, &headers, ARCHIVE_CLIP).await;
+    assert_eq!(clip.status, 200, "{}", clip.text());
+    assert_eq!(clip.body.get(4..8), Some(b"ftyp".as_slice()));
+    server.stop().await;
+}
+
+/// The hook: with the archive down a clip that reaches an archive segment is the real route's `503` with no `Retry-After`;
+/// a hot clip and the listing are unaffected; bringing the archive back makes the same clip `200`.
+#[tokio::test]
+async fn with_the_archive_down_a_clip_over_it_is_503_without_retry_after_and_nothing_else_changes()
+{
+    let (world, server, headers) = signed_in_with(tiered_world()).await;
+    world.set_archive_available(false);
+    let down = get(&server, &headers, ARCHIVE_CLIP).await;
+    assert_eq!(down.status, 503, "{}", down.text());
+    assert_eq!(down.header("retry-after"), None);
+    let hot = get(&server, &headers, HOT_CLIP).await;
+    assert_eq!(hot.status, 200, "{}", hot.text());
+    let list = get(
+        &server,
+        &headers,
+        "/api/v1/recordings?camera=cam-1&from=2026-01-13T00%3A00%3A00.000Z&to=2026-01-16T00%3A00%3A00.000Z&limit=1000",
+    )
+    .await;
+    assert_eq!(list.status, 200, "the index does not need the volume");
+    world.set_archive_available(true);
+    let up = get(&server, &headers, ARCHIVE_CLIP).await;
+    assert_eq!(up.status, 200, "{}", up.text());
+    // The default is up.
+    let (_w, server2, headers2) = signed_in_with(tiered_world()).await;
+    assert_eq!(get(&server2, &headers2, ARCHIVE_CLIP).await.status, 200);
+    server.stop().await;
+    server2.stop().await;
+}
+
+#[test]
+fn archive_recordings_need_a_seeded_camera_and_a_run_that_fits() {
+    let run = [Run {
+        ago_ms: 60_000,
+        segments: 1,
+    }];
+    let w = World::new();
+    assert!(matches!(
+        w.clone().with_archive_recordings("cam-1", &run),
+        Err(Error::World(_))
+    ));
+    assert!(matches!(
+        w.clone().with_archive_recordings("not a camera id", &run),
+        Err(Error::World(_))
+    ));
+    let w = w.with_camera("cam-1", "Door").unwrap();
+    assert!(matches!(
+        w.clone().with_archive_recordings(
+            "cam-1",
+            &[Run {
+                ago_ms: i64::MIN,
+                segments: 1
+            }]
+        ),
+        Err(Error::World(_))
+    ));
+    assert!(w.with_archive_recordings("cam-1", &run).is_ok());
 }

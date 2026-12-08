@@ -29,7 +29,7 @@ pub const MATRIX_THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
 /// The pages that have a matrix of committed baselines. A page is added here by the ticket that adds it, and
 /// the unused-baseline test then expects its ten files.
-pub const BASELINE_PAGES: &[&str] = &["shell", "live-full", "playback"];
+pub const BASELINE_PAGES: &[&str] = &["shell", "live-full", "playback", "archive"];
 
 /// The largest baseline or screenshot file the harness reads (SEC-2); a Chrome shot is tens of kilobytes.
 pub const MAX_PNG_BYTES: u64 = 8 * 1024 * 1024;
