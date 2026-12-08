@@ -466,8 +466,29 @@ where
         stop_http,
         cancel,
     };
-    shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
+    shut_down_and_close(parts, &index, tuning.shutdown_deadline, &tuning.stats).await
 }
+
+/// [`shut_down`], then waits for the index closures still running. A store call abandoned at the
+/// deadline (an event write or a heartbeat on the blocking pool) still holds the index: waiting
+/// for it makes `run` returning mean that the index is closed.
+async fn shut_down_and_close(
+    parts: Parts,
+    index: &SharedIndex,
+    limit: Duration,
+    stats: &ConnectionStats,
+) -> Result<Stopped, ServeError> {
+    let stopped = shut_down(parts, limit, stats).await?;
+    if !index.quiesce(INDEX_DRAIN).await {
+        tracing::error!("an index call was still running at shutdown; the index is not closed");
+        return Err(ServeError::ShutdownTimeout(INDEX_DRAIN));
+    }
+    Ok(stopped)
+}
+
+/// How long the shutdown waits for index closures still running after every task has stopped:
+/// a closure's own deadline is at most 2.5 s (ADR 0009 section 7), so this is that plus a margin.
+const INDEX_DRAIN: Duration = Duration::from_secs(3);
 
 /// The signal as a token, so start-up and the running service can both wait on it; the task that
 /// turns one into the other ends with the guard.

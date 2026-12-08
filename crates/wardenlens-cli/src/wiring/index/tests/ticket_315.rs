@@ -277,3 +277,44 @@ fn a_request_that_did_not_answer_maps_to_a_transient_class() {
     assert!(!request_error(RequestError::Unavailable).is_permanent());
     assert!(!request_error(RequestError::Failed).is_permanent());
 }
+
+/// A closure on the blocking pool outlives the future that started it, and holds the index with
+/// it. `quiesce` waits for it (and says `false` while it runs), so that once every handle is
+/// dropped the file can be opened afresh. Repeated: the closure releases its handle on the cell
+/// before its permits, so the first `quiesce` that answers `true` leaves no race with the drop.
+#[tokio::test(flavor = "multi_thread")]
+async fn quiesce_waits_for_an_abandoned_closure_and_the_index_is_then_reopenable() {
+    for _ in 0..20 {
+        let Fixture {
+            _dir: dir,
+            index,
+            background,
+            ..
+        } = Fixture::new(spin);
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let caller = index.clone();
+        let call = tokio::spawn(async move {
+            let _ = caller
+                .write(move |_| {
+                    let _ = gate.recv();
+                })
+                .await;
+        });
+        until("the closure runs", || {
+            index.cell.outstanding().current.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // The caller goes away (as a store call abandoned at a deadline does); the closure stays.
+        call.abort();
+        let _ = call.await;
+        // The closure cannot end before the release below, so this is false whatever the speed
+        // of the host; the short limit is only how long the test waits to learn it.
+        assert!(!index.quiesce(Duration::from_millis(20)).await);
+        release.send(()).unwrap();
+        assert!(index.quiesce(HANG).await, "the closure ended");
+        drop(index);
+        drop(background);
+        let reopened = Index::open(&dir.path().join("state/index.db"));
+        assert!(reopened.is_ok(), "no handle is left: {:?}", reopened.err());
+    }
+}
