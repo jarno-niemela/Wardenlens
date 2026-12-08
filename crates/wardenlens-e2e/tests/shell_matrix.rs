@@ -2,7 +2,7 @@
 //!
 //! - **The ten-shot matrix of the shell** (widths 360, 768, 1280, 1920, 2560 at height 800, light and dark): each
 //!   shot is compared with its committed baseline within the tolerance, and the layout is asserted from the
-//!   DOM as well (the bottom tab bar below 768 px, the rail from 768 px), so a baseline blessed with the wrong
+//!   DOM as well (the bottom tab bar below 600 px, the rail from 600 px), so a baseline blessed with the wrong
 //!   layout cannot pass quietly. `WARDENLENS_BLESS=1` rewrites a baseline whose comparison failed (refused in
 //!   CI); the committed set is the one the unit test of `baseline` audits.
 //! - **Keyboard-only navigation** reaches every section with Tab and Enter, read from the accessibility tree.
@@ -80,22 +80,72 @@ async fn sign_in_and_open(f: &Fixture, path: &str, ready: &str) {
     f.wait_for(&ready_is(ready)).await.unwrap();
 }
 
+/// The top bar shows the brand and the camera health in full, is one row from 360 px (a long user name may wrap it), and every item of it
+/// lies inside the bar.
+fn assert_top_bar(m: &Value, width: u32, long_user: bool) {
+    for c in m["cut"].as_array().unwrap() {
+        let (sw, cw) = (c[1].as_f64().unwrap(), c[2].as_f64().unwrap());
+        assert!(sw <= cw, "{width}: {} is truncated: {m}", c[0]);
+    }
+    let bar = m["bar"].as_array().unwrap();
+    let edge = |i: usize| bar[i].as_f64().unwrap();
+    for k in m["kids"].as_array().unwrap() {
+        let (left, top, right, bottom) = (
+            k["l"].as_f64().unwrap(),
+            k["t"].as_f64().unwrap(),
+            k["r"].as_f64().unwrap(),
+            k["b"].as_f64().unwrap(),
+        );
+        assert!(
+            left >= edge(0) - 0.5
+                && top >= edge(1) - 0.5
+                && right <= edge(2) + 0.5
+                && bottom <= edge(3) + 0.5,
+            "{width}: a top-bar item lies outside the bar: {k} in {bar:?}"
+        );
+    }
+    if width >= 360 && !long_user {
+        // From 360 px the usual bar is one row (48 px); at 320 px the controls may wrap into a second row, and
+        // so may any bar from 600 px that holds a long user name (the bar wraps at every width).
+        assert!(
+            edge(3) - edge(1) <= 48.5,
+            "{width}: the top bar is one row: {bar:?}"
+        );
+    }
+}
+
 /// Where the shell puts its navigation at `width`: asserted from the DOM next to the picture.
-async fn assert_layout(f: &Fixture, width: u32) {
+async fn assert_layout(f: &Fixture, width: u32, long_user: bool) {
     let m = f
         .page()
         .evaluate(
-            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width }; })()",
+            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width, sw: document.documentElement.scrollWidth, bar: (() => { const b = document.querySelector('header.topbar').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; })(), kids: Array.from(document.querySelectorAll('header.topbar > *')).filter(e => getComputedStyle(e).display !== 'none').map(e => { const r = e.getBoundingClientRect(); return { cls: e.className, l: r.left, t: r.top, r: r.right, b: r.bottom }; }), cut: ['slot-health', 'brand'].map(k => { const e = k === 'brand' ? document.querySelector('.topbar .brand') : document.getElementById(k); return [k, e.scrollWidth, e.clientWidth]; }), tabs: Array.from(document.querySelectorAll('nav.nav a')).map(a => { const r = a.getBoundingClientRect(); return [r.left, r.right]; }) }; })()",
         )
         .await
         .unwrap();
     let n = |k: &str| m[k].as_f64().unwrap();
     assert_eq!(n("w"), f64::from(width), "viewport width: {m}");
-    if width < 768 {
-        // The bottom tab bar: from the left edge, below the page, labels shown. Its width is not asserted:
-        // measured at 360 px it is 459 px (the top bar's unbreakable slots widen the grid's `1fr` column, so
-        // the phone layout scrolls sideways); a defect of the shell (#535). The baselines
-        // record what the shell does today and are re-blessed when that is fixed.
+    // No sideways scroll at any width, and every navigation link lies inside the viewport (#535).
+    assert!(
+        n("sw") <= n("w"),
+        "{width}: the document overflows sideways: {m}"
+    );
+    let tabs = m["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 5, "{width}: five section links: {m}");
+    for t in tabs {
+        let (left, right) = (t[0].as_f64().unwrap(), t[1].as_f64().unwrap());
+        assert!(
+            left >= -0.5 && right <= n("w") + 0.5,
+            "{width}: a tab lies outside the viewport: {m}"
+        );
+    }
+    assert_top_bar(&m, width, long_user);
+    if width < 600 {
+        // The bottom tab bar: from the left edge, below the page, labels shown, as wide as the viewport.
+        assert!(
+            (n("nw") - n("w")).abs() < 1.0,
+            "{width}: the tab bar fits the viewport: {m}"
+        );
         assert!(n("nl").abs() < 1.0, "{width}: {m}");
         assert!(
             n("nt") > n("mt"),
@@ -125,6 +175,54 @@ async fn assert_layout(f: &Fixture, width: u32) {
     }
 }
 
+/// The layout and overflow facts at the phone widths and the breakpoint, in both themes (no baselines).
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn the_shell_holds_at_the_narrow_widths_and_the_breakpoint() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/settings", "settings").await;
+            for width in [320, 360, 599, 600, 768] {
+                for theme in [Theme::Light, Theme::Dark] {
+                    f.set_view(width, theme).await.unwrap();
+                    assert_layout(f, width, false).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A 32-character user name (the longest accepted, `MAX_USERNAME_LEN`) at the tablet widths: the bar may wrap
+/// onto a second row, the brand and the camera health stay whole (they do not shrink), and nothing leaves
+/// the bar.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn a_long_user_name_wraps_without_cutting_the_brand_or_the_health_slot() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/settings", "settings").await;
+            f.page()
+                .evaluate("(() => { document.getElementById('session-user').textContent = 'a'.repeat(32); return true; })()")
+                .await
+                .unwrap();
+            for width in [600, 700, 767, 768] {
+                f.set_view(width, Theme::Light).await.unwrap();
+                assert_layout(f, width, true).await;
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
 async fn the_shell_matches_its_ten_baselines() {
@@ -135,7 +233,7 @@ async fn the_shell_matches_its_ten_baselines() {
             let baselines = f.baselines().unwrap();
             let outcomes = f
                 .matrix(BASELINE_PAGES[0], &baselines, async |f, width, theme| {
-                    assert_layout(f, width).await;
+                    assert_layout(f, width, false).await;
                     let dark = f
                         .page()
                         .evaluate("matchMedia('(prefers-color-scheme: dark)').matches")
@@ -439,4 +537,105 @@ async fn assert_css_only(f: &Fixture, what: &str) {
             "{what}: a sheet that is not the bundle's: {v}"
         );
     }
+}
+
+// ---- The top bar grows with its content (#535 r3) ----
+
+/// The markup the app renders for `Environment::Staging` and for a failed sign-out, added through DOM APIs.
+const ADD_BADGE_AND_ERROR: &str = "(() => { const h = document.querySelector('header.topbar'); const b = document.createElement('span'); b.className = 'env-badge'; b.textContent = 'STAGING'; h.querySelector('.brand').after(b); const e = document.createElement('span'); e.className = 'error'; e.setAttribute('role', 'alert'); e.textContent = 'Could not sign out. Try again.'; h.appendChild(e); return true; })()";
+
+/// The live page is exactly as tall as the room under the top bar, however tall the bar is (a staging badge
+/// and a failed sign-out wrap it onto more rows, at every width): the document never scrolls sideways or
+/// down, and the page ends where the main area ends.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn the_live_page_fits_under_a_taller_top_bar_at_every_width() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/live", "live").await;
+            f.page().evaluate(ADD_BADGE_AND_ERROR).await.unwrap();
+            let mut bad = Vec::new();
+            for width in [320, 360, 599, 600, 700, 767, 768, 1099, 1100, 1280] {
+                f.set_view(width, Theme::Light).await.unwrap();
+                let m = f
+                    .page()
+                    .evaluate(
+                        "(() => { const root = document.documentElement; const live = document.querySelector('.live').getBoundingClientRect(); const main = document.getElementById('main').getBoundingClientRect(); \
+                         const bar = document.querySelector('header.topbar').getBoundingClientRect(); \
+                         return { w: innerWidth, h: innerHeight, sw: root.scrollWidth, sh: root.scrollHeight, barH: bar.height, liveBottom: live.bottom, mainBottom: main.bottom }; })()",
+                    )
+                    .await
+                    .unwrap();
+                let n = |k: &str| m[k].as_f64().unwrap();
+                if n("sw") > n("w") || n("sh") > n("h") + 0.5 || n("liveBottom") > n("mainBottom") + 0.5 {
+                    bad.push(format!("{width}: {m}"));
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The compact padding of the sign-out button on phones applies (it is declared after the base rule, so it
+/// wins), and the base padding applies from 600 px.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn the_sign_out_button_is_compact_on_phones_only() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/settings", "settings").await;
+            for (width, left, top) in [(360, 8.0, 4.0), (599, 8.0, 4.0), (600, 12.0, 4.0), (1280, 12.0, 4.0)] {
+                f.set_view(width, Theme::Light).await.unwrap();
+                let pad = f
+                    .page()
+                    .evaluate("(() => { const s = getComputedStyle(document.querySelector('.topbar .logout')); return [parseFloat(s.paddingLeft), parseFloat(s.paddingTop)]; })()")
+                    .await
+                    .unwrap();
+                assert_eq!(pad[0].as_f64().unwrap(), left, "{width}: {pad}");
+                assert_eq!(pad[1].as_f64().unwrap(), top, "{width}: {pad}");
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The failed sign-out alert has a row of its own below the other items of the bar, at every width (never
+/// squeezed beside them).
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+async fn the_sign_out_error_has_its_own_row_below_the_bar_items() {
+    tokio::time::timeout(GUARD, async {
+        let f = real_fixture().await;
+        f.run(async |f| {
+            sign_in_and_open(f, "/settings", "settings").await;
+            f.page().evaluate(ADD_BADGE_AND_ERROR).await.unwrap();
+            for width in [320, 360, 599, 600, 700, 767, 768, 1099, 1100, 1280] {
+                f.set_view(width, Theme::Light).await.unwrap();
+                let v = f
+                    .page()
+                    .evaluate(
+                        "(() => { const e = document.querySelector('.topbar .error').getBoundingClientRect(); \
+                         const others = Array.from(document.querySelectorAll('header.topbar > *')).filter(k => !k.classList.contains('error') && getComputedStyle(k).display !== 'none'); \
+                         return [e.top, Math.max(...others.map(k => k.getBoundingClientRect().bottom))]; })()",
+                    )
+                    .await
+                    .unwrap();
+                let (top, above) = (v[0].as_f64().unwrap(), v[1].as_f64().unwrap());
+                assert!(top >= above - 0.5, "{width}: the error starts at {top}, the items end at {above}");
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
 }
