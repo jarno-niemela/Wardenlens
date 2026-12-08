@@ -1,0 +1,298 @@
+//! The writer task (ADR 0007 section 6): the only task that applies queued transitions to the
+//! store. It takes up to [`BATCH_MAX`] entries (after [`Settings::batch_window`] of gathering) and
+//! applies them in **one** transaction, recording their ids as in flight until the commit
+//! returns, so the orphan sweep never closes a row whose `Closed` is on its way.
+//!
+//! **Errors.** A transient failure (busy, I/O, no permit by the deadline) retries the same batch
+//! with a backoff of 100 ms doubling to 30 s: forever for a `Closed`, three times for an `Opened`
+//! or `Updated` (then dropped and counted; the `Closed` upserts the row). A permanent failure (a
+//! constraint, a refused conversion) is isolated: the entries are applied one by one, the offender
+//! is dropped and counted, and the rest go on. A head that fails ten times or for 30 s is logged
+//! at `error` (`events_store_stuck`) on every further failure, so a `Closed` retried "forever" is
+//! never silent.
+//!
+//! **Stop.** When the stop token fires the writer drains: it keeps applying until the queue is
+//! empty or [`Settings::drain_grace`] has passed, then reports what it could not write.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+use wardenlens_core::events::{Change, EventId, EventStore, Transition};
+use wardenlens_ingest::CancelToken;
+
+use super::after;
+use super::hub::Hub;
+
+/// Most entries applied in one transaction.
+pub(crate) const BATCH_MAX: usize = 256;
+/// Attempts an `Opened` or `Updated` gets before it is dropped.
+const OPEN_ATTEMPTS: u32 = 3;
+/// Failures of one head after which the stuck error is raised.
+const STUCK_AFTER: u32 = 10;
+/// Time after which a failing head is stuck.
+const STUCK_FOR: Duration = Duration::from_secs(30);
+
+/// What the writer drops, since it started. Every field only grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct WriterCounters {
+    /// `Opened` or `Updated` dropped after [`OPEN_ATTEMPTS`] transient failures.
+    pub(crate) dropped_after_retries: u64,
+    /// Entries the store refused for good (`events_store_permanent_errors`).
+    pub(crate) permanent_errors: u64,
+    /// Entries still unwritten when the drain ran out of time.
+    pub(crate) lost_at_stop: u64,
+}
+
+/// The writer's timing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Settings {
+    /// How long the writer gathers entries after the first one.
+    pub(crate) batch_window: Duration,
+    /// The first retry delay; it doubles to `retry_cap`.
+    pub(crate) retry_first: Duration,
+    pub(crate) retry_cap: Duration,
+    /// How long the drain at stop may take.
+    pub(crate) drain_grace: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            batch_window: Duration::from_millis(50),
+            retry_first: Duration::from_millis(100),
+            retry_cap: Duration::from_secs(30),
+            drain_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Applies queued transitions until `stop` fires, then drains. Returns what it dropped.
+pub(crate) async fn run<S>(
+    store: Arc<S>,
+    hub: Arc<Hub>,
+    settings: Settings,
+    stop: CancelToken,
+) -> WriterCounters
+where
+    S: EventStore + Send + Sync + 'static,
+    S::Error: Send + Fault,
+{
+    let mut counters = WriterCounters::default();
+    loop {
+        // A pending wake is a stored permit: whatever was queued before this wait is not missed.
+        let woke = tokio::select! {
+            biased;
+            () = stop.cancelled() => false,
+            () = hub.queued_wake() => true,
+        };
+        if !woke {
+            break;
+        }
+        if hub.queued() < BATCH_MAX {
+            tokio::time::sleep(settings.batch_window).await;
+        }
+        flush(&*store, &hub, &settings, &stop, &mut counters).await;
+    }
+    flush(&*store, &hub, &settings, &stop, &mut counters).await;
+    let left = u64::try_from(hub.queued()).unwrap_or(u64::MAX);
+    if left > 0 {
+        counters.lost_at_stop = counters.lost_at_stop.saturating_add(left);
+        tracing::error!(
+            entries = left,
+            "event writes were not persisted before the service stopped"
+        );
+    }
+    counters
+}
+
+/// What the writer needs to know of a store error.
+pub(crate) trait Fault {
+    /// Retrying the same call cannot succeed.
+    fn is_permanent(&self) -> bool;
+}
+
+impl Fault for super::super::index::EventStoreError {
+    fn is_permanent(&self) -> bool {
+        Self::is_permanent(*self)
+    }
+}
+
+/// Applies batches until the queue is idle.
+async fn flush<S>(
+    store: &S,
+    hub: &Hub,
+    settings: &Settings,
+    stop: &CancelToken,
+    counters: &mut WriterCounters,
+) where
+    S: EventStore + Sync,
+    S::Error: Send + Fault,
+{
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let batch = hub.take_batch(BATCH_MAX);
+        if batch.is_empty() {
+            return;
+        }
+        if deadline.is_none() && stop.is_cancelled() {
+            deadline = Some(after(settings.drain_grace));
+        }
+        let ids: Vec<EventId> = batch.iter().map(|t| t.event.id()).collect();
+        let ok = write_batch(store, batch, settings, stop, &mut deadline, counters).await;
+        hub.finish(ids);
+        if !ok {
+            // The drain ran out of time: what is left is counted by the caller.
+            return;
+        }
+    }
+}
+
+/// Applies `batch` with the retry policy. `false` when the stop deadline passed first.
+async fn write_batch<S>(
+    store: &S,
+    mut batch: Vec<Transition>,
+    settings: &Settings,
+    stop: &CancelToken,
+    deadline: &mut Option<Instant>,
+    counters: &mut WriterCounters,
+) -> bool
+where
+    S: EventStore + Sync,
+    S::Error: Send + Fault,
+{
+    let (mut failures, mut delay, first_failure) = (0_u32, settings.retry_first, Instant::now());
+    loop {
+        if deadline.is_none() && stop.is_cancelled() {
+            *deadline = Some(after(settings.drain_grace));
+        }
+        // One future for the whole attempt: a stop that arrives while the store is slow starts the
+        // drain deadline but does not abandon the call, which may be about to commit.
+        let applied = {
+            let call = store.apply_batch(&batch);
+            tokio::pin!(call);
+            if let Some(d) = *deadline {
+                tokio::time::timeout_at(d, &mut call).await.ok()
+            } else {
+                tokio::select! {
+                    r = &mut call => Some(r),
+                    () = stop.cancelled() => {
+                        let d = after(settings.drain_grace);
+                        *deadline = Some(d);
+                        tokio::time::timeout_at(d, &mut call).await.ok()
+                    }
+                }
+            }
+        };
+        let Some(applied) = applied else {
+            return lose(&batch, counters);
+        };
+        let Err(error) = applied else {
+            return true;
+        };
+        if error.is_permanent() {
+            batch = isolate(store, batch, *deadline, counters).await;
+            if batch.is_empty() {
+                return true;
+            }
+        } else {
+            failures = failures.saturating_add(1);
+            let dropped = batch.len();
+            batch.retain(|t| t.change == Change::Closed || failures < OPEN_ATTEMPTS);
+            let dropped = dropped.saturating_sub(batch.len());
+            counters.dropped_after_retries = counters
+                .dropped_after_retries
+                .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+            if batch.is_empty() {
+                return true;
+            }
+        }
+        if failures >= STUCK_AFTER || first_failure.elapsed() >= STUCK_FOR {
+            tracing::error!(
+                health = "events_store_stuck",
+                failures,
+                entries = batch.len(),
+                "the event store keeps refusing the writer's head batch"
+            );
+        } else {
+            tracing::warn!(
+                failures,
+                entries = batch.len(),
+                "event store write failed; retrying"
+            );
+        }
+        if !wait_to_retry(delay, stop, deadline, settings).await {
+            return lose(&batch, counters);
+        }
+        delay = delay.saturating_mul(2).min(settings.retry_cap);
+    }
+}
+
+/// Counts `batch` as lost at stop.
+fn lose(batch: &[Transition], counters: &mut WriterCounters) -> bool {
+    counters.lost_at_stop = counters
+        .lost_at_stop
+        .saturating_add(u64::try_from(batch.len()).unwrap_or(u64::MAX));
+    false
+}
+
+/// Sleeps `delay`, or less when the stop fires (then the drain deadline starts and the retry goes
+/// at once). `false` when the drain deadline has already passed.
+async fn wait_to_retry(
+    delay: Duration,
+    stop: &CancelToken,
+    deadline: &mut Option<Instant>,
+    settings: &Settings,
+) -> bool {
+    if let Some(d) = *deadline {
+        if after(delay) >= d {
+            tokio::time::sleep_until(d).await;
+            return false;
+        }
+        tokio::time::sleep(delay).await;
+        return true;
+    }
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {
+            *deadline = Some(after(settings.drain_grace));
+        }
+        () = tokio::time::sleep(delay) => {}
+    }
+    true
+}
+
+/// Applies the entries of a batch the store refused one by one: a permanent failure drops that
+/// entry (counted, logged by kind and id only); a transient one keeps it for the retry.
+async fn isolate<S>(
+    store: &S,
+    batch: Vec<Transition>,
+    deadline: Option<Instant>,
+    counters: &mut WriterCounters,
+) -> Vec<Transition>
+where
+    S: EventStore + Sync,
+    S::Error: Send + Fault,
+{
+    let mut rest = Vec::new();
+    for t in batch {
+        // At stop the drain deadline bounds each call; before it there is none.
+        let applied = match deadline {
+            Some(d) => tokio::time::timeout_at(d, store.apply(&t)).await,
+            None => Ok(store.apply(&t).await),
+        };
+        match applied {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if e.is_permanent() => {
+                counters.permanent_errors = counters.permanent_errors.saturating_add(1);
+                tracing::error!(
+                    health = "events_store_permanent_error",
+                    event = t.event.id().get(),
+                    "the event store refused an entry for good; it is dropped"
+                );
+            }
+            Err(_) | Ok(Err(_)) => rest.push(t),
+        }
+    }
+    rest
+}

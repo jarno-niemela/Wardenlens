@@ -47,6 +47,7 @@ mod adversary_r2;
 mod adversary_r3;
 mod bounds;
 mod bounds_paused;
+mod events_315;
 mod events_ws_300;
 mod lease_302;
 mod live_302;
@@ -267,6 +268,32 @@ impl Site {
         L: Accept,
         U: VolumeUsage + Send + 'static,
     {
+        self.start_events(
+            cameras,
+            EventInputs::<NoSource>::none(),
+            tuning,
+            listener,
+            addr,
+            usage,
+        )
+    }
+
+    /// As `start_on`, with event sources.
+    fn start_events<S, L, U, E>(
+        &self,
+        cameras: Vec<CameraInput<S>>,
+        events: EventInputs<E>,
+        tuning: Tuning,
+        listener: L,
+        addr: SocketAddr,
+        usage: U,
+    ) -> Running_
+    where
+        S: StreamSource,
+        L: Accept,
+        U: VolumeUsage + Send + 'static,
+        E: wardenlens_core::events::SignalSource + Send + 'static,
+    {
         let index = Index::open(self.config.database_path()).unwrap();
         let (stop, rx) = oneshot::channel::<()>();
         let stats = tuning.stats.clone();
@@ -275,7 +302,7 @@ impl Site {
             run(
                 &config,
                 index,
-                cameras,
+                (cameras, events),
                 listener,
                 async {
                     let _ = rx.await;

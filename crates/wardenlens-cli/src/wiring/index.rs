@@ -38,9 +38,11 @@ use wardenlens_index::{Index, IndexError};
 use wardenlens_storage::{LookupError, SegmentLookup};
 
 use self::cell::{Caller, IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};
+pub(crate) use self::events::EventStoreError;
 
 mod auth;
 mod cell;
+mod events;
 
 #[cfg(test)]
 mod tests;

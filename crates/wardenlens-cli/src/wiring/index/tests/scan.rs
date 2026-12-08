@@ -403,6 +403,12 @@ pub(super) const AUTH_IMPLS: [&str; 4] = [
     "implUserAdminforSharedIndex",
     "implSessionStoreforSharedIndex",
 ];
+/// Every `impl .. SharedIndex` header of the child `events.rs` (#315): the event store and lister.
+pub(super) const EVENT_IMPLS: [&str; 3] = [
+    "implSharedIndex",
+    "implEventStoreforSharedIndex",
+    "implEventListerforSharedIndex",
+];
 pub(super) const PIN_USE_CELL: &str =
     "use self::cell::{Caller, IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};";
 
@@ -1009,11 +1015,13 @@ pub(super) fn storage_type_alias(code: &str) -> bool {
     })
 }
 
-/// `auth.rs` implements the auth ports for `SharedIndex` (its allowed set); no other source
-/// implements anything for it.
+/// `auth.rs` implements the auth ports for `SharedIndex` and `events.rs` the event ports (each its
+/// allowed set); no other source implements anything for it.
 pub(super) fn check_shared_index_impls_elsewhere(path: &str, code: &str) {
     if path.ends_with("index/auth.rs") {
         check_shared_index_impls(path, code, &AUTH_IMPLS);
+    } else if path.ends_with("index/events.rs") {
+        check_shared_index_impls(path, code, &EVENT_IMPLS);
     } else {
         assert!(
             shared_index_impls(code).is_empty(),
@@ -1086,8 +1094,9 @@ pub(super) fn check_other_source(path: &str, code: &str) {
         );
     }
     assert!(
-        !path.ends_with("index/auth.rs") || !code.contains("cfg"),
-        "{path}: `cfg` in auth.rs (its helpers pick the share)"
+        !(path.ends_with("index/auth.rs") || path.ends_with("index/events.rs"))
+            || !code.contains("cfg"),
+        "{path}: `cfg` in auth.rs or events.rs (their helpers pick the share)"
     );
     // `Storage::open` and `open_with` build a `StorageFiles` that reads rows through the
     // background handle's bare lock; the service uses `open_on`, which requires a lookup.
