@@ -465,3 +465,128 @@ async fn the_events_route_answers_with_the_store_even_with_no_sources() {
     let (_, result) = svc.shutdown().await;
     result.unwrap();
 }
+
+// ---- the event service inside `shut_down` -----------------------------------------------------
+
+/// A store whose writes never answer, or that takes them and forgets them.
+struct Slow {
+    stalls: bool,
+}
+
+impl wardenlens_core::events::EventStore for Slow {
+    type Error = super::super::index::EventStoreError;
+
+    fn apply(
+        &self,
+        _t: &wardenlens_core::events::Transition,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        let stalls = self.stalls;
+        async move {
+            if stalls {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    fn touch(
+        &self,
+        _ids: &[EventId],
+        _at: wardenlens_core::time::UnixMs,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn recover_open(
+        &self,
+        _now: wardenlens_core::time::UnixMs,
+    ) -> impl Future<Output = Result<u64, Self::Error>> + Send {
+        std::future::ready(Ok(0))
+    }
+
+    fn sweep_orphans(
+        &self,
+        _keep: &[EventId],
+        _now: wardenlens_core::time::UnixMs,
+    ) -> impl Future<Output = Result<u64, Self::Error>> + Send {
+        std::future::ready(Ok(0))
+    }
+
+    fn next_id(&self) -> impl Future<Output = Result<EventId, Self::Error>> + Send {
+        std::future::ready(Ok(EventId::new(1).unwrap()))
+    }
+
+    fn prune(
+        &self,
+        _policy: &wardenlens_core::events::PrunePolicy,
+        _now: wardenlens_core::time::UnixMs,
+    ) -> impl Future<Output = Result<wardenlens_core::events::PruneReport, Self::Error>> + Send
+    {
+        std::future::ready(Ok(wardenlens_core::events::PruneReport::default()))
+    }
+}
+
+/// `shut_down` waits for the event service inside the one deadline and reports it when it overruns
+/// (here: a store that never answers, so the drain of the last events cannot finish), and reports
+/// success when it stops in time.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
+    for (stalls, clean) in [(true, false), (false, true)] {
+        let site = Site::new();
+        let (feed, source) = mpsc::unbounded_channel();
+        let hub = Arc::new(events::Hub::new());
+        let mut watching = wardenlens_core::events::EventSubscribe::subscribe(hub.as_ref());
+        let (snapshots_tx, snapshots) =
+            watch::channel(wardenlens_core::storage::StorageSnapshot::initial());
+        let wall = Arc::new(AtomicI64::new(now_ms()));
+        let mono = InstantClock::new();
+        let service = events::Service::start(
+            Arc::new(Slow { stalls }),
+            Arc::clone(&hub),
+            events_of(mono, &wall, vec![("cam-ev", Scripted(source))]),
+            snapshots,
+            events::Tuning::default(),
+        );
+        let at = Arrival {
+            wall: wardenlens_core::time::UnixMs::new(wall.load(Ordering::SeqCst)).unwrap(),
+            mono: wardenlens_core::time::MonotonicClock::now(&mono),
+        };
+        feed.send(Ok(SourceItem::Signal(
+            wardenlens_core::events::RawSignal::new(
+                CameraId::new("cam-ev").unwrap(),
+                wardenlens_core::events::EventKind::Motion,
+                EventSource::Onvif,
+                wardenlens_core::events::SignalState::Active,
+                at,
+            ),
+        )))
+        .unwrap();
+        wardenlens_core::events::EventFeed::recv(&mut watching.feed)
+            .await
+            .unwrap();
+        let storage = storage_task::spawn(
+            storage::looper(&site),
+            Duration::from_secs(3600),
+            snapshots_tx,
+            wall_now,
+        )
+        .unwrap();
+        let parts = Parts {
+            running: Vec::new(),
+            events: service,
+            storage,
+            http: tokio::spawn(async {}),
+            stop_http: CancelToken::new(),
+            cancel: CancelToken::new(),
+        };
+        let started = std::time::Instant::now();
+        let result = shut_down(
+            parts,
+            Duration::from_millis(500),
+            &ConnectionStats::default(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), clean, "stalls={stalls}: {result:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+}

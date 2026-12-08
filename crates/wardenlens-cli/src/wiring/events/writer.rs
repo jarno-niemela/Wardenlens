@@ -207,7 +207,7 @@ where
                 return true;
             }
         }
-        if failures >= STUCK_AFTER || first_failure.elapsed() >= STUCK_FOR {
+        if is_stuck(failures, first_failure.elapsed()) {
             tracing::error!(
                 health = "events_store_stuck",
                 failures,
@@ -226,6 +226,12 @@ where
         }
         delay = delay.saturating_mul(2).min(settings.retry_cap);
     }
+}
+
+/// Whether a head that has failed `failures` times over `failing_for` is stuck: ten failures or
+/// thirty seconds, whichever comes first (ADR 0007 section 6).
+pub(crate) fn is_stuck(failures: u32, failing_for: Duration) -> bool {
+    failures >= STUCK_AFTER || failing_for >= STUCK_FOR
 }
 
 /// Counts `batch` as lost at stop.

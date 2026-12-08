@@ -67,34 +67,56 @@ async fn the_backoff_is_capped() {
     assert_eq!(t0.elapsed(), Duration::from_millis(1_500 + 8_000));
 }
 
-/// TEST-9: the two thresholds, each on both sides: by count (10 failures, however quick) and by
-/// time (30 s, however few failures).
-#[tokio::test(start_paused = true)]
-async fn ten_failures_or_thirty_seconds_raise_the_health_error_and_fewer_do_not() {
-    let quick = Duration::from_millis(100);
-    let slow = Duration::from_secs(8);
-    for (failures, first, cap, loud) in [
-        (9_u32, quick, quick, false),
-        (10, quick, quick, true),
-        (3, slow, Duration::from_secs(30), false),
-        (4, slow, Duration::from_secs(30), true),
+/// TEST-9: the two thresholds of the start-up health error, each on both sides: by count (10
+/// failures, however quick) and by time (30 s, however few failures).
+#[test]
+fn ten_failures_or_thirty_seconds_raise_the_health_error_and_fewer_do_not() {
+    let secs = Duration::from_secs;
+    for (failures, waited, loud) in [
+        (1, secs(0), false),
+        (9, secs(29), false),
+        (10, secs(0), true),
+        (11, secs(0), true),
+        (1, Duration::from_millis(29_999), false),
+        (1, secs(30), true),
+        (3, secs(31), true),
     ] {
-        let capture = crate::wiring::ui::tests::Capture::default();
-        let _guard = tracing::subscriber::set_default(capture.subscriber());
+        assert_eq!(
+            super::super::startup_blocked(failures, waited),
+            loud,
+            "{failures} failures over {waited:?}"
+        );
+    }
+}
+
+/// The same thresholds through the real loop: nine quick failures leave the tenth call a success
+/// (never loud), and a slow store crosses 30 s on its fourth failure.
+#[tokio::test(start_paused = true)]
+async fn the_loop_raises_the_health_error_at_the_thresholds() {
+    for (failures, first, cap) in [
+        (
+            10_u32,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        ),
+        (4, Duration::from_secs(8), Duration::from_secs(30)),
+    ] {
         let store = FakeStore::with(|s| s.recover_failures = failures);
         let t = Tuning {
             startup_first: first,
             startup_cap: cap,
             ..tuning()
         };
+        let t0 = Instant::now();
         startup(&*store, &WallClock::system(), &t, &CancelToken::new())
             .await
             .unwrap();
-        let text = capture.text();
-        assert_eq!(
-            text.contains("events_startup_blocked"),
-            loud,
-            "{failures} failures, first wait {first:?}: {text}"
+        assert_eq!(store.state(|s| s.recover_calls), failures + 1);
+        // The wait really is what the thresholds are judged against.
+        assert!(
+            super::super::startup_blocked(failures, t0.elapsed()),
+            "{failures} failures over {:?}",
+            t0.elapsed()
         );
     }
 }

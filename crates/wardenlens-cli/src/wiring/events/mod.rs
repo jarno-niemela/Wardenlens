@@ -364,6 +364,17 @@ async fn orchestrate<S, E>(
     let _ = maintenance.await;
 }
 
+/// Failures after which the wait for the store is loud (`events_startup_blocked`).
+const BLOCKED_AFTER: u32 = 10;
+/// Time after which the wait for the store is loud.
+const BLOCKED_FOR: Duration = Duration::from_secs(30);
+
+/// Whether the start-up wait is loud: after ten failures or thirty seconds, whichever comes first
+/// (ADR 0007 section 5).
+pub(crate) fn startup_blocked(failures: u32, waited: Duration) -> bool {
+    failures >= BLOCKED_AFTER || waited >= BLOCKED_FOR
+}
+
 /// Closes the rows a crash left open and reads the id seed, retrying with backoff; `None` when the
 /// stop came first. Raises `events_startup_blocked` after 10 failures or 30 s.
 async fn startup<S, W>(
@@ -400,7 +411,7 @@ where
             return Some(id);
         }
         failures = failures.saturating_add(1);
-        if failures >= 10 || started.elapsed() >= Duration::from_secs(30) {
+        if startup_blocked(failures, started.elapsed()) {
             tracing::error!(
                 health = "events_startup_blocked",
                 failures,

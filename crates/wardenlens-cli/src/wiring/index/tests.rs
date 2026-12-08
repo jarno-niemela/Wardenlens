@@ -800,6 +800,7 @@ mod adversary_410_r2;
 
 mod adversary_410_r4;
 
+mod ticket_315;
 mod ticket_420;
 
 mod ticket_446;

@@ -67,6 +67,13 @@ async fn a_batch_holds_at_most_256_entries() {
     let r = rig(FakeStore::with(|_| {}));
     let n = u64::try_from(BATCH_MAX).unwrap() + 44;
     r.hub.publish((1..=n).map(|i| opened(i, i)).collect());
+    // A full batch is not held back for the gather window: no time has passed.
+    settle().await;
+    assert_eq!(
+        r.store.state(|s| s.calls.len()),
+        2,
+        "both batches already written"
+    );
     tokio::time::sleep(Duration::from_millis(60)).await;
     let sizes: Vec<usize> = r.store.state(|s| s.calls.iter().map(Vec::len).collect());
     assert_eq!(sizes, [BATCH_MAX, 44]);
@@ -184,26 +191,23 @@ async fn at_stop_a_dead_store_costs_at_most_the_drain_grace_and_the_loss_is_coun
     assert_eq!(counters.lost_at_stop, 2);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_head_that_keeps_failing_is_loud_after_ten_failures_and_not_before() {
-    let capture = crate::wiring::ui::tests::Capture::default();
-    let _guard = tracing::subscriber::set_default(capture.subscriber());
-    let r = rig(FakeStore::with(|s| s.mode = Some(Mode::Down)));
-    r.hub.publish(vec![closed(1, 1)]);
-    // Failures at 50 ms, then +100, +200, +400, +800, ...: the ninth is at about 25 s.
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    assert!(
-        !capture.text().contains("events_store_stuck"),
-        "{}",
-        capture.text()
-    );
-    tokio::time::sleep(Duration::from_secs(50)).await;
-    assert!(
-        capture.text().contains("events_store_stuck"),
-        "{}",
-        capture.text()
-    );
-    r.finish().await;
+/// TEST-9: the stuck-head thresholds on both sides: ten failures or thirty seconds.
+#[test]
+fn a_head_is_stuck_after_ten_failures_or_thirty_seconds() {
+    let secs = Duration::from_secs;
+    for (failures, failing_for, stuck) in [
+        (1, secs(0), false),
+        (9, secs(29), false),
+        (10, secs(0), true),
+        (1, Duration::from_millis(29_999), false),
+        (1, secs(30), true),
+    ] {
+        assert_eq!(
+            super::super::writer::is_stuck(failures, failing_for),
+            stuck,
+            "{failures} failures over {failing_for:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

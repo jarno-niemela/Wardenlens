@@ -268,3 +268,55 @@ async fn a_stop_before_the_recovery_succeeds_ends_without_starting_anything() {
     assert!(r.stop().await);
     assert!(store.state(|s| s.calls.is_empty()));
 }
+
+/// A large `Shutdown` step: with many events open, the one step closes every one of them as
+/// `restart`, and all of the closes (more than the writer's batch) are persisted before `stop`
+/// returns. (The order itself, sources then engine then writer, is pinned end to end by
+/// `shutdown_closes_open_events_as_truncated_before_the_index_closes` in `wiring::tests`, which
+/// runs on real threads: on this paused single-thread runtime the writer would happen to run
+/// after the engine whichever way the two stops were written.)
+#[tokio::test(start_paused = true)]
+async fn a_large_shutdown_step_is_persisted_in_full_before_stop_returns() {
+    let store = FakeStore::with(|_| {});
+    let (feed, source) = scripted();
+    let r = start(Arc::clone(&store), vec![("cam-a", source)]);
+    let mut sub = r.hub.subscribe();
+    settle().await;
+    let n = 700_u64;
+    for i in 0..n {
+        feed.send(r.active(&format!("cam-{i}"))).unwrap();
+    }
+    for _ in 0..n {
+        assert_eq!(sub.feed.recv().await.unwrap().change, Change::Opened);
+    }
+    let hub = Arc::clone(&r.hub);
+    assert!(r.stop().await);
+    let rows = store.state(|s| s.rows.values().cloned().collect::<Vec<_>>());
+    assert_eq!(rows.len(), usize::try_from(n).unwrap());
+    assert!(
+        rows.iter()
+            .all(|e| e.end_reason() == Some(EndReason::Restart)),
+        "every event is closed as restart"
+    );
+    let batches = store.state(|s| s.calls.iter().map(Vec::len).collect::<Vec<_>>());
+    assert!(batches.iter().all(|b| *b <= 256), "{batches:?}");
+    assert!(hub.subscribe().open.is_empty());
+}
+
+/// The wall clock handed to the engine and the store is always inside 2000 to 2099: a clock outside
+/// is clamped to the nearest bound, never passed on (ADR 0005).
+#[test]
+fn the_wall_stamp_is_clamped_into_the_supported_years() {
+    use wardenlens_core::time::Timestamp;
+    let at = |ms: i64| {
+        let clock = EventInputs::<Scripted>::none()
+            .with_wall(move || Timestamp::from_unix_millis(ms))
+            .wall;
+        super::super::wall_ms(&clock)
+    };
+    assert_eq!(at(0), UnixMs::MIN, "1970");
+    assert_eq!(at(-5), UnixMs::MIN);
+    assert_eq!(at(T0), ms(T0), "in range: unchanged");
+    assert_eq!(at(i64::MAX), UnixMs::MAX, "far future");
+    assert_eq!(at(4_200_000_000_000), UnixMs::MAX, "year 2103");
+}
