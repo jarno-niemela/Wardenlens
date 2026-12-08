@@ -798,3 +798,166 @@ fn only_the_cursor_the_list_waits_for_is_the_next_one() {
     feed.append(page(vec![], None));
     assert!(!feed.is_next_cursor("b"), "the last page ended the list");
 }
+
+// ---- a close is never lost, and an unconfirmed open card is found ----
+
+/// A list with a next page whose oldest card is `NOON - 10 * MIN`, and the query that matches everything.
+fn paged_feed() -> (Feed, Query) {
+    let q = Query::new(&Filter::default(), NOON).expect("query");
+    let mut feed = Feed::default();
+    feed.first_page(page(
+        vec![ev(2, "cam-1", "motion", NOON - 10 * 60_000, Some(NOON))],
+        Some("c1"),
+    ));
+    (feed, q)
+}
+
+fn older_closed(id: u64) -> EventDto {
+    ev(
+        id,
+        "cam-1",
+        "motion",
+        NOON - 20 * 60_000,
+        Some(NOON - 19 * 60_000),
+    )
+}
+
+fn older_open(id: u64) -> EventDto {
+    ev(id, "cam-1", "motion", NOON - 20 * 60_000, None)
+}
+
+#[test]
+fn a_close_for_an_unlisted_event_is_applied_when_any_kind_of_page_brings_it_open() {
+    // Each way a page reaches the list: the next page, a first page, a requery's merge.
+    type Bring = fn(&mut Feed, EventList);
+    let ways: [(&str, Bring); 3] = [
+        ("append", |f, l| f.append(l)),
+        ("first_page", |f, l| f.first_page(l)),
+        ("merge", |f, l| {
+            f.merge(l.events);
+        }),
+    ];
+    for (label, bring) in ways {
+        let (mut feed, q) = paged_feed();
+        assert!(!feed.apply_live(&q, older_closed(1)), "{label}: not shown");
+        assert!(ids(&feed) == vec![2], "{label}");
+        bring(&mut feed, page(vec![older_open(1)], None));
+        let card = feed.cards().iter().find(|c| c.id == 1).expect("listed");
+        assert!(
+            card.ended_at.is_some(),
+            "{label}: the card still says ongoing"
+        );
+        // Applied once, then forgotten: a later open copy is not closed by a ghost.
+        let mut again = feed.clone();
+        again.clear();
+        again.merge(vec![older_open(1)]);
+        assert!(again.cards()[0].ended_at.is_none(), "{label}: held twice");
+    }
+}
+
+#[test]
+fn an_open_event_older_than_the_oldest_card_is_not_remembered() {
+    let (mut feed, q) = paged_feed();
+    assert!(!feed.apply_live(&q, older_open(1)));
+    feed.append(page(vec![older_closed(1)], None));
+    // The page's closed copy stands; nothing was held that could change it.
+    assert_eq!(feed.cards()[1].ended_at, Some(NOON - 19 * 60_000));
+}
+
+#[test]
+fn a_held_close_never_changes_a_closed_card_and_the_latest_close_per_id_is_kept() {
+    let (mut feed, q) = paged_feed();
+    let mut first = older_closed(1);
+    first.ended_at = Some(NOON - 18 * 60_000);
+    feed.apply_live(&q, first);
+    let second = older_closed(1);
+    feed.apply_live(&q, second.clone());
+    feed.append(page(vec![older_open(1)], None));
+    assert_eq!(feed.cards()[1], second, "one held copy per id, the newest");
+    // A closed card is left as the page has it.
+    let (mut feed, q) = paged_feed();
+    feed.apply_live(&q, older_closed(1));
+    let mut page_copy = older_closed(1);
+    page_copy.end_reason = Some("tamper".to_owned());
+    feed.append(page(vec![page_copy.clone()], None));
+    assert_eq!(feed.cards()[1], page_copy);
+}
+
+#[test]
+fn the_remembered_closes_are_bounded_and_survive_a_clear() {
+    let (mut feed, q) = paged_feed();
+    let total = u64::try_from(MAX_HELD).expect("cap") + 1;
+    for id in 1..=total {
+        feed.apply_live(&q, older_closed(id + 100));
+    }
+    feed.clear();
+    let all: Vec<EventDto> = (1..=total).map(|id| older_open(id + 100)).collect();
+    feed.merge(all);
+    let still_open = feed.cards().iter().filter(|c| c.ended_at.is_none()).count();
+    // The oldest remembered close went; every other was kept across the clear.
+    assert_eq!(still_open, 1);
+    assert!(
+        feed.cards()
+            .iter()
+            .find(|c| c.id == 101)
+            .is_some_and(|c| c.ended_at.is_none())
+    );
+}
+
+#[test]
+fn an_open_card_the_socket_does_not_know_is_unconfirmed_once_a_snapshot_has_arrived() {
+    let q = Query::new(&Filter::default(), NOON).expect("query");
+    let open = |id: u64| ev(id, "cam-1", "motion", NOON - 60_000, None);
+    // (snapshot ids, live message, card, unconfirmed)
+    let mut feed = Feed::default();
+    feed.first_page(page(vec![open(1)], None));
+    assert!(
+        !feed.open_unconfirmed(),
+        "no snapshot yet: nothing to compare"
+    );
+    feed.apply_snapshot(&q, vec![open(2)]);
+    assert!(
+        feed.open_unconfirmed(),
+        "1 is open in the list, not at the snapshot"
+    );
+    // A live open message confirms it; a live close removes it from the set (and the card closes).
+    feed.apply_live(&q, open(1));
+    assert!(!feed.open_unconfirmed());
+    // An open card that arrives from a first page after the snapshot.
+    let mut late = Feed::default();
+    late.apply_snapshot(&q, vec![open(2)]);
+    late.first_page(page(vec![open(2), open(3)], None));
+    assert!(late.open_unconfirmed(), "3 closed before the snapshot");
+    // A closed card is never unconfirmed.
+    let mut done = Feed::default();
+    done.apply_snapshot(&q, vec![]);
+    done.first_page(page(
+        vec![ev(4, "cam-1", "motion", NOON - 60_000, Some(NOON))],
+        None,
+    ));
+    assert!(!done.open_unconfirmed());
+    // The set outlives a clear: the socket did not change with the filter.
+    late.clear();
+    late.first_page(page(vec![open(3)], None));
+    assert!(late.open_unconfirmed());
+}
+
+#[test]
+fn the_known_open_set_is_bounded_and_the_list_then_stops_checking() {
+    let q = Query::new(&Filter::default(), NOON).expect("query");
+    let open = |id: u64| ev(id, "cam-1", "motion", NOON - 60_000, None);
+    let mut feed = Feed::default();
+    let n = u64::try_from(MAX_KNOWN_OPEN).expect("cap");
+    feed.apply_snapshot(&q, (1..=n).map(open).collect());
+    feed.first_page(page(vec![open(n + 5)], None));
+    assert!(
+        feed.open_unconfirmed(),
+        "exactly at the cap it still checks"
+    );
+    feed.apply_live(&q, open(n + 1));
+    assert!(!feed.open_unconfirmed(), "past the cap it cannot be sure");
+    let mut huge = Feed::default();
+    huge.apply_snapshot(&q, (1..=n + 1).map(open).collect());
+    huge.first_page(page(vec![open(n + 5)], None));
+    assert!(!huge.open_unconfirmed());
+}

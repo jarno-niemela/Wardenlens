@@ -15,9 +15,10 @@
 //! **The socket.** The event socket (`ops::EVENTS_WS`) is opened with the page and reopened after a drop with a growing delay. Its frames
 //! go to `event_stream::Session`; what comes back is applied to the list. A resync or a reconnect lists again from an hour
 //! before the newest card and merges by event id. The first page and the socket race: whichever arrives first, the merge by
-//! id leaves one card per event. The one gap is an event that closed after the first page was read and before the socket's
-//! snapshot was taken; it appears as a card (open until the next listing) only if it was open at the snapshot, and is
-//! otherwise absent until the next filter change or reload. It is a window of milliseconds on a page that has just loaded.
+//! id leaves one card per event. Two races are closed by `recent::Feed`: a live close that arrives before the page that lists
+//! the event is remembered and applied when the page is taken; and an event that closed after the first page was read and
+//! before the socket's snapshot was taken (the first page lists it open, the snapshot omits it) is found when the first page
+//! arrives (`Feed::open_unconfirmed`, the same check as for a snapshot over a list) and a requery brings its end.
 //!
 //! Reactive reads after an `.await` are in helper functions with `try_*` forms (the page may be gone by then; the source
 //! scan enforces it).
@@ -91,7 +92,7 @@ fn end_session_on_401(ctx: Ctx, error: &ApiError) {
 }
 
 /// Starts a load: the list is emptied, a query is built for the filter as it is now, and the first page is requested.
-fn load_first(ctx: Ctx) {
+fn load_first(ctx: Ctx, link: &Rc<Link>) {
     let Some(id) = ctx.generation.try_update(|g| {
         *g = g.wrapping_add(1);
         *g
@@ -107,25 +108,42 @@ fn load_first(ctx: Ctx) {
     };
     ctx.query.set(Some(query.clone()));
     ctx.load.set(Load::Loading);
+    let link = Rc::clone(link);
     spawn_local(async move {
         let result = fetch_page(query, None).await;
-        finish_first(ctx, id, result);
+        finish_first(&link, ctx, id, result);
     });
 }
 
-fn finish_first(ctx: Ctx, id: u64, result: Result<EventList, ApiError>) {
+fn finish_first(link: &Rc<Link>, ctx: Ctx, id: u64, result: Result<EventList, ApiError>) {
     if ctx.generation.try_get_untracked() != Some(id) {
         return;
     }
     match result {
         Ok(list) => {
-            let _ = ctx.feed.try_update(|feed| feed.first_page(list));
+            let unconfirmed = ctx
+                .feed
+                .try_update(|feed| {
+                    feed.first_page(list);
+                    feed.open_unconfirmed()
+                })
+                .unwrap_or(false);
             let _ = ctx.load.try_set(Load::Ready);
+            if unconfirmed && link.alive.get() {
+                run_requery(link, ctx);
+            }
         }
         Err(error) => {
             end_session_on_401(ctx, &error);
             let _ = ctx.load.try_set(Load::Failed);
         }
+    }
+}
+
+/// The retry button of a failed first load: a new load, while the page (and so its link) is alive.
+fn retry_first(ctx: Ctx, held: StoredValue<Option<Rc<Link>>, LocalStorage>) {
+    if let Some(Some(link)) = held.try_with_value(Clone::clone) {
+        load_first(ctx, &link);
     }
 }
 
@@ -366,12 +384,6 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
     let cameras_answered = RwSignal::new(false);
     fetch_cameras(cameras, cameras_answered);
 
-    // The first render and every change of the filter start a load.
-    Effect::new(move |_| {
-        ctx.filter.track();
-        load_first(ctx);
-    });
-
     // The socket lives as long as the page.
     let link = Rc::new(Link {
         alive: Cell::new(true),
@@ -381,6 +393,13 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         requery_running: Cell::new(false),
         requery_again: Cell::new(false),
     });
+    // The first render and every change of the filter start a load.
+    let loader = Rc::clone(&link);
+    Effect::new(move |_| {
+        ctx.filter.track();
+        load_first(ctx, &loader);
+    });
+
     open_link(&link, ctx);
     let held = StoredValue::new_local(Some(link));
 
@@ -561,7 +580,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
                 (notice.get() == Notice::Failed)
                     .then(|| {
                         view! {
-                            <button id="recent-retry" type="button" on:click=move |_| load_first(ctx)>
+                            <button id="recent-retry" type="button" on:click=move |_| retry_first(ctx, held)>
                                 "Try again"
                             </button>
                         }

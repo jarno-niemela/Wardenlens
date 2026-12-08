@@ -12,7 +12,15 @@
 //! than [`MAX_CARDS`] cards, whatever arrives live; when either cap cuts the list, [`Feed::is_cut`] says so and the page
 //! says so too.
 //!
+//! **A close is never lost.** A live close for an event older than the oldest card while pages remain is not shown (its page
+//! brings it), but the page may have been read before the close: [`Feed`] remembers such closes (at most [`MAX_HELD`], one
+//! per id) and applies them when a page, a first page or a requery brings the event, so a card that closed never stays
+//! "ongoing". Likewise it keeps the ids the socket says are open (from the last snapshot and later messages), so the page can
+//! ask for a requery when a first page brings an open card the socket does not know ([`Feed::open_unconfirmed`]).
+//!
 //! **Times are UTC.** The day and zone helpers of task #310 are not on main yet, so cards show UTC, labelled as such.
+
+use std::collections::BTreeSet;
 
 use crate::api::types::{EventDto, EventList};
 use crate::routes::playback_path;
@@ -29,6 +37,10 @@ pub const MAX_CARDS: usize = 600;
 pub const MAX_EVENT_DURATION_MS: i64 = 3_600_000;
 /// The widest `to - from` the server accepts with a `kind`: seven days, milliseconds.
 pub const MAX_KIND_SPAN_MS: i64 = 7 * 24 * 3_600_000;
+/// Most live closes remembered for events not listed yet; the oldest remembered go first.
+pub const MAX_HELD: usize = 256;
+/// Most ids the list remembers as open on the socket; past it the list stops checking (it cannot be sure).
+pub const MAX_KNOWN_OPEN: usize = 8192;
 /// How long before an event's start its clip begins, milliseconds.
 pub const CLIP_LEAD_MS: i64 = 2_000;
 
@@ -298,6 +310,12 @@ pub struct Feed {
     next: Option<String>,
     pages: usize,
     cut: bool,
+    /// Closes that arrived for events not listed yet, oldest first, one per id; applied when the event is listed. Survives a
+    /// [`Feed::clear`]: a close is a fact about the event, not about one load.
+    held: Vec<EventDto>,
+    /// The ids the socket says are open: the last snapshot, then each opened or closed message. `None` before any snapshot and
+    /// after more than [`MAX_KNOWN_OPEN`] ids. Survives a clear, as the socket does.
+    known_open: Option<BTreeSet<u64>>,
 }
 
 impl Feed {
@@ -340,10 +358,15 @@ impl Feed {
 
     /// Empties the list: a filter changed.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            held: std::mem::take(&mut self.held),
+            known_open: self.known_open.take(),
+            ..Self::default()
+        };
     }
 
     /// Empties the list and starts it from a first page.
+    #[cfg(test)]
     pub fn replace(&mut self, list: EventList) {
         self.clear();
         self.first_page(list);
@@ -381,12 +404,64 @@ impl Feed {
                 None => self.cards.push(incoming),
             }
         }
+        self.apply_held();
         self.cards.sort_by(newest_first);
         if self.cards.len() > MAX_CARDS {
             self.cards.truncate(MAX_CARDS);
             self.cut = true;
         }
         self.cards != before
+    }
+
+    /// Applies the remembered closes to the cards that are listed now and forgets them: a copy of an event that was read
+    /// before it closed must not leave it open. Never reopens, never touches a closed card.
+    fn apply_held(&mut self) {
+        let cards = &mut self.cards;
+        self.held.retain(
+            |closed| match cards.iter_mut().find(|c| c.id == closed.id) {
+                Some(card) => {
+                    if card.ended_at.is_none() {
+                        *card = closed.clone();
+                    }
+                    false
+                }
+                None => true,
+            },
+        );
+    }
+
+    fn hold(&mut self, closed: EventDto) {
+        if let Some(held) = self.held.iter_mut().find(|h| h.id == closed.id) {
+            *held = closed;
+            return;
+        }
+        if self.held.len() >= MAX_HELD {
+            self.held.remove(0);
+        }
+        self.held.push(closed);
+    }
+
+    fn note_open(&mut self, event: &EventDto) {
+        let Some(known) = self.known_open.as_mut() else {
+            return;
+        };
+        if event.ended_at.is_some() {
+            known.remove(&event.id);
+        } else if known.len() >= MAX_KNOWN_OPEN && !known.contains(&event.id) {
+            self.known_open = None;
+        } else {
+            known.insert(event.id);
+        }
+    }
+
+    /// Whether the list shows an open card that the socket does not say is open: it closed between the page's read and the
+    /// socket's snapshot, and only a requery knows how it ended. `false` while no snapshot has arrived.
+    pub fn open_unconfirmed(&self) -> bool {
+        self.known_open.as_ref().is_some_and(|known| {
+            self.cards
+                .iter()
+                .any(|c| c.ended_at.is_none() && !known.contains(&c.id))
+        })
     }
 
     fn enforce_caps(&mut self) {
@@ -398,6 +473,7 @@ impl Feed {
     /// One event from the socket: shown if it matches `query`, and not older than the oldest card while pages are still to
     /// come (those pages bring it). Returns whether the list changed.
     pub fn apply_live(&mut self, query: &Query, event: EventDto) -> bool {
+        self.note_open(&event);
         if !query.matches_live(&event) {
             return false;
         }
@@ -407,6 +483,10 @@ impl Feed {
                 (event.started_at, event.id) < (oldest.started_at, oldest.id)
             });
         if past_the_end {
+            // Its page may have been read before it closed: remember the close for when that page is taken.
+            if event.ended_at.is_some() {
+                self.hold(event);
+            }
             return false;
         }
         self.merge(vec![event])
@@ -419,6 +499,8 @@ impl Feed {
             .cards
             .iter()
             .any(|c| c.ended_at.is_none() && !open.iter().any(|o| o.id == c.id));
+        self.known_open =
+            (open.len() <= MAX_KNOWN_OPEN).then(|| open.iter().map(|o| o.id).collect());
         let matching: Vec<EventDto> = open.into_iter().filter(|e| query.matches_live(e)).collect();
         self.merge(matching);
         missing
