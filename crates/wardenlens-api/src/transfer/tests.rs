@@ -258,7 +258,7 @@ async fn no_connection_handle_means_no_budget_guard() {
 fn the_default_caps_are_the_live_limits_defaults() {
     use wardenlens_core::live::LiveLimitsInput;
     let limits = LiveLimits::new(LiveLimitsInput::default()).unwrap();
-    assert_eq!(Caps::from_limits(&limits, MAX_TRANSFER), DEFAULT_CAPS);
+    assert_eq!(Caps::from_limits(&limits), DEFAULT_CAPS);
     assert_eq!(DEFAULT_CAPS.max_transfer, Duration::from_secs(3600));
 }
 
@@ -311,4 +311,84 @@ async fn live_limits_replace_the_defaults_for_every_cap() {
     let refused = t.admit(Class::Clip, &with, &caller(9)).err().unwrap();
     assert_eq!(answer(*refused).await.2, r#"{"error":"connection_busy"}"#);
     drop(guards);
+}
+
+/// The serve config of #598: a configured budget of `n` is one budget for live, downloads, clips
+/// and recaps on one connection, so the `n + 1`th media request is refused whichever kind it is.
+/// For every legal budget: a live stream (taken as the live route takes it), then admitted
+/// downloads and clips until `n` places are held, then each kind is refused, and a place freed
+/// is a place again (neither off by one nor sticky).
+#[tokio::test(start_paused = true)]
+async fn a_configured_budget_of_n_refuses_the_n_plus_first_media_request() {
+    use wardenlens_core::config::Config;
+    for n in 3..=12_u32 {
+        let text = format!(
+            "[api]\nlisten = \"127.0.0.1:8080\"\n[storage]\nhot_root = \"/srv/wardenlens/hot\"\n\
+             archive_root = \"/srv/wardenlens/archive\"\n[recording]\n[database]\n\
+             path = \"/srv/wardenlens/state/index.db\"\n[secrets]\n\
+             key_file = \"/srv/wardenlens/state/secrets.key\"\n\
+             [live]\nmax_media_streams_per_connection = {n}\n"
+        );
+        let limits = Config::from_toml_str(&text).unwrap().live_limits();
+        assert_eq!(limits.max_media_streams_per_connection(), n);
+        let t = Transfers::new(DEFAULT_CAPS);
+        let (control, _end) = connection_control(Duration::from_secs(120));
+        let mut c = conn(Some(&control));
+        c.live = Some(limits);
+        let live = |control: &ConnectionControl| {
+            control.media().try_live(
+                limits.max_media_streams_per_connection(),
+                limits.max_live_streams_per_connection(),
+            )
+        };
+        let mut held = vec![live(&control).ok().unwrap()];
+        let mut others = Vec::new();
+        for i in 1..n {
+            // A principal of its own each time: only the connection budget can refuse.
+            let class = if i % 3 == 0 {
+                Class::Clip
+            } else {
+                Class::Download
+            };
+            let who = caller(u8::try_from(i).unwrap());
+            others.push(
+                t.admit(class, &c, &who)
+                    .ok()
+                    .unwrap_or_else(|| panic!("n={n}: request {i} is within the budget")),
+            );
+        }
+        for class in [Class::Download, Class::Clip] {
+            let refused = t.admit(class, &c, &caller(200)).err().unwrap();
+            assert_eq!(
+                answer(*refused).await,
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("5".to_owned()),
+                    r#"{"error":"connection_busy"}"#.to_owned()
+                ),
+                "n={n} {class:?}"
+            );
+        }
+        assert!(live(&control).is_err(), "n={n}: live is refused too");
+        // A refusal holds nothing, and a freed place is available again.
+        others.pop();
+        assert!(t.admit(Class::Download, &c, &caller(201)).is_ok(), "n={n}");
+        held.clear();
+    }
+}
+
+/// `api.max_transfer_secs` reaches the pump: a router with live settings cuts at the configured
+/// duration, a router without them at the default.
+#[test]
+fn the_transfer_duration_comes_from_the_limits() {
+    use wardenlens_core::live::LiveLimitsInput;
+    let limits = LiveLimits::new(LiveLimitsInput {
+        max_transfer_secs: 60,
+        ..LiveLimitsInput::default()
+    })
+    .unwrap();
+    assert_eq!(
+        Caps::from_limits(&limits).max_transfer,
+        Duration::from_secs(60)
+    );
 }

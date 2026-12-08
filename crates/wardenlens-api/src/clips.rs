@@ -32,8 +32,8 @@
 //!
 //! `?kind=<EventKind>` (optional). The clip of the camera's latest closed event whose end reason is
 //! [`recap_eligible`](wardenlens_core::events::EndReason::recap_eligible) and that ended within
-//! [`RECAP_WINDOW_SECS`] of now, from [`RECAP_PRE_ROLL_MS`] before its start to its end, capped at
-//! [`RECAP_MAX_SECS`] (the cap cuts the end: `Wardenlens-Clip-Truncated: max_secs`). None is
+//! `recap.window_secs` (600) of now, from [`RECAP_PRE_ROLL_MS`] before its start to its end, capped at
+//! `recap.max_secs` (30) (the cap cuts the end: `Wardenlens-Clip-Truncated: max_secs`). None is
 //! `404 no_qualifying_event`. The events come from the [`ClipSettings::with_events`] port; a router
 //! without one answers `503`. The event listing is read newest first for at most
 //! [`MAX_EVENT_PAGES`] pages; an eligible event deeper than that is not found.
@@ -110,11 +110,6 @@ use crate::transfer::{Admission, Class, Conn, Outflow};
 
 /// How far before an event's start a recap begins (ADR 0008 section 10).
 pub(crate) const RECAP_PRE_ROLL_MS: i64 = 2_000;
-/// The longest recap, seconds (`recap.max_secs` default).
-pub(crate) const RECAP_MAX_SECS: u32 = 30;
-/// A recap considers events that ended within this many seconds of now (`recap.window_secs`
-/// default).
-pub(crate) const RECAP_WINDOW_SECS: i64 = 600;
 /// How long the open segment can hide data from the index: twice the 120 s hard segment maximum
 /// (ADR 0005 section 2 rule 3a), in milliseconds.
 pub(crate) const OPEN_SEGMENT_BOUND_MS: i64 = 240_000;
@@ -498,9 +493,11 @@ where
     let Ok(now_wall) = UnixMs::try_from(now) else {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    let since = UnixMs::new(now_ms.saturating_sub(RECAP_WINDOW_SECS.saturating_mul(1000)))
-        .unwrap_or(UnixMs::MIN)
-        .min(now_wall);
+    let since = UnixMs::new(
+        now_ms.saturating_sub(i64::from(settings.limits.recap_window_secs()).saturating_mul(1000)),
+    )
+    .unwrap_or(UnixMs::MIN)
+    .min(now_wall);
     let event = match events.latest(&camera, kind, since).await {
         Ok(Some(e)) => e,
         Ok(None) => return refuse(StatusCode::NOT_FOUND, "no_qualifying_event"),
@@ -508,7 +505,10 @@ where
     };
     // From the pre-roll to the event's end, the cap cutting the end (and never past the clip span).
     let from_ms = event.start_ms.saturating_sub(RECAP_PRE_ROLL_MS);
-    let cap_secs = RECAP_MAX_SECS.min(settings.limits.max_span_secs());
+    let cap_secs = settings
+        .limits
+        .recap_max_secs()
+        .min(settings.limits.max_span_secs());
     let cap_to = from_ms.saturating_add(i64::from(cap_secs).saturating_mul(1000));
     let capped = event.end_ms > cap_to;
     // A recap has no range in its query, so a range that cannot be cut (an event ahead of the

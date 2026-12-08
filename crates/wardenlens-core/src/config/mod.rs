@@ -23,6 +23,12 @@
 //! | `api.event_ws_max_connections` | 16 | 1-64 (ADR 0007 section 9) |
 //! | `api.event_ws_per_principal` | `min(4, api.event_ws_max_connections)` | 1-16, at most `api.event_ws_max_connections` |
 //! | `api.trusted_proxies`, `live.local_networks` | `[]`, classifier default | at most 64 `addr/prefix`; odd entries warn, see [`ConfigWarning`] |
+//! | `api.max_downloads`, `api.max_downloads_per_principal` | 8, `min(4, total)` | 1-32, 1-16 (per principal at most the total) |
+//! | `api.max_transfer_secs` | 3600 | 60-3600 |
+//! | `clip.max_concurrent`, `clip.max_concurrent_per_principal` | 4, `min(2, total)` | 1-8, 1-4 (per principal at most the total) |
+//! | `clip.max_span_secs`, `clip.max_bytes`, `clip.max_fragments` | 300, 536870912, 20000 | 10-900, 16 MiB-2 GiB, 1000-100000 |
+//! | `recap.max_secs`, `recap.window_secs` | 30, 600 | 5-120, 60-3600 |
+//! | `live.max_media_streams_per_connection` | 12 | 3-12 (live, clips, recaps and downloads on one connection) |
 //! | `auth.session_idle_secs`, `auth.session_absolute_secs` | 43200, 604800 | 600-604800, 3600-2592000, idle at most absolute |
 //! | `ui.assets_dir` | unset (no UI) | absolute, canonical, not equal to or inside a root, the database directory or the secrets directory |
 //! | `service.environment` | `production` | `production` or `staging` |
@@ -47,11 +53,14 @@
 
 pub mod bind;
 mod error;
+mod limits;
 mod origin;
 mod paths;
 mod warning;
 mod web;
 
+#[cfg(test)]
+mod limits_tests;
 #[cfg(test)]
 mod net_tests;
 #[cfg(test)]
@@ -70,7 +79,7 @@ use crate::recording::SegmentConfig;
 use crate::storage::{MinFreePercent, Policy};
 use crate::time::DurationMs;
 
-use crate::live::IpNet;
+use crate::live::{ClipLimits, IpNet, LiveLimits};
 pub use bind::{BindClass, BindError};
 pub use error::{ConfigError, ConflictKind, ListenProblem, OriginProblem, PathProblem};
 pub use origin::AllowedOrigin;
@@ -118,6 +127,7 @@ pub struct Config {
     database_path: PathBuf,
     key_file: PathBuf,
     web: web::Web,
+    limits: limits::Limits,
 }
 
 impl Config {
@@ -190,6 +200,7 @@ impl Config {
                 key_file: &key_file,
             },
         )?;
+        let limits = limits::parse(&root, web.event_ws_max_connections)?;
 
         Ok(Self {
             listen,
@@ -205,6 +216,7 @@ impl Config {
             database_path,
             key_file,
             web,
+            limits,
         })
     }
 
@@ -332,6 +344,21 @@ impl Config {
         self.web.event_ws_per_principal
     }
 
+    /// The validated live, download, clip and transfer limits (`api.max_downloads*`,
+    /// `api.max_transfer_secs`, `clip.max_concurrent*`, `live.max_media_streams_per_connection`
+    /// and the live defaults): the one value live and the transfer routes read, so they share one
+    /// per-connection media budget (#598).
+    #[must_use]
+    pub const fn live_limits(&self) -> LiveLimits {
+        self.limits.live
+    }
+
+    /// The validated `clip.*` and `recap.*` caps.
+    #[must_use]
+    pub const fn clip_limits(&self) -> ClipLimits {
+        self.limits.clip
+    }
+
     /// Whether the TLS files are set (the listener serves TLS).
     #[must_use]
     pub const fn has_tls(&self) -> bool {
@@ -399,6 +426,8 @@ fn sections(root: &Table) -> Result<[&Table; 5], ConfigError> {
             "ui",
             "service",
             "live",
+            "clip",
+            "recap",
         ],
         "<root>",
     )?;
@@ -420,6 +449,9 @@ fn sections(root: &Table) -> Result<[&Table; 5], ConfigError> {
             "trusted_proxies",
             "event_ws_max_connections",
             "event_ws_per_principal",
+            "max_downloads",
+            "max_downloads_per_principal",
+            "max_transfer_secs",
         ],
         "api",
     )?;
@@ -436,6 +468,22 @@ fn sections(root: &Table) -> Result<[&Table; 5], ConfigError> {
         "storage",
     )?;
     reject_unknown(recording, &["segment_target_secs"], "recording")?;
+    reject_unknown(
+        section(root, "clip")?,
+        &[
+            "max_concurrent",
+            "max_concurrent_per_principal",
+            "max_span_secs",
+            "max_bytes",
+            "max_fragments",
+        ],
+        "clip",
+    )?;
+    reject_unknown(
+        section(root, "recap")?,
+        &["max_secs", "window_secs"],
+        "recap",
+    )?;
     reject_unknown(database, &["path"], "database")?;
     reject_unknown(secrets, &["key_file"], "secrets")?;
     Ok([api, storage, recording, database, secrets])

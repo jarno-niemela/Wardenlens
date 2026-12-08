@@ -429,7 +429,9 @@ where
         events::start(&index, event_sources, snapshots_rx.clone(), tuning.events);
     let links = Links::default();
     let cancel = CancelToken::new();
-    let live_limits = live::limits();
+    // The config's validated limits: live, downloads, clips and recaps read this one value, so
+    // they share one per-connection media budget (#598). `None` turns live off (none today).
+    let live_limits = Some(config.live_limits());
     let (running, directory) = start_cameras(
         cameras,
         &Shared {
@@ -559,7 +561,7 @@ fn layer_routes(
 ) -> axum::Router {
     let router = with_event_socket(router, event_socket_settings(config, stop_http));
     let router = with_events(router, EventSettings::new(event_ports.clone()));
-    let router = with_clips(router, clip_settings(event_ports));
+    let router = with_clips(router, clip_settings(config, event_ports));
     live::with_route(router, config, hubs, live_limits, stop_http)
 }
 
@@ -578,14 +580,15 @@ fn hubs_of(running: &[Running]) -> live::Hubs {
     )
 }
 
-/// The clip route's settings: the ADR 0008 default caps (their TOML keys are #598's), the wall clock
+/// The clip route's settings: the configured `clip.*` and `recap.*` caps (#598), the wall clock
 /// and the event lister the recap reads (#315), which is the same port `GET /api/v1/events` uses.
-fn clip_settings(events: events::Ports) -> ClipSettings {
-    ClipSettings::new(
-        wardenlens_core::live::ClipLimits::default(),
-        Arc::new(SystemClock),
-    )
-    .with_events(events)
+fn clip_settings(config: &Config, events: events::Ports) -> ClipSettings {
+    clip_limits_settings(config).with_events(events)
+}
+
+/// [`clip_settings`] before the events port: the configured caps and the wall clock.
+fn clip_limits_settings(config: &Config) -> ClipSettings {
+    ClipSettings::new(config.clip_limits(), Arc::new(SystemClock))
 }
 
 /// The event WebSocket's settings (ADR 0007 section 9): the configured caps, the wall clock and a

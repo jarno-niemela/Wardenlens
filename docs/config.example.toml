@@ -38,6 +38,15 @@ allow_cgnat_bind = false
 # first gets 503, over the second 429, both with Retry-After: 5.
 # event_ws_max_connections = 16
 # event_ws_per_principal = 4
+# Recording downloads (ADR 0008 section 7): most streaming at once, 1-32, and most one principal may
+# hold, 1-16, at most the first (when only the first is set, the second is the smaller of 4 and it).
+# api.max_downloads, live.max_streams (32), the event sockets and clip.max_concurrent together must
+# not sum to more than 128.
+# max_downloads = 8
+# max_downloads_per_principal = 4
+# The longest one download, clip or recap may last, seconds, 60-3600. It only tightens the 1 h
+# default: a reader at the slow-reader floor would otherwise hold a slot for hours.
+# max_transfer_secs = 3600
 
 [auth]
 # Session lifetimes, seconds. Idle 600-604800, absolute 3600-2592000, idle must not exceed absolute.
@@ -57,6 +66,27 @@ environment = "production"
 # Networks whose clients may use HTTP live video, at most 64. Unset: loopback, private ranges,
 # fc00::/7 and link-local. Setting the key replaces that list.
 # local_networks = ["192.0.2.0/24"]
+# One budget per HTTP/2 connection for live, clip, recap and download streams together, 3-12.
+# The (N+1)th media request on a connection is refused with 503 connection_busy.
+# max_media_streams_per_connection = 12
+
+[clip]
+# Clips and recaps (ADR 0008 section 10). Most streaming at once, 1-8, and most one principal may
+# hold, 1-4, at most the first (when only the first is set, the second is the smaller of 2 and it).
+# max_concurrent = 4
+# max_concurrent_per_principal = 2
+# The longest requested range, seconds, 10-900. A longer range is refused, never truncated.
+# max_span_secs = 300
+# The largest clip, bytes, 16 MiB to 2 GiB (16777216-2147483648).
+# max_bytes = 536870912
+# The most fragments one clip may include, 1000-100000.
+# max_fragments = 20000
+
+[recap]
+# The longest recap, seconds, 5-120; the cap cuts the end.
+# max_secs = 30
+# A recap considers events that ended within this many seconds of now, 60-3600.
+# window_secs = 600
 
 [storage]
 # Absolute, canonical paths (no "..", no "//", no trailing slash). The two roots must not be

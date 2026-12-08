@@ -27,6 +27,7 @@
 //! | `clip.max_concurrent` / `_per_principal` | 4 / 2 | 1-8 / 1-4 |
 //! | `api.max_downloads` / `_per_principal` | 8 / 4 | 1-32 / 1-16 |
 //! | `live.max_media_streams_per_connection` | 12 | 3-12 |
+//! | `api.max_transfer_secs` | 3600 | 60-3600 |
 //! | `live.max_live_streams_per_connection` | `min(10, budget - 2)` | 1-10, at most budget - 2 |
 //!
 //! Coherence: `window_max_age_secs` must exceed `window_min_ms` + 3.5 s and `source_stall_secs`;
@@ -232,6 +233,9 @@ limits! {
     max_downloads_per_principal: u32 = 4;
     /// `live.max_media_streams_per_connection`: live + clip + recap + download on one h2 connection.
     max_media_streams_per_connection: u32 = 12;
+    /// `api.max_transfer_secs`: the longest a download, clip or recap may last (owner ruling
+    /// 2026-12-05, ADR 0008 section 10). The limit only tightens: its ceiling is the 1 h default.
+    max_transfer_secs: u32 = 3600;
 }
 
 impl LiveLimits {
@@ -328,7 +332,8 @@ fn check_ranges(i: &LiveLimitsInput) -> Result<(), LimitsError> {
         i.max_media_streams_per_connection,
         3,
         12,
-    )
+    )?;
+    range32("api.max_transfer_secs", i.max_transfer_secs, 60, 3600)
 }
 
 fn check_relations(i: &LiveLimitsInput, sub_cap: u32) -> Result<(), LimitsError> {

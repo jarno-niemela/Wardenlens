@@ -75,7 +75,7 @@ use wardenlens_core::live::LiveLimits;
 pub(crate) const FLOOR_WINDOW: Duration = Duration::from_secs(30);
 /// What a reader must take in each window: 256 KiB (about 8.5 KiB/s).
 pub(crate) const FLOOR_BYTES: u64 = 256 * 1024;
-/// The longest a transfer may last (owner ruling 2026-12-05). TODO(#315): a validated config key.
+/// The longest a transfer may last (owner ruling 2026-12-05): the default of `api.max_transfer_secs` and its ceiling.
 pub(crate) const MAX_TRANSFER: Duration = Duration::from_secs(3600);
 /// How long a pump waits for the accept loop to confirm an abort before it lets go of its slot
 /// anyway. The accept loop hard-closes one second after an abort, so this bounds a defect.
@@ -107,8 +107,8 @@ pub(crate) struct Caps {
     pub(crate) max_transfer: Duration,
 }
 
-/// ADR 0008's defaults: what a router without live settings uses. A test pins every field but
-/// `max_transfer` equal to the `LiveLimits` defaults.
+/// ADR 0008's defaults: what a router without live settings uses. A test pins every field equal
+/// to the `LiveLimits` defaults.
 pub(crate) const DEFAULT_CAPS: Caps = Caps {
     downloads: 8,
     downloads_per_principal: 4,
@@ -120,7 +120,7 @@ pub(crate) const DEFAULT_CAPS: Caps = Caps {
 
 impl Caps {
     /// The caps of validated `limits`; a value that does not fit `usize` is `0` (fail closed).
-    pub(crate) fn from_limits(limits: &LiveLimits, max_transfer: Duration) -> Self {
+    pub(crate) fn from_limits(limits: &LiveLimits) -> Self {
         let cap = |n: u32| usize::try_from(n).unwrap_or(0);
         Self {
             downloads: cap(limits.max_downloads()),
@@ -128,7 +128,7 @@ impl Caps {
             clips: cap(limits.clip_max_concurrent()),
             clips_per_principal: cap(limits.clip_max_concurrent_per_principal()),
             media_budget: limits.max_media_streams_per_connection(),
-            max_transfer,
+            max_transfer: Duration::from_secs(u64::from(limits.max_transfer_secs())),
         }
     }
 }
@@ -214,9 +214,7 @@ impl Transfers {
         conn: &Conn,
         caller: &Caller,
     ) -> Result<Admission, Box<Response>> {
-        let caps = conn.live.as_ref().map_or(self.caps, |live| {
-            Caps::from_limits(live, self.caps.max_transfer)
-        });
+        let caps = conn.live.as_ref().map_or(self.caps, Caps::from_limits);
         let (Some(checker), Some(LookupStart(since))) = (conn.checker.clone(), conn.lookup_start)
         else {
             return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
