@@ -30,6 +30,7 @@ use web_sys::{AbortController, HtmlVideoElement};
 use crate::api::client::{ApiError, Client, build_url};
 use crate::api::ops::{GET_CLIP, LIST_RECORDINGS};
 use crate::api::types::SegmentList;
+use crate::archive::Listed;
 use crate::layout::Viewport;
 use crate::player::{read_refusal, request_init};
 use crate::routes::{fullscreen_path, playback_path};
@@ -39,10 +40,10 @@ use crate::tiles::hooks;
 use crate::timeline;
 use crate::timeline::{
     Axis, ClipInfo, DOWNLOAD_URL_LIFETIME_MS, DRAW_WIDTH, MAX_PAGES, MAX_SEGMENTS, MIN_SPAN_UNITS,
-    Notice, PAGE_LIMIT, Recorded, WINDOW_MS, clip_encoding_refusal, clip_length_refusal,
-    clip_window, clock_text, continue_after, merge_spans, next_speed, next_start, notice_for,
-    play_from, previous_start, reload_needed, retry_header_secs, retry_wait_secs, rfc3339,
-    seek_offset_ms, speed_text, step_target,
+    Notice, PAGE_LIMIT, Paging, Recorded, WINDOW_MS, archive_refusal, clip_encoding_refusal,
+    clip_length_refusal, clip_window, clock_text, continue_after, export_notice, merge_spans,
+    next_speed, next_start, notice_for, paging, play_from, previous_start, reload_needed,
+    retry_header_secs, retry_wait_secs, rfc3339, seek_offset_ms, speed_text, step_target,
 };
 use crate::web::{now_ms, sleep_ms};
 
@@ -83,14 +84,23 @@ struct Inner {
     download_abort: RefCell<Option<AbortController>>,
     /// The object URL of the clip the `<video>` plays, if one is attached.
     url: RefCell<Option<String>>,
-    /// The object URL of the last download, kept until the next one or the drop (the browser reads it after `click`).
-    download_url: RefCell<Option<String>>,
+    /// The last download's object URL, kept until the next one or the drop (the browser reads it after `click`).
+    download: Rc<DownloadSlot>,
     /// The `from` and `to` of the clip asked for last, which a download repeats.
     window: Cell<Option<(i64, i64)>>,
     speed: Cell<u32>,
 }
 
 impl Inner {
+    /// What a clip request needs of the player: the camera, the CSRF token and the session.
+    fn source(&self) -> ClipSource<'_> {
+        ClipSource {
+            camera: &self.camera,
+            csrf: &*self.csrf,
+            session: self.session,
+        }
+    }
+
     fn current(&self, generation: u32) -> bool {
         self.alive.get() && self.generation.get() == generation
     }
@@ -185,7 +195,7 @@ impl ClipPlayer {
             abort: RefCell::new(None),
             download_abort: RefCell::new(None),
             url: RefCell::new(None),
-            download_url: RefCell::new(None),
+            download: DownloadSlot::new(),
             window: Cell::new(None),
             speed: Cell::new(1000),
         });
@@ -263,7 +273,8 @@ impl ClipPlayer {
         let inner = Rc::clone(inner);
         spawn_local(async move {
             let current = || inner.current(generation);
-            match fetch_clip(&inner, &inner.abort, &current, from, to, false).await {
+            let source = inner.source();
+            match fetch_clip(&source, &inner.abort, &current, from, to, ClipUse::Play).await {
                 Err(Notice::None) => {}
                 Err(notice) => {
                     let _ = inner.signals.notice.try_set(notice);
@@ -302,12 +313,31 @@ impl ClipPlayer {
         let inner = Rc::clone(inner);
         spawn_local(async move {
             let current = || inner.alive.get();
-            match fetch_clip(&inner, &inner.download_abort, &current, from, to, true).await {
+            let source = inner.source();
+            match fetch_clip(
+                &source,
+                &inner.download_abort,
+                &current,
+                from,
+                to,
+                ClipUse::Save,
+            )
+            .await
+            {
                 Err(Notice::None) => {}
                 Err(notice) => {
                     let _ = inner.signals.notice.try_set(notice);
                 }
-                Ok((blob, _)) => save(&inner, &blob, &format!("{}-{from}.mp4", inner.camera)),
+                Ok((blob, _)) => {
+                    if inner
+                        .download
+                        .save(&blob, &format!("{}-{from}.mp4", inner.camera))
+                    {
+                        let _ = inner.signals.saved.try_update(|n| *n = n.saturating_add(1));
+                    } else {
+                        let _ = inner.signals.notice.try_set(Notice::Failed);
+                    }
+                }
             }
             let _ = inner.signals.downloading.try_set(false);
         });
@@ -332,10 +362,7 @@ impl Drop for ClipPlayer {
             controller.abort();
         }
         inner.clear_media();
-        let url = inner.download_url.borrow_mut().take();
-        if let Some(url) = url {
-            let _ = web_sys::Url::revoke_object_url(&url);
-        }
+        inner.download.release();
     }
 }
 
@@ -352,69 +379,114 @@ fn media_ms(seconds: f64) -> i64 {
     }
 }
 
-/// Hands `blob` to the browser as a download named `name`.
-fn save(inner: &Rc<Inner>, blob: &web_sys::Blob, name: &str) {
-    let Ok(url) = web_sys::Url::create_object_url_with_blob(blob) else {
-        let _ = inner.signals.notice.try_set(Notice::Failed);
-        return;
-    };
-    let link = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.create_element("a").ok())
-        .and_then(|e| e.dyn_into::<web_sys::HtmlAnchorElement>().ok());
-    let Some(link) = link else {
-        let _ = web_sys::Url::revoke_object_url(&url);
-        let _ = inner.signals.notice.try_set(Notice::Failed);
-        return;
-    };
-    link.set_href(&url);
-    link.set_download(name);
-    link.click();
-    let _ = inner.signals.saved.try_update(|n| *n = n.saturating_add(1));
-    // The browser reads the URL right after the click: it is revoked a minute later, at the next download or when the
-    // player goes, whichever is first.
-    let old = inner.download_url.borrow_mut().replace(url.clone());
-    if let Some(old) = old {
-        let _ = web_sys::Url::revoke_object_url(&old);
-    }
-    let weak = Rc::downgrade(inner);
-    spawn_local(async move {
-        sleep_ms(DOWNLOAD_URL_LIFETIME_MS).await;
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        let mut held = inner.download_url.borrow_mut();
-        let ours = held.as_deref() == Some(url.as_str());
-        if ours {
-            held.take();
-        }
-        drop(held);
-        if ours {
-            let _ = web_sys::Url::revoke_object_url(&url);
-        }
-    });
+/// The object URL of the last download, which is revoked a minute after the link was clicked, at the next download or when
+/// the slot goes, whichever is first. The player of the full-screen view and the Archive page each hold one.
+pub(crate) struct DownloadSlot {
+    url: RefCell<Option<String>>,
 }
 
-/// Fetches the clip `from..to` (`download` adds `download=1`) into a `Blob`. A `429` or `503` is asked again after its
+impl DownloadSlot {
+    pub(crate) fn new() -> Rc<Self> {
+        Rc::new(Self {
+            url: RefCell::new(None),
+        })
+    }
+
+    /// Hands `blob` to the browser as a download named `name`. `false` when the browser would not make a link or an object
+    /// URL (nothing was handed over).
+    pub(crate) fn save(self: &Rc<Self>, blob: &web_sys::Blob, name: &str) -> bool {
+        let Ok(url) = web_sys::Url::create_object_url_with_blob(blob) else {
+            return false;
+        };
+        let link = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.create_element("a").ok())
+            .and_then(|e| e.dyn_into::<web_sys::HtmlAnchorElement>().ok());
+        let Some(link) = link else {
+            let _ = web_sys::Url::revoke_object_url(&url);
+            return false;
+        };
+        link.set_href(&url);
+        link.set_download(name);
+        link.click();
+        // The browser reads the URL right after the click: it is revoked a minute later, at the next download or when the
+        // slot goes, whichever is first.
+        let old = self.url.borrow_mut().replace(url.clone());
+        if let Some(old) = old {
+            let _ = web_sys::Url::revoke_object_url(&old);
+        }
+        let weak = Rc::downgrade(self);
+        spawn_local(async move {
+            sleep_ms(DOWNLOAD_URL_LIFETIME_MS).await;
+            let Some(slot) = weak.upgrade() else {
+                return;
+            };
+            let mut held = slot.url.borrow_mut();
+            let ours = held.as_deref() == Some(url.as_str());
+            if ours {
+                held.take();
+            }
+            drop(held);
+            if ours {
+                let _ = web_sys::Url::revoke_object_url(&url);
+            }
+        });
+        true
+    }
+
+    /// Revokes the URL that is held, if any.
+    pub(crate) fn release(&self) {
+        let url = self.url.borrow_mut().take();
+        if let Some(url) = url {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    }
+}
+
+impl Drop for DownloadSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// What a clip request needs to know of whoever asks: the camera, the session's CSRF token and the session (a `401` ends it).
+pub(crate) struct ClipSource<'a> {
+    pub(crate) camera: &'a str,
+    pub(crate) csrf: &'a dyn Fn() -> Option<String>,
+    pub(crate) session: RwSignal<SessionState>,
+}
+
+/// Why a clip is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipUse {
+    /// To play it in the full-screen view.
+    Play,
+    /// To save what plays (`download=1`).
+    Save,
+    /// To export a range chosen on the Archive page (`download=1`); `touches_archive` is whether it reaches into an archive-tier
+    /// span, so that a `503` with no `Retry-After` is "the archive is unavailable" (and is not asked again).
+    Export { touches_archive: bool },
+}
+
+/// Fetches the clip `from..to` (a save or an export adds `download=1`) into a `Blob`. A `429` or `503` is asked again after its
 /// `Retry-After`, at most [`MAX_CLIP_RETRIES`] times (ADR 0008 section 4). `Err(Notice::None)` is a request that was
 /// superseded (`current` says so): nothing to show.
-async fn fetch_clip(
-    inner: &Inner,
+pub(crate) async fn fetch_clip(
+    source: &ClipSource<'_>,
     slot: &RefCell<Option<AbortController>>,
     current: &dyn Fn() -> bool,
     from: i64,
     to: i64,
-    download: bool,
+    how: ClipUse,
 ) -> Result<(web_sys::Blob, ClipInfo), Notice> {
     let (Some(from_text), Some(to_text)) = (rfc3339(from), rfc3339(to)) else {
         return Err(Notice::NoRecording);
     };
     let mut query = vec![("from", from_text.as_str()), ("to", to_text.as_str())];
-    if download {
+    if how != ClipUse::Play {
         query.push(("download", "1"));
     }
-    let url = build_url(&GET_CLIP, &[("id", inner.camera.as_str())], &query)
-        .map_err(|_| Notice::Failed)?;
+    let url = build_url(&GET_CLIP, &[("id", source.camera)], &query).map_err(|_| Notice::Failed)?;
     let window = web_sys::window().ok_or(Notice::Failed)?;
     let mut retries = 0;
     loop {
@@ -423,7 +495,7 @@ async fn fetch_clip(
             return Err(Notice::None);
         }
         let controller = AbortController::new().map_err(|_| Notice::Failed)?;
-        let init = request_init(&controller, (inner.csrf)());
+        let init = request_init(&controller, (source.csrf)());
         *slot.borrow_mut() = Some(controller.clone());
         let fetched = JsFuture::from(window.fetch_with_str_and_init(&url, &init)).await;
         if !current() {
@@ -450,11 +522,17 @@ async fn fetch_clip(
             controller.abort();
             return Err(Notice::None);
         }
+        // The archive volume's `503` carries no `Retry-After`; asking again at once cannot help.
+        if let ClipUse::Export { touches_archive } = how
+            && let Some(notice) = archive_refusal(touches_archive, status, retry_header.as_deref())
+        {
+            return Err(notice);
+        }
         let retry_after = retry_header_secs(retry_header.as_deref());
         let reply = answer(status, code.as_deref(), retry_after);
         if reply == Answer::SessionEnded {
             // A `401` ends the session, which sends the user to the login page.
-            let _ = inner
+            let _ = source
                 .session
                 .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
             return Err(Notice::Failed);
@@ -464,7 +542,10 @@ async fn fetch_clip(
             sleep_ms(i32::try_from(after_secs.saturating_mul(1000)).unwrap_or(i32::MAX)).await;
             continue;
         }
-        return Err(notice_for(status, code.as_deref(), reply));
+        return Err(match how {
+            ClipUse::Export { .. } => export_notice(status, code.as_deref(), reply),
+            ClipUse::Play | ClipUse::Save => notice_for(status, code.as_deref(), reply),
+        });
     }
 }
 
@@ -522,17 +603,23 @@ impl Listing {
     }
 }
 
-/// The recorded segments of `camera` that overlap `start..end`, page by page (at most [`MAX_PAGES`] pages and
-/// [`MAX_SEGMENTS`] segments).
-async fn fetch_recordings(camera: &str, start: i64, end: i64) -> Result<Vec<Recorded>, ApiError> {
+/// The recorded segments of `camera` that overlap `start..end` with the tier each was on, page by page (at most
+/// [`MAX_PAGES`] pages and [`MAX_SEGMENTS`] segments). The flag says the listing was cut short: it had more to give than
+/// the bounds let the page read.
+pub(crate) async fn fetch_listing(
+    camera: &str,
+    start: i64,
+    end: i64,
+) -> Result<(Vec<Listed>, bool), ApiError> {
     let (Some(from), Some(to)) = (rfc3339(start), rfc3339(end)) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let limit = PAGE_LIMIT.to_string();
     let client = Client::new(crate::web::FetchTransport);
-    let mut out: Vec<Recorded> = Vec::new();
+    let mut out: Vec<Listed> = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..MAX_PAGES {
+    let mut cut = false;
+    for pages_read in 1..=MAX_PAGES {
         let mut query = vec![
             ("camera", camera),
             ("from", from.as_str()),
@@ -545,17 +632,35 @@ async fn fetch_recordings(camera: &str, start: i64, end: i64) -> Result<Vec<Reco
         let page = client
             .get::<SegmentList>(&LIST_RECORDINGS, &[], &query)
             .await?;
-        out.extend(page.segments.iter().map(|s| Recorded {
-            start_ms: s.started_at,
-            end_ms: s.ended_at,
+        out.extend(page.segments.iter().map(|s| Listed {
+            recorded: Recorded {
+                start_ms: s.started_at,
+                end_ms: s.ended_at,
+            },
+            tier: s.tier,
         }));
+        let overflowed = out.len() > MAX_SEGMENTS;
         out.truncate(MAX_SEGMENTS);
-        match page.next_cursor {
-            Some(next) if out.len() < MAX_SEGMENTS => cursor = Some(next),
-            _ => break,
+        match paging(
+            page.next_cursor.is_some(),
+            out.len(),
+            overflowed,
+            pages_read,
+        ) {
+            Paging::Next => cursor = page.next_cursor,
+            Paging::Done { cut: c } => {
+                cut = c;
+                break;
+            }
         }
     }
-    Ok(out)
+    Ok((out, cut))
+}
+
+/// [`fetch_listing`] without the tiers, for the timeline of the full-screen view.
+async fn fetch_recordings(camera: &str, start: i64, end: i64) -> Result<Vec<Recorded>, ApiError> {
+    let (list, _) = fetch_listing(camera, start, end).await?;
+    Ok(list.into_iter().map(|l| l.recorded).collect())
 }
 
 /// What the listing request writes.
@@ -608,7 +713,7 @@ fn reload(feed: Feed, camera: &str) {
 // ---- the bar ------------------------------------------------------------------------------------------------------
 
 /// The width of the timeline element as the whole pixels the pure mapping works in, or `None` for no width.
-fn whole_width(css_px: f64) -> Option<u32> {
+pub(crate) fn whole_width(css_px: f64) -> Option<u32> {
     Viewport::from_css(css_px, 0.0)
         .map(|v| v.width)
         .filter(|w| *w > 0)

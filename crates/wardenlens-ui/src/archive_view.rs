@@ -1,0 +1,770 @@
+//! The Archive page (wasm only, task #310; ADR 0008 section 10, ADR 0010): a calendar, the timeline of one camera's local day
+//! over both storage tiers with a badge on the archive's recordings, and an export of a range picked by dragging on the
+//! timeline, saved as an MP4 through the clip route.
+//!
+//! Everything that is a decision lives in the pure [`crate::day`], [`crate::selection`], [`crate::archive`] and
+//! [`crate::timeline`] modules and is tested natively; this file fetches and draws. The clip request, its retries, its size
+//! bounds and the download are the full-screen view's (`recorded.rs`), not a second copy.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use web_sys::AbortController;
+
+use crate::api::client::Client;
+use crate::api::ops::LIST_CAMERAS;
+use crate::api::types::{CameraDto, CameraList};
+use crate::archive::{
+    Listed, PageNotice, TICK_EVERY_HOURS, TierSpan, archive_data_ready, export_file_name, hooks,
+    listed_spans, page_notice, selection_text, tier_attribute, tier_badge, tier_spans,
+    touches_archive,
+};
+use crate::day::{
+    CivilDate, WEEKDAY_NAMES, day_bounds, day_label, day_offset_label, hour_ticks, local_clock,
+    local_date, month_cells, month_label, offset_label, shift_month,
+};
+use crate::recorded::{ClipSource, ClipUse, DownloadSlot, fetch_clip, fetch_listing, whole_width};
+use crate::selection::{Bounds, Picked, Selection};
+use crate::session::SessionState;
+use crate::tiles::{Load, dedupe_by_id, flag};
+use crate::timeline::{
+    Axis, DRAW_WIDTH, MAX_WALL_MS, MIN_SPAN_UNITS, MIN_WALL_MS, Notice, clock_text,
+};
+use crate::web::{now_ms, zone_offset_ms};
+
+/// The Archive page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether its
+/// first data load has rendered (the camera list answered and, when there is a camera, its first day read).
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveReady(pub(crate) RwSignal<bool>);
+
+/// The height of the timeline's drawing, in the units of [`DRAW_WIDTH`].
+const DRAW_HEIGHT: u32 = 24;
+/// The width of the cursor's mark, in drawing units.
+const CURSOR_UNITS: u32 = 3;
+/// The narrowest the picked range is drawn, in drawing units.
+const MIN_PICK_UNITS: u32 = 2;
+
+/// The date of the browser's local clock at `ms`.
+fn local_day_of(ms: i64) -> Option<CivilDate> {
+    local_date(&zone_offset_ms, ms)
+}
+
+/// The Archive page, for the router.
+pub(crate) fn archive_page(session: RwSignal<SessionState>) -> impl IntoView {
+    view! { <ArchivePage session /> }
+}
+
+/// What the day's listing request writes. All signals, so the struct is `Copy`.
+#[derive(Clone, Copy)]
+struct Feed {
+    load: RwSignal<Load>,
+    segments: RwSignal<Vec<Listed>>,
+    partial: RwSignal<bool>,
+    /// The time the listing was read: the selection may not reach past it.
+    now: RwSignal<i64>,
+    /// The number of the newest request; an answer to an older one is dropped.
+    seq: RwSignal<u32>,
+    session: RwSignal<SessionState>,
+}
+
+/// Reads the recordings of `camera` in `from..to` and replaces the timeline's content with them. Every reactive access after
+/// the `.await` is a `try_*` form (the view may be gone by then; `tests/source_scan.rs`).
+fn reload(feed: Feed, camera: &str, from: i64, to: i64) {
+    let Some(id) = feed.seq.try_update_untracked(|n| {
+        *n = n.wrapping_add(1);
+        *n
+    }) else {
+        return;
+    };
+    feed.load.set(Load::Loading);
+    let camera = camera.to_owned();
+    spawn_local(async move {
+        let result = fetch_listing(&camera, from, to).await;
+        if feed.seq.try_get_untracked() != Some(id) {
+            return;
+        }
+        match result {
+            Ok((list, cut)) => {
+                let _ = feed.now.try_set(now_ms());
+                let _ = feed.segments.try_set(list);
+                let _ = feed.partial.try_set(cut);
+                let _ = feed.load.try_set(Load::Ready);
+            }
+            Err(error) => {
+                // A `401` ends the session, which sends the user to the login page.
+                let _ = feed
+                    .session
+                    .try_update(|state| *state = state.after_error(&error));
+                let _ = feed.segments.try_set(Vec::new());
+                let _ = feed.partial.try_set(false);
+                let _ = feed.load.try_set(Load::Failed);
+            }
+        }
+    });
+}
+
+/// Reads the camera list once. A `401` ends the session.
+fn load_cameras(
+    session: RwSignal<SessionState>,
+    cameras: RwSignal<Vec<CameraDto>>,
+    load: RwSignal<Load>,
+) {
+    spawn_local(async move {
+        let result = Client::new(crate::web::FetchTransport)
+            .get::<CameraList>(&LIST_CAMERAS, &[], &[])
+            .await;
+        match result {
+            Ok(list) => {
+                let _ = cameras.try_set(dedupe_by_id(list.cameras));
+                let _ = load.try_set(Load::Ready);
+            }
+            Err(error) => {
+                let _ = session.try_update(|state| *state = state.after_error(&error));
+                let _ = load.try_set(Load::Failed);
+            }
+        }
+    });
+}
+
+/// The state of an export that is under way or done.
+#[derive(Clone, Copy)]
+struct Export {
+    notice: RwSignal<Notice>,
+    busy: RwSignal<bool>,
+    /// How many exports have been handed to the browser (`data-saved`: the browser tests wait on it).
+    saved: RwSignal<u32>,
+}
+
+/// What an export holds on to between its request and the page's end.
+struct ExportHold {
+    abort: RefCell<Option<AbortController>>,
+    slot: Rc<DownloadSlot>,
+    /// `false` once the page is gone: the request ends itself.
+    alive: Cell<bool>,
+}
+
+/// Asks the clip route for `picked` with `download=1` and hands the answer to the browser as a file.
+fn export(
+    hold: &Rc<ExportHold>,
+    state: Export,
+    session: RwSignal<SessionState>,
+    camera: String,
+    picked: Picked,
+    touches: bool,
+) {
+    if state.busy.try_get_untracked() != Some(false) {
+        return;
+    }
+    let _ = state.busy.try_set(true);
+    let _ = state.notice.try_set(Notice::Loading);
+    let hold = Rc::clone(hold);
+    spawn_local(async move {
+        let csrf = move || session.try_get_untracked().and_then(|s| s.csrf_token());
+        let source = ClipSource {
+            camera: &camera,
+            csrf: &csrf,
+            session,
+        };
+        let alive = || hold.alive.get();
+        let how = ClipUse::Export {
+            touches_archive: touches,
+        };
+        match fetch_clip(
+            &source,
+            &hold.abort,
+            &alive,
+            picked.from_ms,
+            picked.to_ms,
+            how,
+        )
+        .await
+        {
+            Err(Notice::None) => {
+                let _ = state.notice.try_set(Notice::None);
+            }
+            Err(notice) => {
+                let _ = state.notice.try_set(notice);
+            }
+            Ok((blob, _)) => {
+                let name = export_file_name(&camera, picked.from_ms, picked.to_ms);
+                let saved = name.is_some_and(|n| hold.slot.save(&blob, &n));
+                if saved {
+                    let _ = state.saved.try_update(|n| *n = n.saturating_add(1));
+                    let _ = state.notice.try_set(Notice::None);
+                } else {
+                    let _ = state.notice.try_set(Notice::Failed);
+                }
+            }
+        }
+        let _ = state.busy.try_set(false);
+    });
+}
+
+#[component]
+fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
+    // ---- what the page knows ----
+    let cameras = RwSignal::new(Vec::<CameraDto>::new());
+    let cameras_load = RwSignal::new(Load::Loading);
+    let camera = RwSignal::new(None::<String>);
+    let today = local_day_of(now_ms()).or_else(|| CivilDate::new(2026, 1, 1));
+    let day = RwSignal::new(today);
+    let month = RwSignal::new(today.map_or((2026, 1), |d| (d.year(), d.month())));
+    let feed = Feed {
+        load: RwSignal::new(Load::Loading),
+        segments: RwSignal::new(Vec::new()),
+        partial: RwSignal::new(false),
+        now: RwSignal::new(now_ms()),
+        seq: RwSignal::new(0),
+        session,
+    };
+    let selection = RwSignal::new(None::<Selection>);
+    let dragging = RwSignal::new(false);
+    let export_state = Export {
+        notice: RwSignal::new(Notice::None),
+        busy: RwSignal::new(false),
+        saved: RwSignal::new(0),
+    };
+    let hold = StoredValue::new_local(Rc::new(ExportHold {
+        abort: RefCell::new(None),
+        slot: DownloadSlot::new(),
+        alive: Cell::new(true),
+    }));
+    on_cleanup(move || {
+        // The request in flight ends itself; the URL of a finished download is revoked with the slot.
+        let _ = hold.try_with_value(|hold| {
+            hold.alive.set(false);
+            let controller = hold.abort.borrow_mut().take();
+            if let Some(controller) = controller {
+                controller.abort();
+            }
+            hold.slot.release();
+        });
+    });
+
+    // ---- the day ----
+    let day_range = Memo::new(move |_| day.get().and_then(|d| day_bounds(&zone_offset_ms, d)));
+    // The offset of the shown day (both, when it has a change), not of today: a winter label on a summer day would be wrong.
+    let zone_text = Memo::new(move |_| match day_range.get() {
+        Some((from, to)) => day_offset_label(&zone_offset_ms, from, to),
+        None => offset_label(zone_offset_ms(now_ms())),
+    });
+    let spans = Memo::new(move |_| feed.segments.with(|s| tier_spans(s)));
+    let bounds = Memo::new(move |_| {
+        day_range
+            .get()
+            .and_then(|(from, to)| Bounds::of_day(from, to, feed.now.get()))
+    });
+    let picked = Memo::new(move |_| {
+        let b = bounds.get()?;
+        selection.get()?.picked(&b)
+    });
+
+    load_cameras(session, cameras, cameras_load);
+    // The first camera, until the user picks another (or the one they picked is gone).
+    Effect::new(move |_| {
+        let chosen = camera.get_untracked();
+        let still_there = chosen
+            .as_ref()
+            .is_some_and(|id| cameras.with(|c| c.iter().any(|cam| &cam.id == id)));
+        if !still_there {
+            camera.set(cameras.with(|c| c.first().map(|cam| cam.id.clone())));
+        }
+    });
+    // A new camera or day: read its recordings and forget the selection and the last export's notice.
+    Effect::new(move |_| {
+        let (id, range) = (camera.get(), day_range.get());
+        selection.set(None);
+        export_state.notice.set(Notice::None);
+        if let (Some(id), Some((from, to))) = (id, range) {
+            reload(feed, &id, from, to);
+        } else {
+            feed.segments.set(Vec::new());
+            feed.partial.set(false);
+            feed.load.set(Load::Ready);
+        }
+    });
+    if let Some(ArchiveReady(flag)) = use_context::<ArchiveReady>() {
+        Effect::new(move |_| {
+            flag.set(archive_data_ready(
+                cameras_load.get(),
+                cameras.with(|c| !c.is_empty()),
+                feed.load.get(),
+            ));
+        });
+        on_cleanup(move || {
+            // The shell may be gone first.
+            let _ = flag.try_set(false);
+        });
+    }
+    let notice = Memo::new(move |_| {
+        page_notice(
+            cameras_load.get(),
+            cameras.with(|c| !c.is_empty()),
+            day_range.with(Option::is_some),
+            feed.load.get(),
+            spans.with(Vec::len),
+            feed.partial.get(),
+        )
+    });
+
+    // ---- the timeline: pointer and keyboard ----
+    let timeline_ref = NodeRef::<leptos::html::Div>::new();
+    let svg_ref = NodeRef::<leptos::svg::Svg>::new();
+    let time_at = move |client_x: i32| -> Option<i64> {
+        let (from, to) = day_range.get_untracked()?;
+        let svg = svg_ref.get_untracked()?;
+        let rect = svg.get_bounding_client_rect();
+        let axis = whole_width(rect.width()).and_then(|w| Axis::new(from, to, w))?;
+        Some(axis.px_to_ms(f64::from(client_x) - rect.left()))
+    };
+    let on_down = move |ev: leptos::ev::PointerEvent| {
+        // The primary button or a touch; not a right click.
+        if ev.button() != 0 {
+            return;
+        }
+        let (Some(b), Some(ms)) = (bounds.get_untracked(), time_at(ev.client_x())) else {
+            return;
+        };
+        if let Some(element) = timeline_ref.get_untracked() {
+            // The drag goes on when the pointer leaves the element; a refusal only loses that.
+            let _ = element.set_pointer_capture(ev.pointer_id());
+            let _ = element.focus();
+        }
+        ev.prevent_default();
+        selection.set(Some(Selection::press(&b, ms)));
+        dragging.set(true);
+    };
+    let on_move = move |ev: leptos::ev::PointerEvent| {
+        if !dragging.get_untracked() {
+            return;
+        }
+        let (Some(b), Some(ms)) = (bounds.get_untracked(), time_at(ev.client_x())) else {
+            return;
+        };
+        selection.update(|s| {
+            if let Some(current) = s {
+                *current = current.drag(&b, ms);
+            }
+        });
+    };
+    let on_up = move |ev: leptos::ev::PointerEvent| {
+        if !dragging.get_untracked() {
+            return;
+        }
+        dragging.set(false);
+        // The final position of the pointer counts, too.
+        let (Some(b), moved) = (bounds.get_untracked(), time_at(ev.client_x())) else {
+            return;
+        };
+        selection.update(|s| {
+            if let Some(current) = s {
+                let at = moved.map_or(*current, |ms| current.drag(&b, ms));
+                *current = at.release(&b);
+            }
+        });
+    };
+    let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        let Some(b) = bounds.get_untracked() else {
+            return;
+        };
+        let start_at = spans
+            .with_untracked(|s| s.first().map(|t| t.span.start_ms))
+            .unwrap_or_else(|| b.start_ms());
+        let current = selection
+            .get_untracked()
+            .unwrap_or_else(|| Selection::at(&b, start_at));
+        if let Some(next) = current.key(&b, &ev.key(), ev.shift_key()) {
+            ev.prevent_default();
+            selection.set(Some(next));
+        }
+    };
+
+    // ---- the export ----
+    let do_export = move |_| {
+        let (Some(p), Some(id)) = (picked.get_untracked(), camera.get_untracked()) else {
+            return;
+        };
+        let touches = spans.with_untracked(|s| touches_archive(s, p.from_ms, p.to_ms));
+        hold.with_value(|hold| export(hold, export_state, session, id, p, touches));
+    };
+    let clear = move |_| selection.set(None);
+
+    // ---- the calendar ----
+    let today_month = today.map_or((2026, 1), |d| (d.year(), d.month()));
+    let previous_month = move |_| {
+        let (y, m) = month.get_untracked();
+        if let Some(next) = shift_month(y, m, -1) {
+            month.set(next);
+        }
+    };
+    let next_month = move |_| {
+        let (y, m) = month.get_untracked();
+        if let Some(next) = shift_month(y, m, 1).filter(|n| *n <= today_month) {
+            month.set(next);
+        }
+    };
+    let at_last_month = Memo::new(move |_| month.get() >= today_month);
+    let cells = Memo::new(move |_| {
+        let (y, m) = month.get();
+        month_cells(y, m).unwrap_or_default()
+    });
+
+    view! {
+        <section
+            class="archive"
+            id=hooks::PAGE
+            data-camera-id=move || camera.get()
+            data-day=move || day.get().map(CivilDate::iso)
+            data-zone=move || zone_text.get()
+            data-day-start=move || day_range.get().map(|r| r.0)
+            data-day-end=move || day_range.get().map(|r| r.1)
+        >
+            <h1>"Archive"</h1>
+            <div class="archive-controls">
+                <label for=hooks::CAMERA>"Camera"</label>
+                <select
+                    id=hooks::CAMERA
+                    prop:value=move || camera.get().unwrap_or_default()
+                    on:change=move |ev| {
+                        let id = event_target_value(&ev);
+                        camera.set(Some(id));
+                    }
+                >
+                    <For
+                        each=move || cameras.get()
+                        key=|c| (c.id.clone(), c.display_name.clone())
+                        children=move |c| {
+                            let id = c.id.clone();
+                            view! {
+                                <option value=c.id.clone() selected=move || camera.get() == Some(id.clone())>
+                                    {c.display_name.clone()}
+                                </option>
+                            }
+                        }
+                    />
+                </select>
+                <span class="archive-zone">{move || format!("Times in {}", zone_text.get())}</span>
+            </div>
+            <div class="archive-body">
+                <div class="archive-calendar" id=hooks::CALENDAR data-month=move || {
+                    let (y, m) = month.get();
+                    format!("{y:04}-{m:02}")
+                }>
+                    <div class="archive-month-bar">
+                        <button
+                            type="button"
+                            id=hooks::PREVIOUS_MONTH
+                            aria-label="Previous month"
+                            disabled=move || {
+                                let (y, m) = month.get();
+                                shift_month(y, m, -1).is_none()
+                            }
+                            on:click=previous_month
+                        >
+                            "\u{2039}"
+                        </button>
+                        <span class="archive-month" aria-live="polite">
+                            {move || {
+                                let (y, m) = month.get();
+                                month_label(y, m)
+                            }}
+                        </span>
+                        <button
+                            type="button"
+                            id=hooks::NEXT_MONTH
+                            aria-label="Next month"
+                            disabled=move || at_last_month.get()
+                            on:click=next_month
+                        >
+                            "\u{203A}"
+                        </button>
+                    </div>
+                    <div class="archive-grid">
+                        {WEEKDAY_NAMES
+                            .into_iter()
+                            .map(|name| view! { <span class="archive-weekday">{name}</span> })
+                            .collect_view()}
+                        {move || {
+                            cells
+                                .get()
+                                .into_iter()
+                                .map(|cell| match cell {
+                                    None => view! { <span class="archive-blank"></span> }.into_any(),
+                                    Some(date) => {
+                                        let usable = date <= today.unwrap_or(date)
+                                            && day_bounds(&zone_offset_ms, date).is_some();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=hooks::DAY_CLASS
+                                                data-date=date.iso()
+                                                aria-label=day_label(date)
+                                                aria-pressed=move || flag(day.get() == Some(date))
+                                                aria-current=if today == Some(date) { Some("date") } else { None }
+                                                disabled=!usable
+                                                on:click=move |_| day.set(Some(date))
+                                            >
+                                                {date.day()}
+                                            </button>
+                                        }
+                                            .into_any()
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </div>
+                <div class="archive-day-panel">
+                    <h2 id="archive-day-label">
+                        {move || day.get().map_or_default(day_label)}
+                    </h2>
+                    <p
+                        class="archive-notice"
+                        id=hooks::NOTICE
+                        role="status"
+                        data-notice=move || notice.get().attribute()
+                        hidden=move || notice.get() == PageNotice::None
+                    >
+                        {move || notice.get().text()}
+                    </p>
+                    <div
+                        class="timeline archive-timeline"
+                        id=hooks::TIMELINE
+                        node_ref=timeline_ref
+                        role="slider"
+                        tabindex="0"
+                        aria-label="Recordings of the day. Drag, or hold Shift and press the arrow keys, to select a range."
+                        aria-valuemin=move || day_range.get().map(|r| r.0)
+                        aria-valuemax=move || day_range.get().map(|r| r.1)
+                        aria-valuenow=move || selection.get().map(|s| s.head())
+                        aria-valuetext=move || {
+                            picked
+                                .get()
+                                .and_then(|p| selection_text(&zone_offset_ms, &p))
+                                .unwrap_or_else(|| "Nothing selected".to_owned())
+                        }
+                        data-recordings=move || match feed.load.get() {
+                            Load::Loading => "loading",
+                            Load::Ready => "ready",
+                            Load::Failed => "failed",
+                        }
+                        data-spans=move || spans.with(Vec::len)
+                        data-window-start=move || day_range.get().map(|r| r.0)
+                        data-window-end=move || day_range.get().map(|r| r.1)
+                        data-selection-from=move || picked.get().map(|p| p.from_ms)
+                        data-selection-to=move || picked.get().map(|p| p.to_ms)
+                        data-selection-capped=move || flag(picked.get().is_some_and(|p| p.capped))
+                        on:pointerdown=on_down
+                        on:pointermove=on_move
+                        on:pointerup=on_up
+                        on:pointercancel=on_up
+                        on:keydown=on_key
+                    >
+                        <svg
+                            node_ref=svg_ref
+                            class="timeline-svg"
+                            viewBox=format!("0 0 {DRAW_WIDTH} {DRAW_HEIGHT}")
+                            preserveAspectRatio="none"
+                            aria-hidden="true"
+                        >
+                            {move || {
+                                let (from, to) = day_range.get()?;
+                                let axis = Axis::new(from, to, DRAW_WIDTH)?;
+                                Some(
+                                    hour_ticks(&zone_offset_ms, from, to, TICK_EVERY_HOURS)
+                                        .into_iter()
+                                        .map(|(ms, _)| {
+                                            let x = axis.whole_px(ms).to_string();
+                                            view! {
+                                                <line
+                                                    class="timeline-tick"
+                                                    x1=x.clone()
+                                                    x2=x
+                                                    y1="0"
+                                                    y2=DRAW_HEIGHT.to_string()
+                                                ></line>
+                                            }
+                                        })
+                                        .collect_view(),
+                                )
+                            }}
+                            <For
+                                each=move || {
+                                    let window = day_range.get();
+                                    spans
+                                        .get()
+                                        .into_iter()
+                                        .filter_map(|t| window.map(|w| (t, w)))
+                                        .collect::<Vec<_>>()
+                                }
+                                key=|(t, w)| (t.span.start_ms, t.span.end_ms, tier_attribute(t.tier), w.0, w.1)
+                                children=move |(t, (from, to))| {
+                                    let (x, width) = Axis::new(from, to, DRAW_WIDTH)
+                                        .map_or((0, 0), |a| {
+                                            a.span_rect(t.span.start_ms, t.span.end_ms, MIN_SPAN_UNITS)
+                                        });
+                                    view! {
+                                        <rect
+                                            class=format!("timeline-span timeline-span-{}", tier_attribute(t.tier))
+                                            data-tier=tier_attribute(t.tier)
+                                            x=x.to_string()
+                                            y="0"
+                                            width=width.to_string()
+                                            height=DRAW_HEIGHT.to_string()
+                                        ></rect>
+                                    }
+                                }
+                            />
+                            {move || {
+                                let (from, to) = day_range.get()?;
+                                let axis = Axis::new(from, to, DRAW_WIDTH)?;
+                                let p = picked.get()?;
+                                let (x, width) = axis.span_rect(p.from_ms, p.to_ms, MIN_PICK_UNITS);
+                                Some(
+                                    view! {
+                                        <rect
+                                            class="timeline-selection"
+                                            x=x.to_string()
+                                            y="0"
+                                            width=width.to_string()
+                                            height=DRAW_HEIGHT.to_string()
+                                        ></rect>
+                                    },
+                                )
+                            }}
+                            {move || {
+                                let (from, to) = day_range.get()?;
+                                let axis = Axis::new(from, to, DRAW_WIDTH)?;
+                                let head = selection.get()?.head();
+                                let x = axis.mark_x(head, CURSOR_UNITS);
+                                Some(
+                                    view! {
+                                        <rect
+                                            class="timeline-cursor"
+                                            x=x.to_string()
+                                            y="0"
+                                            width=CURSOR_UNITS.to_string()
+                                            height=DRAW_HEIGHT.to_string()
+                                        ></rect>
+                                    },
+                                )
+                            }}
+                        </svg>
+                    </div>
+                    <div class="timeline-labels" aria-hidden="true">
+                        {move || {
+                            let (from, to) = day_range.get()?;
+                            let mid = from.saturating_add(to.saturating_sub(from).div_euclid(2));
+                            Some(
+                                [from, mid, to]
+                                    .map(|ms| {
+                                        // The end of the day is the instant after its last second: label it by the one before.
+                                        let shown = if ms == to { ms.saturating_sub(1) } else { ms };
+                                        let text = if ms == to {
+                                            "24:00".to_owned()
+                                        } else {
+                                            local_clock(&zone_offset_ms, shown)
+                                                .map_or_default(|t| t.chars().take(5).collect::<String>())
+                                        };
+                                        view! { <span>{text}</span> }
+                                    })
+                                    .into_iter()
+                                    .collect_view(),
+                            )
+                        }}
+                    </div>
+                    <p class="archive-selection" id=hooks::SELECTION aria-live="polite">
+                        {move || {
+                            picked
+                                .get()
+                                .and_then(|p| selection_text(&zone_offset_ms, &p))
+                                .map_or_else(
+                                    || "Drag on the timeline to select a range to export.".to_owned(),
+                                    |text| format!("Selected {text}"),
+                                )
+                        }}
+                    </p>
+                    <p class="archive-capped" hidden=move || !picked.get().is_some_and(|p| p.capped)>
+                        {format!(
+                            "A range is at most {} long; the selection was held at that.",
+                            crate::archive::duration_text(crate::selection::MAX_RANGE_MS)
+                        )}
+                    </p>
+                    <div class="archive-actions">
+                        <button
+                            type="button"
+                            id=hooks::EXPORT
+                            disabled=move || picked.get().is_none() || export_state.busy.get()
+                            on:click=do_export
+                        >
+                            "Export MP4"
+                        </button>
+                        <button
+                            type="button"
+                            id=hooks::CLEAR
+                            disabled=move || selection.get().is_none()
+                            on:click=clear
+                        >
+                            "Clear"
+                        </button>
+                    </div>
+                    <p
+                        class="archive-export-notice"
+                        id=hooks::EXPORT_NOTICE
+                        role="status"
+                        data-export-state=move || export_state.notice.get().attribute()
+                        data-saved=move || export_state.saved.get()
+                        hidden=move || export_state.notice.get() == Notice::None
+                    >
+                        {move || export_state.notice.get().text()}
+                    </p>
+                    <ul class="archive-spans" id=hooks::SPANS aria-label="Recorded stretches of the day">
+                        {move || {
+                            let all = spans.get();
+                            let (shown, more) = listed_spans(all.len());
+                            let mut items = all
+                                .into_iter()
+                                .take(shown)
+                                .map(span_item)
+                                .collect::<Vec<_>>();
+                            if more > 0 {
+                                items
+                                    .push(
+                                        view! { <li class="archive-more">{format!("and {more} more")}</li> }
+                                            .into_any(),
+                                    );
+                            }
+                            items
+                        }}
+                    </ul>
+                </div>
+            </div>
+        </section>
+    }
+}
+
+/// One line of the list of recorded stretches: the local times and, for the archive, the badge.
+fn span_item(t: TierSpan) -> AnyView {
+    let clock = |ms: i64| {
+        local_clock(&zone_offset_ms, ms)
+            .or_else(|| clock_text(ms.clamp(MIN_WALL_MS, MAX_WALL_MS.saturating_sub(1))))
+            .unwrap_or_default()
+    };
+    let text = format!("{} to {}", clock(t.span.start_ms), clock(t.span.end_ms));
+    let badge = tier_badge(t.tier).map(|label| {
+        view! {
+            <span class=hooks::BADGE_CLASS data-tier=tier_attribute(t.tier)>
+                {label}
+            </span>
+        }
+    });
+    view! {
+        <li data-tier=tier_attribute(t.tier) data-start=t.span.start_ms data-end=t.span.end_ms>
+            <span class="archive-span-time">{text}</span>
+            {badge}
+        </li>
+    }
+    .into_any()
+}
