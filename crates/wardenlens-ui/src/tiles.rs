@@ -9,13 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::types::{CameraDto, ConnectionDto, ConnectionState, FailureKind, Preferences};
 use crate::layout::{DEFAULT_MAX_TILES, DEFAULT_MIN_TILE, TileMin};
+use crate::motion::{DEFAULT_RECAP_SPEED, DEFAULT_RECENT_MINUTES, recap_speed, window_ms};
 use crate::stream::plan::{Profile, should_stream};
 use crate::stream::{Mode, Role};
 
 /// Element ids and `data-` hooks of the live page that browser tests (#485) drive. A rename is a breaking change for
 /// those tests.
 pub mod hooks {
-    /// The live page `<section>`.
+    /// The live page `<section>`. Also (task #326): `data-motion-feed` (`connecting` or `synced`: the event socket's snapshot has
+    /// arrived) and `data-motion-now` (the motion clock, Unix milliseconds, moved once a second).
     pub const PAGE: &str = "live-page";
     /// The grid container. Carries `data-columns`, `data-rows`, `data-visible`, `data-total`, `data-tile-width`,
     /// `data-tile-height` and `data-below-minimum` (`true` or `false`).
@@ -33,7 +35,10 @@ pub mod hooks {
 
     /// The class of every tile. Carries `data-camera-id`, `data-tile-state` (`idle` or `offline`) and, when offline,
     /// `data-offline-reason` and `data-offline-since` (Unix milliseconds of the latest failure, else of the state start;
-    /// not the start of the outage).
+    /// not the start of the outage). Also (task #326): `data-motion` (`active`, `recent` or `idle`, `motion::Motion`),
+    /// `data-position` (the tile's place in the order, 0 first, among the tiles shown) and `data-recap` (`none`,
+    /// `loading`, `playing`, `paused` or `failed`: the amber tile's recap loop; `data-recap-speed` is its playback rate
+    /// while it plays).
     pub const TILE_CLASS: &str = "live-tile";
     /// `data-hook` of the camera name inside a tile.
     pub const HOOK_NAME: &str = "tile-name";
@@ -73,6 +78,11 @@ pub mod hooks {
     pub const DOWNLOAD: &str = "live-download";
     /// The go-live button.
     pub const GO_LIVE: &str = "live-go-live";
+    /// The recap loop of a tile (task #326): a `<video>` over the live one, shown only while a recap plays.
+    pub const RECAP_VIDEO_CLASS: &str = "tile-recap";
+    /// The class of an event marker on the full-screen timeline (task #326): a `rect` per event of the camera in the
+    /// timeline's window. `data-events` on [`TIMELINE`] counts them.
+    pub const TIMELINE_EVENT_CLASS: &str = "timeline-event";
     /// The class of the link that covers a tile and opens it full screen.
     pub const OPEN_CLASS: &str = "tile-open";
     /// `data-hook` of that link.
@@ -362,6 +372,10 @@ pub struct GridPrefs {
     pub max_tiles: u32,
     /// The smallest tile.
     pub min_tile: TileMin,
+    /// How far back "recent motion" looks, milliseconds (`recent_motion_minutes`, task #326).
+    pub recent_window_ms: i64,
+    /// The speed recaps loop at (`recap_speed`, task #326).
+    pub recap_speed: u32,
 }
 
 impl Default for GridPrefs {
@@ -370,6 +384,8 @@ impl Default for GridPrefs {
         Self {
             max_tiles: DEFAULT_MAX_TILES,
             min_tile: DEFAULT_MIN_TILE,
+            recent_window_ms: window_ms(DEFAULT_RECENT_MINUTES),
+            recap_speed: DEFAULT_RECAP_SPEED,
         }
     }
 }
@@ -386,6 +402,9 @@ impl GridPrefs {
                 width: or(p.tile_min_width, d.min_tile.width),
                 height: or(p.tile_min_height, d.min_tile.height),
             },
+            // Zero falls back to the default and a value outside the range is clamped (`motion`).
+            recent_window_ms: window_ms(p.recent_motion_minutes),
+            recap_speed: recap_speed(p.recap_speed),
         }
     }
 }
@@ -402,7 +421,7 @@ fn rank(list: &[String]) -> BTreeMap<&str, usize> {
 /// The order of the tiles, as indices into `cameras`: cameras with active motion, then with recent motion (each in the
 /// order of its list, the first mention counting), then pinned cameras in pinned order, then the rest in registry
 /// order. An id that is not in the registry is ignored and a camera appears once, in its first bucket. The motion
-/// lists are empty until task #326; nothing is pinned until a preference holds the pinned order.
+/// lists come from `motion::MotionStore::lists` (task #326); nothing is pinned until a preference holds the pinned order.
 pub fn order(
     cameras: &[CameraDto],
     active: &[String],
@@ -758,6 +777,8 @@ mod tests {
         let d = GridPrefs::default();
         assert_eq!(d.max_tiles, 8);
         assert_eq!((d.min_tile.width, d.min_tile.height), (320, 180));
+        // The server's defaults, until the preferences arrive: ten minutes, twice real time.
+        assert_eq!((d.recent_window_ms, d.recap_speed), (600_000, 2));
         let p = Preferences {
             grid_max: 12,
             recap_speed: 2,
@@ -768,11 +789,20 @@ mod tests {
         let g = GridPrefs::from_preferences(&p);
         assert_eq!(g.max_tiles, 12);
         assert_eq!((g.min_tile.width, g.min_tile.height), (400, 200));
+        assert_eq!((g.recent_window_ms, g.recap_speed), (600_000, 2));
+        let tuned = Preferences {
+            recap_speed: 5,
+            recent_motion_minutes: 45,
+            ..p
+        };
+        let g = GridPrefs::from_preferences(&tuned);
+        assert_eq!((g.recent_window_ms, g.recap_speed), (45 * 60_000, 5));
         let zero = Preferences {
             grid_max: 0,
             tile_min_height: 0,
             tile_min_width: 0,
-            ..p
+            recap_speed: 0,
+            recent_motion_minutes: 0,
         };
         assert_eq!(GridPrefs::from_preferences(&zero), d);
     }
