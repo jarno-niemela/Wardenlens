@@ -24,8 +24,7 @@
 //! through `SegmentLookup` (a blocking read on the download's own thread, which
 //! `MAX_DOWNLOADS` caps). A test scans this directory for what the types do not cover.
 
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::Arc;
 
 use tokio::time::Instant;
 
@@ -148,45 +147,34 @@ impl SharedIndex {
     }
 }
 
-/// How often [`close`] looks again whether the last handle on the cell has gone.
-const CLOSE_POLL: Duration = Duration::from_millis(5);
-
 /// Ends the process's use of the index (a function, not a method of the pinned `impl SharedIndex`
-/// of the SEC-10 scan, which is the request-path entries only): waits for the request-path closures
-/// (`IndexCell::quiesce`, which sees the closures of `read` and `write` only) and so refuses
-/// any later one, drops this handle, and waits until **every other** handle on the cell is
-/// gone too, all by `until`. `true` means the cell, and so the [`Index`] and its descriptors,
-/// has been dropped: the file can be opened afresh.
+/// of the SEC-10 scan, which is the request-path entries only): waits for the closures that hold
+/// permits (`IndexCell::quiesce`: the closures of `read` and `write` and a download's segment
+/// row read) and so refuses any later one, drops this handle, and waits until the cell has been
+/// **completely dropped** (`IndexCell::closed`), all by `until`. `true` means the [`Index`]
+/// and its descriptors are closed: the file can be opened afresh.
 ///
 /// The other holders are the ones outside the permit window: a download thread that is
 /// opening its file (the request files hold a [`SharedIndex`]), a camera set-up abandoned at
 /// the stop (a [`BackgroundIndex`]), the detached login job, a connection or socket task the
-/// router still runs. The wait is on a `Weak` of the cell, so none of them can be missed; it
-/// is polled on tokio time ([`CLOSE_POLL`]), so a paused-time test moves it.
+/// router still runs. The wait is on the end of the cell's drop, not on `Arc`'s strong count,
+/// which reaches zero before the drop has run (and so before the connection is closed).
 pub(crate) async fn close(index: SharedIndex, until: Instant) -> bool {
-    let weak = Arc::downgrade(&index.cell);
+    let mut closed = index.cell.closed();
     let drained = index
         .cell
         .quiesce(until.saturating_duration_since(Instant::now()))
         .await;
     drop(index);
-    drained && gone(&weak, until).await
-}
-
-/// Waits until `cell` has no strong handle left, or `until`. The count is read again after the
-/// last sleep, so a handle dropped just at `until` still counts.
-async fn gone(cell: &Weak<IndexCell>, until: Instant) -> bool {
-    loop {
-        if cell.strong_count() == 0 {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= until {
-            return false;
-        }
-        let next = now.checked_add(CLOSE_POLL).unwrap_or(until);
-        tokio::time::sleep_until(next.min(until)).await;
+    if !drained {
+        return false;
     }
+    // The sender never sends: it is dropped with the cell, which makes `changed` answer an error.
+    // A timeout is the only other way out.
+    matches!(
+        tokio::time::timeout_at(until, closed.changed()).await,
+        Ok(Err(_))
+    )
 }
 
 /// The downloads' segment row (`StorageFiles::open_segment` calls it on its blocking thread).

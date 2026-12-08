@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use wardenlens_index::Index;
 
 use super::RequestError;
@@ -68,6 +68,10 @@ struct Permits {
 /// so a closure that starts late gets no fresh lock budget (#418), and the permit wait never
 /// exceeds its own `timeout`, so the sum is at most one deadline plus scheduling.
 pub(super) struct IndexCell {
+    /// Test hook, declared **before** `mutex`: its drop runs first, so a test can hold the cell
+    /// "mid-drop" with the `Index` still open (#601).
+    #[cfg(test)]
+    drop_hook: Option<Box<dyn Send + Sync>>,
     mutex: Mutex<Index>,
     permits: Arc<Semaphore>,
     /// The share of [`PREAUTH_PERMITS`] that the unauthenticated callers take first.
@@ -77,6 +81,11 @@ pub(super) struct IndexCell {
     /// Closures started and not yet returned (the instrumented count of ADR 0007 W1).
     #[cfg(test)]
     outstanding: Arc<super::tests::Gauge>,
+    /// **Must stay the last field.** Fields drop in declaration order, so this sender is dropped
+    /// after `mutex` (the `Index`: connection close, WAL checkpoint, registry entry) and after
+    /// every other field; its drop is what wakes the receivers of [`IndexCell::closed`]. `Arc`'s strong count reaches zero
+    /// *before* the value is dropped, so a count says nothing about the `Index` being closed.
+    closed: watch::Sender<()>,
 }
 
 impl IndexCell {
@@ -85,7 +94,10 @@ impl IndexCell {
         clock: Arc<dyn MonotonicClock>,
         sleeper: Arc<dyn Sleeper>,
     ) -> Self {
+        let (closed, _) = watch::channel(());
         Self {
+            #[cfg(test)]
+            drop_hook: None,
             mutex: Mutex::new(index),
             permits: Arc::new(Semaphore::new(LOOKUP_PERMITS)),
             preauth: Arc::new(Semaphore::new(PREAUTH_PERMITS)),
@@ -93,7 +105,21 @@ impl IndexCell {
             sleeper,
             #[cfg(test)]
             outstanding: Arc::default(),
+            closed,
         }
+    }
+
+    /// The signal that this cell has been dropped, all of it: `changed()` on the receiver
+    /// answers an error when the cell's last field (after the `Index`) is dropped. The receiver
+    /// does not keep the cell alive; take it while a handle is held.
+    pub(super) fn closed(&self) -> watch::Receiver<()> {
+        self.closed.subscribe()
+    }
+
+    /// Test hook: `hook`'s drop runs before the `Index` is dropped.
+    #[cfg(test)]
+    pub(super) fn set_drop_hook(&mut self, hook: Box<dyn Send + Sync>) {
+        self.drop_hook = Some(hook);
     }
 
     /// The bare lock, for the background tasks only (the recorders and the storage tick through

@@ -842,3 +842,5 @@ mod adversary_509_r4;
 mod adv_315_r3;
 
 mod ticket_601;
+
+mod adv_601_r1;

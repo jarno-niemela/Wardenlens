@@ -205,3 +205,84 @@ async fn close_is_true_once_any_kind_of_handle_is_released() {
         assert!(Index::open(&state).is_ok(), "{holder:?}: not reopenable");
     }
 }
+
+/// Blocks inside the cell's drop, before the `Index` is dropped (it is declared before `mutex`).
+struct HoldDrop {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Drop for HoldDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = self.release.lock().unwrap().recv();
+    }
+}
+
+/// `close` waits for the **end** of the cell's drop, not for the strong count (which is zero
+/// before the drop runs). The last handle is dropped on a plain thread that is held inside the
+/// drop, before the `Index` closes; `close` must not answer `true` until the gate opens, and the
+/// file opens at once after. Paused time: the wait is virtual, the holder is a plain thread.
+#[tokio::test(start_paused = true)]
+async fn close_waits_for_the_end_of_the_cells_drop_and_the_file_then_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let clock: Arc<dyn MonotonicClock> = Arc::new(FakeClock::default());
+    let sleeper: Arc<dyn Sleeper> = Arc::new(SpinSleeper);
+    let mut cell = IndexCell::new(open_index(dir.path()), clock, sleeper);
+    cell.set_drop_hook(Box::new(HoldDrop {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+    }));
+    let cell = Arc::new(cell);
+    let index = SharedIndex {
+        cell: Arc::clone(&cell),
+    };
+    let weak = Arc::downgrade(&cell);
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        wait.recv().unwrap();
+        drop(cell);
+    });
+    let mut closing = tokio::spawn(close(index, tokio::time::Instant::now() + HANG));
+    until("close dropped its handle", || weak.strong_count() == 1).await;
+    go.send(()).unwrap();
+    // The holder is inside the cell's drop (the count is already zero), the `Index` still open.
+    entered.recv().unwrap();
+    let early = tokio::time::timeout(Duration::from_secs(10), &mut closing).await;
+    assert!(early.is_err(), "close answered while the cell was dropping");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(closing.await.unwrap(), "closed once the drop ended");
+    assert!(Index::open(&dir.path().join("state/index.db")).is_ok());
+}
+
+/// The cell signals only at the end of its drop: nothing while a handle lives, and every
+/// receiver (a cell may be asked twice) sees it once the last field is gone.
+#[tokio::test]
+async fn the_closed_signal_fires_only_when_the_cell_is_gone() {
+    let Fixture {
+        index, background, ..
+    } = Fixture::new(spin);
+    let mut first = index.cell.closed();
+    let mut second = index.cell.closed();
+    assert!(
+        matches!(first.has_changed(), Ok(false)),
+        "signalled while held"
+    );
+    drop(index);
+    assert!(
+        matches!(second.has_changed(), Ok(false)),
+        "signalled with one handle left"
+    );
+    drop(background);
+    assert!(
+        first.has_changed().is_err(),
+        "not signalled when the cell is gone"
+    );
+    assert!(first.changed().await.is_err());
+    assert!(second.changed().await.is_err());
+}

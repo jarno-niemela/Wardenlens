@@ -9,6 +9,8 @@ mod env;
 mod error;
 mod logging;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod vault_cmd;
 mod wiring;
 

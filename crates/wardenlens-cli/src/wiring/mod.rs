@@ -511,9 +511,9 @@ async fn shut_down_and_close(
 
 /// How long the index may still be held after every task has stopped: `drain` from `now`, and
 /// never past the stop `deadline` (so the exit is never later than the documented 10 s). A
-/// `drain` that cannot be represented is "now".
+/// `drain` that cannot be represented is "until the deadline" (the longest wait there is).
 fn drain_until(now: Instant, deadline: Instant, drain: Duration) -> Instant {
-    now.checked_add(drain).unwrap_or(now).min(deadline)
+    now.checked_add(drain).map_or(deadline, |t| t.min(deadline))
 }
 
 /// Closes `index` by `until` ([`index::close`]); the recorders and the storage thread were

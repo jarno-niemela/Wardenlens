@@ -16,7 +16,8 @@
 //!   logged **by id** and skipped; the others run. Its login is decrypted here into the stream
 //!   source and goes nowhere else.
 //! * SIGTERM or SIGINT stops the service: ingest is cancelled, open segments are flushed and
-//!   indexed, and the process exits 0 within 10 s (exit 1 if that deadline is missed).
+//!   indexed, and the process exits 0 within 10 s (exit 1 if that deadline is missed, or if the index is
+//!   still in use at the end of the stop).
 //! * Exit codes: 0 stopped on a signal; 1 an invalid config or a shutdown that overran its
 //!   deadline; 2 everything else that prevented start-up.
 
@@ -444,25 +445,6 @@ mod tests {
         }
     }
 
-    /// Makes `set_default` safe to read back from another thread's log calls (#601).
-    ///
-    /// `tracing` caches, per call site, whether any subscriber wants it. While **one** dispatcher
-    /// exists in the process it computes that from the *registering thread's own* default, so a
-    /// parallel test that reaches a call site first (with no subscriber on its thread) caches "never"
-    /// for everyone, and the capturing test then misses a line (the `tapo-like` line, seen on 16
-    /// test threads). From the second dispatcher on, every registration asks all of them. Two
-    /// dispatchers are therefore kept alive for the whole process, made before the test installs
-    /// its own.
-    fn consult_every_subscriber() {
-        static KEEP: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
-        KEEP.get_or_init(|| {
-            [
-                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
-                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
-            ]
-        });
-    }
-
     struct Site {
         _dir: tempfile::TempDir,
         config: Config,
@@ -596,7 +578,7 @@ mod tests {
     #[test]
     fn a_camera_gets_an_event_source_only_when_its_model_lists_onvif_events_and_the_rest_log_once()
     {
-        consult_every_subscriber();
+        crate::test_support::consult_every_subscriber();
         let capture = Capture::default();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
@@ -882,6 +864,16 @@ mod tests {
         let invalid =
             ConfigFileError::Invalid(wardenlens_core::config::ConfigError::Missing { key: "k" });
         assert_eq!(CommandError::Config(invalid).exit_code(), 1);
+    }
+
+    /// #601 adversary: the stop that left the index held is an overrun (exit 1, like
+    /// `ShutdownTimeout`), not a refusal (2), and the runtime is released without waiting.
+    #[test]
+    fn an_index_busy_at_shutdown_exits_1() {
+        assert_eq!(
+            CommandError::Serve(ServeError::IndexBusyAtShutdown).exit_code(),
+            1
+        );
     }
 
     #[test]

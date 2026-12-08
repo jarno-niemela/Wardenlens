@@ -280,7 +280,7 @@ mod tests {
             .with_writer(capture.clone())
             .with_ansi(false)
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_support::with_default(subscriber, || {
             load(&file).unwrap();
         });
         let bytes = capture.0.lock().unwrap().clone();

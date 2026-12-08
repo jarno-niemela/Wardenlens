@@ -27,8 +27,8 @@ async fn the_wait_for_the_index_is_the_drain_but_never_past_the_deadline() {
         (ms(0), ms(3_000), ms(0)),
         // A zero drain waits for nothing.
         (ms(10_000), ms(0), ms(0)),
-        // A drain that cannot be represented is "now", not a panic.
-        (ms(10_000), Duration::MAX, ms(0)),
+        // A drain that cannot be represented is the deadline, not a panic and not "now".
+        (ms(10_000), Duration::MAX, ms(10_000)),
     ];
     for (left, drain, expect) in table {
         assert_eq!(
