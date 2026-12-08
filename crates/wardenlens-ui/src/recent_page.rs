@@ -294,13 +294,13 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     }
     let now = now_ms();
     let base = ctx.query.try_get_untracked().flatten();
-    // The base a snapshot saved before it merged, else the newest card: after a long gap the merged snapshot's open events
-    // are newer than everything missed, so counting from them would skip the closes and events of the gap.
+    // The base a snapshot saved before it merged (none: the list was empty, so the filter's start below), else the older of
+    // the unconfirmed open cards and the newest card: after a long gap the merged snapshot's open events are newer than
+    // everything missed, so counting from them would skip the closes and events of the gap.
     let saved_base = ctx.feed.try_update(Feed::take_requery_base).flatten();
-    let newest = saved_base;
     let id = ctx.generation.try_get_untracked();
     let query = base.and_then(|base| {
-        let newest = newest
+        let newest = saved_base
             .or(base.from_ms)
             .unwrap_or_else(|| now.saturating_sub(86_400_000));
         base.requery(newest, now)

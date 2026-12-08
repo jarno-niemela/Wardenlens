@@ -335,6 +335,18 @@ fn newest_first(a: &EventDto, b: &EventDto) -> std::cmp::Ordering {
     (b.started_at, b.id).cmp(&(a.started_at, a.id))
 }
 
+/// The base a pending requery counts from (see `Feed::pending_base`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PendingBase {
+    /// No requery is waiting for a saved base.
+    #[default]
+    NoneSaved,
+    /// The list was empty: count from the filter's start.
+    FromFilterStart,
+    /// Count from this time (the older of two, when two were saved).
+    From(i64),
+}
+
 /// The cards, newest first, one per event id, bounded by [`MAX_CARDS`] and [`MAX_PAGES`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Feed {
@@ -348,11 +360,11 @@ pub struct Feed {
     /// The ids the socket says are open: the last snapshot, then each opened or closed message. `None` before any snapshot and
     /// after more than [`MAX_KNOWN_OPEN`] ids. Survives a clear, as the socket does.
     known_open: Option<BTreeSet<u64>>,
-    /// Set by a snapshot: the older of the newest card and every open card the snapshot omits, read BEFORE the snapshot was
-    /// merged (the merge moves the newest card forward). `snapshot_pending` says the next requery must use it, even when it
-    /// is `None` (an empty list before the snapshot). Two snapshots before one requery keep the older base.
-    requery_base: Option<i64>,
-    snapshot_pending: bool,
+    /// The base the next requery counts from, saved by a snapshot that leads to one (or restored after a failed requery);
+    /// `NoneSaved` when none is pending. `From(t)`: the older of the newest card and every open card the snapshot omits,
+    /// read BEFORE the snapshot was merged (the merge moves the newest card forward). `FromFilterStart`: the list was empty, so
+    /// the requery counts from the filter's start. Two pending bases keep the older one, and `FromFilterStart` is the oldest.
+    pending_base: PendingBase,
 }
 
 impl Feed {
@@ -393,31 +405,35 @@ impl Feed {
         self.cards.first().map(|e| e.started_at)
     }
 
-    /// The base the next requery counts from: the older of the one a snapshot saved before it merged (used once), the start
-    /// of every open card the socket does not confirm, and the newest card. `None` only for an empty list.
+    /// The base the next requery counts from, used once. A pending base (see the field) is used as saved: `None` means the
+    /// filter's start, whatever the list holds now. With none pending: the older of the start of every open card the socket
+    /// does not confirm and the newest card. A pending base is also lowered to the oldest unconfirmed open card.
     pub fn take_requery_base(&mut self) -> Option<i64> {
-        let saved = if std::mem::take(&mut self.snapshot_pending) {
-            self.requery_base.take()
-        } else {
-            None
-        };
+        let pending = std::mem::take(&mut self.pending_base);
         let unconfirmed = self.known_open.as_ref().into_iter().flat_map(|known| {
             self.cards
                 .iter()
                 .filter(|c| c.ended_at.is_none() && !known.contains(&c.id))
                 .map(|c| c.started_at)
         });
-        saved
-            .into_iter()
-            .chain(unconfirmed)
-            .chain(self.newest_started())
-            .min()
+        match pending {
+            PendingBase::FromFilterStart => None,
+            PendingBase::From(saved) => Some(saved).into_iter().chain(unconfirmed).min(),
+            PendingBase::NoneSaved => unconfirmed.chain(self.newest_started()).min(),
+        }
     }
 
     /// Puts a base back after a requery that failed partway, so the next requery counts from it again.
     pub fn restore_requery_base(&mut self, base: Option<i64>) {
-        self.requery_base = self.requery_base.into_iter().chain(base).min();
-        self.snapshot_pending = true;
+        self.keep_older_base(base);
+    }
+
+    fn keep_older_base(&mut self, base: Option<i64>) {
+        self.pending_base = match (self.pending_base, base) {
+            (PendingBase::FromFilterStart, _) | (_, None) => PendingBase::FromFilterStart,
+            (PendingBase::From(old), Some(new)) => PendingBase::From(old.min(new)),
+            (PendingBase::NoneSaved, Some(new)) => PendingBase::From(new),
+        };
     }
 
     /// Says the list is cut: a requery stopped at its page cap with more still on the server.
@@ -578,9 +594,7 @@ impl Feed {
         if requery || missing {
             // Read now: the merge below moves the newest card forward, and a long gap's requery must count from before it.
             let base = omitted_open.chain(self.newest_started()).min();
-            let kept = self.snapshot_pending.then_some(self.requery_base).flatten();
-            self.requery_base = base.into_iter().chain(kept).min();
-            self.snapshot_pending = true;
+            self.keep_older_base(base);
         }
         self.known_open =
             (open.len() <= MAX_KNOWN_OPEN).then(|| open.iter().map(|o| o.id).collect());

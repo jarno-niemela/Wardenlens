@@ -1055,15 +1055,15 @@ fn the_requery_base_is_the_older_of_the_newest_card_and_every_omitted_open_card(
     ));
     feed.apply_snapshot(&q, vec![ev(2, "c", "motion", NOON, None)], true);
     assert_eq!(feed.take_requery_base(), Some(NOON));
-    // A snapshot over an empty list saves no base; the requery counts from the newest card.
+    // A snapshot over an empty list saves "from the filter's start", not the snapshot's own event.
     let mut empty = Feed::default();
     empty.apply_snapshot(&q, vec![ev(3, "c", "motion", NOON, None)], true);
     assert_eq!(
         empty.take_requery_base(),
-        Some(NOON),
-        "empty before: the newest card"
+        None,
+        "empty before: the filter's start"
     );
-    assert_eq!(empty.take_requery_base(), Some(NOON));
+    assert_eq!(empty.take_requery_base(), Some(NOON), "taken once");
     // Two snapshots before one requery: the older base wins, even when the second sees nothing omitted.
     let mut feed = Feed::default();
     feed.replace(page(vec![ev(1, "c", "motion", NOON - 100, None)], None));
@@ -1170,13 +1170,24 @@ fn the_end_of_a_requery_loop_is_decided_by_cursor_error_and_generation() {
 
 #[test]
 fn a_restored_base_is_the_older_of_the_two_and_is_taken_once() {
-    let q = Query::new(&Filter::default().with_range(Range::Any), NOON).expect("query");
     let mut feed = Feed::default();
     feed.first_page(page(vec![ev(1, "c", "motion", NOON, Some(NOON + 1))], None));
     feed.restore_requery_base(Some(NOON - 5));
     feed.restore_requery_base(Some(NOON - 3));
+    assert_eq!(feed.clone().take_requery_base(), Some(NOON - 5));
+    // A restored \"from the filter's start\" is older than any time.
     feed.restore_requery_base(None);
-    assert_eq!(feed.take_requery_base(), Some(NOON - 5));
+    assert_eq!(feed.take_requery_base(), None);
     assert_eq!(feed.take_requery_base(), Some(NOON));
-    let _ = q;
+}
+
+/// The reconnect over an empty list: the snapshot's own open event must not become the base; the requery counts from the
+/// filter's start so the events that opened and closed early in the gap are fetched.
+#[test]
+fn a_snapshot_over_an_empty_list_leaves_the_filters_start_as_the_base() {
+    let q = Query::new(&Filter::default().with_range(Range::Last24h), NOON).expect("query");
+    let mut feed = Feed::default();
+    assert!(!feed.apply_snapshot(&q, vec![ev(9, "c", "motion", NOON, None)], true));
+    assert_eq!(feed.newest_started(), Some(NOON));
+    assert_eq!(feed.take_requery_base(), None);
 }
