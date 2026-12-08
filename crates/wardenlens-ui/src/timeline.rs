@@ -240,7 +240,7 @@ const fn playable_end(span: &Span) -> i64 {
 }
 
 /// Where playing `span` from `ms` starts: `ms` itself when it is on the span before its end (the click is honoured, down to
-/// the last millisecond), the span's start when it is before it, and [`playable_end`] when it is at or past the end.
+/// the last millisecond), the span's start when it is before it, and `playable_end` when it is at or past the end.
 /// Never the span's exclusive end, for a span that is not empty.
 fn play_in(span: &Span, ms: i64) -> i64 {
     if ms >= span.end_ms {
@@ -261,7 +261,7 @@ fn distance_to(span: &Span, ms: i64) -> i64 {
 
 /// Where a click at `ms` plays from, agreeing with what the timeline draws. A click on a span, or within
 /// [`CLICK_SLACK_MS`] of one (the rectangle of a short recording is drawn wider than the recording), plays that span from
-/// `ms` clamped into the span (a time at or past its end is [`playable_end`], never the exclusive end: the clip route has nothing there); where two spans are in reach, the nearer. Anywhere else a click in a gap plays the start of the
+/// `ms` clamped into the span (a time at or past its end is `playable_end`, never the exclusive end: the clip route has nothing there); where two spans are in reach, the nearer. Anywhere else a click in a gap plays the start of the
 /// next span, and after the last one it plays nothing. `spans` is in time order, as [`merge_spans`] returns it.
 #[must_use]
 pub fn play_from(spans: &[Span], ms: i64) -> Option<i64> {
@@ -277,7 +277,7 @@ pub fn play_from(spans: &[Span], ms: i64) -> Option<i64> {
 }
 
 /// Where playback goes on from `ms`, exactly: `ms` itself inside a span, otherwise the start of the next span, and
-/// `None` after the last one. At a span's end exactly, the span's [`playable_end`] (the end holds nothing to play). No
+/// `None` after the last one. At a span's end exactly, the span's `playable_end` (the end holds nothing to play). No
 /// slack: a position that is not on a span is not pulled back onto it. For the keyboard and the clip that follows a
 /// clip, which move forward from a known time.
 #[must_use]
