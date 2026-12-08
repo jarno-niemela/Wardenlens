@@ -120,7 +120,7 @@ async fn a_notification_reaches_the_feed_at_once_whatever_the_store_does() {
             Duration::ZERO,
             "{mode:?}: not one timer on the path"
         );
-        assert!(r.stop().await || mode == Mode::Stall, "{mode:?}");
+        assert!(r.stop().await, "{mode:?}");
     }
 }
 
@@ -320,3 +320,8 @@ fn the_wall_stamp_is_clamped_into_the_supported_years() {
     assert_eq!(at(i64::MAX), UnixMs::MAX, "far future");
     assert_eq!(at(4_200_000_000_000), UnixMs::MAX, "year 2103");
 }
+
+/// Adversary tests (#315, round 1).
+mod adv_315;
+/// Supervision and stop tests (#315, round 2).
+mod supervision;

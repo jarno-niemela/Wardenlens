@@ -234,15 +234,17 @@ impl SignalSource for Scripted {
 
 /// A source that fails for good at once, and one that panics: neither may touch a camera.
 enum Failing {
-    Refused,
-    Panics,
+    Refused(Arc<std::sync::atomic::AtomicBool>),
+    Panics(Arc<std::sync::atomic::AtomicBool>),
 }
 
 impl SignalSource for Failing {
     fn next(&mut self) -> impl Future<Output = Result<SourceItem, SourceError>> + Send {
+        let (Self::Refused(ran) | Self::Panics(ran)) = &*self;
+        ran.store(true, Ordering::SeqCst);
         match self {
-            Self::Refused => std::future::ready(Err(SourceError::CredentialsRefused)),
-            Self::Panics => panic!("a source that panics (synthetic)"),
+            Self::Refused(_) => std::future::ready(Err(SourceError::CredentialsRefused)),
+            Self::Panics(_) => panic!("a source that panics (synthetic)"),
         }
     }
 }
@@ -277,11 +279,13 @@ async fn start_events<E: SignalSource + Send + 'static>(
     site.start_events(cameras, events, quick(), listener, addr, StatvfsUsage)
 }
 
-/// Acceptance 1 (R7): a motion notification from the camera is an event row and a WebSocket
-/// message, and both carry the arrival stamp of the injected clock, which has not moved: the
-/// notification is visible 0 ms after it arrived, inside the 2 s of R7.
+/// Acceptance 1: a motion notification from the camera is an event row and a WebSocket message,
+/// and both carry the arrival stamp of the injected clock. (The R7 timing, the notification on the
+/// feed with no timer on its path, is pinned at paused time by `events::tests::service::
+/// a_notification_reaches_the_feed_at_once_whatever_the_store_does`; this test waits on
+/// conditions and measures no time.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_motion_notification_is_an_event_row_and_a_websocket_message_inside_two_seconds() {
+async fn a_motion_notification_is_an_event_row_and_a_websocket_message() {
     let site = Site::new();
     let camera = fake_camera().await;
     let wall = Arc::new(AtomicI64::new(now_ms()));
@@ -318,12 +322,6 @@ async fn a_motion_notification_is_an_event_row_and_a_websocket_message_inside_tw
         message["event"]["started_at"], arrival,
         "stamped on arrival"
     );
-    let seen_at = wall.load(Ordering::SeqCst);
-    assert!(
-        seen_at - arrival < 2_000,
-        "R7: the message was out {} ms after the arrival on the injected clock",
-        seen_at - arrival
-    );
     assert!(
         camera.creates.load(Ordering::SeqCst) >= 1,
         "a subscription was created"
@@ -348,10 +346,20 @@ async fn a_motion_notification_is_an_event_row_and_a_websocket_message_inside_tw
 }
 
 /// Acceptance 3: a source that fails (permanently, or by panicking) never changes the recording
-/// or the live state of the camera it belongs to.
+/// or the live state of the camera it belongs to. The test waits for the source to have run (and
+/// so failed) before it checks the camera. Isolation covers errors in every build; a panic is
+/// contained in the source's task only in an unwinding build such as this test profile: the release
+/// profile is `panic = "abort"`, where a panic ends the process, so that half of the test says
+/// nothing about a release binary.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_event_source_never_changes_recording_or_live_state() {
-    for failing in [Failing::Refused, Failing::Panics] {
+    for panics in [false, true] {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = if panics {
+            Failing::Panics(Arc::clone(&ran))
+        } else {
+            Failing::Refused(Arc::clone(&ran))
+        };
         let site = Site::new();
         let (tx, rx) = mpsc::unbounded_channel();
         let probe: LiveProbe = Arc::default();
@@ -375,6 +383,11 @@ async fn a_failing_event_source_never_changes_recording_or_live_state() {
             addr,
             StatvfsUsage,
         );
+        // The source has failed before the camera is judged.
+        eventually("the failing source has run", || async {
+            ran.load(Ordering::SeqCst)
+        })
+        .await;
         for f in frames(0, 22, now_ms() - 3_600_000) {
             tx.send(f).unwrap();
         }
@@ -394,7 +407,7 @@ async fn a_failing_event_source_never_changes_recording_or_live_state() {
         assert!(hubs[0].closed_reason().is_none(), "the live hub is open");
         let (took, result) = svc.shutdown().await;
         result.unwrap();
-        assert!(took < Duration::from_secs(10));
+        assert!(took < GUARD, "{took:?}");
     }
 }
 
@@ -579,14 +592,16 @@ async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
             stop_http: CancelToken::new(),
             cancel: CancelToken::new(),
         };
+        // The clean case gets a deadline far beyond anything it needs, so a slow host cannot fail
+        // it; only the stalled case, which can never finish, has a short one.
+        let deadline = if clean {
+            GUARD
+        } else {
+            Duration::from_millis(500)
+        };
         let started = std::time::Instant::now();
-        let result = shut_down(
-            parts,
-            Duration::from_millis(500),
-            &ConnectionStats::default(),
-        )
-        .await;
+        let result = shut_down(parts, deadline, &ConnectionStats::default()).await;
         assert_eq!(result.is_ok(), clean, "stalls={stalls}: {result:?}");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < GUARD, "{:?}", started.elapsed());
     }
 }

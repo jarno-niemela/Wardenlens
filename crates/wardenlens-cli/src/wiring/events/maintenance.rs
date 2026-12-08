@@ -54,7 +54,20 @@ impl Default for Cadence {
     }
 }
 
-/// Runs until `stop` fires.
+/// Awaits `call` unless `stop` fires first (`None`): a store call in progress at the stop is
+/// dropped, so a long retention run, sweep or heartbeat never holds the service's stop. The store's
+/// bulk calls take one lock acquisition per statement, so dropping one between statements leaves
+/// nothing half done; the next run plans afresh.
+async fn until_stop<F: std::future::Future>(stop: &CancelToken, call: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        r = call => Some(r),
+    }
+}
+
+/// Runs until `stop` fires; a store call in progress is abandoned at once and no step of a longer
+/// plan (the heartbeat's chunks, a prune's statements) starts after it.
 pub(crate) async fn run<S, W>(
     store: Arc<S>,
     hub: Arc<Hub>,
@@ -79,17 +92,23 @@ pub(crate) async fn run<S, W>(
             _ = touch.tick() => {
                 let ids = hub.open_ids();
                 for chunk in ids.chunks(wardenlens_index::MAX_EVENT_IDS) {
-                    if store.touch(chunk, wall_ms(&wall)).await.is_err() {
-                        tracing::warn!("the event heartbeat failed; it is retried at the next beat");
+                    let Some(done) = until_stop(&stop, store.touch(chunk, wall_ms(&wall))).await else {
+                        return;
+                    };
+                    if let Err(e) = done {
+                        tracing::warn!(error = %e, "the event heartbeat failed; it is retried at the next beat");
                     }
                 }
             }
             _ = sweep.tick() => {
                 let keep = hub.keep_ids();
-                match store.sweep_orphans(&keep, wall_ms(&wall)).await {
+                let Some(done) = until_stop(&stop, store.sweep_orphans(&keep, wall_ms(&wall))).await else {
+                    return;
+                };
+                match done {
                     Ok(0) => {}
                     Ok(n) => tracing::warn!(closed = n, "the orphan sweep closed events nothing was holding open"),
-                    Err(_) => tracing::warn!("the event orphan sweep failed; it is retried at the next sweep"),
+                    Err(e) => tracing::warn!(error = %e, "the event orphan sweep failed; it is retried at the next sweep"),
                 }
             }
             changed = storage.changed(), if storage_open => {
@@ -100,15 +119,17 @@ pub(crate) async fn run<S, W>(
                 let due = last_prune.is_none_or(|at| at.elapsed() >= cadence.prune);
                 if due {
                     last_prune = Some(Instant::now());
-                    if let Ok(r) = store.prune(&cadence.policy, wall_ms(&wall)).await {
-                        tracing::debug!(
+                    let Some(done) = until_stop(&stop, store.prune(&cadence.policy, wall_ms(&wall))).await else {
+                        return;
+                    };
+                    match done {
+                        Ok(r) => tracing::debug!(
                             recording_rule = r.recording_rule,
                             camera_cap = r.camera_cap,
                             backstop = r.backstop,
                             "event retention ran"
-                        );
-                    } else {
-                        tracing::warn!("event retention failed; it is retried after the next storage tick");
+                        ),
+                        Err(e) => tracing::warn!(error = %e, "event retention failed; it is retried after the next storage tick"),
                     }
                 }
             }

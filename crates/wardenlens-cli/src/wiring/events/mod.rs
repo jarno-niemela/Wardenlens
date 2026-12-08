@@ -18,16 +18,24 @@
 //! **Failure isolation.** Everything here runs in its own tasks. A source that fails ends its own
 //! task (or reconnects inside its driver); the store being down fills the write queue and never
 //! the engine; nothing here shares a lock or channel end with a camera's recorder, live hub or
-//! sub session, and no lock is held across an `.await`. A panic in any of these tasks is contained
-//! in its `JoinHandle`.
+//! sub session, and no lock is held across an `.await`. Isolation covers **errors**. A panic is
+//! contained in its task's `JoinHandle` only in an unwinding build (the tests, a debug build): the
+//! release profile is `panic = "abort"`, where a panic anywhere ends the whole process. Where it is
+//! contained it is never silent: each `JoinError` is logged at `error` with the task (and camera),
+//! the engine and the other service tasks are watched while they run, and a source whose task
+//! panicked is treated like one that failed for good (its events close as `source_lost`).
 //!
 //! **Shutdown order** ([`Service::stop`]), stated here because the tests pin it:
 //! 1. the sources stop (their tasks are cancelled and joined), so nothing new reaches the engine;
 //! 2. the engine drains what the sources already sent and feeds `Shutdown`: every open event closes
-//!    as `restart` (a truncated event), published to the feed and queued for the store;
+//!    as `restart` (a truncated event), published to the feed and queued for the store. The engine
+//!    runs until this step, however many sources have ended before it: the orchestrator holds an
+//!    intake sender until then, so `Shutdown` never comes mid-run;
 //! 3. the feeds are closed;
-//! 4. the writer drains the queue (bounded by the drain grace) and the maintenance task stops;
-//! 5. only then does [`Service::stop`] return. The caller (`stop_all`) awaits it before the service
+//! 4. the writer drains the queue (all of it bounded by **one** drain grace, computed when the stop
+//!    is first seen) and the maintenance task stops (a store call in progress is abandoned);
+//! 5. only then does [`Service::stop`] return. A stop that overruns its deadline aborts the
+//!    orchestrator and, with it, every task it owns (they are aborted when it is dropped). The caller (`stop_all`) awaits it before the service
 //!    returns, so the index, held by the same service, is closed after the last event is persisted.
 
 mod engine_task;
@@ -41,7 +49,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     Engine, EnginePolicy, EventCursor, EventFilter, EventLimit, EventListError, EventLister,
@@ -271,16 +279,136 @@ impl Service {
     }
 
     /// Asks the service to stop, in the order of the module documentation, and waits for it up to
-    /// `deadline`. `false` when it did not finish in time (the task is then aborted).
-    pub(crate) async fn stop(self, deadline: tokio::time::Instant) -> bool {
+    /// `deadline`. `false` when it did not finish in time: the orchestrator is then aborted, and
+    /// every task it owns with it.
+    pub(crate) async fn stop(mut self, deadline: tokio::time::Instant) -> bool {
         self.cancel.cancel();
-        let abort = self.task.abort_handle();
-        let done = tokio::time::timeout_at(deadline, self.task).await;
-        let on_time = matches!(done, Ok(Ok(())));
-        if !on_time {
-            abort.abort();
+        match tokio::time::timeout_at(deadline, &mut self.task).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                log_ended("orchestrator", None, &e);
+                false
+            }
+            Err(_) => {
+                self.task.abort();
+                // The abort drops the orchestrator's future, which aborts its children.
+                let _ = (&mut self.task).await;
+                false
+            }
         }
-        on_time
+    }
+}
+
+/// Aborts its task when dropped, so a task never outlives the owner that was to stop it.
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// One spawned service task: watched while it runs, joined (and its failure logged) at the stop,
+/// aborted if its owner is dropped first.
+struct Task<T> {
+    name: &'static str,
+    handle: Option<JoinHandle<T>>,
+    _abort: AbortOnDrop,
+}
+
+impl<T: Send + 'static> Task<T> {
+    fn spawn(
+        name: &'static str,
+        work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Self {
+        let handle = tokio::spawn(work);
+        let abort = AbortOnDrop(handle.abort_handle());
+        Self {
+            name,
+            handle: Some(handle),
+            _abort: abort,
+        }
+    }
+
+    /// Completes, once, when the task has ended before it was joined; pending afterwards. Cancel
+    /// safe. The task's failure, if it failed, is logged here and nowhere else.
+    async fn ended(&mut self) {
+        let Some(handle) = self.handle.as_mut() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let result = handle.await;
+        self.handle = None;
+        match result {
+            Ok(_) => tracing::error!(
+                task = self.name,
+                health = "events_task_ended",
+                "an event service task ended before the service was stopped"
+            ),
+            Err(e) => log_ended(self.name, None, &e),
+        }
+    }
+
+    /// Waits for the task at the stop; its value, unless it failed (logged) or was reported by
+    /// [`Task::ended`] already.
+    async fn join(&mut self) -> Option<T> {
+        let handle = self.handle.take()?;
+        match handle.await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log_ended(self.name, None, &e);
+                None
+            }
+        }
+    }
+}
+
+/// Logs a failed task at `error`: which task, which camera, and whether it panicked. (A panic is
+/// only caught in an unwinding build; the release profile aborts, see the module documentation.)
+fn log_ended(task: &'static str, camera: Option<&CameraId>, e: &JoinError) {
+    let camera = camera.map_or("", CameraId::as_str);
+    tracing::error!(
+        task,
+        camera,
+        is_panic = e.is_panic(),
+        health = "events_task_failed",
+        "an event service task failed"
+    );
+}
+
+/// Runs one source's pump as a child task and **supervises** it: a pump that panics is reported at
+/// once and treated like a source that failed for good, so its events close as `source_lost` and
+/// do not stay open until `max_open`.
+async fn supervise<E: SignalSource + Send + 'static>(
+    input: EventInput<E>,
+    intake: mpsc::Sender<engine_task::Item>,
+    stop: CancelToken,
+    mono: InstantClock,
+) {
+    let EventInput {
+        camera,
+        channel,
+        source,
+    } = input;
+    let pump = tokio::spawn(pump::run(
+        source,
+        (camera.clone(), channel),
+        intake.clone(),
+        stop.clone(),
+        mono,
+    ));
+    let _abort = AbortOnDrop(pump.abort_handle());
+    if let Err(e) = pump.await {
+        log_ended("event source", Some(&camera), &e);
+        let ended = engine_task::Item::Ended {
+            camera,
+            source: channel,
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {}
+            _ = intake.send(ended) => {}
+        }
     }
 }
 
@@ -303,55 +431,70 @@ async fn orchestrate<S, E>(
     };
     let (tx, rx) = mpsc::channel(engine_task::INTAKE_CAPACITY);
     let sources_stop = CancelToken::new();
-    let pumps: Vec<JoinHandle<()>> = inputs
+    let mut pumps: Vec<Task<()>> = inputs
         .sources
         .into_iter()
         .map(|i| {
-            tokio::spawn(pump::run(
-                i.source,
-                (i.camera, i.channel),
-                tx.clone(),
-                sources_stop.clone(),
-                mono,
-            ))
+            Task::spawn(
+                "event source supervisor",
+                supervise(i, tx.clone(), sources_stop.clone(), mono),
+            )
         })
         .collect();
-    drop(tx);
-    let engine = Engine::new(tuning.policy, first_id);
-    let engine_task = tokio::spawn(engine_task::run(
-        engine,
-        Arc::clone(&hub),
-        rx,
-        (wall.clone(), mono),
-        tuning.tick,
-    ));
+    // `tx` stays alive until the stop: the engine ends when every sender is gone, and that must be
+    // the stop's doing, not the last source ending.
+    let mut engine = Task::spawn(
+        "engine",
+        engine_task::run(
+            Engine::new(tuning.policy, first_id),
+            Arc::clone(&hub),
+            rx,
+            (wall.clone(), mono),
+            tuning.tick,
+        ),
+    );
     let writer_stop = CancelToken::new();
-    let writer = tokio::spawn(writer::run(
-        Arc::clone(&store),
-        Arc::clone(&hub),
-        tuning.writer,
-        writer_stop.clone(),
-    ));
-    let maintenance = tokio::spawn(maintenance::run(
-        store,
-        Arc::clone(&hub),
-        wall,
-        storage,
-        tuning.cadence,
-        writer_stop.clone(),
-    ));
+    let mut writer = Task::spawn(
+        "writer",
+        writer::run(
+            Arc::clone(&store),
+            Arc::clone(&hub),
+            tuning.writer,
+            writer_stop.clone(),
+        ),
+    );
+    let mut maintenance = Task::spawn(
+        "maintenance",
+        maintenance::run(
+            store,
+            Arc::clone(&hub),
+            wall,
+            storage,
+            tuning.cadence,
+            writer_stop.clone(),
+        ),
+    );
 
-    cancel.cancelled().await;
+    // While running, any of these ending is a failure, reported at once (it is logged by `ended`).
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            () = engine.ended() => {}
+            () = writer.ended() => {}
+            () = maintenance.ended() => {}
+        }
+    }
     // 1. The sources stop; 2. the engine drains the intake and closes what is open; 3. the feeds
     // end; 4. the writer drains the queue; 5. return (see the module documentation).
     sources_stop.cancel();
-    for p in pumps {
-        let _ = p.await;
+    for p in &mut pumps {
+        p.join().await;
     }
-    let _ = engine_task.await;
+    drop(tx);
+    engine.join().await;
     hub.close();
     writer_stop.cancel();
-    if let Ok(c) = writer.await {
+    if let Some(c) = writer.join().await {
         tracing::info!(
             dropped_after_retries = c.dropped_after_retries,
             permanent_errors = c.permanent_errors,
@@ -361,7 +504,7 @@ async fn orchestrate<S, E>(
             "event writer stopped"
         );
     }
-    let _ = maintenance.await;
+    maintenance.join().await;
 }
 
 /// Failures after which the wait for the store is loud (`events_startup_blocked`).
@@ -401,24 +544,28 @@ where
             () = cancel.cancelled() => return None,
             r = attempt => r,
         };
-        if let Ok((closed, id)) = result {
-            if closed > 0 {
-                tracing::warn!(
-                    closed,
-                    "events left open by the last run were closed as restart"
-                );
+        let error = match result {
+            Ok((closed, id)) => {
+                if closed > 0 {
+                    tracing::warn!(
+                        closed,
+                        "events left open by the last run were closed as restart"
+                    );
+                }
+                return Some(id);
             }
-            return Some(id);
-        }
+            Err(e) => e,
+        };
         failures = failures.saturating_add(1);
         if startup_blocked(failures, started.elapsed()) {
             tracing::error!(
                 health = "events_startup_blocked",
                 failures,
+                error = %error,
                 "the event store is not ready; no event is served until it is"
             );
         } else {
-            tracing::warn!(failures, "the event store is not ready; retrying");
+            tracing::warn!(failures, error = %error, "the event store is not ready; retrying");
         }
         tokio::select! {
             biased;

@@ -232,3 +232,88 @@ async fn a_permanent_failure_is_isolated_during_the_drain_too() {
     assert_eq!(counters.permanent_errors, 1);
     assert!(hub.queue_idle());
 }
+
+fn occurrences(text: &str, needle: &str) -> usize {
+    text.matches(needle).count()
+}
+
+/// Finding: the queue's drops were reported only after a flush returned, and with the store down
+/// the writer retries a `Closed` for ever, so `events_write_overflow` and `events_lost_closed` were
+/// silent until recovery. Now they are logged on a retry iteration, once per increase.
+#[tokio::test(start_paused = true)]
+async fn queue_drops_are_reported_while_the_store_is_down_once_per_increase() {
+    use super::super::queue::{HARD_LIMIT, SOFT_LIMIT};
+    let logs = capture_logs();
+    let r = rig(FakeStore::with(|s| s.mode = Some(Mode::Down)));
+    // Past the soft limit: new Opened entries are refused.
+    let n = u64::try_from(SOFT_LIMIT).unwrap() + 3;
+    r.hub.publish((1..=n).map(|i| opened(i, i)).collect());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let text = logs.text();
+    assert_eq!(occurrences(&text, "events_write_overflow"), 1, "{text}");
+    assert!(
+        !text.contains("events_lost_closed"),
+        "no Closed was lost yet: {text}"
+    );
+    // Several more retries with no new drop: still one line.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(occurrences(&logs.text(), "events_write_overflow"), 1);
+    // A second increase is a second line.
+    // (The writer has been dropping the Opened entries it retried, so the queue has room again.)
+    let more = u64::try_from(SOFT_LIMIT).unwrap() + 3;
+    r.hub
+        .publish((n + 1..=n + more).map(|i| opened(i, i)).collect());
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(occurrences(&logs.text(), "events_write_overflow"), 2);
+    // Past the hard ceiling: a Closed is dropped, a health error. (The writer holds 256 in flight
+    // and the soft-limit entries are queued, so close enough ids to fill the queue to its limit.)
+    let base = n + more + 10;
+    let many = u64::try_from(HARD_LIMIT).unwrap() + 2;
+    r.hub
+        .publish((base..base + many).map(|i| closed(i, i)).collect());
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let text = logs.text();
+    assert_eq!(occurrences(&text, "events_lost_closed"), 1, "{text}");
+    assert!(text.contains("ERROR"), "{text}");
+    assert!(
+        r.store.row(1).is_none(),
+        "the store never came back: these were all logged before any recovery"
+    );
+    r.finish().await;
+}
+
+/// An `Opened` dropped after its retries is logged when it is dropped, with the store's error, not
+/// only counted for the stop's summary.
+#[tokio::test(start_paused = true)]
+async fn an_opened_dropped_after_its_retries_is_logged_once_with_the_error() {
+    let logs = capture_logs();
+    let r = rig(FakeStore::with(|s| s.mode = Some(Mode::Down)));
+    r.hub.publish(vec![opened(1, 1), closed(2, 2)]);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let text = logs.text();
+    assert_eq!(occurrences(&text, "dropped after its retries"), 1, "{text}");
+    assert!(
+        text.contains("error=fake store failure (permanent: false)"),
+        "the cause is in the log: {text}"
+    );
+    r.finish().await;
+}
+
+/// Finding: the drain deadline was computed per flush, and `run` flushes in its loop and again
+/// after it, so a store that is down at the stop cost two graces. The deadline is now computed once.
+/// Here the stop fires while the first (in-loop) flush is retrying, then more entries are queued.
+#[tokio::test(start_paused = true)]
+async fn the_whole_drain_costs_one_grace_whatever_the_queue_does() {
+    let r = rig(FakeStore::with(|s| s.mode = Some(Mode::Down)));
+    r.hub.publish(vec![closed(1, 1)]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let t0 = Instant::now();
+    r.hub.publish(vec![closed(2, 2)]);
+    let counters = r.finish().await;
+    assert!(
+        t0.elapsed() <= Settings::default().drain_grace + Duration::from_millis(1),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(counters.lost_at_stop, 2);
+}

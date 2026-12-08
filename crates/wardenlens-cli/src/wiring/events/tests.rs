@@ -298,6 +298,58 @@ pub(super) fn wall_clock(
     }
 }
 
+/// The log lines written on this thread while the guard lives (the paused-time tests run on one
+/// thread, so every task of the service logs here).
+pub(super) struct Logs {
+    buf: Arc<Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+#[derive(Clone)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut v) = self.0.lock() {
+            v.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for LogSink {
+    type Writer = Self;
+
+    fn make_writer(&self) -> Self {
+        self.clone()
+    }
+}
+
+/// Starts capturing the log of this thread.
+pub(super) fn capture_logs() -> Logs {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(LogSink(Arc::clone(&buf)))
+        .with_ansi(false)
+        .finish();
+    Logs {
+        buf,
+        _guard: tracing::subscriber::set_default(subscriber),
+    }
+}
+
+impl Logs {
+    /// Everything logged so far.
+    pub(super) fn text(&self) -> String {
+        let bytes = self.buf.lock().map_or_else(|_| Vec::new(), |v| v.clone());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
 /// Lets every ready task run (paused time: no time passes).
 pub(super) async fn settle() {
     for _ in 0..64 {

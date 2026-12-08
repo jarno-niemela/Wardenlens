@@ -357,8 +357,12 @@ fn event_source(
                 ),
             })
         }
-        OnvifEvents::NotListed | OnvifEvents::Unlisted => {
-            tracing::info!(camera = %record.id(), "no event source: the camera's model lists no ONVIF events");
+        OnvifEvents::NotListed => {
+            tracing::info!(camera = %record.id(), "no event source: the catalogue entry of the camera's model lists no ONVIF events");
+            None
+        }
+        OnvifEvents::Unlisted => {
+            tracing::info!(camera = %record.id(), "no event source: the camera's model has no catalogue entry");
             None
         }
     }

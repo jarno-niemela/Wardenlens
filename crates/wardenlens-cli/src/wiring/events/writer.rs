@@ -67,6 +67,26 @@ impl Default for Settings {
     }
 }
 
+/// What the writer carries from one call to the next. `deadline` is the drain deadline, computed
+/// **once** when the stop is first seen and shared by every flush and retry after it, so the whole
+/// drain costs one [`Settings::drain_grace`] however many batches or loop exits it spans.
+#[derive(Debug, Default)]
+struct Drain {
+    counters: WriterCounters,
+    /// The queue's drops already reported.
+    seen: super::queue::QueueCounters,
+    deadline: Option<Instant>,
+}
+
+impl Drain {
+    /// Starts the drain deadline if the stop has fired and it has not started yet.
+    fn start_if_stopped(&mut self, stop: &CancelToken, settings: &Settings) {
+        if self.deadline.is_none() && stop.is_cancelled() {
+            self.deadline = Some(after(settings.drain_grace));
+        }
+    }
+}
+
 /// Applies queued transitions until `stop` fires, then drains. Returns what it dropped.
 pub(crate) async fn run<S>(
     store: Arc<S>,
@@ -78,8 +98,7 @@ where
     S: EventStore + Send + Sync + 'static,
     S::Error: Send + Fault,
 {
-    let mut counters = WriterCounters::default();
-    let mut seen = super::queue::QueueCounters::default();
+    let mut st = Drain::default();
     loop {
         // A pending wake is a stored permit: whatever was queued before this wait is not missed.
         let woke = tokio::select! {
@@ -93,19 +112,21 @@ where
         if hub.queued() < BATCH_MAX {
             tokio::time::sleep(settings.batch_window).await;
         }
-        flush(&*store, &hub, &settings, &stop, &mut counters).await;
-        report_drops(hub.queue_counters(), &mut seen);
+        flush(&*store, &hub, &settings, &stop, &mut st).await;
+        report_drops(hub.queue_counters(), &mut st.seen);
     }
-    flush(&*store, &hub, &settings, &stop, &mut counters).await;
+    st.start_if_stopped(&stop, &settings);
+    flush(&*store, &hub, &settings, &stop, &mut st).await;
+    report_drops(hub.queue_counters(), &mut st.seen);
     let left = u64::try_from(hub.queued()).unwrap_or(u64::MAX);
     if left > 0 {
-        counters.lost_at_stop = counters.lost_at_stop.saturating_add(left);
+        st.counters.lost_at_stop = st.counters.lost_at_stop.saturating_add(left);
         tracing::error!(
             entries = left,
             "event writes were not persisted before the service stopped"
         );
     }
-    counters
+    st.counters
 }
 
 /// Which drops are new since `seen` (overflow, lost closes); `seen` becomes `now`.
@@ -153,27 +174,19 @@ impl Fault for super::super::index::EventStoreError {
 }
 
 /// Applies batches until the queue is idle.
-async fn flush<S>(
-    store: &S,
-    hub: &Hub,
-    settings: &Settings,
-    stop: &CancelToken,
-    counters: &mut WriterCounters,
-) where
+async fn flush<S>(store: &S, hub: &Hub, settings: &Settings, stop: &CancelToken, st: &mut Drain)
+where
     S: EventStore + Sync,
     S::Error: Send + Fault,
 {
-    let mut deadline: Option<Instant> = None;
     loop {
         let batch = hub.take_batch(BATCH_MAX);
         if batch.is_empty() {
             return;
         }
-        if deadline.is_none() && stop.is_cancelled() {
-            deadline = Some(after(settings.drain_grace));
-        }
+        st.start_if_stopped(stop, settings);
         let ids: Vec<EventId> = batch.iter().map(|t| t.event.id()).collect();
-        let ok = write_batch(store, batch, settings, stop, &mut deadline, counters).await;
+        let ok = write_batch(store, hub, batch, (settings, stop), st).await;
         hub.finish(ids);
         if !ok {
             // The drain ran out of time: what is left is counted by the caller.
@@ -185,11 +198,10 @@ async fn flush<S>(
 /// Applies `batch` with the retry policy. `false` when the stop deadline passed first.
 async fn write_batch<S>(
     store: &S,
+    hub: &Hub,
     mut batch: Vec<Transition>,
-    settings: &Settings,
-    stop: &CancelToken,
-    deadline: &mut Option<Instant>,
-    counters: &mut WriterCounters,
+    (settings, stop): (&Settings, &CancelToken),
+    st: &mut Drain,
 ) -> bool
 where
     S: EventStore + Sync,
@@ -197,46 +209,54 @@ where
 {
     let (mut failures, mut delay, first_failure) = (0_u32, settings.retry_first, Instant::now());
     loop {
-        if deadline.is_none() && stop.is_cancelled() {
-            *deadline = Some(after(settings.drain_grace));
-        }
+        st.start_if_stopped(stop, settings);
         // One future for the whole attempt: a stop that arrives while the store is slow starts the
         // drain deadline but does not abandon the call, which may be about to commit.
         let applied = {
             let call = store.apply_batch(&batch);
             tokio::pin!(call);
-            if let Some(d) = *deadline {
+            if let Some(d) = st.deadline {
                 tokio::time::timeout_at(d, &mut call).await.ok()
             } else {
                 tokio::select! {
                     r = &mut call => Some(r),
                     () = stop.cancelled() => {
                         let d = after(settings.drain_grace);
-                        *deadline = Some(d);
+                        st.deadline = Some(d);
                         tokio::time::timeout_at(d, &mut call).await.ok()
                     }
                 }
             }
         };
         let Some(applied) = applied else {
-            return lose(&batch, counters);
+            return lose(&batch, &mut st.counters);
         };
         let Err(error) = applied else {
             return true;
         };
+        // The queue may have dropped entries while the store was down: say so now, not after the
+        // store is back (ADR 0007 section 6).
+        report_drops(hub.queue_counters(), &mut st.seen);
         if error.is_permanent() {
-            batch = isolate(store, batch, *deadline, counters).await;
+            batch = isolate(store, batch, st.deadline, &mut st.counters).await;
             if batch.is_empty() {
                 return true;
             }
         } else {
             failures = failures.saturating_add(1);
-            let dropped = batch.len();
+            let before = batch.len();
             batch.retain(|t| t.change == Change::Closed || failures < OPEN_ATTEMPTS);
-            let dropped = dropped.saturating_sub(batch.len());
-            counters.dropped_after_retries = counters
-                .dropped_after_retries
-                .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+            let dropped = u64::try_from(before.saturating_sub(batch.len())).unwrap_or(u64::MAX);
+            if dropped > 0 {
+                st.counters.dropped_after_retries =
+                    st.counters.dropped_after_retries.saturating_add(dropped);
+                tracing::warn!(
+                    dropped,
+                    total = st.counters.dropped_after_retries,
+                    error = %error,
+                    "an opened or updated event write was dropped after its retries; the event's close stores the row"
+                );
+            }
             if batch.is_empty() {
                 return true;
             }
@@ -246,17 +266,19 @@ where
                 health = "events_store_stuck",
                 failures,
                 entries = batch.len(),
+                error = %error,
                 "the event store keeps refusing the writer's head batch"
             );
         } else {
             tracing::warn!(
                 failures,
                 entries = batch.len(),
+                error = %error,
                 "event store write failed; retrying"
             );
         }
-        if !wait_to_retry(delay, stop, deadline, settings).await {
-            return lose(&batch, counters);
+        if !wait_to_retry(delay, stop, &mut st.deadline, settings).await {
+            return lose(&batch, &mut st.counters);
         }
         delay = delay.saturating_mul(2).min(settings.retry_cap);
     }
@@ -328,6 +350,7 @@ where
                 tracing::error!(
                     health = "events_store_permanent_error",
                     event = t.event.id().get(),
+                    error = %e,
                     "the event store refused an entry for good; it is dropped"
                 );
             }
