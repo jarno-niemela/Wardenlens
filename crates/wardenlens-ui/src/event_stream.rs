@@ -6,7 +6,7 @@
 //!
 //! * Each frame is one JSON object with `"v": 1` and a `"type"`. A frame of another version, an unknown type, a known type
 //!   with a field missing or of the wrong kind, a frame that is not an object, and a frame over [`MAX_TEXT`] bytes are all
-//!   [`Message::Ignored`]: the schema tells clients to ignore what they do not know, and a half-read message is worse than
+//!   `Message::Ignored`: the schema tells clients to ignore what they do not know, and a half-read message is worse than
 //!   none.
 //! * After `hello` (or `resync`) the server sends the open events as `snapshot` parts, `more` true on all but the last. The
 //!   parts are held until the last arrives ([`MAX_SNAPSHOT_EVENTS`] at most), then handed over as one step. Event messages
