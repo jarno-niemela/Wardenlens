@@ -294,7 +294,9 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     }
     let now = now_ms();
     let base = ctx.query.try_get_untracked().flatten();
-    let newest = ctx.feed.try_with_untracked(Feed::newest_started).flatten();
+    // The base a snapshot saved before it merged, else the newest card: after a long gap the merged snapshot's open events
+    // are newer than everything missed, so counting from them would skip the closes and events of the gap.
+    let newest = ctx.feed.try_update(Feed::take_requery_base).flatten();
     let id = ctx.generation.try_get_untracked();
     let query = base.and_then(|base| {
         let newest = newest
@@ -315,6 +317,10 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
+        }
+        // The cap was hit with more on the server (a filter change leaves no cursor): say the list is cut.
+        if cursor.is_some() && ctx.generation.try_get_untracked() == Some(id) {
+            let _ = ctx.feed.try_update(Feed::mark_cut);
         }
         end_requery(&link, ctx);
     });

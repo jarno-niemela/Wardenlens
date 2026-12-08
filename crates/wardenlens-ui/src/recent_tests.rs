@@ -323,15 +323,18 @@ fn the_requery_starts_an_hour_before_the_newest_card_and_stays_inside_the_filter
         (r.camera.as_deref(), r.kind.as_deref()),
         (Some("cam-1"), Some("person"))
     );
-    assert_eq!(r.to_ms, Some(later));
+    assert_eq!(r.to_ms, Some(later + KIND_REQUERY_SLACK_MS));
     assert!(r.to_ms.expect("to") - r.from_ms.expect("from") <= MAX_KIND_SPAN_MS);
     // A page left open for days: the clamp keeps the span legal for a kind.
     let much_later = NOON + 30 * DAY;
     let r = kind
         .requery(NOON - 5 * 60_000, much_later)
         .expect("requery");
-    assert_eq!(r.from_ms, Some(much_later - MAX_KIND_SPAN_MS));
-    assert_eq!(r.to_ms, Some(much_later));
+    assert_eq!(
+        r.from_ms,
+        Some(much_later + KIND_REQUERY_SLACK_MS - MAX_KIND_SPAN_MS)
+    );
+    assert_eq!(r.to_ms, Some(much_later + KIND_REQUERY_SLACK_MS));
     // A newest card dated after the clock: from never passes to.
     let r = kind.requery(much_later + DAY, much_later).expect("requery");
     assert!(r.from_ms <= r.to_ms);
@@ -988,4 +991,91 @@ fn a_live_close_takes_the_event_out_of_the_open_set_even_when_it_is_not_shown() 
     // The first close was forgotten (the cap), so its page copy stays open: but the socket said it closed.
     feed.append(page(vec![older_open(101)], None));
     assert!(feed.open_unconfirmed());
+}
+
+// ---- #325 r3: the requery base is read before the snapshot is merged ----
+
+/// The reviewer's timeline: X opened at S-30 min and closes at S+5 min, W (closed, S-10 min) is the newest card, Z runs
+/// S+1 h to S+1.1 h, and after a 3 h gap the snapshot holds only Y opened at S+3 h. Reading the base after the merge
+/// would count from Y (S+2 h) and never fetch X's close or Z.
+#[test]
+fn the_requery_after_a_long_gap_counts_from_before_the_snapshot_merged() {
+    let s = NOON;
+    let min = 60_000;
+    let q = Query::new(&Filter::default().with_range(Range::Any), s + 4 * HOUR).expect("query");
+    let mut feed = Feed::default();
+    feed.replace(page(
+        vec![
+            ev(2, "c", "motion", s - 10 * min, Some(s - 9 * min)),
+            ev(1, "c", "motion", s - 30 * min, None),
+        ],
+        None,
+    ));
+    let stale = feed.apply_snapshot(&q, vec![ev(9, "c", "motion", s + 3 * HOUR, None)]);
+    assert!(stale, "X is open in the list and omitted by the snapshot");
+    // Y is now the newest card; the base must still be the one from before the merge.
+    assert_eq!(feed.newest_started(), Some(s + 3 * HOUR));
+    let base = feed.take_requery_base().expect("a base");
+    assert_eq!(base, s - 30 * min, "the omitted open card X is the oldest");
+    let r = q.requery(base, s + 4 * HOUR).expect("requery");
+    let from = r.from_ms.expect("from");
+    assert!(from <= s + 5 * min, "from {from} is after X's end");
+    assert!(from <= s + HOUR, "from {from} is after Z's start");
+    // Taken once: the next requery without a snapshot counts from the newest card again.
+    assert_eq!(feed.take_requery_base(), Some(s + 3 * HOUR));
+}
+
+/// Mutation table for the base: the newest card before the merge, the oldest omitted open card, whichever is older; a
+/// snapshot over an empty list has no base; two snapshots before one requery keep the older base.
+#[test]
+fn the_requery_base_is_the_older_of_the_newest_card_and_every_omitted_open_card() {
+    let q = Query::new(&Filter::default().with_range(Range::Any), NOON).expect("query");
+    // Newest card older than the omitted open card: the newest card.
+    let mut feed = Feed::default();
+    feed.replace(page(
+        vec![
+            ev(2, "c", "motion", NOON - 10, Some(NOON - 5)),
+            ev(1, "c", "motion", NOON - 100, None),
+        ],
+        None,
+    ));
+    feed.apply_snapshot(&q, vec![]);
+    assert_eq!(feed.take_requery_base(), Some(NOON - 100));
+    // Open card newer than a closed card is omitted: the newest card (the open one) is the base, closed older ones do not count.
+    let mut feed = Feed::default();
+    feed.replace(page(
+        vec![
+            ev(2, "c", "motion", NOON, None),
+            ev(1, "c", "motion", NOON - 100, Some(NOON - 50)),
+        ],
+        None,
+    ));
+    feed.apply_snapshot(&q, vec![ev(2, "c", "motion", NOON, None)]);
+    assert_eq!(feed.take_requery_base(), Some(NOON));
+    // An empty list has no base, and a taken base falls back to the newest card.
+    let mut empty = Feed::default();
+    empty.apply_snapshot(&q, vec![ev(3, "c", "motion", NOON, None)]);
+    assert_eq!(empty.take_requery_base(), None);
+    assert_eq!(empty.take_requery_base(), Some(NOON));
+    // Two snapshots before one requery: the older base wins, even when the second sees nothing omitted.
+    let mut feed = Feed::default();
+    feed.replace(page(vec![ev(1, "c", "motion", NOON - 100, None)], None));
+    feed.apply_snapshot(&q, vec![ev(4, "c", "motion", NOON, None)]);
+    feed.apply_live(&q, ev(1, "c", "motion", NOON - 100, Some(NOON - 50)));
+    feed.apply_snapshot(&q, vec![ev(4, "c", "motion", NOON, None)]);
+    assert_eq!(feed.take_requery_base(), Some(NOON - 100));
+    // A filter change drops the pending base.
+    feed.apply_snapshot(&q, vec![]);
+    feed.clear();
+    assert_eq!(feed.take_requery_base(), None);
+}
+
+#[test]
+fn a_requery_that_ends_with_more_on_the_server_marks_the_list_cut() {
+    let mut feed = Feed::default();
+    feed.replace(page(vec![ev(1, "c", "motion", NOON, Some(NOON + 1))], None));
+    assert!(!feed.is_cut());
+    feed.mark_cut();
+    assert!(feed.is_cut());
+    assert!(!feed.can_load_more());
 }

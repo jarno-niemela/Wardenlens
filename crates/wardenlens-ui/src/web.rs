@@ -473,6 +473,7 @@ impl Drop for EventSocket {
     fn drop(&mut self) {
         self.socket.set_onmessage(None);
         self.socket.set_onclose(None);
+        // A socket already closing or closed errors here; there is nothing left to do about it in a destructor.
         let _ = self.socket.close();
     }
 }

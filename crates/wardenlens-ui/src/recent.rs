@@ -27,6 +27,9 @@ use crate::routes::playback_path;
 use crate::tiles::Load;
 use crate::timeline::rfc3339;
 
+/// How far past the browser's clock a kind requery reaches: the server's clock may run ahead of the browser's (as
+/// `Query::matches_live` already allows), and an event it dates a little ahead must not fall outside `to`.
+pub const KIND_REQUERY_SLACK_MS: i64 = 60_000;
 /// Events per request. The server accepts 1 to 1,000.
 pub const PAGE_LIMIT: u32 = 50;
 /// Most pages the list loads before it stops asking for more.
@@ -290,7 +293,10 @@ impl Query {
         if let Some(start) = self.from_ms {
             from = from.max(start);
         }
-        let to = self.kind.as_ref().map(|_| now_ms);
+        let to = self
+            .kind
+            .as_ref()
+            .map(|_| now_ms.saturating_add(KIND_REQUERY_SLACK_MS));
         if let Some(to) = to {
             from = from.max(to.saturating_sub(MAX_KIND_SPAN_MS)).min(to);
         }
@@ -322,6 +328,11 @@ pub struct Feed {
     /// The ids the socket says are open: the last snapshot, then each opened or closed message. `None` before any snapshot and
     /// after more than [`MAX_KNOWN_OPEN`] ids. Survives a clear, as the socket does.
     known_open: Option<BTreeSet<u64>>,
+    /// Set by a snapshot: the older of the newest card and every open card the snapshot omits, read BEFORE the snapshot was
+    /// merged (the merge moves the newest card forward). `snapshot_pending` says the next requery must use it, even when it
+    /// is `None` (an empty list before the snapshot). Two snapshots before one requery keep the older base.
+    requery_base: Option<i64>,
+    snapshot_pending: bool,
 }
 
 impl Feed {
@@ -360,6 +371,21 @@ impl Feed {
     /// The `started_at` of the newest card.
     pub fn newest_started(&self) -> Option<i64> {
         self.cards.first().map(|e| e.started_at)
+    }
+
+    /// The base the next requery counts from: the one a snapshot saved before it merged, else the newest card. A saved base
+    /// is used once.
+    pub fn take_requery_base(&mut self) -> Option<i64> {
+        if std::mem::take(&mut self.snapshot_pending) {
+            self.requery_base.take()
+        } else {
+            self.newest_started()
+        }
+    }
+
+    /// Says the list is cut: a requery stopped at its page cap with more still on the server.
+    pub const fn mark_cut(&mut self) {
+        self.cut = true;
     }
 
     /// Empties the list: a filter changed.
@@ -501,10 +527,17 @@ impl Feed {
     /// The events open at a snapshot: the ones that match `query` join the list. Returns `true` when the list holds an open
     /// card the snapshot omits (it closed while the socket was away, and only a requery knows how it ended).
     pub fn apply_snapshot(&mut self, query: &Query, open: Vec<EventDto>) -> bool {
-        let missing = self
+        let omitted_open = self
             .cards
             .iter()
-            .any(|c| c.ended_at.is_none() && !open.iter().any(|o| o.id == c.id));
+            .filter(|c| c.ended_at.is_none() && !open.iter().any(|o| o.id == c.id))
+            .map(|c| c.started_at);
+        let missing = omitted_open.clone().next().is_some();
+        // Read now: the merge below moves the newest card forward, and a long gap's requery must count from before it.
+        let base = omitted_open.chain(self.newest_started()).min();
+        let kept = self.snapshot_pending.then_some(self.requery_base).flatten();
+        self.requery_base = base.into_iter().chain(kept).min();
+        self.snapshot_pending = true;
         self.known_open =
             (open.len() <= MAX_KNOWN_OPEN).then(|| open.iter().map(|o| o.id).collect());
         let matching: Vec<EventDto> = open.into_iter().filter(|e| query.matches_live(e)).collect();
