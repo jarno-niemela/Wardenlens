@@ -68,7 +68,7 @@ impl Default for Settings {
 }
 
 /// What the writer carries from one call to the next. `deadline` is the drain deadline, computed
-/// **once** when the stop is first seen and shared by every flush and retry after it, so the whole
+/// **once**, when the first call that sees the stop starts it, and shared by every flush and retry after it, so the whole
 /// drain costs one [`Settings::drain_grace`] however many batches or loop exits it spans.
 #[derive(Debug, Default)]
 struct Drain {
@@ -76,15 +76,6 @@ struct Drain {
     /// The queue's drops already reported.
     seen: super::queue::QueueCounters,
     deadline: Option<Instant>,
-}
-
-impl Drain {
-    /// Starts the drain deadline if the stop has fired and it has not started yet.
-    fn start_if_stopped(&mut self, stop: &CancelToken, settings: &Settings) {
-        if self.deadline.is_none() && stop.is_cancelled() {
-            self.deadline = Some(after(settings.drain_grace));
-        }
-    }
 }
 
 /// Applies queued transitions until `stop` fires, then drains. Returns what it dropped.
@@ -115,7 +106,6 @@ where
         flush(&*store, &hub, &settings, &stop, &mut st).await;
         report_drops(hub.queue_counters(), &mut st.seen);
     }
-    st.start_if_stopped(&stop, &settings);
     flush(&*store, &hub, &settings, &stop, &mut st).await;
     report_drops(hub.queue_counters(), &mut st.seen);
     let left = u64::try_from(hub.queued()).unwrap_or(u64::MAX);
@@ -184,7 +174,6 @@ where
         if batch.is_empty() {
             return;
         }
-        st.start_if_stopped(stop, settings);
         let ids: Vec<EventId> = batch.iter().map(|t| t.event.id()).collect();
         let ok = write_batch(store, hub, batch, (settings, stop), st).await;
         hub.finish(ids);
@@ -209,7 +198,6 @@ where
 {
     let (mut failures, mut delay, first_failure) = (0_u32, settings.retry_first, Instant::now());
     loop {
-        st.start_if_stopped(stop, settings);
         // One future for the whole attempt: a stop that arrives while the store is slow starts the
         // drain deadline but does not abandon the call, which may be about to commit.
         let applied = {

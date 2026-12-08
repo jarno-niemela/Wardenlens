@@ -133,3 +133,23 @@ async fn a_stop_during_start_up_ends_it_without_a_seed() {
     cancel.cancel();
     assert!(task.await.unwrap().is_none());
 }
+
+/// A failed start-up attempt is logged with the store's error (never silent, ERR-6).
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_up_attempt_logs_the_stores_error() {
+    let logs = capture_logs();
+    let store = FakeStore::with(|s| s.recover_failures = 1);
+    startup(
+        &*store,
+        &WallClock::system(),
+        &tuning(),
+        &CancelToken::new(),
+    )
+    .await
+    .unwrap();
+    let text = logs.text();
+    assert!(
+        text.contains("error=fake store failure (permanent: false)"),
+        "{text}"
+    );
+}
