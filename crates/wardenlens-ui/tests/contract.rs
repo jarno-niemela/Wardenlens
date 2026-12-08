@@ -61,7 +61,11 @@ const KEYWORDS: &[&str] = &[
 #[derive(Debug, Default, Clone)]
 struct Resolved {
     kinds: BTreeSet<String>,
+    /// Response view: some part (own type and enum together, the `$ref` target, a branch) admits null, so the client must
+    /// decode it. Request view is `admits_null`. See the comment where both are settled at the end of `resolve`.
     nullable: bool,
+    /// Request view: null passes every constraint seen (`None`: none states anything about null).
+    admits_null: Option<bool>,
     props: BTreeMap<String, Value>,
     required: BTreeSet<String>,
     enums: Option<BTreeSet<String>>,
@@ -179,17 +183,19 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
         }
         out.enums = Some(set);
     }
-    if type_admits_null.unwrap_or(true)
-        && enum_admits_null.unwrap_or(true)
-        && (type_admits_null.is_some() || enum_admits_null.is_some())
-    {
-        out.nullable = true;
-    }
+    // The `$ref` target (already in `out`), the node's own type and its own enum all hold: AND them (request view).
+    out.admits_null = and_null(
+        out.admits_null,
+        and_null(type_admits_null, enum_admits_null),
+    );
+    // Response view, within one node: type and enum together (`type: string` with `enum: [null, a]` accepts no null).
+    out.nullable |= and_null(type_admits_null, enum_admits_null) == Some(true);
     if let Some(all) = obj.get("allOf") {
         for branch in all.as_array().ok_or("`allOf` is not an array")? {
             let b = resolve(spec, branch, depth + 1)?;
             out.kinds.extend(b.kinds);
             out.nullable |= b.nullable;
+            out.admits_null = and_null(out.admits_null, b.admits_null);
             for (k, v) in b.props {
                 // Two branches that both define a property: both constraints hold and this resolver keeps only one.
                 if out.props.insert(k.clone(), v).is_some() {
@@ -215,7 +221,9 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
                 .iter()
                 .collect();
             let non_null: Vec<&&Value> = branches.iter().filter(|b| !is_null_branch(b)).collect();
-            if non_null.len() < branches.len() {
+            // A union admits null when its null branch does; otherwise as its one branch does (ANDed with the node below).
+            let mut union_null = (non_null.len() < branches.len()).then_some(true);
+            if union_null.is_some() {
                 out.nullable = true;
             }
             match non_null.as_slice() {
@@ -223,6 +231,9 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
                 [only] => {
                     let b = resolve(spec, only, depth + 1)?;
                     out.nullable |= b.nullable;
+                    if union_null.is_none() {
+                        union_null = b.admits_null;
+                    }
                     out.kinds.extend(b.kinds);
                     for (k, v) in b.props {
                         out.props.entry(k).or_insert(v);
@@ -240,9 +251,30 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
                     ));
                 }
             }
+            out.admits_null = and_null(out.admits_null, union_null);
         }
     }
     Ok(out)
+}
+
+/// Both constraints hold, so null passes only if it passes each one that states something; `None` constrains nothing.
+fn and_null(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a && b),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Whether the client must treat the schema as nullable. The rule is direction-aware, and it is decided here for every
+/// caller. A RESPONSE is decoded by the client: it must cope with null whenever ANY part of the schema admits it (how
+/// utoipa writes a nullable `$ref`: the target plus a sibling `type`), so `nullable` is the OR over the parts. A REQUEST
+/// is built by the client: it may send null only if EVERY constraining part admits it (own type and enum, the `$ref`
+/// target, every `allOf` branch, the single non-null `oneOf`/`anyOf` branch), so `admits_null` is the AND.
+fn is_nullable(r: &Resolved, dir: Direction) -> bool {
+    match dir {
+        Direction::Response => r.nullable,
+        Direction::Request => r.admits_null == Some(true),
+    }
 }
 
 /// Both sets must hold, so the allowed values are their intersection; a missing set does not constrain.
@@ -493,7 +525,7 @@ fn check_fields(
                 Kind::Nullable(inner) => {
                     kind_ok(*inner, &ir, dir).map_err(|e| format!("{label}: {e}"))?;
                     // A request may send `null` for an `Option` item: the spec items must admit it.
-                    if dir == Direction::Request && !ir.nullable {
+                    if dir == Direction::Request && !is_nullable(&ir, dir) {
                         return Err(format!(
                             "{label}: the client may send null items the spec does not admit"
                         ));
@@ -502,7 +534,7 @@ fn check_fields(
                 // `Vec<T>`: a null item cannot decode.
                 plain => {
                     kind_ok(plain, &ir, dir).map_err(|e| format!("{label}: {e}"))?;
-                    if dir == Direction::Response && ir.nullable {
+                    if dir == Direction::Response && is_nullable(&ir, dir) {
                         return Err(format!(
                             "{label} may be null but the client items are not optional"
                         ));
@@ -3118,4 +3150,198 @@ fn the_recent_page_kinds_and_span_are_the_specifications() {
         text.contains(&format!("{MAX_KIND_SPAN_MS} ms")),
         "the kind span is not {MAX_KIND_SPAN_MS} ms in: {text}"
     );
+}
+
+// ---- adversary round 2 for #325: null-in-enum must not open a request through a composition ----
+
+/// Before #325 a `null` among the enum values failed closed ("a non-string enum value is not supported"). #325 reads it as
+/// "the enum admits null" and settles nullability per schema node, but the compositions still OR the branch's `nullable`
+/// into the parent (`allOf`, the single non-null `oneOf`/`anyOf` branch, a `$ref` with sibling keywords). An `allOf` is
+/// an intersection, and the outer `type: string` refuses null whatever a branch admits, so a request that may send null
+/// items must fail for every row here.
+#[test]
+fn adv325r2_null_in_an_enum_behind_a_composition_does_not_admit_a_null_request_item() {
+    const MODES: &[Field] = &[Field {
+        name: "modes",
+        kind: Kind::Array,
+        required: false,
+        reference: None,
+        items: Some(Kind::Nullable(&Kind::Enum(&["a"]))),
+    }];
+    let rows = [
+        (
+            "type string, allOf enum with null",
+            json!({"type": "string", "allOf": [{"enum": [null, "a"]}]}),
+        ),
+        (
+            "enum with null, allOf type string",
+            json!({"enum": [null, "a"], "allOf": [{"type": "string"}]}),
+        ),
+        (
+            "type string, oneOf one enum-with-null branch",
+            json!({"type": "string", "oneOf": [{"enum": [null, "a"]}]}),
+        ),
+        (
+            "type string, anyOf one enum-with-null branch",
+            json!({"type": "string", "anyOf": [{"enum": [null, "a"]}]}),
+        ),
+        (
+            "$ref to an enum with null, sibling type string",
+            json!({"$ref": "#/components/schemas/NullableMode", "type": "string"}),
+        ),
+    ];
+    let mut passed = Vec::new();
+    for (label, items) in rows {
+        let mut spec = fab_spec();
+        spec["components"]["schemas"]["NullableMode"] = json!({"enum": [null, "a"]});
+        spec["components"]["schemas"]["Thing"]["properties"]["modes"] =
+            json!({"type": "array", "items": items});
+        spec["components"]["schemas"]["Thing"]["required"] = json!([]);
+        if check_type(&spec, &[], "Thing", MODES, Direction::Request).is_ok() {
+            passed.push(label);
+        }
+    }
+    assert!(
+        passed.is_empty(),
+        "a Vec<Option<_>> request passed over items that refuse null: {passed:?}"
+    );
+}
+
+/// The same rows on main failed closed: the enum `null` was an error. Pin that a bare enum-with-null whose type refuses
+/// null is still not nullable when the type comes from a referenced schema and the enum from the referring one.
+#[test]
+fn adv325r2_a_ref_to_a_string_type_with_a_sibling_enum_with_null_is_not_nullable() {
+    const MODES: &[Field] = &[Field {
+        name: "modes",
+        kind: Kind::Array,
+        required: false,
+        reference: None,
+        items: Some(Kind::Nullable(&Kind::Enum(&["a"]))),
+    }];
+    let mut spec = fab_spec();
+    spec["components"]["schemas"]["Str"] = json!({"type": "string"});
+    spec["components"]["schemas"]["Thing"]["properties"]["modes"] = json!({
+        "type": "array",
+        "items": {"$ref": "#/components/schemas/Str", "enum": [null, "a"]}
+    });
+    spec["components"]["schemas"]["Thing"]["required"] = json!([]);
+    assert!(
+        check_type(&spec, &[], "Thing", MODES, Direction::Request).is_err(),
+        "`$ref: string` with `enum: [null, a]` refuses null"
+    );
+}
+
+/// #325 r3: nullability is an AND across a node's own type/enum, its `$ref` target and every composition branch. The
+/// adversary rows above cover five shapes; these are the sixth (`$ref` to a type, sibling enum) and the shapes that
+/// must stay nullable.
+#[test]
+fn nullability_is_an_and_across_ref_siblings_and_stays_true_for_honest_shapes() {
+    const MODES: &[Field] = &[Field {
+        name: "modes",
+        kind: Kind::Array,
+        required: false,
+        reference: None,
+        items: Some(Kind::Nullable(&Kind::Enum(&["a"]))),
+    }];
+    let run = |items: Value| {
+        let mut spec = fab_spec();
+        spec["components"]["schemas"]["NullableMode"] =
+            json!({"type": ["string", "null"], "enum": [null, "a"]});
+        spec["components"]["schemas"]["Str"] = json!({"type": "string"});
+        spec["components"]["schemas"]["Thing"]["properties"]["modes"] =
+            json!({"type": "array", "items": items});
+        spec["components"]["schemas"]["Thing"]["required"] = json!([]);
+        check_type(&spec, &[], "Thing", MODES, Direction::Request).is_ok()
+    };
+    assert!(!run(
+        json!({"$ref": "#/components/schemas/Str", "enum": [null, "a"]})
+    ));
+    for (label, items) in [
+        (
+            "ref to a nullable string enum",
+            json!({"$ref": "#/components/schemas/NullableMode"}),
+        ),
+        (
+            "type array with null and enum with null",
+            json!({"type": ["string", "null"], "enum": [null, "a"]}),
+        ),
+        (
+            "allOf of a nullable string enum",
+            json!({"allOf": [{"type": ["string", "null"], "enum": [null, "a"]}]}),
+        ),
+        (
+            "oneOf enum branch plus null branch",
+            json!({"oneOf": [{"type": "string", "enum": ["a"]}, {"type": "null"}]}),
+        ),
+        (
+            "oneOf a ref to a nullable string enum",
+            json!({"oneOf": [{"$ref": "#/components/schemas/NullableMode"}]}),
+        ),
+    ] {
+        assert!(run(items), "{label} admits null and must pass");
+    }
+}
+
+/// #325 r3: the six shapes where one part admits null and another refuses it. A request may send null only if every part
+/// admits it (refused); a response must decode null if any part admits it (a `Vec<T>` over them fails with "may be
+/// null"). A mutant using one rule for both directions fails one of the two halves.
+#[test]
+fn nullability_is_and_for_a_request_and_or_for_a_response_over_the_six_mixed_shapes() {
+    const OPT: &[Field] = &[Field {
+        name: "modes",
+        kind: Kind::Array,
+        required: false,
+        reference: None,
+        items: Some(Kind::Nullable(&Kind::Enum(&["a"]))),
+    }];
+    const PLAIN: &[Field] = &[Field {
+        name: "modes",
+        kind: Kind::Array,
+        required: false,
+        reference: None,
+        items: Some(Kind::Enum(&["a"])),
+    }];
+    let rows = [
+        (
+            "type, allOf null enum",
+            json!({"type": "string", "allOf": [{"enum": [null, "a"]}]}),
+        ),
+        (
+            "null enum, allOf type",
+            json!({"enum": [null, "a"], "allOf": [{"type": "string"}]}),
+        ),
+        (
+            "type, oneOf null enum",
+            json!({"type": "string", "oneOf": [{"enum": [null, "a"]}]}),
+        ),
+        (
+            "type, anyOf null enum",
+            json!({"type": "string", "anyOf": [{"enum": [null, "a"]}]}),
+        ),
+        (
+            "ref null enum, type",
+            json!({"$ref": "#/components/schemas/NullableMode", "type": "string"}),
+        ),
+        (
+            "ref type, null enum",
+            json!({"$ref": "#/components/schemas/Str", "enum": [null, "a"]}),
+        ),
+    ];
+    for (label, items) in rows {
+        let mut spec = fab_spec();
+        spec["components"]["schemas"]["NullableMode"] = json!({"enum": [null, "a"]});
+        spec["components"]["schemas"]["Str"] = json!({"type": "string"});
+        spec["components"]["schemas"]["Thing"]["properties"]["modes"] =
+            json!({"type": "array", "items": items});
+        spec["components"]["schemas"]["Thing"]["required"] = json!([]);
+        assert!(
+            check_type(&spec, &[], "Thing", OPT, Direction::Request).is_err(),
+            "{label}: a request may not send null"
+        );
+        let err = check_type(&spec, &[], "Thing", PLAIN, Direction::Response).expect_err(label);
+        assert!(
+            err.contains("may be null"),
+            "{label}: a response must decode null: {err}"
+        );
+    }
 }
