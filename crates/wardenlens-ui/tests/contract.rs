@@ -45,6 +45,8 @@ const KEYWORDS: &[&str] = &[
     "properties",
     "required",
     "items",
+    "minItems",
+    "maxItems",
     "allOf",
     "oneOf",
     "anyOf",
@@ -65,6 +67,9 @@ struct Resolved {
     items: Option<Value>,
     minimum: Option<f64>,
     format: Option<String>,
+    /// The schema bounds the number of array items (`minItems` or `maxItems`). A response array of any length decodes
+    /// into a `Vec`; a request array the client builds could break the bound, which this test cannot prove.
+    item_bounds: bool,
 }
 
 fn load_spec() -> Value {
@@ -104,6 +109,13 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
     }
     if let Some(items) = obj.get("items") {
         out.items = Some(items.clone());
+    }
+    for key in ["minItems", "maxItems"] {
+        if let Some(n) = obj.get(key) {
+            n.as_u64()
+                .ok_or_else(|| format!("`{key}` is not a non-negative integer"))?;
+            out.item_bounds = true;
+        }
     }
     match obj.get("type") {
         None => {}
@@ -145,6 +157,12 @@ fn resolve(spec: &Value, schema: &Value, depth: u32) -> Res<Resolved> {
     if let Some(e) = obj.get("enum") {
         let mut set = BTreeSet::new();
         for v in e.as_array().ok_or("`enum` is not an array")? {
+            // `null` among the values (the `end_reason` of an open event) is the schema admitting null: the field is
+            // nullable, which the checks below treat as for `type: [.., "null"]`.
+            if v.is_null() {
+                out.nullable = true;
+                continue;
+            }
             set.insert(
                 v.as_str()
                     .ok_or("a non-string enum value is not supported")?
@@ -435,6 +453,12 @@ fn check_fields(
                     f.name
                 ));
             }
+        }
+        if dir == Direction::Request && f.items.is_some() && p.item_bounds {
+            return Err(format!(
+                "{name}.{}: the spec bounds the number of items, which a request array cannot be proven to keep",
+                f.name
+            ));
         }
         // Nested: the item schema of an array, or the object schema itself.
         let (nested, nested_raw) = if let Some(item_kind) = f.items {
@@ -1250,6 +1274,44 @@ fn an_unsupported_keyword_fails_closed() {
     spec["components"]["schemas"]["Thing"]["properties"]["size"] =
         json!({"type": "integer", "not": {"minimum": 3}});
     expect_fail(&spec, FAB_TYPES, &GOOD_GET, "unsupported schema keyword");
+}
+
+#[test]
+fn item_count_bounds_are_read_for_a_response_and_refused_for_a_request() {
+    let mut spec = fab_spec();
+    spec["components"]["schemas"]["Thing"]["properties"]["tags"] =
+        json!({"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3});
+    const TAGS: &[Field] = &[Field {
+        name: "tags",
+        kind: Kind::Array,
+        required: false,
+        reference: None,
+        items: Some(Kind::String),
+    }];
+    // A response array of any length decodes into a `Vec`, so the bounds do not matter.
+    check_type(&spec, &[], "Thing", TAGS, Direction::Response).expect("a bounded array decodes");
+    // A request array could break them: not provable here, so it fails closed.
+    assert!(check_type(&spec, &[], "Thing", TAGS, Direction::Request).is_err());
+    // A bound that is not a count is not a schema this test understands.
+    spec["components"]["schemas"]["Thing"]["properties"]["tags"]["maxItems"] = json!("3");
+    assert!(check_type(&spec, &[], "Thing", TAGS, Direction::Response).is_err());
+}
+
+#[test]
+fn null_among_the_enum_values_makes_the_property_nullable() {
+    let mut spec = fab_spec();
+    spec["components"]["schemas"]["Thing"]["properties"]["why"] =
+        json!({"type": ["string", "null"], "enum": [null, "a", "b"]});
+    spec["components"]["schemas"]["Thing"]["required"] = json!(["id", "size", "mode", "why"]);
+    let optional = [Field::new("why", Kind::String, false)];
+    check_type(&spec, &[], "Thing", &optional, Direction::Response)
+        .expect("an optional field decodes null");
+    // A client field that cannot be absent would fail on a null: refused.
+    let required = [Field::new("why", Kind::String, true)];
+    assert!(check_type(&spec, &[], "Thing", &required, Direction::Response).is_err());
+    // The other values are still read.
+    let narrow = [Field::new("why", Kind::Enum(&["a"]), false)];
+    assert!(check_type(&spec, &[], "Thing", &narrow, Direction::Response).is_err());
 }
 
 #[test]
