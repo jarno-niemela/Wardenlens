@@ -121,10 +121,12 @@ pub(crate) struct ListQuery {
     cursor: Option<String>,
 }
 
-/// Tier of a segment.
+/// The volume a segment is on.
+// Named apart from the usage figures of a tier in `storage` (`TierDto`): one schema name for two types would
+// let one silently replace the other in the document (#580).
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum TierDto {
+pub(crate) enum StorageTierDto {
     /// The fast volume.
     Hot,
     /// The archive volume.
@@ -149,7 +151,7 @@ pub(crate) struct SegmentDto {
     /// File size in bytes.
     bytes: u64,
     /// The volume the segment was on when listed; it can move later.
-    tier: TierDto,
+    tier: StorageTierDto,
 }
 
 /// One page of segments.
@@ -170,10 +172,10 @@ fn segment_dto(s: &IndexedSegment) -> SegmentDto {
         duration: s.record.duration_ms,
         bytes: s.record.bytes,
         tier: match s.tier {
-            Tier::Hot => TierDto::Hot,
-            Tier::Archive => TierDto::Archive,
+            Tier::Hot => StorageTierDto::Hot,
+            Tier::Archive => StorageTierDto::Archive,
             // Non-exhaustive: a tier added later is reported as `other`.
-            _ => TierDto::Other,
+            _ => StorageTierDto::Other,
         },
     }
 }
