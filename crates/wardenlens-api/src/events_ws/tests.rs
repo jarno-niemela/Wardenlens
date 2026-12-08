@@ -19,11 +19,14 @@ use wardenlens_core::camera::{
     LinkStatus, ModelRef, RtspPath, StreamSet,
 };
 use wardenlens_core::connection::FailureKind;
+use wardenlens_core::events::{
+    Change, EndReason, Event, EventEnd, EventId, EventKind, EventParts, EventSource, EventSources,
+};
 use wardenlens_core::storage::{
     ArchiveCondition, ArchiveUnavailableCause, MinFreePercent, StorageSnapshot, StorageStatus,
     StorageStatusError, TickErrorKind, TierStatus, VolumeSpace, VolumeStatus,
 };
-use wardenlens_core::time::{Clock, Timestamp};
+use wardenlens_core::time::{Clock, Timestamp, UnixMs};
 use wardenlens_core::user::UserId;
 
 use super::EventSocketSettings;
@@ -31,14 +34,15 @@ use super::frame::{Inbound, MAX_INBOUND_BYTES, classify, error_close};
 use super::hub::{CameraView, DEFAULT_FEED_CAPACITY, Hub, HubState, POLL_EVERY, StorageView};
 use super::liveness::{Action, Liveness, PING_EVERY, PONG_WITHIN};
 use super::message::{
-    ArchiveAlert, CameraHealth, CameraState, EncodeError, MAX_OUTBOUND_BYTES, Outbound,
+    ArchiveAlert, CameraHealth, CameraState, ChangeDto, EncodeError, MAX_OUTBOUND_BYTES, Outbound,
     ResyncReason, StorageAlert, TierAlert, encode, epoch_text,
 };
-use super::session::{CLOSE_WAIT, SEND_TIMEOUT, Wire, run};
+use super::session::{CLOSE_WAIT, SEND_TIMEOUT, SNAPSHOT_PART, Wire, run};
 use super::shutdown::{ShutdownSignal, shutdown_channel};
 use super::slots::{Refusal, Slots};
 use crate::auth::Principal;
 use crate::cameras::{CameraPorts, FailureKindDto};
+use crate::events::EventDto;
 use crate::revalidation::Revalidation;
 use crate::revalidation::{CheckError, Credential, Revalidate, Verdict};
 use crate::storage::{ArchiveStateDto, TickErrorDto, UnavailableCauseDto};
@@ -1788,6 +1792,9 @@ pub(crate) fn validate(
         "minLength",
         "maxLength",
         "pattern",
+        "items",
+        "minItems",
+        "maxItems",
         "description",
         "title",
         "$schema",
@@ -1885,6 +1892,28 @@ pub(crate) fn validate(
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         {
             return Err(format!("{at}: not 16 lowercase hex characters"));
+        }
+    }
+    if let Some(items) = value.as_array() {
+        let len = u64::try_from(items.len()).unwrap();
+        if node
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|m| len < m)
+        {
+            return Err(format!("{at}: too few items"));
+        }
+        if node
+            .get("maxItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|m| len > m)
+        {
+            return Err(format!("{at}: too many items"));
+        }
+        if let Some(item) = node.get("items") {
+            for (i, v) in items.iter().enumerate() {
+                validate(root, item, v, &format!("{at}[{i}]"))?;
+            }
         }
     }
     if let Some(obj) = value.as_object() {
@@ -1986,6 +2015,70 @@ fn samples() -> Vec<Outbound> {
             }
         }
     }
+    out.extend(event_samples());
+    out
+}
+
+/// An event DTO of every kind and end reason, open and closed, with one and all sources.
+fn event_dtos() -> Vec<EventDto> {
+    let mut out = Vec::new();
+    for kind in EventKind::ALL.into_iter().filter(|k| k.is_event_kind()) {
+        for end in [None]
+            .into_iter()
+            .chain(EndReason::ALL.into_iter().map(Some))
+        {
+            for sources in [vec![EventSource::Cgi], EventSource::ALL.to_vec()] {
+                let sources = sources
+                    .into_iter()
+                    .fold(EventSources::EMPTY, EventSources::with);
+                let end = match end {
+                    None => EventEnd::Open,
+                    Some(reason) => EventEnd::Closed {
+                        at: UnixMs::new(1_700_000_005_000).unwrap(),
+                        reason,
+                    },
+                };
+                let e = Event::new(EventParts {
+                    id: EventId::new(u64::try_from(i64::MAX).unwrap()).unwrap(),
+                    camera: CameraId::new(&"c".repeat(32)).unwrap(),
+                    kind,
+                    sources,
+                    started_at: UnixMs::new(1_700_000_000_000).unwrap(),
+                    end,
+                    updated_at: UnixMs::new(1_700_000_000_000).unwrap(),
+                })
+                .unwrap();
+                out.push(EventDto::from_event(&e));
+            }
+        }
+    }
+    out
+}
+
+/// `snapshot` (empty, partial, full part) and `event` (every change over every DTO).
+fn event_samples() -> Vec<Outbound> {
+    let dtos = event_dtos();
+    let mut out = vec![
+        Outbound::Snapshot {
+            seq: 0,
+            events: Vec::new(),
+            more: false,
+        },
+        Outbound::Snapshot {
+            seq: u64::MAX / 2,
+            events: dtos.iter().take(SNAPSHOT_PART).cloned().collect(),
+            more: true,
+        },
+    ];
+    for change in [ChangeDto::Opened, ChangeDto::Updated, ChangeDto::Closed] {
+        for dto in &dtos {
+            out.push(Outbound::Event {
+                seq: 42,
+                change,
+                event: dto.clone(),
+            });
+        }
+    }
     out
 }
 
@@ -1997,6 +2090,8 @@ fn type_name(m: &Outbound) -> &'static str {
         Outbound::CameraHealth(_) => "camera_health",
         Outbound::StorageAlert(_) => "storage_alert",
         Outbound::Resync { .. } => "resync",
+        Outbound::Snapshot { .. } => "snapshot",
+        Outbound::Event { .. } => "event",
     }
 }
 
@@ -2045,6 +2140,14 @@ fn the_schema_and_the_rust_types_list_the_same_messages() {
     }
 }
 
+fn last_storage_alert() -> Outbound {
+    samples()
+        .into_iter()
+        .rev()
+        .find(|m| type_name(m) == "storage_alert")
+        .unwrap()
+}
+
 /// The validator rejects what the file forbids; without this a validator that accepts anything
 /// would make the tests above pass.
 #[test]
@@ -2083,16 +2186,12 @@ fn the_schema_rejects_malformed_messages() {
         json!({"v":1,"type":"resync","reason":"because"}),
     ));
     rows.push(("percent over 100", {
-        let mut v =
-            serde_json::from_str::<Value>(&encode(&samples().into_iter().last().unwrap()).unwrap())
-                .unwrap();
+        let mut v = serde_json::from_str::<Value>(&encode(&last_storage_alert()).unwrap()).unwrap();
         v["hot"]["free_percent"] = json!(101);
         v
     }));
     rows.push(("extra tier field", {
-        let mut v =
-            serde_json::from_str::<Value>(&encode(&samples().into_iter().last().unwrap()).unwrap())
-                .unwrap();
+        let mut v = serde_json::from_str::<Value>(&encode(&last_storage_alert()).unwrap()).unwrap();
         v["archive"]["path"] = json!("/srv/x");
         v
     }));
@@ -2276,6 +2375,90 @@ mod handler {
         assert_eq!(rig.hub.slots.open(), 1);
     }
 
+    /// The next server text frame (7-bit or 16-bit length), consumed from what was read so far.
+    async fn next_frame(r: &mut Reply) -> Value {
+        loop {
+            if r.rest.len() >= 2 {
+                let (head, len) = match r.rest[1] & 0x7f {
+                    126 if r.rest.len() >= 4 => (
+                        4_usize,
+                        usize::from(u16::from_be_bytes([r.rest[2], r.rest[3]])),
+                    ),
+                    126 => (usize::MAX, 0),
+                    n => (2, usize::from(n)),
+                };
+                let end = head.saturating_add(len);
+                if head != usize::MAX && r.rest.len() >= end {
+                    let v = serde_json::from_slice(&r.rest[head..end]).unwrap();
+                    r.rest.drain(..end);
+                    return v;
+                }
+            }
+            let mut chunk = [0_u8; 1024];
+            let n = r.stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed before the next frame");
+            r.rest.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// The events port the router was given reaches the socket the handler upgrades: the open
+    /// events arrive as `snapshot` after the storage state, and a transition as `event`.
+    #[tokio::test]
+    async fn the_routers_events_port_feeds_the_upgraded_socket() {
+        use crate::events::EventSettings;
+        use crate::tests::events_fake::{FakeEvents, event};
+        let rig = rig();
+        let events = FakeEvents::new();
+        events.publish(
+            wardenlens_core::events::Change::Opened,
+            event(5, "cam-a", EventKind::Motion, 1_700_000_000_000, None),
+        );
+        let app = Router::new()
+            .route("/ws", get(events_ws::<Dir, Links, Stor>))
+            .with_state(Arc::clone(&rig.hub))
+            .layer(middleware::from_fn(as_caller))
+            .layer(Extension(settings(2, 1)))
+            .layer(Extension(EventSettings::new(events.clone())))
+            .layer(Extension(always_valid().checker));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut r = upgrade(addr, "a").await;
+        assert_eq!(r.status, 101);
+        let mut types = Vec::new();
+        loop {
+            let v = next_frame(&mut r).await;
+            let t = v["type"].as_str().unwrap().to_owned();
+            let done = t == "snapshot";
+            if done {
+                assert_eq!(v["seq"], 1);
+                assert_eq!(v["events"][0]["id"], 5);
+            }
+            types.push(t);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(types, ["hello", "storage_alert", "snapshot"]);
+        events.publish(
+            wardenlens_core::events::Change::Closed,
+            event(
+                5,
+                "cam-a",
+                EventKind::Motion,
+                1_700_000_000_000,
+                Some(1_700_000_001_000),
+            ),
+        );
+        let v = next_frame(&mut r).await;
+        assert_eq!(
+            (v["type"].as_str(), v["change"].as_str()),
+            (Some("event"), Some("closed"))
+        );
+    }
+
     #[tokio::test]
     async fn a_hub_with_no_epoch_refuses_to_upgrade_and_takes_no_slot() {
         let rig = rig_with_epoch(None);
@@ -2433,4 +2616,5 @@ async fn a_connect_that_cannot_get_a_fresh_poll_counts_the_timeout_and_still_con
     assert_eq!(run.peer.json().await["type"], "storage_alert");
 }
 
+mod events;
 mod revalidation;

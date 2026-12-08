@@ -27,10 +27,12 @@ use super::EventSocketSettings;
 use super::frame::{Inbound, classify, error_close};
 use super::hub::{Frame, Hub, POLL_TIMEOUT};
 use super::liveness::{Action, Liveness, PING_EVERY, PONG_WITHIN};
-use super::message::{Outbound, ResyncReason, encode};
+use super::message::{ChangeDto, Outbound, ResyncReason, encode};
 use super::shutdown::ShutdownSignal;
 use super::slots::Slot;
+use crate::events::{DynFeed, EventDto};
 use crate::revalidation::{self, Ended, Revalidation, Watch};
+use wardenlens_core::events::{Change, FeedError, Transition};
 
 /// A send that does not complete in this long drops the socket (ADR 0007 section 9).
 pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -124,9 +126,80 @@ async fn send_frames<W: Wire>(wire: &mut W, frames: &[Frame]) -> bool {
     true
 }
 
+/// The most events in one `snapshot` message: a worst-case event is under 400 bytes, so a part is
+/// under 4 KiB (a test builds the worst case).
+pub(super) const SNAPSHOT_PART: usize = 10;
+
+/// What a socket listens to: the hub's feed and, when the router has an events port, the
+/// engine's.
+struct Feeds {
+    hub: broadcast::Receiver<Frame>,
+    events: Option<Box<dyn DynFeed>>,
+}
+
+/// The `snapshot` messages of the open events as of `seq`: parts of at most [`SNAPSHOT_PART`], with
+/// `more` on all but the last; an empty open set is one empty part (the client needs the `seq`).
+pub(super) fn snapshot_parts(
+    seq: u64,
+    open: &[Arc<wardenlens_core::events::Event>],
+) -> Vec<Outbound> {
+    let dtos: Vec<EventDto> = open.iter().map(|e| EventDto::from_event(e)).collect();
+    if dtos.is_empty() {
+        return vec![Outbound::Snapshot {
+            seq,
+            events: Vec::new(),
+            more: false,
+        }];
+    }
+    let parts: Vec<&[EventDto]> = dtos.chunks(SNAPSHOT_PART).collect();
+    let last = parts.len().saturating_sub(1);
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| Outbound::Snapshot {
+            seq,
+            events: part.to_vec(),
+            more: i != last,
+        })
+        .collect()
+}
+
+/// The wire message of one transition.
+pub(super) fn event_message(t: &wardenlens_core::events::Transition) -> Outbound {
+    Outbound::Event {
+        seq: t.seq,
+        change: match t.change {
+            Change::Opened => ChangeDto::Opened,
+            // `Change` is non-exhaustive: a change added later is the nearest honest word.
+            Change::Closed => ChangeDto::Closed,
+            _ => ChangeDto::Updated,
+        },
+        event: EventDto::from_event(&t.event),
+    }
+}
+
+/// Subscribes to the events port, if the router has one, and sends the open set as `snapshot`.
+/// The subscription and the snapshot come from one port call, so no transition falls between
+/// them. `Err` means the socket must be dropped.
+async fn join_events<W: Wire>(
+    wire: &mut W,
+    settings: &EventSocketSettings,
+) -> Result<Option<Box<dyn DynFeed>>, ()> {
+    let Some(events) = &settings.events else {
+        return Ok(None);
+    };
+    let joined = events.port.subscribe();
+    for part in snapshot_parts(joined.seq, &joined.open) {
+        if !send_message(wire, &part).await {
+            return Err(());
+        }
+    }
+    Ok(Some(joined.feed))
+}
+
 /// The connect sequence: a poll so the snapshot is never older than the connect, `hello`, the
-/// subscription and the snapshot taken with it, then the poller (if no socket kept it running).
-/// `None` when the socket must be dropped.
+/// subscription and the snapshot taken with it, then the poller (if no socket kept it running),
+/// then the events subscription and its snapshot. `None` when the socket must be dropped.
 ///
 /// If the poll does not finish within [`POLL_TIMEOUT`] times three (each port has its own bound
 /// inside the poll, so one poll takes at most twice that; the rest is waiting for a poll already
@@ -138,7 +211,7 @@ async fn connect<W, D, C, T>(
     hub: &Arc<Hub<D, C, T>>,
     epoch: String,
     settings: &EventSocketSettings,
-) -> Option<broadcast::Receiver<Frame>>
+) -> Option<Feeds>
 where
     W: Wire,
     D: CameraDirectory + Send + Sync + 'static,
@@ -161,9 +234,14 @@ where
     let joined = hub.join(settings.feed_capacity);
     // After the join: the poller stops when nobody is subscribed, so a subscriber must exist.
     hub.ensure_poller(settings.shutdown.clone());
-    send_frames(wire, &joined.snapshot)
-        .await
-        .then_some(joined.feed)
+    if !send_frames(wire, &joined.snapshot).await {
+        return None;
+    }
+    let events = join_events(wire, settings).await.ok()?;
+    Some(Feeds {
+        hub: joined.feed,
+        events,
+    })
 }
 
 /// A socket that missed messages: "replace your whole view with the full connect snapshot that
@@ -172,8 +250,8 @@ where
 async fn resync<W, D, C, T>(
     wire: &mut W,
     hub: &Hub<D, C, T>,
-    capacity: usize,
-) -> Option<broadcast::Receiver<Frame>>
+    settings: &EventSocketSettings,
+) -> Option<Feeds>
 where
     W: Wire,
     D: CameraDirectory + Send + Sync + 'static,
@@ -186,10 +264,52 @@ where
     if !send_message(wire, &resync).await {
         return None;
     }
-    let joined = hub.join(capacity);
-    send_frames(wire, &joined.snapshot)
-        .await
-        .then_some(joined.feed)
+    let joined = hub.join(settings.feed_capacity);
+    if !send_frames(wire, &joined.snapshot).await {
+        return None;
+    }
+    let events = join_events(wire, settings).await.ok()?;
+    Some(Feeds {
+        hub: joined.feed,
+        events,
+    })
+}
+
+/// What arrived on one of the socket's feeds.
+enum Arrived {
+    /// A `camera_health` or `storage_alert` message, already encoded.
+    Frame(Frame),
+    /// A transition of the events feed.
+    Transition(Transition),
+    /// A feed overran: the socket missed messages and must `resync`.
+    Lagged,
+    /// A feed ended: the service is stopping.
+    Closed,
+}
+
+/// The next thing on either feed. Cancel safe: both receives are.
+async fn next_feed(feeds: &mut Feeds) -> Arrived {
+    tokio::select! {
+        received = feeds.hub.recv() => match received {
+            Ok(frame) => Arrived::Frame(frame),
+            Err(RecvError::Lagged(_)) => Arrived::Lagged,
+            Err(RecvError::Closed) => Arrived::Closed,
+        },
+        transition = next_event(&mut feeds.events) => match transition {
+            Ok(t) => Arrived::Transition(t),
+            Err(FeedError::Lagged(_)) => Arrived::Lagged,
+            // `FeedError` is non-exhaustive: `Closed`, and anything added later, ends the socket.
+            Err(_) => Arrived::Closed,
+        },
+    }
+}
+
+/// The next transition of the events feed; never resolves when the socket has none.
+async fn next_event(events: &mut Option<Box<dyn DynFeed>>) -> Result<Transition, FeedError> {
+    match events {
+        Some(feed) => feed.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Whether the socket goes on.
@@ -293,7 +413,7 @@ pub(super) async fn run<W, D, C, T>(
             None => return,
         },
     };
-    let mut feed = match connected {
+    let mut feeds = match connected {
         Ok(feed) => feed,
         Err(stop) => {
             stop.close(&mut wire).await;
@@ -328,25 +448,26 @@ pub(super) async fn run<W, D, C, T>(
                     }
                 }
             },
-            received = feed.recv() => match received {
-                Ok(frame) => {
+            arrived = next_feed(&mut feeds) => match arrived {
+                Arrived::Frame(frame) => {
                     if !send_text(&mut wire, &frame).await {
                         return;
                     }
                 }
-                Err(RecvError::Lagged(_)) => {
-                    let fresh = tokio::select! {
-                        biased;
-                        stop = stopped(&mut shutdown, &mut watch) => {
-                            stop.close(&mut wire).await;
-                            return;
-                        }
-                        f = resync(&mut wire, &hub, settings.feed_capacity) => f,
-                    };
-                    let Some(fresh) = fresh else { return };
-                    feed = fresh;
+                Arrived::Transition(t) => {
+                    if !send_message(&mut wire, &event_message(&t)).await {
+                        return;
+                    }
                 }
-                Err(RecvError::Closed) => {
+                Arrived::Lagged => {
+                    let Some(fresh) =
+                        resynced(&mut wire, &hub, &settings, &mut shutdown, &mut watch).await
+                    else {
+                        return;
+                    };
+                    feeds = fresh;
+                }
+                Arrived::Closed => {
                     close(&mut wire, close_code::AWAY, "going away").await;
                     return;
                 }
@@ -356,6 +477,35 @@ pub(super) async fn run<W, D, C, T>(
                     return;
                 }
             },
+        }
+    }
+}
+
+/// [`resync`] with a stop request watched at every await. `None` when the socket is over (already
+/// closed here if it was a stop).
+async fn resynced<W, D, C, T>(
+    wire: &mut W,
+    hub: &Hub<D, C, T>,
+    settings: &EventSocketSettings,
+    shutdown: &mut ShutdownSignal,
+    watch: &mut Watch,
+) -> Option<Feeds>
+where
+    W: Wire,
+    D: CameraDirectory + Send + Sync + 'static,
+    C: CameraStatus + Send + Sync + 'static,
+    T: StorageStatus + Send + Sync + 'static,
+{
+    let fresh = tokio::select! {
+        biased;
+        stop = stopped(shutdown, watch) => Err(stop),
+        f = resync(wire, hub, settings) => Ok(f),
+    };
+    match fresh {
+        Ok(f) => f,
+        Err(stop) => {
+            stop.close(wire).await;
+            None
         }
     }
 }

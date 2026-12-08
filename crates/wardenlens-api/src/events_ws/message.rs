@@ -1,13 +1,16 @@
 //! The outbound messages of the event socket (ADR 0007 section 9 "Messages"): JSON text frames,
 //! one object each, with `"v": 1` and a `"type"`. This module owns the wire format of the
-//! non-event types `hello`, `resync`, `camera_health` and `storage_alert`; the committed JSON
-//! Schema `events-ws.schema.json` describes them and a test checks the file against these types.
+//! types `hello`, `resync`, `camera_health`, `storage_alert`, `snapshot` and `event`; the committed
+//! JSON Schema `events-ws.schema.json` describes them and a test checks the file against these
+//! types.
 //!
-//! Payloads carry ids, states and percentages only: never camera-sent text, a path or a host.
+//! Payloads carry ids, kinds, states and percentages only: never camera-sent text, a path or a
+//! host.
 
 use serde::Serialize;
 
 use crate::cameras::FailureKindDto;
+use crate::events::EventDto;
 use crate::storage::{ArchiveStateDto, TickErrorDto, UnavailableCauseDto};
 
 /// The protocol version in every envelope.
@@ -97,6 +100,18 @@ pub(super) enum ResyncReason {
     Lagged,
 }
 
+/// What happened to an event (`event.change`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ChangeDto {
+    /// The event was created, open.
+    Opened,
+    /// An open event gained a source or was touched.
+    Updated,
+    /// The event was closed.
+    Closed,
+}
+
 /// A message the server sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -112,9 +127,28 @@ pub(super) enum Outbound {
     CameraHealth(CameraHealth),
     /// The storage thresholds.
     StorageAlert(StorageAlert),
+    /// The open events as of `seq`, in one or more messages (`more` is true on all but the last);
+    /// the client applies only `event` messages with a larger `seq`.
+    Snapshot {
+        /// The sequence number of the last transition reflected in the open set; 0 if none.
+        seq: u64,
+        /// The open events of this part.
+        events: Vec<EventDto>,
+        /// True when another `snapshot` part follows.
+        more: bool,
+    },
+    /// One change to an event, carrying the whole event after it.
+    Event {
+        /// The transition's sequence number.
+        seq: u64,
+        /// What happened.
+        change: ChangeDto,
+        /// The event after the change.
+        event: EventDto,
+    },
     /// "Replace your whole view with the full connect snapshot that follows." Socket-wide: it
-    /// covers every kind of message the socket carries (today `camera_health` and `storage_alert`;
-    /// task #313 adds the events snapshot to the same sequence).
+    /// covers every kind of message the socket carries (`camera_health`, `storage_alert` and the
+    /// events `snapshot`).
     Resync {
         /// Why.
         reason: ResyncReason,

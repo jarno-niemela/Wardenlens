@@ -1,9 +1,9 @@
 //! The event WebSocket `GET /api/v1/events/ws` (ADR 0007 section 9): server push only, JSON text
 //! frames, `wss` on the TLS listener and plain `ws` on loopback.
 //!
-//! This task (#300) owns the socket's plumbing and the two non-event message types,
-//! `camera_health` and `storage_alert`, fed from the camera and storage ports. The event
-//! messages are #313's. Credential re-validation (`4401`, `1011`, #490) is in [`crate::revalidation`]; the
+//! Task #300 owns the socket's plumbing and the `camera_health` and `storage_alert` messages, fed
+//! from the camera and storage ports; task #313 adds the `snapshot` and `event` messages, fed from
+//! the events port ([`crate::with_events`]). Credential re-validation (`4401`, `1011`, #490) is in [`crate::revalidation`]; the
 //! upgrade's own lookup is the layer's, bounded by the same 16 lookup permits and 2 s deadline as
 //! every REST route (in the wiring's store adapter).
 //!
@@ -53,6 +53,7 @@ pub use self::shutdown::{ShutdownSignal, ShutdownTrigger, shutdown_channel};
 use self::slots::Refusal;
 use crate::auth::Caller;
 use crate::error::ErrorBody;
+use crate::events::EventSettings;
 use crate::revalidation::{LookupStart, Revalidate};
 
 /// The inbound ceiling, set as both `max_message_size` and `max_frame_size` (ADR 0007 section 9).
@@ -74,6 +75,9 @@ pub struct EventSocketSettings {
     shutdown: ShutdownSignal,
     clock: Arc<dyn Clock + Send + Sync>,
     feed_capacity: usize,
+    /// The events port, when the router has one ([`crate::with_events`]); without it the socket
+    /// carries `camera_health` and `storage_alert` only.
+    events: Option<EventSettings>,
 }
 
 impl EventSocketSettings {
@@ -93,7 +97,14 @@ impl EventSocketSettings {
             shutdown,
             clock,
             feed_capacity: hub::DEFAULT_FEED_CAPACITY,
+            events: None,
         }
+    }
+
+    /// The same settings with the events port the router was given.
+    pub(crate) fn with_event_port(mut self, events: EventSettings) -> Self {
+        self.events = Some(events);
+        self
     }
 
     /// The feed's capacity in messages (default 4,096, ADR 0007 section 9 "Lag"); a socket that
@@ -144,6 +155,7 @@ pub(crate) async fn events_ws<D, C, T>(
     State(hub): State<Arc<Hub<D, C, T>>>,
     Extension(caller): Extension<Caller>,
     settings: Option<Extension<EventSocketSettings>>,
+    events: Option<Extension<EventSettings>>,
     checker: Option<Extension<Arc<dyn Revalidate>>>,
     Extension(lookup_start): Extension<LookupStart>,
     ws: WebSocketUpgrade,
@@ -155,6 +167,10 @@ where
 {
     let Some(Extension(settings)) = settings else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let settings = match events {
+        Some(Extension(events)) => settings.with_event_port(events),
+        None => settings,
     };
     // Without a way to re-validate, a socket would never learn its credential was revoked: fail
     // closed, as for missing settings.
