@@ -841,5 +841,6 @@ mod headers_288;
 pub(crate) mod live;
 mod live_ws;
 mod recordings;
+mod schema_names;
 mod storage;
 mod transfer_support;

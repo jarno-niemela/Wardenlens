@@ -233,6 +233,18 @@ api_enum! {
     }
 }
 
+api_enum! {
+    /// The volume a recorded segment was on when listed (`StorageTierDto`, not the usage figures of `TierDto`).
+    StorageTier {
+        /// The fast volume.
+        Hot = "hot",
+        /// The archive volume.
+        Archive = "archive",
+        /// A tier this API version does not know.
+        Other = "other",
+    }
+}
+
 api_type! {
     /// The vendor and model of a camera.
     ModelDto = "ModelDto" {
@@ -353,7 +365,7 @@ api_type! {
         /// Size in bytes.
         bytes: u64,
         /// The tier holding the file.
-        tier: TierDto,
+        tier: StorageTier,
     }
 }
 
@@ -478,5 +490,9 @@ pub const ENUMS: &[EnumInfo] = &[
     EnumInfo {
         schema: "FailureKindDto",
         values: FailureKind::VALUES,
+    },
+    EnumInfo {
+        schema: "StorageTierDto",
+        values: StorageTier::VALUES,
     },
 ];
