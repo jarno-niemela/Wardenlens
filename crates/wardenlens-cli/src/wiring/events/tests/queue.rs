@@ -149,3 +149,20 @@ fn a_new_transition_for_an_id_in_flight_queues_behind_it() {
     assert_eq!(first[0].change, Change::Opened);
     assert_eq!(q.take_batch(1)[0].change, Change::Closed);
 }
+
+/// A drop is reported once per increase, per kind.
+#[test]
+fn new_drops_are_reported_once_per_increase() {
+    use super::super::queue::QueueCounters;
+    use super::super::writer::new_drops;
+    let c = |write_overflow, lost_closed| QueueCounters {
+        write_overflow,
+        lost_closed,
+    };
+    let mut seen = c(0, 0);
+    assert_eq!(new_drops(c(0, 0), &mut seen), (false, false));
+    assert_eq!(new_drops(c(2, 0), &mut seen), (true, false));
+    assert_eq!(new_drops(c(2, 0), &mut seen), (false, false), "once");
+    assert_eq!(new_drops(c(2, 1), &mut seen), (false, true));
+    assert_eq!(new_drops(c(3, 2), &mut seen), (true, true));
+}

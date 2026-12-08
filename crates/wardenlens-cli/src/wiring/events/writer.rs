@@ -79,6 +79,7 @@ where
     S::Error: Send + Fault,
 {
     let mut counters = WriterCounters::default();
+    let mut seen = super::queue::QueueCounters::default();
     loop {
         // A pending wake is a stored permit: whatever was queued before this wait is not missed.
         let woke = tokio::select! {
@@ -93,6 +94,7 @@ where
             tokio::time::sleep(settings.batch_window).await;
         }
         flush(&*store, &hub, &settings, &stop, &mut counters).await;
+        report_drops(hub.queue_counters(), &mut seen);
     }
     flush(&*store, &hub, &settings, &stop, &mut counters).await;
     let left = u64::try_from(hub.queued()).unwrap_or(u64::MAX);
@@ -104,6 +106,38 @@ where
         );
     }
     counters
+}
+
+/// Which drops are new since `seen` (overflow, lost closes); `seen` becomes `now`.
+pub(crate) fn new_drops(
+    now: super::queue::QueueCounters,
+    seen: &mut super::queue::QueueCounters,
+) -> (bool, bool) {
+    let new = (
+        now.write_overflow > seen.write_overflow,
+        now.lost_closed > seen.lost_closed,
+    );
+    *seen = now;
+    new
+}
+
+/// Logs what the queue dropped since the last look, once per increase: a drop is never silent
+/// (ADR 0007 section 6: `events_write_overflow`, and `events_lost_closed` as a health error).
+fn report_drops(now: super::queue::QueueCounters, seen: &mut super::queue::QueueCounters) {
+    let (overflow, lost) = new_drops(now, seen);
+    if overflow {
+        tracing::warn!(
+            dropped = now.write_overflow,
+            "events_write_overflow: the write queue is full; an event is stored when it closes"
+        );
+    }
+    if lost {
+        tracing::error!(
+            health = "events_lost_closed",
+            dropped = now.lost_closed,
+            "the write queue is at its ceiling; a closed event was dropped"
+        );
+    }
 }
 
 /// What the writer needs to know of a store error.
