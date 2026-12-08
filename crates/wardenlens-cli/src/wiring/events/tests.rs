@@ -21,6 +21,7 @@ use wardenlens_core::time::{MonoMs, UnixMs};
 
 use super::*;
 
+mod bench;
 mod engine;
 mod hub;
 mod maintenance;
