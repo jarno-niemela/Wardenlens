@@ -11,6 +11,7 @@ pub mod session;
 pub mod stream;
 pub mod theme;
 pub mod tiles;
+pub mod timeline;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
@@ -18,6 +19,8 @@ mod app;
 mod live;
 #[cfg(target_arch = "wasm32")]
 mod player;
+#[cfg(target_arch = "wasm32")]
+mod recorded;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 

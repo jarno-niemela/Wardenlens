@@ -6,7 +6,7 @@ use super::*;
 
 /// The committed file's hash (ADR 0011 section 8: the pin is the committed file's hash, not a claim that
 /// regenerating gives the same bytes). Re-pin in the commit that regenerates the file.
-const FIXTURE_SHA256: &str = "b4f2106aef7ddc14ab0e4e46fcdcff4c77209e9275b39163aa9ae51f44ebec8e";
+const FIXTURE_SHA256: &str = "026e0286c5b2f8589c27581c9c3980fcedb0bf4cd9cef7c1cc6db67b27f5407f";
 
 #[test]
 fn the_committed_fixture_is_the_pinned_one() {

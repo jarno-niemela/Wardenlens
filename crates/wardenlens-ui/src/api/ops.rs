@@ -248,6 +248,35 @@ pub const LIVE_STREAM_WS: Op = Op {
     response: None,
 };
 
+/// `GET /api/v1/cameras/{id}/clip`: a recorded range as one fragmented MP4 (ADR 0008 section 10), played in the
+/// full-screen view (task #309) and saved with `download=1`. The body is read as bytes by the player, never as JSON, so
+/// there is no response type. `from` and `to` are RFC 3339 (`timeline::rfc3339`); `download` is `1` or absent.
+pub const GET_CLIP: Op = Op {
+    id: "get_clip",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/cameras/{id}/clip",
+    path_params: &["id"],
+    query: &[
+        QueryParam {
+            name: "from",
+            kind: QueryKind::String,
+            required: true,
+        },
+        QueryParam {
+            name: "to",
+            kind: QueryKind::String,
+            required: true,
+        },
+        QueryParam {
+            name: "download",
+            kind: QueryKind::String,
+            required: false,
+        },
+    ],
+    request: None,
+    response: None,
+};
+
 /// Every operation the UI may call. A page task adds its rows here and nowhere else.
 pub const OPS: &[Op] = &[
     HEALTH,
@@ -260,4 +289,5 @@ pub const OPS: &[Op] = &[
     GET_PREFERENCES,
     LIVE_STREAM,
     LIVE_STREAM_WS,
+    GET_CLIP,
 ];

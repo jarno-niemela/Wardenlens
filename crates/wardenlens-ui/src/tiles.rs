@@ -42,13 +42,37 @@ pub mod hooks {
     /// `data-hook` of the offline time text inside an offline tile.
     pub const HOOK_SINCE: &str = "tile-offline-since";
 
-    /// The full-screen live view (task #305): a dialog over the grid. Carries `data-camera-id`, `data-stream-state`
-    /// (`stopped`, `connecting`, `playing`, `retrying` or `failed`) and `data-transport` (`none`, `http` or `ws`).
+    /// The full-screen view (task #305): a dialog over the grid. Carries `data-camera-id`, `data-view` (`live` or
+    /// `recorded`, task #309), `data-stream-state` (`stopped`, `connecting`, `playing`, `retrying` or `failed`) and
+    /// `data-transport` (`none`, `http` or `ws`).
     pub const FULL: &str = "live-full";
     /// The `<video>` of the full-screen view.
     pub const FULL_VIDEO: &str = "live-full-video";
     /// The close button of the full-screen view.
     pub const FULL_CLOSE: &str = "live-full-close";
+    /// The bar under the video of the full-screen view (task #309): the timeline and the controls. Carries
+    /// `data-clip-state` (`none`, `loading`, `no-recording`, `busy`, `too-large`, `unplayable` or `failed`),
+    /// `data-clip-start` and `data-clip-end` (Unix ms of the clip that plays, absent when none does), `data-playhead` (Unix
+    /// ms, absent when live), `data-speed` (thousandths) and `data-saved` (downloads handed to the browser so far).
+    pub const PLAYBACK: &str = "live-playback";
+    /// The notice of the bar: always present, `hidden` while the clip state is `none`.
+    pub const PLAYBACK_NOTICE: &str = "live-playback-notice";
+    /// The timeline, a slider over the last hour. Carries `data-recordings` (`loading`, `ready` or `failed`),
+    /// `data-spans` (the recorded stretches drawn), `data-window-start` and `data-window-end` (Unix ms). Its
+    /// `.timeline-span` children are the recorded stretches and `.timeline-playhead` is the playhead.
+    pub const TIMELINE: &str = "live-timeline";
+    /// The time of the playhead, or "Live".
+    pub const PLAYBACK_CLOCK: &str = "live-playback-clock";
+    /// The previous-recording button.
+    pub const PREVIOUS: &str = "live-previous";
+    /// The next-recording button.
+    pub const NEXT: &str = "live-next";
+    /// The speed button.
+    pub const SPEED: &str = "live-speed";
+    /// The download button.
+    pub const DOWNLOAD: &str = "live-download";
+    /// The go-live button.
+    pub const GO_LIVE: &str = "live-go-live";
     /// The class of the link that covers a tile and opens it full screen.
     pub const OPEN_CLASS: &str = "tile-open";
     /// `data-hook` of that link.
@@ -56,7 +80,24 @@ pub mod hooks {
 
     /// Every id above, for the uniqueness test.
     pub const IDS: &[&str] = &[
-        PAGE, GRID, MORE, NOTICE, RETRY, STALE, FULL, FULL_VIDEO, FULL_CLOSE,
+        PAGE,
+        GRID,
+        MORE,
+        NOTICE,
+        RETRY,
+        STALE,
+        FULL,
+        FULL_VIDEO,
+        FULL_CLOSE,
+        PLAYBACK,
+        PLAYBACK_NOTICE,
+        TIMELINE,
+        PLAYBACK_CLOCK,
+        PREVIOUS,
+        NEXT,
+        SPEED,
+        DOWNLOAD,
+        GO_LIVE,
     ];
 }
 

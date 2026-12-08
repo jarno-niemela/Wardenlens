@@ -22,7 +22,8 @@ use crate::api::types::{CameraDto, CameraList, Preferences};
 use crate::layout::{Layout, Viewport, layout, more_count};
 use crate::player::{Status, TileStream};
 use crate::ready::live_data_ready;
-use crate::routes::{Section, fullscreen_camera, fullscreen_path};
+use crate::recorded::playback_bar;
+use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_time};
 use crate::session::SessionState;
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
@@ -515,6 +516,9 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
 #[component]
 fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback) -> impl IntoView {
     let navigate = use_navigate();
+    // Where the address says the view is (task #309): `?t=<UTC ms>` is recorded playback from there, anything else is live.
+    let search = use_location().search;
+    let at = Memo::new(move |_| playback_time(&search.get()));
     let name = {
         let id = id.clone();
         Memo::new(move |_| {
@@ -536,7 +540,8 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
             let Some(video) = video_ref.get() else {
                 return;
             };
-            let want = playback.visible.get();
+            // Recorded playback closes the live request: one `<video>`, one source at a time.
+            let want = playback.visible.get() && at.with(Option::is_none);
             stream.update_value(|slot| {
                 let full = slot.get_or_insert_with(|| {
                     // Known limit: `has_sub` is read once, untracked. On a deep link (`/live/<id>` opened before the camera
@@ -639,8 +644,12 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
             id=hooks::FULL
             role="dialog"
             aria-modal="true"
-            aria-label=move || name.get().map(|n| format!("{n}, live"))
-            data-camera-id=id
+            aria-label=move || {
+                name.get()
+                    .map(|n| format!("{n}, {}", if at.with(Option::is_some) { "recording" } else { "live" }))
+            }
+            data-camera-id=id.clone()
+            data-view=move || if at.with(Option::is_some) { "recorded" } else { "live" }
             data-stream-state=move || status.get().attribute()
             data-transport=move || transport.get()
             on:pointerdown=on_down
@@ -655,6 +664,7 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
                 playsinline
                 aria-hidden="true"
             ></video>
+            {playback_bar(id.clone(), video_ref, at, playback.visible, playback.session, playback.csrf())}
             <p class="live-full-name">{move || name.get()}</p>
             <button
                 class="live-full-close"

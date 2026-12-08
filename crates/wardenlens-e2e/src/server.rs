@@ -13,11 +13,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use wardenlens_api::{
-    CsrfKey, LiveSettings, SessionConfig, SessionPorts, UiAssets, router_with_sessions, with_live,
+    ClipSettings, CsrfKey, LiveSettings, SessionConfig, SessionPorts, UiAssets,
+    router_with_sessions, with_clips, with_live,
 };
 use wardenlens_core::config::{AllowedOrigin, Environment};
+use wardenlens_core::live::ClipLimits;
 use wardenlens_core::session::SessionLimits;
-use wardenlens_core::storage::MemorySegmentFiles;
 
 use crate::error::Error;
 use crate::world::World;
@@ -210,7 +211,7 @@ fn build_router(
         world.clone(),
         world.clone(),
         world.clone(),
-        MemorySegmentFiles::new(),
+        world.segment_files(),
         SessionPorts {
             users: world.clone(),
             sessions: world.clone(),
@@ -220,10 +221,25 @@ fn build_router(
         },
     )
     .map_err(|e| Error::Router(e.to_string()))?;
-    Ok(match live {
+    // The clip routes (task #309) over the world's recordings, with the world's clock.
+    let router = with_clips(
+        router,
+        ClipSettings::new(ClipLimits::default(), world.clock()),
+    );
+    let router = match live {
         Some(settings) => with_live(router, settings),
         None => router,
-    })
+    };
+    // The outermost layer: every request the server sees is logged, so a test can read what the page asked for.
+    let log = world.request_log();
+    Ok(router.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            if let Some(target) = request.uri().path_and_query() {
+                log.push(target.as_str());
+            }
+            next.run(request)
+        },
+    )))
 }
 
 #[cfg(test)]
