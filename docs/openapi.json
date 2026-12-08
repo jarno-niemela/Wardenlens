@@ -384,7 +384,7 @@
             "type": "integer"
           },
           "tier": {
-            "$ref": "#/components/schemas/TierDto",
+            "$ref": "#/components/schemas/StorageTierDto",
             "description": "The volume the segment was on when listed; it can move later."
           }
         },
@@ -477,6 +477,15 @@
           "floor_breaches_total"
         ],
         "type": "object"
+      },
+      "StorageTierDto": {
+        "description": "The volume a segment is on.",
+        "enum": [
+          "hot",
+          "archive",
+          "other"
+        ],
+        "type": "string"
       },
       "StreamsDto": {
         "description": "RTSP paths, structurally redacted, whatever a parameter is called. In the query (after\nthe first `?`) every `name=value` is cut at the next `&` and the value replaced by `***`;\nin the path part, the rest of any `/` segment after an `=` is replaced by `***`. Names and\nplain segments are kept; the real path stays inside the server.",
