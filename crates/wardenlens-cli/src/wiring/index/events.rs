@@ -75,13 +75,6 @@ fn list_error(e: &IndexError) -> EventListError {
 }
 
 impl SharedIndex {
-    /// Waits for the request-path closures still running (see `IndexCell::quiesce`), so that once
-    /// this handle and its clones are dropped the index is closed. `false` on `limit`. Here, with
-    /// the calls whose abandonment at a deadline it answers (a store call dropped at the stop).
-    pub(crate) async fn quiesce(&self, limit: std::time::Duration) -> bool {
-        self.cell.quiesce(limit).await
-    }
-
     async fn event_write<R, F>(&self, work: F) -> Result<R, EventStoreError>
     where
         R: Send + 'static,

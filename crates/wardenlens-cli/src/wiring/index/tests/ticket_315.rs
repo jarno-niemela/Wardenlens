@@ -309,9 +309,9 @@ async fn quiesce_waits_for_an_abandoned_closure_and_the_index_is_then_reopenable
         let _ = call.await;
         // The closure cannot end before the release below, so this is false whatever the speed
         // of the host; the short limit is only how long the test waits to learn it.
-        assert!(!index.quiesce(Duration::from_millis(20)).await);
+        assert!(!index.cell.quiesce(Duration::from_millis(20)).await);
         release.send(()).unwrap();
-        assert!(index.quiesce(HANG).await, "the closure ended");
+        assert!(index.cell.quiesce(HANG).await, "the closure ended");
         drop(index);
         drop(background);
         let reopened = Index::open(&dir.path().join("state/index.db"));

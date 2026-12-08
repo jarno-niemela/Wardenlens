@@ -41,8 +41,10 @@
 //!
 //! **Shutdown**: the API stops accepting, ingest is cancelled, each recorder drains its queue and
 //! flushes and indexes its open segment, the storage thread finishes its tick; all of it within
-//! the deadline ([`Tuning::shutdown_deadline`]). When a part overruns it, [`run`] returns
-//! [`ServeError::ShutdownTimeout`] and the caller must release the runtime with
+//! the deadline ([`Tuning::shutdown_deadline`]); then `run` waits, inside the same deadline and for at most
+//! [`Tuning::index_drain`], until nothing holds the index any more (`SharedIndex::close`: a closure, a download
+//! thread, an abandoned camera set-up, the login job), so `Clean` means the index is closed. When a part overruns it, [`run`] returns
+//! [`ServeError::ShutdownTimeout`] (or, for the index, [`ServeError::IndexBusyAtShutdown`]) and the caller must release the runtime with
 //! [`release_runtime_within`], which abandons blocking tasks instead of waiting for them: a tokio runtime
 //! dropped normally waits without limit for `spawn_blocking` work (a storage tick of up to 64
 //! moves, a recorder stuck in `fsync`). Abandoning a tier move or a `.part` file is crash-safe
@@ -102,7 +104,9 @@ use self::storage_task::Wake;
 const MAX_SEGMENT_BYTES: u64 = 1 << 30;
 /// How often the storage loop ticks when nothing wakes it earlier.
 pub(crate) const STORAGE_INTERVAL: Duration = Duration::from_secs(30);
-/// How long shutdown may take (ticket #68: exit 0 within 10 s).
+/// How long shutdown may take (ticket #68: exit 0 within 10 s). **Everything is inside it**, the
+/// wait for the last handle on the index too ([`Tuning::index_drain`] is cut to what is left):
+/// `Ok(Stopped::Clean)` is never later than this after the signal.
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
 /// One camera to run: what the API shows of it, the source its main stream is read from and, when the camera
@@ -122,6 +126,9 @@ pub(crate) type LiveProbe = Arc<std::sync::Mutex<Vec<wardenlens_live::HubHandle<
 pub(crate) struct Tuning {
     pub(crate) storage_interval: Duration,
     pub(crate) shutdown_deadline: Duration,
+    /// The most the stop waits, after every task has stopped and inside `shutdown_deadline`,
+    /// for the last handle on the index to go ([`INDEX_DRAIN`]).
+    pub(crate) index_drain: Duration,
     pub(crate) http: HttpLimits,
     pub(crate) supervisor: SupervisorConfig,
     pub(crate) recorder: RecorderConfig,
@@ -171,6 +178,7 @@ impl Default for Tuning {
         Self {
             storage_interval: STORAGE_INTERVAL,
             shutdown_deadline: SHUTDOWN_DEADLINE,
+            index_drain: INDEX_DRAIN,
             http: HttpLimits::default(),
             supervisor: SupervisorConfig::default(),
             recorder: RecorderConfig::default(),
@@ -219,6 +227,10 @@ pub(crate) enum ServeError {
     /// Some part of the service was still running when the deadline passed.
     #[error("the service did not stop within {0:?}")]
     ShutdownTimeout(Duration),
+    /// Every part stopped in time, but a handle on the index was still held when the stop
+    /// deadline (or [`Tuning::index_drain`], whichever is first) ended: the index is not closed.
+    #[error("the index was still in use when the service stopped")]
+    IndexBusyAtShutdown,
 }
 
 /// The wall clock, for arrival times and tick times.
@@ -466,28 +478,61 @@ where
         stop_http,
         cancel,
     };
-    shut_down_and_close(parts, &index, tuning.shutdown_deadline, &tuning.stats).await
+    shut_down_and_close(parts, (index, files), &tuning).await
 }
 
-/// [`shut_down`], then waits for the index closures still running. A store call abandoned at the
-/// deadline (an event write or a heartbeat on the blocking pool) still holds the index: waiting
-/// for it makes `run` returning mean that the index is closed.
+/// [`shut_down`], then closes the index: waits for the request-path closures, drops the handles
+/// `run` holds (`index`, the request `files`), and waits until no other handle is left either
+/// ([`SharedIndex::close`]). A store call abandoned at the deadline, a download thread opening
+/// its file, an abandoned camera set-up and the login job all hold the index past their tasks.
+///
+/// The whole is inside the one stop deadline (`tuning.shutdown_deadline`, 10 s from the signal):
+/// the wait for the index is at most `tuning.index_drain` and never past the deadline. When the
+/// index is still held then, the answer is [`ServeError::IndexBusyAtShutdown`] (exit 1), never
+/// `Clean`: `Ok(Stopped::Clean)` means that every task has stopped and the index is closed.
 async fn shut_down_and_close(
     parts: Parts,
-    index: &SharedIndex,
-    limit: Duration,
-    stats: &ConnectionStats,
+    (index, files): (SharedIndex, RequestFiles),
+    tuning: &Tuning,
 ) -> Result<Stopped, ServeError> {
-    let stopped = shut_down(parts, limit, stats).await?;
-    if !index.quiesce(INDEX_DRAIN).await {
-        tracing::error!("an index call was still running at shutdown; the index is not closed");
-        return Err(ServeError::ShutdownTimeout(INDEX_DRAIN));
-    }
+    // A deadline that cannot be represented is "now": stop as fast as possible.
+    let now = Instant::now();
+    let deadline = now.checked_add(tuning.shutdown_deadline).unwrap_or(now);
+    let stopped = shut_down(parts, deadline, tuning.shutdown_deadline, &tuning.stats).await?;
+    // The request files hold a handle on the index (the downloads' segment row).
+    drop(files);
+    close_index(
+        index,
+        drain_until(Instant::now(), deadline, tuning.index_drain),
+    )
+    .await?;
     Ok(stopped)
 }
 
-/// How long the shutdown waits for index closures still running after every task has stopped:
-/// a closure's own deadline is at most 2.5 s (ADR 0009 section 7), so this is that plus a margin.
+/// How long the index may still be held after every task has stopped: `drain` from `now`, and
+/// never past the stop `deadline` (so the exit is never later than the documented 10 s). A
+/// `drain` that cannot be represented is "now".
+fn drain_until(now: Instant, deadline: Instant, drain: Duration) -> Instant {
+    now.checked_add(drain).unwrap_or(now).min(deadline)
+}
+
+/// Closes `index` by `until` ([`SharedIndex::close`]); the recorders and the storage thread were
+/// joined in `shut_down`, with their handles.
+///
+/// # Errors
+/// [`ServeError::IndexBusyAtShutdown`] when a closure or another handle still holds it then.
+async fn close_index(index: SharedIndex, until: Instant) -> Result<(), ServeError> {
+    if index.close(until).await {
+        Ok(())
+    } else {
+        tracing::error!("the index was still in use at shutdown; it is not closed");
+        Err(ServeError::IndexBusyAtShutdown)
+    }
+}
+
+/// The default of [`Tuning::index_drain`]: how long the stop waits for the index handles still
+/// held after every task has stopped (a closure's own deadline is at most 2.5 s, ADR 0009
+/// section 7, so this is that plus a margin). Never past the stop deadline.
 const INDEX_DRAIN: Duration = Duration::from_secs(3);
 
 /// The signal as a token, so start-up and the running service can both wait on it; the task that
@@ -700,15 +745,13 @@ struct Parts {
     cancel: CancelToken,
 }
 
-/// Stops every part within `limit`.
+/// Stops every part by `deadline` (`limit` from the signal, for the error).
 async fn shut_down(
     parts: Parts,
+    deadline: Instant,
     limit: Duration,
     stats: &ConnectionStats,
 ) -> Result<Stopped, ServeError> {
-    // A deadline that cannot be represented is "now": stop as fast as possible.
-    let now = Instant::now();
-    let deadline = now.checked_add(limit).unwrap_or(now);
     parts.stop_http.cancel();
     parts.cancel.cancel();
     // The event service stops beside the recorders, under the same deadline, and is joined after

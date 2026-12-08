@@ -600,7 +600,13 @@ async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
             Duration::from_millis(500)
         };
         let started = std::time::Instant::now();
-        let result = shut_down(parts, deadline, &ConnectionStats::default()).await;
+        let result = shut_down(
+            parts,
+            Instant::now() + deadline,
+            deadline,
+            &ConnectionStats::default(),
+        )
+        .await;
         assert_eq!(result.is_ok(), clean, "stalls={stalls}: {result:?}");
         assert!(started.elapsed() < GUARD, "{:?}", started.elapsed());
     }

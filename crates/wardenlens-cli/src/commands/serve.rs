@@ -97,7 +97,7 @@ impl CommandError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Config(e) => e.exit_code(),
-            Self::Serve(ServeError::ShutdownTimeout(_)) => 1,
+            Self::Serve(ServeError::ShutdownTimeout(_) | ServeError::IndexBusyAtShutdown) => 1,
             _ => 2,
         }
     }
@@ -444,6 +444,25 @@ mod tests {
         }
     }
 
+    /// Makes `set_default` safe to read back from another thread's log calls (#601).
+    ///
+    /// `tracing` caches, per call site, whether any subscriber wants it. While **one** dispatcher
+    /// exists in the process it computes that from the *registering thread's own* default, so a
+    /// parallel test that reaches a call site first (with no subscriber on its thread) caches "never"
+    /// for everyone, and the capturing test then misses a line (the `tapo-like` line, seen on 16
+    /// test threads). From the second dispatcher on, every registration asks all of them. Two
+    /// dispatchers are therefore kept alive for the whole process, made before the test installs
+    /// its own.
+    fn consult_every_subscriber() {
+        static KEEP: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| {
+            [
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            ]
+        });
+    }
+
     struct Site {
         _dir: tempfile::TempDir,
         config: Config,
@@ -577,6 +596,7 @@ mod tests {
     #[test]
     fn a_camera_gets_an_event_source_only_when_its_model_lists_onvif_events_and_the_rest_log_once()
     {
+        consult_every_subscriber();
         let capture = Capture::default();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()

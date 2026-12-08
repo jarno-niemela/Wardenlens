@@ -220,8 +220,8 @@ impl IndexCell {
         let permits = self.acquire(caller, wait).await?;
         let cell = Arc::clone(self);
         // The handle on the cell and then the permits are released last, in this order, inside the
-        // closure: a holder of every permit (`quiesce`) is therefore sure that no closure still
-        // holds the cell, and so the index.
+        // closure: a holder of every permit (`quiesce`) is therefore sure that no closure of this
+        // function still holds the cell (other holders: see `quiesce`).
         tokio::task::spawn_blocking(move || {
             let done = cell.locked(&permits, deadline, work);
             drop(cell);
@@ -285,13 +285,28 @@ impl IndexCell {
     }
 
     /// Waits until every closure that took a permit has returned and dropped its handle on the
-    /// cell, for at most `limit` (tokio time). `false` when one is still running then (a blocking
-    /// closure cannot be cancelled: the future that started it may long be dropped).
+    /// cell, for at most `limit` (tokio time), and then **closes both semaphores**, so that no
+    /// closure can start afterwards: a later `read`, `write` or `read_blocking_until` answers
+    /// [`RequestError::Failed`] without running. `false` when one is still running at `limit`
+    /// (a blocking closure cannot be cancelled: the future that started it may long be dropped);
+    /// the semaphores stay open then.
+    ///
+    /// This covers the closures of [`run`](Self::run) only. A download's thread holds the cell
+    /// outside its permit window (the row read releases the permit before the file is opened),
+    /// and so do a camera set-up and the login job: the one answer to "is the index closed" is
+    /// `SharedIndex::close`, which waits for the cell itself to be dropped.
     pub(super) async fn quiesce(&self, limit: Duration) -> bool {
         let all = u32::try_from(LOOKUP_PERMITS).unwrap_or(u32::MAX);
-        tokio::time::timeout(limit, Arc::clone(&self.permits).acquire_many_owned(all))
-            .await
-            .is_ok_and(|p| p.is_ok())
+        let Ok(Ok(held)) =
+            tokio::time::timeout(limit, Arc::clone(&self.permits).acquire_many_owned(all)).await
+        else {
+            return false;
+        };
+        // Closed while every permit is held, so no acquirer slips in between the two.
+        self.permits.close();
+        self.preauth.close();
+        drop(held);
+        true
     }
 
     #[cfg(test)]

@@ -838,3 +838,7 @@ mod adversary_509_r3;
 mod scan_r4;
 
 mod adversary_509_r4;
+
+mod adv_315_r3;
+
+mod ticket_601;

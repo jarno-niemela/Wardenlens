@@ -24,7 +24,10 @@
 //! through `SegmentLookup` (a blocking read on the download's own thread, which
 //! `MAX_DOWNLOADS` caps). A test scans this directory for what the types do not cover.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::recording::SegmentRecord;
@@ -142,6 +145,47 @@ impl SharedIndex {
         F: FnOnce(&mut Index) -> R + Send + 'static,
     {
         self.cell.write(work).await
+    }
+}
+
+/// How often [`SharedIndex::close`] looks again whether the last handle on the cell has gone.
+const CLOSE_POLL: Duration = Duration::from_millis(5);
+
+impl SharedIndex {
+    /// Ends the process's use of the index: waits for the request-path closures
+    /// (`IndexCell::quiesce`, which sees the closures of `read` and `write` only) and so refuses
+    /// any later one, drops this handle, and waits until **every other** handle on the cell is gone too, all by `until`. `true` means the cell, and
+    /// so the [`Index`] and its descriptors, has been dropped: the file can be opened afresh.
+    ///
+    /// The other holders are the ones outside the permit window: a download thread that is
+    /// opening its file (the request files hold a [`SharedIndex`]), a camera set-up abandoned at
+    /// the stop (a [`BackgroundIndex`]), the detached login job, a connection or socket task the
+    /// router still runs. The wait is on a `Weak` of the cell, so none of them can be missed; it
+    /// is polled on tokio time ([`CLOSE_POLL`]), so a paused-time test moves it.
+    pub(crate) async fn close(self, until: Instant) -> bool {
+        let weak = Arc::downgrade(&self.cell);
+        let drained = self
+            .cell
+            .quiesce(until.saturating_duration_since(Instant::now()))
+            .await;
+        drop(self);
+        drained && gone(&weak, until).await
+    }
+}
+
+/// Waits until `cell` has no strong handle left, or `until`. The count is read again after the
+/// last sleep, so a handle dropped just at `until` still counts.
+async fn gone(cell: &Weak<IndexCell>, until: Instant) -> bool {
+    loop {
+        if cell.strong_count() == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        let next = now.checked_add(CLOSE_POLL).unwrap_or(until);
+        tokio::time::sleep_until(next.min(until)).await;
     }
 }
 

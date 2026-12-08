@@ -1,0 +1,207 @@
+//! #601: what `quiesce` and `close` guarantee about the index handles that outlive a closure.
+
+use wardenlens_core::token_store::TokenStore;
+use wardenlens_storage::{LookupError, SegmentLookup};
+
+use super::*;
+
+/// Every way into the index from the request path, as one call each.
+#[derive(Debug, Clone, Copy)]
+enum Entry {
+    Read,
+    PreauthRead,
+    Write,
+    TokenFind,
+    SegmentRow,
+}
+
+const ENTRIES: [Entry; 5] = [
+    Entry::Read,
+    Entry::PreauthRead,
+    Entry::Write,
+    Entry::TokenFind,
+    Entry::SegmentRow,
+];
+
+/// Calls `entry` and says whether it answered `Failed` (a closed cell) without running its work.
+async fn refused_as_closed(index: &SharedIndex, entry: Entry, token: &Token) -> bool {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&ran);
+    let refused = match entry {
+        Entry::Read => matches!(
+            index
+                .read(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })
+                .await,
+            Err(RequestError::Failed)
+        ),
+        Entry::PreauthRead => matches!(
+            index
+                .read_preauth(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })
+                .await,
+            Err(RequestError::Failed)
+        ),
+        Entry::Write => matches!(
+            index
+                .write(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })
+                .await,
+            Err(RequestError::Failed)
+        ),
+        Entry::TokenFind => matches!(
+            index.find(token.id()).await,
+            Err(wardenlens_core::token_store::TokenStoreError::Failed)
+        ),
+        Entry::SegmentRow => {
+            let lookup = index.clone();
+            let got = tokio::task::spawn_blocking(move || lookup.get(SegmentId::new(1)))
+                .await
+                .unwrap();
+            matches!(got, Err(LookupError::Failed))
+        }
+    };
+    refused && ran.load(Ordering::SeqCst) == 0
+}
+
+/// After `quiesce` answered `true`, no closure starts: every entry (the asynchronous ones and the
+/// download's blocking row read) refuses at once instead of taking the permits that `quiesce`
+/// just released. Before it, every entry works (the table's control).
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_quiesce_no_entry_starts_a_closure() {
+    for entry in ENTRIES {
+        let Fixture {
+            index,
+            background,
+            token,
+            ..
+        } = Fixture::new(spin);
+        assert!(
+            !refused_as_closed(&index, entry, &token).await,
+            "{entry:?}: refused before the quiesce"
+        );
+        assert!(index.cell.quiesce(HANG).await);
+        assert!(
+            refused_as_closed(&index, entry, &token).await,
+            "{entry:?}: a closure started after the quiesce"
+        );
+        drop(background);
+    }
+}
+
+/// A `quiesce` that times out closes nothing: the closure that made it time out ends, and the
+/// entries work again (the permits are not closed on a miss).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiesce_that_missed_leaves_the_index_usable() {
+    let Fixture {
+        index,
+        background,
+        token,
+        ..
+    } = Fixture::new(spin);
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let caller = index.clone();
+    let call = tokio::spawn(async move {
+        caller
+            .write(move |_| {
+                let _ = gate.recv();
+            })
+            .await
+    });
+    until("the closure runs", || {
+        index.cell.outstanding().current.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(!index.cell.quiesce(Duration::from_millis(20)).await);
+    release.send(()).unwrap();
+    call.await.unwrap().unwrap();
+    for entry in ENTRIES {
+        assert!(
+            !refused_as_closed(&index, entry, &token).await,
+            "{entry:?}: closed by a quiesce that answered false"
+        );
+    }
+    drop(background);
+}
+
+/// What can hold the cell past the permit window, one row each: `close` answers `false` while it
+/// does and `true`, with the file reopenable, once it is gone.
+#[derive(Debug, Clone, Copy)]
+enum Holder {
+    SharedClone,
+    BackgroundClone,
+    LookupObject,
+}
+
+const HOLDERS: [Holder; 3] = [
+    Holder::SharedClone,
+    Holder::BackgroundClone,
+    Holder::LookupObject,
+];
+
+fn hold(
+    holder: Holder,
+    index: &SharedIndex,
+    background: &BackgroundIndex,
+) -> Box<dyn std::any::Any + Send> {
+    match holder {
+        Holder::SharedClone => Box::new(index.clone()),
+        Holder::BackgroundClone => Box::new(background.clone()),
+        Holder::LookupObject => {
+            let lookup: Arc<dyn SegmentLookup> = Arc::new(index.clone());
+            Box::new(lookup)
+        }
+    }
+}
+
+/// Held through the bound: `close` answers `false` and the file is not reopenable; the holder
+/// then goes and the file is. (A cell is closed once: a second `close` would find its permits
+/// closed, so each half is its own cell.)
+#[tokio::test(flavor = "multi_thread")]
+async fn close_is_false_while_any_kind_of_handle_is_held() {
+    for holder in HOLDERS {
+        let Fixture {
+            _dir: dir,
+            index,
+            background,
+            ..
+        } = Fixture::new(spin);
+        let held = hold(holder, &index, &background);
+        drop(background);
+        let state = dir.path().join("state/index.db");
+        let until = tokio::time::Instant::now() + Duration::from_millis(30);
+        assert!(!index.close(until).await, "{holder:?}: closed while held");
+        assert!(
+            Index::open(&state).is_err(),
+            "{holder:?}: it was not closed"
+        );
+        drop(held);
+        assert!(Index::open(&state).is_ok(), "{holder:?}: not reopenable");
+    }
+}
+
+/// Released during the wait: `close` answers `true`, and the file is reopenable at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_is_true_once_any_kind_of_handle_is_released() {
+    for holder in HOLDERS {
+        let Fixture {
+            _dir: dir,
+            index,
+            background,
+            ..
+        } = Fixture::new(spin);
+        let held = hold(holder, &index, &background);
+        drop(background);
+        let state = dir.path().join("state/index.db");
+        let closing = tokio::spawn(index.close(tokio::time::Instant::now() + HANG));
+        drop(held);
+        assert!(
+            closing.await.unwrap(),
+            "{holder:?}: not closed after the release"
+        );
+        assert!(Index::open(&state).is_ok(), "{holder:?}: not reopenable");
+    }
+}
