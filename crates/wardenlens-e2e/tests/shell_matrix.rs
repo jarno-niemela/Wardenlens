@@ -82,7 +82,7 @@ async fn sign_in_and_open(f: &Fixture, path: &str, ready: &str) {
 
 /// The top bar shows the brand and the camera health in full, is one row from 360 px (a long user name may wrap it), and every item of it
 /// lies inside the bar.
-fn assert_top_bar(m: &Value, width: u32) {
+fn assert_top_bar(m: &Value, width: u32, long_user: bool) {
     for c in m["cut"].as_array().unwrap() {
         let (sw, cw) = (c[1].as_f64().unwrap(), c[2].as_f64().unwrap());
         assert!(sw <= cw, "{width}: {} is truncated: {m}", c[0]);
@@ -104,7 +104,7 @@ fn assert_top_bar(m: &Value, width: u32) {
             "{width}: a top-bar item lies outside the bar: {k} in {bar:?}"
         );
     }
-    if width >= 360 && m["longUser"] != true {
+    if width >= 360 && !long_user {
         // From 360 px the usual bar is one row (48 px); at 320 px the controls may wrap into a second row, and
         // so may any bar from 600 px that holds a long user name (the bar wraps at every width).
         assert!(
@@ -115,11 +115,11 @@ fn assert_top_bar(m: &Value, width: u32) {
 }
 
 /// Where the shell puts its navigation at `width`: asserted from the DOM next to the picture.
-async fn assert_layout(f: &Fixture, width: u32) {
+async fn assert_layout(f: &Fixture, width: u32, long_user: bool) {
     let m = f
         .page()
         .evaluate(
-            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { longUser: ((document.getElementById('session-user') || {}).textContent || '').length > 16, w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width, sw: document.documentElement.scrollWidth, bar: (() => { const b = document.querySelector('header.topbar').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; })(), kids: Array.from(document.querySelectorAll('header.topbar > *')).filter(e => getComputedStyle(e).display !== 'none').map(e => { const r = e.getBoundingClientRect(); return { cls: e.className, l: r.left, t: r.top, r: r.right, b: r.bottom }; }), cut: ['slot-health', 'brand'].map(k => { const e = k === 'brand' ? document.querySelector('.topbar .brand') : document.getElementById(k); return [k, e.scrollWidth, e.clientWidth]; }), tabs: Array.from(document.querySelectorAll('nav.nav a')).map(a => { const r = a.getBoundingClientRect(); return [r.left, r.right]; }) }; })()",
+            "(() => { const n = document.querySelector('nav.nav').getBoundingClientRect(); const m = document.getElementById('main').getBoundingClientRect(); const l = document.querySelector('nav.nav .label').getBoundingClientRect(); return { w: innerWidth, h: innerHeight, nl: n.left, nt: n.top, nr: n.right, nb: n.bottom, nw: n.width, mt: m.top, ml: m.left, lw: l.width, sw: document.documentElement.scrollWidth, bar: (() => { const b = document.querySelector('header.topbar').getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; })(), kids: Array.from(document.querySelectorAll('header.topbar > *')).filter(e => getComputedStyle(e).display !== 'none').map(e => { const r = e.getBoundingClientRect(); return { cls: e.className, l: r.left, t: r.top, r: r.right, b: r.bottom }; }), cut: ['slot-health', 'brand'].map(k => { const e = k === 'brand' ? document.querySelector('.topbar .brand') : document.getElementById(k); return [k, e.scrollWidth, e.clientWidth]; }), tabs: Array.from(document.querySelectorAll('nav.nav a')).map(a => { const r = a.getBoundingClientRect(); return [r.left, r.right]; }) }; })()",
         )
         .await
         .unwrap();
@@ -139,7 +139,7 @@ async fn assert_layout(f: &Fixture, width: u32) {
             "{width}: a tab lies outside the viewport: {m}"
         );
     }
-    assert_top_bar(&m, width);
+    assert_top_bar(&m, width, long_user);
     if width < 600 {
         // The bottom tab bar: from the left edge, below the page, labels shown, as wide as the viewport.
         assert!(
@@ -186,7 +186,7 @@ async fn the_shell_holds_at_the_narrow_widths_and_the_breakpoint() {
             for width in [320, 360, 599, 600, 768] {
                 for theme in [Theme::Light, Theme::Dark] {
                     f.set_view(width, theme).await.unwrap();
-                    assert_layout(f, width).await;
+                    assert_layout(f, width, false).await;
                 }
             }
         })
@@ -197,12 +197,12 @@ async fn the_shell_holds_at_the_narrow_widths_and_the_breakpoint() {
     .unwrap();
 }
 
-/// A 32-character user name (the longest accepted, `MAX_USERNAME_LEN`) at the tablet widths: the user slot is
-/// the one that is cut, the brand and the camera health stay whole (they do not shrink), and nothing leaves
+/// A 32-character user name (the longest accepted, `MAX_USERNAME_LEN`) at the tablet widths: the bar may wrap
+/// onto a second row, the brand and the camera health stay whole (they do not shrink), and nothing leaves
 /// the bar.
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
-async fn a_long_user_name_is_cut_before_the_brand_and_the_health_slot() {
+async fn a_long_user_name_wraps_without_cutting_the_brand_or_the_health_slot() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
         f.run(async |f| {
@@ -213,7 +213,7 @@ async fn a_long_user_name_is_cut_before_the_brand_and_the_health_slot() {
                 .unwrap();
             for width in [600, 700, 767, 768] {
                 f.set_view(width, Theme::Light).await.unwrap();
-                assert_layout(f, width).await;
+                assert_layout(f, width, true).await;
             }
         })
         .await
@@ -233,7 +233,7 @@ async fn the_shell_matches_its_ten_baselines() {
             let baselines = f.baselines().unwrap();
             let outcomes = f
                 .matrix(BASELINE_PAGES[0], &baselines, async |f, width, theme| {
-                    assert_layout(f, width).await;
+                    assert_layout(f, width, false).await;
                     let dark = f
                         .page()
                         .evaluate("matchMedia('(prefers-color-scheme: dark)').matches")

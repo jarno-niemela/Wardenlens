@@ -63,9 +63,12 @@ body {
 .shell {
   display: grid;
   grid-template-columns: var(--rail-w) minmax(0, 1fr);
-  grid-template-rows: minmax(var(--bar-h), auto) 1fr;
+  grid-template-rows: minmax(var(--bar-h), auto) minmax(0, 1fr);
   grid-template-areas: "rail top" "rail main";
+  /* Fallback first, then the dynamic viewport: on a phone 100vh is the large viewport and would hide the
+     bottom of the page behind the sticky tab bar while the toolbar shows. */
   min-height: 100vh;
+  min-height: 100dvh;
 }
 
 .topbar {
@@ -152,7 +155,7 @@ body {
 @media (max-width: 599px) {
   .shell {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(var(--bar-h), auto) 1fr var(--tab-h);
+    grid-template-rows: minmax(var(--bar-h), auto) minmax(0, 1fr) var(--tab-h);
     grid-template-areas: "top" "main" "rail";
   }
   .nav {
@@ -242,10 +245,15 @@ body {
   /* The main area minus its padding, whatever the height of the bar's grid row; the grid measures the room
      that is left. */
   height: 100%;
+  min-height: 0;
 }
 .live-grid {
   flex: 1;
   min-height: 0;
+  /* The tiles are sized from the room the grid measures (src/layout.rs), so they must not size the grid back:
+     without this the main row's content minimum is the tiles laid out for a previous, larger room, and the page
+     scrolls after the window narrows or the bar grows. The grid fills the flex row, and its size is its own. */
+  contain: size;
   display: grid;
   grid-template-columns: repeat(var(--live-columns, 1), var(--live-tile-width, 0));
   grid-auto-rows: var(--live-tile-height, 0);
