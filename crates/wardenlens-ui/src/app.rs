@@ -18,7 +18,8 @@ use crate::api::resilience::{call_with_csrf_refresh, fetch_bootstrap};
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::live::{LiveReady, live_page};
-use crate::ready::{SETTLE_FRAMES, SettleOwner, ready_value};
+use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
+use crate::recent_page::{RecentReady, recent_page};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
     Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, guard, hooks,
@@ -210,6 +211,8 @@ fn Root() -> impl IntoView {
 fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
     let live_ready = RwSignal::new(false);
     provide_context(LiveReady(live_ready));
+    let recent_ready = RwSignal::new(false);
+    provide_context(RecentReady(recent_ready));
     let archive_ready = RwSignal::new(false);
     provide_context(ArchiveReady(archive_ready));
     // The newest change owns the settling period: an older one that ends later must not end it early.
@@ -240,8 +243,11 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
             ready_value(
                 s,
                 route.get(),
-                live_ready.get(),
-                archive_ready.get(),
+                PageReady {
+                    live: live_ready.get(),
+                    archive: archive_ready.get(),
+                    recent: recent_ready.get(),
+                },
                 settling.get(),
             )
         });
@@ -377,6 +383,7 @@ fn Shell(
             <main id="main" class="main" tabindex="-1">
                 {move || match route.get() {
                     Route::Section(Section::Live) => live_page(state).into_any(),
+                    Route::Section(Section::Recent) => recent_page(state).into_any(),
                     Route::Section(Section::Archive) => archive_page(state).into_any(),
                     Route::Section(section) => view! { <EmptyPage section /> }.into_any(),
                     Route::NotFound => view! { <NotFound /> }.into_any(),

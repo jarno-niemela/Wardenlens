@@ -380,6 +380,39 @@ api_type! {
 }
 
 api_type! {
+    /// One event, as the list and the event socket both send it (`EventDto`). The kind, the sources and the end reason
+    /// are read as text, never as enums: the server may add a value, and a card shows whatever it is as text only.
+    EventDto = "EventDto" {
+        /// The event id.
+        id: u64,
+        /// The camera id.
+        camera: String,
+        /// The kind, such as `person` or `motion`.
+        kind: String,
+        /// The channels that were active at any time in the event.
+        sources: Vec<String>,
+        /// Start, UTC Unix milliseconds.
+        started_at: i64,
+        /// End, UTC Unix milliseconds; `null` (read as absent) while the event is open.
+        ended_at: Option<i64>,
+        /// Why it ended; `null` (read as absent) while open.
+        end_reason: Option<String>,
+        /// True when `ended_at` is not the end of the activity.
+        truncated: bool,
+    }
+}
+
+api_type! {
+    /// One page of events, newest first.
+    EventList = "EventList" {
+        /// The events: `started_at` descending, then id descending.
+        events: Vec<EventDto>,
+        /// Cursor of the next page; `null` (read as absent) on the last page.
+        next_cursor: Option<String>,
+    }
+}
+
+api_type! {
     /// The login request body.
     LoginRequest = "LoginRequest" {
         /// The login name.
@@ -465,6 +498,8 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<TierDto>(),
     TypeInfo::of::<SegmentDto>(),
     TypeInfo::of::<SegmentList>(),
+    TypeInfo::of::<EventDto>(),
+    TypeInfo::of::<EventList>(),
     TypeInfo::of::<LoginRequest>(),
     TypeInfo::of::<BootstrapUser>(),
     TypeInfo::of::<Bootstrap>(),

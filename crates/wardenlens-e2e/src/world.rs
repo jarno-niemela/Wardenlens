@@ -28,6 +28,7 @@ use wardenlens_core::token_store::{TokenId, TokenRecord, TokenStore, TokenStoreE
 use wardenlens_core::user::{PasswordHash, Role, UserId, UserRecord, Username};
 
 use crate::error::Error;
+use crate::events::{EventQuery, EventSeed, FakeEvents};
 use crate::layers::IcePorts;
 use crate::recordings::{ClipRequest, Recordings, RequestLog, Run, SharedFiles};
 
@@ -86,6 +87,7 @@ pub struct World {
     clock: Arc<FakeClock>,
     ice: IcePorts,
     recordings: Recordings,
+    events: FakeEvents,
     requests: RequestLog,
 }
 
@@ -118,6 +120,7 @@ impl World {
             clock: Arc::new(FakeClock(AtomicI64::new(START_UNIX_MS))),
             ice: IcePorts::new(),
             recordings: Recordings::new(),
+            events: FakeEvents::new(),
             requests: RequestLog::default(),
         }
     }
@@ -222,6 +225,60 @@ impl World {
             self.recordings.add_run(&id, START_UNIX_MS, *run)?;
         }
         Ok(self)
+    }
+
+    /// Turns the events routes on: the router serves the events list and the event socket over this world's events (none
+    /// yet), which a test fills with [`World::with_event`] before the page loads and [`World::open_event`] and
+    /// [`World::close_event`] while it is on screen. A world that never calls this (or `with_event`) answers `503` on both,
+    /// as the router does without an event service.
+    #[must_use]
+    pub fn with_events(self) -> Self {
+        self.events.enable();
+        self
+    }
+
+    /// Seeds one event of history (no message is pushed) and turns the events routes on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when the id, camera or kind is not valid, a time is out of range, or the id is already seeded.
+    pub fn with_event(self, seed: &EventSeed<'_>) -> Result<Self, Error> {
+        self.events.store(seed)?;
+        Ok(self.with_events())
+    }
+
+    /// Opens an event now: it is stored and an `opened` message goes to every event socket. Returns the message's `seq`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when the seed has an end, is not valid, or its id exists.
+    pub fn open_event(&self, seed: &EventSeed<'_>) -> Result<u64, Error> {
+        self.events.open(seed)
+    }
+
+    /// Closes an open event at `at_ms`: it is stored closed and a `closed` message goes to every event socket. Returns the
+    /// message's `seq`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when the event is unknown or closed already, or `at_ms` is out of range.
+    pub fn close_event(&self, id: u64, at_ms: i64) -> Result<u64, Error> {
+        self.events.close(id, at_ms)
+    }
+
+    /// The requests to the events list so far, in order: what filter and cursor the page asked for.
+    #[must_use]
+    pub fn event_queries(&self) -> Vec<EventQuery> {
+        self.requests
+            .all()
+            .iter()
+            .filter_map(|r| EventQuery::parse(r))
+            .collect()
+    }
+
+    /// The events, for the router, when the world serves them.
+    pub(crate) fn events_port(&self) -> Option<FakeEvents> {
+        self.events.enabled().then(|| self.events.clone())
     }
 
     /// Seeds recordings of `camera` on the **archive** tier: as [`World::with_recordings`], but the rows say `archive` and the

@@ -56,6 +56,7 @@ mod diag;
 pub mod discover;
 pub mod dist;
 pub mod error;
+mod events;
 mod fixture;
 mod fonts;
 mod freeze;
@@ -84,6 +85,7 @@ mod world;
 
 pub use browser::Browser;
 pub use bundle::{BundleFile, synthetic_bundle};
+pub use events::{EventQuery, EventSeed};
 pub use fixture::{BrowserPermit, Fixture};
 pub use layers::{IcePorts, Layers};
 pub use live::{FIXTURE_MP4, Fixture as VideoFixture, HubSnapshot, LiveHub, LiveRequest};
