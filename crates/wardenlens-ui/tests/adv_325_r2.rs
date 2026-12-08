@@ -188,14 +188,14 @@ fn held_closes_are_bounded_and_the_newest_are_kept() {
 fn known_open_never_reopens_a_closed_card() {
     let q = Query::new(&Filter::default(), NOON).expect("query");
     let mut feed = Feed::default();
-    let _ = feed.apply_snapshot(&q, vec![ev(5, "cam-1", NOON - MIN, None)]);
+    let _ = feed.apply_snapshot(&q, vec![ev(5, "cam-1", NOON - MIN, None)], false);
     assert!(feed.apply_live(&q, ev(5, "cam-1", NOON - MIN, Some(NOON))));
     // A first page read before the close, and a stale snapshot that still lists it open.
     feed.first_page(EventList {
         events: vec![ev(5, "cam-1", NOON - MIN, None)],
         next_cursor: None,
     });
-    let _ = feed.apply_snapshot(&q, vec![ev(5, "cam-1", NOON - MIN, None)]);
+    let _ = feed.apply_snapshot(&q, vec![ev(5, "cam-1", NOON - MIN, None)], false);
     assert_eq!(feed.cards()[0].ended_at, Some(NOON));
     assert!(!feed.open_unconfirmed());
 }
@@ -266,7 +266,7 @@ impl Page {
                 self.feed.apply_live(&self.query, e);
             }
             Step::Snapshot { open, requery: r } => {
-                let stale = self.feed.apply_snapshot(&self.query, open);
+                let stale = self.feed.apply_snapshot(&self.query, open, r);
                 if r || stale {
                     requery(&mut self.feed, server, &self.query, now);
                 }
@@ -281,7 +281,7 @@ impl Page {
         self.message(server, HELLO, now);
         let open = server.open();
         if let Step::Snapshot { open, requery: r } = snapshot(&mut self.session, seq, &open) {
-            let stale = self.feed.apply_snapshot(&self.query, open);
+            let stale = self.feed.apply_snapshot(&self.query, open, r);
             if r || stale {
                 requery(&mut self.feed, server, &self.query, now);
             }

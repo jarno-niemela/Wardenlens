@@ -3345,3 +3345,48 @@ fn nullability_is_and_for_a_request_and_or_for_a_response_over_the_six_mixed_sha
         );
     }
 }
+
+// ---- adversary round 3 for #325: request nullability through compositions ----
+
+/// `oneOf` is exactly-one: when the null branch and the non-null branch both admit null, null matches two branches and the
+/// spec refuses it. A request that may send null items must fail. Nested compositions under a `type: string` must fail too.
+#[test]
+fn adv325r3_request_null_is_refused_where_an_outer_constraint_refuses_it() {
+    const MODES: &[Field] = &[Field {
+        name: "modes",
+        kind: Kind::Array,
+        required: false,
+        reference: None,
+        items: Some(Kind::Nullable(&Kind::Enum(&["a"]))),
+    }];
+    let rows = [
+        (
+            "type string, allOf of a nullable oneOf",
+            json!({"type": "string", "allOf": [{"oneOf": [{"enum": ["a"]}, {"type": "null"}]}]}),
+        ),
+        (
+            "allOf type string, allOf nullable anyOf",
+            json!({"allOf": [{"type": "string"}, {"anyOf": [{"enum": ["a"]}, {"type": "null"}]}]}),
+        ),
+        (
+            "ref to a nullable string enum, sibling enum without null",
+            json!({"$ref": "#/components/schemas/NullableMode", "enum": ["a"]}),
+        ),
+    ];
+    let mut passed = Vec::new();
+    for (label, items) in rows {
+        let mut spec = fab_spec();
+        spec["components"]["schemas"]["NullableMode"] =
+            json!({"type": ["string", "null"], "enum": [null, "a"]});
+        spec["components"]["schemas"]["Thing"]["properties"]["modes"] =
+            json!({"type": "array", "items": items});
+        spec["components"]["schemas"]["Thing"]["required"] = json!([]);
+        if check_type(&spec, &[], "Thing", MODES, Direction::Request).is_ok() {
+            passed.push(label);
+        }
+    }
+    assert!(
+        passed.is_empty(),
+        "a Vec<Option<_>> request passed over items that refuse null: {passed:?}"
+    );
+}

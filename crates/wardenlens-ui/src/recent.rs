@@ -286,7 +286,7 @@ impl Query {
     }
 
     /// The query that fetches what a gap in the socket may have missed: from an hour (the longest event) before the newest
-    /// card, never before the filter's own start, with no upper bound unless a kind needs one (then `now_ms`, with the span
+    /// card, never before the filter's own start, with no upper bound unless a kind needs one (then `now_ms` plus [`KIND_REQUERY_SLACK_MS`], with the span
     /// kept to seven days). `None` only if the dates cannot be written.
     pub fn requery(&self, newest_started_ms: i64, now_ms: i64) -> Option<Self> {
         let mut from = newest_started_ms.saturating_sub(MAX_EVENT_DURATION_MS);
@@ -307,6 +307,26 @@ impl Query {
             to_ms: to,
         }
         .checked()
+    }
+}
+
+/// What the page does when a requery's loop ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequeryEnd {
+    /// The requery is over and complete (or its filter changed meanwhile).
+    Nothing,
+    /// The page cap left more on the server: say the list is cut.
+    MarkCut,
+    /// A page failed: say the list is cut, and keep the base so the next requery counts from it again.
+    MarkCutAndRestoreBase,
+}
+
+/// The decision at the end of a requery's loop. A filter that changed meanwhile owns a new list: nothing to say about it.
+pub const fn requery_end(cursor_left: bool, errored: bool, generation_matches: bool) -> RequeryEnd {
+    match (generation_matches, errored, cursor_left) {
+        (true, true, _) => RequeryEnd::MarkCutAndRestoreBase,
+        (true, false, true) => RequeryEnd::MarkCut,
+        (false, _, _) | (true, false, false) => RequeryEnd::Nothing,
     }
 }
 
@@ -373,14 +393,31 @@ impl Feed {
         self.cards.first().map(|e| e.started_at)
     }
 
-    /// The base the next requery counts from: the one a snapshot saved before it merged, else the newest card. A saved base
-    /// is used once.
+    /// The base the next requery counts from: the older of the one a snapshot saved before it merged (used once), the start
+    /// of every open card the socket does not confirm, and the newest card. `None` only for an empty list.
     pub fn take_requery_base(&mut self) -> Option<i64> {
-        if std::mem::take(&mut self.snapshot_pending) {
+        let saved = if std::mem::take(&mut self.snapshot_pending) {
             self.requery_base.take()
         } else {
-            self.newest_started()
-        }
+            None
+        };
+        let unconfirmed = self.known_open.as_ref().into_iter().flat_map(|known| {
+            self.cards
+                .iter()
+                .filter(|c| c.ended_at.is_none() && !known.contains(&c.id))
+                .map(|c| c.started_at)
+        });
+        saved
+            .into_iter()
+            .chain(unconfirmed)
+            .chain(self.newest_started())
+            .min()
+    }
+
+    /// Puts a base back after a requery that failed partway, so the next requery counts from it again.
+    pub fn restore_requery_base(&mut self, base: Option<i64>) {
+        self.requery_base = self.requery_base.into_iter().chain(base).min();
+        self.snapshot_pending = true;
     }
 
     /// Says the list is cut: a requery stopped at its page cap with more still on the server.
@@ -526,18 +563,25 @@ impl Feed {
 
     /// The events open at a snapshot: the ones that match `query` join the list. Returns `true` when the list holds an open
     /// card the snapshot omits (it closed while the socket was away, and only a requery knows how it ended).
-    pub fn apply_snapshot(&mut self, query: &Query, open: Vec<EventDto>) -> bool {
+    ///
+    /// `requery` says the caller will requery because of this snapshot (a reconnect). When it will, or when a card is
+    /// omitted (so the page requeries), the base to count from is saved before the merge, which moves the newest card
+    /// forward. When no requery follows, nothing is saved: a base nothing takes would outlive the snapshot and send a
+    /// requery hours later back to this moment.
+    pub fn apply_snapshot(&mut self, query: &Query, open: Vec<EventDto>, requery: bool) -> bool {
         let omitted_open = self
             .cards
             .iter()
             .filter(|c| c.ended_at.is_none() && !open.iter().any(|o| o.id == c.id))
             .map(|c| c.started_at);
         let missing = omitted_open.clone().next().is_some();
-        // Read now: the merge below moves the newest card forward, and a long gap's requery must count from before it.
-        let base = omitted_open.chain(self.newest_started()).min();
-        let kept = self.snapshot_pending.then_some(self.requery_base).flatten();
-        self.requery_base = base.into_iter().chain(kept).min();
-        self.snapshot_pending = true;
+        if requery || missing {
+            // Read now: the merge below moves the newest card forward, and a long gap's requery must count from before it.
+            let base = omitted_open.chain(self.newest_started()).min();
+            let kept = self.snapshot_pending.then_some(self.requery_base).flatten();
+            self.requery_base = base.into_iter().chain(kept).min();
+            self.snapshot_pending = true;
+        }
         self.known_open =
             (open.len() <= MAX_KNOWN_OPEN).then(|| open.iter().map(|o| o.id).collect());
         let matching: Vec<EventDto> = open.into_iter().filter(|e| query.matches_live(e)).collect();

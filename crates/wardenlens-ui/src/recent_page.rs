@@ -36,8 +36,8 @@ use crate::api::ops::{EVENTS_WS, LIST_CAMERAS, LIST_EVENTS};
 use crate::api::types::{CameraDto, CameraList, EventDto, EventList};
 use crate::event_stream::{MAX_TEXT, Session, Step, reconnect_delay_ms};
 use crate::recent::{
-    Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, card_href, duration_text, kind_label,
-    recent_data_ready, start_text,
+    Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, RequeryEnd, card_href, duration_text,
+    kind_label, recent_data_ready, requery_end, start_text,
 };
 use crate::session::SessionState;
 use crate::stream::plan::ws_url;
@@ -276,7 +276,7 @@ fn on_frame(link: &Rc<Link>, ctx: Ctx, text: &str) {
             };
             let stale = ctx
                 .feed
-                .try_update(|feed| feed.apply_snapshot(&query, open))
+                .try_update(|feed| feed.apply_snapshot(&query, open, requery))
                 .unwrap_or(false);
             if requery || stale {
                 run_requery(link, ctx);
@@ -285,7 +285,7 @@ fn on_frame(link: &Rc<Link>, ctx: Ctx, text: &str) {
     }
 }
 
-/// Lists again from an hour before the newest card and merges what comes by event id. One at a time: a request made while
+/// Lists again from the base the feed gives (an hour before it) and merges what comes by event id. One at a time: a request made while
 /// one runs is run once more after it.
 fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     if link.requery_running.replace(true) {
@@ -296,7 +296,8 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     let base = ctx.query.try_get_untracked().flatten();
     // The base a snapshot saved before it merged, else the newest card: after a long gap the merged snapshot's open events
     // are newer than everything missed, so counting from them would skip the closes and events of the gap.
-    let newest = ctx.feed.try_update(Feed::take_requery_base).flatten();
+    let saved_base = ctx.feed.try_update(Feed::take_requery_base).flatten();
+    let newest = saved_base;
     let id = ctx.generation.try_get_untracked();
     let query = base.and_then(|base| {
         let newest = newest
@@ -311,26 +312,38 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     let link = Rc::clone(link);
     spawn_local(async move {
         let mut cursor: Option<String> = None;
+        let mut errored = false;
         for _ in 0..MAX_PAGES {
-            let result = fetch_page(query.clone(), cursor.take()).await;
-            match merge_requery(ctx, id, result) {
+            let (next, failed) =
+                merge_requery(ctx, id, fetch_page(query.clone(), cursor.take()).await);
+            errored |= failed;
+            match next {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
         }
-        // The cap was hit with more on the server (a filter change leaves no cursor): say the list is cut.
-        if cursor.is_some() && ctx.generation.try_get_untracked() == Some(id) {
-            let _ = ctx.feed.try_update(Feed::mark_cut);
+        let same = ctx.generation.try_get_untracked() == Some(id);
+        match requery_end(cursor.is_some(), errored, same) {
+            RequeryEnd::Nothing => {}
+            RequeryEnd::MarkCut => {
+                let _ = ctx.feed.try_update(Feed::mark_cut);
+            }
+            RequeryEnd::MarkCutAndRestoreBase => {
+                let _ = ctx.feed.try_update(|feed| {
+                    feed.mark_cut();
+                    feed.restore_requery_base(saved_base);
+                });
+            }
         }
         end_requery(&link, ctx);
     });
 }
 
 /// Merges one page of the requery. The cursor of the next page, or `None` when the requery is over (the last page, a
-/// failure, or a filter that changed meanwhile).
-fn merge_requery(ctx: Ctx, id: u64, result: Result<EventList, ApiError>) -> Option<String> {
+/// failure, or a filter that changed meanwhile), and whether the page failed.
+fn merge_requery(ctx: Ctx, id: u64, result: Result<EventList, ApiError>) -> (Option<String>, bool) {
     if ctx.generation.try_get_untracked() != Some(id) {
-        return None;
+        return (None, false);
     }
     match result {
         Ok(list) => {
@@ -338,11 +351,11 @@ fn merge_requery(ctx: Ctx, id: u64, result: Result<EventList, ApiError>) -> Opti
             let _ = ctx.feed.try_update(|feed| {
                 feed.merge(list.events);
             });
-            next
+            (next, false)
         }
         Err(error) => {
             end_session_on_401(ctx, &error);
-            None
+            (None, true)
         }
     }
 }

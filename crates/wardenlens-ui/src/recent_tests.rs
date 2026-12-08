@@ -552,20 +552,21 @@ fn a_snapshot_adds_the_open_events_and_asks_for_a_requery_when_a_held_open_event
             ev(7, "c", "motion", NOON - 1_000, None),
             ev(8, "c", "motion", NOON, None),
         ],
+        false,
     );
     assert!(!stale);
     assert_eq!(ids(&feed), [8, 7, 6]);
     // The snapshot omits 7 and 8: both closed while the socket was away. Their closing is not known here.
-    let stale = feed.apply_snapshot(&q, vec![]);
+    let stale = feed.apply_snapshot(&q, vec![], false);
     assert!(stale);
     // Closed cards (6) never count as missing.
     let mut closed_only = Feed::default();
     closed_only.replace(page(vec![ev(6, "c", "motion", 1, Some(2))], None));
-    assert!(!closed_only.apply_snapshot(&q, vec![]));
+    assert!(!closed_only.apply_snapshot(&q, vec![], false));
     // A snapshot event that does not match the filter is not added.
     let narrow = Query::new(&filter(Some("cam-9"), None, Range::Last24h), NOON).expect("query");
     let mut empty = Feed::default();
-    assert!(!empty.apply_snapshot(&narrow, vec![ev(1, "c", "motion", NOON, None)]));
+    assert!(!empty.apply_snapshot(&narrow, vec![ev(1, "c", "motion", NOON, None)], false));
     assert_eq!(empty.cards(), []);
 }
 
@@ -918,7 +919,7 @@ fn an_open_card_the_socket_does_not_know_is_unconfirmed_once_a_snapshot_has_arri
         !feed.open_unconfirmed(),
         "no snapshot yet: nothing to compare"
     );
-    feed.apply_snapshot(&q, vec![open(2)]);
+    feed.apply_snapshot(&q, vec![open(2)], false);
     assert!(
         feed.open_unconfirmed(),
         "1 is open in the list, not at the snapshot"
@@ -928,12 +929,12 @@ fn an_open_card_the_socket_does_not_know_is_unconfirmed_once_a_snapshot_has_arri
     assert!(!feed.open_unconfirmed());
     // An open card that arrives from a first page after the snapshot.
     let mut late = Feed::default();
-    late.apply_snapshot(&q, vec![open(2)]);
+    late.apply_snapshot(&q, vec![open(2)], false);
     late.first_page(page(vec![open(2), open(3)], None));
     assert!(late.open_unconfirmed(), "3 closed before the snapshot");
     // A closed card is never unconfirmed.
     let mut done = Feed::default();
-    done.apply_snapshot(&q, vec![]);
+    done.apply_snapshot(&q, vec![], false);
     done.first_page(page(
         vec![ev(4, "cam-1", "motion", NOON - 60_000, Some(NOON))],
         None,
@@ -951,7 +952,7 @@ fn the_known_open_set_is_bounded_and_the_list_then_stops_checking() {
     let open = |id: u64| ev(id, "cam-1", "motion", NOON - 60_000, None);
     let mut feed = Feed::default();
     let n = u64::try_from(MAX_KNOWN_OPEN).expect("cap");
-    feed.apply_snapshot(&q, (1..=n).map(open).collect());
+    feed.apply_snapshot(&q, (1..=n).map(open).collect(), false);
     feed.first_page(page(vec![open(n + 5)], None));
     assert!(
         feed.open_unconfirmed(),
@@ -960,7 +961,7 @@ fn the_known_open_set_is_bounded_and_the_list_then_stops_checking() {
     feed.apply_live(&q, open(n + 1));
     assert!(!feed.open_unconfirmed(), "past the cap it cannot be sure");
     let mut huge = Feed::default();
-    huge.apply_snapshot(&q, (1..=n + 1).map(open).collect());
+    huge.apply_snapshot(&q, (1..=n + 1).map(open).collect(), false);
     huge.first_page(page(vec![open(n + 5)], None));
     assert!(!huge.open_unconfirmed());
 }
@@ -983,7 +984,7 @@ fn a_live_close_takes_the_event_out_of_the_open_set_even_when_it_is_not_shown() 
     let open: Vec<EventDto> = (1..=total).map(|i| older_open(i + 100)).collect();
     // A snapshot taken under another filter: the ids are known open, none is listed.
     let other = Query::new(&filter(Some("other-cam"), None, Range::Last24h), NOON).expect("query");
-    feed.apply_snapshot(&other, open);
+    feed.apply_snapshot(&other, open, false);
     assert!(!feed.open_unconfirmed());
     for id in 1..=total {
         feed.apply_live(&q, older_closed(id + 100));
@@ -1011,7 +1012,7 @@ fn the_requery_after_a_long_gap_counts_from_before_the_snapshot_merged() {
         ],
         None,
     ));
-    let stale = feed.apply_snapshot(&q, vec![ev(9, "c", "motion", s + 3 * HOUR, None)]);
+    let stale = feed.apply_snapshot(&q, vec![ev(9, "c", "motion", s + 3 * HOUR, None)], true);
     assert!(stale, "X is open in the list and omitted by the snapshot");
     // Y is now the newest card; the base must still be the one from before the merge.
     assert_eq!(feed.newest_started(), Some(s + 3 * HOUR));
@@ -1021,7 +1022,9 @@ fn the_requery_after_a_long_gap_counts_from_before_the_snapshot_merged() {
     let from = r.from_ms.expect("from");
     assert!(from <= s + 5 * min, "from {from} is after X's end");
     assert!(from <= s + HOUR, "from {from} is after Z's start");
-    // Taken once: the next requery without a snapshot counts from the newest card again.
+    // Taken once: the next requery counts from what is unconfirmed (X is still open here), not from the saved base.
+    assert_eq!(feed.take_requery_base(), Some(s - 30 * min));
+    feed.apply_live(&q, ev(1, "c", "motion", s - 30 * min, Some(s + 5 * min)));
     assert_eq!(feed.take_requery_base(), Some(s + 3 * HOUR));
 }
 
@@ -1039,7 +1042,7 @@ fn the_requery_base_is_the_older_of_the_newest_card_and_every_omitted_open_card(
         ],
         None,
     ));
-    feed.apply_snapshot(&q, vec![]);
+    feed.apply_snapshot(&q, vec![], true);
     assert_eq!(feed.take_requery_base(), Some(NOON - 100));
     // Open card newer than a closed card is omitted: the newest card (the open one) is the base, closed older ones do not count.
     let mut feed = Feed::default();
@@ -1050,22 +1053,26 @@ fn the_requery_base_is_the_older_of_the_newest_card_and_every_omitted_open_card(
         ],
         None,
     ));
-    feed.apply_snapshot(&q, vec![ev(2, "c", "motion", NOON, None)]);
+    feed.apply_snapshot(&q, vec![ev(2, "c", "motion", NOON, None)], true);
     assert_eq!(feed.take_requery_base(), Some(NOON));
-    // An empty list has no base, and a taken base falls back to the newest card.
+    // A snapshot over an empty list saves no base; the requery counts from the newest card.
     let mut empty = Feed::default();
-    empty.apply_snapshot(&q, vec![ev(3, "c", "motion", NOON, None)]);
-    assert_eq!(empty.take_requery_base(), None);
+    empty.apply_snapshot(&q, vec![ev(3, "c", "motion", NOON, None)], true);
+    assert_eq!(
+        empty.take_requery_base(),
+        Some(NOON),
+        "empty before: the newest card"
+    );
     assert_eq!(empty.take_requery_base(), Some(NOON));
     // Two snapshots before one requery: the older base wins, even when the second sees nothing omitted.
     let mut feed = Feed::default();
     feed.replace(page(vec![ev(1, "c", "motion", NOON - 100, None)], None));
-    feed.apply_snapshot(&q, vec![ev(4, "c", "motion", NOON, None)]);
+    feed.apply_snapshot(&q, vec![ev(4, "c", "motion", NOON, None)], true);
     feed.apply_live(&q, ev(1, "c", "motion", NOON - 100, Some(NOON - 50)));
-    feed.apply_snapshot(&q, vec![ev(4, "c", "motion", NOON, None)]);
+    feed.apply_snapshot(&q, vec![ev(4, "c", "motion", NOON, None)], true);
     assert_eq!(feed.take_requery_base(), Some(NOON - 100));
     // A filter change drops the pending base.
-    feed.apply_snapshot(&q, vec![]);
+    feed.apply_snapshot(&q, vec![], true);
     feed.clear();
     assert_eq!(feed.take_requery_base(), None);
 }
@@ -1078,4 +1085,98 @@ fn a_requery_that_ends_with_more_on_the_server_marks_the_list_cut() {
     feed.mark_cut();
     assert!(feed.is_cut());
     assert!(!feed.can_load_more());
+}
+
+/// The reviewer's native test: a snapshot that asks for no requery leaves no base; the next one, with a requery, counts
+/// from the newest card before ITS merge (T1), not from the page's load.
+#[test]
+fn a_snapshot_without_a_requery_saves_no_base_for_the_next_one() {
+    let q = Query::new(&Filter::default().with_range(Range::Any), NOON).expect("query");
+    let t0 = NOON - 8 * HOUR;
+    let t1 = NOON;
+    let mut feed = Feed::default();
+    feed.first_page(page(vec![ev(1, "c", "motion", t0, Some(t0 + 1))], None));
+    assert!(!feed.apply_snapshot(&q, vec![], false));
+    feed.apply_live(&q, ev(2, "c", "motion", t1, Some(t1 + 1)));
+    assert!(!feed.apply_snapshot(&q, vec![], true));
+    assert_eq!(feed.take_requery_base(), Some(t1));
+    // Without a requery and with nothing omitted, a pending base from before is not touched, and none is created.
+    let mut feed = Feed::default();
+    feed.first_page(page(vec![ev(1, "c", "motion", t0, Some(t0 + 1))], None));
+    feed.apply_snapshot(&q, vec![], false);
+    assert_eq!(
+        feed.take_requery_base(),
+        Some(t0),
+        "falls back to the newest card"
+    );
+}
+
+/// The snapshot before the first page: its open card is unconfirmed, and the first page's requery counts from the card.
+#[test]
+fn a_base_with_nothing_saved_is_the_oldest_unconfirmed_open_card_or_the_newest_card() {
+    let q = Query::new(&Filter::default().with_range(Range::Any), NOON).expect("query");
+    let mut feed = Feed::default();
+    feed.apply_snapshot(&q, vec![], false);
+    feed.first_page(page(
+        vec![
+            ev(9, "c", "motion", NOON - 10, None),
+            ev(8, "c", "motion", NOON - 500, None),
+            ev(7, "c", "motion", NOON - 900, Some(NOON - 800)),
+        ],
+        None,
+    ));
+    assert_eq!(
+        feed.take_requery_base(),
+        Some(NOON - 500),
+        "the oldest unconfirmed open card"
+    );
+    let mut feed = Feed::default();
+    feed.apply_snapshot(&q, vec![ev(8, "c", "motion", NOON - 500, None)], false);
+    feed.first_page(page(
+        vec![
+            ev(9, "c", "motion", NOON - 10, None),
+            ev(8, "c", "motion", NOON - 500, None),
+            ev(7, "c", "motion", NOON - 900, Some(NOON - 800)),
+        ],
+        None,
+    ));
+    assert_eq!(
+        feed.take_requery_base(),
+        Some(NOON - 10),
+        "8 is confirmed; 9 is the only open card the socket lacks"
+    );
+}
+
+#[test]
+fn the_end_of_a_requery_loop_is_decided_by_cursor_error_and_generation() {
+    use RequeryEnd::{MarkCut, MarkCutAndRestoreBase, Nothing};
+    for (cursor_left, errored, same, want) in [
+        (false, false, true, Nothing),
+        (true, false, true, MarkCut),
+        (false, true, true, MarkCutAndRestoreBase),
+        (true, true, true, MarkCutAndRestoreBase),
+        (false, false, false, Nothing),
+        (true, false, false, Nothing),
+        (false, true, false, Nothing),
+        (true, true, false, Nothing),
+    ] {
+        assert_eq!(
+            requery_end(cursor_left, errored, same),
+            want,
+            "{cursor_left} {errored} {same}"
+        );
+    }
+}
+
+#[test]
+fn a_restored_base_is_the_older_of_the_two_and_is_taken_once() {
+    let q = Query::new(&Filter::default().with_range(Range::Any), NOON).expect("query");
+    let mut feed = Feed::default();
+    feed.first_page(page(vec![ev(1, "c", "motion", NOON, Some(NOON + 1))], None));
+    feed.restore_requery_base(Some(NOON - 5));
+    feed.restore_requery_base(Some(NOON - 3));
+    feed.restore_requery_base(None);
+    assert_eq!(feed.take_requery_base(), Some(NOON - 5));
+    assert_eq!(feed.take_requery_base(), Some(NOON));
+    let _ = q;
 }

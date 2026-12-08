@@ -348,7 +348,7 @@ proptest! {
         let _ = session.on_text(hello);
         let open_now: Vec<EventDto> = server.rows.values().filter(|e| e.ended_at.is_none()).cloned().collect();
         if let Step::Snapshot { open, .. } = send_snapshot(&mut session, seq, &open_now) {
-            feed.apply_snapshot(&q, open);
+            feed.apply_snapshot(&q, open, false);
         }
         feed.first_page(server.page(&q, None));
         let mut pages_asked = 1usize;
@@ -404,7 +404,7 @@ proptest! {
                     let open_now: Vec<EventDto> =
                         server.rows.values().filter(|e| e.ended_at.is_none()).cloned().collect();
                     if let Step::Snapshot { open, requery } = send_snapshot(&mut session, seq, &open_now) {
-                        let stale = feed.apply_snapshot(&q, open);
+                        let stale = feed.apply_snapshot(&q, open, requery);
                         if requery || stale {
                             let newest = feed.newest_started().or(q.from_ms).unwrap_or(now - DAY);
                             if let Some(r) = q.requery(newest, now) {
@@ -489,6 +489,7 @@ fn a_snapshot_with_repeated_ids_leaves_one_card_per_id() {
             ev(1, NOON - MIN, None),
             ev(2, NOON - 2 * MIN, None),
         ],
+        false,
     );
     assert_eq!(ids(&feed), vec![1, 2]);
 }
