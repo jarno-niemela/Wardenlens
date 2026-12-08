@@ -880,3 +880,72 @@ fn the_property_generators_reach_ties_old_open_rows_and_many_pages() {
         "{ties} {old_open} {multi}"
     );
 }
+
+/// The API refuses a `kind` unless `from` and `to` are given and at most seven days apart (#313),
+/// because the store filters the kind per row after it has read the time range. This is the other
+/// half: over that widest span a kind that never matches reads only rows whose start is inside
+/// `[from - MAX_EVENT_DURATION_MS, to)`. Deterministic, no timing: SQLite's own counter of virtual
+/// machine steps for the statement must be exactly the same with or without thousands of rows
+/// outside that window, and no step may be a full scan.
+#[test]
+fn a_never_matching_kind_over_the_widest_span_reads_only_the_window() {
+    use crate::sql;
+    use rusqlite::{StatementStatus, params};
+    use wardenlens_core::events::MAX_EVENT_DURATION_MS;
+
+    const SPAN: i64 = 7 * 24 * HOUR;
+    let from = 1_700_000_000_000_i64;
+    let to = from + SPAN;
+    let (_f, idx) = open_new();
+    // Inside the window (and its one-hour margin before `from`): one row every ten minutes.
+    bulk(
+        &idx,
+        "cam1",
+        from - MAX_EVENT_DURATION_MS,
+        600_000,
+        (SPAN + MAX_EVENT_DURATION_MS) / 600_000,
+        false,
+    );
+    let f = filter(None, &[EventKind::Tamper], Some(from), Some(to));
+    let mask = i64::from(crate::cursor::kind_mask(&f));
+    let bound = from - MAX_EVENT_DURATION_MS;
+    let steps = |idx: &Index| -> (i32, i32) {
+        let mut out = Vec::new();
+        for (sql, args) in [
+            (
+                sql::LIST_EVENTS_ALL,
+                params![bound, to, from, i64::MAX, i64::MAX, mask, 101_i64].to_vec(),
+            ),
+            (
+                sql::LIST_EVENTS_CAMERA,
+                params!["cam1", bound, to, from, i64::MAX, i64::MAX, mask, 101_i64].to_vec(),
+            ),
+        ] {
+            let mut stmt = idx.conn.prepare(sql.text()).unwrap();
+            let mut rows = stmt.query(rusqlite::params_from_iter(args)).unwrap();
+            // The kind never matches: no row comes back.
+            assert!(rows.next().unwrap().is_none());
+            drop(rows);
+            out.push((
+                stmt.get_status(StatementStatus::VmStep),
+                stmt.get_status(StatementStatus::FullscanStep),
+            ));
+        }
+        (out[0].0.max(out[1].0), out[0].1.max(out[1].1))
+    };
+    let (before, scans) = steps(&idx);
+    assert!(before > 0);
+    assert_eq!(scans, 0, "a full table scan");
+    // Thousands of rows outside the window: before it and after it (outside the margin too).
+    bulk(&idx, "cam1", from - 400 * 24 * HOUR, 600_000, 5_000, false);
+    bulk(&idx, "cam1", to + HOUR, 600_000, 5_000, false);
+    let (after, scans) = steps(&idx);
+    assert_eq!(scans, 0, "a full table scan");
+    // The scan ends at the first row past `to` and starts at the first row at `from` minus the
+    // longest event, so the one row each side that stops it may cost a few steps; 10,000 rows
+    // read would cost tens of thousands.
+    assert!(
+        after >= before && after - before <= 8,
+        "rows outside [from - longest event, to) were read: {before} steps became {after}"
+    );
+}
