@@ -1,5 +1,5 @@
 //! `GET /api/v1/events` tests (#313): every query parameter over a table of good and bad values,
-//! pagination by cursor, the `kind`-needs-`from` bound on the scan, the unavailable and failing
+//! pagination by cursor, the `kind`-needs-`from`-and-`to` bound on the scan (at most seven days), the unavailable and failing
 //! port, and the shape of an event. A fake port, no clock, no sockets.
 
 #![expect(clippy::too_many_lines, reason = "test tables")]
@@ -114,14 +114,45 @@ async fn every_filter_selects_what_the_adr_says() {
         ("?camera=cam-a", &[5, 4, 3, 1]),
         ("?camera=cam-b", &[2]),
         ("?camera=cam-zz", &[]),
-        // `kind` always comes with `from`.
-        ("?kind=person&from=2023-11-14T22:13:20Z", &[5, 4, 1]),
-        ("?kind=motion&from=2023-11-14T22:13:20Z", &[3, 2]),
-        ("?kind=tamper&from=2023-11-14T22:13:20Z", &[]),
+        // `kind` always comes with `from` and `to`.
         (
-            "?camera=cam-a&kind=person&from=2023-11-14T22:13:20Z",
+            "?kind=person&from=2023-11-14T22:13:20Z&to=2023-11-14T22:19:20Z",
             &[5, 4, 1],
         ),
+        (
+            "?kind=motion&from=2023-11-14T22:13:20Z&to=2023-11-14T22:19:20Z",
+            &[3, 2],
+        ),
+        (
+            "?kind=tamper&from=2023-11-14T22:13:20Z&to=2023-11-14T22:19:20Z",
+            &[],
+        ),
+        (
+            "?camera=cam-a&kind=person&from=2023-11-14T22:13:20Z&to=2023-11-14T22:19:20Z",
+            &[5, 4, 1],
+        ),
+        // The widest span: exactly seven days, and one millisecond under it.
+        (
+            "?kind=person&from=2023-11-14T22:13:20Z&to=2023-11-21T22:13:20Z",
+            &[5, 4, 1],
+        ),
+        (
+            "?kind=person&from=2023-11-14T22:13:20Z&to=2023-11-21T22:13:19.999Z",
+            &[5, 4, 1],
+        ),
+        // A fraction finer than a millisecond rounds `from` up: 19.9995 is 20.000, so exactly
+        // seven days.
+        (
+            "?kind=person&from=2023-11-14T22:13:19.9995Z&to=2023-11-21T22:13:20Z",
+            &[5, 4, 1],
+        ),
+        // Sub-millisecond `to` rounds up: 3 starts at T0+3m = 22:16:20.000, so it is in
+        // `to=22:16:20.0005Z` (= .001) and not in `to=22:16:20.000Z`.
+        ("?to=2023-11-14T22:16:20.0005Z", &[3, 2, 1]),
+        ("?to=2023-11-14T22:16:20Z", &[2, 1]),
+        // Sub-millisecond `from` rounds up: 3 ends at 22:17:20.000; .0005 is .001, so 3 drops out.
+        ("?from=2023-11-14T22:17:20.0005Z", &[5, 4]),
+        ("?from=2023-11-14T22:17:20.0000Z", &[5, 4, 3]),
         // `from` = T0 + 4m: ends at or after it: 3 (ends +4m, inclusive), 4, 5 (open).
         ("?from=2023-11-14T22:17:20Z", &[5, 4, 3]),
         // One millisecond past 3's end: 3 drops out.
@@ -197,8 +228,36 @@ async fn every_bad_parameter_is_400_with_the_json_error_and_never_reaches_the_st
             "?kind=person&to=2023-11-14T22:13:20Z".into(),
         ),
         (
+            "kind with only from",
+            "?kind=person&from=2023-11-14T22:13:20Z".into(),
+        ),
+        (
             "kind with a camera but no from",
             "?camera=cam-a&kind=motion".into(),
+        ),
+        (
+            "kind with a camera and only from",
+            "?camera=cam-a&kind=motion&from=2023-11-14T22:13:20Z".into(),
+        ),
+        (
+            "kind span of seven days and one millisecond",
+            "?kind=person&from=2023-11-14T22:13:20Z&to=2023-11-21T22:13:20.001Z".into(),
+        ),
+        (
+            "kind span of seven days and a sub-millisecond rounded up",
+            "?kind=person&from=2023-11-14T22:13:20Z&to=2023-11-21T22:13:20.0005Z".into(),
+        ),
+        (
+            "kind span over seven days by a from rounded up the other way",
+            "?kind=person&from=2023-11-14T22:13:19.9985Z&to=2023-11-21T22:13:20Z".into(),
+        ),
+        (
+            "kind over the whole of time",
+            "?kind=person&from=2000-01-01T00:00:00Z&to=2099-12-31T23:59:59Z".into(),
+        ),
+        (
+            "kind with an inverted range",
+            "?kind=person&from=2023-11-14T22:14:20Z&to=2023-11-14T22:13:20Z".into(),
         ),
         // from / to
         ("garbage from", "?from=yesterday".into()),
@@ -261,13 +320,25 @@ async fn every_bad_parameter_is_400_with_the_json_error_and_never_reaches_the_st
 }
 
 #[tokio::test]
-async fn a_kind_with_a_from_reaches_the_store_with_both_and_without_from_never_does() {
+async fn a_kind_reaches_the_store_only_with_both_bounds_inside_the_span() {
     let events = seeded();
     let (app, auth) = app(Some(&events));
-    let (status, _) = get(&app, &auth, "?kind=person").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for q in [
+        "?kind=person",
+        "?kind=person&from=2023-11-14T22:13:20Z",
+        "?kind=person&to=2023-11-14T22:19:20Z",
+        "?kind=person&from=2023-11-14T22:13:20Z&to=2023-11-21T22:13:20.001Z",
+    ] {
+        let (status, _) = get(&app, &auth, q).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+    }
     assert_eq!(events.calls().len(), 0);
-    let (status, _) = get(&app, &auth, "?kind=person&from=2023-11-14T22:13:20Z").await;
+    let (status, _) = get(
+        &app,
+        &auth,
+        "?kind=person&from=2023-11-14T22:13:20Z&to=2023-11-21T22:13:20Z",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let calls = events.calls();
     assert_eq!(calls.len(), 1);
@@ -275,6 +346,36 @@ async fn a_kind_with_a_from_reaches_the_store_with_both_and_without_from_never_d
     assert_eq!(
         calls[0].from().map(wardenlens_core::time::UnixMs::as_i64),
         Some(T0)
+    );
+    assert_eq!(
+        calls[0].to().map(wardenlens_core::time::UnixMs::as_i64),
+        Some(T0 + crate::events::MAX_KIND_SPAN)
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_replayed_with_another_filter_is_400() {
+    let events = seeded();
+    let (app, auth) = app(Some(&events));
+    let (status, body) = get(&app, &auth, "?camera=cam-a&limit=1").await;
+    assert_eq!(status, StatusCode::OK);
+    let cursor = next_cursor(&body).expect("a second page");
+    let (status, _) = get(
+        &app,
+        &auth,
+        &format!("?camera=cam-a&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = get(
+        &app,
+        &auth,
+        &format!("?camera=cam-b&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::BAD_REQUEST, r#"{"error":"bad_request"}"#)
     );
 }
 
@@ -374,4 +475,62 @@ async fn the_list_needs_a_credential_and_only_get_is_allowed() {
     let resp = app.clone().oneshot(post).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(events.calls().len(), 0);
+}
+
+/// The enums the schema declares for an event's kind, channels and end reason are the core's
+/// (every kind but `client_disconnect`, which is never an event's kind), and `events-ws.schema.json`
+/// declares the same ones.
+#[tokio::test]
+async fn the_schema_enums_are_the_cores_and_the_socket_schemas() {
+    use wardenlens_core::events::{EndReason, EventSource};
+    let kinds: Vec<&str> = EventKind::ALL
+        .iter()
+        .filter(|k| **k != EventKind::ClientDisconnect)
+        .map(|k| k.as_str())
+        .collect();
+    let sources: Vec<&str> = EventSource::ALL.iter().map(|s| s.as_str()).collect();
+    let reasons: Vec<&str> = EndReason::ALL.iter().map(|r| r.as_str()).collect();
+    let (app, auth) = app(None);
+    let req = Request::builder()
+        .uri("/api/v1/openapi.json")
+        .header(header::AUTHORIZATION, &auth)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let doc: Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let dto = &doc["components"]["schemas"]["EventDto"];
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(names(&dto["properties"]["kind"]["enum"]), kinds);
+    assert_eq!(
+        names(&dto["properties"]["sources"]["items"]["enum"]),
+        sources
+    );
+    assert_eq!(names(&dto["properties"]["end_reason"]["enum"]), reasons);
+    let required = names(&dto["required"]);
+    for field in ["ended_at", "end_reason"] {
+        assert!(required.iter().any(|r| r == field), "{field} not required");
+    }
+    assert!(
+        names(&doc["components"]["schemas"]["EventList"]["required"])
+            .iter()
+            .any(|r| r == "next_cursor")
+    );
+    // The socket's schema file says the same.
+    let file: Value = serde_json::from_str(include_str!("../../events-ws.schema.json")).unwrap();
+    let record = &file["$defs"]["event_record"]["properties"];
+    assert_eq!(record["kind"]["enum"], dto["properties"]["kind"]["enum"]);
+    assert_eq!(
+        record["sources"]["items"]["enum"],
+        dto["properties"]["sources"]["items"]["enum"]
+    );
+    assert_eq!(
+        record["end_reason"]["enum"],
+        dto["properties"]["end_reason"]["enum"]
+    );
 }

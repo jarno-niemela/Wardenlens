@@ -9,11 +9,18 @@
 //! rejection; an unknown parameter is ignored and a repeated one is a `400`. A `+` in an RFC 3339
 //! offset must be sent as `%2B`.
 //!
-//! **`kind` requires `from`** (`400` otherwise; ticket #313, the #427 adversary item): the store
-//! filters on the kind after it has walked the time range, so a kind with no lower bound would walk
-//! the whole index under the shared lock (304 ms at 1M rows for a kind that never matches). Without
-//! `kind` the camera and range indexes bound the scan as before. The refusal comes before the
-//! lister is called.
+//! **`kind` requires `from` and `to` no more than [`MAX_KIND_SPAN`] apart** (`400` otherwise;
+//! ticket #313, the #427 adversary item): the store filters on the kind after it has walked the
+//! time range, so a kind over an open or very wide range would walk most of the index under the
+//! shared lock (304 ms at 1M rows for a kind that never matches), and `from` alone bounds nothing
+//! (any `from` back to the floor of time is accepted). Both bounds, and a span of at most seven
+//! days, bound the walk to the rows that start inside the span. Without `kind` the camera and range
+//! indexes bound the scan as before. Every refusal comes before the lister is called.
+//!
+//! `from` and `to` are read to whole milliseconds, a finer fraction rounding **up** to the next
+//! millisecond (`.0005` is `.001`): `to` is exclusive for an event's start and `from` inclusive for
+//! its end, so rounding up never drops an event that starts inside the last millisecond before
+//! `to`, and never lists one that ended in the millisecond before `from`.
 //!
 //! # The port
 //!
@@ -34,6 +41,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa::openapi::schema::{ArrayBuilder, ObjectBuilder, SchemaType, Type};
+use utoipa::openapi::{RefOr, Schema};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     EndReason, Event, EventCursor, EventFeed, EventFilter, EventLimit, EventListError, EventLister,
@@ -43,6 +52,68 @@ use wardenlens_core::time::{Timestamp, UnixMs};
 
 use crate::error::ErrorBody;
 use crate::rfc3339;
+
+/// The widest `to - from` a `kind` filter accepts: seven days, in milliseconds. The store reads
+/// the time range first and filters the kind per row, so this bounds what a never-matching kind can
+/// make it read (ADR 0007, #587).
+pub(crate) const MAX_KIND_SPAN: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The event kinds an event carries, as the schema and `events-ws.schema.json` name them.
+const KIND_NAMES: [&str; 8] = [
+    "motion",
+    "person",
+    "vehicle",
+    "animal",
+    "intrusion",
+    "line_cross",
+    "tamper",
+    "smart_event",
+];
+/// The channels an event carries.
+const SOURCE_NAMES: [&str; 3] = ["onvif", "baichuan", "cgi"];
+/// The reasons a closed event carries.
+const END_REASON_NAMES: [&str; 5] = [
+    "stopped",
+    "max_duration",
+    "source_lost",
+    "restart",
+    "abandoned",
+];
+
+fn kind_schema() -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .description(Some(
+            "The event kind: a catalogue name such as `person` or `motion`.",
+        ))
+        .enum_values(Some(KIND_NAMES))
+        .into()
+}
+
+fn sources_schema() -> RefOr<Schema> {
+    ArrayBuilder::new()
+        .description(Some(
+            "The channels that were active at any time in the event.",
+        ))
+        .min_items(Some(1))
+        .max_items(Some(SOURCE_NAMES.len()))
+        .items(
+            ObjectBuilder::new()
+                .schema_type(Type::String)
+                .enum_values(Some(SOURCE_NAMES)),
+        )
+        .into()
+}
+
+fn end_reason_schema() -> RefOr<Schema> {
+    let mut values: Vec<Option<&str>> = vec![None];
+    values.extend(END_REASON_NAMES.map(Some));
+    ObjectBuilder::new()
+        .schema_type(SchemaType::from_iter([Type::String, Type::Null]))
+        .description(Some("Why it ended; `null` while open."))
+        .enum_values(Some(values))
+        .into()
+}
 
 /// A boxed future, so the port is object safe.
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -55,15 +126,19 @@ pub(crate) struct EventDto {
     /// The camera id.
     pub(crate) camera: String,
     /// The event kind: a catalogue name such as `person` or `motion`.
+    #[schema(schema_with = kind_schema)]
     pub(crate) kind: &'static str,
     /// The channels that were active at any time in the event.
+    #[schema(schema_with = sources_schema)]
     pub(crate) sources: Vec<&'static str>,
     /// Start, in UTC Unix milliseconds.
     pub(crate) started_at: i64,
     /// End, in UTC Unix milliseconds; `null` while the event is open.
+    #[schema(required = true)]
     pub(crate) ended_at: Option<i64>,
     /// Why it ended: `stopped`, `max_duration`, `source_lost`, `restart` or `abandoned`; `null`
     /// while open.
+    #[schema(schema_with = end_reason_schema, required = true)]
     pub(crate) end_reason: Option<&'static str>,
     /// True when `ended_at` is not the end of the activity (any reason but `stopped`).
     pub(crate) truncated: bool,
@@ -90,6 +165,7 @@ pub(crate) struct EventList {
     /// Newest first: `started_at` descending, then id descending.
     events: Vec<EventDto>,
     /// Pass it back as `cursor` for the next page; `null` on the last page.
+    #[schema(required = true)]
     next_cursor: Option<String>,
 }
 
@@ -202,7 +278,7 @@ fn time(text: Option<&str>) -> Result<Option<UnixMs>, ()> {
     match text {
         None => Ok(None),
         Some(t) => {
-            let ts: Timestamp = rfc3339::parse(t).ok_or(())?;
+            let ts: Timestamp = rfc3339::parse_ceil(t).ok_or(())?;
             UnixMs::try_from(ts).map(Some).map_err(|_| ())
         }
     }
@@ -231,9 +307,15 @@ fn parse(q: ListQuery) -> Result<Parsed, ()> {
     };
     let from = time(q.from.as_deref())?;
     let to = time(q.to.as_deref())?;
-    // The bound on the scan: a kind needs a lower bound in time.
-    if !kinds.is_empty() && from.is_none() {
-        return Err(());
+    // The bound on the scan: a kind needs both ends, no more than `MAX_KIND_SPAN` apart. An
+    // inverted range is the filter's refusal below.
+    if !kinds.is_empty() {
+        let (Some(f), Some(t)) = (from, to) else {
+            return Err(());
+        };
+        if t.as_i64().saturating_sub(f.as_i64()) > MAX_KIND_SPAN {
+            return Err(());
+        }
     }
     let filter = EventFilter::new(camera, &kinds, from, to).map_err(|_| ())?;
     let cursor = match q.cursor {
@@ -254,9 +336,9 @@ fn parse(q: ListQuery) -> Result<Parsed, ()> {
     path = "/api/v1/events",
     params(
         ("camera" = Option<String>, Query, description = "Camera id."),
-        ("kind" = Option<String>, Query, description = "One event kind (`motion`, `person`, `vehicle`, `animal`, `intrusion`, `line_cross`, `tamper`, `smart_event`). Requires `from`: a kind without a lower bound in time is 400."),
-        ("from" = Option<String>, Query, description = "RFC 3339 start of the range; events that end at or after it, or are still open, are listed. Encode `+` as `%2B`."),
-        ("to" = Option<String>, Query, description = "RFC 3339 end of the range (exclusive for an event's start); not before `from`."),
+        ("kind" = Option<String>, Query, description = "One event kind (`motion`, `person`, `vehicle`, `animal`, `intrusion`, `line_cross`, `tamper`, `smart_event`). Requires both `from` and `to`, at most 7 days (604800000 ms) apart: a kind with no bound on either side, or a wider range, is 400."),
+        ("from" = Option<String>, Query, description = "RFC 3339 start of the range; events that end at or after it, or are still open, are listed. A fraction finer than a millisecond rounds up to the next whole millisecond. Encode `+` as `%2B`."),
+        ("to" = Option<String>, Query, description = "RFC 3339 end of the range (exclusive for an event's start); not before `from`. A fraction finer than a millisecond rounds up to the next whole millisecond."),
         ("limit" = Option<u32>, Query, description = "Page size, 1 to 1000, default 100; anything else is 400."),
         ("cursor" = Option<String>, Query, description = "Opaque cursor from a previous page; bound to the other parameters that page was listed with.")
     ),

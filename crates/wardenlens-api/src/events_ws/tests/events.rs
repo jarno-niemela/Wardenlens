@@ -442,9 +442,10 @@ async fn a_lagging_client_requeries_the_list_from_its_last_seen_time_and_gets_wh
     let (status, body) = crate::tests::events::get(&app, &auth, &format!("?from={from}")).await;
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     let got = crate::tests::events::ids(&body);
-    // Every missed event, newest first, and the history before the window is not listed.
+    // The cutoff is far enough back (the longest event) to reach event 1, which ended at
+    // T0 - 9m: every event comes back, newest first, the missed ones 3 to 7 among them.
     assert_eq!(got, [7, 6, 5, 4, 3, 2, 1]);
-    // `from` one event-length after the history's end would drop it: the window is what matters.
+    // A cutoff of T0 - 5m is later than event 1's end (T0 - 9m), so event 1 alone drops out.
     let late = UnixMs::new(T0 - 5 * MIN).unwrap().to_utc_text();
     let (_, body) = crate::tests::events::get(&app, &auth, &format!("?from={late}")).await;
     assert_eq!(crate::tests::events::ids(&body), [7, 6, 5, 4, 3, 2]);
@@ -506,4 +507,260 @@ async fn an_event_message_to_a_vanished_peer_ends_the_socket() {
         .await
         .expect("the socket outlived its peer")
         .unwrap();
+}
+
+// ---- the forwarding task ---------------------------------------------------------------------
+
+/// A port whose feed counts its drops: the socket's forwarding task owns the feed, so the feed
+/// must go with the socket, however the socket ends.
+#[derive(Clone)]
+struct Watched {
+    inner: FakeEvents,
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
+    /// A feed whose `recv` panics.
+    panics: bool,
+}
+
+struct WatchedFeed {
+    inner: crate::tests::events_fake::FakeFeed,
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
+    panics: bool,
+}
+
+impl Drop for WatchedFeed {
+    fn drop(&mut self) {
+        self.dropped
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl wardenlens_core::events::EventFeed for WatchedFeed {
+    fn recv(
+        &mut self,
+    ) -> impl Future<
+        Output = Result<wardenlens_core::events::Transition, wardenlens_core::events::FeedError>,
+    > + Send {
+        let panics = self.panics;
+        let inner = &mut self.inner;
+        async move {
+            assert!(!panics, "a feed that panics");
+            wardenlens_core::events::EventFeed::recv(inner).await
+        }
+    }
+}
+
+impl wardenlens_core::events::EventSubscribe for Watched {
+    type Feed = WatchedFeed;
+    fn subscribe(&self) -> wardenlens_core::events::Subscription<WatchedFeed> {
+        let s = self.inner.subscribe();
+        wardenlens_core::events::Subscription {
+            feed: WatchedFeed {
+                inner: s.feed,
+                dropped: Arc::clone(&self.dropped),
+                panics: self.panics,
+            },
+            seq: s.seq,
+            open: s.open,
+        }
+    }
+}
+
+impl wardenlens_core::events::EventLister for Watched {
+    fn list(
+        &self,
+        filter: &wardenlens_core::events::EventFilter,
+        limit: wardenlens_core::events::EventLimit,
+        cursor: Option<&wardenlens_core::events::EventCursor>,
+    ) -> impl Future<
+        Output = Result<
+            wardenlens_core::events::EventPage,
+            wardenlens_core::events::EventListError,
+        >,
+    > + Send {
+        self.inner.list(filter, limit, cursor)
+    }
+    fn get(
+        &self,
+        id: wardenlens_core::events::EventId,
+    ) -> impl Future<
+        Output = Result<
+            Option<wardenlens_core::events::Event>,
+            wardenlens_core::events::EventListError,
+        >,
+    > + Send {
+        self.inner.get(id)
+    }
+}
+
+/// The feed is dropped when the socket ends, with no transition to wake the forwarding task: a
+/// detached task would keep the subscription for as long as the service runs.
+#[tokio::test(start_paused = true)]
+async fn the_feed_is_dropped_when_the_socket_ends_without_waiting_for_a_transition() {
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let port = Watched {
+        inner: FakeEvents::new(),
+        dropped: Arc::clone(&dropped),
+        panics: false,
+    };
+    // The service stays up: a feed that ends because its sender went away would hide a task that
+    // outlives the socket.
+    let service = port.clone();
+    let (trigger, signal) = shutdown_channel();
+    let (w, mut peer) = wire();
+    let r = camera_rig();
+    let slot = r.hub.slots.try_acquire(token("t"), 16, 4).unwrap();
+    let s = settings(signal).with_event_port(EventSettings::new(port));
+    let task = tokio::spawn(run(
+        w,
+        Arc::clone(&r.hub),
+        slot,
+        "e".to_owned(),
+        s,
+        always_valid(),
+    ));
+    for kind in ["hello", "camera_health", "storage_alert", "snapshot"] {
+        assert_eq!(peer.json().await["type"], kind);
+    }
+    assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0);
+    trigger.fire();
+    peer.expect_close(close_code::AWAY).await;
+    task.await.unwrap();
+    // The abort is delivered when the runtime next polls the forwarding task: wait on that.
+    for _ in 0..100 {
+        if dropped.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(service);
+}
+
+/// A feed that panics ends the stream as a closed feed: the socket closes `1001`, it does not
+/// resync (a resync would subscribe to the same feed again).
+#[tokio::test(start_paused = true)]
+async fn a_feed_that_panics_closes_the_socket_going_away() {
+    let port = Watched {
+        inner: FakeEvents::new(),
+        dropped: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        panics: true,
+    };
+    let (w, mut peer) = wire();
+    let r = camera_rig();
+    let slot = r.hub.slots.try_acquire(token("t"), 16, 4).unwrap();
+    let s = settings(ShutdownSignal::never()).with_event_port(EventSettings::new(port));
+    let task = tokio::spawn(run(
+        w,
+        Arc::clone(&r.hub),
+        slot,
+        "e".to_owned(),
+        s,
+        always_valid(),
+    ));
+    for kind in ["hello", "camera_health", "storage_alert", "snapshot"] {
+        assert_eq!(peer.json().await["type"], kind);
+    }
+    peer.expect_close(close_code::AWAY).await;
+    task.await.unwrap();
+}
+
+/// A feed that answers from a script, counting its calls.
+struct Scripted {
+    script: std::collections::VecDeque<
+        Result<wardenlens_core::events::Transition, wardenlens_core::events::FeedError>,
+    >,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// What to answer when the script is out: an endless stream of transitions.
+    endless: bool,
+}
+
+impl crate::events::DynFeed for Scripted {
+    fn recv(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        wardenlens_core::events::Transition,
+                        wardenlens_core::events::FeedError,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let next = self.script.pop_front().unwrap_or_else(|| {
+            if self.endless {
+                Ok(transition(99))
+            } else {
+                // A feed called after `Closed` has no more to say; the test counts the call.
+                Err(wardenlens_core::events::FeedError::Closed)
+            }
+        });
+        Box::pin(std::future::ready(next))
+    }
+}
+
+fn transition(seq: u64) -> wardenlens_core::events::Transition {
+    wardenlens_core::events::Transition {
+        seq,
+        change: Change::Opened,
+        event: person(1, T0, None),
+    }
+}
+
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The stream hands over what the feed said in order: transitions, a lag and the transitions after
+/// it, then `Closed`, and the feed is not called again after `Closed`.
+#[tokio::test(start_paused = true)]
+async fn the_event_stream_keeps_the_feeds_order_and_stops_calling_it_after_closed() {
+    use wardenlens_core::events::FeedError;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let feed = Scripted {
+        script: [
+            Ok(transition(1)),
+            Err(FeedError::Lagged(3)),
+            Ok(transition(2)),
+            Err(FeedError::Closed),
+        ]
+        .into(),
+        calls: Arc::clone(&calls),
+        endless: false,
+    };
+    let mut stream = crate::events_ws::session::EventStream::spawn(Box::new(feed));
+    assert_eq!(stream.recv().await.map(|t| t.seq), Ok(1));
+    assert_eq!(
+        stream.recv().await.map(|t| t.seq),
+        Err(FeedError::Lagged(3))
+    );
+    assert_eq!(stream.recv().await.map(|t| t.seq), Ok(2));
+    assert_eq!(stream.recv().await.map(|t| t.seq), Err(FeedError::Closed));
+    settle().await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    // The task is gone: still `Closed`, and still no further call.
+    assert_eq!(stream.recv().await.map(|t| t.seq), Err(FeedError::Closed));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+}
+
+/// A consumer that does not read holds the feed to a small bound: the stream takes at most
+/// `EVENT_BUFFER` transitions ahead, plus the one the task is handing over, so a slow socket makes
+/// the feed itself lag (and the socket resync) instead of the task buffering without limit.
+#[tokio::test(start_paused = true)]
+async fn an_unread_event_stream_pulls_only_a_bounded_number_of_transitions() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let feed = Scripted {
+        script: std::collections::VecDeque::new(),
+        calls: Arc::clone(&calls),
+        endless: true,
+    };
+    let stream = crate::events_ws::session::EventStream::spawn(Box::new(feed));
+    settle().await;
+    let pulled = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(pulled, crate::events_ws::session::EVENT_BUFFER + 1);
+    drop(stream);
 }

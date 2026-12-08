@@ -2617,4 +2617,5 @@ async fn a_connect_that_cannot_get_a_fresh_poll_counts_the_timeout_and_still_con
 }
 
 mod events;
+mod events_adversary_313;
 mod revalidation;

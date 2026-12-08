@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, close_code};
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use wardenlens_core::camera::{CameraDirectory, CameraStatus};
 use wardenlens_core::storage::StorageStatus;
@@ -134,7 +135,53 @@ pub(super) const SNAPSHOT_PART: usize = 10;
 /// engine's.
 struct Feeds {
     hub: broadcast::Receiver<Frame>,
-    events: Option<Box<dyn DynFeed>>,
+    events: Option<EventStream>,
+}
+
+/// Transitions the forwarding task may hold ahead of the session. Small on purpose: past it the
+/// task waits, the feed's own buffer fills and it reports `Lagged`, which is what `resync` is for.
+pub(super) const EVENT_BUFFER: usize = 1;
+
+/// The events feed behind a forwarding task.
+///
+/// [`EventFeed::recv`] is not required to be cancel safe (it may take a lock or run a lookup after
+/// it has dequeued a transition), and the session's `select!` drops whatever receive is in flight
+/// whenever another branch wins. So the receive is never in the `select!`: a task owns the feed and
+/// calls `recv` to completion, passing each result (a transition, `Lagged`, `Closed`) in order
+/// through a bounded channel, whose receive is cancel safe. The task ends after `Closed`, when the
+/// session is gone or when this is dropped (it aborts the task, dropping the feed).
+pub(super) struct EventStream {
+    rx: mpsc::Receiver<Result<Transition, FeedError>>,
+    task: JoinHandle<()>,
+}
+
+impl EventStream {
+    pub(super) fn spawn(mut feed: Box<dyn DynFeed>) -> Self {
+        let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+        let task = tokio::spawn(async move {
+            loop {
+                let received = feed.recv().await;
+                // `Lagged` goes on after the gap; anything else ends the feed.
+                let last = !matches!(received, Ok(_) | Err(FeedError::Lagged(_)));
+                if tx.send(received).await.is_err() || last {
+                    return;
+                }
+            }
+        });
+        Self { rx, task }
+    }
+
+    /// The next result of the feed; cancel safe. A task that ended without a result is a closed
+    /// feed.
+    pub(super) async fn recv(&mut self) -> Result<Transition, FeedError> {
+        self.rx.recv().await.unwrap_or(Err(FeedError::Closed))
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// The `snapshot` messages of the open events as of `seq`: parts of at most [`SNAPSHOT_PART`], with
@@ -184,7 +231,7 @@ pub(super) fn event_message(t: &wardenlens_core::events::Transition) -> Outbound
 async fn join_events<W: Wire>(
     wire: &mut W,
     settings: &EventSocketSettings,
-) -> Result<Option<Box<dyn DynFeed>>, ()> {
+) -> Result<Option<EventStream>, ()> {
     let Some(events) = &settings.events else {
         return Ok(None);
     };
@@ -194,7 +241,7 @@ async fn join_events<W: Wire>(
             return Err(());
         }
     }
-    Ok(Some(joined.feed))
+    Ok(Some(EventStream::spawn(joined.feed)))
 }
 
 /// The connect sequence: a poll so the snapshot is never older than the connect, `hello`, the
@@ -287,7 +334,7 @@ enum Arrived {
     Closed,
 }
 
-/// The next thing on either feed. Cancel safe: both receives are.
+/// The next thing on either feed. Cancel safe: the hub's receive and the events stream's are.
 async fn next_feed(feeds: &mut Feeds) -> Arrived {
     tokio::select! {
         received = feeds.hub.recv() => match received {
@@ -305,9 +352,9 @@ async fn next_feed(feeds: &mut Feeds) -> Arrived {
 }
 
 /// The next transition of the events feed; never resolves when the socket has none.
-async fn next_event(events: &mut Option<Box<dyn DynFeed>>) -> Result<Transition, FeedError> {
+async fn next_event(events: &mut Option<EventStream>) -> Result<Transition, FeedError> {
     match events {
-        Some(feed) => feed.recv().await,
+        Some(stream) => stream.recv().await,
         None => std::future::pending().await,
     }
 }

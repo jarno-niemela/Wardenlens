@@ -17,6 +17,15 @@ use wardenlens_core::events::{
 };
 use wardenlens_core::time::UnixMs;
 
+/// A stable digest of a filter: the cursor this fake issues is bound to it, as the store's is
+/// (a cursor replayed with another filter is `InvalidCursor`).
+fn filter_digest(filter: &EventFilter) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut h = DefaultHasher::new();
+    format!("{filter:?}").hash(&mut h);
+    h.finish()
+}
+
 /// An event of `camera` and `kind`, from `start` to `end` (`None`: open), on the ONVIF channel.
 pub(crate) fn event(id: u64, camera: &str, kind: EventKind, start: i64, end: Option<i64>) -> Event {
     Event::new(EventParts {
@@ -160,7 +169,9 @@ impl EventLister for FakeEvents {
                 Some(c) => c
                     .as_token()
                     .strip_prefix("c")
-                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|rest| rest.split_once(':'))
+                    .filter(|(_, digest)| *digest == format!("{:x}", filter_digest(filter)))
+                    .and_then(|(n, _)| n.parse::<usize>().ok())
                     .ok_or(EventListError::InvalidCursor)?,
             };
             let mut rows: Vec<Event> = self
@@ -176,8 +187,9 @@ impl EventLister for FakeEvents {
             rows.sort_by_key(|e| std::cmp::Reverse((e.started_at(), e.id().get())));
             let page: Vec<Event> = rows.iter().skip(skip).take(limit.get()).cloned().collect();
             let after = skip.saturating_add(page.len());
-            let next =
-                (after < rows.len()).then(|| EventCursor::from_token(format!("c{after}")).unwrap());
+            let next = (after < rows.len()).then(|| {
+                EventCursor::from_token(format!("c{after}:{:x}", filter_digest(filter))).unwrap()
+            });
             Ok(EventPage::new(page, next))
         })();
         std::future::ready(out)

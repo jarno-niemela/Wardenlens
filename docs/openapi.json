@@ -236,7 +236,15 @@
             "type": "string"
           },
           "end_reason": {
-            "description": "Why it ended: `stopped`, `max_duration`, `source_lost`, `restart` or `abandoned`; `null`\nwhile open.",
+            "description": "Why it ended; `null` while open.",
+            "enum": [
+              null,
+              "stopped",
+              "max_duration",
+              "source_lost",
+              "restart",
+              "abandoned"
+            ],
             "type": [
               "string",
               "null"
@@ -258,13 +266,30 @@
           },
           "kind": {
             "description": "The event kind: a catalogue name such as `person` or `motion`.",
+            "enum": [
+              "motion",
+              "person",
+              "vehicle",
+              "animal",
+              "intrusion",
+              "line_cross",
+              "tamper",
+              "smart_event"
+            ],
             "type": "string"
           },
           "sources": {
             "description": "The channels that were active at any time in the event.",
             "items": {
+              "enum": [
+                "onvif",
+                "baichuan",
+                "cgi"
+              ],
               "type": "string"
             },
+            "maxItems": 3,
+            "minItems": 1,
             "type": "array"
           },
           "started_at": {
@@ -283,6 +308,8 @@
           "kind",
           "sources",
           "started_at",
+          "ended_at",
+          "end_reason",
           "truncated"
         ],
         "type": "object"
@@ -306,7 +333,8 @@
           }
         },
         "required": [
-          "events"
+          "events",
+          "next_cursor"
         ],
         "type": "object"
       },
@@ -1381,7 +1409,7 @@
             }
           },
           {
-            "description": "One event kind (`motion`, `person`, `vehicle`, `animal`, `intrusion`, `line_cross`, `tamper`, `smart_event`). Requires `from`: a kind without a lower bound in time is 400.",
+            "description": "One event kind (`motion`, `person`, `vehicle`, `animal`, `intrusion`, `line_cross`, `tamper`, `smart_event`). Requires both `from` and `to`, at most 7 days (604800000 ms) apart: a kind with no bound on either side, or a wider range, is 400.",
             "in": "query",
             "name": "kind",
             "required": false,
@@ -1390,7 +1418,7 @@
             }
           },
           {
-            "description": "RFC 3339 start of the range; events that end at or after it, or are still open, are listed. Encode `+` as `%2B`.",
+            "description": "RFC 3339 start of the range; events that end at or after it, or are still open, are listed. A fraction finer than a millisecond rounds up to the next whole millisecond. Encode `+` as `%2B`.",
             "in": "query",
             "name": "from",
             "required": false,
@@ -1399,7 +1427,7 @@
             }
           },
           {
-            "description": "RFC 3339 end of the range (exclusive for an event's start); not before `from`.",
+            "description": "RFC 3339 end of the range (exclusive for an event's start); not before `from`. A fraction finer than a millisecond rounds up to the next whole millisecond.",
             "in": "query",
             "name": "to",
             "required": false,

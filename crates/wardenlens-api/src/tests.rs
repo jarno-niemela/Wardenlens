@@ -839,6 +839,7 @@ mod adversary_r2;
 mod cameras;
 mod clips;
 pub(crate) mod events;
+mod events_adversary_313;
 pub(crate) mod events_fake;
 mod headers_288;
 pub(crate) mod live;
