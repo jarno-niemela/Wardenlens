@@ -234,7 +234,7 @@ pub(super) fn camera_inputs(
     camera_set(config, index, key, InstantClock::new()).map(|s| s.cameras)
 }
 
-/// [`camera_inputs`] and the event sources. `mono` is the origin of the event clock: the engine's
+/// The camera inputs and the event sources. `mono` is the origin of the event clock: the engine's
 /// deadlines compare the arrivals of every source, so the sources and the engine share it.
 pub(super) fn camera_set(
     config: &Config,

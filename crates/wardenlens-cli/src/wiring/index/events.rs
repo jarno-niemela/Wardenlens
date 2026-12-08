@@ -47,7 +47,7 @@ impl EventStoreError {
     }
 }
 
-fn request_error(e: RequestError) -> EventStoreError {
+pub(super) fn request_error(e: RequestError) -> EventStoreError {
     match e {
         RequestError::Unavailable => EventStoreError::Unavailable,
         RequestError::Failed => EventStoreError::Failed,

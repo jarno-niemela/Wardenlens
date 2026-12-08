@@ -11,7 +11,7 @@ use wardenlens_core::events::{
 use wardenlens_index::{CursorFault, IndexError};
 
 use super::*;
-use crate::wiring::index::events::{EventStoreError, store_fault};
+use crate::wiring::index::events::{EventStoreError, request_error, store_fault};
 
 const T: i64 = 1_700_000_000_000;
 
@@ -263,4 +263,17 @@ async fn recover_open_closes_more_than_one_statement_of_rows() {
         .unwrap()
         .unwrap();
     assert!(!last.is_open());
+}
+
+/// P6: a request that never ran or did not finish maps to one class each.
+#[test]
+fn a_request_that_did_not_answer_maps_to_a_transient_class() {
+    assert_eq!(
+        request_error(RequestError::Unavailable),
+        EventStoreError::Unavailable
+    );
+    assert_eq!(request_error(RequestError::Failed), EventStoreError::Failed);
+    // Neither is permanent: the writer retries both.
+    assert!(!request_error(RequestError::Unavailable).is_permanent());
+    assert!(!request_error(RequestError::Failed).is_permanent());
 }
