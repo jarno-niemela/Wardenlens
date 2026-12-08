@@ -1355,3 +1355,160 @@ fn a_control_forces_a_load_only_when_the_address_would_not_change() {
         assert_eq!(reload_needed(target, at), want, "{target:?} {at:?}");
     }
 }
+
+// ---- the export of the Archive page (task #310) ----
+
+#[test]
+fn an_export_says_so_when_the_range_is_over_the_servers_cap_and_is_otherwise_a_clip_request() {
+    for (status, code) in [
+        (404_u16, None),
+        (404, Some("not_found")),
+        (400, Some("empty_range")),
+        (400, None),
+        (401, None),
+        (403, None),
+        (413, Some("clip_too_large")),
+        (422, Some("no_sync_start")),
+        (429, None),
+        (503, None),
+        (503, Some("connection_busy")),
+        (500, None),
+        (302, None),
+    ] {
+        let reply = answer(status, code, None);
+        assert_eq!(
+            export_notice(status, code, reply),
+            notice_for(status, code, reply),
+            "{status} {code:?}"
+        );
+    }
+    let reply = answer(400, Some("span_too_long"), None);
+    assert_eq!(
+        export_notice(400, Some("span_too_long"), reply),
+        Notice::SpanTooLong
+    );
+    // The player's own table is unchanged: that answer is "cannot be played" there.
+    assert_eq!(
+        notice_for(400, Some("span_too_long"), reply),
+        Notice::Unplayable
+    );
+    // Only a `400` with that code.
+    for status in [404_u16, 413, 422, 500, 503] {
+        let reply = answer(status, Some("span_too_long"), None);
+        assert_ne!(
+            export_notice(status, Some("span_too_long"), reply),
+            Notice::SpanTooLong,
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_503_is_the_archive_only_without_a_retry_after() {
+    for (status, header, want) in [
+        (503_u16, None, true),
+        (503, Some("5"), false),
+        (503, Some(""), false),
+        (503, Some("Wed, 21 Oct 2026 07:28:00 GMT"), false),
+        (429, None, false),
+        (500, None, false),
+        (502, None, false),
+        (404, None, false),
+        (200, None, false),
+    ] {
+        assert_eq!(
+            is_archive_unavailable(status, header),
+            want,
+            "{status} {header:?}"
+        );
+    }
+}
+
+#[test]
+fn the_export_notices_are_distinct_from_every_other_and_say_something() {
+    let all = [
+        Notice::None,
+        Notice::Loading,
+        Notice::NoRecording,
+        Notice::Busy,
+        Notice::TooLarge,
+        Notice::Unplayable,
+        Notice::Failed,
+        Notice::ArchiveUnavailable,
+        Notice::SpanTooLong,
+    ];
+    let attrs: std::collections::BTreeSet<&str> = all.iter().map(|n| n.attribute()).collect();
+    assert_eq!(attrs.len(), all.len());
+    assert_eq!(
+        Notice::ArchiveUnavailable.attribute(),
+        "archive-unavailable"
+    );
+    assert_eq!(Notice::SpanTooLong.attribute(), "span-too-long");
+    let texts: std::collections::BTreeSet<&str> = all.iter().filter_map(|n| n.text()).collect();
+    assert_eq!(texts.len(), all.len() - 1, "a text each, none for None");
+    assert!(
+        Notice::ArchiveUnavailable
+            .text()
+            .is_some_and(|t| t.contains("archive"))
+    );
+    assert!(
+        Notice::SpanTooLong
+            .text()
+            .is_some_and(|t| t.contains("shorter"))
+    );
+}
+
+#[test]
+fn the_archive_notice_needs_a_range_in_the_archive_and_a_bare_503() {
+    for touches in [false, true] {
+        for (status, header) in [
+            (503_u16, None),
+            (503, Some("5")),
+            (429, None),
+            (404, None),
+            (500, None),
+        ] {
+            let want = (touches && status == 503 && header.is_none())
+                .then_some(Notice::ArchiveUnavailable);
+            assert_eq!(
+                archive_refusal(touches, status, header),
+                want,
+                "{touches} {status} {header:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_listing_is_read_until_it_ends_or_a_bound_and_a_bound_says_it_cut_the_listing() {
+    // The pages bound: the page that is the MAX_PAGES-th is the last read; -1, exact, +1.
+    for (pages_read, has_next, want) in [
+        (1, true, Paging::Next),
+        (MAX_PAGES - 1, true, Paging::Next),
+        (MAX_PAGES, true, Paging::Done { cut: true }),
+        (MAX_PAGES + 1, true, Paging::Done { cut: true }),
+        (1, false, Paging::Done { cut: false }),
+        (MAX_PAGES, false, Paging::Done { cut: false }),
+    ] {
+        assert_eq!(
+            paging(has_next, 10, false, pages_read),
+            want,
+            "{pages_read} {has_next}"
+        );
+    }
+    // The segments bound.
+    for (kept, has_next, overflowed, want) in [
+        (MAX_SEGMENTS - 1, true, false, Paging::Next),
+        (MAX_SEGMENTS, true, false, Paging::Done { cut: true }),
+        (MAX_SEGMENTS, false, false, Paging::Done { cut: false }),
+        (MAX_SEGMENTS, false, true, Paging::Done { cut: true }),
+        (MAX_SEGMENTS, true, true, Paging::Done { cut: true }),
+        (0, false, false, Paging::Done { cut: false }),
+    ] {
+        assert_eq!(
+            paging(has_next, kept, overflowed, 1),
+            want,
+            "{kept} {has_next} {overflowed}"
+        );
+    }
+}

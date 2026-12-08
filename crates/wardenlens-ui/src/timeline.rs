@@ -370,6 +370,33 @@ pub fn clip_window(from_ms: i64, now_ms: i64) -> Option<(i64, i64)> {
     Some((from_ms, to))
 }
 
+/// What to do after a page of the recordings listing: ask for the next one, or stop (`cut`: the listing had more to give than
+/// the bounds [`MAX_PAGES`] and [`MAX_SEGMENTS`] let the page read, so what it shows is partial).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paging {
+    /// Read the next page.
+    Next,
+    /// Stop reading.
+    Done {
+        /// Part of the listing was left unread (or dropped).
+        cut: bool,
+    },
+}
+
+/// The step after the page that made `pages_read` pages: `has_next` is whether the page named a next cursor, `kept` how many
+/// segments the page keeps after the bound of [`MAX_SEGMENTS`], and `overflowed` whether that bound dropped any (a page
+/// that returned more than it was asked).
+#[must_use]
+pub fn paging(has_next: bool, kept: usize, overflowed: bool, pages_read: usize) -> Paging {
+    if !has_next {
+        return Paging::Done { cut: overflowed };
+    }
+    if kept >= MAX_SEGMENTS || pages_read >= MAX_PAGES {
+        return Paging::Done { cut: true };
+    }
+    Paging::Next
+}
+
 /// The date text of `ms` for the listing and clip routes: `YYYY-MM-DDTHH:MM:SS.mmmZ`, UTC. `None` outside
 /// [`MIN_WALL_MS`]..[`MAX_WALL_MS`].
 #[must_use]
@@ -603,6 +630,12 @@ pub enum Notice {
     Unplayable,
     /// The request failed (network, server error).
     Failed,
+    /// An export that reaches into the archive was answered `503` with no `Retry-After`: the archive volume is not there
+    /// (ADR 0008 section 10; a busy server or an index that did not answer says when to ask again). Asking again at once
+    /// cannot help, so it is not repeated (task #310).
+    ArchiveUnavailable,
+    /// The server refused the range as longer than its `clip.max_span_secs` (`400 span_too_long`; task #310).
+    SpanTooLong,
 }
 
 impl Notice {
@@ -617,6 +650,8 @@ impl Notice {
             Notice::TooLarge => "too-large",
             Notice::Unplayable => "unplayable",
             Notice::Failed => "failed",
+            Notice::ArchiveUnavailable => "archive-unavailable",
+            Notice::SpanTooLong => "span-too-long",
         }
     }
 
@@ -631,8 +666,45 @@ impl Notice {
             Notice::TooLarge => Some("That recording is too large to play here."),
             Notice::Unplayable => Some("That recording cannot be played."),
             Notice::Failed => Some("The recording could not be loaded."),
+            Notice::ArchiveUnavailable => Some(
+                "The archive is not available right now, so that range cannot be exported. Try again later.",
+            ),
+            Notice::SpanTooLong => {
+                Some("The server does not export a range that long. Choose a shorter one.")
+            }
         }
     }
+}
+
+/// What a final (not retried) non-200 answer to an **export** says: [`notice_for`], except that `400 span_too_long` is its own
+/// notice (the page keeps a selection under the server's default cap, so it means a server set lower).
+#[must_use]
+pub fn export_notice(status: u16, code: Option<&str>, answer: Answer) -> Notice {
+    match (status, code) {
+        (400, Some("span_too_long")) => Notice::SpanTooLong,
+        _ => notice_for(status, code, answer),
+    }
+}
+
+/// Whether a `503` to an export that reaches into the archive is "the archive is unavailable": the status is `503` and the
+/// answer carries no `Retry-After` (the server's busy and index-unavailable `503`s do, ADR 0008 section 10; the archive's
+/// does not, and asking again at once cannot help).
+#[must_use]
+pub fn is_archive_unavailable(status: u16, retry_after_header: Option<&str>) -> bool {
+    status == 503 && retry_after_header.is_none()
+}
+
+/// The final notice of an export answered `status` (with the raw `Retry-After` header) when it is the archive that is
+/// unavailable: only for a range that reaches into an archive span (`touches_archive`; a `503` for a hot range is something
+/// else) and only for [`is_archive_unavailable`]. `None` leaves the answer to the retry rules and [`export_notice`].
+#[must_use]
+pub fn archive_refusal(
+    touches_archive: bool,
+    status: u16,
+    retry_after_header: Option<&str>,
+) -> Option<Notice> {
+    (touches_archive && is_archive_unavailable(status, retry_after_header))
+        .then_some(Notice::ArchiveUnavailable)
 }
 
 /// How many seconds to wait before asking for a clip again after the answer `reply` to a request with status `status`,

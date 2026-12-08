@@ -4,9 +4,12 @@
 //! for `wasm32` only, so the host build compiles no Leptos crate.
 
 pub mod api;
+pub mod archive;
+pub mod day;
 pub mod layout;
 pub mod ready;
 pub mod routes;
+pub mod selection;
 pub mod session;
 pub mod stream;
 pub mod theme;
