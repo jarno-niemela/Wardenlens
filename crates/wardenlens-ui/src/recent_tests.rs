@@ -961,3 +961,31 @@ fn the_known_open_set_is_bounded_and_the_list_then_stops_checking() {
     huge.first_page(page(vec![open(n + 5)], None));
     assert!(!huge.open_unconfirmed());
 }
+
+#[test]
+fn a_remembered_open_copy_never_overwrites_a_fresher_page_copy() {
+    let (mut feed, q) = paged_feed();
+    // An open event past the end is not shown and not remembered; its page copy later is the one that counts.
+    feed.apply_live(&q, older_open(1));
+    let mut fresh = older_open(1);
+    fresh.sources = vec!["onvif".to_owned(), "frigate".to_owned()];
+    feed.append(page(vec![fresh.clone()], None));
+    assert_eq!(feed.cards()[1], fresh);
+}
+
+#[test]
+fn a_live_close_takes_the_event_out_of_the_open_set_even_when_it_is_not_shown() {
+    let (mut feed, q) = paged_feed();
+    let total = u64::try_from(MAX_HELD).expect("cap") + 1;
+    let open: Vec<EventDto> = (1..=total).map(|i| older_open(i + 100)).collect();
+    // A snapshot taken under another filter: the ids are known open, none is listed.
+    let other = Query::new(&filter(Some("other-cam"), None, Range::Last24h), NOON).expect("query");
+    feed.apply_snapshot(&other, open);
+    assert!(!feed.open_unconfirmed());
+    for id in 1..=total {
+        feed.apply_live(&q, older_closed(id + 100));
+    }
+    // The first close was forgotten (the cap), so its page copy stays open: but the socket said it closed.
+    feed.append(page(vec![older_open(101)], None));
+    assert!(feed.open_unconfirmed());
+}
