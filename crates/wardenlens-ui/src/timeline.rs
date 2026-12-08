@@ -261,8 +261,9 @@ fn distance_to(span: &Span, ms: i64) -> i64 {
 
 /// Where a click at `ms` plays from, agreeing with what the timeline draws. A click on a span, or within
 /// [`CLICK_SLACK_MS`] of one (the rectangle of a short recording is drawn wider than the recording), plays that span from
-/// `ms` clamped into the span (a time at or past its end is `playable_end`, never the exclusive end: the clip route has nothing there); where two spans are in reach, the nearer. Anywhere else a click in a gap plays the start of the
-/// next span, and after the last one it plays nothing. `spans` is in time order, as [`merge_spans`] returns it.
+/// `ms` clamped into the span (a time at or past its end is `playable_end`, never the exclusive end: the clip route has
+/// nothing there); where two spans are in reach, the nearer. Anywhere else a click in a gap plays the start of the next
+/// span, and after the last one it plays nothing. `spans` is in time order, as [`merge_spans`] returns it.
 #[must_use]
 pub fn play_from(spans: &[Span], ms: i64) -> Option<i64> {
     let near = spans
@@ -297,10 +298,11 @@ fn forward_from(spans: &[Span], ms: i64) -> Option<i64> {
         .map(|s| s.start_ms.max(ms))
 }
 
-/// Where an arrow key moves the playhead `here`: a step of [`SEEK_STEP_MS`] in `direction` (positive: forward), to the
-/// recording at or after it. A step back that lands in a gap does not jump forward past `here`; a step forward does not
-/// go back (the last [`PLAY_TAIL_MS`] of a span is the furthest it plays from); `None` is no move. A step back at (or
-/// within [`PREVIOUS_GRACE_MS`] after) the start of a span goes to the playable tail of the span before it.
+/// Where an arrow key moves the playhead `here`: a step of [`SEEK_STEP_MS`] in `direction` (positive: forward). A step
+/// forward plays any time strictly before the end of a span (the tail rule of a click does not apply), else the start
+/// of the next span; it never goes back. A step back goes to the recording at or after the target, never forward past
+/// `here`; `None` is no move. A step back at (or within [`PREVIOUS_GRACE_MS`] after) the start of a span goes to the
+/// playable tail of the span before it.
 #[must_use]
 pub fn step_target(spans: &[Span], here: i64, direction: i64) -> Option<i64> {
     if direction < 0
@@ -317,6 +319,15 @@ pub fn step_target(spans: &[Span], here: i64, direction: i64) -> Option<i64> {
     } else {
         play_at_or_after(spans, target).filter(|&from| from <= here)
     }
+}
+
+/// Whether a control that plays `target` must ask the player to load explicitly: when `target` is the time the address
+/// already holds, going there changes nothing the player watches, so a same-spot click, a step that lands where it is
+/// or a retry after a refused clip would do nothing. A different target loads through the address; going live clears
+/// through it.
+#[must_use]
+pub fn reload_needed(target: Option<i64>, at: Option<i64>) -> bool {
+    target.is_some() && target == at
 }
 
 /// Where playback goes on when a clip that ended at `end_ms` is over: the recording that follows it (`forward_from` the
@@ -663,13 +674,14 @@ pub fn retry_header_secs(raw: Option<&str>) -> Option<u32> {
     raw.map(|value| parse_retry_after(value).unwrap_or(u32::MAX))
 }
 
-/// What a `200` clip answer's `Content-Encoding` says before the body is read: `None` for no encoding or `identity`
-/// (case-insensitive), `Some(Notice::Failed)` for any other (the bytes read would not be the `Content-Length` counted,
+/// What a `200` clip answer's `Content-Encoding` says before the body is read: `None` for no encoding, an empty value or
+/// `identity` (case-insensitive), `Some(Notice::Failed)` for any other (the bytes read would not be the `Content-Length` counted,
 /// so the size bound would mean nothing).
 #[must_use]
 pub fn clip_encoding_refusal(content_encoding: Option<&str>) -> Option<Notice> {
     content_encoding
-        .filter(|v| !v.trim().eq_ignore_ascii_case("identity"))
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("identity"))
         .map(|_| Notice::Failed)
 }
 

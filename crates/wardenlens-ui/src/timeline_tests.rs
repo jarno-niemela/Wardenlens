@@ -1129,7 +1129,7 @@ fn a_retry_after_that_is_present_and_not_a_plain_number_up_to_a_minute_is_given_
 
 #[test]
 fn a_clip_with_a_content_encoding_other_than_identity_is_refused_before_it_is_read() {
-    let table: [(Option<&str>, Option<Notice>); 9] = [
+    let table: [(Option<&str>, Option<Notice>); 10] = [
         (None, None),
         (Some("identity"), None),
         (Some("Identity"), None),
@@ -1137,7 +1137,8 @@ fn a_clip_with_a_content_encoding_other_than_identity_is_refused_before_it_is_re
         (Some("gzip"), Some(Notice::Failed)),
         (Some("br"), Some(Notice::Failed)),
         (Some("identity, gzip"), Some(Notice::Failed)),
-        (Some(""), Some(Notice::Failed)),
+        (Some(""), None),
+        (Some("  "), None),
         (Some("deflate"), Some(Notice::Failed)),
     ];
     for (header, want) in table {
@@ -1335,4 +1336,22 @@ fn a_retry_after_over_a_minute_is_given_up_and_one_up_to_it_is_waited_out() {
     assert_eq!(notice_for(429, None, reply), Notice::Busy);
     assert_eq!(MAX_RETRY_WAIT_SECS, 60);
     assert_eq!(DOWNLOAD_URL_LIFETIME_MS, 60_000);
+}
+
+#[test]
+fn a_control_forces_a_load_only_when_the_address_would_not_change() {
+    // (target, the address's time now, forced): a target equal to where the address already is changes nothing in the
+    // router, so the load must be asked for explicitly; a different target, or going live, loads (or clears) through the
+    // address.
+    let table: [(Option<i64>, Option<i64>, bool); 6] = [
+        (Some(5), Some(5), true),
+        (Some(5), Some(6), false),
+        (Some(5), None, false),
+        (None, Some(5), false),
+        (None, None, false),
+        (Some(0), Some(0), true),
+    ];
+    for (target, at, want) in table {
+        assert_eq!(reload_needed(target, at), want, "{target:?} {at:?}");
+    }
 }

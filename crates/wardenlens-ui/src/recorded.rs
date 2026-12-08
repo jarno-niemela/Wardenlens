@@ -29,6 +29,7 @@ use web_sys::{AbortController, HtmlVideoElement};
 
 use crate::api::client::{ApiError, Client, build_url};
 use crate::api::ops::{GET_CLIP, LIST_RECORDINGS};
+use crate::api::types::SegmentList;
 use crate::layout::Viewport;
 use crate::player::{read_refusal, request_init};
 use crate::routes::{fullscreen_path, playback_path};
@@ -40,8 +41,8 @@ use crate::timeline::{
     Axis, ClipInfo, DOWNLOAD_URL_LIFETIME_MS, DRAW_WIDTH, MAX_PAGES, MAX_SEGMENTS, MIN_SPAN_UNITS,
     Notice, PAGE_LIMIT, Recorded, WINDOW_MS, clip_encoding_refusal, clip_length_refusal,
     clip_window, clock_text, continue_after, merge_spans, next_speed, next_start, notice_for,
-    play_from, previous_start, retry_header_secs, retry_wait_secs, rfc3339, seek_offset_ms,
-    speed_text, step_target,
+    play_from, previous_start, reload_needed, retry_header_secs, retry_wait_secs, rfc3339,
+    seek_offset_ms, speed_text, step_target,
 };
 use crate::web::{now_ms, sleep_ms};
 
@@ -97,10 +98,13 @@ impl Inner {
     /// Ends the request in flight and detaches the clip from the `<video>`. Touches the element only when a clip is
     /// attached: a live stream's media source is not ours to detach.
     fn clear_media(&self) {
-        if let Some(controller) = self.abort.borrow_mut().take() {
+        // Taken into locals: no `RefCell` borrow is held while the browser is called.
+        let controller = self.abort.borrow_mut().take();
+        if let Some(controller) = controller {
             controller.abort();
         }
-        if let Some(url) = self.url.borrow_mut().take() {
+        let url = self.url.borrow_mut().take();
+        if let Some(url) = url {
             let _ = web_sys::Url::revoke_object_url(&url);
             self.video.remove_attribute("src").ok();
             self.video.set_default_playback_rate(1.0);
@@ -323,11 +327,13 @@ impl Drop for ClipPlayer {
                 .video
                 .remove_event_listener_with_callback(name, handler.as_ref().unchecked_ref());
         }
-        if let Some(controller) = inner.download_abort.borrow_mut().take() {
+        let controller = inner.download_abort.borrow_mut().take();
+        if let Some(controller) = controller {
             controller.abort();
         }
         inner.clear_media();
-        if let Some(url) = inner.download_url.borrow_mut().take() {
+        let url = inner.download_url.borrow_mut().take();
+        if let Some(url) = url {
             let _ = web_sys::Url::revoke_object_url(&url);
         }
     }
@@ -367,7 +373,8 @@ fn save(inner: &Rc<Inner>, blob: &web_sys::Blob, name: &str) {
     let _ = inner.signals.saved.try_update(|n| *n = n.saturating_add(1));
     // The browser reads the URL right after the click: it is revoked a minute later, at the next download or when the
     // player goes, whichever is first.
-    if let Some(old) = inner.download_url.borrow_mut().replace(url.clone()) {
+    let old = inner.download_url.borrow_mut().replace(url.clone());
+    if let Some(old) = old {
         let _ = web_sys::Url::revoke_object_url(&old);
     }
     let weak = Rc::downgrade(inner);
@@ -377,8 +384,12 @@ fn save(inner: &Rc<Inner>, blob: &web_sys::Blob, name: &str) {
             return;
         };
         let mut held = inner.download_url.borrow_mut();
-        if held.as_deref() == Some(url.as_str()) {
+        let ours = held.as_deref() == Some(url.as_str());
+        if ours {
             held.take();
+        }
+        drop(held);
+        if ours {
             let _ = web_sys::Url::revoke_object_url(&url);
         }
     });
@@ -511,25 +522,6 @@ impl Listing {
     }
 }
 
-/// The two fields of a listed segment the timeline needs, and the cursor of the page.
-///
-/// Not `api::types::SegmentList` on purpose: that type reads `tier` as the storage-status `TierDto` object because
-/// `docs/openapi.json` has one schema of that name (the API has two types called `TierDto`, and the segment's is the
-/// string enum `hot`, `archive` or `other`), so it cannot decode what the server really sends. These types read only what
-/// they use and ignore the rest, which is also how a field added later is tolerated. Filed as a follow-up: the API names
-/// the enum apart, the UI type follows, and this goes.
-#[derive(serde::Deserialize)]
-struct ListedPage {
-    segments: Vec<ListedSegment>,
-    next_cursor: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct ListedSegment {
-    started_at: i64,
-    ended_at: i64,
-}
-
 /// The recorded segments of `camera` that overlap `start..end`, page by page (at most [`MAX_PAGES`] pages and
 /// [`MAX_SEGMENTS`] segments).
 async fn fetch_recordings(camera: &str, start: i64, end: i64) -> Result<Vec<Recorded>, ApiError> {
@@ -551,7 +543,7 @@ async fn fetch_recordings(camera: &str, start: i64, end: i64) -> Result<Vec<Reco
             query.push(("cursor", c));
         }
         let page = client
-            .get::<ListedPage>(&LIST_RECORDINGS, &[], &query)
+            .get::<SegmentList>(&LIST_RECORDINGS, &[], &query)
             .await?;
         out.extend(page.segments.iter().map(|s| Recorded {
             start_ms: s.started_at,
@@ -672,9 +664,15 @@ fn PlaybackBar(
     // Where the playhead is: the clip's while one plays, else where the address says.
     let playhead = Memo::new(move |_| signals.head.get().or_else(|| at.get()));
 
+    // Bumped when a control asks for the time the address already holds (a retry after a refused clip, a step that lands
+    // where the playhead began): the router has nothing to change then, so the load is asked for here.
+    let reloads = RwSignal::new(0_u32);
     let go: Rc<dyn Fn(Option<i64>)> = {
         let camera = camera.clone();
         Rc::new(move |target: Option<i64>| {
+            if reload_needed(target, at.get_untracked()) {
+                reloads.update(|n| *n = n.wrapping_add(1));
+            }
             let path = match target {
                 Some(ms) => playback_path(&camera, ms),
                 None => fullscreen_path(&camera),
@@ -731,6 +729,7 @@ fn PlaybackBar(
             return;
         }
         let (target, shown) = (at.get(), visible.get());
+        reloads.track();
         player.with_value(|p| {
             let Some(p) = p else {
                 return;

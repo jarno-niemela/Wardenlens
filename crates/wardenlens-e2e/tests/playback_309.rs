@@ -666,3 +666,59 @@ async fn the_listing_is_read_page_by_page() {
     .await
     .expect("the test hung");
 }
+
+/// A second click on the same spot after a refused clip plays it (#581's retry, #309 round 4): the address already holds
+/// that time, so the router has nothing to change; the click must still start a request. The page's own `fetch` answers
+/// the first clip request with a `503` (and a `Retry-After` too long to wait for, so the page shows "busy" at once), then
+/// goes to the real route.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_second_click_on_the_same_spot_after_a_refused_clip_plays() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_full(f, "/live/cam-sub").await;
+            let page = f.page();
+            page.evaluate(
+                r"(() => {
+  const real = window.fetch.bind(window);
+  let refused = 0;
+  window.__refused = () => refused;
+  window.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.includes('/clip?') && refused === 0) {
+      refused += 1;
+      return Promise.resolve(new Response(null, { status: 503, headers: { 'Retry-After': '3600' } }));
+    }
+    return real(input, init);
+  };
+  return true;
+})()",
+            )
+            .await
+            .unwrap();
+
+            click(&page, f.browser().layers(), ".timeline-span").await;
+            page.wait_for("document.querySelector('#live-playback').dataset.clipState === 'busy'")
+                .await
+                .unwrap();
+            assert_eq!(page.evaluate("window.__refused()").await.unwrap(), json!(1));
+            let t = page.evaluate("location.search").await.unwrap();
+
+            // The same spot again: the address does not change, the clip is asked for and plays.
+            click(&page, f.browser().layers(), ".timeline-span").await;
+            page.wait_for("document.querySelector('#live-playback').dataset.clipState === 'none' && !!document.querySelector('#live-playback').dataset.clipStart")
+                .await
+                .unwrap();
+            page.evaluate("window.__plays = {}").await.unwrap();
+            page.wait_for(&plays("#live-full-video")).await.unwrap();
+            assert_eq!(page.evaluate("location.search").await.unwrap(), t);
+            assert_eq!(clip_requests(f).len(), 1, "only the retry reached the route");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
