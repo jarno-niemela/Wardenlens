@@ -479,7 +479,7 @@
         "type": "object"
       },
       "StorageTierDto": {
-        "description": "The volume a segment is on. Named apart from the usage figures of a tier in `storage` (`TierDto`): one\nschema name for two types would let one silently replace the other in the document (#580).",
+        "description": "The volume a segment is on.",
         "enum": [
           "hot",
           "archive",

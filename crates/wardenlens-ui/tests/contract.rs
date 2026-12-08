@@ -2814,3 +2814,64 @@ fn adv5_real_spec_response_drifts_all_fail() {
         assert!(check_op(&spec, TYPES, &op_by_id(op)).is_err(), "{what}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Adversary r1 (#580): the segment tier is the `StorageTierDto` string enum; the spec drifts of #580 must fail.
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn adv580_segment_tier_drifts_fail() {
+    type Edit = fn(&mut Value);
+    let drifts: [(&str, Edit); 4] = [
+        // The pre-#580 document: the segment tier refers to the usage struct.
+        ("tier refers to the usage struct again", |s| {
+            s["components"]["schemas"]["SegmentDto"]["properties"]["tier"]["$ref"] =
+                json!("#/components/schemas/TierDto");
+        }),
+        ("the tier may be null", |s| {
+            s["components"]["schemas"]["SegmentDto"]["properties"]["tier"]["type"] =
+                json!(["string", "null"]);
+        }),
+        ("the tier is no longer required", |s| {
+            let req = s["components"]["schemas"]["SegmentDto"]["required"]
+                .as_array_mut()
+                .expect("array");
+            req.retain(|v| v != "tier");
+        }),
+        ("a storage tier value renamed", |s| {
+            s["components"]["schemas"]["StorageTierDto"]["enum"] = json!(["hot", "cold", "other"]);
+        }),
+    ];
+    let clean = load_spec();
+    let op = op_by_id("list_recordings");
+    check_op(&clean, TYPES, &op).expect("the committed spec passes");
+    for (what, edit) in drifts {
+        let mut spec = clean.clone();
+        edit(&mut spec);
+        assert!(check_op(&spec, TYPES, &op).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn adv580_the_storage_tier_enum_matches_the_spec_exactly() {
+    let spec = load_spec();
+    let values: Vec<&str> = spec["components"]["schemas"]["StorageTierDto"]["enum"]
+        .as_array()
+        .expect("enum")
+        .iter()
+        .map(|v| v.as_str().expect("str"))
+        .collect();
+    let info = ENUMS
+        .iter()
+        .find(|e| e.schema == "StorageTierDto")
+        .expect("registered");
+    assert_eq!(values, info.values);
+    // Registered once only.
+    assert_eq!(
+        ENUMS
+            .iter()
+            .filter(|e| e.schema == "StorageTierDto")
+            .count(),
+        1
+    );
+}

@@ -121,8 +121,9 @@ pub(crate) struct ListQuery {
     cursor: Option<String>,
 }
 
-/// The volume a segment is on. Named apart from the usage figures of a tier in `storage` (`TierDto`): one
-/// schema name for two types would let one silently replace the other in the document (#580).
+/// The volume a segment is on.
+// Named apart from the usage figures of a tier in `storage` (`TierDto`): one schema name for two types would
+// let one silently replace the other in the document (#580).
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StorageTierDto {
