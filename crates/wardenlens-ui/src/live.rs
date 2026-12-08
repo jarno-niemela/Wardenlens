@@ -17,13 +17,16 @@ use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::api::client::Client;
-use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS};
-use crate::api::types::{CameraDto, CameraList, Preferences};
+use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS, LIST_EVENTS};
+use crate::api::types::{CameraDto, CameraList, EventList, Preferences};
+use crate::event_link::EventLink;
 use crate::layout::{Layout, Viewport, layout, more_count};
+use crate::motion::{Lists, Motion, MotionStore, RecapStatus, list_pairs};
 use crate::player::{Status, TileStream};
 use crate::ready::live_data_ready;
-use crate::recorded::playback_bar;
-use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_time};
+use crate::recap::RecapPlayer;
+use crate::recorded::{EventSpans, playback_bar};
+use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_path, playback_time};
 use crate::session::SessionState;
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
@@ -35,6 +38,10 @@ use crate::web::{
     SizeObserver, ViewObserver, VisibilityWatch, history_back, now_ms, page_visible,
     set_css_property,
 };
+
+/// How often the page's motion clock moves, seconds. A recent-motion window that has passed turns its tile idle within this long
+/// (the browser's own timer: the clock it reads is `Date`).
+const MOTION_TICK_SECONDS: u64 = 1;
 
 /// The Live page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether
 /// its first data load has rendered (the camera list answered, the preferences answered, the grid measured).
@@ -62,6 +69,87 @@ impl Playback {
                 .and_then(|state| state.csrf_token())
         })
     }
+}
+
+/// What the tiles and the full-screen view share about motion (task #326). All signals, so the struct is `Copy`.
+#[derive(Clone, Copy)]
+struct Motions {
+    store: RwSignal<MotionStore>,
+    /// The page's clock, UTC Unix milliseconds; moves every [`MOTION_TICK_SECONDS`].
+    clock: RwSignal<i64>,
+    prefs: RwSignal<GridPrefs>,
+    /// The cameras with motion now, in the order the grid shows them.
+    lists: Memo<Lists>,
+    /// The page's one-recap-fetch-at-a-time gate (`recap`).
+    gate: RwSignal<bool>,
+    /// The listing has answered, well or not.
+    answered: RwSignal<bool>,
+}
+
+impl Motions {
+    fn state(self, camera: &str) -> Motion {
+        let window = self.prefs.with(|p| p.recent_window_ms);
+        let now = self.clock.get();
+        self.store.with(|s| s.state(camera, now, window))
+    }
+
+    fn recap_key(self, camera: &str) -> Option<u64> {
+        let window = self.prefs.with(|p| p.recent_window_ms);
+        let now = self.clock.get();
+        self.lists
+            .with(|l| self.store.with(|s| s.recap_key(camera, l, now, window)))
+    }
+}
+
+/// What the event socket's handlers and the listing share; dropped with the page.
+struct MotionLink {
+    /// Cleared when the page goes: answers that outlive it end themselves.
+    alive: Cell<bool>,
+    /// The socket's snapshot has arrived on this connection (`motion::MotionStore::apply_listing`).
+    synced: Cell<bool>,
+    running: Cell<bool>,
+    again: Cell<bool>,
+}
+
+/// Reads the listing that seeds (and, after a gap, completes) the motion store: one page, newest first. One at a time: a request
+/// made while one runs is run once more after it. Every reactive access after the `.await` is a `try_*` form.
+fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState>) {
+    if link.running.replace(true) {
+        link.again.set(true);
+        return;
+    }
+    let Some(pairs) = list_pairs(now_ms()) else {
+        link.running.set(false);
+        let _ = m.answered.try_set(true);
+        return;
+    };
+    let link = Rc::clone(link);
+    spawn_local(async move {
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let result = Client::new(crate::web::FetchTransport)
+            .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
+            .await;
+        link.running.set(false);
+        if !link.alive.get() {
+            return;
+        }
+        match result {
+            Ok(list) => {
+                let synced = link.synced.get();
+                let _ = m
+                    .store
+                    .try_update(|s| s.apply_listing(&list.events, synced));
+            }
+            Err(error) => {
+                // A `401` ends the session, which sends the user to the login page. Any other failure leaves the store as it is.
+                let _ = session.try_update(|state| *state = state.after_error(&error));
+            }
+        }
+        let _ = m.answered.try_set(true);
+        if link.again.replace(false) {
+            list_motion(&link, m, session);
+        }
+    });
 }
 
 /// How often the camera list is read again, seconds. The tile states come from this until the push of task #300.
@@ -256,6 +344,60 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     refresh_cameras(feed, false);
     let prefs_answered = RwSignal::new(false);
     fetch_preferences(prefs, prefs_answered);
+
+    // Motion (task #326): the events of the last two hours seed a store, which the event socket then keeps current; the page's
+    // clock moves every second, so a window that has passed turns its tile idle.
+    let clock = RwSignal::new(now_ms());
+    let store = RwSignal::new(MotionStore::new());
+    let lists = Memo::new(move |_| {
+        let window = prefs.with(|p| p.recent_window_ms);
+        let now = clock.get();
+        store.with(|s| s.lists(now, window))
+    });
+    let motions = Motions {
+        store,
+        clock,
+        prefs,
+        lists,
+        gate: RwSignal::new(false),
+        answered: RwSignal::new(false),
+    };
+    provide_context(motions);
+    let feed_live = RwSignal::new(false);
+    let link = Rc::new(MotionLink {
+        alive: Cell::new(true),
+        synced: Cell::new(false),
+        running: Cell::new(false),
+        again: Cell::new(false),
+    });
+    list_motion(&link, motions, session);
+    // One socket per page session, shared by every tile: the Recent page opens its own while it is on screen, and the two pages
+    // are never on screen together.
+    let events = EventLink::new(
+        {
+            let link = Rc::clone(&link);
+            move |step| {
+                if !link.alive.get() {
+                    return;
+                }
+                let relist = store.try_update(|s| s.apply_step(&step)).unwrap_or(false);
+                if relist {
+                    list_motion(&link, motions, session);
+                }
+            }
+        },
+        {
+            let link = Rc::clone(&link);
+            move |live| {
+                link.synced.set(live);
+                let _ = feed_live.try_set(live);
+            }
+        },
+    );
+    events.open();
+    let socket = StoredValue::new_local(Some(events));
+    let guard = StoredValue::new_local(Some(link));
+
     let timer = StoredValue::new_local(
         set_interval_with_handle(
             move || refresh_cameras(feed, false),
@@ -263,11 +405,34 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         )
         .ok(),
     );
+    let tick = StoredValue::new_local(
+        set_interval_with_handle(
+            move || {
+                // The page may be gone by the time the browser's timer fires.
+                let _ = clock.try_set(now_ms());
+            },
+            Duration::from_secs(MOTION_TICK_SECONDS),
+        )
+        .ok(),
+    );
     let observer = StoredValue::new_local(None::<SizeObserver>);
     on_cleanup(move || {
-        if let Some(Some(handle)) = timer.try_with_value(|h: &Option<IntervalHandle>| *h) {
-            handle.clear();
+        for handles in [timer, tick] {
+            if let Some(Some(handle)) = handles.try_with_value(|h: &Option<IntervalHandle>| *h) {
+                handle.clear();
+            }
         }
+        // The socket closes and the answers still on their way end themselves.
+        let _ = socket.try_update_value(|slot| {
+            if let Some(events) = slot.take() {
+                events.stop();
+            }
+        });
+        let _ = guard.try_update_value(|slot| {
+            if let Some(link) = slot.take() {
+                link.alive.set(false);
+            }
+        });
         // Dropping the observer disconnects it.
         let _ = observer.try_update_value(|o| *o = None);
         // Dropping the watch stops its listeners.
@@ -280,7 +445,9 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         }
     });
 
-    let ordered = Memo::new(move |_| cameras.with(|c| order(c, &[], &[], &[])));
+    // Active motion first, then recent motion, then the registry order (nothing is pinned yet).
+    let ordered =
+        Memo::new(move |_| lists.with(|l| cameras.with(|c| order(c, &l.active, &l.recent, &[]))));
     let layout_now = Memo::new(move |_| {
         let p = prefs.get();
         let total = cameras.with(Vec::len);
@@ -293,6 +460,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             flag.set(live_data_ready(
                 load.get(),
                 prefs_answered.get(),
+                motions.answered.get(),
                 size.with(Option::is_some),
             ));
         });
@@ -301,7 +469,8 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             let _ = flag.try_set(false);
         });
     }
-    let visible_ids = Memo::new(move |_| {
+    // The tiles shown, in the order the grid shows them (motion first).
+    let shown_ids = Memo::new(move |_| {
         let shown = usize::try_from(layout_now.get().visible).unwrap_or(0);
         cameras.with(|c| {
             ordered
@@ -312,6 +481,18 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
                 .collect::<Vec<String>>()
         })
     });
+    // The same tiles in the registry's order, which is the order of the DOM: a tile that moves up the grid keeps its place in the
+    // document (moving a `<video>` in the DOM would pause it) and is placed by its `--tile-order` (CSS `order`).
+    let visible_ids = Memo::new(move |_| {
+        cameras.with(|c| {
+            shown_ids.with(|shown| {
+                c.iter()
+                    .filter(|camera| shown.contains(&camera.id))
+                    .map(|camera| camera.id.clone())
+                    .collect::<Vec<String>>()
+            })
+        })
+    });
     let more = Memo::new(move |_| more_count(cameras.with(Vec::len), layout_now.get().visible));
 
     view! {
@@ -319,6 +500,8 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             class="live"
             id=hooks::PAGE
             data-ws-sessions=crate::player::ws_sessions()
+            data-motion-feed=move || if feed_live.get() { "synced" } else { "connecting" }
+            data-motion-now=move || clock.get()
         >
             <h1 class="sr-only">"Live"</h1>
             <Notices feed />
@@ -338,7 +521,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
                 <For
                     each=move || visible_ids.get()
                     key=|id| id.clone()
-                    children=move |id| view! { <Tile id cameras now /> }
+                    children=move |id| view! { <Tile id cameras now shown_ids /> }
                 />
             </div>
             <p class="live-more" id=hooks::MORE data-more-count=move || more.get() aria-live="polite">
@@ -353,8 +536,14 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
 }
 
 #[component]
-fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> impl IntoView {
+fn Tile(
+    id: String,
+    cameras: RwSignal<Vec<CameraDto>>,
+    now: RwSignal<i64>,
+    shown_ids: Memo<Vec<String>>,
+) -> impl IntoView {
     let playback = expect_context::<Playback>();
+    let motions = expect_context::<Motions>();
     let navigate = use_navigate();
     let camera = {
         let id = id.clone();
@@ -363,6 +552,22 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
     let state = Memo::new(move |_| {
         camera.with(|c| tile_state(c.as_ref().and_then(|c| c.connection.as_ref())))
     });
+    // Motion (task #326): the outline, the place in the order, and the recap that replaces the live picture while the motion is
+    // recent.
+    let motion = {
+        let id = id.clone();
+        Memo::new(move |_| motions.state(&id))
+    };
+    let position = {
+        let id = id.clone();
+        Memo::new(move |_| shown_ids.with(|ids| ids.iter().position(|x| *x == id)))
+    };
+    let recap_key = {
+        let id = id.clone();
+        Memo::new(move |_| motions.recap_key(&id))
+    };
+    let recap_status = RwSignal::new(RecapStatus::None);
+    let recap_nudge = RwSignal::new(0_u32);
 
     // Live video (task #305): the sub stream while the tile is in the viewport, the page is visible, nothing covers it
     // and the camera is not offline.
@@ -375,6 +580,15 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
     let transport = RwSignal::new("none");
     let view_observer = StoredValue::new_local(None::<ViewObserver>);
     let stream = StoredValue::new_local(None::<TileStream>);
+    let recap_ref = NodeRef::<leptos::html::Video>::new();
+    let recap = StoredValue::new_local(None::<RecapPlayer>);
+    // The tile is placed by CSS `order`, through the CSSOM (the CSP refuses a `style` attribute).
+    Effect::new(move |_| {
+        if let (Some(article), Some(place)) = (article_ref.get(), position.get()) {
+            let element: &web_sys::Element = article.as_ref();
+            set_css_property(element, "--tile-order", &place.to_string());
+        }
+    });
     Effect::new(move |_| {
         if let Some(article) = article_ref.get() {
             let element: &web_sys::Element = article.as_ref();
@@ -389,12 +603,13 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
             let Some(video) = video_ref.get() else {
                 return;
             };
+            // A recap that loops on the tile takes the place of the live picture, and with it the live request.
             let want = tile_streams(
                 in_view.get(),
                 playback.visible.get(),
                 playback.covered.get(),
                 &state.get(),
-            );
+            ) && !recap_status.get().shows_recap();
             stream.update_value(|slot| {
                 let tile = slot.get_or_insert_with(|| {
                     // Read once, untracked, on purpose: the stream is created with the tile and keeps its profile and its
@@ -420,9 +635,45 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
             });
         });
     }
+    {
+        let id = id.clone();
+        Effect::new(move |_| {
+            let Some(video) = recap_ref.get() else {
+                return;
+            };
+            let key = recap_key.get();
+            let run = in_view.get()
+                && playback.visible.get()
+                && !playback.covered.get()
+                && matches!(state.get(), TileState::Idle);
+            let speed = motions.prefs.with(|p| p.recap_speed);
+            let gate_free = !motions.gate.get();
+            recap_nudge.track();
+            recap.update_value(|slot| {
+                // Made when the tile first wants a recap; a tile that never has one holds no player.
+                if slot.is_none() && key.is_none() {
+                    return;
+                }
+                let player = slot.get_or_insert_with(|| {
+                    RecapPlayer::new(
+                        video,
+                        id.clone(),
+                        playback.csrf(),
+                        playback.session,
+                        recap_status,
+                        motions.gate,
+                        recap_nudge,
+                    )
+                });
+                player.drive(key, run, speed, gate_free);
+            });
+        });
+    }
     on_cleanup(move || {
-        // Dropping the stream aborts its request and closes its socket.
+        // Dropping the stream aborts its request and closes its socket; dropping the recap ends its request, revokes its object
+        // URL and gives the page's fetch gate back.
         let _ = stream.try_update_value(|s| *s = None);
+        let _ = recap.try_update_value(|r| *r = None);
         let _ = view_observer.try_update_value(|o| *o = None);
     });
 
@@ -465,6 +716,12 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
             data-tile-state=move || state.get().attribute()
             data-stream-state=move || status.get().attribute()
             data-transport=move || transport.get()
+            data-motion=move || motion.get().attribute()
+            data-position=move || position.get()
+            data-recap=move || recap_status.get().attribute()
+            data-recap-speed=move || {
+                recap_status.get().shows_recap().then(|| motions.prefs.with(|p| p.recap_speed))
+            }
             data-offline-reason=move || match state.get() {
                 TileState::Offline { reason, .. } => Some(reason.attribute()),
                 TileState::Idle => None,
@@ -477,7 +734,18 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
             <h2 class="tile-name" data-hook=hooks::HOOK_NAME>
                 {move || camera.with(|c| c.as_ref().map(|c| c.display_name.clone()))}
             </h2>
-            <video class="tile-video" node_ref=video_ref muted playsinline aria-hidden="true"></video>
+            <div class="tile-media">
+                <video class="tile-video" node_ref=video_ref muted playsinline aria-hidden="true"></video>
+                <video
+                    class=hooks::RECAP_VIDEO_CLASS
+                    node_ref=recap_ref
+                    muted
+                    loop
+                    playsinline
+                    aria-hidden="true"
+                    hidden=move || !recap_status.get().shows_recap()
+                ></video>
+            </div>
             {move || match state.get() {
                 TileState::Idle => ().into_any(),
                 TileState::Offline { reason, .. } => {
@@ -516,6 +784,7 @@ fn Tile(id: String, cameras: RwSignal<Vec<CameraDto>>, now: RwSignal<i64>) -> im
 #[component]
 fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback) -> impl IntoView {
     let navigate = use_navigate();
+    let motions = expect_context::<Motions>();
     // Where the address says the view is (task #309): `?t=<UTC ms>` is recorded playback from there, anything else is live.
     let search = use_location().search;
     let at = Memo::new(move |_| playback_time(&search.get()));
@@ -527,6 +796,43 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
                     .find(|x| x.id == id)
                     .map(|c| c.display_name.clone())
             })
+        })
+    };
+    // Opened with no time in the address, for a camera with no active motion and an event inside the window: playback starts at
+    // that event (plan, "Full-screen camera view"). Decided once per opening, when the listing has answered: a "Go live" afterwards
+    // is the user's and is not undone.
+    let decided = Rc::new(Cell::new(false));
+    {
+        let (id, navigate, decided) = (id.clone(), navigate.clone(), Rc::clone(&decided));
+        Effect::new(move |_| {
+            if !motions.answered.get() || decided.replace(true) {
+                return;
+            }
+            if at.get_untracked().is_some() {
+                return;
+            }
+            let window = motions.prefs.with_untracked(|p| p.recent_window_ms);
+            let start = motions
+                .store
+                .with_untracked(|s| s.fullscreen_start(&id, now_ms(), window));
+            if let Some(path) = start.and_then(|ms| playback_path(&id, ms)) {
+                navigate(
+                    &path,
+                    NavigateOptions {
+                        replace: true,
+                        scroll: false,
+                        ..NavigateOptions::default()
+                    },
+                );
+            }
+        });
+    }
+    // The events of this camera, for the markers on the timeline.
+    let events: EventSpans = {
+        let id = id.clone();
+        std::sync::Arc::new(move |from, to| {
+            let now = motions.clock.get();
+            motions.store.with(|s| s.markers(&id, from, to, now))
         })
     };
     let video_ref = NodeRef::<leptos::html::Video>::new();
@@ -664,7 +970,15 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
                 playsinline
                 aria-hidden="true"
             ></video>
-            {playback_bar(id.clone(), video_ref, at, playback.visible, playback.session, playback.csrf())}
+            {playback_bar(
+                id.clone(),
+                video_ref,
+                at,
+                playback.visible,
+                playback.session,
+                playback.csrf(),
+                events,
+            )}
             <p class="live-full-name">{move || name.get()}</p>
             <button
                 class="live-full-close"
