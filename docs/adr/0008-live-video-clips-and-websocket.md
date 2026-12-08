@@ -730,6 +730,20 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   closer than 5 s drawn as one span, as SVG rectangles whose positions are attributes (no inline style); the pixel-to-time mapping
   is `timeline::Axis` (monotonic, round trip within one pixel at 360 to 2560 px). The times shown are UTC. *Download* repeats the
   range last asked for with `download=1`, into a `Blob`, out through a link.
+- **As built (#310):** the Archive page (`crates/wardenlens-ui/src/archive_view.rs`, pure parts in `day.rs`, `selection.rs` and
+  `archive.rs`). *Day.* The calendar day is the **viewer's local day** in the browser's zone: `day::day_bounds` maps a calendar date
+  and a zone (a function from a UTC instant to its offset, `Date.getTimezoneOffset` in the browser, a fixed table in the tests) to the
+  UTC range `[from, to)`; a day starts at the last instant the local clock turns to midnight, so the days partition the timeline
+  across a summer-time change (23 and 25 hour days, a half-hour change, a change at midnight) and a calendar day a zone skipped has no
+  range. The listing is asked for exactly that range, and the timeline draws it (pages of 1000, at most 5, as the full-screen view;
+  a day that needs more says so). *Tiers.* Segments are merged into spans **per tier**, so the archive's stretches are drawn in their
+  own colour and listed with a badge. *Export.* A range is picked by dragging (or Shift and the arrow keys) on the timeline, kept inside
+  the day, never after now, rounded to whole seconds and at most **300 s** (the server's default `clip.max_span_secs`; the server does
+  not tell the page its setting, so a longer range is held back with a notice, and a server set lower answers `400 span_too_long`,
+  which is its own notice). One click is one clip request for that range with `download=1`, the full-screen view's fetch, retry and
+  size bounds, saved through a link. A `503` with **no `Retry-After`** to a range that reaches an archive-tier span is "the archive is
+  unavailable": it is shown as such and **not asked again** (the busy and index-unavailable `503`s carry `Retry-After: 5` and are
+  retried as before).
 
 ### 11. Tests the implementing tasks must write
 

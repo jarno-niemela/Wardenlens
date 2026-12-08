@@ -8,6 +8,8 @@
   --border: #d3d8e0;
   --accent: #0b5cd5;
   --accent-text: #ffffff;
+  --tier-archive: #8a4f00;
+  --tier-archive-text: #ffffff;
   --rail-w: 13rem;
   --bar-h: 3rem;
   --tab-h: 3.5rem;
@@ -22,6 +24,8 @@
   --border: #2b323d;
   --accent: #6aa5ff;
   --accent-text: #0a1220;
+  --tier-archive: #e6a94d;
+  --tier-archive-text: #1a1204;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -34,6 +38,8 @@
     --border: #2b323d;
     --accent: #6aa5ff;
     --accent-text: #0a1220;
+    --tier-archive: #e6a94d;
+    --tier-archive-text: #1a1204;
   }
 }
 
@@ -377,6 +383,89 @@ body {
   cursor: pointer;
 }
 .live-full-controls button:disabled { opacity: 0.45; cursor: default; }
+
+/* The Archive page (task #310): a calendar and the timeline of one local day. Positions in the drawing are SVG attributes, so no
+   inline style is needed. The archive tier has its own colour and a badge; the colour is never the only mark. */
+.archive { display: flex; flex-direction: column; gap: 0.75rem; min-width: 0; }
+.archive h1, .archive h2 { margin: 0; }
+.archive-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
+.archive-zone { color: var(--muted); }
+.archive select,
+.archive-actions button,
+.archive-month-bar button {
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+.archive select { max-width: 100%; }
+.archive-month-bar button { min-width: 2.75rem; padding: 0; }
+.archive-actions button:disabled,
+.archive-month-bar button:disabled,
+.archive-day:disabled { opacity: 0.45; cursor: default; }
+.archive-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+@media (min-width: 768px) {
+  .archive-body { grid-template-columns: 19rem minmax(0, 1fr); align-items: start; }
+}
+.archive-calendar {
+  padding: 0.5rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+.archive-month-bar { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.25rem; }
+.archive-month { font-weight: 600; }
+.archive-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 0.125rem; text-align: center; }
+.archive-weekday { color: var(--muted); font-size: 0.8rem; padding: 0.25rem 0; }
+.archive-day {
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid transparent;
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+.archive-day[aria-current="date"] { border-color: var(--accent); }
+.archive-day[aria-pressed="true"] { color: var(--accent-text); background: var(--accent); }
+.archive-day-panel { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.archive-notice,
+.archive-export-notice,
+.archive-capped {
+  margin: 0;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--surface);
+}
+.archive-notice[hidden],
+.archive-export-notice[hidden],
+.archive-capped[hidden] { display: none; }
+.archive-timeline { cursor: crosshair; user-select: none; -webkit-user-select: none; }
+.timeline-span-archive { fill: var(--tier-archive); }
+.timeline-tick { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.timeline-selection { fill: var(--text); opacity: 0.3; }
+.timeline-cursor { fill: var(--text); }
+.timeline-labels { display: flex; justify-content: space-between; color: var(--muted); font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+.archive-selection { margin: 0; font-variant-numeric: tabular-nums; }
+.archive-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.archive-spans { display: flex; flex-direction: column; gap: 0.25rem; margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+.archive-spans li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.tier-badge {
+  padding: 0 0.5rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--tier-archive-text);
+  background: var(--tier-archive);
+  border-radius: 0.75rem;
+}
 
 /* Reduced motion (ADR 0011 section 5 item 4, also right for users who ask for it): nothing animates or eases. The browser
    tests emulate the preference, and this rule is what the shell shows under it. */

@@ -170,6 +170,26 @@ pub fn now_ms() -> i64 {
     js_sys::Date::now().floor() as i64
 }
 
+/// The offset of the browser's time zone from UTC at the UTC instant `utc_ms`, milliseconds (east of UTC positive): the one
+/// place the host's zone is read (task #310; `crate::day::Zone`). It is `Date.getTimezoneOffset` of that instant, so it follows
+/// the zone's own summer-time rules, and it is `0` for an instant a `Date` cannot hold.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "utc_ms is bounded by the accepted wall-clock range (about 2^42), exact in an f64; the offset is a few thousand minutes, rounded and finite"
+)]
+pub fn zone_offset_ms(utc_ms: i64) -> i64 {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(utc_ms as f64));
+    let minutes = date.get_timezone_offset();
+    if minutes.is_finite() {
+        // `getTimezoneOffset` is minutes west of UTC; the offset is east.
+        (-minutes * 60_000.0).round() as i64
+    } else {
+        0
+    }
+}
+
 /// Sets (`Some`) or removes (`None`) the readiness attribute `data-wl-ready` on the document element (`crate::ready`,
 /// ADR 0011 section 5 item 6). A refusal is ignored: the attribute only tells the browser tests that the page is done,
 /// and a page that cannot set it makes them fail with its name.
