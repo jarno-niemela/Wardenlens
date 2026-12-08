@@ -324,7 +324,8 @@ pub const LIST_EVENTS: Op = Op {
 /// `GET /api/v1/events/ws`: the event socket (ADR 0007 section 9; `events-ws.schema.json`). The upgrade is a `GET` with no
 /// query; the table row is `OpKind::Http` for the reason of [`LIVE_STREAM_WS`] (the contract test fails closed on
 /// `OpKind::Ws`). The page builds the URL with `build_url` and turns the scheme into `ws` or `wss`
-/// (`stream::plan::ws_url`); the text messages are tested against their schema in `event_stream`.
+/// (`stream::plan::ws_url`). The text messages are read by `event_stream`, whose tests use frames written from the schema by
+/// hand: nothing checks them against `events-ws.schema.json` automatically.
 pub const EVENTS_WS: Op = Op {
     id: "events_ws",
     kind: OpKind::Http(Method::Get),

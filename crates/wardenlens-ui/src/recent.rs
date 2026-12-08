@@ -34,8 +34,12 @@ pub const MAX_PAGES: usize = 10;
 /// Most cards the list holds: the pages that can be loaded and a hundred live arrivals. Past it the oldest cards go.
 pub const MAX_CARDS: usize = 600;
 /// The longest a closed event lasts (`wardenlens_core::events::MAX_EVENT_DURATION_MS`, ADR 0007 section 8), milliseconds.
+/// A copy (the UI does not depend on the core crate): it is not in the specification, so no test here reads it from the
+/// server; the requery tests pin how it is used.
 pub const MAX_EVENT_DURATION_MS: i64 = 3_600_000;
-/// The widest `to - from` the server accepts with a `kind`: seven days, milliseconds.
+/// The widest `to - from` the server accepts with a `kind`: seven days, milliseconds. A copy of the server's
+/// `wardenlens_api::events::MAX_KIND_SPAN`; the contract test `the_recent_page_kinds_and_span_are_the_specifications`
+/// reads it back from the `kind` parameter of `docs/openapi.json`.
 pub const MAX_KIND_SPAN_MS: i64 = 7 * 24 * 3_600_000;
 /// Most live closes remembered for events not listed yet; the oldest remembered go first.
 pub const MAX_HELD: usize = 256;
@@ -47,7 +51,9 @@ pub const CLIP_LEAD_MS: i64 = 2_000;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-/// The event kinds the filter offers, as the server spells them, with the label shown.
+/// The event kinds the filter offers, as the server spells them, with the label shown. The contract test
+/// `the_recent_page_kinds_and_span_are_the_specifications` keeps the wire names equal to the `EventDto.kind` enum of
+/// `docs/openapi.json`.
 pub const KINDS: [(&str, &str); 8] = [
     ("motion", "Motion"),
     ("person", "Person"),

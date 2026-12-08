@@ -43,12 +43,7 @@ fn every_frame_kind_is_read_as_what_it_is_and_the_rest_is_ignored() {
     let health = r#"{"v":1,"type":"camera_health","snapshot":true,"camera":"cam-1","state":"streaming","since":1,"attempts":0}"#;
     let storage = r#"{"v":1,"type":"storage_alert","snapshot":false,"hot":{"below_floor":false,"free_percent":50,"min_free_percent":10},"archive":{"below_floor":null,"free_percent":null,"min_free_percent":null,"state":"available","unavailable_cause":null},"last_error":null}"#;
     let table: Vec<(String, Message)> = vec![
-        (
-            HELLO.to_owned(),
-            Message::Hello {
-                epoch: "0123456789abcdef".to_owned(),
-            },
-        ),
+        (HELLO.to_owned(), Message::Hello),
         (RESYNC.to_owned(), Message::Resync),
         (
             snapshot(7, &[record(1, 10, None), record(2, 20, Some(30))], true),
@@ -172,7 +167,7 @@ fn a_frame_over_the_size_bound_is_ignored_before_it_is_parsed() {
     let pad = MAX_TEXT - HELLO.len();
     let exact = format!("{HELLO}{}", " ".repeat(pad));
     assert_eq!(exact.len(), MAX_TEXT);
-    assert!(matches!(parse(&exact), Message::Hello { .. }));
+    assert!(matches!(parse(&exact), Message::Hello));
 }
 
 #[test]
@@ -433,4 +428,55 @@ fn a_hello_starts_the_view_over_even_without_a_connect_call() {
             requery: false
         }
     );
+}
+
+/// The version gate holds for every kind the page reads, and for a missing, mistyped or repeated tag (TEST-9): a frame is read
+/// only when `v` is exactly 1.
+#[test]
+fn every_kind_is_read_only_at_version_one_and_a_bad_tag_is_ignored() {
+    let e = record(1, 1, None);
+    let frames = |v: Value| -> Vec<(&'static str, Value)> {
+        vec![
+            ("hello", json!({"v": v, "type": "hello", "epoch": "x"})),
+            ("resync", json!({"v": v, "type": "resync"})),
+            (
+                "snapshot",
+                json!({"v": v, "type": "snapshot", "seq": 1, "events": [], "more": false}),
+            ),
+            (
+                "event",
+                json!({"v": v, "type": "event", "seq": 1, "change": "opened", "event": e}),
+            ),
+        ]
+    };
+    for (kind, frame) in frames(json!(1)) {
+        assert_ne!(parse(&text(&frame)), Message::Ignored, "{kind} at v1");
+    }
+    for bad in [
+        json!(0),
+        json!(2),
+        json!("1"),
+        json!(1.5),
+        json!(null),
+        json!(-1),
+    ] {
+        for (kind, frame) in frames(bad.clone()) {
+            assert_eq!(parse(&text(&frame)), Message::Ignored, "{kind} at v {bad}");
+        }
+    }
+    for (kind, mut frame) in frames(json!(1)) {
+        frame.as_object_mut().expect("object").remove("v");
+        assert_eq!(parse(&text(&frame)), Message::Ignored, "{kind} without v");
+    }
+    for tag in [
+        json!(null),
+        json!(5),
+        json!(["hello"]),
+        json!("Hello"),
+        json!(""),
+    ] {
+        let frame = json!({"v": 1, "type": tag});
+        assert_eq!(parse(&text(&frame)), Message::Ignored, "type {tag}");
+    }
+    assert_eq!(parse(r#"{"v":1}"#), Message::Ignored);
 }

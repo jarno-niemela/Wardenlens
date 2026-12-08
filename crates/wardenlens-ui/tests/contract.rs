@@ -18,6 +18,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use wardenlens_ui::api::ops::{Method, OPS, Op, OpKind, QueryKind, QueryParam};
 use wardenlens_ui::api::types::{ENUMS, Field, Kind, TYPES, TypeInfo};
+use wardenlens_ui::recent::{KINDS, MAX_KIND_SPAN_MS};
 
 type Res<T = ()> = Result<T, String>;
 
@@ -3091,4 +3092,30 @@ fn null_is_admitted_only_when_the_type_and_the_enum_both_admit_it() {
         let r = check_type(&spec, &[], "Thing", MODES, Direction::Request);
         assert_eq!(r.is_ok(), accepted, "items {items}: {r:?}");
     }
+}
+
+/// The Recent page keeps copies of two server facts: the event kinds it offers and the widest `to - from` a `kind` filter may
+/// have. Both are read from the specification here, so a change of either on the server fails this test.
+#[test]
+fn the_recent_page_kinds_and_span_are_the_specifications() {
+    let spec = load_spec();
+    let listed: Vec<&str> = spec
+        .pointer("/components/schemas/EventDto/properties/kind/enum")
+        .and_then(Value::as_array)
+        .expect("EventDto.kind is an enum")
+        .iter()
+        .map(|v| v.as_str().expect("a string kind"))
+        .collect();
+    let offered: Vec<&str> = KINDS.iter().map(|(wire, _)| *wire).collect();
+    assert_eq!(offered, listed, "recent::KINDS is not EventDto.kind");
+    let param = spec
+        .pointer("/paths/~1api~1v1~1events/get/parameters")
+        .and_then(Value::as_array)
+        .and_then(|ps| ps.iter().find(|p| p["name"] == "kind"))
+        .expect("list_events has a kind parameter");
+    let text = param["description"].as_str().expect("described");
+    assert!(
+        text.contains(&format!("{MAX_KIND_SPAN_MS} ms")),
+        "the kind span is not {MAX_KIND_SPAN_MS} ms in: {text}"
+    );
 }

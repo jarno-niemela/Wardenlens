@@ -16,7 +16,7 @@
 //!   The first connection does not: the page has just listed.
 //! * `camera_health` and `storage_alert` belong to other parts of the UI and are ignored here.
 
-use serde_json::Value;
+use serde::Deserialize;
 
 use crate::api::types::EventDto;
 
@@ -31,12 +31,9 @@ const RECONNECT_FIRST_MS: u32 = 1_000;
 
 /// One frame, as far as the Recent page cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Message {
-    /// The first frame of a connection.
-    Hello {
-        /// The boot epoch of the service.
-        epoch: String,
-    },
+pub(crate) enum Message {
+    /// The first frame of a connection (its `epoch` is required on the wire and not used).
+    Hello,
     /// The socket fell behind: replace the view with the snapshot that follows.
     Resync,
     /// A part of the open events.
@@ -60,40 +57,69 @@ pub enum Message {
 }
 
 /// Reads one text frame.
-pub fn parse(text: &str) -> Message {
+pub(crate) fn parse(text: &str) -> Message {
     if text.len() > MAX_TEXT {
         return Message::Ignored;
     }
     read(text).unwrap_or(Message::Ignored)
 }
 
+/// A frame as the wire spells it: one parse, tagged by `type`. A type this page does not know is [`Wire::Other`]. Fields the
+/// page does not use (`server_time`, `epoch`'s value) are read only as far as their kind is checked, and unknown fields are
+/// skipped.
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum Wire {
+    #[serde(rename = "hello")]
+    Hello {
+        v: u64,
+        #[serde(rename = "epoch")]
+        _epoch: String,
+    },
+    #[serde(rename = "resync")]
+    Resync { v: u64 },
+    #[serde(rename = "snapshot")]
+    Snapshot {
+        v: u64,
+        seq: u64,
+        events: Vec<EventDto>,
+        more: bool,
+    },
+    #[serde(rename = "event")]
+    Event {
+        v: u64,
+        seq: u64,
+        #[serde(rename = "change")]
+        _change: Change,
+        event: EventDto,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// The changes an event message names; any other is a message this page does not read.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Change {
+    Opened,
+    Updated,
+    Closed,
+}
+
 fn read(text: &str) -> Option<Message> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    if value.get("v").and_then(Value::as_u64) != Some(1) {
-        return None;
-    }
-    match value.get("type").and_then(Value::as_str)? {
-        "hello" => Some(Message::Hello {
-            epoch: value.get("epoch")?.as_str()?.to_owned(),
-        }),
-        "resync" => Some(Message::Resync),
-        "snapshot" => Some(Message::Snapshot {
-            seq: value.get("seq")?.as_u64()?,
-            events: serde_json::from_value(value.get("events")?.clone()).ok()?,
-            more: value.get("more")?.as_bool()?,
-        }),
-        "event" => {
-            let change = value.get("change")?.as_str()?;
-            if !matches!(change, "opened" | "updated" | "closed") {
-                return None;
-            }
-            Some(Message::Event {
-                seq: value.get("seq")?.as_u64()?,
-                event: serde_json::from_value(value.get("event")?.clone()).ok()?,
-            })
-        }
-        _ => None,
-    }
+    let (v, message) = match serde_json::from_str::<Wire>(text).ok()? {
+        Wire::Hello { v, .. } => (v, Message::Hello),
+        Wire::Resync { v } => (v, Message::Resync),
+        Wire::Snapshot {
+            v,
+            seq,
+            events,
+            more,
+        } => (v, Message::Snapshot { seq, events, more }),
+        Wire::Event { v, seq, event, .. } => (v, Message::Event { seq, event }),
+        Wire::Other => return None,
+    };
+    (v == 1).then_some(message)
 }
 
 /// What the page does after a frame.
@@ -129,11 +155,13 @@ impl Session {
     }
 
     /// The sequence number of the last transition applied.
+    #[cfg(test)]
     pub const fn seq(&self) -> u64 {
         self.seq
     }
 
     /// Whether a snapshot has completed on this connection, so event messages may be applied.
+    #[cfg(test)]
     pub const fn synced(&self) -> bool {
         self.synced
     }
@@ -156,7 +184,7 @@ impl Session {
     /// Handles one text frame.
     pub fn on_text(&mut self, text: &str) -> Step {
         match parse(text) {
-            Message::Hello { .. } => {
+            Message::Hello => {
                 self.begin();
                 Step::Nothing
             }
