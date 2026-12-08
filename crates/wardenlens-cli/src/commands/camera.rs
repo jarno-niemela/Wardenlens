@@ -214,6 +214,8 @@ pub(crate) fn catalogue() -> Result<Vec<wardenlens_core::catalogue::CatalogueEnt
     catalogue::load()
 }
 
+pub(crate) use self::catalogue::{OnvifEvents, onvif_events};
+
 /// `vendor/model` as a `ModelRef` (for `import agentdvr --model`).
 ///
 /// # Errors

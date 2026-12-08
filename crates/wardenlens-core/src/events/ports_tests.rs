@@ -462,6 +462,24 @@ fn apply_is_a_monotonic_upsert() {
 }
 
 #[test]
+fn the_default_apply_batch_applies_every_transition() {
+    let fake = Fake::default();
+    let tr = |change, event: Event| Transition {
+        seq: 1,
+        change,
+        event,
+    };
+    let a = open_event(1, "cam-a", EventKind::Motion, 100);
+    let b = open_event(2, "cam-a", EventKind::Person, 110);
+    let batch = [tr(Change::Opened, a), tr(Change::Opened, b)];
+    block_on(is_send(fake.apply_batch(&batch))).unwrap();
+    assert_eq!(fake.rows().len(), 2);
+    // The default of an empty batch is a no-op.
+    block_on(fake.apply_batch(&[])).unwrap();
+    assert_eq!(fake.rows().len(), 2);
+}
+
+#[test]
 fn touch_recover_sweep_and_next_id() {
     let fake = Fake::default();
     fake.put(open_event(1, "cam-a", EventKind::Motion, 100));

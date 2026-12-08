@@ -180,28 +180,53 @@ impl Index {
     ///   stored start, say).
     /// - [`IndexError::Busy`], [`IndexError::Sqlite`].
     pub fn apply_event(&mut self, t: &Transition) -> Result<(), IndexError> {
-        let e = &t.event;
-        let id = raw_event_id(e.id())?;
-        let kind = e.kind().event_code().ok_or(invalid("kind"))?;
-        let (ended, reason) = match e.end() {
-            EventEnd::Open => (None, None),
-            EventEnd::Closed { at, reason } => (Some(at.as_i64()), Some(reason.code())),
-        };
+        self.apply_events(std::slice::from_ref(t))
+    }
+
+    /// [`Index::apply_event`] for every transition of `batch`, in order, in **one** write
+    /// transaction (one commit, so one `fsync` under `synchronous=FULL`: ADR 0007 section 6,
+    /// "Batching is required"). A transition that fails refuses the whole batch and nothing of it
+    /// is written; the caller then applies the entries one by one to find the offender. An empty
+    /// batch takes no lock.
+    ///
+    /// # Errors
+    /// As [`Index::apply_event`].
+    pub fn apply_events(&mut self, batch: &[Transition]) -> Result<(), IndexError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        // Every row is converted before the transaction begins: a refused id or kind never leaves
+        // a transaction open.
+        let rows = batch
+            .iter()
+            .map(|t| {
+                let e = &t.event;
+                let id = raw_event_id(e.id())?;
+                let kind = e.kind().event_code().ok_or(invalid("kind"))?;
+                let (ended, reason) = match e.end() {
+                    EventEnd::Open => (None, None),
+                    EventEnd::Closed { at, reason } => (Some(at.as_i64()), Some(reason.code())),
+                };
+                Ok((id, e, kind, ended, reason))
+            })
+            .collect::<Result<Vec<_>, IndexError>>()?;
         sql::write_tx(&mut self.conn, "apply event", |w| {
-            w.write(
-                sql::UPSERT_EVENT,
-                params![
-                    id,
-                    e.camera().as_str(),
-                    kind,
-                    e.sources().bits(),
-                    e.started_at().as_i64(),
-                    ended,
-                    reason,
-                    e.updated_at().as_i64()
-                ],
-            )
-            .map_err(map_write("apply event"))?;
+            for (id, e, kind, ended, reason) in &rows {
+                w.write(
+                    sql::UPSERT_EVENT,
+                    params![
+                        id,
+                        e.camera().as_str(),
+                        kind,
+                        e.sources().bits(),
+                        e.started_at().as_i64(),
+                        ended,
+                        reason,
+                        e.updated_at().as_i64()
+                    ],
+                )
+                .map_err(map_write("apply event"))?;
+            }
             Ok(())
         })
     }

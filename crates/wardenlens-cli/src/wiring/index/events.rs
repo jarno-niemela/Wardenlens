@@ -1,0 +1,208 @@
+//! The event ports on the request-path handle (ADR 0007 sections 2, 6 and 8, #315).
+//!
+//! [`EventStore`] (the writer's calls) and [`EventLister`] (the API's reads) are implemented on
+//! [`SharedIndex`], so every call goes through the same helpers as the other ports: one of the 16
+//! lookup permits, the timed lock, the scoped busy timeout, the blocking pool. A call that finds no
+//! permit or lock by its deadline is [`EventStoreError::Unavailable`], which the writer retries
+//! with backoff; nothing here ever holds the lock across an `.await`.
+//!
+//! **One lock acquisition per statement.** The bulk calls (`recover_open`, `sweep_orphans`,
+//! `prune`) loop over the index's step methods and give each step its own [`SharedIndex::write`],
+//! so a recorder's `insert` never waits behind more than one statement of 250 rows (ADR 0007
+//! section 6). Only [`EventStore::apply_batch`] is one transaction for many rows: the writer's
+//! batch, one commit.
+//!
+//! Errors carry the cause kind and no row data (SEC-6).
+
+use wardenlens_core::events::{
+    Event, EventCursor, EventFilter, EventId, EventLimit, EventListError, EventLister, EventPage,
+    EventStore, PrunePolicy, PruneReport, Transition,
+};
+use wardenlens_core::time::UnixMs;
+use wardenlens_index::{EVENT_BATCH_ROWS, Index, IndexError};
+
+use super::{RequestError, SharedIndex};
+
+/// Why an event store call failed. No row data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum EventStoreError {
+    /// No permit or lock came free by the deadline, or the database was busy or failed on I/O.
+    /// Transient: the writer retries.
+    #[error("the event store is unavailable")]
+    Unavailable,
+    /// The call panicked or failed in a way that is not known to be permanent. Retried like
+    /// [`EventStoreError::Unavailable`].
+    #[error("the event store call failed")]
+    Failed,
+    /// A constraint or conversion refused the row: retrying cannot succeed.
+    #[error("the event store refused the row")]
+    Permanent,
+}
+
+impl EventStoreError {
+    /// Whether retrying the same call is pointless (a constraint, a refused conversion, a damaged
+    /// row), as opposed to transient (busy, I/O, disk full).
+    pub(crate) fn is_permanent(self) -> bool {
+        self == Self::Permanent
+    }
+}
+
+pub(super) fn request_error(e: RequestError) -> EventStoreError {
+    match e {
+        RequestError::Unavailable => EventStoreError::Unavailable,
+        RequestError::Failed => EventStoreError::Failed,
+    }
+}
+
+/// The cause kind of an index error as the writer classifies it (ADR 0007 section 6, "Errors").
+pub(crate) fn store_fault(e: &IndexError) -> EventStoreError {
+    match e {
+        IndexError::Constraint { .. }
+        | IndexError::InvalidRecord { .. }
+        | IndexError::CorruptRow { .. } => EventStoreError::Permanent,
+        IndexError::Busy { .. } | IndexError::Sqlite { .. } | IndexError::Io { .. } => {
+            EventStoreError::Unavailable
+        }
+        _ => EventStoreError::Failed,
+    }
+}
+
+fn list_error(e: &IndexError) -> EventListError {
+    match e {
+        IndexError::InvalidCursor(_) => EventListError::InvalidCursor,
+        _ => EventListError::Failed,
+    }
+}
+
+impl SharedIndex {
+    /// Waits for the request-path closures still running (see `IndexCell::quiesce`), so that once
+    /// this handle and its clones are dropped the index is closed. `false` on `limit`. Here, with
+    /// the calls whose abandonment at a deadline it answers (a store call dropped at the stop).
+    pub(crate) async fn quiesce(&self, limit: std::time::Duration) -> bool {
+        self.cell.quiesce(limit).await
+    }
+
+    async fn event_write<R, F>(&self, work: F) -> Result<R, EventStoreError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Index) -> Result<R, IndexError> + Send + 'static,
+    {
+        self.write(work)
+            .await
+            .map_err(request_error)?
+            .map_err(|e| store_fault(&e))
+    }
+
+    async fn event_read<R, F>(&self, work: F) -> Result<R, EventStoreError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Index) -> Result<R, IndexError> + Send + 'static,
+    {
+        self.read(work)
+            .await
+            .map_err(request_error)?
+            .map_err(|e| store_fault(&e))
+    }
+}
+
+impl EventStore for SharedIndex {
+    type Error = EventStoreError;
+
+    async fn apply(&self, t: &Transition) -> Result<(), EventStoreError> {
+        let t = t.clone();
+        self.event_write(move |i| i.apply_event(&t)).await
+    }
+
+    async fn apply_batch<'a>(&'a self, batch: &'a [Transition]) -> Result<(), EventStoreError> {
+        let batch = batch.to_vec();
+        self.event_write(move |i| i.apply_events(&batch)).await
+    }
+
+    async fn touch(&self, ids: &[EventId], at: UnixMs) -> Result<(), EventStoreError> {
+        let ids = ids.to_vec();
+        self.event_write(move |i| i.touch_events(&ids, at)).await
+    }
+
+    async fn recover_open(&self, _now: UnixMs) -> Result<u64, EventStoreError> {
+        let mut total = 0_u64;
+        loop {
+            let n = self.event_write(Index::recover_open_step).await?;
+            total = total.saturating_add(n);
+            if n < u64::try_from(EVENT_BATCH_ROWS).unwrap_or(u64::MAX) {
+                return Ok(total);
+            }
+        }
+    }
+
+    async fn sweep_orphans(&self, keep: &[EventId], now: UnixMs) -> Result<u64, EventStoreError> {
+        let mut plan = Index::sweep_plan(keep, now);
+        let mut total = 0_u64;
+        loop {
+            let (back, step) = self
+                .event_write(move |i| {
+                    let step = i.sweep_step(&mut plan);
+                    Ok((plan, step))
+                })
+                .await?;
+            plan = back;
+            match step.map_err(|e| store_fault(&e))? {
+                Some(n) => total = total.saturating_add(n),
+                None => return Ok(total),
+            }
+        }
+    }
+
+    async fn next_id(&self) -> Result<EventId, EventStoreError> {
+        self.event_read(Index::next_event_id).await
+    }
+
+    async fn prune(
+        &self,
+        policy: &PrunePolicy,
+        _now: UnixMs,
+    ) -> Result<PruneReport, EventStoreError> {
+        let policy = *policy;
+        let mut plan = self.event_read(move |i| i.prune_plan(&policy)).await?;
+        let mut report = PruneReport::default();
+        loop {
+            let (back, step) = self
+                .event_write(move |i| {
+                    let step = i.prune_step(&mut plan);
+                    Ok((plan, step))
+                })
+                .await?;
+            plan = back;
+            match step.map_err(|e| store_fault(&e))? {
+                Some(d) => {
+                    report.recording_rule = report.recording_rule.saturating_add(d.recording_rule);
+                    report.camera_cap = report.camera_cap.saturating_add(d.camera_cap);
+                    report.backstop = report.backstop.saturating_add(d.backstop);
+                }
+                None => return Ok(report),
+            }
+        }
+    }
+}
+
+impl EventLister for SharedIndex {
+    async fn list(
+        &self,
+        filter: &EventFilter,
+        limit: EventLimit,
+        cursor: Option<&EventCursor>,
+    ) -> Result<EventPage, EventListError> {
+        let filter = filter.clone();
+        let cursor = cursor.cloned();
+        self.read(move |i| i.list_events(&filter, limit, cursor.as_ref()))
+            .await
+            .map_err(|_| EventListError::Failed)?
+            .map_err(|e| list_error(&e))
+    }
+
+    async fn get(&self, id: EventId) -> Result<Option<Event>, EventListError> {
+        self.read(move |i| i.get_event(id))
+            .await
+            .map_err(|_| EventListError::Failed)?
+            .map_err(|e| list_error(&e))
+    }
+}

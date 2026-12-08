@@ -277,7 +277,7 @@ fn a_port_impl_or_a_shared_index_impl_in_cell_rs_is_refused_with_its_message() {
         ),
         (
             "impl std::ops::Deref for SharedIndex { type Target = u8; }",
-            "outside index.rs and auth.rs",
+            "outside index.rs, auth.rs and events.rs",
         ),
         (
             "fn f() { wardenlens_api::router_with_sessions(s); }",

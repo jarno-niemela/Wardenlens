@@ -99,6 +99,30 @@ pub trait EventStore {
     /// The implementation's storage failure.
     fn apply(&self, t: &Transition) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// [`EventStore::apply`] for every transition of `batch`, in order (ADR 0007 section 6: the
+    /// writer applies up to 256 entries in one transaction). An implementation with a real
+    /// transaction overrides it so that the whole batch is one commit and a failure writes none of
+    /// it; this default applies them one by one and stops at the first failure (rows before it stay
+    /// applied, which is safe because `apply` is an idempotent upsert).
+    ///
+    /// # Errors
+    /// The implementation's storage failure.
+    fn apply_batch<'a>(
+        &'a self,
+        batch: &'a [Transition],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a
+    where
+        Self: Sync,
+        Self::Error: Send,
+    {
+        async move {
+            for t in batch {
+                self.apply(t).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Heartbeat: raises `updated_at` of the open events in `ids` to `at` (never lowers it); closed
     /// and unknown ids are ignored.
     ///

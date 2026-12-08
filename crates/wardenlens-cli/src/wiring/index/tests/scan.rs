@@ -403,6 +403,12 @@ pub(super) const AUTH_IMPLS: [&str; 4] = [
     "implUserAdminforSharedIndex",
     "implSessionStoreforSharedIndex",
 ];
+/// Every `impl .. SharedIndex` header of the child `events.rs` (#315): the event store and lister.
+pub(super) const EVENT_IMPLS: [&str; 3] = [
+    "implSharedIndex",
+    "implEventStoreforSharedIndex",
+    "implEventListerforSharedIndex",
+];
 pub(super) const PIN_USE_CELL: &str =
     "use self::cell::{Caller, IndexCell, MonotonicClock, RealClock, Sleeper, ThreadSleeper};";
 
@@ -750,7 +756,7 @@ pub(super) fn fn_defs<'a>(code: &'a str, name: &str) -> Vec<&'a str> {
 ///   `Caller` is named 3 times; the only `cfg` are the two the file has today;
 /// - in every `wiring/` source, `index.rs` and `cell.rs` included: `macro_rules!`, `r#`, `#[path`,
 ///   `include!` and a `cfg_attr` that sets a `path` or includes a file are refused; no port impl
-///   and no impl naming `SharedIndex` outside `index.rs` (`auth.rs` has its allowed set); the `as`
+///   and no impl naming `SharedIndex` outside `index.rs` (`auth.rs` and `events.rs` have their allowed sets); the `as`
 ///   renames of the port traits and the handle; no `wardenlens_api` router builder outside
 ///   `wiring/mod.rs`; `Caller` and `IndexCell` are refused outside `index.rs`/`cell.rs`; and in
 ///   `wiring/mod.rs` the token store handed to the router is pinned (`check_router_store`), the
@@ -1009,15 +1015,17 @@ pub(super) fn storage_type_alias(code: &str) -> bool {
     })
 }
 
-/// `auth.rs` implements the auth ports for `SharedIndex` (its allowed set); no other source
-/// implements anything for it.
+/// `auth.rs` implements the auth ports for `SharedIndex` and `events.rs` the event ports (each its
+/// allowed set); no other source implements anything for it.
 pub(super) fn check_shared_index_impls_elsewhere(path: &str, code: &str) {
     if path.ends_with("index/auth.rs") {
         check_shared_index_impls(path, code, &AUTH_IMPLS);
+    } else if path.ends_with("index/events.rs") {
+        check_shared_index_impls(path, code, &EVENT_IMPLS);
     } else {
         assert!(
             shared_index_impls(code).is_empty(),
-            "{path}: an impl for `SharedIndex` outside index.rs and auth.rs"
+            "{path}: an impl for `SharedIndex` outside index.rs, auth.rs and events.rs"
         );
     }
 }
@@ -1086,8 +1094,9 @@ pub(super) fn check_other_source(path: &str, code: &str) {
         );
     }
     assert!(
-        !path.ends_with("index/auth.rs") || !code.contains("cfg"),
-        "{path}: `cfg` in auth.rs (its helpers pick the share)"
+        !(path.ends_with("index/auth.rs") || path.ends_with("index/events.rs"))
+            || !code.contains("cfg"),
+        "{path}: `cfg` in auth.rs or events.rs (their helpers pick the share)"
     );
     // `Storage::open` and `open_with` build a `StorageFiles` that reads rows through the
     // background handle's bare lock; the service uses `open_on`, which requires a lookup.

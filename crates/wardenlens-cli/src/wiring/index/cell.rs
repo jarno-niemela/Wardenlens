@@ -219,9 +219,17 @@ impl IndexCell {
         let deadline = self.clock.now().saturating_add(wait);
         let permits = self.acquire(caller, wait).await?;
         let cell = Arc::clone(self);
-        tokio::task::spawn_blocking(move || cell.locked(permits, deadline, work))
-            .await
-            .map_err(|_| RequestError::Failed)?
+        // The handle on the cell and then the permits are released last, in this order, inside the
+        // closure: a holder of every permit (`quiesce`) is therefore sure that no closure still
+        // holds the cell, and so the index.
+        tokio::task::spawn_blocking(move || {
+            let done = cell.locked(&permits, deadline, work);
+            drop(cell);
+            drop(permits);
+            done
+        })
+        .await
+        .map_err(|_| RequestError::Failed)?
     }
 
     /// The deadline of a read that starts now: absolute, on the injected clock.
@@ -243,7 +251,7 @@ impl IndexCell {
         work: impl FnOnce(&Index) -> R,
     ) -> Result<R, RequestError> {
         let permits = self.acquire_blocking(deadline)?;
-        self.locked(permits, deadline, move |i| work(i))
+        self.locked(&permits, deadline, move |i| work(i))
     }
 
     /// Holding `permits`: the timed lock until `deadline`, then `work` under the scoped busy
@@ -253,12 +261,12 @@ impl IndexCell {
     /// permits drop last, after the count falls and the lock is released.
     fn locked<R>(
         &self,
-        permits: Permits,
+        permits: &Permits,
         deadline: Duration,
         work: impl FnOnce(&mut Index) -> R,
     ) -> Result<R, RequestError> {
-        // Declared first, dropped last: the count falls before the permits are released.
-        let _permits = permits;
+        // The caller drops the permits after this returns: the count falls before they are released.
+        let _ = permits;
         #[cfg(test)]
         let _count = self.outstanding.enter();
         if self.clock.now() >= deadline {
@@ -274,6 +282,16 @@ impl IndexCell {
         guard
             .with_busy_timeout(SCOPED_BUSY_TIMEOUT, work)
             .map_err(|_| RequestError::Failed)
+    }
+
+    /// Waits until every closure that took a permit has returned and dropped its handle on the
+    /// cell, for at most `limit` (tokio time). `false` when one is still running then (a blocking
+    /// closure cannot be cancelled: the future that started it may long be dropped).
+    pub(super) async fn quiesce(&self, limit: Duration) -> bool {
+        let all = u32::try_from(LOOKUP_PERMITS).unwrap_or(u32::MAX);
+        tokio::time::timeout(limit, Arc::clone(&self.permits).acquire_many_owned(all))
+            .await
+            .is_ok_and(|p| p.is_ok())
     }
 
     #[cfg(test)]

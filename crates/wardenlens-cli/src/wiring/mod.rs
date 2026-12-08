@@ -25,7 +25,14 @@
 //! connection state, failure record or recording. The hubs of the cameras that started are the router's one
 //! live source (`with_live`), classed by `live.local_networks` and `api.trusted_proxies`; the live WebSocket
 //! (#304) will reuse the same settings. Live limits are the validated defaults; the TOML keys of the rest are
-//! #315's. Shutdown cancels the sub sessions with the main ones and waits for them inside the same deadline.
+//! #598's. Shutdown cancels the sub sessions with the main ones and waits for them inside the same deadline.
+//!
+//! **Events** (ADR 0007, #315): one event source per camera whose catalogue model lists ONVIF events (built in
+//! `commands::serve` from the catalogue, never from a camera id), one engine task, a writer to the index, a
+//! maintenance task (heartbeat, orphan sweep, retention on the storage tick) and the ports of
+//! `GET /api/v1/events`, the event socket and the recap: see [`events`] for the data flow, the failure isolation
+//! and the shutdown order. All of it runs in tasks of its own, so a source or the store failing never reaches a
+//! camera's recorder, live hub or sub session.
 //!
 //! Per camera: a recorder (on a blocking thread), an ingest supervisor (async), and two small
 //! watcher tasks (connection state for the API, a full-volume wake for the storage loop). A camera
@@ -42,6 +49,7 @@
 //! (ADR 0005 sections 7 and 9: the same state a power cut leaves, repaired at the next start).
 
 mod backoff_log;
+mod events;
 mod http;
 mod index;
 mod limits;
@@ -60,7 +68,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use wardenlens_api::{ClipSettings, EventSocketSettings, with_clips, with_event_socket};
+use wardenlens_api::{
+    ClipSettings, EventSettings, EventSocketSettings, with_clips, with_event_socket, with_events,
+};
 use wardenlens_core::camera::{Camera, CameraId};
 use wardenlens_core::config::Config;
 use wardenlens_core::connection::Backoff;
@@ -79,6 +89,9 @@ use wardenlens_storage::{
     VolumeUsage,
 };
 
+#[cfg(test)]
+pub(crate) use self::events::NoSource;
+pub(crate) use self::events::{EventInput, EventInputs};
 pub(crate) use self::http::{Accept, ConnectionStats, HttpLimits};
 use self::index::{BackgroundIndex, SharedIndex};
 pub(crate) use self::limits::raise_nofile_limit;
@@ -112,6 +125,8 @@ pub(crate) struct Tuning {
     pub(crate) http: HttpLimits,
     pub(crate) supervisor: SupervisorConfig,
     pub(crate) recorder: RecorderConfig,
+    /// The event service's timing (engine tick, writer, retention cadence).
+    pub(crate) events: events::Tuning,
     /// Connections served now and at most; read at shutdown.
     pub(crate) stats: ConnectionStats,
     /// Test hook run before each recorder is built (to hold a camera in start-up).
@@ -159,6 +174,7 @@ impl Default for Tuning {
             http: HttpLimits::default(),
             supervisor: SupervisorConfig::default(),
             recorder: RecorderConfig::default(),
+            events: events::Tuning::default(),
             stats: ConnectionStats::default(),
             #[cfg(test)]
             before_recorder: None,
@@ -357,10 +373,10 @@ async fn prepare<U: VolumeUsage + Send + 'static>(
 /// # Errors
 /// [`ServeError`]: a start-up refusal, or a shutdown that overran its deadline (the caller then
 /// calls [`release_runtime_within`] with `false`).
-pub(crate) async fn run<S, L, U>(
+pub(crate) async fn run<S, L, U, E>(
     config: &Config,
     index: Index,
-    cameras: Vec<CameraInput<S>>,
+    (cameras, event_sources): (Vec<CameraInput<S>>, EventInputs<E>),
     listener: L,
     shutdown: impl Future<Output = ()> + Send + 'static,
     tuning: Tuning,
@@ -370,16 +386,9 @@ where
     S: StreamSource,
     L: Accept,
     U: VolumeUsage + Send + 'static,
+    E: wardenlens_core::events::SignalSource + Send + 'static,
 {
-    // The signal becomes a token, so start-up and the running service can both wait on it.
-    let stop = CancelToken::new();
-    let _watcher = AbortOnDrop(tokio::spawn({
-        let stop = stop.clone();
-        async move {
-            shutdown.await;
-            stop.cancel();
-        }
-    }));
+    let (stop, _watcher) = stop_token(shutdown);
     let (index, background, session_settings) =
         session_settings(config, index, listener.local_addr(), L::TLS).await?;
     let recorder_config = recorder_config(config, &tuning)?;
@@ -404,7 +413,8 @@ where
     let (snapshots_tx, snapshots_rx) = watch::channel(looper.snapshot());
     let storage = storage_task::spawn(looper, tuning.storage_interval, snapshots_tx, wall_now)
         .map_err(ServeError::Thread)?;
-
+    let (event_service, event_ports) =
+        events::start(&index, event_sources, snapshots_rx.clone(), tuning.events);
     let links = Links::default();
     let cancel = CancelToken::new();
     let live_limits = live::limits();
@@ -432,10 +442,12 @@ where
     let ui = (config.assets_dir(), &tuning);
     let router = router_off_runtime(ui, parts, (&index, &links, &files), &stop).await;
     let stop_http = CancelToken::new();
-    let router = with_event_socket(router, event_socket_settings(config, &stop_http));
-    let router = with_clips(router, clip_settings());
-    let hubs = hubs_of(&running);
-    let router = live::with_route(router, config, hubs, live_limits, &stop_http);
+    let router = layer_routes(
+        router,
+        (config, &stop_http),
+        event_ports,
+        (hubs_of(&running), live_limits),
+    );
     let http = tokio::spawn(http::serve(
         listener,
         router,
@@ -448,12 +460,62 @@ where
     tracing::info!("shutting down");
     let parts = Parts {
         running,
+        events: event_service,
         storage,
         http,
         stop_http,
         cancel,
     };
-    shut_down(parts, tuning.shutdown_deadline, &tuning.stats).await
+    shut_down_and_close(parts, &index, tuning.shutdown_deadline, &tuning.stats).await
+}
+
+/// [`shut_down`], then waits for the index closures still running. A store call abandoned at the
+/// deadline (an event write or a heartbeat on the blocking pool) still holds the index: waiting
+/// for it makes `run` returning mean that the index is closed.
+async fn shut_down_and_close(
+    parts: Parts,
+    index: &SharedIndex,
+    limit: Duration,
+    stats: &ConnectionStats,
+) -> Result<Stopped, ServeError> {
+    let stopped = shut_down(parts, limit, stats).await?;
+    if !index.quiesce(INDEX_DRAIN).await {
+        tracing::error!("an index call was still running at shutdown; the index is not closed");
+        return Err(ServeError::ShutdownTimeout(INDEX_DRAIN));
+    }
+    Ok(stopped)
+}
+
+/// How long the shutdown waits for index closures still running after every task has stopped:
+/// a closure's own deadline is at most 2.5 s (ADR 0009 section 7), so this is that plus a margin.
+const INDEX_DRAIN: Duration = Duration::from_secs(3);
+
+/// The signal as a token, so start-up and the running service can both wait on it; the task that
+/// turns one into the other ends with the guard.
+fn stop_token(shutdown: impl Future<Output = ()> + Send + 'static) -> (CancelToken, AbortOnDrop) {
+    let stop = CancelToken::new();
+    let watcher = AbortOnDrop(tokio::spawn({
+        let stop = stop.clone();
+        async move {
+            shutdown.await;
+            stop.cancel();
+        }
+    }));
+    (stop, watcher)
+}
+
+/// The routes that need the running service: the event socket, the events and the clips (whose recap
+/// reads the same events port) and the live route.
+fn layer_routes(
+    router: axum::Router,
+    (config, stop_http): (&Config, &CancelToken),
+    event_ports: events::Ports,
+    (hubs, live_limits): (live::Hubs, Option<wardenlens_core::live::LiveLimits>),
+) -> axum::Router {
+    let router = with_event_socket(router, event_socket_settings(config, stop_http));
+    let router = with_events(router, EventSettings::new(event_ports.clone()));
+    let router = with_clips(router, clip_settings(event_ports));
+    live::with_route(router, config, hubs, live_limits, stop_http)
 }
 
 /// The live source over the cameras that started: their main hubs, and the sub sessions of those with a sub
@@ -471,14 +533,14 @@ fn hubs_of(running: &[Running]) -> live::Hubs {
     )
 }
 
-/// The clip route's settings: the ADR 0008 default caps and the wall clock. The recap also needs
-/// the event lister, which the service does not have wired yet: `/recap` answers `503` until it
-/// is (the TOML keys of the `clip.*` and `recap.*` caps and the lister are #315's).
-fn clip_settings() -> ClipSettings {
+/// The clip route's settings: the ADR 0008 default caps (their TOML keys are #598's), the wall clock
+/// and the event lister the recap reads (#315), which is the same port `GET /api/v1/events` uses.
+fn clip_settings(events: events::Ports) -> ClipSettings {
     ClipSettings::new(
         wardenlens_core::live::ClipLimits::default(),
         Arc::new(SystemClock),
     )
+    .with_events(events)
 }
 
 /// The event WebSocket's settings (ADR 0007 section 9): the configured caps, the wall clock and a
@@ -631,6 +693,7 @@ fn build_router(
 /// The running parts that [`shut_down`] stops.
 struct Parts {
     running: Vec<Running>,
+    events: events::Service,
     storage: storage_task::StorageTask,
     http: JoinHandle<()>,
     stop_http: CancelToken,
@@ -648,7 +711,13 @@ async fn shut_down(
     let deadline = now.checked_add(limit).unwrap_or(now);
     parts.stop_http.cancel();
     parts.cancel.cancel();
-    let on_time = stop_all(parts.running, parts.storage, parts.http, deadline).await;
+    // The event service stops beside the recorders, under the same deadline, and is joined after
+    // them (see `events` for the order inside it): by then every open event is closed as `restart`
+    // and persisted, so the index, which `run` drops after this returns, closes after the last event
+    // row. A store that is down cannot cost a recorder its final flush: no recorder waits for it.
+    let events = tokio::spawn(parts.events.stop(deadline));
+    let mut on_time = stop_all(parts.running, parts.storage, parts.http, deadline).await;
+    on_time &= within(deadline, events).await.unwrap_or(false);
     tracing::info!(peak_connections = stats.peak(), "API connections at most");
     if on_time {
         Ok(Stopped::Clean)
