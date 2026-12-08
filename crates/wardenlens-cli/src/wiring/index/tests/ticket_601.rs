@@ -173,7 +173,7 @@ async fn close_is_false_while_any_kind_of_handle_is_held() {
         drop(background);
         let state = dir.path().join("state/index.db");
         let until = tokio::time::Instant::now() + Duration::from_millis(30);
-        assert!(!index.close(until).await, "{holder:?}: closed while held");
+        assert!(!close(index, until).await, "{holder:?}: closed while held");
         assert!(
             Index::open(&state).is_err(),
             "{holder:?}: it was not closed"
@@ -196,7 +196,7 @@ async fn close_is_true_once_any_kind_of_handle_is_released() {
         let held = hold(holder, &index, &background);
         drop(background);
         let state = dir.path().join("state/index.db");
-        let closing = tokio::spawn(index.close(tokio::time::Instant::now() + HANG));
+        let closing = tokio::spawn(close(index, tokio::time::Instant::now() + HANG));
         drop(held);
         assert!(
             closing.await.unwrap(),

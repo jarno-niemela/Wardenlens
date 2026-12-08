@@ -148,29 +148,29 @@ impl SharedIndex {
     }
 }
 
-/// How often [`SharedIndex::close`] looks again whether the last handle on the cell has gone.
+/// How often [`close`] looks again whether the last handle on the cell has gone.
 const CLOSE_POLL: Duration = Duration::from_millis(5);
 
-impl SharedIndex {
-    /// Ends the process's use of the index: waits for the request-path closures
-    /// (`IndexCell::quiesce`, which sees the closures of `read` and `write` only) and so refuses
-    /// any later one, drops this handle, and waits until **every other** handle on the cell is gone too, all by `until`. `true` means the cell, and
-    /// so the [`Index`] and its descriptors, has been dropped: the file can be opened afresh.
-    ///
-    /// The other holders are the ones outside the permit window: a download thread that is
-    /// opening its file (the request files hold a [`SharedIndex`]), a camera set-up abandoned at
-    /// the stop (a [`BackgroundIndex`]), the detached login job, a connection or socket task the
-    /// router still runs. The wait is on a `Weak` of the cell, so none of them can be missed; it
-    /// is polled on tokio time ([`CLOSE_POLL`]), so a paused-time test moves it.
-    pub(crate) async fn close(self, until: Instant) -> bool {
-        let weak = Arc::downgrade(&self.cell);
-        let drained = self
-            .cell
-            .quiesce(until.saturating_duration_since(Instant::now()))
-            .await;
-        drop(self);
-        drained && gone(&weak, until).await
-    }
+/// Ends the process's use of the index (a function, not a method of the pinned `impl SharedIndex`
+/// of the SEC-10 scan, which is the request-path entries only): waits for the request-path closures
+/// (`IndexCell::quiesce`, which sees the closures of `read` and `write` only) and so refuses
+/// any later one, drops this handle, and waits until **every other** handle on the cell is
+/// gone too, all by `until`. `true` means the cell, and so the [`Index`] and its descriptors,
+/// has been dropped: the file can be opened afresh.
+///
+/// The other holders are the ones outside the permit window: a download thread that is
+/// opening its file (the request files hold a [`SharedIndex`]), a camera set-up abandoned at
+/// the stop (a [`BackgroundIndex`]), the detached login job, a connection or socket task the
+/// router still runs. The wait is on a `Weak` of the cell, so none of them can be missed; it
+/// is polled on tokio time ([`CLOSE_POLL`]), so a paused-time test moves it.
+pub(crate) async fn close(index: SharedIndex, until: Instant) -> bool {
+    let weak = Arc::downgrade(&index.cell);
+    let drained = index
+        .cell
+        .quiesce(until.saturating_duration_since(Instant::now()))
+        .await;
+    drop(index);
+    drained && gone(&weak, until).await
 }
 
 /// Waits until `cell` has no strong handle left, or `until`. The count is read again after the

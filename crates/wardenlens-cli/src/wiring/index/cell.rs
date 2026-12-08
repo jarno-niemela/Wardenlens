@@ -294,7 +294,7 @@ impl IndexCell {
     /// This covers the closures of [`run`](Self::run) only. A download's thread holds the cell
     /// outside its permit window (the row read releases the permit before the file is opened),
     /// and so do a camera set-up and the login job: the one answer to "is the index closed" is
-    /// `SharedIndex::close`, which waits for the cell itself to be dropped.
+    /// `index::close`, which waits for the cell itself to be dropped.
     pub(super) async fn quiesce(&self, limit: Duration) -> bool {
         let all = u32::try_from(LOOKUP_PERMITS).unwrap_or(u32::MAX);
         let Ok(Ok(held)) =

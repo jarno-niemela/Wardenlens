@@ -9,7 +9,7 @@ use super::*;
 /// open: the row read takes and releases a permit (`read_blocking_until`), then the file is opened
 /// (an archive open can hang). `quiesce` sees only the permit, so it answers `true` while that
 /// thread still holds the cell. **Turned around in #601** (the claim "quiesce true means the
-/// index is closed" is narrowed, and the guarantee moved to `SharedIndex::close`, which waits for
+/// index is closed" is narrowed, and the guarantee moved to `index::close`, which waits for
 /// the cell itself): `quiesce` may answer `true` while the download holds it, but `close` answers
 /// `false` until the thread lets go, and `true` (the file reopenable) once it has.
 #[tokio::test(flavor = "multi_thread")]
@@ -37,7 +37,7 @@ async fn close_waits_for_a_download_thread_that_still_holds_the_index() {
     // Every permit is free here, so a `quiesce` would answer `true` now: the narrower claim.
     drop(background);
     // `close` is still waiting for the thread, which only the release below ends.
-    let closing = tokio::spawn(index.close(tokio::time::Instant::now() + HANG));
+    let closing = tokio::spawn(close(index, tokio::time::Instant::now() + HANG));
     tokio::task::yield_now().await;
     assert!(
         !closing.is_finished(),

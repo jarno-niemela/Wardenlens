@@ -42,7 +42,7 @@
 //! **Shutdown**: the API stops accepting, ingest is cancelled, each recorder drains its queue and
 //! flushes and indexes its open segment, the storage thread finishes its tick; all of it within
 //! the deadline ([`Tuning::shutdown_deadline`]); then `run` waits, inside the same deadline and for at most
-//! [`Tuning::index_drain`], until nothing holds the index any more (`SharedIndex::close`: a closure, a download
+//! [`Tuning::index_drain`], until nothing holds the index any more (`index::close`: a closure, a download
 //! thread, an abandoned camera set-up, the login job), so `Clean` means the index is closed. When a part overruns it, [`run`] returns
 //! [`ServeError::ShutdownTimeout`] (or, for the index, [`ServeError::IndexBusyAtShutdown`]) and the caller must release the runtime with
 //! [`release_runtime_within`], which abandons blocking tasks instead of waiting for them: a tokio runtime
@@ -483,7 +483,7 @@ where
 
 /// [`shut_down`], then closes the index: waits for the request-path closures, drops the handles
 /// `run` holds (`index`, the request `files`), and waits until no other handle is left either
-/// ([`SharedIndex::close`]). A store call abandoned at the deadline, a download thread opening
+/// ([`index::close`]). A store call abandoned at the deadline, a download thread opening
 /// its file, an abandoned camera set-up and the login job all hold the index past their tasks.
 ///
 /// The whole is inside the one stop deadline (`tuning.shutdown_deadline`, 10 s from the signal):
@@ -516,13 +516,13 @@ fn drain_until(now: Instant, deadline: Instant, drain: Duration) -> Instant {
     now.checked_add(drain).unwrap_or(now).min(deadline)
 }
 
-/// Closes `index` by `until` ([`SharedIndex::close`]); the recorders and the storage thread were
+/// Closes `index` by `until` ([`index::close`]); the recorders and the storage thread were
 /// joined in `shut_down`, with their handles.
 ///
 /// # Errors
 /// [`ServeError::IndexBusyAtShutdown`] when a closure or another handle still holds it then.
 async fn close_index(index: SharedIndex, until: Instant) -> Result<(), ServeError> {
-    if index.close(until).await {
+    if index::close(index, until).await {
         Ok(())
     } else {
         tracing::error!("the index was still in use at shutdown; it is not closed");
