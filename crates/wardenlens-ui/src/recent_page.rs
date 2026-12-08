@@ -1,0 +1,686 @@
+//! The Recent page (wasm only, task #325): event cards, newest first, with filters for camera, kind and time, infinite scroll
+//! by cursor, live insertion from the event socket, and a click that plays the event's clip.
+//!
+//! Everything that is a decision lives in the pure `recent` and `event_stream` modules and is tested natively; this file
+//! fetches, listens and draws what they return. Every event field is drawn as a text node, never as markup.
+//!
+//! **One query per load.** A filter change (and the first render) builds a `recent::Query` once, with the bounds as of that
+//! moment, and every later page repeats it with the cursor: the server binds a cursor to the parameters of its page. A
+//! response for an older load (a filter changed meanwhile) is dropped by the load's number.
+//!
+//! **Paging.** The sentinel under the list is watched by an `IntersectionObserver`; while it is in view and another page
+//! is allowed, the next page is read. "Load more" does the same by hand and is the retry after a failed page. At most
+//! `recent::MAX_PAGES` pages are loaded.
+//!
+//! **The socket.** The event socket (`ops::EVENTS_WS`) is opened with the page and reopened after a drop with a growing delay. Its frames
+//! go to `event_stream::Session`; what comes back is applied to the list. A resync or a reconnect lists again from an hour
+//! before the newest card and merges by event id. The first page and the socket race: whichever arrives first, the merge by
+//! id leaves one card per event. The one gap is an event that closed after the first page was read and before the socket's
+//! snapshot was taken; it appears as a card (open until the next listing) only if it was open at the snapshot, and is
+//! otherwise absent until the next filter change or reload. It is a window of milliseconds on a page that has just loaded.
+//!
+//! Reactive reads after an `.await` are in helper functions with `try_*` forms (the page may be gone by then; the source
+//! scan enforces it).
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use leptos_router::NavigateOptions;
+use leptos_router::hooks::use_navigate;
+
+use crate::api::client::{ApiError, Client, build_url};
+use crate::api::ops::{EVENTS_WS, LIST_CAMERAS, LIST_EVENTS};
+use crate::api::types::{CameraDto, CameraList, EventDto, EventList};
+use crate::event_stream::{MAX_TEXT, Session, Step, reconnect_delay_ms};
+use crate::recent::{
+    Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, card_href, duration_text, kind_label,
+    recent_data_ready, start_text,
+};
+use crate::session::SessionState;
+use crate::stream::plan::ws_url;
+use crate::tiles::Load;
+use crate::web::{
+    EventSocket, FetchTransport, ViewObserver, after_frames, near_viewport, now_ms, page_origin,
+    sleep_ms,
+};
+
+/// The Recent page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether its first
+/// data load has rendered (the first page answered, the camera list answered).
+#[derive(Clone, Copy)]
+pub(crate) struct RecentReady(pub(crate) RwSignal<bool>);
+
+/// How far the next page has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum More {
+    Idle,
+    Loading,
+    Failed,
+}
+
+/// Everything the loads and the socket read and write. All signals, so the struct is `Copy`.
+#[derive(Clone, Copy)]
+struct Ctx {
+    /// The session: a `401` from any call ends it (`SessionState::after_error`).
+    session: RwSignal<SessionState>,
+    filter: RwSignal<Filter>,
+    /// The query of the current load; `None` when none could be built.
+    query: RwSignal<Option<Query>>,
+    feed: RwSignal<Feed>,
+    load: RwSignal<Load>,
+    more: RwSignal<More>,
+    /// The number of the newest load; an answer to an older one is dropped.
+    generation: RwSignal<u64>,
+    /// The event socket has delivered its snapshot.
+    live: RwSignal<bool>,
+}
+
+async fn fetch_page(query: Query, cursor: Option<String>) -> Result<EventList, ApiError> {
+    let owned = query.pairs(cursor.as_deref());
+    let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    Client::new(FetchTransport)
+        .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
+        .await
+}
+
+fn end_session_on_401(ctx: Ctx, error: &ApiError) {
+    let _ = ctx
+        .session
+        .try_update(|state| *state = state.after_error(error));
+}
+
+/// Starts a load: the list is emptied, a query is built for the filter as it is now, and the first page is requested.
+fn load_first(ctx: Ctx) {
+    let Some(id) = ctx.generation.try_update(|g| {
+        *g = g.wrapping_add(1);
+        *g
+    }) else {
+        return;
+    };
+    ctx.feed.update(Feed::clear);
+    ctx.more.set(More::Idle);
+    let Some(query) = Query::new(&ctx.filter.get_untracked(), now_ms()) else {
+        ctx.query.set(None);
+        ctx.load.set(Load::Failed);
+        return;
+    };
+    ctx.query.set(Some(query.clone()));
+    ctx.load.set(Load::Loading);
+    spawn_local(async move {
+        let result = fetch_page(query, None).await;
+        finish_first(ctx, id, result);
+    });
+}
+
+fn finish_first(ctx: Ctx, id: u64, result: Result<EventList, ApiError>) {
+    if ctx.generation.try_get_untracked() != Some(id) {
+        return;
+    }
+    match result {
+        Ok(list) => {
+            let _ = ctx.feed.try_update(|feed| feed.first_page(list));
+            let _ = ctx.load.try_set(Load::Ready);
+        }
+        Err(error) => {
+            end_session_on_401(ctx, &error);
+            let _ = ctx.load.try_set(Load::Failed);
+        }
+    }
+}
+
+/// Reads the next page with the query of the load that is on screen. Does nothing while a page is on its way or when no
+/// page is allowed (the end, or a cap).
+fn load_more(ctx: Ctx) {
+    if ctx.more.get_untracked() == More::Loading || ctx.load.get_untracked() != Load::Ready {
+        return;
+    }
+    let Some(cursor) = ctx.feed.with_untracked(|f| {
+        f.can_load_more()
+            .then(|| f.next().map(str::to_owned))
+            .flatten()
+    }) else {
+        return;
+    };
+    let Some(query) = ctx.query.get_untracked() else {
+        return;
+    };
+    let id = ctx.generation.get_untracked();
+    ctx.more.set(More::Loading);
+    spawn_local(async move {
+        let result = fetch_page(query, Some(cursor.clone())).await;
+        finish_more(ctx, id, &cursor, result);
+    });
+}
+
+/// Takes the page asked for with `cursor`. Dropped if the load changed meanwhile, or if the list has moved past that cursor
+/// already (two requests for the same page would otherwise count it twice).
+fn finish_more(ctx: Ctx, id: u64, cursor: &str, result: Result<EventList, ApiError>) {
+    if ctx.generation.try_get_untracked() != Some(id) {
+        return;
+    }
+    if ctx.feed.try_with_untracked(|f| f.is_next_cursor(cursor)) != Some(true) {
+        let _ = ctx.more.try_set(More::Idle);
+        return;
+    }
+    match result {
+        Ok(list) => {
+            let _ = ctx.feed.try_update(|feed| feed.append(list));
+            let _ = ctx.more.try_set(More::Idle);
+        }
+        Err(error) => {
+            end_session_on_401(ctx, &error);
+            let _ = ctx.more.try_set(More::Failed);
+        }
+    }
+}
+
+// ---- the event socket ----------------------------------------------------------------------------------------------
+
+/// What the socket's callbacks share. Held by the page (and dropped with it), by the socket's two closures and by the
+/// reconnect task.
+struct Link {
+    /// Cleared when the page goes: callbacks and timers that outlive it end themselves.
+    alive: Cell<bool>,
+    session: RefCell<Session>,
+    socket: RefCell<Option<EventSocket>>,
+    /// Failed connections since a snapshot last arrived.
+    failures: Cell<u32>,
+    requery_running: Cell<bool>,
+    requery_again: Cell<bool>,
+}
+
+/// Opens (or reopens) the socket. The previous socket, which has closed, is dropped here, outside its own callback.
+fn open_link(link: &Rc<Link>, ctx: Ctx) {
+    if !link.alive.get() {
+        return;
+    }
+    drop(link.socket.borrow_mut().take());
+    link.session.borrow_mut().on_connect();
+    let _ = ctx.live.try_set(false);
+    let url = build_url(&EVENTS_WS, &[], &[]).ok().and_then(|path| {
+        page_origin().and_then(|(protocol, host)| ws_url(&protocol, &host, &path))
+    });
+    let socket = url.and_then(|url| {
+        let on_text = {
+            let link = Rc::clone(link);
+            move |text: String| on_frame(&link, ctx, &text)
+        };
+        let on_close = {
+            let link = Rc::clone(link);
+            move || on_closed(&link, ctx)
+        };
+        EventSocket::open(&url, MAX_TEXT, on_text, on_close)
+    });
+    let refused = socket.is_none();
+    *link.socket.borrow_mut() = socket;
+    if refused {
+        // The browser refused the socket (no event ever fires): try again later, as for a drop.
+        on_closed(link, ctx);
+    }
+}
+
+fn on_closed(link: &Rc<Link>, ctx: Ctx) {
+    if !link.alive.get() {
+        return;
+    }
+    let _ = ctx.live.try_set(false);
+    let failures = link.failures.get();
+    link.failures.set(failures.saturating_add(1));
+    let delay = i32::try_from(reconnect_delay_ms(failures)).unwrap_or(i32::MAX);
+    let link = Rc::clone(link);
+    spawn_local(async move {
+        sleep_ms(delay).await;
+        open_link(&link, ctx);
+    });
+}
+
+fn on_frame(link: &Rc<Link>, ctx: Ctx, text: &str) {
+    if !link.alive.get() {
+        return;
+    }
+    let step = link.session.borrow_mut().on_text(text);
+    let query = ctx.query.try_get_untracked().flatten();
+    match step {
+        Step::Nothing => {}
+        Step::Event(event) => {
+            if let Some(query) = query {
+                let _ = ctx.feed.try_update(|feed| {
+                    feed.apply_live(&query, event);
+                });
+            }
+        }
+        Step::Snapshot { open, requery } => {
+            link.failures.set(0);
+            let _ = ctx.live.try_set(true);
+            let Some(query) = query else {
+                return;
+            };
+            let stale = ctx
+                .feed
+                .try_update(|feed| feed.apply_snapshot(&query, open))
+                .unwrap_or(false);
+            if requery || stale {
+                run_requery(link, ctx);
+            }
+        }
+    }
+}
+
+/// Lists again from an hour before the newest card and merges what comes by event id. One at a time: a request made while
+/// one runs is run once more after it.
+fn run_requery(link: &Rc<Link>, ctx: Ctx) {
+    if link.requery_running.replace(true) {
+        link.requery_again.set(true);
+        return;
+    }
+    let now = now_ms();
+    let base = ctx.query.try_get_untracked().flatten();
+    let newest = ctx.feed.try_with_untracked(Feed::newest_started).flatten();
+    let id = ctx.generation.try_get_untracked();
+    let query = base.and_then(|base| {
+        let newest = newest
+            .or(base.from_ms)
+            .unwrap_or_else(|| now.saturating_sub(86_400_000));
+        base.requery(newest, now)
+    });
+    let (Some(query), Some(id)) = (query, id) else {
+        end_requery(link, ctx);
+        return;
+    };
+    let link = Rc::clone(link);
+    spawn_local(async move {
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let result = fetch_page(query.clone(), cursor.take()).await;
+            match merge_requery(ctx, id, result) {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        end_requery(&link, ctx);
+    });
+}
+
+/// Merges one page of the requery. The cursor of the next page, or `None` when the requery is over (the last page, a
+/// failure, or a filter that changed meanwhile).
+fn merge_requery(ctx: Ctx, id: u64, result: Result<EventList, ApiError>) -> Option<String> {
+    if ctx.generation.try_get_untracked() != Some(id) {
+        return None;
+    }
+    match result {
+        Ok(list) => {
+            let next = list.next_cursor;
+            let _ = ctx.feed.try_update(|feed| {
+                feed.merge(list.events);
+            });
+            next
+        }
+        Err(error) => {
+            end_session_on_401(ctx, &error);
+            None
+        }
+    }
+}
+
+fn end_requery(link: &Rc<Link>, ctx: Ctx) {
+    link.requery_running.set(false);
+    if link.requery_again.replace(false) && link.alive.get() {
+        run_requery(link, ctx);
+    }
+}
+
+// ---- the page ------------------------------------------------------------------------------------------------------
+
+fn fetch_cameras(cameras: RwSignal<Vec<CameraDto>>, answered: RwSignal<bool>) {
+    spawn_local(async move {
+        let result = Client::new(FetchTransport)
+            .get::<CameraList>(&LIST_CAMERAS, &[], &[])
+            .await;
+        // Without the list the cards show camera ids and the camera menu offers only "All cameras".
+        if let Ok(list) = result {
+            let _ = cameras.try_set(list.cameras);
+        }
+        let _ = answered.try_set(true);
+    });
+}
+
+/// The Recent page, for the router.
+pub(crate) fn recent_page(session: RwSignal<SessionState>) -> impl IntoView {
+    view! { <RecentPage session /> }
+}
+
+#[component]
+fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
+    let ctx = Ctx {
+        session,
+        filter: RwSignal::new(Filter::default()),
+        query: RwSignal::new(None),
+        feed: RwSignal::new(Feed::default()),
+        load: RwSignal::new(Load::Loading),
+        more: RwSignal::new(More::Idle),
+        generation: RwSignal::new(0),
+        live: RwSignal::new(false),
+    };
+    let cameras = RwSignal::new(Vec::<CameraDto>::new());
+    let cameras_answered = RwSignal::new(false);
+    fetch_cameras(cameras, cameras_answered);
+
+    // The first render and every change of the filter start a load.
+    Effect::new(move |_| {
+        ctx.filter.track();
+        load_first(ctx);
+    });
+
+    // The socket lives as long as the page.
+    let link = Rc::new(Link {
+        alive: Cell::new(true),
+        session: RefCell::new(Session::new()),
+        socket: RefCell::new(None),
+        failures: Cell::new(0),
+        requery_running: Cell::new(false),
+        requery_again: Cell::new(false),
+    });
+    open_link(&link, ctx);
+    let held = StoredValue::new_local(Some(link));
+
+    // Infinite scroll: the sentinel under the list.
+    let sentinel = NodeRef::<leptos::html::Div>::new();
+    let in_view = RwSignal::new(false);
+    let observer = StoredValue::new_local(None::<ViewObserver>);
+    Effect::new(move |_| {
+        if let Some(element) = sentinel.get() {
+            let element: &web_sys::Element = element.as_ref();
+            observer.set_value(ViewObserver::new(element, move |inside| {
+                let _ = in_view.try_set(inside);
+            }));
+        }
+    });
+    on_cleanup(move || {
+        // Dropping the observer disconnects it; dropping the socket closes it.
+        let _ = observer.try_update_value(|o| *o = None);
+        let _ = held.try_update_value(|slot| {
+            if let Some(link) = slot.take() {
+                link.alive.set(false);
+                drop(link.socket.borrow_mut().take());
+            }
+        });
+    });
+    Effect::new(move |_| {
+        let visible = in_view.get();
+        let allowed = ctx.feed.with(Feed::can_load_more);
+        let idle = ctx.more.get() == More::Idle;
+        let loaded = ctx.load.get() == Load::Ready;
+        if visible && allowed && idle && loaded {
+            // The observer reports after the fact: the sentinel it last saw in view (above an empty list) may have been pushed
+            // far down by the cards that have just been drawn. Two frames later the layout is final, and the sentinel's own
+            // position, read then, decides.
+            after_frames(2, move || {
+                let near = sentinel
+                    .try_get_untracked()
+                    .flatten()
+                    .is_some_and(|el| near_viewport(el.as_ref()));
+                if near {
+                    load_more(ctx);
+                }
+            });
+        }
+    });
+
+    if let Some(RecentReady(flag)) = use_context::<RecentReady>() {
+        Effect::new(move |_| {
+            flag.set(recent_data_ready(ctx.load.get(), cameras_answered.get()));
+        });
+        on_cleanup(move || {
+            // The shell may be gone first.
+            let _ = flag.try_set(false);
+        });
+    }
+
+    let notice = Memo::new(move |_| Notice::of(ctx.load.get(), ctx.feed.with(|f| f.cards().len())));
+    let can_more = Memo::new(move |_| ctx.feed.with(Feed::can_load_more));
+    let cut = Memo::new(move |_| ctx.feed.with(Feed::is_cut));
+    let filter_with = move |change: fn(&Filter, &str) -> Filter, value: String| {
+        let before = ctx.filter.get_untracked();
+        let after = change(&before, &value);
+        if after != before {
+            ctx.filter.set(after);
+        }
+    };
+    let on_camera = move |ev: leptos::ev::Event| {
+        filter_with(|f, v| f.with_camera(Some(v)), event_target_value(&ev));
+    };
+    let on_kind = move |ev: leptos::ev::Event| {
+        filter_with(
+            |f, v| f.with_kind((!v.is_empty()).then_some(v)),
+            event_target_value(&ev),
+        );
+    };
+    let on_range = move |ev: leptos::ev::Event| {
+        filter_with(
+            |f, v| Range::from_value(v).map_or_else(|| f.clone(), |r| f.with_range(r)),
+            event_target_value(&ev),
+        );
+    };
+
+    view! {
+        <section
+            class="recent"
+            id="recent-page"
+            data-live=move || if ctx.live.get() { "synced" } else { "connecting" }
+            data-load=move || match ctx.load.get() {
+                Load::Loading => "loading",
+                Load::Ready => "ready",
+                Load::Failed => "failed",
+            }
+            data-count=move || ctx.feed.with(|f| f.cards().len())
+            data-load-id=move || ctx.generation.get()
+            data-pages=move || ctx.feed.with(Feed::pages)
+        >
+            <h1>"Recent"</h1>
+            <form class="recent-filters" id="recent-filters" on:submit=|ev| ev.prevent_default()>
+                <label class="recent-field">
+                    <span>"Camera"</span>
+                    <select id="recent-camera" on:change=on_camera>
+                        <option value="" prop:selected=move || ctx.filter.with(|f| f.camera().is_none())>
+                            "All cameras"
+                        </option>
+                        <For
+                            each=move || cameras.get()
+                            key=|camera| camera.id.clone()
+                            children=move |camera| {
+                                let id = camera.id.clone();
+                                view! {
+                                    <option
+                                        value=camera.id.clone()
+                                        prop:selected=move || {
+                                            ctx.filter.with(|f| f.camera() == Some(id.as_str()))
+                                        }
+                                    >
+                                        {camera.display_name.clone()}
+                                    </option>
+                                }
+                            }
+                        />
+                    </select>
+                </label>
+                <label class="recent-field">
+                    <span>"Kind"</span>
+                    <select id="recent-kind" on:change=on_kind>
+                        <option value="" prop:selected=move || ctx.filter.with(|f| f.kind().is_none())>
+                            "All kinds"
+                        </option>
+                        {KINDS
+                            .into_iter()
+                            .map(|(wire, label)| {
+                                view! {
+                                    <option
+                                        value=wire
+                                        prop:selected=move || ctx.filter.with(|f| f.kind() == Some(wire))
+                                    >
+                                        {label}
+                                    </option>
+                                }
+                            })
+                            .collect_view()}
+                    </select>
+                </label>
+                <label class="recent-field">
+                    <span>"Time"</span>
+                    <select id="recent-range" on:change=on_range>
+                        {Range::ALL
+                            .into_iter()
+                            .map(|range| {
+                                view! {
+                                    <option
+                                        value=range.value()
+                                        prop:selected=move || ctx.filter.with(|f| f.range() == range)
+                                        // The server needs both bounds with a kind: "any time" is not offered then.
+                                        prop:disabled=move || {
+                                            range == Range::Any && ctx.filter.with(|f| f.kind().is_some())
+                                        }
+                                    >
+                                        {range.label()}
+                                    </option>
+                                }
+                            })
+                            .collect_view()}
+                    </select>
+                </label>
+            </form>
+            <p
+                class="status recent-notice"
+                id="recent-notice"
+                role="status"
+                hidden=move || notice.get() == Notice::None
+                data-notice=move || notice.get().attribute()
+            >
+                {move || notice.get().text()}
+            </p>
+            {move || {
+                (notice.get() == Notice::Failed)
+                    .then(|| {
+                        view! {
+                            <button id="recent-retry" type="button" on:click=move |_| load_first(ctx)>
+                                "Try again"
+                            </button>
+                        }
+                    })
+            }}
+            <ul class="recent-list" id="recent-list" aria-label="Events, newest first">
+                <For
+                    each=move || ctx.feed.with(|f| f.cards().to_vec())
+                    key=|event| (event.id, event.ended_at, event.started_at)
+                    children=move |event| view! { <Card event cameras /> }
+                />
+            </ul>
+            <div class="recent-sentinel" id="recent-sentinel" node_ref=sentinel></div>
+            <div class="recent-tail">
+                <button
+                    id="recent-more"
+                    type="button"
+                    hidden=move || !can_more.get()
+                    on:click=move |_| {
+                        // The retry after a failed page; a click while a page is on its way does nothing.
+                        if ctx.more.get_untracked() == More::Failed {
+                            ctx.more.set(More::Idle);
+                        }
+                        load_more(ctx);
+                    }
+                >
+                    "Load more"
+                </button>
+                <p
+                    class="recent-error"
+                    id="recent-more-error"
+                    role="alert"
+                    hidden=move || ctx.more.get() != More::Failed
+                >
+                    "Could not load more events."
+                </p>
+                <p class="recent-cut" id="recent-cut" role="status" hidden=move || !cut.get()>
+                    "Showing the newest events only. Narrow the filters to see older ones."
+                </p>
+            </div>
+        </section>
+    }
+}
+
+/// The name shown for a camera id: its display name once the camera list has said it, else the id itself.
+fn camera_name(cameras: &[CameraDto], id: &str) -> String {
+    cameras
+        .iter()
+        .find(|c| c.id == id)
+        .map_or_else(|| id.to_owned(), |c| c.display_name.clone())
+}
+
+/// One event: a link to its clip when its camera and time allow one, otherwise the same card without a link.
+#[component]
+fn Card(event: EventDto, cameras: RwSignal<Vec<CameraDto>>) -> impl IntoView {
+    let navigate = use_navigate();
+    let href = card_href(&event);
+    let open = event.ended_at.is_none();
+    let id = event.id;
+    let started = event.started_at;
+    let camera_id = event.camera.clone();
+    let name = {
+        let camera_id = camera_id.clone();
+        move || cameras.with(|c| camera_name(c, &camera_id))
+    };
+    let body = {
+        let (kind, kind_text) = (event.kind.clone(), kind_label(&event.kind));
+        let (start, duration) = (start_text(started), duration_text(&event));
+        view! {
+            <span class="event-thumb" aria-hidden="true" data-kind=kind></span>
+            <span class="event-text">
+                <span class="event-camera">{name}</span>
+                <span class="event-kind">{kind_text}</span>
+                <span class="event-start">{start}</span>
+                <span class="event-duration">{duration}</span>
+            </span>
+        }
+    };
+    let inner = match href {
+        Some(href) => {
+            let target = href.clone();
+            let on_click = move |ev: leptos::ev::MouseEvent| {
+                // A modified click or another button is the browser's own (a new tab).
+                if ev.default_prevented()
+                    || ev.button() != 0
+                    || ev.ctrl_key()
+                    || ev.meta_key()
+                    || ev.shift_key()
+                    || ev.alt_key()
+                {
+                    return;
+                }
+                ev.prevent_default();
+                navigate(
+                    &target,
+                    NavigateOptions {
+                        scroll: false,
+                        ..NavigateOptions::default()
+                    },
+                );
+            };
+            view! {
+                <a class="event-link" href=href data-hook="event-link" on:click=on_click>
+                    {body}
+                </a>
+            }
+            .into_any()
+        }
+        None => view! { <div class="event-link">{body}</div> }.into_any(),
+    };
+    view! {
+        <li
+            class="event-card"
+            data-event-id=id
+            data-camera=camera_id
+            data-state=if open { "open" } else { "closed" }
+            data-started-at=started
+        >
+            {inner}
+        </li>
+    }
+}

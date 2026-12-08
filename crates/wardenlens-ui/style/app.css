@@ -378,6 +378,81 @@ body {
 }
 .live-full-controls button:disabled { opacity: 0.45; cursor: default; }
 
+/* Recent (#325): the filters, the event cards and the paging controls. Cards wrap into as many columns as fit; a camera or
+   kind name that is long wraps inside its card, so nothing overflows sideways at 360 px. */
+.recent { display: flex; flex-direction: column; gap: 0.75rem; min-width: 0; }
+.recent h1 { margin: 0; }
+.recent-filters { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; }
+.recent-field { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; font-size: 0.875rem; color: var(--muted); }
+.recent-field select {
+  min-height: 2.75rem;
+  max-width: 100%;
+  padding: 0 0.5rem;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+}
+.recent .recent-notice { margin: 1rem auto; }
+.recent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  gap: 0.5rem;
+}
+.event-card { min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 0.375rem; }
+.event-card[data-state="open"] { border-color: var(--accent); }
+.event-link {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 4.5rem;
+  padding: 0.5rem 0.75rem;
+  color: inherit;
+  text-decoration: none;
+  border-radius: inherit;
+}
+a.event-link:hover { background: var(--bg); }
+.event-thumb {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 4rem;
+  height: 3rem;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+}
+/* The placeholder for a snapshot (snapshots are out of scope): a play triangle drawn with borders, so it needs no font. */
+.event-thumb::before {
+  content: "";
+  border-style: solid;
+  border-width: 0.5rem 0 0.5rem 0.85rem;
+  border-color: transparent transparent transparent currentColor;
+}
+.event-text { display: flex; flex-direction: column; min-width: 0; }
+.event-camera { font-weight: 600; overflow-wrap: anywhere; }
+.event-kind, .event-start, .event-duration { font-size: 0.875rem; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.recent-sentinel { height: 1px; }
+.recent-tail { display: flex; flex-direction: column; align-items: center; gap: 0.5rem; }
+.recent button {
+  min-height: 2.75rem;
+  padding: 0 1rem;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+.recent-cut { margin: 0; color: var(--muted); text-align: center; }
+.recent-error { margin: 0; color: #b3261e; font-weight: 600; }
+:root[data-theme="dark"] .recent-error { color: #ff8a80; }
+
 /* Reduced motion (ADR 0011 section 5 item 4, also right for users who ask for it): nothing animates or eases. The browser
    tests emulate the preference, and this rule is what the shell shows under it. */
 @media (prefers-reduced-motion: reduce) {

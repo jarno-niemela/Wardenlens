@@ -56,8 +56,9 @@ pub fn live_data_ready(cameras: Load, preferences_answered: bool, measured: bool
 /// The value of the attribute for what the shell shows now, or `None` for "not ready: the attribute is absent".
 ///
 /// - `session` is the session state, `route` what the path resolves to, `live_ready` is [`live_data_ready`] of the
-///   Live page (ignored for every other route: they load nothing), and `settling` is true from a change of layout
-///   or colour scheme until [`SETTLE_FRAMES`] frames have passed.
+///   Live page and `recent_ready` is `recent::recent_data_ready` of the Recent page (each ignored for every other route:
+///   the other pages load nothing), and `settling` is true from a change of layout or colour scheme until
+///   [`SETTLE_FRAMES`] frames have passed.
 /// - The bootstrap (`Loading`) is never ready. The two status pages and the login page are ready at once. A
 ///   signed-in user on `/login` and an anonymous one anywhere else are being redirected: not ready, the guard's
 ///   navigation will lead to a page that is.
@@ -65,6 +66,7 @@ pub fn ready_value(
     session: &SessionState,
     route: Route,
     live_ready: bool,
+    recent_ready: bool,
     settling: bool,
 ) -> Option<&'static str> {
     if settling {
@@ -79,6 +81,7 @@ pub fn ready_value(
             Route::Login => None,
             Route::NotFound => Some("not-found"),
             Route::Section(Section::Live) => live_ready.then_some(Section::Live.root()),
+            Route::Section(Section::Recent) => recent_ready.then_some(Section::Recent.root()),
             Route::Section(section) => Some(section.root()),
         },
     }
@@ -135,35 +138,62 @@ mod tests {
             Route::Section(Section::Settings),
         ];
         for settling in [false, true] {
-            for live_ready in [false, true] {
+            for (live_ready, recent_ready) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 for route in routes {
                     let expect = |value: Option<&'static str>| if settling { None } else { value };
                     assert_eq!(
-                        ready_value(&SessionState::Loading, route, live_ready, settling),
+                        ready_value(
+                            &SessionState::Loading,
+                            route,
+                            live_ready,
+                            recent_ready,
+                            settling
+                        ),
                         None
                     );
                     assert_eq!(
-                        ready_value(&SessionState::Unavailable, route, live_ready, settling),
+                        ready_value(
+                            &SessionState::Unavailable,
+                            route,
+                            live_ready,
+                            recent_ready,
+                            settling
+                        ),
                         expect(Some("signin-unavailable"))
                     );
                     assert_eq!(
-                        ready_value(&SessionState::Failed, route, live_ready, settling),
+                        ready_value(
+                            &SessionState::Failed,
+                            route,
+                            live_ready,
+                            recent_ready,
+                            settling
+                        ),
                         expect(Some("session-failed"))
                     );
                     assert_eq!(
-                        ready_value(&SessionState::Anonymous, route, live_ready, settling),
+                        ready_value(
+                            &SessionState::Anonymous,
+                            route,
+                            live_ready,
+                            recent_ready,
+                            settling
+                        ),
                         expect((route == Route::Login).then_some("login"))
                     );
                     let signed_in = match route {
                         Route::Login => None,
                         Route::NotFound => Some("not-found"),
                         Route::Section(Section::Live) => live_ready.then_some("live"),
+                        Route::Section(Section::Recent) => recent_ready.then_some("recent"),
                         Route::Section(s) => Some(s.root()),
                     };
                     assert_eq!(
-                        ready_value(&active(), route, live_ready, settling),
+                        ready_value(&active(), route, live_ready, recent_ready, settling),
                         expect(signed_in),
-                        "{route:?} live_ready {live_ready} settling {settling}"
+                        "{route:?} live_ready {live_ready} recent_ready {recent_ready} settling {settling}"
                     );
                 }
             }
@@ -171,12 +201,12 @@ mod tests {
     }
 
     #[test]
-    fn a_section_value_is_its_root_and_the_live_flag_does_not_gate_other_sections() {
+    fn a_section_value_is_its_root_and_the_page_flags_do_not_gate_other_sections() {
         for section in Section::ALL {
             let want = Some(section.root());
-            let got = ready_value(&active(), Route::Section(section), false, false);
-            if section == Section::Live {
-                assert_eq!(got, None, "Live waits for its data");
+            let got = ready_value(&active(), Route::Section(section), false, false, false);
+            if matches!(section, Section::Live | Section::Recent) {
+                assert_eq!(got, None, "{section:?} waits for its data");
             } else {
                 assert_eq!(got, want, "{section:?} loads nothing");
             }
