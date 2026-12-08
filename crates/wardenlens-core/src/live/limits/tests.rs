@@ -40,6 +40,7 @@ fn defaults_are_the_adr_values() {
     assert_eq!(l.max_downloads_per_principal(), 4);
     assert_eq!(l.max_media_streams_per_connection(), 12);
     assert_eq!(l.max_live_streams_per_connection(), 10);
+    assert_eq!(l.max_transfer_secs(), 3600);
     assert_eq!(l.cap_sum(), 32 + 16 + 4 + 8);
 }
 
@@ -114,6 +115,7 @@ fn ranges() -> Vec<(&'static str, u64, u64, Setter)> {
             12,
             s32!(max_media_streams_per_connection),
         ),
+        ("api.max_transfer_secs", 60, 3600, s32!(max_transfer_secs)),
     ]
 }
 
