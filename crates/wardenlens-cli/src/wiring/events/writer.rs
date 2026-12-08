@@ -68,8 +68,9 @@ impl Default for Settings {
 }
 
 /// What the writer carries from one call to the next. `deadline` is the drain deadline, computed
-/// **once**, when the first call that sees the stop starts it, and shared by every flush and retry after it, so the whole
-/// drain costs one [`Settings::drain_grace`] however many batches or loop exits it spans.
+/// **once**, when the first call that sees the stop starts it, and shared by every flush, retry and
+/// isolation after it, so the whole drain costs one [`Settings::drain_grace`] however many
+/// batches or loop exits it spans.
 #[derive(Debug, Default)]
 struct Drain {
     counters: WriterCounters,
@@ -170,6 +171,11 @@ where
     S::Error: Send + Fault,
 {
     loop {
+        // No store call starts once the drain deadline has passed: what is queued is counted as
+        // lost by the caller.
+        if st.deadline.is_some_and(|d| Instant::now() >= d) {
+            return;
+        }
         let batch = hub.take_batch(BATCH_MAX);
         if batch.is_empty() {
             return;
@@ -200,22 +206,13 @@ where
     loop {
         // One future for the whole attempt: a stop that arrives while the store is slow starts the
         // drain deadline but does not abandon the call, which may be about to commit.
-        let applied = {
-            let call = store.apply_batch(&batch);
-            tokio::pin!(call);
-            if let Some(d) = st.deadline {
-                tokio::time::timeout_at(d, &mut call).await.ok()
-            } else {
-                tokio::select! {
-                    r = &mut call => Some(r),
-                    () = stop.cancelled() => {
-                        let d = after(settings.drain_grace);
-                        st.deadline = Some(d);
-                        tokio::time::timeout_at(d, &mut call).await.ok()
-                    }
-                }
-            }
-        };
+        let applied = bounded(
+            store.apply_batch(&batch),
+            stop,
+            &mut st.deadline,
+            settings.drain_grace,
+        )
+        .await;
         let Some(applied) = applied else {
             return lose(&batch, &mut st.counters);
         };
@@ -226,7 +223,7 @@ where
         // store is back (ADR 0007 section 6).
         report_drops(hub.queue_counters(), &mut st.seen);
         if error.is_permanent() {
-            batch = isolate(store, batch, st.deadline, &mut st.counters).await;
+            batch = isolate(store, batch, (settings, stop), st).await;
             if batch.is_empty() {
                 return true;
             }
@@ -312,13 +309,46 @@ async fn wait_to_retry(
     true
 }
 
+/// Runs `call` under the drain deadline. Before the stop the call is unbounded; the stop, seen
+/// before or during the call, starts the deadline (once, in `deadline`) but does not abandon a
+/// call in flight, which may be about to commit. `None` when the deadline has passed: then `call`
+/// was abandoned, or not polled at all if the deadline had already passed (a past deadline given
+/// to `timeout_at` would still poll the call once, and so start it).
+async fn bounded<F: std::future::Future>(
+    call: F,
+    stop: &CancelToken,
+    deadline: &mut Option<Instant>,
+    grace: Duration,
+) -> Option<F::Output> {
+    if deadline.is_none() && stop.is_cancelled() {
+        *deadline = Some(after(grace));
+    }
+    if let Some(d) = *deadline {
+        if Instant::now() >= d {
+            return None;
+        }
+        return tokio::time::timeout_at(d, call).await.ok();
+    }
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => Some(r),
+        () = stop.cancelled() => {
+            let d = after(grace);
+            *deadline = Some(d);
+            tokio::time::timeout_at(d, &mut call).await.ok()
+        }
+    }
+}
+
 /// Applies the entries of a batch the store refused one by one: a permanent failure drops that
-/// entry (counted, logged by kind and id only); a transient one keeps it for the retry.
+/// entry (counted, logged by kind and id only); a transient one keeps it for the retry. Every call
+/// is bounded by the shared drain deadline, and none starts after it: the entries not tried are
+/// returned with the transient ones.
 async fn isolate<S>(
     store: &S,
     batch: Vec<Transition>,
-    deadline: Option<Instant>,
-    counters: &mut WriterCounters,
+    (settings, stop): (&Settings, &CancelToken),
+    st: &mut Drain,
 ) -> Vec<Transition>
 where
     S: EventStore + Sync,
@@ -326,15 +356,17 @@ where
 {
     let mut rest = Vec::new();
     for t in batch {
-        // At stop the drain deadline bounds each call; before it there is none.
-        let applied = match deadline {
-            Some(d) => tokio::time::timeout_at(d, store.apply(&t)).await,
-            None => Ok(store.apply(&t).await),
-        };
+        let applied = bounded(
+            store.apply(&t),
+            stop,
+            &mut st.deadline,
+            settings.drain_grace,
+        )
+        .await;
         match applied {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if e.is_permanent() => {
-                counters.permanent_errors = counters.permanent_errors.saturating_add(1);
+            Some(Ok(())) => {}
+            Some(Err(e)) if e.is_permanent() => {
+                st.counters.permanent_errors = st.counters.permanent_errors.saturating_add(1);
                 tracing::error!(
                     health = "events_store_permanent_error",
                     event = t.event.id().get(),
@@ -342,7 +374,7 @@ where
                     "the event store refused an entry for good; it is dropped"
                 );
             }
-            Err(_) | Ok(Err(_)) => rest.push(t),
+            None | Some(Err(_)) => rest.push(t),
         }
     }
     rest

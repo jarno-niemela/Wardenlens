@@ -35,8 +35,9 @@
 //! 4. the writer drains the queue (all of it bounded by **one** drain grace, computed when the stop
 //!    is first seen) and the maintenance task stops (a store call in progress is abandoned);
 //! 5. only then does [`Service::stop`] return. A stop that overruns its deadline aborts the
-//!    orchestrator and, with it, every task it owns (they are aborted when it is dropped). The caller (`stop_all`) awaits it before the service
-//!    returns, so the index, held by the same service, is closed after the last event is persisted.
+//!    orchestrator and, with it, every task it owns (they are aborted when it is dropped). The
+//!    caller (`stop_all`) awaits it before the service returns, so the index, held by the same
+//!    service, is closed after the last event is persisted.
 
 mod engine_task;
 mod hub;

@@ -630,10 +630,16 @@ mod tests {
                 .count();
             assert_eq!(lines, 1, "{none}: {text}");
         }
-        assert!(
-            !text.contains("no event source") || !text.contains("camera=tapo-1 "),
-            "a camera with a source is not logged as having none: {text}"
-        );
+        for some in ["tapo-1", "tapo-2"] {
+            let lines = text
+                .lines()
+                .filter(|l| l.contains("no event source") && l.contains(&format!("camera={some}")))
+                .count();
+            assert_eq!(
+                lines, 0,
+                "{some} has a source and is not logged as having none: {text}"
+            );
+        }
     }
 
     #[test]

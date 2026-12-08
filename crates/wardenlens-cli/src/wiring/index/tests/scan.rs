@@ -756,7 +756,7 @@ pub(super) fn fn_defs<'a>(code: &'a str, name: &str) -> Vec<&'a str> {
 ///   `Caller` is named 3 times; the only `cfg` are the two the file has today;
 /// - in every `wiring/` source, `index.rs` and `cell.rs` included: `macro_rules!`, `r#`, `#[path`,
 ///   `include!` and a `cfg_attr` that sets a `path` or includes a file are refused; no port impl
-///   and no impl naming `SharedIndex` outside `index.rs` (`auth.rs` has its allowed set); the `as`
+///   and no impl naming `SharedIndex` outside `index.rs` (`auth.rs` and `events.rs` have their allowed sets); the `as`
 ///   renames of the port traits and the handle; no `wardenlens_api` router builder outside
 ///   `wiring/mod.rs`; `Caller` and `IndexCell` are refused outside `index.rs`/`cell.rs`; and in
 ///   `wiring/mod.rs` the token store handed to the router is pinned (`check_router_store`), the
@@ -1025,7 +1025,7 @@ pub(super) fn check_shared_index_impls_elsewhere(path: &str, code: &str) {
     } else {
         assert!(
             shared_index_impls(code).is_empty(),
-            "{path}: an impl for `SharedIndex` outside index.rs and auth.rs"
+            "{path}: an impl for `SharedIndex` outside index.rs, auth.rs and events.rs"
         );
     }
 }
