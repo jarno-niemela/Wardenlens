@@ -392,7 +392,11 @@ fn the_fullscreen_view_starts_at_the_latest_event_only_while_motion_is_recent() 
         ev(2, "a", NOW - 8 * MIN, Some(NOW - 7 * MIN)),
         ev(3, "b", NOW - 8 * MIN, None),
         ev(4, "c", NOW - 40 * MIN, Some(NOW - 30 * MIN)),
+        // Active with a recent closed event as well: live, whatever the closed one says.
+        ev(5, "d", NOW - 8 * MIN, Some(NOW - 7 * MIN)),
+        ev(6, "d", NOW - MIN, None),
     ]);
+    assert_eq!(s.fullscreen_start("d", NOW, WINDOW), None, "active: live");
     assert_eq!(s.fullscreen_start("a", NOW, WINDOW), Some(NOW - 8 * MIN));
     assert_eq!(s.fullscreen_start("b", NOW, WINDOW), None, "active: live");
     assert_eq!(s.fullscreen_start("c", NOW, WINDOW), None, "idle: live");
@@ -519,7 +523,7 @@ fn motion_attributes_are_distinct() {
 }
 
 #[test]
-fn a_refused_recap_is_asked_for_again_six_times_thirty_seconds_apart() {
+fn a_refused_recap_is_asked_for_again_eight_times_thirty_seconds_apart() {
     assert_eq!(
         recap_retry_delay_ms(0),
         None,
