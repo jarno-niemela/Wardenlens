@@ -345,6 +345,55 @@ fn a_close_that_would_break_a_check_is_a_typed_constraint_error() {
     assert!(idx.get_event(eid(1)).unwrap().unwrap().is_open());
 }
 
+// ---- apply_events (the writer's batch, #315) ---------------------------------------------------
+
+#[test]
+fn a_batch_is_one_transaction_in_order_and_equals_the_single_applies() {
+    let (_f, mut idx) = open_new();
+    let (_g, mut single) = open_new();
+    let batch = vec![
+        tr(open(1, "cam1", T)),
+        tr(open(2, "cam2", T + 10)),
+        // Same id again, later in the batch: the close wins, as with two single applies.
+        tr(closed(1, "cam1", T, T + 4000)),
+    ];
+    let before = generation(&idx);
+    idx.apply_events(&batch).unwrap();
+    assert_eq!(generation(&idx), before + 1, "one commit for the batch");
+    for t in &batch {
+        single.apply_event(t).unwrap();
+    }
+    for id in [1, 2] {
+        assert_eq!(
+            idx.get_event(eid(id)).unwrap(),
+            single.get_event(eid(id)).unwrap()
+        );
+    }
+    assert_eq!(counts(&idx), counts(&single));
+}
+
+#[test]
+fn an_empty_batch_takes_no_lock_and_a_refused_entry_refuses_the_whole_batch() {
+    let (_f, mut idx) = open_new();
+    let g = generation(&idx);
+    idx.apply_events(&[]).unwrap();
+    assert_eq!(generation(&idx), g, "an empty batch writes nothing");
+    idx.apply_event(&tr(open(1, "cam1", T))).unwrap();
+    let g = generation(&idx);
+    let bad = ev(
+        1,
+        "cam1",
+        EventKind::Motion,
+        T + 10,
+        Some((T + 3_600_010, EndReason::Stopped)),
+    );
+    let batch = [tr(open(2, "cam1", T + 5)), tr(bad)];
+    let err = idx.apply_events(&batch).unwrap_err();
+    assert!(matches!(err, IndexError::Constraint { .. }), "{err:?}");
+    assert_eq!(generation(&idx), g, "rolled back");
+    assert_eq!(idx.get_event(eid(2)).unwrap(), None, "nothing of the batch");
+}
+
 // ---- apply (W5, W6) ---------------------------------------------------------------------------
 
 #[test]

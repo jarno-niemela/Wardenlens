@@ -34,19 +34,22 @@ use wardenlens_core::camera::{
 };
 use wardenlens_core::config::Config;
 use wardenlens_core::entry::EntryKind;
+use wardenlens_core::events::EventSource;
 use wardenlens_fsutil::{FileLock, FsError, PrivateFile, check_parent, open_private_file};
 use wardenlens_index::{Index, IndexError};
-use wardenlens_ingest::{OpenOptions, RetinaSource};
+use wardenlens_ingest::{InstantClock, OpenOptions, RetinaSource, SplitMixJitter};
+use wardenlens_onvif::{OnvifClient, PullPointSource};
 use wardenlens_secrets::{KeyFile, SecretsError};
 use wardenlens_storage::StatvfsUsage;
 use wardenlens_vault::{Value, Vault, VaultError};
 
+use super::camera::{OnvifEvents, onvif_events};
 use super::import::vault_path;
 use super::{Context, report_error};
 use crate::config_file::{ConfigFileError, load, resolve_path};
 use crate::wiring::{
-    CameraInput, ServeError, Stopped, SystemClock, Tuning, clean_budget, raise_nofile_limit,
-    release_runtime_within, run,
+    CameraInput, EventInput, EventInputs, ServeError, Stopped, SystemClock, Tuning, clean_budget,
+    raise_nofile_limit, release_runtime_within, run,
 };
 
 /// Why `serve` failed.
@@ -121,7 +124,8 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
     // Held (not read) until this function returns, i.e. for the life of the service.
     let _process_lock = take_process_lock(&config)?;
     let index = Index::open(config.database_path()).map_err(CommandError::Index)?;
-    let cameras = camera_inputs(&config, &index, key)?;
+    let mono = InstantClock::new();
+    let CameraSet { cameras, events } = camera_set(&config, &index, key, mono)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -149,7 +153,7 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
         run(
             &config,
             index,
-            cameras,
+            (cameras, events),
             listener,
             shutdown,
             tuning,
@@ -207,13 +211,37 @@ fn load_key(path: &Path) -> Result<KeyFile, CommandError> {
     KeyFile::load(path).map_err(CommandError::Key)
 }
 
+/// The ONVIF event source of one camera: the driver of ADR 0007 section 7 on the camera's host and
+/// the ONVIF port of its catalogue entry, with the camera's login (the same Camera Account the
+/// stream uses, ADR 0002). Its credential copy stays in-process like the stream's.
+type OnvifSource = PullPointSource<SystemClock, InstantClock, SplitMixJitter>;
+
+/// What `serve` runs: one stream source per camera, and the event sources of those whose catalogue
+/// model lists ONVIF events.
+pub(super) struct CameraSet {
+    pub(super) cameras: Vec<CameraInput<RetinaSource<SystemClock>>>,
+    pub(super) events: EventInputs<OnvifSource>,
+}
+
 /// One stream source per registered camera that the vault can complete. The vault is opened only
 /// when there is a camera to read it for, and is dropped (with the key) before the service runs.
+#[cfg(test)]
 pub(super) fn camera_inputs(
     config: &Config,
     index: &Index,
     key: KeyFile,
 ) -> Result<Vec<CameraInput<RetinaSource<SystemClock>>>, CommandError> {
+    camera_set(config, index, key, InstantClock::new()).map(|s| s.cameras)
+}
+
+/// The camera inputs and the event sources. `mono` is the origin of the event clock: the engine's
+/// deadlines compare the arrivals of every source, so the sources and the engine share it.
+pub(super) fn camera_set(
+    config: &Config,
+    index: &Index,
+    key: KeyFile,
+    mono: InstantClock,
+) -> Result<CameraSet, CommandError> {
     // The catalogue lists the query strings that a stored path may carry (`camera add` stores
     // such paths); with none loaded one row of such a camera would fail the whole listing.
     let catalogue = super::camera::catalogue().map_err(CommandError::Catalogue)?;
@@ -222,9 +250,13 @@ pub(super) fn camera_inputs(
         .map_err(CommandError::Index)?;
     if stored.is_empty() {
         tracing::warn!("no cameras are registered; the service records nothing");
-        return Ok(Vec::new());
+        return Ok(CameraSet {
+            cameras: Vec::new(),
+            events: EventInputs::new(mono, Vec::new()),
+        });
     }
     let vault = Vault::open(&vault_path(config), key).map_err(CommandError::Vault)?;
+    let mut events = Vec::new();
     let mut inputs = Vec::new();
     for s in &stored {
         let record = s.record();
@@ -270,6 +302,15 @@ pub(super) fn camera_inputs(
                     .sub
                     .as_ref()
                     .map(|path| source_for(path, StreamRole::Sub));
+                if let Some(input) = event_source(
+                    &catalogue,
+                    record,
+                    (&secrets.host, secrets.credential.as_ref()),
+                    mono,
+                    events.len(),
+                ) {
+                    events.push(input);
+                }
                 inputs.push(CameraInput {
                     camera,
                     source,
@@ -283,7 +324,48 @@ pub(super) fn camera_inputs(
     }
     let ids: Vec<&str> = inputs.iter().map(|i| i.camera.id().as_str()).collect();
     tracing::info!(cameras = ?ids, "cameras to record");
-    Ok(inputs)
+    Ok(CameraSet {
+        cameras: inputs,
+        events: EventInputs::new(mono, events),
+    })
+}
+
+/// The camera's ONVIF event source when its catalogue model lists ONVIF events; otherwise none, and
+/// the one log line that says so (it is built once per camera, at start-up). `position` seeds the
+/// retry jitter.
+fn event_source(
+    catalogue: &[wardenlens_core::catalogue::CatalogueEntry],
+    record: &wardenlens_index::CameraRecord,
+    (host, credential): (&Host, Option<&Credential>),
+    mono: InstantClock,
+    position: usize,
+) -> Option<EventInput<OnvifSource>> {
+    match onvif_events(catalogue, record.model()) {
+        OnvifEvents::Port(port) => {
+            let client = OnvifClient::new(host.clone(), port, credential.cloned());
+            let seed = u64::try_from(position).unwrap_or(0)
+                ^ u64::try_from(crate::wiring::wall_now().as_unix_millis()).unwrap_or(0);
+            Some(EventInput {
+                camera: record.id().clone(),
+                channel: EventSource::Onvif,
+                source: PullPointSource::new(
+                    client,
+                    record.id().clone(),
+                    SystemClock,
+                    mono,
+                    SplitMixJitter::new(seed),
+                ),
+            })
+        }
+        OnvifEvents::NotListed => {
+            tracing::info!(camera = %record.id(), "no event source: the catalogue entry of the camera's model lists no ONVIF events");
+            None
+        }
+        OnvifEvents::Unlisted => {
+            tracing::info!(camera = %record.id(), "no event source: the camera's model has no catalogue entry");
+            None
+        }
+    }
 }
 
 /// What the vault holds of one camera.
@@ -340,6 +422,27 @@ mod tests {
     use wardenlens_vault::Scan;
 
     use super::*;
+
+    /// A log writer the test reads back.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for Capture {
+        type Writer = Self;
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
 
     struct Site {
         _dir: tempfile::TempDir,
@@ -400,11 +503,24 @@ mod tests {
             login: Option<(&str, &str)>,
             sub: Option<&str>,
         ) {
+            self.add_model(id, ("acme", "c1"), host, name, login, sub);
+        }
+
+        /// As `add_with_sub`, of the catalogue model `(vendor, model)`.
+        fn add_model(
+            &self,
+            id: &str,
+            model: (&str, &str),
+            host: bool,
+            name: bool,
+            login: Option<(&str, &str)>,
+            sub: Option<&str>,
+        ) {
             let id = CameraId::new(id).unwrap();
             let mut index = Index::open(self.config.database_path()).unwrap();
             let record = CameraRecord::new(
                 id.clone(),
-                ModelRef::new("acme", "c1").unwrap(),
+                ModelRef::new(model.0, model.1).unwrap(),
                 NonZeroU16::new(554).unwrap(),
                 StreamSet::new(
                     RtspPath::new("/s1").unwrap(),
@@ -452,6 +568,77 @@ mod tests {
                     )
                     .unwrap();
             }
+        }
+    }
+
+    /// Acceptance (#315): one event source per camera whose catalogue model lists ONVIF events (ARCH-7:
+    /// by the catalogue entry, never by camera id), on the camera's host and the entry's ONVIF port; a
+    /// camera whose model lists none, or has no entry, gets none and is logged exactly once.
+    #[test]
+    fn a_camera_gets_an_event_source_only_when_its_model_lists_onvif_events_and_the_rest_log_once()
+    {
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(capture.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let site = Site::new();
+        let login = Some(("u", "p"));
+        // The same camera id never decides: the ids below say nothing about their models.
+        site.add_model("tapo-1", ("tp-link", "tapo-c110"), true, true, login, None);
+        site.add_model("tapo-2", ("tp-link", "tapo-c110"), true, true, login, None);
+        site.add_model(
+            "dahua-1",
+            ("dahua", "ipc-hfw4431r-z"),
+            true,
+            true,
+            login,
+            None,
+        );
+        site.add_model(
+            "reolink-1",
+            ("reolink", "rlc-520a"),
+            true,
+            true,
+            login,
+            None,
+        );
+        site.add_model("tapo-like", ("acme", "c1"), true, true, login, None);
+        let index = Index::open(site.config.database_path()).unwrap();
+        let set = camera_set(&site.config, &index, site.key(), InstantClock::new()).unwrap();
+        assert_eq!(set.cameras.len(), 5, "every camera records");
+        let sourced: Vec<&str> = set
+            .events
+            .sources
+            .iter()
+            .map(|e| e.camera.as_str())
+            .collect();
+        assert_eq!(sourced, ["tapo-1", "tapo-2"]);
+        assert!(
+            set.events
+                .sources
+                .iter()
+                .all(|e| e.channel == EventSource::Onvif)
+        );
+        let text = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+        for none in ["dahua-1", "reolink-1", "tapo-like"] {
+            let lines = text
+                .lines()
+                .filter(|l| l.contains("no event source") && l.contains(&format!("camera={none}")))
+                .count();
+            assert_eq!(lines, 1, "{none}: {text}");
+        }
+        for some in ["tapo-1", "tapo-2"] {
+            let lines = text
+                .lines()
+                .filter(|l| l.contains("no event source") && l.contains(&format!("camera={some}")))
+                .count();
+            assert_eq!(
+                lines, 0,
+                "{some} has a source and is not logged as having none: {text}"
+            );
         }
     }
 

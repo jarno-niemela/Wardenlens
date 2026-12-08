@@ -8,7 +8,9 @@
 use std::num::NonZeroU16;
 
 use wardenlens_core::camera::{CameraError, DEFAULT_RTSP_PORT, ModelRef};
-use wardenlens_core::catalogue::{CatalogueEntry, CatalogueError, ProtocolKind, validate};
+use wardenlens_core::catalogue::{
+    CatalogueEntry, CatalogueError, EventSource, ProtocolKind, validate,
+};
 
 /// Every entry of `cameras/`, in directory order.
 const SOURCES: [&str; 4] = [
@@ -115,6 +117,29 @@ pub(super) fn onvif_port(entry: &CatalogueEntry) -> NonZeroU16 {
     port_of(entry, ProtocolKind::Onvif, DEFAULT_ONVIF_PORT)
 }
 
+/// What the catalogue says about a model's ONVIF events (ARCH-7: the catalogue chooses, never the
+/// camera id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnvifEvents {
+    /// The model has no catalogue entry.
+    Unlisted,
+    /// The entry lists no `[[events]]` with `source = "onvif"`.
+    NotListed,
+    /// The entry lists ONVIF events; the ONVIF HTTP port (the entry's, else 80).
+    Port(NonZeroU16),
+}
+
+/// Whether `model` gets an ONVIF event source, and on which port.
+pub(crate) fn onvif_events(entries: &[CatalogueEntry], model: &ModelRef) -> OnvifEvents {
+    match find(entries, model) {
+        None => OnvifEvents::Unlisted,
+        Some(e) if e.events.iter().any(|ev| ev.source == EventSource::Onvif) => {
+            OnvifEvents::Port(onvif_port(e))
+        }
+        Some(_) => OnvifEvents::NotListed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +196,30 @@ mod tests {
         let dahua = find(&entries, &parse_model("dahua/ipc-hfw4431r-z").unwrap()).unwrap();
         assert_eq!(rtsp_port(dahua), DEFAULT_RTSP_PORT);
         assert!(find(&entries, &parse_model("acme/none").unwrap()).is_none());
+    }
+
+    /// TEST-9: every embedded entry, against what its own `[[events]]` says; plus an unlisted model.
+    #[test]
+    fn onvif_events_follow_the_catalogue_entry_for_every_model() {
+        let entries = load().unwrap();
+        for e in &entries {
+            let model = ModelRef::from_entry(e).unwrap();
+            let lists_onvif = e.events.iter().any(|ev| ev.source == EventSource::Onvif);
+            let got = onvif_events(&entries, &model);
+            match (lists_onvif, got) {
+                (true, OnvifEvents::Port(p)) => assert_eq!(p, onvif_port(e), "{model:?}"),
+                (false, OnvifEvents::NotListed) => {}
+                other => panic!("{model:?}: {other:?}"),
+            }
+        }
+        // The fixed points the table above rests on: one entry per answer.
+        let of = |m: &str| onvif_events(&entries, &parse_model(m).unwrap());
+        assert_eq!(
+            of("tp-link/tapo-c110"),
+            OnvifEvents::Port(NonZeroU16::new(2020).unwrap())
+        );
+        assert_eq!(of("reolink/rlc-520a"), OnvifEvents::NotListed);
+        assert_eq!(of("dahua/ipc-hfw4431r-z"), OnvifEvents::NotListed);
+        assert_eq!(of("acme/none"), OnvifEvents::Unlisted);
     }
 }

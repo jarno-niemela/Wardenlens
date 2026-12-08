@@ -1,0 +1,121 @@
+//! The engine task (ADR 0007 section 6): one task owns the [`Engine`], reads the intake queue and
+//! a 250 ms tick in a `biased` select that polls the intake first, and publishes each step to the
+//! [`Hub`]. **It never awaits the store**: a step is a handful of ordered-map operations and one
+//! `Hub::publish`, so R7 does not depend on the database.
+//!
+//! The task ends when every sender of the intake is gone (the orchestrator drops them after the
+//! sources have stopped, so the queue is drained first) and then feeds `Shutdown`, which closes
+//! every open event as `restart` (a truncated event) and publishes those closes like any other
+//! step.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
+use wardenlens_core::camera::CameraId;
+use wardenlens_core::events::{Arrival, Engine, EngineInput, EventSource, SourceItem, Transition};
+use wardenlens_core::time::{Clock, MonotonicClock};
+
+use super::hub::Hub;
+use super::wall_ms;
+
+/// The engine's tick (ADR 0007 section 6).
+pub(crate) const TICK: Duration = Duration::from_millis(250);
+/// The intake queue's capacity: a full queue pauses the sources, never the video path.
+pub(crate) const INTAKE_CAPACITY: usize = 1_024;
+
+/// What the source tasks hand the engine task.
+#[derive(Debug)]
+pub(crate) enum Item {
+    /// What a [`wardenlens_core::events::SignalSource`] yielded.
+    Source(SourceItem),
+    /// The source ended for good (a permanent failure): its open events must not stay open.
+    Ended {
+        camera: CameraId,
+        source: EventSource,
+    },
+}
+
+/// Runs until the intake is closed and empty, then closes the open events. Returns the engine so a
+/// caller can read its counters.
+pub(crate) async fn run<W: Clock, M: MonotonicClock>(
+    mut engine: Engine,
+    hub: Arc<Hub>,
+    mut intake: mpsc::Receiver<Item>,
+    (wall, mono): (W, M),
+    tick: Duration,
+) -> Engine {
+    let mut ticker = tokio::time::interval(tick);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let now = || Arrival {
+        wall: wall_ms(&wall),
+        mono: mono.now(),
+    };
+    let mut out = Vec::new();
+    let mut seen = Seen::default();
+    loop {
+        let input = tokio::select! {
+            biased;
+            item = intake.recv() => match item {
+                None => break,
+                Some(Item::Source(SourceItem::Signal(s))) => Some(EngineInput::Signal(s)),
+                Some(Item::Source(SourceItem::Lost { camera, source, at })) => {
+                    Some(EngineInput::Lost { camera, source, at })
+                }
+                // A (re)connection changes nothing in the engine: the camera's initial state
+                // arrives as ordinary signals.
+                Some(Item::Source(_)) => None,
+                Some(Item::Ended { camera, source }) => {
+                    Some(EngineInput::Lost { camera, source, at: now() })
+                }
+            },
+            _ = ticker.tick() => Some(EngineInput::Tick(now())),
+        };
+        if let Some(input) = input {
+            step(&mut engine, &hub, input, &mut out, &mut seen);
+        }
+    }
+    step(
+        &mut engine,
+        &hub,
+        EngineInput::Shutdown(now()),
+        &mut out,
+        &mut seen,
+    );
+    engine
+}
+
+/// The counters already logged, so each increase is logged once.
+#[derive(Default)]
+struct Seen {
+    latches: u64,
+    invalid: u64,
+}
+
+fn step(
+    engine: &mut Engine,
+    hub: &Hub,
+    input: EngineInput,
+    out: &mut Vec<Transition>,
+    seen: &mut Seen,
+) {
+    out.clear();
+    engine.step(input, out);
+    hub.publish(std::mem::take(out));
+    let counters = engine.counters();
+    if counters.latches_set > seen.latches {
+        seen.latches = counters.latches_set;
+        tracing::warn!(
+            latched = counters.latches_set,
+            "an event source stayed active for the maximum duration and is latched until it reports inactive"
+        );
+    }
+    if counters.invalid_transitions > seen.invalid {
+        seen.invalid = counters.invalid_transitions;
+        tracing::error!(
+            invalid = counters.invalid_transitions,
+            "the event engine built an invalid transition"
+        );
+    }
+}
