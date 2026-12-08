@@ -878,6 +878,7 @@ ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=10
 ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=10:duration=2 \
   -c:v libx264 -profile:v baseline -level 3.0 -preset veryslow -crf 28 -pix_fmt yuv420p \
   -g 10 -keyint_min 10 -sc_threshold 0 -bf 0 -an -fflags +bitexact -flags:v +bitexact -map_metadata -1 \
+  -video_track_timescale 90000 -movie_timescale 90000 \
   -movflags frag_keyframe+empty_moov+default_base_moof -f mp4 testpattern-320x180.mp4
 ```
 
@@ -890,7 +891,7 @@ decodes this H.264 profile, not that the ADR 0008 `fetch` into MSE path works; t
 **Decision: the files are under the 200 KB bar, so they will be committed, by #285, not by this spike.** This PR is docs-only
 and the crate directory does not exist yet; the files, the generation script and the test that pins their SHA-256 arrive
 together in #285 (`crates/wardenlens-e2e/fixtures/`). The Annex B stream is the source of truth for the fake live source (it
-is split into access units and fed as core frames); the fMP4 file serves playback and clip tests. The pin is the **committed
+is split into access units and fed as core frames); the fMP4 file serves playback and clip tests. *Amended by #309:* the fMP4 is written with a track and a movie timescale of 90 000 (the two flags above), the recorder's own, because the clip planner refuses any other (`ClipError::BadTimescale`); only the timescale fields and the `tfdt` and duration values differ from the first file, the pictures and the size (27 002 bytes) are the same, and the SHA-256 pinned in `live_tests.rs` is the new file's. The pin is the **committed
 file's** hash, not a claim that regenerating gives the same bytes: the encoder is the host's `libx264` (core 165 in the
 measured run), and another x264 build may differ. Regeneration is a manual, documented act, and a changed file is re-pinned in
 the same commit. ffmpeg is a **tool for maintainers, not a gate dependency**: the gate only reads the committed files.

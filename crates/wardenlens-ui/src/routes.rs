@@ -143,6 +143,33 @@ pub fn fullscreen_path(id: &str) -> Option<String> {
     is_valid_segment(id).then(|| format!("{}/{id}", Section::Live.path()))
 }
 
+/// The query key that carries the recorded playback time of the full-screen view (task #309).
+pub const PLAYBACK_KEY: &str = "t";
+
+/// The time of recorded playback in the query string of a full-screen address, `t=<UTC Unix ms>` (task #309), or `None`
+/// when the view is live. `search` is the query with or without its leading `?`. It is exactly one `t` parameter whose
+/// value is canonical decimal digits (no sign, no leading zero, no fraction) inside the accepted wall-clock range
+/// (`timeline::MIN_WALL_MS`..`timeline::MAX_WALL_MS`); anything else (another key, a repeated `t`, an empty value, an
+/// escape) is not a playback time and the address shows the live view.
+pub fn playback_time(search: &str) -> Option<i64> {
+    let query = search.strip_prefix('?').unwrap_or(search);
+    let value = query.strip_prefix(PLAYBACK_KEY)?.strip_prefix('=')?;
+    // Canonical decimal: digits only (an empty value, or one too long for an `i64`, does not parse) and no leading zero.
+    let canonical = value.bytes().all(|b| b.is_ascii_digit()) && !value.starts_with('0');
+    let ms: i64 = value.parse().ok().filter(|_| canonical)?;
+    (crate::timeline::MIN_WALL_MS..crate::timeline::MAX_WALL_MS)
+        .contains(&ms)
+        .then_some(ms)
+}
+
+/// The address of the recorded view of camera `id` at `ms` (`/live/<id>?t=<ms>`), or `None` when `id` is not a valid
+/// path segment or `ms` is not a time [`playback_time`] reads back.
+pub fn playback_path(id: &str, ms: i64) -> Option<String> {
+    let path = format!("{}?{PLAYBACK_KEY}={ms}", fullscreen_path(id)?);
+    let (_, query) = path.split_once('?')?;
+    playback_time(query).map(|_| path)
+}
+
 /// Decodes percent escapes the way JavaScript's `decodeURI` does: every `%XX` except one that stands for a reserved
 /// character (`; / ? : @ & = + $ , #`), which stays as written; an escape sequence that is not valid UTF-8 (or a `%`
 /// not followed by two hex digits) leaves the whole text unchanged, as `decodeURI` would throw and the router then
@@ -191,6 +218,80 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wardenlens-api/ui-routes.txt");
         let text = std::fs::read_to_string(path).expect("ui-routes.txt is committed");
         text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn playback_time_reads_one_canonical_t_parameter_in_range() {
+        let ok: [(&str, i64); 6] = [
+            ("t=1768478400000", 1_768_478_400_000),
+            ("?t=1768478400000", 1_768_478_400_000),
+            ("t=946684800000", 946_684_800_000),
+            ("t=4102444799999", 4_102_444_799_999),
+            ("?t=1768478400001", 1_768_478_400_001),
+            ("t=1000000000000", 1_000_000_000_000),
+        ];
+        for (search, want) in ok {
+            assert_eq!(playback_time(search), Some(want), "{search}");
+        }
+        let bad = [
+            "",
+            "?",
+            "t",
+            "t=",
+            "?t=",
+            "t=abc",
+            "t=12abc",
+            "t=-1768478400000",
+            "t=+1768478400000",
+            "t=1768478400000.5",
+            "t=1.768478400000e12",
+            "t=0x1",
+            "t=01768478400000",
+            "t=0946684800000",
+            "t=00000000000000000000001768478400000",
+            "t=0",
+            "t=946684799999",
+            "t=4102444800000",
+            "t=9223372036854775807",
+            "t=99999999999999999999",
+            "t=17684784000000",
+            "t=%31768478400000",
+            "t=1768478400000&t=1768478400001",
+            "t=1768478400000&x=1",
+            "x=1&t=1768478400000",
+            "t=1768478400000&",
+            "tt=1768478400000",
+            "T=1768478400000",
+            "t =1768478400000",
+            "t=1768478400000 ",
+            "t=\u{665}",
+            "??t=1768478400000",
+            "#t=1768478400000",
+        ];
+        for search in bad {
+            assert_eq!(playback_time(search), None, "{search:?}");
+        }
+    }
+
+    #[test]
+    fn playback_paths_round_trip_and_refuse_what_cannot_be_read_back() {
+        let at = 1_768_478_400_000;
+        let path = playback_path("cam-1", at).expect("a path");
+        assert_eq!(path, "/live/cam-1?t=1768478400000");
+        let (pathname, query) = path.split_once('?').expect("a query");
+        assert_eq!(fullscreen_camera(pathname), Some("cam-1"));
+        assert_eq!(playback_time(query), Some(at));
+        assert_eq!(
+            playback_path("cam/1", at),
+            None,
+            "an id that is not a segment"
+        );
+        assert_eq!(playback_path("", at), None);
+        assert_eq!(playback_path("cam-1", 0), None, "a time out of range");
+        assert_eq!(playback_path("cam-1", -5), None);
+        assert_eq!(playback_path("cam-1", i64::MAX), None);
+        // The query never changes what `resolve` and `fullscreen_camera` see: they take the pathname only.
+        assert_eq!(resolve(pathname), Route::Section(Section::Live));
     }
 
     #[test]
