@@ -8,7 +8,7 @@ use crate::api::types::StorageTier;
 use crate::day::{Zone, local_clock};
 use crate::selection::Picked;
 use crate::tiles::Load;
-use crate::timeline::{Recorded, Span, merge_spans, rfc3339};
+use crate::timeline::{Notice, Recorded, Span, merge_spans, rfc3339};
 
 /// Element ids and `data-` hooks of the Archive page that browser tests drive. A rename is a breaking change for those tests.
 pub mod hooks {
@@ -75,25 +75,38 @@ pub struct TierSpan {
     pub tier: StorageTier,
 }
 
-/// Merges the `segments` into spans per tier (`timeline::merge_spans` of each tier's segments), in time order. Segments on
-/// different tiers are never one span, so the timeline shows where the archive begins.
+/// Merges the `segments` into spans: in start order, a run of segments of one tier is merged (`timeline::merge_spans`), and
+/// a segment of the other tier ends the run. So one tier's segments are never merged across the other tier's, however
+/// close they are, and the timeline shows where the archive begins and ends. In time order.
 #[must_use]
 pub fn tier_spans(segments: &[Listed]) -> Vec<TierSpan> {
+    let mut sorted: Vec<Listed> = segments.to_vec();
+    sorted.sort_by_key(|s| (s.recorded.start_ms, s.recorded.end_ms));
     let mut out: Vec<TierSpan> = Vec::new();
-    for tier in [StorageTier::Hot, StorageTier::Archive, StorageTier::Other] {
-        let of_tier: Vec<Recorded> = segments
-            .iter()
-            .filter(|s| s.tier == tier)
-            .map(|s| s.recorded)
-            .collect();
+    let mut run: Vec<Recorded> = Vec::new();
+    let mut run_tier: Option<StorageTier> = None;
+    for s in sorted {
+        if run_tier != Some(s.tier) {
+            flush_run(&mut out, &mut run, run_tier);
+            run_tier = Some(s.tier);
+        }
+        run.push(s.recorded);
+    }
+    flush_run(&mut out, &mut run, run_tier);
+    out.sort_by_key(|t| (t.span.start_ms, t.span.end_ms));
+    out
+}
+
+/// Merges the run of one tier into `out` and empties it.
+fn flush_run(out: &mut Vec<TierSpan>, run: &mut Vec<Recorded>, tier: Option<StorageTier>) {
+    if let Some(tier) = tier {
         out.extend(
-            merge_spans(&of_tier)
+            merge_spans(run)
                 .into_iter()
                 .map(|span| TierSpan { span, tier }),
         );
     }
-    out.sort_by_key(|t| (t.span.start_ms, t.span.end_ms));
-    out
+    run.clear();
 }
 
 /// The `data-tier` text of a tier.
@@ -124,6 +137,57 @@ pub fn touches_archive(spans: &[TierSpan], from_ms: i64, to_ms: i64) -> bool {
         .map(|t| (t.span.start_ms, t.span.end_ms))
         .collect();
     crate::selection::overlaps(&archive, from_ms, to_ms)
+}
+
+/// Whether the range `from_ms..to_ms` may reach into the archive: it touches an archive-tier span, or the listing was cut
+/// short and an unread segment may overlap it.
+///
+/// `cut` is `None` for a complete listing. For a cut one it is `Some(start of the last segment read)`: the server pages by
+/// `started_at`, then id (the start-order contract of the recordings listing), so every unread segment starts at or after
+/// it, and the range may reach one only when it ends after that start (segments may overlap by up to
+/// `MAX_SEGMENT_OVERLAP_MS`, so the end of what was read is no bound). A cut listing with nothing read passes `i64::MIN`:
+/// every range may be in the unread part.
+#[must_use]
+pub fn may_touch_archive_in(
+    spans: &[TierSpan],
+    cut: Option<i64>,
+    from_ms: i64,
+    to_ms: i64,
+) -> bool {
+    touches_archive(spans, from_ms, to_ms)
+        || cut.is_some_and(|last_read_start| to_ms > last_read_start)
+}
+
+/// [`may_touch_archive_in`] for a caller that has only the merged `spans` of what was read: the start of the last span stands
+/// for the start of the last segment read (never later than it, so the answer is never less cautious). With `partial` false
+/// the listing is complete.
+#[must_use]
+pub fn may_touch_archive(spans: &[TierSpan], partial: bool, from_ms: i64, to_ms: i64) -> bool {
+    let last_start = spans
+        .iter()
+        .map(|t| t.span.start_ms)
+        .max()
+        .unwrap_or(i64::MIN);
+    may_touch_archive_in(spans, partial.then_some(last_start), from_ms, to_ms)
+}
+
+/// The `cut` of [`may_touch_archive_in`] for a listing: `None` when complete, else the latest start among the segments read
+/// (`i64::MIN` when none).
+#[must_use]
+pub fn cut_after(segments: &[Listed], partial: bool) -> Option<i64> {
+    partial.then(|| {
+        segments
+            .iter()
+            .map(|s| s.recorded.start_ms)
+            .max()
+            .unwrap_or(i64::MIN)
+    })
+}
+
+/// The export notice after a new selection starts: cleared, unless an export is in flight (its notice is the live one).
+#[must_use]
+pub fn notice_on_new_selection(current: Notice, export_busy: bool) -> Notice {
+    if export_busy { current } else { Notice::None }
 }
 
 /// Whether the page has rendered its first data load (the readiness rule of `crate::ready`): the camera list answered (well

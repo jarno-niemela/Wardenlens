@@ -17,9 +17,9 @@ use crate::api::client::Client;
 use crate::api::ops::LIST_CAMERAS;
 use crate::api::types::{CameraDto, CameraList};
 use crate::archive::{
-    Listed, PageNotice, TICK_EVERY_HOURS, TierSpan, archive_data_ready, export_file_name, hooks,
-    listed_spans, page_notice, selection_text, tier_attribute, tier_badge, tier_spans,
-    touches_archive,
+    Listed, PageNotice, TICK_EVERY_HOURS, TierSpan, archive_data_ready, cut_after,
+    export_file_name, hooks, listed_spans, may_touch_archive_in, notice_on_new_selection,
+    page_notice, selection_text, tier_attribute, tier_badge, tier_spans,
 };
 use crate::day::{
     CivilDate, WEEKDAY_NAMES, day_bounds, day_label, day_offset_label, hour_ticks, local_clock,
@@ -62,7 +62,8 @@ struct Feed {
     load: RwSignal<Load>,
     segments: RwSignal<Vec<Listed>>,
     partial: RwSignal<bool>,
-    /// The time the listing was read: the selection may not reach past it.
+    /// The page's clock: the selection may not reach past it. Set when a listing is read and again when a selection starts or
+    /// the timeline gets focus, so a page left open does not hold an old time.
     now: RwSignal<i64>,
     /// The number of the newest request; an answer to an older one is dropped.
     seq: RwSignal<u32>,
@@ -208,9 +209,14 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     let cameras = RwSignal::new(Vec::<CameraDto>::new());
     let cameras_load = RwSignal::new(Load::Loading);
     let camera = RwSignal::new(None::<String>);
-    let today = local_day_of(now_ms()).or_else(|| CivilDate::new(2026, 1, 1));
-    let day = RwSignal::new(today);
-    let month = RwSignal::new(today.map_or((2026, 1), |d| (d.year(), d.month())));
+    let today_now = || local_day_of(now_ms()).or_else(|| CivilDate::new(2026, 1, 1));
+    let today = RwSignal::new(today_now());
+    let day = RwSignal::new(today.get_untracked());
+    let month = RwSignal::new(
+        today
+            .get_untracked()
+            .map_or((2026, 1), |d| (d.year(), d.month())),
+    );
     let feed = Feed {
         load: RwSignal::new(Load::Loading),
         segments: RwSignal::new(Vec::new()),
@@ -218,6 +224,17 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         now: RwSignal::new(now_ms()),
         seq: RwSignal::new(0),
         session,
+    };
+    // A page left open goes stale: the time the selection may not pass and today are read again when a selection starts or the
+    // timeline gets focus.
+    let refresh_clock = move || {
+        let now = now_ms();
+        let _ = feed.now.try_set(now);
+        // Only a change notifies: the calendar is rebuilt from `today`, and a key repeat must not rebuild it.
+        let day_now = local_day_of(now).or_else(|| CivilDate::new(2026, 1, 1));
+        if today.try_get_untracked().is_some_and(|d| d != day_now) {
+            let _ = today.try_set(day_now);
+        }
     };
     let selection = RwSignal::new(None::<Selection>);
     let dragging = RwSignal::new(false);
@@ -319,11 +336,19 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let axis = whole_width(rect.width()).and_then(|w| Axis::new(from, to, w))?;
         Some(axis.px_to_ms(f64::from(client_x) - rect.left()))
     };
+    // A new selection starts: the last export's notice is old news (one in flight keeps its own).
+    let clear_export_notice = move || {
+        let busy = export_state.busy.get_untracked();
+        export_state
+            .notice
+            .update(|n| *n = notice_on_new_selection(*n, busy));
+    };
     let on_down = move |ev: leptos::ev::PointerEvent| {
         // The primary button or a touch; not a right click.
         if ev.button() != 0 {
             return;
         }
+        refresh_clock();
         let (Some(b), Some(ms)) = (bounds.get_untracked(), time_at(ev.client_x())) else {
             return;
         };
@@ -333,6 +358,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
             let _ = element.focus();
         }
         ev.prevent_default();
+        clear_export_notice();
         selection.set(Some(Selection::press(&b, ms)));
         dragging.set(true);
     };
@@ -366,6 +392,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         });
     };
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        refresh_clock();
         let Some(b) = bounds.get_untracked() else {
             return;
         };
@@ -377,6 +404,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
             .unwrap_or_else(|| Selection::at(&b, start_at));
         if let Some(next) = current.key(&b, &ev.key(), ev.shift_key()) {
             ev.prevent_default();
+            clear_export_notice();
             selection.set(Some(next));
         }
     };
@@ -386,13 +414,18 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let (Some(p), Some(id)) = (picked.get_untracked(), camera.get_untracked()) else {
             return;
         };
-        let touches = spans.with_untracked(|s| touches_archive(s, p.from_ms, p.to_ms));
-        hold.with_value(|hold| export(hold, export_state, session, id, p, touches));
+        // A listing that was cut short may hide archive segments past what it read.
+        let partial = feed.partial.get_untracked();
+        let cut = feed
+            .segments
+            .with_untracked(|segments| cut_after(segments, partial));
+        let touches = spans.with_untracked(|s| may_touch_archive_in(s, cut, p.from_ms, p.to_ms));
+        let _ = hold.try_with_value(|hold| export(hold, export_state, session, id, p, touches));
     };
     let clear = move |_| selection.set(None);
 
     // ---- the calendar ----
-    let today_month = today.map_or((2026, 1), |d| (d.year(), d.month()));
+    let today_month = Memo::new(move |_| today.get().map_or((2026, 1), |d| (d.year(), d.month())));
     let previous_month = move |_| {
         let (y, m) = month.get_untracked();
         if let Some(next) = shift_month(y, m, -1) {
@@ -401,11 +434,11 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     };
     let next_month = move |_| {
         let (y, m) = month.get_untracked();
-        if let Some(next) = shift_month(y, m, 1).filter(|n| *n <= today_month) {
+        if let Some(next) = shift_month(y, m, 1).filter(|n| *n <= today_month.get_untracked()) {
             month.set(next);
         }
     };
-    let at_last_month = Memo::new(move |_| month.get() >= today_month);
+    let at_last_month = Memo::new(move |_| month.get() >= today_month.get());
     let cells = Memo::new(move |_| {
         let (y, m) = month.get();
         month_cells(y, m).unwrap_or_default()
@@ -493,7 +526,8 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                                 .map(|cell| match cell {
                                     None => view! { <span class="archive-blank"></span> }.into_any(),
                                     Some(date) => {
-                                        let usable = date <= today.unwrap_or(date)
+                                        let now_day = today.get();
+                                        let usable = date <= now_day.unwrap_or(date)
                                             && day_bounds(&zone_offset_ms, date).is_some();
                                         view! {
                                             <button
@@ -502,7 +536,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                                                 data-date=date.iso()
                                                 aria-label=day_label(date)
                                                 aria-pressed=move || flag(day.get() == Some(date))
-                                                aria-current=if today == Some(date) { Some("date") } else { None }
+                                                aria-current=if now_day == Some(date) { Some("date") } else { None }
                                                 disabled=!usable
                                                 on:click=move |_| day.set(Some(date))
                                             >
@@ -556,6 +590,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                         data-selection-from=move || picked.get().map(|p| p.from_ms)
                         data-selection-to=move || picked.get().map(|p| p.to_ms)
                         data-selection-capped=move || flag(picked.get().is_some_and(|p| p.capped))
+                        on:focus=move |_| refresh_clock()
                         on:pointerdown=on_down
                         on:pointermove=on_move
                         on:pointerup=on_up

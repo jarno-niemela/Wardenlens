@@ -375,7 +375,13 @@ pub fn local_clock(zone: &impl Zone, utc_ms: i64) -> Option<String> {
 
 /// The local whole hours in `from..to` whose hour of the day is a multiple of `every`, as `(utc ms, hour of the day)`, in
 /// time order: where the timeline draws its ticks. A zone whose offset is not a whole number of hours has them at its own
-/// whole hours; an hour that happens twice (the end of summer time) is ticked twice. At most 26 ticks.
+/// whole hours; an hour that happens twice (the end of summer time) is ticked twice; a tick is at the instant whose offset is
+/// the offset it was read with (so each tick reads its own whole hour). At most 26 ticks.
+///
+/// `from` must be the start of a local day (from [`day_bounds`]) or at least a local whole hour, and the window one day: the
+/// probes are one hour apart from `from`, so a window that starts inside a local hour, or holds two offset changes less than
+/// an hour apart, can lose a real whole hour before a mid-hour change or the last part-hour. The page passes only day
+/// bounds; the two generated-window tests of that case are `#[ignore]`d for this reason (#597).
 #[must_use]
 pub fn hour_ticks(zone: &impl Zone, from: i64, to: i64, every: u32) -> Vec<(i64, u32)> {
     let every = i64::from(every.max(1));
@@ -386,12 +392,15 @@ pub fn hour_ticks(zone: &impl Zone, from: i64, to: i64, every: u32) -> Vec<(i64,
         if probe >= to {
             break;
         }
-        let local = probe.saturating_add(zone.offset_ms(probe));
+        let offset = zone.offset_ms(probe);
+        let local = probe.saturating_add(offset);
         // The start of the local hour `probe` is in: never after `probe`, so before `to`; it is before `from` only when
         // the day does not start on a whole local hour.
         let tick = probe.saturating_sub(local.rem_euclid(HOUR_MS));
         let hour = local.rem_euclid(DAY_MS).div_euclid(HOUR_MS);
-        if tick >= from && hour.rem_euclid(every) == 0 {
+        // A tick is drawn only where the zone has the offset of the probe: on a half-hour change the start of the local hour
+        // can lie before the change, where the clock read another time (Lord Howe: 01:30 became 01:00 would label it so).
+        if tick >= from && hour.rem_euclid(every) == 0 && zone.offset_ms(tick) == offset {
             out.push((tick, u32::try_from(hour).unwrap_or(0)));
         }
         probe = probe.saturating_add(HOUR_MS);
