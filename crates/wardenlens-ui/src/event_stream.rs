@@ -25,9 +25,12 @@ use crate::api::types::EventDto;
 pub const MAX_TEXT: usize = 8 * 1024;
 /// The most open events a snapshot is allowed to hand over; the rest are dropped.
 pub const MAX_SNAPSHOT_EVENTS: usize = 500;
-/// The longest wait before reconnecting, milliseconds. It is no shorter than the server's `Retry-After: 5` on a refused
-/// upgrade (ADR 0007 section 9: `429` over the per-principal cap, `503` over the global cap or a slow credential lookup).
+/// The longest wait before reconnecting, milliseconds.
 pub const RECONNECT_MAX_MS: u32 = 30_000;
+/// The server's `Retry-After: 5` on a refused upgrade (ADR 0007 section 9: `429` over the per-principal cap, `503` over the
+/// global cap or a slow credential lookup), milliseconds. A browser cannot read the header, so the page waits at least this
+/// long after a connection that never reached a snapshot and after a close the server asked for (see [`Backoff::on_close`]).
+pub const RETRY_AFTER_MS: u32 = 5_000;
 const RECONNECT_FIRST_MS: u32 = 1_000;
 /// How long a connection must stay up after its snapshot before it counts as healthy and the failure count starts over,
 /// milliseconds. A snapshot alone proves nothing: a server or proxy that sends `hello` and a snapshot and then closes would
@@ -231,13 +234,13 @@ impl Session {
 /// the delay between half the step and the whole of it, so pages that were cut off together do not return together. The
 /// caller draws it (the page uses `Math.random`); it is a parameter so the bounds are testable.
 ///
-/// A browser WebSocket cannot read the HTTP status of a refused upgrade: for a `429` or `503` (with `Retry-After: 5`) it sees
-/// an error and a close with 1006. So the server's backoff is honoured by treating a refused upgrade as a failure that grows
-/// this delay, up to a cap longer than the server's 5 seconds. No status probe is made.
+/// This is the growing step only; [`Backoff::on_close`] raises it to [`retry_after_floor_ms`] where the server's `Retry-After`
+/// applies (a refused upgrade reads as an unsynced close 1006).
 ///
 /// Requery rate: every reconnect that follows a synced one lists the filter window again, and a reconnect never comes sooner
-/// than this delay after the close that caused it, which is at least half of the first step (500 ms). So the requery rate is
-/// at most one per backoff delay, and [`Backoff`] keeps that delay growing for a server that closes right after its snapshot.
+/// than this delay after the close that caused it (at least 500 ms). That bounds the requeries that reconnects cause. It does
+/// not bound the ones a `resync` causes: one open connection can send many `resync` and snapshot pairs without closing. Those
+/// are bounded only by the page running one requery at a time (and one more after it), not by this backoff.
 pub fn reconnect_delay_ms(failures: u32, jitter: u32) -> u32 {
     let step = RECONNECT_FIRST_MS
         .checked_shl(failures.min(16))
@@ -247,16 +250,24 @@ pub fn reconnect_delay_ms(failures: u32, jitter: u32) -> u32 {
     half.saturating_add(half.saturating_mul(jitter.min(1000)) / 1000)
 }
 
-/// What a closed socket asks of the page, from the close code and whether the connection had synced.
+/// The shortest wait where the server's `Retry-After` applies: [`RETRY_AFTER_MS`] plus up to half as much again, by `jitter`
+/// (thousandths, larger is clamped), so pages cut off together still spread out.
+pub fn retry_after_floor_ms(jitter: u32) -> u32 {
+    let spread = RETRY_AFTER_MS / 2;
+    RETRY_AFTER_MS.saturating_add(spread.saturating_mul(jitter.min(1000)) / 1000)
+}
+
+/// What a closed socket asks of the page, from the close code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
-    /// Reconnect after a backoff. `forgive` says the connection may count as healthy (the failure count starts over) if it
-    /// stayed up for [`STABLE_MS`] after its snapshot.
+    /// Reconnect after a backoff. `server_asked` says the server closed the socket to ask for time (`1008`, `1011`, `1013`): the
+    /// connection is never forgiven, and the wait is at least the server's `Retry-After`. [`Backoff`] decides the rest (whether
+    /// the connection synced and stayed up) from its own state.
     Retry {
         /// See above.
-        forgive: bool,
+        server_asked: bool,
     },
-    /// The principal is gone (`4401`, a definite revoke, ADR 0007 section 9): stop, and show the signed-out state.
+    /// The principal is gone (`4401`, a definite revoke, ADR 0007 section 9): stop, and send the session to login.
     SignedOut,
 }
 
@@ -265,13 +276,25 @@ pub enum CloseAction {
 /// * `4401`: signed out; reconnecting would only repeat the refusal.
 /// * `1011`: "server busy, retrying" (the re-validation failed three periods running): reconnect with backoff, never login.
 /// * `1013`: the server asks for a later retry; `1008`: the server refused something the client sent (the client sends
-///   nothing in v1, so it is a bug or a proxy). Both reconnect with backoff and are never forgiven, so the delay keeps growing.
+///   nothing in v1, so it is a bug or a proxy). Both reconnect with backoff, never forgiven, and no sooner than the
+///   server's `Retry-After`.
 /// * `1001` (shutdown) and everything else: reconnect with backoff.
-pub const fn close_action(code: u16, synced: bool) -> CloseAction {
+pub const fn close_action(code: u16) -> CloseAction {
     match code {
         4401 => CloseAction::SignedOut,
-        1008 | 1011 | 1013 => CloseAction::Retry { forgive: false },
-        _ => CloseAction::Retry { forgive: synced },
+        1008 | 1011 | 1013 => CloseAction::Retry { server_asked: true },
+        _ => CloseAction::Retry {
+            server_asked: false,
+        },
+    }
+}
+
+/// What the page shows while it waits to reconnect after a close with `code`: `1011` is "server busy, retrying" (ADR 0007
+/// section 9), everything else is plain connecting.
+pub const fn state_after_close(code: u16) -> LinkState {
+    match code {
+        1011 => LinkState::Busy,
+        _ => LinkState::Connecting,
     }
 }
 
@@ -282,7 +305,11 @@ pub enum LinkState {
     Connecting,
     /// A snapshot has arrived on the open connection.
     Live,
-    /// Closed with `4401`: the link has stopped and will not reconnect. The page shows that the user must sign in again.
+    /// The server closed with `1011` ("server busy", its re-validation failing): reconnecting with backoff, until the next
+    /// snapshot.
+    Busy,
+    /// Closed with `4401`: the link has stopped and will not reconnect. The page ends its session, which sends the user to the
+    /// login page (it remembers where they were).
     SignedOut,
 }
 
@@ -310,18 +337,25 @@ impl Backoff {
         self.synced_at.get_or_insert(now_ms);
     }
 
-    /// The connection closed at `now_ms`: the delay before the next attempt, milliseconds. The failure count starts over first
-    /// if `forgive` (see [`CloseAction`]) and the connection stayed up at least [`STABLE_MS`] after its snapshot; a clock that
-    /// went backwards is not stability.
-    pub fn on_close(&mut self, forgive: bool, now_ms: i64, jitter: u32) -> u32 {
-        let stable = self
-            .synced_at
-            .is_some_and(|at| now_ms.saturating_sub(at) >= STABLE_MS);
-        if forgive && stable {
+    /// The connection closed at `now_ms`: the delay before the next attempt, milliseconds.
+    ///
+    /// The failure count starts over first if the close was not one the server asked for (`server_asked`, see [`CloseAction`]),
+    /// the connection reached a snapshot and it stayed up at least [`STABLE_MS`] after it (a clock that went backwards is not
+    /// stability). The delay is the jittered step of [`reconnect_delay_ms`], raised to [`retry_after_floor_ms`] when the
+    /// connection never reached a snapshot (it was refused, as the browser sees an upgrade answered `429` or `503`, or it
+    /// died before `hello`) or the server asked for the close (`1013`): the server's `Retry-After: 5` (ADR 0007 section 9),
+    /// which a browser cannot read. A network outage meets this floor too, and that is fine.
+    pub fn on_close(&mut self, server_asked: bool, now_ms: i64, jitter: u32) -> u32 {
+        let synced = self.synced_at;
+        let stable = synced.is_some_and(|at| now_ms.saturating_sub(at) >= STABLE_MS);
+        if !server_asked && stable {
             self.failures = 0;
         }
         self.synced_at = None;
-        let delay = reconnect_delay_ms(self.failures, jitter);
+        let mut delay = reconnect_delay_ms(self.failures, jitter);
+        if server_asked || synced.is_none() {
+            delay = delay.max(retry_after_floor_ms(jitter));
+        }
         self.failures = self.failures.saturating_add(1);
         delay
     }

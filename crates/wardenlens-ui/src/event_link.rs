@@ -5,8 +5,10 @@
 //! one socket per page session. Sharing one socket across browser tabs (ADR 0007 section 9, "UI guidance") is #626.
 //!
 //! What a close means is `event_stream::close_action` (a pure table of the close code): `4401` stops the link and tells the page
-//! [`LinkState::SignedOut`] (no login page here, ADR 0009); every other code reconnects. A refused upgrade (`429`, `503`) reads as
-//! a close with 1006 whose status the browser hides, so it is a failure that grows the delay (see `reconnect_delay_ms`).
+//! [`LinkState::SignedOut`]; the page ends its session (`SessionState::after_error`), and the route guard sends the user to the
+//! login page, which remembers where they were. Every other code reconnects; `1011` shows [`LinkState::Busy`] until the next
+//! snapshot. A refused upgrade (`429`, `503`) reads as a close with 1006 whose status the browser hides: a connection that never
+//! reached a snapshot, which waits at least the server's `Retry-After` (`Backoff::on_close`, `RETRY_AFTER_MS`).
 //!
 //! The link ends with [`EventLink::stop`]: callbacks and timers that outlive it end themselves.
 
@@ -17,7 +19,9 @@ use leptos::task::spawn_local;
 
 use crate::api::client::build_url;
 use crate::api::ops::EVENTS_WS;
-use crate::event_stream::{Backoff, CloseAction, LinkState, MAX_TEXT, Session, Step, close_action};
+use crate::event_stream::{
+    Backoff, CloseAction, LinkState, MAX_TEXT, Session, Step, close_action, state_after_close,
+};
 use crate::stream::plan::ws_url;
 use crate::web::{EventSocket, now_ms, page_origin, sleep_ms};
 
@@ -42,16 +46,16 @@ pub(crate) struct EventLink {
     session: RefCell<Session>,
     socket: RefCell<Option<EventSocket>>,
     backoff: RefCell<Backoff>,
-    /// Whether the open connection has had its snapshot.
-    synced: Cell<bool>,
+    /// What the page shows until the next snapshot: connecting, or busy after a `1011`.
+    waiting: Cell<LinkState>,
     on_step: Box<dyn Fn(Step)>,
     on_state: Box<dyn Fn(LinkState)>,
 }
 
 impl EventLink {
     /// A link that has not connected yet. `on_step` gets every step the session hands over except `Nothing`; `on_state` is told
-    /// [`LinkState::Live`] when a snapshot has arrived, [`LinkState::Connecting`] when a connection is opened or lost and
-    /// [`LinkState::SignedOut`] (once, then never again) when the server closed with `4401`.
+    /// [`LinkState::Live`] when a snapshot has arrived, [`LinkState::Connecting`] when a connection is opened or lost,
+    /// [`LinkState::Busy`] instead after a `1011` until the next snapshot, and [`LinkState::SignedOut`] (once, then never again) when the server closed with `4401`.
     pub(crate) fn new(
         on_step: impl Fn(Step) + 'static,
         on_state: impl Fn(LinkState) + 'static,
@@ -61,7 +65,7 @@ impl EventLink {
             session: RefCell::new(Session::new()),
             socket: RefCell::new(None),
             backoff: RefCell::new(Backoff::new()),
-            synced: Cell::new(false),
+            waiting: Cell::new(LinkState::Connecting),
             on_step: Box::new(on_step),
             on_state: Box::new(on_state),
         })
@@ -75,8 +79,7 @@ impl EventLink {
         drop(self.socket.borrow_mut().take());
         self.session.borrow_mut().on_connect();
         self.backoff.borrow_mut().on_connect();
-        self.synced.set(false);
-        (self.on_state)(LinkState::Connecting);
+        (self.on_state)(self.waiting.get());
         let url = build_url(&EVENTS_WS, &[], &[]).ok().and_then(|path| {
             page_origin().and_then(|(protocol, host)| ws_url(&protocol, &host, &path))
         });
@@ -109,7 +112,7 @@ impl EventLink {
         if !self.alive.get() {
             return;
         }
-        let forgive = match close_action(code, self.synced.get()) {
+        let server_asked = match close_action(code) {
             CloseAction::SignedOut => {
                 // Stop for good. The closed socket stays in its slot (it cannot be dropped inside its own callback) until
                 // `stop` or the link itself goes.
@@ -117,14 +120,15 @@ impl EventLink {
                 (self.on_state)(LinkState::SignedOut);
                 return;
             }
-            CloseAction::Retry { forgive } => forgive,
+            CloseAction::Retry { server_asked } => server_asked,
         };
-        (self.on_state)(LinkState::Connecting);
+        self.waiting.set(state_after_close(code));
+        (self.on_state)(self.waiting.get());
         let jitter = jitter_thousandths();
         let delay = self
             .backoff
             .borrow_mut()
-            .on_close(forgive, now_ms(), jitter);
+            .on_close(server_asked, now_ms(), jitter);
         let delay = i32::try_from(delay).unwrap_or(i32::MAX);
         let link = Rc::clone(self);
         spawn_local(async move {
@@ -141,7 +145,7 @@ impl EventLink {
         match step {
             Step::Nothing => {}
             Step::Snapshot { .. } => {
-                self.synced.set(true);
+                self.waiting.set(LinkState::Connecting);
                 self.backoff.borrow_mut().on_snapshot(now_ms());
                 (self.on_state)(LinkState::Live);
                 (self.on_step)(step);

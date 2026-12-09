@@ -428,8 +428,9 @@ pub fn page_origin() -> Option<(String, String)> {
 }
 
 /// A WebSocket the page only listens to (the event socket, task #325): calls `on_text` with every text frame and `on_close`
-/// with the close code when the socket ends (1006 when the browser saw no close frame, as on a refused upgrade). Dropping the value removes the handlers and closes the socket, so keep it for as long as the page
-/// wants events, and do not drop it from inside `on_close` (a closure must not be freed while it runs).
+/// with the close code when the socket ends (1006 when the browser saw no close frame, as on a refused upgrade). Dropping the
+/// value removes the handlers and closes the socket, so keep it for as long as the page wants events, and do not drop it from
+/// inside `on_close` (a closure must not be freed while it runs).
 pub struct EventSocket {
     socket: web_sys::WebSocket,
     _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,

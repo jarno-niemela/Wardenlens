@@ -407,9 +407,18 @@ fn the_reconnect_step_doubles_to_a_cap_and_never_overflows() {
 }
 
 #[test]
-fn the_cap_is_no_shorter_than_the_servers_retry_after() {
-    // ADR 0007 section 9: 429 and 503 carry `Retry-After: 5`. A browser cannot read it, so the cap stands in for it.
-    assert!(reconnect_delay_ms(u32::MAX, 0) >= 5_000);
+fn the_retry_after_floor_is_five_seconds_plus_up_to_half_as_much_again_by_jitter() {
+    // ADR 0007 section 9: 429 and 503 carry `Retry-After: 5`; a browser cannot read it, so the floor stands in for it.
+    assert_eq!(RETRY_AFTER_MS, 5_000);
+    assert_eq!(retry_after_floor_ms(0), 5_000);
+    assert_eq!(retry_after_floor_ms(1000), 7_500);
+    assert_eq!(retry_after_floor_ms(u32::MAX), 7_500);
+    for jitter in 0..=1000 {
+        let f = retry_after_floor_ms(jitter);
+        assert!((5_000..=7_500).contains(&f), "{jitter} {f}");
+    }
+    // Jittered: a herd cut off together does not return together (mutant: jitter ignored).
+    assert!(retry_after_floor_ms(250) < retry_after_floor_ms(750));
 }
 
 #[test]
@@ -438,42 +447,76 @@ fn the_jitter_moves_the_delay() {
 #[test]
 fn close_codes_map_to_an_action() {
     use CloseAction::{Retry, SignedOut};
-    // (code, synced, action)
-    let table: &[(u16, bool, CloseAction)] = &[
-        // Signed out: stop, whatever the connection had done.
-        (4401, true, SignedOut),
-        (4401, false, SignedOut),
-        // Shutdown: reconnect with backoff; a synced connection may be forgiven by the stable rule.
-        (1001, true, Retry { forgive: true }),
-        (1001, false, Retry { forgive: false }),
-        // The server said go away or busy: reconnect, never forgiven.
-        (1011, true, Retry { forgive: false }),
-        (1011, false, Retry { forgive: false }),
-        (1013, true, Retry { forgive: false }),
-        (1013, false, Retry { forgive: false }),
-        (1008, true, Retry { forgive: false }),
-        (1008, false, Retry { forgive: false }),
-        // A refused upgrade (429, 503, 403) and a dropped connection read as 1006.
-        (1006, false, Retry { forgive: false }),
-        (1006, true, Retry { forgive: true }),
-        // Anything else.
-        (1000, true, Retry { forgive: true }),
-        (1009, true, Retry { forgive: true }),
-        (4000, false, Retry { forgive: false }),
-        (0, false, Retry { forgive: false }),
-        (u16::MAX, true, Retry { forgive: true }),
+    const ASKED: CloseAction = Retry { server_asked: true };
+    const PLAIN: CloseAction = Retry {
+        server_asked: false,
+    };
+    let table: &[(u16, CloseAction)] = &[
+        // Signed out: stop.
+        (4401, SignedOut),
+        // The server said go away or busy: reconnect, never forgiven, never before its Retry-After.
+        (1011, ASKED),
+        (1013, ASKED),
+        (1008, ASKED),
+        // Shutdown, a refused upgrade (429, 503, 403) and a dropped connection (1006), normal, too big, anything else.
+        (1001, PLAIN),
+        (1006, PLAIN),
+        (1000, PLAIN),
+        (1009, PLAIN),
+        (4000, PLAIN),
+        (0, PLAIN),
+        (u16::MAX, PLAIN),
     ];
-    for &(code, synced, want) in table {
-        assert_eq!(close_action(code, synced), want, "{code} {synced}");
+    for &(code, want) in table {
+        assert_eq!(close_action(code), want, "{code}");
     }
 }
 
 #[test]
 fn only_4401_stops_reconnecting() {
     for code in 0..=u16::MAX {
-        let stops = close_action(code, true) == CloseAction::SignedOut;
+        let stops = close_action(code) == CloseAction::SignedOut;
         assert_eq!(stops, code == 4401, "{code}");
     }
+}
+
+#[test]
+fn only_1011_shows_busy() {
+    for code in 0..=u16::MAX {
+        let want = if code == 1011 {
+            LinkState::Busy
+        } else {
+            LinkState::Connecting
+        };
+        assert_eq!(state_after_close(code), want, "{code}");
+    }
+}
+
+#[test]
+fn a_4401_ends_the_session_and_the_guard_sends_it_to_login() {
+    // What the pages do on `LinkState::SignedOut`: `after_error(Unauthenticated)`, then the route guard.
+    use crate::api::client::ApiError;
+    use crate::api::types::{Bootstrap, BootstrapUser, Secret};
+    use crate::session::{SessionState, guard};
+    let active = SessionState::from_bootstrap(Ok(Bootstrap {
+        user: BootstrapUser {
+            name: "ann".into(),
+            role: "viewer".into(),
+        },
+        csrf_token: Secret::new("T".into()),
+        environment: "production".into(),
+        idle_expires_at_ms: 1,
+        absolute_expires_at_ms: 2,
+        ui_bundle: None,
+    }));
+    assert_eq!(guard(&active, "/recent", None), None);
+    assert_eq!(close_action(4401), CloseAction::SignedOut);
+    let state = active.after_error(&ApiError::Unauthenticated);
+    assert_eq!(state, SessionState::Anonymous);
+    assert_eq!(
+        guard(&state, "/recent", None),
+        Some("/login?next=%2Frecent".to_owned())
+    );
 }
 
 // ---- the backoff ----
@@ -484,7 +527,7 @@ fn cycle(b: &mut Backoff, t: &mut i64, after_snapshot_ms: i64, jitter: u32) -> u
     *t = t.saturating_add(50);
     b.on_snapshot(*t);
     *t = t.saturating_add(after_snapshot_ms);
-    b.on_close(true, *t, jitter)
+    b.on_close(false, *t, jitter)
 }
 
 #[test]
@@ -524,7 +567,7 @@ fn a_snapshot_alone_does_not_reset_the_failures() {
     b.on_connect();
     b.on_snapshot(t);
     // The very next close, at once: the fourth failure, 8 s step.
-    assert_eq!(b.on_close(true, t, 1000), 8_000);
+    assert_eq!(b.on_close(false, t, 1000), 8_000);
 }
 
 #[test]
@@ -549,10 +592,60 @@ fn a_connection_that_stays_up_long_enough_after_its_snapshot_is_forgiven() {
 fn the_stable_time_counts_from_the_snapshot_not_from_the_connect() {
     let mut b = Backoff::new();
     b.on_connect();
-    // Connected for a long time but never synced: a refused or stuck connection is a failure.
-    assert_eq!(b.on_close(false, 3_600_000, 1000), 1_000);
+    // Connected for a long time but never synced: a refused or stuck connection is a failure, never forgiven, and waits the
+    // server's Retry-After at least (the step alone would be 1 s, then 2 s).
+    assert_eq!(b.on_close(false, 3_600_000, 1000), 7_500);
     b.on_connect();
-    assert_eq!(b.on_close(false, 7_200_000, 1000), 2_000);
+    assert_eq!(b.on_close(false, 7_200_000, 1000), 7_500);
+    b.on_connect();
+    b.on_close(false, 7_200_000, 1000);
+    b.on_connect();
+    // The fourth failure: the 8 s step is above the floor and stays.
+    assert_eq!(b.on_close(false, 7_200_000, 1000), 8_000);
+}
+
+#[test]
+fn an_unsynced_close_and_a_1013_wait_at_least_the_servers_retry_after_for_every_failure_count_and_jitter()
+ {
+    // TEST-9: the invariant over the whole input space: failures x jitter x (unsynced, server asked).
+    for failures in 0..40_u32 {
+        for jitter in [0, 1, 250, 500, 999, 1000, 5000] {
+            for (synced, server_asked) in [(false, false), (false, true), (true, true)] {
+                let mut b = Backoff::new();
+                for _ in 0..failures {
+                    b.on_connect();
+                    b.on_close(false, 0, 1000);
+                }
+                b.on_connect();
+                if synced {
+                    b.on_snapshot(0);
+                }
+                let d = b.on_close(server_asked, STABLE_MS * 100, jitter);
+                assert!(
+                    d >= RETRY_AFTER_MS,
+                    "{failures} {jitter} {synced} {server_asked}: {d}"
+                );
+                assert!(
+                    d >= retry_after_floor_ms(jitter),
+                    "{failures} {jitter}: {d}"
+                );
+                assert!(d <= RECONNECT_MAX_MS);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_synced_unasked_close_is_not_floored() {
+    // The floor is for refusals and asks only: a healthy connection that dropped reconnects after the first step.
+    let mut b = Backoff::new();
+    b.on_connect();
+    b.on_snapshot(0);
+    assert_eq!(b.on_close(false, STABLE_MS, 0), 500);
+    // Not stable, but synced: the step grows from the failure count, no floor (mutant: floor on every close).
+    b.on_connect();
+    b.on_snapshot(0);
+    assert_eq!(b.on_close(false, 1, 0), 1_000);
 }
 
 #[test]
@@ -564,8 +657,8 @@ fn a_close_the_server_asked_for_is_never_forgiven() {
     }
     b.on_connect();
     b.on_snapshot(t);
-    // Up for a long time, but closed by a 1013 (forgive: false): the step still grows.
-    assert_eq!(b.on_close(false, t + 10 * STABLE_MS, 1000), 8_000);
+    // Up for a long time, but closed by a 1013 (server_asked): the step still grows.
+    assert_eq!(b.on_close(true, t + 10 * STABLE_MS, 1000), 8_000);
 }
 
 #[test]
@@ -579,7 +672,7 @@ fn a_second_snapshot_on_one_connection_does_not_restart_the_stable_time() {
     b.on_connect();
     b.on_snapshot(0);
     b.on_snapshot(STABLE_MS);
-    assert_eq!(b.on_close(true, STABLE_MS, 1000), 1_000);
+    assert_eq!(b.on_close(false, STABLE_MS, 1000), 1_000);
 }
 
 #[test]
@@ -587,30 +680,34 @@ fn a_clock_that_goes_backwards_is_not_a_stable_connection() {
     let mut b = Backoff::new();
     b.on_connect();
     b.on_snapshot(1_000_000);
-    assert_eq!(b.on_close(true, 0, 1000), 1_000);
+    assert_eq!(b.on_close(false, 0, 1000), 1_000);
     b.on_connect();
     b.on_snapshot(1_000_000);
-    assert_eq!(b.on_close(true, i64::MIN, 1000), 2_000);
+    assert_eq!(b.on_close(false, i64::MIN, 1000), 2_000);
 }
 
 #[test]
-fn requeries_come_at_most_once_per_backoff_delay() {
-    // Each reconnect's requery follows a snapshot, which follows a connect, which follows a delay. So over any run of
-    // short-lived connections the requeries are at least the (jittered) delays apart: never closer than half the step.
+fn reconnects_of_short_lived_synced_connections_are_at_least_the_previous_delay_apart() {
+    // A reconnect, and the requery it causes, never comes sooner than the delay after the close that caused it, and over a run
+    // of short-lived connections the delays only grow to the cap. (A `resync` on one open connection is not bounded by this:
+    // see `reconnect_delay_ms`.)
     let mut b = Backoff::new();
     let mut t = 0;
-    let mut last: Option<i64> = None;
+    let mut last_open: Option<(i64, u32)> = None;
     for _ in 0..50 {
+        let open = t;
         let d = cycle(&mut b, &mut t, 0, 0);
-        assert!(d >= 500);
-        let at = t;
-        if let Some(prev) = last {
-            assert!(at >= prev, "{at} {prev}");
+        if let Some((prev, prev_delay)) = last_open {
+            assert!(
+                open - prev >= i64::from(prev_delay),
+                "{open} {prev} {prev_delay}"
+            );
         }
-        last = Some(at);
+        assert!(d >= 500);
+        last_open = Some((open, d));
         t = t.saturating_add(i64::from(d));
     }
-    // Fifty requeries cost at least the sum of the delays: about 15 s each at the cap, not one per second.
+    // Fifty reconnects cost at least the sum of the delays: about 15 s each at the cap, not one per second.
     assert!(t >= 15_000 * 44);
 }
 

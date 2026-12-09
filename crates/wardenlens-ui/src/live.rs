@@ -401,6 +401,12 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         {
             let link = Rc::clone(&link);
             move |state| {
+                if state == LinkState::SignedOut {
+                    // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
+                    let _ = session.try_update(|s| {
+                        *s = s.after_error(&crate::api::client::ApiError::Unauthenticated)
+                    });
+                }
                 link.synced.set(state == LinkState::Live);
                 let _ = feed_live.try_set(state);
             }
@@ -515,6 +521,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             data-motion-feed=move || match feed_live.get() {
                 LinkState::Live => "synced",
                 LinkState::Connecting => "connecting",
+                LinkState::Busy => "busy",
                 LinkState::SignedOut => "signed-out",
             }
             data-motion-now=move || clock.get()
@@ -522,11 +529,11 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             <h1 class="sr-only">"Live"</h1>
             <Notices feed />
             {move || {
-                (feed_live.get() == LinkState::SignedOut)
+                (feed_live.get() == LinkState::Busy)
                     .then(|| {
                         view! {
-                            <p class="notice" id="live-signed-out" role="status">
-                                "Signed out: motion updates have stopped. Sign in again to see them."
+                            <p class="notice" id="live-busy" role="status">
+                                "Server busy, retrying: motion updates will resume."
                             </p>
                         }
                     })

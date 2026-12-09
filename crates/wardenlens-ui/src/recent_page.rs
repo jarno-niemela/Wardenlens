@@ -71,7 +71,7 @@ struct Ctx {
     more: RwSignal<More>,
     /// The number of the newest load; an answer to an older one is dropped.
     generation: RwSignal<u64>,
-    /// The state of the event socket: whether it has delivered its snapshot, or was closed because the user is signed out.
+    /// The state of the event socket: whether it has delivered its snapshot, is waiting to reconnect (busy or not), or ended the session.
     live: RwSignal<LinkState>,
 }
 
@@ -249,8 +249,9 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     // no `from` at all), else the older of the unconfirmed open cards and the newest card: after a long gap the merged
     // snapshot's open events are newer than everything missed, so counting from them would skip the closes and events of
     // the gap. An old card stuck open can pull that base far back and so widen the requery, but the cost stays bounded: the
-    // loop below lists at most `MAX_PAGES` pages, the kind cap of 7 days still applies (`Query::requery_for`), and the
-    // requery rate is bounded by the reconnect backoff (`event_stream::reconnect_delay_ms`: at most one requery per delay).
+    // loop below lists at most `MAX_PAGES` pages, the kind cap of 7 days still applies (`Query::requery_for`), and requeries
+    // are serialized: one runs at a time and at most one more waits. Neither the reconnect backoff nor anything else limits
+    // their rate: one connection can send many `resync` and snapshot pairs without closing.
     let (saved_base, lookback) = ctx
         .feed
         .try_update(|feed| {
@@ -376,6 +377,10 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
             move |step| on_step(&link, ctx, step)
         },
         move |state| {
+            if state == LinkState::SignedOut {
+                // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
+                end_session_on_401(ctx, &ApiError::Unauthenticated);
+            }
             let _ = ctx.live.try_set(state);
         },
     );
@@ -480,6 +485,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
             data-live=move || match ctx.live.get() {
                 LinkState::Live => "synced",
                 LinkState::Connecting => "connecting",
+                LinkState::Busy => "busy",
                 LinkState::SignedOut => "signed-out",
             }
             data-load=move || match ctx.load.get() {
@@ -493,11 +499,11 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         >
             <h1>"Recent"</h1>
             {move || {
-                (ctx.live.get() == LinkState::SignedOut)
+                (ctx.live.get() == LinkState::Busy)
                     .then(|| {
                         view! {
-                            <p class="notice" id="recent-signed-out" role="status">
-                                "Signed out: live updates have stopped. Sign in again to see new events."
+                            <p class="notice" id="recent-busy" role="status">
+                                "Server busy, retrying: live updates will resume."
                             </p>
                         }
                     })
