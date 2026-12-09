@@ -186,6 +186,25 @@ fn the_mapping_is_monotonic_and_round_trips_within_one_pixel_at_every_width() {
     }
 }
 
+/// The most a px -> ms -> px round trip can be off, for a window of `span` ms drawn `width` px wide. `px_to_ms` rounds
+/// to a whole millisecond (at most half a millisecond of error), and a millisecond is `width / span` px, so the error
+/// is at most `0.5 * width / span` px; when a millisecond is narrower than half a pixel, one pixel is the floor. The
+/// `1e-6` is slack for f64 rounding.
+fn round_trip_bound_px(span: i64, width: u32) -> f64 {
+    (0.5 * f64::from(width) / span as f64).max(1.0) + 1e-6
+}
+
+#[test]
+fn the_round_trip_bound_is_half_a_millisecond_in_pixels_on_a_tiny_window() {
+    assert!((round_trip_bound_px(1, 4000) - 2000.0).abs() < 1e-3);
+    assert!((round_trip_bound_px(8000, 4000) - 1.0).abs() < 1e-3);
+    let a = Axis::new(MIN_WALL_MS, MIN_WALL_MS + 1, 360).expect("a valid axis");
+    for i in 0..=360 {
+        let p = f64::from(i);
+        assert!((a.ms_to_px(a.px_to_ms(p)) - p).abs() <= round_trip_bound_px(1, 360));
+    }
+}
+
 proptest! {
     #[test]
     fn the_mapping_holds_for_any_window_and_width(
@@ -203,8 +222,8 @@ proptest! {
         prop_assert!(a.ms_to_px(a.px_to_ms(p_lo)) <= a.ms_to_px(a.px_to_ms(p_hi)) + 1e-6);
         // Inside the window.
         prop_assert!((start..=start + span).contains(&a.px_to_ms(p_lo)));
-        // Round trip within one pixel, both ways.
-        prop_assert!((a.ms_to_px(a.px_to_ms(p_lo)) - p_lo).abs() <= 1.0);
+        // Round trip within half a millisecond (at least one pixel), and a millisecond back.
+        prop_assert!((a.ms_to_px(a.px_to_ms(p_lo)) - p_lo).abs() <= round_trip_bound_px(span, width));
         let ms = start + (frac_a * span as f64) as i64;
         prop_assert!((a.px_to_ms(a.ms_to_px(ms)) - ms).abs() <= a.ms_per_px());
     }

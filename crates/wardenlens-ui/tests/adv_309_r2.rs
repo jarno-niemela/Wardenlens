@@ -160,8 +160,9 @@ fn play_from_inside_and_before_a_span() {
 // ---- snapping picks the span pointed at ---------------------------------------------------------------------------
 
 proptest! {
-    /// Between two spans, a click goes to the nearer one (the earlier on an exact tie) when both are within reach, and is never moved further from
-    /// the click than the reach (snapped) or to anything but the next span's start (not snapped).
+    /// Between two spans, a click goes to the nearer one (the earlier on an exact tie) when both are within reach,
+    /// and is never moved further from the click than the reach (snapped) or to anything but the next span's start
+    /// (not snapped).
     #[test]
     fn snapping_goes_to_the_nearer_span(
         a_len in 1_i64..200_000,
