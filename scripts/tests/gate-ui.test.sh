@@ -23,6 +23,8 @@ before=$([[ -n $rustup_real ]] && sha256sum "$rustup_real" || echo none)
 sb=$tmp/tree; mkdir -p "$sb/scripts" "$tmp/bin" "$tmp/home" "$tmp/cargo" "$tmp/rustup" "$tmp/libdir"
 cp "$root/scripts/gate-ui" "$sb/scripts/gate-ui"
 cp "$root/rust-toolchain.toml" "$sb/rust-toolchain.toml"
+cp "$root/scripts/libtest-guard" "$sb/scripts/libtest-guard"   # the real guard: its own cases are in libtest-guard.test.sh
+mkdir -p "$sb/crates/wardenlens-e2e"; echo 5 >"$sb/crates/wardenlens-e2e/expected-tests.txt"
 : >"$tmp/libdir/libstd-0123456789abcdef.rlib"
 cat >"$sb/scripts/ui-build" <<'FAKE'
 #!/usr/bin/env bash
@@ -32,10 +34,26 @@ exit 0
 FAKE
 cat >"$tmp/bin/cargo" <<'FAKE'
 #!/usr/bin/env bash
-printf 'cargo offline=%s %s\n' "${CARGO_NET_OFFLINE:-unset}" "$*" >>"$FAKE_LOG"
+printf 'cargo offline=%s dist=%s browser=%s %s\n' "${CARGO_NET_OFFLINE:-unset}" "${WARDENLENS_UI_DIST:-unset}" "${WARDENLENS_REQUIRE_BROWSER:-unset}" "$*" >>"$FAKE_LOG"
 case $1 in
   clippy) [[ ${FAKE_FAIL:-} == clippy ]] && { echo "error: this is a fake clippy warning (-D warnings)" >&2; exit 101; } ;;
-  test)   [[ ${FAKE_FAIL:-} == contract ]] && { echo "test result: FAILED. 0 passed; 1 failed" >&2; exit 101; } ;;
+  test)
+    if [[ $* == *"-p wardenlens-e2e"* ]]; then
+      # Canned libtest output: 0 + 3 + 2 = 5 tests; the stderr line proves the capture holds stderr too.
+      echo "fake cargo stderr line (compile errors and aborts go here)" >&2
+      echo "running 0 tests"; echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+      case ${FAKE_FAIL:-} in
+        e2e-short) echo "running 3 tests"; echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"; echo "running 1 test"; echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s" ;;
+        e2e-failed) echo "running 5 tests"; echo "test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"; echo "error: test failed, to rerun pass '--test x'" >&2; exit 101 ;;
+        e2e-abort) echo "running 5 tests"; echo "error: test failed, to rerun pass '--test b_live'" >&2; echo "process didn't exit successfully (signal: 6, SIGABRT: process abort signal)" >&2; exit 101 ;;
+        e2e-status) echo "running 5 tests"; echo "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"; exit 7 ;;
+        e2e-nochrome) echo "wardenlens-e2e: cannot run Chrome: not found; install Google Chrome or set WARDENLENS_CHROME (ADR 0011)" >&2; exit 101 ;;
+        *) echo "running 3 tests"; echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+           echo "running 2 tests"; echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s" ;;
+      esac
+    else
+      [[ ${FAKE_FAIL:-} == contract ]] && { echo "test result: FAILED. 0 passed; 1 failed" >&2; exit 101; }
+    fi ;;
 esac
 exit 0
 FAKE
@@ -58,11 +76,11 @@ run() {
 run ""
 check "all fine: exit 0" test $rc -eq 0
 check "clippy runs for wasm32 with --all-targets, --locked and -D warnings" \
-  grep -qxF 'cargo offline=true clippy -p wardenlens-ui --target wasm32-unknown-unknown --all-targets --all-features --locked -- -D warnings' "$FAKE_LOG"
-check "the contract test runs natively" grep -qxF 'cargo offline=true test -p wardenlens-ui --all-features --locked --test contract' "$FAKE_LOG"
+  grep -qxF 'cargo offline=true dist=unset browser=unset clippy -p wardenlens-ui --target wasm32-unknown-unknown --all-targets --all-features --locked -- -D warnings' "$FAKE_LOG"
+check "the contract test runs natively" grep -qxF 'cargo offline=true dist=unset browser=unset test -p wardenlens-ui --all-features --locked --test contract' "$FAKE_LOG"
 check "ui-build runs" grep -q "^ui-build " "$FAKE_LOG"
 check "the steps run in the order clippy, contract test, ui-build" \
-  bash -c "[[ \$(sed -E 's/^(cargo|ui-build) offline=true ?([a-z-]*).*/\1:\2/' '$FAKE_LOG' | tr '\n' ' ') == 'cargo:clippy cargo:test ui-build: ' ]]"
+  bash -c "[[ \$(sed -E 's/^(cargo|ui-build) offline=true ?(dist=[^ ]* browser=[^ ]* )?([a-z-]*).*/\1:\3/' '$FAKE_LOG' | tr '\n' ' ') == 'cargo:clippy cargo:test ui-build: cargo:test ' ]]"
 
 # The rustup proxy must not install a missing target: every rustc call sees RUSTUP_AUTO_INSTALL=0, even if the caller sets 1.
 run "" RUSTUP_AUTO_INSTALL=1
@@ -74,7 +92,7 @@ check "scripts/ui-build also exports RUSTUP_AUTO_INSTALL=0 before its probe" bas
 
 # Offline: the step sets it itself, even when the caller says otherwise.
 run "" CARGO_NET_OFFLINE=false
-check "offline even when the caller sets CARGO_NET_OFFLINE=false (every tool sees true)" bash -c "! grep -q 'offline=false\|offline=unset' '$FAKE_LOG' && [[ \$(grep -c 'offline=true' '$FAKE_LOG') -eq 3 ]]"
+check "offline even when the caller sets CARGO_NET_OFFLINE=false (every tool sees true)" bash -c "! grep -q 'offline=false\|offline=unset' '$FAKE_LOG' && [[ \$(grep -c 'offline=true' '$FAKE_LOG') -eq 4 ]]"
 
 # wasm32 target missing: names the command, nothing else runs.
 run "" FAKE_LIBDIR="$tmp/nonexistent"
@@ -97,6 +115,35 @@ check "contract test failure: the build did not run" bash -c "! grep -q 'ui-buil
 run ui-build
 check "UI build failure: fails with the build's own exit code (2)" test $rc -eq 2
 check "UI build failure: the wasm-bindgen install command is surfaced" bash -c "grep -qF 'cargo install --locked wasm-bindgen-cli --version' <<<\"\$1\"" _ "$out"
+
+check "UI build failure: the e2e tests did not run" bash -c "! grep -q -- '-p wardenlens-e2e' '$FAKE_LOG'"
+
+# The e2e step (ADR 0011 section 9, #473): after ui-build, the exact command, the bundle and the no-skip variable.
+run ""
+check "e2e: the exact command (--locked --tests -- --ignored), after ui-build" bash -c "
+  [[ \$(tail -1 '$FAKE_LOG') == 'cargo offline=true dist=$sb/target/ui/dist browser=1 test -p wardenlens-e2e --locked --tests -- --ignored' ]]"
+check "e2e: the summary guard's ok line is shown" bash -c "grep -qF 'e2e guard: ok, 3 binaries, 5 tests passed (expected 5)' <<<\"\$1\"" _ "$out"
+check "e2e: the cargo output is shown as it ran" bash -c "grep -qF 'running 3 tests' <<<\"\$1\"" _ "$out"
+run "" WARDENLENS_REQUIRE_BROWSER=0 WARDENLENS_UI_DIST=/elsewhere
+check "e2e: the step sets its own WARDENLENS_REQUIRE_BROWSER=1 and bundle path (the caller cannot turn it off)" \
+  bash -c "tail -1 '$FAKE_LOG' | grep -qF 'dist=$sb/target/ui/dist browser=1 '"
+# stdout alone (stderr thrown away) must still hold cargo's stderr: it is merged (2>&1) before the capture and the display.
+stdout_only=$(env HOME="$tmp/home" CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$tmp/rustup" PATH="$tmp/bin:$PATH" FAKE_FAIL="" "$sb/scripts/gate-ui" 2>/dev/null)
+check "e2e: cargo's stderr is merged into the shown output (2>&1)" bash -c "grep -qF 'fake cargo stderr line' <<<\"\$1\"" _ "$stdout_only"
+for f in e2e-short e2e-failed e2e-abort e2e-status e2e-nochrome; do
+  run "$f"
+  check "e2e $f: the gate-ui step fails with exit 1" test $rc -eq 1
+  check "e2e $f: it is never a pass" bash -c "! grep -qF 'e2e guard: ok' <<<\"\$1\"" _ "$out"
+done
+run e2e-short;  check "e2e short count: rule 4 with the numbers" bash -c "grep -qF 'rule 4: 4 test(s) passed but' <<<\"\$1\"" _ "$out"
+run e2e-failed; check "e2e failed test: rule 3 is named" bash -c "grep -qF 'rule 3' <<<\"\$1\"" _ "$out"
+run e2e-abort;  check "e2e abort: rules 1 and 2 are named" bash -c "grep -qF 'rule 1' <<<\"\$1\" && grep -qF 'rule 2' <<<\"\$1\"" _ "$out"
+run e2e-status; check "e2e: a clean summary with a non-zero cargo status fails by rule 1 (status 7 shown)" bash -c "grep -qF 'status 7' <<<\"\$1\"" _ "$out"
+run e2e-nochrome; check "missing Chrome: the harness line naming WARDENLENS_CHROME is shown unchanged" bash -c "grep -qF 'install Google Chrome or set WARDENLENS_CHROME' <<<\"\$1\"" _ "$out"
+check "gate-ui has no skip: no SKIP and no switch that turns the e2e step off" bash -c "! grep -v '^ *#' '$root/scripts/gate-ui' | grep -qiE 'skip|WARDENLENS_(NO|SKIP)|E2E_OFF|\\\$\\{?[A-Z_]*(SKIP|ONLY)'"
+rm "$sb/crates/wardenlens-e2e/expected-tests.txt"; run ""
+check "a missing count file fails the step (rule 4)" bash -c "[[ $rc -eq 1 ]] && grep -qF 'is missing' <<<\"\$1\"" _ "$out"
+echo 5 >"$sb/crates/wardenlens-e2e/expected-tests.txt"
 
 # The wiring in the real gate, and the toolchain file.
 # The three lines are consecutive and exact: nothing can be slipped between the test step and the UI step.

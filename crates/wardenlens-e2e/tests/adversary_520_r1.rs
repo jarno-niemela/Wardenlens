@@ -15,6 +15,7 @@
     reason = "helpers outside #[test] fns build test streams; clippy.toml's in-test allowances do not reach them"
 )]
 
+#[cfg(feature = "known-failing")]
 use std::time::{Duration, Instant};
 
 use wardenlens_e2e::png::{self, InflateError, PngError};
@@ -691,6 +692,7 @@ fn dimensions_at_and_over_the_caps() {
 
 /// A zlib stream of `size` bytes of empty non-final fixed blocks (10 bits each) and then a final stored block
 /// with the 5 bytes of a 1 x 1 RGBA picture.
+#[cfg(feature = "known-failing")]
 fn empty_block_png(size: usize) -> Vec<u8> {
     let raw = [0_u8; 5];
     let mut b = Bits::default();
@@ -713,6 +715,7 @@ fn empty_block_png(size: usize) -> Vec<u8> {
 /// orders of magnitude dearer per byte, so a 256 MiB IDAT of them (the chunk cap; IDATs are not capped in
 /// number) holds the harness for minutes where zlib takes a fraction of a second.
 #[test]
+#[cfg(feature = "known-failing")]
 #[ignore = "#529: the fixed tables are rebuilt per block; un-ignore with the fix"]
 fn empty_fixed_blocks_cost_about_what_the_same_bytes_of_fixed_literals_cost() {
     let bomb = empty_block_png(1 << 16);

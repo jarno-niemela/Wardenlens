@@ -529,7 +529,8 @@ is not available to an unprivileged user here (`unshare -rn true` fails with `wr
 process claim stays unmeasured**, and #285 or the owner picks another method on a host that allows it (a container or CI runner that
 permits `unshare --net`, a root-run `ip netns exec` with only `lo`, or a machine with no route) and records the result. Until then **the
 ADR's guarantees are limited to requests that pages make and that CDP reports.** `wss:` is also unmeasured (the loopback test server is
-plain HTTP, which ADR 0009 section 8.1 allows on loopback).
+plain HTTP, which ADR 0009 section 8.1 allows on loopback). *#473 re-checked on 2026-12-10: `unshare -rn true` and `unshare -n true` still fail here (`Operation not permitted`), so the measurement is **still not
+made**; no strace, no capture. The statement stands as written.*
 
 ### 4. The backend for pages
 
@@ -896,6 +897,13 @@ file's** hash, not a claim that regenerating gives the same bytes: the encoder i
 measured run), and another x264 build may differ. Regeneration is a manual, documented act, and a changed file is re-pinned in
 the same commit. ffmpeg is a **tool for maintainers, not a gate dependency**: the gate only reads the committed files.
 
+*Amended by #473:* `crates/wardenlens-e2e/fixtures/generate.sh <directory>` holds exactly the two commands above (a test with a fake ffmpeg pins
+every flag) and writes into a directory other than the fixtures directory, printing each file's SHA-256 beside the committed one; it never
+replaces a committed file. Run with ffmpeg 8.0.1 (Ubuntu 8.0.1-3ubuntu2) into `target/`, the MP4 was **byte-identical** to the committed file
+(`026e0286...407f`) and the Annex B stream was 25 949 bytes as recorded in M8. **The `.h264` is not committed:** nothing reads it, because the
+fake live source cuts the MP4 into fragments (`src/live.rs`), so the sentence above that makes it the source of truth for the fake live source
+is superseded; `fixtures/README` says so.
+
 ### 9. How `scripts/gate` runs it, and the Chrome-missing policy
 
 `scripts/gate-ui` already builds the bundle (ADR 0010 section 2, #284). **#285 adds one step after `scripts/ui-build`:**
@@ -958,6 +966,19 @@ matters to CI immediately. (3) When #286 adds the browser step it needs a Chrome
 a version that the baselines' sidecars accept or the owner accepts; whether a hosted runner image has Chrome was not checked.
 Until then the local gate is the only runner of the browser tests; the PR's verification statuses (`verify/*`) are the second
 line.
+
+*Amended by #473 (what was built):* the guard is `scripts/libtest-guard <cargo-status> <count-file> [capture]` (a separate script, tested on canned
+captures in `scripts/tests/libtest-guard.test.sh`: the abort capture, 0 passed, N-1, N+1, one failed, a missing, empty, two-line or malformed count file,
+the singular `running 1 test`, unmatched, doubled and stray lines, a hostile line), and `gate-ui` step 5 pipes the merged output through `tee` into a
+temporary capture and calls it; `gate-ui.test.sh` checks the exact command, that the step exports `WARDENLENS_UI_DIST` and
+`WARDENLENS_REQUIRE_BROWSER=1` itself (F1 done), and that every guard failure fails the step with exit 1. Every rule failure prints
+`gate-ui: e2e guard rule N: ...` with the numbers; all broken rules are listed. The count file must be one line holding a **positive** decimal integer.
+**Known-failing tests are behind a Cargo feature, not run and not counted.** Three `#[ignore]`d tests fail today because of an open product bug
+(#529 the PNG decoder's per-block table rebuild, #571 a duplicate history entry, #586 a very large default font). They carry
+`#[cfg(feature = "known-failing")]`, so `gate-ui` (no features) neither runs nor counts them, and the workspace clippy (`--all-features`) still compiles
+them; the fix deletes the `cfg` line. No test was deleted or silenced by name. `expected-tests.txt` is **300** at #473. The harness caps the Chromes at
+`E2E_BROWSERS = 2` itself (section 4), so `--test-threads` is left at libtest's default. **The whole run takes about 5 minutes, not "a few seconds"**
+(M44), so section 9's "the step runs in `--quick` as well" now costs five minutes there.
 
 ### 10. Dependencies #285 will ask the owner to approve
 
@@ -1399,6 +1420,19 @@ Only **worker** types kill at announce: a `rel=prerender` target is `other`, att
 the same task (its iframe removed at once) may never be announced, the reporter **watches** `Worker` and `SharedWorker` (every call is reported, then goes through to the original).
 After a deliberate kill the adopted page's `Session` answers `null` (and `navigate` succeeds) instead of a transport error, so the verdict is the check's.
 
+**M44. The whole e2e run (#473, Chrome 158, 4 cores, idle host).** `cargo test -p wardenlens-e2e --locked --tests -- --ignored` with the bundle built:
+**300 passed, 0 failed, 50 test binaries, 5 min 7 s wall** (3 min 54 s user), the per-binary `finished in` times summing to 306.7 s; `gate-ui` as a whole
+took the same 5 min 7 s on a warm build. Binaries run one after the other, tests inside one binary in parallel, at most two Chromes at once (section 4).
+
+**M45. Video through MediaSource (#473, `tests/playback_309.rs`).** A clip played through the production path (`fetch` into MediaSource, a `blob:` URL,
+320x180): (a) paused, with the `seeked` listener and the frame callback registered before the seek to 0.5 s, the video reported `paused`, not `seeking`,
+`readyState` >= 2, `currentTime` 0.5, and three shots were byte-identical (`a_clip_paused_and_seeked_through_media_source_shoots_identically`); without the
+`pause()` the same test failed (`paused` false, `currentTime` 0.5115 and moving), so the pause is what makes it stable. (b) With `data-wl-live` on the
+video's container, the inspector sheet's `[data-wl-live] { visibility: hidden !important; }` hid the container and the video with the box unchanged, three
+shots of the playing page were byte-identical and `currentTime` kept advancing after them (`a_playing_clip_under_the_live_mask_shoots_identically_while_it_keeps_playing`).
+The UI does not set `data-wl-live` on its tiles yet: the live-tile shots take no picture of a stream at all (the page is hidden first, which closes the stream),
+and the one-camera worlds of `live-motion-*` keep the "at most 4 tiles" bound. The UI attribute is a follow-up.
+
 ## Consequences
 
 - Easier: the router, its headers, CSP and cookie rules under test are production code; screenshots are byte-stable on this host
@@ -1466,7 +1500,7 @@ After a deliberate kill the adopted page's `Session` answers `null` (and `naviga
     (section 4). A host with much less memory edits the constant.
 11. **A Chrome that never answers** is bounded by the 8 s launch guard; a renderer that hangs after launch by the 20 s command and wait
     guards and the 60 s test guard. Neither was measured with a real hang.
-12. **The MSE path for video** and live-tile frame arrival are unmeasured (section 5 item 7); #285 measures them.
+12. **The MSE path for video** and live-tile frame arrival: measured by #473 (M44, M45 and the `playback_309` tests); the browser-traffic measurement of risk 5 remains open.
 13. **The leftover profile directory** after a SIGKILL of the harness (section 2) is removed by the next run's prefix-matched cleanup, not
     by the killed run.
 14. **Workers and service workers** are attached and fail the test, but interception inside them is unmeasured (section 3 item 7).

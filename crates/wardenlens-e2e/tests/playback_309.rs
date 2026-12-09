@@ -722,3 +722,95 @@ async fn a_second_click_on_the_same_spot_after_a_refused_clip_plays() {
     .await
     .expect("the test hung");
 }
+
+/// ADR 0011 section 5 item 7, the measurement #285 owed (M14 seeked a `data:` URL, not the production path): a clip that
+/// plays through the real `fetch` into `MediaSource` and a `blob:` URL is paused and seeked to the fixed time (0.5 s,
+/// frame 5 of the 10 fps fixture). The `seeked` listener and the frame callback are registered **before** the seek (M13);
+/// the page then shoots three times and the three pictures are byte-identical, where a playing video gives a different
+/// frame every time (M14). `Fixture::shoot` itself also compares two captures and the page's twelve frames.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_clip_paused_and_seeked_through_media_source_shoots_identically() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_full(f, &format!("/live/cam-sub?t={}", A_START + 30_000)).await;
+            let page = f.page();
+            page.evaluate("window.__plays = {}").await.unwrap();
+            page.wait_for(&plays("#live-full-video")).await.unwrap();
+            // The production path: a blob: URL (MediaSource), at the fixture's size.
+            assert_eq!(
+                page.evaluate("(() => { const v = document.querySelector('#live-full-video'); return [v.videoWidth, v.videoHeight, v.src.startsWith('blob:')]; })()")
+                    .await
+                    .unwrap(),
+                json!([320, 180, true])
+            );
+            let seek = page
+                .evaluate_awaited(
+                    "(async () => { const v = document.querySelector('#live-full-video'); v.pause(); const seeked = new Promise((r) => v.addEventListener('seeked', r, { once: true })); const frame = new Promise((r) => v.requestVideoFrameCallback((_now, meta) => r(meta.mediaTime))); v.currentTime = 0.5; await seeked; const mediaTime = await frame; return { time: v.currentTime, paused: v.paused, seeking: v.seeking, ready: v.readyState, mediaTime }; })()",
+                )
+                .await
+                .unwrap();
+            assert_eq!(seek["paused"], true, "{seek}");
+            assert_eq!(seek["seeking"], false, "{seek}");
+            assert!(seek["ready"].as_i64().unwrap() >= 2, "{seek}");
+            assert!((seek["time"].as_f64().unwrap() - 0.5).abs() < 0.001, "{seek}");
+            let first = f.shoot().await.unwrap();
+            let second = f.shoot().await.unwrap();
+            let third = f.shoot().await.unwrap();
+            assert!(first == second && second == third, "three shots of a paused, seeked clip differ ({seek})");
+            // Still where it was put: nothing in the page resumed it.
+            assert_eq!(
+                page.evaluate("(() => { const v = document.querySelector('#live-full-video'); return [v.paused, v.currentTime]; })()")
+                    .await
+                    .unwrap(),
+                json!([true, seek["time"]])
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// ADR 0011 section 5 item 7, the live-tile mask (M20 measured a `<video>` inside a fixed tile; this is the container, on
+/// the production `MediaSource` path): the inspector sheet hides what carries `data-wl-live`, with its box unchanged, while
+/// the video keeps playing under the mask. Three shots of the playing, masked page are byte-identical and the video's
+/// `currentTime` has advanced in between, so the shots are stable because of the mask and not because the video stopped.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_playing_clip_under_the_live_mask_shoots_identically_while_it_keeps_playing() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_full(f, &format!("/live/cam-sub?t={}", A_START + 30_000)).await;
+            let page = f.page();
+            page.evaluate("window.__plays = {}").await.unwrap();
+            page.wait_for(&plays("#live-full-video")).await.unwrap();
+            // The tile's container: the box that holds the video. The page is full screen, so it is the view itself.
+            page.evaluate("(() => { document.querySelector('#live-full-video').parentElement.setAttribute('data-wl-live', ''); return true; })()")
+                .await
+                .unwrap();
+            let state = page
+                .evaluate("(() => { const c = document.querySelector('[data-wl-live]'); const r = c.getBoundingClientRect(); const v = document.querySelector('#live-full-video'); return { hidden: getComputedStyle(c).visibility === 'hidden', videoHidden: getComputedStyle(v).visibility === 'hidden', box: r.width > 0 && r.height > 0 }; })()")
+                .await
+                .unwrap();
+            assert_eq!(state, json!({ "hidden": true, "videoHidden": true, "box": true }));
+            let before = page.evaluate("document.querySelector('#live-full-video').currentTime").await.unwrap().as_f64().unwrap();
+            let first = f.shoot().await.unwrap();
+            let second = f.shoot().await.unwrap();
+            let third = f.shoot().await.unwrap();
+            assert!(first == second && second == third, "three shots under the mask differ");
+            page.wait_for(&format!("document.querySelector('#live-full-video').currentTime > {before} + 0.2 && !document.querySelector('#live-full-video').paused"))
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}

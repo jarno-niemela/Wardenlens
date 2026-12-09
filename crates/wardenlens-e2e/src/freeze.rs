@@ -39,9 +39,11 @@ pub(crate) const STATIC_FRAMES: u32 = 12;
 /// (a navigation makes a new one), so installing it is idempotent without any state on the Rust side.
 const SHEET_MARKER: &str = "--wl-e2e-sheet";
 
-/// The text of the inspector sheet.
+/// The text of the inspector sheet. The last rule is the live-tile mask (ADR 0011 section 5 item 7): a live tile's
+/// container, which the UI's own CSS gives a fixed size, shows only the page's background, so nothing inside it varies.
 pub(crate) const SHEET_TEXT: &str = ":root { --wl-e2e-sheet: 1; }\n\
-*, *::before, *::after { animation: none !important; transition: none !important; caret-color: transparent !important; }\n";
+*, *::before, *::after { animation: none !important; transition: none !important; caret-color: transparent !important; }\n\
+[data-wl-live] { visibility: hidden !important; }\n";
 
 fn sheet_present_source() -> String {
     format!(

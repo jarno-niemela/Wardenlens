@@ -33,5 +33,11 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync"
 secrecy = { workspace = true }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "test-util", "sync", "net", "io-util"] }
 
+[features]
+# Tests that fail today because of a product bug with an open ticket (each carries its ticket in its `#[ignore]` reason).
+# `scripts/gate-ui` runs every `#[ignore]`d test WITHOUT this feature, so a known failure cannot fail the gate or be counted
+# in `expected-tests.txt`; the workspace clippy (`--all-features`) still compiles them. The fix removes the `cfg` line.
+known-failing = []
+
 [lints]
 workspace = true

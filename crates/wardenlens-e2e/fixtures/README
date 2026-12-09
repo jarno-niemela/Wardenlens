@@ -1,0 +1,16 @@
+Synthetic video fixture of ADR 0011 section 8 (ffmpeg's testsrc2 pattern; no site footage).
+
+testpattern-320x180.mp4   committed: 2 s, 320x180, 20 frames, Constrained Baseline 3.0, two keyframes, fragmented
+                          MP4 with a 90 kHz track and movie timescale (the #309 amendment), 27 002 bytes. Served as the
+                          live source and as recordings (src/live.rs, src/recordings.rs). Its SHA-256 is pinned in
+                          src/live_tests.rs.
+testpattern-320x180.h264  NOT committed: the Annex B stream (25 949 bytes) of the same encode. Nothing reads it (the fake
+                          live source cuts the MP4), so it is only produced by the script.
+
+generate.sh <directory>   maintainer tool (ffmpeg is never a gate dependency): holds exactly the two ADR commands and
+                          writes both files into a directory other than this one, printing each SHA-256 beside the
+                          committed file's. It never overwrites the committed files. To re-pin, copy the new file in
+                          by hand and update the SHA-256 in src/live_tests.rs in the same commit.
+
+Reproduction (#473): ffmpeg 8.0.1 (Ubuntu 8.0.1-3ubuntu2) gave a byte-identical mp4 (sha256 026e0286...407f) and the
+h264 sized as the ADR records. Another x264 build may give different bytes; the pin is the committed file's hash.

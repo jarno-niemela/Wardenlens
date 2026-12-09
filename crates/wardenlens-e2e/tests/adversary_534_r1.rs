@@ -102,7 +102,7 @@ async fn shown(f: &Fixture, root: &str) {
 
 /// A click on the link of the section already shown is a same-path navigation: no new entry.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_click_on_the_current_section_pushes_no_entry() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -129,7 +129,7 @@ async fn a_click_on_the_current_section_pushes_no_entry() {
 /// Two clicks in one task (the second before the router reacts to the first): the address bar ends on the second
 /// section, and back returns to a section that is consistent with the address bar.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn two_clicks_in_one_task_end_on_the_second_section() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -157,7 +157,7 @@ async fn two_clicks_in_one_task_end_on_the_second_section() {
 /// Away and back in one task (archive then live): the router is left with a pending navigation that no route
 /// match completes. The next click must still update the address bar, and back must still work.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn away_and_back_in_one_task_leaves_navigation_working() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -190,7 +190,7 @@ async fn away_and_back_in_one_task_leaves_navigation_working() {
 
 /// The skip link is a same-path hash navigation; after it, a section click and back still agree with the page.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_skip_link_then_a_section_then_back_stay_consistent() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -221,7 +221,7 @@ async fn the_skip_link_then_a_section_then_back_stay_consistent() {
 /// Opening a protected section anonymously: the guard replaces it with login, the login replaces it with the
 /// section. No extra entry, and the address bar shows the section.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_deep_link_through_login_lands_on_the_section_without_extra_entries() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -257,7 +257,7 @@ async fn a_deep_link_through_login_lands_on_the_section_without_extra_entries() 
 /// After sign-out on a section, the address bar shows login with the section as `next`; back to an earlier
 /// section while signed out lands on login again (never shows a section).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn sign_out_then_back_returns_to_login() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -324,7 +324,7 @@ async fn sign_out_then_back_returns_to_login() {
 /// From the root path `/` and from a detail path of a section (both Live), a click still updates the address bar, and back
 /// returns to the path the page was opened at.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn from_the_root_and_from_a_detail_path_a_click_pushes() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -354,7 +354,7 @@ async fn from_the_root_and_from_a_detail_path_a_click_pushes() {
 
 /// A reload after keyboard navigation and after back lands on the section shown.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_reload_after_back_lands_on_the_section_shown() {
     tokio::time::timeout(GUARD, async {
         start()

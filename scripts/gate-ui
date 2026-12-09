@@ -8,6 +8,7 @@
 #   3. the UI contract test (R1, tests/contract.rs) natively;
 #   4. scripts/ui-build, which itself fails with the install command when wasm-bindgen-cli is missing or of
 #      another version (exit 2), and builds the bundle.
+#   5. the e2e browser tests (all `#[ignore]`d tests of wardenlens-e2e), checked by scripts/libtest-guard.
 # Every failure exits non-zero and prints a line starting "gate-ui:" (or the "ui-build:" line of step 4).
 set -euo pipefail
 export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
@@ -35,3 +36,20 @@ cargo test -p wardenlens-ui --all-features --locked --test contract
 
 step "ui-build"
 scripts/ui-build
+
+# 5. The browser tests (ADR 0011 section 9, task #473): every `#[ignore]`d e2e test, against the bundle built above.
+# No shell check for Chrome: the harness validates it once per process and every test reports the same message
+# ("wardenlens-e2e: cannot run Chrome: ...; install Google Chrome or set WARDENLENS_CHROME"). There is no skip: a missing
+# Chrome fails this step. WARDENLENS_REQUIRE_BROWSER=1 stops ADR 0008's browser script from skipping inside the gate (F1).
+# `cargo test` exits 0 on `running 0 tests` and a binary that aborts prints no summary, so the capture (stdout and stderr
+# together, shown as it comes) goes through scripts/libtest-guard: exit status 0, paired running/result lines, only
+# `ok.` results, and the sum of `passed` equal to crates/wardenlens-e2e/expected-tests.txt.
+# `--tests` and not `--all-targets`: no doc-tests and no benches. The harness itself caps the Chromes running at
+# once (E2E_BROWSERS, ADR 0011 section 4), so the libtest thread count is left alone.
+step "e2e (Chrome, headless)"
+export WARDENLENS_UI_DIST="$PWD/target/ui/dist" WARDENLENS_REQUIRE_BROWSER=1
+cap=$(mktemp -t gate-ui-e2e.XXXXXX) || { echo "gate-ui: mktemp failed" >&2; exit 1; }
+trap 'rm -f -- "$cap"' EXIT
+e2e_status=0
+cargo test -p wardenlens-e2e --locked --tests -- --ignored 2>&1 | tee "$cap" || e2e_status=$?
+scripts/libtest-guard "$e2e_status" crates/wardenlens-e2e/expected-tests.txt "$cap" || exit 1

@@ -89,7 +89,7 @@ async fn history_length(f: &Fixture) -> u64 {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_click_on_every_section_updates_the_address_bar_and_pushes_one_entry() {
     tokio::time::timeout(GUARD, async {
         let world = World::new()
@@ -129,7 +129,7 @@ async fn a_click_on_every_section_updates_the_address_bar_and_pushes_one_entry()
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn focus_and_enter_on_every_section_updates_the_address_bar() {
     tokio::time::timeout(GUARD, async {
         let world = World::new()
@@ -160,7 +160,7 @@ async fn focus_and_enter_on_every_section_updates_the_address_bar() {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn back_and_forward_walk_the_visited_sections_and_a_reload_stays_on_the_current_one() {
     tokio::time::timeout(GUARD, async {
         let world = World::new()
@@ -226,7 +226,7 @@ async fn back_and_forward_walk_the_visited_sections_and_a_reload_stays_on_the_cu
 /// normal behaviour (default not prevented). A window listener registered at the end of the bubbling records the
 /// flag and then prevents the default itself, so that no new tab opens.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn only_a_plain_primary_click_on_the_shown_section_is_made_a_no_op() {
     tokio::time::timeout(GUARD, async {
         let world = World::new()

@@ -75,7 +75,7 @@ const MEASURE_LONG: &str = "(() => { const root = document.scrollingElement; con
 /// area or the shell); the main area holds all of it; on a phone the tab bar stays at the bottom edge both at
 /// the top and at the end of the page, and the end of the page is not hidden behind it.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_long_non_live_page_scrolls_the_document_not_the_main_area() {
     tokio::time::timeout(GUARD, async {
         let f = start(0).await;
@@ -207,25 +207,25 @@ async fn live_fits_with(cameras: usize) {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn one_camera_fills_the_live_grid_at_every_width() {
     live_fits_with(1).await;
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn four_cameras_fit_the_live_grid_at_every_width() {
     live_fits_with(4).await;
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn nine_cameras_fit_the_live_grid_with_a_more_line_at_every_width() {
     live_fits_with(9).await;
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn sixteen_cameras_fit_the_live_grid_with_a_more_line_at_every_width() {
     live_fits_with(16).await;
 }
@@ -233,7 +233,7 @@ async fn sixteen_cameras_fit_the_live_grid_with_a_more_line_at_every_width() {
 /// One camera: the single tile is as large as the grid allows (it touches the grid on at least one axis), so
 /// `contain: size` has not left the grid measuring a smaller room than it has.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn one_camera_tile_spans_the_grid_on_one_axis() {
     tokio::time::timeout(GUARD, async {
         let f = start(1).await;
@@ -267,7 +267,7 @@ async fn one_camera_tile_spans_the_grid_on_one_axis() {
 /// loses height, so the tiles must shrink inside it rather than overflow it onto the "+N more" line or under
 /// the tab bar (`contain: size` stops the tiles from growing the grid, so nothing else would hide the overlap).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_tiles_stay_inside_the_grid_when_a_stale_notice_appears() {
     tokio::time::timeout(GUARD, async {
         let f = start(9).await;
@@ -301,7 +301,7 @@ async fn the_tiles_stay_inside_the_grid_when_a_stale_notice_appears() {
 /// through the same Emulation call the harness uses, and the app's own readiness attribute is awaited (removed
 /// first, as `set_view` does), so the grid has been measured again. The live page still fits with no scroll.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_live_page_fits_a_short_window() {
     tokio::time::timeout(GUARD, async {
         let f = start(9).await;
@@ -349,13 +349,14 @@ async fn the_live_page_fits_a_short_window() {
 /// in rem): at the phone widths the document still has no sideways scroll, every tab and its label lie inside
 /// the viewport, and the brand and the health slot are whole.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_larger_default_font_keeps_the_phone_shell_inside_the_viewport() {
     larger_font_case(20).await;
 }
 
 /// Chrome's "very large" text setting (24 px root): the same facts as at 20 px.
 #[tokio::test]
+#[cfg(feature = "known-failing")]
 #[ignore = "fails until #586: very large default font overflows the phone tab bar (main overflows too)"]
 async fn a_very_large_default_font_keeps_the_phone_shell_inside_the_viewport() {
     larger_font_case(24).await;
