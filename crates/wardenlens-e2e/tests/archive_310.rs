@@ -658,3 +658,187 @@ async fn the_archive_page_shots_at_every_width_and_theme() {
     .await
     .expect("the test hung");
 }
+
+// ---- #597: the page's wiring for the export notice and the stale clock ------------------------------------------------
+
+/// The archive goes away and a range over run C is exported: the page shows the archive-unavailable state.
+async fn bring_up_archive_unavailable(f: &Fixture) {
+    let page = f.page();
+    f.world().set_archive_available(false);
+    page.send("Page.setDownloadBehavior", json!({ "behavior": "deny" }))
+        .await
+        .unwrap();
+    drag(&page, C_START - 60_000, C_START + 3 * 60_000).await;
+    wait_selected(&page).await;
+    click(&page, f.browser().layers(), "#archive-export").await;
+    page.wait_for("document.querySelector('#archive-export-notice').dataset.exportState === 'archive-unavailable'")
+        .await
+        .unwrap();
+}
+
+async fn export_state(page: &Session) -> serde_json::Value {
+    attr(page, "#archive-export-notice", "exportState").await
+}
+
+/// A new selection clears the last export's notice: a pointer press on the timeline does, and so does a Shift+Arrow key. An
+/// export in flight keeps its own notice through both.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_new_selection_clears_the_export_notice_and_an_export_in_flight_keeps_its_own() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_archive(f).await;
+            let page = f.page();
+
+            // A pointer press on the timeline.
+            bring_up_archive_unavailable(f).await;
+            let (x, y) = point_at(&page, A_START).await;
+            mouse(&page, "mouseMoved", x, y, 0).await;
+            mouse(&page, "mousePressed", x, y, 1).await;
+            mouse(&page, "mouseReleased", x, y, 0).await;
+            page.wait_for("document.querySelector('#archive-export-notice').dataset.exportState === 'none'")
+                .await
+                .unwrap();
+
+            // A Shift+Arrow key on the timeline (a range is selected, so the key changes it).
+            bring_up_archive_unavailable(f).await;
+            page.evaluate("document.querySelector('#archive-timeline').focus()").await.unwrap();
+            assert_eq!(export_state(&page).await, "archive-unavailable", "focus alone keeps the notice");
+            let before = selection(&page).await.unwrap();
+            press(&page, "ArrowRight", "ArrowRight", 39, 8).await;
+            page.wait_for("document.querySelector('#archive-export-notice').dataset.exportState === 'none'")
+                .await
+                .unwrap();
+            assert_ne!(selection(&page).await.unwrap(), before, "the key changed the range");
+
+            // An export in flight (the clip request never answers): neither a key nor a press takes its notice.
+            f.world().set_archive_available(true);
+            page.evaluate("(() => { const real = window.fetch.bind(window); window.fetch = (u, i) => String(u?.url ?? u).includes('/clip') ? new Promise(() => {}) : real(u, i); return true; })()")
+                .await
+                .unwrap();
+            drag(&page, A_START - 60_000, A_START + 3 * 60_000).await;
+            wait_selected(&page).await;
+            click(&page, f.browser().layers(), "#archive-export").await;
+            page.wait_for("document.querySelector('#archive-export-notice').dataset.exportState === 'loading'")
+                .await
+                .unwrap();
+            page.evaluate("document.querySelector('#archive-timeline').focus()").await.unwrap();
+            let before = selection(&page).await.unwrap();
+            press(&page, "ArrowRight", "ArrowRight", 39, 8).await;
+            page.wait_for(&format!(
+                "document.querySelector('#archive-timeline').dataset.selectionTo !== '{}'",
+                before.1
+            ))
+            .await
+            .unwrap();
+            assert_eq!(export_state(&page).await, "loading", "kept through a key");
+            let (x, y) = point_at(&page, A_START + 10 * 60_000).await;
+            mouse(&page, "mouseMoved", x, y, 0).await;
+            mouse(&page, "mousePressed", x, y, 1).await;
+            mouse(&page, "mouseReleased", x, y, 0).await;
+            assert_eq!(export_state(&page).await, "loading", "kept through a press");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A page left open reads the time again: after two hours a drag towards the end of the day reaches past the time the page was
+/// opened (on a pointer press), and so does a key pressed on a timeline that was already focused (no focus event then).
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_page_left_open_lets_a_selection_reach_the_new_now() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_archive(f).await;
+            let page = f.page();
+            // Focused before the clock moves, with the focus event delivered now (the tab has no OS focus under automation, so
+            // the first key would otherwise deliver it): the key must read the time itself.
+            page.send(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            )
+            .await
+            .unwrap();
+            page.evaluate("document.querySelector('#archive-timeline').focus()")
+                .await
+                .unwrap();
+            f.advance(std::time::Duration::from_secs(7_200))
+                .await
+                .unwrap();
+            let now = START_UNIX_MS + 7_200_000;
+            press(&page, "End", "End", 35, 0).await;
+            press(&page, "ArrowLeft", "ArrowLeft", 37, 8).await;
+            let (_, to) = wait_selected(&page).await;
+            assert!(
+                to > START_UNIX_MS + 3_600_000 && to <= now,
+                "the key reached {to}, the old now was {START_UNIX_MS}, the new one is {now}"
+            );
+
+            // A pointer press: it must read the time itself, too (the range is dropped first by Escape).
+            press(&page, "Escape", "Escape", 27, 0).await;
+            page.wait_for("!document.querySelector('#archive-timeline').dataset.selectionFrom")
+                .await
+                .unwrap();
+            f.advance(std::time::Duration::from_secs(3_600))
+                .await
+                .unwrap();
+            let now = START_UNIX_MS + 3 * 3_600_000;
+            // The key above read 14:00; now it is 15:00, and a drag from 14:20 to 14:24 lies past the old reading.
+            let (drag_from, drag_to) = (
+                START_UNIX_MS + 2 * 3_600_000 + 20 * 60_000,
+                START_UNIX_MS + 2 * 3_600_000 + 24 * 60_000,
+            );
+            drag(&page, drag_from, drag_to).await;
+            let (from, to) = wait_selected(&page).await;
+            assert!(
+                from > START_UNIX_MS + 2 * 3_600_000 && to <= now && to - from > 2 * 60_000,
+                "the drag gave {from}..{to}"
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// Past local midnight the calendar's today moves on: the old day loses `aria-current` and the new one gets it, when the
+/// timeline gets focus (the day shown is not changed).
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_page_left_open_past_midnight_moves_today_in_the_calendar() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_archive(f).await;
+            let page = f.page();
+            let current = |date: &'static str| {
+                format!("document.querySelector(\".archive-day[data-date='{date}']\").getAttribute('aria-current')")
+            };
+            assert_eq!(page.evaluate(&current("2026-01-15")).await.unwrap(), "date");
+            assert!(page.evaluate(&current("2026-01-16")).await.unwrap().is_null());
+            // Twelve hours is midnight; a quarter of an hour more.
+            f.advance(std::time::Duration::from_mins(735)).await.unwrap();
+            // The tab has no OS focus under automation: have it act as focused, so that `focus()` fires the event.
+            page.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await.unwrap();
+            // Nothing moved by itself.
+            assert_eq!(page.evaluate(&current("2026-01-15")).await.unwrap(), "date");
+            page.evaluate("document.querySelector('#archive-timeline').focus()").await.unwrap();
+            page.wait_for(&format!("{} === 'date'", current("2026-01-16"))).await.unwrap();
+            assert!(page.evaluate(&current("2026-01-15")).await.unwrap().is_null());
+            assert_eq!(attr(&page, "#archive-page", "day").await, "2026-01-15", "the day shown stays");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}

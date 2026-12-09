@@ -290,3 +290,106 @@ fn the_page_notice_for_every_state_of_the_page() {
         assert_eq!(n.text().is_none(), n == PageNotice::None, "{n:?}");
     }
 }
+
+// ---- #597: a cut listing and the export notice ---------------------------------------------------------------------
+
+#[test]
+fn a_cut_listing_may_hold_archive_past_the_start_of_the_last_segment_read() {
+    // One hot segment read, starting at NOON and ending 10 s later; an unread one starts at or after NOON (server order is
+    // started_at, id; segments may overlap by a few seconds).
+    let read = [seg(NOON, NOON + 10_000, StorageTier::Hot)];
+    let spans = tier_spans(&read);
+    // (partial, from, to, expected).
+    let table = [
+        (true, NOON - 2_000, NOON, false),
+        (true, NOON - 2_000, NOON + 1, true),
+        (true, NOON + 1_000, NOON + 2_000, true),
+        (true, NOON + 9_000, NOON + 10_001, true),
+        (true, NOON + 20_000, NOON + 21_000, true),
+        (false, NOON + 20_000, NOON + 21_000, false),
+        (false, NOON + 9_000, NOON + 10_001, false),
+    ];
+    for (partial, from, to, want) in table {
+        assert_eq!(
+            may_touch_archive_in(&spans, cut_after(&read, partial), from, to),
+            want,
+            "partial {partial} {from}..{to}"
+        );
+    }
+    // Nothing read from a cut listing: any range may be in the unread part.
+    assert!(may_touch_archive_in(
+        &[],
+        cut_after(&[], true),
+        NOON,
+        NOON + 1_000
+    ));
+    assert!(may_touch_archive_in(
+        &[],
+        cut_after(&[], true),
+        i64::MIN,
+        i64::MIN + 1
+    ));
+    assert!(!may_touch_archive_in(
+        &[],
+        cut_after(&[], false),
+        NOON,
+        NOON + 1_000
+    ));
+    // A listed archive span counts, cut or not.
+    let archive = tier_spans(&[seg(NOON, NOON + 10_000, StorageTier::Archive)]);
+    assert!(may_touch_archive_in(
+        &archive,
+        None,
+        NOON + 1_000,
+        NOON + 2_000
+    ));
+}
+
+#[test]
+fn the_last_read_start_is_the_latest_start_whatever_the_order_and_not_a_merged_span_start() {
+    let a = seg(NOON, NOON + 10_000, StorageTier::Hot);
+    let b = seg(NOON + 10_000, NOON + 20_000, StorageTier::Hot);
+    // Both merge into one span starting at NOON; the last segment starts 10 s later.
+    assert_eq!(cut_after(&[b, a], true), Some(NOON + 10_000));
+    assert_eq!(cut_after(&[a, b], true), Some(NOON + 10_000));
+    assert_eq!(cut_after(&[a, b], false), None);
+    assert_eq!(cut_after(&[], true), Some(i64::MIN));
+    // So a range inside the first segment is not flagged by the precise rule, and is by the spans-only one.
+    let spans = tier_spans(&[a, b]);
+    assert!(!may_touch_archive_in(
+        &spans,
+        cut_after(&[a, b], true),
+        NOON + 1,
+        NOON + 9_000
+    ));
+    assert!(may_touch_archive(&spans, true, NOON + 9_000, NOON + 9_500));
+}
+
+#[test]
+fn a_new_selection_clears_the_export_notice_unless_an_export_is_in_flight() {
+    let all = [
+        Notice::None,
+        Notice::Loading,
+        Notice::Failed,
+        Notice::ArchiveUnavailable,
+    ];
+    for notice in all {
+        assert_eq!(notice_on_new_selection(notice, false), Notice::None);
+        assert_eq!(notice_on_new_selection(notice, true), notice);
+    }
+}
+
+#[test]
+fn tiers_interleaved_out_of_order_still_split_per_run() {
+    // Given out of order; hot between two archive stretches that are closer than the merge gap.
+    let spans = tier_spans(&[
+        seg(NOON + 64_000, NOON + 120_000, StorageTier::Archive),
+        seg(NOON + 60_000, NOON + 62_000, StorageTier::Hot),
+        seg(NOON, NOON + 60_000, StorageTier::Archive),
+    ]);
+    let tiers: Vec<StorageTier> = spans.iter().map(|t| t.tier).collect();
+    assert_eq!(
+        tiers,
+        [StorageTier::Archive, StorageTier::Hot, StorageTier::Archive]
+    );
+}

@@ -334,10 +334,8 @@ impl ClipPlayer {
                     let _ = inner.signals.notice.try_set(notice);
                 }
                 Ok((blob, _)) => {
-                    if inner
-                        .download
-                        .save(&blob, &format!("{}-{from}.mp4", inner.camera))
-                    {
+                    let name = crate::archive::export_file_name(&inner.camera, from, to);
+                    if name.is_some_and(|n| inner.download.save(&blob, &n)) {
                         let _ = inner.signals.saved.try_update(|n| *n = n.saturating_add(1));
                     } else {
                         let _ = inner.signals.notice.try_set(Notice::Failed);
