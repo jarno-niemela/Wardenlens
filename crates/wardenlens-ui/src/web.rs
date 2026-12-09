@@ -428,8 +428,9 @@ pub fn page_origin() -> Option<(String, String)> {
 }
 
 /// A WebSocket the page only listens to (the event socket, task #325): calls `on_text` with every text frame and `on_close`
-/// when the socket ends. Dropping the value removes the handlers and closes the socket, so keep it for as long as the page
-/// wants events, and do not drop it from inside `on_close` (a closure must not be freed while it runs).
+/// with the close code when the socket ends (1006 when the browser saw no close frame, as on a refused upgrade). Dropping the
+/// value removes the handlers and closes the socket, so keep it for as long as the page wants events, and do not drop it from
+/// inside `on_close` (a closure must not be freed while it runs).
 pub struct EventSocket {
     socket: web_sys::WebSocket,
     _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
@@ -443,7 +444,7 @@ impl EventSocket {
         url: &str,
         max_text: usize,
         on_text: impl Fn(String) + 'static,
-        on_close: impl Fn() + 'static,
+        on_close: impl Fn(u16) + 'static,
     ) -> Option<Self> {
         let socket = web_sys::WebSocket::new(url).ok()?;
         let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
@@ -458,7 +459,10 @@ impl EventSocket {
                 on_text(String::from(text.clone()));
             },
         );
-        let on_close = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_| on_close());
+        let on_close =
+            Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |event: web_sys::CloseEvent| {
+                on_close(event.code());
+            });
         socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         Some(Self {

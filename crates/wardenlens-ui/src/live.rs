@@ -20,6 +20,7 @@ use crate::api::client::Client;
 use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS, LIST_EVENTS};
 use crate::api::types::{CameraDto, CameraList, EventList, Preferences};
 use crate::event_link::EventLink;
+use crate::event_stream::LinkState;
 use crate::layout::{Layout, Viewport, layout, more_count};
 use crate::motion::{Lists, Motion, MotionStore, RecapStatus, list_pairs};
 use crate::player::{Status, TileStream};
@@ -374,7 +375,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         answered: RwSignal::new(false),
     };
     provide_context(motions);
-    let feed_live = RwSignal::new(false);
+    let feed_live = RwSignal::new(LinkState::Connecting);
     let link = Rc::new(MotionLink {
         alive: Cell::new(true),
         synced: Cell::new(false),
@@ -399,9 +400,15 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         },
         {
             let link = Rc::clone(&link);
-            move |live| {
-                link.synced.set(live);
-                let _ = feed_live.try_set(live);
+            move |state| {
+                if state == LinkState::SignedOut {
+                    // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
+                    let _ = session.try_update(|s| {
+                        *s = s.after_error(&crate::api::client::ApiError::Unauthenticated);
+                    });
+                }
+                link.synced.set(state == LinkState::Live);
+                let _ = feed_live.try_set(state);
             }
         },
     );
@@ -511,11 +518,26 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             class="live"
             id=hooks::PAGE
             data-ws-sessions=crate::player::ws_sessions()
-            data-motion-feed=move || if feed_live.get() { "synced" } else { "connecting" }
+            data-motion-feed=move || match feed_live.get() {
+                LinkState::Live => "synced",
+                LinkState::Connecting => "connecting",
+                LinkState::Busy => "busy",
+                LinkState::SignedOut => "signed-out",
+            }
             data-motion-now=move || clock.get()
         >
             <h1 class="sr-only">"Live"</h1>
             <Notices feed />
+            {move || {
+                (feed_live.get() == LinkState::Busy)
+                    .then(|| {
+                        view! {
+                            <p class="notice" id="live-busy" role="status">
+                                "Server busy, retrying: motion updates will resume."
+                            </p>
+                        }
+                    })
+            }}
             <div
                 class="live-grid"
                 id=hooks::GRID

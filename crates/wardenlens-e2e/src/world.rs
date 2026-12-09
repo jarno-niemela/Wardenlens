@@ -266,6 +266,12 @@ impl World {
         self.events.close(id, at_ms)
     }
 
+    /// Closes every event socket with `1001` (a service shutdown, ADR 0007 section 9), and, the signal being sticky, any socket
+    /// opened after it: a page that reconnects keeps being closed. The close code the page sees is the real server's.
+    pub fn stop_event_sockets(&self) {
+        self.events.stop_sockets();
+    }
+
     /// The requests to the events list so far, in order: what filter and cursor the page asked for.
     #[must_use]
     pub fn event_queries(&self) -> Vec<EventQuery> {
@@ -314,6 +320,12 @@ impl World {
     #[must_use]
     pub fn requests(&self) -> Vec<String> {
         self.requests.all()
+    }
+
+    /// Resolves once the server has seen `n` requests whose `path?query` starts with `prefix` (an event-driven wait, no sleep;
+    /// wrap it in a hang guard). The event socket's upgrades are logged too, so a test counts the page's reconnects with it.
+    pub async fn wait_for_requests(&self, prefix: &str, n: usize) {
+        self.requests.wait_for_count(prefix, n).await;
     }
 
     /// The requests to the clip route so far, in order: what range the page asked for and whether it asked for a

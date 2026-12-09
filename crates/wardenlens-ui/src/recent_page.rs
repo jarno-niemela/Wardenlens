@@ -35,6 +35,7 @@ use crate::api::client::{ApiError, Client};
 use crate::api::ops::{LIST_CAMERAS, LIST_EVENTS};
 use crate::api::types::{CameraDto, CameraList, EventDto, EventList};
 use crate::event_link::EventLink;
+use crate::event_stream::LinkState;
 use crate::event_stream::Step;
 use crate::recent::{
     Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, RequeryEnd, card_href, duration_text,
@@ -70,8 +71,8 @@ struct Ctx {
     more: RwSignal<More>,
     /// The number of the newest load; an answer to an older one is dropped.
     generation: RwSignal<u64>,
-    /// The event socket has delivered its snapshot.
-    live: RwSignal<bool>,
+    /// The state of the event socket: whether it has delivered its snapshot, is waiting to reconnect (busy or not), or ended the session.
+    live: RwSignal<LinkState>,
 }
 
 async fn fetch_page(query: Query, cursor: Option<String>) -> Result<EventList, ApiError> {
@@ -247,7 +248,10 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     // The base a snapshot saved before it merged (none: the list was empty, so the filter's start, which for "any time" is
     // no `from` at all), else the older of the unconfirmed open cards and the newest card: after a long gap the merged
     // snapshot's open events are newer than everything missed, so counting from them would skip the closes and events of
-    // the gap.
+    // the gap. An old card stuck open can pull that base far back and so widen the requery, but the cost stays bounded: the
+    // loop below lists at most `MAX_PAGES` pages, the kind cap of 7 days still applies (`Query::requery_for`), and requeries
+    // are serialized: one runs at a time and at most one more waits. Neither the reconnect backoff nor anything else limits
+    // their rate: one connection can send many `resync` and snapshot pairs without closing.
     let (saved_base, lookback) = ctx
         .feed
         .try_update(|feed| {
@@ -355,7 +359,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         load: RwSignal::new(Load::Loading),
         more: RwSignal::new(More::Idle),
         generation: RwSignal::new(0),
-        live: RwSignal::new(false),
+        live: RwSignal::new(LinkState::Connecting),
     };
     let cameras = RwSignal::new(Vec::<CameraDto>::new());
     let cameras_answered = RwSignal::new(false);
@@ -372,8 +376,12 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
             let link = Rc::clone(&link);
             move |step| on_step(&link, ctx, step)
         },
-        move |live| {
-            let _ = ctx.live.try_set(live);
+        move |state| {
+            if state == LinkState::SignedOut {
+                // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
+                end_session_on_401(ctx, &ApiError::Unauthenticated);
+            }
+            let _ = ctx.live.try_set(state);
         },
     );
     // The first render and every change of the filter start a load.
@@ -474,7 +482,12 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         <section
             class="recent"
             id="recent-page"
-            data-live=move || if ctx.live.get() { "synced" } else { "connecting" }
+            data-live=move || match ctx.live.get() {
+                LinkState::Live => "synced",
+                LinkState::Connecting => "connecting",
+                LinkState::Busy => "busy",
+                LinkState::SignedOut => "signed-out",
+            }
             data-load=move || match ctx.load.get() {
                 Load::Loading => "loading",
                 Load::Ready => "ready",
@@ -485,6 +498,16 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
             data-pages=move || ctx.feed.with(Feed::pages)
         >
             <h1>"Recent"</h1>
+            {move || {
+                (ctx.live.get() == LinkState::Busy)
+                    .then(|| {
+                        view! {
+                            <p class="notice" id="recent-busy" role="status">
+                                "Server busy, retrying: live updates will resume."
+                            </p>
+                        }
+                    })
+            }}
             <form class="recent-filters" id="recent-filters" on:submit=|ev| ev.prevent_default()>
                 <label class="recent-field">
                     <span>"Camera"</span>
