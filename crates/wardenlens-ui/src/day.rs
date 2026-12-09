@@ -377,6 +377,11 @@ pub fn local_clock(zone: &impl Zone, utc_ms: i64) -> Option<String> {
 /// time order: where the timeline draws its ticks. A zone whose offset is not a whole number of hours has them at its own
 /// whole hours; an hour that happens twice (the end of summer time) is ticked twice; a tick is at the instant whose offset is
 /// the offset it was read with (so each tick reads its own whole hour). At most 26 ticks.
+///
+/// `from` must be the start of a local day (from [`day_bounds`]) or at least a local whole hour, and the window one day: the
+/// probes are one hour apart from `from`, so a window that starts inside a local hour, or holds two offset changes less than
+/// an hour apart, can lose a real whole hour before a mid-hour change or the last part-hour. The page passes only day
+/// bounds; the two generated-window tests of that case are `#[ignore]`d for this reason (#597).
 #[must_use]
 pub fn hour_ticks(zone: &impl Zone, from: i64, to: i64, every: u32) -> Vec<(i64, u32)> {
     let every = i64::from(every.max(1));

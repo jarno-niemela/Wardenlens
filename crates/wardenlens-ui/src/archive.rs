@@ -140,18 +140,48 @@ pub fn touches_archive(spans: &[TierSpan], from_ms: i64, to_ms: i64) -> bool {
 }
 
 /// Whether the range `from_ms..to_ms` may reach into the archive: it touches an archive-tier span, or the listing was cut
-/// short (`partial`) and the range reaches past the end of what was read (the listing is in time order, so the unread
-/// part is the later one and may hold archive segments). With a listing that is cut and empty nothing was read at all.
+/// short and an unread segment may overlap it.
+///
+/// `cut` is `None` for a complete listing. For a cut one it is `Some(start of the last segment read)`: the server pages by
+/// `started_at`, then id (the start-order contract of the recordings listing), so every unread segment starts at or after
+/// it, and the range may reach one only when it ends after that start (segments may overlap by up to
+/// `MAX_SEGMENT_OVERLAP_MS`, so the end of what was read is no bound). A cut listing with nothing read passes `i64::MIN`:
+/// every range may be in the unread part.
+#[must_use]
+pub fn may_touch_archive_in(
+    spans: &[TierSpan],
+    cut: Option<i64>,
+    from_ms: i64,
+    to_ms: i64,
+) -> bool {
+    touches_archive(spans, from_ms, to_ms)
+        || cut.is_some_and(|last_read_start| to_ms > last_read_start)
+}
+
+/// [`may_touch_archive_in`] for a caller that has only the merged `spans` of what was read: the start of the last span stands
+/// for the start of the last segment read (never later than it, so the answer is never less cautious). With `partial` false
+/// the listing is complete.
 #[must_use]
 pub fn may_touch_archive(spans: &[TierSpan], partial: bool, from_ms: i64, to_ms: i64) -> bool {
-    if touches_archive(spans, from_ms, to_ms) {
-        return true;
-    }
-    if !partial {
-        return false;
-    }
-    let read_until = spans.iter().map(|t| t.span.end_ms).max();
-    read_until.is_none_or(|end| to_ms > end)
+    let last_start = spans
+        .iter()
+        .map(|t| t.span.start_ms)
+        .max()
+        .unwrap_or(i64::MIN);
+    may_touch_archive_in(spans, partial.then_some(last_start), from_ms, to_ms)
+}
+
+/// The `cut` of [`may_touch_archive_in`] for a listing: `None` when complete, else the latest start among the segments read
+/// (`i64::MIN` when none).
+#[must_use]
+pub fn cut_after(segments: &[Listed], partial: bool) -> Option<i64> {
+    partial.then(|| {
+        segments
+            .iter()
+            .map(|s| s.recorded.start_ms)
+            .max()
+            .unwrap_or(i64::MIN)
+    })
 }
 
 /// The export notice after a new selection starts: cleared, unless an export is in flight (its notice is the live one).

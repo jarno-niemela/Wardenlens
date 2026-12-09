@@ -574,3 +574,24 @@ fn ticks_are_at_the_local_hours_and_skip_or_repeat_what_the_zone_does() {
     assert_eq!(ticks.len(), 23);
     assert_eq!(ticks[0], (day_from + H, 1));
 }
+
+#[test]
+fn lord_howe_days_tick_exactly_the_hours_that_exist() {
+    // 2026-04-05, back: at 02:00 the clock reads 01:30, so 01:00 happens once and every hour 0..=23 is ticked once.
+    let (from, to) = bounds(&LORD_HOWE, 2026, 4, 5).unwrap();
+    let hours: Vec<u32> = hour_ticks(&LORD_HOWE, from, to, 1)
+        .iter()
+        .map(|t| t.1)
+        .collect();
+    assert_eq!(hours, (0..=23).collect::<Vec<u32>>());
+    assert_eq!(hours.iter().filter(|h| **h == 1).count(), 1);
+    // 2026-10-04, forward: at 02:00 the clock reads 02:30, so there is no 02:00: 23 ticks, no 2.
+    let (from, to) = bounds(&LORD_HOWE, 2026, 10, 4).unwrap();
+    let hours: Vec<u32> = hour_ticks(&LORD_HOWE, from, to, 1)
+        .iter()
+        .map(|t| t.1)
+        .collect();
+    let want: Vec<u32> = (0..=23).filter(|h| *h != 2).collect();
+    assert_eq!(hours, want);
+    assert_eq!(hours.len(), 23);
+}

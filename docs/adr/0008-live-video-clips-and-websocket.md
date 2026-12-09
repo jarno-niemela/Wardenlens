@@ -745,10 +745,12 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   unavailable": it is shown as such and **not asked again** (the busy and index-unavailable `503`s carry `Retry-After: 5` and are
   retried as before).
 - **Amended by #597 (Archive follow-ups):** *Tier spans* are merged in start order and a segment of the other tier ends the run, so
-  one tier's segments are never merged across the other's (archive, a short hot segment, archive is three spans). *Cut listings:* when
-  the page's listing was cut short (`partial`), a range that reaches past the end of what was read counts as possibly archive for the
-  `503` rule above, because the unread, later part may hold archive segments. *Stale clock:* the page reads `now` and today again when a
-  selection starts or the timeline gets focus. A new selection clears the export notice unless an export is in flight. The archive `503`
+  one tier's segments are never merged across the other's (archive, a short hot segment, archive is three spans). *Cut listings:* the recordings listing is in start order (`started_at`, then id), and segments may overlap by up to
+  `MAX_SEGMENT_OVERLAP_MS`. When the page's listing was cut short (`partial`), a range that ends after the **start of the last segment
+  read** counts as possibly archive for the `503` rule above, because every unread segment starts at or after that start and may overlap
+  the range (the end of what was read is no bound); a cut listing with nothing read counts every range as possibly archive. *Stale clock:*
+  the page reads `now` and today again on a pointer press on the timeline, on any key pressed on the timeline and when it gets focus
+  (today is set only when the day changed). A new selection clears the export notice unless an export is in flight. The archive `503`
   is still told apart only by the missing `Retry-After`: this ADR defines no error `code` for it, so a proxy's bare `503` to a range
   that touches the archive is labelled the same (follow-up once the server names one).
 

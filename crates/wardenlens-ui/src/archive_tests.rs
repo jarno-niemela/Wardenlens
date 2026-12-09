@@ -294,12 +294,16 @@ fn the_page_notice_for_every_state_of_the_page() {
 // ---- #597: a cut listing and the export notice ---------------------------------------------------------------------
 
 #[test]
-fn a_cut_listing_may_hold_archive_past_what_was_read() {
-    let spans = tier_spans(&[seg(NOON, NOON + 10_000, StorageTier::Hot)]);
-    // (partial, from, to, expected): inside the read part, touching its end, past it, and the complete listing.
+fn a_cut_listing_may_hold_archive_past_the_start_of_the_last_segment_read() {
+    // One hot segment read, starting at NOON and ending 10 s later; an unread one starts at or after NOON (server order is
+    // started_at, id; segments may overlap by a few seconds).
+    let read = [seg(NOON, NOON + 10_000, StorageTier::Hot)];
+    let spans = tier_spans(&read);
+    // (partial, from, to, expected).
     let table = [
-        (true, NOON + 1_000, NOON + 2_000, false),
-        (true, NOON + 9_000, NOON + 10_000, false),
+        (true, NOON - 2_000, NOON, false),
+        (true, NOON - 2_000, NOON + 1, true),
+        (true, NOON + 1_000, NOON + 2_000, true),
         (true, NOON + 9_000, NOON + 10_001, true),
         (true, NOON + 20_000, NOON + 21_000, true),
         (false, NOON + 20_000, NOON + 21_000, false),
@@ -307,22 +311,58 @@ fn a_cut_listing_may_hold_archive_past_what_was_read() {
     ];
     for (partial, from, to, want) in table {
         assert_eq!(
-            may_touch_archive(&spans, partial, from, to),
+            may_touch_archive_in(&spans, cut_after(&read, partial), from, to),
             want,
             "partial {partial} {from}..{to}"
         );
     }
     // Nothing read from a cut listing: any range may be in the unread part.
-    assert!(may_touch_archive(&[], true, NOON, NOON + 1_000));
-    assert!(!may_touch_archive(&[], false, NOON, NOON + 1_000));
+    assert!(may_touch_archive_in(
+        &[],
+        cut_after(&[], true),
+        NOON,
+        NOON + 1_000
+    ));
+    assert!(may_touch_archive_in(
+        &[],
+        cut_after(&[], true),
+        i64::MIN,
+        i64::MIN + 1
+    ));
+    assert!(!may_touch_archive_in(
+        &[],
+        cut_after(&[], false),
+        NOON,
+        NOON + 1_000
+    ));
     // A listed archive span counts, cut or not.
     let archive = tier_spans(&[seg(NOON, NOON + 10_000, StorageTier::Archive)]);
-    assert!(may_touch_archive(
+    assert!(may_touch_archive_in(
         &archive,
-        false,
+        None,
         NOON + 1_000,
         NOON + 2_000
     ));
+}
+
+#[test]
+fn the_last_read_start_is_the_latest_start_whatever_the_order_and_not_a_merged_span_start() {
+    let a = seg(NOON, NOON + 10_000, StorageTier::Hot);
+    let b = seg(NOON + 10_000, NOON + 20_000, StorageTier::Hot);
+    // Both merge into one span starting at NOON; the last segment starts 10 s later.
+    assert_eq!(cut_after(&[b, a], true), Some(NOON + 10_000));
+    assert_eq!(cut_after(&[a, b], true), Some(NOON + 10_000));
+    assert_eq!(cut_after(&[a, b], false), None);
+    assert_eq!(cut_after(&[], true), Some(i64::MIN));
+    // So a range inside the first segment is not flagged by the precise rule, and is by the spans-only one.
+    let spans = tier_spans(&[a, b]);
+    assert!(!may_touch_archive_in(
+        &spans,
+        cut_after(&[a, b], true),
+        NOON + 1,
+        NOON + 9_000
+    ));
+    assert!(may_touch_archive(&spans, true, NOON + 9_000, NOON + 9_500));
 }
 
 #[test]

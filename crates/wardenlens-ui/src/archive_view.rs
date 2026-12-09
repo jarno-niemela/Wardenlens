@@ -17,9 +17,9 @@ use crate::api::client::Client;
 use crate::api::ops::LIST_CAMERAS;
 use crate::api::types::{CameraDto, CameraList};
 use crate::archive::{
-    Listed, PageNotice, TICK_EVERY_HOURS, TierSpan, archive_data_ready, export_file_name, hooks,
-    listed_spans, may_touch_archive, notice_on_new_selection, page_notice, selection_text,
-    tier_attribute, tier_badge, tier_spans,
+    Listed, PageNotice, TICK_EVERY_HOURS, TierSpan, archive_data_ready, cut_after,
+    export_file_name, hooks, listed_spans, may_touch_archive_in, notice_on_new_selection,
+    page_notice, selection_text, tier_attribute, tier_badge, tier_spans,
 };
 use crate::day::{
     CivilDate, WEEKDAY_NAMES, day_bounds, day_label, day_offset_label, hour_ticks, local_clock,
@@ -62,7 +62,8 @@ struct Feed {
     load: RwSignal<Load>,
     segments: RwSignal<Vec<Listed>>,
     partial: RwSignal<bool>,
-    /// The time the listing was read: the selection may not reach past it.
+    /// The page's clock: the selection may not reach past it. Set when a listing is read and again when a selection starts or
+    /// the timeline gets focus, so a page left open does not hold an old time.
     now: RwSignal<i64>,
     /// The number of the newest request; an answer to an older one is dropped.
     seq: RwSignal<u32>,
@@ -229,7 +230,11 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     let refresh_clock = move || {
         let now = now_ms();
         let _ = feed.now.try_set(now);
-        let _ = today.try_set(local_day_of(now).or_else(|| CivilDate::new(2026, 1, 1)));
+        // Only a change notifies: the calendar is rebuilt from `today`, and a key repeat must not rebuild it.
+        let day_now = local_day_of(now).or_else(|| CivilDate::new(2026, 1, 1));
+        if today.try_get_untracked().is_some_and(|d| d != day_now) {
+            let _ = today.try_set(day_now);
+        }
     };
     let selection = RwSignal::new(None::<Selection>);
     let dragging = RwSignal::new(false);
@@ -411,7 +416,10 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         };
         // A listing that was cut short may hide archive segments past what it read.
         let partial = feed.partial.get_untracked();
-        let touches = spans.with_untracked(|s| may_touch_archive(s, partial, p.from_ms, p.to_ms));
+        let cut = feed
+            .segments
+            .with_untracked(|segments| cut_after(segments, partial));
+        let touches = spans.with_untracked(|s| may_touch_archive_in(s, cut, p.from_ms, p.to_ms));
         let _ = hold.try_with_value(|hold| export(hold, export_state, session, id, p, touches));
     };
     let clear = move |_| selection.set(None);
