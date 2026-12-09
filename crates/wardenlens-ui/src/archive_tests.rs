@@ -290,3 +290,66 @@ fn the_page_notice_for_every_state_of_the_page() {
         assert_eq!(n.text().is_none(), n == PageNotice::None, "{n:?}");
     }
 }
+
+// ---- #597: a cut listing and the export notice ---------------------------------------------------------------------
+
+#[test]
+fn a_cut_listing_may_hold_archive_past_what_was_read() {
+    let spans = tier_spans(&[seg(NOON, NOON + 10_000, StorageTier::Hot)]);
+    // (partial, from, to, expected): inside the read part, touching its end, past it, and the complete listing.
+    let table = [
+        (true, NOON + 1_000, NOON + 2_000, false),
+        (true, NOON + 9_000, NOON + 10_000, false),
+        (true, NOON + 9_000, NOON + 10_001, true),
+        (true, NOON + 20_000, NOON + 21_000, true),
+        (false, NOON + 20_000, NOON + 21_000, false),
+        (false, NOON + 9_000, NOON + 10_001, false),
+    ];
+    for (partial, from, to, want) in table {
+        assert_eq!(
+            may_touch_archive(&spans, partial, from, to),
+            want,
+            "partial {partial} {from}..{to}"
+        );
+    }
+    // Nothing read from a cut listing: any range may be in the unread part.
+    assert!(may_touch_archive(&[], true, NOON, NOON + 1_000));
+    assert!(!may_touch_archive(&[], false, NOON, NOON + 1_000));
+    // A listed archive span counts, cut or not.
+    let archive = tier_spans(&[seg(NOON, NOON + 10_000, StorageTier::Archive)]);
+    assert!(may_touch_archive(
+        &archive,
+        false,
+        NOON + 1_000,
+        NOON + 2_000
+    ));
+}
+
+#[test]
+fn a_new_selection_clears_the_export_notice_unless_an_export_is_in_flight() {
+    let all = [
+        Notice::None,
+        Notice::Loading,
+        Notice::Failed,
+        Notice::ArchiveUnavailable,
+    ];
+    for notice in all {
+        assert_eq!(notice_on_new_selection(notice, false), Notice::None);
+        assert_eq!(notice_on_new_selection(notice, true), notice);
+    }
+}
+
+#[test]
+fn tiers_interleaved_out_of_order_still_split_per_run() {
+    // Given out of order; hot between two archive stretches that are closer than the merge gap.
+    let spans = tier_spans(&[
+        seg(NOON + 64_000, NOON + 120_000, StorageTier::Archive),
+        seg(NOON + 60_000, NOON + 62_000, StorageTier::Hot),
+        seg(NOON, NOON + 60_000, StorageTier::Archive),
+    ]);
+    let tiers: Vec<StorageTier> = spans.iter().map(|t| t.tier).collect();
+    assert_eq!(
+        tiers,
+        [StorageTier::Archive, StorageTier::Hot, StorageTier::Archive]
+    );
+}

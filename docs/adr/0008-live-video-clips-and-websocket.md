@@ -744,6 +744,13 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   size bounds, saved through a link. A `503` with **no `Retry-After`** to a range that reaches an archive-tier span is "the archive is
   unavailable": it is shown as such and **not asked again** (the busy and index-unavailable `503`s carry `Retry-After: 5` and are
   retried as before).
+- **Amended by #597 (Archive follow-ups):** *Tier spans* are merged in start order and a segment of the other tier ends the run, so
+  one tier's segments are never merged across the other's (archive, a short hot segment, archive is three spans). *Cut listings:* when
+  the page's listing was cut short (`partial`), a range that reaches past the end of what was read counts as possibly archive for the
+  `503` rule above, because the unread, later part may hold archive segments. *Stale clock:* the page reads `now` and today again when a
+  selection starts or the timeline gets focus. A new selection clears the export notice unless an export is in flight. The archive `503`
+  is still told apart only by the missing `Retry-After`: this ADR defines no error `code` for it, so a proxy's bare `503` to a range
+  that touches the archive is labelled the same (follow-up once the server names one).
 
 ### 11. Tests the implementing tasks must write
 
