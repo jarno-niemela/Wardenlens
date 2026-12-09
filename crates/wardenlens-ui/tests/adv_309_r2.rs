@@ -160,7 +160,7 @@ fn play_from_inside_and_before_a_span() {
 // ---- snapping picks the span pointed at ---------------------------------------------------------------------------
 
 proptest! {
-    /// Between two spans, a click goes to the nearer one when both are within reach, and is never moved further from
+    /// Between two spans, a click goes to the nearer one (the earlier on an exact tie) when both are within reach, and is never moved further from
     /// the click than the reach (snapped) or to anything but the next span's start (not snapped).
     #[test]
     fn snapping_goes_to_the_nearer_span(
@@ -174,12 +174,28 @@ proptest! {
         let ms = a.end_ms + (gap as f64 * at) as i64;
         let from = play_from(&[a, b], ms).expect("something after");
         let (da, db) = (ms - a.end_ms, b.start_ms - ms);
-        if da <= CLICK_SLACK_MS && da < db {
+        if da <= CLICK_SLACK_MS && da <= db {
             prop_assert!(from <= a.end_ms && from >= a.start_ms, "{ms} -> {from}");
         } else {
             prop_assert_eq!(from, b.start_ms);
         }
     }
+}
+
+/// #613: a click exactly halfway between two spans, both within reach, plays the earlier span.
+#[test]
+fn an_exact_tie_goes_to_the_earlier_span() {
+    let a = Span {
+        start_ms: T0,
+        end_ms: T0 + 1,
+    };
+    let b = Span {
+        start_ms: a.end_ms + 5_126,
+        end_ms: a.end_ms + 5_127,
+    };
+    let ms = a.end_ms + 2_563;
+    assert_eq!((ms - a.end_ms, b.start_ms - ms), (2_563, 2_563));
+    assert_eq!(play_from(&[a, b], ms), Some(a.end_ms - 1));
 }
 
 // ---- the seek inside a clip ---------------------------------------------------------------------------------------

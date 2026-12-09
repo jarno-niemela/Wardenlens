@@ -262,7 +262,7 @@ fn distance_to(span: &Span, ms: i64) -> i64 {
 /// Where a click at `ms` plays from, agreeing with what the timeline draws. A click on a span, or within
 /// [`CLICK_SLACK_MS`] of one (the rectangle of a short recording is drawn wider than the recording), plays that span from
 /// `ms` clamped into the span (a time at or past its end is `playable_end`, never the exclusive end: the clip route has
-/// nothing there); where two spans are in reach, the nearer. Anywhere else a click in a gap plays the start of the next
+/// nothing there); where two spans are in reach, the nearer (on an equal distance, the earlier span). Anywhere else a click in a gap plays the start of the next
 /// span, and after the last one it plays nothing. `spans` is in time order, as [`merge_spans`] returns it.
 #[must_use]
 pub fn play_from(spans: &[Span], ms: i64) -> Option<i64> {
