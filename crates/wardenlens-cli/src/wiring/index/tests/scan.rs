@@ -1015,12 +1015,20 @@ pub(super) fn storage_type_alias(code: &str) -> bool {
     })
 }
 
+/// Whether `path` is `wiring/index/<name>`: a whole path component each, so `sub_index/events.rs`
+/// and `awiring/index/events.rs` are not (#601; `ends_with("index/events.rs")` accepted both). The
+/// real walk gives absolute paths; the tests of the scan also give the relative one.
+pub(super) fn is_wiring_index_file(path: &str, name: &str) -> bool {
+    let tail = format!("wiring/index/{name}");
+    path == tail || path.ends_with(&format!("/{tail}"))
+}
+
 /// `auth.rs` implements the auth ports for `SharedIndex` and `events.rs` the event ports (each its
 /// allowed set); no other source implements anything for it.
 pub(super) fn check_shared_index_impls_elsewhere(path: &str, code: &str) {
-    if path.ends_with("index/auth.rs") {
+    if is_wiring_index_file(path, "auth.rs") {
         check_shared_index_impls(path, code, &AUTH_IMPLS);
-    } else if path.ends_with("index/events.rs") {
+    } else if is_wiring_index_file(path, "events.rs") {
         check_shared_index_impls(path, code, &EVENT_IMPLS);
     } else {
         assert!(
@@ -1094,7 +1102,7 @@ pub(super) fn check_other_source(path: &str, code: &str) {
         );
     }
     assert!(
-        !(path.ends_with("index/auth.rs") || path.ends_with("index/events.rs"))
+        !(is_wiring_index_file(path, "auth.rs") || is_wiring_index_file(path, "events.rs"))
             || !code.contains("cfg"),
         "{path}: `cfg` in auth.rs or events.rs (their helpers pick the share)"
     );

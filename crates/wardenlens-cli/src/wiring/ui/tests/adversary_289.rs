@@ -315,7 +315,7 @@ fn every_refusal_logs_one_error_line_without_path_or_name() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let loaded = tracing::subscriber::with_default(subscriber, || {
+        let loaded = crate::test_support::with_default(subscriber, || {
             runtime.block_on(load_for_serve(Some(dir.path()))).is_some()
         });
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();

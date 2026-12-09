@@ -300,7 +300,7 @@ mod logging {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let loaded = tracing::subscriber::with_default(subscriber, || {
+        let loaded = crate::test_support::with_default(subscriber, || {
             runtime.block_on(load_for_serve(dir)).is_some()
         });
         (loaded, capture.text())
