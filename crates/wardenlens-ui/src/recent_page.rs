@@ -222,18 +222,20 @@ fn on_step(link: &Rc<Link>, ctx: Ctx, step: Step) {
             let Some(query) = query else {
                 return;
             };
-            let stale = ctx
+            // The feed alone decides: before the first page it says no (the requery runs from `finish_first`, after the page, so
+            // it cannot race it), after it, yes for a reconnect, a late first snapshot or an omitted open card.
+            let now = ctx
                 .feed
                 .try_update(|feed| feed.apply_snapshot(&query, open, requery))
                 .unwrap_or(false);
-            if requery || stale {
+            if now {
                 run_requery(link, ctx);
             }
         }
     }
 }
 
-/// Lists again from the base the feed gives (an hour before it) and merges what comes by event id. One at a time: a request made while
+/// Lists again from the base the feed gives (an hour before it after a reconnect, a minute before it otherwise) and merges what comes by event id. One at a time: a request made while
 /// one runs is run once more after it.
 fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     if link.requery_running.replace(true) {
@@ -246,10 +248,18 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     // no `from` at all), else the older of the unconfirmed open cards and the newest card: after a long gap the merged
     // snapshot's open events are newer than everything missed, so counting from them would skip the closes and events of
     // the gap.
-    let saved_base = ctx.feed.try_update(Feed::take_requery_base).flatten();
+    let (saved_base, lookback) = ctx
+        .feed
+        .try_update(|feed| {
+            let lookback = feed.requery_lookback();
+            (feed.take_requery_base(), lookback)
+        })
+        .unwrap_or((None, true));
     let id = ctx.generation.try_get_untracked();
-    let query = base.and_then(|base| base.requery_from(saved_base, now));
+    let query = base.and_then(|base| base.requery_for(saved_base, lookback, now));
     let (Some(query), Some(id)) = (query, id) else {
+        // No request can be written: never skip silently, the list is cut.
+        let _ = ctx.feed.try_update(Feed::mark_cut);
         end_requery(link, ctx);
         return;
     };

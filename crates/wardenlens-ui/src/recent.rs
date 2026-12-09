@@ -42,6 +42,10 @@ pub const PAGE_LIMIT: u32 = 50;
 pub const MAX_PAGES: usize = 10;
 /// Most cards the list holds: the pages that can be loaded and a hundred live arrivals. Past it the oldest cards go.
 pub const MAX_CARDS: usize = 600;
+/// How far before the newest card a requery without lookback counts: events dated a little before a newer one that the
+/// server stored after the page was read (sources date their events by their own clocks). Far below a page of events on
+/// any ordinary camera, so the requery stays one request.
+pub const REQUERY_SLACK_MS: i64 = 60_000;
 /// The longest a closed event lasts (`wardenlens_core::events::MAX_EVENT_DURATION_MS`, ADR 0007 section 8), milliseconds.
 /// A copy (the UI does not depend on the core crate): it is not in the specification, so no test here reads it from the
 /// server; the requery tests pin how it is used.
@@ -291,18 +295,43 @@ impl Query {
             }
     }
 
-    /// The query that fetches what a gap in the socket may have missed: from an hour (the longest event) before the newest
-    /// card, never before the filter's own start, with no upper bound unless a kind needs one (then `now_ms` plus [`KIND_REQUERY_SLACK_MS`], with the span
-    /// kept to seven days). `None` only if the dates cannot be written.
-    pub fn requery(&self, newest_started_ms: i64, now_ms: i64) -> Option<Self> {
-        self.requery_from(Some(newest_started_ms), now_ms)
+    /// The query that fetches what a gap in the socket may have missed, from `base_ms`, an hour (the longest event) before it:
+    /// the lookback of a reconnect, whose gap can hide an event that opened before the newest card and closed during it.
+    /// See [`Query::requery_for`].
+    pub fn requery_from(&self, base_ms: Option<i64>, now_ms: i64) -> Option<Self> {
+        self.requery_for(base_ms, true, now_ms)
     }
 
-    /// [`Query::requery`] from a base that may be absent: `None` is "from the filter's start", so for the range "any time"
-    /// the request has no `from` at all (a gap of any length is covered, up to the page cap), instead of a fallback window
-    /// that could start after the gap's events.
-    pub fn requery_from(&self, base_ms: Option<i64>, now_ms: i64) -> Option<Self> {
-        let mut from = base_ms.map(|base| base.saturating_sub(MAX_EVENT_DURATION_MS));
+    /// The query that fetches what a gap may have missed: from `base_ms` (`None` is the filter's start, so for the range "any
+    /// time" no `from` at all: a gap of any length is covered, up to the page cap), never before the filter's own start,
+    /// with no upper bound unless a kind needs one (then `now_ms` plus [`KIND_REQUERY_SLACK_MS`], with the span kept to
+    /// seven days).
+    ///
+    /// `lookback` counts from [`MAX_EVENT_DURATION_MS`] before the base (a reconnect). Without it the gap is only what
+    /// happened since the page was read (the first snapshot's, or one that waited for the first page): everything that was
+    /// open at the read is a card, so only a short [`REQUERY_SLACK_MS`] is counted back, and an ordinary or busy first
+    /// load costs one short request.
+    ///
+    /// A base that cannot be written as a date (a camera clock far in the future or the past) is dropped for a query that
+    /// has no `from` of its own ("any time"): the request then reads from the beginning rather than nothing. `None` only
+    /// if no request can be written at all; the caller must then say the list is cut.
+    pub fn requery_for(&self, base_ms: Option<i64>, lookback: bool, now_ms: i64) -> Option<Self> {
+        let back = if lookback {
+            MAX_EVENT_DURATION_MS
+        } else {
+            REQUERY_SLACK_MS
+        };
+        self.requery_counting(base_ms.map(|base| base.saturating_sub(back)), now_ms)
+            .or_else(|| {
+                // An "any time" query with a base outside the dates the UI writes: no `from`.
+                (base_ms.is_some() && self.from_ms.is_none())
+                    .then(|| self.requery_counting(None, now_ms))
+                    .flatten()
+            })
+    }
+
+    fn requery_counting(&self, from: Option<i64>, now_ms: i64) -> Option<Self> {
+        let mut from = from;
         if let Some(start) = self.from_ms {
             from = Some(from.map_or(start, |f| f.max(start)));
         }
@@ -360,8 +389,9 @@ enum PendingBase {
     NoneSaved,
     /// The list was empty: count from the filter's start.
     FromFilterStart,
-    /// Count from this time (the older of two, when two were saved).
-    From(i64),
+    /// Count from this time (the older of two, when two were saved). `lookback`: an hour before it (a reconnect saved it); else
+    /// only the short slack (the gap is what happened since the first page was read).
+    From { at: i64, lookback: bool },
 }
 
 /// The cards, newest first, one per event id, bounded by [`MAX_CARDS`] and [`MAX_PAGES`].
@@ -457,21 +487,28 @@ impl Feed {
         });
         match pending {
             PendingBase::FromFilterStart => None,
-            PendingBase::From(saved) => Some(saved).into_iter().chain(unconfirmed).min(),
+            PendingBase::From { at, .. } => Some(at).into_iter().chain(unconfirmed).min(),
             PendingBase::NoneSaved => unconfirmed.chain(self.newest_started()).min(),
         }
     }
 
-    /// Puts a base back after a requery that failed partway, so the next requery counts from it again.
-    pub fn restore_requery_base(&mut self, base: Option<i64>) {
-        self.keep_older_base(base);
+    /// Whether the pending base counts from an hour before it (see [`Query::requery_for`]); read BEFORE
+    /// [`Feed::take_requery_base`], which clears it. A reconnect's base does; so does the filter's start (nothing to count back
+    /// from); a first snapshot's does not.
+    pub const fn requery_lookback(&self) -> bool {
+        match self.pending_base {
+            PendingBase::NoneSaved => false,
+            PendingBase::FromFilterStart => true,
+            PendingBase::From { lookback, .. } => lookback,
+        }
     }
 
     /// Says a requery failed partway: the list is cut, and `base` (as [`Feed::take_requery_base`] gave it) is pending again.
     /// A later requery that completes lifts the cut ([`Feed::requery_complete`]); it counts from this base or an older one.
     pub fn mark_requery_failed(&mut self, base: Option<i64>) {
         self.requery_failed = true;
-        self.keep_older_base(base);
+        // With the lookback: which gap the failed requery was for is not known any more, so the retry is the wide one.
+        self.keep_older_base(base, true);
     }
 
     /// Says a requery ran to its end without a failed page and without the page cap cutting it. That lifts the cut an earlier
@@ -491,11 +528,14 @@ impl Feed {
         false
     }
 
-    fn keep_older_base(&mut self, base: Option<i64>) {
+    fn keep_older_base(&mut self, base: Option<i64>, lookback: bool) {
         self.pending_base = match (self.pending_base, base) {
             (PendingBase::FromFilterStart, _) | (_, None) => PendingBase::FromFilterStart,
-            (PendingBase::From(old), Some(new)) => PendingBase::From(old.min(new)),
-            (PendingBase::NoneSaved, Some(new)) => PendingBase::From(new),
+            (PendingBase::From { at, lookback: old }, Some(new)) => PendingBase::From {
+                at: at.min(new),
+                lookback: old || lookback,
+            },
+            (PendingBase::NoneSaved, Some(new)) => PendingBase::From { at: new, lookback },
         };
     }
 
@@ -531,7 +571,8 @@ impl Feed {
     /// request): the page count restarts at one, the cursor is the page's, and nothing is cleared.
     pub fn first_page(&mut self, list: EventList) {
         self.first = if self.first == FirstPage::WaitingDeferred {
-            self.keep_older_base(list.events.iter().map(|e| e.started_at).max());
+            // What the deferred requery must cover is what happened since this page was read: from its newest event.
+            self.keep_older_base(list.events.iter().map(|e| e.started_at).max(), false);
             FirstPage::TakenRequeryDue
         } else {
             FirstPage::Taken
@@ -661,12 +702,17 @@ impl Feed {
     /// forward. When no requery follows, nothing is saved: a base nothing takes would outlive the snapshot and send a
     /// requery hours later back to this moment.
     ///
+    /// Returns whether the page must requery NOW. Only this return decides: the socket's own `requery` flag is an input, never a
+    /// second trigger. Before the load's first page it is always `false` (the requery is deferred, see below); after it, it is
+    /// `requery`, a late first snapshot, or an open card the snapshot omits.
+    ///
     /// Two orders change that. The FIRST snapshot (none before, on any load) after the load's first page was taken asks for a
     /// requery whatever `requery` says: the socket was not listening while the page was read, so an event that opened and
     /// closed in between is in neither (returns `true`, base saved). A snapshot BEFORE the first page (after a clear) saves
     /// no base and returns `false`: the requery it needs (a reconnect's, or the first snapshot ever's, since the page may
     /// have been read before it) is deferred to [`Feed::take_deferred_requery`], after the page.
     pub fn apply_snapshot(&mut self, query: &Query, open: Vec<EventDto>, requery: bool) -> bool {
+        let reconnect = requery;
         let first_ever = !self.snapshot_seen;
         let first_taken = !matches!(self.first, FirstPage::Waiting | FirstPage::WaitingDeferred);
         let late_first = first_taken && first_ever;
@@ -694,13 +740,15 @@ impl Feed {
         if requery || missing {
             // Read now: the merge below moves the newest card forward, and a long gap's requery must count from before it.
             let base = omitted_open.chain(self.newest_started()).min();
-            self.keep_older_base(base);
+            // A reconnect counts back an hour; a gap of only the page read and this first snapshot, or a card that closed
+            // meanwhile, does not (everything open at the read is a card; the base is at or before the oldest of them).
+            self.keep_older_base(base, reconnect);
         }
         self.known_open =
             (open.len() <= MAX_KNOWN_OPEN).then(|| open.iter().map(|o| o.id).collect());
         let matching: Vec<EventDto> = open.into_iter().filter(|e| query.matches_live(e)).collect();
         self.merge(matching);
-        missing || late_first
+        requery || missing
     }
 }
 

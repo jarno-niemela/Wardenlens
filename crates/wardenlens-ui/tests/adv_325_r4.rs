@@ -97,7 +97,7 @@ fn matches(q: &Query, e: &EventDto) -> bool {
 fn requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) {
     let saved_base = feed.take_requery_base();
     let newest = saved_base.or(q.from_ms).unwrap_or(now - DAY);
-    let Some(r) = q.requery(newest, now) else {
+    let Some(r) = q.requery_from(Some(newest), now) else {
         return;
     };
     let mut cursor: Option<String> = None;
@@ -120,7 +120,7 @@ fn requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) {
         RequeryEnd::MarkCut => feed.mark_cut(),
         RequeryEnd::MarkCutAndRestoreBase => {
             feed.mark_cut();
-            feed.restore_requery_base(saved_base);
+            feed.mark_requery_failed(saved_base);
         }
     }
 }
@@ -327,7 +327,7 @@ fn a_snapshot_without_a_requery_keeps_a_restored_base() {
         events: vec![ev(1, "cam-1", "motion", NOON, Some(NOON + 1))],
         next_cursor: None,
     });
-    feed.restore_requery_base(Some(NOON - HOUR));
+    feed.mark_requery_failed(Some(NOON - HOUR));
     let _ = feed.apply_snapshot(&q, vec![], false);
     assert_eq!(feed.take_requery_base(), Some(NOON - HOUR));
 }

@@ -78,7 +78,7 @@ impl Server {
 /// most `MAX_PAGES` pages; cut when the loop ends with a cursor left.
 fn requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) {
     let newest = feed.take_requery_base().or(q.from_ms).unwrap_or(now - DAY);
-    if let Some(r) = q.requery(newest, now) {
+    if let Some(r) = q.requery_from(Some(newest), now) {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let page = server.page(&r, cursor.take().as_deref()); // MODEL GLUE (r4): the page takes the cursor, so a last page leaves none

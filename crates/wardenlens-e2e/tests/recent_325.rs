@@ -451,9 +451,7 @@ async fn clicking_a_card_plays_the_clip_from_two_seconds_before_the_start() {
 fn paged_world(count: u64) -> World {
     let mut world = base_world().with_events();
     for i in 0..count {
-        // 100 s apart: the 520 of the cap test span 14 hours, so the requery after the first snapshot (from an hour before
-        // the newest card) is one short page and the cap is the pages' own.
-        let start = T0 - 100_000 * i64::try_from(i + 1).unwrap();
+        let start = T0 - 1_000 * i64::try_from(i + 1).unwrap();
         let kind = ["motion", "person", "vehicle"][usize::try_from(i % 3).unwrap()];
         world = world
             .with_event(&seed(i + 1, "cam-sub", kind, start, Some(start + 500)))

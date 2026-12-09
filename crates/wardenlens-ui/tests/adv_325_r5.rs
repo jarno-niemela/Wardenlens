@@ -1,6 +1,7 @@
 //! Adversary round 5 for #325: the pending requery base after e81c00b (`PendingBase`), attacked in every order of
 //! snapshots, first pages, requery pages, failures and filter changes. Public API only; synthetic values; no network, no
-//! clock. The page's `load_first`/`finish_first`/`on_frame`/`run_requery`/`end_requery` (`recent_page.rs` at 9c2037b) are
+//! clock. The page's `load_first`/`finish_first`/`on_step`/`run_requery`/`end_requery` (`recent_page.rs` after #603 round 2:
+//! the feed alone decides when a snapshot requeries, the base carries its own lookback, an unwritable requery cuts) are
 //! modelled as an explicit state machine so that each await point is an op the proptest can reorder.
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(
@@ -89,10 +90,12 @@ fn listed(feed: &Feed, id: u64) -> bool {
     feed.cards().iter().any(|c| c.id == id)
 }
 
-/// `run_requery` as at 9c2037b, run to the end in one go.
+/// `run_requery` as the page has it after #603 round 2, run to the end in one go.
 fn requery_now(feed: &mut Feed, server: &Server, q: &Query, now: i64, fail_page: Option<usize>) {
+    let lookback = feed.requery_lookback();
     let saved_base = feed.take_requery_base();
-    let Some(r) = q.requery_from(saved_base, now) else {
+    let Some(r) = q.requery_for(saved_base, lookback, now) else {
+        feed.mark_cut();
         return;
     };
     let mut cursor: Option<String> = None;
@@ -295,6 +298,8 @@ struct Page {
     ever_synced: bool,
     running: Option<Running>,
     again: bool,
+    /// A requery page failed at some point (a cut it left may stand until a later complete requery).
+    failures: usize,
 }
 
 impl Page {
@@ -314,6 +319,7 @@ impl Page {
             ever_synced: false,
             running: None,
             again: false,
+            failures: 0,
         }
     }
 
@@ -349,8 +355,8 @@ impl Page {
         let requery = self.ever_synced;
         self.ever_synced = true;
         let q = self.query.clone();
-        let stale = self.feed.apply_snapshot(&q, self.server.open(), requery);
-        if requery || stale {
+        // The feed alone decides (before the first page it says no; `finish_first` runs the deferred requery).
+        if self.feed.apply_snapshot(&q, self.server.open(), requery) {
             self.run_requery();
         }
     }
@@ -360,8 +366,10 @@ impl Page {
             self.again = true;
             return;
         }
+        let lookback = self.feed.requery_lookback();
         let saved_base = self.feed.take_requery_base();
-        let Some(r) = self.query.requery_from(saved_base, self.now) else {
+        let Some(r) = self.query.requery_for(saved_base, lookback, self.now) else {
+            self.feed.mark_cut();
             self.end_requery();
             return;
         };
@@ -383,6 +391,7 @@ impl Page {
         let mut errored = false;
         if same {
             if fail {
+                self.failures += 1;
                 errored = true;
                 run.cursor = None;
                 done = true;
@@ -523,6 +532,20 @@ proptest! {
                 );
                 prop_assert_eq!(card.expect("card").ended_at, e.ended_at, "event {} end", e.id);
             }
+        }
+        // A FALSE cut: the list says it is cut while every matching event is listed, no cap can have been reached (a few
+        // dozen events against ten pages of fifty and 600 cards) and no requery page failed. A busy page cut on load by a
+        // requery that raced the first page hid like this.
+        if page.feed.is_cut() && page.failures == 0 {
+            let q = page.query.clone();
+            let all_listed = page.server.rows.values().filter(|e| matches(&q, e)).all(|e| {
+                page.feed.cards().iter().any(|c| c.id == e.id && c.ended_at == e.ended_at)
+            });
+            prop_assert!(
+                !all_listed,
+                "false cut: everything is listed, no cap reached and nothing failed ({} cards)",
+                page.feed.cards().len()
+            );
         }
         // No card that the filter excludes.
         for c in page.feed.cards() {
