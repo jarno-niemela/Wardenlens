@@ -236,7 +236,7 @@ impl Session {
 /// this delay, up to a cap longer than the server's 5 seconds. No status probe is made.
 ///
 /// Requery rate: every reconnect that follows a synced one lists the filter window again, and a reconnect never comes sooner
-/// than this delay after the close that caused it, which is at least half of [`RECONNECT_FIRST_MS`]. So the requery rate is
+/// than this delay after the close that caused it, which is at least half of the first step (500 ms). So the requery rate is
 /// at most one per backoff delay, and [`Backoff`] keeps that delay growing for a server that closes right after its snapshot.
 pub fn reconnect_delay_ms(failures: u32, jitter: u32) -> u32 {
     let step = RECONNECT_FIRST_MS
