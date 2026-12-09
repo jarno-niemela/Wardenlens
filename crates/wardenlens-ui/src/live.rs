@@ -404,7 +404,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
                 if state == LinkState::SignedOut {
                     // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
                     let _ = session.try_update(|s| {
-                        *s = s.after_error(&crate::api::client::ApiError::Unauthenticated)
+                        *s = s.after_error(&crate::api::client::ApiError::Unauthenticated);
                     });
                 }
                 link.synced.set(state == LinkState::Live);
