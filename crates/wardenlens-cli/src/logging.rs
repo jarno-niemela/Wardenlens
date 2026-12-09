@@ -113,7 +113,7 @@ mod tests {
         let (filter, _) = build_filter(rust_log.map(OsStr::new));
         let cap = Capture::default();
         let sub = subscriber(LogFormat::Text, filter, cap.clone());
-        tracing::subscriber::with_default(sub, || {
+        crate::test_support::with_default(sub, || {
             tracing::error!(target: "retina", "r-error");
             tracing::warn!(target: "retina", "r-warn 192.0.2.7");
             tracing::info!(target: "retina::client", "r-info");
@@ -202,7 +202,7 @@ mod tests {
         let (filter, _) = build_filter(Some(OsStr::new("trace")));
         let cap = Capture::default();
         let sub = subscriber(LogFormat::Json, filter, cap.clone());
-        tracing::subscriber::with_default(sub, || {
+        crate::test_support::with_default(sub, || {
             tracing::warn!(target: "retina", "r-warn");
             tracing::warn!(target: "other", "o-warn");
         });
@@ -226,7 +226,7 @@ mod tests {
         let (filter, _) = build_filter(Some(OsStr::new(rust_log)));
         let cap = Capture::default();
         let sub = subscriber(LogFormat::Text, filter, cap.clone());
-        tracing::subscriber::with_default(sub, || {
+        crate::test_support::with_default(sub, || {
             let span = tracing::error_span!("camera");
             let _g = span.enter();
             tracing::warn!(target: "retina::client", "r-warn 192.0.2.7");
@@ -273,7 +273,7 @@ mod tests {
         let (filter, _) = build_filter(Some(OsStr::new(rust_log)));
         let cap = Capture::default();
         let sub = subscriber(format, filter, cap.clone());
-        tracing::subscriber::with_default(sub, f);
+        crate::test_support::with_default(sub, f);
         let bytes = cap.0.lock().map_or_else(|_| Vec::new(), |v| v.clone());
         String::from_utf8_lossy(&bytes).into_owned()
     }

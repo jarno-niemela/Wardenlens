@@ -311,6 +311,8 @@ async fn a_stop_signal_during_camera_start_up_does_not_wait_for_the_camera() {
     let entered = Mutex::new(Some(entered_tx));
     let release = Mutex::new(release_rx);
     let mut tuning = quick();
+    // Shortened, not skipped: the wait for the index is what ends the stop here (#601).
+    tuning.index_drain = Duration::from_millis(200);
     tuning.before_recorder = Some(Arc::new(move || {
         if let Some(tx) = entered.lock().unwrap().take() {
             let _ = tx.send(());
@@ -337,7 +339,13 @@ async fn a_stop_signal_during_camera_start_up_does_not_wait_for_the_camera() {
         .expect("the stop is not held by the camera that is being set up");
     // The 10 s timeout above is the real check; this is a redundant margin (TEST-5).
     assert!(at.elapsed() < Duration::from_secs(30));
-    assert_eq!(stopped.1.unwrap(), Stopped::Clean);
+    // Changed in #601 (was `Clean`): the abandoned set-up still holds the index, so the stop is
+    // not `Clean`; it is the named `IndexBusyAtShutdown`, after `index_drain`, never a held stop.
+    assert!(
+        matches!(stopped.1, Err(ServeError::IndexBusyAtShutdown)),
+        "{:?}",
+        stopped.1
+    );
     // Let the abandoned set-up finish; its recorder is dropped, and ingest never opened it.
     let _ = release_tx.send(());
     assert_eq!(opens.load(Ordering::SeqCst), 0, "the camera was started");

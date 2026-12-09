@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 
 /// A stop during the first camera's set-up starts no recorder build for the cameras after it
-/// (the `break` in `start_cameras`), and the stop is clean.
+/// (the `break` in `start_cameras`), and the stop is not held. Changed in #601: the set-up that
+/// was abandoned still holds the index, so the answer is `IndexBusyAtShutdown`, not `Clean`.
 #[test]
 fn a_stop_during_the_first_cameras_set_up_builds_no_later_camera() {
     let site = Site::new();
@@ -16,6 +17,8 @@ fn a_stop_during_the_first_cameras_set_up_builds_no_later_camera() {
     let entered = Mutex::new(Some(entered_tx));
     let release = Mutex::new(release_rx);
     let mut tuning = quick();
+    // Shortened, not skipped: the wait for the index is what ends the stop here.
+    tuning.index_drain = Duration::from_millis(200);
     let counter = Arc::clone(&calls);
     tuning.before_recorder = Some(Arc::new(move || {
         counter.fetch_add(1, Ordering::SeqCst);
@@ -44,10 +47,14 @@ fn a_stop_during_the_first_cameras_set_up_builds_no_later_camera() {
             .unwrap();
         svc.shutdown().await
     });
-    assert_eq!(result.unwrap(), Stopped::Clean);
-    assert!(took < Duration::from_secs(10), "{took:?}");
-    // Let the held build finish, then wait for every blocking task that was started.
+    // Release the held build first, so a failed assertion cannot leave the runtime waiting for it.
     let _ = release_tx.send(());
+    assert!(
+        matches!(result, Err(ServeError::IndexBusyAtShutdown)),
+        "{result:?}"
+    );
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    // Wait for every blocking task that was started (the held build was released above).
     runtime.shutdown_timeout(Duration::from_secs(5));
     assert_eq!(calls.load(Ordering::SeqCst), 1, "a later camera was built");
 }

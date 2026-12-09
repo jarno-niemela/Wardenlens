@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use wardenlens_index::Index;
 
 use super::RequestError;
@@ -68,6 +68,10 @@ struct Permits {
 /// so a closure that starts late gets no fresh lock budget (#418), and the permit wait never
 /// exceeds its own `timeout`, so the sum is at most one deadline plus scheduling.
 pub(super) struct IndexCell {
+    /// Test hook, declared **before** `mutex`: its drop runs first, so a test can hold the cell
+    /// "mid-drop" with the `Index` still open (#601).
+    #[cfg(test)]
+    drop_hook: Option<Box<dyn Send + Sync>>,
     mutex: Mutex<Index>,
     permits: Arc<Semaphore>,
     /// The share of [`PREAUTH_PERMITS`] that the unauthenticated callers take first.
@@ -77,6 +81,11 @@ pub(super) struct IndexCell {
     /// Closures started and not yet returned (the instrumented count of ADR 0007 W1).
     #[cfg(test)]
     outstanding: Arc<super::tests::Gauge>,
+    /// **Must stay the last field.** Fields drop in declaration order, so this sender is dropped
+    /// after `mutex` (the `Index`: connection close, WAL checkpoint, registry entry) and after
+    /// every other field; its drop is what wakes the receivers of [`IndexCell::closed`]. `Arc`'s strong count reaches zero
+    /// *before* the value is dropped, so a count says nothing about the `Index` being closed.
+    closed: watch::Sender<()>,
 }
 
 impl IndexCell {
@@ -85,7 +94,10 @@ impl IndexCell {
         clock: Arc<dyn MonotonicClock>,
         sleeper: Arc<dyn Sleeper>,
     ) -> Self {
+        let (closed, _) = watch::channel(());
         Self {
+            #[cfg(test)]
+            drop_hook: None,
             mutex: Mutex::new(index),
             permits: Arc::new(Semaphore::new(LOOKUP_PERMITS)),
             preauth: Arc::new(Semaphore::new(PREAUTH_PERMITS)),
@@ -93,7 +105,21 @@ impl IndexCell {
             sleeper,
             #[cfg(test)]
             outstanding: Arc::default(),
+            closed,
         }
+    }
+
+    /// The signal that this cell has been dropped, all of it: `changed()` on the receiver
+    /// answers an error when the cell's last field (after the `Index`) is dropped. The receiver
+    /// does not keep the cell alive; take it while a handle is held.
+    pub(super) fn closed(&self) -> watch::Receiver<()> {
+        self.closed.subscribe()
+    }
+
+    /// Test hook: `hook`'s drop runs before the `Index` is dropped.
+    #[cfg(test)]
+    pub(super) fn set_drop_hook(&mut self, hook: Box<dyn Send + Sync>) {
+        self.drop_hook = Some(hook);
     }
 
     /// The bare lock, for the background tasks only (the recorders and the storage tick through
@@ -220,8 +246,8 @@ impl IndexCell {
         let permits = self.acquire(caller, wait).await?;
         let cell = Arc::clone(self);
         // The handle on the cell and then the permits are released last, in this order, inside the
-        // closure: a holder of every permit (`quiesce`) is therefore sure that no closure still
-        // holds the cell, and so the index.
+        // closure: a holder of every permit (`quiesce`) is therefore sure that no closure of this
+        // function still holds the cell (other holders: see `quiesce`).
         tokio::task::spawn_blocking(move || {
             let done = cell.locked(&permits, deadline, work);
             drop(cell);
@@ -285,13 +311,28 @@ impl IndexCell {
     }
 
     /// Waits until every closure that took a permit has returned and dropped its handle on the
-    /// cell, for at most `limit` (tokio time). `false` when one is still running then (a blocking
-    /// closure cannot be cancelled: the future that started it may long be dropped).
+    /// cell, for at most `limit` (tokio time), and then **closes both semaphores**, so that no
+    /// closure can start afterwards: a later `read`, `write` or `read_blocking_until` answers
+    /// [`RequestError::Failed`] without running. `false` when one is still running at `limit`
+    /// (a blocking closure cannot be cancelled: the future that started it may long be dropped);
+    /// the semaphores stay open then.
+    ///
+    /// This covers the closures of [`run`](Self::run) only. A download's thread holds the cell
+    /// outside its permit window (the row read releases the permit before the file is opened),
+    /// and so do a camera set-up and the login job: the one answer to "is the index closed" is
+    /// `index::close`, which waits for the cell itself to be dropped.
     pub(super) async fn quiesce(&self, limit: Duration) -> bool {
         let all = u32::try_from(LOOKUP_PERMITS).unwrap_or(u32::MAX);
-        tokio::time::timeout(limit, Arc::clone(&self.permits).acquire_many_owned(all))
-            .await
-            .is_ok_and(|p| p.is_ok())
+        let Ok(Ok(held)) =
+            tokio::time::timeout(limit, Arc::clone(&self.permits).acquire_many_owned(all)).await
+        else {
+            return false;
+        };
+        // Closed while every permit is held, so no acquirer slips in between the two.
+        self.permits.close();
+        self.preauth.close();
+        drop(held);
+        true
     }
 
     #[cfg(test)]

@@ -194,7 +194,7 @@ fn a_corrupt_row_is_corrupt_and_is_not_replaced() {
 fn a_failed_key_makes_the_sessions_unavailable_and_logs_one_fixed_line() {
     let c = config("127.0.0.1:8080", false, "");
     let log = super::super::ui::tests::Capture::default();
-    let state = tracing::subscriber::with_default(log.subscriber(), || {
+    let state = crate::test_support::with_default(log.subscriber(), || {
         prepare(
             &c,
             "127.0.0.1:8080".parse().unwrap(),
@@ -259,7 +259,7 @@ fn setup_errors_map_to_fixed_codes_and_log_no_prose() {
     ] {
         assert_eq!(KeyError::from(e).code(), code);
         let log = super::super::ui::tests::Capture::default();
-        tracing::subscriber::with_default(log.subscriber(), || log_disabled(KeyError::from(e)));
+        crate::test_support::with_default(log.subscriber(), || log_disabled(KeyError::from(e)));
         let text = log.text();
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.contains("ERROR") && text.contains(code), "{text}");
@@ -303,7 +303,7 @@ fn the_plain_listener_warning_is_logged_only_for_tls_files_on_a_plain_listener()
         (&without, true, false),
     ] {
         let log = super::super::ui::tests::Capture::default();
-        tracing::subscriber::with_default(log.subscriber(), || {
+        crate::test_support::with_default(log.subscriber(), || {
             warn_if_tls_unserved(c, listener_tls);
         });
         let text = log.text();

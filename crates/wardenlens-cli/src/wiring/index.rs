@@ -26,6 +26,8 @@
 
 use std::sync::Arc;
 
+use tokio::time::Instant;
+
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::recording::SegmentRecord;
 use wardenlens_core::storage::{
@@ -143,6 +145,36 @@ impl SharedIndex {
     {
         self.cell.write(work).await
     }
+}
+
+/// Ends the process's use of the index (a function, not a method of the pinned `impl SharedIndex`
+/// of the SEC-10 scan, which is the request-path entries only): waits for the closures that hold
+/// permits (`IndexCell::quiesce`: the closures of `read` and `write` and a download's segment
+/// row read) and so refuses any later one, drops this handle, and waits until the cell has been
+/// **completely dropped** (`IndexCell::closed`), all by `until`. `true` means the [`Index`]
+/// and its descriptors are closed: the file can be opened afresh.
+///
+/// The other holders are the ones outside the permit window: a download thread that is
+/// opening its file (the request files hold a [`SharedIndex`]), a camera set-up abandoned at
+/// the stop (a [`BackgroundIndex`]), the detached login job, a connection or socket task the
+/// router still runs. The wait is on the end of the cell's drop, not on `Arc`'s strong count,
+/// which reaches zero before the drop has run (and so before the connection is closed).
+pub(crate) async fn close(index: SharedIndex, until: Instant) -> bool {
+    let mut closed = index.cell.closed();
+    let drained = index
+        .cell
+        .quiesce(until.saturating_duration_since(Instant::now()))
+        .await;
+    drop(index);
+    if !drained {
+        return false;
+    }
+    // The sender never sends: it is dropped with the cell, which makes `changed` answer an error.
+    // A timeout is the only other way out.
+    matches!(
+        tokio::time::timeout_at(until, closed.changed()).await,
+        Ok(Err(_))
+    )
 }
 
 /// The downloads' segment row (`StorageFiles::open_segment` calls it on its blocking thread).
