@@ -8,6 +8,7 @@ pub mod archive;
 pub mod day;
 pub mod event_stream;
 pub mod layout;
+pub mod motion;
 pub mod ready;
 pub mod recent;
 pub mod routes;
@@ -23,9 +24,13 @@ mod app;
 #[cfg(target_arch = "wasm32")]
 mod archive_view;
 #[cfg(target_arch = "wasm32")]
+mod event_link;
+#[cfg(target_arch = "wasm32")]
 mod live;
 #[cfg(target_arch = "wasm32")]
 mod player;
+#[cfg(target_arch = "wasm32")]
+mod recap;
 #[cfg(target_arch = "wasm32")]
 mod recent_page;
 #[cfg(target_arch = "wasm32")]

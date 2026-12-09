@@ -227,10 +227,14 @@ fn build_router(
     )
     .map_err(|e| Error::Router(e.to_string()))?;
     // The clip routes (task #309) over the world's recordings, with the world's clock.
-    let router = with_clips(
-        router,
-        ClipSettings::new(ClipLimits::default(), world.clock()),
-    );
+    // A world that serves events gives the recap its event listing too (task #326): the same store the events routes read, so
+    // `/recap` answers for the closed events a test opens (without events it is `503`, as the router answers without them).
+    let clips = ClipSettings::new(ClipLimits::default(), world.clock());
+    let clips = match world.events_port() {
+        Some(events) => clips.with_events(events),
+        None => clips,
+    };
+    let router = with_clips(router, clips);
     let router = match live {
         Some(settings) => with_live(router, settings),
         None => router,

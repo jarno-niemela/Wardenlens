@@ -48,9 +48,15 @@ impl SettleOwner {
 
 /// Whether the Live page has what it needs to have rendered its first data load: the camera list answered (well or
 /// not: the failure notice is what the page then shows), the preferences answered (the defaults stay when they
-/// cannot be read), and the grid measured (the layout is `EMPTY` until the `ResizeObserver` has reported).
-pub fn live_data_ready(cameras: Load, preferences_answered: bool, measured: bool) -> bool {
-    cameras != Load::Loading && preferences_answered && measured
+/// cannot be read), the motion listing answered (task #326: well or not, so a world without events still settles; a tile's
+/// motion state is drawn from it), and the grid measured (the layout is `EMPTY` until the `ResizeObserver` has reported).
+pub fn live_data_ready(
+    cameras: Load,
+    preferences_answered: bool,
+    motion_answered: bool,
+    measured: bool,
+) -> bool {
+    cameras != Load::Loading && preferences_answered && motion_answered && measured
 }
 
 /// What each page that loads data has finished (see [`ready_value`]); a flag is ignored for every other route.
@@ -127,17 +133,21 @@ mod tests {
     }
 
     #[test]
-    fn the_live_page_is_ready_only_when_all_three_have_happened() {
+    fn the_live_page_is_ready_only_when_all_four_have_happened() {
         for cameras in [Load::Loading, Load::Ready, Load::Failed] {
             for prefs in [false, true] {
-                for measured in [false, true] {
-                    let want = cameras != Load::Loading && prefs && measured;
-                    assert_eq!(live_data_ready(cameras, prefs, measured), want);
+                for motion in [false, true] {
+                    for measured in [false, true] {
+                        let want = cameras != Load::Loading && prefs && motion && measured;
+                        assert_eq!(live_data_ready(cameras, prefs, motion, measured), want);
+                    }
                 }
             }
         }
         // A failed first read is a rendered answer (the page shows its notice), so it is ready.
-        assert!(live_data_ready(Load::Failed, true, true));
+        assert!(live_data_ready(Load::Failed, true, true, true));
+        // The motion listing not answering holds the page back: a tile would be drawn idle for an instant.
+        assert!(!live_data_ready(Load::Ready, true, false, true));
     }
 
     /// Every combination of session, route, the Live page's state and settling, one row each (TEST-9).

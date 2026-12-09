@@ -23,7 +23,7 @@
 //! Reactive reads after an `.await` are in helper functions with `try_*` forms (the page may be gone by then; the source
 //! scan enforces it).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -31,21 +31,18 @@ use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
 use leptos_router::hooks::use_navigate;
 
-use crate::api::client::{ApiError, Client, build_url};
-use crate::api::ops::{EVENTS_WS, LIST_CAMERAS, LIST_EVENTS};
+use crate::api::client::{ApiError, Client};
+use crate::api::ops::{LIST_CAMERAS, LIST_EVENTS};
 use crate::api::types::{CameraDto, CameraList, EventDto, EventList};
-use crate::event_stream::{MAX_TEXT, Session, Step, reconnect_delay_ms};
+use crate::event_link::EventLink;
+use crate::event_stream::Step;
 use crate::recent::{
     Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, RequeryEnd, card_href, duration_text,
     kind_label, recent_data_ready, requery_end, start_text,
 };
 use crate::session::SessionState;
-use crate::stream::plan::ws_url;
 use crate::tiles::Load;
-use crate::web::{
-    EventSocket, FetchTransport, ViewObserver, after_frames, near_viewport, now_ms, page_origin,
-    sleep_ms,
-};
+use crate::web::{FetchTransport, ViewObserver, after_frames, near_viewport, now_ms};
 
 /// The Recent page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether its first
 /// data load has rendered (the first page answered, the camera list answered).
@@ -197,69 +194,20 @@ fn finish_more(ctx: Ctx, id: u64, cursor: &str, result: Result<EventList, ApiErr
 
 // ---- the event socket ----------------------------------------------------------------------------------------------
 
-/// What the socket's callbacks share. Held by the page (and dropped with it), by the socket's two closures and by the
-/// reconnect task.
+/// What the socket's callbacks and the requery share. Held by the page (and dropped with it), by the socket's step handler and by
+/// the requery task. The socket itself is the page's `EventLink` (`crate::event_link`).
 struct Link {
     /// Cleared when the page goes: callbacks and timers that outlive it end themselves.
     alive: Cell<bool>,
-    session: RefCell<Session>,
-    socket: RefCell<Option<EventSocket>>,
-    /// Failed connections since a snapshot last arrived.
-    failures: Cell<u32>,
     requery_running: Cell<bool>,
     requery_again: Cell<bool>,
 }
 
-/// Opens (or reopens) the socket. The previous socket, which has closed, is dropped here, outside its own callback.
-fn open_link(link: &Rc<Link>, ctx: Ctx) {
+/// What the page does with a step of the event socket's session (never `Nothing`).
+fn on_step(link: &Rc<Link>, ctx: Ctx, step: Step) {
     if !link.alive.get() {
         return;
     }
-    drop(link.socket.borrow_mut().take());
-    link.session.borrow_mut().on_connect();
-    let _ = ctx.live.try_set(false);
-    let url = build_url(&EVENTS_WS, &[], &[]).ok().and_then(|path| {
-        page_origin().and_then(|(protocol, host)| ws_url(&protocol, &host, &path))
-    });
-    let socket = url.and_then(|url| {
-        let on_text = {
-            let link = Rc::clone(link);
-            move |text: String| on_frame(&link, ctx, &text)
-        };
-        let on_close = {
-            let link = Rc::clone(link);
-            move || on_closed(&link, ctx)
-        };
-        EventSocket::open(&url, MAX_TEXT, on_text, on_close)
-    });
-    let refused = socket.is_none();
-    *link.socket.borrow_mut() = socket;
-    if refused {
-        // The browser refused the socket (no event ever fires): try again later, as for a drop.
-        on_closed(link, ctx);
-    }
-}
-
-fn on_closed(link: &Rc<Link>, ctx: Ctx) {
-    if !link.alive.get() {
-        return;
-    }
-    let _ = ctx.live.try_set(false);
-    let failures = link.failures.get();
-    link.failures.set(failures.saturating_add(1));
-    let delay = i32::try_from(reconnect_delay_ms(failures)).unwrap_or(i32::MAX);
-    let link = Rc::clone(link);
-    spawn_local(async move {
-        sleep_ms(delay).await;
-        open_link(&link, ctx);
-    });
-}
-
-fn on_frame(link: &Rc<Link>, ctx: Ctx, text: &str) {
-    if !link.alive.get() {
-        return;
-    }
-    let step = link.session.borrow_mut().on_text(text);
     let query = ctx.query.try_get_untracked().flatten();
     match step {
         Step::Nothing => {}
@@ -271,8 +219,6 @@ fn on_frame(link: &Rc<Link>, ctx: Ctx, text: &str) {
             }
         }
         Step::Snapshot { open, requery } => {
-            link.failures.set(0);
-            let _ = ctx.live.try_set(true);
             let Some(query) = query else {
                 return;
             };
@@ -408,12 +354,18 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
     // The socket lives as long as the page.
     let link = Rc::new(Link {
         alive: Cell::new(true),
-        session: RefCell::new(Session::new()),
-        socket: RefCell::new(None),
-        failures: Cell::new(0),
         requery_running: Cell::new(false),
         requery_again: Cell::new(false),
     });
+    let events = EventLink::new(
+        {
+            let link = Rc::clone(&link);
+            move |step| on_step(&link, ctx, step)
+        },
+        move |live| {
+            let _ = ctx.live.try_set(live);
+        },
+    );
     // The first render and every change of the filter start a load.
     let loader = Rc::clone(&link);
     Effect::new(move |_| {
@@ -421,8 +373,9 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         load_first(ctx, &loader);
     });
 
-    open_link(&link, ctx);
+    events.open();
     let held = StoredValue::new_local(Some(link));
+    let socket = StoredValue::new_local(Some(events));
 
     // Infinite scroll: the sentinel under the list.
     let sentinel = NodeRef::<leptos::html::Div>::new();
@@ -442,7 +395,11 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         let _ = held.try_update_value(|slot| {
             if let Some(link) = slot.take() {
                 link.alive.set(false);
-                drop(link.socket.borrow_mut().take());
+            }
+        });
+        let _ = socket.try_update_value(|slot| {
+            if let Some(events) = slot.take() {
+                events.stop();
             }
         });
     });

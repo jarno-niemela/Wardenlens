@@ -277,6 +277,23 @@ pub const GET_CLIP: Op = Op {
     response: None,
 };
 
+/// `GET /api/v1/cameras/{id}/recap`: a clip of the camera's latest eligible closed event, from 2 s before its start to its end
+/// at most 30 s (ADR 0008 section 10), looped by the motion tiles of the live grid (task #326). The body is read as bytes,
+/// never as JSON, so there is no response type. The tiles send no `kind`.
+pub const GET_RECAP: Op = Op {
+    id: "get_recap",
+    kind: OpKind::Http(Method::Get),
+    path: "/api/v1/cameras/{id}/recap",
+    path_params: &["id"],
+    query: &[QueryParam {
+        name: "kind",
+        kind: QueryKind::String,
+        required: false,
+    }],
+    request: None,
+    response: None,
+};
+
 /// `GET /api/v1/events`: one page of events, newest first (task #325). A `kind` needs both `from` and `to`, at most 7 days
 /// apart (the server answers 400 otherwise); the Recent page's `recent::Query` never builds a request that breaks that. A
 /// `cursor` is bound to the other parameters of the page it came from, so a later page repeats them unchanged.
@@ -349,6 +366,7 @@ pub const OPS: &[Op] = &[
     LIVE_STREAM,
     LIVE_STREAM_WS,
     GET_CLIP,
+    GET_RECAP,
     LIST_EVENTS,
     EVENTS_WS,
 ];
