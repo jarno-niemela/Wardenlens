@@ -102,6 +102,7 @@ fn snapshot(session: &mut Session, seq: u64, open: &[EventDto]) -> Step {
 
 const HELLO: &str = r#"{"v":1,"type":"hello","epoch":"0123456789abcdef","server_time":1}"#;
 
+/// NOTE: models the pre-#603 page (always the hour lookback via `requery_from(Some(..))`, the older cut/failure order); `adv_603_r1` and `adv_325_r5` model the current one.
 fn requery(feed: &mut Feed, server: &Server, q: &Query, now: i64) {
     let newest = feed.take_requery_base().or(q.from_ms).unwrap_or(now - DAY);
     if let Some(r) = q.requery_from(Some(newest), now) {

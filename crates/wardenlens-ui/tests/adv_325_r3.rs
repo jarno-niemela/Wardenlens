@@ -76,6 +76,7 @@ impl Server {
 
 /// `recent_page::run_requery` as of 1c2cd55: base from `take_requery_base`, else the filter's start, else a day back; at
 /// most `MAX_PAGES` pages; cut when the loop ends with a cursor left.
+/// NOTE: models the pre-#603 page (always the hour lookback via `requery_from(Some(..))`, the older cut/failure order); `adv_603_r1` and `adv_325_r5` model the current one.
 fn requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) {
     let newest = feed.take_requery_base().or(q.from_ms).unwrap_or(now - DAY);
     if let Some(r) = q.requery_from(Some(newest), now) {

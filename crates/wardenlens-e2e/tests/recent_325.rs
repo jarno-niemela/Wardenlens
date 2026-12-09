@@ -141,7 +141,11 @@ async fn sign_in(f: &Fixture) {
     assert_eq!(status, 200, "the login");
 }
 
-/// Opens the Recent page and waits for its first page, its camera names and its event socket's snapshot.
+/// Opens the Recent page and waits for its first page, its camera names and its event socket's snapshot, and for the one
+/// requery that snapshot starts (#603) to have been answered. The requery is the one list request without a `to` (no kind is
+/// chosen yet), and the browser records a resource entry when its response is complete, so what follows (`last_query`, the
+/// first entry of `event_queries`, the cards) cannot race it. Its merge into the list is a moment after that entry: a test
+/// that counts cards waits for the count itself (`settle_first_requery`).
 async fn open_recent(f: &Fixture) {
     f.open("/recent").await.unwrap();
     f.wait_for(&format!("{READY} === 'recent'")).await.unwrap();
@@ -150,6 +154,21 @@ async fn open_recent(f: &Fixture) {
     ))
     .await
     .unwrap();
+    f.wait_for(
+        "performance.getEntriesByType('resource').some((e) => e.name.includes('/events') && !/[?&]to=/.test(e.name))",
+    )
+    .await
+    .unwrap();
+}
+
+/// Waits until the first snapshot's requery has been merged into a list of `paged_world`: it counts from a minute before the
+/// newest card (`REQUERY_SLACK_MS`), and the events are a second apart, so it adds the events up to 61 s older than the
+/// newest: the list settles at 61 cards, not at the first page's 50. Asserting the count before this holds only while the
+/// requery is still in flight.
+async fn settle_first_requery(f: &Fixture) {
+    f.wait_for(&format!("{PAGE}.dataset.count === '61'"))
+        .await
+        .unwrap();
 }
 
 async fn load_id(page: &Session) -> u64 {
@@ -480,8 +499,9 @@ async fn scrolling_to_the_end_reads_the_next_page_by_cursor_and_no_card_repeats(
             f.set_view(1280, Theme::Light).await.unwrap();
             open_recent(f).await;
             let page = f.page();
-            assert_eq!(count(&page).await, 50, "one page of fifty");
-            assert_eq!(list_queries(f).len(), 1);
+            settle_first_requery(f).await;
+            assert_eq!(count(&page).await, 61, "the first page of fifty and the requery's eleven more");
+            assert_eq!(list_queries(f).len(), 1, "one page asked for");
             // The button is there while pages remain, and it is the way when the end is not in view: it reads page two.
             // Two clicks in one task: the second finds the page already on its way and asks for nothing.
             page.evaluate("(() => { const b = document.getElementById('recent-more'); b.click(); b.click(); return true; })()")
@@ -557,6 +577,7 @@ async fn at_most_ten_pages_are_loaded_and_the_list_says_it_was_cut() {
             sign_in(f).await;
             f.set_view(1280, Theme::Light).await.unwrap();
             open_recent(f).await;
+            settle_first_requery(f).await;
             let page = f.page();
             for pages in 2..=10 {
                 page.evaluate("document.getElementById('recent-more').click()").await.unwrap();

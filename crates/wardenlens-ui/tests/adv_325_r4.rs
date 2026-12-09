@@ -94,6 +94,7 @@ fn matches(q: &Query, e: &EventDto) -> bool {
 
 /// `recent_page::run_requery` as of bed38ac: base from `take_requery_base`, else the filter's start, else a day back; at
 /// most `MAX_PAGES` pages, cursor taken per page; the end decided by `requery_end`, a failure restoring the base.
+/// NOTE: models the pre-#603 page (always the hour lookback via `requery_from(Some(..))`, the older cut/failure order); `adv_603_r1` and `adv_325_r5` model the current one.
 fn requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) {
     let saved_base = feed.take_requery_base();
     let newest = saved_base.or(q.from_ms).unwrap_or(now - DAY);

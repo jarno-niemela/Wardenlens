@@ -93,7 +93,7 @@ fn listed(feed: &Feed, id: u64) -> bool {
     feed.cards().iter().any(|c| c.id == id)
 }
 
-/// `run_requery` at 0d478a1, run to its end in one go (same generation). Returns whether a request was made at all.
+/// A model of `run_requery` (`recent_page.rs`), run to its end in one go (same generation). Returns whether a request was made at all.
 fn run_requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) -> bool {
     let lookback = feed.requery_lookback();
     let saved_base = feed.take_requery_base();
@@ -120,7 +120,7 @@ fn run_requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) -> boo
     true
 }
 
-/// `on_step`'s snapshot arm at 0d478a1.
+/// A model of `on_step`'s snapshot arm: the feed alone decides whether a requery runs.
 fn on_snapshot(feed: &mut Feed, server: &mut Server, q: &Query, requery: bool, now: i64) {
     let open = server.open();
     if feed.apply_snapshot(q, open, requery) {
@@ -128,7 +128,7 @@ fn on_snapshot(feed: &mut Feed, server: &mut Server, q: &Query, requery: bool, n
     }
 }
 
-/// `finish_first` at 0d478a1.
+/// A model of `finish_first`.
 fn finish_first(feed: &mut Feed, server: &mut Server, q: &Query, list: EventList, now: i64) {
     feed.first_page(list);
     let deferred = feed.take_deferred_requery();
@@ -149,10 +149,9 @@ fn busy_day(server: &mut Server) {
 // ---- AC "snapshot during a filter change": defer the requery until finish_first ----------------------------------------
 
 /// The ticket: a reconnect snapshot arriving between `clear()` and the first page "races the first page, which can produce
-/// a false cut. Defer the requery until `finish_first`." The feed now defers (it returns `false` and saves no base), but
-/// `on_step` still runs a requery at once because the step says `requery: true`. That requery finds an empty list and no
-/// pending base, so it counts from the filter's start: on a busy camera it reads the whole day newest-first, hits the page
-/// cap and cuts the list on load (the r3 standard: `a_first_page_after_the_snapshot_requeries_from_its_unconfirmed_card_not_the_filter_start`).
+/// a false cut. Defer the requery until `finish_first`." Guards against the page running a requery at once because the step
+/// says `requery: true`: that requery would find an empty list and no pending base, count from the filter's start, read the
+/// whole day newest-first on a busy camera, hit the page cap and cut the list on load (the r3 standard: `a_first_page_after_the_snapshot_requeries_from_its_unconfirmed_card_not_the_filter_start`).
 #[test]
 fn a_reconnect_snapshot_during_a_filter_change_does_not_cut_a_busy_list_on_load() {
     let q = Query::new(&Filter::default().with_range(Range::Last24h), NOON).expect("query");
@@ -183,9 +182,9 @@ fn a_reconnect_snapshot_during_a_filter_change_does_not_cut_a_busy_list_on_load(
 
 // ---- the extra request per load ---------------------------------------------------------------------------------------
 
-/// The PR: "every first load now makes one short extra listing request, from the newest event". On a camera with an event a
-/// minute (common for motion), the first-snapshot requery reads an hour before the newest card: two more pages that the
-/// first page already holds or that are page two's, merged into the list on load.
+/// The PR: "every first load now makes one short extra listing request, from the newest event". Guards against the
+/// first-snapshot requery reading an hour before the newest card: on a camera with an event a minute (common for motion) that
+/// would be two more pages that the first page already holds or that are page two's, merged into the list on load.
 #[test]
 fn the_first_snapshot_requery_on_a_one_a_minute_camera_is_one_request() {
     let q = Query::new(&Filter::default().with_range(Range::Last24h), NOON).expect("query");
@@ -209,8 +208,8 @@ fn the_first_snapshot_requery_on_a_one_a_minute_camera_is_one_request() {
 }
 
 /// The same with more than a page cap of events in the hour before the newest card (several busy cameras on "all
-/// cameras"): the first load is cut at once and infinite scroll is off after page one, although nothing was missed.
-/// `recent_325.rs::paged_world` had its spacing changed from 1 s to 100 s so that the e2e cap test would not see this.
+/// cameras"): an hour's lookback would cut the first load at once and turn infinite scroll off after page one, although
+/// nothing was missed. The e2e `paged_world` keeps its 1 s spacing to exercise this.
 #[test]
 fn the_first_load_of_a_busy_list_is_not_cut_by_the_first_snapshot_requery() {
     let q = Query::new(&Filter::default().with_range(Range::Last24h), NOON).expect("query");
@@ -405,8 +404,8 @@ fn a_failed_requery_does_not_stop_infinite_scroll() {
 // ---- requery_from: never silently nothing -----------------------------------------------------------------------------
 
 /// "Any time" lists events with any stored time. A newest card whose start cannot be written as a date (a camera clock in
-/// 2100, or 1999) makes `requery_from` return `None`, and `run_requery` then ends with no request and no cut: an event
-/// that opened and closed while the socket was away is silently missing.
+/// 2100, or 1999) must not make `requery_from` return `None` so that `run_requery` ends with no request and no cut: an event
+/// that opened and closed while the socket was away would be silently missing.
 #[test]
 fn an_any_time_requery_from_an_unwritable_base_still_reads_the_gap() {
     let q = Query::new(&Filter::default().with_range(Range::Any), NOON).expect("query");
@@ -433,7 +432,7 @@ fn an_any_time_requery_from_an_unwritable_base_still_reads_the_gap() {
 /// A kind needs both bounds at most seven days apart, so a kind requery after a socket away for more than a week starts
 /// at `now - 7 d`: an event early in the gap (inside the load's range) is not read, and the list is not cut.
 #[test]
-#[ignore = "pre-existing: kind requery clamps from to now-7d after a >7 d absence; follow-up ticket"]
+#[ignore = "pre-existing: kind requery clamps from to now-7d after a >7 d absence; #622"]
 fn a_kind_requery_after_more_than_a_week_away_lists_the_gap_or_is_cut() {
     let filter = Filter::default()
         .with_range(Range::Last7d)
