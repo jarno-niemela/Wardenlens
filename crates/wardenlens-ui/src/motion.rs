@@ -16,15 +16,21 @@
 //! **Merging.** An event's end is final: once an event is known closed no later message reopens it, so a listing that
 //! was read before a live close and answers after it cannot undo the close, and a replayed `opened` cannot either.
 //!
-//! **Bounds.** At most [`MAX_CAMERAS`] cameras and [`MAX_EVENTS_PER_CAMERA`] events per camera are held; the oldest
-//! closed event goes first, then the oldest open one. A camera id over [`MAX_CAMERA_ID_BYTES`] is not held.
+//! **Recap.** The tile's recap is keyed to the camera's latest *eligible* closed event (ADR 0008 section 10: `stopped`,
+//! `max_duration` and `source_lost` are; `restart` and `abandoned` are not, and an unknown reason is treated as not) that ended
+//! inside the user's window and inside the server's recap window ([`RECAP_SERVER_WINDOW_MS`], the default of
+//! `recap.window_secs`; the user's window can be up to 120 minutes). With no such event the tile is amber with its live
+//! picture and `data-recap="none"`: no recap is asked for.
+//!
+//! **Bounds.** At most [`MAX_CAMERAS`] cameras and [`MAX_EVENTS_PER_CAMERA`] events per camera are held; the closed event
+//! that ended first goes first, then the open one that started first. A camera id over [`MAX_CAMERA_ID_BYTES`] is not held.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::types::{CameraDto, EventDto};
 use crate::event_stream::Step;
-use crate::timeline::rfc3339;
+use crate::timeline::{Notice, rfc3339};
 
 /// The recent-motion window when no preference says otherwise, minutes (the server's default, 10).
 pub const DEFAULT_RECENT_MINUTES: u32 = 10;
@@ -49,9 +55,13 @@ pub const LIST_LIMIT: u32 = 100;
 /// the hour of the full-screen timeline, so the listing never depends on whether the preferences have arrived.
 pub const LIST_SPAN_MS: i64 = 120 * 60_000;
 
-/// How long a tile waits before asking for its recap again after a refusal, milliseconds. A recap of an event that has just
-/// closed is refused (`425`) until its recording is indexed, up to 240 s (ADR 0008 section 10), so the tile keeps its live
-/// picture and asks again.
+/// The server's recap window, milliseconds: its default `recap.window_secs` (600, ADR 0008 section 10). The page has no way to
+/// read the configured value, so an event that ended longer ago than this is not asked for (a server set shorter answers `404`,
+/// which is final).
+pub const RECAP_SERVER_WINDOW_MS: i64 = 600_000;
+/// How long a tile waits before asking for its recap again, milliseconds, after an answer that asking again can change: `425`
+/// (the event's recording is not indexed yet, up to 240 s, ADR 0008 section 10) or a busy or failing server. Any other refusal
+/// (`404`, `403`, `400`, `422`, `413`) is final for the event and not asked again ([`recap_is_asked_again`]).
 pub const RECAP_RETRY_MS: u32 = 30_000;
 /// How many times a tile asks again for one event's recap: 8 times 30 s covers the 240 s of the known limitation.
 pub const RECAP_RETRIES: u32 = 8;
@@ -115,6 +125,19 @@ pub const fn recap_retry_delay_ms(failures: u32) -> Option<u32> {
     }
 }
 
+/// Whether a recap that came to `notice` is asked for again (after [`RECAP_RETRY_MS`], at most [`RECAP_RETRIES`] times): the
+/// event is not indexed yet (`425`), or the server stayed busy or failed after the fetch's own `Retry-After` retries. A `404`,
+/// a refusal for good, an oversized clip and a superseded request are final.
+pub const fn recap_is_asked_again(notice: Notice) -> bool {
+    matches!(notice, Notice::NotIndexed | Notice::Busy | Notice::Failed)
+}
+
+/// Whether the server serves a recap of an event that closed for `end_reason` (`EndReason::recap_eligible`, ADR 0008
+/// section 10). Anything else, including a reason this page does not know, is not.
+pub fn recap_eligible(end_reason: Option<&str>) -> bool {
+    matches!(end_reason, Some("stopped" | "max_duration" | "source_lost"))
+}
+
 /// Where a tile's recap loop is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecapStatus {
@@ -152,6 +175,19 @@ impl RecapStatus {
 struct Tracked {
     started: i64,
     ended: Option<i64>,
+    /// Closed for a reason whose recap the server serves ([`recap_eligible`]).
+    eligible: bool,
+}
+
+/// One event on the full-screen timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marker {
+    /// The event's id: two events of different kinds can start at the same time, so the start alone is not a key.
+    pub id: u64,
+    /// Its start, UTC Unix milliseconds.
+    pub start: i64,
+    /// Its end (`now` while open), UTC Unix milliseconds.
+    pub end: i64,
 }
 
 /// The events the grid knows, per camera, bounded.
@@ -201,6 +237,8 @@ impl MotionStore {
         if let Some(held) = events.get_mut(&event.id) {
             if held.ended.is_none() {
                 held.ended = event.ended_at;
+                held.eligible =
+                    event.ended_at.is_some() && recap_eligible(event.end_reason.as_deref());
             }
         } else {
             events.insert(
@@ -208,6 +246,8 @@ impl MotionStore {
                 Tracked {
                     started: event.started_at,
                     ended: event.ended_at,
+                    eligible: event.ended_at.is_some()
+                        && recap_eligible(event.end_reason.as_deref()),
                 },
             );
             evict(events);
@@ -343,24 +383,47 @@ impl MotionStore {
             .map(|e| e.started_at)
     }
 
-    /// The events of `camera` that overlap `from_ms..=to_ms`, as `(start, end)` pairs in start order; an open event ends
-    /// at `now_ms`.
-    pub fn markers(&self, camera: &str, from_ms: i64, to_ms: i64, now_ms: i64) -> Vec<(i64, i64)> {
+    /// The events of `camera` that overlap `from_ms..=to_ms`, in start order (then id); an open event ends at `now_ms`.
+    pub fn markers(&self, camera: &str, from_ms: i64, to_ms: i64, now_ms: i64) -> Vec<Marker> {
         let Some(events) = self.cameras.get(camera) else {
             return Vec::new();
         };
-        let mut out: Vec<(i64, i64)> = events
-            .values()
-            .map(|e| (e.started, e.ended.unwrap_or(now_ms)))
-            .filter(|(start, end)| *end >= from_ms && *start <= to_ms)
+        // The map is by id, so ties on the start stay in id order.
+        let mut out: Vec<Marker> = events
+            .iter()
+            .map(|(id, e)| Marker {
+                id: *id,
+                start: e.started,
+                end: e.ended.unwrap_or(now_ms),
+            })
+            .filter(|m| m.end >= from_ms && m.start <= to_ms)
             .collect();
-        out.sort_unstable();
+        out.sort_by_key(|m| (m.start, m.end, m.id));
         out
     }
 
-    /// The event whose recap `camera`'s tile should play: `Some` only while the camera is [`Motion::Recent`] and among the
-    /// first [`MAX_RECAP_TILES`] of `lists.recent`. The id changes when a newer event closes, which is when the
-    /// recap is fetched again.
+    /// The event whose recap the server serves for `camera` (its latest eligible closed event) when it ended inside the user's
+    /// window and inside [`RECAP_SERVER_WINDOW_MS`]: the latest end, then the highest id.
+    pub fn recap_event(&self, camera: &str, now_ms: i64, window_ms: i64) -> Option<RecentEvent> {
+        let window = window_ms.min(RECAP_SERVER_WINDOW_MS);
+        self.cameras
+            .get(camera)?
+            .iter()
+            .filter(|(_, e)| e.eligible)
+            .filter_map(|(id, e)| {
+                e.ended.map(|ended_at| RecentEvent {
+                    id: *id,
+                    started_at: e.started,
+                    ended_at,
+                })
+            })
+            .max_by_key(|e| (e.ended_at, e.id))
+            .filter(|e| is_recent(e.ended_at, now_ms, window))
+    }
+
+    /// The event whose recap `camera`'s tile should play: `Some` only while the camera is [`Motion::Recent`], among the
+    /// first [`MAX_RECAP_TILES`] of `lists.recent`, and has an event [`MotionStore::recap_event`] names. The id changes when a
+    /// newer eligible event closes, which is when the recap is fetched again.
     pub fn recap_key(
         &self,
         camera: &str,
@@ -376,17 +439,17 @@ impl MotionStore {
         {
             return None;
         }
-        self.recent_event(camera, now_ms, window_ms).map(|e| e.id)
+        self.recap_event(camera, now_ms, window_ms).map(|e| e.id)
     }
 }
 
-/// Drops events until at most [`MAX_EVENTS_PER_CAMERA`] remain: closed before open, then the oldest start, then the
-/// lowest id.
+/// Drops events until at most [`MAX_EVENTS_PER_CAMERA`] remain: closed before open, then the earliest end (the start for an
+/// open one), then the lowest id. A long event that ended last is the one that makes the camera recent, so it goes last.
 fn evict(events: &mut BTreeMap<u64, Tracked>) {
     while events.len() > MAX_EVENTS_PER_CAMERA {
         let victim = events
             .iter()
-            .min_by_key(|(id, e)| (e.ended.is_none(), e.started, **id))
+            .min_by_key(|(id, e)| (e.ended.is_none(), e.ended.unwrap_or(e.started), **id))
             .map(|(id, _)| *id);
         match victim {
             Some(id) => {

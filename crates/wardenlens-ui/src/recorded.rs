@@ -32,6 +32,7 @@ use crate::api::ops::{GET_CLIP, GET_RECAP, LIST_RECORDINGS};
 use crate::api::types::SegmentList;
 use crate::archive::Listed;
 use crate::layout::Viewport;
+use crate::motion::Marker;
 use crate::player::{read_refusal, request_init};
 use crate::routes::{fullscreen_path, playback_path};
 use crate::session::SessionState;
@@ -53,8 +54,8 @@ const DRAW_HEIGHT: u32 = 24;
 const PLAYHEAD_UNITS: u32 = 4;
 /// The height of an event marker (task #326), in drawing units: a strip along the bottom of the timeline.
 const MARKER_HEIGHT: u32 = 6;
-/// The events of the camera that overlap a window `(from_ms, to_ms)`, as `(start, end)` pairs (`motion::MotionStore::markers`).
-pub(crate) type EventSpans = std::sync::Arc<dyn Fn(i64, i64) -> Vec<(i64, i64)> + Send + Sync>;
+/// The events of the camera that overlap a window `(from_ms, to_ms)`, as markers (`motion::MotionStore::markers`).
+pub(crate) type EventSpans = std::sync::Arc<dyn Fn(i64, i64) -> Vec<Marker> + Send + Sync>;
 /// The most a clip's `Blob` may hold, as the float `Blob::size` returns.
 const MAX_CLIP_BYTES_F64: f64 = 536_870_912.0;
 
@@ -1047,10 +1048,10 @@ fn PlaybackBar(
                             let window = feed.window.get();
                             marks.get().into_iter().map(|m| (m, window)).collect::<Vec<_>>()
                         }
-                        key=|(m, w)| (m.0, m.1, w.0, w.1)
-                        children=move |((from, to), (start, end))| {
+                        key=|(m, w)| (m.id, m.start, m.end, w.0, w.1)
+                        children=move |(m, (start, end))| {
                             let (x, width) = Axis::new(start, end, DRAW_WIDTH)
-                                .map_or((0, 0), |a| a.span_rect(from, to, MIN_SPAN_UNITS));
+                                .map_or((0, 0), |a| a.span_rect(m.start, m.end, MIN_SPAN_UNITS));
                             view! {
                                 <rect
                                     class=hooks::TIMELINE_EVENT_CLASS

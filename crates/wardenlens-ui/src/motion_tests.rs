@@ -248,7 +248,7 @@ fn at_most_32_events_per_camera_and_the_oldest_closed_one_goes_first() {
     assert_eq!(s.markers("a", i64::MIN, i64::MAX, NOW).len(), 32);
     // The oldest were dropped: the first marker is event 9's start.
     assert_eq!(
-        s.markers("a", i64::MIN, i64::MAX, NOW)[0].0,
+        s.markers("a", i64::MIN, i64::MAX, NOW)[0].start,
         NOW - 100 * MIN + 8 * MIN
     );
     // An open event is kept over any closed one, even an old one.
@@ -270,7 +270,7 @@ fn at_most_32_events_per_camera_and_the_oldest_closed_one_goes_first() {
         ));
     }
     assert_eq!(s.event_count("a"), 32);
-    assert_eq!(s.markers("a", i64::MIN, i64::MAX, NOW)[0].0, NOW - 999);
+    assert_eq!(s.markers("a", i64::MIN, i64::MAX, NOW)[0].start, NOW - 999);
 }
 
 #[test]
@@ -425,9 +425,21 @@ fn the_markers_are_the_events_that_overlap_the_range() {
     assert_eq!(
         s.markers("a", from, NOW, NOW),
         [
-            (NOW - 61 * MIN, NOW - 59 * MIN),
-            (NOW - 30 * MIN, NOW - 29 * MIN),
-            (NOW - 2 * MIN, NOW)
+            Marker {
+                id: 2,
+                start: NOW - 61 * MIN,
+                end: NOW - 59 * MIN
+            },
+            Marker {
+                id: 3,
+                start: NOW - 30 * MIN,
+                end: NOW - 29 * MIN
+            },
+            Marker {
+                id: 4,
+                start: NOW - 2 * MIN,
+                end: NOW
+            },
         ]
     );
     // The edges are inclusive: an event that ended exactly at `from`, one that started exactly at `to`.
@@ -437,7 +449,7 @@ fn the_markers_are_the_events_that_overlap_the_range() {
         ev(3, "a", from - 2 * MIN, Some(from - 1)),
     ]);
     assert_eq!(edge.markers("a", from, NOW, NOW).len(), 2);
-    assert_eq!(s.markers("ghost", from, NOW, NOW), Vec::<(i64, i64)>::new());
+    assert_eq!(s.markers("ghost", from, NOW, NOW), Vec::<Marker>::new());
 }
 
 #[test]
@@ -576,4 +588,166 @@ fn a_listing_read_after_the_snapshot_cannot_open_an_event_the_socket_does_not_kn
     assert_eq!(s.state("a", NOW, WINDOW), Motion::Active);
     s.apply_listing(&[ev(1, "a", NOW - 5 * MIN, Some(NOW))], true);
     assert_eq!(s.state("a", NOW, WINDOW), Motion::Recent);
+}
+
+fn ev_reason(id: u64, camera: &str, started: i64, ended: i64, reason: &str) -> EventDto {
+    let mut e = ev(id, camera, started, Some(ended));
+    e.end_reason = Some(reason.to_owned());
+    e
+}
+
+/// Every end reason of ADR 0007 against ADR 0008 section 10's eligibility, and what the store makes of it.
+#[test]
+fn only_events_the_server_would_serve_get_a_recap_key() {
+    for (reason, eligible) in [
+        ("stopped", true),
+        ("max_duration", true),
+        ("source_lost", true),
+        ("restart", false),
+        ("abandoned", false),
+        ("some_future_reason", false),
+    ] {
+        assert_eq!(recap_eligible(Some(reason)), eligible, "{reason}");
+        let s = store(&[ev_reason(1, "a", NOW - 5 * MIN, NOW - 4 * MIN, reason)]);
+        let lists = s.lists(NOW, WINDOW);
+        assert_eq!(s.state("a", NOW, WINDOW), Motion::Recent, "{reason}");
+        assert_eq!(
+            s.recap_key("a", &lists, NOW, WINDOW),
+            eligible.then_some(1),
+            "{reason}"
+        );
+    }
+    assert!(!recap_eligible(None));
+}
+
+#[test]
+fn the_key_is_the_latest_eligible_event_not_a_later_ineligible_one() {
+    let mut s = store(&[ev(1, "a", NOW - 9 * MIN, Some(NOW - 8 * MIN))]);
+    s.apply(&ev_reason(2, "a", NOW - 5 * MIN, NOW - 2 * MIN, "restart"));
+    let lists = s.lists(NOW, WINDOW);
+    assert_eq!(s.recap_key("a", &lists, NOW, WINDOW), Some(1));
+    // The close that arrives later on an open event carries its reason too.
+    let mut s = store(&[ev(1, "a", NOW - 9 * MIN, Some(NOW - 8 * MIN))]);
+    s.apply(&ev(2, "a", NOW - 5 * MIN, None));
+    s.apply(&ev_reason(
+        2,
+        "a",
+        NOW - 5 * MIN,
+        NOW - 2 * MIN,
+        "abandoned",
+    ));
+    let lists = s.lists(NOW, WINDOW);
+    assert_eq!(s.recap_key("a", &lists, NOW, WINDOW), Some(1));
+    s.apply(&ev(3, "a", NOW - 4 * MIN, Some(NOW - 3 * MIN)));
+    let lists = s.lists(NOW, WINDOW);
+    assert_eq!(s.recap_key("a", &lists, NOW, WINDOW), Some(3));
+}
+
+/// The user's window can be longer than the server's recap window: past the server's, the tile is amber with no recap key.
+#[test]
+fn no_recap_is_asked_for_an_event_older_than_the_servers_recap_window() {
+    let user_window = window_ms(120);
+    for (ended_ago, key) in [
+        (RECAP_SERVER_WINDOW_MS - 1, Some(1)),
+        (RECAP_SERVER_WINDOW_MS, None),
+        (RECAP_SERVER_WINDOW_MS + 1, None),
+        (60 * MIN, None),
+    ] {
+        let s = store(&[ev(1, "a", NOW - ended_ago - MIN, Some(NOW - ended_ago))]);
+        let lists = s.lists(NOW, user_window);
+        assert_eq!(
+            s.state("a", NOW, user_window),
+            Motion::Recent,
+            "{ended_ago}"
+        );
+        assert_eq!(
+            s.recap_key("a", &lists, NOW, user_window),
+            key,
+            "{ended_ago}"
+        );
+    }
+    // A shorter user window still wins.
+    let s = store(&[ev(1, "a", NOW - 4 * MIN, Some(NOW - 3 * MIN))]);
+    let lists = s.lists(NOW, 2 * MIN);
+    assert_eq!(s.recap_key("a", &lists, NOW, 2 * MIN), None);
+}
+
+/// What a refused recap comes to, status by status, through the page's own answer and notice rules: only `425` (not indexed
+/// yet) and a busy or failing server are asked again; a `404` is final (ADR 0008 section 10).
+#[test]
+fn a_refused_recap_is_asked_again_only_when_asking_again_can_help() {
+    use crate::stream::plan::answer;
+    use crate::timeline::{Notice, notice_for};
+    for (status, code, retry) in [
+        (404, Some("no_qualifying_event"), false),
+        (404, None, false),
+        (425, None, true),
+        (425, Some("not_indexed"), true),
+        (403, None, false),
+        (400, Some("empty_range"), false),
+        (422, Some("no_sync_start"), false),
+        (413, Some("clip_too_large"), false),
+        // A `429` or `503` that is still refused after the fetch's own `Retry-After` retries.
+        (503, None, true),
+        (429, None, true),
+        (500, None, true),
+    ] {
+        let notice = notice_for(status, code, answer(status, code, None));
+        assert_eq!(
+            recap_is_asked_again(notice),
+            retry,
+            "{status} {code:?}: {notice:?}"
+        );
+    }
+    // Every notice, not just those a status can reach.
+    for (notice, retry) in [
+        (Notice::None, false),
+        (Notice::Loading, false),
+        (Notice::NoRecording, false),
+        (Notice::Busy, true),
+        (Notice::NotIndexed, true),
+        (Notice::TooLarge, false),
+        (Notice::Unplayable, false),
+        (Notice::Failed, true),
+        (Notice::ArchiveUnavailable, false),
+        (Notice::SpanTooLong, false),
+    ] {
+        assert_eq!(recap_is_asked_again(notice), retry, "{notice:?}");
+    }
+}
+
+/// An open `motion` and `person` event with the same start: two markers, two keys.
+#[test]
+fn markers_carry_the_event_id_so_simultaneous_events_have_distinct_keys() {
+    let mut person = ev(2, "a", NOW - 2 * MIN, None);
+    person.kind = "person".to_owned();
+    let s = store(&[ev(1, "a", NOW - 2 * MIN, None), person]);
+    let marks = s.markers("a", NOW - 60 * MIN, NOW, NOW);
+    let ids: Vec<u64> = marks.iter().map(|m| m.id).collect();
+    assert_eq!(ids, [1, 2]);
+}
+
+/// The closed event that ended last is the one eviction keeps, however long it is.
+#[test]
+fn eviction_goes_by_the_end_of_a_closed_event() {
+    let mut s = MotionStore::new();
+    s.apply(&ev(1, "a", NOW - 60 * MIN, Some(NOW - MIN)));
+    for n in 0..32_i64 {
+        let start = NOW - 59 * MIN + n * 30_000;
+        s.apply(&ev(
+            u64::try_from(n).unwrap() + 2,
+            "a",
+            start,
+            Some(start + 10_000),
+        ));
+    }
+    assert_eq!(s.event_count("a"), MAX_EVENTS_PER_CAMERA);
+    assert_eq!(s.recent_event("a", NOW, WINDOW).map(|e| e.id), Some(1));
+    // The earliest end is the victim: event 2 went, event 3 stayed.
+    let ids: Vec<u64> = s
+        .markers("a", i64::MIN, i64::MAX, NOW)
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert!(!ids.contains(&2) && ids.contains(&3));
 }

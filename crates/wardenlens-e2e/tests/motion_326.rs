@@ -566,7 +566,8 @@ async fn at_most_four_tiles_hold_a_recap() {
 }
 
 /// A recap the server refuses (no recording covers the event: `404`) leaves the tile amber with its live picture, says so
-/// (`data-recap="failed"`) and asks once; it does not loop a request.
+/// (`data-recap="failed"`) and asks once: a `404` is final for the event (ADR 0008 section 10; only `425` is "not indexed
+/// yet"), so the page gives up at once and "asks once" holds by construction, not by the clock standing still.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_refused_recap_keeps_the_live_picture_on_an_amber_tile() {

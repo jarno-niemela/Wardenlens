@@ -21,7 +21,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use web_sys::{AbortController, HtmlVideoElement};
 
-use crate::motion::{RecapStatus, recap_retry_delay_ms};
+use crate::motion::{RecapStatus, recap_is_asked_again, recap_retry_delay_ms};
 use crate::recorded::{ClipSource, fetch_recap};
 use crate::session::SessionState;
 use crate::web::sleep_ms;
@@ -100,7 +100,9 @@ impl Inner {
     fn detach(&self) {
         let url = self.url.borrow_mut().take();
         if let Some(url) = url {
+            // Revoking a URL the browser already dropped is harmless; there is nothing to do on failure.
             let _ = web_sys::Url::revoke_object_url(&url);
+            // `pause` only errors on a detached element, and the source is removed next anyway.
             let _ = self.video.pause();
             self.video.remove_attribute("src").ok();
             self.video.load();
@@ -125,6 +127,7 @@ impl Inner {
             }
             self.set_status(RecapStatus::Playing);
         } else {
+            // `pause` cannot fail on an attached element; nothing to do if it does.
             let _ = self.video.pause();
             self.set_status(RecapStatus::Paused);
         }
@@ -192,6 +195,7 @@ impl RecapPlayer {
                 }
             })
         };
+        // Without the listener an undecodable recap just stays attached; the tile still works.
         let _ = inner
             .video
             .add_event_listener_with_callback("error", on_error.as_ref().unchecked_ref());
@@ -238,6 +242,7 @@ impl Drop for RecapPlayer {
     fn drop(&mut self) {
         let inner = &self.inner;
         inner.alive.set(false);
+        // A listener that cannot be removed is on an element that is going away with this player.
         let _ = inner
             .video
             .remove_event_listener_with_callback("error", self.on_error.as_ref().unchecked_ref());
@@ -268,17 +273,24 @@ fn start_fetch(inner: &Rc<Inner>) {
         inner.release_gate();
         match result {
             Ok((blob, _info)) => inner.attach(&blob),
-            Err(_) => failed(&inner, generation),
+            // Only an answer that asking again can change is asked again: a `404` or a `403` is final for the event.
+            Err(notice) => failed(&inner, generation, recap_is_asked_again(notice)),
         }
     });
 }
 
-/// The fetch was refused or failed: keep the live picture, and ask again after the delay while the schedule allows.
-fn failed(inner: &Rc<Inner>, generation: u32) {
+/// The fetch was refused or failed: keep the live picture, and, when `retry` (asking again can change the answer), ask again
+/// after the delay while the schedule allows. Otherwise the event's recap is given up on at once.
+fn failed(inner: &Rc<Inner>, generation: u32, retry: bool) {
     let failures = inner.failures.get().saturating_add(1);
     inner.failures.set(failures);
     inner.set_status(RecapStatus::Failed);
-    let Some(delay) = recap_retry_delay_ms(failures) else {
+    let delay = if retry {
+        recap_retry_delay_ms(failures)
+    } else {
+        None
+    };
+    let Some(delay) = delay else {
         inner.phase.set(Phase::GaveUp);
         return;
     };
