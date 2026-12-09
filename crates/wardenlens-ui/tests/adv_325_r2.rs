@@ -102,9 +102,10 @@ fn snapshot(session: &mut Session, seq: u64, open: &[EventDto]) -> Step {
 
 const HELLO: &str = r#"{"v":1,"type":"hello","epoch":"0123456789abcdef","server_time":1}"#;
 
+/// NOTE: models the pre-#603 page (always the hour lookback via `requery_from(Some(..))`, the older cut/failure order); `adv_603_r1` and `adv_325_r5` model the current one.
 fn requery(feed: &mut Feed, server: &Server, q: &Query, now: i64) {
     let newest = feed.take_requery_base().or(q.from_ms).unwrap_or(now - DAY);
-    if let Some(r) = q.requery(newest, now) {
+    if let Some(r) = q.requery_from(Some(newest), now) {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let page = server.page(&r, cursor.as_deref());
@@ -464,7 +465,9 @@ fn a_kind_requery_reaches_an_event_dated_a_little_ahead_of_the_browser() {
     let browser_now = NOON + 10 * MIN;
     // The server's clock is five seconds ahead; it opened and closed this event two seconds "after" the browser's now.
     let ahead = ev(7, "cam-1", browser_now + 2_000, Some(browser_now + 3_000));
-    let r = q.requery(NOON - MIN, browser_now).expect("requery");
+    let r = q
+        .requery_from(Some(NOON - MIN), browser_now)
+        .expect("requery");
     let reaches = r.to_ms.is_none_or(|to| ahead.started_at < to)
         && r.from_ms
             .is_none_or(|from| ahead.ended_at.is_none_or(|end| end >= from));

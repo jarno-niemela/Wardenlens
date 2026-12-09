@@ -276,7 +276,7 @@ proptest! {
         };
         check_kind_query(&q)?;
         let now = load + later;
-        if let Some(r) = q.requery(load + newest_off, now) {
+        if let Some(r) = q.requery_from(Some(load + newest_off), now) {
             check_kind_query(&r)?;
             prop_assert_eq!(&r.camera, &q.camera);
             prop_assert_eq!(&r.kind, &q.kind);
@@ -407,7 +407,7 @@ proptest! {
                         let stale = feed.apply_snapshot(&q, open, requery);
                         if requery || stale {
                             let newest = feed.newest_started().or(q.from_ms).unwrap_or(now - DAY);
-                            if let Some(r) = q.requery(newest, now) {
+                            if let Some(r) = q.requery_from(Some(newest), now) {
                                 let mut cursor: Option<String> = None;
                                 for _ in 0..MAX_PAGES {
                                     let page = server.page(&r, cursor.as_deref());

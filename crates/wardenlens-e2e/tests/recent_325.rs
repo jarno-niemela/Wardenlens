@@ -141,7 +141,11 @@ async fn sign_in(f: &Fixture) {
     assert_eq!(status, 200, "the login");
 }
 
-/// Opens the Recent page and waits for its first page, its camera names and its event socket's snapshot.
+/// Opens the Recent page and waits for its first page, its camera names and its event socket's snapshot, and for the one
+/// requery that snapshot starts (#603) to have been answered. The requery is the one list request without a `to` (no kind is
+/// chosen yet), and the browser records a resource entry when its response is complete, so what follows (`last_query`, the
+/// first entry of `event_queries`, the cards) cannot race it. Its merge into the list is a moment after that entry: a test
+/// that counts cards waits for the count itself (`settle_first_requery`).
 async fn open_recent(f: &Fixture) {
     f.open("/recent").await.unwrap();
     f.wait_for(&format!("{READY} === 'recent'")).await.unwrap();
@@ -150,6 +154,21 @@ async fn open_recent(f: &Fixture) {
     ))
     .await
     .unwrap();
+    f.wait_for(
+        "performance.getEntriesByType('resource').some((e) => e.name.includes('/events') && !/[?&]to=/.test(e.name))",
+    )
+    .await
+    .unwrap();
+}
+
+/// Waits until the first snapshot's requery has been merged into a list of `paged_world`: it counts from a minute before the
+/// newest card (`REQUERY_SLACK_MS`), and the events are a second apart, so it adds the events up to 61 s older than the
+/// newest: the list settles at 61 cards, not at the first page's 50. Asserting the count before this holds only while the
+/// requery is still in flight.
+async fn settle_first_requery(f: &Fixture) {
+    f.wait_for(&format!("{PAGE}.dataset.count === '61'"))
+        .await
+        .unwrap();
 }
 
 async fn load_id(page: &Session) -> u64 {
@@ -187,6 +206,17 @@ async fn card_ids(page: &Session) -> Vec<u64> {
     .iter()
     .map(|v| v.as_u64().unwrap())
     .collect()
+}
+
+/// The page's own listing requests (a load's pages, with the range's `to`), not its requeries: since #603 the first snapshot
+/// of a load is followed by one requery (from the newest card, no `to` unless a kind is chosen), whichever of it and the
+/// first page comes first, and what these tests count is the pages the page asked for.
+fn list_queries(f: &Fixture) -> Vec<EventQuery> {
+    f.world()
+        .event_queries()
+        .into_iter()
+        .filter(|q| q.to.is_some())
+        .collect()
 }
 
 fn last_query(f: &Fixture) -> EventQuery {
@@ -333,12 +363,12 @@ async fn a_live_event_is_inserted_at_the_top_without_a_reload_and_updated_when_i
             open_recent(f).await;
             let page = f.page();
             page.evaluate("window.__same_page = 'yes'").await.unwrap();
-            let lists_before = f.world().event_queries().len();
+            let lists_before = list_queries(f).len();
             f.world().open_event(&seed(10, "cam-main", "animal", T0 - 500, None)).unwrap();
             f.wait_for("document.querySelector('.event-card')?.dataset.eventId === '10'").await.unwrap();
             assert_eq!(card_ids(&page).await, [10, 4, 3, 2, 1]);
             assert_eq!(page.evaluate("window.__same_page").await.unwrap(), "yes", "no reload");
-            assert_eq!(f.world().event_queries().len(), lists_before, "inserted from the socket, not by listing again");
+            assert_eq!(list_queries(f).len(), lists_before, "inserted from the socket, not by listing again");
             assert_eq!(
                 page.evaluate("document.querySelector('.event-card[data-event-id=\"10\"]').dataset.state").await.unwrap(),
                 "open"
@@ -469,8 +499,9 @@ async fn scrolling_to_the_end_reads_the_next_page_by_cursor_and_no_card_repeats(
             f.set_view(1280, Theme::Light).await.unwrap();
             open_recent(f).await;
             let page = f.page();
-            assert_eq!(count(&page).await, 50, "one page of fifty");
-            assert_eq!(f.world().event_queries().len(), 1);
+            settle_first_requery(f).await;
+            assert_eq!(count(&page).await, 61, "the first page of fifty and the requery's eleven more");
+            assert_eq!(list_queries(f).len(), 1, "one page asked for");
             // The button is there while pages remain, and it is the way when the end is not in view: it reads page two.
             // Two clicks in one task: the second finds the page already on its way and asks for nothing.
             page.evaluate("(() => { const b = document.getElementById('recent-more'); b.click(); b.click(); return true; })()")
@@ -481,7 +512,7 @@ async fn scrolling_to_the_end_reads_the_next_page_by_cursor_and_no_card_repeats(
             ))
             .await
             .unwrap();
-            assert_eq!(f.world().event_queries().len(), 2, "one request for page two, not two");
+            assert_eq!(list_queries(f).len(), 2, "one request for page two, not two");
             // A live event shifts the list by one before the last page: the page that follows repeats the oldest card of the
             // one before, and the page shows it once.
             f.world()
@@ -511,7 +542,7 @@ async fn scrolling_to_the_end_reads_the_next_page_by_cursor_and_no_card_repeats(
             );
             assert_eq!(ids.first(), Some(&500), "newest first");
             // The queries: one filter, one window, the cursor of the page before on each later page.
-            let queries = f.world().event_queries();
+            let queries = list_queries(f);
             assert_eq!(queries.len(), 3, "{queries:?}");
             assert_eq!(queries[0].cursor, None);
             for (i, q) in queries.iter().enumerate().skip(1) {
@@ -546,6 +577,7 @@ async fn at_most_ten_pages_are_loaded_and_the_list_says_it_was_cut() {
             sign_in(f).await;
             f.set_view(1280, Theme::Light).await.unwrap();
             open_recent(f).await;
+            settle_first_requery(f).await;
             let page = f.page();
             for pages in 2..=10 {
                 page.evaluate("document.getElementById('recent-more').click()").await.unwrap();
@@ -553,7 +585,7 @@ async fn at_most_ten_pages_are_loaded_and_the_list_says_it_was_cut() {
             }
             f.wait_for("document.getElementById('recent-more').hidden && !document.getElementById('recent-cut').hidden").await.unwrap();
             assert_eq!(count(&page).await, 500);
-            assert_eq!(f.world().event_queries().len(), 10);
+            assert_eq!(list_queries(f).len(), 10);
         })
         .await
         .unwrap();
