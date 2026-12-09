@@ -407,6 +407,49 @@ async fn a_live_event_is_inserted_at_the_top_without_a_reload_and_updated_when_i
     .expect("the test hung");
 }
 
+/// How many times the page asked for the event socket so far (each upgrade request is logged).
+fn socket_attempts(f: &Fixture) -> usize {
+    f.world()
+        .requests()
+        .iter()
+        .filter(|r| r.starts_with("/api/v1/events/ws"))
+        .count()
+}
+
+/// #604, ADR 0007 section 9: a socket the server closes with `1001` (shutdown) is reopened after a backoff, again and again (the
+/// real signal stays fired, so each new socket is closed too), and the page stays on screen with its list. The wait is on the
+/// count of upgrade requests the server logged, never on time; the delays are the page's own jittered backoff, which grows.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_socket_closed_1001_is_reopened_after_a_backoff() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start(world()).await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_recent(f).await;
+            let before = socket_attempts(f);
+            assert_eq!(before, 1, "one socket for the page");
+            f.world().stop_event_sockets();
+            // Two reconnects: the first after about a second, the second after about two.
+            f.world()
+                .wait_for_requests("/api/v1/events/ws", before + 2)
+                .await;
+            assert_eq!(
+                f.page()
+                    .evaluate(&format!("{PAGE}.dataset.count"))
+                    .await
+                    .unwrap(),
+                "4",
+                "the list stays"
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
 /// A condition that is true once the `<video>` has been at `readyState >= 2` and its `currentTime` has advanced **by
 /// playing** (`playback_309::plays`).
 fn plays(selector: &str) -> String {

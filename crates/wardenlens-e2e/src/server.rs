@@ -14,8 +14,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use wardenlens_api::{
     ClipSettings, CsrfKey, EventSettings, EventSocketSettings, LiveSettings, SessionConfig,
-    SessionPorts, ShutdownSignal, UiAssets, router_with_sessions, with_clips, with_event_socket,
-    with_events, with_live,
+    SessionPorts, UiAssets, router_with_sessions, with_clips, with_event_socket, with_events,
+    with_live,
 };
 use wardenlens_core::config::{AllowedOrigin, Environment};
 use wardenlens_core::live::ClipLimits;
@@ -242,15 +242,18 @@ fn build_router(
     // The events list and the event socket (task #325), only for a world that serves events: the same router without them
     // answers `503` on both, which `events_ws_adversary_300_r3` keeps checking.
     let router = match world.events_port() {
-        Some(events) => with_event_socket(
-            with_events(router, EventSettings::new(events)),
-            EventSocketSettings::new(
-                EVENT_SOCKETS,
-                EVENT_SOCKETS_PER_USER,
-                ShutdownSignal::never(),
-                world.clock(),
-            ),
-        ),
+        Some(events) => {
+            let stop = events.stop_signal();
+            with_event_socket(
+                with_events(router, EventSettings::new(events)),
+                EventSocketSettings::new(
+                    EVENT_SOCKETS,
+                    EVENT_SOCKETS_PER_USER,
+                    stop,
+                    world.clock(),
+                ),
+            )
+        }
         None => router,
     };
     // The outermost layer: every request the server sees is logged, so a test can read what the page asked for.

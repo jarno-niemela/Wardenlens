@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use wardenlens_api::{ShutdownSignal, ShutdownTrigger, shutdown_channel};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     Change, EndReason, Event, EventCursor, EventEnd, EventFeed, EventFilter, EventId, EventLimit,
@@ -89,6 +90,10 @@ struct Inner {
     state: Mutex<State>,
     /// Whether the router serves the events routes at all (a world without `with_events` answers `503`, as before).
     enabled: AtomicBool,
+    /// The service stop the event sockets watch: firing it closes every socket with `1001` (and any opened after it, as the
+    /// real signal is sticky).
+    stop: ShutdownTrigger,
+    stop_signal: ShutdownSignal,
 }
 
 fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -101,7 +106,10 @@ pub(crate) struct FakeEvents(Arc<Inner>);
 
 impl FakeEvents {
     pub(crate) fn new() -> Self {
+        let (stop, stop_signal) = shutdown_channel();
         Self(Arc::new(Inner {
+            stop,
+            stop_signal,
             state: Mutex::new(State {
                 rows: BTreeMap::new(),
                 seq: 0,
@@ -109,6 +117,16 @@ impl FakeEvents {
             }),
             enabled: AtomicBool::new(false),
         }))
+    }
+
+    /// The signal the router's event sockets watch.
+    pub(crate) fn stop_signal(&self) -> ShutdownSignal {
+        self.0.stop_signal.clone()
+    }
+
+    /// Closes every event socket with `1001`, as a service shutdown does.
+    pub(crate) fn stop_sockets(&self) {
+        self.0.stop.fire();
     }
 
     pub(crate) fn enable(&self) {

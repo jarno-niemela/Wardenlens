@@ -168,15 +168,35 @@ impl SegmentFiles for SharedFiles {
 
 /// The requests the server saw, as `path?query`, in order.
 #[derive(Clone, Default)]
-pub(crate) struct RequestLog(Arc<Mutex<Vec<String>>>);
+pub(crate) struct RequestLog {
+    log: Arc<Mutex<Vec<String>>>,
+    /// Woken by every push, so a test can wait on the log without sleeping.
+    pushed: Arc<tokio::sync::Notify>,
+}
 
 impl RequestLog {
     pub(crate) fn push(&self, path_and_query: &str) {
-        lock(&self.0).push(path_and_query.to_owned());
+        lock(&self.log).push(path_and_query.to_owned());
+        // `notify_one` keeps a permit when nobody waits, so a push between the waiter's count and its wait is not lost.
+        self.pushed.notify_one();
     }
 
     pub(crate) fn all(&self) -> Vec<String> {
-        lock(&self.0).clone()
+        lock(&self.log).clone()
+    }
+
+    /// Resolves once at least `n` requests whose `path?query` starts with `prefix` have been seen.
+    pub(crate) async fn wait_for_count(&self, prefix: &str, n: usize) {
+        loop {
+            let seen = lock(&self.log)
+                .iter()
+                .filter(|r| r.starts_with(prefix))
+                .count();
+            if seen >= n {
+                return;
+            }
+            self.pushed.notified().await;
+        }
     }
 }
 

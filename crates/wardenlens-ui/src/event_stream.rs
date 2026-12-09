@@ -25,9 +25,14 @@ use crate::api::types::EventDto;
 pub const MAX_TEXT: usize = 8 * 1024;
 /// The most open events a snapshot is allowed to hand over; the rest are dropped.
 pub const MAX_SNAPSHOT_EVENTS: usize = 500;
-/// The longest wait before reconnecting, milliseconds.
+/// The longest wait before reconnecting, milliseconds. It is no shorter than the server's `Retry-After: 5` on a refused
+/// upgrade (ADR 0007 section 9: `429` over the per-principal cap, `503` over the global cap or a slow credential lookup).
 pub const RECONNECT_MAX_MS: u32 = 30_000;
 const RECONNECT_FIRST_MS: u32 = 1_000;
+/// How long a connection must stay up after its snapshot before it counts as healthy and the failure count starts over,
+/// milliseconds. A snapshot alone proves nothing: a server or proxy that sends `hello` and a snapshot and then closes would
+/// otherwise reset the backoff every time and drive a reconnect (and a requery of the whole filter window) once a second.
+pub const STABLE_MS: i64 = 10_000;
 
 /// One frame, as far as the Recent page cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,10 +226,105 @@ impl Session {
     }
 }
 
-/// How long to wait before reconnect attempt number `failures` (0 for the first), milliseconds: one second, doubling, at
-/// most [`RECONNECT_MAX_MS`].
-pub fn reconnect_delay_ms(failures: u32) -> u32 {
-    (RECONNECT_FIRST_MS << failures.min(5)).min(RECONNECT_MAX_MS)
+/// How long to wait before reconnect attempt number `failures` (0 for the first), milliseconds: the step is one second,
+/// doubling, at most [`RECONNECT_MAX_MS`]. `jitter` is a number of thousandths (0 to 1000, larger is clamped) that scales
+/// the delay between half the step and the whole of it, so pages that were cut off together do not return together. The
+/// caller draws it (the page uses `Math.random`); it is a parameter so the bounds are testable.
+///
+/// A browser WebSocket cannot read the HTTP status of a refused upgrade: for a `429` or `503` (with `Retry-After: 5`) it sees
+/// an error and a close with 1006. So the server's backoff is honoured by treating a refused upgrade as a failure that grows
+/// this delay, up to a cap longer than the server's 5 seconds. No status probe is made.
+///
+/// Requery rate: every reconnect that follows a synced one lists the filter window again, and a reconnect never comes sooner
+/// than this delay after the close that caused it, which is at least half of [`RECONNECT_FIRST_MS`]. So the requery rate is
+/// at most one per backoff delay, and [`Backoff`] keeps that delay growing for a server that closes right after its snapshot.
+pub fn reconnect_delay_ms(failures: u32, jitter: u32) -> u32 {
+    let step = RECONNECT_FIRST_MS
+        .checked_shl(failures.min(16))
+        .unwrap_or(RECONNECT_MAX_MS)
+        .min(RECONNECT_MAX_MS);
+    let half = step / 2;
+    half.saturating_add(half.saturating_mul(jitter.min(1000)) / 1000)
+}
+
+/// What a closed socket asks of the page, from the close code and whether the connection had synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Reconnect after a backoff. `forgive` says the connection may count as healthy (the failure count starts over) if it
+    /// stayed up for [`STABLE_MS`] after its snapshot.
+    Retry {
+        /// See above.
+        forgive: bool,
+    },
+    /// The principal is gone (`4401`, a definite revoke, ADR 0007 section 9): stop, and show the signed-out state.
+    SignedOut,
+}
+
+/// The action for a socket that closed with `code` (`1006` when the browser saw no close frame, as on a refused upgrade).
+///
+/// * `4401`: signed out; reconnecting would only repeat the refusal.
+/// * `1011`: "server busy, retrying" (the re-validation failed three periods running): reconnect with backoff, never login.
+/// * `1013`: the server asks for a later retry; `1008`: the server refused something the client sent (the client sends
+///   nothing in v1, so it is a bug or a proxy). Both reconnect with backoff and are never forgiven, so the delay keeps growing.
+/// * `1001` (shutdown) and everything else: reconnect with backoff.
+pub const fn close_action(code: u16, synced: bool) -> CloseAction {
+    match code {
+        4401 => CloseAction::SignedOut,
+        1008 | 1011 | 1013 => CloseAction::Retry { forgive: false },
+        _ => CloseAction::Retry { forgive: synced },
+    }
+}
+
+/// What the page is told about its event link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// Not synced: connecting, or waiting to reconnect.
+    Connecting,
+    /// A snapshot has arrived on the open connection.
+    Live,
+    /// Closed with `4401`: the link has stopped and will not reconnect. The page shows that the user must sign in again.
+    SignedOut,
+}
+
+/// The reconnect failure count, and the rule that resets it. Pure: the caller passes the time and the jitter.
+#[derive(Debug, Clone, Default)]
+pub struct Backoff {
+    failures: u32,
+    /// When the open connection first synced.
+    synced_at: Option<i64>,
+}
+
+impl Backoff {
+    /// A backoff at its first step.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A connection is being opened.
+    pub fn on_connect(&mut self) {
+        self.synced_at = None;
+    }
+
+    /// A snapshot completed at `now_ms`. Only the first on a connection counts: a `resync` does not restart the clock.
+    pub fn on_snapshot(&mut self, now_ms: i64) {
+        self.synced_at.get_or_insert(now_ms);
+    }
+
+    /// The connection closed at `now_ms`: the delay before the next attempt, milliseconds. The failure count starts over first
+    /// if `forgive` (see [`CloseAction`]) and the connection stayed up at least [`STABLE_MS`] after its snapshot; a clock that
+    /// went backwards is not stability.
+    pub fn on_close(&mut self, forgive: bool, now_ms: i64, jitter: u32) -> u32 {
+        let stable = self
+            .synced_at
+            .is_some_and(|at| now_ms.saturating_sub(at) >= STABLE_MS);
+        if forgive && stable {
+            self.failures = 0;
+        }
+        self.synced_at = None;
+        let delay = reconnect_delay_ms(self.failures, jitter);
+        self.failures = self.failures.saturating_add(1);
+        delay
+    }
 }
 
 #[cfg(test)]
