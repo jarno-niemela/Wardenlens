@@ -28,10 +28,11 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, HtmlVideoElement};
 
 use crate::api::client::{ApiError, Client, build_url};
-use crate::api::ops::{GET_CLIP, LIST_RECORDINGS};
+use crate::api::ops::{GET_CLIP, GET_RECAP, LIST_RECORDINGS};
 use crate::api::types::SegmentList;
 use crate::archive::Listed;
 use crate::layout::Viewport;
+use crate::motion::Marker;
 use crate::player::{read_refusal, request_init};
 use crate::routes::{fullscreen_path, playback_path};
 use crate::session::SessionState;
@@ -51,6 +52,10 @@ use crate::web::{now_ms, sleep_ms};
 const DRAW_HEIGHT: u32 = 24;
 /// The width of the playhead mark, in drawing units.
 const PLAYHEAD_UNITS: u32 = 4;
+/// The height of an event marker (task #326), in drawing units: a strip along the bottom of the timeline.
+const MARKER_HEIGHT: u32 = 6;
+/// The events of the camera that overlap a window `(from_ms, to_ms)`, as markers (`motion::MotionStore::markers`).
+pub(crate) type EventSpans = std::sync::Arc<dyn Fn(i64, i64) -> Vec<Marker> + Send + Sync>;
 /// The most a clip's `Blob` may hold, as the float `Blob::size` returns.
 const MAX_CLIP_BYTES_F64: f64 = 536_870_912.0;
 
@@ -487,6 +492,28 @@ pub(crate) async fn fetch_clip(
         query.push(("download", "1"));
     }
     let url = build_url(&GET_CLIP, &[("id", source.camera)], &query).map_err(|_| Notice::Failed)?;
+    fetch_media(&url, source, slot, current, how).await
+}
+
+/// Fetches the recap of `source.camera` (ADR 0008 section 10: its latest eligible closed event) into a `Blob`, with the
+/// retries of [`fetch_clip`]. The motion tiles of the live grid loop it (task #326).
+pub(crate) async fn fetch_recap(
+    source: &ClipSource<'_>,
+    slot: &RefCell<Option<AbortController>>,
+    current: &dyn Fn() -> bool,
+) -> Result<(web_sys::Blob, ClipInfo), Notice> {
+    let url = build_url(&GET_RECAP, &[("id", source.camera)], &[]).map_err(|_| Notice::Failed)?;
+    fetch_media(&url, source, slot, current, ClipUse::Play).await
+}
+
+/// The request loop of [`fetch_clip`] and [`fetch_recap`] for the media URL `url`.
+async fn fetch_media(
+    url: &str,
+    source: &ClipSource<'_>,
+    slot: &RefCell<Option<AbortController>>,
+    current: &dyn Fn() -> bool,
+    how: ClipUse,
+) -> Result<(web_sys::Blob, ClipInfo), Notice> {
     let window = web_sys::window().ok_or(Notice::Failed)?;
     let mut retries = 0;
     loop {
@@ -497,7 +524,7 @@ pub(crate) async fn fetch_clip(
         let controller = AbortController::new().map_err(|_| Notice::Failed)?;
         let init = request_init(&controller, (source.csrf)());
         *slot.borrow_mut() = Some(controller.clone());
-        let fetched = JsFuture::from(window.fetch_with_str_and_init(&url, &init)).await;
+        let fetched = JsFuture::from(window.fetch_with_str_and_init(url, &init)).await;
         if !current() {
             // This pass's own request is ended, not the slot's: the slot then holds the newer request.
             controller.abort();
@@ -728,8 +755,9 @@ pub(crate) fn playback_bar(
     visible: RwSignal<bool>,
     session: RwSignal<SessionState>,
     csrf: Rc<dyn Fn() -> Option<String>>,
+    events: EventSpans,
 ) -> impl IntoView {
-    view! { <PlaybackBar camera video_ref at visible session csrf /> }
+    view! { <PlaybackBar camera video_ref at visible session csrf events /> }
 }
 
 #[component]
@@ -740,6 +768,7 @@ fn PlaybackBar(
     visible: RwSignal<bool>,
     session: RwSignal<SessionState>,
     csrf: Rc<dyn Fn() -> Option<String>>,
+    events: EventSpans,
 ) -> impl IntoView {
     let navigate = use_navigate();
     let signals = Signals {
@@ -762,6 +791,11 @@ fn PlaybackBar(
     };
     reload(feed, &camera);
     let spans = Memo::new(move |_| feed.segments.with(|s| merge_spans(s)));
+    // The events of the camera inside the window (task #326), where the store knows them.
+    let marks = Memo::new(move |_| {
+        let (start, end) = feed.window.get();
+        events(start, end)
+    });
     let starts = Memo::new(move |_| {
         feed.segments
             .with(|s| s.iter().map(|r| r.start_ms).collect::<Vec<_>>())
@@ -976,6 +1010,7 @@ fn PlaybackBar(
                 }
                 data-recordings=move || feed.listing.get().attribute()
                 data-spans=move || spans.with(Vec::len)
+                data-events=move || marks.with(Vec::len)
                 data-window-start=move || feed.window.get().0
                 data-window-end=move || feed.window.get().1
                 on:click=on_click
@@ -1004,6 +1039,26 @@ fn PlaybackBar(
                                     y="0"
                                     width=width.to_string()
                                     height=DRAW_HEIGHT.to_string()
+                                ></rect>
+                            }
+                        }
+                    />
+                    <For
+                        each=move || {
+                            let window = feed.window.get();
+                            marks.get().into_iter().map(|m| (m, window)).collect::<Vec<_>>()
+                        }
+                        key=|(m, w)| (m.id, m.start, m.end, w.0, w.1)
+                        children=move |(m, (start, end))| {
+                            let (x, width) = Axis::new(start, end, DRAW_WIDTH)
+                                .map_or((0, 0), |a| a.span_rect(m.start, m.end, MIN_SPAN_UNITS));
+                            view! {
+                                <rect
+                                    class=hooks::TIMELINE_EVENT_CLASS
+                                    x=x.to_string()
+                                    y=(DRAW_HEIGHT - MARKER_HEIGHT).to_string()
+                                    width=width.to_string()
+                                    height=MARKER_HEIGHT.to_string()
                                 ></rect>
                             }
                         }

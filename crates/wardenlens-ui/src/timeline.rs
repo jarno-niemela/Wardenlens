@@ -627,6 +627,9 @@ pub enum Notice {
     Busy,
     /// The clip is over the size the page loads.
     TooLarge,
+    /// The server has not indexed the recording of the event yet (`425 Too Early`, a recap of an event that has just closed,
+    /// ADR 0008 section 10): asking again later can help.
+    NotIndexed,
     /// The server refused the clip for good (`403`, `422`, another `4xx`) or the browser cannot play it.
     Unplayable,
     /// The request failed (network, server error).
@@ -648,6 +651,7 @@ impl Notice {
             Notice::Loading => "loading",
             Notice::NoRecording => "no-recording",
             Notice::Busy => "busy",
+            Notice::NotIndexed => "not-indexed",
             Notice::TooLarge => "too-large",
             Notice::Unplayable => "unplayable",
             Notice::Failed => "failed",
@@ -664,6 +668,7 @@ impl Notice {
             Notice::Loading => Some("Loading the recording\u{2026}"),
             Notice::NoRecording => Some("No recording at that time."),
             Notice::Busy => Some("The server is busy. Try again in a moment."),
+            Notice::NotIndexed => Some("That recording is not ready yet. Try again in a moment."),
             Notice::TooLarge => Some("That recording is too large to play here."),
             Notice::Unplayable => Some("That recording cannot be played."),
             Notice::Failed => Some("The recording could not be loaded."),
@@ -786,6 +791,7 @@ pub fn declared_too_large(content_length: Option<&str>) -> bool {
 pub fn notice_for(status: u16, code: Option<&str>, answer: Answer) -> Notice {
     match (status, code, answer) {
         (413, _, _) => Notice::TooLarge,
+        (425, _, _) => Notice::NotIndexed,
         // The only `400` a well-formed request meets: `from` is not before `to` once `to` is clamped to the server's now.
         (400, Some("empty_range"), _) | (_, _, Answer::Refused(Why::NotFound)) => {
             Notice::NoRecording

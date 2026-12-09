@@ -10,6 +10,8 @@
   --accent-text: #ffffff;
   --tier-archive: #8a4f00;
   --tier-archive-text: #ffffff;
+  --motion-active: #c62828;
+  --motion-recent: #b26a00;
   --rail-w: 13rem;
   --bar-h: 3rem;
   --tab-h: 3.5rem;
@@ -26,6 +28,8 @@
   --accent-text: #0a1220;
   --tier-archive: #e6a94d;
   --tier-archive-text: #1a1204;
+  --motion-active: #ff6b6b;
+  --motion-recent: #ffb74d;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -40,6 +44,8 @@
     --accent-text: #0a1220;
     --tier-archive: #e6a94d;
     --tier-archive-text: #1a1204;
+    --motion-active: #ff6b6b;
+    --motion-recent: #ffb74d;
   }
 }
 
@@ -286,16 +292,29 @@ body {
 /* Live video (#305). The tile is a column: the name, then the picture. The link covers the tile, so a click anywhere
    opens the full-screen view and the tile is one tab stop. */
 .live-tile { display: flex; flex-direction: column; }
-.tile-video {
+.tile-media { position: relative; flex: 1; min-height: 0; background: #000; }
+.tile-video,
+.tile-recap {
+  position: absolute;
+  inset: 0;
   display: block;
-  flex: 1;
-  min-height: 0;
   width: 100%;
+  height: 100%;
   object-fit: contain;
   background: #000;
 }
+.tile-recap[hidden] { display: none; }
 .tile-open { position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
-.live-tile[data-tile-state="offline"] .tile-video { visibility: hidden; }
+.live-tile[data-tile-state="offline"] .tile-video,
+.live-tile[data-tile-state="offline"] .tile-recap { visibility: hidden; }
+
+/* Motion tiles (#326): red while an event is open, amber while the latest ended within the user's window. The tile is placed by
+   `order`, which the page sets from the motion order through the CSSOM; the DOM keeps the registry's order so a moving tile never
+   moves its <video>. The outline is inside the tile, over the picture, and thicker than the border so that it does not depend on
+   colour alone (the tile also carries data-motion and the full-screen timeline marks the events). */
+.live-tile { order: var(--tile-order, 0); }
+.live-tile[data-motion="active"] { outline: 4px solid var(--motion-active); outline-offset: -4px; }
+.live-tile[data-motion="recent"] { outline: 4px dashed var(--motion-recent); outline-offset: -4px; }
 
 /* The full-screen view: over the whole window, above the shell. The page behind it stays mounted, so its scroll offset
    is kept. `touch-action: none` lets the swipe down reach the pointer events instead of scrolling. */
@@ -368,6 +387,7 @@ body {
 }
 .timeline-svg { display: block; width: 100%; height: 100%; }
 .timeline-span { fill: var(--accent); opacity: 0.85; }
+.timeline-event { fill: var(--motion-active); }
 .timeline-playhead { fill: var(--text); }
 .live-full-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .live-full-clock { margin-right: auto; font-variant-numeric: tabular-nums; }
