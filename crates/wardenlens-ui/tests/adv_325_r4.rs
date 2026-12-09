@@ -125,6 +125,15 @@ fn requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) {
     }
 }
 
+/// A feed that has applied a snapshot already (#603): the FIRST snapshot after a load's first page now asks for a requery
+/// (the late first snapshot), so the tests below, about a LATER snapshot, start from a synced feed.
+fn synced_feed(q: &Query) -> Feed {
+    let mut feed = Feed::default();
+    let _ = feed.apply_snapshot(q, vec![], false);
+    feed.clear();
+    feed
+}
+
 /// The scenario every empty-list test shares: the page loads at NOON with a filter that matches nothing yet, the socket
 /// syncs, then drops for three hours. In the gap one matching event opens and closes (A) and another opens and is still
 /// open at the reconnect (Y). The reconnect's snapshot carries Y and asks for a requery.
@@ -138,7 +147,7 @@ fn empty_list_gap(filter: &Filter) -> (Feed, Server, Query, i64) {
             .rows
             .insert(i + 1, ev(i + 1, "cam-9", "motion", s, Some(s + 1_000)));
     }
-    let mut feed = Feed::default();
+    let mut feed = synced_feed(&q);
     feed.first_page(server.page(&q, None).expect("first page"));
     assert!(feed.cards().is_empty(), "nothing matches at load");
     // The first connection: nothing open, no requery.
@@ -218,7 +227,11 @@ fn a_reconnect_over_an_empty_kind_list_lists_the_event_that_closed_early_in_the_
 #[test]
 fn the_base_of_a_reconnect_over_an_empty_list_is_not_the_snapshot_s_own_event() {
     let q = Query::new(&Filter::default().with_range(Range::Last24h), NOON).expect("query");
-    let mut feed = Feed::default();
+    let mut feed = synced_feed(&q);
+    feed.first_page(EventList {
+        events: vec![],
+        next_cursor: None,
+    });
     let _ = feed.apply_snapshot(&q, vec![], false);
     let y = NOON + 3 * HOUR;
     let _ = feed.apply_snapshot(&q, vec![ev(7, "cam-1", "motion", y, None)], true);
@@ -240,7 +253,7 @@ fn a_failed_requery_page_keeps_the_base_for_the_next_reconnect() {
     // X open at load; 120 events after it, in the gap; X closes early in the gap.
     let x = ev(1, "cam-1", "motion", NOON - 5 * MIN, None);
     server.rows.insert(1, x.clone());
-    let mut feed = Feed::default();
+    let mut feed = synced_feed(&q);
     feed.first_page(server.page(&q, None).expect("first"));
     assert!(!feed.apply_snapshot(&q, vec![x.clone()], false));
     let mut closed_x = x;

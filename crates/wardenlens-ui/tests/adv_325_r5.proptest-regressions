@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b557f831f0f80954c4e97a44b081adecc42b86b2a9f83f0e6bdd768959c03821 # shrinks to cam = 0, range = Any, kind = false, late_socket = true, ops = [Open(0), Close(0), Reconnect]
+cc b6266c5f37b496d6255b25c5b2dae43d08b95a6c701c6a8a8935c2c6a7fcdeb2 # shrinks to cam = 0, range = Any, kind = false, late_socket = true, ops = [Open(0), Wait(7199001), Reconnect, Open(0)]

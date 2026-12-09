@@ -18,6 +18,12 @@
 //! "ongoing". Likewise it keeps the ids the socket says are open (from the last snapshot and later messages), so the page can
 //! ask for a requery when a first page brings an open card the socket does not know ([`Feed::open_unconfirmed`]).
 //!
+//! **The socket's first snapshot and the page.** The page and the socket's snapshot race, and an event that opens and closes
+//! between the page's read and the snapshot is in neither. So the first snapshot ever asks for a requery whichever comes
+//! first (after the page: now; before it: once the page is in, from the page's newest event), and a reconnect snapshot that
+//! arrives during a filter change waits for the new page ([`Feed::take_deferred_requery`]) instead of racing it. A requery
+//! that fails cuts the list, and a later one that completes lifts that cut ([`Feed::requery_complete`]).
+//!
 //! **Times are UTC.** The day and zone helpers of task #310 are not on main yet, so cards show UTC, labelled as such.
 
 use std::collections::BTreeSet;
@@ -289,21 +295,31 @@ impl Query {
     /// card, never before the filter's own start, with no upper bound unless a kind needs one (then `now_ms` plus [`KIND_REQUERY_SLACK_MS`], with the span
     /// kept to seven days). `None` only if the dates cannot be written.
     pub fn requery(&self, newest_started_ms: i64, now_ms: i64) -> Option<Self> {
-        let mut from = newest_started_ms.saturating_sub(MAX_EVENT_DURATION_MS);
+        self.requery_from(Some(newest_started_ms), now_ms)
+    }
+
+    /// [`Query::requery`] from a base that may be absent: `None` is "from the filter's start", so for the range "any time"
+    /// the request has no `from` at all (a gap of any length is covered, up to the page cap), instead of a fallback window
+    /// that could start after the gap's events.
+    pub fn requery_from(&self, base_ms: Option<i64>, now_ms: i64) -> Option<Self> {
+        let mut from = base_ms.map(|base| base.saturating_sub(MAX_EVENT_DURATION_MS));
         if let Some(start) = self.from_ms {
-            from = from.max(start);
+            from = Some(from.map_or(start, |f| f.max(start)));
         }
         let to = self
             .kind
             .as_ref()
             .map(|_| now_ms.saturating_add(KIND_REQUERY_SLACK_MS));
         if let Some(to) = to {
-            from = from.max(to.saturating_sub(MAX_KIND_SPAN_MS)).min(to);
+            // A kind has a `from_ms` (the filter refuses "any time" with one), so `from` is set here; the fallback is only
+            // for a query built by hand.
+            let wide = to.saturating_sub(MAX_KIND_SPAN_MS);
+            from = Some(from.map_or(wide, |f| f.max(wide)).min(to));
         }
         Self {
             camera: self.camera.clone(),
             kind: self.kind.clone(),
-            from_ms: Some(from),
+            from_ms: from,
             to_ms: to,
         }
         .checked()
@@ -317,7 +333,8 @@ pub enum RequeryEnd {
     Nothing,
     /// The page cap left more on the server: say the list is cut.
     MarkCut,
-    /// A page failed: say the list is cut, and keep the base so the next requery counts from it again.
+    /// A page failed: say the list is cut ([`Feed::mark_requery_failed`], which a later complete requery lifts), and keep the
+    /// base so the next requery counts from it again.
     MarkCutAndRestoreBase,
 }
 
@@ -365,6 +382,28 @@ pub struct Feed {
     /// read BEFORE the snapshot was merged (the merge moves the newest card forward). `FromFilterStart`: the list was empty, so
     /// the requery counts from the filter's start. Two pending bases keep the older one, and `FromFilterStart` is the oldest.
     pending_base: PendingBase,
+    /// A requery failed and its base is pending again: the list is cut until a later requery from that base completes
+    /// ([`Feed::requery_complete`]). Apart from `cut`, which only a filter change lifts.
+    requery_failed: bool,
+    /// Where the current load's first page is. A snapshot before it cannot say what the page misses.
+    first: FirstPage,
+    /// A snapshot has been applied, on this or an earlier load. Survives a clear, as the socket does.
+    snapshot_seen: bool,
+}
+
+/// Where the first page of the current load is, for a snapshot that arrives around it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FirstPage {
+    /// Not taken yet, and no snapshot has asked for a requery meanwhile.
+    #[default]
+    Waiting,
+    /// Not taken yet, and a snapshot arrived that needs a requery: it waits for the page ([`Feed::take_deferred_requery`]),
+    /// so it cannot race it.
+    WaitingDeferred,
+    /// Taken, and the deferred requery is due (taken once by [`Feed::take_deferred_requery`]).
+    TakenRequeryDue,
+    /// Taken, nothing waits.
+    Taken,
 }
 
 impl Feed {
@@ -392,7 +431,7 @@ impl Feed {
     /// Whether a cap cut the list short: either [`MAX_PAGES`] was reached with more on the server, or live arrivals pushed
     /// the oldest cards out.
     pub const fn is_cut(&self) -> bool {
-        self.cut
+        self.cut || self.requery_failed
     }
 
     /// Whether another page can be asked for.
@@ -405,9 +444,9 @@ impl Feed {
         self.cards.first().map(|e| e.started_at)
     }
 
-    /// The base the next requery counts from, used once. A pending base (see the field) is used as saved: `None` means the
+    /// The base the next requery counts from, used once. A pending time (see the field) is used as saved: `None` means the
     /// filter's start, whatever the list holds now. With none pending: the older of the start of every open card the socket
-    /// does not confirm and the newest card. A pending base is also lowered to the oldest unconfirmed open card.
+    /// does not confirm and the newest card. A pending time is also lowered to the oldest unconfirmed open card.
     pub fn take_requery_base(&mut self) -> Option<i64> {
         let pending = std::mem::take(&mut self.pending_base);
         let unconfirmed = self.known_open.as_ref().into_iter().flat_map(|known| {
@@ -428,6 +467,30 @@ impl Feed {
         self.keep_older_base(base);
     }
 
+    /// Says a requery failed partway: the list is cut, and `base` (as [`Feed::take_requery_base`] gave it) is pending again.
+    /// A later requery that completes lifts the cut ([`Feed::requery_complete`]); it counts from this base or an older one.
+    pub fn mark_requery_failed(&mut self, base: Option<i64>) {
+        self.requery_failed = true;
+        self.keep_older_base(base);
+    }
+
+    /// Says a requery ran to its end without a failed page and without the page cap cutting it. That lifts the cut an earlier
+    /// failed requery set: its base was pending, so this one counted from it. A cut from a cap stays.
+    pub const fn requery_complete(&mut self) {
+        self.requery_failed = false;
+    }
+
+    /// Whether a snapshot waited for the first page, and so a requery is due now. Its base was saved by
+    /// [`Feed::first_page`]: the page's newest event (the filter's start when the page is empty), not the list's, which live
+    /// arrivals may have moved forward past the gap. Used once.
+    pub fn take_deferred_requery(&mut self) -> bool {
+        if self.first == FirstPage::TakenRequeryDue {
+            self.first = FirstPage::Taken;
+            return true;
+        }
+        false
+    }
+
     fn keep_older_base(&mut self, base: Option<i64>) {
         self.pending_base = match (self.pending_base, base) {
             (PendingBase::FromFilterStart, _) | (_, None) => PendingBase::FromFilterStart,
@@ -446,8 +509,15 @@ impl Feed {
         *self = Self {
             held: std::mem::take(&mut self.held),
             known_open: self.known_open.take(),
+            snapshot_seen: self.snapshot_seen,
             ..Self::default()
         };
+    }
+
+    /// Says a snapshot has been applied before (tests of a later snapshot's own rule, apart from the first one's).
+    #[cfg(test)]
+    pub(crate) const fn mark_synced(&mut self) {
+        self.snapshot_seen = true;
     }
 
     /// Empties the list and starts it from a first page.
@@ -460,6 +530,12 @@ impl Feed {
     /// Takes the first page of a load into a list that may already hold live arrivals (the socket can be quicker than the
     /// request): the page count restarts at one, the cursor is the page's, and nothing is cleared.
     pub fn first_page(&mut self, list: EventList) {
+        self.first = if self.first == FirstPage::WaitingDeferred {
+            self.keep_older_base(list.events.iter().map(|e| e.started_at).max());
+            FirstPage::TakenRequeryDue
+        } else {
+            FirstPage::Taken
+        };
         self.pages = 1;
         self.next = list.next_cursor;
         self.merge(list.events);
@@ -584,7 +660,31 @@ impl Feed {
     /// omitted (so the page requeries), the base to count from is saved before the merge, which moves the newest card
     /// forward. When no requery follows, nothing is saved: a base nothing takes would outlive the snapshot and send a
     /// requery hours later back to this moment.
+    ///
+    /// Two orders change that. The FIRST snapshot (none before, on any load) after the load's first page was taken asks for a
+    /// requery whatever `requery` says: the socket was not listening while the page was read, so an event that opened and
+    /// closed in between is in neither (returns `true`, base saved). A snapshot BEFORE the first page (after a clear) saves
+    /// no base and returns `false`: the requery it needs (a reconnect's, or the first snapshot ever's, since the page may
+    /// have been read before it) is deferred to [`Feed::take_deferred_requery`], after the page.
     pub fn apply_snapshot(&mut self, query: &Query, open: Vec<EventDto>, requery: bool) -> bool {
+        let first_ever = !self.snapshot_seen;
+        let first_taken = !matches!(self.first, FirstPage::Waiting | FirstPage::WaitingDeferred);
+        let late_first = first_taken && first_ever;
+        self.snapshot_seen = true;
+        if !first_taken {
+            // The first page may have been read before this snapshot (a response still in flight): the gap between them is
+            // covered only by a requery, so the first snapshot ever defers one too.
+            if requery || first_ever {
+                self.first = FirstPage::WaitingDeferred;
+            }
+            self.known_open =
+                (open.len() <= MAX_KNOWN_OPEN).then(|| open.iter().map(|o| o.id).collect());
+            let matching: Vec<EventDto> =
+                open.into_iter().filter(|e| query.matches_live(e)).collect();
+            self.merge(matching);
+            return false;
+        }
+        let requery = requery || late_first;
         let omitted_open = self
             .cards
             .iter()
@@ -600,7 +700,7 @@ impl Feed {
             (open.len() <= MAX_KNOWN_OPEN).then(|| open.iter().map(|o| o.id).collect());
         let matching: Vec<EventDto> = open.into_iter().filter(|e| query.matches_live(e)).collect();
         self.merge(matching);
-        missing
+        missing || late_first
     }
 }
 

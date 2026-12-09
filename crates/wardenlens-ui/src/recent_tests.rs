@@ -538,6 +538,7 @@ fn a_merge_keeps_what_the_list_has_and_adds_the_rest_sorted() {
 fn a_snapshot_adds_the_open_events_and_asks_for_a_requery_when_a_held_open_event_is_gone() {
     let q = Query::new(&filter(None, None, Range::Last24h), NOON).expect("query");
     let mut feed = Feed::default();
+    feed.mark_synced();
     feed.replace(page(
         vec![
             ev(7, "c", "motion", NOON - 1_000, None),
@@ -561,11 +562,14 @@ fn a_snapshot_adds_the_open_events_and_asks_for_a_requery_when_a_held_open_event
     assert!(stale);
     // Closed cards (6) never count as missing.
     let mut closed_only = Feed::default();
+    closed_only.mark_synced();
     closed_only.replace(page(vec![ev(6, "c", "motion", 1, Some(2))], None));
     assert!(!closed_only.apply_snapshot(&q, vec![], false));
     // A snapshot event that does not match the filter is not added.
     let narrow = Query::new(&filter(Some("cam-9"), None, Range::Last24h), NOON).expect("query");
     let mut empty = Feed::default();
+    empty.mark_synced();
+    empty.first_page(page(vec![], None));
     assert!(!empty.apply_snapshot(&narrow, vec![ev(1, "c", "motion", NOON, None)], false));
     assert_eq!(empty.cards(), []);
 }
@@ -1057,6 +1061,8 @@ fn the_requery_base_is_the_older_of_the_newest_card_and_every_omitted_open_card(
     assert_eq!(feed.take_requery_base(), Some(NOON));
     // A snapshot over an empty list saves "from the filter's start", not the snapshot's own event.
     let mut empty = Feed::default();
+    empty.mark_synced();
+    empty.first_page(page(vec![], None));
     empty.apply_snapshot(&q, vec![ev(3, "c", "motion", NOON, None)], true);
     assert_eq!(
         empty.take_requery_base(),
@@ -1095,6 +1101,7 @@ fn a_snapshot_without_a_requery_saves_no_base_for_the_next_one() {
     let t0 = NOON - 8 * HOUR;
     let t1 = NOON;
     let mut feed = Feed::default();
+    feed.mark_synced();
     feed.first_page(page(vec![ev(1, "c", "motion", t0, Some(t0 + 1))], None));
     assert!(!feed.apply_snapshot(&q, vec![], false));
     feed.apply_live(&q, ev(2, "c", "motion", t1, Some(t1 + 1)));
@@ -1102,6 +1109,7 @@ fn a_snapshot_without_a_requery_saves_no_base_for_the_next_one() {
     assert_eq!(feed.take_requery_base(), Some(t1));
     // Without a requery and with nothing omitted, a pending base from before is not touched, and none is created.
     let mut feed = Feed::default();
+    feed.mark_synced();
     feed.first_page(page(vec![ev(1, "c", "motion", t0, Some(t0 + 1))], None));
     feed.apply_snapshot(&q, vec![], false);
     assert_eq!(
@@ -1187,7 +1195,176 @@ fn a_restored_base_is_the_older_of_the_two_and_is_taken_once() {
 fn a_snapshot_over_an_empty_list_leaves_the_filters_start_as_the_base() {
     let q = Query::new(&Filter::default().with_range(Range::Last24h), NOON).expect("query");
     let mut feed = Feed::default();
+    feed.first_page(page(vec![], None));
+    feed.mark_synced();
     assert!(!feed.apply_snapshot(&q, vec![ev(9, "c", "motion", NOON, None)], true));
     assert_eq!(feed.newest_started(), Some(NOON));
     assert_eq!(feed.take_requery_base(), None);
+}
+
+// ---- #603: late first snapshot, "any time" gaps, a snapshot during a filter change, a failed requery ----
+
+/// `requery_from`: no base is the filter's start (none at all for "any time"), a base counts from an hour before it, never
+/// before the filter's start, and a kind keeps its seven-day span.
+#[test]
+fn a_requery_without_a_base_counts_from_the_filters_start() {
+    let later = NOON + 48 * HOUR;
+    let any = Query::new(&Filter::default().with_range(Range::Any), NOON).expect("query");
+    let r = any.requery_from(None, later).expect("requery");
+    assert_eq!((r.from_ms, r.to_ms), (None, None), "any time: no from");
+    let r = any.requery_from(Some(NOON), later).expect("requery");
+    assert_eq!(r.from_ms, Some(NOON - HOUR));
+    let day = Query::new(&filter(None, None, Range::Last24h), NOON).expect("query");
+    let r = day.requery_from(None, later).expect("requery");
+    assert_eq!(r.from_ms, day.from_ms, "a preset: its own start");
+    let r = day
+        .requery_from(Some(NOON - 5 * DAY), later)
+        .expect("requery");
+    assert_eq!(r.from_ms, day.from_ms, "never before the filter's start");
+    let kind = Query::new(&filter(None, Some("motion"), Range::Last7d), NOON).expect("query");
+    let r = kind.requery_from(None, NOON + 20 * DAY).expect("requery");
+    assert_eq!(r.to_ms, Some(NOON + 20 * DAY + KIND_REQUERY_SLACK_MS));
+    assert_eq!(
+        r.from_ms,
+        r.to_ms.map(|to| to - MAX_KIND_SPAN_MS),
+        "a kind keeps the span"
+    );
+    // `requery(n, now)` is `requery_from(Some(n), now)`.
+    assert_eq!(
+        any.requery(NOON, later),
+        any.requery_from(Some(NOON), later)
+    );
+}
+
+/// The first snapshot ever, after the load's first page: an event that opened and closed between them is in neither, so the
+/// snapshot says the list is stale and saves a base: the newest card, or the filter's start for an empty list.
+#[test]
+fn the_first_snapshot_after_the_first_page_asks_for_a_requery() {
+    let q = Query::new(&filter(None, None, Range::Last24h), NOON).expect("query");
+    let mut feed = Feed::default();
+    feed.first_page(page(
+        vec![ev(1, "c", "motion", NOON - HOUR, Some(NOON - 1))],
+        None,
+    ));
+    assert!(
+        feed.apply_snapshot(&q, vec![], false),
+        "late first snapshot"
+    );
+    assert_eq!(feed.take_requery_base(), Some(NOON - HOUR));
+    // Over an empty list: the filter's start.
+    let mut empty = Feed::default();
+    empty.first_page(page(vec![], None));
+    assert!(empty.apply_snapshot(&q, vec![], false));
+    assert_eq!(empty.take_requery_base(), None);
+    // Only the first: the second snapshot (no requery asked, nothing omitted) is quiet and saves nothing.
+    assert!(!feed.apply_snapshot(&q, vec![], false));
+    assert_eq!(
+        feed.take_requery_base(),
+        Some(NOON - HOUR),
+        "the newest card, nothing saved"
+    );
+    // The first snapshot ever counts across loads: a clear and a new first page do not make the next snapshot a first.
+    let mut again = Feed::default();
+    again.mark_synced();
+    again.first_page(page(vec![ev(1, "c", "motion", NOON, Some(NOON + 1))], None));
+    again.clear();
+    again.first_page(page(vec![ev(1, "c", "motion", NOON, Some(NOON + 1))], None));
+    assert!(!again.apply_snapshot(&q, vec![], false));
+}
+
+/// A snapshot that arrives after a clear and before the first page must not requery against the empty list: it saves no
+/// base and returns false, and the requery it needs is due once the first page is in, from the page's newest event (not the
+/// list's, which a live arrival may have moved on).
+#[test]
+fn a_snapshot_between_a_clear_and_the_first_page_defers_its_requery() {
+    let q = Query::new(&filter(None, None, Range::Last24h), NOON).expect("query");
+    let mut feed = Feed::default();
+    feed.mark_synced();
+    feed.first_page(page(vec![], None));
+    feed.clear();
+    assert!(!feed.apply_snapshot(&q, vec![ev(9, "c", "motion", NOON, None)], true));
+    // A live arrival before the page.
+    feed.apply_live(&q, ev(10, "c", "motion", NOON + HOUR, None));
+    feed.first_page(page(
+        vec![ev(
+            1,
+            "c",
+            "motion",
+            NOON - 3 * HOUR,
+            Some(NOON - 3 * HOUR + 1),
+        )],
+        None,
+    ));
+    assert!(feed.take_deferred_requery());
+    assert!(!feed.take_deferred_requery(), "once");
+    assert_eq!(
+        feed.take_requery_base(),
+        Some(NOON - 3 * HOUR),
+        "the page's newest event"
+    );
+    // An empty page: the filter's start.
+    let mut feed = Feed::default();
+    feed.mark_synced();
+    assert!(!feed.apply_snapshot(&q, vec![], true));
+    feed.first_page(page(vec![], None));
+    assert!(feed.take_deferred_requery());
+    assert_eq!(feed.take_requery_base(), None);
+}
+
+/// Which snapshots before the first page defer a requery: a reconnect's (`requery`), and the first ever (the page may have
+/// been read before it); not a later snapshot that asks for none.
+#[test]
+fn only_a_reconnect_or_the_first_snapshot_defers_a_requery() {
+    let q = Query::new(&filter(None, None, Range::Last24h), NOON).expect("query");
+    for (synced, requery, deferred) in [
+        (false, false, true),
+        (false, true, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut feed = Feed::default();
+        if synced {
+            feed.mark_synced();
+        }
+        assert!(!feed.apply_snapshot(&q, vec![], requery));
+        feed.first_page(page(vec![], None));
+        assert_eq!(
+            feed.take_deferred_requery(),
+            deferred,
+            "synced {synced}, requery {requery}"
+        );
+    }
+    // A filter change drops a deferred requery and the base it would have saved.
+    let mut feed = Feed::default();
+    feed.mark_synced();
+    feed.apply_snapshot(&q, vec![], true);
+    feed.clear();
+    feed.first_page(page(vec![ev(2, "c", "motion", NOON, Some(NOON + 1))], None));
+    assert!(!feed.take_deferred_requery());
+    assert_eq!(feed.take_requery_base(), Some(NOON));
+}
+
+/// A failed requery cuts the list and keeps its base; a later requery that completes lifts that cut, not one a cap set.
+#[test]
+fn a_complete_requery_lifts_the_cut_a_failed_one_set() {
+    let mut feed = Feed::default();
+    feed.first_page(page(vec![ev(1, "c", "motion", NOON, Some(NOON + 1))], None));
+    feed.mark_requery_failed(Some(NOON - 5));
+    assert!(feed.is_cut());
+    feed.requery_complete();
+    assert!(!feed.is_cut(), "lifted");
+    assert_eq!(
+        feed.take_requery_base(),
+        Some(NOON - 5),
+        "the base is still pending for the retry"
+    );
+    // A cap's cut stays, with or without a failure.
+    feed.mark_cut();
+    feed.mark_requery_failed(None);
+    feed.requery_complete();
+    assert!(feed.is_cut());
+    // A filter change lifts both.
+    feed.mark_requery_failed(None);
+    feed.clear();
+    assert!(!feed.is_cut());
 }

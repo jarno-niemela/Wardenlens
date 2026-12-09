@@ -99,6 +99,15 @@ fn requery(feed: &mut Feed, server: &mut Server, q: &Query, now: i64) {
 /// it until the next requery, hours later. That requery then counts from the page's load instead of from the newest card
 /// before the gap: on a busy camera it reads the whole session newest-first, hits the page cap and cuts the list (infinite
 /// scroll stops) although the socket missed nothing.
+/// A feed that has applied a snapshot already (#603): the FIRST snapshot after a load's first page now asks for a requery
+/// (the late first snapshot), so the tests below, about a LATER snapshot that needs none, start from a synced feed.
+fn synced_feed(q: &Query) -> Feed {
+    let mut feed = Feed::default();
+    let _ = feed.apply_snapshot(q, vec![], false);
+    feed.clear();
+    feed
+}
+
 #[test]
 fn a_snapshot_that_needs_no_requery_leaves_no_base_for_a_requery_hours_later() {
     let q = Query::new(&Filter::default().with_range(Range::Last24h), NOON).expect("query");
@@ -108,7 +117,7 @@ fn a_snapshot_that_needs_no_requery_leaves_no_base_for_a_requery_hours_later() {
         let s = NOON - DAY + 1 + i64::try_from(i).expect("i") * 20 * MIN;
         server.rows.insert(i + 1, ev(i + 1, s, Some(s + MIN)));
     }
-    let mut feed = Feed::default();
+    let mut feed = synced_feed(&q);
     let first = server.page(&q, None);
     assert!(first.next_cursor.is_some(), "older pages remain");
     feed.first_page(first);
@@ -143,7 +152,7 @@ fn a_snapshot_that_needs_no_requery_leaves_no_base_for_a_requery_hours_later() {
 #[test]
 fn the_reconnect_base_is_the_newest_card_before_the_reconnect_snapshot() {
     let q = Query::new(&Filter::default().with_range(Range::Last24h), NOON).expect("query");
-    let mut feed = Feed::default();
+    let mut feed = synced_feed(&q);
     feed.first_page(EventList {
         events: vec![ev(1, NOON - HOUR, Some(NOON - HOUR + MIN))],
         next_cursor: None,

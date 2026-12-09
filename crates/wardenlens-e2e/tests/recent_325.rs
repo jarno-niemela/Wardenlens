@@ -189,6 +189,17 @@ async fn card_ids(page: &Session) -> Vec<u64> {
     .collect()
 }
 
+/// The page's own listing requests (a load's pages, with the range's `to`), not its requeries: since #603 the first snapshot
+/// of a load is followed by one requery (from the newest card, no `to` unless a kind is chosen), whichever of it and the
+/// first page comes first, and what these tests count is the pages the page asked for.
+fn list_queries(f: &Fixture) -> Vec<EventQuery> {
+    f.world()
+        .event_queries()
+        .into_iter()
+        .filter(|q| q.to.is_some())
+        .collect()
+}
+
 fn last_query(f: &Fixture) -> EventQuery {
     f.world().event_queries().pop().expect("a list request")
 }
@@ -333,12 +344,12 @@ async fn a_live_event_is_inserted_at_the_top_without_a_reload_and_updated_when_i
             open_recent(f).await;
             let page = f.page();
             page.evaluate("window.__same_page = 'yes'").await.unwrap();
-            let lists_before = f.world().event_queries().len();
+            let lists_before = list_queries(f).len();
             f.world().open_event(&seed(10, "cam-main", "animal", T0 - 500, None)).unwrap();
             f.wait_for("document.querySelector('.event-card')?.dataset.eventId === '10'").await.unwrap();
             assert_eq!(card_ids(&page).await, [10, 4, 3, 2, 1]);
             assert_eq!(page.evaluate("window.__same_page").await.unwrap(), "yes", "no reload");
-            assert_eq!(f.world().event_queries().len(), lists_before, "inserted from the socket, not by listing again");
+            assert_eq!(list_queries(f).len(), lists_before, "inserted from the socket, not by listing again");
             assert_eq!(
                 page.evaluate("document.querySelector('.event-card[data-event-id=\"10\"]').dataset.state").await.unwrap(),
                 "open"
@@ -440,7 +451,9 @@ async fn clicking_a_card_plays_the_clip_from_two_seconds_before_the_start() {
 fn paged_world(count: u64) -> World {
     let mut world = base_world().with_events();
     for i in 0..count {
-        let start = T0 - 1_000 * i64::try_from(i + 1).unwrap();
+        // 100 s apart: the 520 of the cap test span 14 hours, so the requery after the first snapshot (from an hour before
+        // the newest card) is one short page and the cap is the pages' own.
+        let start = T0 - 100_000 * i64::try_from(i + 1).unwrap();
         let kind = ["motion", "person", "vehicle"][usize::try_from(i % 3).unwrap()];
         world = world
             .with_event(&seed(i + 1, "cam-sub", kind, start, Some(start + 500)))
@@ -470,7 +483,7 @@ async fn scrolling_to_the_end_reads_the_next_page_by_cursor_and_no_card_repeats(
             open_recent(f).await;
             let page = f.page();
             assert_eq!(count(&page).await, 50, "one page of fifty");
-            assert_eq!(f.world().event_queries().len(), 1);
+            assert_eq!(list_queries(f).len(), 1);
             // The button is there while pages remain, and it is the way when the end is not in view: it reads page two.
             // Two clicks in one task: the second finds the page already on its way and asks for nothing.
             page.evaluate("(() => { const b = document.getElementById('recent-more'); b.click(); b.click(); return true; })()")
@@ -481,7 +494,7 @@ async fn scrolling_to_the_end_reads_the_next_page_by_cursor_and_no_card_repeats(
             ))
             .await
             .unwrap();
-            assert_eq!(f.world().event_queries().len(), 2, "one request for page two, not two");
+            assert_eq!(list_queries(f).len(), 2, "one request for page two, not two");
             // A live event shifts the list by one before the last page: the page that follows repeats the oldest card of the
             // one before, and the page shows it once.
             f.world()
@@ -511,7 +524,7 @@ async fn scrolling_to_the_end_reads_the_next_page_by_cursor_and_no_card_repeats(
             );
             assert_eq!(ids.first(), Some(&500), "newest first");
             // The queries: one filter, one window, the cursor of the page before on each later page.
-            let queries = f.world().event_queries();
+            let queries = list_queries(f);
             assert_eq!(queries.len(), 3, "{queries:?}");
             assert_eq!(queries[0].cursor, None);
             for (i, q) in queries.iter().enumerate().skip(1) {
@@ -553,7 +566,7 @@ async fn at_most_ten_pages_are_loaded_and_the_list_says_it_was_cut() {
             }
             f.wait_for("document.getElementById('recent-more').hidden && !document.getElementById('recent-cut').hidden").await.unwrap();
             assert_eq!(count(&page).await, 500);
-            assert_eq!(f.world().event_queries().len(), 10);
+            assert_eq!(list_queries(f).len(), 10);
         })
         .await
         .unwrap();

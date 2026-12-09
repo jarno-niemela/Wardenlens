@@ -125,7 +125,9 @@ fn finish_first(link: &Rc<Link>, ctx: Ctx, id: u64, result: Result<EventList, Ap
                 .feed
                 .try_update(|feed| {
                     feed.first_page(list);
-                    feed.open_unconfirmed()
+                    // Both, so the deferred requery is taken even when a card is unconfirmed.
+                    let deferred = feed.take_deferred_requery();
+                    feed.open_unconfirmed() || deferred
                 })
                 .unwrap_or(false);
             let _ = ctx.load.try_set(Load::Ready);
@@ -294,17 +296,13 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     }
     let now = now_ms();
     let base = ctx.query.try_get_untracked().flatten();
-    // The base a snapshot saved before it merged (none: the list was empty, so the filter's start below), else the older of
-    // the unconfirmed open cards and the newest card: after a long gap the merged snapshot's open events are newer than
-    // everything missed, so counting from them would skip the closes and events of the gap.
+    // The base a snapshot saved before it merged (none: the list was empty, so the filter's start, which for "any time" is
+    // no `from` at all), else the older of the unconfirmed open cards and the newest card: after a long gap the merged
+    // snapshot's open events are newer than everything missed, so counting from them would skip the closes and events of
+    // the gap.
     let saved_base = ctx.feed.try_update(Feed::take_requery_base).flatten();
     let id = ctx.generation.try_get_untracked();
-    let query = base.and_then(|base| {
-        let newest = saved_base
-            .or(base.from_ms)
-            .unwrap_or_else(|| now.saturating_sub(86_400_000));
-        base.requery(newest, now)
-    });
+    let query = base.and_then(|base| base.requery_from(saved_base, now));
     let (Some(query), Some(id)) = (query, id) else {
         end_requery(link, ctx);
         return;
@@ -324,14 +322,18 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
         }
         let same = ctx.generation.try_get_untracked() == Some(id);
         match requery_end(cursor.is_some(), errored, same) {
-            RequeryEnd::Nothing => {}
+            RequeryEnd::Nothing => {
+                // Complete (the filter did not change): it counted from any base a failed requery left, so it lifts that cut.
+                if same {
+                    let _ = ctx.feed.try_update(Feed::requery_complete);
+                }
+            }
             RequeryEnd::MarkCut => {
                 let _ = ctx.feed.try_update(Feed::mark_cut);
             }
             RequeryEnd::MarkCutAndRestoreBase => {
                 let _ = ctx.feed.try_update(|feed| {
-                    feed.mark_cut();
-                    feed.restore_requery_base(saved_base);
+                    feed.mark_requery_failed(saved_base);
                 });
             }
         }
