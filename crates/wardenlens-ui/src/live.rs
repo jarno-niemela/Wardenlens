@@ -28,7 +28,7 @@ use crate::ready::live_data_ready;
 use crate::recap::RecapPlayer;
 use crate::recorded::{EventSpans, playback_bar};
 use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_path, playback_time};
-use crate::session::SessionState;
+use crate::session::{SessionState, settle_into};
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
@@ -235,12 +235,18 @@ fn refresh_cameras(feed: Feed, force: bool) {
     });
 }
 
-fn fetch_preferences(prefs: RwSignal<GridPrefs>, answered: RwSignal<bool>) {
+fn fetch_preferences(
+    session: RwSignal<SessionState>,
+    prefs: RwSignal<GridPrefs>,
+    answered: RwSignal<bool>,
+) {
     spawn_local(async move {
         let result = Client::new(crate::web::FetchTransport)
             .get::<Preferences>(&GET_PREFERENCES, &[], &[])
             .await;
-        // The defaults stay when the preferences cannot be read.
+        // A `401` ends the session, which sends the user to the login page (#640); the camera list's own `401` is not
+        // the only way out. Any other failure keeps the defaults.
+        let result = settle_into(session, result);
         if let Ok(p) = result {
             prefs.set(GridPrefs::from_preferences(&p));
         }
@@ -355,7 +361,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     };
     refresh_cameras(feed, false);
     let prefs_answered = RwSignal::new(false);
-    fetch_preferences(prefs, prefs_answered);
+    fetch_preferences(session, prefs, prefs_answered);
 
     // Motion (task #326): the events of the last two hours seed a store, which the event socket then keeps current; the page's
     // clock moves every second, so a window that has passed turns its tile idle.

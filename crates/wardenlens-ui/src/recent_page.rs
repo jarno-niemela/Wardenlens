@@ -41,7 +41,7 @@ use crate::recent::{
     Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, RequeryEnd, card_href, duration_text,
     kind_label, recent_data_ready, requery_end, start_text,
 };
-use crate::session::SessionState;
+use crate::session::{SessionState, settle_into};
 use crate::tiles::Load;
 use crate::web::{FetchTransport, ViewObserver, after_frames, near_viewport, now_ms};
 
@@ -331,11 +331,17 @@ fn end_requery(link: &Rc<Link>, ctx: Ctx) {
 
 // ---- the page ------------------------------------------------------------------------------------------------------
 
-fn fetch_cameras(cameras: RwSignal<Vec<CameraDto>>, answered: RwSignal<bool>) {
+fn fetch_cameras(
+    session: RwSignal<SessionState>,
+    cameras: RwSignal<Vec<CameraDto>>,
+    answered: RwSignal<bool>,
+) {
     spawn_local(async move {
         let result = Client::new(FetchTransport)
             .get::<CameraList>(&LIST_CAMERAS, &[], &[])
             .await;
+        // A `401` ends the session, which sends the user to the login page (#640).
+        let result = settle_into(session, result);
         // Without the list the cards show camera ids and the camera menu offers only "All cameras".
         if let Ok(list) = result {
             let _ = cameras.try_set(list.cameras);
@@ -363,7 +369,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
     };
     let cameras = RwSignal::new(Vec::<CameraDto>::new());
     let cameras_answered = RwSignal::new(false);
-    fetch_cameras(cameras, cameras_answered);
+    fetch_cameras(session, cameras, cameras_answered);
 
     // The socket lives as long as the page.
     let link = Rc::new(Link {

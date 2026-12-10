@@ -304,6 +304,33 @@ pub fn guard(state: &SessionState, path: &str, next: Option<&str>) -> Option<Str
     }
 }
 
+/// The one way a page reads the result of an API call it does not handle itself (#640): a `401` ends the session
+/// (`end_session` runs, once), and every other result, success or failure, comes back unchanged for the caller to
+/// use or to turn into a default. `tests/api_401_scan.rs` fails the build for a page call that bypasses it.
+///
+/// # Errors
+///
+/// The error of `result`, whatever it was.
+pub fn settle<T>(result: Result<T, ApiError>, end_session: impl FnOnce()) -> Result<T, ApiError> {
+    if matches!(result, Err(ApiError::Unauthenticated)) {
+        end_session();
+    }
+    result
+}
+
+/// [`settle`] against the application's session signal: a `401` makes the state `Anonymous`, which the route guard turns
+/// into the login page. An already disposed signal (the page is gone) is not an error.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn settle_into<T>(
+    session: leptos::prelude::RwSignal<SessionState>,
+    result: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    use leptos::prelude::Update;
+    settle(result, || {
+        let _ = session.try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
+    })
+}
+
 /// What a logout call leaves behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogoutOutcome {
@@ -345,6 +372,31 @@ mod tests {
 
     fn active() -> SessionState {
         SessionState::from_bootstrap(Ok(body("production")))
+    }
+
+    #[test]
+    fn settle_ends_the_session_on_a_401_only() {
+        use std::cell::Cell;
+        let ends = Cell::new(0);
+        let r: Result<u8, ApiError> =
+            settle(Err(ApiError::Unauthenticated), || ends.set(ends.get() + 1));
+        assert_eq!(r, Err(ApiError::Unauthenticated));
+        assert_eq!(ends.get(), 1);
+        let others = [
+            Err(ApiError::Status(403)),
+            Err(ApiError::Status(500)),
+            Err(ApiError::Status(503)),
+            Err(ApiError::Decode),
+            Err(ApiError::TooLarge),
+            Err(ApiError::Transport(TransportError::Network)),
+            Ok(7),
+        ];
+        for result in others {
+            let ends = Cell::new(0);
+            let back = settle(result.clone(), || ends.set(ends.get() + 1));
+            assert_eq!(back, result);
+            assert_eq!(ends.get(), 0, "{result:?}");
+        }
     }
 
     #[test]

@@ -233,6 +233,35 @@ async fn a_401_from_a_page_call_returns_to_login_with_the_route_and_a_login_retu
     .expect("the test hung");
 }
 
+/// A `401` from the preferences call alone, while the camera list answers, still ends the session: Live goes to
+/// `/login?next=%2Flive` (#640). The fake world refuses only that one path.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_401_from_the_preferences_call_alone_returns_to_login_with_the_live_route() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            let page = f.page();
+            open_login(f).await;
+            log_in(f, "live").await;
+            f.world().answer_401_on("/api/v1/me/preferences");
+            // A full load of Live: signed in, so the cameras answer; only the preferences are refused.
+            f.open("/live").await.unwrap();
+            f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+            assert_eq!(location(&page).await, "/login?next=%2Flive");
+            let requests = f.world().requests();
+            assert!(
+                requests.iter().any(|r| r.starts_with("/api/v1/cameras")),
+                "the camera list was asked and answered: {requests:?}"
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
 /// Asserts the login page's layout at `width`: the viewport, no overflow, both inputs labelled.
 async fn layout(f: &Fixture, width: u32) {
     let got = f

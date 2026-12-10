@@ -407,3 +407,22 @@ async fn a_camera_with_a_sub_stream_has_one_and_the_plain_one_does_not() {
         "{err}"
     );
 }
+
+#[test]
+fn the_401_switch_matches_the_exact_path_only_and_only_once_set() {
+    let w = World::new();
+    assert!(!w.answers_401("/api/v1/me/preferences"), "off by default");
+    w.answer_401_on("/api/v1/me/preferences");
+    // The path alone: a query is not part of it, and neither a longer path nor a sibling or a prefix is.
+    for (path, hit) in [
+        ("/api/v1/me/preferences", true),
+        ("/api/v1/me/preferences/x", false),
+        ("/api/v1/me", false),
+        ("/api/v1/cameras", false),
+        ("/api/v1/me/preferences2", false),
+    ] {
+        assert_eq!(w.answers_401(path), hit, "{path}");
+    }
+    // Every clone is the same world.
+    assert!(w.clone().answers_401("/api/v1/me/preferences"));
+}
