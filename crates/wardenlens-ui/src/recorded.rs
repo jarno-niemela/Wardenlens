@@ -27,7 +27,7 @@ use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, HtmlVideoElement};
 
-use crate::api::client::{ApiError, Client, build_url};
+use crate::api::client::{ApiError, build_url};
 use crate::api::ops::{GET_CLIP, GET_RECAP, LIST_RECORDINGS};
 use crate::api::types::SegmentList;
 use crate::archive::Listed;
@@ -35,7 +35,7 @@ use crate::layout::Viewport;
 use crate::motion::Marker;
 use crate::player::{read_refusal, request_init};
 use crate::routes::{fullscreen_path, playback_path};
-use crate::session::SessionState;
+use crate::session::{SessionState, authed_client};
 use crate::stream::plan::{Answer, answer};
 use crate::tiles::hooks;
 use crate::timeline;
@@ -632,6 +632,7 @@ impl Listing {
 /// [`MAX_PAGES`] pages and [`MAX_SEGMENTS`] segments). The flag says the listing was cut short: it had more to give than
 /// the bounds let the page read.
 pub(crate) async fn fetch_listing(
+    session: RwSignal<SessionState>,
     camera: &str,
     start: i64,
     end: i64,
@@ -640,7 +641,7 @@ pub(crate) async fn fetch_listing(
         return Ok((Vec::new(), false));
     };
     let limit = PAGE_LIMIT.to_string();
-    let client = Client::new(crate::web::FetchTransport);
+    let client = authed_client(session);
     let mut out: Vec<Listed> = Vec::new();
     let mut cursor: Option<String> = None;
     let mut cut = false;
@@ -683,8 +684,13 @@ pub(crate) async fn fetch_listing(
 }
 
 /// [`fetch_listing`] without the tiers, for the timeline of the full-screen view.
-async fn fetch_recordings(camera: &str, start: i64, end: i64) -> Result<Vec<Recorded>, ApiError> {
-    let (list, _) = fetch_listing(camera, start, end).await?;
+async fn fetch_recordings(
+    session: RwSignal<SessionState>,
+    camera: &str,
+    start: i64,
+    end: i64,
+) -> Result<Vec<Recorded>, ApiError> {
+    let (list, _) = fetch_listing(session, camera, start, end).await?;
     Ok(list.into_iter().map(|l| l.recorded).collect())
 }
 
@@ -714,7 +720,7 @@ fn reload(feed: Feed, camera: &str) {
     feed.listing.set(Listing::Loading);
     let camera = camera.to_owned();
     spawn_local(async move {
-        let result = fetch_recordings(&camera, start, end).await;
+        let result = fetch_recordings(feed.session, &camera, start, end).await;
         if feed.seq.try_get_untracked() != Some(id) {
             return;
         }
@@ -724,11 +730,8 @@ fn reload(feed: Feed, camera: &str) {
                 let _ = feed.segments.try_set(list);
                 let _ = feed.listing.try_set(Listing::Ready);
             }
-            Err(error) => {
-                // A `401` ends the session, which sends the user to the login page.
-                let _ = feed
-                    .session
-                    .try_update(|state| *state = state.after_error(&error));
+            Err(_) => {
+                // A `401` already ended the session (`authed_client`).
                 let _ = feed.listing.try_set(Listing::Failed);
             }
         }

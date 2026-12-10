@@ -245,15 +245,22 @@ async fn a_401_from_the_preferences_call_alone_returns_to_login_with_the_live_ro
             open_login(f).await;
             log_in(f, "live").await;
             f.world().answer_401_on("/api/v1/me/preferences");
-            // A full load of Live: signed in, so the cameras answer; only the preferences are refused.
+            // A full load of Live: signed in, so the cameras answer; only the preferences are refused. Only the requests
+            // this load makes count (the login already loaded the camera list once).
+            let before = f.world().requests().len();
             f.open("/live").await.unwrap();
             f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
             assert_eq!(location(&page).await, "/login?next=%2Flive");
-            let requests = f.world().requests();
-            assert!(
-                requests.iter().any(|r| r.starts_with("/api/v1/cameras")),
-                "the camera list was asked and answered: {requests:?}"
-            );
+            let all = f.world().requests();
+            let after = &all[before.min(all.len())..];
+            // The cameras are not switched, so the list was asked and answered; the preferences were asked and refused.
+            // Both came from the load that met the `401`, so the session ended on the preferences alone.
+            for path in ["/api/v1/cameras", "/api/v1/me/preferences"] {
+                assert!(
+                    after.iter().any(|r| r.split('?').next() == Some(path)),
+                    "{path} was not asked by the load: {after:?}"
+                );
+            }
         })
         .await
         .unwrap();

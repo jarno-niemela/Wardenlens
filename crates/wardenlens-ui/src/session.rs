@@ -304,29 +304,17 @@ pub fn guard(state: &SessionState, path: &str, next: Option<&str>) -> Option<Str
     }
 }
 
-/// The one way a page reads the result of an API call it does not handle itself (#640): a `401` ends the session
-/// (`end_session` runs, once), and every other result, success or failure, comes back unchanged for the caller to
-/// use or to turn into a default. `tests/api_401_scan.rs` fails the build for a page call that bypasses it.
-///
-/// # Errors
-///
-/// The error of `result`, whatever it was.
-pub fn settle<T>(result: Result<T, ApiError>, end_session: impl FnOnce()) -> Result<T, ApiError> {
-    if matches!(result, Err(ApiError::Unauthenticated)) {
-        end_session();
-    }
-    result
-}
-
-/// [`settle`] against the application's session signal: a `401` makes the state `Anonymous`, which the route guard turns
-/// into the login page. An already disposed signal (the page is gone) is not an error.
+/// The client every page uses for its API calls (#640): a `401` from any of its calls, however spelled (`get`, `call`,
+/// `call_detailed`), makes the session `Anonymous` before the error is returned, which the route guard turns into the
+/// login page. An already disposed signal (the page is gone) is not an error. The few flows that must treat a `401`
+/// differently (the bootstrap, the login form, the logout call) build their own client; `tests/api_401_scan.rs` pins
+/// who may.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn settle_into<T>(
+pub(crate) fn authed_client(
     session: leptos::prelude::RwSignal<SessionState>,
-    result: Result<T, ApiError>,
-) -> Result<T, ApiError> {
+) -> crate::api::client::Client<crate::web::FetchTransport> {
     use leptos::prelude::Update;
-    settle(result, || {
+    crate::api::client::Client::new(crate::web::FetchTransport).with_unauthenticated(move || {
         let _ = session.try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
     })
 }
@@ -372,31 +360,6 @@ mod tests {
 
     fn active() -> SessionState {
         SessionState::from_bootstrap(Ok(body("production")))
-    }
-
-    #[test]
-    fn settle_ends_the_session_on_a_401_only() {
-        use std::cell::Cell;
-        let ends = Cell::new(0);
-        let r: Result<u8, ApiError> =
-            settle(Err(ApiError::Unauthenticated), || ends.set(ends.get() + 1));
-        assert_eq!(r, Err(ApiError::Unauthenticated));
-        assert_eq!(ends.get(), 1);
-        let others = [
-            Err(ApiError::Status(403)),
-            Err(ApiError::Status(500)),
-            Err(ApiError::Status(503)),
-            Err(ApiError::Decode),
-            Err(ApiError::TooLarge),
-            Err(ApiError::Transport(TransportError::Network)),
-            Ok(7),
-        ];
-        for result in others {
-            let ends = Cell::new(0);
-            let back = settle(result.clone(), || ends.set(ends.get() + 1));
-            assert_eq!(back, result);
-            assert_eq!(ends.get(), 0, "{result:?}");
-        }
     }
 
     #[test]
@@ -535,14 +498,55 @@ mod tests {
             SessionState::Loading.after_error(&ApiError::Unauthenticated),
             SessionState::Anonymous
         );
-        for err in [
+        // Every variant, through a match without a wildcard: a new `ApiError` variant must be placed here (a `401` ends the
+        // session, any other error leaves it alone) before this compiles.
+        let every = [
+            ApiError::NotHttp("x"),
+            ApiError::InvalidPathParam("x"),
+            ApiError::PathParamMismatch("x"),
+            ApiError::UnknownQuery {
+                op: "x",
+                name: "n".into(),
+            },
+            ApiError::MissingQuery { op: "x", name: "n" },
+            ApiError::DuplicateQuery { op: "x", name: "n" },
+            ApiError::InvalidQueryValue {
+                op: "x",
+                name: "n",
+                expected: "e",
+            },
+            ApiError::Encode,
+            ApiError::Transport(TransportError::Network),
+            ApiError::Transport(TransportError::TooLarge),
+            ApiError::TooLarge,
+            ApiError::Unauthenticated,
             ApiError::Status(403),
             ApiError::Status(500),
             ApiError::Status(503),
             ApiError::Decode,
-            ApiError::Transport(TransportError::Network),
-        ] {
-            assert_eq!(active().after_error(&err), active(), "{err:?}");
+        ];
+        for err in every {
+            let ends = match &err {
+                ApiError::Unauthenticated => true,
+                ApiError::NotHttp(_)
+                | ApiError::InvalidPathParam(_)
+                | ApiError::PathParamMismatch(_)
+                | ApiError::UnknownQuery { .. }
+                | ApiError::MissingQuery { .. }
+                | ApiError::DuplicateQuery { .. }
+                | ApiError::InvalidQueryValue { .. }
+                | ApiError::Encode
+                | ApiError::Transport(_)
+                | ApiError::TooLarge
+                | ApiError::Status(_)
+                | ApiError::Decode => false,
+            };
+            let want = if ends {
+                SessionState::Anonymous
+            } else {
+                active()
+            };
+            assert_eq!(active().after_error(&err), want, "{err:?}");
         }
     }
 

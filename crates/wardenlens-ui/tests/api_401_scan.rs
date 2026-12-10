@@ -1,197 +1,436 @@
 //! #640 rule: a `401` from any API call ends the session; no page may drop it or turn it into a default.
 //!
-//! A source scan over `src/` (the wasm-only pages are not compiled on the host, so the text is all there is to check).
-//! A function that makes an API call (`.get::<`, `.call::<`, `call_with_csrf_refresh`, `fetch_bootstrap(`) or reads
-//! a refusal through `answer(` must mention a session handler ([`HANDLERS`]) in its own body. A function that returns
-//! `ApiError` only passes the error on, so each function that calls it must handle it instead. The few functions that
-//! legitimately differ are listed in [`EXEMPT`], each with a reason and a token that proves its own handling.
-//! The scanner is tested on fabricated sources so it cannot silently pass.
+//! The rule is structural (SEC-10, one choke point): `api::client::Client` runs a hook on every `401` answer, and pages
+//! build their client only through `session::authed_client`, which wires the hook to the session. So no page call can
+//! drop a `401`, however it is spelled (`get`, `call`, `call_detailed`, with or without a turbofish).
+//!
+//! What is left to guard is who may reach the network without that hook. This scan reads the page sources (the
+//! wasm-only pages are not compiled on the host, so the text is all there is) and counts the guarded words
+//! ([`GUARDED`]: the client, the browser transport, the unhooked helpers, raw `fetch_with*`) per function. Every
+//! occurrence outside [`ALLOWED`] is a failure, and an allowed function must have exactly the counted occurrences, so
+//! a second call added to an exempt function fails too. Each allowed entry names its file and function, why it is
+//! exempt, and a token that proves it handles a `401` itself. Comments, strings and `#[cfg(test)]` items are removed
+//! first (properly tokenised, not cut at the first marker), `use` lines are read for aliases and then dropped, and
+//! the scanner is tested on fabricated sources so it cannot silently pass.
 
 #![expect(
     clippy::expect_used,
-    reason = "test helper code: a failing helper must fail the test loudly"
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "test code: the scanner walks this crate's own source text with indices it has just checked, and a failing helper must fail the test loudly"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// What starts an API call (or the reading of its refusal) in a page.
-const TRIGGERS: &[&str] = &[
-    ".get::<",
-    ".call::<",
+/// Words a page may not use outside [`ALLOWED`]. `fetch_with*` (any web-sys raw fetch) is matched by prefix.
+const GUARDED: &[&str] = &[
+    "Client",
+    "FetchTransport",
+    "fetch_bootstrap",
     "call_with_csrf_refresh",
-    "fetch_bootstrap(",
-    " answer(",
+    "XmlHttpRequest",
 ];
 
-/// Spellings that end the session on a `401` (`SessionState::after_error` underneath).
-const HANDLERS: &[&str] = &[
-    "after_error(",
-    "settle_into(",
-    "end_session_on_401(",
-    "settle(",
+/// Prefixes of guarded words.
+const GUARDED_PREFIXES: &[&str] = &["fetch_with"];
+
+/// Words that must not appear in a page at all: a macro could build a client the scan cannot see.
+const FORBIDDEN: &[&str] = &["macro_rules"];
+
+struct Allowed {
+    file: &'static str,
+    function: &'static str,
+    /// The guarded word and how many times the function uses it, exactly.
+    uses: &'static [(&'static str, usize)],
+    /// The token the function's own code must contain: its own handling of a `401`.
+    proof: &'static str,
+    reason: &'static str,
+}
+
+const ALLOWED: &[Allowed] = &[
+    Allowed {
+        file: "session.rs",
+        function: "authed_client",
+        uses: &[("Client", 2), ("FetchTransport", 2)],
+        proof: "with_unauthenticated(",
+        reason: "the one constructor pages use: its client ends the session on a 401",
+    },
+    Allowed {
+        file: "app.rs",
+        function: "fetch_session",
+        uses: &[("fetch_bootstrap", 1), ("FetchTransport", 1)],
+        proof: "from_bootstrap(",
+        reason: "the bootstrap is the session: `SessionState::from_bootstrap` maps a 401 to Anonymous",
+    },
+    Allowed {
+        file: "app.rs",
+        function: "LoginPage",
+        uses: &[("Client", 1), ("FetchTransport", 1)],
+        proof: "LoginFailure::from_error",
+        reason: "a 401 on the login call means wrong credentials, shown on the form, not a lost session",
+    },
+    Allowed {
+        file: "app.rs",
+        function: "TopBar",
+        uses: &[("call_with_csrf_refresh", 1), ("FetchTransport", 1)],
+        proof: "LogoutOutcome::from_result",
+        reason: "logout: a 401 means the session is already gone, which `LogoutOutcome` treats as signed out",
+    },
+    Allowed {
+        file: "recorded.rs",
+        function: "fetch_media",
+        uses: &[("fetch_with_str_and_init", 1)],
+        proof: "after_error(",
+        reason: "a raw media fetch (the clip and recap bodies are streamed): it ends the session itself on a 401",
+    },
+    Allowed {
+        file: "player.rs",
+        function: "run_http",
+        uses: &[("fetch_with_str_and_init", 1)],
+        proof: "refused(",
+        reason: "a tile's stream: a 401 stops the tile (`Answer::SessionEnded`), and Live's camera refresh ends the session; \
+                 follow-up: end it here too",
+    },
+    Allowed {
+        file: "web.rs",
+        function: "send",
+        uses: &[("fetch_with_str_and_init", 1)],
+        proof: "TransportError::Network",
+        reason: "the browser transport itself: it reports the status, the client decides",
+    },
+    Allowed {
+        file: "web.rs",
+        function: "",
+        uses: &[("FetchTransport", 2)],
+        proof: "",
+        reason: "the transport's own declaration and impl",
+    },
 ];
 
-/// `(file, function, function holding the proof, token the proof must contain, reason)`.
-const EXEMPT: &[(&str, &str, &str, &str, &str)] = &[
-    (
-        "app.rs",
-        "fetch_session",
-        "fetch_session",
-        "from_bootstrap(",
-        "the bootstrap is the session: `SessionState::from_bootstrap` maps a 401 to Anonymous",
-    ),
-    (
-        "app.rs",
-        "LoginPage",
-        "LoginPage",
-        "LoginFailure::from_error",
-        "a 401 on the login call means wrong credentials, shown on the form, not a lost session",
-    ),
-    (
-        "app.rs",
-        "TopBar",
-        "TopBar",
-        "LogoutOutcome::from_result",
-        "logout: a 401 means the session is already gone, which `LogoutOutcome` treats as signed out",
-    ),
-    (
-        "player.rs",
-        "refused",
-        "refused",
-        "Answer::SessionEnded",
-        "a tile's stream stops on a 401; the camera list refresh on the same page ends the session (player.rs)",
-    ),
-];
+// ---- reading the source --------------------------------------------------------------------------------------------
 
-struct Chunk {
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The source with comments and the insides of string and char literals blanked (newlines kept), so a word in a
+/// comment or a string is not code. Raw strings, nested block comments, escapes, and lifetimes (`'a`) are handled.
+fn blank_non_code(source: &str) -> String {
+    let c: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let blank = |ch: char| if ch == '\n' { '\n' } else { ' ' };
+    while i < c.len() {
+        let rest = &c[i..];
+        if rest.starts_with(&['/', '/']) {
+            while i < c.len() && c[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if rest.starts_with(&['/', '*']) {
+            let mut depth = 0;
+            while i < c.len() {
+                if c[i..].starts_with(&['/', '*']) {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if c[i..].starts_with(&['*', '/']) {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    out.push(blank(c[i]));
+                    i += 1;
+                }
+            }
+        } else if let Some(hashes) = raw_string_start(rest) {
+            // r#"..."#: blank up to the closing quote and the same number of hashes.
+            let open = 2 + hashes;
+            let mut close = vec!['"'];
+            close.extend(std::iter::repeat_n('#', hashes));
+            out.extend(std::iter::repeat_n(' ', open));
+            i += open;
+            while i < c.len() && !c[i..].starts_with(&close) {
+                out.push(blank(c[i]));
+                i += 1;
+            }
+            let n = close.len().min(c.len() - i);
+            out.extend(std::iter::repeat_n(' ', n));
+            i += n;
+        } else if c[i] == '"' {
+            out.push(' ');
+            i += 1;
+            while i < c.len() && c[i] != '"' {
+                if c[i] == '\\' && i + 1 < c.len() {
+                    out.push(' ');
+                    i += 1;
+                }
+                out.push(blank(c[i]));
+                i += 1;
+            }
+            out.push(' ');
+            i += 1;
+        } else if c[i] == '\'' {
+            // A char literal ('x', '\n', '"') or a lifetime ('a): a literal closes within a few characters.
+            let literal_end = if c.get(i + 1) == Some(&'\\') {
+                c[i + 2..]
+                    .iter()
+                    .position(|&x| x == '\'')
+                    .map(|p| i + 2 + p)
+            } else if c.get(i + 2) == Some(&'\'') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(end) = literal_end {
+                out.extend(std::iter::repeat_n(' ', end - i + 1));
+                i = end + 1;
+            } else {
+                out.push('\'');
+                i += 1;
+            }
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The number of hashes when `rest` starts a raw string (`r"`, `r#"`, `br#"`), else `None`. The preceding character
+/// must not be part of an identifier, which the caller cannot see, so a word ending in `r` before a `"` is read as a
+/// raw string only when its `r` begins the token: checked by the caller's position being a token start.
+fn raw_string_start(rest: &[char]) -> Option<usize> {
+    if rest.first() != Some(&'r') {
+        return None;
+    }
+    let hashes = rest[1..].iter().take_while(|&&x| x == '#').count();
+    (rest.get(1 + hashes) == Some(&'"')).then_some(hashes)
+}
+
+/// Blanks every item behind a `#[cfg(test)]`: to its `;`, or through its balanced braces.
+fn drop_test_items(code: &str) -> String {
+    let mut c: Vec<char> = code.chars().collect();
+    let marker: Vec<char> = "#[cfg(test)]".chars().collect();
+    let mut i = 0;
+    while i + marker.len() <= c.len() {
+        if c[i..i + marker.len()] != marker[..] {
+            i += 1;
+            continue;
+        }
+        let mut j = i + marker.len();
+        while j < c.len() && c[j] != '{' && c[j] != ';' {
+            j += 1;
+        }
+        if c.get(j) == Some(&'{') {
+            let mut depth = 0;
+            while j < c.len() {
+                match c[j] {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        let end = (j + 1).min(c.len());
+        for ch in &mut c[i..end] {
+            if *ch != '\n' {
+                *ch = ' ';
+            }
+        }
+        i = end;
+    }
+    c.into_iter().collect()
+}
+
+fn words(text: &str) -> Vec<&str> {
+    text.split(|ch: char| !is_ident(ch))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Removes the `use` statements (returning their text so aliases can be read) and the code without them.
+fn split_uses(code: &str) -> (Vec<String>, String) {
+    let mut uses = Vec::new();
+    let mut kept = String::new();
+    let mut rest = code;
+    while let Some(at) = find_use(rest) {
+        kept.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = tail.find(';').map_or(tail.len(), |e| e + 1);
+        uses.push(tail[..end].to_owned());
+        rest = &tail[end..];
+    }
+    kept.push_str(rest);
+    (uses, kept)
+}
+
+/// The index of the next `use` keyword that starts a statement.
+fn find_use(code: &str) -> Option<usize> {
+    let b = code.as_bytes();
+    let mut from = 0;
+    while let Some(p) = code[from..].find("use") {
+        let at = from + p;
+        let before_ok = at == 0 || !is_ident(char::from(b[at - 1]));
+        let after_ok = b.get(at + 3).is_some_and(u8::is_ascii_whitespace);
+        if before_ok && after_ok {
+            return Some(at);
+        }
+        from = at + 3;
+    }
+    None
+}
+
+/// One function's code (name `""` for what comes before the first `fn`).
+struct Func {
     name: String,
-    /// The header up to the opening brace: the signature.
-    signature: String,
     text: String,
 }
 
-fn header_name(line: &str) -> Option<String> {
-    let mut rest = line.trim_start();
-    if let Some(r) = rest.strip_prefix("pub(crate) ") {
-        rest = r;
-    } else if let Some(r) = rest.strip_prefix("pub ") {
-        rest = r;
-    }
-    rest = rest.strip_prefix("async ").unwrap_or(rest);
-    let rest = rest.strip_prefix("fn ")?;
-    let end = rest.find(['(', '<'])?;
-    Some(rest[..end].to_owned())
-}
-
-/// Splits one source file into function chunks: each runs from its `fn` line to the next `fn` line. The test module
-/// is cut off.
-fn chunks(source: &str) -> Vec<Chunk> {
-    let live = source.split("\n#[cfg(test)]").next().unwrap_or(source);
-    let mut out: Vec<Chunk> = Vec::new();
-    let mut in_signature = false;
-    for line in live.lines() {
-        if line.trim_start().starts_with("//") {
+fn functions(code: &str) -> Vec<Func> {
+    let mut starts: Vec<(usize, String)> = Vec::new();
+    let b = code.as_bytes();
+    let mut from = 0;
+    while let Some(p) = code[from..].find("fn") {
+        let at = from + p;
+        from = at + 2;
+        let before_ok = at == 0 || !is_ident(char::from(b[at - 1]));
+        if !before_ok || !b.get(at + 2).is_some_and(u8::is_ascii_whitespace) {
             continue;
         }
-        if let Some(name) = header_name(line) {
-            out.push(Chunk {
-                name,
-                signature: String::new(),
-                text: String::new(),
-            });
-            in_signature = true;
+        let name: String = code[at + 2..]
+            .trim_start()
+            .chars()
+            .take_while(|&ch| is_ident(ch))
+            .collect();
+        if !name.is_empty() {
+            starts.push((at, name));
         }
-        if let Some(chunk) = out.last_mut() {
-            chunk.text.push_str(line);
-            chunk.text.push('\n');
-            if in_signature {
-                chunk.signature.push_str(line);
-                if line.trim_end().ends_with('{') {
-                    in_signature = false;
-                }
-            }
-        }
+    }
+    let mut out = vec![Func {
+        name: String::new(),
+        text: code[..starts.first().map_or(code.len(), |(at, _)| *at)].to_owned(),
+    }];
+    for (n, (at, name)) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).map_or(code.len(), |(next, _)| *next);
+        out.push(Func {
+            name: name.clone(),
+            text: code[*at..end].to_owned(),
+        });
     }
     out
 }
 
-fn mentions_any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| text.contains(n))
+fn guarded(word: &str) -> bool {
+    GUARDED.contains(&word) || GUARDED_PREFIXES.iter().any(|p| word.starts_with(p))
 }
 
-/// The body of a chunk without its header line, so a definition named like a trigger is not a call.
-fn body(chunk: &Chunk) -> &str {
-    chunk.text.split_once('\n').map_or("", |(_, rest)| rest)
+/// What one file uses: `(function, guarded word) -> count`, the function texts, and problems found on the way.
+struct Scan {
+    uses: BTreeMap<(String, String), usize>,
+    functions: Vec<Func>,
+    problems: Vec<String>,
 }
 
-fn calls_any(text: &str, names: &BTreeSet<String>, except: &str) -> bool {
-    names
-        .iter()
-        .any(|n| n != except && text.contains(&format!("{n}(")))
-}
-
-/// Functions whose own `ApiError` return type passes the failure to the caller: they call the API (or another such
-/// function) and are not themselves handlers. Found by fixpoint, so a chain of them is followed.
-fn propagators(files: &[(String, String)]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    loop {
-        let before = out.len();
-        for (_, source) in files {
-            for chunk in chunks(source) {
-                let returns = chunk
-                    .signature
-                    .split_once("->")
-                    .is_some_and(|(_, ret)| ret.contains("ApiError"));
-                let text = body(&chunk);
-                if returns && (mentions_any(text, TRIGGERS) || calls_any(text, &out, &chunk.name)) {
-                    out.insert(chunk.name);
-                }
-            }
+fn scan(file: &str, source: &str) -> Scan {
+    let code = drop_test_items(&blank_non_code(source));
+    let (uses, code) = split_uses(&code);
+    let mut problems = Vec::new();
+    for statement in &uses {
+        let w = words(statement);
+        if w.contains(&"as") && w.iter().any(|x| guarded(x)) {
+            problems.push(format!(
+                "{file}: a `use` renames a guarded name: {}",
+                statement.trim()
+            ));
         }
-        if out.len() == before {
-            return out;
+    }
+    for word in words(&code) {
+        if FORBIDDEN.contains(&word) {
+            problems.push(format!("{file}: `{word}` is not allowed in a page"));
         }
+    }
+    let functions = functions(&code);
+    let mut counted = BTreeMap::new();
+    for f in &functions {
+        for word in words(&f.text).into_iter().filter(|w| guarded(w)) {
+            *counted
+                .entry((f.name.clone(), word.to_owned()))
+                .or_insert(0) += 1;
+        }
+    }
+    Scan {
+        uses: counted,
+        functions,
+        problems,
     }
 }
 
-/// Functions that take a call's `Result<_, ApiError>` as a parameter and end the session on a `401`. Handing the
-/// result to one of these is handling it.
-fn sinks(files: &[(String, String)]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for (_, source) in files {
-        for chunk in chunks(source) {
-            let before_return = chunk.signature.split("->").next().unwrap_or("");
-            if before_return.contains("ApiError") && mentions_any(body(&chunk), HANDLERS) {
-                out.insert(chunk.name);
-            }
-        }
-    }
-    out
-}
-
-/// `file::function` of every function that calls the API, or a propagator, and neither handles the error nor hands
-/// it to a sink.
-fn unhandled(files: &[(String, String)]) -> Vec<String> {
-    let pass_on = propagators(files);
-    let sink = sinks(files);
-    let mut bad = Vec::new();
+/// Every problem of `files` against `allowed`: a guarded word outside the table, a count that is not the pinned one,
+/// a pinned function that is gone or lost its proof.
+fn problems(files: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: BTreeMap<(&str, &str), bool> = BTreeMap::new();
     for (file, source) in files {
-        for chunk in chunks(source) {
-            let text = body(&chunk);
-            let calls_api = mentions_any(text, TRIGGERS) || calls_any(text, &pass_on, &chunk.name);
-            if !calls_api
-                || pass_on.contains(&chunk.name)
-                || mentions_any(text, HANDLERS)
-                || calls_any(text, &sink, &chunk.name)
-            {
-                continue;
+        let s = scan(file, source);
+        out.extend(s.problems.iter().cloned());
+        for ((function, word), n) in &s.uses {
+            let entry = allowed
+                .iter()
+                .find(|a| a.file == file && a.function == function);
+            let pinned = entry
+                .and_then(|a| a.uses.iter().find(|(w, _)| w == word))
+                .map(|(_, count)| *count);
+            if pinned != Some(*n) {
+                out.push(format!(
+                    "{file}::{function} uses `{word}` {n} time(s); allowed: {pinned:?}"
+                ));
             }
-            bad.push(format!("{file}::{}", chunk.name));
+        }
+        for a in allowed.iter().filter(|a| a.file == file) {
+            seen.insert((a.file, a.function), true);
+            let func = s.functions.iter().find(|f| f.name == a.function);
+            let Some(func) = func else {
+                out.push(format!("{file}::{} is gone", a.function));
+                continue;
+            };
+            if !func.text.contains(a.proof) {
+                out.push(format!("{file}::{} lost `{}`", a.function, a.proof));
+            }
+            for (word, count) in a.uses {
+                let actual = s
+                    .uses
+                    .get(&(a.function.to_owned(), (*word).to_owned()))
+                    .copied()
+                    .unwrap_or(0);
+                if actual != *count {
+                    out.push(format!(
+                        "{file}::{} uses `{word}` {actual} time(s), pinned {count}",
+                        a.function
+                    ));
+                }
+            }
         }
     }
-    bad
+    for a in allowed {
+        if !seen.contains_key(&(a.file, a.function)) {
+            out.push(format!("{} is not scanned", a.file));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -205,7 +444,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The page sources (not `api/`, which is the client itself, and not the test files).
+/// The page sources, named by their path below `src/` (not `api/`, which is the client itself, and not the test
+/// files).
 fn page_sources() -> Vec<(String, String)> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut paths = Vec::new();
@@ -216,136 +456,242 @@ fn page_sources() -> Vec<(String, String)> {
         .filter(|p| !p.to_string_lossy().ends_with("_tests.rs"))
         .map(|p| {
             let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_owned();
+                .strip_prefix(&src)
+                .expect("below src")
+                .to_string_lossy()
+                .into_owned();
             (name, fs::read_to_string(&p).expect("UTF-8 source"))
         })
         .collect()
 }
 
+// ---- the real sources ----------------------------------------------------------------------------------------------
+
 #[test]
-fn the_scan_flags_a_dropped_error() {
-    let dropped = "fn load(p: S) {\n    let r = Client::new(T).get::<X>(&OP, &[], &[]).await;\n    if let Ok(x) = r { p.set(x); }\n}\n";
+fn no_page_reaches_the_network_without_the_hooked_client() {
     assert_eq!(
-        unhandled(&[("a.rs".into(), dropped.into())]),
-        ["a.rs::load"]
+        problems(&page_sources(), ALLOWED),
+        Vec::<String>::new(),
+        "a page uses the unhooked client, the transport or a raw fetch outside the pinned functions"
     );
 }
 
 #[test]
-fn the_scan_accepts_each_handler_spelling() {
-    for handler in HANDLERS {
-        let src = format!(
-            "fn load(p: S) {{\n    let r = Client::new(T).get::<X>(&OP, &[], &[]).await;\n    {handler}&e);\n}}\n"
-        );
-        assert!(unhandled(&[("a.rs".into(), src)]).is_empty(), "{handler}");
-    }
-}
-
-#[test]
-fn the_scan_follows_an_error_passed_on() {
-    let passes = "async fn read() -> Result<X, ApiError> {\n    Client::new(T).get::<X>(&OP, &[], &[]).await\n}\n";
-    let drops = "fn show() {\n    let r = read().await;\n    let _ = r.ok();\n}\n";
-    let handles = "fn show() {\n    let r = read().await;\n    after_error(&e);\n}\n";
-    let file = |s: &str| vec![("a.rs".to_owned(), format!("{passes}{s}"))];
-    assert_eq!(unhandled(&file(drops)), ["a.rs::show"]);
-    assert_eq!(unhandled(&file(handles)), Vec::<String>::new());
-}
-
-#[test]
-fn the_scan_follows_a_result_handed_to_a_handler_and_flags_one_handed_elsewhere() {
-    let sink = "fn finish(r: Result<X, ApiError>) {\n    after_error(&e);\n}\n";
-    let other = "fn finish(r: Result<X, ApiError>) {\n    let _ = r.ok();\n}\n";
-    let load = "fn load() {\n    let r = Client::new(T).get::<X>(&OP, &[], &[]).await;\n    finish(r);\n}\n";
-    let file = |s: &str| vec![("a.rs".to_owned(), format!("{s}{load}"))];
-    assert_eq!(unhandled(&file(sink)), Vec::<String>::new());
-    assert_eq!(unhandled(&file(other)), ["a.rs::load"]);
-}
-
-#[test]
-fn the_scan_follows_a_chain_of_propagators() {
-    let a = "async fn one() -> Result<X, ApiError> {\n    Client::new(T).get::<X>(&OP, &[], &[]).await\n}\n";
-    let b = "async fn two() -> Result<X, ApiError> {\n    one().await\n}\n";
-    let c = "fn three() {\n    let _ = two().await.ok();\n}\n";
-    assert_eq!(
-        unhandled(&[("a.rs".into(), format!("{a}{b}{c}"))]),
-        ["a.rs::three"]
-    );
-}
-
-#[test]
-fn the_scan_ignores_comments_tests_and_non_api_code() {
-    let src = "fn plain() {\n    // .get::<X>(\n    let _ = 1;\n}\n#[cfg(test)]\nmod tests {\n    fn t() { c.get::<X>(); }\n}\n";
-    assert_eq!(
-        unhandled(&[("a.rs".into(), src.into())]),
-        Vec::<String>::new()
-    );
-}
-
-#[test]
-fn the_scan_reads_the_real_sources() {
+fn every_page_call_goes_through_authed_client() {
+    // The scan must see the calls it guards, or it guards nothing: each page that reads the API builds its client
+    // with `authed_client`.
     let files = page_sources();
-    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-    for known in [
-        "live.rs",
-        "recent_page.rs",
-        "archive_view.rs",
-        "recorded.rs",
-        "player.rs",
-        "app.rs",
+    for (file, minimum) in [
+        ("live.rs", 3),
+        ("recent_page.rs", 2),
+        ("recorded.rs", 1),
+        ("archive_view.rs", 1),
     ] {
-        assert!(names.contains(&known), "{known} not scanned");
-    }
-    // The scan must find the calls it guards, or it guards nothing.
-    let sites: usize = files
-        .iter()
-        .flat_map(|(_, s)| chunks(s))
-        .filter(|c| mentions_any(&c.text, TRIGGERS))
-        .count();
-    assert!(sites >= 10, "only {sites} API call sites found");
-}
-
-#[test]
-fn every_exemption_is_still_true() {
-    let files = page_sources();
-    for (file, func, proof_fn, token, reason) in EXEMPT {
-        assert_ne!(*reason, "");
         let source = &files
             .iter()
             .find(|(n, _)| n == file)
-            .unwrap_or_else(|| panic!("{file} is gone"))
+            .unwrap_or_else(|| panic!("{file} not scanned"))
             .1;
-        let all = chunks(source);
-        assert!(
-            all.iter().any(|c| c.name == *func),
-            "{file}::{func} is gone"
-        );
-        let proof = all
+        let code = drop_test_items(&blank_non_code(source));
+        let n = words(&code)
             .iter()
-            .find(|c| c.name == *proof_fn)
-            .unwrap_or_else(|| panic!("{file}::{proof_fn} is gone"));
-        assert!(
-            proof.text.contains(token),
-            "{file}::{proof_fn} lost `{token}`"
-        );
+            .filter(|w| **w == "authed_client")
+            .count();
+        assert!(n >= minimum, "{file}: only {n} `authed_client` uses");
+    }
+    for a in ALLOWED {
+        assert_ne!(a.reason, "", "{}::{}", a.file, a.function);
+    }
+    // No scanned file is empty: a walk that found nothing would pass everything.
+    assert!(files.len() >= 20, "only {} page sources", files.len());
+}
+
+// ---- the scanner, on fabricated sources ------------------------------------------------------------------------
+
+fn one(file: &str, source: &str) -> Vec<String> {
+    problems(&[(file.to_owned(), source.to_owned())], &[])
+}
+
+#[test]
+fn a_page_building_the_client_directly_is_caught_in_every_spelling() {
+    for (n, body) in [
+        "let c = Client::new(FetchTransport);",
+        "let c = crate::api::client::Client::new(crate::web::FetchTransport);",
+        "let c = Client\n    ::new(T);",
+        "let c: Client<_> = make();",
+        "let r = c.get(&OP, &[], &[]).await; let _ = Client::<T>::new(t);",
+        "let x = fetch_bootstrap(&t, &s).await;",
+        "let x = call_with_csrf_refresh::<_, (), ()>(&t, &s).await;",
+        "let p = window.fetch_with_str_and_init(url, &init);",
+        "let p = window.fetch_with_request(&req);",
+        "let p = window.fetch_with_str(url);",
+        "let x = XmlHttpRequest::new();",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let src = format!("pub(super) const fn load() {{\n    {body}\n}}\n");
+        let found = one("a.rs", &src);
+        assert!(!found.is_empty(), "spelling {n} passed: {body}");
+        assert!(found[0].starts_with("a.rs::load uses"), "{found:?}");
     }
 }
 
 #[test]
-fn no_page_drops_a_401() {
-    let exempt: BTreeSet<String> = EXEMPT
-        .iter()
-        .map(|(file, func, ..)| format!("{file}::{func}"))
-        .collect();
-    let bad: Vec<String> = unhandled(&page_sources())
-        .into_iter()
-        .filter(|b| !exempt.contains(b))
-        .collect();
-    assert_eq!(
-        bad,
-        Vec::<String>::new(),
-        "API calls whose error never reaches a session handler"
+fn a_call_added_to_an_exempt_function_is_caught() {
+    // The real table, a TopBar with a second unhooked call: the count no longer matches the pin.
+    let topbar = "fn TopBar() {\n    let a = call_with_csrf_refresh(&FetchTransport);\n    let b = call_with_csrf_refresh(&FetchTransport);\n    LogoutOutcome::from_result(a);\n}\n";
+    let found = problems(&[("app.rs".into(), topbar.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("app.rs::TopBar uses `call_with_csrf_refresh` 2 time(s)")),
+        "{found:?}"
     );
+    // A new unhooked client in LoginPage too.
+    let login = "fn LoginPage() {\n    let a = Client::new(FetchTransport);\n    let b = Client::new(FetchTransport);\n    LoginFailure::from_error(x);\n}\n";
+    let found = problems(&[("app.rs".into(), login.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("app.rs::LoginPage uses `Client` 2 time(s)")),
+        "{found:?}"
+    );
+    // The same words in a function that is not pinned for them.
+    let other = "fn Elsewhere() {\n    let a = call_with_csrf_refresh(&FetchTransport);\n}\n";
+    let found = problems(&[("app.rs".into(), other.into())], ALLOWED);
+    assert!(
+        found.iter().any(|p| p.contains("app.rs::Elsewhere")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_pinned_function_that_lost_its_proof_or_its_word_or_its_file_is_caught() {
+    let no_proof = "fn TopBar() {\n    let a = call_with_csrf_refresh(&FetchTransport);\n}\n";
+    let found = problems(&[("app.rs".into(), no_proof.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("lost `LogoutOutcome::from_result`")),
+        "{found:?}"
+    );
+    // The proof only in a comment or a string is not a proof.
+    let faked = "fn TopBar() {\n    // LogoutOutcome::from_result\n    let s = \"LogoutOutcome::from_result\";\n    let a = call_with_csrf_refresh(&FetchTransport);\n}\n";
+    let found = problems(&[("app.rs".into(), faked.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("lost `LogoutOutcome::from_result`")),
+        "{found:?}"
+    );
+    // The pinned word gone: the pin is stale.
+    let gone = "fn TopBar() {\n    LogoutOutcome::from_result(1);\n}\n";
+    let found = problems(&[("app.rs".into(), gone.into())], ALLOWED);
+    assert!(found.iter().any(|p| p.contains("pinned 1")), "{found:?}");
+    // The function renamed away, and a file that is not scanned at all.
+    let renamed = "fn Bar() {}\n";
+    let found = problems(&[("app.rs".into(), renamed.into())], ALLOWED);
+    assert!(
+        found.iter().any(|p| p.contains("app.rs::TopBar is gone")),
+        "{found:?}"
+    );
+    assert!(
+        found.iter().any(|p| p == "session.rs is not scanned"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn an_alias_or_a_macro_is_caught_and_a_plain_use_is_not() {
+    let alias = "use crate::api::client::Client as Hooked;\nfn f() {}\n";
+    assert!(one("a.rs", alias)[0].contains("renames a guarded name"));
+    let multi = "use crate::api::client::{\n    ApiError,\n    Client as C,\n};\nfn f() {}\n";
+    assert!(one("a.rs", multi)[0].contains("renames a guarded name"));
+    let web = "use crate::web::{FetchTransport as T, now_ms};\nfn f() {}\n";
+    assert!(one("a.rs", web)[0].contains("renames a guarded name"));
+    let plain =
+        "use crate::api::client::{ApiError, Client};\nuse crate::web::FetchTransport;\nfn f() {}\n";
+    assert_eq!(one("a.rs", plain), Vec::<String>::new());
+    let mac = "macro_rules! hooked { () => { Client::new(T) }; }\nfn f() { hooked!(); }\n";
+    let found = one("a.rs", mac);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("`macro_rules` is not allowed")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn comments_strings_longer_names_and_test_items_are_not_code() {
+    let src = r##"
+//! Client::new(FetchTransport)
+/// fetch_bootstrap(
+/* call_with_csrf_refresh( /* nested Client::new( */ still comment Client::new( */
+fn plain() {
+    // Client::new(T)
+    let a = "Client::new(FetchTransport) \" Client::new(";
+    let b = r#"Client::new(" and fetch_with_str_and_init"#;
+    let c = '"'; let d = '\'';
+    let e: &'static str = "x";
+    let f = MyClient::new(); let g = ClientFactory::new(); let h = Clients::new();
+    let i = unsettle_Client(x);
+}
+#[cfg(test)]
+mod tests {
+    fn t() { Client::new(FetchTransport); }
+}
+"##;
+    assert_eq!(one("a.rs", src), Vec::<String>::new());
+}
+
+#[test]
+fn live_code_after_a_cfg_test_item_is_still_scanned() {
+    let src = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let x = Client::new(T); }\n}\nfn after() {\n    let c = Client::new(FetchTransport);\n}\n";
+    let found = one("a.rs", src);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.starts_with("a.rs::after uses `Client` 1")),
+        "{found:?}"
+    );
+    assert!(!found.iter().any(|p| p.contains("::t ")), "{found:?}");
+    // A `#[cfg(test)] use` is dropped to its `;` and the code after it is scanned.
+    let src = "#[cfg(test)]\nuse super::*;\nfn after() { Client::new(T); }\n";
+    assert!(
+        one("a.rs", src)
+            .iter()
+            .any(|p| p.starts_with("a.rs::after"))
+    );
+    // A `#[cfg(not(test))]` item is live code.
+    let src = "#[cfg(not(test))]\nfn live() { Client::new(T); }\n";
+    assert!(one("a.rs", src).iter().any(|p| p.starts_with("a.rs::live")));
+}
+
+#[test]
+fn the_function_headers_of_every_visibility_are_found() {
+    for header in [
+        "fn f()",
+        "pub fn f()",
+        "pub(crate) fn f()",
+        "pub(super) fn f()",
+        "pub(in crate::a) fn f()",
+        "const fn f()",
+        "pub(crate) const fn f()",
+        "async fn f()",
+        "pub async fn f()",
+        "pub(crate) async fn f()",
+        "unsafe fn f()",
+        "pub extern \"C\" fn f()",
+    ] {
+        let src = format!("{header} {{\n    let c = Client::new(T);\n}}\n");
+        let found = one("a.rs", &src);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.starts_with("a.rs::f uses `Client` 1")),
+            "{header}: {found:?}"
+        );
+    }
 }

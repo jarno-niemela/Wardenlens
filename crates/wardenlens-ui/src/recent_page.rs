@@ -31,7 +31,7 @@ use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
 use leptos_router::hooks::use_navigate;
 
-use crate::api::client::{ApiError, Client};
+use crate::api::client::ApiError;
 use crate::api::ops::{LIST_CAMERAS, LIST_EVENTS};
 use crate::api::types::{CameraDto, CameraList, EventDto, EventList};
 use crate::event_link::EventLink;
@@ -41,9 +41,9 @@ use crate::recent::{
     Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, RequeryEnd, card_href, duration_text,
     kind_label, recent_data_ready, requery_end, start_text,
 };
-use crate::session::{SessionState, settle_into};
+use crate::session::{SessionState, authed_client};
 use crate::tiles::Load;
-use crate::web::{FetchTransport, ViewObserver, after_frames, near_viewport, now_ms};
+use crate::web::{ViewObserver, after_frames, near_viewport, now_ms};
 
 /// The Recent page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether its first
 /// data load has rendered (the first page answered, the camera list answered).
@@ -75,18 +75,24 @@ struct Ctx {
     live: RwSignal<LinkState>,
 }
 
-async fn fetch_page(query: Query, cursor: Option<String>) -> Result<EventList, ApiError> {
+async fn fetch_page(
+    session: RwSignal<SessionState>,
+    query: Query,
+    cursor: Option<String>,
+) -> Result<EventList, ApiError> {
     let owned = query.pairs(cursor.as_deref());
     let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    Client::new(FetchTransport)
+    authed_client(session)
         .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
         .await
 }
 
-fn end_session_on_401(ctx: Ctx, error: &ApiError) {
+/// Ends the session on the event socket's definite revoke. A `401` from an HTTP call ends it inside the client
+/// (`authed_client`).
+fn end_session_on_revoke(ctx: Ctx) {
     let _ = ctx
         .session
-        .try_update(|state| *state = state.after_error(error));
+        .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
 }
 
 /// Starts a load: the list is emptied, a query is built for the filter as it is now, and the first page is requested.
@@ -108,7 +114,7 @@ fn load_first(ctx: Ctx, link: &Rc<Link>) {
     ctx.load.set(Load::Loading);
     let link = Rc::clone(link);
     spawn_local(async move {
-        let result = fetch_page(query, None).await;
+        let result = fetch_page(ctx.session, query, None).await;
         finish_first(&link, ctx, id, result);
     });
 }
@@ -133,8 +139,7 @@ fn finish_first(link: &Rc<Link>, ctx: Ctx, id: u64, result: Result<EventList, Ap
                 run_requery(link, ctx);
             }
         }
-        Err(error) => {
-            end_session_on_401(ctx, &error);
+        Err(_) => {
             let _ = ctx.load.try_set(Load::Failed);
         }
     }
@@ -166,7 +171,7 @@ fn load_more(ctx: Ctx) {
     let id = ctx.generation.get_untracked();
     ctx.more.set(More::Loading);
     spawn_local(async move {
-        let result = fetch_page(query, Some(cursor.clone())).await;
+        let result = fetch_page(ctx.session, query, Some(cursor.clone())).await;
         finish_more(ctx, id, &cursor, result);
     });
 }
@@ -186,8 +191,7 @@ fn finish_more(ctx: Ctx, id: u64, cursor: &str, result: Result<EventList, ApiErr
             let _ = ctx.feed.try_update(|feed| feed.append(list));
             let _ = ctx.more.try_set(More::Idle);
         }
-        Err(error) => {
-            end_session_on_401(ctx, &error);
+        Err(_) => {
             let _ = ctx.more.try_set(More::Failed);
         }
     }
@@ -272,8 +276,11 @@ fn run_requery(link: &Rc<Link>, ctx: Ctx) {
         let mut cursor: Option<String> = None;
         let mut errored = false;
         for _ in 0..MAX_PAGES {
-            let (next, failed) =
-                merge_requery(ctx, id, fetch_page(query.clone(), cursor.take()).await);
+            let (next, failed) = merge_requery(
+                ctx,
+                id,
+                fetch_page(ctx.session, query.clone(), cursor.take()).await,
+            );
             errored |= failed;
             match next {
                 Some(next) => cursor = Some(next),
@@ -315,10 +322,7 @@ fn merge_requery(ctx: Ctx, id: u64, result: Result<EventList, ApiError>) -> (Opt
             });
             (next, false)
         }
-        Err(error) => {
-            end_session_on_401(ctx, &error);
-            (None, true)
-        }
+        Err(_) => (None, true),
     }
 }
 
@@ -337,11 +341,10 @@ fn fetch_cameras(
     answered: RwSignal<bool>,
 ) {
     spawn_local(async move {
-        let result = Client::new(FetchTransport)
+        let result = authed_client(session)
             .get::<CameraList>(&LIST_CAMERAS, &[], &[])
             .await;
-        // A `401` ends the session, which sends the user to the login page (#640).
-        let result = settle_into(session, result);
+        // A `401` ended the session inside the client (#640).
         // Without the list the cards show camera ids and the camera menu offers only "All cameras".
         if let Ok(list) = result {
             let _ = cameras.try_set(list.cameras);
@@ -385,7 +388,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         move |state| {
             if state == LinkState::SignedOut {
                 // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
-                end_session_on_401(ctx, &ApiError::Unauthenticated);
+                end_session_on_revoke(ctx);
             }
             let _ = ctx.live.try_set(state);
         },
