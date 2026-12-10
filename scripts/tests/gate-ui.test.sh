@@ -145,6 +145,20 @@ rm "$sb/crates/wardenlens-e2e/expected-tests.txt"; run ""
 check "a missing count file fails the step (rule 4)" bash -c "[[ $rc -eq 1 ]] && grep -qF 'is missing' <<<\"\$1\"" _ "$out"
 echo 5 >"$sb/crates/wardenlens-e2e/expected-tests.txt"
 
+# A caller's environment must not weaken the e2e step (#473 r2): these variables are refused, set at all (even empty),
+# before any tool runs, with a line naming the variable. WARDENLENS_BLESS=1 would turn every screenshot mismatch into
+# a passing rewrite; WARDENLENS_WRITE_PNG_FIXTURE=1 lets the PNG test write the fixture it then decodes.
+for v in WARDENLENS_BLESS WARDENLENS_WRITE_PNG_FIXTURE; do
+  for val in 1 0 ""; do
+    run "" "$v=$val"
+    check "$v='$val' is refused: exit 1 and a gate-ui line naming it" bash -c "[[ $rc -eq 1 ]] && grep -qF 'gate-ui: $v is set' <<<\"\$1\"" _ "$out"
+    check "$v='$val' is refused: no cargo, no build and no e2e ran" test ! -s "$FAKE_LOG"
+  done
+done
+run "" CI=true GITHUB_ACTIONS=true WARDENLENS_CHROME=/usr/bin/true
+check "CI, GITHUB_ACTIONS and WARDENLENS_CHROME cannot weaken the run (audited): not refused, e2e runs" \
+  bash -c "[[ $rc -eq 0 ]] && grep -q -- '-p wardenlens-e2e' '$FAKE_LOG'"
+
 # The wiring in the real gate, and the toolchain file.
 # The three lines are consecutive and exact: nothing can be slipped between the test step and the UI step.
 check "gate: the test step, the ui step and the gate-ui call are three consecutive exact lines" bash -c "

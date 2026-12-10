@@ -83,7 +83,9 @@ fn the_sheet_stops_animations_and_transitions_hides_the_caret_and_carries_its_ma
     }
     assert!(SHEET_TEXT.contains(SHEET_MARKER));
     // ADR 0011 section 5 item 7: a live tile's container is masked, the whole box, whatever is inside it.
-    assert!(SHEET_TEXT.contains("[data-wl-live] { visibility: hidden !important; }"));
+    assert!(
+        SHEET_TEXT.contains("[data-wl-live], [data-wl-live] * { visibility: hidden !important; }")
+    );
     assert!(sheet_present_source().contains(SHEET_MARKER));
 }
 

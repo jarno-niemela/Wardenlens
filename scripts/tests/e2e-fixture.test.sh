@@ -27,16 +27,35 @@ check "generate.sh with a fresh directory: exit 0" test $rc -eq 0
 check "it writes both files" bash -c "[[ -f '$tmp/out/testpattern-320x180.h264' && -f '$tmp/out/testpattern-320x180.mp4' ]]"
 check "two ffmpeg runs" bash -c "[[ \$(wc -l <'$FAKE_LOG') -eq 2 ]]"
 common='-hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=10:duration=2 -c:v libx264 -profile:v baseline -level 3.0 -preset veryslow -crf 28 -pix_fmt yuv420p -g 10 -keyint_min 10 -sc_threshold 0 -bf 0 -an -fflags +bitexact -flags:v +bitexact -map_metadata -1'
-check "the Annex B command is exactly the ADR's" test "$(sed -n 1p "$FAKE_LOG")" = "$common -f h264 $tmp/out/testpattern-320x180.h264"
+# The encodes go to fresh temporary names in the output directory (renamed into place afterwards).
+ann=$(sed -n 1p "$FAKE_LOG" | sed -E "s# $tmp/out/\.generate\.[A-Za-z0-9]{6}\$# TMP#")
+mp4=$(sed -n 2p "$FAKE_LOG" | sed -E "s# $tmp/out/\.generate\.[A-Za-z0-9]{6}\$# TMP#")
+check "the Annex B command is exactly the ADR's" test "$ann" = "$common -f h264 TMP"
 check "the MP4 command is exactly the ADR's (90 kHz timescales, fragmented)" \
-  test "$(sed -n 2p "$FAKE_LOG")" = "$common -video_track_timescale 90000 -movie_timescale 90000 -movflags frag_keyframe+empty_moov+default_base_moof -f mp4 $tmp/out/testpattern-320x180.mp4"
+  test "$mp4" = "$common -video_track_timescale 90000 -movie_timescale 90000 -movflags frag_keyframe+empty_moov+default_base_moof -f mp4 TMP"
+check "no temporary file is left in the output directory" bash -c "[[ -z \$(ls -A '$tmp/out' | grep '^\.generate\.') ]]"
 check "the report compares with the committed mp4" bash -c "grep -q 'testpattern-320x180.mp4  \(identical to\|DIFFERS from\) the committed file' <<<\"\$1\"" _ "$out"
-before=$(sha256sum "$root/crates/wardenlens-e2e/fixtures/testpattern-320x180.mp4")
-out=$(PATH="$tmp/bin:$PATH" "$gen" "$root/crates/wardenlens-e2e/fixtures" 2>&1); rc=$?
+# The refusal and link cases run on a COPY of the script beside dummy fixtures under $tmp, never against the real
+# fixtures directory, so a regression cannot reach a committed file even with a real ffmpeg on PATH.
+mkdir -p "$tmp/tree/fixtures"
+cp "$gen" "$tmp/tree/fixtures/generate.sh"
+printf 'DUMMY-MP4' >"$tmp/tree/fixtures/testpattern-320x180.mp4"
+printf 'DUMMY-H264' >"$tmp/tree/fixtures/testpattern-320x180.h264"
+cgen=$tmp/tree/fixtures/generate.sh
+out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/tree/fixtures" 2>&1); rc=$?
 check "the committed fixtures directory is refused (exit 2)" test $rc -eq 2
-out=$(PATH="$tmp/bin:$PATH" "$gen" "$root/crates/wardenlens-e2e/fixtures/../fixtures/" 2>&1); rc=$?
+out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/tree/fixtures/../fixtures/" 2>&1); rc=$?
 check "the same directory by another spelling is refused" test $rc -eq 2
-check "the committed mp4 is untouched" test "$before" = "$(sha256sum "$root/crates/wardenlens-e2e/fixtures/testpattern-320x180.mp4")"
+check "the committed fixtures are untouched by the refusals" bash -c "[[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/tree/fixtures/testpattern-320x180.h264') == DUMMY-H264 ]]"
+# A symlink or a hard link already under an output name is replaced by the new file, never written through.
+mkdir "$tmp/linkout"
+ln -s "$tmp/tree/fixtures/testpattern-320x180.mp4" "$tmp/linkout/testpattern-320x180.mp4"
+ln "$tmp/tree/fixtures/testpattern-320x180.h264" "$tmp/linkout/testpattern-320x180.h264"
+out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/linkout" 2>&1); rc=$?
+check "an output directory holding a symlink and a hard link to the fixtures: exit 0" test $rc -eq 0
+check "neither link was written through (the fixtures are untouched)" bash -c "[[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/tree/fixtures/testpattern-320x180.h264') == DUMMY-H264 ]]"
+check "the output names now hold the new files, as regular unlinked files" bash -c "
+  for f in mp4 h264; do p='$tmp/linkout/testpattern-320x180.'\$f; [[ -f \$p && ! -L \$p && \$(<\$p) == fake && \$(stat -c %h \$p) -eq 1 ]] || exit 1; done"
 out=$("$gen" 2>&1); rc=$?; check "no argument: exit 2" test $rc -eq 2
 mkdir "$tmp/nobin"; ln -s "$(command -v dirname)" "$tmp/nobin/dirname"; ln -s "$(command -v mkdir)" "$tmp/nobin/mkdir"
 out=$(PATH="$tmp/nobin" /bin/bash "$gen" "$tmp/out2" 2>&1); rc=$?; check "no ffmpeg: exit 1 and says so" bash -c "[[ $rc -eq 1 ]] && grep -q 'ffmpeg is not installed' <<<\"\$1\"" _ "$out"

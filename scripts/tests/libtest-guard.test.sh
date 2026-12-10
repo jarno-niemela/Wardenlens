@@ -124,6 +124,25 @@ run 0 "$tmp/count" "$tmp/cap"; expect "a malformed running line does not open a 
 out=$("$guard" 2>&1); rc=$?; expect "no arguments: exit 2" 2 "usage"
 out=$("$guard" abc "$tmp/count" "$tmp/cap" 2>&1); rc=$?; expect "a non-numeric status: exit 2" 2 "not a number"
 
+# Wrap-around: bash arithmetic wraps at 2^64, so an unbounded count or status could equal a sum it does not (#473 r2).
+res() { printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n' "$1"; }
+{ echo 'running 300 tests'; res 300; } | cap
+count 18446744073709551916; run 0 "$tmp/count" "$tmp/cap"; expect "a count of 2^64+300 against 300 passed: rule 4" 1 "rule 4"
+count 18446744073709551617; run 0 "$tmp/count" "$tmp/cap"; expect "a count of 2^64+1: rule 4" 1 "rule 4"
+count 99999999999999999999; run 0 "$tmp/count" "$tmp/cap"; expect "a 20-digit count: rule 4" 1 "rule 4"
+count 1000000; run 0 "$tmp/count" "$tmp/cap"; expect "a 7-digit count: rule 4" 1 "rule 4"
+count 999999; run 0 "$tmp/count" "$tmp/cap"; expect "a 6-digit count that is not the sum: rule 4" 1 "rule 4"
+{ echo 'running 1 test'; res 18446744073709551916; } | cap
+count 300; run 0 "$tmp/count" "$tmp/cap"; expect "a passed number of 2^64+300 against a count of 300: rule 3" 1 "rule 3"
+{ echo 'running 1 test'; res 1000000; } | cap
+count 999999; run 0 "$tmp/count" "$tmp/cap"; expect "a 7-digit passed number is not ok.: rule 3" 1 "rule 3"
+{ echo 'running 1 test'; res 999999; } | cap
+count 999999; run 0 "$tmp/count" "$tmp/cap"; expect "a 6-digit passed number equal to a 6-digit count: exit 0" 0 "999999 tests passed"
+{ echo 'running 300 tests'; res 300; } | cap
+count 300; run 18446744073709551616 "$tmp/count" "$tmp/cap"; expect "a status of 2^64 (would wrap to 0): exit 2" 2 "not a number"
+run 1000 "$tmp/count" "$tmp/cap"; expect "a 4-digit status: exit 2" 2 "not a number"
+run 255 "$tmp/count" "$tmp/cap"; expect "a 3-digit nonzero status: rule 1" 1 "rule 1"
+
 # The guard never evaluates the capture: a hostile line does nothing.
 printf '%s\n' 'running 1 test' "\$(touch $tmp/pwned)" "\`touch $tmp/pwned\`" 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s' | cap
 count 1; run 0 "$tmp/count" "$tmp/cap"; expect "a hostile capture line: still exit 0" 0 ""

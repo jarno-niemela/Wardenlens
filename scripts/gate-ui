@@ -15,6 +15,14 @@ export CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0
 cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 step() { printf -- '-- ui: %s\n' "$*"; }
 
+# Preflight (step 5's environment): refuse the variables that would turn a screenshot comparison or fixture check off.
+for v in WARDENLENS_BLESS WARDENLENS_WRITE_PNG_FIXTURE; do
+  if [[ -n ${!v+set} ]]; then
+    echo "gate-ui: $v is set in the environment; unset it: it would weaken the e2e step (a bless rewrites baselines and passes; a fixture write checks its own output). Bless on purpose with: WARDENLENS_BLESS=1 cargo test -p wardenlens-e2e --locked --tests -- --ignored" >&2
+    exit 1
+  fi
+done
+
 # 1. The same test as scripts/ui-build step 1: `rustc --print target-libdir` exits 0 for a missing target, so the
 # directory and a libstd rlib are what count.
 channel=$(awk -F'"' '/^channel *=/ {print $2; exit}' rust-toolchain.toml)
@@ -40,7 +48,13 @@ scripts/ui-build
 # 5. The browser tests (ADR 0011 section 9, task #473): every `#[ignore]`d e2e test, against the bundle built above.
 # No shell check for Chrome: the harness validates it once per process and every test reports the same message
 # ("wardenlens-e2e: cannot run Chrome: ...; install Google Chrome or set WARDENLENS_CHROME"). There is no skip: a missing
-# Chrome fails this step. WARDENLENS_REQUIRE_BROWSER=1 stops ADR 0008's browser script from skipping inside the gate (F1).
+# Chrome fails this step. WARDENLENS_REQUIRE_BROWSER=1 is exported for ADR 0008's browser script (F1); nothing reads it
+# yet, because that script does not exist in the tree (the export is in place for when it does).
+# A caller's environment must not weaken the run, so the variables below are REFUSED (set at all, even empty), at the top,
+# before any build time is spent: WARDENLENS_BLESS (every baseline mismatch becomes a rewrite that passes) and
+# WARDENLENS_WRITE_PNG_FIXTURE (the PNG test writes the fixture it then decodes). The audit of every variable the e2e
+# crate reads: CI and GITHUB_ACTIONS only make a bless refuse (cannot weaken); WARDENLENS_CHROME picks the Chrome (an
+# unusable one fails the run, never skips it); WARDENLENS_UI_DIST is set below; E2E_BROWSERS is a constant, not a variable.
 # `cargo test` exits 0 on `running 0 tests` and a binary that aborts prints no summary, so the capture (stdout and stderr
 # together, shown as it comes) goes through scripts/libtest-guard: exit status 0, paired running/result lines, only
 # `ok.` results, and the sum of `passed` equal to crates/wardenlens-e2e/expected-tests.txt.

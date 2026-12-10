@@ -7,13 +7,16 @@
 #   1. the cargo exit status is 0;
 #   2. every `running N tests` / `running 1 test` line is followed by exactly one `test result:` line before the next
 #      `running` line (equal counts, in order), so a binary that vanished mid-run leaves an unmatched `running` line;
-#   3. every `test result:` line says `ok.` and `0 failed`;
-#   4. the sum of the `passed` counts EQUALS the number in the expected-tests file (one line, a positive integer).
+#   3. every `test result:` line says `ok.` and `0 failed`, with a `passed` count of at most 6 digits (a longer one is
+#      not `ok.`: the sum, like the count file, stays far below 2^63, so no arithmetic here wraps);
+#   4. the sum of the `passed` counts EQUALS the number in the expected-tests file (one line, a positive integer of at
+#      most 6 digits). The exit status is at most 3 digits (else exit 2).
 # Exit 2 is a usage error. The input is data: it is only matched against fixed patterns, never evaluated.
 set -uo pipefail
 [[ $# -eq 2 || $# -eq 3 ]] || { echo "usage: libtest-guard <cargo-exit-status> <expected-tests-file> [capture-file]" >&2; exit 2; }
 status=$1 expected_file=$2 capture=${3:--}
-[[ $status =~ ^[0-9]+$ ]] || { echo "libtest-guard: the exit status '$status' is not a number" >&2; exit 2; }
+# Bounded so that no bash arithmetic below can wrap past 2^64 (a count of 2^64+300 would equal 300 passed).
+[[ $status =~ ^[0-9]{1,3}$ ]] || { echo "libtest-guard: the exit status '$status' is not a number of at most 3 digits" >&2; exit 2; }
 if [[ $capture != - && ! -r $capture ]]; then
   echo "gate-ui: e2e guard: cannot read the capture '$capture'" >&2; exit 1
 fi
@@ -31,7 +34,7 @@ awk_prog='
 /^test result: / {
   results++
   if (!open) stray++; open = 0
-  if ($0 ~ /^test result: ok\. [0-9]+ passed; 0 failed; /) { split($0, p, " "); passed += p[4] } else notok++
+  if ($0 ~ /^test result: ok\. [0-9]+ passed; 0 failed; /) { split($0, p, " "); if (length(p[4]) <= 6) passed += p[4]; else notok++ } else notok++
   next
 }
 END { if (open) unmatched++; printf "%d %d %d %d %d %d\n", running, results, unmatched, stray, notok, passed }'
@@ -53,8 +56,8 @@ fi
 expected=
 if [[ ! -f $expected_file ]]; then
   fail 4 "the count file '$expected_file' is missing"
-elif [[ $(grep -c "" "$expected_file") -ne 1 ]] || { ! IFS= read -r expected <"$expected_file" && [[ -z $expected ]]; } || [[ ! $expected =~ ^[1-9][0-9]*$ ]]; then
-  fail 4 "the count file '$expected_file' must be one line holding a positive decimal integer"
+elif [[ $(grep -c "" "$expected_file") -ne 1 ]] || { ! IFS= read -r expected <"$expected_file" && [[ -z $expected ]]; } || [[ ! $expected =~ ^[1-9][0-9]{0,5}$ ]]; then
+  fail 4 "the count file '$expected_file' must be one line holding a positive decimal integer of at most 6 digits"
 elif (( passed != expected )); then
   fail 4 "$passed test(s) passed but '$expected_file' says $expected (add or remove the line in the commit that adds or removes a test)"
 fi
