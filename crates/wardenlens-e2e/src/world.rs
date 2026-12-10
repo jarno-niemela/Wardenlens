@@ -396,6 +396,15 @@ impl World {
         lock(&self.db).sessions.len()
     }
 
+    /// Ends every session in the fake store, as an expired or revoked session would be: the next call that carries the
+    /// browser's cookie is answered `401`. Returns how many sessions were ended.
+    pub fn end_sessions(&self) -> usize {
+        let mut db = lock(&self.db);
+        let n = db.sessions.len();
+        db.sessions.clear();
+        n
+    }
+
     /// The number of seeded users.
     #[must_use]
     pub fn user_count(&self) -> usize {
