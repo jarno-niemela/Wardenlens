@@ -60,7 +60,9 @@ async fn a_real_chrome_screenshot_decodes_to_the_blocks_the_page_paints() {
         let bytes = f.shoot().await.unwrap();
         f.finish().await.unwrap();
 
-        if std::env::var_os("WARDENLENS_WRITE_PNG_FIXTURE").is_some_and(|v| v == "1") {
+        if wardenlens_e2e::baseline::fixture_write_requested(wardenlens_e2e::baseline::env_var)
+            .unwrap()
+        {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/chrome-blocks.png");
             std::fs::write(&path, &bytes).unwrap();

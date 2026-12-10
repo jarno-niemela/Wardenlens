@@ -756,6 +756,8 @@ async fn a_clip_paused_and_seeked_through_media_source_shoots_identically() {
             assert_eq!(seek["seeking"], false, "{seek}");
             assert!(seek["ready"].as_i64().unwrap() >= 2, "{seek}");
             assert!((seek["time"].as_f64().unwrap() - 0.5).abs() < 0.001, "{seek}");
+            // The frame that was presented is the one at the seek target (the fixture runs at 10 fps: one frame is 0.1 s).
+            assert!((seek["mediaTime"].as_f64().unwrap() - 0.5).abs() <= 0.1, "{seek}");
             let first = f.shoot().await.unwrap();
             let second = f.shoot().await.unwrap();
             let third = f.shoot().await.unwrap();
@@ -795,10 +797,10 @@ async fn a_playing_clip_under_the_live_mask_shoots_identically_while_it_keeps_pl
                 .await
                 .unwrap();
             let state = page
-                .evaluate("(() => { const c = document.querySelector('[data-wl-live]'); const r = c.getBoundingClientRect(); const v = document.querySelector('#live-full-video'); return { hidden: getComputedStyle(c).visibility === 'hidden', videoHidden: getComputedStyle(v).visibility === 'hidden', box: r.width > 0 && r.height > 0 }; })()")
+                .evaluate("(() => { const c = document.querySelector('[data-wl-live]'); const r = c.getBoundingClientRect(); const v = document.querySelector('#live-full-video'); const cs = getComputedStyle(c); return { containerVisible: cs.visibility === 'visible', background: cs.backgroundColor, videoHidden: getComputedStyle(v).visibility === 'hidden', box: r.width > 0 && r.height > 0 }; })()")
                 .await
                 .unwrap();
-            assert_eq!(state, json!({ "hidden": true, "videoHidden": true, "box": true }));
+            assert_eq!(state, json!({ "containerVisible": true, "background": "rgb(0, 0, 0)", "videoHidden": true, "box": true }));
             let before = page.evaluate("document.querySelector('#live-full-video').currentTime").await.unwrap().as_f64().unwrap();
             let first = f.shoot().await.unwrap();
             let second = f.shoot().await.unwrap();

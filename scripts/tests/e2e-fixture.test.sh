@@ -47,6 +47,17 @@ check "the committed fixtures directory is refused (exit 2)" test $rc -eq 2
 out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/tree/fixtures/../fixtures/" 2>&1); rc=$?
 check "the same directory by another spelling is refused" test $rc -eq 2
 check "the committed fixtures are untouched by the refusals" bash -c "[[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/tree/fixtures/testpattern-320x180.h264') == DUMMY-H264 ]]"
+# Run through a symlink to the script (a maintainer's ~/bin link) the fixtures directory is still the one beside the REAL
+# script, so it is refused, also by a symlinked spelling of the directory; a different directory is still accepted.
+mkdir -p "$tmp/links"; ln -s "$cgen" "$tmp/links/gen"; ln -s "$tmp/tree/fixtures" "$tmp/links/fixtures-alias"
+out=$(PATH="$tmp/bin:$PATH" "$tmp/links/gen" "$tmp/tree/fixtures" 2>&1); rc=$?
+check "through a symlinked script: the committed fixtures directory is refused (exit 2)" test $rc -eq 2
+out=$(PATH="$tmp/bin:$PATH" "$tmp/links/gen" "$tmp/links/fixtures-alias" 2>&1); rc=$?
+check "through a symlinked script and a symlinked directory: refused (exit 2)" test $rc -eq 2
+out=$(cd "$tmp/links" && PATH="$tmp/bin:$PATH" ./gen . 2>&1); rc=$?
+check "through a relative symlinked script: a different directory (the links directory) is accepted" test $rc -eq 0
+check "through a symlinked script: the committed fixtures are untouched" bash -c "[[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/tree/fixtures/testpattern-320x180.h264') == DUMMY-H264 ]]"
+rm -f "$tmp/links/testpattern-320x180.mp4" "$tmp/links/testpattern-320x180.h264"
 # A symlink or a hard link already under an output name is replaced by the new file, never written through.
 mkdir "$tmp/linkout"
 ln -s "$tmp/tree/fixtures/testpattern-320x180.mp4" "$tmp/linkout/testpattern-320x180.mp4"
@@ -57,6 +68,6 @@ check "neither link was written through (the fixtures are untouched)" bash -c "[
 check "the output names now hold the new files, as regular unlinked files" bash -c "
   for f in mp4 h264; do p='$tmp/linkout/testpattern-320x180.'\$f; [[ -f \$p && ! -L \$p && \$(<\$p) == fake && \$(stat -c %h \$p) -eq 1 ]] || exit 1; done"
 out=$("$gen" 2>&1); rc=$?; check "no argument: exit 2" test $rc -eq 2
-mkdir "$tmp/nobin"; ln -s "$(command -v dirname)" "$tmp/nobin/dirname"; ln -s "$(command -v mkdir)" "$tmp/nobin/mkdir"
+mkdir "$tmp/nobin"; ln -s "$(command -v dirname)" "$tmp/nobin/dirname"; ln -s "$(command -v mkdir)" "$tmp/nobin/mkdir"; ln -s "$(command -v readlink)" "$tmp/nobin/readlink"
 out=$(PATH="$tmp/nobin" /bin/bash "$gen" "$tmp/out2" 2>&1); rc=$?; check "no ffmpeg: exit 1 and says so" bash -c "[[ $rc -eq 1 ]] && grep -q 'ffmpeg is not installed' <<<\"\$1\"" _ "$out"
 exit $fail

@@ -2,17 +2,19 @@
 # Regenerates the synthetic video fixture of ADR 0011 section 8 (ffmpeg's testsrc2 pattern, no site footage).
 # Usage: fixtures/generate.sh <output-directory>      (a MAINTAINER tool: ffmpeg is never a gate dependency)
 # It writes testpattern-320x180.h264 (Annex B) and testpattern-320x180.mp4 (fragmented MP4, 90 kHz timescale, the #309
-# amendment) into the directory, which must not be this fixtures directory, and prints each file's SHA-256 beside the
+# amendment) into the directory, which must not be this fixtures directory (compared with -ef, so a link, a bind mount or a symlinked script cannot hide it), and prints each file's SHA-256 beside the
 # committed file's. A different x264 build may give different bytes: the committed files are NOT replaced by this script.
 # Each file is encoded into a fresh mktemp name in the output directory and then renamed into place (mv -T), so a symlink
 # or a hard link already sitting under the final name is REPLACED, never written through onto a committed fixture.
 # To re-pin: copy the new file in by hand, update the SHA-256 in src/live_tests.rs, and commit them together.
 set -euo pipefail
 [[ $# -eq 1 && -n $1 ]] || { echo "usage: fixtures/generate.sh <output-directory>" >&2; exit 2; }
-here=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# The REAL script path (a symlink to this script, as in a maintainer's ~/bin, must not point `here` at the link's directory).
+self=$(readlink -f -- "${BASH_SOURCE[0]}") || { echo "generate.sh: cannot resolve the script path" >&2; exit 1; }
+here=$(cd -P -- "$(dirname -- "$self")" && pwd)
 mkdir -p -- "$1"
 out=$(cd -P -- "$1" && pwd)
-[[ $out != "$here" ]] || { echo "generate.sh: refusing to write over the committed fixtures; choose another directory" >&2; exit 2; }
+[[ ! $out -ef $here ]] || { echo "generate.sh: refusing to write over the committed fixtures; choose another directory" >&2; exit 2; }
 command -v ffmpeg >/dev/null || { echo "generate.sh: ffmpeg is not installed" >&2; exit 1; }
 tmp_h264=$(mktemp -- "$out/.generate.XXXXXX") || { echo "generate.sh: cannot create a temporary file in $out" >&2; exit 1; }
 tmp_mp4=$(mktemp -- "$out/.generate.XXXXXX") || { rm -f -- "$tmp_h264"; echo "generate.sh: cannot create a temporary file in $out" >&2; exit 1; }

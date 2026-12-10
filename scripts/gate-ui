@@ -61,9 +61,35 @@ scripts/ui-build
 # `--tests` and not `--all-targets`: no doc-tests and no benches. The harness itself caps the Chromes running at
 # once (E2E_BROWSERS, ADR 0011 section 4), so the libtest thread count is left alone.
 step "e2e (Chrome, headless)"
-export WARDENLENS_UI_DIST="$PWD/target/ui/dist" WARDENLENS_REQUIRE_BROWSER=1
+# Two layers keep a bless out of this run (ADR 0011 section 9). The shell refusal above cannot see cargo's own
+# configuration: an `[env]` table in a .cargo/config.toml (the repository's, any parent directory's, $CARGO_HOME's) or
+# `cargo --config env.X=...` puts WARDENLENS_BLESS into the test process. (a) WARDENLENS_E2E_GATE is exported here: the
+# crate refuses a bless and a fixture write whenever it is present, with any value, and cargo's `[env]` can neither unset
+# it nor override it to absent. (b) The files the e2e crate can write (baselines, fixtures, everything under the crate
+# directory) are hashed before and after the run, and any change fails the step even when the guard said ok.
+export WARDENLENS_UI_DIST="$PWD/target/ui/dist" WARDENLENS_REQUIRE_BROWSER=1 WARDENLENS_E2E_GATE=1
+e2e_dir=crates/wardenlens-e2e
+# One line per entry: path, type, size and, for a regular file, its SHA-256 (symlinks and special files by their type
+# and target). A failure to read the tree is a failure of the step.
+tree_snapshot() {
+  find "$e2e_dir" -mindepth 1 \( -type f -o -type l -o -type d -o -type p -o -type s -o -type b -o -type c \) \
+    -printf '%p\t%y\t%s\t%l\n' | LC_ALL=C sort || return 1
+  find "$e2e_dir" -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum || return 1
+}
+before_tree=$(mktemp -t gate-ui-tree.XXXXXX) || { echo "gate-ui: mktemp failed" >&2; exit 1; }
+after_tree=$(mktemp -t gate-ui-tree.XXXXXX) || { rm -f -- "$before_tree"; echo "gate-ui: mktemp failed" >&2; exit 1; }
+cap=""
+trap 'rm -f -- "$cap" "$before_tree" "$after_tree"' EXIT
+tree_snapshot >"$before_tree" || { rm -f -- "$before_tree" "$after_tree"; echo "gate-ui: cannot snapshot $e2e_dir before the e2e run" >&2; exit 1; }
 cap=$(mktemp -t gate-ui-e2e.XXXXXX) || { echo "gate-ui: mktemp failed" >&2; exit 1; }
-trap 'rm -f -- "$cap"' EXIT
 e2e_status=0
 cargo test -p wardenlens-e2e --locked --tests -- --ignored 2>&1 | tee "$cap" || e2e_status=$?
-scripts/libtest-guard "$e2e_status" crates/wardenlens-e2e/expected-tests.txt "$cap" || exit 1
+guard_status=0
+scripts/libtest-guard "$e2e_status" crates/wardenlens-e2e/expected-tests.txt "$cap" || guard_status=$?
+tree_snapshot >"$after_tree" || { echo "gate-ui: cannot snapshot $e2e_dir after the e2e run" >&2; exit 1; }
+if ! cmp -s -- "$before_tree" "$after_tree"; then
+  echo "gate-ui: the e2e run changed files under $e2e_dir (a bless or a fixture write reached it); the step fails even if the tests passed. Changes:" >&2
+  diff -- "$before_tree" "$after_tree" | head -n 20 >&2 || true
+  exit 1
+fi
+[[ $guard_status -eq 0 ]] || exit 1

@@ -24,8 +24,10 @@ sb=$tmp/tree; mkdir -p "$sb/scripts" "$tmp/bin" "$tmp/home" "$tmp/cargo" "$tmp/r
 cp "$root/scripts/gate-ui" "$sb/scripts/gate-ui"
 cp "$root/rust-toolchain.toml" "$sb/rust-toolchain.toml"
 cp "$root/scripts/libtest-guard" "$sb/scripts/libtest-guard"   # the real guard: its own cases are in libtest-guard.test.sh
-mkdir -p "$sb/crates/wardenlens-e2e"; echo 5 >"$sb/crates/wardenlens-e2e/expected-tests.txt"
+mkdir -p "$sb/crates/wardenlens-e2e/baselines" "$sb/crates/wardenlens-e2e/tests/fixtures"; echo 5 >"$sb/crates/wardenlens-e2e/expected-tests.txt"
 : >"$tmp/libdir/libstd-0123456789abcdef.rlib"
+printf 'baseline-a' >"$sb/crates/wardenlens-e2e/baselines/a.png"; printf 'chrome-a' >"$sb/crates/wardenlens-e2e/baselines/a.chrome"
+printf 'fixture' >"$sb/crates/wardenlens-e2e/tests/fixtures/chrome-blocks.png"
 cat >"$sb/scripts/ui-build" <<'FAKE'
 #!/usr/bin/env bash
 printf 'ui-build offline=%s\n' "${CARGO_NET_OFFLINE:-unset}" >>"$FAKE_LOG"
@@ -41,6 +43,15 @@ case $1 in
     if [[ $* == *"-p wardenlens-e2e"* ]]; then
       # Canned libtest output: 0 + 3 + 2 = 5 tests; the stderr line proves the capture holds stderr too.
       echo "fake cargo stderr line (compile errors and aborts go here)" >&2
+      printf 'gate=%s\n' "${WARDENLENS_E2E_GATE-unset}" >>"$FAKE_LOG.gate"
+      # A bless that reached the run through cargo's [env]: the baseline directory and the fixture directory change.
+      case ${FAKE_FAIL:-} in
+        e2e-new-baseline) printf 'new' >"$sb_e2e/baselines/b.png" ;;
+        e2e-rewrite-same-size) printf 'baseline-X' >"$sb_e2e/baselines/a.png" ;;
+        e2e-rewrite-fixture) printf 'FIXTURE' >"$sb_e2e/tests/fixtures/chrome-blocks.png" ;;
+        e2e-delete-baseline) rm -f "$sb_e2e/baselines/a.chrome" ;;
+        e2e-link) ln -s a.png "$sb_e2e/baselines/l.png" ;;
+      esac
       echo "running 0 tests"; echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
       case ${FAKE_FAIL:-} in
         e2e-short) echo "running 3 tests"; echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"; echo "running 1 test"; echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s" ;;
@@ -64,11 +75,19 @@ printf 'rustc auto-install=%s\n' "${RUSTUP_AUTO_INSTALL:-unset}" >>"$FAKE_LOG.ru
 echo "$FAKE_LIBDIR" # like the real rustc, exit 0 even when the directory does not exist
 FAKE
 chmod +x "$sb/scripts/ui-build" "$tmp/bin/cargo" "$tmp/bin/rustc"
-export FAKE_LOG=$tmp/log FAKE_LIBDIR=$tmp/libdir
+export FAKE_LOG=$tmp/log FAKE_LIBDIR=$tmp/libdir sb_e2e=$sb/crates/wardenlens-e2e
+
+# The e2e crate directory as the fakes leave it, restored before every run.
+restore_tree() {
+  rm -f "$sb_e2e/baselines/b.png" "$sb_e2e/baselines/l.png"
+  printf 'baseline-a' >"$sb_e2e/baselines/a.png"; printf 'chrome-a' >"$sb_e2e/baselines/a.chrome"
+  printf 'fixture' >"$sb_e2e/tests/fixtures/chrome-blocks.png"
+}
 
 # run <FAKE_FAIL value> [VAR=value ...]: sets $rc and $out; the log is $FAKE_LOG.
 run() {
-  local f=$1; shift; : >"$FAKE_LOG"; : >"$FAKE_LOG.rustc"
+  local f=$1; shift; : >"$FAKE_LOG"; : >"$FAKE_LOG.rustc"; : >"$FAKE_LOG.gate"
+  restore_tree
   out=$(env HOME="$tmp/home" CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$tmp/rustup" PATH="$tmp/bin:$PATH" FAKE_FAIL="$f" "$@" \
     "$sb/scripts/gate-ui" 2>&1); rc=$?
 }
@@ -144,6 +163,23 @@ check "gate-ui has no skip: no SKIP and no switch that turns the e2e step off" b
 rm "$sb/crates/wardenlens-e2e/expected-tests.txt"; run ""
 check "a missing count file fails the step (rule 4)" bash -c "[[ $rc -eq 1 ]] && grep -qF 'is missing' <<<\"\$1\"" _ "$out"
 echo 5 >"$sb/crates/wardenlens-e2e/expected-tests.txt"
+
+# The tree check (#473 r3, layer b): cargo's [env] can put a bless into the test process behind gate-ui's refusal, so the
+# files under the e2e crate are compared before and after the run. A run that changes any of them fails even when the
+# guard says ok; one that leaves them untouched passes. The marker (layer a) is exported to the run.
+run ""
+check "tree check: an untouched tree passes" test $rc -eq 0
+check "marker: the e2e run sees WARDENLENS_E2E_GATE=1" bash -c "[[ \$(cat '$FAKE_LOG.gate') == 'gate=1' ]]"
+run "" WARDENLENS_E2E_GATE=0
+check "marker: the step sets it itself whatever the caller says" bash -c "[[ \$(cat '$FAKE_LOG.gate') == 'gate=1' ]]"
+for f in e2e-new-baseline e2e-rewrite-same-size e2e-rewrite-fixture e2e-delete-baseline e2e-link; do
+  run "$f"
+  check "tree check $f: the guard is ok but the step fails with exit 1 and a gate-ui line" bash -c "
+    [[ $rc -eq 1 ]] && grep -qF 'e2e guard: ok' <<<\"\$1\" && grep -qF 'gate-ui: the e2e run changed files under crates/wardenlens-e2e' <<<\"\$1\"" _ "$out"
+done
+run e2e-failed
+check "tree check: a failing run that changed nothing still fails by the guard (rule 3)" bash -c "[[ $rc -eq 1 ]] && grep -qF 'rule 3' <<<\"\$1\"" _ "$out"
+restore_tree
 
 # A caller's environment must not weaken the e2e step (#473 r2): these variables are refused, set at all (even empty),
 # before any tool runs, with a line naming the variable. WARDENLENS_BLESS=1 would turn every screenshot mismatch into

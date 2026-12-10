@@ -110,7 +110,7 @@ fn malformed_count_files_fail() {
 }
 
 /// `scripts/gate-ui` with fake tools (as `scripts/tests/gate-ui.test.sh` builds them); returns the fake cargo's log.
-fn gate_ui_env_log(extra_env: &[(&str, &str)]) -> std::io::Result<String> {
+fn gate_ui_env_log(extra_env: &[(&str, &str)]) -> std::io::Result<(String, Output)> {
     let tmp = tempfile::tempdir()?;
     let t = tmp.path();
     let sb = t.join("tree");
@@ -161,8 +161,8 @@ fn gate_ui_env_log(extra_env: &[(&str, &str)]) -> std::io::Result<String> {
         cmd.env(k, v);
     }
     // A refusal (gate-ui exits 1 before any cargo runs) leaves no log: that is "nothing reached the e2e cargo".
-    cmd.output()?;
-    Ok(std::fs::read_to_string(log).unwrap_or_default())
+    let out = cmd.output()?;
+    Ok((std::fs::read_to_string(log).unwrap_or_default(), out))
 }
 
 /// ADR 0011 section 9: "no environment variable that turns the e2e step off". `WARDENLENS_BLESS=1` makes every
@@ -170,12 +170,19 @@ fn gate_ui_env_log(extra_env: &[(&str, &str)]) -> std::io::Result<String> {
 /// screenshot checks into passes; gate-ui sets its own `WARDENLENS_REQUIRE_BROWSER` and bundle path but does not clear this one.
 #[test]
 fn a_callers_bless_does_not_reach_the_gate_e2e_run() {
-    let control = gate_ui_env_log(&[]).unwrap();
+    let (control, out) = gate_ui_env_log(&[]).unwrap();
     assert_eq!(control.trim(), "bless=unset");
-    let log = gate_ui_env_log(&[("WARDENLENS_BLESS", "1")]).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let (log, out) = gate_ui_env_log(&[("WARDENLENS_BLESS", "1")]).unwrap();
     assert!(
         !log.contains("bless=1"),
         "the e2e cargo saw WARDENLENS_BLESS=1: {log}"
+    );
+    // The refusal itself is observed (an empty log alone would also be a gate-ui that never got as far as cargo).
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("gate-ui: WARDENLENS_BLESS is set"),
+        "{out:?}"
     );
 }
 

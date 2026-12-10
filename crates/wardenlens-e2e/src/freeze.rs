@@ -39,12 +39,15 @@ pub(crate) const STATIC_FRAMES: u32 = 12;
 /// (a navigation makes a new one), so installing it is idempotent without any state on the Rust side.
 const SHEET_MARKER: &str = "--wl-e2e-sheet";
 
-/// The text of the inspector sheet. The last rule is the live-tile mask (ADR 0011 section 5 item 7): a live tile's
-/// container, which the UI's own CSS gives a fixed size, shows only the page's background, so nothing inside it varies. The descendant selector is needed: a child that sets `visibility: visible` itself
-/// would otherwise show through a hidden parent. No UI element sets `data-wl-live` yet (#637).
+/// The text of the inspector sheet. The last two rules are the live-tile mask (ADR 0011 section 5 item 7): everything
+/// INSIDE a live tile's container is hidden (the descendant selector hides a child that would set `visibility: visible`
+/// itself), and the container, which the UI's own CSS gives a fixed size, keeps painting its own box with a solid black
+/// background, so nothing inside it varies while a regression in the tile's geometry still shows in a screenshot. No UI
+/// element sets `data-wl-live` yet (#637).
 pub(crate) const SHEET_TEXT: &str = ":root { --wl-e2e-sheet: 1; }\n\
 *, *::before, *::after { animation: none !important; transition: none !important; caret-color: transparent !important; }\n\
-[data-wl-live], [data-wl-live] * { visibility: hidden !important; }\n";
+[data-wl-live] * { visibility: hidden !important; }\n\
+[data-wl-live] { background: #000 !important; }\n";
 
 fn sheet_present_source() -> String {
     format!(
