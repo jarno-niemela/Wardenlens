@@ -233,6 +233,42 @@ async fn a_401_from_a_page_call_returns_to_login_with_the_route_and_a_login_retu
     .expect("the test hung");
 }
 
+/// A `401` from the preferences call alone, while the camera list answers, still ends the session: Live goes to
+/// `/login?next=%2Flive` (#640). The fake world refuses only that one path.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_401_from_the_preferences_call_alone_returns_to_login_with_the_live_route() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            let page = f.page();
+            open_login(f).await;
+            log_in(f, "live").await;
+            f.world().answer_401_on("/api/v1/me/preferences");
+            // A full load of Live: signed in, so the cameras answer; only the preferences are refused. Only the requests
+            // this load makes count (the login already loaded the camera list once).
+            let before = f.world().requests().len();
+            f.open("/live").await.unwrap();
+            f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+            assert_eq!(location(&page).await, "/login?next=%2Flive");
+            let all = f.world().requests();
+            let after = &all[before.min(all.len())..];
+            // The cameras are not switched, so the list was asked and answered; the preferences were asked and refused.
+            // Both came from the load that met the `401`, so the session ended on the preferences alone.
+            for path in ["/api/v1/cameras", "/api/v1/me/preferences"] {
+                assert!(
+                    after.iter().any(|r| r.split('?').next() == Some(path)),
+                    "{path} was not asked by the load: {after:?}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
 /// Asserts the login page's layout at `width`: the viewport, no overflow, both inputs labelled.
 async fn layout(f: &Fixture, width: u32) {
     let got = f

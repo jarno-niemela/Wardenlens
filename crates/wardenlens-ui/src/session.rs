@@ -189,6 +189,20 @@ impl SessionState {
         }
     }
 
+    /// The state after a `401` answered a call made by a client built while the session's CSRF token was `captured`
+    /// (`None`: built while not signed in). A signed-in state ends only if it is still that session: a slow `401` that
+    /// arrives after the user signed in again (a new session, so a new token) must not end the new session. A state
+    /// that is not signed in ends as [`Self::after_error`] says. A token the session replaced by a refresh
+    /// (`after_refresh`) is a residual: a `401` of a call started before the refresh is then ignored, and the next
+    /// call's own `401` ends the session.
+    #[must_use]
+    pub fn after_unauthenticated_from(&self, captured: Option<&str>) -> Self {
+        match self {
+            Self::Active(info) if captured != Some(info.csrf.expose()) => self.clone(),
+            _ => self.after_error(&ApiError::Unauthenticated),
+        }
+    }
+
     /// The key of the view this state builds: equal keys mean "keep the view", different keys mean "rebuild it". A
     /// signed-in state's key is its user, role and environment, so a new token for the same identity keeps the view
     /// and another identity rebuilds it.
@@ -304,6 +318,27 @@ pub fn guard(state: &SessionState, path: &str, next: Option<&str>) -> Option<Str
     }
 }
 
+/// The client every page uses for its API calls (#640): a `401` from any of its calls, however spelled (`get`, `call`,
+/// `call_detailed`), makes the session `Anonymous` before the error is returned, which the route guard turns into the
+/// login page. It ends only the session the client was built under ([`SessionState::after_unauthenticated_from`]), so
+/// a late `401` of an old page cannot end a newer sign-in. Updating a signal whose owner is gone does nothing (that
+/// is `try_update`: `None`, not a panic). The few flows that must treat a `401`
+/// differently (the bootstrap, the login form, the logout call) build their own client; `tests/api_401_scan.rs` pins
+/// who may.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn authed_client(
+    session: leptos::prelude::RwSignal<SessionState>,
+) -> crate::api::client::Client<crate::web::FetchTransport> {
+    use leptos::prelude::{GetUntracked, Update};
+    let captured = session
+        .try_get_untracked()
+        .and_then(|state| state.csrf_token());
+    crate::api::client::Client::new(crate::web::FetchTransport).with_unauthenticated(move || {
+        let _ = session
+            .try_update(|state| *state = state.after_unauthenticated_from(captured.as_deref()));
+    })
+}
+
 /// What a logout call leaves behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogoutOutcome {
@@ -340,6 +375,40 @@ mod tests {
             idle_expires_at_ms: 1,
             absolute_expires_at_ms: 2,
             ui_bundle: None,
+        }
+    }
+
+    #[test]
+    fn a_late_401_ends_only_the_session_the_client_was_built_under() {
+        let first = active();
+        let mut again = body("production");
+        again.csrf_token = Secret::new("OTHER-SESSION-TOKEN".into());
+        let second = SessionState::from_bootstrap(Ok(again));
+        let token = first.csrf_token();
+        // The same session: ended.
+        assert_eq!(
+            first.after_unauthenticated_from(token.as_deref()),
+            SessionState::Anonymous
+        );
+        // A newer sign-in of the same user (another token): kept.
+        assert_eq!(second.after_unauthenticated_from(token.as_deref()), second);
+        // A client built when not signed in cannot end a signed-in session.
+        assert_eq!(first.after_unauthenticated_from(None), first);
+        // Not signed in: as `after_error` says, whatever was captured.
+        for state in [
+            SessionState::Loading,
+            SessionState::Anonymous,
+            SessionState::Unavailable,
+            SessionState::Failed,
+        ] {
+            assert_eq!(
+                state.after_unauthenticated_from(token.as_deref()),
+                SessionState::Anonymous
+            );
+            assert_eq!(
+                state.after_unauthenticated_from(None),
+                SessionState::Anonymous
+            );
         }
     }
 
@@ -483,14 +552,55 @@ mod tests {
             SessionState::Loading.after_error(&ApiError::Unauthenticated),
             SessionState::Anonymous
         );
-        for err in [
+        // Every variant, through a match without a wildcard: a new `ApiError` variant must be placed here (a `401` ends the
+        // session, any other error leaves it alone) before this compiles.
+        let every = [
+            ApiError::NotHttp("x"),
+            ApiError::InvalidPathParam("x"),
+            ApiError::PathParamMismatch("x"),
+            ApiError::UnknownQuery {
+                op: "x",
+                name: "n".into(),
+            },
+            ApiError::MissingQuery { op: "x", name: "n" },
+            ApiError::DuplicateQuery { op: "x", name: "n" },
+            ApiError::InvalidQueryValue {
+                op: "x",
+                name: "n",
+                expected: "e",
+            },
+            ApiError::Encode,
+            ApiError::Transport(TransportError::Network),
+            ApiError::Transport(TransportError::TooLarge),
+            ApiError::TooLarge,
+            ApiError::Unauthenticated,
             ApiError::Status(403),
             ApiError::Status(500),
             ApiError::Status(503),
             ApiError::Decode,
-            ApiError::Transport(TransportError::Network),
-        ] {
-            assert_eq!(active().after_error(&err), active(), "{err:?}");
+        ];
+        for err in every {
+            let ends = match &err {
+                ApiError::Unauthenticated => true,
+                ApiError::NotHttp(_)
+                | ApiError::InvalidPathParam(_)
+                | ApiError::PathParamMismatch(_)
+                | ApiError::UnknownQuery { .. }
+                | ApiError::MissingQuery { .. }
+                | ApiError::DuplicateQuery { .. }
+                | ApiError::InvalidQueryValue { .. }
+                | ApiError::Encode
+                | ApiError::Transport(_)
+                | ApiError::TooLarge
+                | ApiError::Status(_)
+                | ApiError::Decode => false,
+            };
+            let want = if ends {
+                SessionState::Anonymous
+            } else {
+                active()
+            };
+            assert_eq!(active().after_error(&err), want, "{err:?}");
         }
     }
 

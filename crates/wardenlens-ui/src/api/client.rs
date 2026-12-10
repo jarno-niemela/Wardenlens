@@ -316,11 +316,16 @@ pub fn build_url(
     Ok(url)
 }
 
+/// What a client runs when a call is answered `401` (#640).
+type UnauthenticatedHook = std::rc::Rc<dyn Fn()>;
+
 /// The API client.
 #[derive(Clone)]
 pub struct Client<T> {
     transport: T,
     csrf: Option<String>,
+    /// Run on every `401` answer, before the error is returned: the one place a page's session ends (#640).
+    on_unauthenticated: Option<UnauthenticatedHook>,
 }
 
 /// The CSRF token is a credential of the session: it never appears in `Debug` output.
@@ -338,7 +343,18 @@ impl<T: Transport> Client<T> {
         Self {
             transport,
             csrf: None,
+            on_unauthenticated: None,
         }
+    }
+
+    /// Runs `hook` on every call of this client that is answered `401` (an [`ApiError::Unauthenticated`]), before the
+    /// error is returned, whichever of `get`, `call` or `call_detailed` made it. Pages build their client through
+    /// `session::authed_client` so that none can drop a `401` (#640; `tests/api_401_scan.rs` pins who may build an
+    /// unhooked one). The hook must not panic and must not call this client again.
+    #[must_use]
+    pub fn with_unauthenticated(mut self, hook: impl Fn() + 'static) -> Self {
+        self.on_unauthenticated = Some(std::rc::Rc::new(hook));
+        self
     }
 
     /// Sets the per-session CSRF token (from the session bootstrap, see `session`).
@@ -371,6 +387,22 @@ impl<T: Transport> Client<T> {
     ///
     /// A [`CallFailure`] whose `error` is what [`Client::call`] returns.
     pub async fn call_detailed<R: DeserializeOwned, B: Serialize>(
+        &self,
+        op: &Op,
+        path_params: &[(&str, &str)],
+        query: &[(&str, &str)],
+        body: Option<&B>,
+    ) -> Result<R, CallFailure> {
+        let result = self.send_detailed(op, path_params, query, body).await;
+        if let (Err(failure), Some(hook)) = (&result, &self.on_unauthenticated)
+            && failure.error == ApiError::Unauthenticated
+        {
+            hook();
+        }
+        result
+    }
+
+    async fn send_detailed<R: DeserializeOwned, B: Serialize>(
         &self,
         op: &Op,
         path_params: &[(&str, &str)],
@@ -943,5 +975,72 @@ mod tests {
         let seen = fake.seen.borrow();
         assert_eq!(seen[0].method, Method::Delete);
         assert!(seen[0].headers.contains(&(CSRF_HEADER, "T0K".to_owned())));
+    }
+
+    /// A client whose hook counts its runs.
+    fn counted<'a>(fake: &'a Fake, runs: &std::rc::Rc<std::cell::Cell<u32>>) -> Client<&'a Fake> {
+        let runs = std::rc::Rc::clone(runs);
+        Client::new(fake).with_unauthenticated(move || runs.set(runs.get().saturating_add(1)))
+    }
+
+    #[test]
+    fn a_401_runs_the_hook_once_for_every_way_of_calling() {
+        // `get` and `call` with the type inferred (no turbofish), `call_detailed`, with and without a body.
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let fake = Fake::ok(401, "");
+        let r: Result<Health, _> = block_on(counted(&fake, &runs).get(&HEALTH, &[], &[]));
+        assert_eq!(r, Err(ApiError::Unauthenticated));
+        assert_eq!(runs.get(), 1, "get");
+        let r: Result<Health, _> =
+            block_on(counted(&fake, &runs).call::<_, ()>(&HEALTH, &[], &[], None));
+        assert_eq!(r, Err(ApiError::Unauthenticated));
+        assert_eq!(runs.get(), 2, "call");
+        let r: Result<Health, _> =
+            block_on(counted(&fake, &runs).call_detailed::<_, ()>(&HEALTH, &[], &[], None));
+        assert_eq!(r.map_err(|f| f.error), Err(ApiError::Unauthenticated));
+        assert_eq!(runs.get(), 3, "call_detailed");
+    }
+
+    #[test]
+    fn only_a_401_runs_the_hook() {
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        for status in [200, 204, 400, 403, 404, 409, 429, 500, 502, 503] {
+            let fake = Fake::ok(status, r#"{"status":"ok"}"#);
+            let _: Result<Health, _> = block_on(counted(&fake, &runs).get(&HEALTH, &[], &[]));
+        }
+        // A transport failure, an oversized body, a bad parameter and a non-HTTP operation are not a `401`.
+        let down = Fake {
+            seen: RefCell::new(Vec::new()),
+            reply: Err(TransportError::Network),
+        };
+        let _: Result<Health, _> = block_on(counted(&down, &runs).get(&HEALTH, &[], &[]));
+        let big = Fake {
+            seen: RefCell::new(Vec::new()),
+            reply: Ok(Response {
+                status: 401,
+                body: vec![0; MAX_BODY + 1],
+                retry_after: None,
+            }),
+        };
+        let r: Result<Health, _> = block_on(counted(&big, &runs).get(&HEALTH, &[], &[]));
+        assert_eq!(r, Err(ApiError::TooLarge));
+        let fake = Fake::ok(401, "");
+        let r: Result<Health, _> =
+            block_on(counted(&fake, &runs).get(&GET_CAMERA, &[("id", "../x")], &[]));
+        assert!(r.is_err());
+        assert!(fake.seen.borrow().is_empty());
+        assert_eq!(runs.get(), 0);
+    }
+
+    #[test]
+    fn a_client_without_a_hook_and_a_cloned_one_behave() {
+        let fake = Fake::ok(401, "");
+        let r: Result<Health, _> = block_on(Client::new(&fake).get(&HEALTH, &[], &[]));
+        assert_eq!(r, Err(ApiError::Unauthenticated));
+        // A clone keeps the hook (resilience clones the transport, not the client, but a page may clone).
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let copy = counted(&fake, &runs).clone();
+        let _: Result<Health, _> = block_on(copy.get(&HEALTH, &[], &[]));
+        assert_eq!(runs.get(), 1);
     }
 }

@@ -13,7 +13,6 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use web_sys::AbortController;
 
-use crate::api::client::Client;
 use crate::api::ops::LIST_CAMERAS;
 use crate::api::types::{CameraDto, CameraList};
 use crate::archive::{
@@ -27,7 +26,7 @@ use crate::day::{
 };
 use crate::recorded::{ClipSource, ClipUse, DownloadSlot, fetch_clip, fetch_listing, whole_width};
 use crate::selection::{Bounds, Picked, Selection};
-use crate::session::SessionState;
+use crate::session::{SessionState, authed_client};
 use crate::tiles::{Load, dedupe_by_id, flag};
 use crate::timeline::{
     Axis, DRAW_WIDTH, MAX_WALL_MS, MIN_SPAN_UNITS, MIN_WALL_MS, Notice, clock_text,
@@ -82,26 +81,20 @@ fn reload(feed: Feed, camera: &str, from: i64, to: i64) {
     feed.load.set(Load::Loading);
     let camera = camera.to_owned();
     spawn_local(async move {
-        let result = fetch_listing(&camera, from, to).await;
+        let result = fetch_listing(feed.session, &camera, from, to).await;
         if feed.seq.try_get_untracked() != Some(id) {
             return;
         }
-        match result {
-            Ok((list, cut)) => {
-                let _ = feed.now.try_set(now_ms());
-                let _ = feed.segments.try_set(list);
-                let _ = feed.partial.try_set(cut);
-                let _ = feed.load.try_set(Load::Ready);
-            }
-            Err(error) => {
-                // A `401` ends the session, which sends the user to the login page.
-                let _ = feed
-                    .session
-                    .try_update(|state| *state = state.after_error(&error));
-                let _ = feed.segments.try_set(Vec::new());
-                let _ = feed.partial.try_set(false);
-                let _ = feed.load.try_set(Load::Failed);
-            }
+        if let Ok((list, cut)) = result {
+            let _ = feed.now.try_set(now_ms());
+            let _ = feed.segments.try_set(list);
+            let _ = feed.partial.try_set(cut);
+            let _ = feed.load.try_set(Load::Ready);
+        } else {
+            // A `401` already ended the session (`authed_client`).
+            let _ = feed.segments.try_set(Vec::new());
+            let _ = feed.partial.try_set(false);
+            let _ = feed.load.try_set(Load::Failed);
         }
     });
 }
@@ -113,7 +106,7 @@ fn load_cameras(
     load: RwSignal<Load>,
 ) {
     spawn_local(async move {
-        let result = Client::new(crate::web::FetchTransport)
+        let result = authed_client(session)
             .get::<CameraList>(&LIST_CAMERAS, &[], &[])
             .await;
         match result {
@@ -121,8 +114,8 @@ fn load_cameras(
                 let _ = cameras.try_set(dedupe_by_id(list.cameras));
                 let _ = load.try_set(Load::Ready);
             }
-            Err(error) => {
-                let _ = session.try_update(|state| *state = state.after_error(&error));
+            Err(_) => {
+                // A `401` already ended the session (`authed_client`).
                 let _ = load.try_set(Load::Failed);
             }
         }

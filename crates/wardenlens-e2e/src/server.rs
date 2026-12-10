@@ -258,12 +258,22 @@ fn build_router(
     };
     // The outermost layer: every request the server sees is logged, so a test can read what the page asked for.
     let log = world.request_log();
+    let denied = world.clone();
     Ok(router.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             if let Some(target) = request.uri().path_and_query() {
                 log.push(target.as_str());
             }
-            next.run(request)
+            // The test-only switch (`World::answer_401_on`): this one path is refused as an ended session is.
+            let refused = denied.answers_401(request.uri().path());
+            async move {
+                if refused {
+                    return axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::UNAUTHORIZED,
+                    );
+                }
+                next.run(request).await
+            }
         },
     )))
 }
