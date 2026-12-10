@@ -129,7 +129,7 @@ async fn a_wrong_password_shows_the_error_the_right_one_lands_on_live_and_logout
             // The page was at /live, so the guard keeps that route for the next login.
             assert_eq!(location(&page).await, "/login?next=%2Flive");
             assert_eq!(f.world().session_count(), 0, "logout ends the session");
-            // The old session is gone: Live is out of reach, the guard sends the page back to login.
+            // The old session is gone: the guard sends a fresh visit to /archive back to login.
             f.open("/archive").await.unwrap();
             f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
             assert_eq!(location(&page).await, "/login?next=%2Farchive");
@@ -141,8 +141,8 @@ async fn a_wrong_password_shows_the_error_the_right_one_lands_on_live_and_logout
     .expect("the test hung");
 }
 
-/// The password field asks the browser for `current-password` (and is a password field), and after a login nothing is in
-/// localStorage or sessionStorage.
+/// The password field asks the browser for `current-password` (and is a password field), and after a refused try and a login
+/// nothing is in localStorage or sessionStorage and no input holds the password.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn the_password_field_is_current_password_and_no_browser_storage_holds_anything_after_login()
@@ -164,11 +164,14 @@ async fn the_password_field_is_current_password_and_no_browser_storage_holds_any
             );
             let storage = "[localStorage.length, sessionStorage.length]";
             assert_eq!(page.evaluate(storage).await.unwrap(), json!([0, 0]), "before the login");
+            submit(f, "viewer-1", WRONG).await;
+            f.wait_for("document.getElementById('login-error') !== null").await.unwrap();
+            assert_eq!(page.evaluate(storage).await.unwrap(), json!([0, 0]), "after a refused login");
             log_in(f, "live").await;
             assert_eq!(page.evaluate(storage).await.unwrap(), json!([0, 0]), "after the login");
-            // Not even a key with the password in it, and the password is in no field.
+            // No form field still holds the password (the form is gone after the login, so none does).
             assert_eq!(
-                page.evaluate(&format!("JSON.stringify([{{...localStorage}}, {{...sessionStorage}}]).includes({:?})", password()))
+                page.evaluate(&format!("[...document.querySelectorAll('input')].some((e) => e.value === {:?})", password()))
                     .await
                     .unwrap(),
                 json!(false)
@@ -210,7 +213,7 @@ async fn a_401_from_a_page_call_returns_to_login_with_the_route_and_a_login_retu
                 ),
             ];
             for (route, ready, element, act, login_path) in rows {
-                // In the page: signed in, at the route (the router moves without a reload, so the 401 comes from the page's own call).
+                // In the page: signed in, at the route (`open` navigates fully, so the page loads signed in; the 401 then comes from the call the action makes, not from the load).
                 f.open(route).await.unwrap();
                 f.wait_for(&format!("{READY} === {ready:?} && {element} !== null")).await.unwrap();
                 assert_eq!(f.world().end_sessions(), 1, "{route}: one session to end");
@@ -230,6 +233,22 @@ async fn a_401_from_a_page_call_returns_to_login_with_the_route_and_a_login_retu
     .expect("the test hung");
 }
 
+/// Asserts the login page's layout at `width`: the viewport, no overflow, both inputs labelled.
+async fn layout(f: &Fixture, width: u32) {
+    let got = f
+        .page()
+        .evaluate(&format!(
+            "(() => {{ const r = (s) => document.querySelector(s).getBoundingClientRect(); const form = r('#login-form'); return {{ width: innerWidth === {width}, noOverflow: document.documentElement.scrollWidth <= innerWidth && form.left >= -0.5 && form.right <= innerWidth + 0.5, labelled: document.getElementById('login-username').labels.length === 1 && document.getElementById('login-password').labels.length === 1 }}; }})()"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        json!({ "width": true, "noOverflow": true, "labelled": true }),
+        "the login page at {width} px"
+    );
+}
+
 /// The login page at every width and theme (`login.<width>.<theme>`, ADR 0011 sections 6 and 7), empty and with the refusal
 /// shown. `WARDENLENS_BLESS=1` writes a baseline whose comparison failed (refused in CI).
 #[tokio::test]
@@ -240,30 +259,37 @@ async fn the_login_page_shots_at_every_width_and_theme() {
         f.run(async |f| {
             open_login(f).await;
             let baselines = f.baselines().unwrap();
-            let layout = async |f: &Fixture, width: u32| {
-                let got = f
-                    .page()
-                    .evaluate(&format!(
-                        "(() => {{ const r = (s) => document.querySelector(s).getBoundingClientRect(); const form = r('#login-form'); return {{ width: innerWidth === {width}, noOverflow: document.documentElement.scrollWidth <= innerWidth && form.left >= -0.5 && form.right <= innerWidth + 0.5, labelled: document.getElementById('login-username').labels.length === 1 && document.getElementById('login-password').labels.length === 1 }}; }})()"
-                    ))
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    got,
-                    json!({ "width": true, "noOverflow": true, "labelled": true }),
-                    "the login page at {width} px"
-                );
-            };
             f.matrix("login", &baselines, async |f, width, _theme| {
-                f.wait_for(&format!("{READY} === 'login' && document.getElementById('login-error') === null")).await?;
+                f.wait_for(&format!(
+                    "{READY} === 'login' && document.getElementById('login-error') === null"
+                ))
+                .await?;
                 layout(f, width).await;
                 Ok(())
             })
             .await
             .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
 
+/// The same with the refusal shown (`login-error.<width>.<theme>`).
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_login_error_page_shots_at_every_width_and_theme() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            open_login(f).await;
+            let baselines = f.baselines().unwrap();
             submit(f, "viewer-1", WRONG).await;
-            f.wait_for("document.getElementById('login-error') !== null").await.unwrap();
+            f.wait_for("document.getElementById('login-error') !== null")
+                .await
+                .unwrap();
             f.matrix("login-error", &baselines, async |f, width, _theme| {
                 f.wait_for(&format!("{READY} === 'login'")).await?;
                 layout(f, width).await;
