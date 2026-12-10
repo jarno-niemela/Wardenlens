@@ -145,6 +145,44 @@ async fn the_synthetic_password_logs_in_through_the_real_route_and_a_wrong_one_d
     s.stop().await;
 }
 
+/// `World::end_sessions` makes the real route answer `401` to the cookie it had accepted, and a new login works again.
+#[tokio::test]
+async fn ending_the_sessions_makes_the_real_route_answer_401_to_the_old_cookie() {
+    let w = world();
+    let (s, _) = start(&w).await;
+    let origin = s.origin();
+    let login = http(
+        addr(&s),
+        "POST",
+        "/api/v1/session",
+        &[
+            ("Origin", origin.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        &login_body("viewer-1", password()),
+    )
+    .await;
+    assert_eq!(login.status, 200, "{}", login.text());
+    let cookie = login.header("set-cookie").expect("no cookie");
+    let pair = cookie.split(';').next().expect("cookie pair").to_owned();
+    let get = async || {
+        http(
+            addr(&s),
+            "GET",
+            "/api/v1/session",
+            &[("Cookie", pair.as_str())],
+            &[],
+        )
+        .await
+    };
+    assert_eq!(get().await.status, 200, "the session is live");
+    assert_eq!(w.end_sessions(), 1);
+    assert_eq!(w.session_count(), 0);
+    assert_eq!(get().await.status, 401, "the old cookie is refused");
+    assert_eq!(w.end_sessions(), 0, "nothing left to end");
+    s.stop().await;
+}
+
 /// The `Origin` rule is exercised for real: the page's origin is the allowed one, any other is refused.
 #[tokio::test]
 async fn a_login_from_another_origin_is_refused_by_the_real_origin_rule() {
