@@ -307,6 +307,14 @@ async fn the_live_page_fits_a_short_window() {
         let f = start(9).await;
         f.run(async |f| {
             sign_in_and_open(f, "/live", "live").await;
+            // The page counts the `resize` events it gets. After the removal of the attribute the app can still
+            // write it again from an unrelated re-render (a late answer re-notifies a signal) until the `resize`
+            // event reaches it; only that event starts the app's settling, so waiting for the attribute alone
+            // can pass on the old layout (#632). The wait for the event closes that window.
+            f.page()
+                .evaluate("(() => { window.__wl_resizes = 0; addEventListener('resize', () => { window.__wl_resizes += 1; }); return true; })()")
+                .await
+                .unwrap();
             let mut bad = Vec::new();
             for (width, height) in [
                 (360, 640),
@@ -319,7 +327,7 @@ async fn the_live_page_fits_a_short_window() {
                 (360, 260),
             ] {
                 f.page()
-                    .evaluate("document.documentElement.removeAttribute('data-wl-ready')")
+                    .evaluate("(() => { window.__wl_resizes = 0; document.documentElement.removeAttribute('data-wl-ready'); return true; })()")
                     .await
                     .unwrap();
                 f.page()
@@ -332,6 +340,8 @@ async fn the_live_page_fits_a_short_window() {
                 f.wait_for(&format!("innerWidth === {width} && innerHeight === {height}"))
                     .await
                     .unwrap();
+                // Every step changes the size, so a `resize` event is due (a condition, not a time).
+                f.wait_for("window.__wl_resizes > 0").await.unwrap();
                 f.wait_for(&ready_is("live")).await.unwrap();
                 let m: Value = f.page().evaluate(MEASURE_LIVE).await.unwrap();
                 bad.extend(live_problems(&m, 9, width).map(|p| format!("h={height}: {p}")));
