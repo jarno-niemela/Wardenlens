@@ -12,6 +12,17 @@
 //! exempt, and a token that proves it handles a `401` itself. Comments, strings and `#[cfg(test)]` items are removed
 //! first (properly tokenised, not cut at the first marker), `use` lines are read for aliases and then dropped, and
 //! the scanner is tested on fabricated sources so it cannot silently pass.
+//!
+//! Every function of a pinned name must hold the proof (the counts are summed over same-named functions). A pin
+//! with no proof is a type only: its guarded word is never followed by `::` or `(`. A file is left out only when every
+//! `mod` that includes it (by `#[path]` or by the default module path) sits under exactly `#[cfg(test)]` or
+//! `#[cfg(all(test, ..))]`.
+//!
+//! Residual risk (named, not scanned): a page could reach the network through a path made of none of the guarded or
+//! forbidden words, for example `js_sys::Function::new_with_args` with a body string, or a `wasm_bindgen` import that
+//! needs neither `extern` nor `js_name`. The words that spell the usual routes (`js_name`, `Reflect`, `extern`,
+//! `include`, `eval`, `macro_rules`) are guarded or forbidden; the rest is left to review and to the CSP
+//! (`connect-src 'self'`).
 
 #![expect(
     clippy::expect_used,
@@ -32,13 +43,21 @@ const GUARDED: &[&str] = &[
     "call_with_csrf_refresh",
     "XmlHttpRequest",
     "WebSocket",
+    // The hook itself: a page that calls it on its own client replaces the session hook.
+    "with_unauthenticated",
+    // A raw network call spelled without any other guarded word: a `wasm_bindgen` import of `fetch`
+    // (`js_name = fetch`), or `fetch` read off the window by name (`Reflect::get`).
+    "js_name",
+    "Reflect",
 ];
 
 /// Prefixes of guarded words.
 const GUARDED_PREFIXES: &[&str] = &["fetch_with"];
 
 /// Words that must not appear in a page at all: a macro could build a client the scan cannot see.
-const FORBIDDEN: &[&str] = &["macro_rules"];
+/// `include!` reads another file's code, `extern` is a `wasm_bindgen` import block (which binds the global `fetch` by
+/// its Rust name), and `eval` runs a string: none can be seen by the scan.
+const FORBIDDEN: &[&str] = &["macro_rules", "include", "extern", "eval"];
 
 struct Allowed {
     file: &'static str,
@@ -54,7 +73,11 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         file: "session.rs",
         function: "authed_client",
-        uses: &[("Client", 2), ("FetchTransport", 2)],
+        uses: &[
+            ("Client", 2),
+            ("FetchTransport", 2),
+            ("with_unauthenticated", 1),
+        ],
         proof: "with_unauthenticated(",
         reason: "the one constructor pages use: its client ends the session on a 401",
     },
@@ -117,12 +140,27 @@ const ALLOWED: &[Allowed] = &[
         reason: "a parameter type: it closes a socket `run_ws` opened, and opens none",
     },
     Allowed {
+        file: "player.rs",
+        function: "page_protocol",
+        uses: &[("Reflect", 1)],
+        proof: "from_next_hop(",
+        reason: "reads `nextHopProtocol` off the navigation timing entry: a property read, no request",
+    },
+    Allowed {
+        file: "player.rs",
+        function: "read_result",
+        uses: &[("Reflect", 2)],
+        proof: "Uint8Array",
+        reason: "reads `done` and `value` off a stream reader's result: property reads, no request",
+    },
+    Allowed {
         file: "web.rs",
         function: "open",
         uses: &[("WebSocket", 1)],
         proof: "set_onclose(",
-        reason: "the event socket's open (`EventSocket`): its close code goes to `event_link`, which probes the session \
-                 and ends it on a 401 (`LinkState::SignedOut`)",
+        reason: "the event socket's open (`EventSocket`): the browser reports a refused upgrade as a plain close, not as a \
+                 401, so this function ends nothing itself; `event_link` ends the session only on close code 4401 \
+                 (`LinkState::SignedOut`); a probe of the session after repeated failed reconnects is #648",
     },
     Allowed {
         file: "web.rs",
@@ -253,11 +291,8 @@ fn raw_string_start(rest: &[char]) -> Option<usize> {
 
 /// Words that start an item, once the attributes and the qualifiers are behind us.
 const ITEM_KEYWORDS: &[&str] = &[
-    "mod", "fn", "impl", "use", "const", "static", "struct", "enum", "type", "trait",
+    "mod", "fn", "impl", "use", "struct", "enum", "type", "trait",
 ];
-
-/// Keywords before the item keyword (`pub(crate) async unsafe extern "C" fn`; the ABI string is already blank).
-const QUALIFIERS: &[&str] = &["pub", "async", "unsafe", "extern", "default"];
 
 /// Items that end at their `;`, whatever braces their initialiser holds.
 const SEMICOLON_ITEMS: &[&str] = &["use", "const", "static", "type"];
@@ -309,10 +344,28 @@ fn item_end(c: &[char], start: usize, keyword: &str) -> Option<usize> {
     None
 }
 
-/// The item behind the `#[cfg(test)]` that ends at `after_marker`: `(keyword, start, end)` when what follows is a
-/// whole item (more attributes, then qualifiers, then an item keyword), else `None`. A field, a variant, a parameter,
-/// a match arm or a struct-expression field behind the attribute is not an item; its text stays, because dropping
-/// it up to the next brace or semicolon would hide live code.
+/// The identifier word at `c[j..]` (empty when none starts there).
+fn word_at(c: &[char], j: usize) -> String {
+    c.get(j..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&x| is_ident(x))
+        .collect()
+}
+
+/// Whether a single `:` (not `::`) follows `c[j..]` after whitespace: the mark of `const NAME: T` and `static NAME: T`.
+fn colon_follows(c: &[char], j: usize) -> bool {
+    let j = skip_space(c, j);
+    c.get(j) == Some(&':') && c.get(j + 1) != Some(&':')
+}
+
+/// The end of the item behind the `#[cfg(test)]` that ends at `after_marker`, when what follows is a whole item (more
+/// attributes, then qualifiers, then an item keyword), else `None`. A field, a variant, a parameter, a match arm, a
+/// struct-expression field, an inline `const { .. }` block, an `unsafe { .. }` or `async { .. }` block or a `let`
+/// behind the attribute is not an item; its text stays, because dropping it up to the next brace or semicolon would
+/// hide live code. Each qualifier counts only when what follows makes an item of it: `const NAME:` / `const _:` (to the
+/// `;`), `const fn`, `static NAME:` / `static mut NAME:`, and `unsafe` / `async` / `default` / `extern` only when an item
+/// keyword finally follows them.
 fn test_item(c: &[char], after_marker: usize) -> Option<usize> {
     let mut j = skip_space(c, after_marker);
     while c.get(j) == Some(&'#') && c.get(skip_space(c, j + 1)) == Some(&'[') {
@@ -321,25 +374,48 @@ fn test_item(c: &[char], after_marker: usize) -> Option<usize> {
     }
     let start = j;
     loop {
-        let word: String = c[j..].iter().take_while(|&&x| is_ident(x)).collect();
-        if word.is_empty() || c.get(j + word.len()) == Some(&'#') {
+        let word = word_at(c, j);
+        if word.is_empty() || c.get(j + word.chars().count()) == Some(&'#') {
             return None;
         }
-        j = skip_space(c, j + word.chars().count());
-        // `const fn` / `const unsafe fn` is a function with a body; `const X: T = ..;` ends at its `;`.
-        let next: String = c[j..].iter().take_while(|&&x| is_ident(x)).collect();
-        let const_fn =
-            word == "const" && ["fn", "unsafe", "async", "extern"].contains(&next.as_str());
-        if const_fn || QUALIFIERS.contains(&word.as_str()) {
-            if word == "pub" && c.get(j) == Some(&'(') {
-                j = skip_space(c, skip_group(c, j)?);
+        let after = skip_space(c, j + word.chars().count());
+        let next = word_at(c, after);
+        let after_next = after + next.chars().count();
+        match word.as_str() {
+            "pub" => {
+                j = if c.get(after) == Some(&'(') {
+                    skip_space(c, skip_group(c, after)?)
+                } else {
+                    after
+                };
             }
-            continue;
+            // `unsafe`, `async` and `default` before anything but `fn`, `impl`, `trait` or `extern` end at the
+            // keyword check below (`unsafe { .. }`, `async move { .. }`, a variable `default`): not an item.
+            "extern" | "unsafe" | "async" | "default" => j = after,
+            "const" if ["fn", "unsafe", "async", "extern"].contains(&next.as_str()) => j = after,
+            // `const NAME: T = ..;` and `const _: T = ..;`; `const { .. }` is an expression.
+            "const" if !next.is_empty() && colon_follows(c, after_next) => {
+                return item_end(c, start, "const");
+            }
+            "static" => {
+                let (name, name_end) = if next == "mut" {
+                    let name = word_at(c, skip_space(c, after_next));
+                    let end = skip_space(c, after_next) + name.chars().count();
+                    (name, end)
+                } else {
+                    (next, after_next)
+                };
+                return (!name.is_empty() && colon_follows(c, name_end))
+                    .then(|| item_end(c, start, "static"))
+                    .flatten();
+            }
+            other => {
+                return ITEM_KEYWORDS
+                    .contains(&other)
+                    .then(|| item_end(c, start, other))
+                    .flatten();
+            }
         }
-        return ITEM_KEYWORDS
-            .contains(&word.as_str())
-            .then(|| item_end(c, start, &word))
-            .flatten();
     }
 }
 
@@ -491,6 +567,22 @@ fn scan(file: &str, source: &str) -> Scan {
     }
 }
 
+/// Whether `word` is followed by `::` or `(` (whitespace between allowed) anywhere in `text`: a path, a call or a
+/// constructor, not a type in a signature or a field.
+fn used_as_a_value(text: &str, word: &str) -> bool {
+    let c: Vec<char> = text.chars().collect();
+    let w: Vec<char> = word.chars().collect();
+    (0..c.len()).any(|at| {
+        c[at..].starts_with(&w)
+            && at.checked_sub(1).is_none_or(|p| !is_ident(c[p]))
+            && !c.get(at + w.len()).is_some_and(|&x| is_ident(x))
+            && {
+                let next = skip_space(&c, at + w.len());
+                c.get(next) == Some(&'(') || c[next.min(c.len())..].starts_with(&[':', ':'])
+            }
+    })
+}
+
 /// Every problem of `files` against `allowed`: a guarded word outside the table, a count that is not the pinned one,
 /// a pinned function that is gone or lost its proof.
 fn problems(files: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
@@ -514,13 +606,33 @@ fn problems(files: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
         }
         for a in allowed.iter().filter(|a| a.file == file) {
             seen.insert((a.file, a.function), true);
-            let func = s.functions.iter().find(|f| f.name == a.function);
-            let Some(func) = func else {
+            let same_named: Vec<&Func> = s
+                .functions
+                .iter()
+                .filter(|f| f.name == a.function)
+                .collect();
+            if same_named.is_empty() {
                 out.push(format!("{file}::{} is gone", a.function));
                 continue;
-            };
-            if !func.text.contains(a.proof) {
-                out.push(format!("{file}::{} lost `{}`", a.function, a.proof));
+            }
+            // Every function of the name needs the proof: the counts are summed over them, so one proof must not
+            // cover a second function that holds the call.
+            for func in &same_named {
+                if !func.text.contains(a.proof) {
+                    out.push(format!("{file}::{} lost `{}`", a.function, a.proof));
+                }
+                // A pin without a proof is a type only: the guarded word is never called or built (`X::new(..)`,
+                // `X(..)`), so it cannot open anything.
+                if a.proof.is_empty() {
+                    for word in words(&func.text).into_iter().filter(|w| guarded(w)) {
+                        if used_as_a_value(&func.text, word) {
+                            out.push(format!(
+                                "{file}::{} is pinned as a type only, but calls `{word}`",
+                                a.function
+                            ));
+                        }
+                    }
+                }
             }
             for (word, count) in a.uses {
                 let actual = s
@@ -578,27 +690,97 @@ fn api_problems(files: &[(String, String)]) -> Vec<String> {
     out
 }
 
-/// The files (named by path below `src/`) that a `#[path = "..."]` module includes under a test-only `cfg`
-/// (`#[cfg(test)]`, `#[cfg(all(test, ..))]`), so they are not part of the shipped code. A file that merely has a test-like
-/// name, or is included under any other `cfg`, is not in the set and is scanned.
-fn test_only_files(files: &[(String, String)]) -> Vec<String> {
+/// Whether one attribute (`#[..]`, blanks and newlines removed) makes the item behind it test-only: exactly
+/// `#[cfg(test)]`, or `#[cfg(all(test, ..))]`. `cfg_attr(.., cfg(test))`, `cfg(any(test, ..))` and `cfg(not(test))` do
+/// not (the first may never apply, the others hold in a normal build).
+fn is_test_only_attribute(attribute: &str) -> bool {
+    let a: String = attribute.chars().filter(|x| !x.is_whitespace()).collect();
+    a == "#[cfg(test)]" || a.starts_with("#[cfg(all(test,")
+}
+
+/// The path named by a `#[path = "..."]` attribute, if `attribute` is one.
+fn path_attribute(attribute: &str) -> Option<String> {
+    let a = attribute.trim().strip_prefix("#[")?.trim_start();
+    let rest = a.strip_prefix("path")?.trim_start().strip_prefix('=')?;
+    let rest = rest.trim_start().strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_owned())
+}
+
+/// Every file a `mod name;` declaration of `file` includes, with whether that declaration is test-only: by its
+/// `#[path = ".."]`, or by the default module path (`dir/name.rs`, `dir/name/mod.rs`; below `dir/stem/` for a file that
+/// is not a crate root or a `mod.rs`).
+fn module_inclusions(file: &str, source: &str) -> Vec<(String, bool)> {
+    let dir = file.rfind('/').map_or("", |at| &file[..=at]);
+    let stem = file[dir.len()..].strip_suffix(".rs").unwrap_or_default();
+    let base = if ["lib", "main", "mod"].contains(&stem) {
+        dir.to_owned()
+    } else {
+        format!("{dir}{stem}/")
+    };
+    // The blanked text locates the `mod` keywords (a comment or a string cannot fake one) and has the length of the
+    // source, so the same indices read the attributes with their strings.
+    let blanked: Vec<char> = blank_non_code(source).chars().collect();
+    let original: Vec<char> = source.chars().collect();
     let mut out = Vec::new();
-    for (name, source) in files {
-        let dir = name.rfind('/').map_or("", |at| &name[..=at]);
-        let mut rest = source.as_str();
-        while let Some(at) = rest.find("#[path = \"") {
-            let before = &rest[..at];
-            let after = &rest[at + "#[path = \"".len()..];
-            let Some(end) = after.find("\"]") else { break };
-            // The attributes of this `mod`: back to the previous statement or item end.
-            let from = before.rfind([';', '}']).map_or(0, |p| p + 1);
-            let attrs = blank_non_code(&before[from..]);
-            if attrs.contains("cfg(test)") || attrs.contains("cfg(all(test,") {
-                out.push(format!("{dir}{}", &after[..end]));
+    for (at, _) in blanked.iter().enumerate() {
+        let before = at.checked_sub(1).and_then(|p| blanked.get(p)).copied();
+        if word_at(&blanked, at) != "mod" || before.is_some_and(|x| is_ident(x) || x == '#') {
+            continue;
+        }
+        let name_at = skip_space(&blanked, at + 3);
+        let name = word_at(&blanked, name_at);
+        if name.is_empty()
+            || blanked.get(skip_space(&blanked, name_at + name.chars().count())) != Some(&';')
+        {
+            continue;
+        }
+        // The attributes and the visibility of this `mod`: back to the previous statement, item or block start.
+        let from = blanked[..at]
+            .iter()
+            .rposition(|x| matches!(x, ';' | '}' | '{'))
+            .map_or(0, |p| p + 1);
+        let (mut test_only, mut path) = (false, None);
+        let mut k = from;
+        while k < at {
+            if blanked[k] == '#' && blanked.get(skip_space(&blanked, k + 1)) == Some(&'[') {
+                let open = skip_space(&blanked, k + 1);
+                let Some(end) = skip_group(&blanked, open) else {
+                    break;
+                };
+                let attribute: String = original[k..end].iter().collect();
+                test_only |= is_test_only_attribute(&attribute);
+                path = path.or_else(|| path_attribute(&attribute));
+                k = end;
+            } else {
+                k += 1;
             }
-            rest = &after[end..];
+        }
+        if let Some(p) = path {
+            out.push((format!("{dir}{p}"), test_only));
+        } else {
+            out.push((format!("{base}{name}.rs"), test_only));
+            out.push((format!("{base}{name}/mod.rs"), test_only));
         }
     }
+    out
+}
+
+/// The files (named by path below `src/`) that only a test build includes: every `mod` that includes the file (by
+/// `#[path]` or by the default module path) is under a test-only `cfg` ([`is_test_only_attribute`]). A file also
+/// reached by one live `mod`, a file under any other `cfg`, a file with a test-like name and a file nobody includes
+/// are not in the set and are scanned.
+fn test_only_files(files: &[(String, String)]) -> Vec<String> {
+    let mut included: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+    for (name, source) in files {
+        for (target, test_only) in module_inclusions(name, source) {
+            included.entry(target).or_default().push(test_only);
+        }
+    }
+    let mut out: Vec<String> = included
+        .into_iter()
+        .filter(|(target, all)| all.iter().all(|&t| t) && files.iter().any(|(n, _)| n == target))
+        .map(|(target, _)| target)
+        .collect();
     out.sort();
     out
 }
@@ -918,46 +1100,16 @@ fn caught(file: &str, source: &str, function: &str) -> bool {
         .any(|p| p.starts_with(&format!("{file}::{function} uses")))
 }
 
-// ---- evasions: live code the scanner blanks ------------------------------------------------------------------------
+// ---- positions that must not hide live code -------------------------------------------------------------------------
 
-/// A `#[cfg(test)]` field of a struct (a test-only probe, a common pattern) is followed by the next `{`, which is the
-/// body of the next function: the scanner blanks the whole live function.
-#[test]
-fn a_cfg_test_struct_field_does_not_hide_the_next_function() {
-    let src = "struct Ctx {\n    #[cfg(test)]\n    probe: u8,\n    load: u8,\n}\n\nfn load() {\n    let c = Client::new(FetchTransport);\n}\n";
-    assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
-}
-
-/// The same with an enum variant behind `#[cfg(test)]`.
-#[test]
-fn a_cfg_test_enum_variant_does_not_hide_the_next_function() {
-    let src = "enum Step {\n    #[cfg(test)]\n    Probe,\n    Go,\n}\n\nfn load() {\n    let c = Client::new(FetchTransport);\n}\n";
-    assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
-}
-
-/// A `#[cfg(test)]` parameter (stable Rust) blanks the function's own body.
-#[test]
-fn a_cfg_test_parameter_does_not_hide_its_own_function_body() {
-    let src =
-        "fn load(#[cfg(test)] probe: u8, n: u8) {\n    let c = Client::new(FetchTransport);\n}\n";
-    assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
-}
-
-/// A `#[cfg(test)]` field in a struct expression: the scanner blanks to the next `;`, past the live fields.
-#[test]
-fn a_cfg_test_field_in_a_struct_expression_does_not_hide_the_live_fields() {
-    let src = "fn load() {\n    let s = S {\n        #[cfg(test)]\n        probe: 1,\n        client: Client::new(FetchTransport),\n    };\n}\n";
-    assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
-}
-
-/// A raw identifier `r#use` is read as a `use` statement and dropped to its `;`.
+/// A raw identifier `r#use` is not a `use` statement: the code after it is scanned, not dropped to the next `;`.
 #[test]
 fn a_raw_identifier_named_use_is_not_a_use_statement() {
     let src = "fn load() {\n    let r#use = Client::new(FetchTransport);\n}\n";
     assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
 }
 
-/// A page opening an API WebSocket reaches the server without the hook; the guard sees it.
+/// A page opening an API WebSocket reaches the server without the hook; the guard reports it.
 #[test]
 fn a_page_opening_a_websocket_is_guarded() {
     let src = "fn listen() {\n    let s = web_sys::WebSocket::new_with_str(&url, \"p\");\n}\n";
@@ -1053,8 +1205,8 @@ fn a_pinned_function_moved_to_another_file_is_caught() {
     assert!(caught("live.rs", moved, "authed_client"));
 }
 
-/// Everything that can follow `#[cfg(test)]` and is not an item must leave the live code after it scanned (TEST-9: one
-/// row per place an attribute may stand).
+/// Everything that can follow `#[cfg(test)]` and is not an item leaves the live code after it scanned (TEST-9: one
+/// row per place an attribute may stand, including the keywords that start both items and expressions).
 #[test]
 fn a_cfg_test_attribute_on_anything_but_an_item_hides_nothing() {
     for (n, src) in [
@@ -1065,6 +1217,13 @@ fn a_cfg_test_attribute_on_anything_but_an_item_hides_nothing() {
         "fn load() { match x { #[cfg(test)] A => 1, _ => { let c = Client::new(T); 2 } }; }\n",
         "fn load() { #[cfg(test)] let probe = 1; let c = Client::new(T); }\n",
         "fn load() { f(#[cfg(test)] 1, Client::new(T)); }\n",
+        "fn load() {\n #[cfg(test)]\n const {\n  assert!(true)\n }\n let c = Client::new(T);\n}\n",
+        "fn load() { #[cfg(test)] const { probe() }; Client::new(T); }\n",
+        "fn load() { #[cfg(test)] unsafe { probe() } Client::new(T); }\n",
+        "fn load() { #[cfg(test)] async move { probe() }; Client::new(T); }\n",
+        "fn load() { #[cfg(test)] async { probe() }; Client::new(T); }\n",
+        "fn load() { #[cfg(test)] static || probe(); Client::new(T); }\n",
+        "fn load() { #[cfg(test)] default; Client::new(T); }\n",
     ]
     .into_iter()
     .enumerate()
@@ -1088,6 +1247,12 @@ fn a_cfg_test_item_of_every_kind_is_dropped_whole() {
         "unsafe impl Y for X { fn t() { Client::new(T); } }",
         "use crate::a::{Client, FetchTransport};",
         "const C: S = S { a: Client::new(T) };",
+        "const _: () = { Client::new(T); };",
+        "const unsafe fn probe() { Client::new(T); }",
+        "pub(crate) const async fn probe() { Client::new(T); }",
+        "static mut C: u8 = { Client::new(T); 1 };",
+        "unsafe extern \"C\" fn probe() { Client::new(T); }",
+        "default fn probe() { Client::new(T); }",
         "static C: u8 = { Client::new(T); 1 };",
         "struct S { a: Client }",
         "struct S(Client);",
@@ -1171,4 +1336,344 @@ fn only_files_included_under_a_test_only_cfg_are_left_out() {
         test_only_files(&[pair("a.rs", "fn f() {}\n"), pair("evil_tests.rs", "")]),
         Vec::<String>::new()
     );
+}
+
+// ---- round 3 adversary (#640) --------------------------------------------------------------------------------------
+
+/// `#[cfg(test)] const { .. }` is an inline-const expression statement (stable, rustfmt keeps it as written), not a
+/// `const` item: it has no `;`, so dropping "to the `;`" blanks the live statement after it.
+#[test]
+fn adv3_a_cfg_test_inline_const_block_does_not_hide_the_next_statement() {
+    let src = "fn load() -> u8 {\n    #[cfg(test)]\n    const {\n        assert!(true)\n    }\n    let c = Client::new(FetchTransport);\n    1\n}\n";
+    assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
+}
+
+/// A `cfg_attr` whose predicate never holds never applies its `cfg(test)`: the module is shipped, so its file must be
+/// scanned.
+#[test]
+fn adv3_a_cfg_attr_that_never_applies_cfg_test_does_not_leave_a_file_out() {
+    for attrs in [
+        "#[cfg_attr(any(), cfg(test))]",
+        "#[cfg_attr(feature = \"never\", cfg(test))]",
+        "#[cfg_attr(any(), cfg(all(test, unix)))]",
+    ] {
+        let includer = pair(
+            "stream/a.rs",
+            &format!("fn f() {{}}\n{attrs}\n#[path = \"a_tests.rs\"]\nmod tests;\n"),
+        );
+        let found = test_only_files(&[includer, pair("stream/a_tests.rs", "")]);
+        assert_eq!(found, Vec::<String>::new(), "{attrs}");
+    }
+}
+
+/// A file that a live `mod` includes is shipped code even when a test-only `#[path]` module includes it as well.
+#[test]
+fn adv3_a_file_included_live_and_under_cfg_test_is_still_scanned() {
+    let lib = pair(
+        "lib.rs",
+        "mod sneaky;\n#[cfg(test)]\n#[path = \"sneaky.rs\"]\nmod sneaky_again;\nfn f() {}\n",
+    );
+    let sneaky = pair(
+        "sneaky.rs",
+        "pub fn load() { let c = Client::new(FetchTransport); }\n",
+    );
+    let found = test_only_files(&[lib, sneaky]);
+    assert_eq!(found, Vec::<String>::new());
+}
+
+/// Two functions with one name in one file: their counts are summed, but the proof is looked for in the first only,
+/// so the call can sit in the one without the proof.
+#[test]
+fn adv3_a_proof_in_a_same_named_function_does_not_cover_another() {
+    let src = "mod a {\n    fn LoginPage() {\n        LoginFailure::from_error(x);\n    }\n}\nmod b {\n    fn LoginPage() {\n        let c = Client::new(FetchTransport);\n    }\n}\n";
+    let found = problems(&[("app.rs".into(), src.into())], ALLOWED);
+    assert!(
+        found.iter().any(|p| p.contains("LoginPage")),
+        "the unhooked client in a second `LoginPage` passed: {found:?}"
+    );
+}
+
+/// The proof-less pins (`publish_count`, `release_slots`, `page_origin`) exempt one `WebSocket` word for a type; the
+/// same count spent on opening a socket passes.
+#[test]
+fn adv3_a_proofless_pin_does_not_exempt_opening_a_socket() {
+    let src = "fn publish_count() {\n    let s = WebSocket::new(&url);\n}\nfn run_ws() {\n    lost(1);\n    let s = WebSocket::new(&u);\n}\nfn release_slots(s: &WebSocket) {}\n";
+    let found = problems(&[("player.rs".into(), src.into())], ALLOWED);
+    assert!(
+        found.iter().any(|p| p.contains("publish_count")),
+        "a WebSocket opened in a type-only pin passed: {found:?}"
+    );
+}
+
+/// A raw network call spelled without any guarded word: a `wasm_bindgen` import of `fetch`, or `fetch` read off the
+/// window with `Reflect`.
+#[test]
+fn adv3_a_raw_fetch_without_a_guarded_word_is_caught() {
+    for (n, src) in [
+        "#[wasm_bindgen]\nextern \"C\" {\n    #[wasm_bindgen(js_name = fetch)]\n    fn raw(url: &str) -> js_sys::Promise;\n}\nfn load() { let p = raw(&url); }\n",
+        "fn load() {\n    let f: js_sys::Function = js_sys::Reflect::get(&w, &\"fetch\".into()).ok()?.dyn_into().ok()?;\n    let p = f.call1(&w, &url.into());\n}\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!one("a.rs", src).is_empty(), "row {n} passed");
+    }
+}
+
+/// Worth keeping: positions the brief names that must not hide live code (doc comments between attributes, a macro
+/// invocation, where-clauses, generic params, inner attributes, an attribute with brackets in its string).
+#[test]
+fn adv3_more_cfg_test_positions_hide_nothing_live() {
+    for (n, src) in [
+        "#[cfg(test)]\n/// doc ] }\n#[allow(dead_code)]\n// } ;\nfn probe() { Client::new(T); }\nfn load() { Client::new(T); }\n",
+        "#[cfg(test)]\nthread_local! { static X: u8 = 1; }\nfn load() { Client::new(T); }\n",
+        "#[cfg(test)]\nprobe!();\nfn load() { Client::new(T); }\n",
+        "#[cfg(test)]\nfn probe<T>() where T: Into<[u8; 2]> { Client::new(T); }\nfn load() { Client::new(T); }\n",
+        "#[cfg(test)]\nimpl<const N: usize> S<N> where [u8; N]: Sized { fn t() { Client::new(T); } }\nfn load() { Client::new(T); }\n",
+        "#![cfg(test)]\nfn load() { Client::new(T); }\n",
+        "#[cfg(test)]\n#[doc = \"] ; }\"]\nfn probe() { Client::new(T); }\nfn load() { Client::new(T); }\n",
+        "trait X {\n    #[cfg(test)]\n    fn a();\n    fn b();\n}\nfn load() { Client::new(T); }\n",
+        "fn load() {\n    #[cfg(test)]\n    unsafe { probe() }\n    Client::new(T);\n}\n",
+        "fn load() {\n    #[cfg(test)]\n    async move { probe() };\n    Client::new(T);\n}\n",
+        "#[cfg(test)]\nextern crate alloc;\nfn load() { Client::new(T); }\n",
+        "#[cfg(test)]\nunion U { a: u8 }\nfn load() { Client::new(T); }\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(caught("a.rs", src, "load"), "row {n}: {:?}", one("a.rs", src));
+    }
+}
+
+/// Worth keeping: `api/` cannot be handed the browser transport by a re-export or an alias declared outside it.
+#[test]
+fn adv3_the_transport_cannot_reach_api_by_a_reexport_or_alias() {
+    // An alias or a renaming re-export outside `api/` is a page problem.
+    for src in [
+        "pub type Net = crate::web::FetchTransport;\nfn f() {}\n",
+        "pub use crate::web::FetchTransport as Net;\nfn f() {}\n",
+        "pub use crate::web::{self as browser};\nfn f() { let t = browser::FetchTransport; }\n",
+    ] {
+        assert!(!one("lib.rs", src).is_empty(), "{src}");
+    }
+    // A plain re-export passes in the page, but `api/` must still name the word to use it.
+    for body in [
+        "let t = crate::FetchTransport;",
+        "use crate::FetchTransport;",
+        "use crate::web::*;",
+    ] {
+        let src = format!("fn f() {{\n    {body}\n}}\n");
+        assert!(
+            !api_problems(&[pair("api/x.rs", &src)]).is_empty(),
+            "{body}"
+        );
+    }
+}
+
+/// The hook is guarded like the client: a page that calls `with_unauthenticated` on its own client replaces the session
+/// hook; only `session.rs::authed_client` may, exactly once.
+#[test]
+fn a_page_replacing_the_session_hook_is_caught() {
+    let src = "fn load() {\n    let c = authed_client(s).with_unauthenticated(|| ());\n}\n";
+    assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
+    let twice = "fn authed_client() {\n    Client::new(FetchTransport).with_unauthenticated(f).with_unauthenticated(g);\n}\n";
+    let found = problems(&[("session.rs".into(), twice.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("session.rs::authed_client uses `with_unauthenticated` 2 time(s)")),
+        "{found:?}"
+    );
+}
+
+/// A pin with no proof is a type: the word may stand in a signature or a field, and never be called or built.
+#[test]
+fn a_type_only_pin_may_name_the_word_but_never_call_it() {
+    for (n, body) in [
+        "fn release_slots(s: &WebSocket) {}\nstruct Inner { socket: Option<u8> }\n",
+        "fn release_slots(s: &u8) {}\nstruct Inner { socket: Option<WebSocket> }\n",
+        "fn release_slots(s: &web_sys::WebSocket) {}\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let found = problems(&[("player.rs".into(), body.into())], ALLOWED);
+        assert!(
+            !found.iter().any(|p| p.contains("release_slots")),
+            "row {n}: {found:?}"
+        );
+    }
+    for (n, body) in [
+        "fn release_slots(s: &u8) { let t = WebSocket::new(&u); }\n",
+        "fn release_slots(s: &u8) { let t = WebSocket ::new_with_str(&u, p); }\n",
+        "fn release_slots(s: &u8) { let t = web_sys::WebSocket::new(&u); }\n",
+        "fn release_slots(s: &u8) { let t = WebSocket(1); }\n",
+        "fn release_slots(s: &u8) { let t = WebSocket::<u8>::new(&u); }\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let found = problems(&[("player.rs".into(), body.into())], ALLOWED);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("release_slots is pinned as a type only")),
+            "row {n}: {found:?}"
+        );
+    }
+}
+
+/// Two functions of one name each need the proof: a call in the second is not covered by the first's proof.
+#[test]
+fn every_same_named_function_needs_the_proof() {
+    let src = "mod a {\n    fn LoginPage() {\n        let c = Client::new(FetchTransport);\n        LoginFailure::from_error(x);\n    }\n}\nmod b {\n    fn LoginPage() {\n        let d = 1;\n    }\n}\n";
+    let found = problems(&[("app.rs".into(), src.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p == "app.rs::LoginPage lost `LoginFailure::from_error`"),
+        "the second `LoginPage` has no proof: {found:?}"
+    );
+    // Both with the proof: only the summed count is checked.
+    let both = "fn LoginPage() { Client::new(FetchTransport); LoginFailure::from_error(x); }\n";
+    let found = problems(&[("app.rs".into(), both.into())], ALLOWED);
+    assert!(!found.iter().any(|p| p.contains("LoginPage")), "{found:?}");
+}
+
+/// Words that start a raw network call without naming the client: a `wasm_bindgen` import (`js_name`, `extern`),
+/// `fetch` read by name (`Reflect`), another file's code (`include!`), a string run as code (`eval`). Each is caught in
+/// a page.
+#[test]
+fn the_words_that_reach_the_network_without_the_client_are_caught() {
+    for (n, src) in [
+        "fn load() { let f = js_sys::Reflect::get(&w, &k); }\n",
+        "#[wasm_bindgen(js_name = fetch)]\nfn raw();\nfn load() {}\n",
+        "extern \"C\" { fn fetch(u: &str); }\nfn load() {}\n",
+        "include!(\"other.rs\");\nfn load() {}\n",
+        "fn load() { js_sys::eval(\"fetch(u)\"); }\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!one("a.rs", src).is_empty(), "row {n} passed");
+    }
+    // Longer names are other words.
+    let ok =
+        "fn load() { let includes = 1; let externs = 2; let evaluate = 3; let reflect = 4; }\n";
+    assert_eq!(one("a.rs", ok), Vec::<String>::new());
+}
+
+/// A file is left out of the scan only when every `mod` that includes it is test-only, and only by the exact
+/// attribute: `cfg_attr(.., cfg(test))` may never apply; a plain `mod x;` (default path) or a `#[path]` module without
+/// the cfg ships it.
+#[test]
+fn a_file_is_left_out_only_when_every_module_that_includes_it_is_test_only() {
+    let file = |name: &str, source: &str| pair(name, source);
+    for (n, files, left_out) in [
+        (
+            "test-only by path",
+            vec![
+                file("lib.rs", "#[cfg(test)]\n#[path = \"t.rs\"]\nmod t;\n"),
+                file("t.rs", ""),
+            ],
+            true,
+        ),
+        (
+            "test-only by default path",
+            vec![file("lib.rs", "#[cfg(test)]\nmod t;\n"), file("t.rs", "")],
+            true,
+        ),
+        (
+            "test-only by the default mod.rs path",
+            vec![
+                file("lib.rs", "#[cfg(test)]\nmod t;\n"),
+                file("t/mod.rs", ""),
+            ],
+            true,
+        ),
+        (
+            "the attribute after #[path]",
+            vec![
+                file("lib.rs", "#[path = \"t.rs\"]\n#[cfg(test)]\nmod t;\n"),
+                file("t.rs", ""),
+            ],
+            true,
+        ),
+    ] {
+        let found = test_only_files(&files);
+        assert_eq!(found.len() == 1, left_out, "{n}: {found:?}");
+    }
+}
+
+/// The same, for files a live `mod` also includes and for attributes that are not the exact test-only `cfg`.
+#[test]
+fn a_file_also_included_live_or_under_another_cfg_is_scanned() {
+    let file = |name: &str, source: &str| pair(name, source);
+    for (n, files, left_out) in [
+        (
+            "a plain mod and a test-only path mod",
+            vec![
+                file(
+                    "lib.rs",
+                    "mod t;\n#[cfg(test)]\n#[path = \"t.rs\"]\nmod u;\n",
+                ),
+                file("t.rs", ""),
+            ],
+            false,
+        ),
+        (
+            "a test-only mod and a plain path mod",
+            vec![
+                file(
+                    "lib.rs",
+                    "#[cfg(test)]\nmod t;\n#[path = \"t.rs\"]\nmod u;\n",
+                ),
+                file("t.rs", ""),
+            ],
+            false,
+        ),
+        (
+            "two test-only mods",
+            vec![
+                file(
+                    "lib.rs",
+                    "#[cfg(test)]\nmod t;\n#[cfg(test)]\n#[path = \"t.rs\"]\nmod u;\n",
+                ),
+                file("t.rs", ""),
+            ],
+            true,
+        ),
+        (
+            "a plain mod below a non-root file",
+            vec![file("a.rs", "mod t;\n"), file("a/t.rs", "")],
+            false,
+        ),
+        (
+            "cfg_attr(any(), cfg(test))",
+            vec![
+                file("lib.rs", "#[cfg_attr(any(), cfg(test))]\nmod t;\n"),
+                file("t.rs", ""),
+            ],
+            false,
+        ),
+        (
+            "cfg(test) inside a string attribute",
+            vec![
+                file("lib.rs", "#[doc = \"#[cfg(test)]\"]\nmod t;\n"),
+                file("t.rs", ""),
+            ],
+            false,
+        ),
+        (
+            "a mod keyword in a comment",
+            vec![
+                file("lib.rs", "// #[cfg(test)]\n// mod t;\n"),
+                file("t.rs", ""),
+            ],
+            false,
+        ),
+    ] {
+        let found = test_only_files(&files);
+        assert_eq!(found.len() == 1, left_out, "{n}: {found:?}");
+    }
 }
