@@ -543,6 +543,17 @@ async fn fetch_media(
             return read;
         }
         let (code, retry_header) = read_refusal(&response).await;
+        // A `401` ends the session even when this request was superseded meanwhile: the session is gone either way.
+        if answer(status, code.as_deref(), None) == Answer::SessionEnded {
+            let _ = source
+                .session
+                .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
+            if current() {
+                return Err(Notice::Failed);
+            }
+            controller.abort();
+            return Err(Notice::None);
+        }
         if !current() {
             controller.abort();
             return Err(Notice::None);
@@ -555,13 +566,6 @@ async fn fetch_media(
         }
         let retry_after = retry_header_secs(retry_header.as_deref());
         let reply = answer(status, code.as_deref(), retry_after);
-        if reply == Answer::SessionEnded {
-            // A `401` ends the session, which sends the user to the login page.
-            let _ = source
-                .session
-                .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
-            return Err(Notice::Failed);
-        }
         if let Some(after_secs) = retry_wait_secs(status, reply, retries, retry_after) {
             retries = retries.saturating_add(1);
             sleep_ms(i32::try_from(after_secs.saturating_mul(1000)).unwrap_or(i32::MAX)).await;
