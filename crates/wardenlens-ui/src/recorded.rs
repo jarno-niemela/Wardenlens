@@ -27,7 +27,7 @@ use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, HtmlVideoElement};
 
-use crate::api::client::{ApiError, Client, build_url};
+use crate::api::client::{ApiError, build_url};
 use crate::api::ops::{GET_CLIP, GET_RECAP, LIST_RECORDINGS};
 use crate::api::types::SegmentList;
 use crate::archive::Listed;
@@ -35,7 +35,7 @@ use crate::layout::Viewport;
 use crate::motion::Marker;
 use crate::player::{read_refusal, request_init};
 use crate::routes::{fullscreen_path, playback_path};
-use crate::session::SessionState;
+use crate::session::{SessionState, authed_client};
 use crate::stream::plan::{Answer, answer};
 use crate::tiles::hooks;
 use crate::timeline;
@@ -523,15 +523,23 @@ async fn fetch_media(
         let init = request_init(&controller, (source.csrf)());
         *slot.borrow_mut() = Some(controller.clone());
         let fetched = JsFuture::from(window.fetch_with_str_and_init(url, &init)).await;
+        let response = fetched
+            .ok()
+            .and_then(|v| v.dyn_into::<web_sys::Response>().ok());
         if !current() {
+            // A `401` ends the session even when this request was superseded in flight: the session is gone either way.
+            if let Some(response) = &response
+                && answer(response.status(), None, None) == Answer::SessionEnded
+            {
+                let _ = source
+                    .session
+                    .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
+            }
             // This pass's own request is ended, not the slot's: the slot then holds the newer request.
             controller.abort();
             return Err(Notice::None);
         }
-        let response = fetched
-            .ok()
-            .and_then(|v| v.dyn_into::<web_sys::Response>().ok())
-            .ok_or(Notice::Failed)?;
+        let response = response.ok_or(Notice::Failed)?;
         let status = response.status();
         if status == 200 {
             let read = read_clip(&response, current).await;
@@ -543,6 +551,17 @@ async fn fetch_media(
             return read;
         }
         let (code, retry_header) = read_refusal(&response).await;
+        // A `401` ends the session even when this request was superseded meanwhile: the session is gone either way.
+        if answer(status, code.as_deref(), None) == Answer::SessionEnded {
+            let _ = source
+                .session
+                .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
+            if current() {
+                return Err(Notice::Failed);
+            }
+            controller.abort();
+            return Err(Notice::None);
+        }
         if !current() {
             controller.abort();
             return Err(Notice::None);
@@ -555,13 +574,6 @@ async fn fetch_media(
         }
         let retry_after = retry_header_secs(retry_header.as_deref());
         let reply = answer(status, code.as_deref(), retry_after);
-        if reply == Answer::SessionEnded {
-            // A `401` ends the session, which sends the user to the login page.
-            let _ = source
-                .session
-                .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
-            return Err(Notice::Failed);
-        }
         if let Some(after_secs) = retry_wait_secs(status, reply, retries, retry_after) {
             retries = retries.saturating_add(1);
             sleep_ms(i32::try_from(after_secs.saturating_mul(1000)).unwrap_or(i32::MAX)).await;
@@ -632,6 +644,7 @@ impl Listing {
 /// [`MAX_PAGES`] pages and [`MAX_SEGMENTS`] segments). The flag says the listing was cut short: it had more to give than
 /// the bounds let the page read.
 pub(crate) async fn fetch_listing(
+    session: RwSignal<SessionState>,
     camera: &str,
     start: i64,
     end: i64,
@@ -640,7 +653,7 @@ pub(crate) async fn fetch_listing(
         return Ok((Vec::new(), false));
     };
     let limit = PAGE_LIMIT.to_string();
-    let client = Client::new(crate::web::FetchTransport);
+    let client = authed_client(session);
     let mut out: Vec<Listed> = Vec::new();
     let mut cursor: Option<String> = None;
     let mut cut = false;
@@ -683,8 +696,13 @@ pub(crate) async fn fetch_listing(
 }
 
 /// [`fetch_listing`] without the tiers, for the timeline of the full-screen view.
-async fn fetch_recordings(camera: &str, start: i64, end: i64) -> Result<Vec<Recorded>, ApiError> {
-    let (list, _) = fetch_listing(camera, start, end).await?;
+async fn fetch_recordings(
+    session: RwSignal<SessionState>,
+    camera: &str,
+    start: i64,
+    end: i64,
+) -> Result<Vec<Recorded>, ApiError> {
+    let (list, _) = fetch_listing(session, camera, start, end).await?;
     Ok(list.into_iter().map(|l| l.recorded).collect())
 }
 
@@ -714,7 +732,7 @@ fn reload(feed: Feed, camera: &str) {
     feed.listing.set(Listing::Loading);
     let camera = camera.to_owned();
     spawn_local(async move {
-        let result = fetch_recordings(&camera, start, end).await;
+        let result = fetch_recordings(feed.session, &camera, start, end).await;
         if feed.seq.try_get_untracked() != Some(id) {
             return;
         }
@@ -724,11 +742,8 @@ fn reload(feed: Feed, camera: &str) {
                 let _ = feed.segments.try_set(list);
                 let _ = feed.listing.try_set(Listing::Ready);
             }
-            Err(error) => {
-                // A `401` ends the session, which sends the user to the login page.
-                let _ = feed
-                    .session
-                    .try_update(|state| *state = state.after_error(&error));
+            Err(_) => {
+                // A `401` already ended the session (`authed_client`).
                 let _ = feed.listing.try_set(Listing::Failed);
             }
         }

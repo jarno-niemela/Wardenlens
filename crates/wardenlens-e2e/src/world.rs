@@ -89,6 +89,8 @@ pub struct World {
     recordings: Recordings,
     events: FakeEvents,
     requests: RequestLog,
+    /// Paths the server answers `401` whatever the session (a test-only switch, [`World::answer_401_on`]).
+    denied: Arc<Mutex<Vec<String>>>,
 }
 
 impl std::fmt::Debug for World {
@@ -107,6 +109,10 @@ fn lock(db: &Mutex<Db>) -> MutexGuard<'_, Db> {
     db.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn lock_list(list: &Mutex<Vec<String>>) -> MutexGuard<'_, Vec<String>> {
+    list.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn invalid(what: &str, why: impl std::fmt::Display) -> Error {
     Error::World(format!("{what}: {why}"))
 }
@@ -122,6 +128,7 @@ impl World {
             recordings: Recordings::new(),
             events: FakeEvents::new(),
             requests: RequestLog::default(),
+            denied: Arc::default(),
         }
     }
 
@@ -403,6 +410,17 @@ impl World {
         let n = db.sessions.len();
         db.sessions.clear();
         n
+    }
+
+    /// From now on the server answers `401` to every request for exactly `path` (no query, no prefix), whatever the
+    /// session, so a test can end one call of a page and leave the others alone (#640). The session stays valid.
+    pub fn answer_401_on(&self, path: &str) {
+        lock_list(&self.denied).push(path.to_owned());
+    }
+
+    /// Whether [`World::answer_401_on`] was set for `path`.
+    pub(crate) fn answers_401(&self, path: &str) -> bool {
+        lock_list(&self.denied).iter().any(|p| p == path)
     }
 
     /// The number of seeded users.

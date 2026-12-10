@@ -16,7 +16,6 @@ use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
 
-use crate::api::client::Client;
 use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS, LIST_EVENTS};
 use crate::api::types::{CameraDto, CameraList, EventList, Preferences};
 use crate::event_link::EventLink;
@@ -28,7 +27,7 @@ use crate::ready::live_data_ready;
 use crate::recap::RecapPlayer;
 use crate::recorded::{EventSpans, playback_bar};
 use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_path, playback_time};
-use crate::session::SessionState;
+use crate::session::{SessionState, authed_client};
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
@@ -124,17 +123,12 @@ fn finish_listing(
     if !link.alive.get() {
         return;
     }
-    match result {
-        Ok(list) => {
-            let synced = link.synced.get();
-            let _ = m
-                .store
-                .try_update(|s| s.apply_listing(&list.events, synced));
-        }
-        Err(error) => {
-            // A `401` ends the session, which sends the user to the login page. Any other failure leaves the store as it is.
-            let _ = session.try_update(|state| *state = state.after_error(&error));
-        }
+    // A `401` already ended the session (`authed_client`). Any failure leaves the store as it is.
+    if let Ok(list) = result {
+        let synced = link.synced.get();
+        let _ = m
+            .store
+            .try_update(|s| s.apply_listing(&list.events, synced));
     }
     let _ = m.answered.try_set(true);
     if link.again.replace(false) {
@@ -157,7 +151,7 @@ fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState
     let link = Rc::clone(link);
     spawn_local(async move {
         let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let result = Client::new(crate::web::FetchTransport)
+        let result = authed_client(session)
             .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
             .await;
         finish_listing(&link, m, session, result);
@@ -202,7 +196,7 @@ fn refresh_cameras(feed: Feed, force: bool) {
     };
     feed.in_flight.set(Some(started));
     spawn_local(async move {
-        let result = Client::new(crate::web::FetchTransport)
+        let result = authed_client(feed.session)
             .get::<CameraList>(&LIST_CAMERAS, &[], &[])
             .await;
         let finished = now_ms();
@@ -219,11 +213,8 @@ fn refresh_cameras(feed: Feed, force: bool) {
                 feed.updated_at.set(Some(finished));
                 feed.stale.set(false);
             }
-            Err(error) => {
-                // A `401` ends the session, which sends the user to the login page.
-                let _ = feed
-                    .session
-                    .try_update(|state| *state = state.after_error(&error));
+            Err(_) => {
+                // A `401` already ended the session (`authed_client`).
                 // A refresh that fails keeps the last list on screen and says so; only the first read fails the page.
                 if feed.load.try_get_untracked() == Some(Load::Ready) {
                     feed.stale.set(true);
@@ -235,12 +226,16 @@ fn refresh_cameras(feed: Feed, force: bool) {
     });
 }
 
-fn fetch_preferences(prefs: RwSignal<GridPrefs>, answered: RwSignal<bool>) {
+fn fetch_preferences(
+    session: RwSignal<SessionState>,
+    prefs: RwSignal<GridPrefs>,
+    answered: RwSignal<bool>,
+) {
     spawn_local(async move {
-        let result = Client::new(crate::web::FetchTransport)
+        let result = authed_client(session)
             .get::<Preferences>(&GET_PREFERENCES, &[], &[])
             .await;
-        // The defaults stay when the preferences cannot be read.
+        // A `401` ended the session inside the client (#640). Any other failure keeps the defaults.
         if let Ok(p) = result {
             prefs.set(GridPrefs::from_preferences(&p));
         }
@@ -355,7 +350,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     };
     refresh_cameras(feed, false);
     let prefs_answered = RwSignal::new(false);
-    fetch_preferences(prefs, prefs_answered);
+    fetch_preferences(session, prefs, prefs_answered);
 
     // Motion (task #326): the events of the last two hours seed a store, which the event socket then keeps current; the page's
     // clock moves every second, so a window that has passed turns its tile idle.
