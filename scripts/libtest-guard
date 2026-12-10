@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# The libtest summary guard of the e2e step (ADR 0011 section 9; task #473).
+# Usage: scripts/libtest-guard <cargo-exit-status> <expected-tests-file> [capture-file]   (no capture file: stdin)
+# The capture is the `cargo test ... 2>&1` output of `scripts/gate-ui`. `cargo test` exits 0 on `running 0 tests`, and a
+# test binary that aborts prints no summary at all, so neither the exit status nor a sum of summaries is enough alone.
+# It exits 1 (one "gate-ui: e2e guard rule N: ..." line per broken rule, with the numbers) unless ALL hold:
+#   1. the cargo exit status is 0;
+#   2. every `running N tests` / `running 1 test` line is followed by exactly one `test result:` line before the next
+#      `running` line (equal counts, in order), so a binary that vanished mid-run leaves an unmatched `running` line;
+#   3. every `test result:` line says `ok.` and `0 failed`, with a `passed` count of at most 6 digits (a longer one is
+#      not `ok.`: the sum, like the count file, stays far below 2^63, so no arithmetic here wraps);
+#   4. the sum of the `passed` counts EQUALS the number in the expected-tests file (one line, a positive integer of at
+#      most 6 digits). The exit status is at most 3 digits (else exit 2).
+# Exit 2 is a usage error. The input is data: it is only matched against fixed patterns, never evaluated.
+set -uo pipefail
+[[ $# -eq 2 || $# -eq 3 ]] || { echo "usage: libtest-guard <cargo-exit-status> <expected-tests-file> [capture-file]" >&2; exit 2; }
+status=$1 expected_file=$2 capture=${3:--}
+# Bounded so that no bash arithmetic below can wrap past 2^64 (a count of 2^64+300 would equal 300 passed).
+[[ $status =~ ^[0-9]{1,3}$ ]] || { echo "libtest-guard: the exit status '$status' is not a number of at most 3 digits" >&2; exit 2; }
+if [[ $capture != - && ! -r $capture ]]; then
+  echo "gate-ui: e2e guard: cannot read the capture '$capture'" >&2; exit 1
+fi
+bad=0
+fail() { printf 'gate-ui: e2e guard rule %s: %s\n' "$1" "$2" >&2; bad=1; }
+
+# Rule 1.
+[[ $status -eq 0 ]] || fail 1 "cargo test exited with status $status, not 0"
+
+# Rules 2 and 3 and the sum for rule 4, in one ordered pass (a `running` line opens a binary, a `test result:` closes it).
+# Prints: running results unmatched stray notok passed
+# shellcheck disable=SC2016 # awk, not shell, expands these
+awk_prog='
+/^running [0-9]+ tests?$/ { running++; if (open) unmatched++; open = 1; next }
+/^test result: / {
+  results++
+  if (!open) stray++; open = 0
+  if ($0 ~ /^test result: ok\. [0-9]+ passed; 0 failed; /) { split($0, p, " "); if (length(p[4]) <= 6) passed += p[4]; else notok++ } else notok++
+  next
+}
+END { if (open) unmatched++; printf "%d %d %d %d %d %d\n", running, results, unmatched, stray, notok, passed }'
+if [[ $capture == - ]]; then
+  read -r running results unmatched stray notok passed < <(awk "$awk_prog")
+else
+  read -r running results unmatched stray notok passed < <(awk "$awk_prog" "$capture")
+fi
+if [[ -z ${passed:-} ]]; then echo "gate-ui: e2e guard: could not read the capture" >&2; exit 1; fi
+
+# Rule 2.
+if (( unmatched > 0 || stray > 0 || running != results )); then
+  fail 2 "$running running line(s) and $results result line(s); $unmatched running line(s) without a result (a test binary died?), $stray result line(s) without a running line"
+fi
+# Rule 3.
+(( notok == 0 )) || fail 3 "$notok test result line(s) are not 'ok.' with 0 failed"
+
+# Rule 4: the count file is one line, a positive decimal integer, and the sum must equal it.
+expected=
+if [[ ! -f $expected_file ]]; then
+  fail 4 "the count file '$expected_file' is missing"
+elif [[ $(grep -c "" "$expected_file") -ne 1 ]] || { ! IFS= read -r expected <"$expected_file" && [[ -z $expected ]]; } || [[ ! $expected =~ ^[1-9][0-9]{0,5}$ ]]; then
+  fail 4 "the count file '$expected_file' must be one line holding a positive decimal integer of at most 6 digits"
+elif (( passed != expected )); then
+  fail 4 "$passed test(s) passed but '$expected_file' says $expected (add or remove the line in the commit that adds or removes a test)"
+fi
+if (( bad == 0 )); then printf 'gate-ui: e2e guard: ok, %d binaries, %d tests passed (expected %d)\n' "$running" "$passed" "$expected"; exit 0; fi
+exit 1

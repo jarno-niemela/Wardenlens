@@ -17,6 +17,11 @@ use crate::error::escape_controls;
 use crate::png::{self, Image, PngError};
 use crate::waits::Theme;
 
+/// The variable `scripts/gate-ui` exports around the e2e run (ADR 0011 section 9). While it is present, with any value
+/// (cargo's `[env]` table cannot unset an inherited variable, and a non-`force` entry cannot override one), a bless and a
+/// fixture write are refused: the gate's run only compares.
+pub const GATE_MARKER: &str = "WARDENLENS_E2E_GATE";
+
 /// The command that blesses (printed in every failure that blessing would fix).
 pub const BLESS_COMMAND: &str =
     "WARDENLENS_BLESS=1 cargo test -p wardenlens-e2e --locked --tests -- --ignored";
@@ -90,6 +95,22 @@ pub enum BaselineError {
     )]
     BlessInCi {
         /// The variable that is set.
+        variable: &'static str,
+    },
+    /// `WARDENLENS_BLESS=1` inside `scripts/gate-ui`'s run (the marker is set).
+    #[error(
+        "wardenlens-e2e: WARDENLENS_BLESS=1 is refused because {variable} is set (scripts/gate-ui's e2e run only compares; a bless reached it through a cargo config [env] table or the environment); bless outside the gate on a developer machine and commit the files"
+    )]
+    BlessInGate {
+        /// The marker variable that is set.
+        variable: &'static str,
+    },
+    /// `WARDENLENS_WRITE_PNG_FIXTURE=1` inside `scripts/gate-ui`'s run.
+    #[error(
+        "wardenlens-e2e: WARDENLENS_WRITE_PNG_FIXTURE=1 is refused because {variable} is set (scripts/gate-ui's e2e run must not write the fixture it then decodes); write the fixture outside the gate and commit it"
+    )]
+    FixtureWriteInGate {
+        /// The marker variable that is set.
         variable: &'static str,
     },
     /// A baseline name that is not a plain file stem.
@@ -235,15 +256,27 @@ pub fn parse_sidecar(bytes: &[u8]) -> Result<String, SidecarProblem> {
     Ok(line.to_owned())
 }
 
+/// One environment variable as text: a value that is not UTF-8 is still PRESENT (the gate marker is tested for presence).
+#[must_use]
+pub fn env_var(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
 /// Whether this environment blesses: `WARDENLENS_BLESS` is exactly `1`. `get` reads one variable.
 ///
 /// # Errors
 ///
 /// [`BaselineError::BlessInCi`] when it blesses and `GITHUB_ACTIONS` is set at all (ADR 0011 section 6: set,
-/// even to the empty string) or `CI` is set to anything non-empty.
+/// even to the empty string) or `CI` is set to anything non-empty; [`BaselineError::BlessInGate`] when it blesses and
+/// [`GATE_MARKER`] is set at all.
 pub fn bless_requested(get: impl Fn(&str) -> Option<String>) -> Result<bool, BaselineError> {
     if get("WARDENLENS_BLESS").as_deref() != Some("1") {
         return Ok(false);
+    }
+    if get(GATE_MARKER).is_some() {
+        return Err(BaselineError::BlessInGate {
+            variable: GATE_MARKER,
+        });
     }
     if get("CI").is_some_and(|v| !v.is_empty()) {
         return Err(BaselineError::BlessInCi { variable: "CI" });
@@ -251,6 +284,25 @@ pub fn bless_requested(get: impl Fn(&str) -> Option<String>) -> Result<bool, Bas
     if get("GITHUB_ACTIONS").is_some() {
         return Err(BaselineError::BlessInCi {
             variable: "GITHUB_ACTIONS",
+        });
+    }
+    Ok(true)
+}
+
+/// Whether this environment asks the PNG test to write its fixture: `WARDENLENS_WRITE_PNG_FIXTURE` is exactly `1`.
+///
+/// # Errors
+///
+/// [`BaselineError::FixtureWriteInGate`] when it asks and [`GATE_MARKER`] is set at all.
+pub fn fixture_write_requested(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<bool, BaselineError> {
+    if get("WARDENLENS_WRITE_PNG_FIXTURE").as_deref() != Some("1") {
+        return Ok(false);
+    }
+    if get(GATE_MARKER).is_some() {
+        return Err(BaselineError::FixtureWriteInGate {
+            variable: GATE_MARKER,
         });
     }
     Ok(true)
@@ -302,7 +354,7 @@ impl Baselines {
     ///
     /// [`BaselineError::BlessInCi`].
     pub fn from_env(diff_dir: PathBuf, chrome_version: &str) -> Result<Self, BaselineError> {
-        Self::from_vars(|k| std::env::var(k).ok(), diff_dir, chrome_version)
+        Self::from_vars(env_var, diff_dir, chrome_version)
     }
 
     /// [`Baselines::from_env`] reading its variables through `get`.

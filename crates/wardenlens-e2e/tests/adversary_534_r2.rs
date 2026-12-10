@@ -104,7 +104,7 @@ async fn forward(f: &Fixture) {
 
 /// After back and then forward, a click on the section that back had shown must still update the address bar.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn after_back_and_forward_a_click_on_the_previous_section_updates_the_address_bar() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -132,7 +132,7 @@ async fn after_back_and_forward_a_click_on_the_previous_section_updates_the_addr
 
 /// Two forward, back two, forward one, then clicks: every click updates the address bar.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn after_two_backs_and_one_forward_every_click_updates_the_address_bar() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -164,7 +164,7 @@ async fn after_two_backs_and_one_forward_every_click_updates_the_address_bar() {
 
 /// Two clicks on the same link in one task: one entry, and back returns to the start.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_double_click_in_one_task_pushes_one_entry() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -188,7 +188,7 @@ async fn a_double_click_in_one_task_pushes_one_entry() {
 
 /// Signed in, opening login with a return route: the guard replaces login with the section (no login entry left).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn signed_in_login_with_next_is_replaced_by_the_section() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -214,7 +214,7 @@ async fn signed_in_login_with_next_is_replaced_by_the_section() {
 /// Over many steps: bursts of clicks in one task, each followed by back and forward. After every step the address
 /// bar, the shown section and `aria-current` agree, and a burst ends on its last click.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn bursts_back_and_forward_keep_the_address_bar_and_the_page_in_agreement() {
     const BURSTS: [&[&str]; 8] = [
         &["archive", "cameras"],

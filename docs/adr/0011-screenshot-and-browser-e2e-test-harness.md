@@ -529,7 +529,8 @@ is not available to an unprivileged user here (`unshare -rn true` fails with `wr
 process claim stays unmeasured**, and #285 or the owner picks another method on a host that allows it (a container or CI runner that
 permits `unshare --net`, a root-run `ip netns exec` with only `lo`, or a machine with no route) and records the result. Until then **the
 ADR's guarantees are limited to requests that pages make and that CDP reports.** `wss:` is also unmeasured (the loopback test server is
-plain HTTP, which ADR 0009 section 8.1 allows on loopback).
+plain HTTP, which ADR 0009 section 8.1 allows on loopback). *#473 re-checked on 2026-12-10: `unshare -rn true` and `unshare -n true` still fail here (`Operation not permitted`), so the measurement is **still not
+made**; no strace, no capture. The statement stands as written.*
 
 ### 4. The backend for pages
 
@@ -774,12 +775,13 @@ The harness sets all of the following before each shot; M2 measures each.
    - **Live tiles are masked, not seeked, and the mask covers the whole tile box.** A live tile's container (the box that holds the
      `<video>`, its overlays, its label and its status badge) carries the attribute `data-wl-live`, **has a fixed size set by the UI's
      own CSS** (never the `<video>` default of 300x150, and never a size taken from the stream), and the inspector style sheet of
-     item 4 adds `[data-wl-live] { visibility: hidden !important; }`, so the screenshot shows the page's own fixed-size background for
+     item 4 adds `[data-wl-live] * { visibility: hidden !important; }` (the descendant selector, because a child that sets `visibility: visible` itself would otherwise show through a hidden parent) and `[data-wl-live] { background: #000 !important; }`, so the screenshot shows the container's own fixed-size box on a solid black background for
      that box, a placeholder, and nothing inside it (overlays, badges, a changing resolution) can vary. (M20 masked the `<video>`
      itself inside a fixed tile; masking the container is the same mechanism, not separately measured.) Measured (M20): with the masking sheet and a video playing, three shots were identical and the frames kept
      arriving. **Live playback is verified separately** by a frame-arrival assertion: `requestVideoFrameCallback` (or
      `getVideoPlaybackQuality().totalVideoFrames`) must advance by at least N frames within the 20 s wait guard; the test fails if it
      does not. A live page screenshotted at the widths of section 7 shows at most 4 tiles (section 4, HTTP/1.1 limit).
+   *Amended by #473 r2 and r3 (#637):* the rules are `[data-wl-live] * { visibility: hidden !important; }` and `[data-wl-live] { background: #000 !important; }` (r2 hid the container itself, which let a regression in the tile's geometry go unseen: the box did not paint; now the box paints solid and only its contents are hidden). **No UI element sets `data-wl-live` yet**, so "live tiles are masked" is met on the harness side only (the sheet, its unit test and M45); until #637 puts the attribute on the live tile containers, a live-tile shot is not masked by this rule.
    - Masking is not used on the playback page, and seeking is not used on live tiles.
 
 8. **Random: a seeded shim (#471), not a UI rule.** `Math.random`, `crypto.getRandomValues` and `crypto.randomUUID` are replaced, in every
@@ -896,6 +898,13 @@ file's** hash, not a claim that regenerating gives the same bytes: the encoder i
 measured run), and another x264 build may differ. Regeneration is a manual, documented act, and a changed file is re-pinned in
 the same commit. ffmpeg is a **tool for maintainers, not a gate dependency**: the gate only reads the committed files.
 
+*Amended by #473:* `crates/wardenlens-e2e/fixtures/generate.sh <directory>` holds exactly the two commands above (a test with a fake ffmpeg pins
+every flag) and writes into a directory other than the fixtures directory, printing each file's SHA-256 beside the committed one; it never
+replaces a committed file. Run with ffmpeg 8.0.1 (Ubuntu 8.0.1-3ubuntu2) into `target/`, the MP4 was **byte-identical** to the committed file
+(`026e0286...407f`) and the Annex B stream was 25 949 bytes as recorded in M8. **The `.h264` is not committed:** nothing reads it, because the
+fake live source cuts the MP4 into fragments (`src/live.rs`), so the sentence above that makes it the source of truth for the fake live source
+is superseded; `fixtures/README` says so.
+
 ### 9. How `scripts/gate` runs it, and the Chrome-missing policy
 
 `scripts/gate-ui` already builds the bundle (ADR 0010 section 2, #284). **#285 adds one step after `scripts/ui-build`:**
@@ -939,7 +948,7 @@ section 7) and offline (`CARGO_NET_OFFLINE` and `RUSTUP_AUTO_INSTALL=0` are alre
   skip that an agent can set to get green defeats the gate, and a test that "passes" without a browser is the failure mode of
   ADR 0008's browser script (which prints `SKIP` and exits 0 unless `WARDENLENS_REQUIRE_BROWSER=1` or `CI=true`, ADR 0008 section
   11, its browser-test bullet). That script is **not changed by this ADR**, and its Chrome lookup differs from section 2's (see
-  there); follow-up F1 makes `gate-ui` export `WARDENLENS_REQUIRE_BROWSER=1` so it no longer skips inside the gate.
+  there); follow-up F1 makes `gate-ui` export `WARDENLENS_REQUIRE_BROWSER=1` so it no longer skips inside the gate (**the export is in place; the script it targets does not exist yet**, so nothing reads the variable today).
 - **Developers:** every other command works without Chrome (`cargo test --workspace` never starts a browser because the
   browser tests are `#[ignore]`d). To pass the full gate on a new host, install Google Chrome (Owner actions) or point
   `WARDENLENS_CHROME` at a Chromium. A missing tool is an environment error to fix, not a condition to hide.
@@ -958,6 +967,19 @@ matters to CI immediately. (3) When #286 adds the browser step it needs a Chrome
 a version that the baselines' sidecars accept or the owner accepts; whether a hosted runner image has Chrome was not checked.
 Until then the local gate is the only runner of the browser tests; the PR's verification statuses (`verify/*`) are the second
 line.
+
+*Amended by #473 (what was built):* the guard is `scripts/libtest-guard <cargo-status> <count-file> [capture]` (a separate script, tested on canned
+captures in `scripts/tests/libtest-guard.test.sh`: the abort capture, 0 passed, N-1, N+1, one failed, a missing, empty, two-line or malformed count file,
+the singular `running 1 test`, unmatched, doubled and stray lines, a hostile line), and `gate-ui` step 5 pipes the merged output through `tee` into a
+temporary capture and calls it; `gate-ui.test.sh` checks the exact command, that the step exports `WARDENLENS_UI_DIST` and
+`WARDENLENS_REQUIRE_BROWSER=1` itself (the export of F1 is in place; ADR 0008's browser script does not exist yet, so nothing reads it), and that every guard failure fails the step with exit 1. Every rule failure prints
+`gate-ui: e2e guard rule N: ...` with the numbers; all broken rules are listed. The count file must be one line holding a **positive** decimal integer of at most 6 digits, the exit status at most 3 digits (else exit 2) and each `passed` number at most 6 digits (a longer one is not `ok.`), so no bash arithmetic wraps at 2^64. `gate-ui` **refuses** (exit 1, a `gate-ui:` line naming the variable, before any build) a caller environment that sets `WARDENLENS_BLESS` or `WARDENLENS_WRITE_PNG_FIXTURE`, set at all: either would let the screenshot checks pass without comparing. The shell refusal sees only the environment of `gate-ui`; cargo's own configuration (an `[env]` table in the repository's `.cargo/config.toml`, in a parent directory's (every agent worktree under `.claude/worktrees/` sits inside the main checkout), in `~/.cargo/config.toml` or `$CARGO_HOME`, or `cargo --config env.X=...`) puts variables into the test process behind it, so **two further independent layers** close that channel: (a) `gate-ui` exports `WARDENLENS_E2E_GATE=1` around the run, and `bless_requested` and the PNG fixture writer of the crate **refuse whenever that variable is present, with any value** (`BaselineError::BlessInGate`, `FixtureWriteInGate`, the message names the variable): `[env]` cannot unset an inherited variable and a non-`force` entry cannot override one, so presence is the robust test; (b) `gate-ui` hashes every file under `crates/wardenlens-e2e` (baselines, `tests/fixtures`, `fixtures`, fonts, sources; with type, size and link target) before and after the run and **fails the step with a `gate-ui:` line if anything changed**, even when the guard said ok. The other variables the crate reads cannot weaken the run (`CI` and `GITHUB_ACTIONS` only make a bless refuse; `WARDENLENS_CHROME` picks a Chrome and an unusable one fails; `WARDENLENS_UI_DIST` is set by the step; `PATH` and `TMPDIR` are read but harmless). **Outside the guard's threat model** (each needs deliberate tampering with the host, not a stray variable or config key): a configured cargo runner (`CARGO_TARGET_<triple>_RUNNER`, `runner =`), `RUSTC_WRAPPER`, `BASH_ENV`, an exported `BASH_FUNC_cargo%%`, a fake `cargo` earlier on `PATH`, or a `WARDENLENS_CHROME` that points at a fake browser can all fake a passing run.
+**Known-failing tests are behind a Cargo feature, not run and not counted.** Three `#[ignore]`d tests fail today because of an open product bug
+(#529 the PNG decoder's per-block table rebuild, #571 a duplicate history entry, #586 a very large default font). They carry
+`#[cfg(feature = "known-failing")]`, so `gate-ui` (no features) neither runs nor counts them, and the workspace clippy (`--all-features`) still compiles
+them; the fix deletes the `cfg` line. `crates/wardenlens-e2e/tests/known_failing_473.rs` scans `src` and `tests`: **any** occurrence of the text `known-failing` is a violation unless it is the exact single-line `#[cfg(feature = "known-failing")]` on an attribute block (comment lines allowed) directly attached to a `fn` whose block, when it holds any other attribute (a test), also has a single-line `#[ignore = "... #NNN ..."]`, or to a `use`; so an inner `#![cfg]`, a cfg on a `mod`, `all(...)`, `cfg_attr`, a multi-line or differently spaced cfg and a mention in a string all fail. No test was deleted or silenced by name. `expected-tests.txt` is **300** at #473. The harness caps the Chromes at
+`E2E_BROWSERS = 2` itself (section 4), so `--test-threads` is left at libtest's default. **The whole run takes about 5 minutes, not "a few seconds"**
+(M44), so section 9's "the step runs in `--quick` as well" now costs five minutes there.
 
 ### 10. Dependencies #285 will ask the owner to approve
 
@@ -1399,6 +1421,19 @@ Only **worker** types kill at announce: a `rel=prerender` target is `other`, att
 the same task (its iframe removed at once) may never be announced, the reporter **watches** `Worker` and `SharedWorker` (every call is reported, then goes through to the original).
 After a deliberate kill the adopted page's `Session` answers `null` (and `navigate` succeeds) instead of a transport error, so the verdict is the check's.
 
+**M44. The whole e2e run (#473, Chrome 158, 4 cores, idle host).** `cargo test -p wardenlens-e2e --locked --tests -- --ignored` with the bundle built:
+**300 passed, 0 failed, 50 test binaries, 5 min 7 s wall** (3 min 54 s user), the per-binary `finished in` times summing to 306.7 s; `gate-ui` as a whole
+took the same 5 min 7 s on a warm build. Binaries run one after the other, tests inside one binary in parallel, at most two Chromes at once (section 4).
+
+**M45. Video through MediaSource (#473, `tests/playback_309.rs`).** A clip played through the production path (`fetch` into MediaSource, a `blob:` URL,
+320x180): (a) paused, with the `seeked` listener and the frame callback registered before the seek to 0.5 s, the video reported `paused`, not `seeking`,
+`readyState` >= 2, `currentTime` 0.5, and three shots were byte-identical (`a_clip_paused_and_seeked_through_media_source_shoots_identically`); without the
+`pause()` the same test failed (`paused` false, `currentTime` 0.5115 and moving), so the pause is what makes it stable. (b) With `data-wl-live` on the
+video's container, the inspector sheet's `[data-wl-live] * { visibility: hidden !important; }` and `[data-wl-live] { background: #000 !important; }` (first written without the descendant selector; r2 also hid the container, r3 paints it black instead) hid the video with the container's box unchanged and painting, three
+shots of the playing page were byte-identical and `currentTime` kept advancing after them (`a_playing_clip_under_the_live_mask_shoots_identically_while_it_keeps_playing`).
+The UI does not set `data-wl-live` on its tiles yet: the live-tile shots take no picture of a stream at all (the page is hidden first, which closes the stream),
+and the one-camera worlds of `live-motion-*` keep the "at most 4 tiles" bound. The UI attribute is ticket #637.
+
 ## Consequences
 
 - Easier: the router, its headers, CSP and cookie rules under test are production code; screenshots are byte-stable on this host
@@ -1429,7 +1464,7 @@ After a deliberate kill the adopted page's `Session` answers `null` (and `naviga
 | #297 login | e2e through the #285 harness against the fake API: wrong password shows the error, correct lands on Live, logout returns to login (the real login route and verify against the committed PHC constant, section 4; no SMIL and no animation-frame canvas on the login page, section 5; any page video is paused and seeked); a `401` from any API call returns to login and keeps the requested route (the fake `SessionStore` revokes the session mid-test); `autocomplete=current-password`; after login `localStorage` and `sessionStorage` are empty (`Runtime.evaluate` on `localStorage.length` and `sessionStorage.length`); the login page in the ten-shot matrix with committed baselines; the test password is a synthetic documented constant |
 | #283 UI shell (merged) | amended in practice by #285: the reduced-motion rule and `data-wl-ready` are added to the shell by #285 (a small UI change in the same PR) |
 | #286 CI (human; blocked by #285, so it comes after) | adds the steps CI lacks today (section 9): wasm32 target, `wasm-bindgen-cli`, UI build, a Chrome that starts with the sandbox, whose version the baselines' sidecars accept or the owner accepts, `WARDENLENS_CHROME` if it is not at a default path, and the e2e run; **#285 does not wait for it** |
-| ADR 0008 browser script (follow-up F1) | `gate-ui` exports `WARDENLENS_REQUIRE_BROWSER=1` so the script never skips inside the gate |
+| ADR 0008 browser script (follow-up F1) | `gate-ui` exports `WARDENLENS_REQUIRE_BROWSER=1` so the script never skips inside the gate (the export is done; the script does not exist in the tree yet) |
 
 ## Owner actions (one-time)
 
@@ -1458,7 +1493,7 @@ After a deliberate kill the adopted page's `Session` answers `null` (and `naviga
    tests advance the clock and wait on the DOM result. No virtual time.
 7. **Baseline size and churn.** About 290 KB per page and 10 shots at the measured size; PNGs are not re-compressed. If the set grows
    past a few MB, #285's follow-up moves them to a size budget check rather than a different store.
-8. **F1** (section 9): make the gate set `WARDENLENS_REQUIRE_BROWSER=1` for ADR 0008's script, and unify its Chrome lookup with
+8. **F1** (section 9): the gate exports `WARDENLENS_REQUIRE_BROWSER=1` for ADR 0008's script (done; the script does not exist in the tree yet, so nothing reads it), and unify its Chrome lookup with
    section 2. Proposed ticket, not created here.
 9. **F3** (section 4): an HTTP/2 (TLS) variant of the harness once #295 lands, so the h2 path and the six-connection limit's absence
    are tested; until then live pages are capped at 4 tiles. Proposed ticket, not created here.
@@ -1466,7 +1501,7 @@ After a deliberate kill the adopted page's `Session` answers `null` (and `naviga
     (section 4). A host with much less memory edits the constant.
 11. **A Chrome that never answers** is bounded by the 8 s launch guard; a renderer that hangs after launch by the 20 s command and wait
     guards and the 60 s test guard. Neither was measured with a real hang.
-12. **The MSE path for video** and live-tile frame arrival are unmeasured (section 5 item 7); #285 measures them.
+12. **The MSE path for video** is measured by #473 (M45 and the `playback_309` tests). **Live-tile frame arrival is still open:** no UI element sets `data-wl-live` (#637), so the live-tile mask and frame assertion are not exercised against the real tiles. The browser-traffic measurement of risk 5 remains open.
 13. **The leftover profile directory** after a SIGKILL of the harness (section 2) is removed by the next run's prefix-matched cleanup, not
     by the killed run.
 14. **Workers and service workers** are attached and fail the test, but interception inside them is unmeasured (section 3 item 7).

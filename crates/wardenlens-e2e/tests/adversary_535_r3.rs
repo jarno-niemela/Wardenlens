@@ -81,7 +81,7 @@ async fn measure(f: &Fixture) -> Value {
 /// A window made narrower (and across the 600 px breakpoint, where the tab bar takes 3.5rem from the
 /// height) gives the live page less room; the tiles must shrink with it, never hold the grid row open.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_live_page_fits_after_the_window_gets_narrower() {
     tokio::time::timeout(GUARD, async {
         let f = start().await;
@@ -105,7 +105,7 @@ async fn the_live_page_fits_after_the_window_gets_narrower() {
 
 /// The step that removes room vertically at once: 600 px (rail) to 599 px (tab bar below the page).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_live_page_fits_after_crossing_into_the_phone_layout() {
     tokio::time::timeout(GUARD, async {
         let f = start().await;
@@ -130,7 +130,7 @@ async fn the_live_page_fits_after_crossing_into_the_phone_layout() {
 /// The top bar grows (a staging badge and a failed sign-out) after the tiles were laid out: the page must
 /// still fit (the round-3 test adds them before the first width and only ever widens the window).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_live_page_fits_when_the_bar_grows_after_layout() {
     tokio::time::timeout(GUARD, async {
         let f = start().await;
@@ -160,7 +160,7 @@ async fn the_live_page_fits_when_the_bar_grows_after_layout() {
 
 /// Control: a fresh load at each width (no shrink history) fits.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_live_page_fits_when_the_window_only_gets_wider() {
     tokio::time::timeout(GUARD, async {
         let f = start().await;
@@ -185,7 +185,7 @@ async fn the_live_page_fits_when_the_window_only_gets_wider() {
 /// with a toolbar the live row is not taller than what is visible (headless Chrome has vh == dvh, so the computed
 /// value cannot tell them apart: the rule's own last `min-height` declaration is read too).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_shell_min_height_equals_the_visible_viewport_height() {
     tokio::time::timeout(GUARD, async {
         let f = start().await;

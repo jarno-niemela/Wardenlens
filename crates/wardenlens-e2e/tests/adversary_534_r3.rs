@@ -102,7 +102,7 @@ async fn path(f: &Fixture) -> String {
 /// history entry: a same-URL link navigation replaces in a browser, and the router does not push it either when
 /// its stack is in step. Then back must leave the section.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn after_back_and_forward_clicking_the_current_section_adds_no_history_entry() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -137,7 +137,7 @@ async fn after_back_and_forward_clicking_the_current_section_adds_no_history_ent
 
 /// Same as above with no back and forward at all: clicking the current section adds no entry (control).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn clicking_the_current_section_adds_no_history_entry() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -270,19 +270,19 @@ async fn check_walk(seed: u64, other_sections_only: bool) {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_long_walk_of_clicks_backs_and_forwards_matches_the_history_model_seed_1() {
     check_walk(1, false).await;
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_long_walk_of_clicks_backs_and_forwards_matches_the_history_model_seed_534() {
     check_walk(534, false).await;
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_long_walk_of_clicks_backs_and_forwards_matches_the_history_model_seed_77() {
     check_walk(77, false).await;
 }
@@ -291,7 +291,7 @@ async fn a_long_walk_of_clicks_backs_and_forwards_matches_the_history_model_seed
 /// section. No entry is added on the way (the workaround must not push on the guard's replaces), and the
 /// address bar has no query left.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_login_round_trip_through_next_adds_no_history_entry() {
     tokio::time::timeout(GUARD, async {
         start()
@@ -326,7 +326,7 @@ async fn the_login_round_trip_through_next_adds_no_history_entry() {
 /// The walks above with clicks on the shown section left out: only link navigations to another path, back and
 /// forward. Every step must match the model.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #553 wires gate-ui"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_long_walk_without_clicks_on_the_shown_section_matches_the_history_model() {
     for seed in [1, 77, 534, 2024, 9] {
         check_walk(seed, true).await;

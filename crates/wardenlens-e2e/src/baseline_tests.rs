@@ -246,6 +246,95 @@ fn the_run_takes_its_bless_switch_and_its_refusal_from_the_environment() {
     ));
 }
 
+/// The gate marker (ADR 0011 section 9, #473 r3): cargo's `[env]` can put `WARDENLENS_BLESS=1` into the test process,
+/// but it cannot remove the marker `scripts/gate-ui` exports, so a bless with the marker present at all (any value,
+/// even empty) is refused, with or without CI variables; without a bless the marker changes nothing.
+#[test]
+fn a_bless_with_the_gate_marker_present_is_refused_whatever_its_value() {
+    for marker in ["1", "0", "", "false", " "] {
+        for ci in [None, Some("true")] {
+            let get = |k: &str| match k {
+                "WARDENLENS_BLESS" => Some("1".to_owned()),
+                GATE_MARKER => Some(marker.to_owned()),
+                "CI" => ci.map(str::to_owned),
+                _ => None,
+            };
+            match bless_requested(get) {
+                Err(BaselineError::BlessInGate { variable }) => assert_eq!(variable, GATE_MARKER),
+                other => panic!("marker {marker:?} ci {ci:?}: {other:?}"),
+            }
+        }
+    }
+    let no_bless = |k: &str| (k == GATE_MARKER).then(|| "1".to_owned());
+    assert!(!bless_requested(no_bless).unwrap());
+    let other_bless = |k: &str| match k {
+        "WARDENLENS_BLESS" => Some("0".to_owned()),
+        GATE_MARKER => Some("1".to_owned()),
+        _ => None,
+    };
+    assert!(!bless_requested(other_bless).unwrap());
+}
+
+#[test]
+fn the_gate_refusals_name_the_marker_and_say_what_to_do() {
+    let m = BaselineError::BlessInGate {
+        variable: GATE_MARKER,
+    }
+    .to_string();
+    assert!(
+        m.contains("WARDENLENS_E2E_GATE is set") && m.contains("developer machine"),
+        "{m}"
+    );
+    let m = BaselineError::FixtureWriteInGate {
+        variable: GATE_MARKER,
+    }
+    .to_string();
+    assert!(
+        m.contains("WARDENLENS_E2E_GATE is set") && m.contains("outside the gate"),
+        "{m}"
+    );
+}
+
+#[test]
+fn a_baselines_store_built_with_the_marker_refuses_a_bless() {
+    let get = |k: &str| match k {
+        "WARDENLENS_BLESS" => Some("1".to_owned()),
+        GATE_MARKER => Some(String::new()),
+        _ => None,
+    };
+    assert!(matches!(
+        Baselines::from_vars(get, PathBuf::from("/nonexistent-diffs"), V1).unwrap_err(),
+        BaselineError::BlessInGate { .. }
+    ));
+}
+
+#[test]
+fn the_fixture_write_is_refused_with_the_marker_present() {
+    let vars = |write: Option<&'static str>, marker: Option<&'static str>| {
+        move |k: &str| {
+            match k {
+                "WARDENLENS_WRITE_PNG_FIXTURE" => write,
+                GATE_MARKER => marker,
+                _ => None,
+            }
+            .map(str::to_owned)
+        }
+    };
+    assert!(!fixture_write_requested(vars(None, None)).unwrap());
+    assert!(!fixture_write_requested(vars(Some("0"), None)).unwrap());
+    assert!(fixture_write_requested(vars(Some("1"), None)).unwrap());
+    assert!(!fixture_write_requested(vars(None, Some("1"))).unwrap());
+    assert!(!fixture_write_requested(vars(Some("yes"), Some("1"))).unwrap());
+    for marker in ["1", "0", ""] {
+        assert!(matches!(
+            fixture_write_requested(vars(Some("1"), Some(marker))),
+            Err(BaselineError::FixtureWriteInGate {
+                variable: GATE_MARKER
+            })
+        ));
+    }
+}
+
 // ---- check without bless ----
 
 #[test]

@@ -177,7 +177,7 @@ async fn assert_layout(f: &Fixture, width: u32, long_user: bool) {
 
 /// The layout and overflow facts at the phone widths and the breakpoint, in both themes (no baselines).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_shell_holds_at_the_narrow_widths_and_the_breakpoint() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
@@ -201,7 +201,7 @@ async fn the_shell_holds_at_the_narrow_widths_and_the_breakpoint() {
 /// onto a second row, the brand and the camera health stay whole (they do not shrink), and nothing leaves
 /// the bar.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_long_user_name_wraps_without_cutting_the_brand_or_the_health_slot() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
@@ -224,7 +224,7 @@ async fn a_long_user_name_wraps_without_cutting_the_brand_or_the_health_slot() {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_shell_matches_its_ten_baselines() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
@@ -336,7 +336,7 @@ async fn heading(page: &Session) -> Option<String> {
 /// Each Enter must also move the address bar: after it the test waits for `location.pathname` to be the section's
 /// path (a link navigation pushes its history entry, #534), as well as for `aria-current` and the settled route.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn keyboard_only_navigation_reaches_every_section() {
     // The sections in navigation order and the heading each page shows (`routes::Section::label`).
     const SECTIONS: [(&str, &str); 5] = [
@@ -409,7 +409,7 @@ async fn fetched(f: &Fixture, path: &str) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_deep_link_reload_of_every_root_returns_the_application_and_lands_on_the_route() {
     let roots = roots();
     assert!(roots.contains(&"login") && roots.len() >= 6, "{roots:?}");
@@ -474,7 +474,7 @@ async fn a_deep_link_reload_of_every_root_returns_the_application_and_lands_on_t
 // ---- CSS-only styling ----
 
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn styling_is_css_only_on_every_page() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
@@ -548,7 +548,7 @@ const ADD_BADGE_AND_ERROR: &str = "(() => { const h = document.querySelector('he
 /// and a failed sign-out wrap it onto more rows, at every width): the document never scrolls sideways or
 /// down, and the page ends where the main area ends.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_live_page_fits_under_a_taller_top_bar_at_every_width() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
@@ -584,7 +584,7 @@ async fn the_live_page_fits_under_a_taller_top_bar_at_every_width() {
 /// The compact padding of the sign-out button on phones applies (it is declared after the base rule, so it
 /// wins), and the base padding applies from 600 px.
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_sign_out_button_is_compact_on_phones_only() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
@@ -611,7 +611,7 @@ async fn the_sign_out_button_is_compact_on_phones_only() {
 /// The failed sign-out alert has a row of its own below the other items of the bar, at every width (never
 /// squeezed beside them).
 #[tokio::test]
-#[ignore = "needs Chrome and the UI bundle; run by hand until #473 wires the gate-ui step"]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_sign_out_error_has_its_own_row_below_the_bar_items() {
     tokio::time::timeout(GUARD, async {
         let f = real_fixture().await;
