@@ -76,12 +76,22 @@ const PROBE: &str = r"(async () => {
     out.temporalZone = Temporal.Now.timeZoneId();
   }
   // performance.now() is real: not negative, and strictly increasing across two animation frames. The
-  // frozen sources do not move meanwhile.
+  // frozen sources do not move meanwhile. Two frames can land inside one timer tick (the clock is
+  // coarsened, and a loaded host runs both callbacks back to back), so each step waits for a frame and then
+  // polls, bounded, until the reading is above the last one. A frozen performance.now never rises, and
+  // the bound turns that into false.
+  const advance = async (prev) => {
+    await new Promise((r) => requestAnimationFrame(r));
+    for (let i = 0; i < 2000; i++) {
+      const t = performance.now();
+      if (t > prev) return t;
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    return performance.now();
+  };
   const p0 = performance.now();
-  await new Promise((r) => requestAnimationFrame(r));
-  const p1 = performance.now();
-  await new Promise((r) => requestAnimationFrame(r));
-  const p2 = performance.now();
+  const p1 = await advance(p0);
+  const p2 = await advance(p1);
   out.perfNow = [p0 >= 0, p1 > p0, p2 > p1];
   out.dateNowAfterFrames = Date.now();
   out.timeOriginAfterFrames = performance.timeOrigin;
