@@ -49,6 +49,9 @@ const GUARDED: &[&str] = &[
     // (`js_name = fetch`), or `fetch` read off the window by name (`Reflect::get`).
     "js_name",
     "Reflect",
+    // The API URL builder: a page that builds an API URL can hand it to a media element or a link, and the browser then
+    // makes a request the hooked client never sees.
+    "build_url",
 ];
 
 /// Prefixes of guarded words.
@@ -108,6 +111,36 @@ const ALLOWED: &[Allowed] = &[
         uses: &[("fetch_with_str_and_init", 1)],
         proof: "after_error(",
         reason: "a raw media fetch (the clip and recap bodies are streamed): it ends the session itself on a 401",
+    },
+    Allowed {
+        file: "recorded.rs",
+        function: "fetch_clip",
+        uses: &[("build_url", 1)],
+        proof: "fetch_media(",
+        reason: "builds the clip URL and passes it only to `fetch_media`, which ends the session itself on a 401",
+    },
+    Allowed {
+        file: "recorded.rs",
+        function: "fetch_recap",
+        uses: &[("build_url", 1)],
+        proof: "fetch_media(",
+        reason: "builds the recap URL and passes it only to `fetch_media`, which ends the session itself on a 401",
+    },
+    Allowed {
+        file: "player.rs",
+        function: "live_path",
+        uses: &[("build_url", 1)],
+        proof: "build_url(",
+        reason: "builds a tile's stream path for `run_http` and `run_ws`; the 401 of that stream is #647 (a 401 on a \
+                 live stream tile ends the session at once)",
+    },
+    Allowed {
+        file: "event_link.rs",
+        function: "open",
+        uses: &[("build_url", 1)],
+        proof: "EventSocket::open(",
+        reason: "builds the event socket's path for `EventSocket::open`; the session probe after repeated failed \
+                 reconnects is #648",
     },
     Allowed {
         file: "player.rs",
@@ -359,6 +392,35 @@ fn colon_follows(c: &[char], j: usize) -> bool {
     c.get(j) == Some(&':') && c.get(j + 1) != Some(&':')
 }
 
+/// Whether the `const NAME: T` whose name ends at `c[from]` is an item, which ends in `= ..;`, and not a const generic
+/// parameter (`<const N: usize>`, `<const N: usize, T>`), which ends at the `>` or `,` that closes its type. Angle
+/// brackets, parentheses, brackets and braces are tracked, so the commas and `>` inside the type do not count, and the
+/// `>` of `->` is no closer.
+fn const_item_has_initialiser(c: &[char], from: usize) -> bool {
+    let (mut angle, mut depth) = (0_usize, 0_usize);
+    let mut prev = ' ';
+    for &ch in c.iter().skip(from) {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            '<' if depth == 0 => angle += 1,
+            '>' if depth == 0 && prev != '-' => match angle.checked_sub(1) {
+                Some(a) => angle = a,
+                None => return false,
+            },
+            ',' if depth == 0 && angle == 0 => return false,
+            '=' if depth == 0 && angle == 0 => return true,
+            ';' if depth == 0 => return true,
+            _ => {}
+        }
+        prev = ch;
+    }
+    false
+}
+
 /// The end of the item behind the `#[cfg(test)]` that ends at `after_marker`, when what follows is a whole item (more
 /// attributes, then qualifiers, then an item keyword), else `None`. A field, a variant, a parameter, a match arm, a
 /// struct-expression field, an inline `const { .. }` block, an `unsafe { .. }` or `async { .. }` block or a `let`
@@ -394,7 +456,11 @@ fn test_item(c: &[char], after_marker: usize) -> Option<usize> {
             "extern" | "unsafe" | "async" | "default" => j = after,
             "const" if ["fn", "unsafe", "async", "extern"].contains(&next.as_str()) => j = after,
             // `const NAME: T = ..;` and `const _: T = ..;`; `const { .. }` is an expression.
-            "const" if !next.is_empty() && colon_follows(c, after_next) => {
+            "const"
+                if !next.is_empty()
+                    && colon_follows(c, after_next)
+                    && const_item_has_initialiser(c, after_next) =>
+            {
                 return item_end(c, start, "const");
             }
             "static" => {
@@ -474,7 +540,8 @@ fn find_use(code: &str) -> Option<usize> {
         let at = from + p;
         let before_ok = at == 0 || !(is_ident(char::from(b[at - 1])) || b[at - 1] == b'#');
         let after_ok = b.get(at + 3).is_some_and(u8::is_ascii_whitespace);
-        if before_ok && after_ok {
+        let after_plus = code[..at].trim_end().ends_with('+');
+        if before_ok && after_ok && !after_plus {
             return Some(at);
         }
         from = at + 3;
@@ -551,6 +618,13 @@ fn scan(file: &str, source: &str) -> Scan {
             problems.push(format!("{file}: `{word}` is not allowed in a page"));
         }
     }
+    for (target, test_only) in module_inclusions(file, source) {
+        if !test_only && target.starts_with("../") {
+            problems.push(format!(
+                "{file}: a `mod` reads `{target}`, outside `src/`, which the scan never reads"
+            ));
+        }
+    }
     let functions = functions(&code);
     let mut counted = BTreeMap::new();
     for f in &functions {
@@ -578,8 +652,60 @@ fn used_as_a_value(text: &str, word: &str) -> bool {
             && !c.get(at + w.len()).is_some_and(|&x| is_ident(x))
             && {
                 let next = skip_space(&c, at + w.len());
-                c.get(next) == Some(&'(') || c[next.min(c.len())..].starts_with(&[':', ':'])
+                c.get(next) == Some(&'(')
+                    || c[next.min(c.len())..].starts_with(&[':', ':'])
+                    || qualified_path_start(&c, at, next)
             }
+    })
+}
+
+/// Whether the word at `c[at..]` is the self type of a qualified path, `<W>::..` or `<W as X>::..`: a `<` that starts
+/// a path (not generic arguments: the character before it is not an identifier, `:` or `>`) comes before it, and `>`
+/// or `as` follows it (`next` is the index after the whitespace behind the word).
+fn qualified_path_start(c: &[char], at: usize, next: usize) -> bool {
+    let before = c[..at].iter().rposition(|x| !x.is_whitespace());
+    let Some(open) = before.filter(|&p| c[p] == '<') else {
+        return false;
+    };
+    let generic = c[..open]
+        .iter()
+        .rev()
+        .find(|x| !x.is_whitespace())
+        .is_some_and(|&x| is_ident(x) || x == ':' || x == '>');
+    !generic && (c.get(next) == Some(&'>') || word_at(c, next) == "as")
+}
+
+/// The guarded words that a local `type NAME = ..;` in `text` aliases: the alias hides later uses of the word.
+fn aliased_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(p) = rest.find("type") {
+        let before_ok = rest[..p]
+            .chars()
+            .next_back()
+            .is_none_or(|x| !is_ident(x) && x != '#');
+        let tail = &rest[p + 4..];
+        rest = tail;
+        if !before_ok || !tail.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let statement = &tail[..tail.find(';').unwrap_or(tail.len())];
+        out.extend(
+            words(statement)
+                .into_iter()
+                .filter(|w| guarded(w))
+                .map(str::to_owned),
+        );
+    }
+    out
+}
+
+/// Whether `text` holds `token` not as the end of a longer identifier: the character before it is not an identifier
+/// character (`skip_after_error(` is not `after_error(`).
+fn has_token(text: &str, token: &str) -> bool {
+    let first_is_ident = token.chars().next().is_some_and(is_ident);
+    text.match_indices(token).any(|(at, _)| {
+        !first_is_ident || text[..at].chars().next_back().is_none_or(|p| !is_ident(p))
     })
 }
 
@@ -618,8 +744,14 @@ fn problems(files: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
             // Every function of the name needs the proof: the counts are summed over them, so one proof must not
             // cover a second function that holds the call.
             for func in &same_named {
-                if !func.text.contains(a.proof) {
+                if !has_token(&func.text, a.proof) {
                     out.push(format!("{file}::{} lost `{}`", a.function, a.proof));
+                }
+                for word in aliased_words(&func.text) {
+                    out.push(format!(
+                        "{file}::{} aliases `{word}` with a local `type`",
+                        a.function
+                    ));
                 }
                 // A pin without a proof is a type only: the guarded word is never called or built (`X::new(..)`,
                 // `X(..)`), so it cannot open anything.
@@ -706,6 +838,56 @@ fn path_attribute(attribute: &str) -> Option<String> {
     Some(rest[..rest.find('"')?].to_owned())
 }
 
+/// `path` with its `.` segments dropped and its `..` segments applied; a `..` that leaves the root stays, so the result
+/// then starts with `../` (a path outside `src/`).
+fn normalise(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "." | "" => {}
+            ".." if parts.last().is_some_and(|&p| p != "..") => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// The names of the inline modules (`mod a { .. }`) that enclose `blanked[at]`, outermost first.
+fn enclosing_inline_modules(blanked: &[char], at: usize) -> Vec<String> {
+    let mut stack: Vec<Option<String>> = Vec::new();
+    for (k, &ch) in blanked.iter().enumerate().take(at) {
+        match ch {
+            '{' => {
+                let head: String = blanked[..k].iter().collect();
+                let head = head.trim_end();
+                let name: String = head
+                    .chars()
+                    .rev()
+                    .take_while(|&x| is_ident(x))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let keyword = head[..head.len() - name.len()].trim_end();
+                let is_mod = !name.is_empty()
+                    && keyword.ends_with("mod")
+                    && keyword[..keyword.len() - 3]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|x| !is_ident(x) && x != '#');
+                stack.push(is_mod.then_some(name));
+            }
+            '}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.into_iter().flatten().collect()
+}
+
 /// Every file a `mod name;` declaration of `file` includes, with whether that declaration is test-only: by its
 /// `#[path = ".."]`, or by the default module path (`dir/name.rs`, `dir/name/mod.rs`; below `dir/stem/` for a file that
 /// is not a crate root or a `mod.rs`).
@@ -755,11 +937,24 @@ fn module_inclusions(file: &str, source: &str) -> Vec<(String, bool)> {
                 k += 1;
             }
         }
+        let mut inline = enclosing_inline_modules(&blanked, at).join("/");
+        if !inline.is_empty() {
+            inline.push('/');
+        }
         if let Some(p) = path {
-            out.push((format!("{dir}{p}"), test_only));
+            // A `#[path]` is relative to the file's directory, or below the inline modules' directories inside them.
+            let from = if inline.is_empty() {
+                dir.to_owned()
+            } else {
+                format!("{base}{inline}")
+            };
+            out.push((normalise(&format!("{from}{p}")), test_only));
         } else {
-            out.push((format!("{base}{name}.rs"), test_only));
-            out.push((format!("{base}{name}/mod.rs"), test_only));
+            out.push((normalise(&format!("{base}{inline}{name}.rs")), test_only));
+            out.push((
+                normalise(&format!("{base}{inline}{name}/mod.rs")),
+                test_only,
+            ));
         }
     }
     out
@@ -1676,4 +1871,266 @@ fn a_file_also_included_live_or_under_another_cfg_is_scanned() {
         let found = test_only_files(&files);
         assert_eq!(found.len() == 1, left_out, "{n}: {found:?}");
     }
+}
+
+// ---- adversary, round 4 --------------------------------------------------------------------------------------------
+
+/// A media element or a link pointed at an API URL is a request the browser makes without the hooked client: a `401`
+/// on it only breaks the picture. `build_url` (the API URL builder) is the tell, and the scan does not guard it.
+#[test]
+fn adv4_a_media_element_loading_an_api_url_is_caught() {
+    let passed = [
+        "fn play(video: &HtmlVideoElement) {\n    let url = build_url(&GET_CLIP, &[(\"id\", cam)], &q).unwrap_or_default();\n    video.set_src(&url);\n}\n",
+        "fn Thumb() -> impl IntoView {\n    let url = build_url(&GET_RECAP, &[(\"id\", cam)], &[]).ok();\n    view! { <video src=url autoplay=true/> }\n}\n",
+        "fn save(link: &HtmlAnchorElement) {\n    let url = build_url(&GET_CLIP, &[(\"id\", cam)], &q).unwrap_or_default();\n    link.set_href(&url);\n    link.click();\n}\n",
+    ]
+    .into_iter()
+    .enumerate()
+    .filter(|(_, src)| one("a.rs", src).is_empty())
+    .map(|(n, _)| n)
+    .collect::<Vec<_>>();
+    assert_eq!(passed, Vec::<usize>::new(), "rows that passed the scan");
+}
+
+/// A type-only pin may not call its guarded word; a qualified path (`<WebSocket>::new`) calls it without `WebSocket`
+/// being followed by `::` or `(`.
+#[test]
+fn adv4_a_type_only_pin_cannot_open_a_socket_through_a_qualified_path() {
+    let src = "fn publish_count() {\n    let s = <WebSocket>::new(&url);\n}\n";
+    let found = problems(&[("player.rs".into(), src.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("publish_count is pinned as a type only")),
+        "a socket opened as `<WebSocket>::new` in a type-only pin passed: {found:?}"
+    );
+}
+
+/// The proof must be the function's own handling of the `401`, not a longer name that ends in the same letters.
+#[test]
+fn adv4_a_proof_inside_a_longer_name_is_not_a_proof() {
+    let src = "async fn fetch_media() {\n    let p = window.fetch_with_str_and_init(url, &init);\n    skip_after_error(p);\n}\n";
+    let found = problems(&[("recorded.rs".into(), src.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("fetch_media lost `after_error(`")),
+        "`skip_after_error(` passed as the proof `after_error(`: {found:?}"
+    );
+}
+
+/// A live `mod` whose `#[path]` reaches the same file by another spelling (`../`, `./`) still includes it: the file
+/// must be scanned even when a test-only `mod` names it too.
+#[test]
+fn adv4_a_live_path_with_dot_segments_still_scans_the_file() {
+    let test_only_mod = "#[cfg(test)]\n#[path = \"t.rs\"]\nmod t;\n";
+    let target = pair(
+        "t.rs",
+        "pub fn load() { let c = Client::new(FetchTransport); }\n",
+    );
+    let parent = [
+        pair("lib.rs", test_only_mod),
+        pair("stream/mod.rs", "#[path = \"../t.rs\"]\nmod u;\n"),
+        target.clone(),
+    ];
+    let dot = [
+        pair(
+            "lib.rs",
+            &format!("#[path = \"./t.rs\"]\nmod u;\n{test_only_mod}"),
+        ),
+        target,
+    ];
+    let left_out: Vec<(&str, Vec<String>)> = [
+        ("../", test_only_files(&parent)),
+        ("./", test_only_files(&dot)),
+    ]
+    .into_iter()
+    .filter(|(_, found)| !found.is_empty())
+    .collect();
+    assert_eq!(
+        left_out,
+        Vec::new(),
+        "a file a live mod includes was left out"
+    );
+}
+
+/// `mod x;` inside an inline `mod net { .. }` reads `net/x.rs`, not `x.rs`: the scan must not take that live inclusion
+/// for another file and then leave `net/x.rs` out because a test-only `mod` also names it.
+#[test]
+fn adv4_a_mod_inside_an_inline_module_is_resolved_below_it() {
+    let files = [
+        pair(
+            "lib.rs",
+            "mod net {\n    pub mod fetcher;\n}\n#[cfg(test)]\n#[path = \"net/fetcher.rs\"]\nmod fetcher_tests;\n",
+        ),
+        pair(
+            "net/fetcher.rs",
+            "pub fn load() { let c = Client::new(FetchTransport); }\n",
+        ),
+    ];
+    assert_eq!(
+        test_only_files(&files),
+        Vec::<String>::new(),
+        "a live file reached through an inline module was left out"
+    );
+}
+
+/// A live `#[path]` that leaves `src/` pulls in code the walk never reads: the same as `include!`, which is forbidden.
+#[test]
+fn adv4_a_page_including_a_file_outside_src_is_caught() {
+    let src = "#[path = \"../extra/net.rs\"]\nmod net;\nfn f() {}\n";
+    assert!(
+        !one("lib.rs", src).is_empty(),
+        "a module read from outside src/ passed"
+    );
+}
+
+/// A `#[cfg(test)]` on a const generic parameter is not an item: it must not blank the function behind it.
+#[test]
+fn adv4_a_cfg_test_const_generic_parameter_hides_nothing() {
+    for (n, src) in [
+        "fn load<#[cfg(test)] const N: usize>() {\n    let c = Client::new(FetchTransport);\n}\nstruct After;\n",
+        "impl<#[cfg(test)] const N: usize> S {\n    fn load() { let c = Client::new(FetchTransport); }\n}\nstruct After;\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(caught("a.rs", src, "load"), "row {n}: {:?}", one("a.rs", src));
+    }
+}
+
+/// Kept behaviour: the item keyword rules after round 4. `unsafe`/`async`/`default`/`extern` before an item, and
+/// `const`/`static` items, are dropped whole; the same words in expressions are live.
+#[test]
+fn adv4_qualifier_words_in_expressions_and_fields_stay_live() {
+    for (n, src) in [
+        "fn load() { let s = S { #[cfg(test)] default: 1, c: Client::new(T) }; }\n",
+        "fn load() { match x { #[cfg(test)] default => 1, _ => { Client::new(T); 2 } }; }\n",
+        "fn load() { #[cfg(test)] static move || probe(); Client::new(T); }\n",
+        "fn load() { #[cfg(test)] const { 1 } + 2; Client::new(T); }\n",
+        "fn load() { #[cfg(test)] unsafe extern_call(); Client::new(T); }\n",
+        "fn load() { let s = S { #[cfg(test)] r#static: 1, c: Client::new(T) }; }\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            caught("a.rs", src, "load"),
+            "row {n}: {:?}",
+            one("a.rs", src)
+        );
+    }
+}
+
+/// Kept behaviour: a test-only mod in a non-`mod.rs` file resolves below the file's stem, and `mod.rs` below its dir.
+#[test]
+fn adv4_default_module_paths_follow_the_file_kind() {
+    let incl = module_inclusions("stream/socket.rs", "#[cfg(test)]\nmod tests;\n");
+    assert!(
+        incl.contains(&("stream/socket/tests.rs".to_owned(), true)),
+        "{incl:?}"
+    );
+    let incl = module_inclusions("stream/mod.rs", "#[cfg(test)]\nmod tests;\n");
+    assert!(
+        incl.contains(&("stream/tests.rs".to_owned(), true)),
+        "{incl:?}"
+    );
+    let incl = module_inclusions(
+        "stream/socket.rs",
+        "#[cfg(test)]\n#[path = \"x.rs\"]\nmod tests;\n",
+    );
+    assert_eq!(incl, vec![("stream/x.rs".to_owned(), true)]);
+}
+
+// ---- round 5: the classes behind the adversary's rows ----------------------------------------------------------------
+
+#[test]
+fn a_type_only_pin_rejects_every_qualified_spelling_and_a_local_alias_but_not_generic_arguments() {
+    let pinned = |body: &str| {
+        problems(
+            &[(
+                "player.rs".into(),
+                format!("fn publish_count() {{ {body} }}\n"),
+            )],
+            ALLOWED,
+        )
+        .iter()
+        .any(|p| p.contains("publish_count is pinned as a type only"))
+    };
+    for body in [
+        "let s = <WebSocket as Open>::new(&u);",
+        "let s = < WebSocket >::new(&u);",
+        "let s = (<WebSocket>::new)(&u);",
+    ] {
+        assert!(pinned(body), "{body}");
+    }
+    for body in [
+        "let s: Option<WebSocket> = None;",
+        "let s: Vec<WebSocket> = v; let t = Vec::<WebSocket>::new();",
+    ] {
+        assert!(!pinned(body), "{body}");
+    }
+    // A local alias hides the word from the count: a violation in any pinned function.
+    let alias = "fn publish_count() { type W = WebSocket; let s = W::new(&u); }\n";
+    let found = problems(&[("player.rs".into(), alias.into())], ALLOWED);
+    assert!(
+        found.iter().any(|p| p.contains("aliases `WebSocket`")),
+        "{found:?}"
+    );
+    // `type` inside a longer word is no alias.
+    let longer = "fn publish_count() { let subtype = 1; let mytype = WebSocket::NAME; }\n";
+    let found = problems(&[("player.rs".into(), longer.into())], ALLOWED);
+    assert!(!found.iter().any(|p| p.contains("aliases")), "{found:?}");
+}
+
+#[test]
+fn const_items_with_generic_types_are_still_dropped_whole() {
+    for (n, init) in [
+        "const X: HashMap<A, B> = Client::new(T);",
+        "const F: fn(u8) -> u8 = Client::new(T);",
+        "const A: [Client; 2] = [Client::new(T), Client::new(T)];",
+        "const X: Option<A> = Some(Client::new(T));",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let src = format!("#[cfg(test)]\n{init}\nfn load() {{}}\n");
+        assert_eq!(one("a.rs", &src), Vec::<String>::new(), "row {n}");
+    }
+    // A const generic parameter with a default and a second parameter: the comma ends it before any `=`.
+    let src = "fn load<#[cfg(test)] const N: usize, T = u8>() { Client::new(T); }\nstruct After;\n";
+    assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
+}
+
+#[test]
+fn a_use_after_a_plus_is_not_a_statement_and_normalise_applies_dot_segments() {
+    let src = "fn f() -> impl A + use <'a> { Client::new(T) }\n";
+    assert!(caught("a.rs", src, "f"), "{:?}", one("a.rs", src));
+    assert_eq!(normalise("a/./b/../c.rs"), "a/c.rs");
+    assert_eq!(normalise("../x.rs"), "../x.rs");
+    assert_eq!(normalise("a/../../x.rs"), "../x.rs");
+    // Test-only `#[path]` outside src is not a live problem.
+    let src = "#[cfg(test)]\n#[path = \"../extra/t.rs\"]\nmod t;\nfn f() {}\n";
+    assert_eq!(one("lib.rs", src), Vec::<String>::new());
+}
+
+#[test]
+fn a_proof_token_may_start_after_punctuation_and_a_pin_still_needs_its_own_build_url() {
+    let ok = "async fn fetch_media() {\n    let p = window.fetch_with_str_and_init(u, &i);\n    state.after_error(&e);\n}\n";
+    assert_eq!(
+        problems(&[("recorded.rs".into(), ok.into())], ALLOWED)
+            .iter()
+            .filter(|p| p.contains("fetch_media"))
+            .count(),
+        0
+    );
+    // A second `build_url` in a pinned function is counted.
+    let two = "fn live_path() { build_url(a); build_url(b); }\n";
+    let found = problems(&[("player.rs".into(), two.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("live_path uses `build_url` 2 time(s), pinned 1")),
+        "{found:?}"
+    );
 }

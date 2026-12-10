@@ -523,15 +523,23 @@ async fn fetch_media(
         let init = request_init(&controller, (source.csrf)());
         *slot.borrow_mut() = Some(controller.clone());
         let fetched = JsFuture::from(window.fetch_with_str_and_init(url, &init)).await;
+        let response = fetched
+            .ok()
+            .and_then(|v| v.dyn_into::<web_sys::Response>().ok());
         if !current() {
+            // A `401` ends the session even when this request was superseded in flight: the session is gone either way.
+            if let Some(response) = &response
+                && answer(response.status(), None, None) == Answer::SessionEnded
+            {
+                let _ = source
+                    .session
+                    .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
+            }
             // This pass's own request is ended, not the slot's: the slot then holds the newer request.
             controller.abort();
             return Err(Notice::None);
         }
-        let response = fetched
-            .ok()
-            .and_then(|v| v.dyn_into::<web_sys::Response>().ok())
-            .ok_or(Notice::Failed)?;
+        let response = response.ok_or(Notice::Failed)?;
         let status = response.status();
         if status == 200 {
             let read = read_clip(&response, current).await;
