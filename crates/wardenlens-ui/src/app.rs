@@ -14,7 +14,7 @@ use leptos_router::location::{BrowserUrl, Location, LocationProvider};
 
 use crate::api::client::Client;
 use crate::api::ops::{LOGIN, LOGOUT};
-use crate::api::resilience::{call_with_csrf_refresh, fetch_bootstrap};
+use crate::api::resilience::fetch_bootstrap;
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::live::{LiveReady, live_page};
@@ -22,7 +22,7 @@ use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
-    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, guard, hooks,
+    Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, authed_client, guard, hooks,
 };
 use crate::theme::Theme;
 use crate::web::{
@@ -404,29 +404,19 @@ fn TopBar(
 ) -> impl IntoView {
     let theme = RwSignal::new(Theme::default());
     let on_logout = move |_| {
-        // Every request carries the CSRF token of the session, the logout included.
-        let Some(token) = state.get_untracked().csrf_token() else {
+        // Without a session there is nothing to end (and no CSRF token to send).
+        if state.get_untracked().csrf_token().is_none() {
             return;
-        };
+        }
         logout_failed.set(false);
         spawn_local(async move {
-            // On 403 csrf_failed the bootstrap is fetched once for a new token; the logout is not replayed
-            // (ADR 0009 section 3.2), so the failure is shown and the next click uses the new token.
-            let refreshed = call_with_csrf_refresh::<_, (), ()>(
-                &FetchTransport,
-                &token,
-                &LOGOUT,
-                &[],
-                &[],
-                None,
-            )
-            .await;
-            // The re-fetched bootstrap is the session's truth: rebuild the whole state from it, not only the token.
-            // `try_update` fails only when the app is gone, and then there is no state left to update.
-            if refreshed.refetched.is_some() {
-                let _ = state.try_update(|s| *s = s.after_refresh(refreshed.refetched.as_ref()));
-            }
-            match LogoutOutcome::from_result(&refreshed.result) {
+            // The one API entry reads the CSRF token now. On 403 csrf_failed it fetches the bootstrap once and hands it to
+            // the session; the logout is not replayed (ADR 0009 section 3.2), so the failure is shown and the next click
+            // uses the new token. A 401 ends the session, which is what a logout wants anyway.
+            let result = authed_client(state)
+                .call::<(), ()>(&LOGOUT, &[], &[], None)
+                .await;
+            match LogoutOutcome::from_result(&result) {
                 LogoutOutcome::SignedOut => state.set(SessionState::Anonymous),
                 LogoutOutcome::Failed => logout_failed.set(true),
             }
