@@ -5,8 +5,11 @@
 //! one socket per page session. Sharing one socket across browser tabs (ADR 0007 section 9, "UI guidance") is #626.
 //!
 //! What a close means is `event_stream::close_action` (a pure table of the close code): `4401` stops the link and tells the page
-//! [`LinkState::SignedOut`]; the page ends its session (`SessionState::after_error`), and the route guard sends the user to the
-//! login page, which remembers where they were. Every other code reconnects; `1011` shows [`LinkState::Busy`] until the next
+//! [`LinkState::SignedOut`], together with the session token the page had when that connection was opened
+//! (`on_signed_out`); the page ends the session only if it is still that session (`end_session_from`,
+//! `SessionState::after_unauthenticated_from`), and the route guard sends the user to the login page, which remembers where
+//! they were. The token is read at every (re)connect, so a same-user CSRF refresh (a new token, the page survives) does not
+//! make a later revoke look like one from an older sign-in, while a connection opened before a new sign-in cannot end it. Every other code reconnects; `1011` shows [`LinkState::Busy`] until the next
 //! snapshot. A refused upgrade (`429`, `503`) reads as a close with 1006 whose status the browser hides: a connection that never
 //! reached a snapshot, which waits at least the server's `Retry-After` (`Backoff::on_close`, `RETRY_AFTER_MS`).
 //!
@@ -38,6 +41,9 @@ fn jitter_thousandths() -> u32 {
     (js_sys::Math::random() * 1000.0) as u32
 }
 
+/// What the page does on a revoke, given the token the revoked connection was opened under.
+type SignedOutFn = dyn Fn(Option<&str>);
+
 /// One page's event socket.
 pub(crate) struct EventLink {
     /// Cleared by [`EventLink::stop`].
@@ -47,17 +53,26 @@ pub(crate) struct EventLink {
     backoff: RefCell<Backoff>,
     /// What the page shows until the next snapshot: connecting, or busy after a `1011`.
     waiting: Cell<LinkState>,
+    /// The session token as it is now (ADR 0007 W2b): read at each (re)connect.
+    token_now: Box<dyn Fn() -> Option<String>>,
+    /// The token the open (or last) connection was made under.
+    opened_under: RefCell<Option<String>>,
     on_step: Box<dyn Fn(Step)>,
     on_state: Box<dyn Fn(LinkState)>,
+    on_signed_out: Box<SignedOutFn>,
 }
 
 impl EventLink {
     /// A link that has not connected yet. `on_step` gets every step the session hands over except `Nothing`; `on_state` is told
     /// [`LinkState::Live`] when a snapshot has arrived, [`LinkState::Connecting`] when a connection is opened or lost,
-    /// [`LinkState::Busy`] instead after a `1011` until the next snapshot, and [`LinkState::SignedOut`] (once, then never again) when the server closed with `4401`.
+    /// [`LinkState::Busy`] instead after a `1011` until the next snapshot, and [`LinkState::SignedOut`] (once, then never again) when the server closed with `4401`. `token_now` is the session's token
+    /// at the moment it is called, read at every (re)connect; `on_signed_out` gets the token of the connection that was
+    /// revoked (just before `on_state` is told `SignedOut`).
     pub(crate) fn new(
+        token_now: impl Fn() -> Option<String> + 'static,
         on_step: impl Fn(Step) + 'static,
         on_state: impl Fn(LinkState) + 'static,
+        on_signed_out: impl Fn(Option<&str>) + 'static,
     ) -> Rc<Self> {
         Rc::new(Self {
             alive: Cell::new(true),
@@ -65,8 +80,11 @@ impl EventLink {
             socket: RefCell::new(None),
             backoff: RefCell::new(Backoff::new()),
             waiting: Cell::new(LinkState::Connecting),
+            token_now: Box::new(token_now),
+            opened_under: RefCell::new(None),
             on_step: Box::new(on_step),
             on_state: Box::new(on_state),
+            on_signed_out: Box::new(on_signed_out),
         })
     }
 
@@ -76,6 +94,7 @@ impl EventLink {
             return;
         }
         drop(self.socket.borrow_mut().take());
+        *self.opened_under.borrow_mut() = (self.token_now)();
         self.session.borrow_mut().on_connect();
         self.backoff.borrow_mut().on_connect();
         (self.on_state)(self.waiting.get());
@@ -116,6 +135,8 @@ impl EventLink {
                 // Stop for good. The closed socket stays in its slot (it cannot be dropped inside its own callback) until
                 // `stop` or the link itself goes.
                 self.alive.set(false);
+                let opened_under = self.opened_under.borrow().clone();
+                (self.on_signed_out)(opened_under.as_deref());
                 (self.on_state)(LinkState::SignedOut);
                 return;
             }

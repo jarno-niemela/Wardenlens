@@ -175,7 +175,7 @@ struct Feed {
     updated_at: RwSignal<Option<i64>>,
     /// The last refresh failed, so the list on screen is old.
     stale: RwSignal<bool>,
-    /// The session: a `401` from any call ends it (`SessionState::after_error`).
+    /// The session: a `401` from any call ends it (`SessionState::after_unauthenticated_from`).
     session: RwSignal<SessionState>,
 }
 
@@ -380,8 +380,8 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     list_motion(&link, motions, session);
     // One socket per page session, shared by every tile: the Recent page opens its own while it is on screen, and the two pages
     // are never on screen together.
-    let opened_under = session_token(session);
     let events = EventLink::new(
+        move || session_token(session),
         {
             let link = Rc::clone(&link);
             move |step| {
@@ -397,14 +397,13 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         {
             let link = Rc::clone(&link);
             move |state| {
-                if state == LinkState::SignedOut {
-                    // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
-                    end_session_from(session, opened_under.as_deref());
-                }
                 link.synced.set(state == LinkState::Live);
                 let _ = feed_live.try_set(state);
             }
         },
+        // A definite revoke (`4401`): end the session the revoked connection was opened under; the route guard sends the
+        // user to the login page.
+        move |opened_under| end_session_from(session, opened_under),
     );
     events.open();
     let socket = StoredValue::new_local(Some(events));

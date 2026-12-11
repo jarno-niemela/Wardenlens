@@ -494,8 +494,8 @@ fn only_1011_shows_busy() {
 
 #[test]
 fn a_4401_ends_the_session_and_the_guard_sends_it_to_login() {
-    // What the pages do on `LinkState::SignedOut`: `after_error(Unauthenticated)`, then the route guard.
-    use crate::api::client::ApiError;
+    // What the pages do on `LinkState::SignedOut`: `end_session_from` (here with the token the session still has), then the
+    // route guard.
     use crate::api::types::{Bootstrap, BootstrapUser, Secret};
     use crate::session::{SessionState, guard};
     let active = SessionState::from_bootstrap(Ok(Bootstrap {
@@ -511,12 +511,85 @@ fn a_4401_ends_the_session_and_the_guard_sends_it_to_login() {
     }));
     assert_eq!(guard(&active, "/recent", None), None);
     assert_eq!(close_action(4401), CloseAction::SignedOut);
-    let state = active.after_error(&ApiError::Unauthenticated);
+    let state = active.after_unauthenticated_from(active.csrf_token().as_deref());
     assert_eq!(state, SessionState::Anonymous);
     assert_eq!(
         guard(&state, "/recent", None),
         Some("/login?next=%2Frecent".to_owned())
     );
+}
+
+/// A session whose CSRF token is `token`, for the identity rows below.
+fn session_with(token: &str) -> crate::session::SessionState {
+    use crate::api::types::{Bootstrap, BootstrapUser, Secret};
+    crate::session::SessionState::from_bootstrap(Ok(Bootstrap {
+        user: BootstrapUser {
+            name: "ann".into(),
+            role: "viewer".into(),
+        },
+        csrf_token: Secret::new(token.into()),
+        environment: "production".into(),
+        idle_expires_at_ms: 1,
+        absolute_expires_at_ms: 2,
+        ui_bundle: None,
+    }))
+}
+
+/// ADR 0007 W2b: a `4401` ends the session the revoked connection was opened under (`EventLink` reads the token at every
+/// (re)connect and hands it to `end_session_from`, which is `after_unauthenticated_from`). Rows: (the session now, the token
+/// captured at the connect, ends).
+#[test]
+fn a_4401_ends_the_session_its_connection_was_opened_under_and_no_newer_one() {
+    use crate::session::SessionState;
+    let t1 = session_with("T1");
+    let t2 = session_with("T2");
+    let t3 = session_with("T3");
+    let cases: [(&SessionState, Option<String>, bool, &str); 6] = [
+        (&t1, t1.csrf_token(), true, "same token"),
+        // A same-user CSRF refresh (T1 to T2) and a reconnect after it: the connection captured T2.
+        (
+            &t2,
+            t2.csrf_token(),
+            true,
+            "refreshed token at the later connect",
+        ),
+        // The page-creation capture (T1) after that refresh: the pre-fix behaviour, which ignored a real revoke.
+        (
+            &t2,
+            t1.csrf_token(),
+            false,
+            "connect before the refresh (stale)",
+        ),
+        // A new sign-in (T3) while a connection from the earlier sign-in (T1) was still open.
+        (
+            &t3,
+            t1.csrf_token(),
+            false,
+            "stale connection from before a sign-in",
+        ),
+        (&t1, None, false, "connected while signed out"),
+        (
+            &t3,
+            t3.csrf_token(),
+            true,
+            "new sign-in, its own connection",
+        ),
+    ];
+    for (now, captured, ends, why) in cases {
+        let after = now.after_unauthenticated_from(captured.as_deref());
+        if ends {
+            assert_eq!(after, SessionState::Anonymous, "{why}");
+        } else {
+            assert_eq!(&after, now, "{why}");
+        }
+    }
+    // A signed-out or loading page ends whatever was captured.
+    for state in [SessionState::Loading, SessionState::Anonymous] {
+        assert_eq!(
+            state.after_unauthenticated_from(t1.csrf_token().as_deref()),
+            SessionState::Anonymous
+        );
+    }
 }
 
 // ---- the backoff ----

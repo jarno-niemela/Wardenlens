@@ -193,8 +193,9 @@ impl SessionState {
     /// (`None`: built while not signed in). A signed-in state ends only if it is still that session: a slow `401` that
     /// arrives after the user signed in again (a new session, so a new token) must not end the new session. A state
     /// that is not signed in ends as [`Self::after_error`] says. A token the session replaced by a refresh
-    /// (`after_refresh`) is a residual: a `401` of a call started before the refresh is then ignored, and the next
-    /// call's own `401` ends the session.
+    /// (`after_refresh`) is a residual for an HTTP call: a `401` of a call started before the refresh is then ignored, and
+    /// the next call's own `401` ends the session. The event socket has no next call, so it reads the token at every
+    /// (re)connect (`EventLink`): a revoke of a connection opened after the refresh ends the session.
     #[must_use]
     pub fn after_unauthenticated_from(&self, captured: Option<&str>) -> Self {
         match self {

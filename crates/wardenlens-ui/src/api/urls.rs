@@ -23,6 +23,11 @@
 //! use wardenlens_ui::api::client::build_url;
 //! ```
 //!
+//! The error codes in those `compile_fail` blocks are documentation only: stable rustdoc does not check them (it passes
+//! a block that fails to compile for any reason; the codes are checked only under `RUSTC_BOOTSTRAP=1 cargo test --doc`).
+//! What the doctests prove on stable is that these three lines do not compile; why each does not is the code named
+//! beside it, and the visibility (`pub(in crate::api)`) and the missing `Display` are read in `ops.rs` and `client.rs`.
+//!
 //! What a page may do is ask for one of the typed URLs:
 //!
 //! ```
