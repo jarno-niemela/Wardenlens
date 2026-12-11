@@ -123,7 +123,7 @@ const PINS: &[(&str, &str, &str)] = &[
     (
         "event_link.rs",
         "on_rechecked",
-        r"fnon_rechecked(self:&Rc<Self>,result:Recheck){if!self.alive.get(){return;}letrecovery=self.identity.borrow_mut().on_recheck(result);matchrecovery{Recovery::Reconnect=>self.open(),Recovery::Ended=>{letnow=(self.token_now)();ifself.identity.borrow().moved_since_recheck(now.as_deref()){self.open();}else{self.alive.set(false);(self.on_state)(LinkState::SignedOut);}}Recovery::Backoff=>{self.waiting.set(LinkState::Connecting);self.recheck_later();}}}",
+        r"fnon_rechecked(self:&Rc<Self>,result:Recheck){if!self.alive.get(){return;}letrecovery=self.identity.borrow_mut().on_recheck(result);matchrecovery{Recovery::Reconnect=>self.open(),Recovery::ReconnectAfterBackoff=>self.reconnect_later(false),Recovery::Ended=>{letnow=(self.token_now)();ifself.identity.borrow().moved_since_recheck(now.as_deref()){self.open();}else{self.alive.set(false);(self.on_state)(LinkState::SignedOut);}}Recovery::Backoff=>{self.waiting.set(LinkState::Connecting);self.recheck_later();}}}",
     ),
     (
         "event_link.rs",

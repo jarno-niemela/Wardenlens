@@ -234,7 +234,9 @@ impl Session {
 pub const CLOSE_NO_FRAME: u16 = 1006;
 
 /// How many closes in a row with [`CLOSE_NO_FRAME`] and no frame run the session re-check (#657, [`Identity::on_retry_close`]).
-/// Two: one refusal is as likely a network blip, and the second comes at least the `Retry-After` floor later, so a healthy
+/// Two: one refusal is as likely a network blip, and the second comes at least the `Retry-After` floor later. A re-check that
+/// finds the session valid reconnects through the backoff (`Recovery::ReconnectAfterBackoff`), so consecutive upgrade attempts
+/// are always at least the floor apart and two re-checks are at least `REFUSED_RECHECK_AFTER` floors (10 s) apart: a healthy
 /// flapping network costs one `GET` of the session per two refused attempts at most.
 pub const REFUSED_RECHECK_AFTER: u32 = 2;
 
@@ -362,9 +364,14 @@ impl Recheck {
 /// What the link does after a re-check, from [`Identity::on_recheck`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
-    /// The session is still valid: reconnect now, under the token the page has now. A `4401` on that connection is
-    /// [`Revoke::EndSession`] (its token is the current one), so this cannot loop.
+    /// The session is still valid and the re-check followed a `4401` ([`RecheckCause::Revoked`]): reconnect now, under the
+    /// token the page has now. A `4401` on that connection is [`Revoke::EndSession`] (its token is the current one), so this
+    /// cannot loop.
     Reconnect,
+    /// The session is still valid and the re-check followed refused upgrades ([`RecheckCause::Refused`], #657): the refusals
+    /// were not a revoke (a full server, a proxy, a network that is down), so reconnect through the backoff, which waits at least
+    /// the `Retry-After` floor ([`Backoff::on_close`]), as for any other refused upgrade.
+    ReconnectAfterBackoff,
     /// The session ended (`401`): stop the link and tell the page [`LinkState::SignedOut`].
     Ended,
     /// The re-check itself failed (or timed out): wait the backoff and run the re-check again. The socket is not reopened: a
@@ -373,12 +380,27 @@ pub enum Recovery {
     Backoff,
 }
 
+/// Why a session re-check started (TYPE-1): it decides how an `Active` answer reconnects ([`Identity::on_recheck`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecheckCause {
+    /// A `4401` the page cannot attribute to its current session ([`Revoke::Recheck`]), #653. The socket was open a moment ago
+    /// and the server answered it, so a valid session reconnects at once.
+    #[default]
+    Revoked,
+    /// [`REFUSED_RECHECK_AFTER`] refused closes in a row ([`Identity::on_retry_close`]), #657. The server may be refusing for
+    /// another reason, so a valid session reconnects after the backoff and its `Retry-After` floor.
+    Refused,
+}
+
 /// The session identity of the event socket across connections: which token the open connection was made under, and whether a
 /// re-check is running. Pure; `EventLink` drives it. The tokens are CSRF tokens, so `Debug` redacts them.
 #[derive(Clone, Default)]
 pub struct Identity {
     opened_under: Option<String>,
     rechecking: bool,
+    /// Why the running (or last) re-check started. Set when a re-check starts from a `4401` or from refused closes, kept over
+    /// the retries after a failed answer (the link retries with [`Identity::begin_recheck`]), replaced by the next start.
+    cause: RecheckCause,
     /// The page's token when the running (or last) re-check started.
     rechecked_under: Option<String>,
     /// Consecutive closes with [`CLOSE_NO_FRAME`] on connections that received no frame (#657).
@@ -395,6 +417,7 @@ impl std::fmt::Debug for Identity {
                 &self.opened_under.as_ref().map(|_| "<redacted>"),
             )
             .field("rechecking", &self.rechecking)
+            .field("cause", &self.cause)
             .field("refused", &self.refused)
             .field("framed", &self.framed)
             .field(
@@ -435,7 +458,10 @@ impl Identity {
     /// the close alone cannot tell it from a network that is down. The rule: [`REFUSED_RECHECK_AFTER`] closes in a row, each
     /// with [`CLOSE_NO_FRAME`] on a connection that received no frame, start the re-check (the count starts over at its answer). Any
     /// other close, or a frame, starts the count over; while a re-check runs nothing counts. Each refused close waits at least
-    /// the `Retry-After` floor, so a re-check runs at most once per `REFUSED_RECHECK_AFTER` of those waits.
+    /// the `Retry-After` floor, and a valid answer reconnects after the backoff too (`Recovery::ReconnectAfterBackoff`), so a re-check
+    /// runs at most once per `REFUSED_RECHECK_AFTER` of those waits. The close that starts the re-check does not wait or advance
+    /// the failure count itself: the link's backoff wait after the answer (`Backoff::on_close`) does, once, so each refused
+    /// close grows the count exactly once.
     pub fn on_retry_close(&mut self, code: u16, now: Option<&str>) -> bool {
         if self.rechecking {
             return false;
@@ -449,6 +475,7 @@ impl Identity {
             return false;
         }
         // The count starts over when the re-check answers (`Identity::on_recheck`); nothing counts while it runs.
+        self.cause = RecheckCause::Refused;
         self.begin_recheck(now);
         true
     }
@@ -465,14 +492,15 @@ impl Identity {
             None => Revoke::EndSession,
             Some(token) if self.opened_under.as_deref() == Some(token) => Revoke::EndSession,
             Some(_) => {
+                self.cause = RecheckCause::Revoked;
                 self.begin_recheck(now);
                 Revoke::Recheck
             }
         }
     }
 
-    /// A re-check starts (the first one, from [`Identity::on_revoke`], or a retry after [`Recovery::Backoff`]) while the page's
-    /// token is `now`.
+    /// A re-check starts (the first one, from [`Identity::on_revoke`] or [`Identity::on_retry_close`], which set its
+    /// [`RecheckCause`], or a retry after [`Recovery::Backoff`], which keeps it) while the page's token is `now`.
     pub fn begin_recheck(&mut self, now: Option<&str>) {
         self.rechecking = true;
         self.rechecked_under = now.map(str::to_owned);
@@ -490,7 +518,10 @@ impl Identity {
         self.rechecking = false;
         self.refused = 0;
         match result {
-            Recheck::Active => Recovery::Reconnect,
+            Recheck::Active => match self.cause {
+                RecheckCause::Revoked => Recovery::Reconnect,
+                RecheckCause::Refused => Recovery::ReconnectAfterBackoff,
+            },
             Recheck::Unauthenticated => Recovery::Ended,
             Recheck::Failed => Recovery::Backoff,
         }
