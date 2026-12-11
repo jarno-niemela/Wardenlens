@@ -27,7 +27,9 @@ use crate::ready::live_data_ready;
 use crate::recap::RecapPlayer;
 use crate::recorded::{EventSpans, playback_bar};
 use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_path, playback_time};
-use crate::session::{SessionState, authed_client, end_session_from, session_token};
+use crate::session::{
+    SessionState, authed_client, end_session_from, recheck_session, session_token,
+};
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
@@ -404,6 +406,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         // A definite revoke (`4401`): end the session the revoked connection was opened under; the route guard sends the
         // user to the login page.
         move |opened_under| end_session_from(session, opened_under),
+        move || Box::pin(recheck_session(session)),
     );
     events.open();
     let socket = StoredValue::new_local(Some(events));

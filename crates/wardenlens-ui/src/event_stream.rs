@@ -18,6 +18,7 @@
 
 use serde::Deserialize;
 
+use crate::api::client::ApiError;
 use crate::api::types::EventDto;
 
 /// The longest text frame read, bytes. The server sends at most 4 KiB (ADR 0007 section 9); a frame past this is ignored
@@ -311,6 +312,108 @@ pub enum LinkState {
     /// Closed with `4401`: the link has stopped and will not reconnect. The page ends its session, which sends the user to the
     /// login page (it remembers where they were).
     SignedOut,
+}
+
+/// What the page does with a `4401` (ADR 0007 W2b), from [`Identity::on_revoke`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revoke {
+    /// The revoked connection was opened under the session the page has now (or the page has no session): end the session
+    /// (`SessionState::after_unauthenticated_from`) and stop the link.
+    EndSession,
+    /// The connection was opened under another token than the page has now. The client cannot tell "the same session with a
+    /// rotated CSRF key" (a revoke, `after_refresh` moved the token) from "the same user's newer session" (a sign-in in another
+    /// tab moved the cookie, so the revoked session is the old one): re-check the session with the hooked client and let
+    /// [`Identity::on_recheck`] decide. The link neither stops nor ends the session meanwhile.
+    Recheck,
+    /// A re-check is already in flight: do nothing.
+    Wait,
+}
+
+/// The answer of the session re-check that follows [`Revoke::Recheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recheck {
+    /// The session is valid: the bootstrap answered.
+    Active,
+    /// The bootstrap answered `401`. The hooked client has already ended the session it was built under.
+    Unauthenticated,
+    /// The re-check failed for another reason (transport error, `5xx`, an unreadable body).
+    Failed,
+}
+
+impl Recheck {
+    /// Classifies the result of the bootstrap call (`Ok` carries nothing the link needs).
+    pub fn from_result<T>(result: &Result<T, ApiError>) -> Self {
+        match result {
+            Ok(_) => Self::Active,
+            Err(ApiError::Unauthenticated) => Self::Unauthenticated,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+/// What the link does after a re-check, from [`Identity::on_recheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    /// The session is still valid: reconnect now, under the token the page has now. A `4401` on that connection is
+    /// [`Revoke::EndSession`] (its token is the current one), so this cannot loop.
+    Reconnect,
+    /// The session ended (`401`): stop the link and tell the page [`LinkState::SignedOut`].
+    Ended,
+    /// The re-check itself failed: take the ordinary reconnect backoff.
+    Backoff,
+}
+
+/// The session identity of the event socket across connections: which token the open connection was made under, and whether a
+/// re-check is running. Pure; `EventLink` drives it.
+#[derive(Debug, Clone, Default)]
+pub struct Identity {
+    opened_under: Option<String>,
+    rechecking: bool,
+}
+
+impl Identity {
+    /// An identity with no connection yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The token the open (or last) connection was opened under.
+    pub fn opened_under(&self) -> Option<&str> {
+        self.opened_under.as_deref()
+    }
+
+    /// A connection is opened while the page's token is `token` (`None`: not signed in).
+    pub fn on_connect(&mut self, token: Option<&str>) {
+        self.opened_under = token.map(str::to_owned);
+    }
+
+    /// The connection closed with `4401` while the page's token is `now`.
+    ///
+    /// A page that is not signed in, or whose token is the one the connection was opened under, ends: nothing newer exists
+    /// that the revoke could have missed. Any other token is a re-check.
+    pub fn on_revoke(&mut self, now: Option<&str>) -> Revoke {
+        if self.rechecking {
+            return Revoke::Wait;
+        }
+        match now {
+            None => Revoke::EndSession,
+            Some(token) if self.opened_under.as_deref() == Some(token) => Revoke::EndSession,
+            Some(_) => {
+                self.rechecking = true;
+                Revoke::Recheck
+            }
+        }
+    }
+
+    /// The re-check answered.
+    pub fn on_recheck(&mut self, result: Recheck) -> Recovery {
+        self.rechecking = false;
+        match result {
+            Recheck::Active => Recovery::Reconnect,
+            Recheck::Unauthenticated => Recovery::Ended,
+            Recheck::Failed => Recovery::Backoff,
+        }
+    }
 }
 
 /// The reconnect failure count, and the rule that resets it. Pure: the caller passes the time and the jitter.

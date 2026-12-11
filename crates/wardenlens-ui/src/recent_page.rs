@@ -41,7 +41,9 @@ use crate::recent::{
     Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, RequeryEnd, card_href, duration_text,
     kind_label, recent_data_ready, requery_end, start_text,
 };
-use crate::session::{SessionState, authed_client, end_session_from, session_token};
+use crate::session::{
+    SessionState, authed_client, end_session_from, recheck_session, session_token,
+};
 use crate::tiles::Load;
 use crate::web::{ViewObserver, after_frames, near_viewport, now_ms};
 
@@ -391,6 +393,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         // A definite revoke (`4401`): end the session the revoked connection was opened under; the route guard sends the
         // user to the login page.
         move |opened_under| end_session_on_revoke(ctx, opened_under),
+        move || Box::pin(recheck_session(session)),
     );
     // The first render and every change of the filter start a load.
     let loader = Rc::clone(&link);

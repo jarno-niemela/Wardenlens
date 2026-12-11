@@ -64,6 +64,9 @@ const GUARDED: &[&str] = &[
     "recap_url",
     "live_stream_url",
     "event_socket_url",
+    // `player.rs::live_url` wraps `live_stream_url` and fetches nothing, so it is guarded by its callers: exactly
+    // `run_http` and `run_ws` may use it, and each deals with a refusal itself.
+    "live_url",
     // A server-sent-events source is a raw request the hooked client never sees, like a socket or a fetch.
     "EventSource",
 ];
@@ -144,10 +147,12 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         file: "player.rs",
         function: "live_url",
-        uses: &[("live_stream_url", 1)],
+        // The second use is the function's own name in its declaration.
+        uses: &[("live_stream_url", 1), ("live_url", 1)],
         proof: "live_stream_url(",
-        reason: "builds the tile's stream URL and fetches nothing: the callers `run_http` and `run_ws` (pinned above) are the \
-                 only places that use it, and each handles a refusal itself (see their rows)",
+        reason: "builds the tile's stream URL and fetches nothing. Its proof is only that it makes the URL: the pin that no \
+                 page function hands the URL to the browser is the guard on `live_url` itself, with exactly two allowed \
+                 callers, `run_http` and `run_ws`, each handling a refusal itself (see their rows)",
     },
     Allowed {
         file: "event_link.rs",
@@ -160,7 +165,7 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         file: "player.rs",
         function: "run_http",
-        uses: &[("fetch_with_str_and_init", 1)],
+        uses: &[("fetch_with_str_and_init", 1), ("live_url", 1)],
         proof: "refused(",
         reason: "a tile's stream: a 401 stops the tile (`Answer::SessionEnded`), and Live's camera refresh ends the \
                  session; #647 (a 401 on a live stream tile ends the session at once) ends it here too",
@@ -168,7 +173,7 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         file: "player.rs",
         function: "run_ws",
-        uses: &[("WebSocket", 1)],
+        uses: &[("WebSocket", 1), ("live_url", 1)],
         proof: "lost(",
         reason: "a tile's WebSocket stream: the browser reports a refused upgrade as close code 1006, never as a 401, \
                  so the tile retries; #647 (a 401 on a live stream tile ends the session at once) ends the session",
@@ -440,6 +445,24 @@ fn const_item_has_initialiser(c: &[char], from: usize) -> bool {
     false
 }
 
+/// The index of the opening `"` of the string literal whose closing `"` is at `close`, reading backwards, or `None` when it
+/// cannot be found. A `"` preceded by an odd number of backslashes is escaped. A raw string (`r#"..."#`) ends in `"` too; its
+/// content is read the same way, which is exact for any raw string without a `"` inside, and an attribute that has one
+/// is reported by the other readers of this file (a raw literal in an attribute is rare and fails safe: `None` stops the walk).
+fn string_start(c: &[char], close: usize) -> Option<usize> {
+    let mut k = close;
+    while k > 0 {
+        k -= 1;
+        if c[k] == '"' {
+            let slashes = c[..k].iter().rev().take_while(|&&x| x == '\\').count();
+            if slashes % 2 == 0 {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
 /// Whether the code before `at` ends in `<` or `,` once the attributes before `at` (`#[allow(..)] #[cfg(test)] const ..`,
 /// the parameter's own attributes) are skipped back over: the position of a generic parameter, where no item starts.
 fn previous_is_generic_punctuation(c: &[char], at: usize) -> bool {
@@ -451,14 +474,21 @@ fn previous_is_generic_punctuation(c: &[char], at: usize) -> bool {
         if c[last] != ']' {
             return c[last] == '<' || c[last] == ',';
         }
-        // Back to the `[` of this attribute (brackets nest), then to its `#`.
+        // Back to the `[` of this attribute (brackets nest, and a bracket inside a string literal counts for nothing), then to
+        // its `#`.
         let mut depth = 0_usize;
         let mut open = None;
-        for k in (0..=last).rev() {
+        let mut k = last + 1;
+        while k > 0 {
+            k -= 1;
             match c[k] {
+                '"' => match string_start(c, k) {
+                    Some(start) => k = start,
+                    None => break,
+                },
                 ']' => depth += 1,
                 '[' => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         open = Some(k);
                         break;
@@ -2859,44 +2889,65 @@ fn adv649_a_test_only_const_generic_in_an_enum_or_type_alias_hides_nothing() {
 
 // ---- #653: the typed URL functions -------------------------------------------------------------------------------
 
+/// `(file, function, guarded word, body)`: an allowed call site of each typed URL function, as fabricated source.
+const TYPED_URL_SITES: [(&str, &str, &str, &str); 6] = [
+    (
+        "recorded.rs",
+        "fetch_clip",
+        "clip_url",
+        "clip_url(c, &a, &b, false).unwrap_or_default(); fetch_media()",
+    ),
+    (
+        "recorded.rs",
+        "fetch_recap",
+        "recap_url",
+        "recap_url(c).unwrap_or_default(); fetch_media()",
+    ),
+    (
+        "player.rs",
+        "live_url",
+        "live_stream_url",
+        "live_stream_url(w, c, a, b).ok()",
+    ),
+    (
+        "event_link.rs",
+        "open",
+        "event_socket_url",
+        "event_socket_url().ok(); self.on_closed(1)",
+    ),
+    // The wrapper's two callers: a use anywhere else, or a second use in either, is reported.
+    (
+        "player.rs",
+        "run_http",
+        "live_url",
+        "live_url(); refused(); fetch_with_str_and_init()",
+    ),
+    (
+        "player.rs",
+        "run_ws",
+        "live_url",
+        "live_url(); lost(); WebSocket::new()",
+    ),
+];
+
 /// The typed URL functions of `api::urls` each have exactly one allowed call site, and a call anywhere else, or a second
 /// one in the allowed function, fails the scan (TEST-9: one row per function and per way of going wrong).
 #[test]
 fn the_typed_url_functions_are_guarded_with_one_allowed_call_site_each() {
-    let sites: [(&str, &str, &str, &str); 4] = [
-        (
-            "recorded.rs",
-            "fetch_clip",
-            "clip_url",
-            "clip_url(c, &a, &b, false).unwrap_or_default(); fetch_media()",
-        ),
-        (
-            "recorded.rs",
-            "fetch_recap",
-            "recap_url",
-            "recap_url(c).unwrap_or_default(); fetch_media()",
-        ),
-        (
-            "player.rs",
-            "live_url",
-            "live_stream_url",
-            "live_stream_url(w, c, a, b).ok()",
-        ),
-        (
-            "event_link.rs",
-            "open",
-            "event_socket_url",
-            "event_socket_url().ok(); self.on_closed(1)",
-        ),
-    ];
-    for (file, function, word, body) in sites {
+    for (file, function, word, body) in TYPED_URL_SITES {
         let src = |extra: &str| format!("fn {function}() {{ {body} {extra} }}\n");
         // Only the problems about the function or word under test: the other allowed entries are absent from the fabricated
         // sources and are reported as gone.
         let run = |name: &str, source: String| -> Vec<String> {
             problems(&[(name.to_owned(), source)], ALLOWED)
                 .into_iter()
-                .filter(|p| p.contains(function) || p.contains(word) || p.starts_with("a.rs"))
+                .filter(|p| {
+                    // Another entry's "is gone" names the word only as its own use.
+                    let other_gone =
+                        p.ends_with("is gone") && !p.contains(&format!("::{function} "));
+                    !other_gone
+                        && (p.contains(function) || p.contains(word) || p.starts_with("a.rs"))
+                })
                 .collect()
         };
         // The allowed call site passes.
@@ -2970,4 +3021,180 @@ fn qualified_path_rules_keep_generic_arguments_apart_and_report_type_position_pa
     // An escaped quote inside the literal does not end it early and hide the path.
     let src = "#[path = \"a\\\"/../../x.rs\"]\nmod net;\nfn f() {}\n";
     assert!(!one("lib.rs", src).is_empty(), "{src}");
+}
+
+// ---- adversary round 1 of #653 -------------------------------------------------------------------------------------
+
+/// A typed URL function is caught however a page spells the call: a raw identifier, a `use .. as` alias, a grouped
+/// alias, a module-level function pointer, a `static`.
+#[test]
+fn adv653_a_typed_url_function_is_caught_in_every_spelling() {
+    let mut passed = Vec::new();
+    for word in [
+        "clip_url",
+        "recap_url",
+        "live_stream_url",
+        "event_socket_url",
+    ] {
+        for src in [
+            format!("fn load() {{ let u = r#{word}(a); }}\n"),
+            format!("use crate::api::urls::{word} as u;\nfn load() {{ let x = u(a); }}\n"),
+            format!("use crate::api::urls::{{{word} as u}};\nfn load() {{ let x = u(a); }}\n"),
+            format!(
+                "use crate::api::urls::{{self as k}};\nfn load() {{ let x = k::{word}(a); }}\n"
+            ),
+            format!("const F: fn() = crate::api::urls::{word};\nfn load() {{ let x = F(); }}\n"),
+            format!("static F: fn() = {word};\nfn load() {{ let x = F(); }}\n"),
+            format!("fn load() {{ let x = <() as Tr>::{word}(); }}\n"),
+            format!("fn load() {{ let f = crate::api::urls::{word} as fn(); }}\n"),
+        ] {
+            if one("a.rs", &src).is_empty() {
+                passed.push(src);
+            }
+        }
+    }
+    assert_eq!(passed, Vec::<String>::new(), "spellings that passed");
+}
+
+/// `player.rs::live_url` is the allowed call site of `live_stream_url`, and its proof is that call itself, so the URL
+/// it returns is handled by nothing: the pin's reason says only `run_http` and `run_ws` use it, which the scan must hold
+/// (as #649 held for the unguarded `build_url` wrapper `live_path`). Another function of `player.rs` that hands
+/// `live_url`'s URL to a media element reaches the API without any `401` handling.
+#[test]
+fn adv653_a_second_caller_of_the_live_url_wrapper_is_caught() {
+    let src = "fn live_url(which: LiveStream, camera: &str, profile: Profile) -> Option<String> {\n    \
+               live_stream_url(which, camera, profile.stream.query(), profile.mode.query()).ok()\n}\n\
+               fn poster(img: &web_sys::HtmlImageElement, camera: &str, p: Profile) {\n    \
+               if let Some(u) = live_url(LiveStream::Http, camera, p) { img.set_src(&u); }\n}\n";
+    let found: Vec<String> = problems(&[("player.rs".to_owned(), src.to_owned())], ALLOWED)
+        .into_iter()
+        .filter(|p| p.contains("poster"))
+        .collect();
+    assert!(
+        !found.is_empty(),
+        "a page function that uses live_url's URL directly passed the scan"
+    );
+}
+
+/// The `#[path]` refusal reads every literal form: a raw literal with a backslash, a byte-string, a C-string, and a
+/// literal with a suffix-free escape of `/`.
+#[test]
+fn adv653_a_path_attribute_with_any_backslash_or_odd_literal_is_reported() {
+    let rows: [&str; 4] = [
+        "#[path = r\"..\\extra\\net.rs\"]\nmod net;\n",
+        "#[path = r#\"\\x2e\\x2e/extra/net.rs\"#]\nmod net;\n",
+        "#[cfg_attr(all(), cfg_attr(all(), cfg_attr(not(test), path = \"\\x2e\\x2e/net.rs\")))]\nmod net;\n",
+        "#[path = \"a\\\\\"]\nmod net;\n",
+    ];
+    let passed: Vec<&str> = rows
+        .into_iter()
+        .filter(|src| one("lib.rs", &format!("{src}fn f() {{}}\n")).is_empty())
+        .collect();
+    assert_eq!(passed, Vec::<&str>::new(), "spellings that passed");
+}
+
+/// A qualified path is a value use after every token that starts an expression, not only the ones #649 listed.
+#[test]
+fn adv653_a_qualified_path_after_any_expression_start_is_a_value_use() {
+    let used: [&str; 12] = [
+        "let s = (<WebSocket>::new(&u), 1);",
+        "let s = [<WebSocket>::new(&u)];",
+        "let s = || <WebSocket>::new(&u);",
+        "let s = move || <WebSocket>::new(&u);",
+        "let b = !<WebSocket>::ok();",
+        "let b = a && <WebSocket>::ok();",
+        "let b = a || <WebSocket>::ok();",
+        "let b = a == <WebSocket>::count();",
+        "let b = a >= <WebSocket>::count();",
+        "let b = a >> <WebSocket>::count();",
+        "f(a, <r#WebSocket as Mk>::mk(&u));",
+        "let s = &mut <r#WebSocket>::new(&u);",
+    ];
+    let missed: Vec<&str> = used
+        .into_iter()
+        .filter(|body| !used_as_a_value(body, "WebSocket"))
+        .collect();
+    assert_eq!(
+        missed,
+        Vec::<&str>::new(),
+        "qualified paths not read as a use"
+    );
+}
+
+/// The const generic fix skips attributes back to `<` or `,`; a lifetime, a type parameter with bounds and a nested
+/// attribute bracket must not confuse it.
+#[test]
+fn adv653_a_test_only_const_generic_after_bounds_or_nested_brackets_hides_nothing() {
+    let rows: [&str; 4] = [
+        "struct S<'a, T: Clone + 'a, #[allow(unused)] #[cfg(test)] const N: usize = 3> { x: &'a T }\n",
+        "struct S<#[cfg_attr(all(), allow(unused))]\n    #[allow(dead_code)]\n    #[cfg(test)] const N: usize = 3> { x: u8 }\n",
+        "struct S<T: Into<u8>, #[doc = \"[\"] #[cfg(test)] const N: usize = 3> { x: T }\n",
+        "impl<#[allow(unused)] #[cfg(test)] const N: usize> S<N> {}\n",
+    ];
+    let hidden: Vec<&str> = rows
+        .into_iter()
+        .filter(|head| {
+            let src =
+                format!("{head}fn leak() {{ Client::new(FetchTransport); }}\nconst Z: u8 = 0;\n");
+            !one("a.rs", &src).iter().any(|p| p.contains("a.rs::leak"))
+        })
+        .collect();
+    assert_eq!(
+        hidden,
+        Vec::<&str>::new(),
+        "heads that hid the next function"
+    );
+}
+
+/// `previous_is_generic_punctuation` walks back over an attribute's brackets; a bracket inside a string literal of the
+/// attribute (`#[doc = "]"]`, `#[doc = "["]`, an escaped quote before one) must not end or open the walk early.
+#[test]
+fn a_bracket_inside_an_attribute_string_does_not_hide_a_test_only_const_generic() {
+    let rows: [&str; 5] = [
+        "struct S<#[doc = \"]\"] #[cfg(test)] const N: usize = 3> { x: u8 }\n",
+        "struct S<#[doc = \"[\"] #[cfg(test)] const N: usize = 3> { x: u8 }\n",
+        "struct S<#[doc = \"]]\"] #[allow(unused)] #[cfg(test)] const N: usize = 3> { x: u8 }\n",
+        "struct S<#[doc = \"a\\\"]\"] #[cfg(test)] const N: usize = 3> { x: u8 }\n",
+        "struct S<T, #[doc = \"]\"] #[doc = \"[\"] #[cfg(test)] const N: usize = 3> { x: T }\n",
+    ];
+    let hidden: Vec<&str> = rows
+        .into_iter()
+        .filter(|head| {
+            let src =
+                format!("{head}fn leak() {{ Client::new(FetchTransport); }}\nconst Z: u8 = 0;\n");
+            !one("a.rs", &src).iter().any(|p| p.contains("a.rs::leak"))
+        })
+        .collect();
+    assert_eq!(
+        hidden,
+        Vec::<&str>::new(),
+        "heads that hid the next function"
+    );
+}
+
+/// The function itself, on text whose strings are not blanked (the pipeline blanks them first, so this is the defence in
+/// depth the walk keeps): a bracket in a string literal of a skipped attribute does not end or open the walk early.
+#[test]
+fn the_generic_position_walk_skips_brackets_inside_string_literals() {
+    let rows: [(&str, bool); 7] = [
+        ("S<#[doc = \"]\"] #[cfg(test)] const N", true),
+        ("S<#[doc = \"[\"] #[cfg(test)] const N", true),
+        (
+            "S<#[doc = \"]]\"] #[allow(unused)] #[cfg(test)] const N",
+            true,
+        ),
+        ("S<#[doc = \"a\\\"]\"] #[cfg(test)] const N", true),
+        (
+            "S<T, #[doc = \"]\"] #[doc = \"[\"] #[cfg(test)] const N",
+            true,
+        ),
+        ("fn f() {} #[doc = \"]\"] #[cfg(test)] const N", false),
+        ("S<#[doc = \"unterminated] #[cfg(test)] const N", false),
+    ];
+    for (src, want) in rows {
+        let c: Vec<char> = src.chars().collect();
+        let at = src.find("#[cfg(test)]").expect("marker");
+        let at = src[..at].chars().count();
+        assert_eq!(previous_is_generic_punctuation(&c, at), want, "{src}");
+    }
 }

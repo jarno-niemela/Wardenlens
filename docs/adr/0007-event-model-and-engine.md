@@ -815,7 +815,10 @@ is used:
   is sent. **At most one re-validation is outstanding per socket**: a timeout abandons the wait, not the blocking lookup under
   it, so while the previous lookup has not returned the next period is **skipped and counted as a failed period**. The outcomes:
   - a **definite negative answer** (the token is revoked, the token has expired, or the session has ended) closes the socket with
-    **4401**, and the UI may show a login prompt;
+    **4401**, and the UI may show a login prompt. The web UI (#653) shows it when the page's session token is still the one the
+    socket was opened under; if the token moved on (a CSRF refresh, or the same user's newer sign-in in another tab) it cannot
+    tell which session was revoked, so it re-fetches the session through its hooked client first: a `401` shows the login
+    prompt, a valid session reconnects at once under the current token, and a failed re-check takes the reconnect backoff;
   - a **store error, a timeout or a skipped period** is *not* an answer: the socket stays open and the check is retried next
     period; **after 3 consecutive failed periods the socket closes with 1011** (server error), and the UI must show "server
     busy, retrying" and reconnect with backoff, **not** a login prompt. A success resets the count. **When the 1011 lands**

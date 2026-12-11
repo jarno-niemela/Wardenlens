@@ -1,28 +1,35 @@
-//! The page's connection to the event socket (wasm only; tasks #325 and #326): opens `ops::EVENTS_WS`, hands every text frame to
-//! `event_stream::Session` and what comes back to the page, and reopens the socket after a drop with a growing delay
-//! (`event_stream::Backoff`, jittered, and reset only by a connection that stayed up `STABLE_MS` after its snapshot). The Recent
-//! page and the Live grid each open one for as long as they are on screen; they are never on screen together, so the server sees
-//! one socket per page session. Sharing one socket across browser tabs (ADR 0007 section 9, "UI guidance") is #626.
+//! The page's connection to the event socket (wasm only; tasks #325 and #326): opens `ops::EVENTS_WS`, hands every text frame
+//! to `event_stream::Session` and what comes back to the page, and reopens the socket after a drop with a growing delay
+//! (`event_stream::Backoff`, jittered, and reset only by a connection that stayed up `STABLE_MS` after its snapshot). The
+//! Recent page and the Live grid each open one for as long as they are on screen; they are never on screen together, so the
+//! server sees one socket per page session. Sharing one socket across browser tabs (ADR 0007 section 9, "UI guidance") is
+//! #626.
 //!
-//! What a close means is `event_stream::close_action` (a pure table of the close code): `4401` stops the link and tells the page
-//! [`LinkState::SignedOut`], together with the session token the page had when that connection was opened
-//! (`on_signed_out`); the page ends the session only if it is still that session (`end_session_from`,
-//! `SessionState::after_unauthenticated_from`), and the route guard sends the user to the login page, which remembers where
-//! they were. The token is read at every (re)connect, so a same-user CSRF refresh (a new token, the page survives) does not
-//! make a later revoke look like one from an older sign-in, while a connection opened before a new sign-in cannot end it. Every other code reconnects; `1011` shows [`LinkState::Busy`] until the next
-//! snapshot. A refused upgrade (`429`, `503`) reads as a close with 1006 whose status the browser hides: a connection that never
+//! What a close means is `event_stream::close_action` (a pure table of the close code). `4401` is a revoke, and
+//! `event_stream::Identity` decides what it ends. The token the page had at the (re)connect is kept
+//! (`Identity::on_connect`). If it is still the page's token (or the page has none), the link stops, `on_signed_out` ends
+//! that session (`SessionState::after_unauthenticated_from`) and the page is told [`LinkState::SignedOut`]; the route guard
+//! sends the user to the login page. If the page's token moved on (a same-session CSRF refresh, or a newer sign-in of the
+//! same user in another tab), the client cannot tell which session was revoked, so the link does not stop and does not end the
+//! session: it re-checks the session through the hooked client (`recheck`). A `401` ends the session (the hook), a valid
+//! session reconnects at once under the current token (a `4401` on that connection ends the session, so this cannot loop), and
+//! a failed re-check takes the ordinary backoff. Every other close code reconnects; `1011` shows [`LinkState::Busy`] until
+//! the next snapshot. A refused upgrade (`429`, `503`) reads as a close with 1006 whose status the browser hides: a connection that never
 //! reached a snapshot, which waits at least the server's `Retry-After` (`Backoff::on_close`, `RETRY_AFTER_MS`).
 //!
 //! The link ends with [`EventLink::stop`]: callbacks and timers that outlive it end themselves.
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 
 use leptos::task::spawn_local;
 
 use crate::api::urls::event_socket_url;
 use crate::event_stream::{
-    Backoff, CloseAction, LinkState, MAX_TEXT, Session, Step, close_action, state_after_close,
+    Backoff, CloseAction, Identity, LinkState, MAX_TEXT, Recheck, Recovery, Revoke, Session, Step,
+    close_action, state_after_close,
 };
 use crate::stream::plan::ws_url;
 use crate::web::{EventSocket, now_ms, page_origin, sleep_ms};
@@ -44,6 +51,9 @@ fn jitter_thousandths() -> u32 {
 /// What the page does on a revoke, given the token the revoked connection was opened under.
 type SignedOutFn = dyn Fn(Option<&str>);
 
+/// The session re-check after a stale `4401` (`session::recheck_session`).
+type RecheckFn = dyn Fn() -> Pin<Box<dyn Future<Output = Recheck>>>;
+
 /// One page's event socket.
 pub(crate) struct EventLink {
     /// Cleared by [`EventLink::stop`].
@@ -55,24 +65,28 @@ pub(crate) struct EventLink {
     waiting: Cell<LinkState>,
     /// The session token as it is now (ADR 0007 W2b): read at each (re)connect.
     token_now: Box<dyn Fn() -> Option<String>>,
-    /// The token the open (or last) connection was made under.
-    opened_under: RefCell<Option<String>>,
+    /// Which token the open (or last) connection was made under, and whether a re-check runs.
+    identity: RefCell<Identity>,
     on_step: Box<dyn Fn(Step)>,
     on_state: Box<dyn Fn(LinkState)>,
     on_signed_out: Box<SignedOutFn>,
+    recheck: Box<RecheckFn>,
 }
 
 impl EventLink {
     /// A link that has not connected yet. `on_step` gets every step the session hands over except `Nothing`; `on_state` is told
     /// [`LinkState::Live`] when a snapshot has arrived, [`LinkState::Connecting`] when a connection is opened or lost,
-    /// [`LinkState::Busy`] instead after a `1011` until the next snapshot, and [`LinkState::SignedOut`] (once, then never again) when the server closed with `4401`. `token_now` is the session's token
-    /// at the moment it is called, read at every (re)connect; `on_signed_out` gets the token of the connection that was
-    /// revoked (just before `on_state` is told `SignedOut`).
+    /// [`LinkState::Busy`] instead after a `1011` until the next snapshot, and [`LinkState::SignedOut`] (once, then never
+    /// again) when the server closed with `4401` and the session ended. `token_now` is the session's token at the moment it is
+    /// called, read at every (re)connect and at a revoke; `on_signed_out` gets the token of the connection that was revoked
+    /// (just before `on_state` is told `SignedOut`); `recheck` fetches the session through the hooked client when a revoke
+    /// cannot be attributed to the page's current session (see the module docs).
     pub(crate) fn new(
         token_now: impl Fn() -> Option<String> + 'static,
         on_step: impl Fn(Step) + 'static,
         on_state: impl Fn(LinkState) + 'static,
         on_signed_out: impl Fn(Option<&str>) + 'static,
+        recheck: impl Fn() -> Pin<Box<dyn Future<Output = Recheck>>> + 'static,
     ) -> Rc<Self> {
         Rc::new(Self {
             alive: Cell::new(true),
@@ -81,10 +95,11 @@ impl EventLink {
             backoff: RefCell::new(Backoff::new()),
             waiting: Cell::new(LinkState::Connecting),
             token_now: Box::new(token_now),
-            opened_under: RefCell::new(None),
+            identity: RefCell::new(Identity::new()),
             on_step: Box::new(on_step),
             on_state: Box::new(on_state),
             on_signed_out: Box::new(on_signed_out),
+            recheck: Box::new(recheck),
         })
     }
 
@@ -94,7 +109,8 @@ impl EventLink {
             return;
         }
         drop(self.socket.borrow_mut().take());
-        *self.opened_under.borrow_mut() = (self.token_now)();
+        let token = (self.token_now)();
+        self.identity.borrow_mut().on_connect(token.as_deref());
         self.session.borrow_mut().on_connect();
         self.backoff.borrow_mut().on_connect();
         (self.on_state)(self.waiting.get());
@@ -132,17 +148,62 @@ impl EventLink {
         }
         let server_asked = match close_action(code) {
             CloseAction::SignedOut => {
-                // Stop for good. The closed socket stays in its slot (it cannot be dropped inside its own callback) until
-                // `stop` or the link itself goes.
-                self.alive.set(false);
-                let opened_under = self.opened_under.borrow().clone();
-                (self.on_signed_out)(opened_under.as_deref());
-                (self.on_state)(LinkState::SignedOut);
+                self.on_revoked();
                 return;
             }
             CloseAction::Retry { server_asked } => server_asked,
         };
         self.waiting.set(state_after_close(code));
+        self.reconnect_later(server_asked);
+    }
+
+    /// A `4401`: see the module docs. The closed socket stays in its slot (it cannot be dropped inside its own callback) until
+    /// the next `open`, `stop` or the link itself goes.
+    fn on_revoked(self: &Rc<Self>) {
+        let now = (self.token_now)();
+        let verdict = self.identity.borrow_mut().on_revoke(now.as_deref());
+        match verdict {
+            Revoke::EndSession => self.end(),
+            Revoke::Wait => {}
+            Revoke::Recheck => {
+                let link = Rc::clone(self);
+                spawn_local(async move {
+                    let result = (link.recheck)().await;
+                    link.on_rechecked(result);
+                });
+            }
+        }
+    }
+
+    /// Stops the link for good and tells the page it is signed out.
+    fn end(&self) {
+        self.alive.set(false);
+        let opened_under = self.identity.borrow().opened_under().map(str::to_owned);
+        (self.on_signed_out)(opened_under.as_deref());
+        (self.on_state)(LinkState::SignedOut);
+    }
+
+    fn on_rechecked(self: &Rc<Self>, result: Recheck) {
+        if !self.alive.get() {
+            return;
+        }
+        let recovery = self.identity.borrow_mut().on_recheck(result);
+        match recovery {
+            Recovery::Reconnect => self.open(),
+            Recovery::Ended => {
+                // The hooked client has already ended the session it was built under.
+                self.alive.set(false);
+                (self.on_state)(LinkState::SignedOut);
+            }
+            Recovery::Backoff => {
+                self.waiting.set(LinkState::Connecting);
+                self.reconnect_later(false);
+            }
+        }
+    }
+
+    /// Reopens the socket after the backoff.
+    fn reconnect_later(self: &Rc<Self>, server_asked: bool) {
         (self.on_state)(self.waiting.get());
         let jitter = jitter_thousandths();
         let delay = self
