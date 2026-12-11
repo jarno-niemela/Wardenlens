@@ -46,17 +46,36 @@ fn ui_dist_under(root: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf,
                 expected,
             });
         }
+        // The accepted path IS the expected one, never the caller's spelling of it: whatever that spelling
+        // opens, the run reads the bundle gate-ui built.
+        return Ok(expected);
     }
     Ok(path)
 }
 
-/// Whether two paths name the same place: equal after dropping `.` and resolving `..` by text, or both
-/// resolvable and equal after the filesystem resolves links.
+/// Whether two paths name the same place: equal after dropping `.` and resolving `..` by text (only where the
+/// component before the `..` is not a symlink, because the kernel resolves that `..` AFTER following the link), or
+/// both resolvable and equal after the filesystem resolves links.
 fn same_directory(a: &Path, b: &Path) -> bool {
-    if lexical(a) == lexical(b) {
+    if lexical_checked(a).is_some_and(|l| l == lexical(b)) {
         return true;
     }
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// [`lexical`], or `None` when a `..` follows a component that is a symlink (the text then names another place than
+/// the kernel opens).
+fn lexical_checked(p: &Path) -> Option<PathBuf> {
+    let mut seen = PathBuf::new();
+    for c in p.components() {
+        if c == Component::ParentDir
+            && std::fs::symlink_metadata(&seen).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return None;
+        }
+        seen.push(c);
+    }
+    Some(lexical(p))
 }
 
 fn lexical(p: &Path) -> PathBuf {

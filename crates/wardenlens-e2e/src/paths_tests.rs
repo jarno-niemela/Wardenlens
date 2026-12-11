@@ -105,7 +105,7 @@ fn inside_the_gate_only_the_built_bundle_is_accepted() {
             let got = ui_dist_under(root.path(), &env(&pairs));
             assert_eq!(
                 got.unwrap(),
-                resolve_expected(root.path(), dist.as_deref()),
+                root.path().join("target/ui/dist"),
                 "{name} / marker {marker:?}"
             );
         }
@@ -131,10 +131,6 @@ fn inside_the_gate_only_the_built_bundle_is_accepted() {
     }
 }
 
-fn resolve_expected(root: &Path, dist: Option<&str>) -> PathBuf {
-    root.join(dist.unwrap_or("target/ui/dist"))
-}
-
 /// A link to the built bundle (a symlinked checkout path) is the same place; a link to anything else is not.
 #[test]
 fn inside_the_gate_a_symlink_to_the_built_bundle_is_accepted_and_one_to_another_is_not() {
@@ -156,8 +152,67 @@ fn inside_the_gate_a_symlink_to_the_built_bundle_is_accepted_and_one_to_another_
             ]),
         )
     };
-    assert!(run(&to_real).is_ok());
+    // The accepted spelling comes back as the expected path, not as the link.
+    assert_eq!(run(&to_real).unwrap(), real);
     assert!(matches!(run(&to_other), Err(Error::UiDistInGate { .. })));
+}
+
+/// A `..` after a symlink names what the kernel opens (the link's target's parent), not what the text says (#638
+/// round 1, adversary): refused, whether or not the other spelling exists; a `..` after a plain directory is the text.
+#[test]
+fn inside_the_gate_a_dotdot_after_a_symlink_is_not_resolved_by_text() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let real = target.join("ui/dist");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(target.join("ui/x")).unwrap();
+    // <target>/link -> <stale>/deep, so <target>/link/../ui/dist opens <stale>/ui/dist.
+    let stale = root.path().join("stale");
+    std::fs::create_dir_all(stale.join("deep")).unwrap();
+    std::fs::create_dir_all(stale.join("ui/dist")).unwrap();
+    std::os::unix::fs::symlink(stale.join("deep"), target.join("link")).unwrap();
+    // <target>/ui/self -> <target>/ui/x: the kernel resolves `self/..` to <target>/ui, the text to the same place.
+    std::os::unix::fs::symlink(target.join("ui/x"), target.join("ui/self")).unwrap();
+    let run = |p: &Path| {
+        ui_dist_under(
+            root.path(),
+            &env(&[
+                (MARKER, "1"),
+                ("WARDENLENS_UI_DIST", &p.display().to_string()),
+            ]),
+        )
+    };
+    assert!(matches!(
+        run(&target.join("link/../ui/dist")),
+        Err(Error::UiDistInGate { .. })
+    ));
+    // A link that does not exist is no link: nothing to open, so the text decides.
+    assert_eq!(run(&target.join("nope/../ui/dist")).unwrap(), real);
+    // A real directory before the `..` is the text.
+    assert_eq!(run(&target.join("ui/x/../dist")).unwrap(), real);
+    // The same `..` after a link that really leads there is accepted through the filesystem's own answer.
+    assert_eq!(run(&target.join("ui/self/../dist")).unwrap(), real);
+}
+
+/// `lexical_checked` is `None` exactly when a `..` follows a symlink.
+#[test]
+fn a_dotdot_after_a_symlink_is_not_lexical() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(d.path().join("real"), d.path().join("l")).unwrap();
+    assert_eq!(lexical_checked(&d.path().join("l/..")), None);
+    assert_eq!(
+        lexical_checked(&d.path().join("l/a/..")),
+        Some(d.path().join("l"))
+    );
+    assert_eq!(
+        lexical_checked(&d.path().join("real/..")),
+        Some(d.path().to_path_buf())
+    );
+    assert_eq!(
+        lexical_checked(&d.path().join("gone/..")),
+        Some(d.path().to_path_buf())
+    );
 }
 
 /// The message carries the observed path with control characters escaped, and the only accepted path.

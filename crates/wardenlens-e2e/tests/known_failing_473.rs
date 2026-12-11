@@ -26,13 +26,13 @@ const GATE: &str = "#[cfg(feature = \"known-failing\")]";
 /// not look for it, because the feature is off in `scripts/gate-ui`.
 fn violations(text: &str) -> Vec<usize> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let kinds = classify(&lines);
+    let scanned = classify(&lines);
     let mut found = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         if !line.contains("known-failing") {
             continue;
         }
-        if *line != GATE || !gate_is_attached_properly(&lines, &kinds, i) {
+        if *line != GATE || !gate_is_attached_properly(&lines, &scanned, i) {
             found.push(i.saturating_add(1));
         }
     }
@@ -41,40 +41,82 @@ fn violations(text: &str) -> Vec<usize> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
-    /// A single-line `#[...]` attribute.
+    /// A single-line `#[...]` attribute, outside every block comment.
     Attr,
-    /// A `//` line, or a line of a `/* ... */` comment (the whole line, ending with `*/` when it starts one).
+    /// A `//` line outside a block comment, or a line of a `/* ... */` comment (the whole line, ending with `*/` when it
+    /// starts one).
     Comment,
     Blank,
     Other,
 }
 
-/// What each (trimmed) line is. A line starting `/*` opens a block comment that every following line belongs to until
-/// one containing `*/`; if that closing line also holds code after the `*/` it is `Other` (the block ends there and the
-/// scanner does not guess).
-fn classify(lines: &[&str]) -> Vec<Kind> {
-    let mut in_comment = false;
-    let mut kinds = Vec::with_capacity(lines.len());
+#[derive(Clone, Copy, Debug)]
+struct Scanned {
+    kind: Kind,
+    /// The line's comment state cannot be trusted: it touches a block comment and holds a `"` (it may be inside a
+    /// string literal, where `/*` opens nothing) or a `#[` (an attribute rustc may or may not see). A block holding
+    /// such a line is flagged, whatever else it holds.
+    suspicious: bool,
+}
+
+/// What `/*` and `*/` do to one line, from the nesting `depth` it starts at (Rust block comments nest; `//` inside a
+/// comment is inert, and outside one it ends the scan of the line).
+struct Pass {
+    depth_after: usize,
+    /// The line touches a block comment: it starts inside one or holds a `/*`.
+    touches: bool,
+    /// Some code follows the `*/` that brought the depth back to 0.
+    code_after_close: bool,
+}
+
+fn scan_line(line: &str, mut depth: usize) -> Pass {
+    let bytes = line.as_bytes();
+    let mut touches = depth > 0;
+    let mut closed_at = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let pair = bytes.get(i..i.saturating_add(2));
+        if pair == Some(b"/*") {
+            depth = depth.saturating_add(1);
+            touches = true;
+            closed_at = None;
+            i = i.saturating_add(2);
+        } else if pair == Some(b"*/") && depth > 0 {
+            depth = depth.saturating_sub(1);
+            i = i.saturating_add(2);
+            if depth == 0 {
+                closed_at = Some(i);
+            }
+        } else if pair == Some(b"//") && depth == 0 {
+            break;
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    let code_after_close =
+        closed_at.is_some_and(|at| line.get(at..).is_some_and(|r| !r.trim().is_empty()));
+    Pass {
+        depth_after: depth,
+        touches,
+        code_after_close,
+    }
+}
+
+/// What each (trimmed) line is, with the nesting depth of block comments tracked across lines. A line starting inside a
+/// block comment, or with `/*`, is a comment line; one where the comment ends and code follows is `Other` (the block
+/// ends there and the scanner does not guess). Fail closed: a line touching a block comment that holds a `"` or a
+/// `#[` is `suspicious`. A comment that never closes swallows the rest of the file, so a block in it has no item.
+fn classify(lines: &[&str]) -> Vec<Scanned> {
+    let mut depth = 0usize;
+    let mut out = Vec::with_capacity(lines.len());
     for l in lines {
-        let kind = if in_comment {
-            if let Some((_, after)) = l.split_once("*/") {
-                in_comment = false;
-                if after.trim().is_empty() {
-                    Kind::Comment
-                } else {
-                    Kind::Other
-                }
+        let started_inside = depth > 0;
+        let pass = scan_line(l, depth);
+        let kind = if started_inside || l.starts_with("/*") {
+            if pass.code_after_close {
+                Kind::Other
             } else {
                 Kind::Comment
-            }
-        } else if l.starts_with("/*") {
-            match l.get(2..).and_then(|r| r.split_once("*/")) {
-                Some((_, after)) if after.trim().is_empty() => Kind::Comment,
-                Some(_) => Kind::Other,
-                None => {
-                    in_comment = true;
-                    Kind::Comment
-                }
             }
         } else if l.starts_with("//") {
             Kind::Comment
@@ -85,13 +127,15 @@ fn classify(lines: &[&str]) -> Vec<Kind> {
         } else {
             Kind::Other
         };
-        kinds.push(kind);
+        let suspicious = pass.touches && (l.contains('"') || l.contains("#["));
+        depth = pass.depth_after;
+        out.push(Scanned { kind, suspicious });
     }
-    kinds
+    out
 }
 
-fn gate_is_attached_properly(lines: &[&str], kinds: &[Kind], at: usize) -> bool {
-    let in_block = |i: usize| kinds.get(i).is_some_and(|k| *k != Kind::Other);
+fn gate_is_attached_properly(lines: &[&str], scanned: &[Scanned], at: usize) -> bool {
+    let in_block = |i: usize| scanned.get(i).is_some_and(|s| s.kind != Kind::Other);
     let mut start = at;
     while start > 0 && in_block(start.saturating_sub(1)) {
         start = start.saturating_sub(1);
@@ -101,7 +145,10 @@ fn gate_is_attached_properly(lines: &[&str], kinds: &[Kind], at: usize) -> bool 
         end = end.saturating_add(1);
     }
     let block = lines.get(start..end).unwrap_or_default();
-    let block_kinds = kinds.get(start..end).unwrap_or_default();
+    let block_scanned = scanned.get(start..end).unwrap_or_default();
+    if block_scanned.iter().any(|s| s.suspicious) {
+        return false;
+    }
     let Some(item) = lines.get(end) else {
         return false;
     };
@@ -111,16 +158,15 @@ fn gate_is_attached_properly(lines: &[&str], kinds: &[Kind], at: usize) -> bool 
     if !is_fn(item) {
         return false;
     }
-    // Attributes other than the gate, `ignore`, docs and comments make the fn a test (or a test-like item).
-    let attrs = || {
-        block
-            .iter()
-            .zip(block_kinds)
-            .filter(|(_, k)| **k == Kind::Attr)
-            .map(|(l, _)| *l)
-    };
-    let is_test = attrs().any(|l| l != GATE && !l.starts_with("#[ignore"));
-    !is_test || attrs().any(ignore_cites_issue)
+    // Any `#[` line other than the gate and `ignore`, whatever its kind (as strict as the old line scanner), makes the
+    // fn a test or test-like. The gate and the counted `#[ignore = "..."]` are real attributes, not comment lines: a
+    // line that touches a block comment and holds `#[` (every such line holds `"` too) is `suspicious`, so a gate or
+    // an ignore inside a comment flags the whole block before this point.
+    let is_test = block
+        .iter()
+        .any(|l| l.starts_with("#[") && *l != GATE && !l.starts_with("#[ignore"));
+    let cites = block.iter().any(|l| ignore_cites_issue(l));
+    !is_test || cites
 }
 
 fn is_fn(item: &str) -> bool {
@@ -211,6 +257,13 @@ fn the_scanner_passes_what_it_may() {
     assert_eq!(violations(blank_between), Vec::<usize>::new());
     let helper_blank = "}\n\n#[cfg(feature = \"known-failing\")]\n\n/* c */\nfn helper() {}\n";
     assert_eq!(violations(helper_blank), Vec::<usize>::new());
+    // `//` is inert inside a block comment: `// */` closes it, so the ignore after it is a real attribute.
+    let slashes_inert =
+        "#[test]\n#[cfg(feature = \"known-failing\")]\n/*\n// */\n#[ignore = \"#7\"]\nfn a() {}\n";
+    assert_eq!(violations(slashes_inert), Vec::<usize>::new());
+    // Nested comments close as deep as they opened.
+    let nested = "#[test]\n#[cfg(feature = \"known-failing\")]\n/* a /* b */ c */\n/* /* x\n*/ */\n#[ignore = \"#7\"]\nfn a() {}\n";
+    assert_eq!(violations(nested), Vec::<usize>::new());
     let indented = "    #[test]\n    #[cfg(feature = \"known-failing\")]\n    #[ignore = \"#7\"]\n    pub(crate) async fn a() {}\n";
     assert_eq!(violations(indented), Vec::<usize>::new());
     // A helper and an import are not tests: the exact gate on them needs no issue number.
@@ -262,9 +315,10 @@ fn the_scanner_flags_a_test_without_an_issue_number() {
     assert_eq!(violations(two), vec![6]);
 }
 
-/// `/* */` comment lines and blank lines between the attributes do not end the block, so a test stays a test (#638).
+/// `/* */` comment lines and blank lines between the attributes do not end the block, so a test stays a test; block
+/// comments nest, `//` is inert inside one, and a comment whose state cannot be trusted flags the block (#638).
 #[test]
-fn the_scanner_flags_a_comment_or_blank_line_between_attributes() {
+fn a_block_comment_or_blank_line_between_attributes_does_not_end_the_block() {
     for (name, bad, line) in [
         (
             "a block comment before the gate",
@@ -310,6 +364,56 @@ fn the_scanner_flags_a_comment_or_blank_line_between_attributes() {
             "a block comment closed on a line that holds code",
             "#[cfg(feature = \"known-failing\")]\n/* x\n*/ mod m {}\nfn a() {}\n",
             1,
+        ),
+    ] {
+        assert_eq!(violations(bad), vec![line], "{name}");
+    }
+}
+
+/// Block comments nest, `//` is inert inside one, and a comment whose state cannot be trusted (a `"` or a `#[` on a
+/// line that touches it) flags the block, so none of these shapes hides a test rustc sees (#638 round 1).
+#[test]
+fn a_comment_whose_state_is_unclear_flags_the_block() {
+    for (name, bad, line) in [
+        (
+            "security repro 1: a nested comment swallows the ignore (`// */` closes it)",
+            "#[test]\n#[cfg(feature = \"known-failing\")]\n/* /* */\n#[ignore = \"#123\"]\n// */\nfn a() {}\n",
+            2,
+        ),
+        (
+            "security repro 2: a `/*` line inside a string literal",
+            "const S: &str = \"\n/*\";\n#[test]\n#[cfg(feature = \"known-failing\")]\n// */\nfn a() {}\n",
+            4,
+        ),
+        (
+            "adversary: a nested comment hides a mod of tests behind a helper fn",
+            "#[cfg(feature = \"known-failing\")]\n/* /* */\nfn helper() {}\n// */\nmod m {\n    #[test]\n    fn a() {}\n}\n",
+            1,
+        ),
+        (
+            "the gate inside a block comment is no attribute",
+            "#[test]\n/*\n#[cfg(feature = \"known-failing\")]\n*/\nfn a() {}\n",
+            3,
+        ),
+        (
+            "a `#[` line inside a multi-line comment in the block",
+            "#[cfg(feature = \"known-failing\")]\n/*\n#[test]\n*/\n#[ignore = \"#7\"]\nfn a() {}\n",
+            1,
+        ),
+        (
+            "a `\"` on the line that opens a comment",
+            "#[cfg(feature = \"known-failing\")]\n#[ignore = \"#7\"] /* \"\n*/\nfn a() {}\n",
+            1,
+        ),
+        (
+            "a `\"` on a line inside the comment",
+            "#[test]\n#[cfg(feature = \"known-failing\")]\n/*\n \"\n*/\n#[ignore = \"#7\"]\nfn a() {}\n",
+            2,
+        ),
+        (
+            "a comment that never closes",
+            "#[test]\n#[cfg(feature = \"known-failing\")]\n#[ignore = \"#7\"]\n/* x\nfn a() {}\n",
+            2,
         ),
     ] {
         assert_eq!(violations(bad), vec![line], "{name}");
@@ -397,4 +501,32 @@ fn every_known_failing_test_is_ignored_with_an_issue_number() {
         bad.is_empty(),
         "a known-failing test needs #[ignore = \"... #NNN ...\"]: {bad:?}"
     );
+}
+
+/// Adversary #638 r1: shapes the scanner flagged before #638 (a line that is not an attribute, `//` comment or the
+/// item ended the block) that the new `/* */` handling now passes, although rustc attaches the gate to a test without
+/// an issue-numbered ignore, or to a `mod` of tests. Rust block comments NEST, and a `/*` at the start of a line inside
+/// a multi-line string literal opens no comment.
+#[test]
+fn the_block_comment_handling_does_not_hide_a_test_rustc_sees() {
+    let mut missed = Vec::new();
+    for (name, bad) in [
+        (
+            "a nested block comment: rustc's comment swallows the ignore",
+            "#[test]\n#[cfg(feature = \"known-failing\")]\n/* /* */\n#[ignore = \"fails until #12\"]\n// */\nfn a() {}\n",
+        ),
+        (
+            "a nested block comment: rustc attaches the gate to a mod, the scanner sees a helper fn",
+            "#[cfg(feature = \"known-failing\")]\n/* /* */\nfn helper() {}\n// */\nmod m {\n    #[test]\n    fn a() {}\n}\n",
+        ),
+        (
+            "a `/*` line inside a string literal: the scanner thinks the test is a comment",
+            "const S: &str = \"\n/*\";\n#[test]\n#[cfg(feature = \"known-failing\")]\nfn a() {}\n// */\nfn helper() {}\n",
+        ),
+    ] {
+        if violations(bad).is_empty() {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "the scanner passed: {missed:#?}");
 }

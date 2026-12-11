@@ -6,8 +6,9 @@
 # committed file's. A different x264 build may give different bytes: the committed files are NOT replaced by this script.
 # The output directory must also be EMPTY (a new directory, or one you emptied): a copy or a hard link of this script, or of the
 # fixtures directory, sits beside copies of the committed files, and no comparison with the script's own directory can see that.
-# Each file is encoded into a fresh mktemp name in the output directory and then renamed into place (mv -T), so a symlink
-# or a hard link already sitting under the final name is REPLACED, never written through onto a committed fixture.
+# Each file is encoded into a fresh mktemp name in the output directory and then renamed into place (mv -T). The empty
+# check above already keeps links out; the rename only guards against a concurrent writer that puts a symlink or a hard
+# link under the final name after that check: it is REPLACED, never written through onto a committed fixture.
 # To re-pin: copy the new file in by hand, update the SHA-256 in src/live_tests.rs, and commit them together.
 set -euo pipefail
 [[ $# -eq 1 && -n $1 ]] || { echo "usage: fixtures/generate.sh <output-directory>" >&2; exit 2; }

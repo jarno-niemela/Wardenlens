@@ -58,6 +58,7 @@ case $1 in
         e2e-failed) echo "running 5 tests"; echo "test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"; echo "error: test failed, to rerun pass '--test x'" >&2; exit 101 ;;
         e2e-abort) echo "running 5 tests"; echo "error: test failed, to rerun pass '--test b_live'" >&2; echo "process didn't exit successfully (signal: 6, SIGABRT: process abort signal)" >&2; exit 101 ;;
         e2e-status) echo "running 5 tests"; echo "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"; exit 7 ;;
+        e2e-plain-env) echo "error: failed to merge config value from \`--config\`: expected string, but found table" >&2; exit 101 ;;
         e2e-nochrome) echo "wardenlens-e2e: cannot run Chrome: not found; install Google Chrome or set WARDENLENS_CHROME (ADR 0011)" >&2; exit 101 ;;
         *) echo "running 3 tests"; echo "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
            echo "running 2 tests"; echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s" ;;
@@ -154,6 +155,22 @@ out_n=$(cd "$sbn" && env HOME="$tmp/home" CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$
 check "e2e pin: a control character in the path fails the step before cargo test runs" \
   bash -c "[[ $rc_n -ne 0 ]] && grep -qF 'control character' <<<\"\$1\" && ! grep -q -- '-p wardenlens-e2e' '$FAKE_LOG'" _ "$out_n"
 rm -rf "$sbq" "$sbn"
+# cargo reads a `--config` argument as a config FILE path when it exists relative to the working directory: refuse, with
+# a `gate-ui:` line, before cargo test runs, for a file, a directory and a dangling symlink at exactly that path.
+for kind in file dir link; do
+  # The argument holds slashes, so the path is a directory chain: create it in the sandbox the way cargo would resolve it.
+  : >"$FAKE_LOG"
+  base="$sb/env.WARDENLENS_UI_DIST.value=\"$sb/target/ui/dist\""
+  case $kind in
+    file) mkdir -p "$(dirname "$base")" && : >"$base" ;;
+    dir) mkdir -p "$base" ;;
+    link) mkdir -p "$(dirname "$base")" && ln -s /nonexistent-target "$base" ;;
+  esac
+  out_p=$(cd "$sb" && env HOME="$tmp/home" CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$tmp/rustup" PATH="$tmp/bin:$PATH" FAKE_FAIL="" "$sb/scripts/gate-ui" 2>&1); rc_p=$?
+  check "e2e pin: a $kind at the --config argument's path is refused with a gate-ui line before cargo test" \
+    bash -c "[[ $rc_p -eq 1 ]] && grep -qF 'gate-ui: ' <<<\"\$1\" && grep -qF 'config file' <<<\"\$1\" && ! grep -q -- '-p wardenlens-e2e' '$FAKE_LOG'" _ "$out_p"
+  rm -rf "$sb/env.WARDENLENS_UI_DIST.value="*
+done
 check "e2e: the summary guard's ok line is shown" bash -c "grep -qF 'e2e guard: ok, 3 binaries, 5 tests passed (expected 5)' <<<\"\$1\"" _ "$out"
 check "e2e: the cargo output is shown as it ran" bash -c "grep -qF 'running 3 tests' <<<\"\$1\"" _ "$out"
 run "" WARDENLENS_REQUIRE_BROWSER=0 WARDENLENS_UI_DIST=/elsewhere
@@ -171,6 +188,9 @@ run e2e-short;  check "e2e short count: rule 4 with the numbers" bash -c "grep -
 run e2e-failed; check "e2e failed test: rule 3 is named" bash -c "grep -qF 'rule 3' <<<\"\$1\"" _ "$out"
 run e2e-abort;  check "e2e abort: rules 1 and 2 are named" bash -c "grep -qF 'rule 1' <<<\"\$1\" && grep -qF 'rule 2' <<<\"\$1\"" _ "$out"
 run e2e-status; check "e2e: a clean summary with a non-zero cargo status fails by rule 1 (status 7 shown)" bash -c "grep -qF 'status 7' <<<\"\$1\"" _ "$out"
+run e2e-plain-env
+check "a plain-string [env] entry: cargo's merge error still fails the step, with a gate-ui line saying why" \
+  bash -c "[[ $rc -eq 1 ]] && grep -qF 'gate-ui: cargo could not merge the pinned [env] WARDENLENS_UI_DIST table' <<<\"\$1\"" _ "$out"
 run e2e-nochrome; check "missing Chrome: the harness line naming WARDENLENS_CHROME is shown unchanged" bash -c "grep -qF 'install Google Chrome or set WARDENLENS_CHROME' <<<\"\$1\"" _ "$out"
 check "gate-ui has no skip: no SKIP and no switch that turns the e2e step off" bash -c "! grep -v '^ *#' '$root/scripts/gate-ui' | grep -qiE 'skip|WARDENLENS_(NO|SKIP)|E2E_OFF|\\\$\\{?[A-Z_]*(SKIP|ONLY)'"
 rm "$sb/crates/wardenlens-e2e/expected-tests.txt"; run ""

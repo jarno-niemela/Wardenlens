@@ -84,6 +84,22 @@ ln "$tmp/tree/fixtures/testpattern-320x180.h264" "$tmp/linkout/testpattern-320x1
 out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/linkout" 2>&1); rc=$?
 check "an output directory holding a symlink and a hard link to the fixtures: refused (exit 2)" test $rc -eq 2
 check "neither link was written through (the fixtures are untouched)" bash -c "[[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/tree/fixtures/testpattern-320x180.h264') == DUMMY-H264 ]]"
+# The rename (mv -T) guards a concurrent writer: a symlink and a hard link that appear under the final names AFTER the
+# emptiness check (a fake ffmpeg plants them while it runs) are replaced by the encode, never written through.
+mkdir "$tmp/racebin" "$tmp/raceout" "$tmp/racefix"
+printf 'COMMITTED-H264' >"$tmp/racefix/a.h264"; printf 'COMMITTED-MP4' >"$tmp/racefix/a.mp4"
+cat >"$tmp/racebin/ffmpeg" <<'FAKE'
+#!/usr/bin/env bash
+for a; do last=$a; done
+printf 'fake' >"$last"
+ln -sf "$RACE_FIX/a.mp4" "$RACE_OUT/testpattern-320x180.mp4"
+ln -f "$RACE_FIX/a.h264" "$RACE_OUT/testpattern-320x180.h264"
+FAKE
+chmod +x "$tmp/racebin/ffmpeg"
+out=$(RACE_OUT="$tmp/raceout" RACE_FIX="$tmp/racefix" PATH="$tmp/racebin:$PATH" "$cgen" "$tmp/raceout" 2>&1); rc=$?
+check "a link planted under a final name during the run: the run succeeds" test $rc -eq 0
+check "the planted links were replaced by the encodes, not written through" bash -c "
+  [[ \$(<'$tmp/racefix/a.mp4') == COMMITTED-MP4 && \$(<'$tmp/racefix/a.h264') == COMMITTED-H264 && ! -L '$tmp/raceout/testpattern-320x180.mp4' && \$(<'$tmp/raceout/testpattern-320x180.mp4') == fake && \$(<'$tmp/raceout/testpattern-320x180.h264') == fake ]]"
 out=$("$gen" 2>&1); rc=$?; check "no argument: exit 2" test $rc -eq 2
 mkdir "$tmp/nobin"; ln -s "$(command -v dirname)" "$tmp/nobin/dirname"; ln -s "$(command -v mkdir)" "$tmp/nobin/mkdir"; ln -s "$(command -v readlink)" "$tmp/nobin/readlink"; ln -s "$(command -v find)" "$tmp/nobin/find"
 out=$(PATH="$tmp/nobin" /bin/bash "$gen" "$tmp/out2" 2>&1); rc=$?; check "no ffmpeg: exit 1 and says so" bash -c "[[ $rc -eq 1 ]] && grep -q 'ffmpeg is not installed' <<<\"\$1\"" _ "$out"
