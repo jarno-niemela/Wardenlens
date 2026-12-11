@@ -198,6 +198,20 @@ impl RequestLog {
             self.pushed.notified().await;
         }
     }
+
+    /// Resolves once at least `n` requests whose path (the part before any `?`) is exactly `path` have been seen.
+    pub(crate) async fn wait_for_path_count(&self, path: &str, n: usize) {
+        loop {
+            let seen = lock(&self.log)
+                .iter()
+                .filter(|r| r.split('?').next() == Some(path))
+                .count();
+            if seen >= n {
+                return;
+            }
+            self.pushed.notified().await;
+        }
+    }
 }
 
 /// What one request to the clip route asked for.

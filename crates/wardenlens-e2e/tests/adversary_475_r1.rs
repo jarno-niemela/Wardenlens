@@ -89,7 +89,7 @@ async fn adv475_a_401_from_the_live_page_calls_returns_to_login_and_back_to_live
             f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
             assert_eq!(location(&page).await, "/login?next=%2Flive");
             // Live starts its calls (cameras, preferences, motion) and the event socket together, and any one's `401` (the
-            // socket upgrade's, in a measured failure) ends the session, so the login can show before the camera request has
+            // preferences' or the motion list's, say) ends the session, so the login can show before the camera request has
             // reached the server. Wait on the request log for it (event-driven, under
             // the hang guard), then assert it.
             f.world()
@@ -201,12 +201,6 @@ async fn adv475_no_storage_after_a_refused_attempt_a_login_a_401_and_a_relogin()
             f.open("/recent").await.unwrap();
             f.wait_for(&format!("{READY} === 'recent'")).await.unwrap();
             assert_eq!(f.world().end_sessions(), 1);
-            let events_before = f
-                .world()
-                .requests()
-                .iter()
-                .filter(|r| r.starts_with("/api/v1/events"))
-                .count();
             page.evaluate("(() => { const s = document.getElementById('recent-kind'); s.value = 'person'; s.dispatchEvent(new Event('change', { bubbles: true })); })()")
                 .await
                 .unwrap();
@@ -222,11 +216,7 @@ async fn adv475_no_storage_after_a_refused_attempt_a_login_a_401_and_a_relogin()
             submit(f, "viewer-1", password()).await;
             f.wait_for(&format!("{READY} === 'recent'")).await.unwrap();
             assert_eq!(page.evaluate(STORAGE).await.unwrap(), json!([0, 0]), "after the second login");
-            // The Recent kind change made a call: the 401 came from the page's own request. The login can show before that
-            // request is logged when another call's `401` wins, so wait on the log first.
-            f.world()
-                .wait_for_requests("/api/v1/events", events_before + 1)
-                .await;
+            // The Recent kind change made a call: the 401 came from the page's own request.
             assert!(
                 f.world()
                     .requests()

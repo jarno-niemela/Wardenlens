@@ -257,10 +257,10 @@ async fn a_401_from_the_preferences_call_alone_returns_to_login_with_the_live_ro
             f.open("/live").await.unwrap();
             f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
             assert_eq!(location(&page).await, "/login?next=%2Flive");
-            // The login shows on the first `401` (the preferences' here, or the event socket's); the camera request goes out
+            // The login shows on the preferences' `401`; the camera request goes out
             // beside it and may reach the server after the login shows, so wait on the log (event-driven, under the hang guard) before reading it.
             f.world()
-                .wait_for_requests("/api/v1/cameras", cameras_before + 1)
+                .wait_for_path_requests("/api/v1/cameras", cameras_before + 1)
                 .await;
             let all = f.world().requests();
             let after = &all[before.min(all.len())..];
