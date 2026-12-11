@@ -403,7 +403,13 @@ fn a_repeat_answered_200_after_a_newer_sign_in_keeps_the_newer_sign_in() {
 /// captured): this call does not adopt again, and the state is the same one the adopt would have made.
 #[test]
 fn a_sibling_that_already_adopted_the_same_bootstrap_leaves_the_state_as_it_is() {
-    let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(200, CAMERAS)]);
+    // The re-fetched bootstrap differs from the sibling's state (another role, same token NEW), so an adopt shows.
+    let refetched = boot_body("NEW").replace("viewer", "admin");
+    let script = Script::new(vec![
+        reply(403, CSRF),
+        reply(200, &refetched),
+        reply(200, CAMERAS),
+    ]);
     let session = cell("OLD");
     let sibling = session.clone();
     *script.before.borrow_mut() =
@@ -416,7 +422,11 @@ fn a_sibling_that_already_adopted_the_same_bootstrap_leaves_the_state_as_it_is()
     let client = SessionClient::new(&script, link);
     let result = block_on(client.get::<serde_json::Value>(&LIST_CAMERAS, &[], &[]));
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(*session.0.borrow(), active("NEW"));
+    assert_eq!(
+        *session.0.borrow(),
+        active("NEW"),
+        "the sibling's state (viewer) stands; the re-fetched admin bootstrap is not adopted"
+    );
 }
 
 /// The recovery the adopt exists for: no other sign-in happened, the state still holds the token the call captured, so

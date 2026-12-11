@@ -69,12 +69,18 @@ async fn a_get_answered_csrf_failed_once_recovers_and_the_page_shows_no_error() 
                 .map(|r| r.split('?').next().unwrap_or("").to_owned())
                 .filter(|p| p == CAMERAS || p == SESSION)
                 .collect();
-            // The exact sequence: the page's own bootstrap read, the camera list (answered csrf_failed), the one bootstrap
-            // re-fetch, the one repeat. An extra re-fetch or repeat, or a missing one, fails here.
-            assert_eq!(
-                asked,
-                [SESSION, CAMERAS, SESSION, CAMERAS],
-                "the page's bootstrap, the camera list, the one re-fetch, the one repeat"
+            // The sequence starts with the page's own bootstrap read, the camera list (answered csrf_failed), the one
+            // bootstrap re-fetch, the one repeat. Live's own 10 s camera refresh may add CAMERAS entries after that when
+            // the tile wait is slow under load, so only CAMERAS may follow. A second SESSION (an extra re-fetch) fails
+            // either the prefix (if it comes before the repeat) or the tail check (if it comes after it).
+            let expected = [SESSION, CAMERAS, SESSION, CAMERAS];
+            assert!(
+                asked.starts_with(&expected.map(str::to_owned)),
+                "the page's bootstrap, the camera list, the one re-fetch, the one repeat: {asked:?}"
+            );
+            assert!(
+                asked[expected.len()..].iter().all(|p| p == CAMERAS),
+                "only further camera-list refreshes may follow: {asked:?}"
             );
             assert_eq!(
                 f.page()
