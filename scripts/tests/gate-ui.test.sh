@@ -140,7 +140,20 @@ check "UI build failure: the e2e tests did not run" bash -c "! grep -q -- '-p wa
 # The e2e step (ADR 0011 section 9, #473): after ui-build, the exact command, the bundle and the no-skip variable.
 run ""
 check "e2e: the exact command (--locked --tests -- --ignored), after ui-build" bash -c "
-  [[ \$(tail -1 '$FAKE_LOG') == 'cargo offline=true dist=$sb/target/ui/dist browser=1 test -p wardenlens-e2e --locked --tests -- --ignored' ]]"
+  [[ \$(tail -1 '$FAKE_LOG') == 'cargo offline=true dist=$sb/target/ui/dist browser=1 test -p wardenlens-e2e --locked --config env.WARDENLENS_UI_DIST.value=\"$sb/target/ui/dist\" --tests -- --ignored' ]]"
+# #638: the bundle path is pinned on cargo's command line, so a forced `[env]` entry of a config file cannot win.
+# A path with a quote and a backslash is escaped for TOML; one with a control character is refused before cargo runs.
+sbq=$tmp/'q"b\s'; mkdir -p "$sbq"; cp -r "$sb/." "$sbq/"
+: >"$FAKE_LOG"; restore_tree
+(cd "$sbq" && env HOME="$tmp/home" CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$tmp/rustup" PATH="$tmp/bin:$PATH" FAKE_FAIL="" "$sbq/scripts/gate-ui") >/dev/null 2>&1 || true
+check "e2e pin: a path with a quote and a backslash is TOML-escaped in the --config value" \
+  bash -c "grep -qF -- 'env.WARDENLENS_UI_DIST.value=\"$tmp/q\\\"b\\\\s/target/ui/dist\"' '$FAKE_LOG'"
+sbn=$tmp/$'n\nl'; mkdir -p "$sbn"; cp -r "$sb/." "$sbn/"
+: >"$FAKE_LOG"
+out_n=$(cd "$sbn" && env HOME="$tmp/home" CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$tmp/rustup" PATH="$tmp/bin:$PATH" FAKE_FAIL="" "$sbn/scripts/gate-ui" 2>&1); rc_n=$?
+check "e2e pin: a control character in the path fails the step before cargo test runs" \
+  bash -c "[[ $rc_n -ne 0 ]] && grep -qF 'control character' <<<\"\$1\" && ! grep -q -- '-p wardenlens-e2e' '$FAKE_LOG'" _ "$out_n"
+rm -rf "$sbq" "$sbn"
 check "e2e: the summary guard's ok line is shown" bash -c "grep -qF 'e2e guard: ok, 3 binaries, 5 tests passed (expected 5)' <<<\"\$1\"" _ "$out"
 check "e2e: the cargo output is shown as it ran" bash -c "grep -qF 'running 3 tests' <<<\"\$1\"" _ "$out"
 run "" WARDENLENS_REQUIRE_BROWSER=0 WARDENLENS_UI_DIST=/elsewhere

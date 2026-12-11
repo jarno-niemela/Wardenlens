@@ -83,7 +83,14 @@ trap 'rm -f -- "$cap" "$before_tree" "$after_tree"' EXIT
 tree_snapshot >"$before_tree" || { rm -f -- "$before_tree" "$after_tree"; echo "gate-ui: cannot snapshot $e2e_dir before the e2e run" >&2; exit 1; }
 cap=$(mktemp -t gate-ui-e2e.XXXXXX) || { echo "gate-ui: mktemp failed" >&2; exit 1; }
 e2e_status=0
-cargo test -p wardenlens-e2e --locked --tests -- --ignored 2>&1 | tee "$cap" || e2e_status=$?
+# (c) The bundle path is pinned the same way for cargo's own configuration: a `[env]` entry with `force = true` for
+# WARDENLENS_UI_DIST would override the export above and point the run at another (stale) bundle. A `--config` on the
+# command line outranks every config file, so the file's value (forced or not) is replaced by this one, which is the
+# path exported above. The crate refuses any other path itself.
+ui_dist_toml=${WARDENLENS_UI_DIST//\\/\\\\}
+ui_dist_toml=${ui_dist_toml//\"/\\\"}
+[[ $ui_dist_toml != *[[:cntrl:]]* ]] || { echo "gate-ui: the working directory path holds a control character; cannot pin WARDENLENS_UI_DIST" >&2; exit 1; }
+cargo test -p wardenlens-e2e --locked --config "env.WARDENLENS_UI_DIST.value=\"$ui_dist_toml\"" --tests -- --ignored 2>&1 | tee "$cap" || e2e_status=$?
 guard_status=0
 scripts/libtest-guard "$e2e_status" crates/wardenlens-e2e/expected-tests.txt "$cap" || guard_status=$?
 tree_snapshot >"$after_tree" || { echo "gate-ui: cannot snapshot $e2e_dir after the e2e run" >&2; exit 1; }
