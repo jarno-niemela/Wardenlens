@@ -56,6 +56,7 @@ fn a_4401_reaches_the_identity_decision_and_does_not_stop_the_link_by_itself() {
     let rechecked = body(&link, "on_rechecked");
     for needle in [
         "Recovery::Reconnect => self.open()",
+        "Recovery::ReconnectAfterBackoff => self.reconnect_later(false)",
         "Recovery::Ended",
         "Recovery::Backoff",
     ] {

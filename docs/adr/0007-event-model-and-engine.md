@@ -821,7 +821,16 @@ is used:
     prompt, a valid session reconnects at once under the current token, and a failed or timed-out (10 s) re-check is retried after the
     reconnect backoff (the socket is not reopened meanwhile: a revoked session's upgrade is refused with `401`). While the
     re-check runs the page shows "connecting". If the re-check's `401` arrives after the page's token moved again, the page
-    reconnects under the newer token and that connection's own `4401` decides;
+    reconnects under the newer token and that connection's own `4401` decides.
+    **A revoke that lands while the socket is down (#657)** reaches no open socket: every reconnect upgrade is refused with `401`,
+    which the browser reports as close 1006 with no frame, the same as a network that is down. So the page counts consecutive
+    closes that are 1006 on a connection that received no frame; the second one (`REFUSED_RECHECK_AFTER` = 2) runs the same
+    re-check instead of reconnecting after the backoff, and any other close code, any frame, or a re-check answer starts the
+    count over. A `401` shows the login prompt; a valid session reconnects **after the backoff** (the refusals were not a revoke, and a
+    full server, a fifth tab or a proxy refuses the same way, so the `Retry-After` floor still applies; the "at once" above is
+    only for the re-check a `4401` started); a failed re-check is retried after the backoff as above. Every upgrade attempt
+    waits at least the `Retry-After` floor (5 s) after the one before, so a flapping network costs at most one session `GET`
+    per two refused attempts, and two such `GET`s are at least 10 s apart; one re-check runs at a time;
   - a **store error, a timeout or a skipped period** is *not* an answer: the socket stays open and the check is retried next
     period; **after 3 consecutive failed periods the socket closes with 1011** (server error), and the UI must show "server
     busy, retrying" and reconnect with backoff, **not** a login prompt. A success resets the count. **When the 1011 lands**

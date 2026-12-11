@@ -103,7 +103,7 @@ const PINS: &[(&str, &str, &str)] = &[
     (
         "event_link.rs",
         "on_closed",
-        r"fnon_closed(self:&Rc<Self>,code:u16){if!self.alive.get(){return;}letserver_asked=matchclose_action(code){CloseAction::SignedOut=>{self.on_revoked();return;}CloseAction::Retry{server_asked}=>server_asked,};self.waiting.set(state_after_close(code));self.reconnect_later(server_asked);}",
+        r"fnon_closed(self:&Rc<Self>,code:u16){if!self.alive.get(){return;}letserver_asked=matchclose_action(code){CloseAction::SignedOut=>{self.on_revoked();return;}CloseAction::Retry{server_asked}=>server_asked,};self.waiting.set(state_after_close(code));letnow=(self.token_now)();ifself.identity.borrow_mut().on_retry_close(code,now.as_deref()){(self.on_state)(self.waiting.get());self.run_recheck();return;}self.reconnect_later(server_asked);}",
     ),
     (
         "event_link.rs",
@@ -123,7 +123,7 @@ const PINS: &[(&str, &str, &str)] = &[
     (
         "event_link.rs",
         "on_rechecked",
-        r"fnon_rechecked(self:&Rc<Self>,result:Recheck){if!self.alive.get(){return;}letrecovery=self.identity.borrow_mut().on_recheck(result);matchrecovery{Recovery::Reconnect=>self.open(),Recovery::Ended=>{letnow=(self.token_now)();ifself.identity.borrow().moved_since_recheck(now.as_deref()){self.open();}else{self.alive.set(false);(self.on_state)(LinkState::SignedOut);}}Recovery::Backoff=>{self.waiting.set(LinkState::Connecting);self.recheck_later();}}}",
+        r"fnon_rechecked(self:&Rc<Self>,result:Recheck){if!self.alive.get(){return;}letrecovery=self.identity.borrow_mut().on_recheck(result);matchrecovery{Recovery::Reconnect=>self.open(),Recovery::ReconnectAfterBackoff=>self.reconnect_later(false),Recovery::Ended=>{letnow=(self.token_now)();ifself.identity.borrow().moved_since_recheck(now.as_deref()){self.open();}else{self.alive.set(false);(self.on_state)(LinkState::SignedOut);}}Recovery::Backoff=>{self.waiting.set(LinkState::Connecting);self.recheck_later();}}}",
     ),
     (
         "event_link.rs",
@@ -143,7 +143,7 @@ const PINS: &[(&str, &str, &str)] = &[
     (
         "event_link.rs",
         "on_frame",
-        r"fnon_frame(&self,text:&str){if!self.alive.get(){return;}letstep=self.session.borrow_mut().on_text(text);matchstep{Step::Nothing=>{}Step::Snapshot{..}=>{self.waiting.set(LinkState::Connecting);self.backoff.borrow_mut().on_snapshot(now_ms());(self.on_state)(LinkState::Live);(self.on_step)(step);}Step::Event(_)=>(self.on_step)(step),}}",
+        r"fnon_frame(&self,text:&str){if!self.alive.get(){return;}self.identity.borrow_mut().on_frame();letstep=self.session.borrow_mut().on_text(text);matchstep{Step::Nothing=>{}Step::Snapshot{..}=>{self.waiting.set(LinkState::Connecting);self.backoff.borrow_mut().on_snapshot(now_ms());(self.on_state)(LinkState::Live);(self.on_step)(step);}Step::Event(_)=>(self.on_step)(step),}}",
     ),
     (
         "session.rs",
@@ -267,11 +267,14 @@ fn both_pages_open_keep_and_stop_their_link() {
 /// changes what the page shows or ends) and the re-check timeout (10 s, ADR 0007 section 9; `0` fails every re-check).
 #[test]
 fn the_constants_of_the_event_link_are_as_reviewed() {
-    let text = squashed_code(&source("event_link.rs"));
-    for line in [
-        "constCLOSE_NO_FRAME:u16=1006;",
-        "constRECHECK_TIMEOUT_MS:i32=10_000;",
+    for (file, line) in [
+        // #657: the close code moved to `event_stream.rs`, where `Identity::on_retry_close` reads it, and the number of
+        // refused closes that start a re-check is there too (ADR 0007 section 9).
+        ("event_stream.rs", "pubconstCLOSE_NO_FRAME:u16=1006;"),
+        ("event_stream.rs", "pubconstREFUSED_RECHECK_AFTER:u32=2;"),
+        ("event_link.rs", "constRECHECK_TIMEOUT_MS:i32=10_000;"),
     ] {
-        assert!(text.contains(line), "event_link.rs: {line}");
+        let text = squashed_code(&source(file));
+        assert!(text.contains(line), "{file}: {line}");
     }
 }
