@@ -329,14 +329,32 @@ pub fn guard(state: &SessionState, path: &str, next: Option<&str>) -> Option<Str
 pub(crate) fn authed_client(
     session: leptos::prelude::RwSignal<SessionState>,
 ) -> crate::api::client::Client<crate::web::FetchTransport> {
-    use leptos::prelude::{GetUntracked, Update};
-    let captured = session
+    let captured = session_token(session);
+    crate::api::client::Client::new(crate::web::FetchTransport)
+        .with_unauthenticated(move || end_session_from(session, captured.as_deref()))
+}
+
+/// The CSRF token of the session as it is now (`None`: not signed in, or the signal's owner is gone): the identity a
+/// request carries to the `401` that answers it, for [`end_session_from`].
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn session_token(session: leptos::prelude::RwSignal<SessionState>) -> Option<String> {
+    use leptos::prelude::GetUntracked;
+    session
         .try_get_untracked()
-        .and_then(|state| state.csrf_token());
-    crate::api::client::Client::new(crate::web::FetchTransport).with_unauthenticated(move || {
-        let _ = session
-            .try_update(|state| *state = state.after_unauthenticated_from(captured.as_deref()));
-    })
+        .and_then(|state| state.csrf_token())
+}
+
+/// Ends the session a `401` answered, if it is still the one the request was made under (`captured`, from
+/// [`session_token`] when the request started, or the very token it sent). Every `401` a page handles itself (a media
+/// fetch, the event socket's revoke) goes through here, as the client's hook does, so a late `401` of an old request
+/// cannot end a newer sign-in ([`SessionState::after_unauthenticated_from`] decides).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn end_session_from(
+    session: leptos::prelude::RwSignal<SessionState>,
+    captured: Option<&str>,
+) {
+    use leptos::prelude::Update;
+    let _ = session.try_update(|state| *state = state.after_unauthenticated_from(captured));
 }
 
 /// What a logout call leaves behind.

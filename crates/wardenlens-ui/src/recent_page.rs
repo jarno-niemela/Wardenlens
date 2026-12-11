@@ -41,7 +41,7 @@ use crate::recent::{
     Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, RequeryEnd, card_href, duration_text,
     kind_label, recent_data_ready, requery_end, start_text,
 };
-use crate::session::{SessionState, authed_client};
+use crate::session::{SessionState, authed_client, end_session_from, session_token};
 use crate::tiles::Load;
 use crate::web::{ViewObserver, after_frames, near_viewport, now_ms};
 
@@ -89,10 +89,9 @@ async fn fetch_page(
 
 /// Ends the session on the event socket's definite revoke. A `401` from an HTTP call ends it inside the client
 /// (`authed_client`).
-fn end_session_on_revoke(ctx: Ctx) {
-    let _ = ctx
-        .session
-        .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
+/// It ends only the session the page was opened under (`captured`, [`session_token`] when the page started).
+fn end_session_on_revoke(ctx: Ctx, captured: Option<&str>) {
+    end_session_from(ctx.session, captured);
 }
 
 /// Starts a load: the list is emptied, a query is built for the filter as it is now, and the first page is requested.
@@ -380,6 +379,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         requery_running: Cell::new(false),
         requery_again: Cell::new(false),
     });
+    let opened_under = session_token(session);
     let events = EventLink::new(
         {
             let link = Rc::clone(&link);
@@ -388,7 +388,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         move |state| {
             if state == LinkState::SignedOut {
                 // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
-                end_session_on_revoke(ctx);
+                end_session_on_revoke(ctx, opened_under.as_deref());
             }
             let _ = ctx.live.try_set(state);
         },

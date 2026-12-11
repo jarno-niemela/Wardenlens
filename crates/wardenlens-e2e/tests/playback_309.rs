@@ -816,3 +816,56 @@ async fn a_playing_clip_under_the_live_mask_shoots_identically_while_it_keeps_pl
     .await
     .expect("the test hung");
 }
+
+/// A `401` that answers a clip request which a scrub has superseded meanwhile still ends the session (#640, #649): the
+/// request was made under the session, and the answer says it is gone. The browser's `fetch` is held so that the reply
+/// of the first request arrives only after the second click has superseded it, without a sleep: the test waits for the
+/// held request, scrubs, and releases only the first reply (the second stays held, so it cannot be what ends the
+/// session).
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_401_on_a_clip_request_superseded_in_flight_ends_the_session() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_full(f, "/live/cam-sub").await;
+            let page = f.page();
+            f.world().answer_401_on("/api/v1/cameras/cam-sub/clip");
+            // Hold the reply of every clip fetch until the test lets it through.
+            page.evaluate(
+                "(() => { const real = window.fetch.bind(window); window.__held = []; window.fetch = (input, init) => { const p = real(input, init); const url = typeof input === 'string' ? input : input.url; if (!url.includes('/clip')) return p; return p.then((r) => new Promise((resolve) => { window.__held.push(() => resolve(r)); })); }; return true; })()",
+            )
+            .await
+            .unwrap();
+            click(&page, f.browser().layers(), ".timeline-span:nth-of-type(2)").await;
+            // The first request is out and its reply is held: it is in flight.
+            page.wait_for("window.__held.length === 1").await.unwrap();
+            assert_eq!(clip_requests(f).len(), 1, "one clip asked");
+            // The scrub: a click on the other span plays from there, so the first request is superseded.
+            click(&page, f.browser().layers(), ".timeline-span:nth-of-type(1)").await;
+            page.wait_for("window.__held.length === 2").await.unwrap();
+            assert_eq!(
+                page.evaluate("document.querySelector('#live-full').dataset.view").await.unwrap(),
+                "recorded"
+            );
+            // Still signed in: nothing has answered yet.
+            assert_eq!(f.world().session_count(), 1);
+            // Only the superseded request's reply is let through.
+            page.evaluate("(() => { window.__held[0](); return true; })()").await.unwrap();
+            f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+            let at = page.evaluate("location.pathname + location.search").await.unwrap();
+            let at = at.as_str().unwrap();
+            assert!(at.starts_with("/login?next=%2Flive%2Fcam-sub"), "{at}");
+            assert_eq!(
+                page.evaluate("window.__held.length").await.unwrap(),
+                2,
+                "the second reply was never released"
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}

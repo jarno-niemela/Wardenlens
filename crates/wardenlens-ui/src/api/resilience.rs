@@ -596,7 +596,11 @@ mod tests {
         assert_eq!(r.new_csrf(), Some("NEW"));
         assert_eq!(
             s.urls(),
-            [LIST_CAMERAS.path, GET_SESSION.path, LIST_CAMERAS.path]
+            [
+                LIST_CAMERAS.path.as_str(),
+                GET_SESSION.path.as_str(),
+                LIST_CAMERAS.path.as_str()
+            ]
         );
         assert_eq!(s.csrf_of(0).as_deref(), Some("OLD"));
         assert_eq!(s.csrf_of(2).as_deref(), Some("NEW"));
@@ -646,7 +650,10 @@ mod tests {
         ));
         assert_eq!(r.result, Err(ApiError::Status(403)));
         assert_eq!(r.new_csrf(), Some("NEW"));
-        assert_eq!(s.urls(), [GET_SESSION.path, GET_SESSION.path]);
+        assert_eq!(
+            s.urls(),
+            [GET_SESSION.path.as_str(), GET_SESSION.path.as_str()]
+        );
         assert_eq!(
             s.seen
                 .borrow()

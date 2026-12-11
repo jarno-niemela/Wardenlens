@@ -17,8 +17,7 @@ use std::rc::Rc;
 
 use leptos::task::spawn_local;
 
-use crate::api::client::build_url;
-use crate::api::ops::EVENTS_WS;
+use crate::api::urls::event_socket_url;
 use crate::event_stream::{
     Backoff, CloseAction, LinkState, MAX_TEXT, Session, Step, close_action, state_after_close,
 };
@@ -80,7 +79,7 @@ impl EventLink {
         self.session.borrow_mut().on_connect();
         self.backoff.borrow_mut().on_connect();
         (self.on_state)(self.waiting.get());
-        let url = build_url(&EVENTS_WS, &[], &[]).ok().and_then(|path| {
+        let url = event_socket_url().ok().and_then(|path| {
             page_origin().and_then(|(protocol, host)| ws_url(&protocol, &host, &path))
         });
         let socket = url.and_then(|url| {

@@ -1,8 +1,10 @@
 //! Tests of the pure Recent-page module (task #325). Host only.
 
 use super::*;
-use crate::api::client::build_url;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::api::ops::LIST_EVENTS;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::api::spec;
 use crate::api::types::{EventDto, EventList};
 
 /// 2026-01-15T12:00:00Z, the e2e world's start.
@@ -208,7 +210,9 @@ fn a_time_outside_the_range_the_date_text_can_hold_has_no_query() {
 }
 
 /// Every pair the page can send is one `build_url` accepts for the operation: a name the table declares, a value of its
-/// type, each at most once. Odd cursor and camera text is encoded, not interpreted.
+/// type, each at most once. Odd cursor and camera text is encoded, not interpreted. (`api::spec` reads what the page
+/// cannot: it exists on the host only.)
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn every_query_builds_a_url_for_the_operation_table() {
     for cursor in [
@@ -227,8 +231,11 @@ fn every_query_builds_a_url_for_the_operation_table() {
                     let owned = q.pairs(cursor);
                     let borrowed: Vec<(&str, &str)> =
                         owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                    let url = build_url(&LIST_EVENTS, &[], &borrowed).expect("url");
-                    assert!(url.starts_with(&format!("{}?", LIST_EVENTS.path)), "{url}");
+                    let url = spec::build_url(&LIST_EVENTS, &[], &borrowed).expect("url");
+                    assert!(
+                        url.starts_with(&format!("{}?", spec::path(&LIST_EVENTS))),
+                        "{url}"
+                    );
                     assert!(url.contains("limit=50"), "{url}");
                     assert!(!url.contains(' ') && !url.contains("&f=g"), "{url}");
                 }

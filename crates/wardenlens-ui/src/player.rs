@@ -23,8 +23,8 @@ use web_sys::{
     RequestRedirect, SourceBuffer, SourceBufferAppendMode, WebSocket,
 };
 
-use crate::api::client::{CSRF_HEADER, MAX_BODY, build_url, parse_error_code, parse_retry_after};
-use crate::api::ops::{LIVE_STREAM, LIVE_STREAM_WS, Op};
+use crate::api::client::{CSRF_HEADER, MAX_BODY, parse_error_code, parse_retry_after};
+use crate::api::urls::{LiveStream, live_stream_url};
 use crate::stream::boxes::BoxReader;
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{
@@ -405,16 +405,9 @@ fn jittered(inner: &Inner) -> u32 {
     inner.backoff.borrow_mut().next_delay_ms(jitter)
 }
 
-fn live_path(op: &Op, camera: &str, profile: Profile) -> Option<String> {
-    build_url(
-        op,
-        &[("id", camera)],
-        &[
-            ("stream", profile.stream.query()),
-            ("mode", profile.mode.query()),
-        ],
-    )
-    .ok()
+/// The URL (origin-relative) of a tile's live stream: a bad camera id builds nothing.
+fn live_url(which: LiveStream, camera: &str, profile: Profile) -> Option<String> {
+    live_stream_url(which, camera, profile.stream.query(), profile.mode.query()).ok()
 }
 
 // ---- HTTP ---------------------------------------------------------------------------------------------------------
@@ -443,7 +436,7 @@ async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile, slot: Ht
     *inner.http_slot.borrow_mut() = Some(slot.share());
     let _slot = slot;
     let (Some(url), Some(window)) = (
-        live_path(&LIVE_STREAM, &inner.camera, profile),
+        live_url(LiveStream::Http, &inner.camera, profile),
         web_sys::window(),
     ) else {
         return Outcome::Stop;
@@ -606,7 +599,7 @@ impl SocketShared {
 
 async fn run_ws(inner: &Rc<Inner>, generation: u32, profile: Profile) -> Outcome {
     let _session = WsSession::open();
-    let Some(path) = live_path(&LIVE_STREAM_WS, &inner.camera, profile) else {
+    let Some(path) = live_url(LiveStream::Ws, &inner.camera, profile) else {
         return Outcome::Stop;
     };
     let Some(url) = page_origin().and_then(|(protocol, host)| ws_url(&protocol, &host, &path))

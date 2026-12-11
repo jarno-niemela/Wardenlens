@@ -3,6 +3,7 @@
 //! understand is an error, never a pass. The fabricated-input tests at the end make every check fail on purpose
 //! (TEST-8), so a check that silently stopped checking would be noticed.
 
+#![cfg(not(target_arch = "wasm32"))]
 #![expect(
     clippy::expect_used,
     clippy::panic,
@@ -17,6 +18,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use wardenlens_ui::api::ops::{Method, OPS, Op, OpKind, QueryKind, QueryParam};
+use wardenlens_ui::api::spec as api_spec;
 use wardenlens_ui::api::types::{ENUMS, Field, Kind, TYPES, TypeInfo};
 use wardenlens_ui::recent::{KINDS, MAX_KIND_SPAN_MS};
 
@@ -700,18 +702,18 @@ fn check_op(spec: &Value, types: &[TypeInfo], op: &Op) -> Res {
     };
     let item = spec
         .pointer("/paths")
-        .and_then(|p| p.get(op.path))
-        .ok_or_else(|| format!("{}: path {} is not in the spec", op.id, op.path))?;
+        .and_then(|p| p.get(api_spec::path(op)))
+        .ok_or_else(|| format!("{}: path {} is not in the spec", op.id, api_spec::path(op)))?;
     let operation = item.get(method.as_str().to_lowercase()).ok_or_else(|| {
         format!(
             "{}: {} {} is not in the spec",
             op.id,
             method.as_str(),
-            op.path
+            api_spec::path(op)
         )
     })?;
     if matches!(op.kind, OpKind::Ws) {
-        if !op.path.starts_with("/api/v1/") {
+        if !api_spec::path(op).starts_with("/api/v1/") {
             return Err(format!("{}: a Ws path must start with /api/v1/", op.id));
         }
         return Err(format!(
@@ -721,7 +723,7 @@ fn check_op(spec: &Value, types: &[TypeInfo], op: &Op) -> Res {
     }
 
     let params = declared_params(item, operation)?;
-    let template = template_names(op.path);
+    let template = template_names(api_spec::path(op));
     let ours: Vec<String> = op.path_params.iter().map(|s| (*s).to_owned()).collect();
     if template != ours {
         return Err(format!(
@@ -898,7 +900,7 @@ fn the_operation_table_is_not_trivially_small_or_duplicated() {
         .iter()
         .map(|o| {
             (
-                o.path,
+                api_spec::path(o),
                 if let OpKind::Http(m) = o.kind {
                     m.as_str()
                 } else {
@@ -978,7 +980,7 @@ fn fab_spec() -> Value {
 const GOOD_GET: Op = Op {
     id: "get_thing",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/things/{id}",
+    path: api_spec::op_path("/api/v1/things/{id}"),
     path_params: &["id"],
     query: &[
         QueryParam {
@@ -998,7 +1000,7 @@ const GOOD_GET: Op = Op {
 const GOOD_POST: Op = Op {
     id: "post_thing",
     kind: OpKind::Http(Method::Post),
-    path: "/api/v1/things/{id}",
+    path: api_spec::op_path("/api/v1/things/{id}"),
     path_params: &["id"],
     query: &[],
     request: Some("NewThing"),
@@ -1038,7 +1040,7 @@ fn the_fabricated_baseline_passes() {
 #[test]
 fn a_made_up_path_fails() {
     let op = Op {
-        path: "/api/v1/nope/{id}",
+        path: api_spec::op_path("/api/v1/nope/{id}"),
         ..GOOD_GET
     };
     expect_fail(&fab_spec(), FAB_TYPES, &op, "is not in the spec");
@@ -1380,7 +1382,7 @@ fn a_ws_operation_cannot_be_added_yet() {
     expect_fail(&spec, FAB_TYPES, &op, "message schema");
     let op = Op {
         kind: OpKind::Ws,
-        path: "/other",
+        path: api_spec::op_path("/other"),
         ..GOOD_GET
     };
     expect_fail(&spec, FAB_TYPES, &op, "not in the spec");
@@ -1404,7 +1406,7 @@ fn a_fabricated_path_fails_against_the_real_spec() {
     let spec = load_spec();
     let fake = Op {
         id: "fabricated",
-        path: "/api/v1/fabricated",
+        path: api_spec::op_path("/api/v1/fabricated"),
         ..wardenlens_ui::api::ops::HEALTH
     };
     expect_fail(&spec, TYPES, &fake, "is not in the spec");

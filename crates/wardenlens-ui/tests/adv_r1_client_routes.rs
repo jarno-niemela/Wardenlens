@@ -1,6 +1,7 @@
 //! Adversary round 1 for #283: the API client's URL building and request shape, and the router against the
 //! server's pass-list rule (ADR 0010 sections 5 and 7). Public API only.
 
+#![cfg(not(target_arch = "wasm32"))]
 #![expect(
     clippy::expect_used,
     clippy::indexing_slicing,
@@ -14,9 +15,10 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use wardenlens_ui::api::client::{
-    ApiError, CSRF_HEADER, Client, Request, Response, Transport, TransportError, build_url,
+    ApiError, CSRF_HEADER, Client, Request, Response, Transport, TransportError,
 };
 use wardenlens_ui::api::ops::{GET_CAMERA, HEALTH, LIST_RECORDINGS, Method, OPS, Op, OpKind};
+use wardenlens_ui::api::spec::{build_url, path};
 use wardenlens_ui::api::types::Health;
 use wardenlens_ui::routes::{Route, Section, resolve};
 
@@ -86,7 +88,7 @@ fn adv_query_values_round_trip_and_never_carry_a_delimiter() {
     for v in &values {
         let url = build_url(&LIST_RECORDINGS, &[], &[("camera", v)]).expect("builds");
         let q = url
-            .strip_prefix(&format!("{}?camera=", LIST_RECORDINGS.path))
+            .strip_prefix(&format!("{}?camera=", path(&LIST_RECORDINGS)))
             .expect("prefix");
         assert!(
             q.bytes()

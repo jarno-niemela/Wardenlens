@@ -27,7 +27,7 @@ use crate::ready::live_data_ready;
 use crate::recap::RecapPlayer;
 use crate::recorded::{EventSpans, playback_bar};
 use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_path, playback_time};
-use crate::session::{SessionState, authed_client};
+use crate::session::{SessionState, authed_client, end_session_from, session_token};
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
@@ -380,6 +380,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     list_motion(&link, motions, session);
     // One socket per page session, shared by every tile: the Recent page opens its own while it is on screen, and the two pages
     // are never on screen together.
+    let opened_under = session_token(session);
     let events = EventLink::new(
         {
             let link = Rc::clone(&link);
@@ -398,9 +399,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             move |state| {
                 if state == LinkState::SignedOut {
                     // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
-                    let _ = session.try_update(|s| {
-                        *s = s.after_error(&crate::api::client::ApiError::Unauthenticated);
-                    });
+                    end_session_from(session, opened_under.as_deref());
                 }
                 link.synced.set(state == LinkState::Live);
                 let _ = feed_live.try_set(state);
