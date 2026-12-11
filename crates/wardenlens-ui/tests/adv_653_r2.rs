@@ -248,7 +248,7 @@ proptest! {
                             id.begin_recheck(now.as_deref());
                             rechecking = true;
                         }
-                        Recovery::Reconnect => {
+                        Recovery::Reconnect | Recovery::ReconnectAfterBackoff => {
                             id.on_connect(now.as_deref());
                             prop_assert_eq!(id.opened_under(), now.as_deref());
                             socket_open = true;

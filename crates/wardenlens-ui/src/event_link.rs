@@ -12,11 +12,16 @@
 //! sends the user to the login page. If the page's token moved on (a same-session CSRF refresh, or a newer sign-in of the
 //! same user in another tab), the client cannot tell which session was revoked, so the link does not stop and does not end the
 //! session: it re-checks the session through the hooked client (`recheck`). A `401` ends the session (the hook), a valid
-//! session reconnects at once under the current token (a `4401` on that connection ends the session, so this cannot loop),
+//! session reconnects at once under the current token (a `4401` on that connection ends the session, so this cannot loop; this
+//! is for a re-check that a `4401` started, not for one that refused upgrades started, below),
 //! and a failed or timed-out (`RECHECK_TIMEOUT_MS`) re-check is run again after the backoff delay, without reopening the
 //! socket (a revoked session's upgrade is refused with a `401` the browser reports as 1006). The page shows
 //! [`LinkState::Connecting`] from the `4401` on. A `401` that arrives after the page's token moved again reconnects under
-//! the newer token instead of stopping (`Identity::moved_since_recheck`). Every other close code reconnects; `1011` shows
+//! the newer token instead of stopping (`Identity::moved_since_recheck`). A revoke while the socket is down is refused at the
+//! upgrade, which reads as close 1006 with no frame: after `REFUSED_RECHECK_AFTER` such closes in a row the link runs the same
+//! re-check (`Identity::on_retry_close`; a `401` shows the login, an active session reconnects after the backoff and its
+//! `Retry-After` floor, `Recovery::ReconnectAfterBackoff`, so the refusals are never retried sooner than for any other refused
+//! upgrade). Every other close code reconnects; `1011` shows
 //! [`LinkState::Busy`] until the next snapshot. A refused upgrade (`429`, `503`) reads as a close with 1006 whose status the
 //! browser hides: a connection that never reached a snapshot, which waits at least the server's `Retry-After`
 //! (`Backoff::on_close`, `RETRY_AFTER_MS`).
@@ -32,14 +37,11 @@ use leptos::task::spawn_local;
 
 use crate::api::urls::event_socket_url;
 use crate::event_stream::{
-    Backoff, CloseAction, Identity, LinkState, MAX_TEXT, Recheck, Recovery, Revoke, Session, Step,
-    close_action, state_after_close,
+    Backoff, CLOSE_NO_FRAME, CloseAction, Identity, LinkState, MAX_TEXT, Recheck, Recovery, Revoke,
+    Session, Step, close_action, state_after_close,
 };
 use crate::stream::plan::ws_url;
 use crate::web::{EventSocket, now_ms, page_origin, sleep_ms};
-
-/// The close code the browser reports when it saw no close frame, and the one used when it refused to open the socket at all.
-const CLOSE_NO_FRAME: u16 = 1006;
 
 /// A random number of thousandths, 0 to 999, for the reconnect jitter.
 #[expect(
@@ -166,6 +168,17 @@ impl EventLink {
             CloseAction::Retry { server_asked } => server_asked,
         };
         self.waiting.set(state_after_close(code));
+        let now = (self.token_now)();
+        if self
+            .identity
+            .borrow_mut()
+            .on_retry_close(code, now.as_deref())
+        {
+            // Repeated refusals may be a revoke the closed socket never saw: check the session (`Identity::on_retry_close`).
+            (self.on_state)(self.waiting.get());
+            self.run_recheck();
+            return;
+        }
         self.reconnect_later(server_asked);
     }
 
@@ -222,6 +235,8 @@ impl EventLink {
         let recovery = self.identity.borrow_mut().on_recheck(result);
         match recovery {
             Recovery::Reconnect => self.open(),
+            // Refused upgrades, not a revoke: wait the backoff and the `Retry-After` floor, like any refused upgrade.
+            Recovery::ReconnectAfterBackoff => self.reconnect_later(false),
             Recovery::Ended => {
                 // The hooked client has already ended the session it was built under. A token that is newer than the one the
                 // re-check started under belongs to a newer sign-in that `401` did not end: the new connection's own `4401`
@@ -282,6 +297,7 @@ impl EventLink {
         if !self.alive.get() {
             return;
         }
+        self.identity.borrow_mut().on_frame();
         let step = self.session.borrow_mut().on_text(text);
         match step {
             Step::Nothing => {}
