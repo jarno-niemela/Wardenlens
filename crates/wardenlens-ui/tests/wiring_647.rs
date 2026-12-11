@@ -1,0 +1,134 @@
+//! #647 (TEST-9): a `401` on a live stream tile ends the session at once, under the token the connection was opened
+//! under. The tile's glue (`player.rs`) is wasm only, so no native test runs it; the pure decisions are tested natively
+//! (`stream::plan_tests`: which ends and which answers end the session; `session::tests`: a late `401` of an old token
+//! ends nothing), the browser row of `crates/wardenlens-e2e/tests/tile_401_647.rs` runs the HTTP path, and this file pins
+//! the chain between them as a whole, as `wiring_653_r4.rs` does for the event socket: each function of it must read
+//! **exactly** as reviewed (comments and whitespace aside), so a mutant that reads the token at page build, drops the
+//! `end_session_from` call, ends under another token, or maps the `401` answer to a plain stop is a different text.
+//!
+//! When one of these functions is changed on purpose, update its pin in the same commit and re-run the browser rows.
+
+#![cfg(not(target_arch = "wasm32"))]
+#![expect(
+    clippy::expect_used,
+    clippy::string_slice,
+    clippy::arithmetic_side_effects,
+    clippy::panic,
+    reason = "test code: a missing source file or function must fail the test loudly"
+)]
+
+use std::fs;
+use std::path::Path;
+
+fn source(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name);
+    fs::read_to_string(&path).expect("a source file of this crate")
+}
+
+/// The code of `src` without line comments (doc comments included) and without whitespace.
+fn squashed_code(src: &str) -> String {
+    src.lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// The text from `fn name(` to the `}` that closes its body.
+fn function(text: &str, name: &str) -> String {
+    let start = text
+        .find(&format!("fn{name}("))
+        .unwrap_or_else(|| panic!("fn {name} exists"));
+    let open = start + text[start..].find('{').expect("a body");
+    let mut depth = 0_usize;
+    for (i, c) in text[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return text[start..=open + i].to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("fn {name} has no end");
+}
+
+/// The text of the `nth` (from 0) `TileStream::new(` call in `text`, up to its closing parenthesis.
+fn tile_stream_args(text: &str, nth: usize) -> String {
+    let marker = "TileStream::new(";
+    let from = text
+        .match_indices(marker)
+        .nth(nth)
+        .expect("the page builds a TileStream")
+        .0
+        + marker.len();
+    let mut depth = 0_usize;
+    for (i, c) in text[from..].char_indices() {
+        match c {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' if depth == 0 => return text[from..from + i].to_owned(),
+            ')' | '}' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    panic!("the TileStream::new call has no end");
+}
+
+/// (file, function, reviewed text).
+#[rustfmt::skip]
+const PINS: &[(&str, &str, &str)] = &[
+    (
+        "player.rs",
+        "session_loop",
+        r"fnsession_loop(inner:Rc<Inner>,generation:u32){loop{if!inner.current(generation){return;}inner.set_status(Status::Connecting);letclass=ifinner.forced_ws.get(){Class::Remote}else{Class::Local};lettransport=pick_transport(page_protocol(),class,HTTP_OPEN.with(Cell::get));inner.set_transport(transport);letprofile=inner.escalation.borrow().profile();letopened_under=session_token(inner.session);letoutcome=matchtransport{Transport::Http=>{run_http(&inner,generation,profile,HttpSlot::take(),opened_under.clone(),).await}Transport::Ws=>run_ws(&inner,generation,profile).await,};if!inner.current(generation){return;}inner.close_connection();letwait_ms=matchoutcome{Outcome::UseWs=>{inner.forced_ws.set(true);continue;}Outcome::Stop=>{inner.set_status(Status::Failed);return;}Outcome::SessionEnded=>{end_session_from(inner.session,opened_under.as_deref());inner.set_status(Status::Failed);return;}Outcome::Retry{after_secs}=>{retry_wait_ms(after_secs,jittered(&inner))}Outcome::Ended{reason,media_ms}=>{inner.backoff.borrow_mut().connection_ended(media_ms);inner.escalation.borrow_mut().on_end(reason,monotonic_ms());ifends_session(reason){end_session_from(inner.session,opened_under.as_deref());inner.set_status(Status::Failed);return;}jittered(&inner)}};inner.set_status(Status::Retrying);sleep_ms(i32::try_from(wait_ms).unwrap_or(i32::MAX)).await;}}",
+    ),
+    (
+        "player.rs",
+        "refused",
+        r"fnrefused(response:&web_sys::Response)->Outcome{let(code,retry_after)=read_refusal(response).await;letretry_after=retry_after.as_deref().and_then(parse_retry_after);matchanswer(response.status(),code.as_deref(),retry_after){Answer::UseWs=>Outcome::UseWs,Answer::Retry{after_secs}=>Outcome::Retry{after_secs},Answer::SessionEnded=>Outcome::SessionEnded,Answer::Stream|Answer::Refused(_)=>Outcome::Stop,}}",
+    ),
+    (
+        "player.rs",
+        "run_http",
+        r#"fnrun_http(inner:&Rc<Inner>,generation:u32,profile:Profile,slot:HttpSlot,opened_under:Option<String>,)->Outcome{*inner.http_slot.borrow_mut()=Some(slot.share());let_slot=slot;let(Some(url),Some(window))=(live_url(LiveStream::Http,&inner.camera,profile),web_sys::window(),)else{returnOutcome::Stop;};letOk(controller)=AbortController::new()else{returnOutcome::Stop;};letinit=request_init(&controller,opened_under);*inner.abort.borrow_mut()=Some(controller);letresponse=JsFuture::from(window.fetch_with_str_and_init(&url,&init)).await;if!inner.current(generation){returnOutcome::Stop;}letSome(response)=response.ok().and_then(|v|v.dyn_into::<web_sys::Response>().ok())else{returnlost(0);};letstatus=response.status();ifstatus!=200{returnrefused(&response).await;}letmime=response.headers().get("content-type").ok().flatten();let(Some(mime),Some(body))=(mime,response.body())else{returnlost(0);};if!inner.current(generation){returnOutcome::Stop;}letSome(pipe)=Pipe::new(&inner.video,&mime)else{returnOutcome::Stop;};*inner.pipe.borrow_mut()=Some(pipe);letreader:ReadableStreamDefaultReader=body.get_reader().unchecked_into();letmutboxes=BoxReader::new();letmutmedia=MediaClock::new();loop{letread=JsFuture::from(reader.read()).await;if!inner.current(generation){returnOutcome::Stop;}letSome((done,bytes))=read.ok().map(|r|read_result(&r))else{break;};ifdone{break;}letpushed=boxes.push(&bytes);forunitinpushed.units{media.unit(&unit,monotonic_ms());if!feed(inner,unit){returnlost(media.elapsed(monotonic_ms()));}}ifletSome(ended)=pushed.ended{returnOutcome::Ended{reason:ended.reason,media_ms:media.elapsed(monotonic_ms()),};}}Outcome::Ended{reason:boxes.finish().reason,media_ms:media.elapsed(monotonic_ms()),}}"#,
+    ),
+    (
+        "live.rs",
+        "TileStream::new(args)",
+        r"video,id.clone(),tile_profile(has_sub),has_sub,playback.session,status,transport,",
+    ),
+    (
+        "live.rs",
+        "TileStream::new(args) full screen",
+        r"video,id.clone(),Profile{stream:Role::Main,mode:Mode::All,},cameras.with_untracked(|c|{c.iter().find(|x|x.id==id).is_some_and(|c|c.streams.sub.is_some())}),playback.session,status,transport,",
+    ),
+];
+
+fn actual(file: &str, name: &str) -> String {
+    let text = squashed_code(&source(file));
+    if name == "TileStream::new(args)" {
+        tile_stream_args(&text, 0)
+    } else if name == "TileStream::new(args) full screen" {
+        tile_stream_args(&text, 1)
+    } else {
+        function(&text, name)
+    }
+}
+
+/// Every pinned function reads as reviewed. One row per function or call, so a failure names it.
+#[test]
+fn every_function_of_the_tile_session_chain_reads_as_reviewed() {
+    let mut changed = Vec::new();
+    for (file, name, want) in PINS {
+        let got = actual(file, name);
+        if got != *want {
+            changed.push(format!(
+                "{file}: {name}\n  reviewed: {want}\n  now:      {got}"
+            ));
+        }
+    }
+    assert!(changed.is_empty(), "{}", changed.join("\n"));
+}
