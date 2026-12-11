@@ -1,6 +1,8 @@
 //! Adversary round 2 for #476: `Retry-After` and `csrf_failed` recovery of the UI API client, driven through a scripted
 //! transport and a counting sleeper. Every test counts requests and sleeps exactly. Public API only.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -12,6 +14,7 @@ use wardenlens_ui::api::client::{
 };
 use wardenlens_ui::api::ops::{GET_CAMERA, GET_SESSION, LIST_CAMERAS, LOGOUT, Method};
 use wardenlens_ui::api::resilience::{Sleeper, call_with_csrf_refresh, fetch_bootstrap};
+use wardenlens_ui::api::spec::path;
 use wardenlens_ui::api::types::{Bootstrap, CameraList};
 use wardenlens_ui::session::{Environment, LogoutOutcome, SessionState};
 
@@ -124,7 +127,7 @@ fn the_replayed_get_is_byte_identical_but_for_the_token() {
     let seen = s.seen.borrow();
     assert_eq!(seen.len(), 3);
     assert_eq!(seen[0].url, seen[2].url);
-    assert_eq!(seen[1].url, GET_SESSION.path);
+    assert_eq!(seen[1].url, path(&GET_SESSION));
     assert_eq!(seen[2].method, Method::Get);
     assert!(seen[2].body.is_none());
     let csrf_headers = seen[2]

@@ -250,7 +250,7 @@ fn check_query_value(
 /// [`ApiError::NotHttp`], [`ApiError::PathParamMismatch`], [`ApiError::InvalidPathParam`],
 /// [`ApiError::UnknownQuery`], [`ApiError::MissingQuery`], [`ApiError::DuplicateQuery`] or
 /// [`ApiError::InvalidQueryValue`].
-pub fn build_url(
+pub(in crate::api) fn build_url(
     op: &Op,
     path_params: &[(&str, &str)],
     query: &[(&str, &str)],
@@ -266,7 +266,7 @@ pub fn build_url(
     if !names_match {
         return Err(ApiError::PathParamMismatch(op.id));
     }
-    let mut url = op.path.to_owned();
+    let mut url = op.path.as_str().to_owned();
     for name in op.path_params {
         let value = path_params
             .iter()
@@ -545,11 +545,14 @@ mod tests {
         }
         assert_eq!(
             build_url(&GET_CAMERA, &[("id", "reolink-1")], &[]),
-            Ok(GET_CAMERA.path.replace("{id}", "reolink-1"))
+            Ok(GET_CAMERA.path.as_str().replace("{id}", "reolink-1"))
         );
         assert_eq!(
             build_url(&GET_CAMERA, &[("id", "2026-11-29T10:00:00+02:00")], &[]),
-            Ok(GET_CAMERA.path.replace("{id}", "2026-11-29T10:00:00+02:00"))
+            Ok(GET_CAMERA
+                .path
+                .as_str()
+                .replace("{id}", "2026-11-29T10:00:00+02:00"))
         );
     }
 
@@ -586,7 +589,10 @@ mod tests {
         ] {
             assert_eq!(
                 build_url(&LIST_RECORDINGS, &[], &[("camera", raw)]),
-                Ok(format!("{}?camera={encoded}", LIST_RECORDINGS.path)),
+                Ok(format!(
+                    "{}?camera={encoded}",
+                    LIST_RECORDINGS.path.as_str()
+                )),
                 "{raw:?}"
             );
         }
@@ -596,7 +602,10 @@ mod tests {
     fn query_names_come_only_from_the_operation_in_declared_order() {
         assert_eq!(
             build_url(&LIST_RECORDINGS, &[], &[("limit", "5"), ("camera", "c1")]),
-            Ok(format!("{}?camera=c1&limit=5", LIST_RECORDINGS.path))
+            Ok(format!(
+                "{}?camera=c1&limit=5",
+                LIST_RECORDINGS.path.as_str()
+            ))
         );
         assert_eq!(
             build_url(&LIST_RECORDINGS, &[], &[("camera", "c1"), ("evil&x", "1")]),
@@ -763,7 +772,7 @@ mod tests {
                 .map(|q| (q.name, "x"))
                 .collect();
             let url = build_url(op, &params, &query).expect("builds");
-            assert!(url.starts_with(op.path.split('{').next().unwrap_or_default()));
+            assert!(url.starts_with(op.path.as_str().split('{').next().unwrap_or_default()));
             assert!(!url.contains('{'), "{url}");
         }
     }

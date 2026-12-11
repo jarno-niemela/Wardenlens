@@ -27,15 +27,16 @@ use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, HtmlVideoElement};
 
-use crate::api::client::{ApiError, build_url};
-use crate::api::ops::{GET_CLIP, GET_RECAP, LIST_RECORDINGS};
+use crate::api::client::ApiError;
+use crate::api::ops::LIST_RECORDINGS;
 use crate::api::types::SegmentList;
+use crate::api::urls::{clip_url, recap_url};
 use crate::archive::Listed;
 use crate::layout::Viewport;
 use crate::motion::Marker;
 use crate::player::{read_refusal, request_init};
 use crate::routes::{fullscreen_path, playback_path};
-use crate::session::{SessionState, authed_client};
+use crate::session::{SessionState, authed_client, end_session_from};
 use crate::stream::plan::{Answer, answer};
 use crate::tiles::hooks;
 use crate::timeline;
@@ -485,11 +486,8 @@ pub(crate) async fn fetch_clip(
     let (Some(from_text), Some(to_text)) = (rfc3339(from), rfc3339(to)) else {
         return Err(Notice::NoRecording);
     };
-    let mut query = vec![("from", from_text.as_str()), ("to", to_text.as_str())];
-    if how != ClipUse::Play {
-        query.push(("download", "1"));
-    }
-    let url = build_url(&GET_CLIP, &[("id", source.camera)], &query).map_err(|_| Notice::Failed)?;
+    let url = clip_url(source.camera, &from_text, &to_text, how != ClipUse::Play)
+        .map_err(|_| Notice::Failed)?;
     fetch_media(&url, source, slot, current, how).await
 }
 
@@ -500,7 +498,7 @@ pub(crate) async fn fetch_recap(
     slot: &RefCell<Option<AbortController>>,
     current: &dyn Fn() -> bool,
 ) -> Result<(web_sys::Blob, ClipInfo), Notice> {
-    let url = build_url(&GET_RECAP, &[("id", source.camera)], &[]).map_err(|_| Notice::Failed)?;
+    let url = recap_url(source.camera).map_err(|_| Notice::Failed)?;
     fetch_media(&url, source, slot, current, ClipUse::Play).await
 }
 
@@ -520,7 +518,9 @@ async fn fetch_media(
             return Err(Notice::None);
         }
         let controller = AbortController::new().map_err(|_| Notice::Failed)?;
-        let init = request_init(&controller, (source.csrf)());
+        // The token this request carries is its session identity: a `401` ends only that session.
+        let sent_token = (source.csrf)();
+        let init = request_init(&controller, sent_token.clone());
         *slot.borrow_mut() = Some(controller.clone());
         let fetched = JsFuture::from(window.fetch_with_str_and_init(url, &init)).await;
         let response = fetched
@@ -531,9 +531,7 @@ async fn fetch_media(
             if let Some(response) = &response
                 && answer(response.status(), None, None) == Answer::SessionEnded
             {
-                let _ = source
-                    .session
-                    .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
+                end_session_from(source.session, sent_token.as_deref());
             }
             // This pass's own request is ended, not the slot's: the slot then holds the newer request.
             controller.abort();
@@ -553,9 +551,7 @@ async fn fetch_media(
         let (code, retry_header) = read_refusal(&response).await;
         // A `401` ends the session even when this request was superseded meanwhile: the session is gone either way.
         if answer(status, code.as_deref(), None) == Answer::SessionEnded {
-            let _ = source
-                .session
-                .try_update(|state| *state = state.after_error(&ApiError::Unauthenticated));
+            end_session_from(source.session, sent_token.as_deref());
             if current() {
                 return Err(Notice::Failed);
             }

@@ -65,6 +65,32 @@ pub struct QueryParam {
     pub required: bool,
 }
 
+/// The path template of an [`Op`], for example `/api/v1/cameras/{id}`.
+///
+/// The text is readable only inside `crate::api` (#649, SEC-10): a page cannot turn an operation into a string, so it
+/// cannot hand the browser an API URL that skips the hooked client. The pages get the few URLs they need from
+/// `api::urls`. `Debug` shows no text for the same reason.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OpPath(&'static str);
+
+impl OpPath {
+    /// A path template. Only the operation table makes one (and the host-only `api::spec` for tests).
+    pub(in crate::api) const fn new(template: &'static str) -> Self {
+        Self(template)
+    }
+
+    /// The template text.
+    pub(in crate::api) const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for OpPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpPath(..)")
+    }
+}
+
 /// One API operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Op {
@@ -73,7 +99,7 @@ pub struct Op {
     /// Method or WebSocket.
     pub kind: OpKind,
     /// The path template exactly as in `docs/openapi.json`, for example `/api/v1/cameras/{id}`.
-    pub path: &'static str,
+    pub path: OpPath,
     /// The names of the `{...}` template parameters, in template order.
     pub path_params: &'static [&'static str],
     /// The query parameters.
@@ -88,7 +114,7 @@ pub struct Op {
 pub const HEALTH: Op = Op {
     id: "health",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/health",
+    path: OpPath::new("/api/v1/health"),
     path_params: &[],
     query: &[],
     request: None,
@@ -99,7 +125,7 @@ pub const HEALTH: Op = Op {
 pub const LIST_CAMERAS: Op = Op {
     id: "list_cameras",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/cameras",
+    path: OpPath::new("/api/v1/cameras"),
     path_params: &[],
     query: &[],
     request: None,
@@ -110,7 +136,7 @@ pub const LIST_CAMERAS: Op = Op {
 pub const GET_CAMERA: Op = Op {
     id: "get_camera",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/cameras/{id}",
+    path: OpPath::new("/api/v1/cameras/{id}"),
     path_params: &["id"],
     query: &[],
     request: None,
@@ -121,7 +147,7 @@ pub const GET_CAMERA: Op = Op {
 pub const LIST_RECORDINGS: Op = Op {
     id: "list_recordings",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/recordings",
+    path: OpPath::new("/api/v1/recordings"),
     path_params: &[],
     query: &[
         QueryParam {
@@ -158,7 +184,7 @@ pub const LIST_RECORDINGS: Op = Op {
 pub const GET_SESSION: Op = Op {
     id: "get_session",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/session",
+    path: OpPath::new("/api/v1/session"),
     path_params: &[],
     query: &[],
     request: None,
@@ -169,7 +195,7 @@ pub const GET_SESSION: Op = Op {
 pub const LOGIN: Op = Op {
     id: "login",
     kind: OpKind::Http(Method::Post),
-    path: "/api/v1/session",
+    path: OpPath::new("/api/v1/session"),
     path_params: &[],
     query: &[],
     request: Some("LoginRequest"),
@@ -180,7 +206,7 @@ pub const LOGIN: Op = Op {
 pub const LOGOUT: Op = Op {
     id: "logout",
     kind: OpKind::Http(Method::Delete),
-    path: "/api/v1/session",
+    path: OpPath::new("/api/v1/session"),
     path_params: &[],
     query: &[],
     request: None,
@@ -191,7 +217,7 @@ pub const LOGOUT: Op = Op {
 pub const GET_PREFERENCES: Op = Op {
     id: "get_preferences",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/me/preferences",
+    path: OpPath::new("/api/v1/me/preferences"),
     path_params: &[],
     query: &[],
     request: None,
@@ -204,7 +230,7 @@ pub const GET_PREFERENCES: Op = Op {
 pub const LIVE_STREAM: Op = Op {
     id: "live_stream",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/cameras/{id}/live",
+    path: OpPath::new("/api/v1/cameras/{id}/live"),
     path_params: &["id"],
     query: &[
         QueryParam {
@@ -230,7 +256,7 @@ pub const LIVE_STREAM: Op = Op {
 pub const LIVE_STREAM_WS: Op = Op {
     id: "live_ws",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/cameras/{id}/live/ws",
+    path: OpPath::new("/api/v1/cameras/{id}/live/ws"),
     path_params: &["id"],
     query: &[
         QueryParam {
@@ -254,7 +280,7 @@ pub const LIVE_STREAM_WS: Op = Op {
 pub const GET_CLIP: Op = Op {
     id: "get_clip",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/cameras/{id}/clip",
+    path: OpPath::new("/api/v1/cameras/{id}/clip"),
     path_params: &["id"],
     query: &[
         QueryParam {
@@ -283,7 +309,7 @@ pub const GET_CLIP: Op = Op {
 pub const GET_RECAP: Op = Op {
     id: "get_recap",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/cameras/{id}/recap",
+    path: OpPath::new("/api/v1/cameras/{id}/recap"),
     path_params: &["id"],
     query: &[QueryParam {
         name: "kind",
@@ -300,7 +326,7 @@ pub const GET_RECAP: Op = Op {
 pub const LIST_EVENTS: Op = Op {
     id: "list_events",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/events",
+    path: OpPath::new("/api/v1/events"),
     path_params: &[],
     query: &[
         QueryParam {
@@ -346,7 +372,7 @@ pub const LIST_EVENTS: Op = Op {
 pub const EVENTS_WS: Op = Op {
     id: "events_ws",
     kind: OpKind::Http(Method::Get),
-    path: "/api/v1/events/ws",
+    path: OpPath::new("/api/v1/events/ws"),
     path_params: &[],
     query: &[],
     request: None,
