@@ -117,6 +117,14 @@ pub fn answer(status: u16, code: Option<&str>, retry_after: Option<u32>) -> Answ
     }
 }
 
+/// Whether a stream that ended for `reason` ends the page's session (#647): only the credential's own end does (the
+/// `4401` close or the `wlnd` end byte 4). The player ends the session at once, under the token the connection was opened
+/// under, instead of waiting for the page's next call to meet the `401`.
+#[must_use]
+pub const fn ends_session(reason: EndReason) -> bool {
+    matches!(reason, EndReason::Auth)
+}
+
 /// The first delay of the reconnect backoff, milliseconds.
 pub const BACKOFF_FIRST_MS: u32 = 500;
 /// The longest delay of the reconnect backoff, milliseconds.

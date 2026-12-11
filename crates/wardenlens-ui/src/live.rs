@@ -57,7 +57,7 @@ struct Playback {
     visible: RwSignal<bool>,
     /// The full-screen view is open: the tiles under it hold no live request.
     covered: Memo<bool>,
-    /// The session, for the CSRF token of the HTTP live request.
+    /// The session: the CSRF token of the HTTP requests, and the session a tile ends on a `401` (#647).
     session: RwSignal<SessionState>,
     /// The full-screen view was opened from the grid, so closing it is a step back in the history.
     from_grid: RwSignal<bool>,
@@ -651,7 +651,7 @@ fn Tile(
                         id.clone(),
                         tile_profile(has_sub),
                         has_sub,
-                        playback.csrf(),
+                        playback.session,
                         status,
                         transport,
                     )
@@ -895,7 +895,7 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
                                 .find(|x| x.id == id)
                                 .is_some_and(|c| c.streams.sub.is_some())
                         }),
-                        playback.csrf(),
+                        playback.session,
                         status,
                         transport,
                     )
