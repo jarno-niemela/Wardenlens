@@ -494,8 +494,8 @@ fn only_1011_shows_busy() {
 
 #[test]
 fn a_4401_ends_the_session_and_the_guard_sends_it_to_login() {
-    // What the pages do on `LinkState::SignedOut`: `after_error(Unauthenticated)`, then the route guard.
-    use crate::api::client::ApiError;
+    // What the pages do on `LinkState::SignedOut`: `end_session_from` (here with the token the session still has), then the
+    // route guard.
     use crate::api::types::{Bootstrap, BootstrapUser, Secret};
     use crate::session::{SessionState, guard};
     let active = SessionState::from_bootstrap(Ok(Bootstrap {
@@ -511,12 +511,184 @@ fn a_4401_ends_the_session_and_the_guard_sends_it_to_login() {
     }));
     assert_eq!(guard(&active, "/recent", None), None);
     assert_eq!(close_action(4401), CloseAction::SignedOut);
-    let state = active.after_error(&ApiError::Unauthenticated);
+    let state = active.after_unauthenticated_from(active.csrf_token().as_deref());
     assert_eq!(state, SessionState::Anonymous);
     assert_eq!(
         guard(&state, "/recent", None),
         Some("/login?next=%2Frecent".to_owned())
     );
+}
+
+/// A page and its link, as `EventLink` drives them: the pure `Identity` plus the session token the page has. Mirrors the wiring
+/// step by step (`open` reads the token and calls `on_connect`; a `4401` calls `on_revoke` with the token read then).
+struct Wiring {
+    id: Identity,
+    now: Option<String>,
+}
+
+impl Wiring {
+    fn new(token: Option<&str>) -> Self {
+        Self {
+            id: Identity::new(),
+            now: token.map(str::to_owned),
+        }
+    }
+    fn connect(&mut self) {
+        self.id.on_connect(self.now.as_deref());
+    }
+    fn refresh_to(&mut self, token: &str) {
+        self.now = Some(token.to_owned());
+    }
+    fn revoke(&mut self) -> Revoke {
+        self.id.on_revoke(self.now.as_deref())
+    }
+    /// The retry after `Recovery::Backoff`: the link reads the token again and starts the re-check again.
+    fn retry_recheck(&mut self) {
+        self.id.begin_recheck(self.now.as_deref());
+    }
+}
+
+#[test]
+fn a_revoke_under_the_current_token_ends_the_session() {
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    assert_eq!(w.revoke(), Revoke::EndSession);
+}
+
+#[test]
+fn a_revoke_after_a_same_session_refresh_is_rechecked_then_reconnected_then_ends() {
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    w.refresh_to("T2");
+    assert_eq!(
+        w.revoke(),
+        Revoke::Recheck,
+        "the socket predates the refresh"
+    );
+    assert_eq!(w.id.on_recheck(Recheck::Active), Recovery::Reconnect);
+    w.connect();
+    assert_eq!(
+        w.revoke(),
+        Revoke::EndSession,
+        "now under the current token"
+    );
+}
+
+#[test]
+fn a_recheck_that_finds_the_session_gone_ends_the_link() {
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    w.refresh_to("T2");
+    assert_eq!(w.revoke(), Revoke::Recheck);
+    assert_eq!(w.id.on_recheck(Recheck::Unauthenticated), Recovery::Ended);
+}
+
+#[test]
+fn a_failed_recheck_is_retried_as_a_recheck_and_the_socket_stays_closed_until_it_answers() {
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    w.refresh_to("T2");
+    assert_eq!(w.revoke(), Revoke::Recheck);
+    // Two failures in a row: each one is retried as a re-check (no `connect`, which would be refused with 401).
+    for _ in 0..2 {
+        assert_eq!(w.id.on_recheck(Recheck::Failed), Recovery::Backoff);
+        w.retry_recheck();
+    }
+    // The retry that gets through decides; a valid session reopens the socket.
+    assert_eq!(w.id.on_recheck(Recheck::Active), Recovery::Reconnect);
+    w.connect();
+    assert_eq!(w.revoke(), Revoke::EndSession);
+}
+
+#[test]
+fn a_token_that_moved_after_the_recheck_started_is_a_newer_sign_in_not_the_end() {
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    w.refresh_to("T2");
+    assert_eq!(w.revoke(), Revoke::Recheck);
+    // Another tab signs the user in again while the re-check of T2 is in flight; the re-check's 401 is T2's.
+    w.refresh_to("T3");
+    assert_eq!(w.id.on_recheck(Recheck::Unauthenticated), Recovery::Ended);
+    assert!(
+        w.id.moved_since_recheck(w.now.as_deref()),
+        "reconnect under T3; that connection's own 4401 decides"
+    );
+    // The same table: the token at the start, none, and another token.
+    let rows: [(Option<&str>, bool); 3] = [(Some("T2"), false), (None, false), (Some("T3"), true)];
+    for (now, want) in rows {
+        assert_eq!(w.id.moved_since_recheck(now), want, "{now:?}");
+    }
+    // A retry restarts the comparison from the token it started under.
+    w.retry_recheck();
+    assert!(!w.id.moved_since_recheck(Some("T3")));
+}
+
+#[test]
+fn a_second_revoke_while_a_recheck_runs_waits() {
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    w.refresh_to("T2");
+    assert_eq!(w.revoke(), Revoke::Recheck);
+    assert_eq!(w.revoke(), Revoke::Wait, "one re-check in flight");
+    let _ = w.id.on_recheck(Recheck::Failed);
+    assert_eq!(
+        w.revoke(),
+        Revoke::Recheck,
+        "the flag is cleared by the answer"
+    );
+}
+
+#[test]
+fn a_revoke_on_a_connection_from_before_a_newer_sign_in_is_rechecked() {
+    // Opened under T1; another tab signed the same user in again, and a refresh moved this page to T3.
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    w.refresh_to("T3");
+    assert_eq!(w.revoke(), Revoke::Recheck);
+    assert_eq!(w.id.on_recheck(Recheck::Active), Recovery::Reconnect);
+}
+
+#[test]
+fn a_connection_made_while_signed_out_is_rechecked_when_a_session_appeared_and_ends_otherwise() {
+    let mut w = Wiring::new(None);
+    w.connect();
+    assert_eq!(
+        w.revoke(),
+        Revoke::EndSession,
+        "still signed out: the guard path"
+    );
+    w.refresh_to("T1");
+    assert_eq!(
+        w.revoke(),
+        Revoke::Recheck,
+        "a session appeared after the connect"
+    );
+}
+
+#[test]
+fn a_page_that_is_signed_out_at_the_revoke_ends() {
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    w.now = None;
+    assert_eq!(w.revoke(), Revoke::EndSession);
+}
+
+#[test]
+fn the_recheck_classifies_the_bootstrap_result_by_kind() {
+    use crate::api::client::{ApiError, TransportError};
+    let rows: [(Result<(), ApiError>, Recheck); 5] = [
+        (Ok(()), Recheck::Active),
+        (Err(ApiError::Unauthenticated), Recheck::Unauthenticated),
+        (Err(ApiError::Status(503)), Recheck::Failed),
+        (Err(ApiError::Status(500)), Recheck::Failed),
+        (
+            Err(ApiError::Transport(TransportError::Network)),
+            Recheck::Failed,
+        ),
+    ];
+    for (result, want) in rows {
+        assert_eq!(Recheck::from_result(&result), want, "{result:?}");
+    }
 }
 
 // ---- the backoff ----
@@ -784,4 +956,24 @@ fn every_kind_is_read_only_at_version_one_and_a_bad_tag_is_ignored() {
         assert_eq!(parse(&text(&frame)), Message::Ignored, "type {tag}");
     }
     assert_eq!(parse(r#"{"v":1}"#), Message::Ignored);
+}
+
+/// `Identity` holds CSRF tokens (the connection's, and the page's at the re-check): its `Debug` never prints them, in any state.
+#[test]
+fn the_debug_output_of_an_identity_never_holds_a_token() {
+    let mut identity = Identity::new();
+    identity.on_connect(Some("TOKEN-OPENED-UNDER"));
+    let shown = format!("{identity:?}");
+    assert!(!shown.contains("TOKEN-OPENED-UNDER"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+    assert_eq!(identity.on_revoke(Some("TOKEN-NOW")), Revoke::Recheck);
+    let shown = format!("{identity:?}");
+    for secret in ["TOKEN-OPENED-UNDER", "TOKEN-NOW"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    assert!(shown.contains("rechecking: true"), "{shown}");
+    assert!(
+        format!("{:?}", Identity::new()).contains("opened_under: None"),
+        "an absent token is shown as absent"
+    );
 }

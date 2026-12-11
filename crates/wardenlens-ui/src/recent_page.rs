@@ -41,7 +41,9 @@ use crate::recent::{
     Feed, Filter, KINDS, MAX_PAGES, Notice, Query, Range, RequeryEnd, card_href, duration_text,
     kind_label, recent_data_ready, requery_end, start_text,
 };
-use crate::session::{SessionState, authed_client, end_session_from, session_token};
+use crate::session::{
+    SessionState, authed_client, end_session_from, recheck_session, session_token,
+};
 use crate::tiles::Load;
 use crate::web::{ViewObserver, after_frames, near_viewport, now_ms};
 
@@ -61,7 +63,7 @@ enum More {
 /// Everything the loads and the socket read and write. All signals, so the struct is `Copy`.
 #[derive(Clone, Copy)]
 struct Ctx {
-    /// The session: a `401` from any call ends it (`SessionState::after_error`).
+    /// The session: a `401` from any call ends it (`SessionState::after_unauthenticated_from`).
     session: RwSignal<SessionState>,
     filter: RwSignal<Filter>,
     /// The query of the current load; `None` when none could be built.
@@ -89,7 +91,7 @@ async fn fetch_page(
 
 /// Ends the session on the event socket's definite revoke. A `401` from an HTTP call ends it inside the client
 /// (`authed_client`).
-/// It ends only the session the page was opened under (`captured`, [`session_token`] when the page started).
+/// It ends only the session the revoked connection was opened under (`captured`, [`session_token`] when it connected).
 fn end_session_on_revoke(ctx: Ctx, captured: Option<&str>) {
     end_session_from(ctx.session, captured);
 }
@@ -379,19 +381,19 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         requery_running: Cell::new(false),
         requery_again: Cell::new(false),
     });
-    let opened_under = session_token(session);
     let events = EventLink::new(
+        move || session_token(session),
         {
             let link = Rc::clone(&link);
             move |step| on_step(&link, ctx, step)
         },
         move |state| {
-            if state == LinkState::SignedOut {
-                // A definite revoke (`4401`): end the session; the route guard sends the user to the login page.
-                end_session_on_revoke(ctx, opened_under.as_deref());
-            }
             let _ = ctx.live.try_set(state);
         },
+        // A definite revoke (`4401`): end the session the revoked connection was opened under; the route guard sends the
+        // user to the login page.
+        move |opened_under| end_session_on_revoke(ctx, opened_under),
+        move || Box::pin(recheck_session(session)),
     );
     // The first render and every change of the filter start a load.
     let loader = Rc::clone(&link);

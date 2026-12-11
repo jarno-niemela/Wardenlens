@@ -193,8 +193,10 @@ impl SessionState {
     /// (`None`: built while not signed in). A signed-in state ends only if it is still that session: a slow `401` that
     /// arrives after the user signed in again (a new session, so a new token) must not end the new session. A state
     /// that is not signed in ends as [`Self::after_error`] says. A token the session replaced by a refresh
-    /// (`after_refresh`) is a residual: a `401` of a call started before the refresh is then ignored, and the next
-    /// call's own `401` ends the session.
+    /// (`after_refresh`) is a residual for an HTTP call: a `401` of a call started before the refresh is then ignored, and
+    /// the next call's own `401` ends the session. The event socket has no next call: `EventLink` keeps the token of each
+    /// connection and, on a `4401` under an older token than the page has now, re-checks the session (`recheck_session`)
+    /// instead of ignoring the revoke (`event_stream::Identity`).
     #[must_use]
     pub fn after_unauthenticated_from(&self, captured: Option<&str>) -> Self {
         match self {
@@ -342,6 +344,19 @@ pub(crate) fn session_token(session: leptos::prelude::RwSignal<SessionState>) ->
     session
         .try_get_untracked()
         .and_then(|state| state.csrf_token())
+}
+
+/// Re-checks the session for the event socket after a `4401` on a connection opened under another token than the page has now
+/// (`Identity::on_revoke`): fetches the bootstrap through [`authed_client`], so a `401` ends the session the client was built
+/// under, and reports how it went.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn recheck_session(
+    session: leptos::prelude::RwSignal<SessionState>,
+) -> crate::event_stream::Recheck {
+    let result = authed_client(session)
+        .get::<Bootstrap>(&crate::api::ops::GET_SESSION, &[], &[])
+        .await;
+    crate::event_stream::Recheck::from_result(&result)
 }
 
 /// Ends the session a `401` answered, if it is still the one the request was made under (`captured`, from

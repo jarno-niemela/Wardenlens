@@ -396,3 +396,28 @@ pub const OPS: &[Op] = &[
     LIST_EVENTS,
     EVENTS_WS,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `OpPath`'s `Debug` shows no path text, however it is printed, alone or inside its `Op` (#649: a page cannot turn an
+    /// operation into an API URL, not even through a log line).
+    #[test]
+    fn an_op_path_never_prints_its_text() {
+        assert!(OPS.len() > 1, "the table to loop over");
+        for op in OPS {
+            let text = op.path.as_str();
+            for shown in [
+                format!("{:?}", op.path),
+                format!("{:#?}", op.path),
+                format!("{op:?}"),
+                format!("{op:#?}"),
+            ] {
+                assert!(!shown.contains("/api/"), "{}: {shown}", op.id);
+                assert!(!shown.contains(text), "{}: {shown}", op.id);
+            }
+            assert_eq!(format!("{:?}", op.path), "OpPath(..)", "{}", op.id);
+        }
+    }
+}

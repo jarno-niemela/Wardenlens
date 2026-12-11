@@ -869,3 +869,67 @@ async fn a_401_on_a_clip_request_superseded_in_flight_ends_the_session() {
     .await
     .expect("the test hung");
 }
+
+/// A late `401` of an old sign-in does not end a newer one (#653, the identity wiring of `fetch_media`): the clip request is
+/// made under the first session and its reply (a `401`) is held; the user signs out and in again (a new session, so a new
+/// CSRF token); the held reply is then released. The request carried the first session's token, so the new session stays.
+/// The held `fetch` and the event-loop flush below wait on conditions, not on time.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_late_401_of_an_old_sign_in_leaves_the_new_session_active() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_full(f, "/live/cam-sub").await;
+            let page = f.page();
+            f.world().answer_401_on("/api/v1/cameras/cam-sub/clip");
+            page.evaluate(
+                "(() => { const real = window.fetch.bind(window); window.__held = []; window.fetch = (input, init) => { const p = real(input, init); const url = typeof input === 'string' ? input : input.url; if (!url.includes('/clip')) return p; return p.then((r) => new Promise((resolve) => { window.__held.push(() => resolve(r)); })); }; return true; })()",
+            )
+            .await
+            .unwrap();
+            click(&page, f.browser().layers(), ".timeline-span:nth-of-type(2)").await;
+            // The request is out and its reply (a 401) is held.
+            page.wait_for("window.__held.length === 1").await.unwrap();
+            assert_eq!(f.world().session_count(), 1);
+
+            // Sign out, then in again through the form: a new session with a new token.
+            // The button is pressed by script (as adversary_534_r1 does), not by a pointer click.
+            page.evaluate("document.getElementById('logout-button').click()").await.unwrap();
+            f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+            assert_eq!(f.world().session_count(), 0, "the logout ended the session");
+            for (id, value) in [("login-username", "viewer-1"), ("login-password", password())] {
+                page.evaluate(&format!(
+                    "(() => {{ const e = document.getElementById({id:?}); e.value = {value:?}; e.dispatchEvent(new Event('input', {{ bubbles: true }})); return e.value; }})()"
+                ))
+                .await
+                .unwrap();
+            }
+            click(&page, f.browser().layers(), "#login-submit").await;
+            f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+            assert_eq!(f.world().session_count(), 1, "the second sign-in");
+
+            // The old request's reply is let through. Then the page's event loop is flushed (message-channel hops, no timers),
+            // so that whatever the reply did has been done.
+            page.evaluate("(() => { window.__held[0](); return true; })()").await.unwrap();
+            page.evaluate_awaited(
+                "(async () => { for (let i = 0; i < 8; i++) { await new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); }); } return true; })()",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                page.evaluate("document.documentElement.getAttribute('data-wl-ready')").await.unwrap(),
+                "live",
+                "a late 401 of the first sign-in ended the new session"
+            );
+            let at = page.evaluate("location.pathname").await.unwrap();
+            assert_eq!(at, "/live/cam-sub");
+            assert_eq!(f.world().session_count(), 1);
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
