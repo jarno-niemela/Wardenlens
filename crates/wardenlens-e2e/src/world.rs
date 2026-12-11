@@ -335,6 +335,12 @@ impl World {
         self.requests.wait_for_count(prefix, n).await;
     }
 
+    /// Like `wait_for_requests`, but counts only requests whose path (before any `?`) is exactly `path`, so a sibling route
+    /// that shares the prefix (`/api/v1/cameras/{id}/live` for `/api/v1/cameras`) does not meet the wait.
+    pub async fn wait_for_path_requests(&self, path: &str, n: usize) {
+        self.requests.wait_for_path_count(path, n).await;
+    }
+
     /// The requests to the clip route so far, in order: what range the page asked for and whether it asked for a
     /// download.
     #[must_use]

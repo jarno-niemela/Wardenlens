@@ -248,9 +248,20 @@ async fn a_401_from_the_preferences_call_alone_returns_to_login_with_the_live_ro
             // A full load of Live: signed in, so the cameras answer; only the preferences are refused. Only the requests
             // this load makes count (the login already loaded the camera list once).
             let before = f.world().requests().len();
+            let cameras_before = f
+                .world()
+                .requests()
+                .iter()
+                .filter(|r| r.split('?').next() == Some("/api/v1/cameras"))
+                .count();
             f.open("/live").await.unwrap();
             f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
             assert_eq!(location(&page).await, "/login?next=%2Flive");
+            // The login shows on the preferences' `401`; the camera request goes out
+            // beside it and may reach the server after the login shows, so wait on the log (event-driven, under the hang guard) before reading it.
+            f.world()
+                .wait_for_path_requests("/api/v1/cameras", cameras_before + 1)
+                .await;
             let all = f.world().requests();
             let after = &all[before.min(all.len())..];
             // The cameras are not switched, so the list was asked and answered; the preferences were asked and refused.
