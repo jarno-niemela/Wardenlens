@@ -957,3 +957,23 @@ fn every_kind_is_read_only_at_version_one_and_a_bad_tag_is_ignored() {
     }
     assert_eq!(parse(r#"{"v":1}"#), Message::Ignored);
 }
+
+/// `Identity` holds CSRF tokens (the connection's, and the page's at the re-check): its `Debug` never prints them, in any state.
+#[test]
+fn the_debug_output_of_an_identity_never_holds_a_token() {
+    let mut identity = Identity::new();
+    identity.on_connect(Some("TOKEN-OPENED-UNDER"));
+    let shown = format!("{identity:?}");
+    assert!(!shown.contains("TOKEN-OPENED-UNDER"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+    assert_eq!(identity.on_revoke(Some("TOKEN-NOW")), Revoke::Recheck);
+    let shown = format!("{identity:?}");
+    for secret in ["TOKEN-OPENED-UNDER", "TOKEN-NOW"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    assert!(shown.contains("rechecking: true"), "{shown}");
+    assert!(
+        format!("{:?}", Identity::new()).contains("opened_under: None"),
+        "an absent token is shown as absent"
+    );
+}

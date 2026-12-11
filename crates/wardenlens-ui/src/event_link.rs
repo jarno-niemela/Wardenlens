@@ -16,9 +16,10 @@
 //! and a failed or timed-out (`RECHECK_TIMEOUT_MS`) re-check is run again after the backoff delay, without reopening the
 //! socket (a revoked session's upgrade is refused with a `401` the browser reports as 1006). The page shows
 //! [`LinkState::Connecting`] from the `4401` on. A `401` that arrives after the page's token moved again reconnects under
-//! the newer token instead of stopping (`Identity::moved_since_recheck`). Every other close code reconnects; `1011` shows [`LinkState::Busy`] until
-//! the next snapshot. A refused upgrade (`429`, `503`) reads as a close with 1006 whose status the browser hides: a connection that never
-//! reached a snapshot, which waits at least the server's `Retry-After` (`Backoff::on_close`, `RETRY_AFTER_MS`).
+//! the newer token instead of stopping (`Identity::moved_since_recheck`). Every other close code reconnects; `1011` shows
+//! [`LinkState::Busy`] until the next snapshot. A refused upgrade (`429`, `503`) reads as a close with 1006 whose status the
+//! browser hides: a connection that never reached a snapshot, which waits at least the server's `Retry-After`
+//! (`Backoff::on_close`, `RETRY_AFTER_MS`).
 //!
 //! The link ends with [`EventLink::stop`]: callbacks and timers that outlive it end themselves.
 

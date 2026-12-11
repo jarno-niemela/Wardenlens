@@ -366,13 +366,29 @@ pub enum Recovery {
 }
 
 /// The session identity of the event socket across connections: which token the open connection was made under, and whether a
-/// re-check is running. Pure; `EventLink` drives it.
-#[derive(Debug, Clone, Default)]
+/// re-check is running. Pure; `EventLink` drives it. The tokens are CSRF tokens, so `Debug` redacts them.
+#[derive(Clone, Default)]
 pub struct Identity {
     opened_under: Option<String>,
     rechecking: bool,
     /// The page's token when the running (or last) re-check started.
     rechecked_under: Option<String>,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field(
+                "opened_under",
+                &self.opened_under.as_ref().map(|_| "<redacted>"),
+            )
+            .field("rechecking", &self.rechecking)
+            .field(
+                "rechecked_under",
+                &self.rechecked_under.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Identity {
