@@ -189,8 +189,8 @@ impl SessionState {
         }
     }
 
-    /// The state after a `401` answered a call made by a client built while the session's CSRF token was `captured`
-    /// (`None`: built while not signed in). A signed-in state ends only if it is still that session: a slow `401` that
+    /// The state after a `401` answered a request made while the session's CSRF token was `captured` (read when the call
+    /// started, or the token the request itself sent; `None`: made while not signed in). A signed-in state ends only if it is still that session: a slow `401` that
     /// arrives after the user signed in again (a new session, so a new token) must not end the new session. A state
     /// that is not signed in ends as [`Self::after_error`] says. A token the session replaced by a refresh
     /// (`after_refresh`) is a residual for an HTTP call: a `401` of a call started before the refresh is then ignored, and
@@ -240,6 +240,23 @@ impl SessionState {
     pub fn after_refresh(&self, refetched: Option<&Bootstrap>) -> Self {
         match (self, refetched) {
             (Self::Active(_), Some(boot)) => Self::from_bootstrap(Ok(boot.clone())),
+            _ => self.clone(),
+        }
+    }
+
+    /// [`Self::after_refresh`] for a bootstrap re-fetched by a call that started while the session's token was `captured`:
+    /// the bootstrap is the session's truth only while the state still holds that token. Another token means a newer
+    /// sign-in (kept), or a sibling call that already adopted a re-fetched bootstrap (its adopt stands).
+    #[must_use]
+    pub fn after_refresh_from(
+        &self,
+        captured: Option<&str>,
+        refetched: Option<&Bootstrap>,
+    ) -> Self {
+        match self {
+            Self::Active(info) if captured == Some(info.csrf.expose()) => {
+                self.after_refresh(refetched)
+            }
             _ => self.clone(),
         }
     }
@@ -320,20 +337,57 @@ pub fn guard(state: &SessionState, path: &str, next: Option<&str>) -> Option<Str
     }
 }
 
-/// The client every page uses for its API calls (#640): a `401` from any of its calls, however spelled (`get`, `call`,
-/// `call_detailed`), makes the session `Anonymous` before the error is returned, which the route guard turns into the
-/// login page. It ends only the session the client was built under ([`SessionState::after_unauthenticated_from`]), so
-/// a late `401` of an old page cannot end a newer sign-in. Updating a signal whose owner is gone does nothing (that
-/// is `try_update`: `None`, not a panic). The few flows that must treat a `401`
-/// differently (the bootstrap, the login form, the logout call) build their own client; `tests/api_401_scan.rs` pins
-/// who may.
+/// Where a page's session lives: a signal in the browser, a plain cell in the native tests. The one thing the API entry
+/// needs from it (`SessionLink`, below).
+pub trait StateCell: Clone + 'static {
+    /// The state now (`None`: the owner of the state is gone).
+    fn read(&self) -> Option<SessionState>;
+    /// Replaces the state with `change` of it (nothing when the owner is gone).
+    fn modify(&self, change: impl FnOnce(&SessionState) -> SessionState);
+}
+
+impl<C: StateCell> crate::api::resilience::SessionLink for C {
+    fn csrf_token(&self) -> Option<String> {
+        self.read().and_then(|state| state.csrf_token())
+    }
+
+    fn adopt(&self, captured: Option<&str>, fresh: &Bootstrap) {
+        self.modify(|state| state.after_refresh_from(captured, Some(fresh)));
+    }
+
+    fn ended(&self, captured: Option<&str>) {
+        self.modify(|state| state.after_unauthenticated_from(captured));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl StateCell for leptos::prelude::RwSignal<SessionState> {
+    fn read(&self) -> Option<SessionState> {
+        use leptos::prelude::GetUntracked;
+        self.try_get_untracked()
+    }
+
+    fn modify(&self, change: impl FnOnce(&SessionState) -> SessionState) {
+        use leptos::prelude::Update;
+        let _ = self.try_update(|state| *state = change(state));
+    }
+}
+
+/// The client every page uses for its API calls (#640, #542): the one session-aware entry. Every call reads the CSRF
+/// token of the session when it starts and sends it, a `GET` that fails `403 csrf_failed` recovers once, and a `401`
+/// from any of its calls, however spelled (`get`, `call`), makes the session `Anonymous` before the error is returned,
+/// which the route guard turns into the login page. It ends only the session the call was made under
+/// ([`SessionState::after_unauthenticated_from`]), so a late `401` of an old page cannot end a newer sign-in. Updating a
+/// signal whose owner is gone does nothing (that is `try_update`: `None`, not a panic). The few flows that must treat a
+/// `401` differently (the bootstrap, the login form) build their own client; `tests/api_401_scan.rs` pins who may.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn authed_client(
     session: leptos::prelude::RwSignal<SessionState>,
-) -> crate::api::client::Client<crate::web::FetchTransport> {
-    let captured = session_token(session);
-    crate::api::client::Client::new(crate::web::FetchTransport)
-        .with_unauthenticated(move || end_session_from(session, captured.as_deref()))
+) -> crate::api::resilience::SessionClient<
+    crate::web::FetchTransport,
+    leptos::prelude::RwSignal<SessionState>,
+> {
+    crate::api::resilience::SessionClient::new(crate::web::FetchTransport, session)
 }
 
 /// The CSRF token of the session as it is now (`None`: not signed in, or the signal's owner is gone): the identity a
@@ -574,6 +628,36 @@ mod tests {
             active().after_refresh(Some(&bob)).view_key(),
             active().view_key()
         );
+    }
+
+    /// TEST-9: the held token against the captured one, every state.
+    #[test]
+    fn a_refetch_is_adopted_only_while_the_state_holds_the_captured_token() {
+        let mut fresh = body("production");
+        fresh.csrf_token = Secret::new("FRESH".into());
+        let held = active().csrf_token();
+        // The token the state holds: adopted.
+        assert_eq!(
+            active().after_refresh_from(held.as_deref(), Some(&fresh)),
+            SessionState::from_bootstrap(Ok(fresh.clone()))
+        );
+        // Another token, none, or the fresh one itself (a sibling adopted it): the state stays as it is.
+        for captured in [Some("OTHER"), None, Some("FRESH")] {
+            assert_eq!(
+                active().after_refresh_from(captured, Some(&fresh)),
+                active(),
+                "{captured:?}"
+            );
+        }
+        // Not signed in: never signed in by a refetch.
+        for other in [
+            SessionState::Loading,
+            SessionState::Anonymous,
+            SessionState::Unavailable,
+            SessionState::Failed,
+        ] {
+            assert_eq!(other.after_refresh_from(None, Some(&fresh)), other);
+        }
     }
 
     #[test]

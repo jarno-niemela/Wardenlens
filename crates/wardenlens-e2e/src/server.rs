@@ -266,7 +266,17 @@ fn build_router(
             }
             // The test-only switch (`World::answer_401_on`): this one path is refused as an ended session is.
             let refused = denied.answers_401(request.uri().path());
+            // The test-only switch (`World::answer_csrf_failed_once_on`): this one request is answered as a rotated CSRF key
+            // answers it; the repeat gets through.
+            let csrf_failed = !refused && denied.take_csrf_failed(request.uri().path());
             async move {
+                if csrf_failed {
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::FORBIDDEN,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":"csrf_failed"}"#,
+                    ));
+                }
                 if refused {
                     return axum::response::IntoResponse::into_response(
                         axum::http::StatusCode::UNAUTHORIZED,

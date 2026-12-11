@@ -124,6 +124,10 @@ impl<R> Refreshed<R> {
 /// Calls `op` with `csrf`. On `403 csrf_failed` fetches the bootstrap once; a `GET` is repeated once with the new
 /// token, an unsafe method is not (the first error is returned with the new token). If that fetch fails with `401`
 /// the result is `Unauthenticated` (the session is gone); with anything else the first error stands.
+///
+/// This variant ends nothing on a `401` and hands nothing to a session; pages use [`SessionClient`], which does (#542).
+/// It has no page caller (`tests/api_401_scan.rs` guards the word); it stays public because the #476 regression suites
+/// (`tests/adv_476_r1.rs`, `tests/adv_476_r2.rs`) are integration tests, which cannot see a `cfg(test)` item.
 pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
     transport: &T,
     csrf: &str,
@@ -132,7 +136,48 @@ pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B
     query: &[(&str, &str)],
     body: Option<&B>,
 ) -> Refreshed<R> {
-    let client = Client::new(transport.clone()).with_csrf(csrf.to_owned());
+    refresh_core(transport, Some(csrf), None, op, path_params, query, body).await
+}
+
+/// What a `401` runs: the session of the page ends if it is still the one holding the given token (#640).
+type Hook = std::rc::Rc<dyn Fn(Option<&str>)>;
+
+/// A client that sends `csrf` (when there is one) and, on a `401`, runs `hook` once for each identity in `ends`: the
+/// tokens of the sessions the request may have been made under.
+fn client_with<T: Transport>(
+    transport: T,
+    csrf: Option<&str>,
+    hook: Option<&Hook>,
+    ends: Vec<Option<String>>,
+) -> Client<T> {
+    let mut client = Client::new(transport);
+    if let Some(token) = csrf {
+        client = client.with_csrf(token.to_owned());
+    }
+    if let Some(hook) = hook {
+        let hook = std::rc::Rc::clone(hook);
+        client = client.with_unauthenticated(move || {
+            for identity in &ends {
+                hook(identity.as_deref());
+            }
+        });
+    }
+    client
+}
+
+/// [`call_with_csrf_refresh`] with the token optional (no session: no header) and a hook that every `401` of the call, of
+/// the bootstrap fetch and of the repeat runs.
+async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
+    transport: &T,
+    csrf: Option<&str>,
+    hook: Option<&Hook>,
+    op: &Op,
+    path_params: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<&B>,
+) -> Refreshed<R> {
+    let captured = csrf.map(str::to_owned);
+    let client = client_with(transport.clone(), csrf, hook, vec![captured.clone()]);
     let failure = match client.call_detailed(op, path_params, query, body).await {
         Ok(value) => {
             return Refreshed {
@@ -158,7 +203,8 @@ pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B
         CsrfNext::RefetchAndReplay => true,
         CsrfNext::RefetchOnly => false,
     };
-    let fresh = match Client::new(transport.clone())
+    // The re-fetch carries the session's token like every request (ADR 0009 section 4.3).
+    let fresh = match client_with(transport.clone(), csrf, hook, vec![captured.clone()])
         .get::<Bootstrap>(&GET_SESSION, &[], &[])
         .await
     {
@@ -182,13 +228,101 @@ pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B
             refetched: Some(fresh),
         };
     }
-    let result = Client::new(transport.clone())
-        .with_csrf(fresh.csrf_token.expose().to_owned())
-        .call(op, path_params, query, body)
-        .await;
+    // The repeat is sent with the new token. A `401` of it ends the session that holds the token the call captured or the
+    // one the repeat was sent with (a concurrent call may have adopted it); a newer, different sign-in is left alone.
+    let new = fresh.csrf_token.expose().to_owned();
+    let result = client_with(
+        transport.clone(),
+        Some(&new),
+        hook,
+        vec![captured, Some(new.clone())],
+    )
+    .call(op, path_params, query, body)
+    .await;
     Refreshed {
         result,
         refetched: Some(fresh),
+    }
+}
+
+/// The page's session, as the API entry sees it (#542). Implemented for every `session::StateCell`.
+pub trait SessionLink: Clone + 'static {
+    /// The CSRF token of the session as it is now, read when a call starts (`None`: not signed in).
+    fn csrf_token(&self) -> Option<String>;
+    /// The bootstrap re-fetched after a `403 csrf_failed` by a call that started while the session's token was `captured`.
+    /// It is the session's truth only while the session still holds `captured`: a sign-in that landed since (another
+    /// token) is newer than this bootstrap and is kept, and a sibling call that already adopted the same bootstrap
+    /// leaves the state as that adopt made it.
+    fn adopt(&self, captured: Option<&str>, fresh: &Bootstrap);
+    /// A `401` answered a call made while the session's token was `captured`: ends that session, and only that one.
+    fn ended(&self, captured: Option<&str>);
+}
+
+/// The one entry of every API call of a page (#542, #640): each call reads the session's CSRF token **when it starts**
+/// (never at page build) and sends it as the header, a `GET` that fails `403 csrf_failed` is repeated once after the
+/// bootstrap was re-fetched once ([`call_with_csrf_refresh`]'s rule: a second `csrf_failed` is returned, never looped),
+/// an unsafe method is not repeated (ADR 0009 section 3.2), the re-fetched bootstrap is handed to the session, and a
+/// `401` anywhere in the call (first request, bootstrap fetch, repeat) ends the session the call was made under.
+#[derive(Clone)]
+pub struct SessionClient<T, L> {
+    transport: T,
+    link: L,
+}
+
+impl<T: Transport + Clone, L: SessionLink> SessionClient<T, L> {
+    /// A client for the pages of `link`'s session.
+    pub fn new(transport: T, link: L) -> Self {
+        Self { transport, link }
+    }
+
+    /// Calls a plain HTTP operation and decodes the JSON success body.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ApiError`]; a `401` has ended the session before it is returned.
+    pub async fn call<R: DeserializeOwned, B: Serialize>(
+        &self,
+        op: &Op,
+        path_params: &[(&str, &str)],
+        query: &[(&str, &str)],
+        body: Option<&B>,
+    ) -> Result<R, ApiError> {
+        let captured = self.link.csrf_token();
+        let hook: Hook = {
+            let link = self.link.clone();
+            std::rc::Rc::new(move |identity: Option<&str>| link.ended(identity))
+        };
+        let refreshed = refresh_core(
+            &self.transport,
+            captured.as_deref(),
+            Some(&hook),
+            op,
+            path_params,
+            query,
+            body,
+        )
+        .await;
+        // A call that ended in `401` hands nothing to the session: the hook ended (or rightly kept) it already.
+        if !matches!(refreshed.result, Err(ApiError::Unauthenticated))
+            && let Some(fresh) = &refreshed.refetched
+        {
+            self.link.adopt(captured.as_deref(), fresh);
+        }
+        refreshed.result
+    }
+
+    /// [`SessionClient::call`] for an operation with no request body.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionClient::call`].
+    pub async fn get<R: DeserializeOwned>(
+        &self,
+        op: &Op,
+        path_params: &[(&str, &str)],
+        query: &[(&str, &str)],
+    ) -> Result<R, ApiError> {
+        self.call::<R, ()>(op, path_params, query, None).await
     }
 }
 

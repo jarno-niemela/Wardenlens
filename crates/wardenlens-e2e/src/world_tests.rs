@@ -426,3 +426,22 @@ fn the_401_switch_matches_the_exact_path_only_and_only_once_set() {
     // Every clone is the same world.
     assert!(w.clone().answers_401("/api/v1/me/preferences"));
 }
+
+#[test]
+fn the_csrf_failed_switch_answers_one_request_per_arming_and_only_on_the_exact_path() {
+    let w = World::new();
+    assert!(!w.take_csrf_failed("/api/v1/cameras"), "off by default");
+    w.answer_csrf_failed_once_on("/api/v1/cameras");
+    assert!(!w.take_csrf_failed("/api/v1/cameras/x"), "an exact path");
+    assert!(!w.take_csrf_failed("/api/v1"), "an exact path");
+    assert!(w.clone().take_csrf_failed("/api/v1/cameras"), "armed");
+    assert!(!w.take_csrf_failed("/api/v1/cameras"), "once");
+    w.answer_csrf_failed_once_on("/api/v1/cameras");
+    w.answer_csrf_failed_once_on("/api/v1/cameras");
+    assert!(w.take_csrf_failed("/api/v1/cameras"));
+    assert!(w.take_csrf_failed("/api/v1/cameras"));
+    assert!(
+        !w.take_csrf_failed("/api/v1/cameras"),
+        "two armings, two answers"
+    );
+}
