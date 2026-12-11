@@ -542,6 +542,10 @@ impl Wiring {
     fn revoke(&mut self) -> Revoke {
         self.id.on_revoke(self.now.as_deref())
     }
+    /// The retry after `Recovery::Backoff`: the link reads the token again and starts the re-check again.
+    fn retry_recheck(&mut self) {
+        self.id.begin_recheck(self.now.as_deref());
+    }
 }
 
 #[test]
@@ -580,15 +584,43 @@ fn a_recheck_that_finds_the_session_gone_ends_the_link() {
 }
 
 #[test]
-fn a_failed_recheck_takes_the_backoff_and_can_be_rechecked_again() {
+fn a_failed_recheck_is_retried_as_a_recheck_and_the_socket_stays_closed_until_it_answers() {
     let mut w = Wiring::new(Some("T1"));
     w.connect();
     w.refresh_to("T2");
     assert_eq!(w.revoke(), Revoke::Recheck);
-    assert_eq!(w.id.on_recheck(Recheck::Failed), Recovery::Backoff);
-    // The backoff reconnects under T2 (`connect`); a revoke there ends.
+    // Two failures in a row: each one is retried as a re-check (no `connect`, which would be refused with 401).
+    for _ in 0..2 {
+        assert_eq!(w.id.on_recheck(Recheck::Failed), Recovery::Backoff);
+        w.retry_recheck();
+    }
+    // The retry that gets through decides; a valid session reopens the socket.
+    assert_eq!(w.id.on_recheck(Recheck::Active), Recovery::Reconnect);
     w.connect();
     assert_eq!(w.revoke(), Revoke::EndSession);
+}
+
+#[test]
+fn a_token_that_moved_after_the_recheck_started_is_a_newer_sign_in_not_the_end() {
+    let mut w = Wiring::new(Some("T1"));
+    w.connect();
+    w.refresh_to("T2");
+    assert_eq!(w.revoke(), Revoke::Recheck);
+    // Another tab signs the user in again while the re-check of T2 is in flight; the re-check's 401 is T2's.
+    w.refresh_to("T3");
+    assert_eq!(w.id.on_recheck(Recheck::Unauthenticated), Recovery::Ended);
+    assert!(
+        w.id.moved_since_recheck(w.now.as_deref()),
+        "reconnect under T3; that connection's own 4401 decides"
+    );
+    // The same table: the token at the start, none, and another token.
+    let rows: [(Option<&str>, bool); 3] = [(Some("T2"), false), (None, false), (Some("T3"), true)];
+    for (now, want) in rows {
+        assert_eq!(w.id.moved_since_recheck(now), want, "{now:?}");
+    }
+    // A retry restarts the comparison from the token it started under.
+    w.retry_recheck();
+    assert!(!w.id.moved_since_recheck(Some("T3")));
 }
 
 #[test]

@@ -1,8 +1,10 @@
 //! #653: `EventLink` (wasm only) is the one driver of `event_stream::Identity`, and a native test cannot run it, so this pins
 //! the wiring by its source: the revoke is decided by `Identity`, never by stopping the link directly, and both pages hand
-//! the link the session re-check. The decision itself is tested in `event_stream_tests.rs` and `adv_653_r1.rs`; the browser
-//! run is the e2e row of #653.
+//! the link the session re-check. What each call passes (the live token read, the connection's own token) is pinned in
+//! `adv_653_r2.rs`. The decision itself is tested in `event_stream_tests.rs` and `adv_653_r1.rs`; the browser run is the e2e
+//! row of #653.
 
+#![cfg(not(target_arch = "wasm32"))]
 #![expect(
     clippy::expect_used,
     reason = "test code: a missing source file must fail the test loudly"
@@ -30,23 +32,8 @@ fn body<'a>(src: &'a str, name: &str) -> &'a str {
 }
 
 #[test]
-fn the_link_asks_identity_at_every_connect_revoke_and_recheck() {
-    let link = source("event_link.rs");
-    for (function, call) in [
-        ("open", "identity.borrow_mut().on_connect("),
-        ("on_revoked", "identity.borrow_mut().on_revoke("),
-        ("on_rechecked", "identity.borrow_mut().on_recheck("),
-    ] {
-        assert!(
-            body(&link, function).contains(call),
-            "{function} must call {call}"
-        );
-    }
-}
-
-#[test]
 fn a_4401_reaches_the_identity_decision_and_does_not_stop_the_link_by_itself() {
-    let link = source("event_link.rs");
+    let link = link_src();
     let closed = body(&link, "on_closed");
     assert!(
         closed.contains("self.on_revoked()"),
@@ -62,7 +49,7 @@ fn a_4401_reaches_the_identity_decision_and_does_not_stop_the_link_by_itself() {
         "Revoke::EndSession",
         "Revoke::Recheck",
         "Revoke::Wait",
-        "(link.recheck)().await",
+        "self.run_recheck()",
     ] {
         assert!(revoked.contains(needle), "on_revoked: {needle}");
     }
@@ -74,6 +61,92 @@ fn a_4401_reaches_the_identity_decision_and_does_not_stop_the_link_by_itself() {
     ] {
         assert!(rechecked.contains(needle), "on_rechecked: {needle}");
     }
+}
+
+/// Whitespace-free text, so a pin does not depend on rustfmt's line breaks.
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// The text of `arm` in `text` up to `next` (both squashed).
+fn between<'a>(text: &'a str, arm: &str, next: &str) -> &'a str {
+    let start = text
+        .find(arm)
+        .expect("the arm exists")
+        .saturating_add(arm.len());
+    let rest = &text[start..];
+    &rest[..rest.find(next).unwrap_or(rest.len())]
+}
+
+#[test]
+fn a_rechecked_revoke_tells_the_page_the_connection_is_lost_before_the_recheck_runs() {
+    let revoked = squash(body(&link_src(), "on_revoked"));
+    let arm = between(&revoked, "Revoke::Recheck=>", "Revoke::");
+    let waiting = arm
+        .find("self.waiting.set(LinkState::Connecting);")
+        .expect("waiting is set");
+    let state = arm
+        .find("(self.on_state)(LinkState::Connecting);")
+        .expect("the page is told");
+    let run = arm.find("self.run_recheck()").expect("the re-check runs");
+    assert!(waiting < state && state < run, "{arm}");
+}
+
+fn link_src() -> String {
+    source("event_link.rs")
+}
+
+#[test]
+fn the_recheck_is_raced_against_a_timeout_that_counts_as_failed() {
+    let run = squash(body(&link_src(), "run_recheck"));
+    for needle in [
+        "sleep_ms(RECHECK_TIMEOUT_MS).await;",
+        "link.on_rechecked(Recheck::Failed)",
+        "!settled.replace(true)",
+        "!answered.replace(true)",
+    ] {
+        assert!(run.contains(needle), "run_recheck: {needle}");
+    }
+}
+
+#[test]
+fn only_an_active_recheck_reopens_the_socket_and_a_failed_one_is_rechecked_again() {
+    let rechecked = squash(body(&link_src(), "on_rechecked"));
+    let backoff = between(&rechecked, "Recovery::Backoff=>", "Recovery::");
+    assert!(
+        backoff.contains("self.recheck_later()")
+            && !backoff.contains("reconnect_later")
+            && !backoff.contains("open()"),
+        "Backoff re-runs the re-check: {backoff}"
+    );
+    let later = squash(body(&link_src(), "recheck_later"));
+    for needle in [
+        "sleep_ms(delay).await;",
+        "if!link.running(){return;}",
+        "begin_recheck(now.as_deref())",
+        "link.run_recheck()",
+    ] {
+        assert!(later.contains(needle), "recheck_later: {needle}");
+    }
+    assert!(
+        !later.contains("link.open()"),
+        "the socket stays closed until a re-check says Active"
+    );
+}
+
+#[test]
+fn a_token_that_moved_during_the_recheck_reconnects_instead_of_stopping() {
+    let rechecked = squash(body(&link_src(), "on_rechecked"));
+    let ended = between(&rechecked, "Recovery::Ended=>", "Recovery::");
+    let now = ended
+        .find("letnow=(self.token_now)();")
+        .expect("token read");
+    let moved = ended
+        .find("identity.borrow().moved_since_recheck(now.as_deref())")
+        .expect("the comparison");
+    let open = ended.find("self.open();").expect("reconnect");
+    let stop = ended.find("self.alive.set(false);").expect("stop");
+    assert!(now < moved && moved < open && open < stop, "{ended}");
 }
 
 #[test]

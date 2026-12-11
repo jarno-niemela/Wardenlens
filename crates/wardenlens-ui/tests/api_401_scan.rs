@@ -484,7 +484,9 @@ fn previous_is_generic_punctuation(c: &[char], at: usize) -> bool {
             match c[k] {
                 '"' => match string_start(c, k) {
                     Some(start) => k = start,
-                    None => break,
+                    // An unterminated literal: the walk cannot tell where the attribute starts. The fail-safe answer is "a
+                    // generic position" (not an item), which keeps the text for the scan instead of hiding it.
+                    None => return true,
                 },
                 ']' => depth += 1,
                 '[' => {
@@ -3176,7 +3178,7 @@ fn a_bracket_inside_an_attribute_string_does_not_hide_a_test_only_const_generic(
 /// depth the walk keeps): a bracket in a string literal of a skipped attribute does not end or open the walk early.
 #[test]
 fn the_generic_position_walk_skips_brackets_inside_string_literals() {
-    let rows: [(&str, bool); 7] = [
+    let rows: [(&str, bool); 8] = [
         ("S<#[doc = \"]\"] #[cfg(test)] const N", true),
         ("S<#[doc = \"[\"] #[cfg(test)] const N", true),
         (
@@ -3189,7 +3191,10 @@ fn the_generic_position_walk_skips_brackets_inside_string_literals() {
             true,
         ),
         ("fn f() {} #[doc = \"]\"] #[cfg(test)] const N", false),
-        ("S<#[doc = \"unterminated] #[cfg(test)] const N", false),
+        // A quote the walk cannot pair gives the fail-safe answer, "a generic position": not an item, the text stays visible to
+        // the scan (the answer "an item" would hide the text up to the const's `;`).
+        ("S<#[doc = \"unterminated] #[cfg(test)] const N", true),
+        ("S<T, #[doc = '\"'] #[cfg(test)] const N", true),
     ];
     for (src, want) in rows {
         let c: Vec<char> = src.chars().collect();

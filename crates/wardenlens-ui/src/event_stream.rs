@@ -359,7 +359,9 @@ pub enum Recovery {
     Reconnect,
     /// The session ended (`401`): stop the link and tell the page [`LinkState::SignedOut`].
     Ended,
-    /// The re-check itself failed: take the ordinary reconnect backoff.
+    /// The re-check itself failed (or timed out): wait the backoff and run the re-check again. The socket is not reopened: a
+    /// revoked session is refused at the upgrade (`401`, which the browser reports as 1006), so a reconnect would show
+    /// "connecting" for ever. Only [`Recovery::Reconnect`] reopens the socket.
     Backoff,
 }
 
@@ -369,6 +371,8 @@ pub enum Recovery {
 pub struct Identity {
     opened_under: Option<String>,
     rechecking: bool,
+    /// The page's token when the running (or last) re-check started.
+    rechecked_under: Option<String>,
 }
 
 impl Identity {
@@ -399,10 +403,24 @@ impl Identity {
             None => Revoke::EndSession,
             Some(token) if self.opened_under.as_deref() == Some(token) => Revoke::EndSession,
             Some(_) => {
-                self.rechecking = true;
+                self.begin_recheck(now);
                 Revoke::Recheck
             }
         }
+    }
+
+    /// A re-check starts (the first one, from [`Identity::on_revoke`], or a retry after [`Recovery::Backoff`]) while the page's
+    /// token is `now`.
+    pub fn begin_recheck(&mut self, now: Option<&str>) {
+        self.rechecking = true;
+        self.rechecked_under = now.map(str::to_owned);
+    }
+
+    /// Whether the page's token `now` is a token the page got after the last re-check started. A `401` answers the session the
+    /// re-check was made under, so when this is true after [`Recovery::Ended`] the page may hold a newer sign-in that the `401`
+    /// did not end: the link reconnects under `now`, and that connection's own `4401` decides.
+    pub fn moved_since_recheck(&self, now: Option<&str>) -> bool {
+        now.is_some() && now != self.rechecked_under.as_deref()
     }
 
     /// The re-check answered.

@@ -12,8 +12,11 @@
 //! sends the user to the login page. If the page's token moved on (a same-session CSRF refresh, or a newer sign-in of the
 //! same user in another tab), the client cannot tell which session was revoked, so the link does not stop and does not end the
 //! session: it re-checks the session through the hooked client (`recheck`). A `401` ends the session (the hook), a valid
-//! session reconnects at once under the current token (a `4401` on that connection ends the session, so this cannot loop), and
-//! a failed re-check takes the ordinary backoff. Every other close code reconnects; `1011` shows [`LinkState::Busy`] until
+//! session reconnects at once under the current token (a `4401` on that connection ends the session, so this cannot loop),
+//! and a failed or timed-out (`RECHECK_TIMEOUT_MS`) re-check is run again after the backoff delay, without reopening the
+//! socket (a revoked session's upgrade is refused with a `401` the browser reports as 1006). The page shows
+//! [`LinkState::Connecting`] from the `4401` on. A `401` that arrives after the page's token moved again reconnects under
+//! the newer token instead of stopping (`Identity::moved_since_recheck`). Every other close code reconnects; `1011` shows [`LinkState::Busy`] until
 //! the next snapshot. A refused upgrade (`429`, `503`) reads as a close with 1006 whose status the browser hides: a connection that never
 //! reached a snapshot, which waits at least the server's `Retry-After` (`Backoff::on_close`, `RETRY_AFTER_MS`).
 //!
@@ -47,6 +50,9 @@ const CLOSE_NO_FRAME: u16 = 1006;
 fn jitter_thousandths() -> u32 {
     (js_sys::Math::random() * 1000.0) as u32
 }
+
+/// How long the session re-check may take before it counts as failed.
+const RECHECK_TIMEOUT_MS: i32 = 10_000;
 
 /// What the page does on a revoke, given the token the revoked connection was opened under.
 type SignedOutFn = dyn Fn(Option<&str>);
@@ -136,6 +142,11 @@ impl EventLink {
         }
     }
 
+    /// Whether [`EventLink::stop`] or a revoke has not ended the link yet.
+    fn running(&self) -> bool {
+        self.alive.get()
+    }
+
     /// Ends the link: the socket is closed and nothing is reopened.
     pub(crate) fn stop(&self) {
         self.alive.set(false);
@@ -166,13 +177,33 @@ impl EventLink {
             Revoke::EndSession => self.end(),
             Revoke::Wait => {}
             Revoke::Recheck => {
-                let link = Rc::clone(self);
-                spawn_local(async move {
-                    let result = (link.recheck)().await;
-                    link.on_rechecked(result);
-                });
+                // The socket is gone: say so, so the page does not keep showing `synced` over a closed connection.
+                self.waiting.set(LinkState::Connecting);
+                (self.on_state)(LinkState::Connecting);
+                self.run_recheck();
             }
         }
+    }
+
+    /// Runs the session re-check, raced against [`RECHECK_TIMEOUT_MS`] (a timeout is a failed re-check). Whichever finishes
+    /// first hands its answer to `on_rechecked`; the other finds it settled and does nothing.
+    fn run_recheck(self: &Rc<Self>) {
+        let settled = Rc::new(Cell::new(false));
+        let answer = Rc::clone(self);
+        let answered = Rc::clone(&settled);
+        spawn_local(async move {
+            let result = (answer.recheck)().await;
+            if !answered.replace(true) {
+                answer.on_rechecked(result);
+            }
+        });
+        let link = Rc::clone(self);
+        spawn_local(async move {
+            sleep_ms(RECHECK_TIMEOUT_MS).await;
+            if !settled.replace(true) {
+                link.on_rechecked(Recheck::Failed);
+            }
+        });
     }
 
     /// Stops the link for good and tells the page it is signed out.
@@ -191,26 +222,54 @@ impl EventLink {
         match recovery {
             Recovery::Reconnect => self.open(),
             Recovery::Ended => {
-                // The hooked client has already ended the session it was built under.
-                self.alive.set(false);
-                (self.on_state)(LinkState::SignedOut);
+                // The hooked client has already ended the session it was built under. A token that is newer than the one the
+                // re-check started under belongs to a newer sign-in that `401` did not end: the new connection's own `4401`
+                // decides.
+                let now = (self.token_now)();
+                if self.identity.borrow().moved_since_recheck(now.as_deref()) {
+                    self.open();
+                } else {
+                    self.alive.set(false);
+                    (self.on_state)(LinkState::SignedOut);
+                }
             }
             Recovery::Backoff => {
                 self.waiting.set(LinkState::Connecting);
-                self.reconnect_later(false);
+                self.recheck_later();
             }
         }
     }
 
-    /// Reopens the socket after the backoff.
-    fn reconnect_later(self: &Rc<Self>, server_asked: bool) {
+    /// Runs the re-check again after the backoff delay. The socket stays closed.
+    fn recheck_later(self: &Rc<Self>) {
         (self.on_state)(self.waiting.get());
+        let delay = self.next_delay(false);
+        let link = Rc::clone(self);
+        spawn_local(async move {
+            sleep_ms(delay).await;
+            if !link.running() {
+                return;
+            }
+            let now = (link.token_now)();
+            link.identity.borrow_mut().begin_recheck(now.as_deref());
+            link.run_recheck();
+        });
+    }
+
+    /// The next backoff delay, in milliseconds.
+    fn next_delay(&self, server_asked: bool) -> i32 {
         let jitter = jitter_thousandths();
         let delay = self
             .backoff
             .borrow_mut()
             .on_close(server_asked, now_ms(), jitter);
-        let delay = i32::try_from(delay).unwrap_or(i32::MAX);
+        i32::try_from(delay).unwrap_or(i32::MAX)
+    }
+
+    /// Reopens the socket after the backoff.
+    fn reconnect_later(self: &Rc<Self>, server_asked: bool) {
+        (self.on_state)(self.waiting.get());
+        let delay = self.next_delay(server_asked);
         let link = Rc::clone(self);
         spawn_local(async move {
             sleep_ms(delay).await;

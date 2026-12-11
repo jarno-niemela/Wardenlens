@@ -818,7 +818,10 @@ is used:
     **4401**, and the UI may show a login prompt. The web UI (#653) shows it when the page's session token is still the one the
     socket was opened under; if the token moved on (a CSRF refresh, or the same user's newer sign-in in another tab) it cannot
     tell which session was revoked, so it re-fetches the session through its hooked client first: a `401` shows the login
-    prompt, a valid session reconnects at once under the current token, and a failed re-check takes the reconnect backoff;
+    prompt, a valid session reconnects at once under the current token, and a failed or timed-out (10 s) re-check is retried after the
+    reconnect backoff (the socket is not reopened meanwhile: a revoked session's upgrade is refused with `401`). While the
+    re-check runs the page shows "connecting". If the re-check's `401` arrives after the page's token moved again, the page
+    reconnects under the newer token and that connection's own `4401` decides;
   - a **store error, a timeout or a skipped period** is *not* an answer: the socket stays open and the check is retried next
     period; **after 3 consecutive failed periods the socket closes with 1011** (server error), and the UI must show "server
     busy, retrying" and reconnect with backoff, **not** a login prompt. A success resets the count. **When the 1011 lands**
