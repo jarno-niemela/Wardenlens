@@ -73,21 +73,32 @@ fn this_process_cmdline_is_readable_and_split() {
 /// A process whose command line names `dir`, alive until the guard is dropped. `read` blocks on the
 /// piped stdin (no child process is left behind), and the guard kills and reaps it even when a test
 /// fails.
+///
+/// `start` returns only once the shell has **run** (it prints a line first). `spawn` returning is not
+/// enough: the kernel publishes a new image's argument area (`/proc/<pid>/cmdline`) after the
+/// close-on-exec descriptors that release `spawn` are closed, so for an instant a just-spawned child
+/// reads as an empty command line, and a scan in that window misses it (#646). Once the shell is
+/// executing, the arguments are in place; the wait is on that line, not on time.
 struct Namer(Child);
 
 impl Namer {
     fn start(dir: &Path) -> Self {
-        Self(
-            Command::new("/bin/sh")
-                .arg("-c")
-                .arg("read x")
-                .arg(dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("echo up; read x")
+            .arg(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // The guard exists before the wait, so a failed wait still kills and reaps the child.
+        let stdout = child.stdout.take().unwrap();
+        let namer = Self(child);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line).unwrap();
+        assert_eq!(line, "up\n", "the shell never reported that it was running");
+        namer
     }
 
     fn pid(&self) -> u32 {
