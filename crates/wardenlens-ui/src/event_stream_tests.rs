@@ -977,3 +977,177 @@ fn the_debug_output_of_an_identity_never_holds_a_token() {
         "an absent token is shown as absent"
     );
 }
+
+// ---- #657: a revoke while the socket is down (refused upgrades read as close 1006) ----
+
+/// One connection that the server refused: opened, closed with `1006` and not a frame in between.
+fn refused_close(id: &mut Identity, now: Option<&str>) -> bool {
+    id.on_connect(now);
+    id.on_retry_close(CLOSE_NO_FRAME, now)
+}
+
+/// The rule: `REFUSED_RECHECK_AFTER` closes in a row, each with 1006 and no frame, run the re-check; the ones before do not.
+#[test]
+fn a_refused_reconnect_rechecks_on_the_nth_unframed_close_and_not_before() {
+    let mut id = Identity::new();
+    for n in 1..REFUSED_RECHECK_AFTER {
+        assert!(
+            !refused_close(&mut id, Some("t")),
+            "close {n} does not recheck"
+        );
+    }
+    assert!(
+        refused_close(&mut id, Some("t")),
+        "close {REFUSED_RECHECK_AFTER} rechecks"
+    );
+    // the re-check is running now (the same state `begin_recheck` leaves): a revoke waits
+    assert_eq!(id.on_revoke(Some("other")), Revoke::Wait);
+}
+
+/// The rule is a rate bound: over many refused closes one re-check runs per `REFUSED_RECHECK_AFTER` of them, never one per close.
+#[test]
+fn the_recheck_runs_once_per_n_refused_closes_over_a_long_outage() {
+    let mut id = Identity::new();
+    let mut rechecks = 0_u32;
+    for _ in 0..(REFUSED_RECHECK_AFTER * 10) {
+        if refused_close(&mut id, Some("t")) {
+            rechecks += 1;
+            // Active: the link reconnects at once, and the count starts over.
+            assert_eq!(id.on_recheck(Recheck::Active), Recovery::Reconnect);
+        }
+    }
+    assert_eq!(rechecks, 10);
+}
+
+/// Every close that is not "1006 and no frame" starts the count over (TEST-9: every code class, both with and without a frame).
+#[test]
+fn any_other_close_or_a_frame_resets_the_refused_count() {
+    let codes: [u16; 9] = [1000, 1001, 1008, 1011, 1013, 4000, 4400, 1005, 1015];
+    for code in codes {
+        let mut id = Identity::new();
+        for _ in 1..REFUSED_RECHECK_AFTER {
+            assert!(!refused_close(&mut id, Some("t")));
+        }
+        id.on_connect(Some("t"));
+        assert!(!id.on_retry_close(code, Some("t")), "code {code}");
+        // the count started over: one more refused close is the first again
+        for n in 1..REFUSED_RECHECK_AFTER {
+            assert!(!refused_close(&mut id, Some("t")), "code {code}, close {n}");
+        }
+        assert!(refused_close(&mut id, Some("t")), "code {code}");
+    }
+}
+
+/// A connection that got a frame (`hello`, a snapshot, anything) reached the server, so it is not a refusal, even when it then
+/// closes with 1006 (a network drop). The frame also clears the count that earlier refusals built up.
+#[test]
+fn a_connection_that_received_a_frame_is_not_a_refusal() {
+    let mut id = Identity::new();
+    for _ in 1..REFUSED_RECHECK_AFTER {
+        assert!(!refused_close(&mut id, Some("t")));
+    }
+    id.on_connect(Some("t"));
+    id.on_frame();
+    assert!(
+        !id.on_retry_close(CLOSE_NO_FRAME, Some("t")),
+        "framed 1006 is a drop"
+    );
+    for n in 1..REFUSED_RECHECK_AFTER {
+        assert!(
+            !refused_close(&mut id, Some("t")),
+            "close {n} after the frame"
+        );
+    }
+    assert!(refused_close(&mut id, Some("t")));
+}
+
+/// A frame on one connection does not excuse the next one: `on_connect` starts a connection with no frame.
+#[test]
+fn a_new_connection_starts_without_a_frame() {
+    let mut id = Identity::new();
+    id.on_connect(Some("t"));
+    id.on_frame();
+    assert!(!id.on_retry_close(1000, Some("t")));
+    let mut checked = false;
+    for _ in 0..REFUSED_RECHECK_AFTER {
+        checked = refused_close(&mut id, Some("t"));
+    }
+    assert!(
+        checked,
+        "the unframed closes count although an earlier connection had a frame"
+    );
+}
+
+/// Only one re-check is in flight: while one runs, a refused close neither counts nor starts a second one.
+#[test]
+fn no_second_recheck_starts_while_one_is_in_flight() {
+    let mut id = Identity::new();
+    id.on_connect(Some("a"));
+    assert_eq!(id.on_revoke(Some("b")), Revoke::Recheck);
+    for _ in 0..(REFUSED_RECHECK_AFTER * 3) {
+        id.on_connect(Some("b"));
+        assert!(!id.on_retry_close(CLOSE_NO_FRAME, Some("b")));
+    }
+    // it answered Failed: the retry is the link's own `recheck_later`; still no refused-close recheck is owed from the count
+    assert_eq!(id.on_recheck(Recheck::Failed), Recovery::Backoff);
+    for n in 1..REFUSED_RECHECK_AFTER {
+        assert!(
+            !refused_close(&mut id, Some("b")),
+            "close {n}: the count started at zero"
+        );
+    }
+    assert!(refused_close(&mut id, Some("b")));
+}
+
+/// A re-check answer ends the count: Active (reconnect) starts it over, and so does Failed, whose retry reopens nothing.
+#[test]
+fn a_recheck_answer_starts_the_count_over() {
+    for answer in [Recheck::Active, Recheck::Failed, Recheck::Unauthenticated] {
+        let mut id = Identity::new();
+        for _ in 1..REFUSED_RECHECK_AFTER {
+            assert!(!refused_close(&mut id, Some("t")));
+        }
+        id.begin_recheck(Some("t"));
+        let _ = id.on_recheck(answer);
+        for n in 1..REFUSED_RECHECK_AFTER {
+            assert!(!refused_close(&mut id, Some("t")), "{answer:?}, close {n}");
+        }
+        assert!(refused_close(&mut id, Some("t")), "{answer:?}");
+    }
+}
+
+/// The re-check the refused closes start is the one `on_recheck` and `moved_since_recheck` answer for: it records the page's token.
+#[test]
+fn the_refused_recheck_records_the_token_it_started_under() {
+    let mut id = Identity::new();
+    for _ in 1..REFUSED_RECHECK_AFTER {
+        assert!(!refused_close(&mut id, Some("t")));
+    }
+    id.on_connect(Some("t"));
+    assert!(id.on_retry_close(CLOSE_NO_FRAME, Some("t")));
+    assert!(!id.moved_since_recheck(Some("t")));
+    assert!(id.moved_since_recheck(Some("newer")));
+    assert_eq!(id.on_recheck(Recheck::Unauthenticated), Recovery::Ended);
+}
+
+/// A signed-out page (no token) is checked too: the check answers 401 and the page is then at login anyway.
+#[test]
+fn a_page_without_a_token_rechecks_as_well() {
+    let mut id = Identity::new();
+    let mut checked = false;
+    for _ in 0..REFUSED_RECHECK_AFTER {
+        checked = refused_close(&mut id, None);
+    }
+    assert!(checked);
+}
+
+/// The Debug output stays free of tokens with the new fields.
+#[test]
+fn the_debug_output_shows_the_refused_count_and_no_token() {
+    let mut id = Identity::new();
+    id.on_connect(Some("SECRET-TOKEN"));
+    assert!(!id.on_retry_close(CLOSE_NO_FRAME, Some("SECRET-TOKEN")));
+    let shown = format!("{id:?}");
+    assert!(!shown.contains("SECRET-TOKEN"), "{shown}");
+    assert!(shown.contains("refused: 1"), "{shown}");
+}

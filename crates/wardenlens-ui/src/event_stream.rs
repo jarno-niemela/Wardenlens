@@ -230,6 +230,14 @@ impl Session {
     }
 }
 
+/// The close code the browser reports when it saw no close frame, and the one used when it refused to open the socket at all.
+pub const CLOSE_NO_FRAME: u16 = 1006;
+
+/// How many closes in a row with [`CLOSE_NO_FRAME`] and no frame run the session re-check (#657, [`Identity::on_retry_close`]).
+/// Two: one refusal is as likely a network blip, and the second comes at least the `Retry-After` floor later, so a healthy
+/// flapping network costs one `GET` of the session per two refused attempts at most.
+pub const REFUSED_RECHECK_AFTER: u32 = 2;
+
 /// How long to wait before reconnect attempt number `failures` (0 for the first), milliseconds: the step is one second,
 /// doubling, at most [`RECONNECT_MAX_MS`]. `jitter` is a number of thousandths (0 to 1000, larger is clamped) that scales
 /// the delay between half the step and the whole of it, so pages that were cut off together do not return together. The
@@ -373,6 +381,10 @@ pub struct Identity {
     rechecking: bool,
     /// The page's token when the running (or last) re-check started.
     rechecked_under: Option<String>,
+    /// Consecutive closes with [`CLOSE_NO_FRAME`] on connections that received no frame (#657).
+    refused: u32,
+    /// Whether the open (or last) connection received a frame.
+    framed: bool,
 }
 
 impl std::fmt::Debug for Identity {
@@ -383,6 +395,8 @@ impl std::fmt::Debug for Identity {
                 &self.opened_under.as_ref().map(|_| "<redacted>"),
             )
             .field("rechecking", &self.rechecking)
+            .field("refused", &self.refused)
+            .field("framed", &self.framed)
             .field(
                 "rechecked_under",
                 &self.rechecked_under.as_ref().map(|_| "<redacted>"),
@@ -405,6 +419,38 @@ impl Identity {
     /// A connection is opened while the page's token is `token` (`None`: not signed in).
     pub fn on_connect(&mut self, token: Option<&str>) {
         self.opened_under = token.map(str::to_owned);
+        self.framed = false;
+    }
+
+    /// The open connection received a frame (any text): the server accepted the upgrade, so this close is not a refusal and the
+    /// count of earlier refusals ends at it.
+    pub fn on_frame(&mut self) {
+        self.framed = true;
+    }
+
+    /// The connection closed with a code that is not `4401` while the page's token is `now`. Returns whether the link runs the
+    /// session re-check now instead of reconnecting after the backoff (#657, ADR 0007 section 9).
+    ///
+    /// A revoke while the socket is down refuses every upgrade with `401`, which the browser reports as [`CLOSE_NO_FRAME`], so
+    /// the close alone cannot tell it from a network that is down. The rule: [`REFUSED_RECHECK_AFTER`] closes in a row, each
+    /// with [`CLOSE_NO_FRAME`] on a connection that received no frame, start the re-check (the count starts over at its answer). Any
+    /// other close, or a frame, starts the count over; while a re-check runs nothing counts. Each refused close waits at least
+    /// the `Retry-After` floor, so a re-check runs at most once per `REFUSED_RECHECK_AFTER` of those waits.
+    pub fn on_retry_close(&mut self, code: u16, now: Option<&str>) -> bool {
+        if self.rechecking {
+            return false;
+        }
+        if code != CLOSE_NO_FRAME || self.framed {
+            self.refused = 0;
+            return false;
+        }
+        self.refused = self.refused.saturating_add(1);
+        if self.refused < REFUSED_RECHECK_AFTER {
+            return false;
+        }
+        // The count starts over when the re-check answers (`Identity::on_recheck`); nothing counts while it runs.
+        self.begin_recheck(now);
+        true
     }
 
     /// The connection closed with `4401` while the page's token is `now`.
@@ -442,6 +488,7 @@ impl Identity {
     /// The re-check answered.
     pub fn on_recheck(&mut self, result: Recheck) -> Recovery {
         self.rechecking = false;
+        self.refused = 0;
         match result {
             Recheck::Active => Recovery::Reconnect,
             Recheck::Unauthenticated => Recovery::Ended,
