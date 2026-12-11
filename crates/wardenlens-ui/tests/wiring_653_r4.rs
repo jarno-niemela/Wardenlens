@@ -148,7 +148,7 @@ const PINS: &[(&str, &str, &str)] = &[
     (
         "session.rs",
         "authed_client",
-        r"fnauthed_client(session:leptos::prelude::RwSignal<SessionState>,)->crate::api::client::Client<crate::web::FetchTransport>{letcaptured=session_token(session);crate::api::client::Client::new(crate::web::FetchTransport).with_unauthenticated(move||end_session_from(session,captured.as_deref()))}",
+        r"fnauthed_client(session:leptos::prelude::RwSignal<SessionState>,)->crate::api::resilience::SessionClient<crate::web::FetchTransport,leptos::prelude::RwSignal<SessionState>,>{crate::api::resilience::SessionClient::new(crate::web::FetchTransport,session)}",
     ),
     (
         "session.rs",

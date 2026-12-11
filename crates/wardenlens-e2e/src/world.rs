@@ -91,6 +91,8 @@ pub struct World {
     requests: RequestLog,
     /// Paths the server answers `401` whatever the session (a test-only switch, [`World::answer_401_on`]).
     denied: Arc<Mutex<Vec<String>>>,
+    /// Paths whose next request the server answers `403 csrf_failed`, once each ([`World::answer_csrf_failed_once_on`]).
+    csrf_failed: Arc<Mutex<Vec<String>>>,
 }
 
 impl std::fmt::Debug for World {
@@ -129,6 +131,7 @@ impl World {
             events: FakeEvents::new(),
             requests: RequestLog::default(),
             denied: Arc::default(),
+            csrf_failed: Arc::default(),
         }
     }
 
@@ -427,6 +430,24 @@ impl World {
     /// Whether [`World::answer_401_on`] was set for `path`.
     pub(crate) fn answers_401(&self, path: &str) -> bool {
         lock_list(&self.denied).iter().any(|p| p == path)
+    }
+
+    /// The next request for exactly `path` (no query, no prefix) is answered `403 csrf_failed`, as when the CSRF key was
+    /// rotated; the one after it is answered as usual (#542). Calling it twice for a path arms two answers.
+    pub fn answer_csrf_failed_once_on(&self, path: &str) {
+        lock_list(&self.csrf_failed).push(path.to_owned());
+    }
+
+    /// Consumes one armed [`World::answer_csrf_failed_once_on`] answer for `path`: `true` once per arming.
+    pub(crate) fn take_csrf_failed(&self, path: &str) -> bool {
+        let mut armed = lock_list(&self.csrf_failed);
+        match armed.iter().position(|p| p == path) {
+            Some(at) => {
+                armed.remove(at);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The number of seeded users.

@@ -1,8 +1,10 @@
 //! #640 rule: a `401` from any API call ends the session; no page may drop it or turn it into a default.
 //!
 //! The rule is structural (SEC-10, one choke point): `api::client::Client` runs a hook on every `401` answer, and pages
-//! build their client only through `session::authed_client`, which wires the hook to the session. So no page call can
-//! drop a `401`, however it is spelled (`get`, `call`, `call_detailed`, with or without a turbofish).
+//! build their client only through `session::authed_client`, which builds the `SessionClient` of the one session-aware entry
+//! (#542: it reads the CSRF token when each call starts, sends it on every call including a `GET`, recovers a `GET` from
+//! `403 csrf_failed` once, and ends the session on a `401`). So no page call can drop a `401` or skip the header, however
+//! it is spelled (`get`, `call`, with or without a turbofish).
 //!
 //! What is left to guard is who may reach the network without that hook. This scan reads the page sources (the
 //! wasm-only pages are not compiled on the host, so the text is all there is) and counts the guarded words
@@ -43,6 +45,9 @@ use std::path::{Path, PathBuf};
 /// Words a page may not use outside [`ALLOWED`]. `fetch_with*` (any web-sys raw fetch) is matched by prefix.
 const GUARDED: &[&str] = &[
     "Client",
+    // The session-aware entry (#542): built only by `session::authed_client`, so a page cannot make one over a transport
+    // of its own.
+    "SessionClient",
     "FetchTransport",
     "fetch_bootstrap",
     "call_with_csrf_refresh",
@@ -93,13 +98,11 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         file: "session.rs",
         function: "authed_client",
-        uses: &[
-            ("Client", 2),
-            ("FetchTransport", 2),
-            ("with_unauthenticated", 1),
-        ],
-        proof: "with_unauthenticated(",
-        reason: "the one constructor pages use: its client ends the session on a 401",
+        uses: &[("SessionClient", 2), ("FetchTransport", 2)],
+        proof: "SessionClient::new(",
+        reason: "the one constructor pages use: its client sends the session's CSRF token on every call, recovers a GET from \
+                 csrf_failed once, and ends the session on a 401 (`api::resilience::SessionClient`, tested in \
+                 `tests/session_client_542.rs`)",
     },
     Allowed {
         file: "app.rs",
@@ -114,13 +117,6 @@ const ALLOWED: &[Allowed] = &[
         uses: &[("Client", 1), ("FetchTransport", 1)],
         proof: "LoginFailure::from_error",
         reason: "a 401 on the login call means wrong credentials, shown on the form, not a lost session",
-    },
-    Allowed {
-        file: "app.rs",
-        function: "TopBar",
-        uses: &[("call_with_csrf_refresh", 1), ("FetchTransport", 1)],
-        proof: "LogoutOutcome::from_result",
-        reason: "logout: a 401 means the session is already gone, which `LogoutOutcome` treats as signed out",
     },
     Allowed {
         file: "recorded.rs",
@@ -1367,6 +1363,7 @@ fn every_page_call_goes_through_authed_client() {
     // with `authed_client`.
     let files = page_sources();
     for (file, minimum) in [
+        ("app.rs", 1),
         ("live.rs", 3),
         ("recent_page.rs", 2),
         ("recorded.rs", 1),
@@ -1424,13 +1421,22 @@ fn a_page_building_the_client_directly_is_caught_in_every_spelling() {
 
 #[test]
 fn a_call_added_to_an_exempt_function_is_caught() {
-    // The real table, a TopBar with a second unhooked call: the count no longer matches the pin.
-    let topbar = "fn TopBar() {\n    let a = call_with_csrf_refresh(&FetchTransport);\n    let b = call_with_csrf_refresh(&FetchTransport);\n    LogoutOutcome::from_result(a);\n}\n";
-    let found = problems(&[("app.rs".into(), topbar.into())], ALLOWED);
+    // The real table, a `fetch_session` with a second bootstrap call: the count no longer matches the pin.
+    let session = "fn fetch_session() {\n    let a = fetch_bootstrap(&FetchTransport, &s);\n    let b = fetch_bootstrap(&FetchTransport, &s);\n    SessionState::from_bootstrap(a);\n}\n";
+    let found = problems(&[("app.rs".into(), session.into())], ALLOWED);
     assert!(
         found
             .iter()
-            .any(|p| p.contains("app.rs::TopBar uses `call_with_csrf_refresh` 2 time(s)")),
+            .any(|p| p.contains("app.rs::fetch_session uses `fetch_bootstrap` 2 time(s)")),
+        "{found:?}"
+    );
+    // The CSRF refresh, by hand, in a function that is not pinned for it (the logout used to be the one pinned user).
+    let logout = "fn TopBar() {\n    let a = call_with_csrf_refresh(&FetchTransport);\n    LogoutOutcome::from_result(a);\n}\n";
+    let found = problems(&[("app.rs".into(), logout.into())], ALLOWED);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.contains("app.rs::TopBar uses `call_with_csrf_refresh` 1 time(s)")),
         "{found:?}"
     );
     // A new unhooked client in LoginPage too.
@@ -1453,32 +1459,34 @@ fn a_call_added_to_an_exempt_function_is_caught() {
 
 #[test]
 fn a_pinned_function_that_lost_its_proof_or_its_word_or_its_file_is_caught() {
-    let no_proof = "fn TopBar() {\n    let a = call_with_csrf_refresh(&FetchTransport);\n}\n";
+    let no_proof = "fn LoginPage() {\n    let a = Client::new(FetchTransport);\n}\n";
     let found = problems(&[("app.rs".into(), no_proof.into())], ALLOWED);
     assert!(
         found
             .iter()
-            .any(|p| p.contains("lost `LogoutOutcome::from_result`")),
+            .any(|p| p.contains("lost `LoginFailure::from_error`")),
         "{found:?}"
     );
     // The proof only in a comment or a string is not a proof.
-    let faked = "fn TopBar() {\n    // LogoutOutcome::from_result\n    let s = \"LogoutOutcome::from_result\";\n    let a = call_with_csrf_refresh(&FetchTransport);\n}\n";
+    let faked = "fn LoginPage() {\n    // LoginFailure::from_error\n    let s = \"LoginFailure::from_error\";\n    let a = Client::new(FetchTransport);\n}\n";
     let found = problems(&[("app.rs".into(), faked.into())], ALLOWED);
     assert!(
         found
             .iter()
-            .any(|p| p.contains("lost `LogoutOutcome::from_result`")),
+            .any(|p| p.contains("lost `LoginFailure::from_error`")),
         "{found:?}"
     );
     // The pinned word gone: the pin is stale.
-    let gone = "fn TopBar() {\n    LogoutOutcome::from_result(1);\n}\n";
+    let gone = "fn LoginPage() {\n    LoginFailure::from_error(1);\n}\n";
     let found = problems(&[("app.rs".into(), gone.into())], ALLOWED);
     assert!(found.iter().any(|p| p.contains("pinned 1")), "{found:?}");
     // The function renamed away, and a file that is not scanned at all.
     let renamed = "fn Bar() {}\n";
     let found = problems(&[("app.rs".into(), renamed.into())], ALLOWED);
     assert!(
-        found.iter().any(|p| p.contains("app.rs::TopBar is gone")),
+        found
+            .iter()
+            .any(|p| p.contains("app.rs::LoginPage is gone")),
         "{found:?}"
     );
     assert!(
@@ -1688,7 +1696,7 @@ fn a_type_alias_or_a_nested_fn_or_a_closure_is_caught() {
 
 #[test]
 fn a_pinned_function_moved_to_another_file_is_caught() {
-    let moved = "fn authed_client() { Client::new(FetchTransport).with_unauthenticated(|| ()); let _: Client<FetchTransport>; }\n";
+    let moved = "fn authed_client() { SessionClient::new(FetchTransport, s); let _: SessionClient<FetchTransport>; }\n";
     assert!(caught("live.rs", moved, "authed_client"));
 }
 
@@ -1958,19 +1966,29 @@ fn adv3_the_transport_cannot_reach_api_by_a_reexport_or_alias() {
 }
 
 /// The hook is guarded like the client: a page that calls `with_unauthenticated` on its own client replaces the session
-/// hook; only `session.rs::authed_client` may, exactly once.
+/// hook, or builds the session entry over a transport of its own; only `session.rs::authed_client` may build the entry, once.
 #[test]
 fn a_page_replacing_the_session_hook_is_caught() {
     let src = "fn load() {\n    let c = authed_client(s).with_unauthenticated(|| ());\n}\n";
     assert!(caught("a.rs", src, "load"), "{:?}", one("a.rs", src));
-    let twice = "fn authed_client() {\n    Client::new(FetchTransport).with_unauthenticated(f).with_unauthenticated(g);\n}\n";
+    let twice = "fn authed_client() -> SessionClient<FetchTransport> {\n    SessionClient::new(FetchTransport, a);\n    SessionClient::new(FetchTransport, b)\n}\n";
     let found = problems(&[("session.rs".into(), twice.into())], ALLOWED);
     assert!(
         found
             .iter()
-            .any(|p| p.contains("session.rs::authed_client uses `with_unauthenticated` 2 time(s)")),
+            .any(|p| p
+                .contains("session.rs::authed_client uses `SessionClient` 3 time(s), pinned 2")),
         "{found:?}"
     );
+    // A page building the session entry itself, or the refresh by hand, is caught in every spelling.
+    for body in [
+        "let c = SessionClient::new(FetchTransport, session);",
+        "let c = crate::api::resilience::SessionClient::new(t, s);",
+        "let r = call_with_csrf_refresh::<_, (), ()>(&t, \"tok\", &OP, &[], &[], None).await;",
+    ] {
+        let src = format!("fn load() {{\n    {body}\n}}\n");
+        assert!(caught("a.rs", &src, "load"), "{body}");
+    }
 }
 
 /// A pin with no proof is a type: the word may stand in a signature or a field, and never be called or built.
