@@ -471,3 +471,35 @@ fn the_transport_table_by_protocol_class_and_open_http_tiles() {
     }
     assert_eq!(LIVE_STREAMS_PER_CONNECTION, 10);
 }
+
+/// #647 (TEST-9, one row per end reason): which ends of a stream end the page's session. Only the credential's own end
+/// does: every other end is the stream's, and a tile that ended the session for it would sign the user out of a camera
+/// that went away.
+#[test]
+fn only_an_auth_end_ends_the_session() {
+    let table = [
+        (EndReason::Restarted, false),
+        (EndReason::Lagged, false),
+        (EndReason::SourceLost, false),
+        (EndReason::Auth, true),
+        (EndReason::Shutdown, false),
+    ];
+    assert_eq!(table.len(), EndReason::ALL.len(), "a row per reason");
+    for (reason, want) in table {
+        assert_eq!(ends_session(reason), want, "{reason:?}");
+    }
+}
+
+/// #647: a `401` is the one HTTP answer that ends the session, and every status that is not a `401` is not one.
+#[test]
+fn only_a_401_answer_is_the_session_ending_answer() {
+    for status in 100_u16..=599 {
+        let ends = matches!(answer(status, None, None), Answer::SessionEnded);
+        assert_eq!(ends, status == 401, "status {status}");
+        let ends = matches!(
+            answer(status, Some("unauthenticated"), Some(3)),
+            Answer::SessionEnded
+        );
+        assert_eq!(ends, status == 401, "status {status} with a code");
+    }
+}

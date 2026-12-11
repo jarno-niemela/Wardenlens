@@ -445,6 +445,26 @@ mod tests {
         }
     }
 
+    /// #647: a tile opens its stream under the token the page has then (`player::session_loop` reads `session_token`),
+    /// and the `401` of that old stream arrives after the user signed in again. The new session must stay.
+    #[test]
+    fn an_old_tiles_late_401_does_not_end_the_session_of_a_new_sign_in() {
+        let old_tile_opened_under = active().csrf_token();
+        assert!(old_tile_opened_under.is_some());
+        // Sign-out, sign-in: the page now holds another session with another token.
+        let mut again = body("production");
+        again.csrf_token = Secret::new("NEW-SIGN-IN-TOKEN".into());
+        let new_session = SessionState::from_bootstrap(Ok(again));
+        let after = new_session.after_unauthenticated_from(old_tile_opened_under.as_deref());
+        assert_eq!(after, new_session, "the new sign-in survives");
+        // The new tile's own `401` (opened under the new token) does end it.
+        let new_token = new_session.csrf_token();
+        assert_eq!(
+            new_session.after_unauthenticated_from(new_token.as_deref()),
+            SessionState::Anonymous
+        );
+    }
+
     fn active() -> SessionState {
         SessionState::from_bootstrap(Ok(body("production")))
     }

@@ -25,11 +25,12 @@ use web_sys::{
 
 use crate::api::client::{CSRF_HEADER, MAX_BODY, parse_error_code, parse_retry_after};
 use crate::api::urls::{LiveStream, live_stream_url};
+use crate::session::{SessionState, end_session_from, session_token};
 use crate::stream::boxes::BoxReader;
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{
-    Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, pick_transport,
-    retry_wait_ms, ws_url,
+    Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, ends_session,
+    pick_transport, retry_wait_ms, ws_url,
 };
 use crate::stream::queue::AppendQueue;
 use crate::stream::socket::{Event, MAX_TEXT, Session};
@@ -192,6 +193,9 @@ enum Outcome {
     Retry { after_secs: u32 },
     /// Never try again.
     Stop,
+    /// The server answered `401` to the HTTP request: the session the connection was opened under is over, so the tile
+    /// ends it (#647) and stops.
+    SessionEnded,
     /// The stream ended after `media_ms` of media.
     Ended { reason: EndReason, media_ms: u64 },
 }
@@ -199,7 +203,8 @@ enum Outcome {
 struct Inner {
     video: HtmlVideoElement,
     camera: String,
-    csrf: Rc<dyn Fn() -> Option<String>>,
+    /// The page's session: a connection opened under one token ends only that session on a `401` ([`session_loop`]).
+    session: RwSignal<SessionState>,
     status: RwSignal<Status>,
     transport_attr: RwSignal<&'static str>,
     transport: Cell<Transport>,
@@ -273,7 +278,7 @@ impl TileStream {
         camera: String,
         profile: Profile,
         has_sub: bool,
-        csrf: Rc<dyn Fn() -> Option<String>>,
+        session: RwSignal<SessionState>,
         status: RwSignal<Status>,
         transport_attr: RwSignal<&'static str>,
     ) -> Self {
@@ -283,7 +288,7 @@ impl TileStream {
             inner: Rc::new(Inner {
                 video,
                 camera,
-                csrf,
+                session,
                 status,
                 transport_attr,
                 transport: Cell::new(Transport::Ws),
@@ -355,8 +360,20 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
         let transport = pick_transport(page_protocol(), class, HTTP_OPEN.with(Cell::get));
         inner.set_transport(transport);
         let profile = inner.escalation.borrow().profile();
+        // The session this connection is opened under, read now as `EventLink::open` reads it, never when the page was
+        // built: a `401` that answers it ends this session and no newer sign-in (#647, #653).
+        let opened_under = session_token(inner.session);
         let outcome = match transport {
-            Transport::Http => run_http(&inner, generation, profile, HttpSlot::take()).await,
+            Transport::Http => {
+                run_http(
+                    &inner,
+                    generation,
+                    profile,
+                    HttpSlot::take(),
+                    opened_under.clone(),
+                )
+                .await
+            }
             Transport::Ws => run_ws(&inner, generation, profile).await,
         };
         // A stop or a newer start owns the stream now.
@@ -373,6 +390,11 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
                 inner.set_status(Status::Failed);
                 return;
             }
+            Outcome::SessionEnded => {
+                end_session_from(inner.session, opened_under.as_deref());
+                inner.set_status(Status::Failed);
+                return;
+            }
             Outcome::Retry { after_secs } => {
                 // The backoff advances on every retry; the wait is the longer of it and the server's ask.
                 retry_wait_ms(after_secs, jittered(&inner))
@@ -380,8 +402,9 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
             Outcome::Ended { reason, media_ms } => {
                 inner.backoff.borrow_mut().connection_ended(media_ms);
                 inner.escalation.borrow_mut().on_end(reason, monotonic_ms());
-                if reason == EndReason::Auth {
-                    // The credential is gone: the camera list's own refresh meets the 401 and ends the session.
+                if ends_session(reason) {
+                    // The credential is gone: the session ends at once, not at the camera list's next refresh.
+                    end_session_from(inner.session, opened_under.as_deref());
                     inner.set_status(Status::Failed);
                     return;
                 }
@@ -431,7 +454,13 @@ pub(crate) fn request_init(controller: &AbortController, csrf: Option<String>) -
 }
 
 /// `slot` is this stream's place among the page's HTTP streams, held until it returns.
-async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile, slot: HttpSlot) -> Outcome {
+async fn run_http(
+    inner: &Rc<Inner>,
+    generation: u32,
+    profile: Profile,
+    slot: HttpSlot,
+    opened_under: Option<String>,
+) -> Outcome {
     // Two handles of one place: `close_connection` releases it at once, and the drop at return is the backstop.
     *inner.http_slot.borrow_mut() = Some(slot.share());
     let _slot = slot;
@@ -444,7 +473,7 @@ async fn run_http(inner: &Rc<Inner>, generation: u32, profile: Profile, slot: Ht
     let Ok(controller) = AbortController::new() else {
         return Outcome::Stop;
     };
-    let init = request_init(&controller, (inner.csrf)());
+    let init = request_init(&controller, opened_under);
     *inner.abort.borrow_mut() = Some(controller);
     let response = JsFuture::from(window.fetch_with_str_and_init(&url, &init)).await;
     if !inner.current(generation) {
@@ -550,8 +579,9 @@ async fn refused(response: &web_sys::Response) -> Outcome {
     match answer(response.status(), code.as_deref(), retry_after) {
         Answer::UseWs => Outcome::UseWs,
         Answer::Retry { after_secs } => Outcome::Retry { after_secs },
+        Answer::SessionEnded => Outcome::SessionEnded,
         // `Stream` cannot come back for a non-200; every other answer is final.
-        Answer::Stream | Answer::SessionEnded | Answer::Refused(_) => Outcome::Stop,
+        Answer::Stream | Answer::Refused(_) => Outcome::Stop,
     }
 }
 
