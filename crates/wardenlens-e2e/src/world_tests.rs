@@ -445,3 +445,30 @@ fn the_csrf_failed_switch_answers_one_request_per_arming_and_only_on_the_exact_p
         "two armings, two answers"
     );
 }
+
+#[tokio::test]
+async fn failing_revalidation_fails_only_the_authenticated_lookup_and_only_while_it_is_on() {
+    let w = World::new().with_user("viewer-1", Role::Viewer).unwrap();
+    let t0 = UnixMs::new(START_UNIX_MS).unwrap();
+    let login = LoginInsert {
+        session: session_for(UserId::new(1).unwrap(), 1),
+        expected_password_changed_at: t0,
+        revoke: None,
+    };
+    SessionStore::insert_for_login(&w, &login, t0, &SessionLimits::DEFAULT)
+        .await
+        .unwrap();
+    let found = async |w: &World| SessionStore::find_authenticated(w, &digest(1)).await;
+    assert!(found(&w).await.unwrap().is_some(), "off by default");
+    w.fail_session_revalidation(true);
+    assert!(matches!(
+        found(&w.clone()).await,
+        Err(AuthStoreError::Unavailable)
+    ));
+    assert!(
+        SessionStore::find(&w, &digest(1)).await.unwrap().is_some(),
+        "a request's own lookup is untouched"
+    );
+    w.fail_session_revalidation(false);
+    assert!(found(&w).await.unwrap().is_some(), "off again");
+}
