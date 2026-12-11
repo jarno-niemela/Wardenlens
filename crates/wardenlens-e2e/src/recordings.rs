@@ -177,8 +177,9 @@ pub(crate) struct RequestLog {
 impl RequestLog {
     pub(crate) fn push(&self, path_and_query: &str) {
         lock(&self.log).push(path_and_query.to_owned());
-        // `notify_one` keeps a permit when nobody waits, so a push between the waiter's count and its wait is not lost.
-        self.pushed.notify_one();
+        // Every pending wait must re-check: `notify_one` would wake only one of two waits. A waiter enables its `Notified`
+        // before counting, so a push between its count and its await is not lost.
+        self.pushed.notify_waiters();
     }
 
     pub(crate) fn all(&self) -> Vec<String> {
@@ -188,6 +189,9 @@ impl RequestLog {
     /// Resolves once at least `n` requests whose `path?query` starts with `prefix` have been seen.
     pub(crate) async fn wait_for_count(&self, prefix: &str, n: usize) {
         loop {
+            let notified = self.pushed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let seen = lock(&self.log)
                 .iter()
                 .filter(|r| r.starts_with(prefix))
@@ -195,13 +199,16 @@ impl RequestLog {
             if seen >= n {
                 return;
             }
-            self.pushed.notified().await;
+            notified.await;
         }
     }
 
     /// Resolves once at least `n` requests whose path (the part before any `?`) is exactly `path` have been seen.
     pub(crate) async fn wait_for_path_count(&self, path: &str, n: usize) {
         loop {
+            let notified = self.pushed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let seen = lock(&self.log)
                 .iter()
                 .filter(|r| r.split('?').next() == Some(path))
@@ -209,7 +216,7 @@ impl RequestLog {
             if seen >= n {
                 return;
             }
-            self.pushed.notified().await;
+            notified.await;
         }
     }
 }

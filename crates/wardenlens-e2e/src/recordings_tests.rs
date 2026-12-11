@@ -593,14 +593,14 @@ fn archive_recordings_need_a_seeded_camera_and_a_run_that_fits() {
     assert!(w.with_archive_recordings("cam-1", &run).is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wait_for_path_count_ignores_sibling_routes_and_counts_queries() {
     let log = RequestLog::default();
     log.push("/api/v1/cameras/cam-1/live");
     log.push("/api/v1/cameras/cam-1/recap");
     // Siblings that share the prefix do not meet the wait.
     let pending = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(1),
         log.wait_for_path_count("/api/v1/cameras", 1),
     )
     .await;
@@ -608,7 +608,7 @@ async fn wait_for_path_count_ignores_sibling_routes_and_counts_queries() {
     log.push("/api/v1/cameras?x=1");
     log.wait_for_path_count("/api/v1/cameras", 1).await;
     let two = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(1),
         log.wait_for_path_count("/api/v1/cameras", 2),
     )
     .await;

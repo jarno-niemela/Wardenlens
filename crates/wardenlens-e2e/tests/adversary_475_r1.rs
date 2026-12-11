@@ -79,7 +79,7 @@ async fn adv475_a_401_from_the_live_page_calls_returns_to_login_and_back_to_live
                 .world()
                 .requests()
                 .iter()
-                .filter(|r| r.starts_with("/api/v1/cameras"))
+                .filter(|r| r.split('?').next() == Some("/api/v1/cameras"))
                 .count();
             assert_eq!(f.world().end_sessions(), 1);
             // A client-side move (the rail link), so the 401 comes from a call Live makes on mount, not from the bootstrap.
@@ -93,18 +93,8 @@ async fn adv475_a_401_from_the_live_page_calls_returns_to_login_and_back_to_live
             // reached the server. Wait on the request log for it (event-driven, under
             // the hang guard), then assert it.
             f.world()
-                .wait_for_requests("/api/v1/cameras", cameras_before + 1)
+                .wait_for_path_requests("/api/v1/cameras", cameras_before + 1)
                 .await;
-            assert!(
-                f.world()
-                    .requests()
-                    .iter()
-                    .filter(|r| r.starts_with("/api/v1/cameras"))
-                    .count()
-                    > cameras_before,
-                "Live asked for the camera list: {:?}",
-                f.world().requests()
-            );
             submit(f, "viewer-1", password()).await;
             f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
             assert_eq!(location(&page).await, "/live");
