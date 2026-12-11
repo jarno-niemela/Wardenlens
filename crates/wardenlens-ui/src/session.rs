@@ -189,8 +189,8 @@ impl SessionState {
         }
     }
 
-    /// The state after a `401` answered a call made by a client built while the session's CSRF token was `captured`
-    /// (`None`: built while not signed in). A signed-in state ends only if it is still that session: a slow `401` that
+    /// The state after a `401` answered a request made while the session's CSRF token was `captured` (read when the call
+    /// started, or the token the request itself sent; `None`: made while not signed in). A signed-in state ends only if it is still that session: a slow `401` that
     /// arrives after the user signed in again (a new session, so a new token) must not end the new session. A state
     /// that is not signed in ends as [`Self::after_error`] says. A token the session replaced by a refresh
     /// (`after_refresh`) is a residual for an HTTP call: a `401` of a call started before the refresh is then ignored, and
@@ -240,6 +240,23 @@ impl SessionState {
     pub fn after_refresh(&self, refetched: Option<&Bootstrap>) -> Self {
         match (self, refetched) {
             (Self::Active(_), Some(boot)) => Self::from_bootstrap(Ok(boot.clone())),
+            _ => self.clone(),
+        }
+    }
+
+    /// [`Self::after_refresh`] for a bootstrap re-fetched by a call that started while the session's token was `captured`:
+    /// the bootstrap is the session's truth only while the state still holds that token. Another token means a newer
+    /// sign-in (kept), or a sibling call that already adopted a re-fetched bootstrap (its adopt stands).
+    #[must_use]
+    pub fn after_refresh_from(
+        &self,
+        captured: Option<&str>,
+        refetched: Option<&Bootstrap>,
+    ) -> Self {
+        match self {
+            Self::Active(info) if captured == Some(info.csrf.expose()) => {
+                self.after_refresh(refetched)
+            }
             _ => self.clone(),
         }
     }
@@ -334,8 +351,8 @@ impl<C: StateCell> crate::api::resilience::SessionLink for C {
         self.read().and_then(|state| state.csrf_token())
     }
 
-    fn adopt(&self, fresh: &Bootstrap) {
-        self.modify(|state| state.after_refresh(Some(fresh)));
+    fn adopt(&self, captured: Option<&str>, fresh: &Bootstrap) {
+        self.modify(|state| state.after_refresh_from(captured, Some(fresh)));
     }
 
     fn ended(&self, captured: Option<&str>) {
@@ -611,6 +628,36 @@ mod tests {
             active().after_refresh(Some(&bob)).view_key(),
             active().view_key()
         );
+    }
+
+    /// TEST-9: the held token against the captured one, every state.
+    #[test]
+    fn a_refetch_is_adopted_only_while_the_state_holds_the_captured_token() {
+        let mut fresh = body("production");
+        fresh.csrf_token = Secret::new("FRESH".into());
+        let held = active().csrf_token();
+        // The token the state holds: adopted.
+        assert_eq!(
+            active().after_refresh_from(held.as_deref(), Some(&fresh)),
+            SessionState::from_bootstrap(Ok(fresh.clone()))
+        );
+        // Another token, none, or the fresh one itself (a sibling adopted it): the state stays as it is.
+        for captured in [Some("OTHER"), None, Some("FRESH")] {
+            assert_eq!(
+                active().after_refresh_from(captured, Some(&fresh)),
+                active(),
+                "{captured:?}"
+            );
+        }
+        // Not signed in: never signed in by a refetch.
+        for other in [
+            SessionState::Loading,
+            SessionState::Anonymous,
+            SessionState::Unavailable,
+            SessionState::Failed,
+        ] {
+            assert_eq!(other.after_refresh_from(None, Some(&fresh)), other);
+        }
     }
 
     #[test]

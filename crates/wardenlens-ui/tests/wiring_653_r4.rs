@@ -56,6 +56,28 @@ fn function(text: &str, name: &str) -> String {
     panic!("fn {name} has no end");
 }
 
+/// The text from `marker` (ending in `{`) to the `}` that closes its block.
+fn block(text: &str, marker: &str) -> String {
+    let start = text
+        .find(marker)
+        .unwrap_or_else(|| panic!("{marker} exists"));
+    let open = start + marker.len() - 1;
+    let mut depth = 0_usize;
+    for (i, c) in text[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return text[start..=open + i].to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("{marker} has no end");
+}
+
 /// The argument list of the first `EventLink::new(` call, up to its closing parenthesis.
 fn event_link_args(text: &str) -> String {
     let marker = "EventLink::new(";
@@ -147,6 +169,11 @@ const PINS: &[(&str, &str, &str)] = &[
     ),
     (
         "session.rs",
+        "impl StateCell for RwSignal",
+        r"implStateCellforleptos::prelude::RwSignal<SessionState>{fnread(&self)->Option<SessionState>{useleptos::prelude::GetUntracked;self.try_get_untracked()}fnmodify(&self,change:implFnOnce(&SessionState)->SessionState){useleptos::prelude::Update;let_=self.try_update(|state|*state=change(state));}}",
+    ),
+    (
+        "session.rs",
         "authed_client",
         r"fnauthed_client(session:leptos::prelude::RwSignal<SessionState>,)->crate::api::resilience::SessionClient<crate::web::FetchTransport,leptos::prelude::RwSignal<SessionState>,>{crate::api::resilience::SessionClient::new(crate::web::FetchTransport,session)}",
     ),
@@ -186,6 +213,13 @@ fn actual(file: &str, name: &str) -> String {
     let text = squashed_code(&source(file));
     if name == "EventLink::new(args)" {
         event_link_args(&text)
+    } else if name == "impl StateCell for RwSignal" {
+        // The browser's session cell (#542): `read` is untracked and must stay `try_get_untracked` (a `None` here drops the
+        // CSRF header of every call, which no native test would notice), `modify` must stay `try_update`.
+        block(
+            &text,
+            "implStateCellforleptos::prelude::RwSignal<SessionState>{",
+        )
     } else {
         function(&text, name)
     }

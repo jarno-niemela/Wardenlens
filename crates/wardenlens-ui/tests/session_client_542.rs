@@ -26,7 +26,7 @@ use wardenlens_ui::api::client::{
 use wardenlens_ui::api::ops::{
     GET_PREFERENCES, GET_SESSION, LIST_CAMERAS, LIST_EVENTS, LIST_RECORDINGS, LOGOUT, OPS, Op,
 };
-use wardenlens_ui::api::resilience::SessionClient;
+use wardenlens_ui::api::resilience::{SessionClient, SessionLink};
 use wardenlens_ui::api::types::Bootstrap;
 use wardenlens_ui::session::{SessionState, StateCell};
 
@@ -58,6 +58,10 @@ fn boot_body(token: &str) -> String {
     format!(
         r#"{{"user":{{"name":"ann","role":"viewer"}},"csrf_token":"{token}","environment":"production","idle_expires_at_ms":1,"absolute_expires_at_ms":2}}"#
     )
+}
+
+fn boot_body_for(user: &str, token: &str) -> String {
+    boot_body(token).replace("\"ann\"", &format!("\"{user}\""))
 }
 
 fn active(token: &str) -> SessionState {
@@ -226,6 +230,11 @@ fn a_get_that_fails_csrf_recovers_with_one_refetch_and_one_repeat() {
         assert_eq!(script.count(), 3, "{page}");
         assert_eq!(script.headers_of(0), vec!["OLD".to_owned()], "{page}");
         assert!(script.url_of(1).ends_with("/api/v1/session"), "{page}");
+        assert_eq!(
+            script.headers_of(1),
+            vec!["OLD".to_owned()],
+            "{page}: the bootstrap re-fetch carries the session's token too (ADR 0009 section 4.3)"
+        );
         assert_eq!(script.url_of(2), script.url_of(0), "{page}");
         assert_eq!(script.headers_of(2), vec!["NEW".to_owned()], "{page}");
         assert_eq!(token_of(&session).as_deref(), Some("NEW"), "{page}");
@@ -331,9 +340,10 @@ fn a_late_401_of_the_replay_does_not_end_a_newer_sign_in() {
     let client = SessionClient::new(&script, session.clone());
     let result = block_on(client.get::<serde_json::Value>(&LIST_CAMERAS, &[], &[]));
     assert_eq!(result, Err(ApiError::Unauthenticated));
-    assert!(
-        matches!(*session.0.borrow(), SessionState::Active(_)),
-        "a 401 of an old session ended the new one"
+    assert_eq!(
+        *session.0.borrow(),
+        active("SIGNED-IN-AGAIN"),
+        "a 401 of an old session ended or replaced the new one"
     );
 }
 
@@ -349,7 +359,134 @@ fn a_late_401_of_the_first_request_does_not_end_a_newer_sign_in() {
     ));
     let client = SessionClient::new(&script, session.clone());
     let _ = block_on(client.get::<serde_json::Value>(&LIST_CAMERAS, &[], &[]));
-    assert!(matches!(*session.0.borrow(), SessionState::Active(_)));
+    assert_eq!(*session.0.borrow(), active("SIGNED-IN-AGAIN"));
+}
+
+/// A recording link: the real cell, and a count of the `adopt` calls it got.
+#[derive(Clone)]
+struct Recording {
+    cell: Cell,
+    adopted: Rc<RefCell<Vec<Option<String>>>>,
+}
+
+impl SessionLink for Recording {
+    fn csrf_token(&self) -> Option<String> {
+        self.cell.csrf_token()
+    }
+    fn adopt(&self, captured: Option<&str>, fresh: &Bootstrap) {
+        self.adopted.borrow_mut().push(captured.map(str::to_owned));
+        self.cell.adopt(captured, fresh);
+    }
+    fn ended(&self, captured: Option<&str>) {
+        self.cell.ended(captured);
+    }
+}
+
+/// The repeat answers 200 after a newer sign-in: the re-fetched bootstrap is older than that sign-in, so it is not adopted
+/// (the state keeps the newer identity, role and token).
+#[test]
+fn a_repeat_answered_200_after_a_newer_sign_in_keeps_the_newer_sign_in() {
+    let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(200, CAMERAS)]);
+    let session = cell("OLD");
+    let other_tab = session.clone();
+    *script.before.borrow_mut() = Some((
+        2,
+        Box::new(move || *other_tab.0.borrow_mut() = active("SIGNED-IN-AGAIN")),
+    ));
+    let client = SessionClient::new(&script, session.clone());
+    let result = block_on(client.get::<serde_json::Value>(&LIST_CAMERAS, &[], &[]));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(*session.0.borrow(), active("SIGNED-IN-AGAIN"));
+}
+
+/// A sibling call that already adopted the same re-fetched bootstrap (the state holds `NEW`, not the `OLD` this call
+/// captured): this call does not adopt again, and the state is the same one the adopt would have made.
+#[test]
+fn a_sibling_that_already_adopted_the_same_bootstrap_leaves_the_state_as_it_is() {
+    let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(200, CAMERAS)]);
+    let session = cell("OLD");
+    let sibling = session.clone();
+    *script.before.borrow_mut() =
+        Some((2, Box::new(move || *sibling.0.borrow_mut() = active("NEW"))));
+    let adopted = Rc::new(RefCell::new(Vec::new()));
+    let link = Recording {
+        cell: session.clone(),
+        adopted: Rc::clone(&adopted),
+    };
+    let client = SessionClient::new(&script, link);
+    let result = block_on(client.get::<serde_json::Value>(&LIST_CAMERAS, &[], &[]));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(*session.0.borrow(), active("NEW"));
+}
+
+/// The recovery the adopt exists for: no other sign-in happened, the state still holds the token the call captured, so
+/// the re-fetched bootstrap (here another user's, the cookie changed in another tab) is adopted, once, under `OLD`.
+#[test]
+fn another_tabs_sign_in_is_adopted_while_the_state_still_holds_the_captured_token() {
+    let script = Script::new(vec![
+        reply(403, CSRF),
+        reply(200, &boot_body_for("bob", "BOB")),
+        reply(200, CAMERAS),
+    ]);
+    let session = cell("OLD");
+    let adopted = Rc::new(RefCell::new(Vec::new()));
+    let link = Recording {
+        cell: session.clone(),
+        adopted: Rc::clone(&adopted),
+    };
+    let client = SessionClient::new(&script, link);
+    let _ = block_on(client.get::<serde_json::Value>(&LIST_CAMERAS, &[], &[]));
+    assert_eq!(*adopted.borrow(), vec![Some("OLD".to_owned())]);
+    assert_eq!(token_of(&session).as_deref(), Some("BOB"));
+    assert!(matches!(&*session.0.borrow(), SessionState::Active(i) if i.user == "bob"));
+}
+
+/// A `401` on the repeat hands nothing to the session: it ended (or left alone) the session, and the older bootstrap is
+/// never adopted, whichever state the session holds when the `401` arrives.
+#[test]
+fn a_401_on_the_repeat_adopts_nothing() {
+    let states: [fn() -> SessionState; 3] = [
+        || active("OLD"),
+        || active("NEW"),
+        || active("SIGNED-IN-AGAIN"),
+    ];
+    for state in states {
+        let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(401, "{}")]);
+        // The call captures OLD; the state is what the hook makes it just before the repeat is answered.
+        let session = cell("OLD");
+        let adopted = Rc::new(RefCell::new(Vec::new()));
+        let link = Recording {
+            cell: session.clone(),
+            adopted: Rc::clone(&adopted),
+        };
+        let other = session.clone();
+        *script.before.borrow_mut() = Some((2, Box::new(move || *other.0.borrow_mut() = state())));
+        let client = SessionClient::new(&script, link);
+        let result = block_on(client.get::<serde_json::Value>(&LIST_CAMERAS, &[], &[]));
+        assert_eq!(result, Err(ApiError::Unauthenticated));
+        assert!(adopted.borrow().is_empty(), "adopted after a 401");
+    }
+}
+
+/// A `401` on the repeat (sent with `NEW`) ends the session when the state holds `NEW` (a sibling adopted it) or still
+/// holds `OLD` (the captured token), and not when it holds a different, newer sign-in. TEST-9: every state it can hold.
+#[test]
+fn a_401_on_the_repeat_ends_exactly_the_sessions_the_call_was_made_under() {
+    for (held, ends) in [("OLD", true), ("NEW", true), ("SIGNED-IN-AGAIN", false)] {
+        let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(401, "{}")]);
+        let session = cell("OLD");
+        let other = session.clone();
+        *script.before.borrow_mut() =
+            Some((2, Box::new(move || *other.0.borrow_mut() = active(held))));
+        let client = SessionClient::new(&script, session.clone());
+        let _ = block_on(client.get::<serde_json::Value>(&LIST_CAMERAS, &[], &[]));
+        let want = if ends {
+            SessionState::Anonymous
+        } else {
+            active(held)
+        };
+        assert_eq!(*session.0.borrow(), want, "state held {held}");
+    }
 }
 
 // ---- the scan: a page cannot name an operation this table does not cover ---------------------------------------------
@@ -375,10 +512,11 @@ fn every_operation_a_page_names_is_in_the_table() {
         "get_clip",
         "get_recap",
         "events_ws",
-        "health",
-        "get_camera",
-        "login",
     ];
+    // Operations no page of the scanned sources calls through the client at all: the health probe is for the operator,
+    // `get_camera` has no page yet, and the login form builds its own client (`LoginPage`, pinned by `api_401_scan.rs`,
+    // because a 401 there means wrong credentials). Listed so the scan skips the word, not because they are URLs.
+    let not_client_calls = ["health", "get_camera", "login"];
     let mut named = 0;
     for file in [
         "live.rs",
@@ -393,7 +531,7 @@ fn every_operation_a_page_names_is_in_the_table() {
             let Some(op) = OPS.iter().find(|o| o.id.to_uppercase() == word) else {
                 continue;
             };
-            if by_url.contains(&op.id) {
+            if by_url.contains(&op.id) || not_client_calls.contains(&op.id) {
                 continue;
             }
             named += 1;

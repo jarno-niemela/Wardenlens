@@ -125,7 +125,9 @@ impl<R> Refreshed<R> {
 /// token, an unsafe method is not (the first error is returned with the new token). If that fetch fails with `401`
 /// the result is `Unauthenticated` (the session is gone); with anything else the first error stands.
 ///
-/// This variant ends nothing on a `401`; pages use [`SessionClient`], which does (#542).
+/// This variant ends nothing on a `401` and hands nothing to a session; pages use [`SessionClient`], which does (#542).
+/// It has no page caller (`tests/api_401_scan.rs` guards the word); it stays public because the #476 regression suites
+/// (`tests/adv_476_r1.rs`, `tests/adv_476_r2.rs`) are integration tests, which cannot see a `cfg(test)` item.
 pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
     transport: &T,
     csrf: &str,
@@ -137,17 +139,28 @@ pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B
     refresh_core(transport, Some(csrf), None, op, path_params, query, body).await
 }
 
-/// What a `401` runs: the session of the page ends (#640).
-type Hook = std::rc::Rc<dyn Fn()>;
+/// What a `401` runs: the session of the page ends if it is still the one holding the given token (#640).
+type Hook = std::rc::Rc<dyn Fn(Option<&str>)>;
 
-fn client_with<T: Transport>(transport: T, csrf: Option<&str>, hook: Option<&Hook>) -> Client<T> {
+/// A client that sends `csrf` (when there is one) and, on a `401`, runs `hook` once for each identity in `ends`: the
+/// tokens of the sessions the request may have been made under.
+fn client_with<T: Transport>(
+    transport: T,
+    csrf: Option<&str>,
+    hook: Option<&Hook>,
+    ends: Vec<Option<String>>,
+) -> Client<T> {
     let mut client = Client::new(transport);
     if let Some(token) = csrf {
         client = client.with_csrf(token.to_owned());
     }
     if let Some(hook) = hook {
         let hook = std::rc::Rc::clone(hook);
-        client = client.with_unauthenticated(move || hook());
+        client = client.with_unauthenticated(move || {
+            for identity in &ends {
+                hook(identity.as_deref());
+            }
+        });
     }
     client
 }
@@ -163,7 +176,8 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
     query: &[(&str, &str)],
     body: Option<&B>,
 ) -> Refreshed<R> {
-    let client = client_with(transport.clone(), csrf, hook);
+    let captured = csrf.map(str::to_owned);
+    let client = client_with(transport.clone(), csrf, hook, vec![captured.clone()]);
     let failure = match client.call_detailed(op, path_params, query, body).await {
         Ok(value) => {
             return Refreshed {
@@ -189,7 +203,8 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
         CsrfNext::RefetchAndReplay => true,
         CsrfNext::RefetchOnly => false,
     };
-    let fresh = match client_with(transport.clone(), None, hook)
+    // The re-fetch carries the session's token like every request (ADR 0009 section 4.3).
+    let fresh = match client_with(transport.clone(), csrf, hook, vec![captured.clone()])
         .get::<Bootstrap>(&GET_SESSION, &[], &[])
         .await
     {
@@ -213,9 +228,17 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
             refetched: Some(fresh),
         };
     }
-    let result = client_with(transport.clone(), Some(fresh.csrf_token.expose()), hook)
-        .call(op, path_params, query, body)
-        .await;
+    // The repeat is sent with the new token. A `401` of it ends the session that holds the token the call captured or the
+    // one the repeat was sent with (a concurrent call may have adopted it); a newer, different sign-in is left alone.
+    let new = fresh.csrf_token.expose().to_owned();
+    let result = client_with(
+        transport.clone(),
+        Some(&new),
+        hook,
+        vec![captured, Some(new.clone())],
+    )
+    .call(op, path_params, query, body)
+    .await;
     Refreshed {
         result,
         refetched: Some(fresh),
@@ -226,8 +249,11 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
 pub trait SessionLink: Clone + 'static {
     /// The CSRF token of the session as it is now, read when a call starts (`None`: not signed in).
     fn csrf_token(&self) -> Option<String>;
-    /// The bootstrap re-fetched after a `403 csrf_failed`: the session's truth now.
-    fn adopt(&self, fresh: &Bootstrap);
+    /// The bootstrap re-fetched after a `403 csrf_failed` by a call that started while the session's token was `captured`.
+    /// It is the session's truth only while the session still holds `captured`: a sign-in that landed since (another
+    /// token) is newer than this bootstrap and is kept, and a sibling call that already adopted the same bootstrap
+    /// leaves the state as that adopt made it.
+    fn adopt(&self, captured: Option<&str>, fresh: &Bootstrap);
     /// A `401` answered a call made while the session's token was `captured`: ends that session, and only that one.
     fn ended(&self, captured: Option<&str>);
 }
@@ -264,8 +290,7 @@ impl<T: Transport + Clone, L: SessionLink> SessionClient<T, L> {
         let captured = self.link.csrf_token();
         let hook: Hook = {
             let link = self.link.clone();
-            let captured = captured.clone();
-            std::rc::Rc::new(move || link.ended(captured.as_deref()))
+            std::rc::Rc::new(move |identity: Option<&str>| link.ended(identity))
         };
         let refreshed = refresh_core(
             &self.transport,
@@ -277,8 +302,11 @@ impl<T: Transport + Clone, L: SessionLink> SessionClient<T, L> {
             body,
         )
         .await;
-        if let Some(fresh) = &refreshed.refetched {
-            self.link.adopt(fresh);
+        // A call that ended in `401` hands nothing to the session: the hook ended (or rightly kept) it already.
+        if !matches!(refreshed.result, Err(ApiError::Unauthenticated))
+            && let Some(fresh) = &refreshed.refetched
+        {
+            self.link.adopt(captured.as_deref(), fresh);
         }
         refreshed.result
     }

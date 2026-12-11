@@ -69,10 +69,12 @@ async fn a_get_answered_csrf_failed_once_recovers_and_the_page_shows_no_error() 
                 .map(|r| r.split('?').next().unwrap_or("").to_owned())
                 .filter(|p| p == CAMERAS || p == SESSION)
                 .collect();
-            // The page's own bootstrap read comes first; the rest is the camera list, the one re-fetch, the one repeat.
-            assert!(
-                asked.windows(3).any(|w| w == [CAMERAS, SESSION, CAMERAS]),
-                "the camera list, the one bootstrap re-fetch, the one repeat: {asked:?}"
+            // The exact sequence: the page's own bootstrap read, the camera list (answered csrf_failed), the one bootstrap
+            // re-fetch, the one repeat. An extra re-fetch or repeat, or a missing one, fails here.
+            assert_eq!(
+                asked,
+                [SESSION, CAMERAS, SESSION, CAMERAS],
+                "the page's bootstrap, the camera list, the one re-fetch, the one repeat"
             );
             assert_eq!(
                 f.page()
