@@ -262,3 +262,16 @@ fn both_pages_open_keep_and_stop_their_link() {
         );
     }
 }
+
+/// The two constants the driver reads: the close code a refused socket is reported as (`1006`, a retried close: any other code
+/// changes what the page shows or ends) and the re-check timeout (10 s, ADR 0007 section 9; `0` fails every re-check).
+#[test]
+fn the_constants_of_the_event_link_are_as_reviewed() {
+    let text = squashed_code(&source("event_link.rs"));
+    for line in [
+        "constCLOSE_NO_FRAME:u16=1006;",
+        "constRECHECK_TIMEOUT_MS:i32=10_000;",
+    ] {
+        assert!(text.contains(line), "event_link.rs: {line}");
+    }
+}
