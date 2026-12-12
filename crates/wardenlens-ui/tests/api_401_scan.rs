@@ -168,8 +168,9 @@ const ALLOWED: &[Allowed] = &[
         function: "open",
         uses: &[("event_socket_url", 1)],
         proof: "on_closed(",
-        reason: "the event socket's URL: a refused open is a close with 1006 (`on_closed`), and a 4401 ends the session \
-                 through `on_signed_out` with the token of the connection",
+        reason: "the event socket's URL: a refused open is a close with 1006 (`on_closed`). A 4401 ends the session through \
+                 `on_signed_out` with the token of the connection, also when the page holds no token; it waits while a \
+                 session re-check is running, and re-checks instead once the token moved since the socket connected",
     },
     Allowed {
         file: "player.rs",
@@ -233,8 +234,13 @@ const ALLOWED: &[Allowed] = &[
         uses: &[("WebSocket", 1)],
         proof: "set_onclose(",
         reason: "the event socket's open (`EventSocket`): the browser reports a refused upgrade as a plain close, not as a \
-                 401, so this function ends nothing itself; `event_link` ends the session only on close code 4401 \
-                 (`LinkState::SignedOut`); a probe of the session after repeated failed reconnects is #648",
+                 401, so this function ends nothing itself. `event_link` on a 4401 ends the session while the token is \
+                 still the one the socket connected under or the page holds no token (`LinkState::SignedOut`), waits \
+                 during a re-check, and re-checks the session once the token moved. After `REFUSED_RECHECK_AFTER` (two) \
+                 closes in a row with 1006 and no frame (which can include the first attempt) it re-checks the session \
+                 through the hooked client (#657): a 401 from that re-check ends that session, and the link stops unless \
+                 the page's token moved since (`Identity::moved_since_recheck`), in which case it reconnects under the \
+                 newer token",
     },
     Allowed {
         file: "web.rs",

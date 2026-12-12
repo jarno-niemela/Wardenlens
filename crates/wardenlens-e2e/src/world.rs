@@ -93,6 +93,8 @@ pub struct World {
     denied: Arc<Mutex<Vec<String>>>,
     /// Paths whose next request the server answers `403 csrf_failed`, once each ([`World::answer_csrf_failed_once_on`]).
     csrf_failed: Arc<Mutex<Vec<String>>>,
+    /// Whether the event socket's session re-validation fails ([`World::fail_session_revalidation`]).
+    revalidation_fails: Arc<AtomicBool>,
     /// Whether the server answers with the rotated CSRF key ([`World::rotate_csrf_key`]).
     csrf_rotated: Arc<AtomicBool>,
 }
@@ -134,6 +136,7 @@ impl World {
             requests: RequestLog::default(),
             denied: Arc::default(),
             csrf_failed: Arc::default(),
+            revalidation_fails: Arc::default(),
             csrf_rotated: Arc::default(),
         }
     }
@@ -473,6 +476,17 @@ impl World {
         }
     }
 
+    /// While `on`, the 30 s session re-validation of every long-lived response fails as a store error (the server's own
+    /// lookup of a session that has already authenticated, `SessionStore::find_authenticated`). One `AuthRevalidator` is
+    /// shared, so this covers HTTP live streams as well as the event socket; every request's own lookup is untouched. The third
+    /// failed period in a row closes each open socket `1011` (ADR 0007 section 9; W2 failing store, form A). The server's timer is tokio's, not the fake
+    /// clock's, and starts at the upgrade's own session lookup (the reference point): the first tick is 30 s after it, so if
+    /// the switch is on before that first tick the `1011` comes 90 to 95 s after that lookup. A switch that goes on later moves
+    /// the `1011` a period later. #631.
+    pub fn fail_session_revalidation(&self, on: bool) {
+        self.revalidation_fails.store(on, Ordering::SeqCst);
+    }
+
     /// The number of seeded users.
     #[must_use]
     pub fn user_count(&self) -> usize {
@@ -631,6 +645,16 @@ impl SessionStore for World {
             .iter()
             .find(|s| s.digest.ct_eq(digest))
             .cloned())
+    }
+
+    async fn find_authenticated(
+        &self,
+        digest: &SessionDigest,
+    ) -> Result<Option<SessionRecord>, AuthStoreError> {
+        if self.revalidation_fails.load(Ordering::SeqCst) {
+            return Err(AuthStoreError::Unavailable);
+        }
+        SessionStore::find(self, digest).await
     }
 
     async fn insert_for_login(
