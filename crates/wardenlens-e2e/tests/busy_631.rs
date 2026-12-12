@@ -122,7 +122,8 @@ impl Page {
 }
 
 /// The proxy: records constructions, closes and first-frame times, and holds the second socket's frames until
-/// `__wlRelease()` (an own `onmessage` accessor on each instance, so the page's handler is called only from here).
+/// `__wlReleaseBefore(type)` (delivers the held frames before the first of that type) and `__wlReleaseAll()` (an own
+/// `onmessage` accessor on each instance, so the page's handler is called only from here).
 const PROXY: &str = r"(() => {
   window.__wlOpens = []; window.__wlCloses = []; window.__wlFirst = []; window.__wlHeld = []; window.__wlReleased = false;
   const W = window.WebSocket;
@@ -138,7 +139,13 @@ const PROXY: &str = r"(() => {
       if (typeof h === 'function') { h.call(s, e); }
     });
     if (idx >= 1) {
-      window.__wlRelease = () => {
+      window.__wlReleaseBefore = (type) => {
+        const at = window.__wlHeld.findIndex((e) => JSON.parse(e.data).type === type);
+        if (at < 0) { return -1; }
+        for (const e of window.__wlHeld.splice(0, at)) { if (typeof h === 'function') { h.call(s, e); } }
+        return at;
+      };
+      window.__wlReleaseAll = () => {
         window.__wlReleased = true;
         for (const e of window.__wlHeld.splice(0)) { if (typeof h === 'function') { h.call(s, e); } }
         return true;
@@ -263,18 +270,27 @@ async fn assert_close_floor_and_count(f: &Fixture) {
     assert_eq!(sockets(f), 2, "the server saw exactly two upgrades");
 }
 
-/// The link reconnects after its backoff. The second socket's first frame reaches the page, but its frames are held: after
-/// three macrotasks the state is still busy and the notice still shown (the open did not clear it); the release clears it.
+/// The second socket's frames are held until its snapshot is among them. Every frame before the snapshot (`hello`, ...) is
+/// delivered, and after three macrotasks the state is still busy and the notice still shown (neither the open nor any other
+/// frame clears it); then the snapshot (and what follows) is delivered and the notice goes. The test snapshot is one
+/// part (`more: false`), so there is no split to hold across (ADR 0007 section 5).
 async fn assert_notice_held_until_first_snapshot(f: &Fixture, page: Page) {
-    // The link reconnects after its backoff. The second socket's first frame reaches the page, but its frames are held:
-    // after three macrotasks the state is still busy and the notice still shown (the open did not clear it).
     f.page()
         .wait_for_within(
-            "window.__wlOpens.length >= 2 && window.__wlFirst[1] !== undefined",
+            "window.__wlOpens.length >= 2 && window.__wlHeld.some((e) => JSON.parse(e.data).type === 'snapshot')",
             RECONNECT_WAIT,
         )
         .await
-        .expect("timed out waiting for the reconnect's first frame");
+        .expect("timed out waiting for the reconnect's snapshot");
+    let before = f
+        .page()
+        .evaluate("window.__wlReleaseBefore('snapshot')")
+        .await
+        .unwrap();
+    assert!(
+        before.as_i64().is_some_and(|n| n >= 1),
+        "the hello (at least one frame) precedes the snapshot: {before}"
+    );
     let held = f
         .page()
         .evaluate_awaited(&format!(
@@ -287,12 +303,12 @@ async fn assert_notice_held_until_first_snapshot(f: &Fixture, page: Page) {
     assert_eq!(
         held,
         serde_json::json!(["busy", true]),
-        "the reconnect's frames are held, so the notice must stay until the first snapshot is delivered"
+        "the frames before the snapshot are delivered, so the notice must stay until the snapshot is"
     );
 
     // The first snapshot is delivered: synced, and the notice is gone.
     assert_eq!(
-        f.page().evaluate("window.__wlRelease()").await.unwrap(),
+        f.page().evaluate("window.__wlReleaseAll()").await.unwrap(),
         true
     );
     f.page()
