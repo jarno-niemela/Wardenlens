@@ -177,8 +177,9 @@ const ALLOWED: &[Allowed] = &[
         uses: &[("fetch_with_str_and_init", 1), ("live_url", 1)],
         proof: "refused(",
         reason: "a tile's stream: a 401 is `Answer::SessionEnded`, which `refused` makes `Outcome::SessionEnded` and \
-                 `session_loop` turns into `end_session_from` under the token read when the connection opened (#647; \
-                 `tests/wiring_647.rs` pins that chain as a whole)",
+                 `session_loop` hands to `auth_ended`: `end_session_from` under the token read when the connection opened, or, when the \
+                 page's token moved since, the session re-check through the hooked client (#647, #662; `tests/wiring_647.rs` pins \
+                 that chain as a whole, `session_loop`, `auth_ended` and `recheck_timed` each)",
     },
     Allowed {
         file: "player.rs",
@@ -195,8 +196,8 @@ const ALLOWED: &[Allowed] = &[
         uses: &[("WebSocket", 1), ("live_url", 1)],
         proof: "lost(",
         reason: "a tile's WebSocket stream: the browser reports a refused upgrade as close code 1006, never as a 401, \
-                 so the tile retries; an auth close (4401, `EndReason::Auth`) ends the session in `session_loop` under the \
-                 token read when the connection opened (#647; `tests/wiring_647.rs`)",
+                 so the tile retries; an auth close (4401, `EndReason::Auth`) ends the session in `session_loop` through `auth_ended`, under the \
+                 token read when the connection opened or after a re-check of the session (#647, #662; `tests/wiring_647.rs`)",
     },
     Allowed {
         file: "player.rs",

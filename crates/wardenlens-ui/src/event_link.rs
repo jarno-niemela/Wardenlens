@@ -55,7 +55,7 @@ fn jitter_thousandths() -> u32 {
 }
 
 /// How long the session re-check may take before it counts as failed.
-const RECHECK_TIMEOUT_MS: i32 = 10_000;
+pub(crate) const RECHECK_TIMEOUT_MS: i32 = 10_000;
 
 /// What the page does on a revoke, given the token the revoked connection was opened under.
 type SignedOutFn = dyn Fn(Option<&str>);
