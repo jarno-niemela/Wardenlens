@@ -84,10 +84,10 @@ pub fn load_ui_dist(dist: &Path) -> Result<UiAssets, Error> {
 ///
 /// # Errors
 ///
-/// [`Error::Router`] as [`load_ui_dist`]; the errors of reading a non-UTF-8 `WARDENLENS_CHROME` or `PATH`.
+/// [`Error::UiDistInGate`] (see `paths::ui_dist`); [`Error::Router`] as [`load_ui_dist`]; the errors of reading a non-UTF-8 `WARDENLENS_CHROME` or `PATH`.
 pub fn load_default() -> Result<UiAssets, Error> {
     let env = crate::browser::env_from_os(std::env::vars_os())?;
-    load_ui_dist(&crate::paths::ui_dist(&env))
+    load_ui_dist(&crate::paths::ui_dist(&env)?)
 }
 
 #[cfg(test)]

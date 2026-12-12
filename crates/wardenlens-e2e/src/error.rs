@@ -139,6 +139,21 @@ pub enum Error {
         source: io::Error,
     },
 
+    /// `WARDENLENS_UI_DIST` names another bundle inside `scripts/gate-ui`'s run (a forced cargo `[env]` entry).
+    #[error(
+        "wardenlens-e2e: WARDENLENS_UI_DIST={} is refused because {variable} is set (scripts/gate-ui tests only the bundle it built, {}); a cargo config [env] entry with force = true or the environment pointed the run elsewhere",
+        escape_controls(&path.display().to_string()),
+        escape_controls(&expected.display().to_string())
+    )]
+    UiDistInGate {
+        /// The marker variable that is set.
+        variable: &'static str,
+        /// The path asked for.
+        path: PathBuf,
+        /// The only path accepted.
+        expected: PathBuf,
+    },
+
     /// A directory or file of the per-browser layout could not be created, written or removed.
     #[error("wardenlens-e2e: {what} {path:?}: {source}")]
     Layout {

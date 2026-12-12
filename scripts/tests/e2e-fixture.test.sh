@@ -44,6 +44,7 @@ printf 'DUMMY-H264' >"$tmp/tree/fixtures/testpattern-320x180.h264"
 cgen=$tmp/tree/fixtures/generate.sh
 out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/tree/fixtures" 2>&1); rc=$?
 check "the committed fixtures directory is refused (exit 2)" test $rc -eq 2
+check "the refusal says it is the committed fixtures directory (the -ef check, not only the emptiness rule)" bash -c "grep -qF 'refusing to write over the committed fixtures' <<<\"\$1\"" _ "$out"
 out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/tree/fixtures/../fixtures/" 2>&1); rc=$?
 check "the same directory by another spelling is refused" test $rc -eq 2
 check "the committed fixtures are untouched by the refusals" bash -c "[[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/tree/fixtures/testpattern-320x180.h264') == DUMMY-H264 ]]"
@@ -54,20 +55,52 @@ out=$(PATH="$tmp/bin:$PATH" "$tmp/links/gen" "$tmp/tree/fixtures" 2>&1); rc=$?
 check "through a symlinked script: the committed fixtures directory is refused (exit 2)" test $rc -eq 2
 out=$(PATH="$tmp/bin:$PATH" "$tmp/links/gen" "$tmp/links/fixtures-alias" 2>&1); rc=$?
 check "through a symlinked script and a symlinked directory: refused (exit 2)" test $rc -eq 2
-out=$(cd "$tmp/links" && PATH="$tmp/bin:$PATH" ./gen . 2>&1); rc=$?
-check "through a relative symlinked script: a different directory (the links directory) is accepted" test $rc -eq 0
+mkdir "$tmp/links/new"
+out=$(cd "$tmp/links" && PATH="$tmp/bin:$PATH" ./gen new 2>&1); rc=$?
+check "through a relative symlinked script: a different, empty directory is accepted" test $rc -eq 0
 check "through a symlinked script: the committed fixtures are untouched" bash -c "[[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/tree/fixtures/testpattern-320x180.h264') == DUMMY-H264 ]]"
-rm -f "$tmp/links/testpattern-320x180.mp4" "$tmp/links/testpattern-320x180.h264"
-# A symlink or a hard link already under an output name is replaced by the new file, never written through.
+# #638: the output directory must be empty. A HARD link or a plain COPY of the script sits beside copies of the committed
+# files, where no comparison with the script's own directory can see the fixtures directory; the emptiness rule does.
+mkdir "$tmp/hl"; ln "$cgen" "$tmp/hl/gen"
+out=$(PATH="$tmp/bin:$PATH" "$tmp/hl/gen" "$tmp/tree/fixtures" 2>&1); rc=$?
+check "through a HARD-linked script: the committed fixtures directory is refused (exit 2)" test $rc -eq 2
+mkdir "$tmp/cp" "$tmp/cpout"; cp "$cgen" "$tmp/cp/gen"; cp "$tmp/tree/fixtures/"* "$tmp/cpout/"
+out=$(PATH="$tmp/bin:$PATH" "$tmp/cp/gen" "$tmp/cpout" 2>&1); rc=$?
+check "through a plain COPY of the script, into a COPY of the fixtures directory: refused (exit 2)" test $rc -eq 2
+check "the refusal names the non-empty directory" bash -c "grep -qF 'non-empty directory' <<<\"\$1\"" _ "$out"
+check "nothing was written by the refusals (the fixtures and the copy are untouched)" bash -c "
+  [[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/cpout/testpattern-320x180.mp4') == DUMMY-MP4 && -z \$(ls -A '$tmp/cpout' | grep '^\.generate\.') ]]"
+mkdir "$tmp/dot"; : >"$tmp/dot/.hidden"
+out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/dot" 2>&1); rc=$?
+check "a directory holding only a dotfile is not empty: refused (exit 2)" test $rc -eq 2
+mkdir "$tmp/emptydir"
+out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/emptydir" 2>&1); rc=$?
+check "an existing EMPTY directory is accepted" test $rc -eq 0
+rm -f "$tmp/links/new/"*
+# A symlink or a hard link already under an output name makes the directory non-empty: refused, nothing written through.
 mkdir "$tmp/linkout"
 ln -s "$tmp/tree/fixtures/testpattern-320x180.mp4" "$tmp/linkout/testpattern-320x180.mp4"
 ln "$tmp/tree/fixtures/testpattern-320x180.h264" "$tmp/linkout/testpattern-320x180.h264"
 out=$(PATH="$tmp/bin:$PATH" "$cgen" "$tmp/linkout" 2>&1); rc=$?
-check "an output directory holding a symlink and a hard link to the fixtures: exit 0" test $rc -eq 0
+check "an output directory holding a symlink and a hard link to the fixtures: refused (exit 2)" test $rc -eq 2
 check "neither link was written through (the fixtures are untouched)" bash -c "[[ \$(<'$tmp/tree/fixtures/testpattern-320x180.mp4') == DUMMY-MP4 && \$(<'$tmp/tree/fixtures/testpattern-320x180.h264') == DUMMY-H264 ]]"
-check "the output names now hold the new files, as regular unlinked files" bash -c "
-  for f in mp4 h264; do p='$tmp/linkout/testpattern-320x180.'\$f; [[ -f \$p && ! -L \$p && \$(<\$p) == fake && \$(stat -c %h \$p) -eq 1 ]] || exit 1; done"
+# The rename (mv -T) guards a concurrent writer: a symlink and a hard link that appear under the final names AFTER the
+# emptiness check (a fake ffmpeg plants them while it runs) are replaced by the encode, never written through.
+mkdir "$tmp/racebin" "$tmp/raceout" "$tmp/racefix"
+printf 'COMMITTED-H264' >"$tmp/racefix/a.h264"; printf 'COMMITTED-MP4' >"$tmp/racefix/a.mp4"
+cat >"$tmp/racebin/ffmpeg" <<'FAKE'
+#!/usr/bin/env bash
+for a; do last=$a; done
+printf 'fake' >"$last"
+ln -sf "$RACE_FIX/a.mp4" "$RACE_OUT/testpattern-320x180.mp4"
+ln -f "$RACE_FIX/a.h264" "$RACE_OUT/testpattern-320x180.h264"
+FAKE
+chmod +x "$tmp/racebin/ffmpeg"
+out=$(RACE_OUT="$tmp/raceout" RACE_FIX="$tmp/racefix" PATH="$tmp/racebin:$PATH" "$cgen" "$tmp/raceout" 2>&1); rc=$?
+check "a link planted under a final name during the run: the run succeeds" test $rc -eq 0
+check "the planted links were replaced by the encodes, not written through" bash -c "
+  [[ \$(<'$tmp/racefix/a.mp4') == COMMITTED-MP4 && \$(<'$tmp/racefix/a.h264') == COMMITTED-H264 && ! -L '$tmp/raceout/testpattern-320x180.mp4' && \$(<'$tmp/raceout/testpattern-320x180.mp4') == fake && \$(<'$tmp/raceout/testpattern-320x180.h264') == fake ]]"
 out=$("$gen" 2>&1); rc=$?; check "no argument: exit 2" test $rc -eq 2
-mkdir "$tmp/nobin"; ln -s "$(command -v dirname)" "$tmp/nobin/dirname"; ln -s "$(command -v mkdir)" "$tmp/nobin/mkdir"; ln -s "$(command -v readlink)" "$tmp/nobin/readlink"
+mkdir "$tmp/nobin"; ln -s "$(command -v dirname)" "$tmp/nobin/dirname"; ln -s "$(command -v mkdir)" "$tmp/nobin/mkdir"; ln -s "$(command -v readlink)" "$tmp/nobin/readlink"; ln -s "$(command -v find)" "$tmp/nobin/find"
 out=$(PATH="$tmp/nobin" /bin/bash "$gen" "$tmp/out2" 2>&1); rc=$?; check "no ffmpeg: exit 1 and says so" bash -c "[[ $rc -eq 1 ]] && grep -q 'ffmpeg is not installed' <<<\"\$1\"" _ "$out"
 exit $fail
