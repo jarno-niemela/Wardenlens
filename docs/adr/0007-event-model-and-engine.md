@@ -898,7 +898,7 @@ is used:
 | limit | value |
 |---|---|
 | open event sockets | `api.event_ws_max_connections`, default 16, **1 to 64**; the next upgrade gets **`503` with `Retry-After: 5`** |
-| per principal | 4 sockets per principal; the next one gets **`429` with `Retry-After: 5`**; the cap is **`api.event_ws_per_principal`, default `min(4, api.event_ws_max_connections)`, range 1 to 16, and a value above `api.event_ws_max_connections` is refused at config load** (a per-principal cap above the global cap could never be reached; it is refused, as ADR 0008 section 7 refuses an inconsistent cap, not clamped; the `min` default means a small `api.event_ws_max_connections` alone never trips it and needs no warning; section 11). A **principal** is the **token id** for a bearer token and the **user id** for a session (this definition, the 429/503 split and the 1008 rule below are authoritative for every WebSocket in the service; ADR 0008 uses them). Bounds what one stolen or looping credential can hold. **UI guidance:** a browser UI shares **one** event socket across its tabs (a `SharedWorker`, or a `BroadcastChannel` with a leader tab), so tabs do not consume the cap |
+| per principal | 4 sockets per principal; the next one gets **`429` with `Retry-After: 5`**; the cap is **`api.event_ws_per_principal`, default `min(4, api.event_ws_max_connections)`, range 1 to 16, and a value above `api.event_ws_max_connections` is refused at config load** (a per-principal cap above the global cap could never be reached; it is refused, as ADR 0008 section 7 refuses an inconsistent cap, not clamped; the `min` default means a small `api.event_ws_max_connections` alone never trips it and needs no warning; section 11). A **principal** is the **token id** for a bearer token and the **user id** for a session (this definition, the 429/503 split and the 1008 rule below are authoritative for every WebSocket in the service; ADR 0008 uses them). Bounds what one stolen or looping credential can hold. **UI guidance:** a browser UI shares **one** event socket across its tabs (a `SharedWorker`, or a `BroadcastChannel` with a leader tab; the web UI uses the latter, "One event socket for all tabs" below, #626), so tabs do not consume the cap |
 | inbound | **one number: 125 bytes**, set as both `max_message_size` and `max_frame_size` (125 is the RFC 6455 ceiling for a control frame, so pings and pongs fit and nothing else matters). A larger frame closes with **1009**. Any text or binary data frame, whatever its size, closes with **1008**: the client sends nothing in v1. **Two stated deviations of the library (round 2 of #300):** a text frame whose payload is not UTF-8 is refused by the library itself, so the socket is **dropped without a close frame** (not `1008`, not `1007`); and the library hands the task only a **finished** message, so the first fragment of a fragmented data message is **not seen** until the message completes: an unterminated fragment of at most 125 bytes is held until the pong rule (no pong within 10 s) or a close ends the socket, a **bounded residual** (one 125-byte buffer per socket, inside the per-socket and global caps) |
 | outbound message | at most 4 KiB, an **application check** before the send (an event message is about 250 bytes; a larger snapshot is split); not a tungstenite setting |
 | write buffer | `write_buffer_size` 4 KiB and `max_write_buffer_size` 16 KiB, so a stalled peer cannot grow a buffer; each message is sent with `send().await` **one at a time** (never `feed` batches) under a 5 s timeout |
@@ -990,6 +990,105 @@ simultaneously open events, which a realistic site does not have, and the `resyn
 fresh `snapshot` taken together with a new subscription (one `std` lock, no `.await` held across it, section 6), and
 continues. It never closes for lag, never buffers on the subscriber's behalf, and the engine is never slowed by a subscriber
 (`send` does not block; with no subscriber it returns an error the service ignores, M1).
+
+#### One event socket for all tabs of a browser (amendment #626)
+
+The "UI guidance" of the per-principal row (a browser UI shares one event socket across its tabs) is now a rule of the web UI.
+Before this amendment the Recent page and the Live grid each opened their own socket, so a fifth tab of one user got `429`.
+
+**Choice: Web Locks election plus a `BroadcastChannel`, not a `SharedWorker`.** A `SharedWorker` needs its own script
+in the wasm build (a second wasm instance or a separate JS file served and pinned by the CSP; ADR 0010 builds one module and
+serves no other script), and a worker cannot read the page's session token, which every rule below needs. Web Locks give an
+election that the browser itself ends when a tab closes or crashes, which no timer in the page can do. The shared state is the
+socket's own frames, which are small and already parsed by the page's `event_stream::Session`.
+
+**Groups.** A tab shares with the tabs of the *same session token*, never with the origin as a whole.
+`tag = session_tag(token)` is 16 lower-case hex characters, FNV-1a (64 bit) of the CSRF token the page holds when it opens a
+connection (`EventLink::open` reads it at every (re)connect, W2b). The tag is an equality label, not a secret and not a
+credential: it is not sent to the server and it is not invertible in any way the page relies on. Both the lock and the
+channel are named `wardenlens.events.<tag>`. A tab whose token differs (a different user signed in in another tab, a CSRF
+rotation the other tab has not seen) is in another group, so **no tab can receive frames of a session it does not hold**; this
+holds by name, before any message is read. Every message also carries `s` (the tag) and a receiver drops one whose `s` is not
+its own.
+
+**Rules (S1 to S12). Each is a testable statement.**
+
+- **S1, election.** A tab asks for the lock `wardenlens.events.<tag>` with `ifAvailable: true`. Granted: the tab is the
+  **leader** and holds the lock for as long as its connection (below) lives. Not granted: the tab is a **follower**. There is at
+  most one leader per group, because the browser grants a lock to one holder.
+- **S2, the leader owns the only upgrade.** The leader opens the real socket exactly as an unshared page does (same URL, the
+  same 8 KiB text limit, the same close codes). A follower never opens an event socket while it follows. In a group, the server
+  sees one upgrade per connection attempt however many tabs there are.
+- **S3, framing.** Messages on the channel are JSON text, one object each, `"v": 1`, a kind `k`, the tag `s`, and an id `lead`
+  (the leader's 16-hex instance id) where the sender is a leader. Kinds: `join` (`from`: the follower's 16-hex id), `ack`
+  (`lead`, `to`), `frame` (`lead`, optional `to`, `text`: one server text frame, byte for byte), and `close` (`lead`, `code`).
+  Unknown kinds, other versions, a missing or wrong-kind field, an id that is not exactly 16 lower-case hex characters, a code
+  outside 1000 to 4999, a `text` over `MAX_TEXT` (8 KiB), a message over `MAX_ENVELOPE` (`6 * MAX_TEXT + 256`, so any
+  allowed `text` fits even if every character is escaped) and anything that is not a JSON object are **dropped silently**; the
+  channel never closes or panics on them. Unknown fields are ignored. A leader never relays a frame it did not receive from its
+  socket (except the replay of S5), so a follower sees only what the server sent.
+- **S4, join.** A follower sends `join` once per connection, after it has its lock answer. The leader answers each `join` with
+  an `ack` addressed to the joiner, then the replay of S5. A follower that gets no `ack` within `JOIN_TIMEOUT_MS` (3 s) gives
+  up on sharing **for that connection** and opens its own socket (S11).
+- **S5, a consistent start.** The leader keeps a pure model (`Relay`) of its connection: the raw `hello`, the open events
+  (by id, at most `MAX_SNAPSHOT_EVENTS` = 500, as `Session` keeps) and the last `seq`, updated by every frame it
+  receives (`event` messages with a `seq` not above the model's are ignored, as `Session` does). The replay for a joiner is the
+  stored `hello` followed by the model as `snapshot` parts of at most 4 KiB each (`more` true on all but the last, `seq` the model's;
+  one empty part when nothing is open), all addressed to the joiner. If the leader's snapshot is still arriving, the replay is
+  the stored `hello` and the raw parts received so far (all `more: true`), and the rest follows as live frames. If the leader has no `hello`
+  yet, the replay is empty and the follower waits for the broadcast `hello`. So a joiner always sees `hello`, then a snapshot
+  that is complete when it finishes, then every later frame once, in the leader's order: the same sequence an unshared page
+  gets from the server.
+- **S6, the follower's gate.** A follower hands **nothing** to its page until it has seen a `hello` from its leader (a replay or a
+  broadcast one). It binds to the first `lead` that acks it, or the first that sends a `hello`, and ignores every other `lead`
+  afterwards (a frame of a former leader after a takeover is dropped). It ignores frames addressed to another follower and
+  broadcast frames before the `hello`. After a `close` of its leader it hands over the close and nothing else, ever (one close
+  per connection).
+- **S7, what a close means in a follower.** The leader relays every close of its socket as `close` with the same code, and
+  releases the lock at once. The follower hands that code to its page as the close of its connection: `EventLink::on_closed`
+  runs unchanged, so `4401` is the revoke rule of #653/#657 applied to the follower's **own** token, `1011` shows the Busy notice
+  until the next snapshot, `1008`, `1011` and `1013` wait at least the `Retry-After` floor, and a refused upgrade (1006 with no
+  frame) counts towards the re-check of #657. The backoff, the failure count and the re-check state stay **per tab**: they are not
+  shared, and a tab's own timers decide when it asks for the lock again. The tab that asks first becomes the leader and makes
+  the next upgrade; the others follow it, so one close costs the group one upgrade, not one per tab.
+- **S8, takeover.** A follower also queues a waiting request for the same lock (with an `AbortSignal` it aborts when it ends). When the
+  leader's tab closes, crashes or navigates away, the browser releases the lock and the queued request is granted: the follower
+  releases it again at once and hands its page the close code `1001` (a leader that ends normally sends the same `close` first;
+  only one of the two is handed over). The page then reconnects as after any close: after `reconnect_delay_ms(failures, jitter)`,
+  which is 0.5 to 1 s for a connection that had been up 10 s or more (`STABLE_MS`) and longer for a flapping group, never shorter
+  than the `Retry-After` floor when the connection had not reached a snapshot. **Bound:** the group's next upgrade starts at most
+  1 s plus the browser's scheduling after the leader's close for a stable connection. The new leader is whichever tab asks first.
+- **S9, takeover keeps the "listed or marked cut" rule (#603).** Because a follower's page sees the leader's loss as a close, its
+  next connection's snapshot carries `requery: true` (`Session::on_connect` after a synced connection), so the Recent page lists
+  the filter window again and no closed event the gap hid is lost. The same holds for a new leader and for every follower
+  that rejoins. A **first** connection of a page (no earlier synced one) does not requery, as before: the page has just listed.
+  A follower that joins while the leader is synced gets the leader's open set; events that closed before the join were never
+  in any snapshot (closed events are not replayed, §9 "Connect sequence"), the same as for an unshared page.
+- **S10, session changes.** (a) *Another user in another tab*: another token, another group (above). (b) *A CSRF rotation*: the
+  rotating tab's next connection is in a new group; tabs that still hold the old token stay in the old group and their `4401`
+  rule is unchanged, because a `4401` is judged against **each tab's own** `opened_under` token. (c) *A `401` re-check*: each tab
+  runs its own, through its own hooked client; nothing about it crosses the channel. (d) *Sign-out in one tab*: the tab's link
+  stops, which closes its leader connection (S7: `close 1001`, lock released) or leaves its follower; the other tabs lose the
+  leader and reconnect, and the upgrade they make is refused (`401`, read as 1006), so by #657 the second refusal re-checks the
+  session and shows the login. **No tab keeps receiving frames after the leader's real socket ended**: frames are relayed only
+  from the socket's own message handler, and a tab that is not signed in (no token) never shares (S11). (e) *A server revoke*
+  closes the leader's socket with `4401`, which is relayed (S7).
+- **S11, fallback to one socket per tab.** A tab opens its own socket, exactly as before this amendment, when any of these holds:
+  the page has no token; `navigator.locks` or `BroadcastChannel` is missing (an old browser, or a context without them); creating
+  the channel or the lock request throws or is rejected; or a `join` gets no `ack` (S4). The cap of §9 then applies to those tabs
+  as it always did.
+- **S12, discipline.** The glue follows `EventLink`'s rules: an instance has a generation (one live instance per connection);
+  every callback checks that its instance is still alive and does nothing otherwise; dropping an instance aborts its lock request,
+  releases a held lock, closes its channel and its socket, removes their handlers and never runs the page's close callback; the
+  page's close callback is called at most once per instance; and it is never called from inside the call that creates the
+  instance (the page may drop it there).
+
+**Limits and residual risks.** The channel is same-origin, so it is as trusted as the page itself; a hostile script in the origin
+could already open its own socket and read the session. Each `join` costs the leader one replay of at most 500 events
+(about 125 KB), addressed to one follower and ignored by the others after a parse of its header; there is no per-follower
+rate limit. A `Recent` to `Live` navigation in the leader tab stops and starts the link, so a follower tab sees a `close 1001`
+and requeries once (the leader tab usually takes the lock again first and the follower follows it). A tab frozen by the browser
+while it holds the lock never answers a `join`; followers then fall back to their own sockets after 3 s (S11), within the cap.
 
 ### 10. R7 (event visible within 2 s)
 
