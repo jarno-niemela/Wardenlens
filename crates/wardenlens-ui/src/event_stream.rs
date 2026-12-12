@@ -528,6 +528,69 @@ impl Identity {
     }
 }
 
+/// What a live tile does at an auth end (a `401`, or the stream's auth end), from [`TileAuthEnd::begin`] (#662).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileAuth {
+    /// The connection was opened under the session the page has now (or the page has none): end the session
+    /// (`SessionState::after_unauthenticated_from`) and stop the tile.
+    EndSession,
+    /// The page's token moved on since the connection opened (a same-session CSRF refresh, or another tab's newer sign-in):
+    /// re-check the session with the hooked client (`session::recheck_session`) and let [`TileAuthEnd::on_recheck`] decide.
+    Recheck,
+}
+
+/// What the tile does after a re-check, from [`TileAuthEnd::on_recheck`] (#662).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileNext {
+    /// Connect again, under the token the page has now: an auth end of that connection is [`TileAuth::EndSession`], so this
+    /// cannot loop.
+    Reconnect,
+    /// The session is over (the hooked client ended it): stop the tile.
+    Over,
+    /// The re-check failed: wait a backoff delay, call [`TileAuthEnd::recheck_again`] and re-check.
+    Again,
+}
+
+/// A live tile's decision at an auth end, over [`Identity`] (the event socket's rule of #653, reused: a tile has no next call
+/// of its own, so it re-checks the session the same way). Pure; `player::auth_ended` drives it. One value per auth end.
+#[derive(Debug, Clone, Default)]
+pub struct TileAuthEnd {
+    identity: Identity,
+}
+
+impl TileAuthEnd {
+    /// An auth end of a connection opened under `opened_under` while the page's token is `now`. [`TileAuth::Recheck`] has
+    /// started the re-check under `now`.
+    pub fn begin(opened_under: Option<&str>, now: Option<&str>) -> (Self, TileAuth) {
+        let mut identity = Identity::new();
+        identity.on_connect(opened_under);
+        // A fresh identity is not re-checking, so `Wait` cannot happen; it would only mean "do nothing yet" and a re-check
+        // that already runs is the one the caller has.
+        let auth = match identity.on_revoke(now) {
+            Revoke::EndSession => TileAuth::EndSession,
+            Revoke::Recheck | Revoke::Wait => TileAuth::Recheck,
+        };
+        (Self { identity }, auth)
+    }
+
+    /// The re-check answered while the page's token is `now`.
+    pub fn on_recheck(&mut self, result: Recheck, now: Option<&str>) -> TileNext {
+        match self.identity.on_recheck(result) {
+            Recovery::Reconnect | Recovery::ReconnectAfterBackoff => TileNext::Reconnect,
+            // The `401` answers the session the re-check was made under: a token newer than that belongs to a newer sign-in
+            // it did not end, and the next connection's own auth end decides.
+            Recovery::Ended if self.identity.moved_since_recheck(now) => TileNext::Reconnect,
+            Recovery::Ended => TileNext::Over,
+            Recovery::Backoff => TileNext::Again,
+        }
+    }
+
+    /// The re-check runs again after [`TileNext::Again`] and its backoff, under the page's token `now`.
+    pub fn recheck_again(&mut self, now: Option<&str>) {
+        self.identity.begin_recheck(now);
+    }
+}
+
 /// The reconnect failure count, and the rule that resets it. Pure: the caller passes the time and the jitter.
 #[derive(Debug, Clone, Default)]
 pub struct Backoff {

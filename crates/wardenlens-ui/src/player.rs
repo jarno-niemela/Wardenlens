@@ -26,7 +26,11 @@ use web_sys::{
 use crate::api::client::{CSRF_HEADER, MAX_BODY, parse_error_code, parse_retry_after};
 use crate::api::resilience::{Recovery, media_csrf_stale};
 use crate::api::urls::{LiveStream, live_stream_url};
-use crate::session::{SessionState, authed_client, end_session_from, session_token};
+use crate::event_link::RECHECK_TIMEOUT_MS;
+use crate::event_stream::{Recheck, TileAuth, TileAuthEnd, TileNext};
+use crate::session::{
+    SessionState, authed_client, end_session_from, recheck_session, session_token,
+};
 use crate::stream::boxes::BoxReader;
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{
@@ -414,9 +418,10 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
                 return;
             }
             Outcome::SessionEnded => {
-                end_session_from(inner.session, opened_under.as_deref());
-                inner.set_status(Status::Failed);
-                return;
+                match auth_ended(&inner, generation, opened_under.as_deref()).await {
+                    AuthEnd::Reconnect => continue,
+                    AuthEnd::Over => return,
+                }
             }
             Outcome::Retry { after_secs } => {
                 // The backoff advances on every retry; the wait is the longer of it and the server's ask.
@@ -426,10 +431,12 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
                 inner.backoff.borrow_mut().connection_ended(media_ms);
                 inner.escalation.borrow_mut().on_end(reason, monotonic_ms());
                 if ends_session(reason) {
-                    // The credential is gone: the session ends at once, not at the camera list's next refresh.
-                    end_session_from(inner.session, opened_under.as_deref());
-                    inner.set_status(Status::Failed);
-                    return;
+                    // The credential is gone: the session ends at once, not at the camera list's next refresh, unless the
+                    // page's token moved since the connection opened (#662).
+                    match auth_ended(&inner, generation, opened_under.as_deref()).await {
+                        AuthEnd::Reconnect => continue,
+                        AuthEnd::Over => return,
+                    }
                 }
                 jittered(&inner)
             }
@@ -437,6 +444,87 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
         inner.set_status(Status::Retrying);
         sleep_ms(i32::try_from(wait_ms).unwrap_or(i32::MAX)).await;
     }
+}
+
+/// What the loop does after an auth end ([`auth_ended`]).
+enum AuthEnd {
+    /// Connect again at once, under the token the page has now.
+    Reconnect,
+    /// The loop ends: the session is over (the tile is `Failed`), or a stop or a newer start owns the stream now (its status is
+    /// untouched).
+    Over,
+}
+
+/// An auth end (`401`, or `wlnd`, `end` `auth` or close `4401`) of a connection opened under `opened_under` (#647, #662). Under
+/// the page's current token (or with none) the session ends at once ([`end_session_from`]). Under another token the page's
+/// token moved since (a same-session CSRF refresh, or a newer sign-in of the same user in another tab) and the tile cannot tell
+/// which session was revoked: it re-checks the session through the hooked client, as `EventLink` does (#653,
+/// [`TileAuthEnd`]). A `401` of the re-check ended the session, a valid answer reconnects, a failed one is retried after the
+/// backoff. Every await is followed by the generation check: a stopped or restarted tile is not marked anything.
+async fn auth_ended(inner: &Inner, generation: u32, opened_under: Option<&str>) -> AuthEnd {
+    let (mut end, first) =
+        TileAuthEnd::begin(opened_under, session_token(inner.session).as_deref());
+    if first == TileAuth::EndSession {
+        end_session_from(inner.session, opened_under);
+        inner.set_status(Status::Failed);
+        return AuthEnd::Over;
+    }
+    loop {
+        let result = recheck_timed(inner.session).await;
+        if !inner.current(generation) {
+            return AuthEnd::Over;
+        }
+        match end.on_recheck(result, session_token(inner.session).as_deref()) {
+            TileNext::Reconnect => return AuthEnd::Reconnect,
+            TileNext::Over => {
+                inner.set_status(Status::Failed);
+                return AuthEnd::Over;
+            }
+            TileNext::Again => {
+                inner.set_status(Status::Retrying);
+                sleep_ms(i32::try_from(jittered(inner)).unwrap_or(i32::MAX)).await;
+                if !inner.current(generation) {
+                    return AuthEnd::Over;
+                }
+                end.recheck_again(session_token(inner.session).as_deref());
+            }
+        }
+    }
+}
+
+/// The session re-check, raced against [`RECHECK_TIMEOUT_MS`] (a timeout is a failed re-check), as `EventLink` runs it:
+/// whichever finishes first settles the answer and wakes the waiter, the other finds it settled and does nothing.
+async fn recheck_timed(session: RwSignal<SessionState>) -> Recheck {
+    let settled: Rc<Cell<Option<Recheck>>> = Rc::new(Cell::new(None));
+    let wake: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
+    let waiting = js_sys::Promise::new(&mut |resolve, _reject| {
+        *wake.borrow_mut() = Some(resolve);
+    });
+    let settle =
+        |settled: &Cell<Option<Recheck>>, wake: &RefCell<Option<js_sys::Function>>, result| {
+            if settled.get().is_none() {
+                settled.set(Some(result));
+                if let Some(resolve) = wake.borrow().as_ref() {
+                    let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+                }
+            }
+        };
+    {
+        let (settled, wake) = (Rc::clone(&settled), Rc::clone(&wake));
+        spawn_local(async move {
+            let result = recheck_session(session).await;
+            settle(&settled, &wake, result);
+        });
+    }
+    {
+        let (settled, wake) = (Rc::clone(&settled), Rc::clone(&wake));
+        spawn_local(async move {
+            sleep_ms(RECHECK_TIMEOUT_MS).await;
+            settle(&settled, &wake, Recheck::Failed);
+        });
+    }
+    let _ = JsFuture::from(waiting).await;
+    settled.get().unwrap_or(Recheck::Failed)
 }
 
 /// The recovery of a connection opened under `opened_under` and refused `403 csrf_failed` (#666): one bootstrap re-fetch and

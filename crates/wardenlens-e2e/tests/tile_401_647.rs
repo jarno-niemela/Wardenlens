@@ -79,7 +79,8 @@ async fn sign_in(f: &Fixture) {
     assert_eq!(status, 200, "the login");
 }
 
-/// Stops the page's intervals (the camera refresh and the clock tick), so that only the tile can end the session.
+/// Stops the page's intervals (the camera refresh and the clock tick), so that only the tile can end the session. The browser
+/// numbers intervals and timeouts from one counter, so `clearInterval` over the range also clears any pending `setTimeout`.
 async fn stop_page_timers(f: &Fixture) {
     f.page()
         .evaluate("(() => { for (let i = 0; i < 100000; i++) clearInterval(i); return true; })()")
@@ -128,7 +129,8 @@ async fn a_401_on_the_http_stream_alone_ends_the_session_and_shows_the_login() {
 }
 
 /// (b) The WebSocket stream's auth close (`end` `auth`, then `4401`, after the server's re-validation finds the session
-/// gone) ends the session at once.
+/// gone) ends the session at once. `world()` has no `with_events`, so the page's event socket is not connected: the tile's auth
+/// close is the only `4401` that can end the session here.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn an_auth_close_on_the_websocket_stream_ends_the_session_and_shows_the_login() {
