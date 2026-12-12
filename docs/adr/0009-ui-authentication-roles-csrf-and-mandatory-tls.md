@@ -198,8 +198,9 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
    are the only `GET`s the server refuses that way, are fetched raw by the page and recover the same way (#666): one bootstrap
    re-fetch carrying the refused request's token, one repeat with the re-fetched token, a `401` of either ending the session the
    request was made under. The re-fetched bootstrap is adopted only while the page still holds the token the request carried;
-   when two recoveries overlap and a newer sign-in lands between them the older adopt may stand for one call (the server follows
-   the cookie, so authorisation is unaffected), and the next call refused `csrf_failed` re-fetches and adopts the cookie's truth. HMAC is `ring::hmac` (ring is already in the tree for TLS, so no `hmac` crate is added). Tests:
+   when two recoveries overlap and a newer sign-in lands between them the older adopt may stand until the next media `GET` or unsafe call (JSON `GET`s are never refused for the token; the server follows
+   the cookie, so authorisation is unaffected), and the next of those refused `csrf_failed` re-fetches and adopts the cookie's truth. A tile's
+   repeat carries the re-fetched token too (#672), so the overlap does not fail it for good. HMAC is `ring::hmac` (ring is already in the tree for TLS, so no `hmac` crate is added). Tests:
    the derivation is fixed by a literal test vector; the check goes through `ring::hmac::verify`; a token of another session or of the old
    key is `403`.
 3. **Cookie** (exact; the name depends on R6 and the environment, section 8.7):

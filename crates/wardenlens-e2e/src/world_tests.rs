@@ -472,3 +472,13 @@ async fn failing_revalidation_fails_only_the_authenticated_lookup_and_only_while
     w.fail_session_revalidation(false);
     assert!(found(&w).await.unwrap().is_some(), "off again");
 }
+
+#[test]
+fn rotating_the_csrf_key_is_off_by_default_shared_by_clones_and_idempotent() {
+    let w = World::new();
+    assert!(!w.csrf_rotated());
+    w.clone().rotate_csrf_key();
+    assert!(w.csrf_rotated(), "every clone is the same world");
+    w.rotate_csrf_key();
+    assert!(w.csrf_rotated());
+}

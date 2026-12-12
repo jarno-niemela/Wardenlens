@@ -352,6 +352,9 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
     // Set while a `403 csrf_failed` was already recovered for the connection attempt that follows it (#666): one bootstrap
     // re-fetch and one new connection; a second `csrf_failed` in a row is final. Any other outcome clears it.
     let mut recovered = false;
+    // The token the re-fetch of that recovery returned, for the one connection that follows it (one-shot, like
+    // `fetch_media`'s repeat): after a refused adopt the page's token is not the one the cookie's session accepts.
+    let mut refetched: Option<String> = None;
     loop {
         if !inner.current(generation) {
             return;
@@ -369,7 +372,7 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
         let profile = inner.escalation.borrow().profile();
         // The session this connection is opened under, read now as `EventLink::open` reads it, never when the page was
         // built: a `401` that answers it ends this session and no newer sign-in (#647, #653).
-        let opened_under = session_token(inner.session);
+        let opened_under = refetched.take().or_else(|| session_token(inner.session));
         let outcome = match transport {
             Transport::Http => {
                 run_http(
@@ -393,17 +396,14 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
         }
         let wait_ms = match outcome {
             Outcome::CsrfStale => {
-                if recovered {
-                    inner.set_status(Status::Failed);
+                let Some(fresh) =
+                    csrf_step(&inner, generation, &mut recovered, opened_under.as_deref()).await
+                else {
                     return;
-                }
-                recovered = true;
-                if recover_tile_token(&inner, generation, opened_under.as_deref()).await {
-                    // The connection is opened again at once, under the session's (re-fetched) token.
-                    continue;
-                }
-                inner.set_status(Status::Failed);
-                return;
+                };
+                // The connection is opened again at once, under the re-fetched token, which a `401` of it ends.
+                refetched = Some(fresh);
+                continue;
             }
             Outcome::UseWs => {
                 inner.forced_ws.set(true);
@@ -439,14 +439,43 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
     }
 }
 
-/// The one bootstrap re-fetch for a connection opened under `opened_under` and refused `403 csrf_failed` (#666). `true`: the
-/// token is fresh and the stream connects again; `false`: it cannot (the session ended, the re-fetch failed, or a stop or a
-/// newer start owns the stream now).
-async fn recover_tile_token(inner: &Inner, generation: u32, opened_under: Option<&str>) -> bool {
-    let recovery = authed_client(inner.session)
+/// The recovery of a connection opened under `opened_under` and refused `403 csrf_failed` (#666): one bootstrap re-fetch and
+/// one new connection (`recovered`, set here, is cleared by the loop on any other outcome); a second `csrf_failed` in a row is
+/// final. `Some`: connect again once, under this re-fetched token. `None`: the loop ends, with the stream `Failed` when the
+/// refusal is final, and with its status untouched when a stop or a newer start owns the stream now, which is checked after
+/// the await, before the shared status is written (#672).
+async fn csrf_step(
+    inner: &Inner,
+    generation: u32,
+    recovered: &mut bool,
+    opened_under: Option<&str>,
+) -> Option<String> {
+    let fresh = if *recovered {
+        None
+    } else {
+        *recovered = true;
+        recover_tile_token(inner, opened_under).await
+    };
+    if !inner.current(generation) {
+        return None;
+    }
+    if fresh.is_none() {
+        inner.set_status(Status::Failed);
+    }
+    fresh
+}
+
+/// The one bootstrap re-fetch for a connection opened under `opened_under` and refused `403 csrf_failed` (#666). `Some`: the
+/// re-fetched token, which the stream connects again with; `None`: it cannot (the session ended or the re-fetch failed).
+/// [`csrf_step`] checks that the stream is still its own before it acts on either.
+async fn recover_tile_token(inner: &Inner, opened_under: Option<&str>) -> Option<String> {
+    match authed_client(inner.session)
         .recover_csrf(opened_under)
-        .await;
-    matches!(recovery, Recovery::Fresh(_)) && inner.current(generation)
+        .await
+    {
+        Recovery::Fresh(fresh) => Some(fresh.expose().to_owned()),
+        Recovery::SessionEnded | Recovery::Failed => None,
+    }
 }
 
 /// The next backoff delay, jittered with `Math.random`.

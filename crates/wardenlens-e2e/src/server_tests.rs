@@ -327,3 +327,74 @@ async fn a_closed_semaphore_is_a_router_error_naming_it() {
         "{err}"
     );
 }
+
+/// #672: `World::rotate_csrf_key` really rotates the CSRF key of the real router (not a canned answer): the token the
+/// bootstrap handed out before is refused `403 csrf_failed` by the real check on a media `GET`, the bootstrap now hands out
+/// another token, and that one is accepted. The same session cookie serves throughout (the world's store is shared).
+#[tokio::test]
+async fn rotating_the_csrf_key_makes_the_real_check_refuse_the_old_token_and_accept_the_new_one() {
+    let w = world().with_camera_and_sub("cam-sub", "Door").unwrap();
+    let (s, _) = start(&w).await;
+    let origin = s.origin();
+    let login = http(
+        addr(&s),
+        "POST",
+        "/api/v1/session",
+        &[
+            ("Origin", origin.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        &login_body("viewer-1", password()),
+    )
+    .await;
+    assert_eq!(login.status, 200, "{}", login.text());
+    let pair = login
+        .header("set-cookie")
+        .and_then(|c| c.split(';').next())
+        .expect("a session cookie")
+        .to_owned();
+    let token = async || {
+        let boot = http(
+            addr(&s),
+            "GET",
+            "/api/v1/session",
+            &[("Cookie", pair.as_str())],
+            &[],
+        )
+        .await;
+        assert_eq!(boot.status, 200, "{}", boot.text());
+        let body: serde_json::Value = serde_json::from_str(&boot.text()).unwrap();
+        body["csrf_token"].as_str().unwrap().to_owned()
+    };
+    let media = async |csrf: &str| {
+        let r = http(
+            addr(&s),
+            "GET",
+            "/api/v1/cameras/cam-sub/clip",
+            &[
+                ("Cookie", pair.as_str()),
+                ("X-Wardenlens-Csrf", csrf),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            &[],
+        )
+        .await;
+        (r.status, r.text())
+    };
+    let before = token().await;
+    let refused = |(status, body): &(u16, String)| *status == 403 && body.contains("csrf_failed");
+    assert!(!refused(&media(&before).await), "accepted before rotation");
+    assert!(
+        refused(&media("not-a-token").await),
+        "the check is real: a wrong token is refused"
+    );
+    w.rotate_csrf_key();
+    assert!(
+        refused(&media(&before).await),
+        "the old token is refused after rotation"
+    );
+    let after = token().await;
+    assert_ne!(after, before, "the bootstrap hands out the new key's token");
+    assert!(!refused(&media(&after).await), "the new token is accepted");
+    s.stop().await;
+}

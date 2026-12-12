@@ -95,6 +95,8 @@ pub struct World {
     csrf_failed: Arc<Mutex<Vec<String>>>,
     /// Whether the event socket's session re-validation fails ([`World::fail_session_revalidation`]).
     revalidation_fails: Arc<AtomicBool>,
+    /// Whether the server answers with the rotated CSRF key ([`World::rotate_csrf_key`]).
+    csrf_rotated: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for World {
@@ -135,6 +137,7 @@ impl World {
             denied: Arc::default(),
             csrf_failed: Arc::default(),
             revalidation_fails: Arc::default(),
+            csrf_rotated: Arc::default(),
         }
     }
 
@@ -446,6 +449,19 @@ impl World {
     /// rotated; the one after it is answered as usual (#542). Calling it twice for a path arms two answers.
     pub fn answer_csrf_failed_once_on(&self, path: &str) {
         lock_list(&self.csrf_failed).push(path.to_owned());
+    }
+
+    /// Rotates the server's CSRF key for real, as `wardenlens auth rotate-csrf-key` does (#672): from the next request on the
+    /// real check of the real router is made under another key, so the token a page holds is refused `403 csrf_failed` on a
+    /// media `GET` and the session bootstrap hands out the new key's token. The session cookie stays valid. Once rotated, the
+    /// first key never comes back (the call is idempotent).
+    pub fn rotate_csrf_key(&self) {
+        self.csrf_rotated.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`World::rotate_csrf_key`] was called.
+    pub(crate) fn csrf_rotated(&self) -> bool {
+        self.csrf_rotated.load(Ordering::SeqCst)
     }
 
     /// Consumes one armed [`World::answer_csrf_failed_once_on`] answer for `path`: `true` once per arming.

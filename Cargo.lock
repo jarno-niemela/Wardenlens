@@ -3581,6 +3581,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
  "wardenlens-api",
  "wardenlens-core",
 ]

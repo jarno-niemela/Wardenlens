@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
+use tower::ServiceExt as _;
 use wardenlens_api::{
     ClipSettings, CsrfKey, EventSettings, EventSocketSettings, LiveSettings, SessionConfig,
     SessionPorts, UiAssets, router_with_sessions, with_clips, with_event_socket, with_events,
@@ -69,6 +70,9 @@ const EVENT_SOCKETS_PER_USER: usize = 4;
 
 /// The CSRF key of the test router: synthetic, a key for nothing.
 const CSRF_KEY: [u8; 32] = [9; 32];
+
+/// The key the router answers with after [`World::rotate_csrf_key`]: another synthetic key.
+const ROTATED_CSRF_KEY: [u8; 32] = [10; 32];
 
 /// A test's HTTP server. Dropping it stops it; [`Server::stop`] does so and waits.
 #[derive(Debug)]
@@ -199,6 +203,61 @@ fn build_router(
     port: u16,
     live: Option<LiveSettings>,
 ) -> Result<axum::Router, Error> {
+    // Two complete routers over the one world, differing only in the CSRF key (#672): the session store is the world's, so one
+    // cookie is valid on both, and each checks and derives tokens under its own key. [`World::rotate_csrf_key`] switches every
+    // later request to the second, which is the rotation of the key as the product's CLI makes it, checked by the real code.
+    let first = build_keyed_router(world, ui.clone(), port, live.clone(), &CSRF_KEY)?;
+    let rotated = build_keyed_router(world, ui, port, live, &ROTATED_CSRF_KEY)?;
+    // The outermost layer: every request the server sees is logged, so a test can read what the page asked for.
+    let log = world.request_log();
+    let denied = world.clone();
+    Ok(first.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            if let Some(target) = request.uri().path_and_query() {
+                // Whether the request carries the CSRF header (never its value): a test reads it back (#666).
+                let csrf = request.headers().contains_key("x-wardenlens-csrf");
+                log.push(target.as_str(), csrf);
+            }
+            // The test-only switch (`World::answer_401_on`): this one path is refused as an ended session is.
+            let refused = denied.answers_401(request.uri().path());
+            // The test-only switch (`World::answer_csrf_failed_once_on`): this one request is answered as a rotated CSRF key
+            // answers it; the repeat gets through.
+            let csrf_failed = !refused && denied.take_csrf_failed(request.uri().path());
+            let use_rotated = denied.csrf_rotated();
+            let rotated = rotated.clone();
+            async move {
+                if csrf_failed {
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::FORBIDDEN,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":"csrf_failed"}"#,
+                    ));
+                }
+                if refused {
+                    return axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::UNAUTHORIZED,
+                    );
+                }
+                if use_rotated {
+                    return match rotated.oneshot(request).await {
+                        Ok(response) => response,
+                        Err(never) => match never {},
+                    };
+                }
+                next.run(request).await
+            }
+        },
+    )))
+}
+
+/// The router of [`build_router`] under the CSRF key `key`, without the logging and switch layer.
+fn build_keyed_router(
+    world: &World,
+    ui: UiAssets,
+    port: u16,
+    live: Option<LiveSettings>,
+    key: &[u8; 32],
+) -> Result<axum::Router, Error> {
     let origin = AllowedOrigin::parse_header(&format!("http://127.0.0.1:{port}"))
         .map_err(|e| Error::Router(format!("the allowed origin: {e:?}")))?;
     let config = SessionConfig {
@@ -208,7 +267,7 @@ fn build_router(
         tls: false,
         environment: Environment::Production,
         ui_bundle: Some(ui.bundle_id().to_owned()),
-        csrf_key: CsrfKey::from_bytes(&CSRF_KEY),
+        csrf_key: CsrfKey::from_bytes(key),
     };
     let router = router_with_sessions(
         Arc::new(world.clone()),
@@ -256,38 +315,7 @@ fn build_router(
         }
         None => router,
     };
-    // The outermost layer: every request the server sees is logged, so a test can read what the page asked for.
-    let log = world.request_log();
-    let denied = world.clone();
-    Ok(router.layer(axum::middleware::from_fn(
-        move |request: axum::extract::Request, next: axum::middleware::Next| {
-            if let Some(target) = request.uri().path_and_query() {
-                // Whether the request carries the CSRF header (never its value): a test reads it back (#666).
-                let csrf = request.headers().contains_key("x-wardenlens-csrf");
-                log.push(target.as_str(), csrf);
-            }
-            // The test-only switch (`World::answer_401_on`): this one path is refused as an ended session is.
-            let refused = denied.answers_401(request.uri().path());
-            // The test-only switch (`World::answer_csrf_failed_once_on`): this one request is answered as a rotated CSRF key
-            // answers it; the repeat gets through.
-            let csrf_failed = !refused && denied.take_csrf_failed(request.uri().path());
-            async move {
-                if csrf_failed {
-                    return axum::response::IntoResponse::into_response((
-                        axum::http::StatusCode::FORBIDDEN,
-                        [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        r#"{"error":"csrf_failed"}"#,
-                    ));
-                }
-                if refused {
-                    return axum::response::IntoResponse::into_response(
-                        axum::http::StatusCode::UNAUTHORIZED,
-                    );
-                }
-                next.run(request).await
-            }
-        },
-    )))
+    Ok(router)
 }
 
 #[cfg(test)]
