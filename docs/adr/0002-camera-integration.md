@@ -6,7 +6,7 @@
 - Amended by ADR 0008 (#274): "Consequences", the per-camera connection budget, now includes an on-demand sub-stream session for live video (ADR 0008 section 1, open risk 1).
 - Amended by ADR 0012 (#278): section 4 (a vendor cloud account the user opts into is allowed, credentials in the vault: ADR 0012 section 7; "do not use the cloud-password API" is withdrawn) and section 2 (the HTTP-enable write is exactly ADR 0012 section 9; the Decision's "use [neolink] as protocol reference" is **withdrawn**: clean-room, ADR 0012 section 5.1, which also governs risk 8).
 - Amended by ADR 0013 (#279): "Consequences", after the cut-over the camera-side client count stays one Wardenlens client because staging reads production's live endpoint instead of the camera (ADR 0013 section 3); a direct staging connection is a per-camera opt-in.
-- Amended by ADR 0014 (#345): section 4 (a vendor cloud account is available only in mode `full`, opt-in per vendor and per camera, credentials in the vault, every connection through the egress connector; ADR 0014 row E8) and the camera rows E1 and E2 (a camera on a public address needs `full`).
+- Amended by ADR 0014 (#345): section 4 (a vendor cloud account is available only in mode `full`, opt-in per vendor and per camera, credentials in the vault, every connection through the egress connector; ADR 0014 row E8) and the camera rows E1 and E2 (a camera at a LAN or tailnet address is allowed in every mode; a camera on a public address needs `full`).
 
 Cameras are referred to by inventory id only (`reolink-1`, `reolink-2`, `xr`, `tapo`, `hdipc`);
 addresses and credentials are kept outside the repository. Everything below was measured against the
