@@ -445,3 +445,13 @@ fn the_csrf_failed_switch_answers_one_request_per_arming_and_only_on_the_exact_p
         "two armings, two answers"
     );
 }
+
+#[test]
+fn rotating_the_csrf_key_is_off_by_default_shared_by_clones_and_idempotent() {
+    let w = World::new();
+    assert!(!w.csrf_rotated());
+    w.clone().rotate_csrf_key();
+    assert!(w.csrf_rotated(), "every clone is the same world");
+    w.rotate_csrf_key();
+    assert!(w.csrf_rotated());
+}

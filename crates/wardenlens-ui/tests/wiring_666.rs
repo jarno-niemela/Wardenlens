@@ -68,7 +68,7 @@ const PINS: &[(&str, &str, &str)] = &[
     (
         "recorded.rs",
         "recover_media_token",
-        r"fnrecover_media_token(source:&ClipSource<'_>,sent:Option<&str>,current:&dynFn()->bool,controller:&AbortController,)->MediaStep{matchauthed_client(source.session).recover_csrf(sent).await{Recovery::Fresh(fresh)=>MediaStep::Repeat(fresh.expose().to_owned()),Recovery::SessionEndedifcurrent()=>MediaStep::End(Notice::Failed),Recovery::SessionEnded=>{controller.abort();MediaStep::End(Notice::None)}Recovery::Failed=>MediaStep::Refused,}}",
+        r"fnrecover_media_token(source:&ClipSource<'_>,sent:Option<&str>,current:&dynFn()->bool,controller:&AbortController,)->MediaStep{matchauthed_client(source.session).recover_csrf(sent).await{Recovery::Fresh(fresh)=>MediaStep::Repeat(fresh.expose().to_owned()),Recovery::SessionEnded|Recovery::Failedif!current()=>{controller.abort();MediaStep::End(Notice::None)}Recovery::SessionEnded=>MediaStep::End(Notice::Failed),Recovery::Failed=>MediaStep::Refused,}}",
     ),
     (
         "recorded.rs",
@@ -77,8 +77,13 @@ const PINS: &[(&str, &str, &str)] = &[
     ),
     (
         "player.rs",
+        "csrf_step",
+        r"fncsrf_step(inner:&Inner,generation:u32,recovered:&mutbool,opened_under:Option<&str>,)->Option<String>{letfresh=if*recovered{None}else{*recovered=true;recover_tile_token(inner,opened_under).await};if!inner.current(generation){returnNone;}iffresh.is_none(){inner.set_status(Status::Failed);}fresh}",
+    ),
+    (
+        "player.rs",
         "recover_tile_token",
-        r"fnrecover_tile_token(inner:&Inner,generation:u32,opened_under:Option<&str>)->bool{letrecovery=authed_client(inner.session).recover_csrf(opened_under).await;matches!(recovery,Recovery::Fresh(_))&&inner.current(generation)}",
+        r"fnrecover_tile_token(inner:&Inner,opened_under:Option<&str>)->Option<String>{matchauthed_client(inner.session).recover_csrf(opened_under).await{Recovery::Fresh(fresh)=>Some(fresh.expose().to_owned()),Recovery::SessionEnded|Recovery::Failed=>None,}}",
     ),
 ];
 
@@ -95,4 +100,47 @@ fn every_function_of_the_media_recovery_reads_as_reviewed() {
         }
     }
     assert!(changed.is_empty(), "{}", changed.join("\n"));
+}
+
+/// #672: a clip request superseded while its bootstrap re-fetch was in flight shows no notice. Whatever the re-fetch gave
+/// (a `401`, or nothing: `Recovery::Failed`), `recover_media_token` checks `current()` first, aborts its own controller and
+/// ends the request with `Notice::None`, before `fetch_media` can hand the refusal to `notice_for`.
+#[test]
+fn a_clip_superseded_during_the_refetch_is_not_given_a_notice() {
+    let code = squashed_code(&source("recorded.rs"));
+    let recover = function(&code, "recover_media_token");
+    let arm = "Recovery::SessionEnded|Recovery::Failedif!current()=>{controller.abort();MediaStep::End(Notice::None)}Recovery::SessionEnded=>MediaStep::End(Notice::Failed),Recovery::Failed=>MediaStep::Refused,";
+    assert!(
+        recover.contains(arm),
+        "a superseded request must end quietly, whichever way the re-fetch went: {recover}"
+    );
+}
+
+/// #672: the tile's repeat is opened under the token the re-fetch returned, once. The loop reads it with `take()` before the
+/// page's token (so a later connection reads the page again), sets it from `csrf_step`'s `Some` and never from the page,
+/// and `csrf_step` checks the generation between the re-fetch and any write of the shared status.
+#[test]
+fn the_tile_repeat_is_opened_under_the_refetched_token_once() {
+    let code = squashed_code(&source("player.rs"));
+    let looped = function(&code, "session_loop");
+    for part in [
+        "letmutrefetched:Option<String>=None;",
+        "letopened_under=refetched.take().or_else(||session_token(inner.session));",
+        "csrf_step(&inner,generation,&mutrecovered,opened_under.as_deref()).awaitelse{return;};refetched=Some(fresh);continue;",
+    ] {
+        assert!(
+            looped.contains(part),
+            "session_loop lost `{part}`: {looped}"
+        );
+    }
+    let step = function(&code, "csrf_step");
+    assert!(
+        step.contains("recover_tile_token(inner,opened_under).await};if!inner.current(generation){returnNone;}iffresh.is_none(){inner.set_status(Status::Failed);}fresh"),
+        "{step}"
+    );
+    let recover = function(&code, "recover_tile_token");
+    assert!(
+        recover.contains("Recovery::Fresh(fresh)=>Some(fresh.expose().to_owned())"),
+        "{recover}"
+    );
 }

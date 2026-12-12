@@ -637,11 +637,12 @@ async fn recover_media_token(
 ) -> MediaStep {
     match authed_client(source.session).recover_csrf(sent).await {
         Recovery::Fresh(fresh) => MediaStep::Repeat(fresh.expose().to_owned()),
-        Recovery::SessionEnded if current() => MediaStep::End(Notice::Failed),
-        Recovery::SessionEnded => {
+        // Superseded during the re-fetch: the newer request owns the notice, so this one ends quietly (#672).
+        Recovery::SessionEnded | Recovery::Failed if !current() => {
             controller.abort();
             MediaStep::End(Notice::None)
         }
+        Recovery::SessionEnded => MediaStep::End(Notice::Failed),
         Recovery::Failed => MediaStep::Refused,
     }
 }
