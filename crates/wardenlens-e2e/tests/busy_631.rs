@@ -1,10 +1,12 @@
-//! #631 (ADR 0007 section 9, W2b form B): the event socket's `1011` shows the Busy notice, through the real Leptos bundle in a
-//! real Chrome and the real `wardenlens-api` event socket. The server closes a socket `1011` at the third failed re-validation
-//! period in a row (a store error, not a revoke). `World::fail_session_revalidation` makes the re-validation's own session
-//! lookup fail while every request's lookup works, so the page stays signed in and only the socket's close is under test.
-//! The server's period is tokio's real 30 s timer (`World::advance` moves the fake clock, not tokio's). The test asserts the
-//! switch went on less than 25 s after the page opened the socket, so before the server's first tick (30 s after the
-//! upgrade's own session lookup); then the `1011` comes 90 to 95 s after that lookup, about 97 s per row measured. Nothing
+//! #631 (ADR 0007 section 9, W2 failing store, form A): the event socket's `1011` shows the Busy notice, through the real
+//! Leptos bundle in a real Chrome and the real `wardenlens-api` event socket. The server closes a socket `1011` at the third
+//! failed re-validation period in a row (a store error, not a revoke). `World::fail_session_revalidation` makes the
+//! re-validation's own session lookup fail while every request's lookup works, so the page stays signed in and only the
+//! socket's close is under test. The server's period is tokio's real 30 s timer (`World::advance` moves the fake clock, not
+//! tokio's). Let `L` be the upgrade's own session lookup: the first tick is 30 s after `L`, and the `1011` comes 90 to 95 s
+//! after `L` if the switch is on before that tick (about 97 s per row measured, from the page opening the socket). The test
+//! reads the page time after the switch went on and asserts it is under 30 s after the page constructed the socket; `L` is
+//! after the construction, so that is a true upper bound on (switch - `L`) and the switch beat the first tick. Nothing
 //! sleeps: every wait is a condition on the page, under a hang guard that starts at the browser permit.
 //!
 //! Rows (Live `#live-busy`, Recent `#recent-busy`), each asserting:
@@ -12,12 +14,18 @@
 //! - the page's busy state came from close code `1011` on the first socket, and exactly one socket closed;
 //! - the notice shows (link state `busy`) and the page does **not** show the login prompt (a `1011` is not a revoke);
 //! - the next socket is opened no sooner than 4900 ms after the `1011` (the `Retry-After` floor, 5 s, less 100 ms for timer
-//!   rounding), exactly one reconnect happened, and its first snapshot clears the notice.
+//!   rounding) and exactly one reconnect happened;
+//! - the notice is not cleared by the next socket opening: the second socket's frames are held in the page, and after its
+//!   first frame reached the page plus three `setTimeout(0)` macrotasks the link state is still `busy` and the notice still
+//!   shown (mutant S: setting `Connecting` in `EventLink::open` cleared it at the open);
+//! - after the held frames are released, the first snapshot sets `synced` and clears the notice.
 //!
 //! The page's `WebSocket` is wrapped in a `Proxy` on the login page, before the SPA signs in (so the page never reloads), and
-//! records `performance.now()` at each construction and the code and time of each `close`. The floor, close-code and
-//! single-close checks are the round 1 adversary's (`adv_631_r1.rs`, folded in here): without the floor check, dropping
-//! `1011` from `close_action`'s server-asked codes (a plain 0.5 to 1 s backoff) passed both rows.
+//! records `performance.now()` at each construction and the code and time of each `close`. It gives each socket its own
+//! `onmessage` accessor and holds the second socket's frames until the test releases them. The floor, close-code and
+//! single-close checks are the round 1 adversary's (`adv_631_r1.rs`): without the floor check, dropping `1011` from
+//! `close_action`'s server-asked codes (a plain 0.5 to 1 s backoff) passed both rows. The hold-and-release check is the
+//! round 2 adversary's (`adv_631_r2.rs`). Both are folded in here.
 //!
 //! Needs a Chrome and the built bundle (`scripts/ui-build`), so every test is `#[ignore]`d and run by `scripts/gate-ui`.
 
@@ -42,15 +50,16 @@ use wardenlens_e2e::{
 /// A hang guard only (TEST-5 (a)), started at the browser permit: over 10x the slowest measured run (about 97 s on a shared
 /// 4-core host). The inner waits below name what timed out.
 const GUARD: Duration = Duration::from_secs(1000);
-/// How long the wait for the `1011` may take (90 to 95 s after the socket opened).
+/// How long the wait for the `1011` may take (90 to 95 s after `L`, the upgrade's session lookup).
 const BUSY_WAIT: Duration = Duration::from_secs(300);
 /// How long the wait for the reconnect may take: the backoff is the `Retry-After` floor, 5 to 7.5 s.
 const RECONNECT_WAIT: Duration = Duration::from_secs(120);
 const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
 /// The `Retry-After` floor (`event_stream::RETRY_AFTER_MS`), less 100 ms for timer rounding.
 const FLOOR_MS: f64 = 4_900.0;
-/// The switch must go on before the server's first 30 s tick; this bounds it with room for the page-to-server delay.
-const SWITCH_BY_MS: f64 = 25_000.0;
+/// The switch must go on before the server's first tick, 30 s after `L`; read after the switch, a page time under 30 s since
+/// the construction bounds (switch - `L`).
+const SWITCH_BOUND_MS: f64 = 30_000.0;
 /// The upgrade requests of the event socket, as the request log spells them.
 const SOCKET: &str = "/api/v1/events/ws";
 #[derive(Clone, Copy)]
@@ -112,6 +121,36 @@ impl Page {
     }
 }
 
+/// The proxy: records constructions, closes and first-frame times, and holds the second socket's frames until
+/// `__wlRelease()` (an own `onmessage` accessor on each instance, so the page's handler is called only from here).
+const PROXY: &str = r"(() => {
+  window.__wlOpens = []; window.__wlCloses = []; window.__wlFirst = []; window.__wlHeld = []; window.__wlReleased = false;
+  const W = window.WebSocket;
+  window.WebSocket = new Proxy(W, { construct(t, a) {
+    const idx = window.__wlOpens.length;
+    window.__wlOpens.push(performance.now());
+    const s = Reflect.construct(t, a);
+    let h = null;
+    Object.defineProperty(s, 'onmessage', { configurable: true, get() { return h; }, set(v) { h = v; } });
+    s.addEventListener('message', (e) => {
+      if (window.__wlFirst[idx] === undefined) { window.__wlFirst[idx] = performance.now(); }
+      if (idx >= 1 && !window.__wlReleased) { window.__wlHeld.push(e); return; }
+      if (typeof h === 'function') { h.call(s, e); }
+    });
+    if (idx >= 1) {
+      window.__wlRelease = () => {
+        window.__wlReleased = true;
+        for (const e of window.__wlHeld.splice(0)) { if (typeof h === 'function') { h.call(s, e); } }
+        return true;
+      };
+    }
+    s.addEventListener('close', (e) => window.__wlCloses.push([e.code, performance.now()]));
+    window.__wlSocket = s;
+    return s;
+  } });
+  return true;
+})()";
+
 /// The world of `page`: Live has no camera (a tile would play video); Recent has one closed event.
 fn world(page: Page) -> World {
     let world = World::new().with_user("viewer-1", Role::Viewer).unwrap();
@@ -146,12 +185,7 @@ async fn sign_in_through_the_spa(f: &Fixture, page: Page) {
         .await
         .unwrap();
     f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
-    f.page()
-        .evaluate(
-            "(() => { window.__wlOpens = []; window.__wlCloses = []; const W = window.WebSocket; window.WebSocket = new Proxy(W, { construct(t, a) { window.__wlOpens.push(performance.now()); const s = Reflect.construct(t, a); s.addEventListener('close', (e) => window.__wlCloses.push([e.code, performance.now()])); window.__wlSocket = s; return s; } }); return true; })()",
-        )
-        .await
-        .unwrap();
+    f.page().evaluate(PROXY).await.unwrap();
     for (id, value) in [
         ("login-username", "viewer-1"),
         ("login-password", password()),
@@ -229,6 +263,51 @@ async fn assert_close_floor_and_count(f: &Fixture) {
     assert_eq!(sockets(f), 2, "the server saw exactly two upgrades");
 }
 
+/// The link reconnects after its backoff. The second socket's first frame reaches the page, but its frames are held: after
+/// three macrotasks the state is still busy and the notice still shown (the open did not clear it); the release clears it.
+async fn assert_notice_held_until_first_snapshot(f: &Fixture, page: Page) {
+    // The link reconnects after its backoff. The second socket's first frame reaches the page, but its frames are held:
+    // after three macrotasks the state is still busy and the notice still shown (the open did not clear it).
+    f.page()
+        .wait_for_within(
+            "window.__wlOpens.length >= 2 && window.__wlFirst[1] !== undefined",
+            RECONNECT_WAIT,
+        )
+        .await
+        .expect("timed out waiting for the reconnect's first frame");
+    let held = f
+        .page()
+        .evaluate_awaited(&format!(
+            "(async () => {{ for (let i = 0; i < 3; i++) {{ await new Promise((r) => setTimeout(r, 0)); }} return [{}, {}]; }})()",
+            page.state(),
+            page.notice_shown()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        held,
+        serde_json::json!(["busy", true]),
+        "the reconnect's frames are held, so the notice must stay until the first snapshot is delivered"
+    );
+
+    // The first snapshot is delivered: synced, and the notice is gone.
+    assert_eq!(
+        f.page().evaluate("window.__wlRelease()").await.unwrap(),
+        true
+    );
+    f.page()
+        .wait_for_within(
+            &format!(
+                "{} === 'synced' && !({})",
+                page.state(),
+                page.notice_shown()
+            ),
+            RECONNECT_WAIT,
+        )
+        .await
+        .expect("timed out waiting for the released snapshot to sync and clear the notice");
+}
+
 /// The socket closes `1011` (three failed re-validations): the notice shows, the page stays signed in, the link waits the
 /// floor, and the reconnect's snapshot clears the notice.
 async fn a_1011_shows_the_notice_and_the_next_snapshot_clears_it(page: Page) {
@@ -245,7 +324,8 @@ async fn a_1011_shows_the_notice_and_the_next_snapshot_clears_it(page: Page) {
             f.wait_for(&format!("!({})", page.notice_shown()))
                 .await
                 .unwrap();
-            // The switch must be on before the server's first tick, or the 1011 moves to the fourth tick.
+            f.world().fail_session_revalidation(true);
+            // Read after the switch: (switch - construction) >= (switch - L), so under 30 s proves the first tick was beaten.
             let since_open = f
                 .page()
                 .evaluate("performance.now() - window.__wlOpens[0]")
@@ -254,10 +334,9 @@ async fn a_1011_shows_the_notice_and_the_next_snapshot_clears_it(page: Page) {
                 .as_f64()
                 .expect("a time");
             assert!(
-                since_open < SWITCH_BY_MS,
-                "the re-validation switch went on {since_open:.0} ms after the socket opened, not before the first 30 s tick"
+                since_open < SWITCH_BOUND_MS,
+                "the re-validation switch went on {since_open:.0} ms after the socket was constructed, not before the first 30 s tick"
             );
-            f.world().fail_session_revalidation(true);
 
             // The third failed period closes the socket 1011: the page says busy and shows the notice.
             f.page()
@@ -284,18 +363,7 @@ async fn a_1011_shows_the_notice_and_the_next_snapshot_clears_it(page: Page) {
             assert_eq!(f.world().session_count(), 1);
             f.world().fail_session_revalidation(false);
 
-            // The link reconnects after its backoff; the new socket's snapshot clears the notice.
-            f.page()
-                .wait_for_within(
-                    &format!(
-                        "{} === 'synced' && !({}) && window.__wlOpens.length >= 2",
-                        page.state(),
-                        page.notice_shown()
-                    ),
-                    RECONNECT_WAIT,
-                )
-                .await
-                .expect("timed out waiting for the reconnect to sync and clear the notice");
+            assert_notice_held_until_first_snapshot(f, page).await;
             assert_eq!(location(f).await, page.path(), "still on the page");
             assert_eq!(f.world().session_count(), 1);
             if matches!(page, Page::Recent) {
