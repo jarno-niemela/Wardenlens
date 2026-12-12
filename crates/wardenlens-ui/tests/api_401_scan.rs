@@ -48,6 +48,10 @@ const GUARDED: &[&str] = &[
     // The session-aware entry (#542): built only by `session::authed_client`, so a page cannot make one over a transport
     // of its own.
     "SessionClient",
+    // The recovery of a raw media fetch that was refused `403 csrf_failed` (#666): one bootstrap re-fetch through the
+    // session's client, whose `401` ends the session. A page that called it elsewhere would re-fetch the session for a
+    // request the scan has not checked, so it has exactly two callers, each next to the fetch it recovers.
+    "recover_csrf",
     "FetchTransport",
     "fetch_bootstrap",
     "call_with_csrf_refresh",
@@ -128,6 +132,15 @@ const ALLOWED: &[Allowed] = &[
     },
     Allowed {
         file: "recorded.rs",
+        function: "recover_media_token",
+        uses: &[("recover_csrf", 1)],
+        proof: "Recovery::SessionEnded",
+        reason: "the one bootstrap re-fetch of a media request refused `403 csrf_failed` (#666), through the session's \
+                 client: a 401 of it ends the session the request was made under (`SessionClient::recover_csrf`, \
+                 `tests/media_csrf_666.rs`) and `fetch_media` repeats once at most (`tests/wiring_666.rs` pins it)",
+    },
+    Allowed {
+        file: "recorded.rs",
         function: "fetch_clip",
         uses: &[("clip_url", 1)],
         proof: "fetch_media(",
@@ -167,6 +180,15 @@ const ALLOWED: &[Allowed] = &[
         reason: "a tile's stream: a 401 is `Answer::SessionEnded`, which `refused` makes `Outcome::SessionEnded` and \
                  `session_loop` turns into `end_session_from` under the token read when the connection opened (#647; \
                  `tests/wiring_647.rs` pins that chain as a whole)",
+    },
+    Allowed {
+        file: "player.rs",
+        function: "recover_tile_token",
+        uses: &[("recover_csrf", 1)],
+        proof: "Recovery::Fresh",
+        reason: "the one bootstrap re-fetch of a tile whose HTTP stream was refused `403 csrf_failed` (#666), through the \
+                 session's client: a 401 of it ends the session the connection was opened under, and `session_loop` \
+                 connects again once at most (`tests/media_csrf_666.rs`, `tests/wiring_647.rs`, `tests/wiring_666.rs`)",
     },
     Allowed {
         file: "player.rs",

@@ -335,6 +335,13 @@ impl World {
         self.requests.all()
     }
 
+    /// Every request the server has seen as `(path?query, carried an X-Wardenlens-Csrf header)`, in order. Only the
+    /// presence is kept, never the value (#666).
+    #[must_use]
+    pub fn requests_with_csrf(&self) -> Vec<(String, bool)> {
+        self.requests.all_with_csrf()
+    }
+
     /// Resolves once the server has seen `n` requests whose `path?query` starts with `prefix` (an event-driven wait, no sleep;
     /// wrap it in a hang guard). The event socket's upgrades are logged too, so a test counts the page's reconnects with it.
     pub async fn wait_for_requests(&self, prefix: &str, n: usize) {

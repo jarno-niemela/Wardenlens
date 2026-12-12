@@ -64,23 +64,31 @@ async fn a_get_answered_csrf_failed_once_recovers_and_the_page_shows_no_error() 
             f.wait_for("!!document.querySelector('.live-tile[data-camera-id=\"cam-sub\"]')")
                 .await
                 .unwrap();
-            let asked: Vec<String> = f.world().requests()[before..]
+            let asked: Vec<(String, bool)> = f.world().requests_with_csrf()[before..]
                 .iter()
-                .map(|r| r.split('?').next().unwrap_or("").to_owned())
-                .filter(|p| p == CAMERAS || p == SESSION)
+                .map(|(r, csrf)| (r.split('?').next().unwrap_or("").to_owned(), *csrf))
+                .filter(|(p, _)| p == CAMERAS || p == SESSION)
                 .collect();
-            // The sequence starts with the page's own bootstrap read, the camera list (answered csrf_failed), the one
-            // bootstrap re-fetch, the one repeat. Live's own 10 s camera refresh may add CAMERAS entries after that when
+            // The sequence starts with the page's own bootstrap read (it has no token yet, so no header), the camera list
+            // (answered csrf_failed), the one bootstrap re-fetch, the one repeat: each of the last three carries the CSRF
+            // header (ADR 0009 section 4.3, #666). Live's own 10 s camera refresh may add CAMERAS entries after that when
             // the tile wait is slow under load, so only CAMERAS may follow. A second SESSION (an extra re-fetch) fails
             // either the prefix (if it comes before the repeat) or the tail check (if it comes after it).
-            let expected = [SESSION, CAMERAS, SESSION, CAMERAS];
+            let expected = [
+                (SESSION, false),
+                (CAMERAS, true),
+                (SESSION, true),
+                (CAMERAS, true),
+            ];
             assert!(
-                asked.starts_with(&expected.map(str::to_owned)),
+                asked.starts_with(&expected.map(|(p, csrf)| (p.to_owned(), csrf))),
                 "the page's bootstrap, the camera list, the one re-fetch, the one repeat: {asked:?}"
             );
             assert!(
-                asked[expected.len()..].iter().all(|p| p == CAMERAS),
-                "only further camera-list refreshes may follow: {asked:?}"
+                asked[expected.len()..]
+                    .iter()
+                    .all(|(p, csrf)| p == CAMERAS && *csrf),
+                "only further camera-list refreshes (with the header) may follow: {asked:?}"
             );
             assert_eq!(
                 f.page()
