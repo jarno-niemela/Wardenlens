@@ -1053,8 +1053,9 @@ its own.
   the next upgrade; the others follow it, so one close costs the group one upgrade, not one per tab.
 - **S8, takeover.** A follower also queues a waiting request for the same lock (with an `AbortSignal` it aborts when it ends). When the
   leader's tab closes, crashes or navigates away, the browser releases the lock and the queued request is granted: the follower
-  releases it again at once and hands its page the close code `1001` (a leader that ends normally sends the same `close` first;
-  only one of the two is handed over). The page then reconnects as after any close: after `reconnect_delay_ms(failures, jitter)`,
+  releases it again at once and, after `LEADER_GONE_GRACE_MS` (200 ms), hands its page the close code `1001`, unless the
+  leader's own `close` (with its real code, say `1011`) arrived first: a leader that ends normally sends it before it releases the lock,
+  the browser does not order the channel against the lock, and only one close is ever handed over. The page then reconnects as after any close: after `reconnect_delay_ms(failures, jitter)`,
   which is 0.5 to 1 s for a connection that had been up 10 s or more (`STABLE_MS`) and longer for a flapping group, never shorter
   than the `Retry-After` floor when the connection had not reached a snapshot. **Bound:** the group's next upgrade starts at most
   1 s plus the browser's scheduling after the leader's close for a stable connection. The new leader is whichever tab asks first.

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fd138dffe4d7f7017bd3b8daa3c34d13323a2476bccc59ebd2810539a449f4a8 # shrinks to stream = ["{\"v\":1,\"type\":\"hello\",\"epoch\":\"0123456789abcdef\",\"server_time\":1768478400000}", "{\"events\":[],\"more\":false,\"seq\":10,\"type\":\"snapshot\",\"v\":1}", "{\"change\":\"opened\",\"event\":{\"camera\":\"cam-1\",\"end_reason\":null,\"ended_at\":null,\"id\":1,\"kind\":\"person\",\"sources\":[\"onvif\"],\"started_at\":1001,\"truncated\":false},\"seq\":8,\"type\":\"event\",\"v\":1}"], at = 3
+cc 400bbe437e9f82ce7131f52740fb010a6eb993b54b3555f1bd8c6a90f5ab92db # shrinks to stream = ["{\"v\":1,\"type\":\"hello\",\"epoch\":\"0123456789abcdef\",\"server_time\":1768478400000}", "{\"events\":[{\"camera\":\"cam-1\",\"end_reason\":null,\"ended_at\":null,\"id\":1,\"kind\":\"person\",\"sources\":[\"onvif\"],\"started_at\":1001,\"truncated\":false}],\"more\":true,\"seq\":10,\"type\":\"snapshot\",\"v\":1}", "{\"events\":[{\"camera\":\"cam-1\",\"end_reason\":null,\"ended_at\":null,\"id\":2,\"kind\":\"person\",\"sources\":[\"onvif\"],\"started_at\":1002,\"truncated\":false}],\"more\":false,\"seq\":10,\"type\":\"snapshot\",\"v\":1}"], at = 2
