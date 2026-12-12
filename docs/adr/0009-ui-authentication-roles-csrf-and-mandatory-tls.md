@@ -13,6 +13,7 @@
   0010 cite them. Defers to: ADR 0014 (operating modes, spike #345) and ADR 0015 (Tailscale, spike #372), which are named, not
   decided, here.
 - Filled in by ADR 0012 (#278): the section 6.2 row "camera-change and vendor-account routes" is the route list of ADR 0012 section 10 (all `Admin`; CSRF `Always` on unsafe methods and `Never` on `GET`, the same reading as the table's other rows). The `tls12` remark of Owner action 1 (the Tapo client needs `tls12`) is superseded: ADR 0012 section 6.2 makes the Tapo connector TLS 1.3 only unless a recorded measurement says otherwise (the cargo feature stays for that case).
+- Consumed by ADR 0014 (#345): the reserved bootstrap key `mode` (6.4) and the health field `mode` (6.5) are taken; the TLS rule of 8.1 is layered under the inbound admission of ADR 0014 section 3. No other change.
 
 Examples use `*.example` / `*.invalid` names and `192.0.2.x` (TEST-NET-1) only; the Tailscale address ranges are named by
 reference to ADR 0015 and Tailscale's documentation, never written out (ARCH-7). Crate facts marked "observed" were read from the

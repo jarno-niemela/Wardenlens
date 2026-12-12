@@ -30,6 +30,7 @@
   back-reference in the other ADRs says the same (ADR 0002, 0004, 0006, 0009 and 0016 headers; ADR 0009's `tls12` line 1105 and its header).
 - Defers to: ADR 0013 (#279, restreaming: **not merged**; open risk 11), ADR 0014 (operating modes and the egress connector port, spike #345, **not merged**: section 8 states what this ADR
   needs from it and nothing more).
+- Cross-referenced by ADR 0014 (#345, merged after this ADR): section 8 here is answered by ADR 0014 sections 2.2 (row E8), 4 (the `Connector` port; E1 to E4 are met by 4.2 and 4.3) and 5 (`409 {"error":"mode_forbids"}` is confirmed). Where the names differ, ADR 0014 wins, as section 8 says.
 
 Examples use camera ids such as `cam-a`, TEST-NET-1 `192.0.2.x`, `*.invalid` and made-up secrets (ARCH-7). No camera model, address or
 credential of the owner's site appears. "Vendor" and "model" below are catalogue facts (ADR 0002, `cameras/`), which are public;

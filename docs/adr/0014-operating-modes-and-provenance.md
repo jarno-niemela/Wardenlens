@@ -1,0 +1,540 @@
+# 0014. Operating modes, the egress choke point and PR provenance
+
+- Status: proposed
+- Date: 2026-12-12
+- Ticket: #345 (epic #343)
+- Number: `docs/adr/0014-*` was free on `origin/main` on 2026-12-12 (0013 and 0016 are merged; 0015 is being written by spike #372 in parallel).
+  **#341 (WebRTC) has no number yet: it takes the next free one at the time it is written.**
+- Amends:
+  - **ADR 0001** (the merge gate): a fourth status `verify/provenance`, the agent ledger, the allow-list and the provenance check
+    (section 9). ADR 0001's "branch protection is unavailable" and "tooling-only enforcement" decisions stand; section 9.7 says what that does to
+    the branch-protection requirement.
+  - **ADR 0002 section 4** (vendor clouds): a vendor cloud account is available **only in `full`**, opt-in per vendor and per camera,
+    credentials in the vault (together with ADR 0012 section 7 and 8), and every connection to it goes through the connector of section 4 here.
+  - **ADR 0004 section 8** (crate map: one new adapter crate `egress`; core gains the module `mode`) and **section 9** (the unauthenticated health body
+    gains `mode`, owner ruling 2026-11-29; the accept loop gains the inbound admission of section 3 here; `api.allow_cgnat_bind` keeps its meaning).
+- Builds on: ADR 0006 (vault kind `host`, the redactor), ADR 0008 section 8 (local or remote class of a client), ADR 0009 (TLS off loopback,
+  roles, CSRF, the reserved bootstrap key `mode` of 6.4 and the health field of 6.5), ADR 0012 section 8 (what it asked of this ADR), ADR 0013
+  (the restream row), ADR 0016 (TLS provider).
+- Defers to: **ADR 0015** (#372, epic #371) for everything about Tailscale. This ADR owns only the mode rows for it.
+
+Examples use only synthetic values: `192.0.2.x`, `*.invalid`, `nvr.example.ts.net`, `owner@example.invalid`, and placeholder model ids. No camera
+name, address, hostname, tailnet name or key of any real site appears here (ARCH-7, SEC-6).
+
+## Context
+
+The owner wants to choose one **operating mode** that says which cloud services Wardenlens, and the agents that develop and operate it, may use. The
+software must obey the mode at every place where data could leave the host, so that choosing `privacy` and then flipping an individual option cannot
+expose recordings, events, credentials or camera details. Three forces shape the design:
+
+1. **Everything that can leak must be found, and must stay found.** Today there are four raw dial sites outside tests (`wardenlens-onvif`
+   `transport.rs`, `discovery.rs`; `wardenlens-cli` `commands/health.rs`; the vendored `retina`, which dials by itself) and a `to_socket_addrs`
+   in `commands/camera/guard.rs`. Later epics add vendor clouds, backups, notifications, update checks, WebRTC ICE servers and a runtime model API.
+   A rule "each feature checks the mode" fails SEC-10 the first time a feature forgets. The check must sit where every connection passes.
+2. **The mode must be hard to change by accident or by a stolen session**, and a lowering must take effect at once, not at the next restart.
+3. **Development agents are part of the data flow.** Cloud agents that operate a deployment see its logs and status. Separately, what lands on
+   `main` must be written by models the owner has approved, and commit trailers prove nothing (any holder of the push credential can write them).
+
+Constraints: no `unsafe`, no panics (ERR-1); core is pure (ARCH-1) and ports are generics, never `dyn` (ARCH-3); no host, address or secret in a log
+(SEC-6, ADR 0006 kind `host`); GitHub branch protection is not available on this plan (ADR 0001, owner decision 2026-11-22).
+
+## Owner rulings this ADR reflects exactly
+
+| Date | Ruling | Where it lands |
+|---|---|---|
+| epic #343 | Every option that could leak data is gated by the mode, and the software must provably obey it. Default `privacy`; modes are nested. | 1, 4, 6; "How obedience is proven" in 4 |
+| epic #343, #278 | Vendor cloud accounts: opt-in per vendor and per camera, credentials in the vault, **only in `full`**. | row E8, 2.3 |
+| epic #343, ADR 0009 | HTTP uses TLS off localhost. | 3 (unchanged; layered under admission) |
+| epic #343 | WebRTC stays in scope; this ADR decides the mode TURN/STUN needs. | rows E6, E7 |
+| epic #343 | A merged PR is authored by an allow-listed frontier model; local-model agents may assist only. | 9 |
+| 2026-11-29 (1) | The running service may call a cloud model API in `agents` and above, opt-in per feature. | row E12 |
+| 2026-11-29 (2) | Provenance is tier-based and vendor-neutral (huge, large, medium). Planning and review roles need at least large; the implementer at least medium; the allow-list maps exact model ids to a tier; the gate checks each role's minimum. | 9.2, 9.3 |
+| 2026-11-29 (3) | Tailscale peers (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) are allowed in **every mode, privacy included**; Tailscale coordination and DERP are the one named external dependency in privacy; any other internet-visible exposure needs `full`. | 2.1, 3, row E15 |
+| 2026-11-29 (4) | A camera on a public address is allowed in `full`, with a warning; the owner may state per camera that it is IP-restricted, Wardenlens accepts, records and shows that statement in place of the bare warning. | row E2 |
+| 2026-11-29 (5) | The mode **is** shown in unauthenticated health (amends ADR 0004 section 9). | 7 |
+| **2026-12-12** | **Owner-authored commits are exempt from agent verification and are recorded.** The owner's own commits are allowed under ledger role `owner` and get `verify/provenance` without agent verification. The owner is trusted. Every owner commit is still recorded in the hash-chained ledger. (This closes the one question left open on 2026-11-29.) | 9.4 |
+| **2026-12-12** | **No CI-only checks.** Every development test is runnable locally; CI only mirrors `scripts/gate`. This applies to the provenance check: it runs in `scripts/gate`, and a CI or branch-protection status is only a mirror. | 9.6, 9.7 |
+
+## Options and decisions
+
+### 1. The modes
+
+Four nested modes, `privacy` < `agents` < `backup` < `full`. Nesting is the Rust `Ord` of one enum: a mode allows what every lower mode allows. The
+default is `privacy`, and the only place the default is constructed is `effective_or_default` (section 5), so there is no second, divergent default.
+
+| Mode | Allows (and nothing else) |
+|---|---|
+| `privacy` | Cameras (LAN, loopback), WS-Discovery on the LAN, the local health probe, the staging restream from production (LAN only), self-hosted ICE servers on LAN or tailnet, and inbound clients on loopback, LAN and the tailnet. **No cloud service.** Tailscale's own coordination and DERP traffic (made by the separate `tailscaled` process, not by Wardenlens) is the one named external dependency. |
+| `agents` | `privacy`, plus cloud **development and operations agents** that may work on the deployment and see its **redacted operational data** through `scripts/ops` (section 8), plus the running service calling a **cloud model API** for features the owner opted into one by one (2026-11-29 ruling 1). |
+| `backup` | `agents`, plus backups to cloud storage (or any non-camera network target) that the owner configures. |
+| `full` | `backup`, plus camera-vendor cloud accounts (ADR 0012), cameras on public addresses, public ICE servers, notifications, update checks and inbound internet peers. Everything that leaves the host and is not named for a lower mode is `full`. |
+
+**Rule for anything not named.** A destination that is not a camera and not named for a lower mode in the inventory (section 2.2) needs `full`.
+A new row is a change to this ADR's table, reviewed with it; there is no way to add a destination by configuration alone.
+
+**What a mode does not govern.** A mode governs **a deployment and its data**: its recordings, index, vault, config, logs and API responses.
+It does not govern cloud agents that work on the **public repository** with no deployment data (the development workflow of ADR 0001: tickets,
+branches, PRs, CI). Those run in every mode and are not affected; only the provenance rules of section 9 apply to what they write. It also does not
+govern other processes on the host (operating-system updates, time sync, container image pulls, `tailscaled`); see Residual risks 7.
+
+### 2. Peer classes and the egress inventory
+
+#### 2.1 Peer classes
+
+The existing `config::bind::classify` (ADR 0004 section 9) maps an address to loopback, private, unique-local, link-local, CGNAT, unspecified or
+**refused**. It does not say whether a refused address is a public one or a special one, and egress needs the difference. Core gains one pure
+function `classify_peer(IpAddr) -> PeerClass` that reuses it, with five classes and a pass-list for each good one (SEC-10); anything not on a
+pass-list is `Special`, so a new range fails closed:
+
+| Class | Members |
+|---|---|
+| `Loopback` | `127.0.0.0/8`, `::1`, and IPv4-mapped forms of them |
+| `Private` | RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), unique-local `fc00::/7` **except** the tailnet prefix, link-local `169.254/16` **except `169.254.169.254`**, `fe80::/10` |
+| `Tailnet` | `100.64.0.0/10` and `fd7a:115c:a1e0::/48` (owner ruling 2026-11-29 (3)); **checked before `Private`**, because the tailnet IPv6 prefix lies inside `fc00::/7` (ADR 0008 section 8 makes the same point) |
+| `Public` | global unicast: IPv4 not in any entry of the IANA special-purpose registry or in the classes above; IPv6 inside `2000::/3` and not in a registry entry (documentation `2001:db8::/32`, 6to4 `2002::/16`, Teredo `2001::/32`, and the rest of the registry) |
+| `Special` | everything else: `0.0.0.0/8`, multicast, broadcast, `240/4`, documentation ranges including `192.0.2.0/24`, benchmarking `198.18/15`, the cloud metadata address `169.254.169.254`, `::`, discard, NAT64, 6to4, IPv4-compatible and IPv4-translated forms (ADR 0004 section 9 already refuses them), unspecified |
+
+An IPv4-mapped IPv6 address is classified by its IPv4 form. A scope id is ignored. The `100.64.0.0/10` range is one class: **an address alone cannot tell a
+tailnet peer from an ISP carrier-grade-NAT peer** (ADR 0004 section 9 says why `allow_cgnat_bind` exists). ADR 0015 decides how an inbound peer in
+this class is told apart further (for example by asking the local `tailscaled`); this ADR treats the whole range as `Tailnet`. (`tailscale whois` and the
+LocalAPI are documented by the Tailscale facts of #372 as unstable or undocumented; nothing here depends on them.)
+
+The test of `classify_peer` is a table over every registry entry plus the boundary addresses on both sides of each range, and it fails if a class
+is added without a row (TEST-9).
+
+#### 2.2 The inventory
+
+**This is the one table every later task tests against.** `EgressPurpose` has one variant per **purpose** (the names in the second column of rows E1 to E12; ten variants), and the test that encodes this table holds a
+literal copy of it (never `min_mode()` itself, TEST-8). A purpose occupies several rows when the peer class changes the mode (`camera` is E1 and E2, `ice_server` is E6 and E7); the connector picks the row by the
+class of the vetted address, and a class that appears in no row of the purpose is **denied whatever the mode**. A row says "through the connector" unless it says otherwise.
+
+| id | Purpose | Minimum mode | Allowed peer classes | Owner (crate or ticket) |
+|---|---|---|---|---|
+| E1 | `camera`: RTSP, ONVIF, Baichuan, Dahua CGI, Tapo local API, vendor-local (ADR 0002, 0012; ADR 0012's Tapo cloud-account use is `Network::Lan`) | `privacy` | `Loopback`, `Private` | `ingest` (#352), `onvif` (#351), `baichuan`, `dahua`, `tapo` (ADR 0012) |
+| E2 | `camera` (public class): the same, to a camera on a public address | `full` | `Public`; with a warning, replaced by the owner's recorded "IP-restricted" statement for that camera (2.3) | same crates |
+| E3 | `discovery`: WS-Discovery probe to the multicast group, TTL 1 (ADR 0004 section 7) | `privacy` | send: the group `239.255.255.250:3702` only; accept replies from `Private` only | `onvif` (#351) |
+| E4 | `local_probe`: `wardenlens health` to the configured `api.listen` address | `privacy` | `Loopback`, `Private` | `cli` `commands/health.rs` (#353) |
+| E5 | `restream_upstream`: staging reads production's live endpoint (ADR 0013); `restream.upstream` is an **IP literal**, checked at config load in every mode; the tailnet is excluded | `privacy` | `Loopback`, `Private` | `restream` (#328) |
+| E6 | `ice_server` (local classes): STUN or TURN server on the LAN or the tailnet (WebRTC, #341) | `privacy` | `Loopback`, `Private`, `Tailnet` | WebRTC crate (#341) |
+| E7 | `ice_server` (public class): STUN or TURN server on a public address | `full` | `Public` | #341 |
+| E8 | `vendor_cloud`: a camera vendor's cloud service the owner opted into per vendor and per camera (ADR 0012 section 7, 8); the host is exactly in the driver descriptor's `egress` list, TLS only | `full` | `Public` | the first cloud-backed vendor driver (ADR 0012 risk 7); #327 for the UI |
+| E9 | `backup`: a backup target the owner configures | `backup` | `Loopback`, `Private`, `Tailnet`, `Public` | the backup feature (not yet ticketed) |
+| E10 | `notify`: push or notification delivery | `full` | `Loopback`, `Private`, `Tailnet`, `Public` | the notification feature (not yet ticketed) |
+| E11 | `update_check`: a version check; the host is a fixed exact name, TLS only | `full` | `Public` | not yet ticketed |
+| E12 | `runtime_model_cloud`: the running service calls a cloud model API for a feature the owner opted into (2026-11-29 ruling 1) | `agents` | `Public` | epic #25 |
+| E13 | `dns`: a name lookup by the system resolver for a hostname in a request of **another row**. It is allowed exactly when that row is allowed in the current mode (the mode is decided **before** any lookup); the resolver is the host's own (`/etc/resolv.conf`), which the connector does not choose or classify | the row's mode | the resolver, unclassified (residual risk 1) | `egress` |
+| E14 | `cloud_agent_ops`: a cloud agent reads redacted operational data through `scripts/ops` (section 8). **Not a socket of Wardenlens and not through the connector:** it is the operator's tooling | `agents` | n/a | `scripts/ops` (#363) |
+| E15 | `tailscaled`: Tailscale coordination and DERP, made by the separate `tailscaled` process. **Not a socket of Wardenlens and not through the connector.** The one named external dependency of `privacy` (2026-11-29 ruling 3) | all modes | n/a | ADR 0015 (#372, epic #371) |
+
+Notes on the rows:
+
+- **Camera at a `Tailnet` address is denied in every mode** (E1 and E2 list no `Tailnet`). The owner has not ruled on it; failing closed is
+  the choice until asked (Question 3). A camera at a `Special` address is denied in every mode.
+- **A LAN backup target, LAN notification target or LAN model server is not in `privacy`.** `privacy` allows cameras and the rows above; E9 to E12 are named at
+  higher modes whatever the class, apart from the classes the rows list. The owner may prefer LAN targets in `privacy` (Question 4); that is a new row.
+- **Nothing in the repository fetches certificates (no ACME), telemetry or crash reports.** If one is added it needs a row first.
+- E3: replies from any class other than `Private` are dropped before parsing; the 64 KiB datagram and reply caps of `onvif` are unchanged.
+- **Redirects.** A client built on the connector never follows a redirect by itself. Each hop is a new `EgressRequest`, so a redirect to another host is
+  a new decision (ADR 0012 E2).
+- **IP literals and names.** E5's literal is the case the connector handles with no resolver at all. A camera given by name (ADR 0006 `host`) is resolved
+  once (section 4).
+
+#### 2.3 The camera on a public address
+
+In `full`, E2 admits a camera whose address is `Public`. The camera record carries one per-camera attribute `ip_restricted` (default false): "the owner
+states that this public address answers only from limited source ranges". Setting it is an audited action (an append-only row with actor and time, in the
+same style as section 5), it does not change what the connector allows, and the UI and `wardenlens status` show **the recorded statement in place of the
+warning** when set, and the warning ("this camera is reachable from the internet") when not. Wardenlens does not verify the statement; it accepts and
+records it, as the owner ruled. Below `full` the camera is not dialled: its health is `denied_by_mode` and the refusal names the mode.
+
+### 3. Inbound peers
+
+**Decision.** The accept loop in `wardenlens-cli` (`wiring/http.rs`, ADR 0004 section 9) is the one inbound choke point; every listener, the TLS one included,
+goes through it. After `accept` and **before any TLS or HTTP byte is read**, it classifies the peer address with `classify_peer` (IPv4-mapped by its IPv4 form) and admits
+it only if the current mode admits the class. A refused peer is closed at once, its connection permit returns, and no request counter moves.
+
+| Peer class | `privacy` | `agents` | `backup` | `full` |
+|---|---|---|---|---|
+| `Loopback` | admit | admit | admit | admit |
+| `Private` | admit | admit | admit | admit |
+| `Tailnet` | admit | admit | admit | admit |
+| `Public` | refuse | refuse | refuse | **admit** |
+| `Special` | refuse | refuse | refuse | refuse |
+
+- **Tailnet in every mode** is the 2026-11-29 ruling. **A public peer needs `full`**: "any other internet-visible exposure (port forward, public reverse proxy) needs `full`".
+- **`api.allow_cgnat_bind` is not mode-gated.** It is a bind-class opt-in (ADR 0004 section 9: an address in `100.64.0.0/10` may be bound), and binding
+  the tailnet interface is the recommended remote path in every mode, so gating it above `privacy` would contradict ruling 3. It is listed `no-egress` (section 6).
+  The bind rules of ADR 0004 section 9, the TLS rule of ADR 0009 section 8.1 and this admission are three independent layers: a connection must pass all three. ADR 0015
+  (#375) adds the bind ceiling ("no public or wildcard bind below `full`") on top of the first.
+- **The WS-over-internet ruling (ADR 0008 section 8) is unchanged and orthogonal.** Admission (this section) decides *whether* a peer is served; the
+  client class `Local` or `Remote` of ADR 0008 decides *which transport* it may use. A tailnet peer is `Remote` by default (ADR 0015 may refine it) and gets fMP4 over `wss`;
+  an internet peer can only exist in `full`.
+- **A trusted proxy.** A request from a peer in `api.trusted_proxies` is admitted by the proxy's own class (for `tailscale serve` that is `Loopback`), and, when the
+  proxy supplies a forwarded client address, **that address is classified by the same table too**. A proxy that does not supply one (what `tailscale serve` sends is not
+  documented, ADR 0015 will say; Residual risk 4) makes the proxy's class the only one Wardenlens can see. A public reverse proxy on the same host therefore weakens
+  `privacy` unless it forwards the client address; the ADR cannot prevent that and says so.
+- **A lowered mode applies to the next `accept`, and an already admitted connection of a class that is no longer admitted is closed** through the per-connection
+  abort handle of ADR 0004 section 9 (`ConnectionControl`: GOAWAY, then a hard close; it reaches an upgraded WebSocket as well).
+
+### 4. The choke point
+
+**Options.**
+
+1. A mode check inside each feature. Rejected: SEC-10 (one forgotten feature leaks), and nothing can prove the set of features is complete.
+2. A network namespace or host firewall only. Rejected as the only control: the process cannot prove it from inside, the unprivileged test cannot
+   build one here (an unprivileged user namespace is refused on this host: UNMEASURED elsewhere), and the firewall knows addresses, not purposes. It is a sound **additional** deployment
+   hardening (Consequences).
+3. **A purpose-first connector (chosen).** A pure policy and one port in core; the only code that creates an outbound socket is one adapter crate.
+
+**Decision.**
+
+**4.1 Core (ARCH-1, ARCH-3).** A new pure module `wardenlens_core::mode`:
+
+- `Mode` (derives `Ord`; `FromStr` and `Display` over exactly the four lowercase names; no `Default` impl, section 5);
+- `PeerClass` and `classify_peer` (2.1);
+- `EgressPurpose`, one variant per purpose of rows E1 to E12 (ten variants). E13 (`dns`, a step of another purpose's request), E14 and E15 (not sockets of Wardenlens) are table rows with no variant; the table test covers all fifteen rows;
+- the pure `decide(mode, purpose, class) -> Decision` with `Allow`, `DenyMode { needed }` and `DenyClass`;
+- `EgressRequest { purpose, host, port }` (host is the core camera host type: a name or an IP literal) and `EgressError`;
+- the port `Connector`, written per ADR 0004 section 1 (generics, `impl Future + Send`, an associated stream type, never `dyn`): `connect(request) -> stream`,
+  `approve(request) -> ApprovedAddr` (for a library that dials itself, 4.5), and `datagram(request) -> socket` (UDP, 4.6).
+
+**4.2 The order inside one request (each step is a test; section 4.7).**
+
+1. **Decide by purpose, before DNS.** If **no row of the purpose** allows the current mode, refuse. No resolver call, no socket.
+2. **Resolve once.** An IP literal needs no resolver. A name goes to one injected `Resolver` (production: `tokio::net::lookup_host`; tests: a fake) under a deadline, at most **16
+   answers**. More than 16 answers is a refusal, not a truncation (a truncated list hides an answer the policy never saw). Zero answers is a refusal.
+3. **Classify every answer and refuse if any answer fails.** `decide(mode, purpose, class)` must return `Allow` for **every** answer. A name that resolves to a camera address
+   *and* a public address is the signature of rebinding or split-horizon tricks; connecting to "the good one" would let an attacker flip the order next time. Refusing the whole
+   lookup is deterministic, and the error names the cause (the class of the first failing answer, never the address; ERR-6).
+4. **Connect only to a vetted address.** The connector dials only addresses from step 3, in answer order, under one total deadline, and **never re-resolves**. A reconnect is a new request
+   that starts again at step 1, so a mode lowered between attempts, or an answer that changed, is honoured.
+5. **Re-check after connect.** The connection is registered (4.4) under its purpose; if the mode fell below the purpose between step 1 and registration, it is closed and the request fails.
+6. **Log one `egress` event per decision**, without a host (4.3).
+
+**4.3 What is logged.** One `tracing` event `egress` per decision with exactly: `purpose` (the id of 2.2), `camera` (the inventory id, when the purpose has one; ids are not secrets and
+already appear in logs), `decision` (`allow`, `deny_mode`, `deny_class`, `deny_answers`), `needed` (the mode, on `deny_mode`) and `class` (the class, never the address). **Never a host, an
+address, a port, a URL, a path or a credential** (SEC-6; ADR 0006 `host` kind values are exactly what its scanner looks for). The test feeds a synthetic name and a synthetic address through
+every row and asserts neither string, nor any rendering of it, appears in the captured output.
+
+**4.4 Live connections and a lowered mode.** Every stream the connector returns is wrapped and registered in a bounded registry keyed by purpose. When the mode watch (section 5)
+publishes a lower mode, the connector shuts down every registered stream whose purpose no longer has an allowed row, logs one `egress_revoked` event per purpose with a count, and removes
+the registrations. Cameras survive a lowering to `privacy` (E1 stays allowed). The registry is bounded by the connection caps and is empty after 10 000 open/drop cycles (a test).
+
+**4.5 The crate.** A new adapter crate **`wardenlens-egress`** depends on **core only** (plus `tokio` and `socket2`, already in the lock) and **only `cli` depends on it**; every other crate
+receives a `C: Connector` generic from `cli`, exactly like `api` receives its stores (ADR 0004 section 8). It holds `TokioConnector`, the production `Resolver`, the registry and the
+datagram path. The crate map of ADR 0004 section 8 gains the row
+
+| egress | The only crate that creates an outbound socket or resolves a name: `TokioConnector` for core's `Connector` port, the production `Resolver`, the revocation registry (*added by ADR 0014, #345*) | core |
+
+and the rule: *only `cli` depends on `egress`*. The mechanical check is a `cargo metadata` test in `scripts/tests` (a dependency-edge assertion). Whether a `deny.toml` `wrappers` ban can
+say the same for a workspace crate was not measured here (UNMEASURED); the metadata test does not depend on it.
+
+**4.6 retina and UDP.**
+
+- **retina is dialled by an approved IP literal (chosen), not patched further.** `wardenlens-ingest` asks `Connector::approve` (purpose `camera`) for a vetted `SocketAddr`, then gives retina an RTSP URL
+  **whose host is that IP literal**, with the **TCP interleaved transport only** (`ingest/src/session.rs` already selects `Transport::Tcp`; retina then binds no UDP socket). In the vendored
+  `third_party/retina/src/tokio.rs`, `Connection::connect` with an IP-literal host takes the `Host::Ipv4` or `Host::Ipv6` arm, which dials the address with no lookup (read on 2026-12-12; the
+  `Domain` arm and `connect_bound`'s `lookup_host` are then unreachable, and the teardown path `client/teardown.rs` redials the same URL). Credentials stay out of the URL (existing rule).
+  **Alternative, not chosen:** extend `third_party/retina-0.4.22.patch` so retina accepts a connected stream, which makes retina unable to dial at all, at the cost of a larger patch against
+  an upstream the project wants to drop the patch for (ADR 0002 section 13). It is the fallback if the pin test below ever finds a new dial site.
+- **retina is not linted** (it is not a workspace member). The control instead is a **dial-site pin test**: a tooling test scans `third_party/retina/src` and asserts the exact set of
+  `TcpStream::connect`, `lookup_host`, `TcpSocket` and `UdpSocket` sites, with a count, and fails on any new one (a pass-list, SEC-10); the patch file is reviewed as an enforcement file.
+- **UDP discovery.** `Connector::datagram` returns a socket bound to the chosen interface with TTL 1 whose `send_to` accepts **only** the WS-Discovery group `239.255.255.250:3702` and whose
+  `recv_from` drops any datagram from a source that is not `Private` before the caller sees it (E3). The own-address probe in `commands/camera/guard.rs` (`UdpSocket::bind`) sends nothing and
+  stays a `bind`, which the lint below does not ban; its `to_socket_addrs` name resolution moves behind the connector's `Resolver`.
+
+**4.7 The lint list.** `clippy.toml` gains a `disallowed-methods` (and `disallowed-types`) list. **Measured on 2026-12-12** in a throwaway crate (synthetic code, offline, `cargo 1.100.0`; the
+crate and its `target/` were deleted): every path below produced `clippy::disallowed_methods` at its call site, and a call carrying `#[expect(clippy::disallowed_methods, reason = ...)]` was
+suppressed with no unfulfilled-expectation warning.
+
+```
+std::net::TcpStream::connect          std::net::TcpStream::connect_timeout
+std::net::UdpSocket::connect          std::net::UdpSocket::send_to       std::net::UdpSocket::send
+std::net::ToSocketAddrs::to_socket_addrs
+tokio::net::TcpStream::connect        tokio::net::TcpSocket::connect
+tokio::net::UdpSocket::connect        tokio::net::UdpSocket::send_to     tokio::net::UdpSocket::send
+tokio::net::UdpSocket::try_send_to    tokio::net::UdpSocket::try_send
+tokio::net::lookup_host
+socket2::Socket::connect              socket2::Socket::connect_timeout   socket2::Socket::send_to
+disallowed-types: hyper_util::client::legacy::connect::HttpConnector   (it dials and resolves by itself; measured)
+```
+
+Listening (`TcpListener::bind`) and `UdpSocket::bind` are **not** banned: binding sends nothing, and the accept loop is inbound. The poll forms of the UDP sends are added by #354, which also checks each listed
+path with its scratch-crate test (TEST-8): the measurement above covered `send_to`, `connect` and `lookup_host`; the others are the same mechanism but not each measured. Only `wardenlens-egress` may carry
+a non-test `#[expect(clippy::disallowed_methods, reason = ...)]`; test files that dial loopback fakes carry a file-level one. A tooling test asserts the `clippy.toml` list equals the list in this ADR and
+fails on any non-test `#[expect(clippy::disallowed_methods` outside `crates/wardenlens-egress/src`. **This is a lint, not a boundary:** it does not see child processes (`std::process::Command`
+running a network tool), code in non-linted dependencies, or `unsafe` (forbidden anyway).
+
+**4.8 How obedience is proven (the owner's "provably").** Four independent layers, each local and in `scripts/gate`; none is a claim about code that is not covered:
+
+1. *By construction*: only `egress` may create an outbound socket (lint 4.7, plus the dependency-edge test and the retina pin test).
+2. *Table test*: every (mode, purpose, class) cell of 2.2 against the literal table (denied cells: zero resolver calls and zero accepts on a loopback fake; allowed cells: exactly one accept,
+   the positive control). `EgressPurpose` variants and rows must match in both directions.
+3. *Binary harness* (#362): `wardenlens serve --log-format json` per mode, with loopback fakes for each non-camera row; a row whose feature does not exist yet is `pending(#ticket)` and asserts zero accepts.
+4. *Syscall audit* (new in this ADR): the same serve runs under `strace -f -e trace=connect,sendto,sendmsg` and the test fails on any destination that is not a harness fake, the fake camera or
+   the resolver. This is independent of the connector, so it also covers retina and any library. Feasibility measured on 2026-12-12 with a Python probe (`strace 6.19`, `ptrace_scope` 1, synthetic
+   `192.0.2.x` targets): the destinations of `connect` and `sendto` appear in the trace of a child. **`serve` under `strace` was not measured** (UNMEASURED; #362 measures it, and the test is skipped
+   with an explicit message when `strace` is absent, and fails instead when `WARDENLENS_REQUIRE_STRACE=1`).
+
+### 5. Mode storage and change
+
+**Options.**
+
+- **A (chosen): a config ceiling and an effective mode in the index.** `[mode] max` in the host-owned config file (default `privacy` when absent) is the most the deployment may ever run in. The **effective mode** lives in the
+  index and is changed only by `wardenlens mode set` or the admin API, never above the ceiling. Raising needs two deliberate acts in two places (edit the host file, then change the mode); a stolen
+  admin session can change the mode only up to the ceiling.
+- B: one config key `mode`. Rejected: a file edit changes the mode with no confirmation and no audit, the API cannot change it, and a downgrade has no moment at which it is recorded.
+- C: the config key plus an acknowledgement in the index. Rejected: two sources of truth, and the API could only lower the mode.
+
+**Decision: A.** (Question 2 puts it to the owner.)
+
+- **Fresh install.** No `[mode]` section, no index row: ceiling `privacy`, effective `privacy`. `effective_or_default(store)` is the **only** function that supplies the default.
+- **Change.** `wardenlens mode set <mode>` asks the operator to **type the mode name** on a TTY, or takes `--confirm <mode>` without one; the confirmation must equal the requested mode
+  name byte for byte (case, whitespace and look-alikes fail). The admin API `PUT /api/v1/mode` takes `{"mode":"...","confirm":"..."}`, is `Admin` role with CSRF `Always` (ADR 0009 route table), and the same
+  pure `plan_change(current, requested, ceiling, confirmation)` decides in both. A raise above the ceiling is `409 {"error":"above_ceiling"}` (CLI exit 2, naming `mode.max` and the needed mode);
+  a confirmation mismatch is `422 {"error":"confirmation_mismatch"}`; the same mode is `409 {"error":"no_change"}`; none of them writes anything. The mode refusal of other routes is the
+  `409 {"error":"mode_forbids"}` that ADR 0012 section 8 provisionally named; this ADR confirms the name.
+- **Audit.** `apply` writes the new state and one append-only `mode_changes` row in **one transaction**: time, from, to, actor kind (`cli`, `api`, `config_ceiling`), an actor reference (the numeric uid for
+  `cli`, the principal id for `api`, never a token or a name from the environment), and the list of purposes the change disabled. The table has triggers that refuse `UPDATE` and `DELETE`. Every change is
+  audited; a read of a corrupt `mode_state` row is a typed error and **never falls back to a mode** (no guess, and never a higher one).
+- **Lowering a mode (a downgrade).** (a) The new mode applies to the **next decision**; (b) the connector closes live connections of purposes that no longer have an allowed row (4.4) and the accept loop closes
+  connections of classes no longer admitted (section 3); (c) the command and the API reply **list exactly the purposes it disabled** (those with an allowed row before and none after, in table order);
+  (d) features whose data is kept are made **inert, not deleted** (vendor accounts, grants and vault entries stay; ADR 0012 section 8.2, where `DELETE` and `GET` keep working in every mode); (e) config keys now above the mode
+  do **not** stop a running service, but `status`, health and the log say which keys exceed the mode, and a restart refuses with exit 2 (section 6). A raise closes nothing.
+- **If the ceiling is lowered below the stored effective mode** (the file was edited), `serve` at start applies a downgrade to the ceiling with actor `config_ceiling`, audits it, logs the disabled list and runs
+  in the ceiling mode. The ceiling is read at start; a running service follows `mode set`, not a file edit.
+- **How a running service learns of a change.** `wardenlens mode set` is another process (it works while `serve` runs: SQLite WAL, no process lock). `serve` owns one task that reads the effective mode **every 1 s and on SIGHUP**, with its
+  **own read-only connection** (never the shared writer lock, so a stalled writer cannot stall the mode; ADR 0009 section 7 solves the same problem for revocation), cheap-checking `PRAGMA data_version` first, and publishes the value on a `tokio::sync::watch`
+  channel that the connector and the accept loop read. **Fail closed:** after three consecutive failed reads (3 s) it publishes `privacy` and logs it; a later successful read publishes the stored value again (the operator's last decision).
+  The restore is automatic, and the audit table does not record it, because nobody changed the mode (Question 8).
+
+### 6. Config gating
+
+**Rule.** Config load validates the configuration against the effective mode (`Config::check_mode(effective)`). Every key the parser accepts is in **exactly one** of two lists in core: `MODE_GATED_KEYS` (key, needed
+mode) or `NO_EGRESS_KEYS` (the key cannot make a connection or widen who may connect). A test enumerates the keys the parser accepts and fails if one is in neither or in both, so **a new key cannot skip the decision** (SEC-10).
+A gated key at its **off value** (false, absent, empty list) is accepted in every mode; at any other value it is **refused, never ignored and never silently enabled**.
+
+**Refusal message** (typed error `NeedsMode { key, needed, current }`, exit 2, no value echoed, ERR-5, ERR-6, SEC-6):
+
+```
+config: backup.target needs mode backup (current: privacy)
+```
+
+It names the key and the mode needed, nothing else: the value could be a host. Raising the mode is the operator's step (`wardenlens mode set backup` after `mode.max`, section 5), so a configuration must be written in the order *ceiling, mode, key*; `config check` reports
+every offending key at once.
+
+**Initial table.** Keys that exist today are all `NO_EGRESS` or class-checked at load; the rows for features not built yet are the contract their tickets must satisfy.
+
+| Key (section) | List | Needed mode | Note |
+|---|---|---|---|
+| `[mode] max` | no-egress | n/a | the ceiling itself |
+| `api.*` (`listen`, `allow_unspecified_bind`, **`allow_cgnat_bind`**, `tls_*`, `allowed_origins`, `hsts_max_age_secs`, `trusted_proxies`, `event_ws_*`, `max_downloads*`, `max_transfer_secs`) | no-egress | n/a | bind classes, TLS and admission are separate layers (section 3); a public bind is refused below `full` by ADR 0015 (#375) |
+| `auth.*`, `ui.*`, `service.environment`, `live.*`, `clip.*`, `recap.*`, `storage.*`, `recording.*`, `database.path`, `secrets.key_file` | no-egress | n/a | local only |
+| `restream.upstream` and `restream.direct` (ADR 0013) | gated | `privacy` | class `Loopback` or `Private`, IP literal, enforced at load in every mode |
+| `cameras.*` (ADR 0012 section 11) | no-egress | n/a | `lent`, `allow_changes` and the TTLs act on LAN cameras; a vendor account route is gated by route (ADR 0012 8.2) |
+| vendor accounts and grants (ADR 0012 sections 7, 8, 10; routes, not file keys) | gated | `full` | `409 mode_forbids` |
+| `webrtc.ice_servers` (#341) | gated per entry | `privacy` for `Loopback`, `Private`, `Tailnet` addresses; `full` for a public one | by the class of an IP literal; a name is judged at connect time by the connector |
+| `ai.<feature>.cloud` (epic #25) | gated | `agents` | per-feature opt-in; names the payload class (Question 7) |
+| `backup.*` (backup feature) | gated | `backup` | any non-off value |
+| `notify.*`, `update.check` | gated | `full` | any non-off value |
+| a public bind or public exposure (ADR 0015) | gated | `full` | ADR 0015 owns the key names |
+
+### 7. Exposure
+
+- **Health.** `GET /api/v1/health` (public) gains `"mode":"privacy|agents|backup|full"` (owner ruling 5, amends ADR 0004 section 9): `{"status":"ok","ui":"served","mode":"privacy"}`. It remains free of
+  version, user, session and host data (ADR 0009 section 6.5). The disclosure to an unauthenticated peer is the owner's ruling; the ceiling and the history are **not** in health.
+- **`wardenlens status`** prints the effective mode, the ceiling, the time and actor kind of the last change, the keys that exceed the mode, and per-camera `denied_by_mode`. It also works against a stopped service (it reads the index).
+- **`GET /api/v1/mode`** (authenticated, any role): the effective mode, the ceiling, the last change time and actor kind, and the list of purposes disabled relative to `full`. `PUT` is section 5. Both are routes in the ADR 0009 route-table
+  loop test (a viewer is `403` on `PUT`, unauthenticated is `401`).
+- **Session bootstrap.** ADR 0009 section 6.4 reserved the key `mode`; this ADR takes it, so the UI shows the badge from the bootstrap body without a second call.
+- **UI.** A badge in the shell on every page (like the `environment` badge), a Settings section with the mode, ceiling and recent history, an admin form where the operator types the mode name, and a **downgrade preview that lists exactly what the API
+  says it disables**. Below `full` the vendor-account section is disabled with "needs mode full". UI hiding is cosmetic; the server enforces.
+
+### 8. Agent tooling
+
+**Decision.** Agent tooling (the `scripts/*`, the hooks and the agent briefs) learns the mode, and refuses live deployment data below `agents`, as follows.
+
+- **How it learns.** `scripts/lib/mode.sh` function `deployment_mode` runs the **fixed installed binary** `$HOME/.cargo/bin/wardenlens mode show --format json` against the **fixed deployment-config path**
+  `/etc/wardenlens/wardenlens.toml` (the product's own default, ADR 0006 and `docs/config.example.toml`; a staging deployment has its own fixed path, and its mode is its own). It honours **no environment override and no `--config` argument**; a binary built from
+  the working tree is never used (the hooks of ADR 0006 section 9 follow the same rule). It parses the JSON against an exact schema.
+- **Fail closed to `privacy`.** A missing binary, a missing or unreadable config, a non-JSON output, an unknown mode name, an extra or missing key, a timeout (5 s) and a non-zero exit **each count as `privacy`**, and the message
+  says which.
+- **What counts as live deployment data.** Recordings (the storage roots), the index (`database.path`), the vault and its key, the deployment config file, the service logs (`docker logs`), `docker exec` into the deployment's containers, and
+  any response of the deployment's own API (health included). Paths come from the deployment's config, never from literals in the repository (ARCH-7). **Not** deployment data: the repository, tickets, CI, synthetic fixtures, the camera catalogue.
+- **`scripts/ops` is the only sanctioned path.** Read-only subcommands `status`, `health` and `logs` (bounded by lines and time). Below `agents` it exits 3 with "deployment is in privacy mode". From `agents` up it pipes every output through
+  `wardenlens vault redact` (ADR 0006) and **fails closed when redact cannot run**. `scripts/agents` refuses the role `ops` below `agents`.
+- **Hooks (owner installs; locked paths).** The guard refuses a command that reads the paths above unless it is `scripts/ops`, and a PreToolUse hook for Read, Grep and Glob refuses them when `deployment_mode` is below `agents`. Both are drafted
+  in the scratchpad by the implementing ticket (#364) and installed by the owner after a full `diff -u` review (SEC-11 privilege change). **Agents never edit `.claude/hooks/**`, `.claude/settings*.json`, `.githooks/**` or `.github/workflows/**`.**
+- **Honest limit.** What redaction removes is the **vault's values** (hosts, credentials, names, serials, MACs of ADR 0006). It does not remove event times, counts, camera ids or anything the vault does not hold; `scripts/ops` therefore shows
+  *operational* data by design and is not a privacy filter for recordings, which no `scripts/ops` subcommand reads. This is best effort in the sense of ADR 0001: the guard cannot see interpreter strings, aliases and the other listed gaps, and an agent
+  that holds a shell as the operator can also run `wardenlens mode set` or edit the host file. The mode is a safety net against an agent's mistake, not a boundary against a hostile agent on the host. A deployment that needs that boundary runs
+  agents on another host (Consequences).
+
+### 9. Provenance policy
+
+**Problem.** `scripts/verify check` proves three Opus verdicts on a SHA. It does not prove **who wrote the code**: the implementer's commits carry whatever trailer anything put there.
+
+#### 9.1 What is, and is not, evidence
+
+- **Commit trailers (`Co-Authored-By`, model names, "Generated with ...") are self-declared and are never sufficient.** They are not checked as proof; they are only compared with the ledger, and a disagreement is reported.
+- **The ledger is declared by the controller.** Hash chaining and a published head make a *later edit* of it evident. They do **not** stop a dishonest controller at record time: if the controller writes a row claiming a model that did not run, the chain
+  faithfully records the lie. The ledger turns an unaccountable claim into a durable, checkable one; it does not attest the model.
+- **The real boundary is the token.** Only the operator's `gh` token, kept on the frontier-controller host, can post a trusted status (`scripts/verify` already ignores a `verify/*` status whose creator is not `gh api user` or is a bot). **A future local-model host must not hold that
+  token, and must not hold write access to the ledger.** If it does, the boundary is gone.
+
+#### 9.2 Roles and tiers (owner ruling 2026-11-29 (2))
+
+| Ledger role | Counts as | Minimum tier | Notes |
+|---|---|---|---|
+| `implementer` | **author** | `medium` | writes code |
+| `controller` | **author** (its own commits: merges of `main`, carried tests) and planning | `large` | |
+| `planner` | planning | `large` | records a row; produces no commit |
+| `reviewer`, `security-auditor`, `adversary` | **verifier** | `large` | one verdict dimension each |
+| `owner` | **exempt author** (9.4) | none | the trusted human |
+| `assist` | **assistant** | none | local-model agents; **never an author and never a verifier**; commits an assistant produced are not attributed by an `assist` row |
+
+Tiers are `medium` < `large` < `huge` and vendor-neutral (any vendor's model may be listed). A model is in the allow-list or it is not; **"frontier" in the owner's rule is exactly "listed"**, and the owner lists only models they accept as frontier. A local
+model is simply not listed (and a listing does not prove locality either way; 9.1).
+
+#### 9.3 The allow-list
+
+- **Content and format.** One strict JSON file, no comments, parsed by `jq` with an exact schema: `{"version":1, "role_min_tier":{role: tier,...}, "models":[{"id": "...","tier":"..."},...], "owner":{"signers":[...]}}`. Model ids are
+  exact strings of `[A-Za-z0-9._:/-]{1,64}`. An unknown key, a duplicate id, an unknown role or tier, or an id with another charset **fails the parse**, and a failed parse fails the gate (no fallback). The role minimums live **in the file**, so a code change cannot lower them.
+  Placeholder example (the real ids are the owner's, Question 1): `{"id":"example-frontier-large-1","tier":"large"}`.
+- **Locked, human-only location: `.claude/hooks/provenance/allowlist.json`.** Chosen over the alternatives because it needs **no new lock**: `Edit` and `Write` on `.claude/hooks/**` are denied in `.claude/settings.json`, and the Bash guard's tamper rule already
+  covers `.claude/hooks`. It also **cannot break the shellcheck globs**: `scripts/gate` and `ci.yml` check `.claude/hooks/*.sh` (a `.json` file in a subdirectory matches nothing) and `.githooks/*` (untouched). A file under `.githooks/` would match `.githooks/*`
+  and break shellcheck, and a new top-level directory would need three new locks. A test asserts that no shellcheck glob in `scripts/gate` or `ci.yml` can match the file (it fails if a glob is widened to `.claude/hooks/**`).
+- **Read by the gate from `origin/main`, never from the PR tree.** `git fetch origin main`, then `git show origin/main:.claude/hooks/provenance/allowlist.json`. A PR that edits the list is judged by `main`'s list, so it cannot widen its own authority; the change takes effect when it merges.
+- **SEC-11 staged pin.** Until the owner installs it, the file is staged as `scripts/hooks-staged/provenance-allowlist.json` and pinned by **exact sha256 of both sides** in `scripts/hooks-staged/REVIEWED_DIFF`, or byte-identical to the installed one, by the existing rule. The pairing code
+  (`scripts/tests/lib/hook-pairing.sh`) maps a staged name to `.githooks/<name>`; it gains one table entry mapping `provenance-allowlist.json` to `.claude/hooks/provenance/allowlist.json`. That change is itself in the enforcement set (9.8).
+- **Changing the list is a privilege change**: a full `diff -u` review, and the PR is merged by the owner (Question 6).
+
+#### 9.4 The ledger and owner-authored commits
+
+- **Ledger.** An append-only, hash-chained file `ledger.tsv` (mode 0600) in the agent state directory outside the repository, next to `inflight.tsv` (`scripts/agents`, #365). Each row: sequence number, UTC time, kind (`record`, `done`, `fail`, `commit`,
+  `owner`, `assist`, `override`), role, model, REF (`#N` or a PR number), input SHA, produced SHAs, and `prev`, the sha256 of the previous row's bytes; a row's own hash is the sha256 of its bytes. The model for a subagent comes from the `model:` frontmatter of
+  `.claude/agents/<role>.md` **read with `git show origin/main:`, never from a worktree** (a PR cannot change the model it will be judged as); for the controller it is an explicit value in the strict charset. `scripts/agents ledger verify` recomputes the chain and
+  names the first bad row; `ledger head` prints the head hash. Concurrent appends take the existing `flock`.
+- **Publishing the head.** Every `verify/provenance` status (and a PR comment) carries the ledger head hash (first 12 hex digits, the rest in the comment). GitHub's record of those heads is outside the ledger file: a verifier checks that each previously published head is still an
+  ancestor in the current chain, so a rewritten or truncated history is **evident** (not impossible).
+- **Owner-authored commits (owner decision 2026-12-12).** The owner's own commits are **exempt from agent verification**: they are allowed under role `owner` and get `verify/provenance` without a reviewer, security-auditor or adversary run. **The owner is trusted** (they hold the repository, the token,
+  the deployment and every lock; no mechanism here constrains them). They are still **recorded**: `scripts/agents` writes an `owner` row for each such commit, so the ledger stays the complete list of what reached `main`.
+  An owner commit is identified by a **verified signature**, not by a trailer or a git identity: the commit must verify (`git verify-commit` with the allowed-signers format) against a key listed under `owner.signers` in the allow-list. A commit with an owner author name and no verifying signature is
+  **not** an owner commit. This is the recommended identification; the owner may prefer another (Question 5), and until the owner supplies a signer the `owner` role cannot be used at all (fail closed).
+- **Local-model assistance.** An assisting local model gets an `assist` row (model, REF, what it touched). Its row never attributes a commit. The change reaches `main` only as a commit **authored by an allow-listed frontier author role that reviewed and committed it**, recorded as such; a commit whose only row is `assist` is
+  unattributed and refused. The tooling cannot tell whether the frontier author really reviewed the assistant's work (9.1); it can only make the declaration explicit and durable.
+
+#### 9.5 What the check requires
+
+`scripts/verify provenance check [BASE..HEAD]` (offline; reads the ledger, `origin/main` and git) passes iff:
+
+1. the allow-list parses (9.3) and the ledger chain verifies;
+2. **every commit** in `merge-base(origin/main, HEAD)..HEAD`, merge commits included, is the produced SHA of at least one ledger row whose role is an author role (or a verified-signature `owner` row), whose REF is the PR's ticket, whose model is in the allow-list and whose tier is at least the role's minimum;
+3. the diff does not touch the enforcement set (9.8), or, if it does, it is reported as `PRIVILEGE CHANGE` and `verify check` refuses to *auto-merge* it (the owner merges, Question 6);
+4. for a PR, the verifier verdicts (`verify mark`, #368) were accepted only with a `done` row of a verifier role, a model of at least `large`, the PR number and the SHA. A `fail` verdict is accepted with no row (fail-safe), and an owner override at the round cap
+   (ADR 0001, `docs/WORKFLOW.md`) is a visible `override` row that names the owner's comment.
+
+A SHA is the commit as pushed: a later amend or rebase changes it, the new SHA has no row, and the check refuses it until it is recorded (so the record is made after the history is final).
+
+#### 9.6 Where it runs: locally first (owner ruling 2026-12-12)
+
+There is **no CI-only check**. The one implementation, `scripts/verify provenance check`, is run:
+
+- **in `scripts/gate`, every time.** What it does depends on what the host holds, and it says which: with a ledger it runs the whole of 9.5 over `origin/main..HEAD` and **fails** on any gap; **without a ledger** (a contributor's clone, CI) it still parses and checks the allow-list from `origin/main`, runs its own
+  tooling tests, and prints `provenance: no ledger on this host, unproven` and **passes with that warning**. On the controller host `WARDENLENS_REQUIRE_LEDGER=1` (set in its profile, like `WARDENLENS_REQUIRE_VAULT` for the vault scan) turns that warning into a failure, so the controller cannot run an unproven gate by mistake.
+- **in `scripts/verify check`**, which is the merge authority, and which refuses any PR whose head has no `verify/provenance` status. Here "no ledger" is a **refusal**, not a warning.
+- **in CI as a mirror**: CI runs what `scripts/gate` runs, so it gets the warning, and **no merge decision depends on it**.
+
+The status `verify/provenance` is posted by `scripts/verify provenance mark PR` only after the check passed on that exact head SHA, in the format the trust rule of `scripts/verify` already requires (creator is the operator, not a bot, description starts with
+`Opus provenance verification`, then the head hash). It is a **mirror of a local result** exactly as the existing `verify/*` statuses are, never an independent check. (CI today runs its own shellcheck and tooling-test lines rather than `scripts/gate` itself, so they have drifted;
+making CI call `scripts/gate` is a follow-up.)
+
+#### 9.7 Branch protection, and the public contributor
+
+- **Branch protection is a mirror and is not available on this plan (ADR 0001, owner decision 2026-11-22: tooling-only enforcement).** The epic's "require `verify/provenance` in branch protection" (#370) is therefore reconciled as: *if* the plan ever allows required status contexts, the owner adds
+  `verify/provenance` next to the three `verify/*` contexts and CI. Until then **`scripts/verify check` and the gate are the enforcement**, and #370 stays blocked and is not an acceptance criterion of the provenance work.
+- **A public contributor's pull request.** A contributor has no ledger rows and cannot have any (the ledger is on the controller host, outside the repository). Such a PR is **not merged as it stands**: `scripts/verify check` refuses it (its commits are unattributed). The contributor can run `scripts/gate` locally and
+  sees the `no ledger on this host, unproven` warning, which the contributor's guide explains. The maintainer treats the PR as a proposal in one of two ways: (a) the owner reviews it and **adopts** it as the owner's own signed commits (role `owner`, recorded; the contributor is credited in the message, which proves nothing), or (b) the ticket is
+  implemented again by an allow-listed frontier agent through the normal workflow, using the PR as a reference. Neither path lets a contributor's commit reach `main` unrecorded.
+
+#### 9.8 The SEC-11 enforcement set, extended
+
+SEC-11's set (the pinned files, the pin file, the code that checks them) gains, as **privilege-change files** that need a full `diff -u` review and, for a PR, the owner's merge:
+
+1. `.claude/hooks/provenance/allowlist.json` and its staged copy `scripts/hooks-staged/provenance-allowlist.json`;
+2. its pin line in `scripts/hooks-staged/REVIEWED_DIFF`;
+3. the provenance check code: the `provenance` subcommand of `scripts/verify`, the ledger functions of `scripts/agents` (and any `scripts/lib/` file they source), the mapping table in `scripts/tests/lib/hook-pairing.sh`, and the tests `scripts/tests/verify.test.sh` and `scripts/tests/agents.test.sh`;
+4. the `scripts/gate` line that runs the provenance step and the tooling-test loop that covers it.
+
+A new shell file in the set must be added to the shellcheck lists of `scripts/gate` **and** of `ci.yml` (which only the owner edits). The text of SEC-11 in `docs/CODING_GUIDELINES.md` is updated by #369.
+
+## Decision
+
+1. **Modes:** `privacy` < `agents` < `backup` < `full`, default `privacy`, one `Ord` enum; the table of section 1; anything not named needs `full`.
+2. **One inventory table (2.2)**, E1 to E15, with five peer classes (2.1); `EgressPurpose` has one variant per purpose of E1 to E12; a class absent from a purpose's rows is denied in every mode.
+3. **Inbound:** the accept loop admits loopback, private and tailnet in every mode, public only in `full`, special never; `api.allow_cgnat_bind` stays an ungated bind opt-in.
+4. **Choke point:** pure `mode` module and `Connector` port in core; adapter crate `wardenlens-egress` (core only; only `cli` depends on it); decide before DNS, resolve once, refuse if any answer fails (or more than 16 answers), connect only to a vetted address, never re-resolve,
+   log without hosts; the `clippy.toml` list of 4.7; retina dialled by an approved IP literal over TCP; UDP discovery through `Connector::datagram`; four proof layers including a `strace` audit.
+5. **Mode storage:** option A (config ceiling plus index-held effective mode), typed confirmation, append-only audit, atomic change, downgrade at once with the disabled list, live connections closed, 1 s plus SIGHUP watch, fail closed to `privacy`.
+6. **Config gating:** `MODE_GATED_KEYS` or `NO_EGRESS_KEYS`, exactly one; refusal `config: <key> needs mode <needed> (current: <current>)`.
+7. **Exposure:** health `mode`, `wardenlens status`, `GET` and `PUT /api/v1/mode`, the bootstrap key `mode`, the UI badge and Settings section.
+8. **Agent tooling:** fixed binary and fixed config path, fail closed to `privacy`, `scripts/ops` the only path, redaction via `vault redact` from `agents`, mode governs deployments (not the public repository).
+9. **Provenance:** tiered allow-list at `.claude/hooks/provenance/allowlist.json` read from `origin/main`, hash-chained ledger with published head, `verify/provenance`, owner-authored commits exempt and recorded (decision 2026-12-12), the check in `scripts/gate` and `scripts/verify check`
+   (no CI-only check), local models `assist` only.
+
+## Downstream tickets
+
+What changes for each ticket this ADR amends. Titles and bodies of the tickets marked **(unread)** were not available to this spike (no network, no tracker access); the controller must confirm the "what changes" cell against the ticket body before filing the amendment.
+
+| Ticket | What changes |
+|---|---|
+| #317, #318, #319, #322, #323, #324 **(unread)** | Whatever they build, a code path that connects out takes a `C: Connector` and one `EgressPurpose` (a new purpose is a new row of 2.2 first); a configuration key it adds is in `MODE_GATED_KEYS` or `NO_EGRESS_KEYS` (6); a route that needs a mode answers `409 mode_forbids`. A ticket in this list that sends data off the host (notifications, backup, update check, a cloud model) is a row E9 to E12 and needs the mode named there. |
+| #327 | The vendor-accounts Settings section is disabled below `full` with "needs mode full"; its routes answer `409 {"error":"mode_forbids"}` (ADR 0012 section 8.2, confirmed); `DELETE` and `GET` work in every mode. |
+| #328 | Row E5: purpose `restream_upstream`, `privacy`, `Loopback` and `Private` only, tailnet excluded, IP literal. If the connector is not in the tree when #328 lands, it connects through the plain `TcpStream` after the config-time class check and a follow-up replaces that line (ADR 0013 constraint). |
+| #329 | `docs/deploy.md`, `docs/config.example.toml` and `docs/config.docker.toml` document `[mode]` (ceiling) and the fixed config path that the agent tooling reads; the compose example keeps `privacy`. |
+| #341 | Takes the next ADR number. ICE servers are purpose `ice_server`, rows E6 (LAN, tailnet: `privacy`) and E7 (public: `full`); **no ICE server is contacted unless `decide` allows it** (ADR 0008's sentence becomes this rule); its UDP goes through `Connector::datagram`'s sibling for ICE, which #341 specifies; WebRTC signalling stays on the TLS listener. |
+| epic #25 | Row E12: a cloud model call needs `agents`, is opt-in per feature, goes through the connector, and the feature's opt-in **names the payload class** it sends (metadata, snapshot, clip; Question 7). A model server on the LAN is not a row yet (Question 4). |
+| #346 to #370 | #346 encodes 2.1 and 2.2 and the 4.2 order. #349 adds the datagram path and the 16-answer cap. #350 is 4.4. #352 is option 4.6 (IP literal, TCP only). #354 uses the list of 4.7 and measures each path. #356 and #357 implement the section 5 watch and fail-closed. #359 and #360 use the codes of section 5. #362 adds the `strace` layer (4.8). #363 and #364 are section 8 (#364 owner-installed). #365 is 9.4; #366 is 9.3 with the location and mapping change decided there; #367 is `scripts/verify provenance check` and `mark`, **also run by `scripts/gate`**; #368 is 9.5.4; #369 mirrors this ADR and edits SEC-11 (9.8); **#370 is a mirror only (9.7)**. |
+| ADR 0001, 0002 (section 4), 0004 (sections 8, 9), 0009 (6.4, 6.5), 0012, 0013 | Back-reference lines are added to each header by this PR. ADR 0013's "inventory needs one row" is E5. ADR 0012's section 8 requirements E1 to E4 are met by 4.2 (E1 and E2 by `egress` being the only socket maker, E3 by 4.3, E4 by ADR 0016's client). |
+
+## Consequences
+
+- **Easier:** one place to read what can leave the host (2.2); a new destination cannot ship without a table row and a mode; a stolen admin session cannot raise the mode above the host's ceiling; tests are table-driven from one literal.
+- **Harder:** every outbound call takes a `C: Connector` generic, which touches `onvif`, `ingest`, `restream`, `cli` and the vendor crates; `retina` stays an exception handled by the IP-literal rule and a pin test; configuration must be written in the order *ceiling, mode, key*.
+- **Must now be done:** the tickets #346 to #370; the owner installs the hook drafts of #364, the allow-list of #366 and, if wanted, signs commits; `scripts/gate` gains the provenance step.
+- **Optional hardening, not relied on:** deploy the container with an egress-restricted network or a host firewall allowing only the camera VLAN, and run cloud agents on a different host than the deployment, so that "agent tooling can edit the mode" is not possible at all.
+- **Cost accepted:** the ledger asks the controller to record rows (an extra command per agent run), and a rebased branch needs its commits recorded again.
+
+## Residual risks
+
+1. **DNS queries for camera names** leave for the system resolver (E13). A name in the camera record is sent to whatever resolver the host uses, which may be a public one. Mitigations that do not need a change here: use IP literals (ADR 0013 already requires one for the restream). Rejected: refusing names in `privacy`
+   (breaks every owner who uses DHCP names). A future key `egress.ip_literal_only` is possible.
+2. **The vendored retina is not linted.** The IP-literal rule and the pin test constrain it, and the `strace` layer observes it, but a future retina update that adds a dial site is caught by the pin test only when it is run, and retina's own internals are not proven.
+3. **The guard is best effort** (ADR 0001 gaps). Agent tooling's mode check is a safety net against mistakes; an agent with a shell as the operator can run `wardenlens mode set` within the ceiling or edit the host file (section 8).
+4. **A proxy hides the client.** A trusted or on-host reverse proxy that does not forward the client address makes the proxy's class the only one seen, so a public reverse proxy on the host can serve internet clients while the mode says `privacy`. What `tailscale serve` forwards is **not documented** (Tailscale facts of #372) and is UNMEASURED here.
+5. **Redaction is value-based.** `vault redact` removes vault values, not event times, counts or ids (section 8); a cloud agent in `agents` sees those.
+6. **The ledger is a declaration** (9.1) and the model id is the harness's configuration, not a vendor attestation. Signed owner commits are verified; model identity is not.
+7. **Host-level and child-process traffic** (OS updates, time sync, container pulls, `tailscaled`, any tool a child process runs) is outside the connector and the lint. The `strace -f` layer sees child processes of the test run but not production hosts.
+8. **A public camera's `ip_restricted` statement is not verified** (2.3).
+9. **The mode table is the policy**: if a row is wrong the software obeys the wrong row. The table is reviewed with this ADR and every change to it is an ADR amendment.
+
+## Questions put to the owner
+
+Each with the options and the recommendation; the ADR is written with the recommendation.
+
+1. **The allow-list contents.** Which exact model ids, in which tier (`medium`, `large`, `huge`), and the role minimums of 9.2 (ruling 2026-11-29 (2) fixes them: planning and review `large`, implementer `medium`). *Needed by #366; the placeholder shows the format only.*
+2. **Mode storage.** A (ceiling plus index, two acts to raise; **recommended**), B (one config key), or C (key plus acknowledgement).
+3. **A camera at a tailnet address (`100.64.0.0/10`).** Denied in every mode (**recommended**, fail closed), or allowed in `privacy` (it is not cloud; the traffic may use a relay), or allowed from `full`.
+4. **LAN targets of backup, notification and a runtime model.** Today they need the mode named in their row (**recommended**: fail closed, nothing is built yet), or `privacy` for LAN and tailnet targets with a new row each. A LAN model server fits the epic's local-model direction and is likely the first such row.
+5. **How an owner commit is identified.** A verified SSH signature against a key in the allow-list (**recommended**), a declared override entry by the controller (weaker: the controller declares it), or the GitHub account of the PR author (weak: not available offline). Until one is chosen the `owner` role is unusable.
+6. **PRs that touch the enforcement set** (9.8) are merged by the owner only, never by the controller's `gh pr merge` (**recommended**), or merged by the controller after the usual verification.
+7. **Runtime model payloads (E12).** Each opt-in names a payload class (`metadata`, `snapshot`, `clip`) and the default is none (**recommended**), or one switch per feature with no class.
+8. **Fail-closed restore.** After a failed read of the effective mode the service falls to `privacy` and returns to the stored mode on the next good read without an audit row (**recommended**), or stays in `privacy` until the operator runs `mode set`.
+
+## Unmeasured, and not read
+
+- The workspace-crate `wrappers` ban in `deny.toml` (4.5); `serve` under `strace` (4.8); the clippy paths of 4.7 other than `connect`, `send_to`, `lookup_host`, `to_socket_addrs`, `HttpConnector` and the `#[expect]` suppression; unprivileged user namespaces on other hosts.
+- The forwarded-address behaviour of `tailscale serve`, and how the tailnet is told from an ISP carrier-grade-NAT peer (both ADR 0015).
+- The titles and bodies of #317, #318, #319, #322, #323 and #324; the list in the ticket names them as amended and nothing in the repository describes them.
+- That `scripts/hooks-staged` pairing accepts a mapped installed path (a change to `hook-pairing.sh`, specified here and not made); the exact shape of the contributor guide text.
+- GitHub branch-protection availability is taken from ADR 0001 (2026-11-22) and was not re-checked.
