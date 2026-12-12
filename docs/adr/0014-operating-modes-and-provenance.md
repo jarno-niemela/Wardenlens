@@ -63,6 +63,7 @@ Constraints: no `unsafe`, no panics (ERR-1); core is pure (ARCH-1) and ports are
 | **2026-12-12** | **Runtime-model payload classes (Q7):** per feature, opt-in, none by default. | row E12, 6 |
 | **2026-12-12** | **After a failed read of the effective mode the service returns to the stored mode on the next good read, with a log line and no audit row (Q8).** | 5 |
 | **2026-12-12** (ADR 0015 rulings) | Private and internal addresses and the tailnet are allowed in every mode. A public listen address, or a wildcard that covers a public address, is an explicit opt-in that needs `full` (the old-fashioned public web page is supported in `full`). `wardenlens doctor` detects UPnP port mappings (LAN SSDP plus SOAP to the router) in any mode. A Tailscale sidecar is the default deployment. | 3, row E16, row E15 |
+| **2026-12-12** | **Shared account for agents (owner, verbatim): "No need for separate github account for agent".** The controller host keeps using the owner's GitHub account and token; a separate machine account was considered and declined. | 9.4, residual risk 10 |
 
 ## Options and decisions
 
@@ -442,7 +443,7 @@ model is simply not listed (and a listing does not prove locality either way; 9.
   3. for a commit whose committer is `web-flow` (made in the web UI or by a merge or update-branch button), `commit.verification.verified` is `true` (GitHub signs those);
   4. no commit of the PR is the produced SHA of an agent author row (a commit an agent wrote is judged as the agent's, whoever pushed it).
   Anything else is not an owner PR: its commits need author rows (9.5). A commit pushed straight to a branch with no PR cannot be an owner commit here (the check runs on PRs).
-- **What the GitHub check trusts, and what it cannot show.** It trusts **GitHub** (that the login on a PR and a `web-flow` signature are real) and **the operator's token** (the API answers come through it). `author.login` is derived from the commit's author **email**, which git lets anyone set, so conditions 2 and 3 alone prove little; the authenticated facts are the PR opener (1) and the `web-flow` signature (3). **If the controller's agents push with the owner's own account or token, GitHub cannot tell the owner from an agent: an agent PR would satisfy 1 and 2.** Condition 4 and the ledger are then the only separation, and the ledger is the controller's declaration (9.1). The recommended deployment gives the controller host a **separate machine account** for its pushes, so the owner login really is the owner; this ADR recommends it and does not require it.
+- **What the GitHub check trusts, and what it cannot show.** It trusts **GitHub** (that the login on a PR and a `web-flow` signature are real) and **the operator's token** (the API answers come through it). `author.login` is derived from the commit's author **email**, which git lets anyone set, so conditions 2 and 3 alone prove little; the authenticated facts are the PR opener (1) and the `web-flow` signature (3). **If the controller's agents push with the owner's own account or token, GitHub cannot tell the owner from an agent: an agent PR would satisfy 1 and 2.** Condition 4 and the ledger are then the only separation, and the ledger is the controller's declaration (9.1). A separate machine account for the controller's pushes would restore that distinction; **the owner considered it and declined it on 2026-12-12** ("No need for separate github account for agent"), so the controller host keeps using the owner's account and token. With that ruling, **GitHub cannot tell the owner from an agent**, and the hash-chained ledger and the guard hooks are the only separation.
 - **Offline.** The API check cannot be made without the network. In `scripts/gate` an offline run reports `provenance: owner commits unverified (offline)` and **passes with that warning** (with `WARDENLENS_REQUIRE_LEDGER=1` on the controller host it fails, exactly like a missing ledger); agent-authored commits are still fully checked offline from the ledger. In `scripts/verify check`, which needs `gh` anyway, an API failure is a **refusal**. Nothing is cached: a cached answer would outlive a changed PR. This keeps the ruling "no CI-only checks": the check runs locally with the operator's token, and the status it posts is a mirror.
 - **Local-model assistance.** An assisting local model gets an `assist` row (model, REF, what it touched). Its row never attributes a commit. The change reaches `main` only as a commit **authored by an allow-listed frontier author role that reviewed and committed it**, recorded as such; a commit whose only row is `assist` is
   unattributed and refused. The tooling cannot tell whether the frontier author really reviewed the assistant's work (9.1); it can only make the declaration explicit and durable.
@@ -545,7 +546,7 @@ What changes for each ticket this ADR amends. #317, #318, #319, #322, #323 and #
 7. **Host-level and child-process traffic** (OS updates, time sync, container pulls, `tailscaled`, any tool a child process runs) is outside the connector and the lint. The `strace -f` layer sees child processes of the test run but not production hosts.
 8. **A public camera's `ip_restricted` statement is not verified** (2.3).
 9. **The mode table is the policy**: if a row is wrong the software obeys the wrong row. The table is reviewed with this ADR and every change to it is an ADR amendment.
-10. **Owner identity rests on GitHub and the token** (9.4): with one shared account, GitHub cannot tell the owner from an agent; the ledger is then the only separation.
+10. **Owner identity rests on GitHub and the token** (9.4). The controller host uses the owner's account and token (owner ruling 2026-12-12), so GitHub cannot tell the owner from an agent: the hash-chained ledger and the guard hooks are the only separation, and both are best effort (ADR 0001) and the ledger is the controller's own declaration (9.1). **An owner-exempt commit is therefore only as trustworthy as the controller host.**
 
 ## Owner answers (2026-12-12)
 
@@ -560,7 +561,7 @@ The eight questions of the first draft were answered the same day; the ADR now s
 7. **Runtime-model payloads:** a payload class per feature opt-in, none by default (row E12, section 6).
 8. **Failed mode read:** returns to the stored mode on the next good read, with a log line and no audit row (section 5).
 
-**Still open for the owner:** the ids and tiers of other vendors' models (#366); whether the controller host gets a separate GitHub machine account (9.4, recommended).
+**Still open for the owner:** the ids and tiers of other vendors' models (#366).
 
 ## Unmeasured, and not read
 
