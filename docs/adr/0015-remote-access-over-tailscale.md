@@ -32,8 +32,8 @@ exactly (quoted from the ticket):
 | ruling | where this ADR reflects it |
 |---|---|
 | Tailscale is the recommended default for remote access. | Decision 1; `remote.access` is the one documented remote setting (section 6). |
-| Remote access works without a single internet-visible port. | Sections 1, 2, 11: no listener is public or wildcard below `full`; serve, not funnel; the doctor and a manual scan check it. Residual R3 (tailscaled's own UDP port mapping, U13) is stated, not hidden. |
-| Tailscale peers (100.64.0.0/10, fd7a:115c:a1e0::/48) are allowed in every operating mode, privacy included. Tailscale coordination and DERP are the one named external dependency in privacy. Any other internet exposure needs mode `full`. | Section 3 (peer table: a tailnet peer is admitted in every mode), section 12 (the rows). **One interpretation is put to the owner as Q3:** the ranges name tailnet peers, but an address in the ranges proves nothing by itself (ISP carrier-grade NAT shares 100.64.0.0/10; fd7a:115c:a1e0::/48 is not documented as a range, U10), so a peer is a "tailnet peer" because of the listener it arrived on. |
+| Remote access works without a single internet-visible port. | Sections 1, 2, 11: no listener is public, and no wildcard covers a public address, below `full` (owner ruling Q1, 2026-12-12: public needs `full`); serve, not funnel; the doctor and a manual scan check it. Residual R3 (tailscaled's own UDP port mapping, U13) is stated, not hidden. |
+| Tailscale peers (100.64.0.0/10, fd7a:115c:a1e0::/48) are allowed in every operating mode, privacy included. Tailscale coordination and DERP are the one named external dependency in privacy. Any other internet exposure needs mode `full`. | Section 3 (peer table: a tailnet peer is admitted in every mode), section 12 (the rows). **One interpretation, confirmed by the owner as ruling Q3 on 2026-12-12 ("by arrival"):** the ranges name tailnet peers, but an address in the ranges proves nothing by itself (ISP carrier-grade NAT shares 100.64.0.0/10; fd7a:115c:a1e0::/48 is not documented as a range, U10), so a peer is a "tailnet peer" because of the listener it arrived on. |
 | HTTP uses TLS off localhost (ADR 0009, #275), on the tailnet too. | Decision 1: the browser leg is TLS terminated by tailscaled; the leg tailscaled to Wardenlens is plain HTTP on **loopback only**, which ADR 0009 section 8.1 permits. Headscale direct binds use the TLS listener of ADR 0009 (section 8). |
 | Internet clients get fMP4 over wss, LAN clients get h2 HTTP live (ADR 0008). This ADR decides which class a tailnet peer is. | Decision 4: **`Remote`**, so wss. |
 
@@ -49,7 +49,7 @@ Facts about the code that shape the decisions (read 2026-12-12):
 - `docs/config.example.toml` shows `trusted_proxies = ["127.0.0.1/32"]` as an example. With `tailscale serve` that line is the hole above. Section 4
   forbids it, and #374 corrects the comment.
 - `docs/config.docker.toml` listens on `0.0.0.0:8080` with `allow_unspecified_bind = true` inside the container (ADR 0004 section 9, ADR 0009 section 8.8).
-  That is the conflict of item 2 and **owner question Q1**.
+  The owner's ruling Q1 (2026-12-12, below) judges that case by what the wildcard covers, not by the literal `0.0.0.0` (section 2).
 - The cli already depends on `hyper` with `client` and `http1`, on `hyper-util` with `tokio`, on `tokio` with `net` (which has `UnixStream`) and on
   `serde_json`. No new crate is needed (section 13).
 
@@ -102,7 +102,7 @@ Documented (source key in section 15; all read 2026-12-12):
 | Headscale | serve and `cert` unsupported or unlisted (F10) | `cert` unlisted; own certificate | unknown |
 | Post-quantum key exchange | not ours, U12 | ours (ADR 0016), measured | not ours |
 
-**Item 2, the Docker listener.** In the answer to Q1 (section 2).
+**Item 2, the wildcard and the Docker bridge.** Settled by the owner's ruling Q1 of 2026-12-12 (section 2); the options A, B and C of the first draft are dropped.
 
 **Item 7, deployment.** H: `tailscaled` as a host package; S: a Docker sidecar sharing the network namespace.
 
@@ -138,42 +138,67 @@ What the proxy is documented to do, and what the design assumes:
 - **Certificate Transparency (F4, U14).** The node's name is published. The guide (#385) tells the owner to give the node a neutral name that says nothing
   about the site.
 
-### 2. The listener set, and the Docker question
+### 2. The listener set, and how a wildcard is judged
+
+**Recommended configuration: internal (private) addresses plus Tailscale.** Internal IPs and the tailnet are allowed in every mode. The "old-fashioned
+web page" (a public listener with TLS) is a **supported `full`-mode setup**, an explicit opt-in. **Owner ruling Q1, 2026-12-12 (verbatim):** "I think the
+wording has got corrupted, the original idea was to listen to internal IP ranges and tailscale, except if the user has configured public address and direct
+visibility. So recommended configuration is internal IPs only and tailscale, but project must support old fashioned web page as well if someone wants that."
+Follow-up, same day: "Yes, public needs full". Consequences recorded: (a) a public address, or a wildcard that covers one, needs `full` and an explicit
+public-bind key with TLS; (b) a wildcard is fine when everything it covers is private or tailnet; (c) the Docker case is judged by what the container can be
+reached on, not by `0.0.0.0`. This replaces the epic's wording "no wildcard bind below `full`".
 
 `api.listen` **stays one address.** The proxy gets its own key, `remote.proxy_listen` (section 6). Listeners per supported setup:
 
-| setup | primary (`api.listen`) | proxy (`remote.proxy_listen`) | other |
+| setup | primary (`api.listen`) | proxy (`remote.proxy_listen`) | mode |
 |---|---|---|---|
-| L1 loopback only (development, today's default) | `127.0.0.1:P` plain | none | none |
-| L2 LAN TLS (ADR 0009 section 8.4) | LAN address `:P`, TLS | none | none |
-| L3 host `tailscaled`, Wardenlens as a host service or `network_mode: host` | `127.0.0.1:P` plain, or a specific LAN address with TLS | `127.0.0.1:Q` plain, `remote.access = "tailscale"` | none; serve target is `http://127.0.0.1:Q` (F3) |
-| L4 Docker sidecar (decision 7) | the tailscale container's **fixed private address** `:P` with TLS (Q1 option A), or loopback only | `127.0.0.1:Q` inside the shared network namespace | none |
-| L5 Headscale without serve (section 8) | the tailnet address `:P`, TLS, `api.allow_cgnat_bind = true` | none | none |
+| L1 loopback only (development, today's default) | `127.0.0.1:P` plain | none | any |
+| L2 LAN TLS (ADR 0009 section 8.4) | LAN address `:P`, TLS | none | any |
+| L3 host `tailscaled` (host service or `network_mode: host`) | `127.0.0.1:P` plain, or a specific LAN address with TLS | `127.0.0.1:Q` plain, `remote.access = "tailscale"`; serve target `http://127.0.0.1:Q` (F3) | any |
+| **L4 Docker sidecar (decision 7, the default)** | `0.0.0.0:P` inside the container with TLS and `allow_unspecified_bind`, **judged below**, or loopback only | `127.0.0.1:Q` inside the shared network namespace | any |
+| L5 Headscale without serve (section 8) | the tailnet address `:P`, TLS, `api.allow_cgnat_bind = true` | none | any |
+| **L6 public web page** (old-fashioned) | a `Public` address, or a wildcard covering one, `:P`, TLS, `allow_public_bind = true` (and `allow_unspecified_bind` for a wildcard), `allowed_origins` of the public name | optional | **`full` only** |
 
 `remote.proxy_listen` is a loopback address (checked as a loopback class, any mode), plain HTTP, never TLS, and **never the same address and port as
 `api.listen`**. A request that arrives on it is **by definition a tailnet request** (decision 4). It is the one change that makes the class independent of
 U1. A local process can also connect to it; that process is classed `Remote` (the fail-safe class) and must still authenticate, so a local process gains nothing.
 
-**Q1 (OPEN, put to the owner; recorded 2026-12-12, answer pending).** The epic says a wildcard bind below `full` is refused. The Docker bridge deployment
-listens on `0.0.0.0` inside the container, because the container's own address is not known at config time (ADR 0004 section 9, ADR 0009 section 8.8). Both
-cannot hold. Options:
+**How a wildcard is judged (the exact rule).** A wildcard is `0.0.0.0`, `::` or `::ffff:0.0.0.0`. The set it **covers** is every address of every interface
+in the process's own network namespace: for `0.0.0.0` the IPv4 ones; for `::` and `::ffff:0.0.0.0` both families (Linux dual-stack default; the task
+confirms it with the socket option it sets). The set comes from the interface list of section 11 (`/proc/net/if_inet6` and `/proc/net/fib_trie`, no crate).
+Each covered address is classed by the one classifier. Verdict, a pure function in core that takes the list as an argument (core does no I/O):
 
-- **A. Keep the ruling as written; give the container a fixed address.** Compose puts the tailscale (or wardenlens) service on a user-defined bridge network
-  with a fixed `ipv4_address` (a private address, class `Private`), and `api.listen` names it. `api.allow_unspecified_bind` then matters only in `full`.
-  Cost: one more compose block (#384, #329), and the owner edits the live config and compose once. No change to the classifier.
-- **B. Allow a wildcard below `full` when no interface of the process's network namespace has a public address** (checked at start and rechecked by the
-  doctor and on a timer). Cost: contradicts the ruling's wording, adds interface enumeration to the start path, and the check is time-of-check (a global
-  IPv6 address appearing later); in a container it is always true, so it would permit `0.0.0.0` in every Docker deployment.
-- **C. Keep `allow_unspecified_bind` working in every mode as today.** Rejected here: it is the ruling's exception without a limit.
+| covered set | below `full` | `full` |
+|---|---|---|
+| only `Loopback`, `Private`, `UniqueLocal`, `LinkLocal`, `Cgnat`, `TailnetV6` | **accepted**, needs `allow_unspecified_bind`, TLS (a wildcard is never loopback) and non-empty `allowed_origins` (ADR 0009 section 8.2) | same |
+| at least one `Public` address | **refused**, error `WildcardCoversPublic` | needs `allow_public_bind` as well as `allow_unspecified_bind`, TLS |
+| the list could not be read, or exceeded its cap | **refused**, error `WildcardUnjudged` (fail closed: use a specific address) | accepted as in the first row only if `allow_public_bind` is also set |
 
-**Recommendation: A.** It keeps the ruling literal, fails closed, and needs no new code path. Until the owner answers, this ADR **writes the tables for A**
-(`Unspecified` refused below `full`) and marks that row "per Q1". #375 and #384 must not merge before the answer.
+`Cgnat` and `TailnetV6` count as tailnet: an ISP carrier-grade NAT address on an interface of the host would be judged the same (residual R11; the doctor
+reports `cgnat_bind` for a listener on one, not for a wildcard).
 
-**Migration for an existing deployment (no site values).** (1) Choose the setup of the table. (2) Docker bridge users: add the user-defined network with
-a fixed private address to compose, change `api.listen` to that address, set `allow_unspecified_bind = false` (Q1 option A), publish the port on the LAN
-address as today. (3) Add `[remote]` and, for Tailscale, the sidecar of decision 7. (4) Run `wardenlens config check` and `wardenlens doctor`. (5) The live
-deployment is migrated by the owner **before** any build with these rules is deployed to it (#375 security note, #389). The config check names each refused
-key (section 3).
+**When the judgement is made, and what happens when an address appears later.** (1) **At serve start, before any bind** (exit 2, the port stays free): config
+load cannot do it because it reads no interface, so config load applies the static rows of section 3 and `wardenlens serve` applies the wildcard rows. (2) **On
+every accepted connection, by the connection's own local (destination) address** (the accept loop reads it from the socket, no I/O): a connection whose
+local address is `Public` is closed unread below `full`, exactly as a `Public` source is (section 3, peer table). That enforces the rule at once when a
+public address appears after start (a global IPv6 address from router advertisement, a hot-plugged interface), with no timer in the safety path.
+(3) A timer (30 s, a `/proc` read, no netlink) re-runs the judgement for **reporting only**: on the first change to "covers a public address" below `full` it
+logs one `warn` line without an address, and `wardenlens doctor` reports `wildcard_global_interface`. The listener is **not** closed (LAN access must not
+depend on an address elsewhere), because rule (2) already refuses every connection to that address.
+
+**Docker.** Inside a bridge container the namespace holds only container interfaces (a private address, loopback, and `tailscale0` under TUN), so a
+wildcard there is accepted below `full`: that is the intended outcome, since the container can be reached only on those addresses. **What the container
+cannot see is where the host publishes the port** (R9): a compose `ports:` entry on a public host address is invisible from inside. Defences: the compose
+default publishes on `127.0.0.1` or one named LAN address, never `0.0.0.0` (#384's static test, mutants for `0.0.0.0:P:P` and a bare `P:P`); the source rule
+refuses a public peer when Docker's NAT keeps the peer's address (it does not behind `docker-proxy`, ADR 0009 section 5.1: that is why the manual scan of
+section 11 is the check for a published port). `docs/config.docker.toml` keeps `0.0.0.0` and `allow_unspecified_bind = true` and passes the default-mode
+config check; no compose edit is forced by this ADR.
+
+**Migration for an existing deployment (no site values).** (1) Choose a setup of the table. (2) Docker bridge users change nothing in `api.listen`; they add
+`[remote]` and the sidecar of decision 7 if they want remote access, and check the published address (never `0.0.0.0`). (3) A bind on a `fd7a:115c:a1e0::/48`
+address now needs `allow_cgnat_bind` (section 3). (4) A deployment that is public on purpose raises the mode to `full` (ADR 0014) and sets `allow_public_bind = true`. (5) Run
+`wardenlens config check` and `wardenlens doctor`. (6) The owner migrates the live deployment **before** any build with these rules is deployed to it
+(#375 security note, #389).
 
 ### 3. Bind rules (amends ADR 0004 section 9) and the one table
 
@@ -194,27 +219,29 @@ The classifier (core, `bind.rs`) gains two classes carved out of today's:
 | `Loopback` | yes, plain allowed | yes | yes | yes |
 | `Private`, `UniqueLocal`, `LinkLocal` | yes, T | yes, T | yes, T | yes, T |
 | `Cgnat`, `TailnetV6` | yes, T, needs `allow_cgnat_bind` | same | same | same |
-| `Unspecified` | **refused** (Q1 option A) | refused | refused | needs `allow_unspecified_bind`, T, non-empty `allowed_origins` |
-| `Public` | **refused** | refused | refused | needs `allow_public_bind`, T |
+| `Unspecified` (wildcard) | judged by what it covers (section 2): accepted if all private or tailnet, needs `allow_unspecified_bind`, T, non-empty `allowed_origins`; **refused if it covers a `Public` address or the list is unreadable** | same | same | as the first row, and with a covered `Public` address also needs `allow_public_bind` |
+| `Public` | **refused** | refused | refused | needs `allow_public_bind`, T (the supported public web page, L6) |
 | `Refused` (documentation, multicast, reserved, embedded-IPv4 forms) | refused | refused | refused | **refused** |
 | `remote.proxy_listen` | loopback only, plain, needs `remote.access = "tailscale"`, in every mode | same | same | same |
 
-`full` permits a public or wildcard listener **only with its explicit key and TLS**; it never relaxes TLS, never admits `Refused`, and never turns on by
+`full` permits a public listener, or a wildcard that covers a public address, **only with its explicit key and TLS**; it never relaxes TLS, never admits `Refused`, and never turns on by
 itself. **Fate of `api.allow_cgnat_bind`: kept, unchanged in meaning, not implied by `remote.access`.** The Tailscale path needs no tailnet bind at all.
 The key now also covers `TailnetV6` (a bind that used to pass as `UniqueLocal` without it now needs the key: a one-line regression noted in the migration).
 It stays ungated by mode because it is the owner's explicit statement that the address belongs to a VPN, which only the Headscale fallback needs
-(Q3); an ISP carrier-grade NAT address bound with it is reachable by the ISP's other subscribers, which the doctor says (section 11, `cgnat_bind`).
+(owner ruling Q3, 2026-12-12); an ISP carrier-grade NAT address bound with it is reachable by the ISP's other subscribers, which the doctor says (section 11, `cgnat_bind`).
 
 **Refusal message (exact format, no address, ERR-5, ERR-6).** One typed variant, `BindNeedsMode { key, class, needed, current }`, rendered as
 
 ```
 api.listen needs mode full (current: privacy): a public listen address is internet exposure. Use Tailscale instead: set remote.access = "tailscale" and listen on loopback or a LAN address
-api.listen needs mode full (current: agents): a wildcard listen address is internet exposure. Use Tailscale instead: set remote.access = "tailscale" and listen on loopback or a LAN address
+api.listen needs mode full (current: agents): a wildcard listen address that covers a public address is internet exposure. Use Tailscale instead: set remote.access = "tailscale" and listen on loopback or a LAN address
 ```
 
-`class` is the fixed word `public` or `wildcard`; `current` is the effective mode (#357). The first sentence has the shape of #347's `NeedsMode` message so
-one test pattern covers both. The refusal comes **before** any bind (exit 2, the port stays free, #381). In `full`, a public or wildcard address without
-its key reads `api.listen needs api.allow_public_bind (or api.allow_unspecified_bind)`, naming the key, no address.
+`class` is the fixed text `public` or `wildcard that covers a public`; `current` is the effective mode (#357). The first sentence has the shape of #347's
+`NeedsMode` message so one test pattern covers both. The public-address refusal is at config load; the wildcard refusal is at serve start (section 2); both
+come **before** any bind (exit 2, the port stays free, #381). `WildcardUnjudged` reads `api.listen is a wildcard and the host's interface addresses could
+not be read: listen on a specific private address`. In `full`, a public address without its key reads `api.listen needs api.allow_public_bind`, naming the
+key, no address.
 
 **Peer classes admitted per mode (the inbound table for #358, and for ADR 0014).** The peer class is **where the connection arrived and what its source
 address is**. `Local` and `Remote` are the ADR 0008 live classes.
@@ -225,12 +252,13 @@ address is**. `Local` and `Remote` are the ADR 0008 live classes.
 | source `Private`, `UniqueLocal`, `LinkLocal` | admit | admit | admit | admit | `Local` if in `live.local_networks`, else `Remote` |
 | **connection on `remote.proxy_listen` (a tailnet peer)** | **admit** | **admit** | **admit** | **admit** | **`Remote`** (ruling: tailnet peers in every mode) |
 | source `Cgnat` or `TailnetV6`, on a listener whose own class is `Cgnat` or `TailnetV6` (the Headscale bind, section 8) | admit | admit | admit | admit | `Remote` |
-| source `Cgnat` or `TailnetV6`, on any other listener (Q3) | refuse | refuse | refuse | admit | `Remote` |
+| source `Cgnat` or `TailnetV6`, on any other listener (ruling Q3) | refuse | refuse | refuse | admit | `Remote` |
 | source `Public` (including through a router port forward that reaches a private bind) | refuse | refuse | refuse | admit | `Remote` |
+| connection whose **local (destination) address** is `Public` (a public address that appeared after a wildcard bind, section 2) | refuse | refuse | refuse | admit | by the source |
 | source `Refused` (documentation, multicast, reserved) | refuse | refuse | refuse | refuse | n/a |
 
 A refused peer is closed before any TLS or HTTP byte is read (#358). The `Public` row is the defence that matters most for item 11: **a router port
-forward cannot reach Wardenlens below `full`**, even to a listener bound to a private address, because the source of the forwarded connection is public. The
+forward cannot reach Wardenlens below `full`** (the UPnP check of section 11 reports the forward itself), even to a listener bound to a private address, because the source of the forwarded connection is public. The
 inbound gate counts such refusals and logs one rate-limited line without an address (#358, #381).
 
 ### 4. Peer handling (amends ADR 0008 section 8)
@@ -255,7 +283,7 @@ inbound gate counts such refusals and logs one rate-limited line without an addr
   mapping pointed at the primary listener is not caught. It is the owner's configuration, and `wardenlens doctor` reports it where the LocalAPI allows (U9).
 - **Throttle key (ADR 0009 section 5.3, risk 5).** A proxy-listener connection has **its own peer key**, separate from the loopback key, so a tailnet
   attacker no longer collides with the host's own browser. Within the tailnet all users share it, and ADR 0009's residual stands, narrowed: **one tailnet
-  device running one login at a time can make new tailnet logins answer `503`** (recovery: the CLI, ADR 0009 section 5.1). It is **accepted (Q2)** because the
+  device running one login at a time can make new tailnet logins answer `503`** (recovery: the CLI, ADR 0009 section 5.1). It is **accepted (ruling Q2)** because the
   only fix is to trust `X-Forwarded-For`, which a local process can forge and which may not exist (U1). If M1 shows the header is sent and the owner accepts
   that a local process picks its bucket (a risk that exists only on a shared host; in the sidecar the network namespace holds only wardenlens and tailscale), a
   later amendment may add `remote.trust_forwarded_for`. It is not built.
@@ -280,9 +308,9 @@ feature needs its own ADR and a proof of the proxy that U6 does not give today.
 | `remote.access` | `"none"` | exact lowercase `"none"` or `"tailscale"`; any other text refused without echoing it; a typed `RemoteAccess` enum | `NO_EGRESS_KEYS` (tailscaled's traffic is not Wardenlens's egress, section 12) |
 | `remote.proxy_listen` | `127.0.0.1:8081` | a socket address of class `Loopback`, port nonzero, not equal to `api.listen`; **refused when set and `remote.access = "none"`** (no silent ignore) | `NO_EGRESS_KEYS` |
 | `remote.tailscaled_socket` | `/var/run/tailscale/tailscaled.sock` (the convention; U9) | absolute, canonical, not inside a recording root, the database directory or the secrets directory (the existing path rules); used only when `remote.access = "tailscale"` | `NO_EGRESS_KEYS` (local IPC) |
-| `api.allow_public_bind` (new) | `false` | only meaningful for class `Public`; `true` with any other class refused (a stale key is an error) | `MODE_GATED_KEYS`: **`full`** |
-| `api.allow_unspecified_bind` (existing) | `false` | as today | `MODE_GATED_KEYS`: **`full`** (per Q1 option A) |
-| `api.allow_cgnat_bind` (existing) | `false` | as today, plus `TailnetV6` | `NO_EGRESS_KEYS` (Q3) |
+| `api.allow_public_bind` (new) | `false` | only meaningful for class `Public` or a wildcard covering one; `true` with a static class that is not `Public` and not a wildcard refused (a stale key is an error) | `MODE_GATED_KEYS`: **`full`** |
+| `api.allow_unspecified_bind` (existing) | `false` | as today; the wildcard verdict of section 2 applies at serve start | `NO_EGRESS_KEYS` (a wildcard over private addresses is allowed in every mode; over a public one `api.allow_public_bind` is the gated key) |
+| `api.allow_cgnat_bind` (existing) | `false` | as today, plus `TailnetV6` | `NO_EGRESS_KEYS` (ruling Q3) |
 
 Probe interval (15 s), timeout (2 s) and response cap (1 MiB) are constants, not keys (CHG-3). **`remote.access = "tailscale"` makes none of the
 bind refusals weaker:** it permits only the proxy listener.
@@ -373,7 +401,7 @@ Synthetic example, **syntax unmeasured (U11), #385 validates it**:
 
 ### 11. Exposure detection: `wardenlens doctor`
 
-All local, no network connection, no what-is-my-IP and no STUN (a dial counter of 0 is asserted by #379). Finding ids are fixed (the JSON output uses
+Doctor runs only when the owner runs it. Apart from the UPnP check below, which talks to the LAN gateway only, it makes no network connection: no what-is-my-IP and no STUN (a dial counter of 0 outside the gateway is asserted by #379). Finding ids are fixed (the JSON output uses
 them): 
 
 | id | severity | what | how |
@@ -385,6 +413,9 @@ them):
 | `funnel_unknown` | info | the funnel state could not be read; the policy is the control | n/a |
 | `remote_down`, `remote_login_required` | warn | the state of section 10 | probe |
 | `mode_full_exposure` | info | the mode is `full`, so internet exposure is permitted | config |
+| `upnp_mapping_to_wardenlens` | warn | an enabled TCP port mapping on the router points at one of this host's addresses and one of our listener ports | UPnP, below |
+| `upnp_mapping_to_host` | info | an enabled mapping points at this host on another port (for example tailscaled's UDP port, U13) | UPnP |
+| `upnp_unknown` | info | no gateway answered, or its answer was refused, hostile or over a bound: never reported as clean | UPnP |
 
 Warnings give exit 1; info never changes the exit; a config error is exit 2 (#379). **Interface enumeration needs no crate:** read
 `/proc/net/if_inet6` (one line per address: 32 hex digits, index, prefix length, scope, flags, name) and the `Local:` table of `/proc/net/fib_trie`
@@ -393,10 +424,34 @@ info, never as clean), Linux only. A port in core (`InterfaceAddrs`) lets the te
 files. **Docker blind spot (R9):** inside a container the list shows container interfaces, never the host's public address, so `wildcard_global_interface` is
 silent there; the container's published address is checked statically (#384) and by the manual scan.
 
-**UPnP/IGD detection (#386): rejected.** (1) The inbound gate refuses a public source below `full`, so a port forward cannot reach Wardenlens in the three
-lower modes (section 3, `Public` row). (2) It needs LAN multicast, SOAP and an XML parser, all fed by a LAN device that may be hostile (SEC-2). (3) It
-cannot see IPv6 pinholes or a static forward. If it is ever reopened, ADR 0014 needs this row: *UPnP/IGD mapping query*, minimum mode `privacy`, peers
-`Private` and `LinkLocal` only (the gateway), SSDP on the local segment only, opt-in flag `--upnp`, owner crate cli (doctor).
+**UPnP/IGD detection (#386): implemented, in every mode (owner ruling Q4, 2026-12-12, which reverses this ADR's first draft).** It is LAN only and never
+touches the internet; it runs only inside `wardenlens doctor` (`--no-upnp` skips it); `serve` never runs it. Specification, all bounds constants:
+
+- **Discovery.** One UDP `M-SEARCH` to `239.255.255.250:1900`, multicast TTL 1, search targets `urn:schemas-upnp-org:device:InternetGatewayDevice:1` and `:2`,
+  `MX: 2`, from an ephemeral port. Listen **3 s** in total; at most **8** datagrams of at most **2 KiB**; anything else is dropped. A response counts only if its
+  **source address is `Private` or `LinkLocal`** (a public source is ignored).
+- **`LOCATION`.** It must be `http://<IPv4 or IPv6 literal>:<port>/<path>`, at most 256 bytes, **no DNS, no redirect, no `https`**, and **the literal must equal the
+  datagram's source address** (a LAN device cannot point doctor at a third host: no SSRF). It is fetched with the hyper client already in the cli, timeout 2 s,
+  body cap **64 KiB**.
+- **Parsing hostile router XML.** A hand-written bounded scanner in core (pure, takes bytes): reject any `<!DOCTYPE` or `<!ENTITY` (no entity expansion; only the
+  five predefined entities are read, any other `&` is plain text), nesting depth at most **16**, at most **2000** elements, element text at most **256**
+  bytes, attributes ignored, input must be valid UTF-8; any violation is a typed error and the answer `upnp_unknown`. It extracts the `controlURL` of the first
+  service of type `urn:schemas-upnp-org:service:WANIPConnection:1`, `:2` or `WANPPPConnection:1`, which must be a path of at most 256 bytes on the same host and port.
+- **The one action.** `GetGenericPortMappingEntry` (read only), by SOAP `POST` to that path with `SOAPAction` for the service type found, `NewPortMappingIndex` from
+  **0 up to at most 127** (128 entries): stop at the first SOAP fault (714 `NoSuchEntryInArray` is the normal end) or any non-200, **2 s per request, 15 s
+  in all, 16 KiB per response**. No other action is ever sent: **`AddPortMapping`, `DeletePortMapping` and `GetExternalIPAddress` are never built** (a test
+  asserts the action name of every request; the last would put the public address into the process). Fields read: `NewInternalClient` (an IP literal, else the
+  entry is skipped), `NewInternalPort`, `NewExternalPort`, `NewProtocol`, `NewEnabled`; the description and lease are ignored and never output.
+- **Points at Wardenlens.** The entry is enabled, the protocol is `TCP`, **`NewInternalClient` equals one of this host's interface addresses (the section 11
+  list) and `NewInternalPort` equals the port of `api.listen` or of `remote.proxy_listen`** (a wildcard listener matches any host address). Then
+  `upnp_mapping_to_wardenlens` (warn). An enabled mapping to a host address on any other port is `upnp_mapping_to_host` (info). **Limits (R12):** from inside a
+  Docker bridge container multicast does not reach the LAN and the published host port differs from the container port, so doctor reports `upnp_unknown`: run it
+  on the host (or in `network_mode: host`) for this check. A UDP mapping, a static forward and an IPv6 pinhole are not seen.
+- **Output.** Fixed finding ids and fixed text: no address, port, router name or mapping description (SEC-6).
+- **Crates (SEC-8).** None: `tokio` `UdpSocket` (multicast TTL), `hyper` client and the hand-written scanner. A crate for XML or SSDP is not allowed without its own
+  SEC-8 review. Tests: a fake gateway on loopback (SSDP answer and SOAP), the hostile corpora above (a billion-laughs document, a depth bomb, 129 entries, a
+  `LOCATION` naming another host, a public source), each with a hang guard.
+- **ADR 0014 row:** section 12.
 
 **Manual external port scan (documented in #385, run by the owner).** From a network outside the LAN (for example a phone hotspot), scan every global
 address of the host (`<public-ipv4>` and each global IPv6 address): all TCP ports (`nmap -Pn -p 1-65535 <address>`) and the common UDP ports. Pass: **no
@@ -412,9 +467,10 @@ Wardenlens's and is reported to the owner as such. Also read `tailscale serve st
 | inbound from the proxy listener (tailnet peer) | `privacy` | `TailnetProxy` | cli accept loop (#358) | peer table in section 3 |
 | inbound from a direct `Cgnat`/`TailnetV6` source on a tailnet-bound listener | `privacy` | as above | #358 | peer table |
 | inbound `Cgnat`/`TailnetV6` source on any other listener, and `Public` sources | `full` | | #358 | peer table |
-| `tailscale funnel`, a port forward, a public reverse proxy, a `Public` or wildcard listener | `full` | | owner | `api.allow_public_bind`, `api.allow_unspecified_bind` are `MODE_GATED_KEYS` at `full`; funnel is detected, not prevented (section 1) |
+| `tailscale funnel`, a port forward, a public reverse proxy, a `Public` or wildcard listener | `full` | | owner | `api.allow_public_bind` is a `MODE_GATED_KEYS` row at `full` (a wildcard over private addresses is allowed in every mode); funnel is detected, not prevented (section 1) |
 | `wardenlens doctor` interface list | `privacy` | none (a local read) | cli | none |
-| UPnP/IGD query | not built; if built, row of section 11 | | | |
+| UPnP/IGD mapping query by `wardenlens doctor` (purpose `doctor/upnp`: SSDP multicast `239.255.255.250:1900` TTL 1 plus HTTP/SOAP to the gateway) | **every mode** (`privacy` and up): LAN only | `Private` and `LinkLocal` only (the gateway; a literal equal to the SSDP source, no DNS) | cli doctor (#386) | through the choke point's `Connector` with a vetted IP literal; opt-out `--no-upnp`; never run by `serve` |
+| outbound to a camera at a `Cgnat` or `TailnetV6` address | every mode, **treated like a LAN camera** (ADR 0014 ruling of 2026-12-12) | the camera peer classes include `Cgnat` and `TailnetV6` | camera drivers | nothing in this ADR restricts it; ADR 0013's exclusion of the Tailscale ranges is for the staging restream upstream only, a different purpose |
 
 Any other internet exposure needs `full`. **Where this ADR and ADR 0014 disagree, ADR 0014's inbound table wins, and this ADR's section 3 table is the
 input it was given.** A comment on #345 carries these rows.
@@ -431,25 +487,25 @@ interface crate (`if-addrs`, not in the tree) it needs its own SEC-8 review. No 
 |---|---|---|
 | **#373** core classifier | `TailnetV6` and `Public` classes (section 3), edges of both ranges and of the special-purpose list, IPv4-mapped rows, reference test for each, `check_bind` regression rows | planned; scope grows by `Public` |
 | **#374** `[remote]` config | section 6 keys, `proxy_listen` loopback and distinct rule, `trusted_proxies` loopback refusal, `api.allow_public_bind`, the **corrected example comment** in `config.example.toml` | planned |
-| **#375** bind refusal | tables and message of section 3, copied literally; Docker sample migrated per Q1 | **blocked on Q1** |
+| **#375** bind refusal | tables and message of section 3 (static rows at config load), the wildcard verdict function of section 2 (pure, takes the interface list; applied at serve start by #381); `config.docker.toml` stays valid in the default mode | planned, no longer blocked |
 | **#376** `RemoteState` | the five wire values and the pass-list mapping (section 10) | planned |
 | **#377** health | `"remote"` field, unauthenticated | planned |
 | **#378** exposure assess | the finding ids of section 11 | planned |
-| **#379** doctor | section 11, `/proc` adapter, no crate | planned |
+| **#379** doctor | section 11, `/proc` adapter, no crate; the interface list is shared with #381's wildcard judgement; the dial counter excludes the LAN gateway | planned, amended |
 | **#380** probe | section 10, hyper over `UnixStream`, caps | planned |
-| **#381** serve | refusal before bind, probe start, warnings; **also the proxy listener** unless the new task below takes it | planned |
+| **#381** serve | refusal before bind, the wildcard judgement of section 2 and its 30 s reporting timer, probe start, warnings; **also the proxy listener** unless the new task below takes it | planned |
 | **#382** classifier | rescoped: input `Arrival`, rows of section 4, `Tailscale-*` presence marker; no reliance on `X-Forwarded-For` for `TailnetProxy` | planned, rescoped |
 | **#383** fake proxy test | the proxy sends the headers **and** a case with none (U1), both classed `Remote`; forged `X-Forwarded-For` straight to the primary listener is `Remote`; identity header without a token is `401` | planned |
-| **#384** compose sidecar | decision 7; fixed private address (Q1 A); no funnel entry; serve target port equals proxy port | **blocked on Q1** |
+| **#384** compose sidecar | decision 7; published address never `0.0.0.0`; no funnel entry; serve target port equals proxy port | planned, no longer blocked |
 | **#385** guide | sections 9, 11 (manual scan), 8, neutral node name, host firewall hint, phone setup | planned |
-| **#386** UPnP | rejected (section 11) | **not planned** |
+| **#386** UPnP | section 11: bounds, the one read action, parsing limits, finding ids, hand-written, no crate; the ADR 0014 row | **planned again** (owner ruling Q4) |
 | **#387** cert reload for `tailscale cert` | option A holds no tailnet certificate; ADR 0009 section 8.6 already reloads a replaced file | **not planned** |
 | **#388** back-references | 0008 section 8, 0009 sections 5.3, 8.1, 8.7, 8.8 and risks 5, 9, 0014 inbound and mode tables (and the HSTS amendment of decision 1) | planned |
 | **#389** owner verification | the measurements M1 to M14 | planned (`agent:human`) |
-| **#358** inbound gate (epic #343) | the peer table, arrival kinds, `Public` refusal below `full` | amended |
+| **#358** inbound gate (epic #343) | the peer table, arrival kinds, `Public` source and `Public` local-address refusal below `full` | amended |
 | **#295** TLS listener | no change; the cert reload of ADR 0009 section 8.6 stays | unchanged |
-| **#329** compose and runbook (epic #343) | Docker listener per Q1, staging not exposed (ADR 0013 section 2), ADR 0016 row 23 | amended |
-| **#347** mode ceiling | `MODE_GATED_KEYS` rows of section 6 | amended |
+| **#329** compose and runbook (epic #343) | Docker wildcard per section 2 (unchanged config), staging not exposed (ADR 0013 section 2), ADR 0016 row 23 | amended |
+| **#347** mode ceiling | `MODE_GATED_KEYS` row `api.allow_public_bind` (section 6) | amended |
 | ADR 0008 core classifier (#406, merged) | extended by #382 | amended |
 | **new: proxy listener and arrival** | accept loop starts `remote.proxy_listen`, tags the connection `TailnetProxy`, own throttle key, HSTS unconditional there | proposed ticket |
 | **new: sensitive headers** | `Tailscale-User-*` and `Tailscale-App-Capabilities` in the sensitive set; never logged | proposed ticket |
@@ -458,7 +514,7 @@ interface crate (`if-addrs`, not in the tree) it needs its own SEC-8 review. No 
 ## Consequences
 
 Easier: no certificate or key for tailnet access; no public port; the class of a tailnet peer is a property of a listener, not a header; the LAN never
-depends on tailscale. Harder: one more listener and key; the Docker sample needs a fixed address (Q1 A); a tailnet peer cannot use HTTP live; three
+depends on tailscale. Harder: one more listener and key; a wildcard needs an interface read at start; a tailnet peer cannot use HTTP live; three
 decisions rest on unmeasured facts (U3, U4 for video; the rest degrade safely).
 
 **Residual risks**
@@ -471,28 +527,31 @@ decisions rest on unmeasured facts (U3, U4 for video; the rest degrade safely).
 - **R6** a tagged node never expires; stolen state is access until the node is removed.
 - **R7** `up` does not prove the serve mapping.
 - **R8** unauthenticated `remote` field.
-- **R9** the doctor is blind to the host's addresses inside a container.
-- **R10** the shared tailnet login key (Q2).
+- **R9** a container cannot see where the host publishes its port or the host's public addresses; the compose default, the source rule and the manual scan cover it.
+- **R10** the shared tailnet login key (ruling Q2).
+- **R11** a `Cgnat` address on an interface is counted as tailnet by the wildcard judgement.
+- **R12** the UPnP check is blind inside a bridge container and to UDP, static and IPv6 mappings.
 
-## Owner questions (recorded 2026-12-12; no answer yet)
+## Owner rulings of 2026-12-12 (answers to this ADR's questions)
 
-| id | question | options | recommendation | answer, date |
-|---|---|---|---|---|
-| Q1 | wildcard below `full` and the Docker bridge | A fixed container address; B wildcard when no public interface; C unchanged | **A** | pending |
-| Q2 | the throttle key behind serve | accept the shared proxy key; or trust `X-Forwarded-For` | **accept** (no trust in v1) | pending |
-| Q3 | direct `Cgnat`/`TailnetV6` sources and `allow_cgnat_bind` | as the peer table: refused off a tailnet-bound listener below `full`, bind key ungated; or gate the key at `full` (kills the Headscale fallback) | **as written** | pending |
-| Q4 | reject UPnP detection | reject; or build `--upnp` in `privacy` | **reject** | pending |
-| Q5 | the documented default is the compose sidecar with userspace networking first | S; or H | **S** | pending |
+| id | question | ruling (2026-12-12) | where |
+|---|---|---|---|
+| Q1 | wildcard below `full` and the Docker bridge | Verbatim: "I think the wording has got corrupted, the original idea was to listen to internal IP ranges and tailscale, except if the user has configured public address and direct visibility. So recommended configuration is internal IPs only and tailscale, but project must support old fashioned web page as well if someone wants that." Follow-up: "Yes, public needs full". Internal IPs and the tailnet in every mode; a public address, or a wildcard that covers one, is an explicit opt-in with TLS and needs `full`; a wildcard over only private or tailnet addresses is fine. Options A, B and C of the first draft are dropped. | sections 2, 3, 6 |
+| Q2 | the throttle key behind serve | accept the shared proxy key | section 4, R10 |
+| Q3 | direct `Cgnat` and `TailnetV6` sources | by arrival, as drafted | sections 3, 4 |
+| Q4 | UPnP detection | **changed**: implement it in `wardenlens doctor`, any mode, LAN only, run only when doctor is run | section 11, 12; #386 planned |
+| Q5 | documented default deployment | the sidecar is the default, the host install the alternative | section 7 |
+| ADR 0014 consistency | a camera at a tailnet address | allowed in every mode, treated like a LAN camera | section 12 |
 
 ## Owner actions
 
-Run M1 to M14 on the real host (section 15) and record pass or fail only. Choose the image digest and the node name. Answer Q1 to Q5.
+Run M1 to M14 on the real host (section 15) and record pass or fail only. Choose the image digest and the node name.
 
 ## Measurements to run, and sources (section 15)
 
 | id | what to observe (synthetic or the owner's own node; record pass/fail only) | decides |
 |---|---|---|
-| M1 | do `X-Forwarded-For`, `-Proto`, `-Host` reach the backend | Q2's later amendment |
+| M1 | do `X-Forwarded-For`, `-Proto`, `-Host` reach the backend | a later amendment of ruling Q2 |
 | M2 | `Host` as received; whether HSTS is added by serve | none (HSTS is unconditional on the proxy listener) |
 | M3 | a `wss` upgrade through serve | **decision 1 fallback** |
 | M4 | a long streamed response is flushed frame by frame | **decision 1 fallback** |
