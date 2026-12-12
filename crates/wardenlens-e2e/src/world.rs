@@ -455,8 +455,10 @@ impl World {
 
     /// While `on`, the event socket's 30 s session re-validation fails as a store error (the server's own lookup of a session
     /// that has already authenticated, `SessionStore::find_authenticated`); every request's own lookup is untouched. The third
-    /// failed period in a row closes each open socket `1011` (ADR 0007 section 9), between 90 and 95 s of real time after the
-    /// socket opened (the server's timer is tokio's, not the fake clock's). #631.
+    /// failed period in a row closes each open socket `1011` (ADR 0007 section 9). The server's timer is tokio's, not the fake
+    /// clock's, and starts at the upgrade's own session lookup (the reference point): the first tick is 30 s after it, so if
+    /// the switch is on before that first tick the `1011` comes 90 to 95 s after that lookup. A switch that goes on later moves
+    /// the `1011` a period later. #631.
     pub fn fail_session_revalidation(&self, on: bool) {
         self.revalidation_fails.store(on, Ordering::SeqCst);
     }
