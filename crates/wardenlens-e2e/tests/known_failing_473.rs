@@ -9,8 +9,14 @@
 //! unterminated string or comment, an unmatched raw-string delimiter, a stray quote, an unbalanced attribute bracket)
 //! makes the whole file a violation, reported at the line where the construct starts.
 //!
-//! Out of scope, stated: macros that generate tests or attributes (`macro_rules!`, `include!`, a proc-macro attribute
-//! that adds a test), items another file includes, and `#[cfg_attr]`, which is refused wherever the feature is named.
+//! The lexer reads what rustc reads: a first line `#!...` not followed by `[` is a shebang (a comment), whitespace is
+//! Rust's `Pattern_White_Space`, and `\u{...}` has up to 6 hex digits with underscores. An `ignore` counts only as exactly
+//! `#[ignore]` or `#[ignore = "..."]`; `ignore::test` or `ignore(x)` is a test macro. A string with a `\` inside a `cfg`
+//! or `cfg_attr` attribute, and any `#[path]` other than a bare sibling `.rs` file name, is a violation.
+//!
+//! Out of scope, stated: macros that generate tests or attributes (`macro_rules!`, a proc-macro attribute that adds a
+//! test), `include!`, `#[path]` to anything but a sibling `.rs` file, items another file includes, and `#[cfg_attr]`,
+//! which is refused wherever the feature is named.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -55,6 +61,64 @@ struct Lexer<'a> {
     text: &'a str,
     chars: Vec<(usize, char)>,
     pos: usize,
+}
+
+/// Rust's whitespace: the Unicode `Pattern_White_Space` characters (`rustc_lexer`'s `is_whitespace`), not every `White_Space`
+/// one. Any other character that is no part of a token is outside Rust source.
+fn is_rust_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}'..='\u{d}' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Whether the text after a leading `#!` makes it an inner attribute: the next token that is no whitespace and no plain
+/// comment is `[` (`rustc_lexer`'s `strip_shebang`). A doc comment is a token, and so is the end of the text.
+fn inner_attribute_follows(rest: &str) -> bool {
+    let cs: Vec<char> = rest.chars().collect();
+    let at = |i: usize| cs.get(i).copied();
+    let mut i = 0_usize;
+    loop {
+        match (at(i), at(i.saturating_add(1))) {
+            (Some(c), _) if is_rust_whitespace(c) => i = i.saturating_add(1),
+            (Some('/'), Some('/')) => {
+                let (third, fourth) = (at(i.saturating_add(2)), at(i.saturating_add(3)));
+                if third == Some('!') || (third == Some('/') && fourth != Some('/')) {
+                    return false;
+                }
+                while at(i).is_some_and(|c| c != '\n') {
+                    i = i.saturating_add(1);
+                }
+            }
+            (Some('/'), Some('*')) => {
+                let (third, fourth) = (at(i.saturating_add(2)), at(i.saturating_add(3)));
+                if third == Some('!') || (third == Some('*') && !matches!(fourth, Some('*' | '/')))
+                {
+                    return false;
+                }
+                let mut depth = 0_usize;
+                loop {
+                    match (at(i), at(i.saturating_add(1))) {
+                        (Some('/'), Some('*')) => {
+                            depth = depth.saturating_add(1);
+                            i = i.saturating_add(2);
+                        }
+                        (Some('*'), Some('/')) => {
+                            depth = depth.saturating_sub(1);
+                            i = i.saturating_add(2);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        (Some(_), _) => i = i.saturating_add(1),
+                        (None, _) => return false,
+                    }
+                }
+            }
+            (Some('['), _) => return true,
+            _ => return false,
+        }
+    }
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -197,9 +261,38 @@ impl Lexer<'_> {
     fn quote(&mut self) -> Result<Kind, LexError> {
         let at = self.here();
         match (self.peek(1), self.peek(2)) {
+            (Some('\\'), Some('u')) if self.peek(3) == Some('{') => {
+                // `\u{...}`: at most 6 hex digits, underscores anywhere but first (rustc's limits), then `}` and `'`.
+                self.bump(4);
+                let mut digits = 0_usize;
+                let mut first = true;
+                loop {
+                    match self.peek(0) {
+                        Some('}') if digits > 0 => {
+                            self.bump(1);
+                            break;
+                        }
+                        Some('_') if !first => self.bump(1),
+                        Some(c) if c.is_ascii_hexdigit() && digits < 6 => {
+                            digits = digits.saturating_add(1);
+                            self.bump(1);
+                        }
+                        _ => return Self::err(at, "a unicode escape is malformed or never closed"),
+                    }
+                    first = false;
+                }
+                if self.peek(0) == Some('\'') {
+                    self.bump(1);
+                    Ok(Kind::Char)
+                } else {
+                    Self::err(at, "a character literal is never closed")
+                }
+            }
+            // `\u` without `{` is no escape rustc accepts.
+            (Some('\\'), Some('u')) => Self::err(at, "a unicode escape lacks its brace"),
             (Some('\\'), _) => {
                 // The escaped character is skipped whatever it is (`'\''`), then up to the closing quote
-                // (`\u{...}` is the longest escape).
+                // (`\x7f` is the longest of the other escapes).
                 self.bump(3);
                 for _ in 0..12 {
                     match self.peek(0) {
@@ -237,9 +330,21 @@ fn lex(text: &str) -> Result<Vec<Tok>, LexError> {
         pos: 0,
     };
     let mut out = Vec::new();
+    // rustc drops a first line that starts `#!` unless an inner attribute follows: it is a comment, in every file.
+    if text
+        .strip_prefix("#!")
+        .is_some_and(|r| !inner_attribute_follows(r))
+    {
+        lx.line_comment();
+        out.push(Tok {
+            kind: Kind::Comment,
+            start: 0,
+            end: lx.here(),
+        });
+    }
     while let Some(c) = lx.peek(0) {
         let start = lx.here();
-        let kind = if c.is_whitespace() {
+        let kind = if is_rust_whitespace(c) {
             lx.bump(1);
             continue;
         } else if c == '/' && lx.peek(1) == Some('/') {
@@ -451,14 +556,94 @@ fn ignore_cites_issue(text: &str, code: &[Tok], a: &Attr) -> bool {
     })
 }
 
-/// Whether the attribute is the first token `ignore` (any form) or the exact gate: neither makes an item a test.
+/// Whether the attribute is the exact gate, exactly `# [ ignore ]` or exactly `# [ ignore = <string> ]`: none of them
+/// makes an item a test. Any other attribute whose path starts with `ignore` (`ignore::test`, `ignore(x)`) is an
+/// unknown attribute, and a macro behind such a path can add a test.
 fn is_ignore_or_gate(text: &str, code: &[Tok], a: &Attr) -> bool {
-    let name = code.get(a.first.saturating_add(2));
-    text.get(a.start..a.end) == Some(GATE) || is_word(text, name, "ignore")
+    if text.get(a.start..a.end) == Some(GATE) {
+        return true;
+    }
+    let Some(toks) = code.get(a.first..=a.last) else {
+        return false;
+    };
+    match toks {
+        [hash, open, name, close] => {
+            is_punct(text, Some(hash), "#")
+                && is_punct(text, Some(open), "[")
+                && is_word(text, Some(name), "ignore")
+                && is_punct(text, Some(close), "]")
+        }
+        [hash, open, name, eq, lit, close] => {
+            is_punct(text, Some(hash), "#")
+                && is_punct(text, Some(open), "[")
+                && is_word(text, Some(name), "ignore")
+                && is_punct(text, Some(eq), "=")
+                && lit.kind == Kind::Str
+                && is_punct(text, Some(close), "]")
+        }
+        _ => false,
+    }
+}
+
+/// The identifier `w` or its raw spelling `r#w`.
+fn is_name(text: &str, t: &Tok, w: &str) -> bool {
+    t.kind == Kind::Ident
+        && tok_text(text, t)
+            .strip_prefix("r#")
+            .unwrap_or(tok_text(text, t))
+            == w
+}
+
+/// Whether the attribute is exactly `#[path = "<name>.rs"]` with a bare file name: that file sits beside (or, for an
+/// inline module, below) the file that holds the attribute, so it is a `.rs` source under `src` or `tests`, which the
+/// scanner reads. The crate's `#[path = "x_tests.rs"] mod tests;` pairs are this shape.
+fn is_sibling_path_attr(text: &str, code: &[Tok], a: &Attr) -> bool {
+    let Some([hash, open, name, eq, lit, close]) = code.get(a.first..=a.last) else {
+        return false;
+    };
+    let body = tok_text(text, lit)
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'));
+    let bare = body.is_some_and(|b| {
+        b.strip_suffix(".rs").is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+    });
+    is_punct(text, Some(hash), "#")
+        && is_punct(text, Some(open), "[")
+        && is_word(text, Some(name), "path")
+        && is_punct(text, Some(eq), "=")
+        && lit.kind == Kind::Str
+        && is_punct(text, Some(close), "]")
+        && bare
+}
+
+/// The first byte offset of an attribute that names `cfg` or `cfg_attr` and holds a string with a `\` (an escape or a
+/// string continuation could spell `known-failing` without its text), or that names `path` unless it is a sibling
+/// `.rs` file (any other `path` pulls in a file the scanner may not read), if any.
+fn refused_attr_start(text: &str, code: &[Tok], a: &Attr) -> Option<usize> {
+    let toks = code.get(a.first..=a.last)?;
+    let names = |w: &str| toks.iter().any(|t| is_name(text, t, w));
+    let escaped = toks
+        .iter()
+        .any(|t| t.kind == Kind::Str && tok_text(text, t).contains('\\'));
+    // `path` as the attribute's own name, or as `path = ...` inside a `cfg_attr` (an argument such as `x.path.display()`
+    // of `#[error(...)]` is no path attribute).
+    let head = toks.get(if a.inner { 3 } else { 2 });
+    let in_cfg_attr = names("cfg_attr")
+        && toks.windows(2).any(
+            |w| matches!(w, [n, e] if is_name(text, n, "path") && is_punct(text, Some(e), "=")),
+        );
+    let named_path = head.is_some_and(|t| is_name(text, t, "path")) || in_cfg_attr;
+    let path = named_path && !is_sibling_path_attr(text, code, a);
+    ((names("cfg") || names("cfg_attr")) && escaped || path).then_some(a.start)
 }
 
 /// Whether the gate `attrs[k]` is attached as allowed: to a `use`, or to a `fn` that is a helper (the run holds only
-/// the gate and `ignore` attributes) or carries an `#[ignore = "... #NNN ..."]` in the same run. The run is the
+/// the gate and plain `ignore` attributes, see [`is_ignore_or_gate`]) or carries an `#[ignore = "... #NNN ..."]` in the same run. The run is the
 /// contiguous attributes around the gate (comments between them are not tokens, so they do not end it). Any attribute
 /// other than the gate and `ignore` makes the `fn` test-like: the scanner cannot know what an attribute macro adds. A
 /// gated `mod` is never allowed, nor is any other item.
@@ -493,7 +678,8 @@ fn gate_is_attached_properly(text: &str, code: &[Tok], attrs: &[Attr], k: usize)
 /// exact [`GATE`] attribute, attached as [`gate_is_attached_properly`] says; every other occurrence (an inner
 /// `#![cfg(...)]`, a cfg on a `mod`, `all(...)`, `cfg_attr`, a multi-line cfg, other spacing, a string, a char, a
 /// comment) is a violation: it could make a test vanish from `scripts/gate-ui` unnoticed. A file the lexer cannot
-/// classify, or an attribute whose bracket never closes, is one violation at the line where the construct starts.
+/// classify, or an attribute whose bracket never closes, is one violation at the line where the construct starts. So
+/// is a `cfg` or `cfg_attr` attribute with a `\` in a string, and a `path` attribute that is not a sibling `.rs` name.
 ///
 /// Known residual (ADR 0011 section 9): a gated helper or `use` may shadow a name a glob import provides; the gate does
 /// not look for it, because the feature is off in `scripts/gate-ui`. Macros that generate tests or attributes and
@@ -512,6 +698,10 @@ fn violations(text: &str) -> Vec<usize> {
         Ok(a) => a,
         Err(at) => return vec![line_of(text, at)],
     };
+    let refused: Vec<usize> = attrs
+        .iter()
+        .filter_map(|a| refused_attr_start(text, &code, a))
+        .collect();
     let accepted: Vec<(usize, usize)> = attrs
         .iter()
         .enumerate()
@@ -525,6 +715,7 @@ fn violations(text: &str) -> Vec<usize> {
         .match_indices("known-failing")
         .map(|(at, _)| at)
         .filter(|at| !accepted.iter().any(|&(s, e)| s <= *at && *at < e))
+        .chain(refused)
         .map(|at| line_of(text, at))
         .collect();
     found.into_iter().collect()
@@ -602,6 +793,10 @@ fn the_scanner_passes_what_it_may() {
     // A helper and an import are not tests: the exact gate on them needs no issue number.
     let helper = "#[cfg(feature = \"known-failing\")]\nfn empty_block_png() {}\n#[cfg(feature = \"known-failing\")]\nuse std::time::Duration;\n";
     assert_eq!(violations(helper), Vec::<usize>::new());
+    // A helper may carry a plain `ignore` (bare, or with a reason, spaced): exactly `# [ ignore ]` or `# [ ignore = <string> ]`.
+    let ignored_helper =
+        "#[ignore]\n#[cfg(feature = \"known-failing\")]\n# [ ignore = \"x\" ]\nfn h() {}\n";
+    assert_eq!(violations(ignored_helper), Vec::<usize>::new());
 }
 
 /// A test whose ignore does not name an issue is flagged, whatever the failure of the ignore (the first violation is
@@ -640,6 +835,22 @@ fn the_scanner_flags_a_test_without_an_issue_number() {
         (
             "a multi-line ignore",
             "#[test]\n#[cfg(feature = \"known-failing\")]\n#[ignore = \"x\n#12\"]\nfn a() {}\n",
+        ),
+        (
+            "an ignore-prefixed path is a test macro, not an ignore",
+            "#[ignore::test]\n#[cfg(feature = \"known-failing\")]\nfn a() {}\n",
+        ),
+        (
+            "an ignore-prefixed path, spaced",
+            "#[ignore :: test]\n#[cfg(feature = \"known-failing\")]\nfn a() {}\n",
+        ),
+        (
+            "an ignore with a list is an unknown attribute",
+            "#[ignore(x)]\n#[cfg(feature = \"known-failing\")]\nfn a() {}\n",
+        ),
+        (
+            "an ignore-prefixed path beside a plain ignore without a number",
+            "#[ignore::test]\n#[cfg(feature = \"known-failing\")]\n#[ignore = \"x\"]\nfn a() {}\n",
         ),
     ] {
         assert_eq!(violations(bad), vec![2], "{name}");
@@ -707,7 +918,7 @@ fn a_block_comment_or_blank_line_between_attributes_does_not_end_the_block() {
 /// rustc sees (#638 rounds 1 and 3). The last row moved from the gate's line (2) to the opener's (4): the file as a whole
 /// is the violation now, not the block.
 #[test]
-fn a_comment_whose_state_is_unclear_flags_the_block() {
+fn nested_and_unclosed_comments_never_hide_a_test() {
     for (name, bad, line) in [
         (
             "security repro 1: a nested comment swallows the ignore (`// */` closes it)",
@@ -741,7 +952,7 @@ fn a_comment_whose_state_is_unclear_flags_the_block() {
 
 /// Rows round 2 flagged because a line touching a comment held a `"` or a `#[` (a heuristic: the line might be inside a
 /// string). The lexer knows what is a comment, so these are comments and the code around them is judged as rustc sees
-/// it. Each was a `flags` row in `a_comment_whose_state_is_unclear_flags_the_block`; the gate's verdict now follows the
+/// it. Each was a `flags` row in `nested_and_unclosed_comments_never_hide_a_test`; the gate's verdict now follows the
 /// real attributes (#638 round 3).
 #[test]
 fn a_comment_is_a_comment_whatever_it_holds() {
@@ -763,9 +974,9 @@ fn a_comment_is_a_comment_whatever_it_holds() {
     }
 }
 
-/// The scanner kills its mutants: a test without an ignore, with an ignore that has no issue number, with a `#` but no
-/// digit, and with the attributes in either order; it passes the helpers that are not tests; and it flags every shape
-/// of the gate that is not the exact single-line form on a `fn` or a `use` (the adversary's round-2 shapes included).
+/// The scanner flags each of these spellings of the gate: an inner `cfg`, a `cfg` on a `mod` or an `impl`, a gate at the
+/// end of the file, the feature inside `all(...)`, a multi-line or differently spaced `cfg`, `cfg_attr`, and the text
+/// of the feature in a macro, a string or a comment.
 #[test]
 fn the_scanner_flags_what_it_must() {
     // The shapes that hide a test without an issue number (adversary round 2) and the other spellings.
@@ -931,7 +1142,7 @@ fn adversary_r2_controls() {
     assert_eq!(violations(opener_in_string), Vec::<usize>::new());
     let trailing = "#[cfg(feature = \"known-failing\")]\n/* a */ // b\nfn helper() {}\n";
     assert_eq!(violations(trailing), Vec::<usize>::new());
-    // Attributes split over lines end the block: flagged.
+    // An ignore split over lines does not count (its reason must sit on one line): flagged.
     let split =
         "#[test]\n#[cfg(feature = \"known-failing\")]\n#[ignore =\n    \"#7\"]\nfn a() {}\n";
     assert!(!violations(split).is_empty(), "a split ignore");
@@ -1285,5 +1496,353 @@ fn every_source_of_the_crate_lexes_cleanly() {
         if let Err(e) = lex(&text) {
             panic!("{}:{}: {}", f.display(), line_of(&text, e.at), e.what);
         }
+    }
+}
+
+// ---- adversary #638 round 3 ----
+
+/// Adversary #638 r3: rustc drops a first line that starts with `#!` and is not followed by `[` (a shebang), in every
+/// source file, modules under `src/` included; the lexer reads it as code. Each text below compiles on edition 2024
+/// and, with `--features known-failing`, runs `a` as a test with NO issue-numbered ignore (checked in a scratch crate).
+/// main's line-based scanner flagged all four (the shebang line was no attribute, so the `#[test]` sat in the gate's
+/// block): a regression.
+#[test]
+fn a_shebang_line_does_not_hide_a_test_rustc_sees() {
+    let mut missed = Vec::new();
+    for (name, bad) in [
+        (
+            "a quote in the shebang opens a string that swallows #[test]",
+            "#!/usr/bin/env x \"\n#[test]\n// \"\n#[cfg(feature = \"known-failing\")]\nfn a() {}\n",
+        ),
+        (
+            "a /* in the shebang opens a comment that swallows #[test]",
+            "#!/x /*\n#[test]\n// */\n#[cfg(feature = \"known-failing\")]\nfn a() {}\n",
+        ),
+        (
+            "a raw string in the shebang swallows #[test]",
+            "#!x r#\"\n#[test]\n// \"#\n#[cfg(feature = \"known-failing\")]\nfn a() {}\n",
+        ),
+        (
+            "the shebang holds an issue-numbered ignore rustc never sees",
+            "#!x #[ignore = \"fails until #1\"]\n#[cfg(feature = \"known-failing\")]\n#[test]\nfn a() {}\n",
+        ),
+    ] {
+        if violations(bad).is_empty() {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "the scanner passed: {missed:#?}");
+}
+
+/// Control (passes): `#!` followed by `[` (whitespace and comments between allowed) is an inner attribute, not a
+/// shebang, in rustc and in the lexer alike.
+#[test]
+fn a_hash_bang_bracket_is_an_inner_attribute() {
+    let inner =
+        "#! /* c */ [allow(dead_code)]\n#[cfg(feature = \"known-failing\")]\nfn helper() {}\n";
+    assert_eq!(violations(inner), Vec::<usize>::new());
+    let inner_gate = "#! [cfg(feature = \"known-failing\")]\n#[test]\nfn a() {}\n";
+    assert_eq!(violations(inner_gate), vec![1]);
+}
+
+/// Adversary #638 r3: rustc compares the UNESCAPED value of a cfg string, so an escape, a string continuation or a
+/// unicode escape names the feature without the text `known-failing`; the scanner's text search sees nothing. Each
+/// compiles on edition 2024 and runs `a` with `--features known-failing` (checked in a scratch crate). The same gap
+/// was in main's scanner (pre-existing), but the ADR's claim that every other spelling fails is not true.
+#[test]
+fn an_escaped_feature_name_is_still_the_feature() {
+    let mut missed = Vec::new();
+    for (name, bad) in [
+        (
+            "a \\x2d escape",
+            "#[cfg(feature = \"known\\x2dfailing\")]\n#[test]\nfn a() {}\n",
+        ),
+        (
+            "a string continuation",
+            "#[cfg(feature = \"known-\\\n   failing\")]\n#[test]\nfn a() {}\n",
+        ),
+        (
+            "a unicode escape",
+            "#[cfg(feature = \"\\u{6b}nown-failing\")]\n#[test]\nfn a() {}\n",
+        ),
+    ] {
+        if violations(bad).is_empty() {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "the scanner passed: {missed:#?}");
+}
+
+/// Adversary #638 r3 (fail closed on legitimate code, minor): rustc accepts underscores in a `\u{...}` escape, so the
+/// escape is not bounded by `\u{10FFFF}`'s length; the lexer gives up after 12 characters.
+#[test]
+fn the_lexer_reads_every_unicode_escape_rustc_accepts() {
+    let text = "const C: char = '\\u{1_F_6_0_0__}';\n";
+    assert!(lex(text).is_ok(), "{:?}", lex(text));
+}
+
+/// Controls (pass): literal and lifetime forms the round-3 lexer must keep apart.
+#[test]
+fn adversary_r3_lexer_controls() {
+    use Kind::{Char, Ident, Lifetime, Punct, Str};
+    assert_eq!(
+        lexed(r###"cr##"a"#b"## b'\x7f' '\u{10FFFF}' '\\' "x" 'a: r#fn"###),
+        [
+            (Str, r###"cr##"a"#b"##"###),
+            (Char, r"b'\x7f'"),
+            (Char, r"'\u{10FFFF}'"),
+            (Char, r"'\\'"),
+            (Str, "\"x\""),
+            (Lifetime, "'a"),
+            (Punct, ":"),
+            (Ident, "r#fn"),
+        ]
+    );
+    // A char holding `"` and one holding `'` do not open strings; the attribute after them is seen.
+    let chars =
+        "#[test]\n#[doc = '\"'] #[doc = '\\''] #[cfg(feature = \"known-failing\")]\nfn a() {}\n";
+    assert_eq!(violations(chars), vec![2]);
+    // A spaced attribute `# [test]` is an attribute.
+    let spaced = "# [test]\n#[cfg(feature = \"known-failing\")]\nfn a() {}\n";
+    assert_eq!(violations(spaced), vec![2]);
+    // `r#fn` is no `fn` item.
+    assert_eq!(
+        violations("#[cfg(feature = \"known-failing\")]\nr#fn a() {}\n"),
+        vec![1]
+    );
+    // A raw ignore reason whose hashes sit beside the quotes is read by its body.
+    let raw = "#[test]\n#[cfg(feature = \"known-failing\")]\n#[ignore = r##\"\"#\"##]\nfn a() {}\n";
+    assert_eq!(violations(raw), vec![2]);
+}
+
+// ---- #638 round 4 ----
+
+/// rustc's `strip_shebang`: a first line starting `#!` is dropped unless the next token that is no whitespace and no
+/// plain comment is `[`. A doc comment is a token, so it makes the line a shebang. Each row is `(text, is a shebang)`.
+#[test]
+fn a_first_line_is_a_shebang_exactly_when_rustc_strips_it() {
+    for (text, shebang) in [
+        ("#!/usr/bin/env x\nfn a() {}\n", true),
+        ("#!\nfn a() {}\n", true),
+        ("#!", true),
+        ("#!x\n", true),
+        ("#![allow(x)]\n", false),
+        ("#! [allow(x)]\n", false),
+        ("#!\n[allow(x)]\n", false),
+        ("#! /* c */ [x]\n", false),
+        ("#! /* a /* nested */ b */ [x]\n", false),
+        ("#! // c\n[x]\n", false),
+        ("#!\u{85}[x]\n", false),
+        ("#!\u{200e}[x]\n", false),
+        // A doc comment is a token, not skipped: the line is a shebang.
+        ("#! /** d */ [x]\n", true),
+        ("#! /*! d */ [x]\n", true),
+        ("#! /// d\n[x]\n", true),
+        ("#! //! d\n[x]\n", true),
+        // `/**/`, `/***/` and `////` are plain comments.
+        ("#! /**/ [x]\n", false),
+        ("#! /***/ [x]\n", false),
+        ("#! //// c\n[x]\n", false),
+        // An unterminated comment leaves nothing after it: shebang.
+        ("#! /* never closed [x]\n", true),
+        // Only the very start of the file counts.
+        ("\n#!x\n", false),
+        (" #!x\n", false),
+    ] {
+        let toks = lex(text).unwrap_or_default();
+        let first = toks.first().map(|t| (t.kind, text.get(t.start..t.end)));
+        if shebang {
+            // The whole first line is one comment token.
+            assert_eq!(
+                first,
+                Some((Kind::Comment, text.lines().next())),
+                "{text:?}"
+            );
+        } else {
+            assert!(
+                first.is_some_and(|(k, _)| k != Kind::Comment),
+                "{text:?}: {first:?}"
+            );
+        }
+    }
+}
+
+/// `#[ignore]` is an ignore only as the exact token sequence `# [ ignore ]` or `# [ ignore = <string> ]`; any other
+/// attribute whose path starts with the word is a test macro (a `mod ignore { pub use ...::test; }` or `use tokio as
+/// ignore;` makes `#[ignore::test]` a real test), and the gate is only the exact attribute, never a prefix of one.
+#[test]
+fn an_ignore_prefixed_path_is_test_like_and_the_gate_is_exact() {
+    let gate = "#[cfg(feature = \"known-failing\")]";
+    for attr in [
+        "#[ignore::test]",
+        "#[ignore :: test]",
+        "#[ignore(x)]",
+        "#[ignore::test(x)]",
+        "#[ignore = \"x\"::y]",
+        "#[ignore = \"x\" y]",
+        "#[ignore ignore]",
+        "#[ignore = 7 8]",
+        "#[ignore =]",
+        "#[ignore = = \"x\"]",
+    ] {
+        assert_eq!(
+            violations(&format!("{attr}\n{gate}\nfn a() {{}}\n")),
+            vec![2],
+            "{attr} before the gate"
+        );
+        assert_eq!(
+            violations(&format!("{gate}\n{attr}\nfn a() {{}}\n")),
+            vec![1],
+            "{attr} after the gate"
+        );
+    }
+    for attr in ["#[ignore]", "#[ignore = \"x\"]", "# [ ignore = r\"x\" ]"] {
+        assert_eq!(
+            violations(&format!("{attr}\n{gate}\nfn a() {{}}\n")),
+            Vec::<usize>::new(),
+            "{attr}"
+        );
+    }
+    // The gate is the whole attribute: a longer attribute that starts like it is not the gate, nor is a comment in it.
+    for bad in [
+        "#[cfg(feature = \"known-failing\")] fn a() {}\n#[cfg(feature = \"known-failing\", x)]\nfn b() {}\n",
+        "#[cfg(feature = /* c */ \"known-failing\")]\nfn b() {}\n",
+        "#[cfg(feature = \"known-failing\")\n]\nfn b() {}\n",
+    ] {
+        assert!(!violations(bad).is_empty(), "{bad:?}");
+    }
+}
+
+/// Any `\` in a string inside a `cfg` or `cfg_attr` attribute could spell the feature name without the text; such an
+/// attribute is a violation, wherever the string sits and whichever way the attribute is spelled.
+#[test]
+fn a_backslash_in_a_cfg_string_is_a_violation() {
+    for (name, bad) in [
+        (
+            "an escape inside the feature name",
+            "#[cfg(feature = \"known\\x2dfailing\")]\nfn a() {}\n",
+        ),
+        (
+            "a string continuation, past the first line",
+            "#[cfg(feature = \"known-\\\n  failing\")]\nfn a() {}\n",
+        ),
+        (
+            "an escape in a cfg_attr",
+            "#[cfg_attr(unix, cfg(feature = \"\\u{6b}nown-failing\"))]\nfn a() {}\n",
+        ),
+        (
+            "an escape in a nested all()",
+            "#[cfg(all(unix, feature = \"known\\u{2d}failing\"))]\nfn a() {}\n",
+        ),
+        (
+            "a raw identifier cfg",
+            "#[r#cfg(feature = \"known\\x2dfailing\")]\nfn a() {}\n",
+        ),
+        (
+            "an escape unrelated to the feature, still refused",
+            "#[cfg(target_os = \"li\\x6eux\")]\nfn a() {}\n",
+        ),
+    ] {
+        assert_eq!(violations(bad), vec![1], "{name}");
+    }
+    // An escape in an attribute that is no cfg is not touched.
+    let other = "#[doc = \"a\\nb\"]\n#[expect(dead_code, reason = \"x\\\"y\")]\nfn a() {}\n";
+    assert_eq!(violations(other), Vec::<usize>::new());
+    // The exact gate stays the only accepted spelling.
+    let gate = "#[cfg(feature = \"known-failing\")]\nfn h() {}\n";
+    assert_eq!(violations(gate), Vec::<usize>::new());
+}
+
+/// A `path` attribute pulls in a file the scanner does not read (the extension is not `.rs`, or the directory is not
+/// scanned), so any `path` attribute is a violation, at the line of the attribute, also inside a `cfg_attr`.
+#[test]
+fn a_path_attribute_is_a_violation() {
+    for (name, bad, line) in [
+        ("on a mod", "#[path = \"hidden.txt\"]\nmod hidden;\n", 1),
+        (
+            "after other lines",
+            "fn a() {}\n\n#[path = \"../x.rs\"] mod m;\n",
+            3,
+        ),
+        ("spaced", "# [ path = \"x\" ]\nmod m;\n", 1),
+        (
+            "inside cfg_attr",
+            "#[cfg_attr(unix, path = \"x.txt\")]\nmod m;\n",
+            1,
+        ),
+        ("a raw identifier", "#[r#path = \"x\"]\nmod m;\n", 1),
+        ("a path attribute with a list", "#[path(x)]\nmod m;\n", 1),
+        ("a path attribute with no value", "#[path]\nmod m;\n", 1),
+        ("an inner attribute", "#![path = \"x.txt\"]\n", 1),
+        ("a directory", "#[path = \"d/x.rs\"]\nmod m;\n", 1),
+        ("a parent", "#[path = \"../x.rs\"]\nmod m;\n", 1),
+        ("an absolute path", "#[path = \"/x.rs\"]\nmod m;\n", 1),
+        ("an escape", "#[path = \"x\\u{2e}rs\"]\nmod m;\n", 1),
+        ("a raw string", "#[path = r\"x.rs\"]\nmod m;\n", 1),
+        ("a hidden extension", "#[path = \"x.rs.txt\"]\nmod m;\n", 1),
+        ("no stem", "#[path = \".rs\"]\nmod m;\n", 1),
+        (
+            "another attribute in it",
+            "#[path(x) = \"x.rs\"]\nmod m;\n",
+            1,
+        ),
+    ] {
+        assert_eq!(violations(bad), vec![line], "{name}");
+    }
+    // The crate's own shape, a bare `.rs` file beside the module, is scanned and passes.
+    let sibling = "#[cfg(test)]\n#[path = \"x_tests.rs\"]\nmod tests;\n";
+    assert_eq!(violations(sibling), Vec::<usize>::new());
+    // The word `path` outside an attribute, or in a string or a doc, is no attribute.
+    let fine = "fn path() {}\n/// path\n#[doc = \"path\"]\nfn b(path: u8) { let _ = path; }\n#[error(\"x\", y.path.display())]\nfn c() {}\n";
+    assert_eq!(violations(fine), Vec::<usize>::new());
+}
+
+/// rustc reads `\u{...}` with up to 6 hex digits and any number of underscores that do not lead; nothing else.
+#[test]
+fn a_unicode_escape_follows_rustcs_limits() {
+    for ok in [
+        "'\\u{1F600}'",
+        "'\\u{0}'",
+        "'\\u{10FFFF}'",
+        "'\\u{1_F_6_0_0__}'",
+        "'\\u{0_0_0_0_0_0}'",
+        "'\\u{1________________________2}'",
+        "'\\u{1_}'",
+    ] {
+        assert!(lex(&format!("{ok} x")).is_ok(), "{ok}");
+    }
+    for bad in [
+        "'\\u{_1F600}'",
+        "'\\u{1234567}'",
+        "'\\u{12_34_567}'",
+        "'\\u{}'",
+        "'\\u{_}'",
+        "'\\u{12G}'",
+        "'\\u{12'",
+        "'\\u1F600'",
+    ] {
+        assert!(lex(&format!("{bad} x")).is_err(), "{bad}");
+    }
+}
+
+/// Whitespace is exactly Rust's `Pattern_White_Space`; any other character is outside Rust source.
+#[test]
+fn whitespace_is_exactly_rusts_pattern_white_space() {
+    use Kind::Ident;
+    for c in [
+        '\u{9}', '\u{a}', '\u{b}', '\u{c}', '\u{d}', ' ', '\u{85}', '\u{200e}', '\u{200f}',
+        '\u{2028}', '\u{2029}',
+    ] {
+        assert_eq!(
+            lexed(&format!("a{c}b")),
+            [(Ident, "a"), (Ident, "b")],
+            "U+{:04X}",
+            u32::from(c)
+        );
+    }
+    for c in [
+        '\u{a0}', '\u{1680}', '\u{2000}', '\u{200b}', '\u{202f}', '\u{3000}', '\u{feff}',
+    ] {
+        assert!(lex(&format!("a{c}b")).is_err(), "U+{:04X}", u32::from(c));
     }
 }
