@@ -210,8 +210,11 @@ const ALLOWED: &[Allowed] = &[
         uses: &[("WebSocket", 1)],
         proof: "set_onclose(",
         reason: "the event socket's open (`EventSocket`): the browser reports a refused upgrade as a plain close, not as a \
-                 401, so this function ends nothing itself; `event_link` ends the session only on close code 4401 \
-                 (`LinkState::SignedOut`); a probe of the session after repeated failed reconnects is #648",
+                 401, so this function ends nothing itself; `event_link` ends the session on close code 4401 only while the \
+                 token is still the one the socket connected under (`LinkState::SignedOut`; after the token moved, a 4401 \
+                 re-checks the session instead), and after `REFUSED_RECHECK_AFTER` (two) closes in a row with 1006 and no \
+                 frame (which can include the first attempt) it re-checks the session through the hooked client (#657), \
+                 where a 401 ends it unless the token moved again (`Identity::moved_since_recheck`)",
     },
     Allowed {
         file: "web.rs",

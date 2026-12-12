@@ -98,8 +98,23 @@ impl Fixture {
     ///
     /// See [`Fixture::start`].
     pub async fn start_live(world: World, ui: UiAssets, live: LiveSettings) -> Result<Self, Error> {
-        let parent_env = crate::browser::env_from_os(std::env::vars_os())?;
         let permit = BrowserPermit::acquire().await?;
+        Self::start_live_with_permit(permit, world, ui, live).await
+    }
+
+    /// [`Fixture::start_live`] with a permit the caller already holds, so that the test's hang guard starts after the
+    /// permit is taken (`BrowserPermit::acquire`, then the guard, then this), as [`Fixture::start_with_permit`] does.
+    ///
+    /// # Errors
+    ///
+    /// See [`Fixture::start`].
+    pub async fn start_live_with_permit(
+        permit: BrowserPermit,
+        world: World,
+        ui: UiAssets,
+        live: LiveSettings,
+    ) -> Result<Self, Error> {
+        let parent_env = crate::browser::env_from_os(std::env::vars_os())?;
         Self::start_inner(permit, parent_env, world, ui, Some(live)).await
     }
 
