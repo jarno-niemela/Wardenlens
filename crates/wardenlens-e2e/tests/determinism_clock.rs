@@ -75,19 +75,28 @@ const PROBE: &str = r"(async () => {
     out.temporalZonedTokyo = Temporal.Now.zonedDateTimeISO('Asia/Tokyo').toString();
     out.temporalZone = Temporal.Now.timeZoneId();
   }
-  // performance.now() is real: not negative, and strictly increasing across two animation frames. The
-  // frozen sources do not move meanwhile. Two frames can land inside one timer tick (the clock is
-  // coarsened, and a loaded host runs both callbacks back to back), so each step waits for a frame and then
-  // polls, bounded, until the reading is above the last one. A frozen performance.now never rises, and
-  // the bound turns that into false.
+  // performance.now() is real: not negative, and it rises within a bounded poll after each of two animation
+  // frames. The frozen sources do not move meanwhile. Why a poll: the first step, from the `Runtime.evaluate`
+  // read to the next frame, can collapse under load to under the 0.1 ms the clock is coarsened to, so the
+  // two readings are equal. (It is not two frame callbacks in one tick.) So each step waits for a frame and
+  // then polls, at most 100 times (each `setTimeout(1)` turn is at least 1 ms, Chrome clamps nested ones to
+  // 4 ms: a bound of about 0.4 s a step, far above the 0.1 ms tick, and a frozen clock fails well inside the
+  // 20 s CDP command timeout). A poll that runs out returns `prev`, so a clock that never rises is `false`.
+  // This proves the clock rises within a bounded poll after each frame, NOT strictly increasing across
+  // two frames: a clock whose ticks are coarser than a frame but finer than the poll window (at least
+  // 100 x 1 ms, about 100 ms; about 0.4 s at Chrome's 4 ms nested-timer clamp) passes. A clock with a 1 s
+  // step passes only by chance, when a tick boundary falls inside both windows, and is otherwise reported.
+  // That is acceptable here: this test pins that the harness did not freeze `performance.now`, and the `wait.js` deadlines still work, they are pinned by
+  // `determinism_waits`. The `requestAnimationFrame` await is therefore not killable (removing it changes
+  // nothing the poll proves); it stays so the reading is taken after a frame, as the page's own code does.
   const advance = async (prev) => {
     await new Promise((r) => requestAnimationFrame(r));
-    for (let i = 0; i < 2000; i++) {
+    for (let i = 0; i < 100; i++) {
       const t = performance.now();
       if (t > prev) return t;
       await new Promise((r) => setTimeout(r, 1));
     }
-    return performance.now();
+    return prev;
   };
   const p0 = performance.now();
   const p1 = await advance(p0);
