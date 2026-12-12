@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-11-29
 - Ticket: #276 (epic #17)
+- Referenced by ADR 0015 (#372): section 5 (HSTS behind `tailscale serve` is sent by Wardenlens, unconditionally on the proxy listener; ADR 0015 section 1).
 
 Cameras are referred to by inventory id only; examples use `192.0.2.x` or `*.invalid` and synthetic names (ARCH-7).
 Facts about crates were read from the crates.io API and `cargo info` on 2026-11-29; facts about the browser come from

@@ -9,6 +9,7 @@
   guard and the `aws-lc-rs`/`aws-lc-sys` ban) are superseded: the provider is `aws_lc_rs`, because only it has the hybrid group `X25519MLKEM768`.
 - Amends: ADR 0004 section 9 (API authentication, "no roles in v1", "no cookies", "no TLS in v1", the bind rules). ADR 0002 is not
   amended (it records camera protocols and says nothing about the API's own authentication); the back-reference is in ADR 0004 only.
+- Amended by ADR 0015 (#372): sections 5.3, 8.1, 8.7 and 8.8 and open risks 5 and 9 (the proxy listener `remote.proxy_listen`, its own peer key, HSTS unconditional on it, `trusted_proxies` must not hold loopback, the mode ceiling on the bind; ADR 0015 sections 1 to 4).
 - Owns: cross-ADR rulings R1 (the `Origin` rule and its keys), R6 (`Secure` and HSTS) and the CSRF header of R2. ADR 0007, 0008 and
   0010 cite them. Defers to: ADR 0014 (operating modes, spike #345) and ADR 0015 (Tailscale, spike #372), which are named, not
   decided, here.
