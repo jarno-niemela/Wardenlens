@@ -5,11 +5,14 @@
 //! (`World::answer_csrf_failed_once_on`); the page re-fetches the session bootstrap once and repeats the request once, with the
 //! CSRF header on all three, and the clip plays / the tile streams as if nothing had happened.
 //!
-//! Rows: (a) the HTTP stream of a live tile (`player.rs`), (b) a recorded clip (`recorded.rs::fetch_media`).
+//! Rows: (a) the HTTP stream of a live tile (`player.rs`), (b) a recorded clip (`recorded.rs::fetch_media`); (c) and (d) the
+//! same two with the key **really rotated** (`World::rotate_csrf_key`, #672): the real check refuses the old token, so a repeat
+//! that carries it fails in the browser.
 //!
 //! Every wait is a condition on the page. The hang guard starts when the browser permit is taken (ADR 0011 section 4) and is
-//! [`GUARD`] (60 s): over seven runs a row alone took 1.2 to 1.5 s and both in sequence 2.4 to 2.7 s (Chrome launch included),
-//! so the guard is more than ten times the slowest (TEST-5).
+//! [`GUARD`] (60 s): over seven runs a row (a) or (b) alone took 1.2 to 1.5 s and both in sequence 2.4 to 2.7 s (Chrome launch
+//! included); rows (c) and (d) alone took 1.3 to 2.8 s over three runs each (the whole file, four rows in sequence, 7.7 s), so
+//! the guard is more than ten times the slowest, 2.8 s (TEST-5).
 //!
 //! Needs a Chrome and the built bundle (`scripts/ui-build`), so every test is `#[ignore]`d and run by `scripts/gate-ui`.
 
@@ -167,7 +170,13 @@ async fn a_live_tile_refused_csrf_failed_once_recovers_and_plays() {
                 .unwrap(),
             "http"
         );
-        assert_one_recovery(&asked(f, before, LIVE_PATH)[1..], LIVE_PATH);
+        let log = asked(f, before, LIVE_PATH);
+        assert_eq!(
+            log[0],
+            (SESSION.to_owned(), false),
+            "the page's own bootstrap read, before the tile: {log:?}"
+        );
+        assert_one_recovery(&log[1..], LIVE_PATH);
         // The refused request never reached the hub: one subscription, made by the repeat.
         let snap = hub.snapshot();
         assert_eq!(snap.asked("cam-sub", Stream::Sub), 1, "{snap:?}");
@@ -205,6 +214,98 @@ async fn a_clip_refused_csrf_failed_once_recovers_and_plays() {
         );
         assert_one_recovery(&asked(f, before, CLIP_PATH), CLIP_PATH);
         // The repeat asks for the same clip.
+        let clips = f.world().clip_requests();
+        assert_eq!(clips.len(), 2, "{clips:?}");
+        assert_eq!(clips[0], clips[1]);
+    })
+    .await;
+}
+
+// ---- #672: the key is rotated for real ---------------------------------------------------------------------------------
+//
+// Rows (a) and (b) arm one canned `csrf_failed` answer: the repeat succeeds whatever token it carries, so a repeat with the
+// token the refused request carried (or any stale one) passes them. In the rows below `World::rotate_csrf_key` really
+// changes the key of the router: its own check refuses every token of the old key on a media `GET`, and the bootstrap
+// hands out the new key's token. A repeat that carries the old token is refused `csrf_failed` again, which is final, so
+// the tile does not play and the clip shows its notice. The page holds the old token because it was loaded before the
+// rotation.
+
+/// Loads the settings page (no tile, no clip) as the signed-in user, so the page holds the session's token of the first key.
+async fn load_settings_page(f: &Fixture) {
+    f.open("/settings").await.unwrap();
+    f.wait_for(&format!("{READY} === 'settings'"))
+        .await
+        .unwrap();
+}
+
+/// (c) The key is rotated while the page is open; the tile that starts afterwards is refused by the real check, re-fetches
+/// the bootstrap once and connects again under the new token, and plays over HTTP.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_live_tile_started_after_the_key_rotation_repeats_with_the_new_token_and_plays() {
+    run_row(async |f, hub| {
+        pretend_http2(f).await;
+        sign_in(f).await;
+        load_settings_page(f).await;
+        let before = f.world().requests().len();
+        f.world().rotate_csrf_key();
+        f.page()
+            .evaluate("document.querySelector('nav.nav a[href=\"/live\"]').click()")
+            .await
+            .unwrap();
+        f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+        let tile = ".live-tile[data-camera-id=\"cam-sub\"]";
+        f.page()
+            .wait_for(&plays(&format!("{tile} video")))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.page()
+                .evaluate(&format!(
+                    "document.querySelector({tile:?}).dataset.transport"
+                ))
+                .await
+                .unwrap(),
+            "http"
+        );
+        let log = asked(f, before, LIVE_PATH);
+        assert_one_recovery(&log, LIVE_PATH);
+        // The refused request never reached the hub: one subscription, made by the repeat.
+        let snap = hub.snapshot();
+        assert_eq!(snap.asked("cam-sub", Stream::Sub), 1, "{snap:?}");
+    })
+    .await;
+}
+
+/// (d) The key is rotated while a clip's page is open: the request for the clip is refused by the real check, the page
+/// re-fetches the bootstrap once and asks again under the new token, and plays it with no notice.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_clip_requested_after_the_key_rotation_repeats_with_the_new_token_and_plays() {
+    run_row(async |f, _hub| {
+        sign_in(f).await;
+        f.open("/live/cam-sub").await.unwrap();
+        f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+        f.wait_for("document.querySelector('#live-timeline')?.dataset.recordings === 'ready'")
+            .await
+            .unwrap();
+        f.set_view(1280, Theme::Light).await.unwrap();
+        let page = f.page();
+        let before = f.world().requests().len();
+        f.world().rotate_csrf_key();
+        click(&page, f.browser().layers(), ".timeline-span").await;
+        page.wait_for("document.querySelector('#live-full').dataset.view === 'recorded'")
+            .await
+            .unwrap();
+        page.wait_for(&plays("#live-full-video")).await.unwrap();
+        assert_eq!(
+            page.evaluate("document.querySelector('#live-playback').dataset.clipState")
+                .await
+                .unwrap(),
+            "none",
+            "no notice"
+        );
+        assert_one_recovery(&asked(f, before, CLIP_PATH), CLIP_PATH);
         let clips = f.world().clip_requests();
         assert_eq!(clips.len(), 2, "{clips:?}");
         assert_eq!(clips[0], clips[1]);

@@ -184,10 +184,10 @@ const ALLOWED: &[Allowed] = &[
         file: "player.rs",
         function: "recover_tile_token",
         uses: &[("recover_csrf", 1)],
-        proof: "Recovery::Fresh",
+        proof: "authed_client(",
         reason: "the one bootstrap re-fetch of a tile whose HTTP stream was refused `403 csrf_failed` (#666), through the \
-                 session's client: a 401 of it ends the session the connection was opened under, and `session_loop` \
-                 connects again once at most (`tests/media_csrf_666.rs`, `tests/wiring_647.rs`, `tests/wiring_666.rs`)",
+                 session's authed client (`authed_client(`), whose hook ends the session the connection was opened under on a \
+                 401; `session_loop` connects again once at most, under the token it returns (#672) (`tests/media_csrf_666.rs`, `tests/wiring_647.rs`, `tests/wiring_666.rs`)",
     },
     Allowed {
         file: "player.rs",
