@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-11-22
 - Ticket: see the "Agentic development workflow" epic
-- Amended by ADR 0014 (#345): a fourth status `verify/provenance`, the agent ledger, the tiered model allow-list and the provenance check (section 9); owner-authored commits are exempt and recorded (owner decision 2026-12-12); the check runs in `scripts/gate` and `scripts/verify check`, never CI-only, and branch protection stays a mirror (section 9.6, 9.7). The decisions of this ADR on tooling-only enforcement stand.
+- Amended by ADR 0014 (#345): a fourth status `verify/provenance`, the agent ledger, the tiered model allow-list and the provenance check (section 9); owner-authored commits are exempt and recorded (owner decision 2026-12-12; recognised by the owner's GitHub account, section 9.4); the check runs in `scripts/gate` and `scripts/verify check`, never CI-only, and branch protection stays a mirror (section 9.6, 9.7). The decisions of this ADR on tooling-only enforcement stand.
 
 ## Context
 The project is developed primarily by AI agents. Agents lose context between
