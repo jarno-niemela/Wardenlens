@@ -119,12 +119,13 @@ async fn adv641_the_probe_reports_a_clock_that_rises_once_then_freezes() {
     .unwrap();
 }
 
-/// A clock whose only different reading is the 102nd. The probe reads once for `p0` and once per poll, so
-/// with a bound of 100 step one reads 1..=101 (all 5) and runs out, and step two's first read is the 102nd
+/// A clock whose only different reading is the 102nd. The probe reads once for `p0` (read 1) and once per
+/// poll, so with a bound of 100 step one reads 2..=101 (all 5) and runs out, and step two's first read is the 102nd
 /// (6): `[true, false, true]`. An exhausted poll returns `prev`, not a fresh reading: a fresh reading would
 /// be that 6 and give `[true, true, false]`. Kills "an exhausted poll returns a fresh reading", a bound of
-/// 101 or more (the 6 lands in step one) and the old 2000. This test pins the bound of 100 from above; a
-/// lower bound is not killed (it only makes the probe less tolerant of a slow clock).
+/// 101 or more (the 6 lands in step one) and the old 2000. This test pins the bound of 100 from above.
+/// Bounds 51-100 survive it (step two still reaches read 102), bounds of 50 or less are killed. The
+/// `adv_644_r1` test pins the bound from below.
 #[tokio::test]
 #[ignore = "needs Chrome; run by scripts/gate-ui"]
 async fn adv641_the_probe_reports_a_clock_that_rises_only_after_the_poll_bound() {

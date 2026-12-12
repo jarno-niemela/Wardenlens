@@ -83,8 +83,10 @@ const PROBE: &str = r"(async () => {
   // 4 ms: a bound of about 0.4 s a step, far above the 0.1 ms tick, and a frozen clock fails well inside the
   // 20 s CDP command timeout). A poll that runs out returns `prev`, so a clock that never rises is `false`.
   // This proves the clock rises within a bounded poll after each frame, NOT strictly increasing across
-  // two frames: a clock that moves once a second would pass. That is acceptable here: this test pins that
-  // the harness did not freeze `performance.now`, and the `wait.js` deadlines still work, they are pinned by
+  // two frames: a clock whose ticks are coarser than a frame but finer than the poll window (at least
+  // 100 x 1 ms, about 100 ms; about 0.4 s at Chrome's 4 ms nested-timer clamp) passes. A clock with a 1 s
+  // step passes only by chance, when a tick boundary falls inside both windows, and is otherwise reported.
+  // That is acceptable here: this test pins that the harness did not freeze `performance.now`, and the `wait.js` deadlines still work, they are pinned by
   // `determinism_waits`. The `requestAnimationFrame` await is therefore not killable (removing it changes
   // nothing the poll proves); it stays so the reading is taken after a frame, as the page's own code does.
   const advance = async (prev) => {

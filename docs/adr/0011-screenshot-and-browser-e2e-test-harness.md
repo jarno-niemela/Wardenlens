@@ -618,7 +618,7 @@ made**; no strace, no capture. The statement stands as written.*
   showed 2026-01-15 (M29: `performance.timing.navigationStart` and `new File([], 'x').lastModified` showed the real time too). **A harness self-test (`tests/determinism_clock.rs`, #471) reads every frozen source and asserts each equals the instant**
   (`Date.now`, `new Date()`, `Date()`, `Intl.DateTimeFormat().format()` and `.formatToParts()`, `Temporal.Now.instant()` and
   `.plainDateTimeISO()`, **`performance.timeOrigin === instant` exactly**, `performance.timing.navigationStart === instant`, and `new
-  File([], 'x').lastModified === instant`) and that **`performance.now()` is at least 0 and strictly increasing across two frames**,
+  File([], 'x').lastModified === instant`) and that **`performance.now()` is at least 0 and rises within a bounded poll (100 timer turns) after each frame**,
   before and after a `Fixture::advance` (the same assertions at the new instant). **The page clock follows the test's advance (`Fixture::advance`, #471)**: the harness, in the same call, moves the world's clock and,
   **in every target it follows** (an allowed target is followed from its set-up until it detaches), registers a new clock script at the new
   instant with `Page.addScriptToEvaluateOnNewDocument { runImmediately: true }` (a second run of the script in a document only moves the
@@ -1396,8 +1396,8 @@ fallback pattern removed (killed: `monospace` became the first font for every un
 **M42. The frozen clock (#471, Chrome 158.0.8127.36).** `Temporal` exists in this Chrome. One probe reads, in the same task, `Date.now()`, `new Date()`, `Date()`,
 `Intl.DateTimeFormat().format()` and `formatToParts()`, `Temporal.Now.instant()`, `.plainDateTimeISO()`, `.plainDateISO()`, `.plainTimeISO()`, `.zonedDateTimeISO()`, `performance.timeOrigin`,
 `performance.timing.navigationStart` and `new File([], 'x').lastModified` (also through `file.constructor`): every one equals the instant (2026-01-15T12:00:00Z), in the page and in a same-origin
-iframe, after `Fixture::advance(1 h)` in the current document, in a document loaded afterwards and in an iframe made before the advance; `performance.now()` is not negative and strictly
-increasing across two animation frames while `Date.now()` and `timeOrigin` do not move. A page that poisons `Object.prototype` descriptor keys, `Array.prototype[0]`, `Reflect.apply` and `construct`,
+iframe, after `Fixture::advance(1 h)` in the current document, in a document loaded afterwards and in an iframe made before the advance; `performance.now()` is not negative and rises within a bounded poll (100 timer turns) after each
+animation frame while `Date.now()` and `timeOrigin` do not move. A page that poisons `Object.prototype` descriptor keys, `Array.prototype[0]`, `Reflect.apply` and `construct`,
 `Function.prototype.apply/call/bind`, `Object.defineProperty`, `getOwnPropertyDescriptor`, `create`, `WeakMap` and `Symbol.for` after the document started cannot move any of them. **Round 2:** `document.lastModified` read `01/15/2026 12:00:00` (`01/15/2026 13:00:00` after the advance); the `performance.timing` fields were within 7 ms after `navigationStart` (the real offsets) and `performance.toJSON()` and `JSON.stringify(performance)` said the instant. Serialising `performance` first made a later read of `performance.timing.navigationStart` wrong (2 * the instant minus the real value), because `performance.toJSON().timing` is the live object: the fix serialises through `PerformanceTiming.prototype.toJSON`, and the self-test reads it after the serialisation.
 
 **M43. The seeded random source (#471).** The first values with the seed `0x5741524E`: `Math.random()` 0.13820281420392333, 0.680550626965763, 0.0278800821835139; the first `getRandomValues` bytes 183, 166,
