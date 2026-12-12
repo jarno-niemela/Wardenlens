@@ -6,6 +6,11 @@
 //! open (a live source does not end), so a test can show that Chrome closes a request: [`HubSnapshot::open`] counts the
 //! subscriptions alive, and [`LiveHub::wait_until`] waits for a condition on the snapshot by a `watch` channel, never
 //! by sleeping. Every subscribe is recorded with the camera, stream and mode that were asked for.
+//!
+//! [`LiveHub::endless`] is the same hub for a test that needs a picture that **keeps moving** (a screenshot of playing tiles,
+//! #637): after the fixture's fragments it goes on delivering them again, one every `ENDLESS_PACE` (a live camera's pace,
+//! a little faster than real time so the playhead is never starved), each moved forward on the media timeline by whole
+//! periods of the fixture. That pacing is the fake camera's own rate; no test waits on it.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -25,6 +30,10 @@ use crate::error::Error;
 /// The committed fixture: 2 s, 20 frames, 10 fps, 320x180, Constrained Baseline level 3.0, two keyframes, fragmented
 /// MP4 (`frag_keyframe`), 27 002 bytes. The generation command is in ADR 0011 section 8.
 pub const FIXTURE_MP4: &[u8] = include_bytes!("../fixtures/testpattern-320x180.mp4");
+
+/// How often an [`LiveHub::endless`] hub delivers one more fragment. Each fixture fragment holds one second of picture, so a
+/// shorter pace keeps the buffer growing slowly and the picture never runs dry.
+pub(crate) const ENDLESS_PACE: Duration = Duration::from_millis(900);
 
 /// What one subscribe asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,10 +165,79 @@ impl Fixture {
             fragments,
         })
     }
+
+    /// The `n`th fragment of the endless sequence: fragment `n % len` of the file with its decode time (`tfdt`) moved forward
+    /// by `n / len` whole periods of the file, so that the pictures follow each other on the media timeline instead of
+    /// being played over the first ones. `None` when the file has fewer than two fragments (no period), when a fragment has
+    /// no `tfdt`, or when a 32-bit time would overflow; the caller then has nothing more to deliver.
+    #[must_use]
+    pub fn nth_fragment(&self, n: u64) -> Option<Bytes> {
+        let len = u64::try_from(self.fragments.len()).ok()?;
+        let first = self.fragments.first()?;
+        let last = self.fragments.last()?;
+        let before_last = self.fragments.get(self.fragments.len().checked_sub(2)?)?;
+        let last_time = decode_time(last)?.0;
+        // One period: the time of the last fragment and one more fragment's span.
+        let period = last_time.checked_add(last_time.checked_sub(decode_time(before_last)?.0)?)?;
+        let period = period.checked_sub(decode_time(first)?.0)?;
+        let source = self
+            .fragments
+            .get(usize::try_from(n.checked_rem(len)?).ok()?)?;
+        let (time, at, wide) = decode_time(source)?;
+        let moved = time.checked_add(period.checked_mul(n.checked_div(len)?)?)?;
+        let mut bytes = source.to_vec();
+        if wide {
+            bytes
+                .get_mut(at..at.checked_add(8)?)?
+                .copy_from_slice(&moved.to_be_bytes());
+        } else {
+            let narrow = u32::try_from(moved).ok()?;
+            bytes
+                .get_mut(at..at.checked_add(4)?)?
+                .copy_from_slice(&narrow.to_be_bytes());
+        }
+        Some(Bytes::from(bytes))
+    }
+}
+
+/// The box named `kind` among the boxes that fill `data[from..to]`: its payload range (after the 8-byte header).
+fn child(data: &[u8], from: usize, to: usize, kind: [u8; 4]) -> Option<(usize, usize)> {
+    let mut at = from;
+    while at.checked_add(8)? <= to {
+        let size = be32(data, at)?;
+        let end = at.checked_add(size)?;
+        if size < 8 || end > to {
+            return None;
+        }
+        if data.get(at.checked_add(4)?..at.checked_add(8)?)? == kind.as_slice() {
+            return Some((at.checked_add(8)?, end));
+        }
+        at = end;
+    }
+    None
+}
+
+/// The `baseMediaDecodeTime` of a fragment (`moof/traf/tfdt`): the time, where its bytes start, and whether it is the 64-bit
+/// form (version 1) rather than the 32-bit one (version 0).
+fn decode_time(fragment: &[u8]) -> Option<(u64, usize, bool)> {
+    let (moof_from, moof_to) = child(fragment, 0, fragment.len(), *b"moof")?;
+    let (traf_from, traf_to) = child(fragment, moof_from, moof_to, *b"traf")?;
+    let (tfdt_from, tfdt_to) = child(fragment, traf_from, traf_to, *b"tfdt")?;
+    let version = *fragment.get(tfdt_from)?;
+    let at = tfdt_from.checked_add(4)?;
+    if version == 1 {
+        let raw: [u8; 8] = fragment.get(at..at.checked_add(8)?)?.try_into().ok()?;
+        (at.checked_add(8)? <= tfdt_to).then_some((u64::from_be_bytes(raw), at, true))
+    } else {
+        let raw: [u8; 4] = fragment.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        (at.checked_add(4)? <= tfdt_to).then_some((u64::from(u32::from_be_bytes(raw)), at, false))
+    }
 }
 
 struct Shared {
     fixture: Fixture,
+    /// Whether a subscription goes on delivering after the fixture's own fragments ([`LiveHub::endless`]).
+    endless: bool,
     state: watch::Sender<HubSnapshot>,
 }
 
@@ -182,9 +260,24 @@ impl LiveHub {
     ///
     /// [`Error::World`] when the committed fixture cannot be cut (it is pinned by a test, so never).
     pub fn new() -> Result<Self, Error> {
+        Self::build(false)
+    }
+
+    /// A hub that, after the fixture's fragments, goes on delivering them again (moved forward on the media timeline), one
+    /// every `ENDLESS_PACE`, so that a picture keeps moving for as long as a test needs it (#637).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when the committed fixture cannot be cut (it is pinned by a test, so never).
+    pub fn endless() -> Result<Self, Error> {
+        Self::build(true)
+    }
+
+    fn build(endless: bool) -> Result<Self, Error> {
         Ok(Self {
             shared: Arc::new(Shared {
                 fixture: Fixture::parse(FIXTURE_MP4)?,
+                endless,
                 state: watch::channel(HubSnapshot::default()).0,
             }),
         })
@@ -243,11 +336,13 @@ impl LiveHub {
     }
 }
 
-/// One subscription: the fixture's fragments, then silence.
+/// One subscription: the fixture's fragments, then silence (or, on an [`LiveHub::endless`] hub, more fragments).
 pub struct HubSub {
     request: LiveRequest,
     init: LiveInit,
     pending: std::collections::VecDeque<LiveFragment>,
+    /// The index of the next fragment of the endless sequence.
+    next_endless: u64,
     shared: Arc<Shared>,
 }
 
@@ -267,15 +362,28 @@ impl LiveSubscription for HubSub {
         &self.init
     }
 
-    fn next(&mut self) -> impl Future<Output = LiveItem> + Send {
-        let next = self.pending.pop_front();
-        async move {
-            match next {
-                Some(fragment) => LiveItem::Fragment(fragment),
-                // A live source does not end: the stream stays open until the client (or the route) closes it.
-                None => std::future::pending().await,
+    async fn next(&mut self) -> LiveItem {
+        if let Some(fragment) = self.pending.pop_front() {
+            return LiveItem::Fragment(fragment);
+        }
+        if self.shared.endless {
+            // The wait comes first and the index moves only after it: a wait that is dropped (the route races this
+            // future with other events) loses no fragment, so the media timeline never has a hole.
+            tokio::time::sleep(ENDLESS_PACE).await;
+            if let Some(bytes) = self.shared.fixture.nth_fragment(self.next_endless) {
+                self.next_endless = self.next_endless.saturating_add(1);
+                let seq = self.next_endless;
+                return LiveItem::Fragment(LiveFragment::new(
+                    seq,
+                    seq.saturating_mul(1000),
+                    1000,
+                    true,
+                    bytes,
+                ));
             }
         }
+        // A live source does not end: the stream stays open until the client (or the route) closes it.
+        std::future::pending().await
     }
 }
 
@@ -290,6 +398,7 @@ impl LiveSource for LiveHub {
     ) -> impl Future<Output = Result<HubSub, LiveError>> + Send {
         let fixture = &self.shared.fixture;
         let init = LiveInit::new(fixture.mime.clone(), fixture.init.clone(), 320, 180);
+        let own = u64::try_from(fixture.fragments.len()).unwrap_or(u64::MAX);
         let pending = fixture
             .fragments
             .iter()
@@ -308,6 +417,7 @@ impl LiveSource for LiveHub {
             request: request.clone(),
             init,
             pending,
+            next_endless: own,
             shared: Arc::clone(&self.shared),
         };
         self.shared.state.send_modify(|s| {

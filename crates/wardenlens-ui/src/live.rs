@@ -763,7 +763,10 @@ fn Tile(
             <h2 class="tile-name" data-hook=hooks::HOOK_NAME>
                 {move || camera.with(|c| c.as_ref().map(|c| c.display_name.clone()))}
             </h2>
-            <div class="tile-media">
+            // `data-wl-live` marks the box that holds every moving picture of the tile (the live video and the recap loop), so
+            // the harness's inspector sheet masks it in a screenshot (ADR 0011 section 5 item 7, #637). Its size comes from
+            // the tile's CSS, never from the stream.
+            <div class="tile-media" data-wl-live="">
                 <video class="tile-video" node_ref=video_ref muted playsinline aria-hidden="true"></video>
                 <video
                     class=hooks::RECAP_VIDEO_CLASS
@@ -991,14 +994,18 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
             on:pointerup=on_up
             on:pointercancel=move |_| swipe_from.set(None)
         >
-            <video
-                class="live-full-video"
-                id=hooks::FULL_VIDEO
-                node_ref=video_ref
-                muted
-                playsinline
-                aria-hidden="true"
-            ></video>
+            // The box that holds the picture is `data-wl-live` (ADR 0011 section 5 item 7, #637); the controls, the name
+            // and the close button stay outside it, and its size is its flex share of the window.
+            <div class="live-full-media" data-wl-live="">
+                <video
+                    class="live-full-video"
+                    id=hooks::FULL_VIDEO
+                    node_ref=video_ref
+                    muted
+                    playsinline
+                    aria-hidden="true"
+                ></video>
+            </div>
             {playback_bar(
                 id.clone(),
                 video_ref,

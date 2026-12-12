@@ -781,7 +781,7 @@ The harness sets all of the following before each shot; M2 measures each.
      arriving. **Live playback is verified separately** by a frame-arrival assertion: `requestVideoFrameCallback` (or
      `getVideoPlaybackQuality().totalVideoFrames`) must advance by at least N frames within the 20 s wait guard; the test fails if it
      does not. A live page screenshotted at the widths of section 7 shows at most 4 tiles (section 4, HTTP/1.1 limit).
-   *Amended by #473 r2 and r3 (#637):* the rules are `[data-wl-live] * { visibility: hidden !important; }` and `[data-wl-live] { background: #000 !important; }` (r2 hid the container itself, which let a regression in the tile's geometry go unseen: the box did not paint; now the box paints solid and only its contents are hidden). **No UI element sets `data-wl-live` yet**, so "live tiles are masked" is met on the harness side only (the sheet, its unit test and M45); until #637 puts the attribute on the live tile containers, a live-tile shot is not masked by this rule.
+   *Amended by #473 r2 and r3 (#637):* the rules are `[data-wl-live] * { visibility: hidden !important; }` and `[data-wl-live] { background: #000 !important; }` (r2 hid the container itself, which let a regression in the tile's geometry go unseen: the box did not paint; now the box paints solid and only its contents are hidden). *Amended by #637:* the UI now sets it: the tile's `.tile-media` (the live `<video>` and the recap `<video>`) and the full-screen view's `.live-full-media` (the picture only; the controls, the name and the close button stay outside, so a shot still shows them). Both are fixed by the UI's own CSS (a flex share of a fixed tile or of the window), never by the stream. The rule keeps the form above: the container paints its box black and hides what is inside it; hiding the container too (`[data-wl-live], [data-wl-live] *`) is the form r2 dropped, because a box that does not paint hides a geometry regression. M46 measures it.
    - Masking is not used on the playback page, and seeking is not used on live tiles.
 
 8. **Random: a seeded shim (#471), not a UI rule.** `Math.random`, `crypto.getRandomValues` and `crypto.randomUUID` are replaced, in every
@@ -1431,8 +1431,26 @@ took the same 5 min 7 s on a warm build. Binaries run one after the other, tests
 `pause()` the same test failed (`paused` false, `currentTime` 0.5115 and moving), so the pause is what makes it stable. (b) With `data-wl-live` on the
 video's container, the inspector sheet's `[data-wl-live] * { visibility: hidden !important; }` and `[data-wl-live] { background: #000 !important; }` (first written without the descendant selector; r2 also hid the container, r3 paints it black instead) hid the video with the container's box unchanged and painting, three
 shots of the playing page were byte-identical and `currentTime` kept advancing after them (`a_playing_clip_under_the_live_mask_shoots_identically_while_it_keeps_playing`).
-The UI does not set `data-wl-live` on its tiles yet: the live-tile shots take no picture of a stream at all (the page is hidden first, which closes the stream),
-and the one-camera worlds of `live-motion-*` keep the "at most 4 tiles" bound. The UI attribute is ticket #637.
+The UI attribute is #637 (M46); the older live-tile shots (`live-motion-*`, `live-full-*`) still hide the page first, so they take no picture of a stream and are unaffected by the mask.
+
+**M46. Live tiles playing under the mask (#637, `tests/live_mask_637.rs`, Chrome 159).** The fixture hub serves 2 s and then holds the stream, so a picture
+that must keep moving needs more: `LiveHub::endless()` keeps delivering the two fragments again, one every 900 ms, with the `tfdt` of fragment `n`
+moved forward by `n / 2` periods of 180 000 ticks (the media timeline continues instead of being played over; a stalled playhead at 2.0 s was the
+first measurement, before the hub did this). Two tiles (at most 4, section 4) at 1280 px: both `.tile-media` boxes carry `data-wl-live`, each
+holding two `<video>`s; every box and every video box was identical with the attribute on and with it removed; three shots, each preceded by a wait for
+the frame count of both pictures to rise by 3 and followed by a check that it had risen again, were byte-identical (`live-playing.<width>.<theme>`,
+ten baselines, blessed once; three further runs of the file passed, 15.8 s, 15.7 s and 16.0 s for the three tests). Without the endless hub the same wait never
+passed after the first 2 s (`currentTime` stuck near 2.0). At 360 px the grid holds one tile and `+1 more`, so the matrix check counts the tiles that are there
+(1 or 2). A planted child and grandchild with `visibility: visible` set through the CSSOM inside a masked box computed `hidden`, the box itself `visible` on
+`rgb(0, 0, 0)` and unmoved. The full-screen view at `/live/cam-sub` marks `.live-full-media` only (it holds the video; the name and the close button are outside),
+with its box unchanged by the mask and three identical shots while its frame count rose.
+**What the mask changed in older baselines (#637).** The 30 `live-motion-*` baselines were re-blessed (Chrome 159; they had been blessed with 158) because the
+tiles' picture boxes are now masked. `live-motion-active` and `-idle` (20 files) differ by 14 to 16 anti-aliased pixels in the 5-pixel band at the
+tile's two bottom corners (the outline over the rounded clip: the `<video>` was its own layer, and now the box paints the black itself); the same
+run with the attribute taken off the tile passed against the old baselines, so the difference is the mask and not Chrome. `live-motion-recent` (10 files) differs
+by a whole picture: the old baselines had the **recap video's frame**, the colour bars and a running timecode, inside the tile (a moving picture the
+shot caught by luck); under the mask the box is black, which is what item 7 asks for. The `live-full-*` baselines did not change (the page is hidden first there).
+`playback_309`'s mask test still marks the whole `#live-full` by hand: the recorded view's bar shows a clock that moves with the picture, and the UI masks only the picture.
 
 ## Consequences
 
@@ -1501,7 +1519,13 @@ and the one-camera worlds of `live-motion-*` keep the "at most 4 tiles" bound. T
     (section 4). A host with much less memory edits the constant.
 11. **A Chrome that never answers** is bounded by the 8 s launch guard; a renderer that hangs after launch by the 20 s command and wait
     guards and the 60 s test guard. Neither was measured with a real hang.
-12. **The MSE path for video** is measured by #473 (M45 and the `playback_309` tests). **Live-tile frame arrival is still open:** no UI element sets `data-wl-live` (#637), so the live-tile mask and frame assertion are not exercised against the real tiles. The browser-traffic measurement of risk 5 remains open.
+12. **The MSE path for video** is measured by #473 (M45 and the `playback_309` tests). **Live-tile frame arrival** is measured by #637 (M46): the UI
+    marks the tile and full-screen picture boxes with `data-wl-live`, and a page with two real tiles playing shoots byte-identically
+    three times and at the ten matrix cells while each picture's `getVideoPlaybackQuality().totalVideoFrames` grows between and after the shots
+    (the frame count, not `currentTime`: the player's live-edge policy seeks the playhead back now and then). What it does **not** measure:
+    the picture is the 10 fps fixture on a paced fake hub (`LiveHub::endless`), not a camera, and the frame count is Chrome's own
+    counter, so a hidden (masked) video that Chrome stopped decoding would still be caught only by `!paused` and the count together. The
+    browser-traffic measurement of risk 5 remains open.
 13. **The leftover profile directory** after a SIGKILL of the harness (section 2) is removed by the next run's prefix-matched cleanup, not
     by the killed run.
 14. **Workers and service workers** are attached and fail the test, but interception inside them is unmeasured (section 3 item 7).

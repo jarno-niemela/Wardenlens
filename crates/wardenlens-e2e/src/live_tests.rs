@@ -157,3 +157,124 @@ fn the_remote_settings_class_the_loopback_browser_as_remote() {
     assert!(hub.settings(ClientClass::Local).is_ok());
     assert!(hub.settings(ClientClass::Remote).is_ok());
 }
+
+/// The `tfdt` (baseMediaDecodeTime) of a fragment, read from the bytes by an independent scan (the test must not use the
+/// code under test): the first `tfdt` box, version 0 (32-bit) or 1 (64-bit).
+fn tfdt_of(fragment: &[u8]) -> u64 {
+    let at = fragment.windows(4).position(|w| w == b"tfdt").unwrap();
+    let version = fragment[at + 4];
+    let time = &fragment[at + 8..];
+    if version == 1 {
+        u64::from_be_bytes(time[..8].try_into().unwrap())
+    } else {
+        u64::from(u32::from_be_bytes(time[..4].try_into().unwrap()))
+    }
+}
+
+/// TEST-9: the endless sequence over every index of several loops. Fragment `n` is fragment `n % 2` with its decode time moved
+/// forward by whole periods of the fixture (2 x 90000 ticks), and no other byte differs. A fragment that kept its
+/// time would be played over the old one by `MediaSource` and the picture would stop.
+#[test]
+fn the_nth_endless_fragment_is_the_fixture_fragment_moved_forward_by_whole_periods() {
+    let fixture = Fixture::parse(FIXTURE_MP4).unwrap();
+    assert_eq!(
+        [
+            tfdt_of(&fixture.fragments[0]),
+            tfdt_of(&fixture.fragments[1])
+        ],
+        [0, 90_000]
+    );
+    for n in 0..=9_u64 {
+        let got = fixture.nth_fragment(n).unwrap();
+        let original = &fixture.fragments[usize::try_from(n % 2).unwrap()];
+        let want = tfdt_of(original) + (n / 2) * 180_000;
+        assert_eq!(tfdt_of(&got), want, "fragment {n}");
+        assert_eq!(got.len(), original.len(), "fragment {n}");
+        let differing = got
+            .iter()
+            .zip(original.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(differing <= 8, "fragment {n}: {differing} bytes differ");
+        if n < 2 {
+            assert_eq!(got, *original, "the first loop is the file as it is");
+        }
+    }
+}
+
+#[test]
+fn a_fragment_that_cannot_be_moved_is_none_not_a_panic() {
+    let mk = |kind: &[u8; 4], payload: &[u8]| {
+        let mut v = u32::try_from(payload.len() + 8)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(payload);
+        v
+    };
+    // A fixture whose fragments carry no tfdt, or only one fragment (no period), or a 32-bit time that overflows.
+    let ftyp = mk(b"ftyp", b"isom");
+    let moov = mk(b"moov", b"..avcC\x01\x42\xc0\x1e...");
+    let plain = [mk(b"moof", b"m"), mk(b"mdat", b"d")].concat();
+    let no_tfdt =
+        Fixture::parse(&[ftyp.clone(), moov.clone(), plain.clone(), plain].concat()).unwrap();
+    assert_eq!(no_tfdt.nth_fragment(2), None);
+    let tfdt32 = |t: u32| {
+        let tfdt = mk(b"tfdt", &[&[0, 0, 0, 0][..], &t.to_be_bytes()].concat());
+        let traf = mk(b"traf", &tfdt);
+        [mk(b"moof", &traf), mk(b"mdat", b"d")].concat()
+    };
+    let one = Fixture::parse(&[ftyp.clone(), moov.clone(), tfdt32(0)].concat()).unwrap();
+    assert_eq!(one.nth_fragment(1), None, "one fragment has no period");
+    let small =
+        Fixture::parse(&[ftyp.clone(), moov.clone(), tfdt32(0), tfdt32(10)].concat()).unwrap();
+    assert_eq!(
+        tfdt_of(&small.nth_fragment(2).unwrap()),
+        20,
+        "version 0 is moved too"
+    );
+    let big = Fixture::parse(&[ftyp, moov, tfdt32(0), tfdt32(u32::MAX)].concat()).unwrap();
+    assert_eq!(
+        big.nth_fragment(3),
+        None,
+        "a 32-bit time that overflows is refused"
+    );
+}
+
+/// The endless hub (task #637): the fixture's fragments at once, then one more every `ENDLESS_PACE`, each later than the
+/// last on the media timeline; the plain hub stays silent. Time is the paused runtime's.
+#[tokio::test(start_paused = true)]
+async fn the_endless_hub_keeps_delivering_at_a_pace_and_the_plain_hub_does_not() {
+    let cam = CameraId::new("cam-a").unwrap();
+    let hub = LiveHub::endless().unwrap();
+    let mut sub = hub.subscribe(&cam, Stream::Sub, Mode::All).await.unwrap();
+    let mut seqs = Vec::new();
+    for _ in 0..2 {
+        let LiveItem::Fragment(f) = sub.next().await else {
+            panic!("no fragment")
+        };
+        seqs.push(f.seq);
+    }
+    assert_eq!(seqs, [1, 2], "the file's own fragments come at once");
+    // Nothing more until the pace has passed (one millisecond short).
+    let early = tokio::time::timeout(ENDLESS_PACE - Duration::from_millis(1), sub.next()).await;
+    assert!(early.is_err(), "the third fragment came early");
+    // The timed-out wait was dropped: the next call still yields fragment 3 (a dropped wait loses nothing).
+    let LiveItem::Fragment(third) = sub.next().await else {
+        panic!("no fragment")
+    };
+    assert_eq!(third.seq, 3);
+    assert_eq!(tfdt_of(&third.bytes), 180_000);
+    let LiveItem::Fragment(fourth) = sub.next().await else {
+        panic!("no fragment")
+    };
+    assert_eq!((fourth.seq, tfdt_of(&fourth.bytes)), (4, 270_000));
+    // The plain hub, same length of silence, nothing.
+    let plain = LiveHub::new().unwrap();
+    let mut sub = plain.subscribe(&cam, Stream::Sub, Mode::All).await.unwrap();
+    sub.next().await;
+    sub.next().await;
+    let silent = tokio::time::timeout(ENDLESS_PACE * 10, sub.next()).await;
+    assert!(silent.is_err(), "the plain hub must stay silent");
+}

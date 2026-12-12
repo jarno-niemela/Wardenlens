@@ -329,6 +329,8 @@ body {
   touch-action: none;
   overscroll-behavior: contain;
 }
+/* The box that holds the full-screen picture (`data-wl-live`, #637): its flex share of the window, never the stream's size. */
+.live-full-media { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #000; }
 .live-full-video { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
 .live-full-name {
   position: absolute;
