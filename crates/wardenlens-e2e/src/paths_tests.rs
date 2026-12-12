@@ -194,7 +194,8 @@ fn inside_the_gate_a_dotdot_after_a_symlink_is_not_resolved_by_text() {
     assert_eq!(run(&target.join("ui/self/../dist")).unwrap(), real);
 }
 
-/// `lexical_checked` is `None` exactly when a `..` follows a symlink.
+/// `lexical_checked` is `None` exactly when a component a `..` pops is a symlink, whichever `..` of a chain pops it
+/// (#638 round 3: only the component before the first `..` was checked).
 #[test]
 fn a_dotdot_after_a_symlink_is_not_lexical() {
     let d = tempfile::tempdir().unwrap();
@@ -213,6 +214,18 @@ fn a_dotdot_after_a_symlink_is_not_lexical() {
         lexical_checked(&d.path().join("gone/..")),
         Some(d.path().to_path_buf())
     );
+    // A chain: the second `..` pops the link itself, however many components came between.
+    std::fs::create_dir_all(d.path().join("real/x/y")).unwrap();
+    assert_eq!(lexical_checked(&d.path().join("l/x/../..")), None);
+    assert_eq!(lexical_checked(&d.path().join("l/x/y/../../..")), None);
+    assert_eq!(lexical_checked(&d.path().join("l/./x/../..")), None);
+    // A chain popping only real directories is text; one popping a link deeper in the chain is refused too.
+    assert_eq!(
+        lexical_checked(&d.path().join("real/x/y/../..")),
+        Some(d.path().join("real"))
+    );
+    std::os::unix::fs::symlink(d.path().join("real/x"), d.path().join("real/x/y/m")).unwrap();
+    assert_eq!(lexical_checked(&d.path().join("real/x/y/m/../..")), None);
 }
 
 /// The message carries the observed path with control characters escaped, and the only accepted path.

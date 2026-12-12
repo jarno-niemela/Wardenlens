@@ -53,9 +53,9 @@ fn ui_dist_under(root: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf,
     Ok(path)
 }
 
-/// Whether two paths name the same place: equal after dropping `.` and resolving `..` by text (only where the
-/// component before the `..` is not a symlink, because the kernel resolves that `..` AFTER following the link), or
-/// both resolvable and equal after the filesystem resolves links.
+/// Whether two paths name the same place: equal after dropping `.` and resolving `..` by text (only where no
+/// component a `..` pops is a symlink, because the kernel resolves that `..` AFTER following the link), or both
+/// resolvable and equal after the filesystem resolves links.
 fn same_directory(a: &Path, b: &Path) -> bool {
     if lexical_checked(a).is_some_and(|l| l == lexical(b)) {
         return true;
@@ -63,28 +63,32 @@ fn same_directory(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
-/// [`lexical`], or `None` when a `..` follows a component that is a symlink (the text then names another place than
-/// the kernel opens).
-fn lexical_checked(p: &Path) -> Option<PathBuf> {
-    let mut seen = PathBuf::new();
-    for c in p.components() {
-        if c == Component::ParentDir
-            && std::fs::symlink_metadata(&seen).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return None;
-        }
-        seen.push(c);
-    }
-    Some(lexical(p))
+/// `p` with `.` dropped and `..` resolved by text.
+fn lexical(p: &Path) -> PathBuf {
+    resolve_dots(p, false).unwrap_or_default()
 }
 
-fn lexical(p: &Path) -> PathBuf {
+/// [`lexical`], or `None` when a component a `..` pops is a symlink (the text then names another place than the kernel
+/// opens). Every popped component is checked, not only the one before the first `..`.
+fn lexical_checked(p: &Path) -> Option<PathBuf> {
+    resolve_dots(p, true)
+}
+
+/// [`lexical`]; with `check_links`, `None` at the first popped component that is a symlink. It is checked on the path
+/// built so far, which equals the real path as long as every earlier pop passed.
+fn resolve_dots(p: &Path, check_links: bool) -> Option<PathBuf> {
     let mut parts: Vec<Component<'_>> = Vec::new();
     for c in p.components() {
         match c {
             Component::CurDir => {}
             Component::ParentDir => match parts.last() {
                 Some(Component::Normal(_)) => {
+                    if check_links
+                        && std::fs::symlink_metadata(parts.iter().collect::<PathBuf>())
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        return None;
+                    }
                     parts.pop();
                 }
                 // `/..` is `/`.
@@ -94,7 +98,7 @@ fn lexical(p: &Path) -> PathBuf {
             other => parts.push(other),
         }
     }
-    parts.iter().collect()
+    Some(parts.iter().collect())
 }
 
 /// The directory the diff images go to: `<target>/e2e`.

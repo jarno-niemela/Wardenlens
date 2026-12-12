@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use wardenlens_e2e::paths::{ui_dist, workspace_root};
 
-/// A scratch directory under `<root>/target`, removed on drop (also when an assertion fails).
+/// A scratch directory under `<root>/target`, removed on drop (also when an assertion fails: a panic unwinds through
+/// `Drop`; only a SIGKILL leaves an `adv638-*` entry behind). It cannot be a `tempfile` directory: the path under test
+/// must be `<workspace root>/target/<link>/../ui/dist`, so the link has to live in the real `target/`, and
+/// `ui_dist` anchors on the workspace root with no way to give it another one.
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
