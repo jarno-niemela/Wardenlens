@@ -516,8 +516,7 @@ fn violations(text: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(k, a)| {
-            !a.inner
-                && text.get(a.start..a.end) == Some(GATE)
+            text.get(a.start..a.end) == Some(GATE)
                 && gate_is_attached_properly(text, &code, &attrs, *k)
         })
         .map(|(_, a)| (a.start, a.end))
@@ -1236,6 +1235,10 @@ fn the_item_kind_comes_from_the_tokens() {
     ] {
         assert_eq!(violations(&format!("{g}{bad}\n")), vec![1], "{bad}");
     }
+    // An inner attribute before the gate is no part of the run: the helper stays a helper.
+    let inner_before =
+        "#![allow(dead_code)]\n#[cfg(feature = \"known-failing\")]\nfn helper() {}\n";
+    assert_eq!(violations(inner_before), Vec::<usize>::new());
     // A run on one line.
     let one_line = "#[test] #[cfg(feature = \"known-failing\")] #[ignore = \"#7\"] fn a() {}\n";
     assert_eq!(violations(one_line), Vec::<usize>::new());
