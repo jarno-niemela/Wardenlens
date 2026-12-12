@@ -62,7 +62,7 @@ Constraints: no `unsafe`, no panics (ERR-1); core is pure (ARCH-1) and ports are
 | **2026-12-12** | **PRs that touch the enforcement set are merged by the owner only (Q6).** | 9.3, 9.5, 9.8 |
 | **2026-12-12** | **Runtime-model payload classes (Q7):** per feature, opt-in, none by default. | row E12, 6 |
 | **2026-12-12** | **After a failed read of the effective mode the service returns to the stored mode on the next good read, with a log line and no audit row (Q8).** | 5 |
-| **2026-12-12** (ADR 0015 rulings) | Private and internal addresses and the tailnet are allowed in every mode. A public listen address, or a wildcard that covers a public address, is an explicit opt-in that needs `full` (the old-fashioned public web page is supported in `full`). `wardenlens doctor` detects UPnP port mappings (LAN SSDP plus SOAP to the router) in any mode. A Tailscale sidecar is the default deployment. | 3, row E16, row E15 |
+| **2026-12-12** (ADR 0015 rulings) | Private and internal addresses and the tailnet are allowed in every mode. A public listen address, or a wildcard that covers a public address, is an explicit opt-in that needs `full` and `api.allow_public_bind` (the old-fashioned public web page is supported in `full`). `wardenlens doctor` detects UPnP port mappings (LAN SSDP plus SOAP to the router) in any mode. A Tailscale sidecar is the default deployment. | 3, row E16, row E15 |
 | **2026-12-12** | **Shared account for agents (owner, verbatim): "No need for separate github account for agent".** The controller host keeps using the owner's GitHub account and token; a separate machine account was considered and declined. | 9.4, residual risk 10 |
 
 ## Options and decisions
@@ -89,28 +89,29 @@ govern other processes on the host (operating-system updates, time sync, contain
 
 ### 2. Peer classes and the egress inventory
 
-#### 2.1 Peer classes
+#### 2.1 Peer classes: one classifier, ADR 0015's vocabulary
 
-The existing `config::bind::classify` (ADR 0004 section 9) maps an address to loopback, private, unique-local, link-local, CGNAT, unspecified or
-**refused**. It does not say whether a refused address is a public one or a special one, and egress needs the difference. Core gains one pure
-function `classify_peer(IpAddr) -> PeerClass` that reuses it, with five classes and a pass-list for each good one (SEC-10); anything not on a
-pass-list is `Special`, so a new range fails closed:
+**There is one classifier**, the existing `config::bind::classify(IpAddr) -> BindClass` of ADR 0004 section 9, extended by **ADR 0015 section 3** with two classes (`TailnetV6`, carved out of `UniqueLocal` and tested first, and `Public`, carved out of `Refused`). **ADR 0015 owns those two definitions and the registry list for `Public`; this ADR uses them unchanged.** #346 and #358 call that function; there is no second classifier and no `classify_peer`. The classes, with this ADR's first-draft names in the last column (the draft is gone; the column is only for readers of the first review):
 
-| Class | Members |
-|---|---|
-| `Loopback` | `127.0.0.0/8`, `::1`, and IPv4-mapped forms of them |
-| `Private` | RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), unique-local `fc00::/7` **except** the tailnet prefix, link-local `169.254/16` **except `169.254.169.254`**, `fe80::/10` |
-| `Tailnet` | `100.64.0.0/10` and `fd7a:115c:a1e0::/48` (owner ruling 2026-11-29 (3)); allowed as an inbound peer, and as a camera address, in every mode; **checked before `Private`**, because the tailnet IPv6 prefix lies inside `fc00::/7` (ADR 0008 section 8 makes the same point) |
-| `Public` | global unicast: IPv4 not in any entry of the IANA special-purpose registry or in the classes above; IPv6 inside `2000::/3` and not in a registry entry (documentation `2001:db8::/32`, 6to4 `2002::/16`, Teredo `2001::/32`, and the rest of the registry) |
-| `Special` | everything else: `0.0.0.0/8`, multicast, broadcast, `240/4`, documentation ranges including `192.0.2.0/24`, benchmarking `198.18/15`, the cloud metadata address `169.254.169.254`, `::`, discard, NAT64, 6to4, IPv4-compatible and IPv4-translated forms (ADR 0004 section 9 already refuses them), unspecified |
+| Class (ADR 0015 / `bind.rs`) | Members | First-draft name here |
+|---|---|---|
+| `Loopback` | `127.0.0.0/8`, `::1`, IPv4-mapped forms | `Loopback` |
+| `Private` | RFC 1918 | part of `Private` |
+| `UniqueLocal` | `fc00::/7` except the next row | part of `Private` |
+| `TailnetV6` | `fd7a:115c:a1e0::/48` | part of `Tailnet` |
+| `Cgnat` | `100.64.0.0/10` | part of `Tailnet` |
+| `LinkLocal` | `169.254.0.0/16` (**the cloud metadata address `169.254.169.254` included, not carved out**) and `fe80::/10` | part of `Private`; the metadata address was `Special` |
+| `Unspecified` | `0.0.0.0`, `::`, `::ffff:0.0.0.0` | part of `Special` |
+| `Public` | global unicast outside the IANA special-purpose registry (ADR 0015 section 3) | `Public` |
+| `Refused` | everything else (documentation, multicast, reserved, the embedded-IPv4 forms) | part of `Special` |
 
-An IPv4-mapped IPv6 address is classified by its IPv4 form. A scope id is ignored. The `100.64.0.0/10` range is one class: **an address alone cannot tell a
-tailnet peer from an ISP carrier-grade-NAT peer** (ADR 0004 section 9 says why `allow_cgnat_bind` exists). ADR 0015 decides how an inbound peer in
-this class is told apart further (for example by asking the local `tailscaled`); this ADR treats the whole range as `Tailnet`. (`tailscale whois` and the
-LocalAPI are documented by the Tailscale facts of #372 as unstable or undocumented; nothing here depends on them.)
+To keep the tables short, two **sets** of classes are named (they are not classes and are not in code): **LAN** = `Private` + `UniqueLocal`, and **TAILNET** = `Cgnat` + `TailnetV6`. Nothing classes an address as a tailnet *peer* by its address for admission (section 3: arrival decides); TAILNET is a destination set for egress rows and the class of a bind.
 
-The test of `classify_peer` is a table over every registry entry plus the boundary addresses on both sides of each range, and it fails if a class
-is added without a row (TEST-9).
+**Decision on `169.254.0.0/16` (link-local).** Class `LinkLocal` is **refused as a peer and as an egress target in every mode**, with one exception: row E16 (the doctor's UPnP query) may reach a gateway that answers from a `LinkLocal` address. Reasons: (1) the range holds the cloud metadata address, a classic server-side request target; one refused class is simpler and harder to get wrong than a one-address carve-out (the guard in `commands/camera/guard.rs` refuses it today for the same reason); (2) a self-assigned address means no DHCP and no router, so a camera or a client there is a fault, and IPv6 `fe80::` needs a scope id that the camera host type does not carry; (3) a UPnP gateway normally answers from its routable private address, and the exception covers the router that does not. **Not changed:** the bind rules of ADR 0004 section 9 (a link-local `api.listen` stays allowed, with TLS); that listener then admits no link-local peer, which is harmless. **Consequence for others:** the link-local entries of ADR 0008's default `live.local_networks` become unreachable (cosmetic), and ADR 0015's peer-table row "source `LinkLocal`: admit" becomes "refuse".
+
+An IPv4-mapped IPv6 address is classified by its IPv4 form. A scope id is ignored. `100.64.0.0/10` is one class: **an address alone cannot tell a tailnet peer from an ISP carrier-grade-NAT peer** (ADR 0015 section 4), which is why admission of a tailnet peer is by arrival (section 3), not by address.
+
+The test of the classifier is a table over every registry entry plus the boundary addresses on both sides of each range, and it fails if a class is added without a row (TEST-9). The tasks that change `bind.rs` are ADR 0015's; this ADR adds no class.
 
 #### 2.2 The inventory
 
@@ -120,30 +121,30 @@ class of the vetted address, and a class that appears in no row of the purpose i
 
 | id | Purpose | Minimum mode | Allowed peer classes | Owner (crate or ticket) |
 |---|---|---|---|---|
-| E1 | `camera`: RTSP, ONVIF, Baichuan, Dahua CGI, Tapo local API, vendor-local (ADR 0002, 0012; ADR 0012's Tapo cloud-account use is `Network::Lan`). A camera at a tailnet address is treated like a LAN camera (owner ruling 2026-12-12, Q3) | `privacy` | `Loopback`, `Private`, `Tailnet` | `ingest` (#352), `onvif` (#351), `baichuan`, `dahua`, `tapo` (ADR 0012) |
+| E1 | `camera`: RTSP, ONVIF, Baichuan, Dahua CGI, Tapo local API, vendor-local (ADR 0002, 0012; ADR 0012's Tapo cloud-account use is `Network::Lan`). A camera at a tailnet address is treated like a LAN camera (owner ruling 2026-12-12, Q3) | `privacy` | `Loopback`, LAN, TAILNET | `ingest` (#352), `onvif` (#351), `baichuan`, `dahua`, `tapo` (ADR 0012) |
 | E2 | `camera` (public class): the same, to a camera on a public address | `full` | `Public`; with a warning, replaced by the owner's recorded "IP-restricted" statement for that camera (2.3) | same crates |
-| E3 | `discovery`: WS-Discovery probe to the multicast group, TTL 1 (ADR 0004 section 7) | `privacy` | send: the group `239.255.255.250:3702` only; accept replies from `Private` only | `onvif` (#351) |
-| E4 | `local_probe`: `wardenlens health` to the configured `api.listen` address | `privacy` | `Loopback`, `Private` | `cli` `commands/health.rs` (#353) |
-| E5 | `restream_upstream`: staging reads production's live endpoint (ADR 0013); `restream.upstream` is an **IP literal**, checked at config load in every mode; the tailnet is excluded | `privacy` | `Loopback`, `Private` | `restream` (#328) |
-| E6 | `ice_server` (local classes): STUN or TURN server on the LAN or the tailnet (WebRTC, #341) | `privacy` | `Loopback`, `Private`, `Tailnet` | WebRTC crate (#341) |
+| E3 | `discovery`: WS-Discovery probe to the multicast group, TTL 1 (ADR 0004 section 7) | `privacy` | send: the group `239.255.255.250:3702` only; accept replies from LAN only | `onvif` (#351) |
+| E4 | `local_probe`: `wardenlens health` to the configured `api.listen` address | `privacy` | `Loopback`, LAN | `cli` `commands/health.rs` (#353) |
+| E5 | `restream_upstream`: staging reads production's live endpoint (ADR 0013); `restream.upstream` is an **IP literal**, checked at config load in every mode; TAILNET is excluded | `privacy` | `Loopback`, LAN | `restream` (#328) |
+| E6 | `ice_server` (local classes): STUN or TURN server on the LAN or the tailnet (WebRTC, #341) | `privacy` | `Loopback`, LAN, TAILNET | WebRTC crate (#341) |
 | E7 | `ice_server` (public class): STUN or TURN server on a public address | `full` | `Public` | #341 |
 | E8 | `vendor_cloud`: a camera vendor's cloud service the owner opted into per vendor and per camera (ADR 0012 section 7, 8); the host is exactly in the driver descriptor's `egress` list, TLS only | `full` | `Public` | the first cloud-backed vendor driver (ADR 0012 risk 7); #327 for the UI |
-| E9 | `backup`: a backup target the owner configures | `backup` | `Loopback`, `Private`, `Tailnet`, `Public` | the backup feature (not yet ticketed) |
-| E10 | `notify`: push or notification delivery | `full` | `Loopback`, `Private`, `Tailnet`, `Public` | the notification feature (not yet ticketed) |
+| E9 | `backup`: a backup target the owner configures | `backup` | `Loopback`, LAN, TAILNET, `Public` | the backup feature (not yet ticketed) |
+| E10 | `notify`: push or notification delivery | `full` | `Loopback`, LAN, TAILNET, `Public` | the notification feature (not yet ticketed) |
 | E11 | `update_check`: a version check; the host is a fixed exact name, TLS only | `full` | `Public` | not yet ticketed |
 | E12 | `runtime_model_cloud`: the running service calls a cloud model API for a feature the owner opted into (2026-11-29 ruling 1) | `agents` | `Public` | epic #25 |
 | E13 | `dns`: a name lookup by the system resolver for a hostname in a request of **another row**. It is allowed exactly when that row is allowed in the current mode (the mode is decided **before** any lookup); the resolver is the host's own (`/etc/resolv.conf`), which the connector does not choose or classify | the row's mode | the resolver, unclassified (residual risk 1) | `egress` |
 | E14 | `cloud_agent_ops`: a cloud agent reads redacted operational data through `scripts/ops` (section 8). **Not a socket of Wardenlens and not through the connector:** it is the operator's tooling | `agents` | n/a | `scripts/ops` (#363) |
 | E15 | `tailscaled`: Tailscale coordination and DERP, made by the separate `tailscaled` process (by default in a Tailscale sidecar container, owner ruling 2026-12-12). **Not a socket of Wardenlens and not through the connector**, and the sidecar's traffic is not the connector's either. The one named external dependency of `privacy` (2026-11-29 ruling 3). A camera dialled at a tailnet address is E1 over this dependency, and may be relayed by DERP | all modes | n/a | ADR 0015 (#372, epic #371) |
-| E16 | `doctor_upnp`: `wardenlens doctor` detects UPnP port mappings: SSDP multicast to `239.255.255.250:1900` and SOAP requests to the router's own control URL (ADR 0015, 2026-12-12). It only asks the router; it never creates a mapping | `privacy` (every mode) | send: the SSDP group only; the router and the replies must be `Private` | `cli` `doctor` through `Connector::datagram` and `connect` (ADR 0015 tickets) |
+| E16 | `doctor_upnp`: `wardenlens doctor` detects UPnP port mappings: SSDP multicast to `239.255.255.250:1900` and SOAP requests to the router's own control URL (ADR 0015, 2026-12-12). It only asks the router; it never creates a mapping | `privacy` (every mode) | send: the SSDP group only; the router and the replies must be LAN or `LinkLocal` (the one `LinkLocal` exception of 2.1) | `cli` `doctor` **through the `Connector`** (`datagram` and `connect`, a vetted IP literal, no DNS; ADR 0015 section 12, #386) |
 
 Notes on the rows:
 
-- **A camera at a `Tailnet` address is allowed in every mode** (E1 lists `Tailnet`; owner ruling 2026-12-12). It is **not** allowed at E2's mode: E2 is `Public` only. A camera at a `Special` address is denied in every mode.
+- **A camera at a TAILNET address (`Cgnat`, `TailnetV6`) is allowed in every mode** (E1 lists TAILNET; owner ruling 2026-12-12). E2 is `Public` only. A camera at a `LinkLocal`, `Unspecified` or `Refused` address is denied in every mode.
 - **A LAN backup target, LAN notification target or LAN model server is not in `privacy`.** `privacy` allows cameras and the rows above; E9 to E12 are named at
   higher modes whatever the class, apart from the classes the rows list. The owner ruled on 2026-12-12 that each needs its row's named mode for now; letting LAN targets into `privacy` later is a new row, which is an amendment to this table.
 - **Nothing in the repository fetches certificates (no ACME), telemetry or crash reports.** If one is added it needs a row first.
-- E3: replies from any class other than `Private` are dropped before parsing; the 64 KiB datagram and reply caps of `onvif` are unchanged.
+- E3: replies from any class other than LAN are dropped before parsing; the 64 KiB datagram and reply caps of `onvif` are unchanged.
 - **Redirects.** A client built on the connector never follows a redirect by itself. Each hop is a new `EgressRequest`, so a redirect to another host is
   a new decision (ADR 0012 E2).
 - **IP literals and names.** E5's literal is the case the connector handles with no resolver at all. A camera given by name (ADR 0006 `host`) is resolved
@@ -159,33 +160,28 @@ records it, as the owner ruled. Below `full` the camera is not dialled: its heal
 
 ### 3. Inbound peers
 
-**Decision.** The accept loop in `wardenlens-cli` (`wiring/http.rs`, ADR 0004 section 9) is the one inbound choke point; every listener, the TLS one included,
-goes through it. After `accept` and **before any TLS or HTTP byte is read**, it classifies the peer address with `classify_peer` (IPv4-mapped by its IPv4 form) and admits
-it only if the current mode admits the class. A refused peer is closed at once, its connection permit returns, and no request counter moves.
+**ADR 0015 (sections 2 to 4, the owner's rulings of 2026-12-12) is authoritative for every tailnet, arrival and bind rule below.** This section carries its rows so that #358 and the mode tests have one table; where this copy and ADR 0015 differ, **ADR 0015 wins**, except the `LinkLocal` row, which section 2.1 decides and ADR 0015 follows.
 
-| Peer class | `privacy` | `agents` | `backup` | `full` |
-|---|---|---|---|---|
-| `Loopback` | admit | admit | admit | admit |
-| `Private` | admit | admit | admit | admit |
-| `Tailnet` | admit | admit | admit | admit |
-| `Public` | refuse | refuse | refuse | **admit** |
-| `Special` | refuse | refuse | refuse | refuse |
+**Decision.** The accept loop in `wardenlens-cli` (`wiring/http.rs`, ADR 0004 section 9) is the one inbound choke point; every listener, the TLS one included, goes through it. After `accept` and **before any TLS or HTTP byte is read**, it takes three inputs from the socket, none from a header: the **source class** (`classify` of the peer address, IPv4-mapped by its IPv4 form), the **listener's own class**, and the **arrival** (`Direct`, or `TailnetProxy` when the connection arrived on `remote.proxy_listen`). It admits the connection only if the current mode admits that combination. A refused peer is closed at once, its connection permit returns, and no request counter moves. **A tailnet peer is admitted by arrival, never by source address alone.**
 
-- **Tailnet in every mode** is the 2026-11-29 ruling. **A public peer needs `full`**: "any other internet-visible exposure (port forward, public reverse proxy) needs `full`".
-- **A public listen address is an explicit opt-in that needs `full`** (ADR 0015 ruling 2026-12-12): a public bind, or a wildcard that covers a public address, is refused below `full` at config load, and the accept loop's admission of `Public` peers is the second line. The old-fashioned public web page (a port forward or a public reverse proxy) is supported in `full`; the key names are ADR 0015's.
-- **`api.allow_cgnat_bind` is not mode-gated.** It is a bind-class opt-in (ADR 0004 section 9: an address in `100.64.0.0/10` may be bound), and binding
-  the tailnet interface is the recommended remote path in every mode, so gating it above `privacy` would contradict ruling 3. It is listed `no-egress` (section 6).
-  The bind rules of ADR 0004 section 9, the TLS rule of ADR 0009 section 8.1 and this admission are three independent layers: a connection must pass all three. ADR 0015
-  (#375) adds the bind ceiling ("no public or wildcard bind below `full`") on top of the first.
-- **The WS-over-internet ruling (ADR 0008 section 8) is unchanged and orthogonal.** Admission (this section) decides *whether* a peer is served; the
-  client class `Local` or `Remote` of ADR 0008 decides *which transport* it may use. A tailnet peer is `Remote` by default (ADR 0015 may refine it) and gets fMP4 over `wss`;
-  an internet peer can only exist in `full`.
-- **A trusted proxy.** A request from a peer in `api.trusted_proxies` is admitted by the proxy's own class (for `tailscale serve` that is `Loopback`), and, when the
-  proxy supplies a forwarded client address, **that address is classified by the same table too**. A proxy that does not supply one (what `tailscale serve` sends is not
-  documented, ADR 0015 will say; Residual risk 4) makes the proxy's class the only one Wardenlens can see. A public reverse proxy on the same host therefore weakens
-  `privacy` unless it forwards the client address; the ADR cannot prevent that and says so.
-- **A lowered mode applies to the next `accept`, and an already admitted connection of a class that is no longer admitted is closed** through the per-connection
-  abort handle of ADR 0004 section 9 (`ConnectionControl`: GOAWAY, then a hard close; it reaches an upgraded WebSocket as well).
+| Peer (arrival, source class, listener) | `privacy` | `agents` | `backup` | `full` | live class (ADR 0008) |
+|---|---|---|---|---|---|
+| source `Loopback`, on any listener except the proxy listener | admit | admit | admit | admit | `Local` |
+| source `Private` or `UniqueLocal` | admit | admit | admit | admit | `Local` if in `live.local_networks`, else `Remote` |
+| source `LinkLocal` (section 2.1) | refuse | refuse | refuse | refuse | n/a |
+| **arrival `TailnetProxy`: a connection on `remote.proxy_listen`** (a tailnet peer; whatever its source address and whatever headers it carries) | **admit** | **admit** | **admit** | **admit** | `Remote` |
+| source `Cgnat` or `TailnetV6`, on a listener whose own class is `Cgnat` or `TailnetV6` (the Headscale bind, ADR 0015 section 8) | admit | admit | admit | admit | `Remote` |
+| source `Cgnat` or `TailnetV6`, on **any other listener** | refuse | refuse | refuse | admit | `Remote` |
+| source `Public` (a router port forward that reaches a private bind included) | refuse | refuse | refuse | admit | `Remote` |
+| connection whose **local (destination) address** is `Public` (an address that appeared after a wildcard bind) | refuse | refuse | refuse | admit | by the source |
+| source `Unspecified` or `Refused` | refuse | refuse | refuse | refuse | n/a |
+
+- **Tailnet peers in every mode** is the 2026-11-29 ruling; **a bare `100.64.0.0/10` or tailnet-IPv6 source on any other listener is refused below `full`**, so a LAN host cannot claim to be a tailnet peer. **A public peer needs `full`**.
+- **The recommended remote path is `tailscale serve` to a loopback proxy listener, `remote.proxy_listen`** (plain HTTP, loopback only, never the same address and port as `api.listen`), with the Tailscale sidecar as the default deployment. **A direct tailnet bind is only the Headscale fallback.** The proxy listener **never reads `X-Forwarded-*`**, and with `remote.access = "tailscale"` config load **refuses a loopback entry (or the proxy listener's address) in `api.trusted_proxies`** (ADR 0015 section 4). Any other trusted proxy, such as a LAN reverse proxy, keeps ADR 0008 section 8: its forwarded client address is classified by the same table. A reverse proxy that forwards no client address makes its own address the only one seen, so a public reverse proxy on the same host can weaken `privacy`; the ADR cannot prevent that (Residual risk 4).
+- **Public listening (ADR 0015 ruling 2026-12-12).** Internal addresses and the tailnet are allowed in every mode. A public listen address, or a wildcard that covers a public address, needs **`full` and `api.allow_public_bind`** (and `api.allow_unspecified_bind` for a wildcard), with TLS. A **static public address is refused at config load**; **a wildcard is judged at serve start, before any bind, from the interface addresses of the process's own network namespace** (config load reads no interface). A wildcard that covers only private or tailnet addresses is accepted in every mode. The `Public`-destination row above is the per-connection second line. The old-fashioned public web page is supported in `full`.
+- **`api.allow_cgnat_bind` is not mode-gated** and not implied by `remote.access`. It is the explicit statement that a bound `Cgnat` or `TailnetV6` address belongs to a VPN, which only the Headscale fallback needs; it now also covers `TailnetV6` (ADR 0015 section 3). It is listed `no-egress` (section 6). The bind rules, the TLS rule of ADR 0009 section 8.1 and this admission are independent layers: a connection must pass all of them.
+- **The WS-over-internet ruling (ADR 0008 section 8) is unchanged and orthogonal.** Admission decides *whether* a peer is served; the live class decides *which transport* it may use. A tailnet peer is `Remote` and gets fMP4 over `wss` (ADR 0015 section 4); an internet peer can only exist in `full`.
+- **A lowered mode applies to the next `accept`, and an already admitted connection that is no longer admitted is closed** through the per-connection abort handle of ADR 0004 section 9 (`ConnectionControl`: GOAWAY, then a hard close; it reaches an upgraded WebSocket as well).
 
 ### 4. The choke point
 
@@ -202,7 +198,7 @@ it only if the current mode admits the class. A refused peer is closed at once, 
 **4.1 Core (ARCH-1, ARCH-3).** A new pure module `wardenlens_core::mode`:
 
 - `Mode` (derives `Ord`; `FromStr` and `Display` over exactly the four lowercase names; no `Default` impl, section 5);
-- `PeerClass` and `classify_peer` (2.1);
+- the classifier `classify -> BindClass` of 2.1 (ADR 0015 adds `TailnetV6` and `Public`; this module adds none) and the `Arrival` input of section 3;
 - `EgressPurpose`, one variant per purpose of rows E1 to E12 and E16 (eleven variants). E13 (`dns`, a step of another purpose's request), E14 and E15 (not sockets of Wardenlens) are table rows with no variant; the table test covers all sixteen rows;
 - the pure `decide(mode, purpose, class) -> Decision` with `Allow`, `DenyMode { needed }` and `DenyClass`;
 - `EgressRequest { purpose, host, port }` (host is the core camera host type: a name or an IP literal) and `EgressError`;
@@ -251,7 +247,7 @@ say the same for a workspace crate was not measured here (UNMEASURED); the metad
 - **retina is not linted** (it is not a workspace member). The control instead is a **dial-site pin test**: a tooling test scans `third_party/retina/src` and asserts the exact set of
   `TcpStream::connect`, `lookup_host`, `TcpSocket` and `UdpSocket` sites, with a count, and fails on any new one (a pass-list, SEC-10); the patch file is reviewed as an enforcement file.
 - **UDP discovery.** `Connector::datagram` returns a socket bound to the chosen interface with TTL 1 whose `send_to` accepts **only** the WS-Discovery group `239.255.255.250:3702` and whose
-  `recv_from` drops any datagram from a source that is not `Private` before the caller sees it (E3). The own-address probe in `commands/camera/guard.rs` (`UdpSocket::bind`) sends nothing and
+  `recv_from` drops any datagram from a source that is not in LAN before the caller sees it (E3). The own-address probe in `commands/camera/guard.rs` (`UdpSocket::bind`) sends nothing and
   stays a `bind`, which the lint below does not ban; its `to_socket_addrs` name resolution moves behind the connector's `Resolver`.
 
 **4.7 The lint list.** `clippy.toml` gains a `disallowed-methods` (and `disallowed-types`) list. **Measured on 2026-12-12** in a throwaway crate (synthetic code, offline, `cargo 1.100.0`; the
@@ -341,14 +337,15 @@ every offending key at once.
 | `[mode] max` | no-egress | n/a | the ceiling itself |
 | `api.*` (`listen`, `allow_unspecified_bind`, **`allow_cgnat_bind`**, `tls_*`, `allowed_origins`, `hsts_max_age_secs`, `trusted_proxies`, `event_ws_*`, `max_downloads*`, `max_transfer_secs`) | no-egress | n/a | bind classes, TLS and admission are separate layers (section 3); a public bind is refused below `full` by ADR 0015 (#375) |
 | `auth.*`, `ui.*`, `service.environment`, `live.*`, `clip.*`, `recap.*`, `storage.*`, `recording.*`, `database.path`, `secrets.key_file` | no-egress | n/a | local only |
-| `restream.upstream` and `restream.direct` (ADR 0013) | gated | `privacy` | class `Loopback` or `Private`, IP literal, enforced at load in every mode |
+| `restream.upstream` and `restream.direct` (ADR 0013) | gated | `privacy` | class `Loopback` or LAN, IP literal, enforced at load in every mode |
 | `cameras.*` (ADR 0012 section 11) | no-egress | n/a | `lent`, `allow_changes` and the TTLs act on LAN cameras; a vendor account route is gated by route (ADR 0012 8.2) |
 | vendor accounts and grants (ADR 0012 sections 7, 8, 10; routes, not file keys) | gated | `full` | `409 mode_forbids` |
-| `webrtc.ice_servers` (#341) | gated per entry | `privacy` for `Loopback`, `Private`, `Tailnet` addresses; `full` for a public one | by the class of an IP literal; a name is judged at connect time by the connector |
+| `webrtc.ice_servers` (#341) | gated per entry | `privacy` for `Loopback`, LAN, TAILNET addresses; `full` for a public one | by the class of an IP literal; a name is judged at connect time by the connector |
 | `ai.<feature>.cloud` (epic #25) | gated | `agents` | per-feature opt-in; names the payload class (owner ruling 2026-12-12; none by default) |
 | `backup.*` (backup feature) | gated | `backup` | any non-off value |
 | `notify.*`, `update.check` | gated | `full` | any non-off value |
-| a public bind or public exposure (ADR 0015) | gated | `full` | ADR 0015 owns the key names |
+| `api.allow_public_bind` (ADR 0015) | gated | `full` | any value other than false; a wildcard covering a public address also needs `api.allow_unspecified_bind` |
+| `remote.access`, `remote.proxy_listen` (ADR 0015) | no-egress | n/a | `tailscaled` is a separate process (E15) |
 
 ### 7. Exposure
 
@@ -495,8 +492,8 @@ A new shell file in the set must be added to the shellcheck lists of `scripts/ga
 ## Decision
 
 1. **Modes:** `privacy` < `agents` < `backup` < `full`, default `privacy`, one `Ord` enum; the table of section 1; anything not named needs `full`.
-2. **One inventory table (2.2)**, E1 to E16, with five peer classes (2.1); `EgressPurpose` has one variant per purpose of E1 to E12 and E16; a class absent from a purpose's rows is denied in every mode.
-3. **Inbound:** the accept loop admits loopback, private and tailnet in every mode, public only in `full`, special never; `api.allow_cgnat_bind` stays an ungated bind opt-in.
+2. **One inventory table (2.2)**, E1 to E16, over the one classifier of 2.1 (ADR 0015's class names; `LinkLocal` refused as a peer and as an egress target); `EgressPurpose` has one variant per purpose of E1 to E12 and E16; a class absent from a purpose's rows is denied in every mode.
+3. **Inbound:** the accept loop admits by source class, listener class and arrival (section 3): loopback and LAN sources in every mode, a tailnet peer by arrival on the proxy listener (or on a tailnet-bound listener) in every mode, public only in `full`, `LinkLocal`, `Unspecified` and `Refused` never; ADR 0015 is authoritative for the tailnet rows; `api.allow_cgnat_bind` stays an ungated bind opt-in.
 4. **Choke point:** pure `mode` module and `Connector` port in core; adapter crate `wardenlens-egress` (core only; only `cli` depends on it); decide before DNS, resolve once, refuse if any answer fails (or more than 16 answers), connect only to a vetted address, never re-resolve,
    log without hosts; the `clippy.toml` list of 4.7; retina dialled by an approved IP literal over TCP; UDP discovery through `Connector::datagram`; four proof layers including a `strace` audit.
 5. **Mode storage:** option A (config ceiling plus index-held effective mode), typed confirmation, append-only audit, atomic change, downgrade at once with the disabled list, live connections closed, 1 s plus SIGHUP watch, fail closed to `privacy`.
@@ -519,7 +516,7 @@ What changes for each ticket this ADR amends. #317, #318, #319, #322, #323 and #
 | #323 (Reolink HTTP enable) | Purpose `camera` (E1); the mode does not change it. The test that the fake server records zero writes when the journal refuses is joined by one that a denying connector gives zero writes too. |
 | #324 (wire drivers into `serve`) | Builds the one `TokioConnector`, seeded and updated from the mode watch of section 5, and gives it to every source and configurator. The driver registry does not start a vendor-account driver unless the mode is `full` (health `vendor_accounts: "disabled_by_mode"`, camera `degraded: vendor_account_unavailable`). Config is checked against the effective mode before any bind or dial (#357). The vendor-account PUT is the route of #322 and obeys its refusal. |
 | #327 | The vendor-accounts Settings section is disabled below `full` with "needs mode full"; its routes answer `409 {"error":"mode_forbids"}` (ADR 0012 section 8.2, confirmed); `DELETE` and `GET` work in every mode. |
-| #328 | Row E5: purpose `restream_upstream`, `privacy`, `Loopback` and `Private` only, tailnet excluded, IP literal. If the connector is not in the tree when #328 lands, it connects through the plain `TcpStream` after the config-time class check and a follow-up replaces that line (ADR 0013 constraint). |
+| #328 | Row E5: purpose `restream_upstream`, `privacy`, `Loopback` and LAN only, TAILNET excluded, IP literal. If the connector is not in the tree when #328 lands, it connects through the plain `TcpStream` after the config-time class check and a follow-up replaces that line (ADR 0013 constraint). |
 | #329 | `docs/deploy.md`, `docs/config.example.toml` and `docs/config.docker.toml` document `[mode]` (ceiling) and the fixed config path that the agent tooling reads; the compose example keeps `privacy`. |
 | #341 | Takes the next ADR number. ICE servers are purpose `ice_server`, rows E6 (LAN, tailnet: `privacy`) and E7 (public: `full`); **no ICE server is contacted unless `decide` allows it** (ADR 0008's sentence becomes this rule); its UDP goes through `Connector::datagram`'s sibling for ICE, which #341 specifies; WebRTC signalling stays on the TLS listener. |
 | epic #25 | Row E12: a cloud model call needs `agents`, is opt-in per feature, goes through the connector, and the feature's opt-in **names the payload class** it sends (metadata, snapshot, clip; none by default; owner ruling 2026-12-12). A model server on the LAN is not a row yet (each LAN target needs its row's named mode for now). |
@@ -540,7 +537,7 @@ What changes for each ticket this ADR amends. #317, #318, #319, #322, #323 and #
    (breaks every owner who uses DHCP names). A future key `egress.ip_literal_only` is possible.
 2. **The vendored retina is not linted.** The IP-literal rule and the pin test constrain it, and the `strace` layer observes it, but a future retina update that adds a dial site is caught by the pin test only when it is run, and retina's own internals are not proven.
 3. **The guard is best effort** (ADR 0001 gaps). Agent tooling's mode check is a safety net against mistakes; an agent with a shell as the operator can run `wardenlens mode set` within the ceiling or edit the host file (section 8).
-4. **A proxy hides the client.** A trusted or on-host reverse proxy that does not forward the client address makes the proxy's class the only one seen, so a public reverse proxy on the host can serve internet clients while the mode says `privacy`. What `tailscale serve` forwards is **not documented** (Tailscale facts of #372) and is UNMEASURED here.
+4. **A proxy hides the client.** A trusted or on-host reverse proxy (other than the tailnet proxy listener, which is judged by arrival) that does not forward the client address makes the proxy's class the only one seen, so a public reverse proxy on the host can serve internet clients while the mode says `privacy`. What `tailscale serve` forwards is not documented and is **not read** by design (ADR 0015 section 4).
 5. **Redaction is value-based.** `vault redact` removes vault values, not event times, counts or ids (section 8); a cloud agent in `agents` sees those.
 6. **The ledger is a declaration** (9.1) and the model id is the harness's configuration, not a vendor attestation. Signed owner commits are verified; model identity is not.
 7. **Host-level and child-process traffic** (OS updates, time sync, container pulls, `tailscaled`, any tool a child process runs) is outside the connector and the lint. The `strace -f` layer sees child processes of the test run but not production hosts.
