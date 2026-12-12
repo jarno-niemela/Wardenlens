@@ -194,7 +194,12 @@ cookies, no CORS and no TLS, and permits plain HTTP on a private address. Three 
    secret: without a session id it derives nothing, and a holder of the id already has the session. **Rotation:**
    `wardenlens auth rotate-csrf-key` is a plain `UPDATE` of the one row (the row exists from first start); every CSRF token changes, the running server picks it up through
    `auth_generation` (section 7), and the UI re-fetches the bootstrap on a `403 csrf_failed` (it shows an error, it does not
-   replay an unsafe request). HMAC is `ring::hmac` (ring is already in the tree for TLS, so no `hmac` crate is added). Tests:
+   replay an unsafe request). A `GET` is repeated once with the new token; the media `GET`s (`clip`, `recap`, live HTTP), which
+   are the only `GET`s the server refuses that way, are fetched raw by the page and recover the same way (#666): one bootstrap
+   re-fetch carrying the refused request's token, one repeat with the re-fetched token, a `401` of either ending the session the
+   request was made under. The re-fetched bootstrap is adopted only while the page still holds the token the request carried;
+   when two recoveries overlap and a newer sign-in lands between them the older adopt may stand for one call (the server follows
+   the cookie, so authorisation is unaffected), and the next call refused `csrf_failed` re-fetches and adopts the cookie's truth. HMAC is `ring::hmac` (ring is already in the tree for TLS, so no `hmac` crate is added). Tests:
    the derivation is fixed by a literal test vector; the check goes through `ring::hmac::verify`; a token of another session or of the old
    key is `403`.
 3. **Cookie** (exact; the name depends on R6 and the environment, section 8.7):

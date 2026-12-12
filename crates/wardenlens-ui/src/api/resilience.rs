@@ -10,6 +10,10 @@
 //!   handed back so the next click works. `403 origin_not_allowed` never refetches: a fresh token cannot change
 //!   the origin of the page.
 //!
+//!   The media `GET`s (`clip`, `recap`, live HTTP) are the only `GET`s the server refuses that way; the page fetches them raw,
+//!   so they recover through [`media_csrf_stale`] (the decision) and [`SessionClient::recover_csrf`] (the one re-fetch, shared
+//!   with the JSON loop), and the fetcher repeats its request once itself (#666).
+//!
 //! The decisions are pure ([`bootstrap_next`], [`csrf_next`]) and the loops are generic over [`Transport`] and
 //! [`Sleeper`], so the native tests run exactly the code the browser runs; `web::FetchTransport` and
 //! `web::BrowserSleeper` are the only browser parts.
@@ -20,7 +24,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::client::{ApiError, CallFailure, Client, Transport};
 use super::ops::{GET_SESSION, Method, Op, OpKind};
-use super::types::Bootstrap;
+use super::types::{Bootstrap, Secret};
 
 /// The longest `Retry-After` the page waits, seconds. A longer delay (or a hostile one) is waited at this length.
 pub const MAX_RETRY_AFTER_SECS: u32 = 10;
@@ -103,9 +107,22 @@ pub fn csrf_next(method: Method, failure: &CallFailure) -> CsrfNext {
     }
 }
 
-/// The result of [`call_with_csrf_refresh`].
+/// Whether a refused media `GET` (`clip`, `recap`, `live` over HTTP: the only `GET`s the server checks the CSRF header on,
+/// ADR 0009 section 4.3) failed because the session's token is stale: `403 csrf_failed`, the same decision [`csrf_next`]
+/// makes for a `GET` of [`SessionClient`]. Every other answer, `origin_not_allowed` and `transport_not_allowed` included,
+/// is not (#666). The raw fetchers read the status and the `code` of the refusal and ask this once per request.
+pub fn media_csrf_stale(status: u16, code: Option<&str>) -> bool {
+    let failure = CallFailure {
+        error: ApiError::Status(status),
+        code: code.map(str::to_owned),
+        retry_after: None,
+    };
+    csrf_next(Method::Get, &failure) == CsrfNext::RefetchAndReplay
+}
+
+/// The result of the shared loop ([`refresh_core`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refreshed<R> {
+pub(crate) struct Refreshed<R> {
     /// The result of the call (of its repeat, when there was one).
     pub result: Result<R, ApiError>,
     /// The bootstrap fetched after a `csrf_failed`: the session's truth now (the cookie may belong to another user
@@ -114,9 +131,10 @@ pub struct Refreshed<R> {
     pub refetched: Option<Bootstrap>,
 }
 
+#[cfg(test)]
 impl<R> Refreshed<R> {
     /// The CSRF token of [`Refreshed::refetched`].
-    pub fn new_csrf(&self) -> Option<&str> {
+    pub(crate) fn new_csrf(&self) -> Option<&str> {
         self.refetched.as_ref().map(|b| b.csrf_token.expose())
     }
 }
@@ -126,9 +144,14 @@ impl<R> Refreshed<R> {
 /// the result is `Unauthenticated` (the session is gone); with anything else the first error stands.
 ///
 /// This variant ends nothing on a `401` and hands nothing to a session; pages use [`SessionClient`], which does (#542).
-/// It has no page caller (`tests/api_401_scan.rs` guards the word); it stays public because the #476 regression suites
-/// (`tests/adv_476_r1.rs`, `tests/adv_476_r2.rs`) are integration tests, which cannot see a `cfg(test)` item.
-pub async fn call_with_csrf_refresh<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
+/// It has no production caller, so it exists for this module's own tests of the shared loop (`cfg(test)`, #666: the #476
+/// regression suites moved onto `SessionClient`; `tests/api_401_scan.rs` still guards the word).
+#[cfg(test)]
+pub(crate) async fn call_with_csrf_refresh<
+    T: Transport + Clone,
+    R: DeserializeOwned,
+    B: Serialize,
+>(
     transport: &T,
     csrf: &str,
     op: &Op,
@@ -165,7 +188,20 @@ fn client_with<T: Transport>(
     client
 }
 
-/// [`call_with_csrf_refresh`] with the token optional (no session: no header) and a hook that every `401` of the call, of
+/// The one bootstrap re-fetch of a `csrf_failed` recovery, shared by [`refresh_core`] (JSON calls) and
+/// [`SessionClient::recover_csrf`] (the raw media fetchers, #666): it carries the token the refused request carried (ADR
+/// 0009 section 4.3), and a `401` of it runs `hook` for that token's session.
+async fn refetch_session<T: Transport + Clone>(
+    transport: &T,
+    csrf: Option<&str>,
+    hook: Option<&Hook>,
+) -> Result<Bootstrap, ApiError> {
+    client_with(transport.clone(), csrf, hook, vec![csrf.map(str::to_owned)])
+        .get::<Bootstrap>(&GET_SESSION, &[], &[])
+        .await
+}
+
+/// The shared loop, with the token optional (no session: no header) and a hook that every `401` of the call, of
 /// the bootstrap fetch and of the repeat runs.
 async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
     transport: &T,
@@ -204,10 +240,7 @@ async fn refresh_core<T: Transport + Clone, R: DeserializeOwned, B: Serialize>(
         CsrfNext::RefetchOnly => false,
     };
     // The re-fetch carries the session's token like every request (ADR 0009 section 4.3).
-    let fresh = match client_with(transport.clone(), csrf, hook, vec![captured.clone()])
-        .get::<Bootstrap>(&GET_SESSION, &[], &[])
-        .await
-    {
+    let fresh = match refetch_session(transport, csrf, hook).await {
         Ok(boot) => boot,
         Err(ApiError::Unauthenticated) => {
             return Refreshed {
@@ -258,9 +291,22 @@ pub trait SessionLink: Clone + 'static {
     fn ended(&self, captured: Option<&str>);
 }
 
+/// How [`SessionClient::recover_csrf`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovery {
+    /// The bootstrap was re-fetched (and adopted while the session still held the captured token): repeat the request
+    /// **once** with this token, the cookie's CSRF token (a [`Secret`]: `Debug` never prints it).
+    Fresh(Secret),
+    /// The re-fetch was answered `401`: the session the request was made under has ended (the hook did it) and there is
+    /// nothing to repeat.
+    SessionEnded,
+    /// The re-fetch failed some other way: the session is untouched; show the original refusal.
+    Failed,
+}
+
 /// The one entry of every API call of a page (#542, #640): each call reads the session's CSRF token **when it starts**
 /// (never at page build) and sends it as the header, a `GET` that fails `403 csrf_failed` is repeated once after the
-/// bootstrap was re-fetched once ([`call_with_csrf_refresh`]'s rule: a second `csrf_failed` is returned, never looped),
+/// bootstrap was re-fetched once (the rule of the shared loop: a second `csrf_failed` is returned, never looped),
 /// an unsafe method is not repeated (ADR 0009 section 3.2), the re-fetched bootstrap is handed to the session, and a
 /// `401` anywhere in the call (first request, bootstrap fetch, repeat) ends the session the call was made under.
 #[derive(Clone)]
@@ -288,10 +334,7 @@ impl<T: Transport + Clone, L: SessionLink> SessionClient<T, L> {
         body: Option<&B>,
     ) -> Result<R, ApiError> {
         let captured = self.link.csrf_token();
-        let hook: Hook = {
-            let link = self.link.clone();
-            std::rc::Rc::new(move |identity: Option<&str>| link.ended(identity))
-        };
+        let hook = self.end_hook();
         let refreshed = refresh_core(
             &self.transport,
             captured.as_deref(),
@@ -309,6 +352,30 @@ impl<T: Transport + Clone, L: SessionLink> SessionClient<T, L> {
             self.link.adopt(captured.as_deref(), fresh);
         }
         refreshed.result
+    }
+
+    /// The `csrf_failed` recovery of a request this client did not make: a raw media fetch (`clip`, `recap`, live HTTP)
+    /// that the server refused `403 csrf_failed` ([`media_csrf_stale`]) while it carried the token `captured`. Fetches
+    /// the bootstrap **once**, carrying `captured`, and hands it to the session exactly as [`SessionClient::call`] does
+    /// (adopted only while the session still holds `captured`); the caller repeats its request **once** with
+    /// [`Recovery::Fresh`]'s token and never asks again for that request. A `401` of the re-fetch ends the session
+    /// `captured` belonged to (and only that one).
+    pub async fn recover_csrf(&self, captured: Option<&str>) -> Recovery {
+        let hook = self.end_hook();
+        match refetch_session(&self.transport, captured, Some(&hook)).await {
+            Ok(fresh) => {
+                self.link.adopt(captured, &fresh);
+                Recovery::Fresh(fresh.csrf_token.clone())
+            }
+            Err(ApiError::Unauthenticated) => Recovery::SessionEnded,
+            Err(_) => Recovery::Failed,
+        }
+    }
+
+    /// What a `401` runs: ends the session of the identity it is given.
+    fn end_hook(&self) -> Hook {
+        let link = self.link.clone();
+        std::rc::Rc::new(move |identity: Option<&str>| link.ended(identity))
     }
 
     /// [`SessionClient::call`] for an operation with no request body.
