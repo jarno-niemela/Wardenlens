@@ -86,6 +86,24 @@ fn the_sheet_stops_animations_and_transitions_hides_the_caret_and_carries_its_ma
     // The descendants are hidden; the container is NOT (its box still paints, on a fixed solid background).
     assert!(SHEET_TEXT.contains("[data-wl-live] * { visibility: hidden !important; }"));
     assert!(SHEET_TEXT.contains("[data-wl-live] { background: #000 !important; }"));
+    // #638: the pseudo-elements of the container and of its descendants are hidden as well, by a rule of their own that
+    // lists all four selectors (the container itself keeps painting its box).
+    let rule = SHEET_TEXT
+        .lines()
+        .find(|l| l.contains("::before") && l.contains("[data-wl-live]"))
+        .unwrap();
+    for sel in [
+        "[data-wl-live]::before",
+        "[data-wl-live]::after",
+        "[data-wl-live] *::before",
+        "[data-wl-live] *::after",
+    ] {
+        assert!(rule.contains(sel), "{sel} is not in {rule}");
+    }
+    assert!(
+        rule.ends_with("{ visibility: hidden !important; }"),
+        "{rule}"
+    );
     assert!(!SHEET_TEXT.contains("[data-wl-live], "));
     assert!(!SHEET_TEXT.contains("[data-wl-live] { visibility"));
     assert!(sheet_present_source().contains(SHEET_MARKER));

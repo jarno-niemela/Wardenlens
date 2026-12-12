@@ -9,7 +9,9 @@ testpattern-320x180.h264  NOT committed: the Annex B stream (25 949 bytes) of th
 
 generate.sh <directory>   maintainer tool (ffmpeg is never a gate dependency): holds exactly the two ADR commands and
                           writes both files into a directory other than this one, printing each SHA-256 beside the
-                          committed file's. It never overwrites the committed files. To re-pin, copy the new file in
+                          committed file's. The directory must be new or EMPTY (a copy or hard link of the script
+                          sits beside copies of the committed files, which no path comparison can see); it refuses
+                          any other. It never overwrites the committed files. To re-pin, copy the new file in
                           by hand and update the SHA-256 in src/live_tests.rs in the same commit.
 
 Reproduction (#473): ffmpeg 8.0.1 (Ubuntu 8.0.1-3ubuntu2) gave a byte-identical mp4 (sha256 026e0286...407f) and the

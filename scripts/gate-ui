@@ -83,7 +83,26 @@ trap 'rm -f -- "$cap" "$before_tree" "$after_tree"' EXIT
 tree_snapshot >"$before_tree" || { rm -f -- "$before_tree" "$after_tree"; echo "gate-ui: cannot snapshot $e2e_dir before the e2e run" >&2; exit 1; }
 cap=$(mktemp -t gate-ui-e2e.XXXXXX) || { echo "gate-ui: mktemp failed" >&2; exit 1; }
 e2e_status=0
-cargo test -p wardenlens-e2e --locked --tests -- --ignored 2>&1 | tee "$cap" || e2e_status=$?
+# (c) The bundle path is pinned the same way for cargo's own configuration: a `[env]` entry with `force = true` for
+# WARDENLENS_UI_DIST would override the export above and point the run at another (stale) bundle. A `--config` on the
+# command line outranks every config file, so the file's value (forced or not) is replaced by this one, which is the
+# path exported above. The crate refuses any other path itself. Two limits: cargo reads a `--config` argument as the PATH
+# of a config file when that path exists relative to the working directory, so an existing file or directory named like
+# the argument is refused below; and a PLAIN-STRING `[env] WARDENLENS_UI_DIST = "x"` entry in a config file does not merge
+# with this table-valued one (cargo fails with "expected string, but found table"): the gate then fails, never passes,
+# and the line printed after the run says why.
+ui_dist_toml=${WARDENLENS_UI_DIST//\\/\\\\}
+ui_dist_toml=${ui_dist_toml//\"/\\\"}
+[[ $ui_dist_toml != *[[:cntrl:]]* ]] || { echo "gate-ui: the working directory path holds a control character; cannot pin WARDENLENS_UI_DIST" >&2; exit 1; }
+pin_arg="env.WARDENLENS_UI_DIST.value=\"$ui_dist_toml\""
+if [[ -e $pin_arg || -L $pin_arg ]]; then
+  echo "gate-ui: '$pin_arg' exists in $PWD; cargo would read it as a config file instead of the pinned bundle path. Remove or rename it" >&2
+  exit 1
+fi
+cargo test -p wardenlens-e2e --locked --config "$pin_arg" --tests -- --ignored 2>&1 | tee "$cap" || e2e_status=$?
+if grep -qF 'expected string, but found table' "$cap"; then
+  echo "gate-ui: cargo could not merge the pinned [env] WARDENLENS_UI_DIST table with a plain-string [env] WARDENLENS_UI_DIST entry in a cargo config file; remove that entry (the step fails)" >&2
+fi
 guard_status=0
 scripts/libtest-guard "$e2e_status" crates/wardenlens-e2e/expected-tests.txt "$cap" || guard_status=$?
 tree_snapshot >"$after_tree" || { echo "gate-ui: cannot snapshot $e2e_dir after the e2e run" >&2; exit 1; }
