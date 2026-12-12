@@ -1437,10 +1437,14 @@ The UI attribute is #637 (M46); the older live-tile shots (`live-motion-*`, `liv
 that must keep moving needs more: `LiveHub::endless()` keeps delivering the two fragments again, one every 900 ms, with the `tfdt` of fragment `n`
 moved forward by `n / 2` periods of 180 000 ticks (the media timeline continues instead of being played over; a stalled playhead at 2.0 s was the
 first measurement, before the hub did this). Two tiles (at most 4, section 4) at 1280 px: both `.tile-media` boxes carry `data-wl-live`, each
-holding two `<video>`s; every box and every video box was identical with the attribute on and with it removed; three shots, each preceded by a wait for
-the frame count of both pictures to rise by 3 and followed by a check that it had risen again, were byte-identical (`live-playing.<width>.<theme>`,
-ten baselines, blessed once; three further runs of the file passed, 15.8 s, 15.7 s and 16.0 s for the three tests). Without the endless hub the same wait never
-passed after the first 2 s (`currentTime` stuck near 2.0). At 360 px the grid holds one tile and `+1 more`, so the matrix check counts the tiles that are there
+holding two `<video>`s; every box and every video box was identical with the attribute on and with it removed; three shots, each preceded by a wait
+for the media of both pictures to move on and followed by another, were byte-identical (`live-playing.<width>.<theme>`, ten baselines, each cell
+preceded by the same wait). "Moves on" is **new media and a playhead through it**: each picture's `buffered.end` is more than half a second beyond
+where it was marked and its `currentTime` has passed the mark, with the picture not paused or seeking (`tests/common/mod.rs`, `media_moved`).
+Chrome's `getVideoPlaybackQuality().totalVideoFrames` was the evidence in the first version and is **not** evidence: the player's live-edge tick
+re-seeks a playhead stuck at the end of a stalled stream about five times a second, and each seek decodes a frame again, so on the plain hub
+(no media after 2 s) the count went from 8 to 28 over 120 animation frames (round 1 of the adversary; the stalled-stream rows in
+`tests/adv_637_r1.rs` keep that: the new evidence does not hold on a stalled stream, and the whole bracket refuses it). At 360 px the grid holds one tile and `+1 more`, so the matrix check counts the tiles that are there
 (1 or 2). A planted child and grandchild with `visibility: visible` set through the CSSOM inside a masked box computed `hidden`, the box itself `visible` on
 `rgb(0, 0, 0)` and unmoved. The full-screen view at `/live/cam-sub` marks `.live-full-media` only (it holds the video; the name and the close button are outside),
 with its box unchanged by the mask and three identical shots while its frame count rose.
@@ -1448,83 +1452,20 @@ with its box unchanged by the mask and three identical shots while its frame cou
 tiles' picture boxes are now masked. `live-motion-active` and `-idle` (20 files) differ by 14 to 16 anti-aliased pixels in the 5-pixel band at the
 tile's two bottom corners (the outline over the rounded clip: the `<video>` was its own layer, and now the box paints the black itself); the same
 run with the attribute taken off the tile passed against the old baselines, so the difference is the mask and not Chrome. `live-motion-recent` (10 files) differs
-by a whole picture: the old baselines had the **recap video's frame**, the colour bars and a running timecode, inside the tile (a moving picture the
-shot caught by luck); under the mask the box is black, which is what item 7 asks for. The `live-full-*` baselines did not change (the page is hidden first there).
-`playback_309`'s mask test still marks the whole `#live-full` by hand: the recorded view's bar shows a clock that moves with the picture, and the UI masks only the picture.
-
-## Consequences
-
-- Easier: the router, its headers, CSP and cookie rules under test are production code; screenshots are byte-stable on this host
-  across runs and load; no Node, no chromedriver, no debug port, no new crate for the transport; a failed comparison produces a diff
-  image; **what a page makes and Chrome reports through CDP fails the test that caused it**: HTTP(S) requests to a non-loopback host or another
-  loopback origin, WebSockets, CSP violations, any popup, worker or service-worker target, and WebRTC ICE servers and candidate addresses whose host
-  is not loopback or whose port is not a harness-owned listener (section 3). **Not covered, and unmeasured:** Chrome's own browser-process traffic, multicast from the browser process,
-  WebRTC host-candidate gathering and TURN over TCP, and fetches made by workers; `WARDENLENS_BLESS=1` is the same convention as the OpenAPI
-  snapshot.
-- Harder: roughly 300 lines of CDP client to own and test (the price of avoiding 19 new packages); a PNG decoder decision (section 10); the host needs
-  Chrome for the full gate; a Chrome update on the host can move pixels past the tolerance and force a re-bless (risk 1);
-  `target/` grows (the scratch build alone was 830 MB in debug, all of it shared with the workspace build in practice); every
-  baseline set adds about 290 KB per page to git history (more for real pages) on each re-bless.
-- Must now be done: the tasks of "Downstream tasks"; the UI stylesheet needs the reduced-motion rule, and the shell must set and re-set
-  `<html data-wl-ready>` after every resize and colour-scheme change (section 5). **UI rules this ADR adds, binding on #283 onwards**
-  (section 5 item 4 and section 4): no SMIL; no animation-frame-driven canvas; **no animated raster images (GIF, APNG, animated WebP) and no
-  animated SVG resources** (spinners are CSS animations on DOM elements only); **no closed shadow roots**; no `document.lastModified` or
-  other un-frozen time source; live tiles are fixed-size containers marked `data-wl-live`; and the harness rules that constrain a page's
-  behaviour: **no popups or `target=_blank` to another origin, and no WebRTC ICE server other than loopback in e2e pages** (the wrapper
-  throws). #286 (human, after #285) gives CI the Chrome, wasm and e2e
-  steps (section 9: CI does not run the gate today, so there is no ordering problem).
-
-### Downstream tasks and what each takes from this ADR
-
-| task | takes |
-|---|---|
-| #285 e2e harness (blocked by #283, which is merged) | everything above: the crate (section 1, `#[ignore]` browser tests, nothing depends on it), Chrome discovery and validation with the named-variable message (section 2, M5), Chrome started by the harness over the pipe with a cleared environment (`{PATH, HOME, TMPDIR, FONTCONFIG_FILE, TZ}`) and no `--no-sandbox`; **every switch written `--key[=value]`, the committed `chrome-args.txt` and its exact-equality unit test (and the same exact comparison against `/proc/<pid>/cmdline` at run time)**; the short-base layout and its socket-length test; the teardown order with the `/proc` scan; the start-up cleanup; auto-attach with the layers on every target, the popup and WebRTC rules and planted tests (f) and (g); the clock self-test; the combined re-wait with `K = 3`; the resolver rule, interception, `no-proxy-server`, `disable-component-update`, the environment allow-list, `webSocketCreated` logging and the end-of-test assertions, with the planted tests **(a) to (h)** of section 3, the router-over-fakes backend (one router, listener, `World` and clock per test, at most `E2E_BROWSERS = 2` Chromes, the committed PHC constant with its two `wardenlens-api` tests, `Date` following `world.advance`, UTC and `en-US` overrides, binding-based CSP reporting) (section 4), the bundled fontconfig and fonts, the three animation layers and the harness test for paused animations and no SMIL, `wait_for` with the animation-frame re-check, the Rust-side in-flight count and `data-wl-ready`, paused-and-seeked video (section 5), baselines, tolerance table test, diff images and `WARDENLENS_BLESS=1` (section 6), the ten-shot matrix for the shell (section 7), the video files, script and SHA pin (section 8), the `gate-ui` step, the libtest summary guard and `expected-tests.txt` (section 9), the **permanent CSP probe of ADR 0010 M1 and zero `securitypolicyviolation` events**, the deep-link reload of every root in `crates/wardenlens-api/ui-routes.txt` and the CSS-only styling rule of ADR 0010's #285 row, keyboard navigation through the accessibility tree, the in-crate pipe client (section 2) and its tests, the committed argument list and the exact-equality and environment tests, the runtime `/proc` check, teardown order, the stability check, the in-flight set and exclusions, the matrix re-wait, per-baseline sidecars, `expected-tests.txt`, the **browser-traffic measurement by a method that works on a host which allows it** (section 3: not possible on this host), the MSE measurement for video (section 5 item 7), the dependency list of section 10 and `cargo deny` output, and the owner approval of the PNG decoder choice (if a crate) and the fonts **before the first commit that adds them** |
-| #297 login | e2e through the #285 harness against the fake API: wrong password shows the error, correct lands on Live, logout returns to login (the real login route and verify against the committed PHC constant, section 4; no SMIL and no animation-frame canvas on the login page, section 5; any page video is paused and seeked); a `401` from any API call returns to login and keeps the requested route (the fake `SessionStore` revokes the session mid-test); `autocomplete=current-password`; after login `localStorage` and `sessionStorage` are empty (`Runtime.evaluate` on `localStorage.length` and `sessionStorage.length`); the login page in the ten-shot matrix with committed baselines; the test password is a synthetic documented constant |
-| #283 UI shell (merged) | amended in practice by #285: the reduced-motion rule and `data-wl-ready` are added to the shell by #285 (a small UI change in the same PR) |
-| #286 CI (human; blocked by #285, so it comes after) | adds the steps CI lacks today (section 9): wasm32 target, `wasm-bindgen-cli`, UI build, a Chrome that starts with the sandbox, whose version the baselines' sidecars accept or the owner accepts, `WARDENLENS_CHROME` if it is not at a default path, and the e2e run; **#285 does not wait for it** |
-| ADR 0008 browser script (follow-up F1) | `gate-ui` exports `WARDENLENS_REQUIRE_BROWSER=1` so the script never skips inside the gate (the export is done; the script does not exist in the tree yet) |
-
-## Owner actions (one-time)
-
-1. Approve, at #285, the PNG decoder choice of section 10 (only if it is a crate) and the four OFL font files. No Chrome-driver crate is requested any more.
-2. Keep Google Chrome installed on the development host (it already is: 158.0.8127.36); after a Chrome major update expect a
-   re-bless PR.
-3. For CI (#286, after #285): provide a Chrome that can use its sandbox, or decide that the browser step is local-gate-only.
-
-## Open risks and follow-ups
-
-1. **Chrome updates move pixels.** The tolerance (2 per channel, zero bad pixels) absorbs rounding, not a layout or text rendering
-   change; the message names the baseline's sidecar version and tells the developer to re-bless. Measured only on one Chrome build.
-2. **Single-host measurement.** Byte-stability was shown on one host with the software rasteriser. A different host, GPU or
-   distribution fontconfig may differ; the private fontconfig and `disable-gpu` are the mitigation and are unmeasured elsewhere.
-3. **The in-crate CDP client** is code to own: framing, id matching, event dispatch, timeouts. It is small and every method it uses
-   is exercised by the e2e tests themselves; a future switch to a maintained CDP crate that supports a pipe stays possible because the
-   rest of the harness calls a handful of typed wrappers, not CDP JSON. The stability of Chrome's CDP surface across majors was not assessed.
-4. **WebSockets to other loopback ports** are stopped only by the production CSP and detected by `webSocketCreated` and the violation
-   binding (section 3, M11); a change that widens `connect-src` or serves a planted page without the CSP is caught only when the
-   socket is actually created. A change that drops or alters the resolver rule fails the exact-list unit test of section 2, and a missing `--no-proxy-server` fails
-   it too (and the runtime `argv` comparison); **a leaked proxy variable is caught by the builder's exact key-set test (the environment
-   allow-list), not by the `/proc` check**, which sees only the command line.
-5. **Chrome's own browser-process traffic is unmeasured** with the rule, the switches and the cleared environment (section 3); the
-   network-namespace method does not work on this host, so #285 or the owner measures it where a loopback-only namespace is possible.
-6. **Timers are real and `Date` is frozen between `advance` calls** (section 4): a timer that reads `Date` does not fire "after d";
-   tests advance the clock and wait on the DOM result. No virtual time.
-7. **Baseline size and churn.** About 290 KB per page and 10 shots at the measured size; PNGs are not re-compressed. If the set grows
-   past a few MB, #285's follow-up moves them to a size budget check rather than a different store.
-8. **F1** (section 9): the gate exports `WARDENLENS_REQUIRE_BROWSER=1` for ADR 0008's script (done; the script does not exist in the tree yet, so nothing reads it), and unify its Chrome lookup with
-   section 2. Proposed ticket, not created here.
-9. **F3** (section 4): an HTTP/2 (TLS) variant of the harness once #295 lands, so the h2 path and the six-connection limit's absence
-   are tested; until then live pages are capped at 4 tiles. Proposed ticket, not created here.
-10. **Memory per Chrome** is 370 MiB of Pss (M19); `E2E_BROWSERS = 2` is about 0.75 GiB and was chosen for core count and load as well
-    (section 4). A host with much less memory edits the constant.
+by a whole picture, and the cause is a **choice**, not luck: `motion_326.rs` paused the recap on purpose and put it back at `currentTime = 0`, so the old shot
+held a stable first frame (the colour bars and the timecode `00:00:00.000`) under the amber dashed outline. Under the mask that box is black. Masking it is
+deliberate: the recap is a loop that moves inside the masked box, and a still frame of it was never what the shot was for; what the recap does is covered by the
+`data-recap` assertions of the same test (`playing`, then `paused` after the page is hidden), which still run. The seek to the first frame, which only existed to
+make the frame stable, was removed. The `live-full-*` baselines did not change (the page is hidden first there).
 11. **A Chrome that never answers** is bounded by the 8 s launch guard; a renderer that hangs after launch by the 20 s command and wait
     guards and the 60 s test guard. Neither was measured with a real hang.
 12. **The MSE path for video** is measured by #473 (M45 and the `playback_309` tests). **Live-tile frame arrival** is measured by #637 (M46): the UI
     marks the tile and full-screen picture boxes with `data-wl-live`, and a page with two real tiles playing shoots byte-identically
-    three times and at the ten matrix cells while each picture's `getVideoPlaybackQuality().totalVideoFrames` grows between and after the shots
-    (the frame count, not `currentTime`: the player's live-edge policy seeks the playhead back now and then). What it does **not** measure:
-    the picture is the 10 fps fixture on a paced fake hub (`LiveHub::endless`), not a camera, and the frame count is Chrome's own
-    counter, so a hidden (masked) video that Chrome stopped decoding would still be caught only by `!paused` and the count together. The
+    three times, with each picture's buffered media and playhead moving on before and after every shot, and at the ten matrix cells with the same wait
+    before each (new media past a mark, the playhead through it; not Chrome's frame counter, which a stalled stream's re-seeks also raise). The full-screen
+    view has the same bracket around each of its three shots. What it does **not** measure:
+    the picture is the 10 fps fixture on a paced fake hub (`LiveHub::endless`), not a camera, and the evidence is the media element's own state,
+    not a pixel of the picture, so a hidden (masked) video that Chrome stopped painting is not seen; only that it keeps receiving and playing media. The
     browser-traffic measurement of risk 5 remains open.
 13. **The leftover profile directory** after a SIGKILL of the harness (section 2) is removed by the next run's prefix-matched cleanup, not
     by the killed run.

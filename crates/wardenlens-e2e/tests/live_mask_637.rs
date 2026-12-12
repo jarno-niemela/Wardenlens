@@ -5,7 +5,7 @@
 //!
 //! What it measures: the UI marks the box that holds each moving picture with `data-wl-live` (the tile's `.tile-media`, the
 //! full-screen view's `.live-full-media`); the inspector sheet hides what is inside it and paints the box black, without
-//! moving it; and a page with **real tiles playing** (the video's frame count grows between the shots) shoots
+//! moving it; and a page with **real tiles playing** (the pictures' media grows and their playheads move on between the shots) shoots
 //! byte-identically.
 //!
 //! Needs a Chrome and the built bundle (`scripts/ui-build`), so every test is `#[ignore]`d and run by `scripts/gate-ui`
@@ -18,7 +18,7 @@
 
 mod common;
 
-use common::GUARD;
+use common::{GUARD, media_advance};
 use serde_json::json;
 use wardenlens_core::live::ClientClass;
 use wardenlens_core::user::Role;
@@ -86,20 +86,6 @@ fn plays(selector: &str) -> String {
     )
 }
 
-/// Every tile's picture: not paused, and the frames it has played. The frame count, not `currentTime`: the player's
-/// live-edge policy seeks the playhead back now and then (and a seek is not a stall), a count only grows.
-const PLAYING: &str = "(() => { const v = [...document.querySelectorAll('.tile-video')]; return { moving: v.length === 2 && v.every((e) => !e.paused), frames: v.map((e) => e.getVideoPlaybackQuality().totalVideoFrames) }; })()";
-
-/// Waits until every tile's picture has played more frames, so that the shot that follows is taken while it plays.
-/// Returns the frame counts the pictures had when the wait ended.
-async fn advance(page: &wardenlens_e2e::Session) -> serde_json::Value {
-    page.evaluate("window.__from = [...document.querySelectorAll('.tile-video')].map((e) => e.getVideoPlaybackQuality().totalVideoFrames)").await.unwrap();
-    page.wait_for("(() => { const v = [...document.querySelectorAll('.tile-video')]; return v.length === 2 && v.every((e, i) => !e.seeking && !e.paused && e.getVideoPlaybackQuality().totalVideoFrames > window.__from[i] + 2); })()")
-        .await
-        .unwrap();
-    page.evaluate("[...document.querySelectorAll('.tile-video')].map((e) => e.getVideoPlaybackQuality().totalVideoFrames)").await.unwrap()
-}
-
 const TILES: [&str; 2] = [
     ".live-tile[data-camera-id=\"cam-sub\"] .tile-video",
     ".live-tile[data-camera-id=\"cam-main\"] .tile-video",
@@ -156,19 +142,15 @@ async fn two_playing_live_tiles_under_the_mask_shoot_identically_at_every_width_
             let (on, off) = boxes_on_and_off(&page).await;
             assert_eq!(on, off, "masking changed an element's box");
             assert!(on["containers"][0][2].as_f64().unwrap() > 0.0 && on["containers"][0][3].as_f64().unwrap() > 0.0);
-            // Three shots while the pictures play (the endless hub keeps the stream coming): before each shot the pictures are
-            // waited on until they have advanced, and after it they must have advanced again, so a shot is a shot of a
-            // *moving* picture; the three are identical.
+            // Three shots while the pictures play (the endless hub keeps the stream coming). The evidence that a picture plays is
+            // new media and a playhead that moved on through it (`common::media_moved`), not Chrome's frame counter, which a
+            // stalled stream's re-seeks also raise. Before each shot both pictures are waited on until they moved on, and
+            // after it they must have moved on again, so a shot is a shot of a *moving* picture; the three are identical.
             let mut shots = Vec::new();
             for round in 0..3 {
-                let at = advance(&page).await;
+                media_advance(&page, ".tile-video", 2).await.unwrap_or_else(|e| panic!("shot {round}: the pictures did not play before the shot: {e}"));
                 let shot = f.shoot().await.unwrap();
-                let state = page.evaluate(PLAYING).await.unwrap();
-                assert_eq!(state["moving"], true, "shot {round}: a picture was not moving after the shot: {state}");
-                assert!(
-                    state["frames"].as_array().unwrap().iter().zip(at.as_array().unwrap()).all(|(now, was)| now.as_f64() > was.as_f64()),
-                    "shot {round}: the pictures played no frame during the shot ({at} then {state})"
-                );
+                media_advance(&page, ".tile-video", 2).await.unwrap_or_else(|e| panic!("shot {round}: the pictures did not play on after the shot: {e}"));
                 shots.push(shot);
             }
             assert!(shots[0] == shots[1] && shots[1] == shots[2], "three shots of the playing tiles differ");
@@ -176,10 +158,8 @@ async fn two_playing_live_tiles_under_the_mask_shoot_identically_at_every_width_
             f.matrix("live-playing", &baselines, async |f, width, _theme| {
                 // The page's own checks: the tiles that fit this width (the grid shows fewer at 360 px) each hold a masked
                 // box and play, so the baseline is a shot of playing tiles and not of a page whose stream stopped. A tile
-                // the resize mounted is waited on until it plays.
-                f.page()
-                    .wait_for("(() => { const v = [...document.querySelectorAll('.tile-video')]; return v.length > 0 && v.every((e) => !e.paused && !e.seeking && e.readyState >= 2 && e.getVideoPlaybackQuality().totalVideoFrames > 2); })()")
-                    .await?;
+                // the resize mounted is waited on until its picture moved on (new media, a playhead through it).
+                media_advance(&f.page(), ".tile-video", 1).await?;
                 let state = f
                     .page()
                     .evaluate(&format!(
@@ -263,15 +243,13 @@ async fn the_playing_full_screen_view_shoots_identically_under_the_mask() {
             );
             let (on, off) = boxes_on_and_off(&page).await;
             assert_eq!(on, off, "masking changed an element's box");
-            let frames = "document.querySelector('#live-full-video').getVideoPlaybackQuality().totalVideoFrames";
-            let before = page.evaluate(frames).await.unwrap().as_f64().unwrap();
-            let first = f.shoot().await.unwrap();
-            let second = f.shoot().await.unwrap();
-            let third = f.shoot().await.unwrap();
-            assert!(first == second && second == third, "three shots of the playing full-screen view differ");
-            page.wait_for(&format!("{frames} > {before} + 2 && !document.querySelector('#live-full-video').paused"))
-                .await
-                .unwrap();
+            let mut shots = Vec::new();
+            for round in 0..3 {
+                media_advance(&page, "#live-full-video", 1).await.unwrap_or_else(|e| panic!("shot {round}: the picture did not play before the shot: {e}"));
+                shots.push(f.shoot().await.unwrap());
+                media_advance(&page, "#live-full-video", 1).await.unwrap_or_else(|e| panic!("shot {round}: the picture did not play on after the shot: {e}"));
+            }
+            assert!(shots[0] == shots[1] && shots[1] == shots[2], "three shots of the playing full-screen view differ");
         })
         .await
         .unwrap();

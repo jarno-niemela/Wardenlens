@@ -287,3 +287,49 @@ pub(crate) async fn assert_unload_requests_are_never_made_with(
     .await
     .unwrap();
 }
+
+/// The JavaScript that reads where the buffered media of a `<video>` ends (`-1` when nothing is buffered).
+const MEDIA_END: &str =
+    "const mediaEnd = (e) => (e.buffered.length > 0 ? e.buffered.end(e.buffered.length - 1) : -1);";
+
+/// The evidence that the pictures at `selector` really play (task #637, ADR 0011 risk 12): **new media arrived and the
+/// playhead moved on through it**. [`media_mark`] records where each picture's buffered media ends; [`media_moved`] holds
+/// once every one of them (at least `min`, none paused or seeking) has buffered more than half a second beyond that mark and
+/// its `currentTime` has passed the mark. A stalled stream cannot satisfy it: its buffer does not grow, and the player's
+/// live-edge tick re-seeks a playhead stuck at the end of the media (each seek re-decodes a frame, so
+/// `getVideoPlaybackQuality().totalVideoFrames` rises on a stall and proves nothing).
+pub(crate) fn media_mark(selector: &str) -> String {
+    format!(
+        "(() => {{ {MEDIA_END} window.__media = [...document.querySelectorAll({selector:?})].map(mediaEnd); return window.__media; }})()"
+    )
+}
+
+/// See [`media_mark`]: the condition that holds once the pictures at `selector` (at least `min` of them) moved on past the
+/// last mark.
+pub(crate) fn media_moved(selector: &str, min: usize) -> String {
+    format!(
+        "(() => {{ {MEDIA_END} const v = [...document.querySelectorAll({selector:?})]; const m = window.__media || []; return v.length >= {min} && v.length === m.length && v.every((e, i) => !e.paused && !e.seeking && e.readyState >= 2 && mediaEnd(e) > m[i] + 0.5 && e.currentTime > m[i]); }})()"
+    )
+}
+
+/// What [`media_moved`] looks at, for a failure message and for a stalled-stream test: per picture its buffered end, its
+/// playhead, whether it is paused, and Chrome's frame counter (shown only: it is not evidence).
+pub(crate) fn media_state(selector: &str) -> String {
+    format!(
+        "(() => {{ {MEDIA_END} return [...document.querySelectorAll({selector:?})].map((e) => ({{ end: mediaEnd(e), t: e.currentTime, paused: e.paused, frames: e.getVideoPlaybackQuality().totalVideoFrames }})); }})()"
+    )
+}
+
+/// Marks the pictures at `selector` and waits until they moved on (see [`media_mark`]).
+///
+/// # Errors
+///
+/// [`Error::WaitTimeout`] when they do not within the harness's 20 s guard (a stalled stream).
+pub(crate) async fn media_advance(
+    session: &Session,
+    selector: &str,
+    min: usize,
+) -> Result<(), Error> {
+    session.evaluate(&media_mark(selector)).await?;
+    session.wait_for(&media_moved(selector, min)).await
+}

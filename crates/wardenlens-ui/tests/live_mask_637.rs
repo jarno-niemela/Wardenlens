@@ -1,7 +1,7 @@
 //! #637 (ADR 0011 section 5 item 7, TEST-9): every element that shows a moving live picture sits inside a container that
 //! carries `data-wl-live`, so the inspector sheet of the browser harness masks it. The container is a fixed-size box set by
 //! the UI's own CSS, never by the stream. The views are wasm only, so this scans the sources, the way `wiring_647.rs` does:
-//! the table lists **every** `<video` in `src/` with the container that must hold it, and a `<video` that is not in the
+//! the table lists **every** picture element (`<video`, `<canvas`, `<img`, the `html::` and `create_element` forms) anywhere under `src/`, at any depth, with the container that must hold it, and an element that is not in the
 //! table fails the count, so a new player cannot ship unmasked. The browser rows (`tests/live_mask_637.rs` of the e2e crate)
 //! measure the mask itself.
 
@@ -37,25 +37,64 @@ const CONTAINERS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-#[test]
-fn every_video_is_counted_by_the_table() {
-    let mut total = 0;
-    for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).expect("src") {
-        let path = entry.expect("entry").path();
-        if path.extension().is_some_and(|e| e == "rs") {
-            let text = fs::read_to_string(&path).expect("source");
-            // Comments (`//`, `///`, `//!`) talk about the element; the views are the other lines.
-            total += text
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .map(|l| l.matches("<video").count())
-                .sum::<usize>();
+/// Every `.rs` file under `dir`, at any depth.
+fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).expect("a directory") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            walk(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
         }
+    }
+}
+
+/// How a view writes a picture element: the markup and the builder forms (comments excluded, as the lines that start with `//`
+/// talk about the element and do not make one).
+const PICTURES: &[&str] = &[
+    "<video",
+    "<canvas",
+    "<img",
+    "html::video(",
+    "html::canvas(",
+    "html::img(",
+    "create_element(\"video\")",
+    "create_element(\"canvas\")",
+    "create_element(\"img\")",
+];
+
+#[test]
+fn every_picture_element_under_src_is_counted_by_the_table() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    walk(&root.join("src"), &mut files);
+    // The walk really goes down: a file two levels below `src/` was visited, so a pin that read only the top level fails here
+    // and not by finding nothing.
+    assert!(
+        files.iter().any(|f| f.ends_with("stream/socket.rs")),
+        "the walk of src/ did not visit src/stream/socket.rs: {files:?}"
+    );
+    assert!(
+        files.iter().any(|f| f.ends_with("live.rs")),
+        "the walk of src/ did not visit src/live.rs"
+    );
+    let mut total = 0;
+    for path in files {
+        // `*_tests.rs` are the test modules of the views (they hold strings such as an escaped `<img`), not views.
+        if path.to_string_lossy().ends_with("_tests.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("source");
+        total += text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| PICTURES.iter().map(|p| l.matches(p).count()).sum::<usize>())
+            .sum::<usize>();
     }
     let listed: usize = CONTAINERS.iter().map(|(_, _, v)| v.len()).sum();
     assert_eq!(
         total, listed,
-        "a <video> in src/ is not in the container table of tests/live_mask_637.rs: add it, with its masked container"
+        "a picture element (<video>, <canvas>, <img>, or one built by html:: or create_element) under src/ is not in the container table of tests/live_mask_637.rs: add it, with its masked container"
     );
 }
 

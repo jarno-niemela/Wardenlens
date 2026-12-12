@@ -260,8 +260,10 @@ async fn the_endless_hub_keeps_delivering_at_a_pace_and_the_plain_hub_does_not()
     // Nothing more until the pace has passed (one millisecond short).
     let early = tokio::time::timeout(ENDLESS_PACE - Duration::from_millis(1), sub.next()).await;
     assert!(early.is_err(), "the third fragment came early");
-    // The timed-out wait was dropped: the next call still yields fragment 3 (a dropped wait loses nothing).
-    let LiveItem::Fragment(third) = sub.next().await else {
+    // The timed-out wait was dropped and did not restart the pace: the fragment is due one millisecond later (a restarted
+    // wait would need the whole pace again), and a dropped wait loses nothing.
+    let due = tokio::time::timeout(Duration::from_millis(1), sub.next()).await;
+    let Ok(LiveItem::Fragment(third)) = due else {
         panic!("no fragment")
     };
     assert_eq!(third.seq, 3);
@@ -270,6 +272,14 @@ async fn the_endless_hub_keeps_delivering_at_a_pace_and_the_plain_hub_does_not()
         panic!("no fragment")
     };
     assert_eq!((fourth.seq, tfdt_of(&fourth.bytes)), (4, 270_000));
+    // The pace is kept across fragments as well: the fourth was due one pace after the third.
+    let early = tokio::time::timeout(ENDLESS_PACE - Duration::from_millis(1), sub.next()).await;
+    assert!(early.is_err(), "the fifth fragment came early");
+    let due = tokio::time::timeout(Duration::from_millis(1), sub.next()).await;
+    assert!(
+        matches!(due, Ok(LiveItem::Fragment(_))),
+        "the fifth fragment was late"
+    );
     // The plain hub, same length of silence, nothing.
     let plain = LiveHub::new().unwrap();
     let mut sub = plain.subscribe(&cam, Stream::Sub, Mode::All).await.unwrap();
@@ -277,4 +287,117 @@ async fn the_endless_hub_keeps_delivering_at_a_pace_and_the_plain_hub_does_not()
     sub.next().await;
     let silent = tokio::time::timeout(ENDLESS_PACE * 10, sub.next()).await;
     assert!(silent.is_err(), "the plain hub must stay silent");
+}
+
+fn mk(kind: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut v = u32::try_from(payload.len() + 8)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    v.extend_from_slice(kind);
+    v.extend_from_slice(payload);
+    v
+}
+
+fn tfdt32(t: u32) -> Vec<u8> {
+    mk(b"tfdt", &[&[0, 0, 0, 0][..], &t.to_be_bytes()].concat())
+}
+
+/// A `trun`: the sample count and the duration of each sample.
+type Run = Option<(u32, u32)>;
+
+/// A fragment of one `traf` per time, each with its own `tfdt` (and a `trun` of `samples` samples of `duration` ticks when
+/// one is given).
+fn fragment(trafs: &[(Option<u32>, Run)]) -> Vec<u8> {
+    let body: Vec<u8> = trafs
+        .iter()
+        .flat_map(|(time, run)| {
+            let mut traf = Vec::new();
+            if let Some((_, _)) = run {
+                traf.extend(mk(b"tfhd", &[0, 0, 0, 0, 0, 0, 0, 1]));
+            }
+            if let Some(t) = time {
+                traf.extend(tfdt32(*t));
+            }
+            if let Some((count, duration)) = run {
+                let mut p = vec![0, 0, 1, 0];
+                p.extend_from_slice(&count.to_be_bytes());
+                for _ in 0..*count {
+                    p.extend_from_slice(&duration.to_be_bytes());
+                }
+                traf.extend(mk(b"trun", &p));
+            }
+            mk(b"traf", &traf)
+        })
+        .collect();
+    [mk(b"moof", &body), mk(b"mdat", b"d")].concat()
+}
+
+fn fixture_of(fragments: &[Vec<u8>]) -> Fixture {
+    let head = [
+        mk(b"ftyp", b"isom"),
+        mk(b"moov", b"..avcC\x01\x42\xc0\x1e..."),
+    ]
+    .concat();
+    Fixture::parse(&[head, fragments.concat()].concat()).unwrap()
+}
+
+fn all_tfdts(fragment: &[u8]) -> Vec<u64> {
+    fragment
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == b"tfdt")
+        .map(|(at, _)| {
+            u64::from(u32::from_be_bytes(
+                fragment[at + 8..at + 12].try_into().unwrap(),
+            ))
+        })
+        .collect()
+}
+
+/// A fragment is moved whole or not at all: a track that cannot be moved (no `tfdt`), tracks that differ in number from file to
+/// file, or a period of zero give `None`, never a fragment with only some tracks moved.
+#[test]
+fn a_fragment_is_moved_on_every_track_or_not_at_all() {
+    let two = |a, b| fragment(&[(Some(a), None), (Some(b), None)]);
+    // The second track has no tfdt.
+    let broken = fixture_of(&[
+        fragment(&[(Some(0), None), (None, None)]),
+        fragment(&[(Some(10), None), (None, None)]),
+    ]);
+    assert_eq!(broken.nth_fragment(2), None);
+    // The number of tracks differs between the first and the last fragment.
+    let uneven = fixture_of(&[two(0, 0), fragment(&[(Some(10), None)])]);
+    assert_eq!(uneven.nth_fragment(2), None);
+    assert_eq!(uneven.nth_fragment(3), None);
+    // A zero period (every fragment at the same time, no durations) cannot move anything forward.
+    let flat = fixture_of(&[two(5, 5), two(5, 5)]);
+    assert_eq!(flat.nth_fragment(2), None);
+    // Each track has its own period (its own timescale): 90 000 and 48 000 per second.
+    let rates = fixture_of(&[two(0, 0), two(90_000, 48_000)]);
+    assert_eq!(
+        all_tfdts(&rates.nth_fragment(2).unwrap()),
+        [180_000, 96_000]
+    );
+    assert_eq!(
+        all_tfdts(&rates.nth_fragment(3).unwrap()),
+        [270_000, 144_000]
+    );
+}
+
+/// The period is the real span of the file: durations come from the `trun`, and a `trun` that does not fit its box (a hostile
+/// sample count) is ignored (no panic, the gap before the last fragment is used).
+#[test]
+fn the_period_is_the_files_span_and_a_hostile_trun_is_not_trusted() {
+    // 30 + 30 + 10 samples of 3000 ticks: the file spans 210 000, not 2 x 90 000.
+    let run = |t, count| fragment(&[(Some(t), Some((count, 3000)))]);
+    let f = fixture_of(&[run(0, 30), run(90_000, 30), run(180_000, 10)]);
+    assert_eq!(all_tfdts(&f.nth_fragment(3).unwrap()), [210_000]);
+    assert_eq!(all_tfdts(&f.nth_fragment(5).unwrap()), [390_000]);
+    // A sample count far beyond the box: the durations are not read, the gap (90 000) stands in.
+    let mut hostile = run(180_000, 10);
+    let at = hostile.windows(4).position(|w| w == b"trun").unwrap();
+    hostile[at + 8..at + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+    let f = fixture_of(&[run(0, 30), run(90_000, 30), hostile]);
+    assert_eq!(all_tfdts(&f.nth_fragment(3).unwrap()), [270_000]);
 }

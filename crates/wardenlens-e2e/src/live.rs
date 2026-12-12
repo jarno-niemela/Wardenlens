@@ -166,35 +166,58 @@ impl Fixture {
         })
     }
 
-    /// The `n`th fragment of the endless sequence: fragment `n % len` of the file with its decode time (`tfdt`) moved forward
-    /// by `n / len` whole periods of the file, so that the pictures follow each other on the media timeline instead of
-    /// being played over the first ones. `None` when the file has fewer than two fragments (no period), when a fragment has
-    /// no `tfdt`, or when a 32-bit time would overflow; the caller then has nothing more to deliver.
+    /// The `n`th fragment of the endless sequence: fragment `n % len` of the file with the decode time (`tfdt`) of **every**
+    /// track (`traf`) moved forward by `n / len` whole periods of the file, so that the pictures follow each other on the media
+    /// timeline instead of being played over the first ones.
+    ///
+    /// A track's period is the file's real span on it: from the `tfdt` of the first fragment to the end of the last one (its
+    /// `tfdt` plus the sum of its sample durations, from the `trun`s, the `tfhd` default or the init segment's `trex`
+    /// default), so fragments of unequal length leave no hole. A last fragment that carries no duration at all is taken to be
+    /// as long as the gap before it. `None` when the file has fewer than two fragments (no period), when the fragments do not
+    /// all have the same number of tracks, when a track has no `tfdt` or a zero period, or when a time would overflow (a
+    /// 32-bit `tfdt` must stay 32-bit); the caller then has nothing more to deliver, and no track is ever moved alone.
     #[must_use]
     pub fn nth_fragment(&self, n: u64) -> Option<Bytes> {
         let len = u64::try_from(self.fragments.len()).ok()?;
-        let first = self.fragments.first()?;
-        let last = self.fragments.last()?;
-        let before_last = self.fragments.get(self.fragments.len().checked_sub(2)?)?;
-        let last_time = decode_time(last)?.0;
-        // One period: the time of the last fragment and one more fragment's span.
-        let period = last_time.checked_add(last_time.checked_sub(decode_time(before_last)?.0)?)?;
-        let period = period.checked_sub(decode_time(first)?.0)?;
+        let trex = trex_durations(&self.init);
+        let tracks = |fragment: &Bytes| tracks_of(fragment, &trex);
+        let first = tracks(self.fragments.first()?)?;
+        let last = tracks(self.fragments.last()?)?;
+        let before_last = tracks(self.fragments.get(self.fragments.len().checked_sub(2)?)?)?;
         let source = self
             .fragments
             .get(usize::try_from(n.checked_rem(len)?).ok()?)?;
-        let (time, at, wide) = decode_time(source)?;
-        let moved = time.checked_add(period.checked_mul(n.checked_div(len)?)?)?;
+        let own = tracks(source)?;
+        if [&last, &before_last, &own]
+            .iter()
+            .any(|t| t.len() != first.len())
+        {
+            return None;
+        }
+        let loops = n.checked_div(len)?;
         let mut bytes = source.to_vec();
-        if wide {
-            bytes
-                .get_mut(at..at.checked_add(8)?)?
-                .copy_from_slice(&moved.to_be_bytes());
-        } else {
-            let narrow = u32::try_from(moved).ok()?;
-            bytes
-                .get_mut(at..at.checked_add(4)?)?
-                .copy_from_slice(&narrow.to_be_bytes());
+        for (k, track) in own.iter().enumerate() {
+            let (first, last, before) = (first.get(k)?, last.get(k)?, before_last.get(k)?);
+            let tail = if last.duration > 0 {
+                last.duration
+            } else {
+                last.time.checked_sub(before.time)?
+            };
+            let period = last.time.checked_add(tail)?.checked_sub(first.time)?;
+            if period == 0 {
+                return None;
+            }
+            let moved = track.time.checked_add(period.checked_mul(loops)?)?;
+            if track.wide {
+                bytes
+                    .get_mut(track.at..track.at.checked_add(8)?)?
+                    .copy_from_slice(&moved.to_be_bytes());
+            } else {
+                let narrow = u32::try_from(moved).ok()?;
+                bytes
+                    .get_mut(track.at..track.at.checked_add(4)?)?
+                    .copy_from_slice(&narrow.to_be_bytes());
+            }
         }
         Some(Bytes::from(bytes))
     }
@@ -217,21 +240,148 @@ fn child(data: &[u8], from: usize, to: usize, kind: [u8; 4]) -> Option<(usize, u
     None
 }
 
-/// The `baseMediaDecodeTime` of a fragment (`moof/traf/tfdt`): the time, where its bytes start, and whether it is the 64-bit
-/// form (version 1) rather than the 32-bit one (version 0).
-fn decode_time(fragment: &[u8]) -> Option<(u64, usize, bool)> {
-    let (moof_from, moof_to) = child(fragment, 0, fragment.len(), *b"moof")?;
-    let (traf_from, traf_to) = child(fragment, moof_from, moof_to, *b"traf")?;
-    let (tfdt_from, tfdt_to) = child(fragment, traf_from, traf_to, *b"tfdt")?;
-    let version = *fragment.get(tfdt_from)?;
-    let at = tfdt_from.checked_add(4)?;
-    if version == 1 {
-        let raw: [u8; 8] = fragment.get(at..at.checked_add(8)?)?.try_into().ok()?;
-        (at.checked_add(8)? <= tfdt_to).then_some((u64::from_be_bytes(raw), at, true))
-    } else {
-        let raw: [u8; 4] = fragment.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        (at.checked_add(4)? <= tfdt_to).then_some((u64::from(u32::from_be_bytes(raw)), at, false))
+/// Every box named `kind` among the boxes that fill `data[from..to]`: payload ranges. `None` when a box does not fit.
+fn children(data: &[u8], from: usize, to: usize, kind: [u8; 4]) -> Option<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    let mut at = from;
+    while at.checked_add(8)? <= to {
+        let size = be32(data, at)?;
+        let end = at.checked_add(size)?;
+        if size < 8 || end > to {
+            return None;
+        }
+        if data.get(at.checked_add(4)?..at.checked_add(8)?)? == kind.as_slice() {
+            out.push((at.checked_add(8)?, end));
+        }
+        at = end;
     }
+    Some(out)
+}
+
+/// A 32-bit big-endian field at `at` of `data`, which must lie below `to`.
+fn field(data: &[u8], at: usize, to: usize) -> Option<u32> {
+    (at.checked_add(4)? <= to).then_some(())?;
+    u32::try_from(be32(data, at)?).ok()
+}
+
+/// The `default_sample_duration` of every `trex` of an init segment: `(track_ID, duration)`.
+fn trex_durations(init: &[u8]) -> Vec<(u32, u32)> {
+    let read = || -> Option<Vec<(u32, u32)>> {
+        let (moov_from, moov_to) = child(init, 0, init.len(), *b"moov")?;
+        let (mvex_from, mvex_to) = child(init, moov_from, moov_to, *b"mvex")?;
+        children(init, mvex_from, mvex_to, *b"trex")?
+            .into_iter()
+            .map(|(from, to)| {
+                // version and flags, track_ID, default_sample_description_index, default_sample_duration.
+                Some((
+                    field(init, from.checked_add(4)?, to)?,
+                    field(init, from.checked_add(12)?, to)?,
+                ))
+            })
+            .collect()
+    };
+    read().unwrap_or_default()
+}
+
+/// One track (`traf`) of a fragment.
+struct Track {
+    /// Its `baseMediaDecodeTime`.
+    time: u64,
+    /// Where the bytes of the time start.
+    at: usize,
+    /// Whether the time is the 64-bit form (`tfdt` version 1) rather than the 32-bit one (version 0).
+    wide: bool,
+    /// The sum of its sample durations in the fragment, `0` when the fragment does not say.
+    duration: u64,
+}
+
+/// The sum of the sample durations of one `traf`: every `trun`'s per-sample durations, or the sample count times the
+/// `tfhd`'s default (the init segment's `trex` default when the `tfhd` has none). `0` when none of them is given.
+fn sample_durations(fragment: &[u8], traf: (usize, usize), trex: &[(u32, u32)]) -> Option<u64> {
+    let (from, to) = traf;
+    let (head_from, head_to) = child(fragment, from, to, *b"tfhd")?;
+    let flags = field(fragment, head_from, head_to)?;
+    let track_id = field(fragment, head_from.checked_add(4)?, head_to)?;
+    let mut at = head_from.checked_add(8)?;
+    if flags & 0x01 != 0 {
+        at = at.checked_add(8)?;
+    }
+    if flags & 0x02 != 0 {
+        at = at.checked_add(4)?;
+    }
+    let default = if flags & 0x08 != 0 {
+        field(fragment, at, head_to)?
+    } else {
+        trex.iter()
+            .find(|(id, _)| *id == track_id)
+            .map_or(0, |(_, d)| *d)
+    };
+    let mut total = 0_u64;
+    for (run_from, run_to) in children(fragment, from, to, *b"trun")? {
+        let flags = field(fragment, run_from, run_to)?;
+        let count = u64::from(field(fragment, run_from.checked_add(4)?, run_to)?);
+        let mut at = run_from.checked_add(8)?;
+        if flags & 0x01 != 0 {
+            at = at.checked_add(4)?;
+        }
+        if flags & 0x04 != 0 {
+            at = at.checked_add(4)?;
+        }
+        let present = [0x100_u32, 0x200, 0x400, 0x800]
+            .iter()
+            .filter(|bit| flags & **bit != 0)
+            .count();
+        let stride = present.checked_mul(4)?;
+        // The samples must fit in the box: this bounds `count` by the bytes that are there.
+        let needed = usize::try_from(count).ok()?.checked_mul(stride)?;
+        if at.checked_add(needed)? > run_to {
+            return None;
+        }
+        if flags & 0x100 != 0 {
+            for i in 0..usize::try_from(count).ok()? {
+                let sample = at.checked_add(i.checked_mul(stride)?)?;
+                total = total.checked_add(u64::from(field(fragment, sample, run_to)?))?;
+            }
+        } else {
+            total = total.checked_add(count.checked_mul(u64::from(default))?)?;
+        }
+    }
+    Some(total)
+}
+
+/// The tracks of a fragment (`moof/traf`), in order. `None` when the fragment has no track, a track has no `tfdt`, or a box
+/// does not fit.
+fn tracks_of(fragment: &[u8], trex: &[(u32, u32)]) -> Option<Vec<Track>> {
+    let (moof_from, moof_to) = child(fragment, 0, fragment.len(), *b"moof")?;
+    let trafs = children(fragment, moof_from, moof_to, *b"traf")?;
+    if trafs.is_empty() {
+        return None;
+    }
+    trafs
+        .into_iter()
+        .map(|traf| {
+            let (tfdt_from, tfdt_to) = child(fragment, traf.0, traf.1, *b"tfdt")?;
+            let version = *fragment.get(tfdt_from)?;
+            let at = tfdt_from.checked_add(4)?;
+            let (time, wide) = if version == 1 {
+                let raw: [u8; 8] = fragment.get(at..at.checked_add(8)?)?.try_into().ok()?;
+                (
+                    (at.checked_add(8)? <= tfdt_to).then_some(u64::from_be_bytes(raw))?,
+                    true,
+                )
+            } else {
+                (u64::from(field(fragment, at, tfdt_to)?), false)
+            };
+            // Durations that cannot be read count as not given (the caller then takes the gap before the last fragment).
+            let duration = sample_durations(fragment, traf, trex).unwrap_or(0);
+            Some(Track {
+                time,
+                at,
+                wide,
+                duration,
+            })
+        })
+        .collect()
 }
 
 struct Shared {
@@ -343,6 +493,9 @@ pub struct HubSub {
     pending: std::collections::VecDeque<LiveFragment>,
     /// The index of the next fragment of the endless sequence.
     next_endless: u64,
+    /// When the next endless fragment is due. Kept here, not in the wait, so a `next` that is dropped (the route races it
+    /// with other events) does not restart the pace.
+    next_due: tokio::time::Instant,
     shared: Arc<Shared>,
 }
 
@@ -367,11 +520,15 @@ impl LiveSubscription for HubSub {
             return LiveItem::Fragment(fragment);
         }
         if self.shared.endless {
-            // The wait comes first and the index moves only after it: a wait that is dropped (the route races this
-            // future with other events) loses no fragment, so the media timeline never has a hole.
-            tokio::time::sleep(ENDLESS_PACE).await;
+            // The wait comes first and the index and the due time move only after it: a wait that is dropped (the route
+            // races this future with other events) loses no fragment and does not restart the pace.
+            tokio::time::sleep_until(self.next_due).await;
             if let Some(bytes) = self.shared.fixture.nth_fragment(self.next_endless) {
                 self.next_endless = self.next_endless.saturating_add(1);
+                self.next_due = self
+                    .next_due
+                    .checked_add(ENDLESS_PACE)
+                    .unwrap_or(self.next_due);
                 let seq = self.next_endless;
                 return LiveItem::Fragment(LiveFragment::new(
                     seq,
@@ -418,6 +575,9 @@ impl LiveSource for LiveHub {
             init,
             pending,
             next_endless: own,
+            next_due: tokio::time::Instant::now()
+                .checked_add(ENDLESS_PACE)
+                .unwrap_or_else(tokio::time::Instant::now),
             shared: Arc::clone(&self.shared),
         };
         self.shared.state.send_modify(|s| {

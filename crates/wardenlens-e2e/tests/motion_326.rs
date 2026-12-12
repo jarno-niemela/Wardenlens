@@ -689,9 +689,10 @@ fn one_camera_world(event: Option<EventSeed<'static>>) -> World {
 
 /// One baseline matrix of the grid: the camera in `state` (`data-motion`) drawn with `outline` (its computed `outline-style`), at 360,
 /// 768, 1280, 1920 and 2560 px, light and dark, each compared with its committed baseline (`live-motion-<state>.<width>.<theme>`,
-/// ADR 0011 sections 6 and 7). The page is hidden first, which closes the live request and pauses the recap, and a recap is put back to
-/// its first frame, so the picture is the same on every run (a frame of live video is not). `WARDENLENS_BLESS=1` writes a
-/// baseline whose comparison failed (refused in CI).
+/// ADR 0011 sections 6 and 7). The page is hidden first, which closes the live request and pauses the recap. The tile's picture
+/// box (`data-wl-live`, #637) is masked by the inspector sheet, so the shot holds the box's black and the tile's outline and
+/// text, not a frame of the live video or of the recap (a moving loop inside the masked box: its state is asserted from the DOM,
+/// `data-recap`, below). `WARDENLENS_BLESS=1` writes a baseline whose comparison failed (refused in CI).
 async fn state_shots(
     state: &'static str,
     outline: &'static str,
@@ -717,12 +718,6 @@ async fn state_shots(
                 .unwrap();
             if state == "recent" {
                 f.wait_for(&format!("{} === 'paused'", tile_attr("cam-main", "recap")))
-                    .await
-                    .unwrap();
-                // The first frame of the recap, whatever the loop had reached.
-                let recap = format!("{}.querySelector('.tile-recap')", tile("cam-main"));
-                page.evaluate(&format!("(() => {{ {recap}.currentTime = 0; return true; }})()")).await.unwrap();
-                f.wait_for(&format!("(() => {{ const v = {recap}; return !v.seeking && v.currentTime === 0 && v.readyState >= 2; }})()"))
                     .await
                     .unwrap();
             }
@@ -761,7 +756,7 @@ async fn the_active_tile_shots_at_every_width_and_theme() {
     state_shots("active", "solid", Some(seed(1, "cam-main", T0 - MIN, None))).await;
 }
 
-/// Criterion 5, recent: an amber, dashed outline over the first frame of the recap.
+/// Criterion 5, recent: an amber, dashed outline over the (masked) recap box.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn the_recent_tile_shots_at_every_width_and_theme() {
