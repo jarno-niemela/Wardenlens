@@ -29,6 +29,7 @@ use web_sys::{AbortController, HtmlVideoElement};
 
 use crate::api::client::ApiError;
 use crate::api::ops::LIST_RECORDINGS;
+use crate::api::resilience::{Recovery, media_csrf_stale};
 use crate::api::types::SegmentList;
 use crate::api::urls::{clip_url, recap_url};
 use crate::archive::Listed;
@@ -512,14 +513,28 @@ async fn fetch_media(
 ) -> Result<(web_sys::Blob, ClipInfo), Notice> {
     let window = web_sys::window().ok_or(Notice::Failed)?;
     let mut retries = 0;
+    // After a `403 csrf_failed` (#666): the token this request first carried, and the one it is repeated with. One
+    // bootstrap re-fetch and one repeat per request; a second `csrf_failed` is the answer, never recovered again.
+    let mut recovered: Option<(Option<String>, String)> = None;
     loop {
         // A request that was superseded before it was sent is not sent.
         if !current() {
             return Err(Notice::None);
         }
         let controller = AbortController::new().map_err(|_| Notice::Failed)?;
-        // The token this request carries is its session identity: a `401` ends only that session.
-        let sent_token = (source.csrf)();
+        // The token this request carries is its session identity: a `401` ends only that session. The repeat of a
+        // recovery carries the re-fetched token (the cookie's), whatever the page holds meanwhile.
+        let sent_token = match &recovered {
+            Some((_, fresh)) => Some(fresh.clone()),
+            None => (source.csrf)(),
+        };
+        // A `401` ends the session the request was made under: the token it sent, and the one the first request sent.
+        let end_session = || {
+            end_session_from(source.session, sent_token.as_deref());
+            if let Some((first, _)) = &recovered {
+                end_session_from(source.session, first.as_deref());
+            }
+        };
         let init = request_init(&controller, sent_token.clone());
         *slot.borrow_mut() = Some(controller.clone());
         let fetched = JsFuture::from(window.fetch_with_str_and_init(url, &init)).await;
@@ -527,15 +542,7 @@ async fn fetch_media(
             .ok()
             .and_then(|v| v.dyn_into::<web_sys::Response>().ok());
         if !current() {
-            // A `401` ends the session even when this request was superseded in flight: the session is gone either way.
-            if let Some(response) = &response
-                && answer(response.status(), None, None) == Answer::SessionEnded
-            {
-                end_session_from(source.session, sent_token.as_deref());
-            }
-            // This pass's own request is ended, not the slot's: the slot then holds the newer request.
-            controller.abort();
-            return Err(Notice::None);
+            return Err(abandon(response.as_ref(), &controller, end_session));
         }
         let response = response.ok_or(Notice::Failed)?;
         let status = response.status();
@@ -551,7 +558,7 @@ async fn fetch_media(
         let (code, retry_header) = read_refusal(&response).await;
         // A `401` ends the session even when this request was superseded meanwhile: the session is gone either way.
         if answer(status, code.as_deref(), None) == Answer::SessionEnded {
-            end_session_from(source.session, sent_token.as_deref());
+            end_session();
             if current() {
                 return Err(Notice::Failed);
             }
@@ -561,6 +568,18 @@ async fn fetch_media(
         if !current() {
             controller.abort();
             return Err(Notice::None);
+        }
+        // `403 csrf_failed` (the CSRF key was rotated): the bootstrap is re-fetched once and the request repeated once with
+        // its token, like a `GET` of `SessionClient` (#666). Anything the re-fetch cannot give leaves this refusal as it is.
+        if recovered.is_none() && media_csrf_stale(status, code.as_deref()) {
+            match recover_media_token(source, sent_token.as_deref(), current, &controller).await {
+                MediaStep::Repeat(fresh) => {
+                    recovered = Some((sent_token.clone(), fresh));
+                    continue;
+                }
+                MediaStep::End(notice) => return Err(notice),
+                MediaStep::Refused => {}
+            }
         }
         // The archive volume's `503` carries no `Retry-After`; asking again at once cannot help.
         if let ClipUse::Export { touches_archive } = how
@@ -579,6 +598,51 @@ async fn fetch_media(
             ClipUse::Export { .. } => export_notice(status, code.as_deref(), reply),
             ClipUse::Play | ClipUse::Save => notice_for(status, code.as_deref(), reply),
         });
+    }
+}
+
+/// A request that was superseded while it was in flight: a `401` still ends the session (it is gone either way, `end_session`
+/// does it), and this pass's own request is ended, not the slot's, which then holds the newer request.
+fn abandon(
+    response: Option<&web_sys::Response>,
+    controller: &AbortController,
+    end_session: impl FnOnce(),
+) -> Notice {
+    if let Some(response) = response
+        && answer(response.status(), None, None) == Answer::SessionEnded
+    {
+        end_session();
+    }
+    controller.abort();
+    Notice::None
+}
+
+/// What a `403 csrf_failed` of a media request leads to ([`recover_media_token`]).
+enum MediaStep {
+    /// Repeat the request once with this token.
+    Repeat(String),
+    /// The request is over with this notice (the session ended, or the request was superseded meanwhile).
+    End(Notice),
+    /// The re-fetch gave nothing: the refusal is the answer.
+    Refused,
+}
+
+/// The one bootstrap re-fetch for a media request that carried `sent` and was refused `403 csrf_failed` (#666). A `401` of
+/// it has ended the session `sent` belonged to.
+async fn recover_media_token(
+    source: &ClipSource<'_>,
+    sent: Option<&str>,
+    current: &dyn Fn() -> bool,
+    controller: &AbortController,
+) -> MediaStep {
+    match authed_client(source.session).recover_csrf(sent).await {
+        Recovery::Fresh(fresh) => MediaStep::Repeat(fresh.expose().to_owned()),
+        Recovery::SessionEnded if current() => MediaStep::End(Notice::Failed),
+        Recovery::SessionEnded => {
+            controller.abort();
+            MediaStep::End(Notice::None)
+        }
+        Recovery::Failed => MediaStep::Refused,
     }
 }
 

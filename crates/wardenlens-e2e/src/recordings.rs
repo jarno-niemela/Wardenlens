@@ -166,24 +166,44 @@ impl SegmentFiles for SharedFiles {
 
 // ---- the request log ----------------------------------------------------------------------------------------------
 
-/// The requests the server saw, as `path?query`, in order.
+/// One request the server saw.
+#[derive(Debug, Clone)]
+struct Logged {
+    /// `path?query`.
+    target: String,
+    /// The request carried an `X-Wardenlens-Csrf` header (its value is never kept).
+    csrf: bool,
+}
+
+/// The requests the server saw, as `path?query` and whether each carried the CSRF header, in order.
 #[derive(Clone, Default)]
 pub(crate) struct RequestLog {
-    log: Arc<Mutex<Vec<String>>>,
+    log: Arc<Mutex<Vec<Logged>>>,
     /// Woken by every push, so a test can wait on the log without sleeping.
     pushed: Arc<tokio::sync::Notify>,
 }
 
 impl RequestLog {
-    pub(crate) fn push(&self, path_and_query: &str) {
-        lock(&self.log).push(path_and_query.to_owned());
+    pub(crate) fn push(&self, path_and_query: &str, csrf: bool) {
+        lock(&self.log).push(Logged {
+            target: path_and_query.to_owned(),
+            csrf,
+        });
         // Every pending wait must re-check: `notify_one` would wake only one of two waits. A waiter enables its `Notified`
         // before counting, so a push between its count and its await is not lost.
         self.pushed.notify_waiters();
     }
 
     pub(crate) fn all(&self) -> Vec<String> {
-        lock(&self.log).clone()
+        lock(&self.log).iter().map(|r| r.target.clone()).collect()
+    }
+
+    /// Every request as `(path?query, carried the CSRF header)`, in order.
+    pub(crate) fn all_with_csrf(&self) -> Vec<(String, bool)> {
+        lock(&self.log)
+            .iter()
+            .map(|r| (r.target.clone(), r.csrf))
+            .collect()
     }
 
     /// Resolves once at least `n` requests whose `path?query` starts with `prefix` have been seen.
@@ -194,7 +214,7 @@ impl RequestLog {
             notified.as_mut().enable();
             let seen = lock(&self.log)
                 .iter()
-                .filter(|r| r.starts_with(prefix))
+                .filter(|r| r.target.starts_with(prefix))
                 .count();
             if seen >= n {
                 return;
@@ -211,7 +231,7 @@ impl RequestLog {
             notified.as_mut().enable();
             let seen = lock(&self.log)
                 .iter()
-                .filter(|r| r.split('?').next() == Some(path))
+                .filter(|r| r.target.split('?').next() == Some(path))
                 .count();
             if seen >= n {
                 return;

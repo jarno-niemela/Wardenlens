@@ -247,6 +247,12 @@ impl SessionState {
     /// [`Self::after_refresh`] for a bootstrap re-fetched by a call that started while the session's token was `captured`:
     /// the bootstrap is the session's truth only while the state still holds that token. Another token means a newer
     /// sign-in (kept), or a sibling call that already adopted a re-fetched bootstrap (its adopt stands).
+    ///
+    /// Decision (#666): "the newest re-fetch wins" is not implemented. Telling a sibling's older adopt from a newer sign-in
+    /// would need the state to remember which writer set it, and the window it closes heals by itself: when two recoveries
+    /// overlap and bob signs in between them, the page keeps the sibling's bootstrap for one call, the server (which follows
+    /// the cookie) authorises nothing differently, and the next call refused `csrf_failed` re-fetches and adopts bob
+    /// (`tests/adv_542_r2.rs`, `overlapping_recoveries_keep_the_sibling_adopt_and_the_next_refused_call_heals_it`).
     #[must_use]
     pub fn after_refresh_from(
         &self,

@@ -596,8 +596,8 @@ fn archive_recordings_need_a_seeded_camera_and_a_run_that_fits() {
 #[tokio::test(start_paused = true)]
 async fn wait_for_path_count_ignores_sibling_routes_and_counts_queries() {
     let log = RequestLog::default();
-    log.push("/api/v1/cameras/cam-1/live");
-    log.push("/api/v1/cameras/cam-1/recap");
+    log.push("/api/v1/cameras/cam-1/live", false);
+    log.push("/api/v1/cameras/cam-1/recap", false);
     // Siblings that share the prefix do not meet the wait.
     let pending = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -605,7 +605,7 @@ async fn wait_for_path_count_ignores_sibling_routes_and_counts_queries() {
     )
     .await;
     assert!(pending.is_err(), "a sibling route met the exact-path wait");
-    log.push("/api/v1/cameras?x=1");
+    log.push("/api/v1/cameras?x=1", false);
     log.wait_for_path_count("/api/v1/cameras", 1).await;
     let two = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -613,6 +613,53 @@ async fn wait_for_path_count_ignores_sibling_routes_and_counts_queries() {
     )
     .await;
     assert!(two.is_err());
-    log.push("/api/v1/cameras");
+    log.push("/api/v1/cameras", false);
     log.wait_for_path_count("/api/v1/cameras", 2).await;
+}
+
+/// #666: the request log records whether each request carried the CSRF header, in order, and never its value.
+#[test]
+fn the_request_log_keeps_whether_each_request_carried_the_csrf_header() {
+    let log = RequestLog::default();
+    log.push("/api/v1/cameras", false);
+    log.push("/api/v1/session", true);
+    log.push("/api/v1/cameras/c/clip?x=1", true);
+    assert_eq!(
+        log.all_with_csrf(),
+        [
+            ("/api/v1/cameras".to_owned(), false),
+            ("/api/v1/session".to_owned(), true),
+            ("/api/v1/cameras/c/clip?x=1".to_owned(), true),
+        ]
+    );
+    assert_eq!(
+        log.all(),
+        [
+            "/api/v1/cameras",
+            "/api/v1/session",
+            "/api/v1/cameras/c/clip?x=1"
+        ]
+    );
+}
+
+/// #666: the server's logging layer reads the header off the wire: a request with it is logged `true`, one without `false`.
+#[tokio::test]
+async fn the_server_logs_the_csrf_header_of_each_request_it_sees() {
+    let (world, server, headers) = signed_in().await;
+    let with = get(&server, &headers, "/api/v1/session").await;
+    assert_eq!(with.status, 200, "{}", with.text());
+    let cookie_only = [(headers[0].0, headers[0].1.as_str())];
+    let without = http(addr(&server), "GET", "/api/v1/cameras", &cookie_only, b"").await;
+    assert_eq!(without.status, 200, "{}", without.text());
+    let seen = world.requests_with_csrf();
+    let flag = |path: &str| {
+        seen.iter()
+            .rev()
+            .find(|(target, _)| target == path)
+            .map(|(_, csrf)| *csrf)
+    };
+    assert_eq!(flag("/api/v1/session"), Some(true));
+    assert_eq!(flag("/api/v1/cameras"), Some(false));
+    // The login that opened the session carried none.
+    assert_eq!(seen.first().map(|(_, csrf)| *csrf), Some(false));
 }

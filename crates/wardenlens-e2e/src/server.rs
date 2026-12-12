@@ -262,7 +262,9 @@ fn build_router(
     Ok(router.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             if let Some(target) = request.uri().path_and_query() {
-                log.push(target.as_str());
+                // Whether the request carries the CSRF header (never its value): a test reads it back (#666).
+                let csrf = request.headers().contains_key("x-wardenlens-csrf");
+                log.push(target.as_str(), csrf);
             }
             // The test-only switch (`World::answer_401_on`): this one path is refused as an ended session is.
             let refused = denied.answers_401(request.uri().path());

@@ -7,16 +7,19 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use wardenlens_ui::api::client::{
     ApiError, CSRF_HEADER, Request, Response, Transport, TransportError, parse_error_code,
 };
-use wardenlens_ui::api::ops::{GET_CAMERA, GET_SESSION, LIST_CAMERAS, LOGOUT, Method};
-use wardenlens_ui::api::resilience::{Sleeper, call_with_csrf_refresh, fetch_bootstrap};
+use wardenlens_ui::api::ops::{GET_CAMERA, GET_SESSION, LIST_CAMERAS, LOGOUT, Method, Op};
+use wardenlens_ui::api::resilience::{SessionClient, Sleeper, fetch_bootstrap};
 use wardenlens_ui::api::spec::path;
 use wardenlens_ui::api::types::{Bootstrap, CameraList};
-use wardenlens_ui::session::{Environment, LogoutOutcome, SessionState};
+use wardenlens_ui::session::{Environment, LogoutOutcome, SessionState, StateCell};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = pin!(fut);
@@ -26,6 +29,47 @@ fn block_on<F: Future>(fut: F) -> F::Output {
             return out;
         }
     }
+}
+
+/// The page's session: a shared cell holding the real `SessionState`, so the real transitions run (#666: these suites
+/// moved from `call_with_csrf_refresh` onto the one entry pages use, `SessionClient`).
+#[derive(Clone)]
+struct Cell(Rc<RefCell<SessionState>>);
+
+impl StateCell for Cell {
+    fn read(&self) -> Option<SessionState> {
+        Some(self.0.borrow().clone())
+    }
+    fn modify(&self, change: impl FnOnce(&SessionState) -> SessionState) {
+        let next = change(&self.0.borrow());
+        *self.0.borrow_mut() = next;
+    }
+}
+
+/// A page signed in as ann with CSRF token `token`.
+fn page(token: &str) -> Cell {
+    Cell(Rc::new(RefCell::new(state_of(&boot_body(
+        "ann",
+        "viewer",
+        token,
+        "production",
+    )))))
+}
+
+/// The CSRF token the page's session holds now.
+fn token(page: &Cell) -> Option<String> {
+    page.0.borrow().csrf_token()
+}
+
+/// One call through the entry of a page, over the script.
+fn call<R: DeserializeOwned, B: Serialize>(
+    s: &Script,
+    page: &Cell,
+    op: &Op,
+    path_params: &[(&str, &str)],
+    body: Option<&B>,
+) -> Result<R, ApiError> {
+    block_on(SessionClient::new(s, page.clone()).call::<R, B>(op, path_params, &[], body))
 }
 
 struct Script {
@@ -116,14 +160,8 @@ fn the_replayed_get_is_byte_identical_but_for_the_token() {
         boot("NEW"),
         reply(200, r#"{"id":"c1","name":"x"}"#, None),
     ]);
-    let _ = block_on(call_with_csrf_refresh::<_, serde_json::Value, ()>(
-        &&s,
-        "OLD",
-        &GET_CAMERA,
-        &[("id", "cam-1")],
-        &[],
-        None,
-    ));
+    let p = page("OLD");
+    let _ = call::<serde_json::Value, ()>(&s, &p, &GET_CAMERA, &[("id", "cam-1")], None);
     let seen = s.seen.borrow();
     assert_eq!(seen.len(), 3);
     assert_eq!(seen[0].url, seen[2].url);
@@ -147,8 +185,8 @@ fn the_replayed_get_is_byte_identical_but_for_the_token() {
     assert_eq!(others(&seen[0]), others(&seen[2]));
 }
 
-/// A replay answered 401 ends the session even though a bootstrap was refetched: the caller applies the refresh and
-/// then the error, and must land on Anonymous.
+/// A replay answered 401 ends the session even though a bootstrap was refetched: the session lands on Anonymous, and the
+/// refetched bootstrap is not adopted over it.
 #[test]
 fn a_replay_answered_401_ends_the_session_after_the_refresh_is_applied() {
     let s = Script::new(vec![
@@ -156,40 +194,21 @@ fn a_replay_answered_401_ends_the_session_after_the_refresh_is_applied() {
         boot("NEW"),
         reply(401, "{}", None),
     ]);
-    let r = block_on(call_with_csrf_refresh::<_, CameraList, ()>(
-        &&s,
-        "OLD",
-        &LIST_CAMERAS,
-        &[],
-        &[],
-        None,
-    ));
-    let err = r.result.as_ref().map(|_| ()).expect_err("401");
-    assert_eq!(err, &ApiError::Unauthenticated);
-    let before = state_of(&boot_body("ann", "viewer", "OLD", "production"));
-    let after = before.after_refresh(r.refetched.as_ref()).after_error(err);
-    assert_eq!(after, SessionState::Anonymous);
+    let p = page("OLD");
+    let r = call::<CameraList, ()>(&s, &p, &LIST_CAMERAS, &[], None);
+    assert_eq!(r.map(|_| ()), Err(ApiError::Unauthenticated));
+    assert_eq!(*p.0.borrow(), SessionState::Anonymous);
 }
 
 /// The logout flow of `app.rs`, natively: a `csrf_failed` logout whose refetch answers 401 signs out; one whose refetch
 /// succeeds stays signed in as the refetched user and reports Failed.
 #[test]
 fn the_logout_flow_after_csrf_failed_signs_out_or_fails_visibly() {
-    let before = state_of(&boot_body("ann", "viewer", "OLD", "production"));
     let s = Script::new(vec![reply(403, CSRF, None), reply(401, "{}", None)]);
-    let r = block_on(call_with_csrf_refresh::<_, (), ()>(
-        &&s,
-        "OLD",
-        &LOGOUT,
-        &[],
-        &[],
-        None,
-    ));
-    assert!(r.refetched.is_none());
-    assert_eq!(
-        LogoutOutcome::from_result(&r.result),
-        LogoutOutcome::SignedOut
-    );
+    let p = page("OLD");
+    let r = call::<(), ()>(&s, &p, &LOGOUT, &[], None);
+    assert_eq!(LogoutOutcome::from_result(&r), LogoutOutcome::SignedOut);
+    assert_eq!(*p.0.borrow(), SessionState::Anonymous);
     assert_eq!(s.count(), 2);
 
     let bob = boot_body("bob", "admin", "BOB", "weird-env-\u{202e}");
@@ -198,30 +217,23 @@ fn the_logout_flow_after_csrf_failed_signs_out_or_fails_visibly() {
         reply(200, &bob, None),
         reply(204, "", None),
     ]);
-    let r = block_on(call_with_csrf_refresh::<_, (), ()>(
-        &&s,
-        "OLD",
-        &LOGOUT,
-        &[],
-        &[],
-        None,
-    ));
-    assert_eq!(LogoutOutcome::from_result(&r.result), LogoutOutcome::Failed);
+    let p = page("OLD");
+    let r = call::<(), ()>(&s, &p, &LOGOUT, &[], None);
+    assert_eq!(LogoutOutcome::from_result(&r), LogoutOutcome::Failed);
     assert_eq!(s.count(), 2, "the logout is not replayed");
-    let after = before.after_refresh(r.refetched.as_ref());
-    match &after {
+    match &*p.0.borrow() {
         SessionState::Active(i) => {
             assert_eq!((i.user.as_str(), i.role.as_str()), ("bob", "admin"));
             assert_eq!(i.environment, Environment::Other);
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(after.csrf_token().as_deref(), Some("BOB"));
+    assert_eq!(token(&p).as_deref(), Some("BOB"));
 }
 
-/// Debug of a Refreshed whose result is itself a Bootstrap prints neither token.
+/// Debug of a call whose result is itself a Bootstrap, and of the session after it, prints no token.
 #[test]
-fn a_refreshed_bootstrap_result_never_prints_either_token() {
+fn a_session_call_with_a_bootstrap_result_never_prints_any_token() {
     let s = Script::new(vec![
         reply(403, CSRF, None),
         boot("REFETCHED-TOKEN-XYZ"),
@@ -231,16 +243,10 @@ fn a_refreshed_bootstrap_result_never_prints_either_token() {
             None,
         ),
     ]);
-    let r = block_on(call_with_csrf_refresh::<_, Bootstrap, ()>(
-        &&s,
-        "OLD-TOKEN-XYZ",
-        &GET_SESSION,
-        &[],
-        &[],
-        None,
-    ));
-    assert!(r.result.is_ok());
-    let shown = format!("{r:?}");
+    let p = page("OLD-TOKEN-XYZ");
+    let r = call::<Bootstrap, ()>(&s, &p, &GET_SESSION, &[], None);
+    assert!(r.is_ok());
+    let shown = format!("{r:?} {:?}", p.0.borrow());
     for t in ["REFETCHED-TOKEN-XYZ", "REPLAY-TOKEN-XYZ", "OLD-TOKEN-XYZ"] {
         assert!(!shown.contains(t), "{shown}");
     }
@@ -259,19 +265,13 @@ fn an_empty_refetch_is_not_a_bootstrap() {
             second,
             reply(200, CAMERAS, None),
         ]);
-        let r = block_on(call_with_csrf_refresh::<_, CameraList, ()>(
-            &&s,
-            "OLD",
-            &LIST_CAMERAS,
-            &[],
-            &[],
-            None,
-        ));
+        let p = page("OLD");
+        let r = call::<CameraList, ()>(&s, &p, &LIST_CAMERAS, &[], None);
         assert_eq!(
-            r.result.as_ref().map(|_| ()).map_err(Clone::clone),
+            r.as_ref().map(|_| ()).map_err(Clone::clone),
             Err(ApiError::Status(403))
         );
-        assert!(r.refetched.is_none());
+        assert_eq!(token(&p).as_deref(), Some("OLD"), "nothing adopted");
         assert_eq!(s.count(), 2);
     }
 }

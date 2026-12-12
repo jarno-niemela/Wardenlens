@@ -24,8 +24,9 @@ use web_sys::{
 };
 
 use crate::api::client::{CSRF_HEADER, MAX_BODY, parse_error_code, parse_retry_after};
+use crate::api::resilience::{Recovery, media_csrf_stale};
 use crate::api::urls::{LiveStream, live_stream_url};
-use crate::session::{SessionState, end_session_from, session_token};
+use crate::session::{SessionState, authed_client, end_session_from, session_token};
 use crate::stream::boxes::BoxReader;
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{
@@ -196,6 +197,9 @@ enum Outcome {
     /// The server answered `401` to the HTTP request: the session the connection was opened under is over, so the tile
     /// ends it (#647) and stops.
     SessionEnded,
+    /// The server answered `403 csrf_failed` to the HTTP request: the CSRF key was rotated and the token the connection
+    /// carried is stale. The tile re-fetches the bootstrap once and connects again (#666).
+    CsrfStale,
     /// The stream ended after `media_ms` of media.
     Ended { reason: EndReason, media_ms: u64 },
 }
@@ -345,6 +349,9 @@ impl Drop for TileStream {
 
 /// Connects, reads until the stream ends, waits, and connects again, until the stream is stopped or cannot work.
 async fn session_loop(inner: Rc<Inner>, generation: u32) {
+    // Set while a `403 csrf_failed` was already recovered for the connection attempt that follows it (#666): one bootstrap
+    // re-fetch and one new connection; a second `csrf_failed` in a row is final. Any other outcome clears it.
+    let mut recovered = false;
     loop {
         if !inner.current(generation) {
             return;
@@ -381,7 +388,23 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
             return;
         }
         inner.close_connection();
+        if !matches!(outcome, Outcome::CsrfStale) {
+            recovered = false;
+        }
         let wait_ms = match outcome {
+            Outcome::CsrfStale => {
+                if recovered {
+                    inner.set_status(Status::Failed);
+                    return;
+                }
+                recovered = true;
+                if recover_tile_token(&inner, generation, opened_under.as_deref()).await {
+                    // The connection is opened again at once, under the session's (re-fetched) token.
+                    continue;
+                }
+                inner.set_status(Status::Failed);
+                return;
+            }
             Outcome::UseWs => {
                 inner.forced_ws.set(true);
                 continue;
@@ -414,6 +437,16 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
         inner.set_status(Status::Retrying);
         sleep_ms(i32::try_from(wait_ms).unwrap_or(i32::MAX)).await;
     }
+}
+
+/// The one bootstrap re-fetch for a connection opened under `opened_under` and refused `403 csrf_failed` (#666). `true`: the
+/// token is fresh and the stream connects again; `false`: it cannot (the session ended, the re-fetch failed, or a stop or a
+/// newer start owns the stream now).
+async fn recover_tile_token(inner: &Inner, generation: u32, opened_under: Option<&str>) -> bool {
+    let recovery = authed_client(inner.session)
+        .recover_csrf(opened_under)
+        .await;
+    matches!(recovery, Recovery::Fresh(_)) && inner.current(generation)
 }
 
 /// The next backoff delay, jittered with `Math.random`.
@@ -575,6 +608,9 @@ pub(crate) async fn read_refusal(response: &web_sys::Response) -> (Option<String
 /// What a non-200 answer means (`stream::plan::answer`).
 async fn refused(response: &web_sys::Response) -> Outcome {
     let (code, retry_after) = read_refusal(response).await;
+    if media_csrf_stale(response.status(), code.as_deref()) {
+        return Outcome::CsrfStale;
+    }
     let retry_after = retry_after.as_deref().and_then(parse_retry_after);
     match answer(response.status(), code.as_deref(), retry_after) {
         Answer::UseWs => Outcome::UseWs,
