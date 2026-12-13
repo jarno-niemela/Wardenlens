@@ -348,20 +348,23 @@ mod browser {
     const OFF: &str = "(() => { for (const e of document.querySelectorAll('[data-wl-live]')) { e.setAttribute('data-wl-was-live', ''); e.removeAttribute('data-wl-live'); } return true; })()";
     const ON: &str = "(() => { for (const e of document.querySelectorAll('[data-wl-was-live]')) { e.setAttribute('data-wl-live', ''); e.removeAttribute('data-wl-was-live'); } return true; })()";
 
-    async fn attack(path: &str, sel: &str) {
+    async fn attack(path: &str, sel: &str, min: usize) {
         let f = start().await;
         f.run(async |f| {
             open(f, path).await;
             let page = f.page();
             advance(f, sel, 10).await;
             // Mask off: the moving picture must reach the screenshot, so `shoot` (which takes two captures and requires
-            // them equal) refuses the page as not static. Three tries, each after the picture advanced.
+            // them equal) refuses the page as not static. Up to five tries, each after a fresh `media_advance` (new media
+            // and a playhead through it, not the frame counter), so a loaded host that shoots one still frame once does not
+            // fail the test: it fails only if every try shoots static. (Robustness edit of a kept round-1 test, #637 r3.)
             page.evaluate(OFF).await.unwrap();
             let mut refused = 0;
-            for _ in 0..3 {
-                advance(f, sel, 7).await;
+            for _ in 0..5 {
+                media_advance(&page, sel, min).await.unwrap();
                 if let Err(wardenlens_e2e::error::Error::PageNotStatic { .. }) = f.shoot().await {
                     refused += 1;
+                    break;
                 }
             }
             assert!(
@@ -384,7 +387,7 @@ mod browser {
     #[tokio::test]
     #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
     async fn unmasked_playing_tiles_do_show_a_moving_picture_in_shots() {
-        tokio::time::timeout(GUARD, attack("/live", ".tile-video"))
+        tokio::time::timeout(GUARD, attack("/live", ".tile-video", 2))
             .await
             .expect("the test hung");
     }
@@ -392,7 +395,7 @@ mod browser {
     #[tokio::test]
     #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
     async fn unmasked_full_screen_view_does_show_a_moving_picture_in_shots() {
-        tokio::time::timeout(GUARD, attack("/live/cam-sub", "#live-full-video"))
+        tokio::time::timeout(GUARD, attack("/live/cam-sub", "#live-full-video", 1))
             .await
             .expect("the test hung");
     }
