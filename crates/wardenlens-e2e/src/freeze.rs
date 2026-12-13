@@ -42,8 +42,8 @@ const SHEET_MARKER: &str = "--wl-e2e-sheet";
 /// The text of the inspector sheet. The last three rules are the live-tile mask (ADR 0011 section 5 item 7): everything
 /// INSIDE a live tile's container is hidden (the descendant selector hides a child that would set `visibility: visible`
 /// itself), and the container, which the UI's own CSS gives a fixed size, keeps painting its own box with a solid black
-/// background, so nothing inside it varies while a regression in the tile's geometry still shows in a screenshot. No UI
-/// element sets `data-wl-live` yet (#637). The container's own `::before` and `::after` are hidden too (they are not
+/// background, so nothing inside it varies while a regression in the tile's geometry still shows in a screenshot. The UI sets it on the tile's picture box and
+/// the full-screen view's picture box (#637). The container's own `::before` and `::after` are hidden too (they are not
 /// its descendants, so `[data-wl-live] *` does not reach them and they would inherit the container's visible state),
 /// and so are the pseudo-elements of the descendants (a rule of their own could make one visible again).
 pub(crate) const SHEET_TEXT: &str = ":root { --wl-e2e-sheet: 1; }\n\
