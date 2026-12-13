@@ -3,12 +3,16 @@
 //! page, ADR 0011 section 3 item 7).
 //!
 //! No wall clock: the page's 5 s timers (`BEAT_INTERVAL_MS`: the leader's beat loop and the follower's silence check) are
-//! **captured** (`window.setTimeout` wraps a 5000 ms timer, and the 200 ms grace timer of S8, registered after `__r2.arm()`), and the test fires them; the page's
+//! **captured** (`window.setTimeout` wraps a 5000 ms timer, the 200 ms grace timer of S8, the 250 ms park timer of S14 and the
+//! 4000 ms ping deadline of S13, registered after `__r2.arm()`), and the test fires them; the page's
 //! monotonic clock (`performance.now`) is moved by `__r2.skew`, so "25 s of silence" is an assignment. Rows:
 //! - the leader page posts a `beat` each time its timer fires, and a `freeze` of its page makes it relay `close 1001`, release
-//!   the lock and close the channel it opened (S13);
-//! - an acked follower that hears a beat is not silent, and one that hears nothing for the silence closes its channel and
-//!   rejoins as after any close (S13, S12);
+//!   the lock (a release: no park timer is held, the lock is free) and close the channel it opened and the real socket (S13);
+//! - an acked follower that hears a beat is not silent; one that hears nothing for the silence posts a `ping` and, with no
+//!   message back by the deadline, closes its channel and rejoins as after any close (S13, S12);
+//! - a leader that never beats on a timer but answers a `ping` keeps its follower joined for as long as the test cares to
+//!   skew the clock (S13: the leader's timer alone is not the evidence);
+//! - a hidden tab's leader that is dropped lets go of the lock at once and parks nothing (S14);
 //! - a follower whose takeover grant came and whose page then goes before the grace period ran out still closes its channel (S12).
 
 #![expect(
@@ -43,7 +47,7 @@ fn lib(t0: i64) -> String {
   const ST = window.setTimeout.bind(window);
   const PN = performance.now.bind(performance);
   const r2 = {{
-    seen: [], handled: 0, held: [], armed: false, skew: 0, release: null, channel: null, tag: null, name: null, lead: null, pageChannels: [],
+    seen: [], handled: 0, held: [], armed: false, answerPings: false, sockets: [], skew: 0, release: null, channel: null, tag: null, name: null, lead: null, pageChannels: [],
     hello: '{{"v":1,"type":"hello","epoch":"0123456789abcdef","server_time":1}}',
     ev: (id) => ({{ id, camera: 'cam-sub', kind: 'person', sources: ['onvif'], started_at: T0 - 30000 + id, ended_at: null,
       end_reason: null, truncated: false }}),
@@ -72,6 +76,8 @@ fn lib(t0: i64) -> String {
         try {{ m = JSON.parse(e.data); }} catch (_) {{ return; }}
         r2.seen.push(m);
         if (r2.lead !== null && m && m.k === 'join' && m.s === r2.tag) {{ r2.reply(m.from); }}
+        // A leader that never beats on a timer but answers a ping from its handler.
+        if (r2.lead !== null && r2.answerPings && m && m.k === 'ping' && m.s === r2.tag) {{ r2.post(r2.env({{ k: 'beat', lead: r2.lead }})); }}
       }};
     }},
     reply(to) {{
@@ -101,9 +107,24 @@ fn lib(t0: i64) -> String {
     async lockFree() {{
       return await new Promise((resolve) => navigator.locks.request(r2.name, () => resolve(true)));
     }},
+    // Whether the lock is free at this instant (a hold parked for its timer is not).
+    async lockFreeNow() {{
+      return await navigator.locks.request(r2.name, {{ ifAvailable: true }}, (lock) => lock !== null);
+    }},
   }};
+  const W = window.WebSocket;
+  window.WebSocket = new Proxy(W, {{ construct(t, a) {{
+    const ws = Reflect.construct(t, a);
+    if (String(a[0]).includes('/api/v1/events/ws')) {{
+      const rec = {{ closed: false, clean: null, code: null }};
+      // The close event of a page socket fires when the server's close frame has come back: the server has seen the close.
+      ws.addEventListener('close', (e) => {{ rec.closed = true; rec.clean = e.wasClean; rec.code = e.code; }});
+      r2.sockets.push(rec);
+    }}
+    return ws;
+  }} }});
   window.setTimeout = function (f, ms, ...a) {{
-    if (r2.armed && (ms === 5000 || ms === 200) && typeof f === 'function') {{
+    if (r2.armed && (ms === 5000 || ms === 200 || ms === 250 || ms === 4000) && typeof f === 'function') {{
       r2.held.push({{ f, ms, a }});
       return 0;
     }}
@@ -231,11 +252,28 @@ async fn the_leader_page_beats_and_steps_down_when_its_page_freezes() {
             f.wait_for("__r2.seen.some((m) => m && m.k === 'close' && m.code === 1001)")
                 .await
                 .unwrap();
-            assert_eq!(eval(f, "__r2.lockFree()").await, true, "the lock is free");
+            // A release, not a park: no park timer is held, and the lock is free at once while any timer would still be held.
+            assert_eq!(
+                eval(f, "__r2.pending(250)").await,
+                0,
+                "a park timer was started"
+            );
+            assert_eq!(
+                eval(f, "__r2.lockFreeNow()").await,
+                true,
+                "the lock is not free while the (captured) park timer has not fired"
+            );
             assert_eq!(
                 eval(f, "__r2.pageChannels[0].closed").await,
                 true,
                 "the leader's channel is closed"
+            );
+            // The real socket closed too, and the server answered its close frame.
+            f.wait_for("__r2.sockets[0].closed === true").await.unwrap();
+            assert_eq!(
+                eval(f, "__r2.sockets[0].clean").await,
+                true,
+                "the server saw the close"
             );
         })
         .await
@@ -288,9 +326,21 @@ async fn a_follower_that_hears_nothing_for_the_silence_closes_its_channel_and_re
                 false,
                 "18 s after a beat is not silence"
             );
-            // The beat was heard at 8 s: at 60 s, 52 s after it, the leader is gone. The channel is closed and the page rejoins as after any close.
+            // The beat was heard at 8 s: at 60 s, 52 s after it, the follower asks (a ping) and still follows: the leader's timer
+            // alone is not the evidence.
             f.page().evaluate("__r2.skew = 60000; true").await.unwrap();
             assert_eq!(eval(f, "__r2.fire(5000)").await, 1);
+            f.wait_for("__r2.count('ping') === 1").await.unwrap();
+            f.wait_for("__r2.pending(4000) >= 1").await.unwrap();
+            assert_eq!(
+                eval(f, closed).await,
+                false,
+                "a ping is out, the leader may still answer"
+            );
+            // Nothing came back by the deadline (4 s of the follower's clock): the leader is gone. The channel is closed and the
+            // page rejoins as after any close.
+            f.page().evaluate("__r2.skew = 64000; true").await.unwrap();
+            assert_eq!(eval(f, "__r2.fire(4000)").await, 1);
             f.wait_for(closed).await.unwrap();
             f.wait_for("__r2.pageChannels.length >= 2").await.unwrap();
             f.wait_for("__r2.count('join') >= 2").await.unwrap();
@@ -378,6 +428,107 @@ async fn the_leaders_close_after_the_grant_closes_the_channel_at_once() {
             f.wait_for(&format!("{PAGE}?.dataset.live === 'busy'")).await.unwrap();
             // The channel is closed now, not when the page reconnects and drops this instance (0.5 s or more later).
             assert_eq!(eval(f, "__r2.pageChannels[0].closed").await, true, "the channel stays open after the close");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_follower_whose_leader_answers_pings_but_never_beats_stays_joined() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            on_settings(f).await;
+            assert_eq!(eval(f, "__r2.lead('1111111111111111')").await, true);
+            f.page()
+                .evaluate("__r2.answerPings = true; __r2.arm()")
+                .await
+                .unwrap();
+            go_recent(f).await;
+            f.wait_for(&format!("{PAGE}?.dataset.live === 'synced'"))
+                .await
+                .unwrap();
+            f.wait_for("__r2.pending(5000) >= 1").await.unwrap();
+            assert_eq!(
+                eval(f, "__r2.pageChannels.length").await,
+                1,
+                "the follower's channel"
+            );
+            // The scripted leader sends no timed beat at all. At 25 s, 50 s, 80 s and 120 s of the page's clock the follower asks
+            // once, hears the leader at once, and stays: its channel is open, it joined once and nobody reconnected.
+            for (n, at) in [(1, 25_000), (2, 50_000), (3, 80_000), (4, 120_000)] {
+                f.page()
+                    .evaluate(&format!("__r2.skew = {at}; true"))
+                    .await
+                    .unwrap();
+                assert_eq!(eval(f, "__r2.fire(5000)").await, 1, "tick {n}");
+                f.wait_for(&format!("__r2.count('ping') === {n}"))
+                    .await
+                    .unwrap();
+                // The answer is handled by the page (no timer of the leader is involved), then the deadline timer runs out.
+                f.wait_for(&format!("__r2.handled >= {n}")).await.unwrap();
+                f.wait_for("__r2.pending(4000) >= 1").await.unwrap();
+                assert_eq!(eval(f, "__r2.fire(4000)").await, 1);
+                f.wait_for("__r2.pending(5000) >= 1").await.unwrap();
+                assert_eq!(
+                    eval(f, "__r2.pageChannels[0].closed").await,
+                    false,
+                    "at {at} ms"
+                );
+            }
+            assert_eq!(
+                eval(f, "__r2.pageChannels.length").await,
+                1,
+                "nobody rejoined"
+            );
+            assert_eq!(eval(f, "__r2.count('join')").await, 1, "one join in all");
+            assert_eq!(
+                eval(f, "__r2.count('beat')").await,
+                4,
+                "only the answers to the pings"
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_hidden_tabs_leader_that_is_dropped_lets_go_of_the_lock_at_once() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            on_settings(f).await;
+            assert_eq!(
+                eval(f, "__r2.tagOfSession().then(() => { __r2.listen(); return true; })").await,
+                true
+            );
+            f.page().evaluate("__r2.arm()").await.unwrap();
+            go_recent(f).await;
+            f.wait_for(&format!("{PAGE}?.dataset.live === 'synced'")).await.unwrap();
+            f.wait_for("__r2.pending(5000) >= 1").await.unwrap();
+            // The tab is hidden (the page reads `document.visibilityState`): a timer of it would run late, so no hold is parked.
+            f.page()
+                .evaluate("Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); true")
+                .await
+                .unwrap();
+            f.page()
+                .evaluate("document.querySelector('nav.nav a[href=\"/settings\"]').click()")
+                .await
+                .unwrap();
+            f.wait_for(&format!("{READY} === 'settings'")).await.unwrap();
+            f.wait_for("__r2.seen.some((m) => m && m.k === 'close' && m.code === 1001)")
+                .await
+                .unwrap();
+            assert_eq!(eval(f, "__r2.pending(250)").await, 0, "a hidden tab's leader parked its lock");
+            assert_eq!(eval(f, "__r2.lockFreeNow()").await, true, "the lock is held");
         })
         .await
         .unwrap();

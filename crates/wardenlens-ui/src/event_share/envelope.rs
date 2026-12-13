@@ -36,6 +36,12 @@ pub enum Envelope {
         /// The leader's id.
         lead: String,
     },
+    /// A follower that has heard nothing from its leader for a while asks whether it is alive (S13): the leader answers with a
+    /// `beat` straight from its message handler, which a hidden tab's throttled timers do not delay.
+    Ping {
+        /// The follower's id.
+        from: String,
+    },
     /// The leader's socket closed with `code`.
     Close {
         /// The leader's id.
@@ -73,6 +79,7 @@ impl Envelope {
                 ("frame", f)
             }
             Self::Beat { lead } => ("beat", vec![("lead", json!(lead))]),
+            Self::Ping { from } => ("ping", vec![("from", json!(from))]),
             Self::Close { lead, code } => {
                 ("close", vec![("lead", json!(lead)), ("code", json!(code))])
             }
@@ -115,6 +122,7 @@ impl Envelope {
                 })
             }
             "beat" => Some(Self::Beat { lead: id(r.lead)? }),
+            "ping" => Some(Self::Ping { from: id(r.from)? }),
             "close" => {
                 let code = u16::try_from(r.code?)
                     .ok()

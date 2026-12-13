@@ -63,12 +63,14 @@ impl Relay {
             Message::Resync => self.restart(),
             Message::Snapshot { seq, events, more } if self.hello.is_some() => {
                 let room = MAX_SNAPSHOT_EVENTS.saturating_sub(self.staged.len());
+                let before = self.staged.len();
                 self.staged.extend(events.into_iter().take(room));
                 if more {
-                    // A part is kept for a joiner only while the page would still take events from it, and at most
-                    // `MAX_STORED_PARTS` of them (empty parts take none), so a snapshot that never ends cannot grow this
-                    // without bound; the joiner's session cuts the open set at the same cap as the leader's.
-                    if room > 0 && self.parts.len() < MAX_STORED_PARTS {
+                    // A part is kept for a joiner only when the page took events from it (a part with none, or one that
+                    // arrives with the cap reached, adds nothing to replay, and counting it would let empty parts crowd out a
+                    // later part with events), and at most `MAX_STORED_PARTS` of them, so a snapshot that never ends cannot
+                    // grow this without bound; the joiner's session cuts the open set at the same cap as the leader's.
+                    if self.staged.len() > before && self.parts.len() < MAX_STORED_PARTS {
                         self.parts.push(text.to_owned());
                     }
                 } else {
@@ -123,6 +125,17 @@ impl Relay {
         .encode(&self.tag)
     }
 
+    /// One message of the group's channel, as the leader's handler sees it: the messages to post in answer (S3, S13). A `join`
+    /// gets its `ack` and the replay, a `ping` gets a `beat` at once (it must not wait for the leader's timer), and everything
+    /// else (another kind, a message of another group, a malformed one) gets nothing.
+    pub fn on_channel_message(&self, raw: &str) -> Vec<String> {
+        match Envelope::decode(raw, &self.tag) {
+            Some(Envelope::Join { from }) => self.on_join(&from),
+            Some(Envelope::Ping { .. }) => vec![self.on_beat()],
+            _ => Vec::new(),
+        }
+    }
+
     /// A follower `from` joins: its `ack`, then the replay, each as a message addressed to it, in order.
     pub fn on_join(&self, from: &str) -> Vec<String> {
         let to = |text: String| {
@@ -152,24 +165,41 @@ impl Relay {
         out
     }
 
-    /// The open set as `snapshot` messages of at most [`REPLAY_PART_BYTES`], `more` on all but the last; one empty part when
-    /// nothing is open. An event that alone does not fit a frame is left out (the page would ignore such a frame).
+    /// One `snapshot` frame of the replay.
+    fn snapshot_frame(seq: u64, events: &[String], more: bool) -> String {
+        format!(
+            r#"{{"v":1,"type":"snapshot","seq":{seq},"events":[{}],"more":{more}}}"#,
+            events.join(",")
+        )
+    }
+
+    /// The open set as `snapshot` messages of at most [`REPLAY_PART_BYTES`] (a single event bigger than that gets a frame of
+    /// its own, up to [`MAX_TEXT`], the page's limit), `more` on all but the last; one empty part when nothing is open. An
+    /// event whose frame would be over [`MAX_TEXT`] is left out (the page would ignore such a frame). Sizes are exact: the
+    /// frame's fixed part is measured with this replay's `seq` (and `more: false`, the longer spelling), so an event that fits
+    /// a frame is never dropped for a margin.
     fn snapshot_parts(&self) -> Vec<String> {
+        let fixed = Self::snapshot_frame(self.seq, &[], false).len();
         let mut groups: Vec<Vec<String>> = vec![Vec::new()];
-        let mut size = 0usize;
+        // The length of the events of the last group, joined: their lengths and one comma between each two.
+        let mut joined = 0usize;
         for event in self.open.values() {
             let Ok(text) = serde_json::to_string(event) else {
                 continue;
             };
-            if text.len().saturating_add(96) > MAX_TEXT {
+            if fixed.saturating_add(text.len()) > MAX_TEXT {
                 continue;
             }
-            let full = size.saturating_add(text.len()).saturating_add(96) > REPLAY_PART_BYTES;
+            let grown = joined.saturating_add(1).saturating_add(text.len());
+            let full = fixed.saturating_add(grown) > REPLAY_PART_BYTES;
             if full && groups.last().is_some_and(|g| !g.is_empty()) {
                 groups.push(Vec::new());
-                size = 0;
+                joined = 0;
             }
-            size = size.saturating_add(text.len()).saturating_add(1);
+            joined = match groups.last() {
+                Some(g) if !g.is_empty() => joined.saturating_add(1).saturating_add(text.len()),
+                _ => text.len(),
+            };
             if let Some(group) = groups.last_mut() {
                 group.push(text);
             }
@@ -178,14 +208,7 @@ impl Relay {
         groups
             .into_iter()
             .enumerate()
-            .map(|(i, events)| {
-                format!(
-                    r#"{{"v":1,"type":"snapshot","seq":{},"events":[{}],"more":{}}}"#,
-                    self.seq,
-                    events.join(","),
-                    i < last
-                )
-            })
+            .map(|(i, events)| Self::snapshot_frame(self.seq, &events, i < last))
             .collect()
     }
 }

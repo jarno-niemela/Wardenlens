@@ -6,11 +6,11 @@
 //! * [`Envelope`] is the channel's framing: one JSON object per message, with a version, a kind and the group's tag. Anything
 //!   else (another version, an unknown kind, a field of the wrong kind, an oversized message, another group's tag) is dropped.
 //! * [`Relay`] is the leader's model of its connection: it frames what the socket sends, answers a joiner with the replay that
-//!   gives it a consistent start, and makes the beat (S13).
+//!   gives it a consistent start, and makes the beat and answers a `ping` with one (S13).
 //! * [`Gate`] is the follower's side: it binds only to the leader whose `ack` is addressed to it, hands its page nothing before
 //!   a `hello`, ignores other leaders and followers, hands over one close, and says when it heard its leader (S13).
 //! * [`Election`] is the role of one tab's connection (leader, follower, own socket) and what each event asks of the glue,
-//!   including the silence check of an acked follower and the leader's step-down on a freeze.
+//!   including the silence check of an acked follower (a `ping` first, S13) and the leader's step-down on a freeze.
 //! * [`Parking`] keeps the lock of a dropped leader for the next connection of the same tab (S14).
 
 mod election;
@@ -43,11 +43,16 @@ pub const REPLAY_PART_BYTES: usize = 4 * 1024;
 /// How often a leader posts a beat, milliseconds (S13). A follower hears something at least this often from a live leader
 /// that has events to send, and a beat every five seconds costs the channel one tiny message.
 pub const BEAT_INTERVAL_MS: i32 = 5_000;
-/// How long an acked follower tolerates hearing nothing from its leader, milliseconds (S13): four beats. A hidden tab's
-/// timer may be late (browsers delay it to once a second, a page with no live connection to once a minute), so a leader's
-/// beat can come late and the follower closes and joins again, which costs one reconnect and no event; a stuck leader costs
-/// its followers at most this long without events.
+/// How long an acked follower tolerates hearing nothing from its leader before it asks, milliseconds (S13): four beats. A
+/// hidden tab's timer may be late (browsers delay it to once a second, a page with no live connection to once a minute), so
+/// the silence alone proves nothing; it only makes the follower post a `ping` (see [`PING_DEADLINE_MS`]).
 pub const LEADER_SILENCE_MS: u64 = 20_000;
+/// How long a follower waits for any message of its leader after its `ping`, milliseconds (S13), on its own clock. A live
+/// leader answers from its message handler (timers are not involved, and a throttled tab still runs handlers) in a few
+/// milliseconds, so the value only has to ride out a long task of the leader's page; it differs from [`JOIN_TIMEOUT_MS`] so
+/// the two timers are told apart. A leader that is frozen or stuck costs its followers [`LEADER_SILENCE_MS`] plus this, plus up
+/// to one beat interval for the check to run.
+pub const PING_DEADLINE_MS: i32 = 4_000;
 /// How long a leader that is dropped keeps the lock for the next connection of the same tab, milliseconds (S14): a page
 /// that navigates drops its link and the next page opens its own at once; the follower tabs reconnect no sooner than the
 /// backoff's first delay (500 ms), so the lock is free by then.

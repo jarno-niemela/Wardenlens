@@ -30,7 +30,7 @@ use crate::event_share::{
 };
 use crate::event_stream::CLOSE_NO_FRAME;
 use crate::web::EventSocket;
-use js::{Channel, Lifecycle, apis_available, random_u32};
+use js::{Channel, Lifecycle, apis_available, page_visible, random_u32};
 
 thread_local! {
     /// The locks dropped leaders of this tab keep for the next connection (S14): the tab has one wasm instance, so this is
@@ -117,9 +117,9 @@ impl Drop for SharedSocket {
         inner.alive.set(false);
         let act = inner.election.borrow_mut().on_drop();
         if act == Act::ReleaseLock {
-            // The page is leaving or reconnecting: the followers are told, and the lock is kept a moment for the tab's next
-            // connection (S14).
-            inner.hand_over_lock(CLOSE_LEADER_GONE, true);
+            // The page is leaving or reconnecting: the followers are told, and in a visible tab the lock is kept a moment for the
+            // tab's next connection (S14). A hidden tab's timers run late, so it lets go at once.
+            inner.hand_over_lock(CLOSE_LEADER_GONE, page_visible());
         }
         // Whatever the role was, nothing stays on the group: the request is aborted, the channel closed and its handler
         // removed (S12). Both are idempotent.

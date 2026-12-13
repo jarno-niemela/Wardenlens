@@ -11,6 +11,7 @@ use super::Inner;
 use super::js::{Channel, request_lock, set_option};
 use crate::event_share::{
     Act, BEAT_INTERVAL_MS, Envelope, JOIN_TIMEOUT_MS, LEADER_GONE_GRACE_MS, Mode, Out,
+    PING_DEADLINE_MS,
 };
 use crate::web::{monotonic_ms, sleep_ms};
 
@@ -70,12 +71,17 @@ impl Inner {
     }
 
     /// The silence check (S13), every [`BEAT_INTERVAL_MS`], for as long as this tab follows: an acked follower that has heard
-    /// nothing of its leader for `LEADER_SILENCE_MS` takes the way out of a leader that is gone.
+    /// nothing of its leader for `LEADER_SILENCE_MS` posts a `ping` and checks again after [`PING_DEADLINE_MS`] on its own
+    /// clock; only a leader that has said nothing at all by then is taken for gone.
     fn watch_leader(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         spawn_local(async move {
             loop {
-                sleep_ms(BEAT_INTERVAL_MS).await;
+                let wait = match weak.upgrade() {
+                    Some(inner) if inner.election.borrow().probing() => PING_DEADLINE_MS,
+                    _ => BEAT_INTERVAL_MS,
+                };
+                sleep_ms(wait).await;
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
@@ -83,13 +89,25 @@ impl Inner {
                     return;
                 }
                 let act = inner.election.borrow_mut().on_tick(monotonic_ms());
-                if act == Act::Silent {
-                    inner.end_follow();
-                    let out = inner.gate.borrow_mut().on_silence();
-                    if let Some(Out::Close(code)) = out {
-                        inner.notify(code);
+                match act {
+                    Act::Probe => {
+                        let ping = Envelope::Ping {
+                            from: inner.id.clone(),
+                        }
+                        .encode(&inner.tag);
+                        if let Some(channel) = inner.channel.borrow().as_ref() {
+                            channel.post(&ping);
+                        }
                     }
-                    return;
+                    Act::Silent => {
+                        inner.end_follow();
+                        let out = inner.gate.borrow_mut().on_silence();
+                        if let Some(Out::Close(code)) = out {
+                            inner.notify(code);
+                        }
+                        return;
+                    }
+                    _ => {}
                 }
             }
         });
@@ -107,6 +125,10 @@ impl Inner {
             self.election.borrow_mut().on_heard(monotonic_ms());
         }
         for out in outs {
+            // A page callback may drop this instance (or end the connection) while the outputs are handed over.
+            if !self.alive.get() {
+                return;
+            }
             match out {
                 Out::Text(text) => {
                     if !self.notified.get() {

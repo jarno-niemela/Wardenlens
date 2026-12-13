@@ -62,7 +62,7 @@ impl Gate {
             return Vec::new();
         };
         match envelope {
-            Envelope::Join { .. } => Vec::new(),
+            Envelope::Join { .. } | Envelope::Ping { .. } => Vec::new(),
             Envelope::Ack { lead, to } => {
                 if to == self.me && self.lead.is_none() {
                     self.lead = Some(lead);

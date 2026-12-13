@@ -127,6 +127,7 @@ fn every_kind() -> Vec<Envelope> {
             text: snapshot(3, &[1, 2], false),
         },
         Envelope::Beat { lead: LEAD.into() },
+        Envelope::Ping { from: ME.into() },
         Envelope::Close {
             lead: LEAD.into(),
             code: 1011,
@@ -1152,7 +1153,10 @@ fn the_grace_period_running_out_releases_the_channel_once() {
 type Event = (&'static str, fn(&mut Election) -> Act);
 
 /// TEST-9: every event in every mode. A mode that holds the channel and meets an event that ends the connection (the leader's
-/// close, the grace running out, a drop, the silence) must say Abort; one that holds nothing never does.
+/// close, the grace running out, a drop) must say Abort; one that holds nothing never does. The silence ends a connection too,
+/// but only an acked follower that has pinged without an answer: that one is `a_ping_with_no_answer_by_the_deadline_...`
+/// (`Silent`: the glue closes the channel on it like on an `Abort`), and `silence_ends_only_an_acked_follower` has every other
+/// mode.
 #[test]
 fn every_event_that_ends_a_connection_releases_the_channel_in_every_mode() {
     let modes = [
@@ -1244,25 +1248,87 @@ fn only_a_message_of_the_bound_leader_counts_as_heard() {
     }
 }
 
-#[test]
-fn an_acked_follower_that_hears_nothing_for_the_silence_treats_the_leader_as_gone() {
-    let mut now = 1_000_000u64;
+/// An acked follower of a leader it last heard at `heard` (monotonic milliseconds).
+fn acked_follower(heard: u64) -> Election {
     let (mut e, _) = Election::start(true, true);
     e.on_lock_answer(false);
     e.on_ack();
-    e.on_heard(now);
-    // Steady beats keep it.
+    e.on_heard(heard);
+    e
+}
+
+fn deadline() -> u64 {
+    u64::try_from(PING_DEADLINE_MS).unwrap_or(u64::MAX)
+}
+
+#[test]
+fn an_acked_follower_that_hears_nothing_for_the_silence_probes_and_stays() {
+    let mut now = 1_000_000u64;
+    let mut e = acked_follower(now);
+    // Steady beats keep it quiet.
     for _ in 0..10 {
         now += u64::try_from(BEAT_INTERVAL_MS).unwrap_or(0);
         e.on_heard(now);
         assert_eq!(e.on_tick(now), Act::None);
+        assert!(!e.probing());
     }
-    // One millisecond short of the limit, nothing; at the limit, the follower ends, once.
+    // One millisecond short of the limit, nothing; at the limit, a probe, once, and the follower is still following.
     assert_eq!(e.on_tick(now + LEADER_SILENCE_MS - 1), Act::None);
-    assert_eq!(e.on_tick(now + LEADER_SILENCE_MS), Act::Silent);
+    assert_eq!(e.on_tick(now + LEADER_SILENCE_MS), Act::Probe);
+    assert!(e.probing());
+    assert_eq!(e.mode(), Mode::Following);
+    assert_eq!(
+        e.on_tick(now + LEADER_SILENCE_MS + 1),
+        Act::None,
+        "one ping, not one per tick"
+    );
+}
+
+#[test]
+fn a_message_after_the_ping_keeps_the_follower_and_starts_the_count_over() {
+    let mut e = acked_follower(0);
+    assert_eq!(e.on_tick(LEADER_SILENCE_MS), Act::Probe);
+    // The answer comes one millisecond before the deadline.
+    e.on_heard(LEADER_SILENCE_MS + deadline() - 1);
+    assert!(!e.probing());
+    assert_eq!(e.on_tick(LEADER_SILENCE_MS + deadline()), Act::None);
+    assert_eq!(e.on_tick(LEADER_SILENCE_MS + deadline() + 5_000), Act::None);
+    assert_eq!(e.mode(), Mode::Following);
+    // The count restarts from that message, and the next silence probes again.
+    let heard = LEADER_SILENCE_MS + deadline() - 1;
+    assert_eq!(e.on_tick(heard + LEADER_SILENCE_MS - 1), Act::None);
+    assert_eq!(e.on_tick(heard + LEADER_SILENCE_MS), Act::Probe);
+}
+
+#[test]
+fn a_ping_with_no_answer_by_the_deadline_makes_the_leader_gone_once() {
+    let mut e = acked_follower(0);
+    assert_eq!(e.on_tick(LEADER_SILENCE_MS), Act::Probe);
+    // The deadline is measured from the ping (not from the last message): one millisecond short, nothing; at it, Silent.
+    assert_eq!(e.on_tick(LEADER_SILENCE_MS + deadline() - 1), Act::None);
+    assert_eq!(e.mode(), Mode::Following);
+    assert_eq!(e.on_tick(LEADER_SILENCE_MS + deadline()), Act::Silent);
     assert_eq!(e.mode(), Mode::Ended);
-    assert_eq!(e.on_tick(now + 10 * LEADER_SILENCE_MS), Act::None, "once");
+    assert_eq!(e.on_tick(u64::MAX), Act::None, "once");
+    assert_eq!(e.on_queued_grant(), Act::None);
     assert_eq!(e.on_drop(), Act::None);
+}
+
+#[test]
+fn the_deadline_is_not_the_silence_and_not_the_join_timeout() {
+    assert_eq!(PING_DEADLINE_MS, 4_000);
+    assert_ne!(PING_DEADLINE_MS, JOIN_TIMEOUT_MS, "the timers differ");
+    assert_ne!(PING_DEADLINE_MS, BEAT_INTERVAL_MS);
+    assert!(deadline() < LEADER_SILENCE_MS);
+}
+
+#[test]
+fn a_heard_time_after_the_ping_never_makes_the_leader_gone() {
+    let mut e = acked_follower(0);
+    assert_eq!(e.on_tick(LEADER_SILENCE_MS), Act::Probe);
+    // A clock that went backwards: the tick is before the ping.
+    assert_eq!(e.on_tick(0), Act::None);
+    assert_eq!(e.mode(), Mode::Following);
 }
 
 #[test]
@@ -1272,7 +1338,7 @@ fn the_silence_clock_starts_at_the_first_tick_after_the_ack_when_nothing_was_tim
     e.on_ack();
     assert_eq!(e.on_tick(5_000_000), Act::None, "starts the clock");
     assert_eq!(e.on_tick(5_000_000 + LEADER_SILENCE_MS - 1), Act::None);
-    assert_eq!(e.on_tick(5_000_000 + LEADER_SILENCE_MS), Act::Silent);
+    assert_eq!(e.on_tick(5_000_000 + LEADER_SILENCE_MS), Act::Probe);
 }
 
 #[test]
@@ -1287,6 +1353,7 @@ fn silence_ends_only_an_acked_follower() {
         let mut e = Election::in_mode(mode);
         assert_eq!(e.on_tick(0), Act::None);
         assert_eq!(e.on_tick(u64::MAX), Act::None, "{mode:?}");
+        assert!(!e.probing(), "{mode:?}");
         assert_eq!(e.mode(), mode);
     }
     // A follower with no ack waits on the join timer (S4), not on the silence.
@@ -1458,5 +1525,220 @@ fn a_beat_with_a_bad_lead_is_dropped() {
     assert_eq!(
         Envelope::decode(&ok.to_string(), TAG),
         Some(Envelope::Beat { lead: LEAD.into() })
+    );
+}
+
+// ---- S13: the ping (a follower's question) and the leader's answer ----
+
+#[test]
+fn a_ping_with_a_bad_from_is_dropped_and_extra_fields_do_not_change_its_kind() {
+    let rows = [
+        json!({ "v": 1, "k": "ping", "s": TAG }),
+        json!({ "v": 1, "k": "ping", "s": TAG, "from": "short" }),
+        json!({ "v": 1, "k": "ping", "s": TAG, "from": ME.to_uppercase() }),
+        json!({ "v": 1, "k": "ping", "s": TAG, "from": 7 }),
+        json!({ "v": 1, "k": "ping", "s": TAG, "from": null }),
+        json!({ "v": 1, "k": "ping", "s": TAG, "lead": LEAD }),
+        json!({ "v": 2, "k": "ping", "s": TAG, "from": ME }),
+        json!({ "v": 1, "k": "ping", "s": "ffffffffffffffff", "from": ME }),
+    ];
+    for row in rows {
+        assert_eq!(Envelope::decode(&row.to_string(), TAG), None, "{row}");
+    }
+    let padded = format!(
+        r#"{{"v":1,"k":"ping","s":"{TAG}","from":"{ME}","pad":"{}"}}"#,
+        "x".repeat(MAX_ENVELOPE)
+    );
+    assert_eq!(Envelope::decode(&padded, TAG), None, "over the limit");
+    let ok = json!({ "v": 1, "k": "ping", "s": TAG, "from": ME, "lead": LEAD, "to": OTHER, "text": HELLO });
+    assert_eq!(
+        Envelope::decode(&ok.to_string(), TAG),
+        Some(Envelope::Ping { from: ME.into() })
+    );
+}
+
+/// TEST-9: every kind of message the leader's handler can be handed, with the answer it must give.
+#[test]
+fn the_leaders_handler_answers_a_join_with_a_replay_a_ping_with_one_beat_and_nothing_else() {
+    let mut r = relay();
+    r.on_frame(HELLO);
+    r.on_frame(&snapshot(5, &[1], false));
+    for env in every_kind() {
+        let answers = r.on_channel_message(&env.encode(TAG));
+        match env {
+            Envelope::Join { ref from } => {
+                assert_eq!(answers, r.on_join(from), "a join");
+                assert!(answers.len() >= 3, "ack, hello and the snapshot");
+            }
+            Envelope::Ping { .. } => {
+                assert_eq!(answers, vec![r.on_beat()], "a ping: one beat, broadcast");
+                assert_eq!(decode(&answers[0]), Envelope::Beat { lead: LEAD.into() });
+            }
+            ref other => assert!(answers.is_empty(), "{other:?}: {answers:?}"),
+        }
+    }
+    // Hostile or foreign messages get nothing, even a well-formed ping of another group.
+    let foreign = Envelope::Ping { from: ME.into() }.encode("ffffffffffffffff");
+    for raw in [
+        foreign.as_str(),
+        "not json",
+        "",
+        r#"{"v":1,"k":"ping","s":"00112233445566ff","from":"x"}"#,
+    ] {
+        assert!(r.on_channel_message(raw).is_empty(), "{raw}");
+    }
+}
+
+#[test]
+fn a_follower_ignores_a_ping_and_does_not_take_it_for_a_sign_of_the_leader() {
+    let mut g = gate();
+    g.on_message(&ack(LEAD, ME));
+    assert!(g.take_heard());
+    let ping = Envelope::Ping { from: OTHER.into() }.encode(TAG);
+    assert_eq!(g.on_message(&ping), NONE);
+    assert!(!g.take_heard(), "another follower's ping is not the leader");
+    // Even one that names the leader's id as its sender (a follower cannot pose as the leader this way).
+    let posing = Envelope::Ping { from: LEAD.into() }.encode(TAG);
+    assert_eq!(g.on_message(&posing), NONE);
+    assert!(!g.take_heard());
+}
+
+// ---- S5: the replay's frame sizes are exact ----
+
+/// An open event record with a camera id of `pad` characters, spelled as the replay spells it (an open event has no `ended_at`
+/// and no `end_reason` key), so a frame of the server and the replay's frame of the same event are the same size.
+fn padded_event(id: u64, pad: usize) -> Value {
+    let mut v = record(id, None);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("camera".to_owned(), json!("c".repeat(pad)));
+        o.remove("ended_at");
+        o.remove("end_reason");
+    }
+    v
+}
+
+/// The replay frames (after the hello) of a leader whose open set is `events`, at `seq`.
+fn replay_frames(seq: u64, events: &[Value]) -> Vec<String> {
+    let mut r = relay();
+    r.on_frame(HELLO);
+    r.on_frame(
+        &json!({ "v": 1, "type": "snapshot", "seq": seq, "events": events, "more": false })
+            .to_string(),
+    );
+    texts_to(&r.on_join(ME), ME).into_iter().skip(1).collect()
+}
+
+/// An event whose snapshot frame (one event, `more: false`) is exactly `len` bytes at `seq`.
+fn event_for_frame(id: u64, seq: u64, len: usize) -> Value {
+    let frame_of = |e: &Value| {
+        json!({ "v": 1, "type": "snapshot", "seq": seq, "events": [e], "more": false })
+            .to_string()
+            .len()
+    };
+    let bare = frame_of(&padded_event(id, 0));
+    let e = padded_event(id, len - bare);
+    assert_eq!(frame_of(&e), len);
+    e
+}
+
+/// A live `opened` frame of exactly `len` bytes at `seq`.
+fn opened_frame(seq: u64, id: u64, len: usize) -> String {
+    let frame_of = |pad: usize| {
+        json!({ "v": 1, "type": "event", "seq": seq, "change": "opened", "event": padded_event(id, pad) }).to_string()
+    };
+    let frame = frame_of(len - frame_of(0).len());
+    assert_eq!(frame.len(), len);
+    frame
+}
+
+/// S5: an event is left out of the replay only when its own snapshot frame is over the limit, and not before: the server's
+/// snapshot part and the live frame at -1, exact and +1, for seqs of one to twenty digits. A snapshot frame is one byte longer
+/// than the live frame of the same event and seq, so the live frame of `MAX_TEXT` bytes is the first that cannot be replayed.
+#[test]
+fn the_replay_keeps_an_event_whose_frame_fits_exactly_and_drops_one_byte_more() {
+    for seq in [2u64, 7, 12_345, u64::MAX] {
+        // The server's own snapshot part of exactly the limit is replayed whole.
+        let fits = event_for_frame(5, seq, MAX_TEXT);
+        let frames = replay_frames(seq, &[fits]);
+        assert_eq!(frames.len(), 1, "seq {seq}");
+        assert_eq!(frames[0].len(), MAX_TEXT, "seq {seq}");
+        assert!(frames[0].contains(r#""id":5"#), "seq {seq}");
+        // A live frame one byte under the limit: its replay frame is exactly the limit, and it is there.
+        let mut r = relay();
+        r.on_frame(HELLO);
+        r.on_frame(&snapshot(1, &[], false));
+        assert!(r.on_frame(&opened_frame(seq, 5, MAX_TEXT - 1)).is_some());
+        let frames = texts_to(&r.on_join(ME), ME);
+        assert_eq!(frames.len(), 2, "hello and one part, seq {seq}");
+        assert_eq!(frames[1].len(), MAX_TEXT, "seq {seq}");
+        assert!(frames[1].contains(r#""id":5"#), "seq {seq}");
+        // A live frame of exactly the limit: the page holds it, its replay frame would be one byte over, so it is left out
+        // (an empty part is replayed in its place).
+        let mut r = relay();
+        r.on_frame(HELLO);
+        r.on_frame(&snapshot(1, &[], false));
+        assert!(r.on_frame(&opened_frame(seq, 5, MAX_TEXT)).is_some());
+        let frames = texts_to(&r.on_join(ME), ME);
+        assert_eq!(frames.len(), 2, "seq {seq}");
+        assert!(frames[1].contains(r#""events":[]"#), "seq {seq}");
+    }
+}
+
+/// S5: a part is closed exactly at `REPLAY_PART_BYTES`: two events whose frame is exactly that size share a part, one byte
+/// more and they do not; no part is over the size unless it holds one event.
+#[test]
+fn the_replay_splits_parts_exactly_at_the_part_size() {
+    let seq = 9;
+    let one = |pad| padded_event(1, pad);
+    let two = |pad| padded_event(2, pad);
+    let size_of = |pad_a: usize, pad_b: usize| {
+        replay_frames(seq, &[one(pad_a), two(pad_b)])
+            .iter()
+            .map(String::len)
+            .collect::<Vec<_>>()
+    };
+    // Find the camera padding at which the pair's single frame is exactly REPLAY_PART_BYTES.
+    let base = size_of(0, 0)[0];
+    let pad = (REPLAY_PART_BYTES - base) / 2;
+    let exact = size_of(pad, pad + (REPLAY_PART_BYTES - base) % 2);
+    assert_eq!(
+        exact,
+        vec![REPLAY_PART_BYTES],
+        "both in one part, exactly full"
+    );
+    let over = size_of(pad, pad + (REPLAY_PART_BYTES - base) % 2 + 1);
+    assert_eq!(over.len(), 2, "one byte more: two parts");
+    assert!(over.iter().all(|n| *n <= REPLAY_PART_BYTES));
+}
+
+/// S5, memory and correctness: parts that bring no events are not stored and do not count, so a part with events after many
+/// empty ones is kept (the unshared page's open set), and the number kept stays bounded.
+#[test]
+fn empty_parts_are_not_stored_and_a_later_part_with_events_is() {
+    let mut r = relay();
+    r.on_frame(HELLO);
+    for _ in 0..(2 * MAX_SNAPSHOT_EVENTS) {
+        r.on_frame(&snapshot(4, &[], true));
+    }
+    assert_eq!(
+        texts_to(&r.on_join(ME), ME).len(),
+        1,
+        "only the hello is replayed for empty parts"
+    );
+    r.on_frame(&snapshot(4, &[1, 2, 3], true));
+    assert_eq!(texts_to(&r.on_join(ME), ME).len(), 2);
+    // A part that arrives with the cap reached adds nothing to replay and is not stored either.
+    for part in 0..(MAX_SNAPSHOT_EVENTS / 10) {
+        let first = 100 + 10 * u64::try_from(part).unwrap_or(0);
+        let ids: Vec<u64> = (first..first + 10).collect();
+        r.on_frame(&snapshot(4, &ids, true));
+    }
+    let kept = texts_to(&r.on_join(ME), ME).len();
+    assert!(kept > 2, "parts with events are kept up to the cap");
+    r.on_frame(&snapshot(4, &[9_999], true));
+    assert_eq!(
+        texts_to(&r.on_join(ME), ME).len(),
+        kept,
+        "the cap is reached"
     );
 }

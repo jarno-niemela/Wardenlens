@@ -10,7 +10,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::js::{Channel, Lifecycle, request_lock, set_option};
 use super::{Inner, PARKED};
-use crate::event_share::{Act, BEAT_INTERVAL_MS, CLOSE_LEADER_GONE, Envelope, Mode, PARK_MS};
+use crate::event_share::{Act, BEAT_INTERVAL_MS, CLOSE_LEADER_GONE, Mode, PARK_MS};
 use crate::event_stream::CLOSE_NO_FRAME;
 use crate::web::{EventSocket, sleep_ms};
 
@@ -164,10 +164,9 @@ impl Inner {
         if !self.alive.get() || self.election.borrow().mode() != Mode::Leader {
             return;
         }
-        let Some(Envelope::Join { from }) = Envelope::decode(raw, &self.tag) else {
-            return;
-        };
-        let replies = self.relay.borrow().on_join(&from);
+        // A `join` gets its replay and a `ping` a `beat`, both here in the handler (a hidden tab's timers run late, its handlers
+        // do not, S13).
+        let replies = self.relay.borrow().on_channel_message(raw);
         self.post_all(&replies);
     }
 

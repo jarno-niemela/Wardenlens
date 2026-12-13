@@ -56,6 +56,16 @@ pub(super) fn request_lock(
         .dyn_into::<js_sys::Promise>()
 }
 
+/// Whether the page is on screen (`document.visibilityState == "visible"`). Anything else, or a browser that does not say, is
+/// "not visible": a hidden tab's timers run late, so a lock parked on a 250 ms timer (S14) would be held for a second or a minute.
+pub(super) fn page_visible() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| js_sys::Reflect::get(&d, &key("visibilityState")).ok())
+        .and_then(|v| v.as_string())
+        .is_some_and(|state| state == "visible")
+}
+
 /// A group's `BroadcastChannel` with its message handler.
 pub(super) struct Channel {
     channel: web_sys::BroadcastChannel,

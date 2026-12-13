@@ -1,6 +1,6 @@
 //! The role of one connection of one tab (S1, S8, S11, S13).
 
-use super::LEADER_SILENCE_MS;
+use super::{LEADER_SILENCE_MS, PING_DEADLINE_MS};
 
 /// The role of one connection of one tab (S1, S8, S11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +34,10 @@ pub enum Act {
     /// The leader is gone: release the grant and, after the grace period, hand the page the close
     /// [`CLOSE_LEADER_GONE`](super::CLOSE_LEADER_GONE).
     LeaderGone,
-    /// The leader has been silent for [`LEADER_SILENCE_MS`] (S13): close the channel and hand the page the close now.
+    /// The leader has been silent for [`LEADER_SILENCE_MS`] (S13): post a `ping` and wait [`PING_DEADLINE_MS`] for any message
+    /// of the leader. The follower stays joined meanwhile.
+    Probe,
+    /// The leader did not answer the `ping` in [`PING_DEADLINE_MS`] (S13): close the channel and hand the page the close now.
     Silent,
     /// Close the channel and release the held lock (leader), telling the followers.
     ReleaseLock,
@@ -49,6 +52,8 @@ pub struct Election {
     acked: bool,
     /// When a message of the leader last came (the caller's monotonic milliseconds); `None` until the first tick after the ack.
     heard_at: Option<u64>,
+    /// When the `ping` of the silence check was posted (monotonic milliseconds); `None` while no ping is waiting for an answer.
+    probed_at: Option<u64>,
 }
 
 impl Election {
@@ -61,6 +66,7 @@ impl Election {
                     mode: Mode::Electing,
                     acked: false,
                     heard_at: None,
+                    probed_at: None,
                 },
                 Act::None,
             )
@@ -70,6 +76,7 @@ impl Election {
                     mode: Mode::Direct,
                     acked: false,
                     heard_at: None,
+                    probed_at: None,
                 },
                 Act::OpenDirect,
             )
@@ -83,6 +90,7 @@ impl Election {
             mode,
             acked: false,
             heard_at: None,
+            probed_at: None,
         }
     }
 
@@ -121,23 +129,43 @@ impl Election {
         }
     }
 
-    /// A message of the bound leader came at `now` (monotonic milliseconds): it is alive (S13).
+    /// A message of the bound leader came at `now` (monotonic milliseconds): it is alive (S13), and a `ping` waiting for an
+    /// answer has got it.
     pub fn on_heard(&mut self, now: u64) {
         if self.mode == Mode::Following && self.acked {
             self.heard_at = Some(now);
+            self.probed_at = None;
         }
     }
 
-    /// The silence check at `now`: an acked follower that has heard nothing for [`LEADER_SILENCE_MS`] treats the leader as
-    /// gone (S13) and takes the same way out as after a `close`. Before the first message is timed the check starts the clock.
+    /// Whether a `ping` is waiting for an answer: the next check is due [`PING_DEADLINE_MS`] after the ping, not at the beat
+    /// interval.
+    pub const fn probing(&self) -> bool {
+        self.probed_at.is_some()
+    }
+
+    /// The silence check at `now` (S13), for an acked follower. After [`LEADER_SILENCE_MS`] without a message of the leader the
+    /// answer is [`Act::Probe`], once: the leader's beat timer alone proves nothing (a hidden tab's timers run late, a leader
+    /// that has no events sends nothing else), so the follower asks and the leader answers from its message handler. Only a
+    /// `ping` that has had no message back for [`PING_DEADLINE_MS`] makes the leader gone ([`Act::Silent`], the same way out as
+    /// after a `close`). Before the first message is timed the check starts the clock.
     pub fn on_tick(&mut self, now: u64) -> Act {
         if self.mode != Mode::Following || !self.acked {
             return Act::None;
         }
+        if let Some(probed) = self.probed_at {
+            let deadline = u64::try_from(PING_DEADLINE_MS).unwrap_or(u64::MAX);
+            return if now.saturating_sub(probed) >= deadline {
+                self.mode = Mode::Ended;
+                Act::Silent
+            } else {
+                Act::None
+            };
+        }
         let since = *self.heard_at.get_or_insert(now);
         if now.saturating_sub(since) >= LEADER_SILENCE_MS {
-            self.mode = Mode::Ended;
-            Act::Silent
+            self.probed_at = Some(now);
+            Act::Probe
         } else {
             Act::None
         }
