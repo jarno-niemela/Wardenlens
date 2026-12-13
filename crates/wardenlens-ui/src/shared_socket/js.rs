@@ -61,9 +61,7 @@ pub(super) fn request_lock(
 pub(super) fn page_visible() -> bool {
     web_sys::window()
         .and_then(|w| w.document())
-        .and_then(|d| js_sys::Reflect::get(&d, &key("visibilityState")).ok())
-        .and_then(|v| v.as_string())
-        .is_some_and(|state| state == "visible")
+        .is_some_and(|d| d.visibility_state() == web_sys::VisibilityState::Visible)
 }
 
 /// A group's `BroadcastChannel` with its message handler.
