@@ -46,6 +46,10 @@ pub const BASELINE_PAGES: &[&str] = &[
     "login",
     "login-error",
     "live-playing",
+    "live-grid-0",
+    "live-grid-1",
+    "live-grid-5",
+    "live-grid-12",
 ];
 
 /// The largest baseline or screenshot file the harness reads (SEC-2); a Chrome shot is tens of kilobytes.
