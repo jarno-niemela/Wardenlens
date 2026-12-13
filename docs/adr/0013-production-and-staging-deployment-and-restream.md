@@ -12,6 +12,7 @@
   section 8), ADR 0016 (the TLS provider and the pinned connector, section 4a) and ADR 0012 (`cameras.allow_changes`, `cameras.lent`,
   section 11; on the #278 branch, not merged when this was written). ADR 0014 (operating modes, #345) and ADR 0015 (Tailscale, #372) are
   not merged: the constraints this ADR puts on them are in "Constraints on other ADRs".
+- Answered by ADR 0015 (#372): section 2 (the Docker wildcard question is ADR 0015 Q1) and the constraint "Constraints on other ADRs" (staging is not exposed by `tailscale serve`).
 - ADR number: 0013 is the number the ticket title reserves. `origin/main` holds 0000 to 0011 and 0016; 0012 is on the open #278 branch
   (`docs/278-adr-vendor-drivers`); #345 (ADR 0014) and #372 (ADR 0015) are open spikes. No number clashes.
 - Consumed by ADR 0014 (#345): the "staging restream from production" row requested under "Constraints on other ADRs" is row E5 (`privacy`, `Loopback`, `Private` and `UniqueLocal` only, IP literal). **Amended by ADR 0014 section 2.2 (row E5 notes) and section 6: `restream.upstream` is refused at config load when it is link-local** (this ADR's validation and constraint accepted link-local; the metadata address lives in that range); the connector port is usable with a vetted literal and no DNS (ADR 0014 section 4.2).
