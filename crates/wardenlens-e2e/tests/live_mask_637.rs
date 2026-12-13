@@ -18,7 +18,7 @@
 
 mod common;
 
-use common::{GUARD, media_advance};
+use common::{GUARD, media_advance, shoot_playing};
 use serde_json::json;
 use wardenlens_core::live::ClientClass;
 use wardenlens_core::user::Role;
@@ -148,9 +148,9 @@ async fn two_playing_live_tiles_under_the_mask_shoot_identically_at_every_width_
             // after it they must have moved on again, so a shot is a shot of a *moving* picture; the three are identical.
             let mut shots = Vec::new();
             for round in 0..3 {
-                media_advance(&page, ".tile-video", 2).await.unwrap_or_else(|e| panic!("shot {round}: the pictures did not play before the shot: {e}"));
-                let shot = f.shoot().await.unwrap();
-                media_advance(&page, ".tile-video", 2).await.unwrap_or_else(|e| panic!("shot {round}: the pictures did not play on after the shot: {e}"));
+                let shot = shoot_playing(&page, ".tile-video", 2, f.shoot())
+                    .await
+                    .unwrap_or_else(|e| panic!("shot {round}: the pictures did not play before, through or after the shot: {e}"));
                 shots.push(shot);
             }
             assert!(shots[0] == shots[1] && shots[1] == shots[2], "three shots of the playing tiles differ");
@@ -175,6 +175,10 @@ async fn two_playing_live_tiles_under_the_mask_shoot_identically_at_every_width_
             })
             .await
             .unwrap();
+            // The stream is still playing after the last cell.
+            media_advance(&page, ".tile-video", 1)
+                .await
+                .unwrap_or_else(|e| panic!("the pictures stopped during the matrix: {e}"));
         })
         .await
         .unwrap();
@@ -245,9 +249,10 @@ async fn the_playing_full_screen_view_shoots_identically_under_the_mask() {
             assert_eq!(on, off, "masking changed an element's box");
             let mut shots = Vec::new();
             for round in 0..3 {
-                media_advance(&page, "#live-full-video", 1).await.unwrap_or_else(|e| panic!("shot {round}: the picture did not play before the shot: {e}"));
-                shots.push(f.shoot().await.unwrap());
-                media_advance(&page, "#live-full-video", 1).await.unwrap_or_else(|e| panic!("shot {round}: the picture did not play on after the shot: {e}"));
+                let shot = shoot_playing(&page, "#live-full-video", 1, f.shoot())
+                    .await
+                    .unwrap_or_else(|e| panic!("shot {round}: the picture did not play before, through or after the shot: {e}"));
+                shots.push(shot);
             }
             assert!(shots[0] == shots[1] && shots[1] == shots[2], "three shots of the playing full-screen view differ");
         })

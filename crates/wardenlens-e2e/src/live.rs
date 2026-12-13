@@ -173,8 +173,8 @@ impl Fixture {
     /// A track's period is the file's real span on it: from the `tfdt` of the first fragment to the end of the last one (its
     /// `tfdt` plus the sum of its sample durations, from the `trun`s, the `tfhd` default or the init segment's `trex`
     /// default), so fragments of unequal length leave no hole. A last fragment that carries no duration at all is taken to be
-    /// as long as the gap before it. `None` when the file has fewer than two fragments (no period), when the fragments do not
-    /// all have the same number of tracks, when a track has no `tfdt` or a zero period, or when a time would overflow (a
+    /// as long as the gap before it. Tracks are paired across fragments by `track_ID`, whatever the order of the `traf`s. `None` when the file has fewer than two fragments (no period), when the fragments do not
+    /// all have the same set of distinct track IDs, when a track has no `tfdt` or a zero period, or when a time would overflow (a
     /// 32-bit `tfdt` must stay 32-bit); the caller then has nothing more to deliver, and no track is ever moved alone.
     #[must_use]
     pub fn nth_fragment(&self, n: u64) -> Option<Bytes> {
@@ -188,16 +188,26 @@ impl Fixture {
             .fragments
             .get(usize::try_from(n.checked_rem(len)?).ok()?)?;
         let own = tracks(source)?;
-        if [&last, &before_last, &own]
-            .iter()
-            .any(|t| t.len() != first.len())
+        // The same set of distinct track IDs in every fragment that is looked at; the order of the `traf`s is free.
+        let ids = |t: &[Track]| {
+            let mut ids: Vec<u32> = t.iter().map(|t| t.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let want = ids(&first);
+        if want.windows(2).any(|w| w.first() == w.get(1))
+            || [&last, &before_last, &own].iter().any(|t| ids(t) != want)
         {
             return None;
         }
         let loops = n.checked_div(len)?;
         let mut bytes = source.to_vec();
-        for (k, track) in own.iter().enumerate() {
-            let (first, last, before) = (first.get(k)?, last.get(k)?, before_last.get(k)?);
+        for track in &own {
+            let (first, last, before) = (
+                by_id(&first, track.id)?,
+                by_id(&last, track.id)?,
+                by_id(&before_last, track.id)?,
+            );
             let tail = if last.duration > 0 {
                 last.duration
             } else {
@@ -285,6 +295,8 @@ fn trex_durations(init: &[u8]) -> Vec<(u32, u32)> {
 
 /// One track (`traf`) of a fragment.
 struct Track {
+    /// Its `track_ID` (from the `tfhd`): tracks of different fragments are paired by it, never by position.
+    id: u32,
     /// Its `baseMediaDecodeTime`.
     time: u64,
     /// Where the bytes of the time start.
@@ -349,6 +361,11 @@ fn sample_durations(fragment: &[u8], traf: (usize, usize), trex: &[(u32, u32)]) 
     Some(total)
 }
 
+/// The track of `tracks` with `track_ID` `id`.
+fn by_id(tracks: &[Track], id: u32) -> Option<&Track> {
+    tracks.iter().find(|t| t.id == id)
+}
+
 /// The tracks of a fragment (`moof/traf`), in order. `None` when the fragment has no track, a track has no `tfdt`, or a box
 /// does not fit.
 fn tracks_of(fragment: &[u8], trex: &[(u32, u32)]) -> Option<Vec<Track>> {
@@ -360,6 +377,8 @@ fn tracks_of(fragment: &[u8], trex: &[(u32, u32)]) -> Option<Vec<Track>> {
     trafs
         .into_iter()
         .map(|traf| {
+            let (head_from, head_to) = child(fragment, traf.0, traf.1, *b"tfhd")?;
+            let id = field(fragment, head_from.checked_add(4)?, head_to)?;
             let (tfdt_from, tfdt_to) = child(fragment, traf.0, traf.1, *b"tfdt")?;
             let version = *fragment.get(tfdt_from)?;
             let at = tfdt_from.checked_add(4)?;
@@ -375,6 +394,7 @@ fn tracks_of(fragment: &[u8], trex: &[(u32, u32)]) -> Option<Vec<Track>> {
             // Durations that cannot be read count as not given (the caller then takes the gap before the last fragment).
             let duration = sample_durations(fragment, traf, trex).unwrap_or(0);
             Some(Track {
+                id,
                 time,
                 at,
                 wide,
@@ -525,10 +545,10 @@ impl LiveSubscription for HubSub {
             tokio::time::sleep_until(self.next_due).await;
             if let Some(bytes) = self.shared.fixture.nth_fragment(self.next_endless) {
                 self.next_endless = self.next_endless.saturating_add(1);
-                self.next_due = self
-                    .next_due
-                    .checked_add(ENDLESS_PACE)
-                    .unwrap_or(self.next_due);
+                // One pace after the later of the due time and now: a reader that was slow does not get a burst of fragments
+                // to catch up on (the pace is a minimum gap between fragments, not a schedule).
+                let from = self.next_due.max(tokio::time::Instant::now());
+                self.next_due = from.checked_add(ENDLESS_PACE).unwrap_or(from);
                 let seq = self.next_endless;
                 return LiveItem::Fragment(LiveFragment::new(
                     seq,

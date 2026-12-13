@@ -158,6 +158,11 @@ fn tfdt_box(version: u8, t: u64) -> Vec<u8> {
     }
 }
 
+/// The `tfhd` of track `id` (mandatory in a `traf`; fragments of different loops pair their tracks by it).
+fn tfhd_box(id: u32) -> Vec<u8> {
+    mk(b"tfhd", &[&[0, 0, 0, 0][..], &id.to_be_bytes()].concat())
+}
+
 fn head() -> Vec<u8> {
     [
         mk(b"ftyp", b"isom"),
@@ -187,7 +192,10 @@ fn tfdts(fragment: &[u8]) -> Vec<u64> {
 fn a_64_bit_decode_time_is_moved_by_whole_periods() {
     let frag = |t: u64| {
         [
-            mk(b"moof", &mk(b"traf", &tfdt_box(1, t))),
+            mk(
+                b"moof",
+                &mk(b"traf", &[tfhd_box(1), tfdt_box(1, t)].concat()),
+            ),
             mk(b"mdat", b"d"),
         ]
         .concat()
@@ -210,7 +218,10 @@ fn extreme_indices_do_not_panic() {
     }
     let frag = |t: u64| {
         [
-            mk(b"moof", &mk(b"traf", &tfdt_box(1, t))),
+            mk(
+                b"moof",
+                &mk(b"traf", &[tfhd_box(1), tfdt_box(1, t)].concat()),
+            ),
             mk(b"mdat", b"d"),
         ]
         .concat()
@@ -230,7 +241,11 @@ fn every_track_of_a_fragment_is_moved_not_only_the_first() {
     let frag = |t: u64| {
         let moof = mk(
             b"moof",
-            &[mk(b"traf", &tfdt_box(0, t)), mk(b"traf", &tfdt_box(0, t))].concat(),
+            &[
+                mk(b"traf", &[tfhd_box(1), tfdt_box(0, t)].concat()),
+                mk(b"traf", &[tfhd_box(2), tfdt_box(0, t)].concat()),
+            ]
+            .concat(),
         );
         [moof, mk(b"mdat", b"d")].concat()
     };

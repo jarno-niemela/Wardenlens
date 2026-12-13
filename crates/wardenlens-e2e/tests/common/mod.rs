@@ -308,7 +308,7 @@ pub(crate) fn media_mark(selector: &str) -> String {
 /// last mark.
 pub(crate) fn media_moved(selector: &str, min: usize) -> String {
     format!(
-        "(() => {{ {MEDIA_END} const v = [...document.querySelectorAll({selector:?})]; const m = window.__media || []; return v.length >= {min} && v.length === m.length && v.every((e, i) => !e.paused && !e.seeking && e.readyState >= 2 && mediaEnd(e) > m[i] + 0.5 && e.currentTime > m[i]); }})()"
+        "(() => {{ {MEDIA_END} const v = [...document.querySelectorAll({selector:?})]; const m = window.__media || []; return v.length >= {min} && v.length === m.length && v.every((e, i) => m[i] >= 0 && !e.paused && !e.seeking && e.readyState >= 2 && mediaEnd(e) > m[i] + 0.5 && e.currentTime > m[i]); }})()"
     )
 }
 
@@ -320,7 +320,16 @@ pub(crate) fn media_state(selector: &str) -> String {
     )
 }
 
-/// Marks the pictures at `selector` and waits until they moved on (see [`media_mark`]).
+/// The condition that holds once at least `min` pictures at `selector` have something buffered (and none is empty). A mark
+/// taken before that is `-1` for the empty picture, and [`media_moved`] refuses such a mark.
+pub(crate) fn media_buffered(selector: &str, min: usize) -> String {
+    format!(
+        "(() => {{ const v = [...document.querySelectorAll({selector:?})]; return v.length >= {min} && v.every((e) => e.buffered.length > 0); }})()"
+    )
+}
+
+/// Marks the pictures at `selector` and waits until they moved on (see [`media_mark`]). It first waits until every picture
+/// has something buffered, so the mark is never `-1`.
 ///
 /// # Errors
 ///
@@ -330,6 +339,26 @@ pub(crate) async fn media_advance(
     selector: &str,
     min: usize,
 ) -> Result<(), Error> {
+    session.wait_for(&media_buffered(selector, min)).await?;
     session.evaluate(&media_mark(selector)).await?;
     session.wait_for(&media_moved(selector, min)).await
+}
+
+/// One shot of pictures that must be playing: wait until they moved on, **take the mark**, run `shot`, then wait until they
+/// moved on past that same mark, so a stream that froze during the shot fails. Returns what `shot` returned.
+///
+/// # Errors
+///
+/// The error of the waits or of `shot`.
+pub(crate) async fn shoot_playing<T>(
+    session: &Session,
+    selector: &str,
+    min: usize,
+    shot: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    media_advance(session, selector, min).await?;
+    session.evaluate(&media_mark(selector)).await?;
+    let taken = shot.await?;
+    session.wait_for(&media_moved(selector, min)).await?;
+    Ok(taken)
 }

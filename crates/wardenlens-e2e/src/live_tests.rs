@@ -222,7 +222,8 @@ fn a_fragment_that_cannot_be_moved_is_none_not_a_panic() {
     assert_eq!(no_tfdt.nth_fragment(2), None);
     let tfdt32 = |t: u32| {
         let tfdt = mk(b"tfdt", &[&[0, 0, 0, 0][..], &t.to_be_bytes()].concat());
-        let traf = mk(b"traf", &tfdt);
+        let tfhd = mk(b"tfhd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+        let traf = mk(b"traf", &[tfhd, tfdt].concat());
         [mk(b"moof", &traf), mk(b"mdat", b"d")].concat()
     };
     let one = Fixture::parse(&[ftyp.clone(), moov.clone(), tfdt32(0)].concat()).unwrap();
@@ -289,6 +290,29 @@ async fn the_endless_hub_keeps_delivering_at_a_pace_and_the_plain_hub_does_not()
     assert!(silent.is_err(), "the plain hub must stay silent");
 }
 
+/// A reader that is slow does not get a burst: after a long silence the next fragment comes at once, and the one after it a
+/// whole pace later (not immediately, as a schedule that counted from the first due time would give).
+#[tokio::test(start_paused = true)]
+async fn a_late_reader_of_the_endless_hub_gets_no_burst_of_fragments() {
+    let cam = CameraId::new("cam-a").unwrap();
+    let hub = LiveHub::endless().unwrap();
+    let mut sub = hub.subscribe(&cam, Stream::Sub, Mode::All).await.unwrap();
+    sub.next().await;
+    sub.next().await;
+    tokio::time::sleep(ENDLESS_PACE * 10).await;
+    let LiveItem::Fragment(third) = sub.next().await else {
+        panic!("no fragment")
+    };
+    assert_eq!(third.seq, 3, "the late fragment comes at once");
+    let early = tokio::time::timeout(ENDLESS_PACE - Duration::from_millis(1), sub.next()).await;
+    assert!(early.is_err(), "a burst: the fourth fragment came early");
+    let due = tokio::time::timeout(Duration::from_millis(1), sub.next()).await;
+    assert!(
+        matches!(due, Ok(LiveItem::Fragment(_))),
+        "the fourth was late"
+    );
+}
+
 fn mk(kind: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut v = u32::try_from(payload.len() + 8)
         .unwrap()
@@ -311,11 +335,15 @@ type Run = Option<(u32, u32)>;
 fn fragment(trafs: &[(Option<u32>, Run)]) -> Vec<u8> {
     let body: Vec<u8> = trafs
         .iter()
-        .flat_map(|(time, run)| {
+        .enumerate()
+        .flat_map(|(k, (time, run))| {
             let mut traf = Vec::new();
-            if let Some((_, _)) = run {
-                traf.extend(mk(b"tfhd", &[0, 0, 0, 0, 0, 0, 0, 1]));
-            }
+            // Every traf has its tfhd (mandatory), with `track_ID` k + 1 in whatever fragment it is.
+            let id = u32::try_from(k + 1).unwrap();
+            traf.extend(mk(
+                b"tfhd",
+                &[&[0, 0, 0, 0][..], &id.to_be_bytes()].concat(),
+            ));
             if let Some(t) = time {
                 traf.extend(tfdt32(*t));
             }
@@ -400,4 +428,35 @@ fn the_period_is_the_files_span_and_a_hostile_trun_is_not_trusted() {
     hostile[at + 8..at + 12].copy_from_slice(&u32::MAX.to_be_bytes());
     let f = fixture_of(&[run(0, 30), run(90_000, 30), hostile]);
     assert_eq!(all_tfdts(&f.nth_fragment(3).unwrap()), [270_000]);
+}
+
+/// Tracks are paired by `track_ID`: the order of the `traf`s may differ, but a different set of IDs (or a repeated ID) gives
+/// `None`, never a time moved by another track's period.
+#[test]
+fn tracks_pair_by_track_id_and_a_different_set_of_ids_is_none() {
+    let traf = |id: u32, time: u32| {
+        let tfhd = mk(b"tfhd", &[&[0, 0, 0, 0][..], &id.to_be_bytes()].concat());
+        mk(b"traf", &[tfhd, tfdt32(time)].concat())
+    };
+    let frag = |trafs: &[Vec<u8>]| [mk(b"moof", &trafs.concat()), mk(b"mdat", b"d")].concat();
+    let ids = |fragments: &[Vec<u8>]| fixture_of(fragments);
+    // Same IDs in another order: moved by each track's own period.
+    let swapped = ids(&[
+        frag(&[traf(1, 0), traf(2, 0)]),
+        frag(&[traf(2, 48_000), traf(1, 90_000)]),
+    ]);
+    // The IDs differ between the first and the last fragment.
+    let other = ids(&[
+        frag(&[traf(1, 0), traf(2, 0)]),
+        frag(&[traf(1, 90_000), traf(3, 48_000)]),
+    ]);
+    assert_eq!(other.nth_fragment(2), None);
+    assert_eq!(other.nth_fragment(3), None);
+    // A repeated ID cannot be paired.
+    let twice = ids(&[
+        frag(&[traf(1, 0), traf(1, 0)]),
+        frag(&[traf(1, 90_000), traf(1, 48_000)]),
+    ]);
+    assert_eq!(twice.nth_fragment(2), None);
+    assert!(swapped.nth_fragment(2).is_some());
 }

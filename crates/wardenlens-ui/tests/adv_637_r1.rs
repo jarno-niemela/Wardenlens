@@ -8,53 +8,27 @@
     reason = "test code: a missing source must fail loudly"
 )]
 
-use std::fs;
-use std::path::{Path, PathBuf};
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("a directory") {
-        let path = entry.expect("an entry").path();
-        if path.is_dir() {
-            walk(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
+mod pin637;
 
 /// (file relative to the crate, element) for every picture element written in a view, comments excluded.
 fn pictures() -> Vec<(String, &'static str)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    walk(&root.join("src"), &mut files);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
-    for path in files {
-        let text = fs::read_to_string(&path).expect("source");
+    for (path, text) in pin637::view_sources() {
         let rel = path
             .strip_prefix(root)
             .expect("under the crate")
             .display()
             .to_string();
-        if rel.ends_with("_tests.rs") {
-            continue;
+        for line in text.lines() {
+            for element in pin637::pictures_on(line) {
+                found.push((rel.clone(), element));
+            }
         }
+        // Elements `pictures_on` does not know (a frame, a plug-in) are listed too, on non-comment lines.
         for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
-            for element in [
-                "<video",
-                "<canvas",
-                "<img",
-                "<picture",
-                "<iframe",
-                "<object",
-                "<embed",
-                "html::video(",
-                "html::canvas(",
-                "html::img(",
-                "create_element(\"video\")",
-                "create_element(\"canvas\")",
-                "create_element(\"img\")",
-            ] {
-                for _ in 0..line.matches(element).count() {
+            for element in ["<picture", "<iframe", "<object", "<embed"] {
+                for _ in 0..line.to_ascii_lowercase().matches(element).count() {
                     found.push((rel.clone(), element));
                 }
             }

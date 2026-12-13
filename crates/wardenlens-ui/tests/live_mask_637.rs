@@ -1,7 +1,7 @@
 //! #637 (ADR 0011 section 5 item 7, TEST-9): every element that shows a moving live picture sits inside a container that
 //! carries `data-wl-live`, so the inspector sheet of the browser harness masks it. The container is a fixed-size box set by
 //! the UI's own CSS, never by the stream. The views are wasm only, so this scans the sources, the way `wiring_647.rs` does:
-//! the table lists **every** picture element (`<video`, `<canvas`, `<img`, the `html::` and `create_element` forms) anywhere under `src/`, at any depth, with the container that must hold it, and an element that is not in the
+//! the table lists **every** picture element (`<video`, `<canvas`, `<img`, builders, imports and `create_element`, any case; limits in `tests/pin637/mod.rs`) anywhere under `src/`, at any depth, with the container that must hold it, and an element that is not in the
 //! table fails the count, so a new player cannot ship unmasked. The browser rows (`tests/live_mask_637.rs` of the e2e crate)
 //! measure the mask itself.
 
@@ -37,65 +37,60 @@ const CONTAINERS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-/// Every `.rs` file under `dir`, at any depth.
-fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in fs::read_dir(dir).expect("a directory") {
-        let path = entry.expect("an entry").path();
-        if path.is_dir() {
-            walk(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
+mod pin637;
 
-/// How a view writes a picture element: the markup and the builder forms (comments excluded, as the lines that start with `//`
-/// talk about the element and do not make one).
-const PICTURES: &[&str] = &[
-    "<video",
-    "<canvas",
-    "<img",
-    "html::video(",
-    "html::canvas(",
-    "html::img(",
-    "create_element(\"video\")",
-    "create_element(\"canvas\")",
-    "create_element(\"img\")",
-];
-
+/// The picture count of `src/`: every view file (the `#[cfg(test)]` test modules excluded, other `*_tests.rs` files not),
+/// every picture element on every non-comment line, case-insensitively, builders and imports included (`tests/pin637`).
 #[test]
 fn every_picture_element_under_src_is_counted_by_the_table() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    walk(&root.join("src"), &mut files);
-    // The walk really goes down: a file two levels below `src/` was visited, so a pin that read only the top level fails here
-    // and not by finding nothing.
-    assert!(
-        files.iter().any(|f| f.ends_with("stream/socket.rs")),
-        "the walk of src/ did not visit src/stream/socket.rs: {files:?}"
-    );
-    assert!(
-        files.iter().any(|f| f.ends_with("live.rs")),
-        "the walk of src/ did not visit src/live.rs"
-    );
-    let mut total = 0;
-    for path in files {
-        // `*_tests.rs` are the test modules of the views (they hold strings such as an escaped `<img`), not views.
-        if path.to_string_lossy().ends_with("_tests.rs") {
-            continue;
-        }
-        let text = fs::read_to_string(&path).expect("source");
-        total += text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .map(|l| PICTURES.iter().map(|p| l.matches(p).count()).sum::<usize>())
-            .sum::<usize>();
-    }
+    let total: usize = pin637::view_sources()
+        .iter()
+        .map(|(_, text)| {
+            text.lines()
+                .map(|l| pin637::pictures_on(l).len())
+                .sum::<usize>()
+        })
+        .sum();
     let listed: usize = CONTAINERS.iter().map(|(_, _, v)| v.len()).sum();
     assert_eq!(
         total, listed,
-        "a picture element (<video>, <canvas>, <img>, or one built by html:: or create_element) under src/ is not in the container table of tests/live_mask_637.rs: add it, with its masked container"
+        "a picture element (<video>, <canvas>, <img>, or one built by a builder, an import or create_element) under src/ is not in the container table of tests/live_mask_637.rs: add it, with its masked container"
     );
+}
+
+/// The scan's own cases (TEST-9): every spelling it claims to see, and the lines it must not count.
+#[test]
+fn the_picture_scan_sees_every_spelling_and_skips_comments() {
+    for (line, n) in [
+        ("<video class=\"x\">", 1),
+        ("<VIDEO>", 1),
+        ("<Img src=\"a\">", 1),
+        ("<canvas>", 1),
+        ("let v = document.create_element(\"VIDEO\");", 1),
+        ("let v = html::video();", 1),
+        ("let v = leptos::html::Video();", 1),
+        ("let v = video();", 1),
+        ("let c = canvas().into();", 1),
+        ("use leptos::html::{div, video};", 1),
+        ("use leptos::html::img;", 1),
+        ("// <video> is masked", 0),
+        ("let a = avideo(1); let b = my_img(2);", 0),
+        ("let a = 1;", 0),
+    ] {
+        assert_eq!(pin637::pictures_on(line).len(), n, "{line}");
+    }
+}
+
+/// A `*_tests.rs` file is skipped only when a sibling declares it as a `#[cfg(test)]` module: the name alone is not enough.
+#[test]
+fn only_a_declared_cfg_test_module_is_skipped() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(pin637::is_cfg_test_module(&root.join("archive_tests.rs")));
+    assert!(pin637::is_cfg_test_module(
+        &root.join("stream").join("socket_tests.rs")
+    ));
+    assert!(!pin637::is_cfg_test_module(&root.join("live.rs")));
+    assert!(!pin637::is_cfg_test_module(&root.join("no_such_tests.rs")));
 }
 
 #[test]
