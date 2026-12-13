@@ -2,8 +2,10 @@
 //! to `event_stream::Session` and what comes back to the page, and reopens the socket after a drop with a growing delay
 //! (`event_stream::Backoff`, jittered, and reset only by a connection that stayed up `STABLE_MS` after its snapshot). The
 //! Recent page and the Live grid each open one for as long as they are on screen; they are never on screen together, so the
-//! server sees one socket per page session. Sharing one socket across browser tabs (ADR 0007 section 9, "UI guidance") is
-//! #626.
+//! server sees one socket per page session. The socket itself is a `shared_socket::SharedSocket` (#626, ADR 0007 section 9,
+//! "One event socket for all tabs"): one tab of a session owns the real socket and the others listen on a `BroadcastChannel`,
+//! and all of them see frames and closes exactly as from an own socket, so everything below applies to every tab unchanged
+//! (a follower's close is the leader's, and its backoff, re-check and token rules stay its own).
 //!
 //! What a close means is `event_stream::close_action` (a pure table of the close code). `4401` is a revoke, and
 //! `event_stream::Identity` decides what it ends. The token the page had at the (re)connect is kept
@@ -40,8 +42,9 @@ use crate::event_stream::{
     Backoff, CLOSE_NO_FRAME, CloseAction, Identity, LinkState, MAX_TEXT, Recheck, Recovery, Revoke,
     Session, Step, close_action, state_after_close,
 };
+use crate::shared_socket::SharedSocket;
 use crate::stream::plan::ws_url;
-use crate::web::{EventSocket, now_ms, page_origin, sleep_ms};
+use crate::web::{now_ms, page_origin, sleep_ms};
 
 /// A random number of thousandths, 0 to 999, for the reconnect jitter.
 #[expect(
@@ -68,7 +71,7 @@ pub(crate) struct EventLink {
     /// Cleared by [`EventLink::stop`].
     alive: Cell<bool>,
     session: RefCell<Session>,
-    socket: RefCell<Option<EventSocket>>,
+    socket: RefCell<Option<SharedSocket>>,
     backoff: RefCell<Backoff>,
     /// What the page shows until the next snapshot: connecting, or busy after a `1011`.
     waiting: Cell<LinkState>,
@@ -135,7 +138,7 @@ impl EventLink {
                 let link = Rc::clone(self);
                 move |code| link.on_closed(code)
             };
-            EventSocket::open(&url, MAX_TEXT, on_text, on_close)
+            SharedSocket::open(token.as_deref(), &url, MAX_TEXT, on_text, on_close)
         });
         let refused = socket.is_none();
         *self.socket.borrow_mut() = socket;
