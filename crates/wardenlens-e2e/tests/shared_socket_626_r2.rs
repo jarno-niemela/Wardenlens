@@ -487,9 +487,9 @@ async fn a_follower_whose_leader_answers_pings_but_never_beats_stays_joined() {
             );
             assert_eq!(eval(f, "__r2.count('join')").await, 1, "one join in all");
             assert_eq!(
-                eval(f, "__r2.count('beat')").await,
+                eval(f, "__r2.handled").await,
                 4,
-                "only the answers to the pings"
+                "the page heard only the answers to its pings"
             );
         })
         .await
