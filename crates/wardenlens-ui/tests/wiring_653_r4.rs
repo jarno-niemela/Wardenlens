@@ -110,7 +110,7 @@ const PINS: &[(&str, &str, &str)] = &[
     (
         "event_link.rs",
         "open",
-        r"fnopen(self:&Rc<Self>){if!self.alive.get(){return;}drop(self.socket.borrow_mut().take());lettoken=(self.token_now)();self.identity.borrow_mut().on_connect(token.as_deref());self.session.borrow_mut().on_connect();self.backoff.borrow_mut().on_connect();(self.on_state)(self.waiting.get());leturl=event_socket_url().ok().and_then(|path|{page_origin().and_then(|(protocol,host)|ws_url(&protocol,&host,&path))});letsocket=url.and_then(|url|{leton_text={letlink=Rc::clone(self);move|text:String|link.on_frame(&text)};leton_close={letlink=Rc::clone(self);move|code|link.on_closed(code)};EventSocket::open(&url,MAX_TEXT,on_text,on_close)});letrefused=socket.is_none();*self.socket.borrow_mut()=socket;ifrefused{self.on_closed(CLOSE_NO_FRAME);}}",
+        r"fnopen(self:&Rc<Self>){if!self.alive.get(){return;}drop(self.socket.borrow_mut().take());lettoken=(self.token_now)();self.identity.borrow_mut().on_connect(token.as_deref());self.session.borrow_mut().on_connect();self.backoff.borrow_mut().on_connect();(self.on_state)(self.waiting.get());leturl=event_socket_url().ok().and_then(|path|{page_origin().and_then(|(protocol,host)|ws_url(&protocol,&host,&path))});letsocket=url.and_then(|url|{leton_text={letlink=Rc::clone(self);move|text:String|link.on_frame(&text)};leton_close={letlink=Rc::clone(self);move|code|link.on_closed(code)};SharedSocket::open(token.as_deref(),&url,MAX_TEXT,on_text,on_close)});letrefused=socket.is_none();*self.socket.borrow_mut()=socket;ifrefused{self.on_closed(CLOSE_NO_FRAME);}}",
     ),
     (
         "event_link.rs",

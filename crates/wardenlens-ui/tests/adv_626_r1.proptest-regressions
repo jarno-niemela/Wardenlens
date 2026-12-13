@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6c920bdefbdc93357ebee3e5d436bb2b62f21d36424083dbffe1ad94f9185488 # shrinks to stream = ["{\"v\":1,\"type\":\"hello\",\"epoch\":\"0123456789abcdef\",\"server_time\":1}", "{\"events\":[],\"more\":false,\"seq\":10,\"type\":\"snapshot\",\"v\":1}"], open_at = 0, gap = 1

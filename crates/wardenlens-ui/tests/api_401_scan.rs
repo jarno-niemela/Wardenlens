@@ -243,6 +243,37 @@ const ALLOWED: &[Allowed] = &[
                  newer token",
     },
     Allowed {
+        file: "shared_socket/js.rs",
+        function: "locks",
+        uses: &[("Reflect", 2)],
+        proof: "then_some(",
+        reason: "reads `navigator` and `navigator.locks` (Web Locks, which web-sys has only behind an unstable cfg): two property \
+                 reads, no request (#626)",
+    },
+    Allowed {
+        file: "shared_socket/js.rs",
+        function: "has_global",
+        uses: &[("Reflect", 1)],
+        proof: "Reflect::has(",
+        reason: "asks whether the global scope has `BroadcastChannel`: a property test, no request (#626)",
+    },
+    Allowed {
+        file: "shared_socket/js.rs",
+        function: "set_option",
+        uses: &[("Reflect", 1)],
+        proof: "Reflect::set(",
+        reason: "sets `ifAvailable` or `signal` on the options object of a lock request: a property write on a plain object, no \
+                 request (#626)",
+    },
+    Allowed {
+        file: "shared_socket/js.rs",
+        function: "request_lock",
+        uses: &[("Reflect", 1)],
+        proof: "call3(",
+        reason: "reads `navigator.locks.request` to call it: a lock request is not a network request, and the event socket \
+                 it guards is opened by `EventSocket` under the 401 rules of `event_link` (#626)",
+    },
+    Allowed {
         file: "web.rs",
         function: "page_origin",
         uses: &[("WebSocket", 1)],
