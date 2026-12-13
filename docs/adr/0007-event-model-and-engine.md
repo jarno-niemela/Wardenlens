@@ -1021,8 +1021,8 @@ its own.
   sees one upgrade per connection attempt however many tabs there are.
 - **S3, framing.** Messages on the channel are JSON text, one object each, `"v": 1`, a kind `k`, the tag `s`, and an id `lead`
   (the leader's 16-hex instance id) where the sender is a leader. Kinds: `join` (`from`: the follower's 16-hex id), `ack`
-  (`lead`, `to`), `frame` (`lead`, optional `to`, `text`: one server text frame, byte for byte), `beat` (`lead`, S13) and `close`
-  (`lead`, `code`).
+  (`lead`, `to`), `frame` (`lead`, optional `to`, `text`: one server text frame, byte for byte), `beat` (`lead`, S13), `ping` (`from`: the follower's
+  16-hex id, S13) and `close` (`lead`, `code`).
   Unknown kinds, other versions, a missing or wrong-kind field, an id that is not exactly 16 lower-case hex characters, a code
   outside 1000 to 4999, a `text` over `MAX_TEXT` (8 KiB), a message over `MAX_ENVELOPE` (`6 * MAX_TEXT + 256`, so any
   allowed `text` fits even if every character is escaped) and anything that is not a JSON object are **dropped silently**; the
@@ -1037,13 +1037,21 @@ its own.
   bounded loss a page has at the cap, taken instead of an unbounded set) and the last `seq`, updated by every frame it
   receives (`event` messages with a `seq` not above the model's are ignored, as `Session` does). The replay for a joiner is the
   stored `hello` followed by the model as `snapshot` parts of at most 4 KiB each (`more` true on all but the last, `seq` the model's;
-  one empty part when nothing is open), all addressed to the joiner. If the leader's snapshot is still arriving, the replay is
-  the stored `hello` and the raw parts received so far (all `more: true`; the leader stops keeping parts once the events of
-  the snapshot reach `MAX_SNAPSHOT_EVENTS` and keeps at most that many parts, so a snapshot that never ends cannot grow it),
+  one empty part when nothing is open), all addressed to the joiner. Sizes are exact: the frame's fixed part is measured with the
+  model's `seq`, so an event is left out of the replay only when its own `snapshot` frame would be over `MAX_TEXT` (8 KiB, which a
+  page ignores), that is, a live `opened` frame of exactly `MAX_TEXT` bytes (its `snapshot` frame is one byte longer); an event
+  that alone is over 4 KiB gets a part of its own. If the leader's snapshot is still arriving, the replay is
+  the stored `hello` and the raw parts received so far (all `more: true`; the leader keeps only a part that brought events, stops
+  keeping parts once the events of the snapshot reach `MAX_SNAPSHOT_EVENTS` and keeps at most that many parts, so a snapshot that
+  never ends cannot grow it, and parts with no events never crowd out a later part that has some),
   and the rest follows as live frames. If the leader has no `hello`
   yet, the replay is empty and the follower waits for the broadcast `hello`. So a joiner always sees `hello`, then a snapshot
   that is complete when it finishes, then every later frame once, in the leader's order: the same sequence an unshared page
-  gets from the server.
+  gets from the server. **Residual:** the replay is of the open events only, so a `camera_health` or `storage_alert` frame the
+  leader's page saw is not replayed to a later joiner (no UI consumer of a follower reads either today; the next frame of that
+  kind reaches it live); and a follower that is mid-join (its `join` posted, no `ack` yet) when the leader is dropped and parks
+  (S14) ignores the old leader's `close` (it is bound to nobody) and the new leader never read its `join`, so it opens its own
+  socket after `JOIN_TIMEOUT_MS` (S4); a cap slot and one session restart, once.
 - **S6, the follower's gate.** A follower hands **nothing** to its page until it has seen a `hello` from its leader. It binds
   **only** to the first `lead` whose `ack` is addressed to it, and **drops every frame before that ack**, broadcast or not: such a
   broadcast frame is the leader's live stream from before it read the `join`, and the replay that follows the `ack` carries
@@ -1076,7 +1084,8 @@ its own.
   rotating tab's next connection is in a new group; tabs that still hold the old token stay in the old group and their `4401`
   rule is unchanged, because a `4401` is judged against **each tab's own** `opened_under` token. (c) *A `401` re-check*: each tab
   runs its own, through its own hooked client; nothing about it crosses the channel. (d) *Sign-out in one tab*: the tab's link
-  stops, which closes its leader connection (S7: `close 1001`, lock released) or leaves its follower; the other tabs lose the
+  stops, which closes its leader connection (S7: `close 1001`, the lock released, or parked for `PARK_MS`, S14) or leaves its
+  follower; the other tabs lose the
   leader and reconnect, and the upgrade they make is refused (`401`, read as 1006), so by #657 the second refusal re-checks the
   session and shows the login. **No tab keeps receiving frames after the leader's real socket ended**: frames are relayed only
   from the socket's own message handler, and a tab that is not signed in (no token) never shares (S11). (e) *A server revoke*
@@ -1093,23 +1102,41 @@ its own.
   leader's `close` in**: a follower whose grant came first waits out `LEADER_GONE_GRACE_MS` in the mode `LeaderGone`, and the
   leader's `close`, the end of the grace period and a drop each close the channel and remove its handler (every end of a
   connection does, whatever the role).
-- **S13, a leader that is alive.** A leader posts `beat` every `BEAT_INTERVAL_MS` = 5 s while it leads. A follower that has an
-  `ack` and hears nothing of its leader (a `beat`, a frame of any kind for anybody, the `ack`) for `LEADER_SILENCE_MS` = 20 s (four
-  beats) treats the leader as gone: it closes its channel and hands its page one close `1001`, and the page reconnects as after any
-  close (S8). It asks for the lock again, so it leads if the lock is free, joins the new leader if there is one, and opens its
-  own socket after the join timeout if the old leader still holds the lock while stuck (S4, S11). The follower checks every
-  `BEAT_INTERVAL_MS`, so the longest blind spell is the silence plus one check. A leader whose page is **frozen** (`freeze`) or
-  hidden for good (`pagehide`, kept or not) steps down at once: it relays `close 1001`, releases the lock, closes its socket and
-  tells its own page, which reconnects when it runs again. *Why 5 s and 20 s:* the server's own pings are not visible to the
-  page, so the beat is the only sign; four beats tolerate a throttled timer (a hidden tab's timers run about once a second, and
-  a page with no live connection can be held to once a minute, in which case a follower closes and rejoins: one reconnect and
-  one replay, no event lost) and keep what a stuck leader costs its followers (events they do not see) to 20 to 25 s.
+- **S13, a leader that is alive.** A leader posts `beat` every `BEAT_INTERVAL_MS` = 5 s while it leads, and answers every `ping`
+  with one `beat` at once, from its channel message handler (not from a timer). A follower that has an `ack` and hears nothing of
+  its leader (a `beat`, a frame of any kind for anybody, the `ack`) for `LEADER_SILENCE_MS` = 20 s posts one `ping` (`from`: its
+  id) and starts a deadline of `PING_DEADLINE_MS` = 4 s on its own monotonic clock (a value that differs from the 3 s join timer,
+  so the two are told apart in tests). Any message of its leader before the deadline keeps it joined and restarts the count; only
+  a `ping` with **no message of the leader at all** by the deadline treats the leader as gone: the follower closes its channel and
+  hands its page one close `1001`, and the page reconnects as after any close (S8), asking for the lock again, so it leads if
+  the lock is free, joins the new leader if there is one, and opens its own socket after the join timeout if the old leader still
+  holds the lock while stuck (S4, S11). The follower checks every `BEAT_INTERVAL_MS` and, once it has pinged, after the deadline.
+  A leader whose page is **frozen** (`freeze`) or hidden for good (`pagehide`, kept or not) steps down at once: it relays
+  `close 1001`, releases the lock (no parking), closes its socket and tells its own page, which reconnects when it runs again.
+  *What is detected:* a leader whose message handler does not run within the deadline: a stuck page (a long task, a debugger), a
+  browser that freezes a page without telling it, a process that hangs with the lock held. *What is not:* a leader whose real
+  socket is half open (the browser's own close reporting applies, as for an unshared page) and a leader that answers but has
+  stopped relaying (it relays from the socket's handler, which the same thread runs). *Why a ping and not the beat alone:* the
+  beat is a chained `setTimeout`, and a hidden page's timers are throttled (about once a second after 10 s hidden, and, under
+  Chrome's intensive throttling for a page hidden over five minutes with no audio or WebRTC, about once a minute; whether a page
+  with a live `WebSocket` is exempt is not something this design relies on, and nothing here tests it). A leader that is merely
+  throttled still runs its handlers, so it answers the ping and the follower stays: no reconnect, no replay, no `requery`. The
+  cost of a throttled leader is one `ping` and one `beat` per follower per about 25 s (the beat of a timer that does run is
+  extra, and counts for the same thing). *The cost of a stuck leader:* its followers see no events for at most `LEADER_SILENCE_MS`
+  + one check interval + `PING_DEADLINE_MS` = 29 s plus the lateness of the follower's own timers (if the follower's timer is
+  throttled, the check is late, never wrong: the deadline is measured on the monotonic clock and the answer is handled in the
+  message handler); the events are then in the next connection's snapshot (S9). A hostile same-origin script can make the
+  leader post a `beat` per `ping` it posts; it can already make it post a replay per `join` (see the limits).
 - **S14, one tab, one page after another.** A leader that is dropped (the page navigated, Recent to Live for instance, and the
   next page opens its link at once) relays `close 1001` as before but does not release the lock for `PARK_MS` = 250 ms: it parks
   the hold in the tab, and the **next connection of the same tab and group takes it over and leads without asking** (the browser
   releases a lock a little after its holder lets go, so the new page's `ifAvailable` request would find it held, join a group
   with no leader and wait out the join timeout). A hold nobody takes is released after `PARK_MS`; the follower tabs reconnect no
-  sooner than the backoff's first delay (0.5 s), so the lock is free when they ask. The new leader opens a new socket and
+  sooner than the backoff's first delay (0.5 s), so the lock is free when they ask. **That assumes on-time timers in a visible tab:**
+  a leader dropped in a hidden tab (its timers run about once a second, or once a minute) releases the lock at once instead of
+  parking it (the page reads `document.visibilityState`; anything but `visible` releases), and in a visible tab a late timer
+  only holds the lock longer than 250 ms, so a follower that asks inside that window joins nobody and falls back as after any
+  unanswered join (S4). The new leader opens a new socket and
   starts a new replay model: nothing of the old connection carries over, as on an unshared page.
 
 **Limits and residual risks.** The channel is same-origin, so it is as trusted as the page itself; a hostile script in the origin
@@ -1117,10 +1144,11 @@ could already open its own socket and read the session. Each `join` costs the le
 (about 125 KB), addressed to one follower and ignored by the others after a parse of its header; there is no per-follower
 rate limit. A `Recent` to `Live` navigation in the leader tab stops and starts the link, so a follower tab sees a `close 1001`
 and requeries once; the leader tab takes the lock again itself (S14) and the follower follows it. A tab that is stuck without
-a `freeze` event (a long task, a debugger, a browser that freezes without telling the page) holds the lock and keeps no beat:
-its followers close after `LEADER_SILENCE_MS` (S13) and then lead, join or open their own socket (S11, within the cap). The
-residual is the silence itself: events that arrive in that window reach the followers only after their next connection's snapshot
-(a snapshot has every open event, and the requery of S9 lists the closed ones), so nothing is lost, only late by at most 25 s.
+a `freeze` event (a long task, a debugger, a browser that freezes without telling the page) holds the lock and answers no
+`ping`: its followers ping after `LEADER_SILENCE_MS` and close `PING_DEADLINE_MS` later (S13), then lead, join or open their own
+socket (S11, within the cap). The residual is that window: events that arrive in it reach the followers only after their next
+connection's snapshot (a snapshot has every open event, and the requery of S9 lists the closed ones), so nothing is lost, only
+late by at most 29 s.
 A follower's check runs on the follower's own timer: a follower page that is itself frozen checks when it thaws.
 
 ### 10. R7 (event visible within 2 s)

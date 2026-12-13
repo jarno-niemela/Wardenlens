@@ -55,7 +55,8 @@ pub const LEADER_SILENCE_MS: u64 = 20_000;
 pub const PING_DEADLINE_MS: i32 = 4_000;
 /// How long a leader that is dropped keeps the lock for the next connection of the same tab, milliseconds (S14): a page
 /// that navigates drops its link and the next page opens its own at once; the follower tabs reconnect no sooner than the
-/// backoff's first delay (500 ms), so the lock is free by then.
+/// backoff's first delay (500 ms), so the lock is free by then. This assumes on-time timers: only a leader dropped in a visible
+/// tab parks (a hidden tab's timers run late, so it lets go at once).
 pub const PARK_MS: i32 = 250;
 /// The envelope's version.
 const VERSION: u64 = 1;
