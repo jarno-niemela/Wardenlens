@@ -6,6 +6,7 @@
 pub mod api;
 pub mod archive;
 pub mod day;
+pub mod event_share;
 pub mod event_stream;
 pub mod layout;
 pub mod motion;
@@ -35,6 +36,8 @@ mod recap;
 mod recent_page;
 #[cfg(target_arch = "wasm32")]
 mod recorded;
+#[cfg(target_arch = "wasm32")]
+mod shared_socket;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 
