@@ -5,11 +5,15 @@
 //! line that starts with `//` is skipped, and the builders are matched as `video(`, `img(` and `canvas(` when the character
 //! before is not part of an identifier (that is `html::video(`, `leptos::html::video(` and a bare `video()` after
 //! `use leptos::html::video`), plus the same names inside a `use ...html::{...}` list. A picture made by a name that is
-//! built at run time (`create_element(tag)`) is not seen; nor is one inside a macro that builds the name. Test modules that
-//! live in the same file (`#[cfg(test)] mod tests { ... }`) are scanned like the rest.
+//! built at run time (`create_element(tag)`) is not seen; `create_element`, `create_element_with_str` and `create_element_ns`
+//! count when the line names the tag as a string literal; the `Html{Video,Canvas,Image}Element::new*` constructors count;
+//! `<picture`, `<iframe`, `<object` and `<embed` count; nor is one inside a macro that builds the name. Test modules that
+//! live in the same file (`#[cfg(test)] mod tests { ... }`) are scanned like the rest. A `*_tests.rs` file is skipped only when
+//! a sibling declares it under exactly `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
 #![expect(
     clippy::expect_used,
     clippy::string_slice,
+    clippy::arithmetic_side_effects,
     reason = "test code: a missing source must fail loudly"
 )]
 
@@ -52,9 +56,45 @@ pub(crate) fn is_cfg_test_module(path: &Path) -> bool {
             *l == attr
                 && i.checked_sub(1)
                     .and_then(|j| lines.get(j))
-                    .is_some_and(|prev| prev.starts_with("#[cfg(") && prev.contains("test"))
+                    .is_some_and(|prev| is_test_only_cfg(prev))
         })
     })
+}
+
+/// Whether `attribute` is `#[cfg(test)]` or `#[cfg(all(test, ...))]` (`test` as a whole top-level argument of `all`): compiled
+/// only in a test build. `cfg(not(test))`, `cfg(any(test, ...))`, a feature or target that merely contains the letters `test`
+/// are not.
+pub(crate) fn is_test_only_cfg(attribute: &str) -> bool {
+    let Some(inner) = attribute
+        .strip_prefix("#[cfg(")
+        .and_then(|a| a.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    let inner = inner.trim();
+    if inner == "test" {
+        return true;
+    }
+    let Some(args) = inner.strip_prefix("all(").and_then(|a| a.strip_suffix(')')) else {
+        return false;
+    };
+    // The top-level arguments of the `all(...)`: split at commas outside parentheses and quotes.
+    let (mut depth, mut quoted, mut start) = (0_i32, false, 0_usize);
+    let mut parts = Vec::new();
+    for (at, c) in args.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                parts.push(args[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(args[start..].trim());
+    depth == 0 && !quoted && parts.contains(&"test")
 }
 
 /// The source files of `src/` that are views (every file but the `#[cfg(test)]` test modules), as (path, text).
@@ -84,6 +124,10 @@ pub(crate) fn pictures_on(line: &str) -> Vec<&'static str> {
     }
     let l = line.to_ascii_lowercase();
     let mut out = Vec::new();
+    // Other elements that show a picture or a foreign document.
+    for element in ["<picture", "<iframe", "<object", "<embed"] {
+        out.extend(std::iter::repeat_n("other", l.matches(element).count()));
+    }
     for tag in ["video", "canvas", "img"] {
         let markup = format!("<{tag}");
         for _ in 0..l.matches(markup.as_str()).count() {
@@ -93,11 +137,28 @@ pub(crate) fn pictures_on(line: &str) -> Vec<&'static str> {
                 _ => "<img",
             });
         }
-        let created = format!("create_element(\"{tag}\")");
-        out.extend(std::iter::repeat_n(
-            "create_element",
-            l.matches(created.as_str()).count(),
-        ));
+        // `document.create_element("video")`, `create_element_with_str("video", ..)`, `create_element_ns(ns, "video")`: a
+        // call whose line also names the tag as a string literal.
+        let quoted = format!("\"{tag}\"");
+        for call in [
+            "create_element(",
+            "create_element_with_str(",
+            "create_element_ns(",
+        ] {
+            for (at, _) in l.match_indices(call) {
+                let rest = &l[at..];
+                if rest.contains(quoted.as_str()) {
+                    out.push("create_element");
+                }
+            }
+        }
+        // The `web_sys` constructors: `HtmlVideoElement::new`, `HtmlImageElement::new_with_width_and_height`, ...
+        let class = match tag {
+            "video" => "htmlvideoelement::new",
+            "canvas" => "htmlcanvaselement::new",
+            _ => "htmlimageelement::new",
+        };
+        out.extend(std::iter::repeat_n("constructor", l.matches(class).count()));
         // A builder call: `video(` not preceded by an identifier character.
         let call = format!("{tag}(");
         for (at, _) in l.match_indices(call.as_str()) {

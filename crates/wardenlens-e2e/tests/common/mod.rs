@@ -292,23 +292,35 @@ pub(crate) async fn assert_unload_requests_are_never_made_with(
 const MEDIA_END: &str =
     "const mediaEnd = (e) => (e.buffered.length > 0 ? e.buffered.end(e.buffered.length - 1) : -1);";
 
+/// The JavaScript that tracks, on the element itself (`__wl`), how much media was **played** since its last seek: every
+/// presented frame (`requestVideoFrameCallback`) with no seek since the previous one adds the media time between them
+/// (under half a second, so a jump is not counted), and a `seeking` event resets it to zero. Installed once per element, by
+/// the first mark that sees it.
+const TRACK: &str = "const track = (e) => { if (e.__wl === undefined) { const s = { played: 0, prev: null }; e.__wl = s; e.addEventListener('seeking', () => { s.prev = null; s.played = 0; }); const tick = (_n, m) => { if (!e.seeking && s.prev !== null && m.mediaTime > s.prev && m.mediaTime - s.prev < 0.5) { s.played += m.mediaTime - s.prev; } s.prev = m.mediaTime; e.requestVideoFrameCallback(tick); }; e.requestVideoFrameCallback(tick); } return e.__wl; };";
+
 /// The evidence that the pictures at `selector` really play (task #637, ADR 0011 risk 12): **new media arrived and the
-/// playhead moved on through it**. [`media_mark`] records where each picture's buffered media ends; [`media_moved`] holds
-/// once every one of them (at least `min`, none paused or seeking) has buffered more than half a second beyond that mark and
-/// its `currentTime` has passed the mark. A stalled stream cannot satisfy it: its buffer does not grow, and the player's
-/// live-edge tick re-seeks a playhead stuck at the end of the media (each seek re-decodes a frame, so
-/// `getVideoPlaybackQuality().totalVideoFrames` rises on a stall and proves nothing).
+/// playhead went through it by playing**. [`media_mark`] records where each picture's buffered media ends (and starts the
+/// per-element tracker of [`TRACK`]); [`media_moved`] holds once every one of them (at least `min`, none paused or seeking)
+/// has buffered more than half a second beyond that mark, its `currentTime` has passed the mark, **and it has played
+/// frames since its last seek** (at least 50 ms of media time between presented frames with no seek in between).
+///
+/// What it refuses: a stalled stream (its buffer does not grow, and the player's live-edge tick re-seeks a playhead stuck
+/// at the end of the media; each seek re-decodes a frame, so `getVideoPlaybackQuality().totalVideoFrames` rises on a stall and
+/// proves nothing), and a picture whose own clock is stopped while the stream keeps coming (its playhead only hops to the
+/// live edge by seeks, and nothing plays after the hop). Seeks themselves are **not** refused: on the endless hub the player
+/// hugs the live edge and re-seeks every few hundred milliseconds even while it plays (measured, ADR 0011 M46), so "no seek
+/// since the mark" can never hold there. Returns the buffered ends.
 pub(crate) fn media_mark(selector: &str) -> String {
     format!(
-        "(() => {{ {MEDIA_END} window.__media = [...document.querySelectorAll({selector:?})].map(mediaEnd); return window.__media; }})()"
+        "(() => {{ {MEDIA_END} {TRACK} const v = [...document.querySelectorAll({selector:?})]; v.forEach(track); window.__media = v.map(mediaEnd); return window.__media; }})()"
     )
 }
 
 /// See [`media_mark`]: the condition that holds once the pictures at `selector` (at least `min` of them) moved on past the
-/// last mark.
+/// last mark and played since their last seek.
 pub(crate) fn media_moved(selector: &str, min: usize) -> String {
     format!(
-        "(() => {{ {MEDIA_END} const v = [...document.querySelectorAll({selector:?})]; const m = window.__media || []; return v.length >= {min} && v.length === m.length && v.every((e, i) => m[i] >= 0 && !e.paused && !e.seeking && e.readyState >= 2 && mediaEnd(e) > m[i] + 0.5 && e.currentTime > m[i]); }})()"
+        "(() => {{ {MEDIA_END} const v = [...document.querySelectorAll({selector:?})]; const m = window.__media || []; return v.length >= {min} && v.length === m.length && v.every((e, i) => m[i] >= 0 && e.__wl !== undefined && e.__wl.played >= 0.05 && !e.paused && !e.seeking && e.readyState >= 2 && mediaEnd(e) > m[i] + 0.5 && e.currentTime > m[i]); }})()"
     )
 }
 
@@ -333,7 +345,8 @@ pub(crate) fn media_buffered(selector: &str, min: usize) -> String {
 ///
 /// # Errors
 ///
-/// [`Error::WaitTimeout`] when they do not within the harness's 20 s guard (a stalled stream).
+/// [`Error::WaitTimeout`] when they do not move on within the harness's 20 s guard (a stalled stream, or a picture that
+/// does not play).
 pub(crate) async fn media_advance(
     session: &Session,
     selector: &str,
@@ -345,7 +358,7 @@ pub(crate) async fn media_advance(
 }
 
 /// One shot of pictures that must be playing: wait until they moved on, **take the mark**, run `shot`, then wait until they
-/// moved on past that same mark, so a stream that froze during the shot fails. Returns what `shot` returned.
+/// moved on past that same mark, so a stream that stopped by the end of the shot fails. Returns what `shot` returned.
 ///
 /// # Errors
 ///

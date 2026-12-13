@@ -73,6 +73,20 @@ fn the_picture_scan_sees_every_spelling_and_skips_comments() {
         ("let c = canvas().into();", 1),
         ("use leptos::html::{div, video};", 1),
         ("use leptos::html::img;", 1),
+        ("let v = d.create_element_with_str(\"video\", \"\")?;", 1),
+        ("let v = d.create_element_ns(Some(NS), \"Canvas\")?;", 1),
+        ("let i = web_sys::HtmlImageElement::new()?;", 1),
+        ("let v = HtmlVideoElement::new().unwrap();", 1),
+        (
+            "let i = HtmlImageElement::new_with_width_and_height(1, 2)?;",
+            1,
+        ),
+        ("let c = HtmlCanvasElement::new();", 1),
+        ("<picture><source></picture>", 1),
+        ("<IFRAME src=\"x\">", 1),
+        ("<object data=\"x\">", 1),
+        ("<embed src=\"x\">", 1),
+        ("let d = d.create_element(\"div\")?;", 0),
         ("// <video> is masked", 0),
         ("let a = avideo(1); let b = my_img(2);", 0),
         ("let a = 1;", 0),
@@ -158,4 +172,23 @@ fn the_containers_have_a_fixed_css_size() {
         video.contains("flex: 1") && video.contains("width: 100%"),
         "{video}"
     );
+}
+
+/// TEST-9: which `#[cfg(..)]` lines make a module a test module (only a gate that is true in a test build and nowhere else).
+#[test]
+fn only_a_test_only_cfg_counts_as_a_test_gate() {
+    for (attr, want) in [
+        ("#[cfg(test)]", true),
+        ("#[cfg(all(test, not(target_arch = \"wasm32\")))]", true),
+        ("#[cfg(all(not(target_arch = \"wasm32\"), test))]", true),
+        ("#[cfg(not(test))]", false),
+        ("#[cfg(any(test, feature = \"x\"))]", false),
+        ("#[cfg(feature = \"latest\")]", false),
+        ("#[cfg(all(feature = \"test\", unix))]", false),
+        ("#[cfg(all(not(test), unix))]", false),
+        ("#[cfg_attr(test, derive(Debug))]", false),
+        ("mod tests;", false),
+    ] {
+        assert_eq!(pin637::is_test_only_cfg(attr), want, "{attr}");
+    }
 }

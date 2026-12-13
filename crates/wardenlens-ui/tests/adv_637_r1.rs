@@ -10,7 +10,8 @@
 
 mod pin637;
 
-/// (file relative to the crate, element) for every picture element written in a view, comments excluded.
+/// (file relative to the crate, element) for every picture element written in a view, comments excluded. **This list is the
+/// adversary's own** and does not call `pin637::pictures_on`: the two scans must agree (`the_shared_scan_agrees_...`).
 fn pictures() -> Vec<(String, &'static str)> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
@@ -20,15 +21,29 @@ fn pictures() -> Vec<(String, &'static str)> {
             .expect("under the crate")
             .display()
             .to_string();
-        for line in text.lines() {
-            for element in pin637::pictures_on(line) {
-                found.push((rel.clone(), element));
-            }
-        }
-        // Elements `pictures_on` does not know (a frame, a plug-in) are listed too, on non-comment lines.
         for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
-            for element in ["<picture", "<iframe", "<object", "<embed"] {
-                for _ in 0..line.to_ascii_lowercase().matches(element).count() {
+            for element in [
+                "<video",
+                "<canvas",
+                "<img",
+                "<picture",
+                "<iframe",
+                "<object",
+                "<embed",
+                "html::video(",
+                "html::canvas(",
+                "html::img(",
+                "create_element(\"video\")",
+                "create_element(\"canvas\")",
+                "create_element(\"img\")",
+                "create_element_with_str(\"video\"",
+                "create_element_with_str(\"canvas\"",
+                "create_element_with_str(\"img\"",
+                "HtmlVideoElement::new",
+                "HtmlCanvasElement::new",
+                "HtmlImageElement::new",
+            ] {
+                for _ in 0..line.matches(element).count() {
                     found.push((rel.clone(), element));
                 }
             }
@@ -36,6 +51,28 @@ fn pictures() -> Vec<(String, &'static str)> {
     }
     found.sort_unstable();
     found
+}
+
+/// The shared scan and the adversary's own list see the same number of picture elements in every view file of the tree.
+#[test]
+fn the_shared_scan_agrees_with_the_adversarys_own_list_on_the_tree() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut shared = Vec::new();
+    for (path, text) in pin637::view_sources() {
+        let rel = path
+            .strip_prefix(root)
+            .expect("under the crate")
+            .display()
+            .to_string();
+        for line in text.lines() {
+            for _ in pin637::pictures_on(line) {
+                shared.push(rel.clone());
+            }
+        }
+    }
+    shared.sort_unstable();
+    let own: Vec<String> = pictures().into_iter().map(|(f, _)| f).collect();
+    assert_eq!(shared, own, "the two scans disagree");
 }
 
 /// The three videos the PR marks (two in the tile's `.tile-media`, one in `.live-full-media`), all in `src/live.rs`, and no

@@ -995,8 +995,10 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
             on:pointercancel=move |_| swipe_from.set(None)
         >
             // The box that holds the picture is `data-wl-live` (ADR 0011 section 5 item 7, #637); the controls, the name
-            // and the close button stay outside it, and its size is its flex share of the window.
-            <div class="live-full-media" data-wl-live="">
+            // and the close button stay outside it, and its size is its flex share of the window. The mark is there only while
+            // the view plays **live**: a recorded clip (`?t=`) is the playback page, whose picture is paused, seeked and shot
+            // (ADR 0011 section 5 item 7: "masking is not used on the playback page"). The box is the same size either way.
+            <div class="live-full-media" data-wl-live=move || at.with(Option::is_none).then_some("")>
                 <video
                     class="live-full-video"
                     id=hooks::FULL_VIDEO
