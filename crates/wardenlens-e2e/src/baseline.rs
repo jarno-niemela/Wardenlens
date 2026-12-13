@@ -45,6 +45,7 @@ pub const BASELINE_PAGES: &[&str] = &[
     "live-motion-idle",
     "login",
     "login-error",
+    "live-playing",
 ];
 
 /// The largest baseline or screenshot file the harness reads (SEC-2); a Chrome shot is tens of kilobytes.

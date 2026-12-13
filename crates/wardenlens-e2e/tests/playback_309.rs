@@ -792,12 +792,13 @@ async fn a_playing_clip_under_the_live_mask_shoots_identically_while_it_keeps_pl
             let page = f.page();
             page.evaluate("window.__plays = {}").await.unwrap();
             page.wait_for(&plays("#live-full-video")).await.unwrap();
-            // The tile's container: the box that holds the video. The page is full screen, so it is the view itself.
-            page.evaluate("(() => { document.querySelector('#live-full-video').parentElement.setAttribute('data-wl-live', ''); return true; })()")
+            // The box that holds the video carries `data-wl-live` itself since #637, but the recorded view's bar shows a clock
+            // that moves with the picture, so this test masks the whole view as it always did (`#live-full`, one level up).
+            page.evaluate("(() => { document.querySelector('#live-full').setAttribute('data-wl-live', ''); return true; })()")
                 .await
                 .unwrap();
             let state = page
-                .evaluate("(() => { const c = document.querySelector('[data-wl-live]'); const r = c.getBoundingClientRect(); const v = document.querySelector('#live-full-video'); const cs = getComputedStyle(c); return { containerVisible: cs.visibility === 'visible', background: cs.backgroundColor, videoHidden: getComputedStyle(v).visibility === 'hidden', box: r.width > 0 && r.height > 0 }; })()")
+                .evaluate("(() => { const c = document.querySelector('#live-full'); const r = c.getBoundingClientRect(); const v = document.querySelector('#live-full-video'); const cs = getComputedStyle(c); return { containerVisible: cs.visibility === 'visible', background: cs.backgroundColor, videoHidden: getComputedStyle(v).visibility === 'hidden', box: r.width > 0 && r.height > 0 }; })()")
                 .await
                 .unwrap();
             assert_eq!(state, json!({ "containerVisible": true, "background": "rgb(0, 0, 0)", "videoHidden": true, "box": true }));

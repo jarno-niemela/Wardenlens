@@ -287,3 +287,91 @@ pub(crate) async fn assert_unload_requests_are_never_made_with(
     .await
     .unwrap();
 }
+
+/// The JavaScript that reads where the buffered media of a `<video>` ends (`-1` when nothing is buffered).
+const MEDIA_END: &str =
+    "const mediaEnd = (e) => (e.buffered.length > 0 ? e.buffered.end(e.buffered.length - 1) : -1);";
+
+/// The JavaScript that tracks, on the element itself (`__wl`), how much media was **played** since its last seek: every
+/// presented frame (`requestVideoFrameCallback`) with no seek since the previous one adds the media time between them
+/// (under half a second, so a jump is not counted), and a `seeking` event resets it to zero. Installed once per element, by
+/// the first mark that sees it.
+const TRACK: &str = "const track = (e) => { if (e.__wl === undefined) { const s = { played: 0, prev: null }; e.__wl = s; e.addEventListener('seeking', () => { s.prev = null; s.played = 0; }); const tick = (_n, m) => { if (!e.seeking && s.prev !== null && m.mediaTime > s.prev && m.mediaTime - s.prev < 0.5) { s.played += m.mediaTime - s.prev; } s.prev = m.mediaTime; e.requestVideoFrameCallback(tick); }; e.requestVideoFrameCallback(tick); } return e.__wl; };";
+
+/// The evidence that the pictures at `selector` really play (task #637, ADR 0011 risk 12): **new media arrived and the
+/// playhead went through it by playing**. [`media_mark`] records where each picture's buffered media ends (and starts the
+/// per-element tracker of [`TRACK`]); [`media_moved`] holds once every one of them (at least `min`, none paused or seeking)
+/// has buffered more than half a second beyond that mark, its `currentTime` has passed the mark, **and it has played
+/// frames since its last seek** (at least 50 ms of media time between presented frames with no seek in between).
+///
+/// What it refuses: a stalled stream (its buffer does not grow, and the player's live-edge tick re-seeks a playhead stuck
+/// at the end of the media; each seek re-decodes a frame, so `getVideoPlaybackQuality().totalVideoFrames` rises on a stall and
+/// proves nothing), and a picture whose own clock is stopped while the stream keeps coming (its playhead only hops to the
+/// live edge by seeks, and nothing plays after the hop). Seeks themselves are **not** refused: on the endless hub the player
+/// hugs the live edge and re-seeks every few hundred milliseconds even while it plays (measured, ADR 0011 M46), so "no seek
+/// since the mark" can never hold there. Returns the buffered ends.
+pub(crate) fn media_mark(selector: &str) -> String {
+    format!(
+        "(() => {{ {MEDIA_END} {TRACK} const v = [...document.querySelectorAll({selector:?})]; v.forEach(track); window.__media = v.map(mediaEnd); return window.__media; }})()"
+    )
+}
+
+/// See [`media_mark`]: the condition that holds once the pictures at `selector` (at least `min` of them) moved on past the
+/// last mark and played since their last seek.
+pub(crate) fn media_moved(selector: &str, min: usize) -> String {
+    format!(
+        "(() => {{ {MEDIA_END} const v = [...document.querySelectorAll({selector:?})]; const m = window.__media || []; return v.length >= {min} && v.length === m.length && v.every((e, i) => m[i] >= 0 && e.__wl !== undefined && e.__wl.played >= 0.05 && !e.paused && !e.seeking && e.readyState >= 2 && mediaEnd(e) > m[i] + 0.5 && e.currentTime > m[i]); }})()"
+    )
+}
+
+/// What [`media_moved`] looks at, for a failure message and for a stalled-stream test: per picture its buffered end, its
+/// playhead, whether it is paused, and Chrome's frame counter (shown only: it is not evidence).
+pub(crate) fn media_state(selector: &str) -> String {
+    format!(
+        "(() => {{ {MEDIA_END} return [...document.querySelectorAll({selector:?})].map((e) => ({{ end: mediaEnd(e), t: e.currentTime, paused: e.paused, frames: e.getVideoPlaybackQuality().totalVideoFrames }})); }})()"
+    )
+}
+
+/// The condition that holds once at least `min` pictures at `selector` have something buffered (and none is empty). A mark
+/// taken before that is `-1` for the empty picture, and [`media_moved`] refuses such a mark.
+pub(crate) fn media_buffered(selector: &str, min: usize) -> String {
+    format!(
+        "(() => {{ const v = [...document.querySelectorAll({selector:?})]; return v.length >= {min} && v.every((e) => e.buffered.length > 0); }})()"
+    )
+}
+
+/// Marks the pictures at `selector` and waits until they moved on (see [`media_mark`]). It first waits until every picture
+/// has something buffered, so the mark is never `-1`.
+///
+/// # Errors
+///
+/// [`Error::WaitTimeout`] when they do not move on within the harness's 20 s guard (a stalled stream, or a picture that
+/// does not play).
+pub(crate) async fn media_advance(
+    session: &Session,
+    selector: &str,
+    min: usize,
+) -> Result<(), Error> {
+    session.wait_for(&media_buffered(selector, min)).await?;
+    session.evaluate(&media_mark(selector)).await?;
+    session.wait_for(&media_moved(selector, min)).await
+}
+
+/// One shot of pictures that must be playing: wait until they moved on, **take the mark**, run `shot`, then wait until they
+/// moved on past that same mark, so a stream that stopped by the end of the shot fails. Returns what `shot` returned.
+///
+/// # Errors
+///
+/// The error of the waits or of `shot`.
+pub(crate) async fn shoot_playing<T>(
+    session: &Session,
+    selector: &str,
+    min: usize,
+    shot: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    media_advance(session, selector, min).await?;
+    session.evaluate(&media_mark(selector)).await?;
+    let taken = shot.await?;
+    session.wait_for(&media_moved(selector, min)).await?;
+    Ok(taken)
+}
