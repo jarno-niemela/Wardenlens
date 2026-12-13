@@ -10,6 +10,7 @@
   ADR 0005 sections 2, 3 and 9 (segment layout, adoption parser). The login model (sessions, CSRF header, TLS
   configuration, `api.allowed_origins`) is the login ADR, ADR 0009 (`0009-ui-authentication-roles-csrf-and-mandatory-tls.md`, proposed, #275), referred to as
   "the login ADR". ADR 0007 (#273, merged) owns the event model, the event store and the event WebSocket; ADR 0010 (merged) owns the UI build.
+- Amended by ADR 0015 (#372): section 8 (a tailnet peer is `Remote`; the class comes from the listener a connection arrived on, `remote.proxy_listen`, not from an address or a header; ADR 0015 section 4).
 
 Cameras are referred to by their ADR 0005 bitrate class, never by name (ARCH-7). Examples use `192.0.2.x`
 (TEST-NET-1) or `*.invalid`. Crate facts come from files in the local cargo registry cache and `Cargo.lock`
