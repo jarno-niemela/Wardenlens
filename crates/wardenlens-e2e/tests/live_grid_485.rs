@@ -283,6 +283,12 @@ async fn an_offline_camera_tile_shows_the_reason_and_the_time_from_the_api() {
                     "the offline tile of {camera}"
                 );
             }
+            // The colour of the offline line, light and under the emulated dark scheme (the system setting, no `data-theme`): the dark
+            // red `#ff8a80`, which reads on the dark surface, and not the light theme's `#b3261e` (2.5:1 on `#181c23`).
+            let color = "(() => { const t = document.querySelector('.live-tile[data-camera-id=\"cam-a\"]'); return [getComputedStyle(t.querySelector('.tile-offline')).color, getComputedStyle(t).borderTopColor]; })()";
+            assert_eq!(page.evaluate(color).await.unwrap(), json!(["rgb(179, 38, 30)", "rgb(179, 38, 30)"]), "light");
+            f.set_view(2560, Theme::Dark).await.unwrap();
+            assert_eq!(page.evaluate(color).await.unwrap(), json!(["rgb(255, 138, 128)", "rgb(255, 138, 128)"]), "dark");
             // Not offline: no line, no reason.
             for camera in [id(7)] {
                 let shown = page
