@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::api::types::EventDto;
-use crate::event_stream::{Session, Step};
+use crate::event_stream::{MAX_SNAPSHOT_EVENTS, Session, Step};
 
 const TAG: &str = "00112233445566ff";
 const LEAD: &str = "aaaaaaaaaaaaaaaa";
@@ -126,6 +126,7 @@ fn every_kind() -> Vec<Envelope> {
             to: Some(ME.into()),
             text: snapshot(3, &[1, 2], false),
         },
+        Envelope::Beat { lead: LEAD.into() },
         Envelope::Close {
             lead: LEAD.into(),
             code: 1011,
@@ -545,6 +546,49 @@ fn live_events_beyond_the_cap_are_not_kept_but_an_open_event_still_updates() {
     assert_eq!(session.seq(), 12, "the update of a kept event applied");
 }
 
+/// S5, memory: a snapshot that never ends (a bad server) must not grow the leader's stored parts without bound, with parts
+/// full of events and with empty parts alike, and a joiner still gets the same open set an unshared page keeps.
+#[test]
+fn an_endless_snapshot_does_not_grow_the_stored_parts_without_bound() {
+    let rows: [(&str, usize); 3] = [
+        ("one event per part", 1),
+        ("ten events per part", 10),
+        ("empty parts", 0),
+    ];
+    for (name, per_part) in rows {
+        let mut r = relay();
+        r.on_frame(HELLO);
+        let mut direct = Session::new();
+        direct.on_text(HELLO);
+        let mut next = 1u64;
+        for _ in 0..(4 * MAX_SNAPSHOT_EVENTS) {
+            let ids: Vec<u64> = (next..next + u64::try_from(per_part).unwrap_or(0)).collect();
+            next += u64::try_from(per_part).unwrap_or(0);
+            let part = snapshot(9, &ids, true);
+            r.on_frame(&part);
+            direct.on_text(&part);
+        }
+        let frames = texts_to(&r.on_join(ME), ME);
+        // Parts stop being kept when their events reach the cap (so 50 parts of ten), and at most as many parts as the cap.
+        let bound = MAX_SNAPSHOT_EVENTS
+            .checked_div(per_part)
+            .unwrap_or(MAX_SNAPSHOT_EVENTS)
+            + 2;
+        assert!(
+            frames.len() <= bound,
+            "{name}: {} stored parts replayed, bound {bound}",
+            frames.len()
+        );
+        // The joiner and the page of the leader end the snapshot with the same open set.
+        let mut joiner = Session::new();
+        for f in &frames {
+            joiner.on_text(f);
+        }
+        let end = snapshot(9, &[], false);
+        assert_eq!(joiner.on_text(&end), direct.on_text(&end), "{name}");
+    }
+}
+
 #[test]
 fn every_replay_part_is_within_the_part_size() {
     let mut r = relay();
@@ -831,13 +875,17 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     /// A follower that joins after any prefix of the stream, then sees the rest, holds the same open set as a page that saw
-    /// the whole stream, and its sequence number agrees (S5, TEST-9 over every join point).
+    /// the whole stream, and its sequence number agrees (S5, TEST-9 over every join point). The follower's channel is open
+    /// from `open_at` on, before the leader reads its `join` (S6): the leader's broadcast frames in between reach it before
+    /// its `ack`, and it must drop them (the replay carries them), so the page sees one `hello` and every frame once.
     #[test]
     fn a_follower_joining_at_any_point_agrees_with_an_unshared_page(
         stream in arb_stream(),
         at in 0usize..40,
+        back in 0usize..6,
     ) {
         let at = at.min(stream.len());
+        let open_at = at.saturating_sub(back);
         let mut direct = Session::new();
         let mut want = BTreeMap::new();
         for f in &stream {
@@ -848,24 +896,32 @@ proptest! {
         let mut follower = Session::new();
         let mut got = BTreeMap::new();
         let mut g = gate();
-        for f in &stream[..at] {
+        let mut hellos = 0usize;
+        for f in &stream[..open_at] {
             leader.on_frame(f);
         }
-        let feed = |raws: Vec<String>, g: &mut Gate, follower: &mut Session, got: &mut BTreeMap<u64, EventDto>| {
+        let mut feed = |raws: Vec<String>, g: &mut Gate, follower: &mut Session, got: &mut BTreeMap<u64, EventDto>| {
             for raw in raws {
                 for out in g.on_message(&raw) {
                     if let Out::Text(t) = out {
+                        hellos += usize::from(t == HELLO);
                         apply(got, &follower.on_text(&t));
                     }
                 }
             }
         };
+        for f in &stream[open_at..at] {
+            let raw = leader.on_frame(f).expect("relayed");
+            feed(vec![raw], &mut g, &mut follower, &mut got);
+        }
         feed(leader.on_join(ME), &mut g, &mut follower, &mut got);
         for f in &stream[at..] {
             let raw = leader.on_frame(f).expect("relayed");
             feed(vec![raw], &mut g, &mut follower, &mut got);
         }
-        prop_assert_eq!(&got, &want, "joined after {} of {}", at, stream.len());
+        prop_assert_eq!(&got, &want, "joined after {} of {}, opened at {}", at, stream.len(), open_at);
+        prop_assert!(g.acked(), "joined after {at}, opened at {open_at}");
+        prop_assert!(hellos <= 1, "{hellos} hellos: joined after {at}, opened at {open_at}");
         if follower.synced() {
             prop_assert_eq!(follower.seq(), direct.seq());
         }
@@ -974,7 +1030,7 @@ fn the_queued_lock_grant_ends_a_follower_and_nobody_else() {
     let (mut e, _) = Election::start(true, true);
     e.on_lock_answer(false);
     assert_eq!(e.on_queued_grant(), Act::LeaderGone);
-    assert_eq!(e.mode(), Mode::Ended);
+    assert_eq!(e.mode(), Mode::LeaderGone);
     assert_eq!(e.on_queued_grant(), Act::None, "once");
     for setup in [true, false] {
         let (mut e, _) = Election::start(true, true);
@@ -982,7 +1038,7 @@ fn the_queued_lock_grant_ends_a_follower_and_nobody_else() {
             e.on_lock_answer(true);
         }
         assert_eq!(e.on_queued_grant(), Act::None);
-        assert_ne!(e.mode(), Mode::Ended);
+        assert_ne!(e.mode(), Mode::LeaderGone);
     }
 }
 
@@ -1020,6 +1076,7 @@ fn dropping_releases_what_the_role_holds() {
         (Mode::Electing, Act::Abort),
         (Mode::Leader, Act::ReleaseLock),
         (Mode::Following, Act::Abort),
+        (Mode::LeaderGone, Act::Abort),
         (Mode::Direct, Act::None),
         (Mode::Ended, Act::None),
     ];
@@ -1041,4 +1098,365 @@ fn nothing_happens_to_an_ended_election() {
     assert_eq!(e.on_socket_closed(), Act::None);
     e.on_ack();
     assert_eq!(e.mode(), Mode::Ended);
+}
+
+// ---- S12: whichever order the browser delivers the grant and the close in, the channel is released ----
+
+/// The channel is held (so something must close it) exactly in these modes.
+fn holds_the_channel(mode: Mode) -> bool {
+    matches!(mode, Mode::Following | Mode::LeaderGone)
+}
+
+#[test]
+fn a_queued_grant_then_the_leaders_close_still_releases_the_channel() {
+    let (mut e, _) = Election::start(true, true);
+    e.on_lock_answer(false);
+    assert_eq!(e.on_queued_grant(), Act::LeaderGone);
+    // The leader's real close arrives inside the grace period: the channel must go now.
+    assert_eq!(e.on_leader_close(), Act::Abort);
+    assert_eq!(e.mode(), Mode::Ended);
+    // The grace timer then finds nothing to do.
+    assert_eq!(e.on_grace_over(), Act::None);
+    assert_eq!(e.on_drop(), Act::None, "released once");
+}
+
+#[test]
+fn the_leaders_close_then_a_queued_grant_releases_the_channel_once() {
+    let (mut e, _) = Election::start(true, true);
+    e.on_lock_answer(false);
+    assert_eq!(e.on_leader_close(), Act::Abort);
+    assert_eq!(e.on_queued_grant(), Act::None);
+    assert_eq!(e.on_grace_over(), Act::None);
+}
+
+#[test]
+fn a_drop_during_the_grace_period_releases_the_channel() {
+    let (mut e, _) = Election::start(true, true);
+    e.on_lock_answer(false);
+    e.on_queued_grant();
+    assert_eq!(e.on_drop(), Act::Abort);
+    assert_eq!(e.on_grace_over(), Act::None, "the timer after the drop");
+    assert_eq!(e.on_drop(), Act::None);
+}
+
+#[test]
+fn the_grace_period_running_out_releases_the_channel_once() {
+    let (mut e, _) = Election::start(true, true);
+    e.on_lock_answer(false);
+    e.on_queued_grant();
+    assert_eq!(e.on_grace_over(), Act::Abort);
+    assert_eq!(e.mode(), Mode::Ended);
+    assert_eq!(e.on_grace_over(), Act::None);
+}
+
+type Event = (&'static str, fn(&mut Election) -> Act);
+
+/// TEST-9: every event in every mode. A mode that holds the channel and meets an event that ends the connection (the leader's
+/// close, the grace running out, a drop, the silence) must say Abort; one that holds nothing never does.
+#[test]
+fn every_event_that_ends_a_connection_releases_the_channel_in_every_mode() {
+    let modes = [
+        Mode::Electing,
+        Mode::Leader,
+        Mode::Following,
+        Mode::LeaderGone,
+        Mode::Direct,
+        Mode::Ended,
+    ];
+    let events: [Event; 3] = [
+        ("the leader's close", Election::on_leader_close),
+        ("the grace period over", Election::on_grace_over),
+        ("a drop", Election::on_drop),
+    ];
+    for mode in modes {
+        for (name, event) in events {
+            let mut e = Election::in_mode(mode);
+            let act = event(&mut e);
+            let ends_following = match name {
+                "the grace period over" => mode == Mode::LeaderGone,
+                _ => holds_the_channel(mode),
+            };
+            let drop_extra = name == "a drop" && mode == Mode::Electing;
+            assert_eq!(
+                act == Act::Abort,
+                ends_following || drop_extra,
+                "{name} in {mode:?}: {act:?}"
+            );
+        }
+    }
+}
+
+// ---- S13: the leader's beat and the follower's silence check ----
+
+#[test]
+fn a_beat_is_one_small_message_of_the_leader() {
+    let r = relay();
+    let raw = r.on_beat();
+    assert_eq!(
+        Envelope::decode(&raw, TAG),
+        Some(Envelope::Beat { lead: LEAD.into() })
+    );
+    assert!(raw.len() < 120, "{raw}");
+    assert_eq!(BEAT_INTERVAL_MS, 5_000);
+    assert_eq!(LEADER_SILENCE_MS, 20_000);
+    let beat_ms = u64::try_from(BEAT_INTERVAL_MS).unwrap_or(u64::MAX);
+    assert!(
+        LEADER_SILENCE_MS > 3 * beat_ms,
+        "a missed beat or two is not silence"
+    );
+}
+
+fn beat(lead: &str) -> String {
+    Envelope::Beat { lead: lead.into() }.encode(TAG)
+}
+
+#[test]
+fn only_a_message_of_the_bound_leader_counts_as_heard() {
+    let mut g = gate();
+    assert!(!g.take_heard());
+    // Nothing is heard from a leader that has not acked: broadcast frames and beats are dropped.
+    g.on_message(&beat(LEAD));
+    g.on_message(&frame_to(LEAD, None, HELLO));
+    assert!(!g.take_heard());
+    g.on_message(&ack(LEAD, OTHER));
+    assert!(!g.take_heard(), "an ack for another follower");
+    g.on_message(&ack(LEAD, ME));
+    assert!(g.take_heard(), "our ack");
+    assert!(!g.take_heard(), "read once");
+    // Each kind of the bound leader counts, whoever it is addressed to; another leader's does not.
+    for raw in [
+        beat(LEAD),
+        frame_to(LEAD, None, &event(2, "opened", 2, None)),
+        frame_to(LEAD, Some(OTHER), "{}"),
+        frame_to(LEAD, Some(ME), HELLO),
+    ] {
+        g.on_message(&raw);
+        assert!(g.take_heard(), "{raw}");
+    }
+    for raw in [
+        beat("dddddddddddddddd"),
+        frame_to("dddddddddddddddd", None, HELLO),
+        Envelope::Join { from: OTHER.into() }.encode(TAG),
+        "not json".to_owned(),
+    ] {
+        g.on_message(&raw);
+        assert!(!g.take_heard(), "{raw}");
+    }
+}
+
+#[test]
+fn an_acked_follower_that_hears_nothing_for_the_silence_treats_the_leader_as_gone() {
+    let mut now = 1_000_000u64;
+    let (mut e, _) = Election::start(true, true);
+    e.on_lock_answer(false);
+    e.on_ack();
+    e.on_heard(now);
+    // Steady beats keep it.
+    for _ in 0..10 {
+        now += u64::try_from(BEAT_INTERVAL_MS).unwrap_or(0);
+        e.on_heard(now);
+        assert_eq!(e.on_tick(now), Act::None);
+    }
+    // One millisecond short of the limit, nothing; at the limit, the follower ends, once.
+    assert_eq!(e.on_tick(now + LEADER_SILENCE_MS - 1), Act::None);
+    assert_eq!(e.on_tick(now + LEADER_SILENCE_MS), Act::Silent);
+    assert_eq!(e.mode(), Mode::Ended);
+    assert_eq!(e.on_tick(now + 10 * LEADER_SILENCE_MS), Act::None, "once");
+    assert_eq!(e.on_drop(), Act::None);
+}
+
+#[test]
+fn the_silence_clock_starts_at_the_first_tick_after_the_ack_when_nothing_was_timed() {
+    let (mut e, _) = Election::start(true, true);
+    e.on_lock_answer(false);
+    e.on_ack();
+    assert_eq!(e.on_tick(5_000_000), Act::None, "starts the clock");
+    assert_eq!(e.on_tick(5_000_000 + LEADER_SILENCE_MS - 1), Act::None);
+    assert_eq!(e.on_tick(5_000_000 + LEADER_SILENCE_MS), Act::Silent);
+}
+
+#[test]
+fn silence_ends_only_an_acked_follower() {
+    for mode in [
+        Mode::Electing,
+        Mode::Leader,
+        Mode::LeaderGone,
+        Mode::Direct,
+        Mode::Ended,
+    ] {
+        let mut e = Election::in_mode(mode);
+        assert_eq!(e.on_tick(0), Act::None);
+        assert_eq!(e.on_tick(u64::MAX), Act::None, "{mode:?}");
+        assert_eq!(e.mode(), mode);
+    }
+    // A follower with no ack waits on the join timer (S4), not on the silence.
+    let (mut e, _) = Election::start(true, true);
+    e.on_lock_answer(false);
+    assert_eq!(e.on_tick(0), Act::None);
+    assert_eq!(e.on_tick(u64::MAX), Act::None);
+    assert_eq!(e.mode(), Mode::Following);
+    e.on_heard(0);
+    assert_eq!(
+        e.on_tick(u64::MAX),
+        Act::None,
+        "heard before any ack is not timed"
+    );
+}
+
+#[test]
+fn the_silence_hands_the_page_one_close_1001() {
+    let mut g = gate();
+    g.on_message(&ack(LEAD, ME));
+    assert_eq!(g.on_silence(), Some(Out::Close(CLOSE_LEADER_GONE)));
+    assert_eq!(g.on_silence(), None);
+    assert_eq!(g.on_lock_released(), None);
+    assert_eq!(g.on_message(&frame_to(LEAD, None, HELLO)), NONE);
+}
+
+#[test]
+fn a_leader_ends_when_its_page_freezes_and_nobody_else_does() {
+    let (mut e, _) = Election::start(true, true);
+    e.on_lock_answer(true);
+    assert_eq!(e.on_freeze(), Act::ReleaseLock);
+    assert_eq!(e.mode(), Mode::Ended);
+    assert_eq!(e.on_freeze(), Act::None, "once");
+    for mode in [
+        Mode::Electing,
+        Mode::Following,
+        Mode::LeaderGone,
+        Mode::Direct,
+    ] {
+        let mut e = Election::in_mode(mode);
+        assert_eq!(e.on_freeze(), Act::None, "{mode:?}");
+        assert_eq!(e.mode(), mode);
+    }
+}
+
+// ---- S6: a follower binds only on an ack addressed to it ----
+
+#[test]
+fn a_broadcast_frame_before_the_ack_is_dropped_for_every_kind_of_frame() {
+    let frames = [
+        ("hello", HELLO.to_owned()),
+        ("snapshot", snapshot(4, &[1], false)),
+        ("event", event(5, "opened", 2, None)),
+        ("resync", RESYNC.to_owned()),
+        ("junk", "{".to_owned()),
+    ];
+    for (name, text) in frames {
+        for to in [None, Some(ME)] {
+            let mut g = gate();
+            assert_eq!(g.on_message(&frame_to(LEAD, to, &text)), NONE, "{name}");
+            assert!(!g.acked(), "{name}");
+            assert!(!g.take_heard(), "{name}");
+            // The ack that follows binds the same leader, and the replay starts the page with exactly one hello.
+            assert_eq!(g.on_message(&ack(LEAD, ME)), NONE);
+            assert!(g.acked(), "{name}");
+            let out = g.on_message(&frame_to(LEAD, Some(ME), HELLO));
+            assert_eq!(texts(&out), [HELLO], "{name}");
+        }
+    }
+    // A close of the leader before the ack is not ours either.
+    let mut g = gate();
+    let close = Envelope::Close {
+        lead: LEAD.into(),
+        code: 1011,
+    }
+    .encode(TAG);
+    assert_eq!(g.on_message(&close), NONE);
+}
+
+#[test]
+fn a_leader_that_acks_after_a_broadcast_hello_serves_the_follower_once() {
+    let mut leader = relay();
+    let mut g = gate();
+    let mut session = Session::new();
+    let mut hellos = 0;
+    let live = leader.on_frame(HELLO).expect("relayed");
+    let live2 = leader.on_frame(&snapshot(7, &[1], false)).expect("relayed");
+    let mut raws = vec![live, live2];
+    raws.extend(leader.on_join(ME));
+    raws.push(
+        leader
+            .on_frame(&event(8, "opened", 2, None))
+            .expect("relayed"),
+    );
+    let mut last = Step::Nothing;
+    for raw in raws {
+        for out in g.on_message(&raw) {
+            if let Out::Text(t) = out {
+                hellos += usize::from(t == HELLO);
+                let step = session.on_text(&t);
+                if !matches!(step, Step::Nothing) {
+                    last = step;
+                }
+            }
+        }
+    }
+    assert_eq!(hellos, 1);
+    assert!(g.acked());
+    assert!(matches!(last, Step::Event(_)), "{last:?}");
+    assert_eq!(session.seq(), 8);
+}
+
+// ---- S14: a dropped leader's hold, parked for the next connection of the tab ----
+
+#[test]
+fn a_parked_hold_goes_to_the_next_connection_of_the_group_only() {
+    let mut p: Parking<u32> = Parking::new();
+    assert!(p.is_empty());
+    let (id, older) = p.park("g1", 11);
+    assert_eq!(older, None);
+    assert_eq!(p.adopt("g2"), None, "another group");
+    assert_eq!(p.len(), 1);
+    assert_eq!(p.adopt("g1"), Some(11));
+    assert_eq!(p.adopt("g1"), None, "once");
+    assert_eq!(
+        p.expire(id),
+        None,
+        "a hold that was taken over is not let go by its timer"
+    );
+    assert!(p.is_empty());
+}
+
+#[test]
+fn a_parked_hold_nobody_takes_is_let_go_by_its_own_timer_only() {
+    let mut p: Parking<u32> = Parking::new();
+    let (first, _) = p.park("g1", 1);
+    // A second hold of the group replaces the first, which is let go at once.
+    let (second, older) = p.park("g1", 2);
+    assert_eq!(older, Some(1));
+    assert_ne!(first, second);
+    assert_eq!(p.expire(first), None, "the first timer finds nothing");
+    assert_eq!(p.len(), 1);
+    assert_eq!(p.expire(second), Some(2));
+    assert_eq!(p.expire(second), None, "once");
+    // After an adoption and a new parking, the old timer does not release the new hold.
+    let (a, _) = p.park("g1", 3);
+    assert_eq!(p.adopt("g1"), Some(3));
+    let (b, _) = p.park("g1", 4);
+    assert_eq!(p.expire(a), None);
+    assert_eq!(p.expire(b), Some(4));
+    assert_eq!(PARK_MS, 250);
+    const { assert!(PARK_MS < 500) };
+}
+
+#[test]
+fn a_beat_with_a_bad_lead_is_dropped() {
+    let rows = [
+        json!({ "v": 1, "k": "beat", "s": TAG }),
+        json!({ "v": 1, "k": "beat", "s": TAG, "lead": "short" }),
+        json!({ "v": 1, "k": "beat", "s": TAG, "lead": LEAD.to_uppercase() }),
+        json!({ "v": 1, "k": "beat", "s": TAG, "lead": 7 }),
+        json!({ "v": 2, "k": "beat", "s": TAG, "lead": LEAD }),
+        json!({ "v": 1, "k": "beat", "s": "ffffffffffffffff", "lead": LEAD }),
+    ];
+    for row in rows {
+        assert_eq!(Envelope::decode(&row.to_string(), TAG), None, "{row}");
+    }
+    let ok = json!({ "v": 1, "k": "beat", "s": TAG, "lead": LEAD, "extra": [1] });
+    assert_eq!(
+        Envelope::decode(&ok.to_string(), TAG),
+        Some(Envelope::Beat { lead: LEAD.into() })
+    );
 }

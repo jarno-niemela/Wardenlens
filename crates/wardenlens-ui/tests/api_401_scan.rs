@@ -243,7 +243,7 @@ const ALLOWED: &[Allowed] = &[
                  newer token",
     },
     Allowed {
-        file: "shared_socket.rs",
+        file: "shared_socket/js.rs",
         function: "locks",
         uses: &[("Reflect", 2)],
         proof: "then_some(",
@@ -251,14 +251,14 @@ const ALLOWED: &[Allowed] = &[
                  reads, no request (#626)",
     },
     Allowed {
-        file: "shared_socket.rs",
+        file: "shared_socket/js.rs",
         function: "has_global",
         uses: &[("Reflect", 1)],
         proof: "Reflect::has(",
         reason: "asks whether the global scope has `BroadcastChannel`: a property test, no request (#626)",
     },
     Allowed {
-        file: "shared_socket.rs",
+        file: "shared_socket/js.rs",
         function: "set_option",
         uses: &[("Reflect", 1)],
         proof: "Reflect::set(",
@@ -266,7 +266,7 @@ const ALLOWED: &[Allowed] = &[
                  request (#626)",
     },
     Allowed {
-        file: "shared_socket.rs",
+        file: "shared_socket/js.rs",
         function: "request_lock",
         uses: &[("Reflect", 1)],
         proof: "call3(",
