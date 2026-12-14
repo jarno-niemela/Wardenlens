@@ -33,6 +33,8 @@ wardenlens-fsutil = { path = "../wardenlens-fsutil" }
 wardenlens-ingest = { path = "../wardenlens-ingest" }
 wardenlens-recorder = { path = "../wardenlens-recorder" }
 wardenlens-storage = { path = "../wardenlens-storage" }
+# ADR 0016: the TLS policy crate; the TLS listener of `serve` (#295) uses its opaque acceptor and stream.
+wardenlens-tls = { path = "../wardenlens-tls" }
 wardenlens-index = { path = "../wardenlens-index" }
 wardenlens-live = { path = "../wardenlens-live" }
 wardenlens-onvif = { path = "../wardenlens-onvif" }
@@ -41,6 +43,9 @@ wardenlens-vault = { path = "../wardenlens-vault" }
 zeroize = "1"
 
 [dev-dependencies]
+# Test certificates and clients of the TLS listener (#295): synthetic, generated at test time (ADR 0016 Decision 1).
+rcgen = { workspace = true }
+wardenlens-tls = { path = "../wardenlens-tls", features = ["testing"] }
 # Digests of the synthetic UI bundles in the loader tests (#289); already in the tree through wardenlens-api.
 sha2 = { version = "0.11.1", default-features = false }
 # A pseudo-terminal for the `vault rekey` test of the deploy procedure (#69).

@@ -5,6 +5,12 @@
 //!   section 4 h2 parameters; a `TokioTimer` (without one hyper's timeouts do not run) and a
 //!   `header_read_timeout`. hyper's HTTP/1 server has no separate idle setting: that timeout also
 //!   ends an idle keep-alive connection.
+//! * **TLS** (#295, ADR 0009 section 8.5): a listener with an acceptor (`Accept::acceptor`) has each
+//!   connection's task run the handshake (`secure`) before HTTP, holding the connection's permit
+//!   and under the header timeout, and ended at once by a stop (the drain); the accept loop itself
+//!   never handshakes, so a stalled client delays nobody. A failed handshake (plain HTTP on the TLS
+//!   port included) just closes the socket: no byte of plain text is written. The protocol is the
+//!   one ALPN chose: `h2` is served by the auto builder, `http/1.1` or no ALPN by HTTP/1.
 //! * A semaphore caps open connections. The permit is acquired **before** `accept`, so excess
 //!   connections wait in the kernel backlog and cost no descriptor here. Accept errors (`EMFILE`,
 //!   `ECONNABORTED`, ...) are logged and backed off; they never end the loop.
@@ -35,6 +41,7 @@
 //!   guard released by force). `serve` returns only when every connection's guard is released.
 
 mod exec;
+mod secure;
 mod stall;
 mod track;
 
@@ -55,8 +62,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use wardenlens_api::{AbortSignal, ConnectionControl, ConnectionEnd, connection_control};
 use wardenlens_ingest::CancelToken;
+use wardenlens_tls::TlsAcceptor;
 
 use self::exec::{SharedTasks, TaskSet};
+use self::secure::{Alpn, Served};
 use self::stall::{SocketCell, StallIo, locked};
 use self::track::{Tracking, idle, tracker};
 
@@ -168,6 +177,14 @@ pub(crate) trait Accept: Send + 'static {
     /// implementation says otherwise; the session routes refuse a login from a non-loopback peer
     /// when it is `false`.
     const TLS: bool = false;
+
+    /// The TLS acceptor of a listener that terminates TLS (ADR 0009 section 8.5), or `None` for
+    /// plain HTTP. The handshake is not run by [`Accept::accept`] (it would serialise every
+    /// handshake in the accept loop): the connection's own task runs it, holding the permit,
+    /// bounded by the header timeout and ended by a stop (`secure`).
+    fn acceptor(&self) -> Option<TlsAcceptor> {
+        None
+    }
 }
 
 impl Accept for TcpListener {
@@ -267,6 +284,12 @@ pub(crate) async fn serve<L: Accept>(
     let drain = CancelToken::new();
     let force = CancelToken::new();
     let mut tasks = TaskSet::default();
+    let acceptor = listener.acceptor();
+    // ADR 0009 section 8.5: the TLS listener offers `h2` by ALPN, whatever the caller's limits say.
+    let limits = HttpLimits {
+        http2: limits.http2 || acceptor.is_some(),
+        ..limits
+    };
     let protocols = Arc::new(Protocols::new(&limits));
     loop {
         let permit = tokio::select! {
@@ -302,7 +325,7 @@ pub(crate) async fn serve<L: Accept>(
             force.clone(),
         );
         // The permit and the count belong to the socket (the guard, shared by its IO wrapper and the connection task).
-        tasks.spawn(connection.run(stream, permit, counted));
+        tasks.spawn(connection.establish(stream, acceptor.clone(), permit, counted));
     }
     drop(listener);
     drain.cancel();
@@ -326,31 +349,35 @@ type AutoConn<S> = auto::UpgradeableConnection<'static, Io<S>, Tracking, SharedT
 /// HTTP/1 only is **not** `auto::Builder::http1_only`: hyper-util ignores it for
 /// `serve_connection_with_upgrades`, which a WebSocket needs, so a loopback listener would
 /// silently speak h2 too (ADR 0008 keeps it h1). It uses hyper's HTTP/1 connection directly.
-enum Protocols {
-    H1(http1::Builder),
-    /// The auto builder is made per connection: its executor is the connection's own.
-    Auto(HttpLimits),
+struct Protocols {
+    h1: http1::Builder,
+    /// The auto builder is made per connection (its executor is the connection's own): the limits
+    /// it needs, when HTTP/2 is offered at all.
+    auto: Option<HttpLimits>,
 }
 
 impl Protocols {
     fn new(limits: &HttpLimits) -> Self {
-        if limits.http2 {
-            Self::Auto(*limits)
-        } else {
-            let mut h1 = http1::Builder::new();
-            h1.timer(TokioTimer::new())
-                .header_read_timeout(limits.header_read_timeout);
-            Self::H1(h1)
+        let mut h1 = http1::Builder::new();
+        h1.timer(TokioTimer::new())
+            .header_read_timeout(limits.header_read_timeout);
+        Self {
+            h1,
+            auto: limits.http2.then_some(*limits),
         }
     }
 
-    fn serve<S>(&self, io: Io<S>, service: Tracking, exec: SharedTasks) -> Conn<S>
+    /// The machinery for one connection: HTTP/1 when HTTP/2 is not offered or when ALPN chose
+    /// `http/1.1`; the auto builder (h2, and h1 by its preface) otherwise.
+    fn serve<S>(&self, io: Io<S>, service: Tracking, exec: SharedTasks, alpn: Alpn) -> Conn<S>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        match self {
-            Self::H1(b) => Conn::H1(Box::pin(b.serve_connection(io, service).with_upgrades())),
-            Self::Auto(limits) => {
+        match self.auto.filter(|_| alpn != Alpn::Http1) {
+            None => Conn::H1(Box::pin(
+                self.h1.serve_connection(io, service).with_upgrades(),
+            )),
+            Some(limits) => {
                 let mut auto = auto::Builder::new(exec);
                 auto.http1()
                     .timer(TokioTimer::new())
@@ -475,12 +502,42 @@ impl Connection {
         }
     }
 
+    /// Runs the TLS handshake first when the listener has an acceptor, then [`Connection::run`].
+    /// The handshake holds the connection's permit and count, so it is under the cap, and ends by
+    /// the header timeout or a stop; a failed or abandoned one just drops them with the socket.
+    /// A plain listener goes straight to `run`.
+    async fn establish<S>(
+        self,
+        stream: S,
+        acceptor: Option<TlsAcceptor>,
+        permit: OwnedSemaphorePermit,
+        counted: Counted,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some(acceptor) = acceptor else {
+            self.run(Served::Plain(stream), Alpn::Unspecified, permit, counted)
+                .await;
+            return;
+        };
+        let within = self.limits.header_read_timeout;
+        match secure::handshake(&acceptor, stream, within, &self.drain).await {
+            Ok(served) => {
+                let alpn = served.alpn();
+                self.run(served, alpn, permit, counted).await;
+            }
+            Err(why) => {
+                tracing::debug!(%why, "closing a connection that did not complete the TLS handshake");
+            }
+        }
+    }
+
     /// Serves `stream` until it ends: by itself, by the idle bounds, by a handler's abort, or by
     /// a stop. A stop and an abort first ask for a graceful end (`GOAWAY` on h2); an abort and an
     /// idle close then force the close after [`ABORT_GRACE`]. Then the teardown runs in order.
     /// After an HTTP/1 upgrade the task lingers while the upgraded socket lives, so that an
     /// abort or a forced stop can still fail its I/O.
-    async fn run<S>(self, stream: S, permit: OwnedSemaphorePermit, counted: Counted)
+    async fn run<S>(self, stream: S, alpn: Alpn, permit: OwnedSemaphorePermit, counted: Counted)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -503,7 +560,7 @@ impl Connection {
         let service = Tracking::new(self.router.clone(), control.clone(), activity, self.peer);
         let exec = SharedTasks::new();
         let mut live = Live {
-            conn: self.protocols.serve(io, service, exec.clone()),
+            conn: self.protocols.serve(io, service, exec.clone(), alpn),
             _release: release,
         };
         let mut idle = pin!(idle(watcher, limits.header_read_timeout, limits.h2_idle));

@@ -8,6 +8,15 @@
 //! status, a refused connection, a closed one, a garbled answer or a stall is exit 1. The body is
 //! never read, so a hostile listener cannot make the probe allocate, and nothing is printed on
 //! success. No token or secret is involved.
+//!
+//! **TLS** (ADR 0016 section 4a): when `api.tls_cert_file` is set the listener speaks TLS, so the
+//! probe reads the first certificate of that file through the server's loader (`load_leaf`), and
+//! the handshake completes only if the server presents exactly that certificate and proves it
+//! holds its key (`wardenlens-tls`'s pinned connector: TLS 1.3 only, ALPN `http/1.1`, the literal
+//! IP as the server name, no name, chain or expiry check). A different certificate fails with
+//! "pinned leaf mismatch", which tells a rotation the server has not picked up yet (it reloads on
+//! SIGHUP or within 60 s) from a dead service. It must run as the service user. Without TLS keys
+//! the probe is plain HTTP, as before.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
@@ -18,9 +27,11 @@ use hyper::client::conn::http1;
 use hyper::{Method, Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
+use wardenlens_tls::{TlsConnector, TlsHandshakeError, TlsPolicyError, pinned_probe_connector};
 
 use super::{Context, report_error};
 use crate::config_file::{ConfigFileError, load, resolve_path};
+use crate::wiring::{TlsFileError, load_leaf};
 
 /// The probe's deadline.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -34,6 +45,16 @@ pub(crate) enum HealthError {
     /// The config could not be used.
     #[error(transparent)]
     Config(#[from] ConfigFileError),
+    /// The certificate file of the TLS listener cannot be used as the pin.
+    #[error(transparent)]
+    PinFile(#[from] TlsFileError),
+    /// The pinned connector cannot be built (not expected: the policy is fixed).
+    #[error("the TLS connector cannot be built")]
+    Connector(#[source] TlsPolicyError),
+    /// The TLS handshake did not complete: the server did not present the pinned certificate
+    /// (`pinned leaf mismatch`) or its key, or it is not speaking TLS.
+    #[error("the TLS handshake with the service failed")]
+    Tls(#[source] TlsHandshakeError),
     /// The async runtime could not be built.
     #[error("the runtime cannot be started")]
     Runtime(#[source] std::io::Error),
@@ -70,7 +91,14 @@ fn run(ctx: &Context<'_>) -> Result<(), HealthError> {
         .enable_all()
         .build()
         .map_err(HealthError::Runtime)?;
-    rt.block_on(probe(config.listen(), TIMEOUT))
+    let pin = config
+        .tls_files()
+        .map(|(cert, _key)| {
+            let leaf = load_leaf(cert)?;
+            pinned_probe_connector(&leaf).map_err(HealthError::Connector)
+        })
+        .transpose()?;
+    rt.block_on(probe_via(config.listen(), TIMEOUT, pin.as_ref()))
 }
 
 /// The address to connect to for a listen address: unspecified becomes loopback.
@@ -87,9 +115,20 @@ fn target(listen: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, listen.port())
 }
 
-/// One `GET /api/v1/health` against `listen`, within `deadline`.
+/// One plain `GET /api/v1/health` against `listen`, within `deadline`.
+#[cfg(test)]
 async fn probe(listen: SocketAddr, deadline: Duration) -> Result<(), HealthError> {
-    tokio::time::timeout(deadline, exchange(target(listen)))
+    probe_via(listen, deadline, None).await
+}
+
+/// One `GET /api/v1/health` against `listen`, within `deadline`: over TLS pinned by `pin` when
+/// the listener has TLS, plain HTTP otherwise.
+async fn probe_via(
+    listen: SocketAddr,
+    deadline: Duration,
+    pin: Option<&TlsConnector>,
+) -> Result<(), HealthError> {
+    tokio::time::timeout(deadline, exchange(target(listen), pin))
         .await
         .map_err(|_| HealthError::Timeout)?
 }
@@ -105,10 +144,27 @@ fn build_request(host: &str) -> Result<Request<Body>, HealthError> {
         .map_err(HealthError::Request)
 }
 
-async fn exchange(addr: SocketAddr) -> Result<(), HealthError> {
+async fn exchange(addr: SocketAddr, pin: Option<&TlsConnector>) -> Result<(), HealthError> {
     let stream = TcpStream::connect(addr)
         .await
         .map_err(HealthError::Connect)?;
+    match pin {
+        None => send_health(stream, addr).await,
+        Some(connector) => {
+            let tls = connector
+                .connect(addr.ip(), stream)
+                .await
+                .map_err(HealthError::Tls)?;
+            send_health(tls, addr).await
+        }
+    }
+}
+
+/// The HTTP/1.1 exchange over a connected stream, plain or TLS.
+async fn send_health<S>(stream: S, addr: SocketAddr) -> Result<(), HealthError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, connection) = http1::handshake::<_, Body>(TokioIo::new(stream))
         .await
         .map_err(HealthError::Http)?;
@@ -303,5 +359,105 @@ mod tests {
             log_format: crate::args::LogFormat::Text,
         };
         assert!(matches!(run(&ctx), Err(HealthError::Config(_))));
+    }
+
+    /// The pinned TLS probe (ADR 0016 section 4a), against loopback TLS servers made here.
+    mod pinned {
+        use wardenlens_tls::testing::impostor_server;
+        use wardenlens_tls::{ExpectedLeaf, ServerIdentity, ServerTlsConfig};
+
+        use super::*;
+        use crate::wiring::tls_fixtures::{Leaf, Pki};
+
+        /// A hang guard on the real clock; a refusal or a success is immediate.
+        const WITHIN: Duration = Duration::from_secs(30);
+
+        fn server(leaf: &Leaf) -> ServerTlsConfig {
+            ServerTlsConfig::new(
+                &ServerIdentity::from_pem(leaf.cert_pem.as_bytes(), leaf.key_pem.as_bytes())
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+
+        fn pinned_to(leaf: &Leaf) -> TlsConnector {
+            pinned_probe_connector(&ExpectedLeaf::from_pem(leaf.cert_pem.as_bytes()).unwrap())
+                .unwrap()
+        }
+
+        /// A TLS server on `bind` that answers one connection `200` after its request head.
+        async fn serve_tls(bind: &str, config: ServerTlsConfig) -> Option<SocketAddr> {
+            let listener = TcpListener::bind(bind).await.ok()?;
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (s, _) = listener.accept().await.unwrap();
+                if let Ok(mut tls) = config.acceptor().accept(s).await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                        .await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+            Some(addr)
+        }
+
+        async fn probe_pinned(addr: SocketAddr, to: &Leaf) -> Result<(), HealthError> {
+            probe_via(addr, WITHIN, Some(&pinned_to(to))).await
+        }
+
+        fn text(e: &HealthError) -> String {
+            crate::commands::error_chain(e)
+        }
+
+        #[tokio::test]
+        async fn it_accepts_the_configured_leaf_and_a_plain_probe_does_not_get_through() {
+            let leaf = Pki::new().leaf();
+            let addr = serve_tls("127.0.0.1:0", server(&leaf)).await.unwrap();
+            probe_pinned(addr, &leaf).await.unwrap();
+            let addr = serve_tls("127.0.0.1:0", server(&leaf)).await.unwrap();
+            assert!(probe(addr, WITHIN).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn it_refuses_another_leaf_of_the_same_name_as_a_pinned_leaf_mismatch() {
+            let pki = Pki::new();
+            let (pinned, served) = (pki.leaf(), pki.leaf());
+            let addr = serve_tls("127.0.0.1:0", server(&served)).await.unwrap();
+            let e = probe_pinned(addr, &pinned).await.unwrap_err();
+            assert!(
+                matches!(e, HealthError::Tls(TlsHandshakeError::PinnedLeafMismatch)),
+                "{e:?}"
+            );
+            assert!(text(&e).contains("pinned leaf mismatch"), "{}", text(&e));
+        }
+
+        #[tokio::test]
+        async fn it_refuses_the_configured_leaf_presented_with_another_private_key() {
+            let pki = Pki::new();
+            let (pinned, other) = (pki.leaf(), pki.leaf());
+            let config =
+                impostor_server(pinned.cert_pem.as_bytes(), other.key_pem.as_bytes()).unwrap();
+            let addr = serve_tls("127.0.0.1:0", config).await.unwrap();
+            let e = probe_pinned(addr, &pinned).await.unwrap_err();
+            assert!(
+                matches!(e, HealthError::Tls(TlsHandshakeError::BadSignature)),
+                "{e:?}"
+            );
+        }
+
+        /// A specific-address bind (ADR 0016 4a obligation 5): the probe targets the configured
+        /// address as it is, and the server name is that literal IP, which the server ignores.
+        /// (The derivation itself is unit-tested in `wardenlens-tls`.)
+        #[tokio::test]
+        async fn it_works_against_a_listener_bound_to_a_specific_address() {
+            let leaf = Pki::new().leaf();
+            let Some(addr) = serve_tls("127.0.0.2:0", server(&leaf)).await else {
+                return;
+            };
+            assert_eq!(addr.ip().to_string(), "127.0.0.2");
+            probe_pinned(addr, &leaf).await.unwrap();
+        }
     }
 }

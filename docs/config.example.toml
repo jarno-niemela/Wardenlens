@@ -16,7 +16,11 @@ allow_unspecified_bind = false
 # other subscribers, so it is refused unless you opt in.
 allow_cgnat_bind = false
 # TLS (ADR 0009): required unless `listen` is loopback. Set both files or neither, absolute paths.
-# A certificate chain and its private key, both PEM. Opening them is the server's job, not the config check's.
+# A certificate chain and its private key, both PEM. Opening them is the server's job, not the config check's:
+# `serve` reads them at start-up and refuses to start when either is unusable. The key must be a regular file
+# owned by the service user with no group or other access (mode 0600), and neither file may be a symlink.
+# The listener then speaks TLS 1.3 only, with ALPN h2 and http/1.1. It re-reads both files on SIGHUP and when
+# either changes (checked every 60 s); a failed reload keeps the certificate in use and logs a warning.
 # tls_cert_file = "/srv/wardenlens/tls/cert.pem"
 # tls_key_file = "/srv/wardenlens/tls/key.pem"
 # Origins a browser may use, at most 16, `scheme://host[:port]` and nothing else (no path, wildcard or

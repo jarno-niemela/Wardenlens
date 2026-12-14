@@ -3532,6 +3532,7 @@ dependencies = [
  "clap",
  "hyper",
  "hyper-util",
+ "rcgen",
  "rustix",
  "secrecy",
  "serde_json",
@@ -3553,6 +3554,7 @@ dependencies = [
  "wardenlens-recorder",
  "wardenlens-secrets",
  "wardenlens-storage",
+ "wardenlens-tls",
  "wardenlens-vault",
  "zeroize",
 ]
