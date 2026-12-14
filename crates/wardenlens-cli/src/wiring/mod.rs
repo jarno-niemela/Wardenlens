@@ -60,6 +60,7 @@ mod lock;
 mod sessions;
 mod status;
 mod storage_task;
+mod tls;
 mod ui;
 
 use std::future::Future;
@@ -99,6 +100,7 @@ use self::index::{BackgroundIndex, SharedIndex};
 pub(crate) use self::limits::raise_nofile_limit;
 use self::status::{Directory, Links, Snapshots, track_link};
 use self::storage_task::Wake;
+pub(crate) use self::tls::{RELOAD_POLL, TlsFileError, TlsFiles, TlsListener, load as load_tls};
 
 /// Segment size cap handed to the segmenter (ADR 0005 section 2: 1 GiB).
 const MAX_SEGMENT_BYTES: u64 = 1 << 30;
