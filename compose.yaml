@@ -79,6 +79,6 @@ secrets:
   # The TLS certificate chain and private key (docs/deploy.md). Same rules as the vault key: outside every work tree,
   # owned by the container uid, key mode 0400. Never ./secrets/ inside the repository.
   wardenlens_tls_cert:
-    file: ${WARDENLENS_TLS_CERT_FILE:-/etc/wardenlens/tls/server.crt}
+    file: ${WARDENLENS_TLS_CERT_FILE_HOST:-/etc/wardenlens/tls/server.crt}
   wardenlens_tls_key:
-    file: ${WARDENLENS_TLS_KEY_FILE:-/etc/wardenlens/tls/server.key}
+    file: ${WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server.key}

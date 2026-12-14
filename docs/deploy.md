@@ -119,7 +119,7 @@ is passed with `sudo env NAME=value ... setpriv ...`. If you prefer a host accou
 
 * `api.listen = "0.0.0.0:8080"` with `api.allow_unspecified_bind = true`. On Docker's default bridge network the process has to
   listen on all container interfaces; this is safe only because compose publishes the port on **one host address**, set by
-  `WARDENLENS_LAN_ADDR` (default `127.0.0.1`). The publish address is never `0.0.0.0` by default. Set it to the host's LAN address in `.env`.
+  `WARDENLENS_LAN_ADDR` (default `127.0.0.1`). The publish address is never `0.0.0.0` by default. **Keep it on `127.0.0.1` until #295 lands** (see TLS): today the port serves plain HTTP, and a password or token sent to it from the LAN crosses the network unencrypted. Set it to the host's LAN address in `.env` only after #295.
 * **Host networking and WS-Discovery.** WS-Discovery multicast does not cross the default bridge network. If you use
   `network_mode: host` for discovery, remove the `ports:` entry, set `api.listen` to the host's specific LAN address and leave
   `allow_unspecified_bind = false`: the API must not bind `0.0.0.0` then.
@@ -136,18 +136,22 @@ TLS is mandatory on every non-loopback listener (ADR 0009 section 8.1), and the 
 files to be set: without them the container exits with `invalid config: api.listen is not loopback and api.tls_cert_file /
 api.tls_key_file are not both set`.
 
-> **Until #295 lands, `serve` requires the TLS files but does not use them.** The TLS listener is task #295; today `serve` serves
-> **plain HTTP** and logs `api.tls_cert_file is set but this listener serves plain HTTP`. So today:
+> **Until #295 lands, `serve` requires the TLS files but does not use them, and a Docker deployment accepts no browser login.** The TLS
+> listener is task #295; today `serve` serves **plain HTTP** and logs `api.tls_cert_file is set but this listener serves plain HTTP`.
+> The login route refuses `403 insecure_transport` when the listener has no TLS and the peer is not loopback (ADR 0009 sections 5.1 and
+> 8.8). Under compose's bridge network the peer is the bridge gateway, never loopback, so **no browser login works from any address,
+> `localhost` included.** Recording, the health check (`wardenlens health`) and the container's health still work. Two ways out:
 >
-> * Open `http://localhost:8080/` (not `https://`), and list `http://localhost:8080` in `api.allowed_origins`. Plain `http` is accepted
->   as an origin for a loopback host only (`localhost`, `127.0.0.1`, `[::1]`).
-> * Because the TLS files are set, the session cookie is marked `Secure` (ADR 0009 section 8.7). A browser accepts a `Secure` cookie over
->   plain http only on `localhost`. **A login from a LAN address over plain http therefore does not work until #295 lands.**
-> * The certificate and key can be any valid pair for now; nothing reads them. The sections below prepare them so the deployment needs no
->   change when #295 lands.
+> * wait for #295; or
+> * run on the host instead of in Docker, with a loopback `api.listen` (ADR 0009 section 8.8 (b)); this guide has no host-install
+>   section, see the ADR. (Do not switch the compose file to `network_mode: host`: `scripts/tests/docker.test.sh` flags it.)
+>
+> **Do not set a LAN address in `WARDENLENS_LAN_ADDR` until #295 lands:** the port serves plain HTTP, and a password or token sent to it
+> crosses the network unencrypted. `docker/env.example` ships `127.0.0.1`. The certificate and key can be any valid pair for now; nothing
+> reads them. The sections below prepare them so the deployment needs no change when #295 lands.
 
-The host paths come from `.env`: `WARDENLENS_TLS_CERT_FILE` (default `/etc/wardenlens/tls/server.crt`, the certificate chain, leaf first)
-and `WARDENLENS_TLS_KEY_FILE` (default `/etc/wardenlens/tls/server.key`, the private key). Like the vault key they stay outside every work
+The host paths come from `.env`: `WARDENLENS_TLS_CERT_FILE_HOST` (default `/etc/wardenlens/tls/server.crt`, the certificate chain, leaf first)
+and `WARDENLENS_TLS_KEY_FILE_HOST` (default `/etc/wardenlens/tls/server.key`, the private key). Like the vault key they stay outside every work
 tree (never `./secrets/`) and out of backups, and like the vault key compose does not change their owner or mode: make them owned by the
 container uid, the private key mode `0400`.
 
@@ -157,6 +161,7 @@ container uid, the private key mode `0400`.
 d=$(mktemp -d)
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
     -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+    -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
     -keyout "$d"/server.key -out "$d"/server.crt
 sudo install -d -o 10001 -g 10001 -m 0700 /etc/wardenlens/tls
 sudo install -o 10001 -g 10001 -m 0444 "$d"/server.crt /etc/wardenlens/tls/server.crt
@@ -164,8 +169,11 @@ sudo install -o 10001 -g 10001 -m 0400 "$d"/server.key /etc/wardenlens/tls/serve
 rm -rf "$d"
 ```
 
-Use the uid you set in `WARDENLENS_UID` if it is not 10001. Then set the origins below and `docker compose up -d`. Today, open
-`http://localhost:8080/` (or the port in `WARDENLENS_API_PORT`).
+Use the uid you set in `WARDENLENS_UID` if it is not 10001. Then set the origins below and `docker compose up -d`.
+
+The recipe gives a bare self-signed leaf, with `CA:FALSE` and `serverAuth` so it is at least a valid end-entity certificate. ADR 0009
+section 8.4 recommends a local CA with a `CA:FALSE` leaf over a bare self-signed leaf (the CA key stays off the NVR host and the
+browsers trust the CA once); task #329 brings that recipe to this guide.
 
 **After #295 lands:** open `https://localhost:8080/`. A self-signed certificate is not signed by an authority the browser trusts, so the
 browser then shows a full-page warning ("Your connection is not private", `NET::ERR_CERT_AUTHORITY_INVALID`) on the first visit. For a
@@ -175,11 +183,11 @@ long-lived deployment: use a real one.
 ### A real certificate
 
 Obtain a certificate for the name browsers will use (for example `nvr.example`, from a public CA or your own CA that the browsers
-trust), point `WARDENLENS_TLS_CERT_FILE` at the full chain (leaf first, then intermediates) and `WARDENLENS_TLS_KEY_FILE` at its private key,
+trust), point `WARDENLENS_TLS_CERT_FILE_HOST` at the full chain (leaf first, then intermediates) and `WARDENLENS_TLS_KEY_FILE_HOST` at its private key,
 both PEM, both owned by the container uid, the key mode `0400`. The certificate's subject alternative names must include the host name
-(or address) in the URL. (After #295 lands, the listener is meant to use these files; how a renewed certificate is picked up, at start-up
-or live, is #295's to define. Until then recreate the container with `docker compose up -d --force-recreate` after replacing a file, as
-for a rotated vault key.)
+(or address) in the URL. ADR 0009 section 8.6 defines the reload for #295 (`SIGHUP` plus a 60 s fingerprint poll); until #295 lands nothing reads the files. The
+files are single-file bind mounts, so replacing one (a new inode, which is what a renewal tool does) is never seen by a running
+container: after replacing a file, recreate the container with `docker compose up -d --force-recreate`, as for a rotated vault key.
 
 ### `api.allowed_origins`
 
@@ -188,22 +196,21 @@ The login refuses a browser origin that is not listed (ADR 0009 section 4.2), an
 port of the **published** address, no path and no trailing slash. At most 16 entries.
 
 ```toml
-# today (before #295), plain http on loopback only
-allowed_origins = ["http://localhost:8080", "http://127.0.0.1:8080"]
 # after #295, self-signed local look
 allowed_origins = ["https://localhost:8080", "https://127.0.0.1:8080"]
 # after #295, a real name, and a LAN address on a non-default port
 allowed_origins = ["https://nvr.example:8080", "https://192.0.2.10:8443"]
 ```
 
-(An origin without a port means the scheme's default port, 443 for `https`.)
+Plain `http` is accepted as an origin for a loopback host only. (An origin without a port means the scheme's default port, 443 for `https`.)
 
 ### Upgrading a deployment from before ADR 0009
 
 A deployment whose `/etc/wardenlens/wardenlens.toml` was copied before ADR 0009 has no TLS keys and no origins, and the current image
-refuses to start with it. Before `docker compose up -d` with the new image:
+refuses to start with it. Before `docker compose up -d` with the new image (and note that until #295 lands a Docker deployment accepts
+no browser login and its published port must stay on `127.0.0.1`, see TLS above):
 
-1. Create the certificate and key as above and set the two `WARDENLENS_TLS_*_FILE` variables in `.env` if you use other paths.
+1. Create the certificate and key as above and set the two `WARDENLENS_TLS_*_FILE_HOST` variables in `.env` if you use other paths.
 2. Add to the `[api]` table of your config: `tls_cert_file = "/run/secrets/wardenlens_tls_cert"`,
    `tls_key_file = "/run/secrets/wardenlens_tls_key"` and an `allowed_origins` list as above. Compare it with `docs/config.docker.toml`.
 3. Pull the new `compose.yaml` (it declares the two secrets). `scripts/tests/docker.test.sh` fails when a `/run/secrets/...` path

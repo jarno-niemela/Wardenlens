@@ -104,6 +104,11 @@ check_compose() {
   ncontains "$f" '0\.0\.0\.0' && echo "compose.yaml names 0.0.0.0"
   ncontains "$f" '\./secrets|\./.*\.key' && echo "a secret source inside the work tree"
   ncontains "$f" 'WARDENLENS_VAULT_KEY[^_F]|WARDENLENS_VAULT_KEY:|WARDENLENS_VAULT_KEY=' && echo "key material in an environment variable"
+  contains "$f" '^ +file: \$\{WARDENLENS_TLS_CERT_FILE_HOST:-/etc/wardenlens/tls/server\.crt\}$' || echo "TLS cert secret source is not \${WARDENLENS_TLS_CERT_FILE_HOST:-/etc/wardenlens/tls/server.crt}"
+  contains "$f" '^ +file: \$\{WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server\.key\}$' || echo "TLS key secret source is not \${WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server.key}"
+  # A secret sourced from an environment variable, or key material in the service environment, puts the key in the environment.
+  ncontains "$f" '^ +environment: +[^ ]' && echo "a secret is sourced with environment: instead of file:"
+  grep -vE '^[[:space:]]*#' "$f" | grep 'WARDENLENS_TLS_KEY' | grep -qv 'WARDENLENS_TLS_KEY_FILE_HOST' && echo "TLS key material in an environment variable"
   contains "$f" 'WARDENLENS_HOT_HOST:-/srv/wardenlens/recordings' || echo "hot host default missing"
   contains "$f" 'WARDENLENS_ARCHIVE_HOST:-/srv/wardenlens/archive' || echo "archive host default missing"
   contains "$f" 'target: /var/lib/wardenlens$' || echo "state volume missing"
@@ -114,8 +119,24 @@ check_compose() {
 # non-comment lines is a secret declared at the top level of compose.yaml AND mounted for the service.
 check_secrets() {
   local cfg=$1 f=$2 name declared mounted
-  declared=$(awk '/^[^ #]/{s = ($0 ~ /^secrets:/); next} s && /^  [A-Za-z0-9_.-]+:/{sub(/^  /, ""); sub(/:.*/, ""); print}' "$f")
-  mounted=$(awk '/^    secrets:/{m=1; next} m && /^ *#/{next} m && /^      - /{sub(/^      - /, ""); sub(/[ ].*/, ""); print; next} {m=0}' "$f")
+  # Top-level secret names (comments and blank lines skipped).
+  declared=$(awk '/^[[:space:]]*(#|$)/{next} /^[^ ]/{s = ($0 ~ /^secrets:/); next} s && /^  [A-Za-z0-9_.-]+:/{sub(/^  /, ""); sub(/:.*/, ""); print}' "$f")
+  # Names mounted under /run/secrets by the wardenlens service only: a short-form item (quotes stripped), or a long-form item
+  # (`- source: NAME`, renamed by `target:` when present).
+  mounted=$(awk '
+    function flush() { if (long) print (tgt != "" ? tgt : src); long = 0; src = ""; tgt = "" }
+    function val(l) { sub(/^[^:]*:[ \t]*/, "", l); sub(/[ \t]+#.*/, "", l); gsub(/["\x27]/, "", l); sub(/[ \t]+$/, "", l); return l }
+    /^[[:space:]]*(#|$)/ {next}
+    /^[^ ]/ {flush(); top = $0; svc = ""; insec = 0; next}
+    top ~ /^services:/ && /^  [^ ]/ {flush(); svc = $0; sub(/^  /, "", svc); sub(/:.*/, "", svc); insec = 0; next}
+    svc != "wardenlens" {next}
+    /^    [^ ]/ {flush(); insec = ($0 ~ /^    secrets:/); next}
+    insec && /^      - / {
+      flush(); l = $0; sub(/^      - /, "", l)
+      if (l ~ /^source:/) { long = 1; src = val(l) } else { sub(/[ \t]+#.*/, "", l); gsub(/["\x27]/, "", l); sub(/[ \t]+$/, "", l); print l }
+      next }
+    insec && long && /^        target:/ {tgt = val($0); next}
+    END {flush()}' "$f")
   local -a names=()
   mapfile -t names < <(cat "$cfg" "$f" | grep -vE '^[[:space:]]*#' | grep -oE '/run/secrets/[A-Za-z0-9_.-]+' | sed 's#^/run/secrets/##' | sort -u)
   [[ ${#names[@]} -gt 0 ]] || echo "no /run/secrets path found in the config or compose.yaml"
@@ -129,6 +150,16 @@ check_secrets() {
   done
   return 0
 }
+# check_lan ENV_EXAMPLE DEPLOY_MD (#690): while deploy.md carries the #295 note (the port serves plain HTTP), an uncommented
+# WARDENLENS_LAN_ADDR in env.example is a loopback address.
+check_lan() {
+  local env=$1 doc=$2 v
+  grep -qF 'Until #295 lands' "$doc" || return 0
+  while read -r v; do
+    [[ $v =~ ^127(\.[0-9]{1,3}){3}$ || $v == localhost || $v == '[::1]' ]] || echo "WARDENLENS_LAN_ADDR=$v is not loopback while the port serves plain HTTP (#295)"
+  done < <(grep -vE '^[[:space:]]*#' "$env" | sed -nE 's/^[[:space:]]*WARDENLENS_LAN_ADDR=[[:space:]]*//p' | sed -E 's/[[:space:]]+$//')
+  return 0
+}
 
 expect_clean() { local name=$1 out; shift; out=$("$@"); if [[ -z $out ]]; then ok "$name"; else bad "$name: $out"; fi; }
 expect_flagged() { local name=$1 pat=$2 out; shift 2; out=$("$@"); if grep -q -- "$pat" <<<"$out"; then ok "$name"; else bad "$name (got: ${out:-nothing})"; fi; }
@@ -138,7 +169,8 @@ expect_clean "the repository .dockerignore has every entry" check_dockerignore "
 expect_clean "the repository .gitignore has the secret entries" check_gitignore "$gi"
 expect_clean "the Dockerfile is pinned, multi-stage, non-root and curl-free" check_dockerfile "$df"
 expect_clean "compose.yaml carries every required setting" check_compose "$cf"
-cc=$root/docs/config.docker.toml
+cc=$root/docs/config.docker.toml ee=$root/docker/env.example dd=$root/docs/deploy.md
+expect_clean "env.example keeps the published port on loopback while the port serves plain HTTP" check_lan "$ee" "$dd"
 expect_clean "every /run/secrets path in the config and compose.yaml is a declared, mounted secret" check_secrets "$cc" "$cf"
 
 # Mutants: each check must be able to fail.
@@ -218,14 +250,49 @@ expect_flagged "key material in the environment is flagged" "environment" check_
 expect_flagged "a config secret path that compose.yaml does not declare is flagged" "wardenlens_other.*not declared" check_secrets "$tmp/cc" "$cf"
 grep -vxF '      - wardenlens_tls_cert' "$cf" >"$tmp/cf"
 expect_flagged "a declared secret that the service does not mount is flagged" "wardenlens_tls_cert is not mounted" check_secrets "$cc" "$tmp/cf"
-grep -vxF '      - wardenlens_tls_key' "$cf" | grep -vxF '  wardenlens_tls_key:' | grep -v 'WARDENLENS_TLS_KEY_FILE' >"$tmp/cf"
-expect_flagged "a config path whose secret is neither declared nor mounted is flagged" "wardenlens_tls_key not declared\|wardenlens_tls_key is named" check_secrets "$cc" "$tmp/cf"
+grep -vxF '      - wardenlens_tls_key' "$cf" | grep -vxF '  wardenlens_tls_key:' | grep -v 'WARDENLENS_TLS_KEY_FILE_HOST' >"$tmp/cf"
+expect_flagged "a config path whose secret is neither declared nor mounted is flagged" "wardenlens_tls_key is named" check_secrets "$cc" "$tmp/cf"
 sed -E 's#^(  wardenlens_tls_key:)$#  wardenlens_unused:\n    file: /etc/wardenlens/tls/unused\n\1#' "$cf" >"$tmp/cf"
 expect_flagged "a declared secret nobody mounts is flagged" "wardenlens_unused is declared but not mounted" check_secrets "$cc" "$tmp/cf"
 sed -E 's#WARDENLENS_VAULT_KEY_FILE: /run/secrets/wardenlens_vault_key#&\n      WARDENLENS_X: /run/secrets/wardenlens_env_only#' "$cf" >"$tmp/cf"
 expect_flagged "a compose environment secret path that is not declared is flagged" "wardenlens_env_only" check_secrets "$cc" "$tmp/cf"
 : >"$tmp/empty"
 expect_flagged "files that name no secret are flagged" "no /run/secrets path" check_secrets "$tmp/empty" "$tmp/empty"
+
+for v in 192.0.2.10 0.0.0.0 127.0.0.1.evil.invalid ''; do
+  sed -E "s#^WARDENLENS_LAN_ADDR=.*#WARDENLENS_LAN_ADDR=$v#" "$ee" >"$tmp/ee"
+  expect_flagged "an env.example LAN address '$v' is flagged while the plain-HTTP note stands" "not loopback" check_lan "$tmp/ee" "$dd"
+done
+{ cat "$ee"; echo 'WARDENLENS_LAN_ADDR=192.0.2.10'; } >"$tmp/ee"
+expect_flagged "a second, uncommented LAN address is flagged" "not loopback" check_lan "$tmp/ee" "$dd"
+sed -E 's#^WARDENLENS_LAN_ADDR=.*#WARDENLENS_LAN_ADDR=192.0.2.10#' "$ee" >"$tmp/ee"; grep -vF 'Until #295 lands' "$dd" >"$tmp/dd"
+expect_clean "a LAN address is accepted once deploy.md no longer carries the #295 note" check_lan "$tmp/ee" "$tmp/dd"
+# TLS default and secret-source mutants (#690).
+for d in 'secrets/server.key' './tls/server.key' 'server.key' 'tls/server.pem' '/etc/wardenlens/tls/other.key'; do
+  sed -E "s#WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server.key#WARDENLENS_TLS_KEY_FILE_HOST:-$d#" "$cf" >"$tmp/cf"
+  expect_flagged "a TLS key default '$d' is flagged" "TLS key secret source" check_compose "$tmp/cf"
+done
+for d in './tls/server.crt' 'server.crt' 'tls/server.pem'; do
+  sed -E "s#WARDENLENS_TLS_CERT_FILE_HOST:-/etc/wardenlens/tls/server.crt#WARDENLENS_TLS_CERT_FILE_HOST:-$d#" "$cf" >"$tmp/cf"
+  expect_flagged "a TLS cert default '$d' is flagged" "TLS cert secret source" check_compose "$tmp/cf"
+done
+sed -E 's#^( +WARDENLENS_VAULT_KEY_FILE: .*)#\1\n      WARDENLENS_TLS_KEY: x#' "$cf" >"$tmp/cf"
+expect_flagged "TLS key material in the environment is flagged" "TLS key material" check_compose "$tmp/cf"
+sed -E 's#^    file: \$\{WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server.key\}$#    environment: WARDENLENS_TLS_KEY_PEM#' "$cf" >"$tmp/cf"
+expect_flagged "a TLS key secret sourced with environment: is flagged" "environment:" check_compose "$tmp/cf"
+# check_secrets: comments, the service scope and the long and quoted forms.
+{ echo '# x = "/run/secrets/ghost"'; cat "$cc"; } >"$tmp/cc"
+expect_clean "a config comment naming a /run/secrets path is ignored" check_secrets "$tmp/cc" "$cf"
+grep -vxF '      - wardenlens_tls_key' "$cf" | sed -E 's#^(    healthcheck:)$#    ports:\n      - wardenlens_tls_key\n\1#' >"$tmp/cf"
+expect_flagged "a list item under another key of the service is not a mount" "wardenlens_tls_key is not mounted" check_secrets "$cc" "$tmp/cf"
+grep -vxF '      - wardenlens_tls_key' "$cf" | sed -E 's#^(secrets:)$#  sidecar:\n    image: busybox\n    secrets:\n      - wardenlens_tls_key\n\n\1#' >"$tmp/cf"
+expect_flagged "a TLS key mounted only by another service is flagged" "wardenlens_tls_key is not mounted" check_secrets "$cc" "$tmp/cf"
+sed -E 's#^      - wardenlens_tls_cert$#      - source: wardenlens_tls_cert#' "$cf" >"$tmp/cf"
+expect_clean "a long-form mount is accepted" check_secrets "$cc" "$tmp/cf"
+sed -E 's#^      - wardenlens_tls_cert$#      - source: wardenlens_tls_cert\n        target: other#' "$cf" >"$tmp/cf"
+expect_flagged "a long-form mount that renames the target is flagged" "wardenlens_tls_cert is not mounted" check_secrets "$cc" "$tmp/cf"
+sed -E 's#^      - wardenlens_tls_cert$#      - "wardenlens_tls_cert"#' "$cf" >"$tmp/cf"
+expect_clean "a quoted short-form mount is accepted" check_secrets "$cc" "$tmp/cf"
 
 # If Docker Compose is installed, it must accept the file and resolve the defaults safely (no daemon needed).
 if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
