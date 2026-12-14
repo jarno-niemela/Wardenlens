@@ -495,6 +495,19 @@ impl FocusKey {
     }
 }
 
+/// The tile that takes focus when the tile that had it is gone (#619), as an index into the tiles in visual order: the roving tile
+/// if it is shown, else the tile now at its old visual place `place` (the last tile when the grid is shorter now); `None` for an
+/// empty grid.
+#[must_use]
+pub fn restore_target(roving: Option<&str>, place: usize, shown: &[String]) -> Option<usize> {
+    let last = shown.len().checked_sub(1)?;
+    Some(
+        roving
+            .and_then(|id| shown.iter().position(|x| x == id))
+            .unwrap_or_else(|| place.min(last)),
+    )
+}
+
 /// The one tile link in the page's tab order (a roving tabindex, #619), as an index into the tiles in visual order: the tile that
 /// holds the roving place if it is shown, else the first visual tile; `None` for an empty grid.
 #[must_use]
@@ -926,6 +939,29 @@ mod tests {
         assert_eq!(tab_stop(Some("gone"), &shown), Some(0));
         assert_eq!(tab_stop(None, &[]), None);
         assert_eq!(tab_stop(Some("a"), &[]), None);
+    }
+
+    #[test]
+    fn a_gone_tile_hands_focus_to_the_tile_at_its_old_place() {
+        let shown = id_list(&["b", "a", "c"]);
+        assert_eq!(
+            restore_target(Some("c"), 0, &shown),
+            Some(2),
+            "a shown roving tile keeps focus"
+        );
+        assert_eq!(
+            restore_target(Some("gone"), 1, &shown),
+            Some(1),
+            "else the old place"
+        );
+        assert_eq!(restore_target(None, 2, &shown), Some(2));
+        assert_eq!(
+            restore_target(Some("gone"), 9, &shown),
+            Some(2),
+            "past the end: the last tile"
+        );
+        assert_eq!(restore_target(Some("gone"), 0, &[]), None);
+        assert_eq!(restore_target(None, 0, &[]), None);
     }
 
     #[test]

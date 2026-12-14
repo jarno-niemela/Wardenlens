@@ -237,6 +237,19 @@ pub fn focus_came_from_after(
         && !grid.contains(Some(&from))
 }
 
+/// Whether focus is on the page itself (no element holds it): the document's body, or nothing.
+pub fn focus_on_page() -> bool {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    match document.active_element() {
+        None => true,
+        Some(a) => {
+            document.body().is_some_and(|b| a.is_same_node(Some(&b))) || a.tag_name() == "HTML"
+        }
+    }
+}
+
 /// The current time, UTC Unix milliseconds.
 #[expect(
     clippy::as_conversions,

@@ -232,10 +232,12 @@ async fn a_reorder_that_pushes_the_focused_tile_into_overflow_does_not_drop_focu
                 .unwrap()
                 .as_u64()
                 .unwrap();
-            assert!(visible < 3, "precondition: an overflowing grid at 360 px, got {visible} shown");
+            assert_eq!(visible, 1, "precondition: one tile shown at 360 px");
             let last_shown = page.evaluate(&format!("{VISUAL}.at(-1)")).await.unwrap();
             let last_shown = last_shown.as_str().unwrap().to_owned();
-            focus(f, &link_of(&last_shown)).await;
+            // Keyboard-driven (the pin is for keyboard focus): Tab from the element before the grid enters at the only tile.
+            focus(f, "#before").await;
+            press(&page, "Tab", 9, false).await;
             wait_active(f, &last_shown).await;
             // `cam-yard` (not shown) gets motion and moves first: the last shown tile drops out.
             let mover = if last_shown == "cam-yard" { "cam-main" } else { "cam-yard" };

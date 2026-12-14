@@ -383,3 +383,204 @@ async fn a_camera_in_the_overflow_with_motion_does_not_push_the_focused_tile_out
     .await
     .expect("the test hung");
 }
+
+/// A left mouse button press (and, with `release`, the release) at the centre of the element `selector`.
+async fn mouse(page: &Session, selector: &str, release: bool) {
+    let at = page
+        .evaluate(&format!(
+            "(() => {{ const b = document.querySelector({}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; }})()",
+            json!(selector)
+        ))
+        .await
+        .unwrap();
+    let x = at.get(0).and_then(serde_json::Value::as_f64).unwrap();
+    let y = at.get(1).and_then(serde_json::Value::as_f64).unwrap();
+    let kinds: &[&str] = if release {
+        &["mousePressed", "mouseReleased"]
+    } else {
+        &["mousePressed"]
+    };
+    for kind in kinds {
+        page.send(
+            "Input.dispatchMouseEvent",
+            json!({ "type": kind, "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A plain mouse press on the tab stop tile while the element after the grid has focus is a click, not a Shift+Tab entry: focus
+/// goes to the tile that was pressed, not to the last visual tile.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_mouse_press_on_the_stop_tile_with_focus_after_the_grid_is_not_redirected() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            open_live(f).await;
+            let page = f.page();
+            mouse(&page, "#after", true).await;
+            wait_active(f, "after").await;
+            assert_eq!(page.evaluate(TAB_ORDER).await.unwrap(), json!(["cam-sub"]));
+            mouse(
+                &page,
+                ".live-tile[data-camera-id=\"cam-sub\"] .tile-open",
+                false,
+            )
+            .await;
+            wait_active(f, "cam-sub").await;
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// At 360 px one tile is shown. A mouse user opens it full screen and closes it with Escape (the close puts focus back on the
+/// tile). Motion on a camera in the overflow then takes the shown place: the pin is for keyboard focus only.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn after_a_mouse_full_screen_round_trip_motion_on_an_overflow_camera_is_shown() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            open_live(f).await;
+            let page = f.page();
+            f.set_view(360, Theme::Light).await.unwrap();
+            f.wait_for("Number(document.getElementById('live-grid').dataset.visible) === 1 && document.querySelectorAll('.live-tile').length === 1")
+                .await
+                .unwrap();
+            let shown = page
+                .evaluate("document.querySelector('.live-tile').dataset.cameraId")
+                .await
+                .unwrap();
+            let shown = shown.as_str().unwrap().to_owned();
+            mouse(&page, ".live-tile .tile-open", true).await;
+            f.wait_for("!!document.getElementById('live-full')").await.unwrap();
+            press(&page, "Escape", "Escape", 27, false, None).await;
+            f.wait_for("location.pathname === '/live' && !document.getElementById('live-full')")
+                .await
+                .unwrap();
+            wait_active(f, &shown).await;
+            let mover = if shown == "cam-yard" { "cam-main" } else { "cam-yard" };
+            open_motion(f, 5, mover);
+            f.wait_for(&format!("document.querySelector('.live-tile')?.dataset.cameraId === {}", json!(mover)))
+                .await
+                .unwrap();
+            // Focus was not left on the page: it moved to the tile that is now at the old place.
+            wait_active(f, mover).await;
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A tile with keyboard focus is pinned, but not while the window is blurred (a wall display nobody is at): after a window blur,
+/// motion on an overflow camera takes the one shown place, and focus goes to the tile now there.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_blurred_window_does_not_pin_the_focused_tile() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            open_live(f).await;
+            let page = f.page();
+            f.set_view(360, Theme::Light).await.unwrap();
+            f.wait_for("Number(document.getElementById('live-grid').dataset.visible) === 1 && document.querySelectorAll('.live-tile').length === 1")
+                .await
+                .unwrap();
+            let shown = page
+                .evaluate("document.querySelector('.live-tile').dataset.cameraId")
+                .await
+                .unwrap();
+            let shown = shown.as_str().unwrap().to_owned();
+            focus(f, "#before").await;
+            tab(f, false, &shown).await;
+            page.evaluate("window.dispatchEvent(new FocusEvent('blur')); true")
+                .await
+                .unwrap();
+            let mover = if shown == "cam-yard" { "cam-main" } else { "cam-yard" };
+            open_motion(f, 6, mover);
+            f.wait_for(&format!("document.querySelector('.live-tile')?.dataset.cameraId === {}", json!(mover)))
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// The held Shift+Tab flag is cleared by a window blur, a hidden page and a press, and is never set by Ctrl+Shift+Tab. With the
+/// key-up lost, a later script or pointer focus of the tab stop tile coming from after the grid is not a backwards entry.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_lost_shift_tab_key_up_never_redirects_a_later_focus() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            // Headless Chrome gives the page no system focus, and then `focus()` fires no focus events.
+            f.page()
+                .send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))
+                .await
+                .unwrap();
+            sign_in(f).await;
+            open_live(f).await;
+            let page = f.page();
+            let stop = ".live-tile[data-camera-id=\"cam-sub\"] .tile-open";
+            // (what the page is told after the lost key-up, the Shift+Tab modifiers)
+            let cases = [
+                ("window.dispatchEvent(new FocusEvent('blur')); true", 8_u32),
+                ("document.dispatchEvent(new Event('visibilitychange', { bubbles: true })); true", 8),
+                ("window.dispatchEvent(new PointerEvent('pointerdown')); true", 8),
+                ("true", 10),
+            ];
+            for (clear, modifiers) in cases {
+                focus(f, "#before").await;
+                page.send(
+                    "Input.dispatchKeyEvent",
+                    json!({ "type": "rawKeyDown", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "modifiers": modifiers }),
+                )
+                .await
+                .unwrap();
+                page.evaluate(clear).await.unwrap();
+                focus(f, "#after").await;
+                wait_active(f, "after").await;
+                focus(f, stop).await;
+                wait_active(f, "cam-sub").await;
+                // The key-up comes at last, as it would have.
+                page.send(
+                    "Input.dispatchKeyEvent",
+                    json!({ "type": "keyUp", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9 }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(page.evaluate(ACTIVE).await.unwrap(), "cam-sub", "after {clear} with modifiers {modifiers}");
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}

@@ -34,12 +34,13 @@ use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
     FocusKey, GridPrefs, Load, Notice, TileState, dedupe_by_id, flag, focus_step, hooks,
-    may_start_refresh, offline_time_text, order, stale_text, tab_stop, tile_profile, tile_state,
-    tile_streams,
+    may_start_refresh, offline_time_text, order, restore_target, stale_text, tab_stop,
+    tile_profile, tile_state, tile_streams,
 };
 use crate::web::{
     SizeObserver, ViewObserver, VisibilityWatch, focus_came_from_after, focus_left_grid,
-    focus_tile_link, history_back, now_ms, page_visible, set_css_property, tile_link_camera,
+    focus_on_page, focus_tile_link, history_back, now_ms, page_visible, set_css_property,
+    tile_link_camera,
 };
 
 /// How often the page's motion clock moves, seconds. A recent-motion window that has passed turns its tile idle within this long
@@ -487,12 +488,20 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // The tile link that holds keyboard focus, or last did while focus is in the grid (#619): the place of the roving tabindex.
     // It is `None` once focus has left the grid.
     let roving = RwSignal::new(None::<String>);
-    // The tiles shown, in the order the grid shows them (motion first). The focused tile is pinned (#619): when motion would
-    // push it into the "+N more" overflow it keeps the last place instead, so a reorder never unmounts the element that has
-    // focus (focus would drop to the page). The pin ends when focus leaves the grid.
+    // How the last input arrived (#619): `true` for the keyboard (also before any input has been seen: a focus with no pointer in
+    // sight is a keyboard's or a script's), `false` once a pointer has pressed. And whether the window has focus: a blurred window
+    // (a wall display nobody is at) is not navigating.
+    let keyboard = RwSignal::new(true);
+    let window_focused = RwSignal::new(true);
+    // The tiles shown, in the order the grid shows them (motion first). A tile that holds keyboard focus is pinned (#619): when
+    // motion would push it into the "+N more" overflow it keeps the last place instead, so a reorder never unmounts the element
+    // a keyboard user is on (focus would drop to the page). The pin applies only to keyboard focus in a focused window and ends
+    // when focus leaves the grid; for a pointer, motion wins and focus moves to the tile now at the old place.
     let shown_ids = Memo::new(move |_| {
         let shown = usize::try_from(layout_now.get().visible).unwrap_or(0);
-        let pinned = roving.get();
+        let pinned = roving
+            .get()
+            .filter(|_| keyboard.get() && window_focused.get());
         cameras.with(|c| {
             let mut ids = ordered
                 .get()
@@ -526,19 +535,48 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // pauses), so a plain Tab would walk the tiles in the wrong order after a motion reorder. One tile link is in the tab order
     // (a roving tabindex: the tile that holds focus, else the first visual one), and Tab, the arrows, Home and End move focus to
     // the tile at the wanted place. Focus never moves a tile, so a reorder under focus keeps it.
-    // Shift+Tab is down (set by its keydown, cleared by any keyup): the focus that arrives in between is the browser's backwards
-    // step, never a script's or a click's.
+    // Shift+Tab is down (set by the bare keydown, cleared by any keyup, a press, a blur or a hidden page): the focus that arrives
+    // in between is the browser's backwards step, never a script's or a click's. A keyup that goes to the browser's own UI never
+    // reaches the page, so the other clears keep the flag from sticking.
     let shift_tab_down = RwSignal::new(false);
     let down_listener = window_event_listener(leptos::ev::keydown, move |ev| {
-        let _ = shift_tab_down.try_set(ev.key() == "Tab" && ev.shift_key());
+        let key = ev.key();
+        let bare_shift_tab =
+            key == "Tab" && ev.shift_key() && !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key();
+        let _ = shift_tab_down.try_set(bare_shift_tab);
+        let _ = window_focused.try_set(true);
+        if FocusKey::from_key(&key).is_some() {
+            let _ = keyboard.try_set(true);
+        }
     });
     let up_listener = window_event_listener(leptos::ev::keyup, move |_| {
+        let _ = shift_tab_down.try_set(false);
+    });
+    let press_listener = window_event_listener(leptos::ev::pointerdown, move |_| {
+        let _ = shift_tab_down.try_set(false);
+        let _ = keyboard.try_set(false);
+        let _ = window_focused.try_set(true);
+    });
+    let blur_listener = window_event_listener(leptos::ev::blur, move |_| {
+        let _ = shift_tab_down.try_set(false);
+        let _ = window_focused.try_set(false);
+    });
+    let focus_listener = window_event_listener(leptos::ev::focus, move |_| {
+        let _ = window_focused.try_set(true);
+    });
+    let hidden_listener = window_event_listener(leptos::ev::visibilitychange, move |_| {
         let _ = shift_tab_down.try_set(false);
     });
     on_cleanup(move || {
         down_listener.remove();
         up_listener.remove();
+        press_listener.remove();
+        blur_listener.remove();
+        focus_listener.remove();
+        hidden_listener.remove();
     });
+    // Where the focused tile was in the visual order, for the tile that takes its place when it goes.
+    let last_place = StoredValue::new(0_usize);
     let on_focus_in = move |ev: leptos::ev::FocusEvent| {
         let Some(id) = tile_link_camera(ev.target()) else {
             return;
@@ -548,6 +586,9 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let to = shown_ids.with_untracked(|shown| {
             let stop = roving.with_untracked(|r| tab_stop(r.as_deref(), shown));
             let at = shown.iter().position(|x| *x == id);
+            if let Some(at) = at {
+                last_place.set_value(at);
+            }
             let entered_backwards = shift_tab_down.get_untracked()
                 && stop.is_some()
                 && stop == at
@@ -566,6 +607,21 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             roving.set(Some(id));
         }
     };
+    // Declared below: the restore needs `shown_ids` and the roving place, and the focusout of a removed tile needs the restore.
+    let restore_focus = move || {
+        let Some(grid) = grid_ref.get_untracked() else {
+            return;
+        };
+        let grid: &web_sys::Element = grid.as_ref();
+        let target = shown_ids.with_untracked(|shown| {
+            let at = roving
+                .with_untracked(|r| restore_target(r.as_deref(), last_place.get_value(), shown))?;
+            shown.get(at).cloned()
+        });
+        if let Some(target) = target {
+            let _ = focus_tile_link(grid, &target);
+        }
+    };
     let on_focus_out = move |ev: leptos::ev::FocusEvent| {
         let Some(grid) = grid_ref.get_untracked() else {
             return;
@@ -575,22 +631,69 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         if covered.get_untracked() {
             return;
         }
-        // Out of the grid, the next Tab in enters at the first visual tile.
-        if focus_left_grid(grid, ev.related_target()) && roving.with_untracked(Option::is_some) {
-            roving.set(None);
+        if !focus_left_grid(grid, ev.related_target()) || roving.with_untracked(Option::is_none) {
+            return;
         }
+        let lost = tile_link_camera(ev.target());
+        if ev.related_target().is_some() {
+            // Out of the grid, the next Tab in enters at the first visual tile.
+            roving.set(None);
+            return;
+        }
+        // Focus went to nothing. A tile that is removed from the page (motion moved it into the overflow, or its camera went)
+        // blurs the same way, so look again once the tiles have been added and removed: a tile that is gone hands focus to the
+        // tile at its old place, anything else is focus leaving the grid.
+        spawn_local(async move {
+            leptos::task::tick().await;
+            let Some(grid) = grid_ref.try_get_untracked().flatten() else {
+                return;
+            };
+            let grid: &web_sys::Element = grid.as_ref();
+            let gone = lost.is_some_and(|id| {
+                shown_ids
+                    .try_with_untracked(|shown| !shown.contains(&id))
+                    .unwrap_or(false)
+            });
+            if gone && focus_on_page() {
+                restore_focus();
+            } else if focus_left_grid(grid, None) {
+                let _ = roving.try_set(None);
+            }
+        });
     };
+    // `restore_focus` (above) puts focus on the tile that has the roving place, or on the tile now at its old place when it is
+    // gone (moved into the overflow by motion for a pointer, or removed): never on the page while the grid has tiles.
     // Closing the full-screen view puts focus back on the tile that opened it, which is the tab stop again.
     Effect::new(move |was_covered: Option<bool>| {
         let now = covered.get();
-        if was_covered == Some(true)
-            && !now
-            && let (Some(id), Some(grid)) = (roving.get_untracked(), grid_ref.get_untracked())
-        {
-            let grid: &web_sys::Element = grid.as_ref();
-            let _ = focus_tile_link(grid, &id);
+        if was_covered == Some(true) && !now {
+            restore_focus();
         }
         now
+    });
+    // The focused tile left the shown set (a pointer's reorder, no pin) or the camera list, and focus fell to the page: restore it.
+    // A roving place whose camera is gone is cleared (no focusout comes when an element is removed).
+    Effect::new(move |_| {
+        let Some(id) = roving.get() else {
+            return;
+        };
+        let present = cameras.with(|c| c.iter().any(|x| x.id == id));
+        let shown = shown_ids.get();
+        if !covered.get_untracked() && !shown.contains(&id) {
+            // After the tiles have been added and removed: only then has focus fallen to the page.
+            spawn_local(async move {
+                leptos::task::tick().await;
+                if focus_on_page() {
+                    restore_focus();
+                }
+                if !present && roving.try_get_untracked().flatten().as_deref() == Some(id.as_str())
+                {
+                    let _ = roving.try_set(None);
+                }
+            });
+        } else if !present {
+            roving.set(None);
+        }
     });
     let on_key_down = move |ev: leptos::ev::KeyboardEvent| {
         if ev.default_prevented() || ev.ctrl_key() || ev.alt_key() || ev.meta_key() {
