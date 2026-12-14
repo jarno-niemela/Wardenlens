@@ -88,7 +88,7 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsPolicyErro
 /// section that does not parse (the parse itself reports it). Each decoded DER buffer is zeroized as it is dropped.
 ///
 /// # Errors
-/// [`TlsPolicyError::PemTooLarge`] when `pem` is over [`MAX_PEM_BYTES`].
+/// [`TlsPolicyError::PemTooLarge`] when `pem` is over the 64 KiB limit.
 pub fn private_key_section_count(pem: &[u8]) -> Result<usize, TlsPolicyError> {
     if pem.len() > MAX_PEM_BYTES {
         return Err(TlsPolicyError::PemTooLarge { len: pem.len() });
