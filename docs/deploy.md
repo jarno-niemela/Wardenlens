@@ -119,14 +119,124 @@ is passed with `sudo env NAME=value ... setpriv ...`. If you prefer a host accou
 
 * `api.listen = "0.0.0.0:8080"` with `api.allow_unspecified_bind = true`. On Docker's default bridge network the process has to
   listen on all container interfaces; this is safe only because compose publishes the port on **one host address**, set by
-  `WARDENLENS_LAN_ADDR` (default `127.0.0.1`). The publish address is never `0.0.0.0` by default. Set it to the host's LAN address in `.env`.
-* **Host networking and WS-Discovery.** WS-Discovery multicast does not cross the default bridge network. If you use
-  `network_mode: host` for discovery, remove the `ports:` entry, set `api.listen` to the host's specific LAN address and leave
-  `allow_unspecified_bind = false`: the API must not bind `0.0.0.0` then.
+  `WARDENLENS_LAN_ADDR` (default `127.0.0.1`). The publish address is never `0.0.0.0` by default. The default reaches the UI from the
+  host only. To reach it from other devices, set `WARDENLENS_LAN_ADDR` in `.env` to the host's LAN address (for example `192.0.2.10`) and
+  see TLS: the listener is HTTPS only, the certificate must name that address or a host name that resolves to it, and `api.allowed_origins`
+  must list the matching `https` origin.
+* **Host networking and WS-Discovery.** WS-Discovery multicast does not cross the default bridge network. With `network_mode: host` the
+  container shares the host's network, so you remove the `ports:` entry, give `api.listen` the host's own LAN address (not the wildcard)
+  and leave `allow_unspecified_bind = false`: the API must not bind `0.0.0.0` then. That is a non-loopback listener like any other, so
+  the TLS rules below apply unchanged (certificate and key files, a SAN naming that address, matching `allowed_origins`); there is no
+  plain-HTTP option. The shipped `compose.yaml` does not use host networking and `scripts/tests/docker.test.sh` flags it there, so this is
+  a change you make in your own copy. ADR 0009 section 8.8 (b) (host networking with a loopback `api.listen` behind `tailscale serve`)
+  is not covered by this guide or by `compose.yaml`.
 * The config is chosen with `WARDENLENS_CONFIG` (set in `compose.yaml`). The entrypoint refuses a `--config` in the container command, because
   it checks the key of the configured file and the exec'd command must use that same file.
 * Paths are the in-container mount points: hot `/srv/wardenlens/hot`, archive `/srv/wardenlens/archive`, index and vault in
   `/var/lib/wardenlens` (not on a recordings volume).
+
+## TLS
+
+TLS is mandatory on every non-loopback listener (ADR 0009 section 8.1), and the container listens on `0.0.0.0` (see Configuration).
+`docs/config.docker.toml` therefore sets `api.tls_cert_file = "/run/secrets/wardenlens_tls_cert"` and
+`api.tls_key_file = "/run/secrets/wardenlens_tls_key"`, and `compose.yaml` delivers both as file secrets. Config load requires both
+files to be set: without them the container exits with `invalid config: api.listen is not loopback and api.tls_cert_file /
+api.tls_key_file are not both set`.
+
+What `serve` does with them (ADR 0009 section 8, `crates/wardenlens-cli/src/wiring/tls.rs`):
+
+* It loads both files **before it binds** and refuses to start when either is unusable; the error names the path and the rule, never
+  the content. The key must be a regular file owned by the service uid with no group or other access (mode `0400` or `0600`); the
+  certificate must be a regular file owned by the service uid (it may be world-readable); neither may be a symlink. The certificate
+  file is at most 64 KiB (at most 4 certificates), the key file at most 16 KiB.
+* The listener then serves **HTTPS only**: TLS 1.3, ALPN `h2` and `http/1.1`. There is no plain-HTTP port.
+* The session routes see a TLS listener, so a browser login from a LAN address is accepted over https. (`check_head` in
+  `crates/wardenlens-api/src/sessions/login.rs` refuses `403 insecure_transport` only when the listener has no TLS and the peer is not
+  loopback; the `Origin` must still be listed in `api.allowed_origins`.) The session cookie is `Secure`.
+* It re-reads both files on `SIGHUP` and when either file's fingerprint changes (checked every 60 s). A failed reload keeps the
+  certificate in use and logs a warning. Open connections keep their certificate.
+* The container healthcheck `wardenlens health` runs as the service user (`user:` in `compose.yaml`, default 10001) and probes the
+  listener over TLS, pinned to the first certificate in `api.tls_cert_file` (no name or expiry check). After a certificate change it fails
+  with `pinned leaf mismatch` until the server has reloaded, up to the 60 s poll; the compose healthcheck (30 s interval, 3 retries,
+  90 s) is longer than that, so a rotation does not restart the container.
+
+The host paths come from `.env`: `WARDENLENS_TLS_CERT_FILE_HOST` (default `/etc/wardenlens/tls/server.crt`, the certificate chain, leaf first)
+and `WARDENLENS_TLS_KEY_FILE_HOST` (default `/etc/wardenlens/tls/server.key`, the private key). Like the vault key they stay outside every work
+tree (never `./secrets/`) and out of backups, and like the vault key compose does not change their owner or mode: make them owned by the
+container uid, the private key mode `0400`.
+
+### A self-signed pair for a first local look
+
+Put every name or address a browser will use for the HTTPS port in the subject alternative names: `localhost` and `127.0.0.1` for a look from the host,
+and the LAN address or host name you publish on (`192.0.2.10` and `nvr.example` below are placeholders: replace them with yours).
+
+```sh
+d=$(mktemp -d)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+    -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:nvr.example,IP:192.0.2.10" \
+    -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
+    -keyout "$d"/server.key -out "$d"/server.crt
+sudo install -d -o 10001 -g 10001 -m 0700 /etc/wardenlens/tls
+sudo install -o 10001 -g 10001 -m 0444 "$d"/server.crt /etc/wardenlens/tls/server.crt
+sudo install -o 10001 -g 10001 -m 0400 "$d"/server.key /etc/wardenlens/tls/server.key
+rm -rf "$d"
+```
+
+Use the uid you set in `WARDENLENS_UID` if it is not 10001. Then set `api.allowed_origins` below, set `WARDENLENS_LAN_ADDR` in `.env` if
+other devices should reach the UI, and `docker compose up -d`. Open `https://localhost:8080/` from the host, or
+`https://192.0.2.10:8080/` (your address and the port in `WARDENLENS_API_PORT`) from another device.
+
+**Browser warning.** A self-signed certificate is not signed by an authority the browser trusts, so the browser shows a full-page warning
+("Your connection is not private", `NET::ERR_CERT_AUTHORITY_INVALID`) on the first visit. For a local look, accept it once for the name
+you opened. Do not do this for a name other people use, and do not leave a self-signed certificate in a long-lived deployment: use a real
+one.
+
+The recipe gives a bare self-signed leaf, with `CA:FALSE` and `serverAuth` so it is at least a valid end-entity certificate. ADR 0009
+section 8.4 recommends a local CA with a `CA:FALSE` leaf over a bare self-signed leaf (the CA key stays off the NVR host and the
+browsers trust the CA once); task #329 brings that recipe to this guide.
+
+### A real certificate
+
+Obtain a certificate for the name browsers will use (for example `nvr.example`, from a public CA or your own CA that the browsers
+trust), point `WARDENLENS_TLS_CERT_FILE_HOST` at the full chain (leaf first, then intermediates) and `WARDENLENS_TLS_KEY_FILE_HOST` at its
+private key, both PEM, both owned by the container uid, the key mode `0400`. The certificate's subject alternative names must include the
+host name (or address) in the URL.
+
+**Renewal.** The server reloads on `SIGHUP` and within 60 s of a changed fingerprint (`dev`, `ino`, size, mtime, ctime) of either file
+(ADR 0009 section 8.6). The files are single-file bind mounts, so a file replaced on the host by a rename (a new inode, which is what
+a renewal tool does) is never seen by the running container, which keeps the old inode. After replacing a file, recreate the container
+with `docker compose up -d --force-recreate`, as for a rotated vault key.
+
+### `api.allowed_origins`
+
+The login refuses a browser origin that is not listed (ADR 0009 section 4.2), and a wildcard listener needs at least one entry
+(`docs/config.docker.toml` ships `https://nvr.example`, a placeholder: replace it). Each entry is `scheme://host[:port]` with the
+port of the **published** address, no path and no trailing slash. At most 16 entries. Plain `http` is accepted as an origin for a
+loopback host only.
+
+```toml
+# a look from the host with the self-signed pair
+allowed_origins = ["https://localhost:8080", "https://127.0.0.1:8080"]
+# a LAN address and a host name on the default published port
+allowed_origins = ["https://192.0.2.10:8080", "https://nvr.example:8080"]
+# a real name behind the https default port (published as 443)
+allowed_origins = ["https://nvr.example"]
+```
+
+(An origin without a port means the scheme's default port, 443 for `https`.)
+
+### Upgrading a deployment from before ADR 0009
+
+A deployment whose `/etc/wardenlens/wardenlens.toml` was copied before ADR 0009 has no TLS keys and no origins, and the current image
+refuses to start with it. Before `docker compose up -d` with the new image:
+
+1. Create the certificate and key as above and set the two `WARDENLENS_TLS_*_FILE_HOST` variables in `.env` if you use other paths.
+2. Add to the `[api]` table of your config: `tls_cert_file = "/run/secrets/wardenlens_tls_cert"`,
+   `tls_key_file = "/run/secrets/wardenlens_tls_key"` and an `allowed_origins` list as above. Compare it with `docs/config.docker.toml`.
+3. Pull the new `compose.yaml` (it declares the two secrets). `scripts/tests/docker.test.sh` fails when a `/run/secrets/...` path
+   in `docs/config.docker.toml` or in `compose.yaml` is not a declared and mounted secret, so the two cannot drift apart again.
+4. The port is now HTTPS: browsers and scripts that used `http://` on the published port need `https://`.
 
 ## Volumes
 

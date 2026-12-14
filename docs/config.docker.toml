@@ -1,6 +1,7 @@
 # wardenlens.toml for the container (compose.yaml, docs/deploy.md). Synthetic paths are the in-container mount points.
 # The API listens on all container interfaces; compose publishes the port to ONE host address (WARDENLENS_LAN_ADDR).
-# With `network_mode: host` use a specific LAN address instead and set allow_unspecified_bind = false.
+# With `network_mode: host` use a specific LAN address instead and set allow_unspecified_bind = false; the listener is HTTPS either
+# way (docs/deploy.md, Configuration and TLS).
 
 [api]
 listen = "0.0.0.0:8080"
