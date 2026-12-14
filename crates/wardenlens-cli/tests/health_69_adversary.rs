@@ -28,24 +28,47 @@ struct Cfg {
     dir: TempDir,
 }
 
+/// A synthetic self-signed certificate and its key (PEM).
+fn tls_pair() -> (String, String) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
 impl Cfg {
-    fn new(listen: &str, allow_unspecified: bool) -> Self {
+    /// A plain-HTTP config (a loopback `listen`).
+    fn new(listen: &str) -> Self {
+        Self::build(listen, None)
+    }
+
+    /// A wildcard `listen`, which is non-loopback, so config load demands TLS files and an
+    /// allowed origin (ADR 0009 section 8), and the probe pins the certificate in `pair` (ADR
+    /// 0016 section 4a).
+    fn tls(listen: &str, pair: &(String, String)) -> Self {
+        Self::build(listen, Some(pair))
+    }
+
+    fn build(listen: &str, pair: Option<&(String, String)>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        for d in ["state", "keys", "hot"] {
+        for d in ["state", "keys", "hot", "tls"] {
             let p = dir.path().join(d);
             fs::create_dir_all(&p).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        // A wildcard listener is non-loopback, so config load demands TLS files and (for a wildcard)
-        // an allowed origin (ADR 0009 section 8). Only config load reads them here; the health
-        // probe itself is still plain HTTP (the pinned TLS probe of ADR 0016 section 4a is its own task).
-        let flag = if allow_unspecified {
-            "allow_unspecified_bind = true\ntls_cert_file = \"/srv/wardenlens/tls/cert.pem\"\n\
-             tls_key_file = \"/srv/wardenlens/tls/key.pem\"\nallowed_origins = [\"https://nvr.example\"]\n"
-        } else {
-            ""
-        };
+        let flag = pair.map_or_else(String::new, |(cert, key)| {
+            let tls = dir.path().join("tls");
+            fs::write(tls.join("cert.pem"), cert).unwrap();
+            fs::write(tls.join("key.pem"), key).unwrap();
+            let t = dir.path().display();
+            format!(
+                "allow_unspecified_bind = true\ntls_cert_file = \"{t}/tls/cert.pem\"\n\
+                 tls_key_file = \"{t}/tls/key.pem\"\nallowed_origins = [\"https://nvr.example\"]\n"
+            )
+        });
         let text = format!(
             "[api]\nlisten = \"{listen}\"\n{flag}[storage]\nhot_root = \"{t}/hot\"\n\
              archive_root = \"{t}/no-such-archive\"\n[database]\npath = \"{t}/state/index.db\"\n\
@@ -118,7 +141,7 @@ fn an_endless_chunked_200_body_is_healthy_and_never_read() {
             }
         }
     });
-    let (out, took) = Cfg::new(&addr.to_string(), false).health();
+    let (out, took) = Cfg::new(&addr.to_string()).health();
     assert!(out.status.success(), "{out:?}");
     assert!(took < BOUND, "{took:?}");
 }
@@ -131,7 +154,7 @@ fn a_200_with_a_huge_content_length_and_no_body_is_healthy_at_once() {
         // Keep the socket open until the test ends: the probe must not wait for the body.
         let _ = hold_rx.recv();
     });
-    let (out, took) = Cfg::new(&addr.to_string(), false).health();
+    let (out, took) = Cfg::new(&addr.to_string()).health();
     drop(hold_tx);
     assert!(out.status.success(), "{out:?}");
     assert!(
@@ -156,7 +179,7 @@ fn a_status_line_dripped_slower_than_the_deadline_is_bounded() {
             }
         }
     });
-    let (out, took) = Cfg::new(&addr.to_string(), false).health();
+    let (out, took) = Cfg::new(&addr.to_string()).health();
     drop(stop_tx);
     assert!(!out.status.success(), "{out:?}");
     assert!(took < BOUND, "{took:?}");
@@ -174,7 +197,7 @@ fn a_header_flood_is_unhealthy_and_bounded() {
             }
         }
     });
-    let (out, took) = Cfg::new(&addr.to_string(), false).health();
+    let (out, took) = Cfg::new(&addr.to_string()).health();
     assert!(!out.status.success(), "{out:?}");
     assert!(took < BOUND, "{took:?}");
 }
@@ -182,17 +205,50 @@ fn a_header_flood_is_unhealthy_and_bounded() {
 #[test]
 fn a_peer_that_reads_the_request_and_closes_is_unhealthy() {
     let addr = server(|_s| {});
-    let (out, took) = Cfg::new(&addr.to_string(), false).health();
+    let (out, took) = Cfg::new(&addr.to_string()).health();
     assert!(!out.status.success(), "{out:?}");
     assert!(took < BOUND, "{took:?}");
 }
 
+/// A loopback TLS server presenting `pair`, answering its first connection `200` (the probe of a
+/// wildcard listener pins the configured certificate).
+fn tls_server(pair: &(String, String)) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let config = wardenlens_tls::ServerTlsConfig::new(
+        &wardenlens_tls::ServerIdentity::from_pem(pair.0.as_bytes(), pair.1.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            let (s, _) = l.accept().await.unwrap();
+            let Ok(mut tls) = config.acceptor().accept(s).await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = tls.read(&mut buf).await;
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .await;
+            let _ = tls.shutdown().await;
+        });
+    });
+    addr
+}
+
 #[test]
 fn a_200_on_an_unspecified_listen_is_probed_on_loopback_and_prints_nothing() {
-    let addr = server(|s| {
-        let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
-    });
-    let cfg = Cfg::new(&format!("0.0.0.0:{}", addr.port()), true);
+    // An unspecified `listen` has TLS (ADR 0009 section 8.1): the probe pins the certificate.
+    let pair = tls_pair();
+    let addr = tls_server(&pair);
+    let cfg = Cfg::tls(&format!("0.0.0.0:{}", addr.port()), &pair);
     let (out, _) = cfg.health();
     assert!(out.status.success(), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
@@ -204,14 +260,14 @@ fn an_http_1_0_200_is_healthy_and_a_101_is_not() {
     let addr = server(|s| {
         let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
     });
-    let (out, _) = Cfg::new(&addr.to_string(), false).health();
+    let (out, _) = Cfg::new(&addr.to_string()).health();
     assert!(out.status.success(), "{out:?}");
     let addr = server(|s| {
         let _ = s.write_all(
             b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n",
         );
     });
-    let (out, _) = Cfg::new(&addr.to_string(), false).health();
+    let (out, _) = Cfg::new(&addr.to_string()).health();
     assert!(!out.status.success(), "{out:?}");
 }
 
@@ -222,7 +278,7 @@ fn health_needs_no_key_file_and_ignores_a_key_variable_value() {
     let addr = server(|s| {
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
     });
-    let cfg = Cfg::new(&addr.to_string(), false);
+    let cfg = Cfg::new(&addr.to_string());
     let out = cfg
         .command(&["health"])
         .env("WARDENLENS_VAULT_KEY_FILE", "/nonexistent/key")
@@ -238,7 +294,7 @@ fn health_against_a_real_serve_is_healthy_and_turns_unhealthy_after_sigterm() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let cfg = Cfg::new(&format!("127.0.0.1:{port}"), false);
+    let cfg = Cfg::new(&format!("127.0.0.1:{port}"));
     let init = cfg.command(&["secrets", "init"]).output().unwrap();
     assert!(init.status.success(), "{init:?}");
     let mut child = cfg
@@ -304,7 +360,7 @@ fn the_deploy_guide_key_procedure_yields_a_key_that_passes_check_key_and_rekeys(
     //   4. (the vault is created by the service tooling; here with the library) and
     //      `WARDENLENS_VAULT=<state>/vault.db WARDENLENS_VAULT_KEY_FILE=<key> wardenlens vault rekey`
     //      on a terminal succeeds, and the new key passes check-key and opens the vault.
-    let cfg = Cfg::new("127.0.0.1:1", false);
+    let cfg = Cfg::new("127.0.0.1:1");
     let bin = env!("CARGO_BIN_EXE_wardenlens");
     let key = cfg.dir.path().join("keys/secrets.key");
     let db = cfg.dir.path().join("state/vault.db");

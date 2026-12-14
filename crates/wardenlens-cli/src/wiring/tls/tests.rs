@@ -23,23 +23,23 @@ use super::*;
 use crate::wiring::ui::tests::Capture;
 
 /// A throwaway CA that signs leaves.
-pub(in crate::wiring) struct Pki {
-    pub(in crate::wiring) ca_pem: String,
+pub(crate) struct Pki {
+    pub(crate) ca_pem: String,
     issuer: Issuer<'static, KeyPair>,
 }
 
 /// A leaf certificate and its key, as PEM.
-pub(in crate::wiring) struct Leaf {
-    pub(in crate::wiring) cert_pem: String,
-    pub(in crate::wiring) key_pem: String,
+pub(crate) struct Leaf {
+    pub(crate) cert_pem: String,
+    pub(crate) key_pem: String,
     key_der: Vec<u8>,
 }
 
 /// The name every test client verifies (an IP SAN: the listeners are on loopback).
-pub(in crate::wiring) const NAME: &str = "127.0.0.1";
+pub(crate) const NAME: &str = "127.0.0.1";
 
 impl Pki {
-    pub(in crate::wiring) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -54,7 +54,7 @@ impl Pki {
     }
 
     /// A fresh leaf (a new key) valid for [`NAME`].
-    pub(in crate::wiring) fn leaf(&self) -> Leaf {
+    pub(crate) fn leaf(&self) -> Leaf {
         let key = KeyPair::generate().unwrap();
         let params =
             CertificateParams::new(vec![NAME.to_owned(), "nvr.example.test".to_owned()]).unwrap();
@@ -67,7 +67,7 @@ impl Pki {
     }
 
     /// A client that trusts this CA and expects [`NAME`]; `alpn` as it offers.
-    pub(in crate::wiring) fn client(&self, alpn: &[&[u8]]) -> TestClient {
+    pub(crate) fn client(&self, alpn: &[&[u8]]) -> TestClient {
         TestClient::hybrid_first(self.ca_pem.as_bytes(), NAME)
             .unwrap()
             .with_alpn(alpn)
@@ -75,7 +75,7 @@ impl Pki {
 }
 
 /// Writes `bytes` to `path` with exactly `mode`.
-pub(in crate::wiring) fn write_file(path: &Path, bytes: &[u8], mode: u32) {
+pub(crate) fn write_file(path: &Path, bytes: &[u8], mode: u32) {
     use std::io::Write;
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -90,7 +90,7 @@ pub(in crate::wiring) fn write_file(path: &Path, bytes: &[u8], mode: u32) {
 }
 
 /// `cert.pem` (0644) and `key.pem` (0600) of `leaf` in `dir`.
-pub(in crate::wiring) fn write_pair(dir: &Path, leaf: &Leaf) -> TlsFiles {
+pub(crate) fn write_pair(dir: &Path, leaf: &Leaf) -> TlsFiles {
     let files = TlsFiles::new(&dir.join("cert.pem"), &dir.join("key.pem"));
     write_file(&files.cert, leaf.cert_pem.as_bytes(), 0o644);
     write_file(&files.key, leaf.key_pem.as_bytes(), 0o600);
@@ -669,4 +669,87 @@ async fn the_loop_survives_a_failed_reload_and_retries_at_the_next_poll() {
     assert!(from.elapsed() <= POLL + Duration::from_secs(3));
     assert!(!w.task.is_finished());
     w.task.abort();
+}
+
+// ---- the health probe's loader ----
+
+#[test]
+fn the_probe_loads_the_first_certificate_with_no_mode_check() {
+    let (pki, d) = (Pki::new(), dir());
+    let leaf = pki.leaf();
+    let files = write_pair(d.path(), &leaf);
+    for mode in [0o600, 0o644, 0o666] {
+        fs::set_permissions(&files.cert, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(load_leaf(&files.cert).is_ok(), "mode {mode:o}");
+    }
+}
+
+/// The probe's file rules are the server's (ADR 0016 4a obligation 4): symlink, missing, wrong
+/// owner, unreadable, over the cap, not a certificate; each names the path.
+#[test]
+fn the_probe_refuses_a_symlink_a_missing_a_foreign_an_unreadable_an_oversized_and_a_garbage_file() {
+    let (pki, d) = (Pki::new(), dir());
+    let files = write_pair(d.path(), &pki.leaf());
+    let path = files.cert.clone();
+    let named = |e: &TlsFileError| chain(e).contains(path.to_str().unwrap());
+
+    let real = d.path().join("real.pem");
+    fs::rename(&path, &real).unwrap();
+    symlink(&real, &path).unwrap();
+    let e = load_leaf(&path).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            TlsFileError::Cert {
+                source: FsError::Symlink,
+                ..
+            }
+        ) && named(&e),
+        "{e:?}"
+    );
+    fs::remove_file(&path).unwrap();
+
+    let e = load_leaf(&path).unwrap_err();
+    assert!(
+        matches!(&e, TlsFileError::Cert { source, .. } if source.is_not_found()) && named(&e),
+        "{e:?}"
+    );
+
+    write_file(
+        &path,
+        &vec![b'A'; usize::try_from(MAX_CERT_BYTES).unwrap() + 1],
+        0o644,
+    );
+    let e = load_leaf(&path).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            TlsFileError::TooLarge {
+                what: "certificate",
+                ..
+            }
+        ) && named(&e),
+        "{e:?}"
+    );
+
+    write_file(&path, b"not a certificate\n", 0o644);
+    let e = load_leaf(&path).unwrap_err();
+    assert!(
+        matches!(&e, TlsFileError::Leaf { .. }) && named(&e),
+        "{e:?}"
+    );
+
+    if !rustix::process::geteuid().is_root() {
+        write_file(&path, b"x", 0o000);
+        let e = load_leaf(&path).unwrap_err();
+        assert!(
+            matches!(&e, TlsFileError::Cert { .. }) && named(&e),
+            "{e:?}"
+        );
+        let e = load_leaf(Path::new("/etc/passwd")).unwrap_err();
+        assert!(
+            matches!(e, TlsFileError::CertOwner { found: 0, .. }),
+            "{e:?}"
+        );
+    }
 }

@@ -393,3 +393,43 @@ fn serve_terminates_tls_survives_sighup_and_stops_on_sigterm() {
     assert_eq!(code, 0, "{err}");
     assert!(!err.contains("BEGIN"), "{err}");
 }
+
+/// `wardenlens health` against a TLS `serve` (ADR 0016 4a): healthy with the certificate the
+/// service serves; after a renewal the service has not picked up, it fails and says "pinned leaf
+/// mismatch" (not a dead service); after SIGHUP it is healthy again; an unusable certificate file
+/// fails it naming the file.
+#[test]
+fn health_pins_the_certificate_the_service_serves() {
+    let site = Site::new();
+    let mut service = site.serve();
+    let mut log = Log::of(service.child());
+    site.wait_up(service.child());
+
+    let out = site.run(&["health"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+
+    // Renewed on disk, not yet reloaded by the service.
+    site.install(&site.pki.leaf());
+    let out = site.run(&["health"]);
+    let err = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("pinned leaf mismatch"), "{err}");
+    assert!(!err.contains("BEGIN"), "{err}");
+
+    signal(service.child(), Signal::HUP);
+    log.wait_for("TLS certificate and key reloaded");
+    let out = site.run(&["health"]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+
+    // A certificate file the loader refuses: the probe fails and names it.
+    let real = site.dir.path().join("tls/real.pem");
+    fs::rename(site.cert(), &real).unwrap();
+    symlink(&real, site.cert()).unwrap();
+    let out = site.run(&["health"]);
+    let err = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(site.cert().to_str().unwrap()), "{err}");
+
+    signal(service.child(), Signal::TERM);
+    assert_eq!(wait_exit(service.child(), Duration::from_secs(10)), 0);
+}

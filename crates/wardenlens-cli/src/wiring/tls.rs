@@ -30,7 +30,7 @@ use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::Signal;
 use wardenlens_fsutil::{FsError, open_existing_private_file, open_regular_nofollow};
-use wardenlens_tls::{ServerIdentity, ServerTlsConfig, TlsAcceptor, TlsPolicyError};
+use wardenlens_tls::{ExpectedLeaf, ServerIdentity, ServerTlsConfig, TlsAcceptor, TlsPolicyError};
 
 use super::AbortOnDrop;
 use super::http::Accept;
@@ -81,6 +81,13 @@ pub(crate) enum TlsFileError {
         path: PathBuf,
         #[source]
         source: io::Error,
+    },
+    /// The certificate file was read but its first certificate is not usable as the health probe's pin.
+    #[error("the TLS certificate {path:?} cannot be used as the health probe's pinned leaf")]
+    Leaf {
+        path: PathBuf,
+        #[source]
+        source: TlsPolicyError,
     },
     /// The files were read but do not make a usable identity (malformed, encrypted key, key not the certificate's).
     #[error("the TLS certificate {cert:?} and key {key:?} do not make a usable identity")]
@@ -252,6 +259,22 @@ pub(crate) fn load(files: &TlsFiles) -> Result<Loaded, TlsFileError> {
     })
 }
 
+/// The leaf the health probe pins: the first certificate of `path`, through the same loader as the
+/// server (ADR 0016 section 4a): regular file, no final-component symlink, owned by the running
+/// user, one descriptor, at most [`MAX_CERT_BYTES`] bytes and 4 certificates. No mode check.
+///
+/// # Errors
+/// [`TlsFileError`]: a file that fails its checks, is over the cap or unreadable, or a certificate
+/// that is not one.
+pub(crate) fn load_leaf(path: &Path) -> Result<ExpectedLeaf, TlsFileError> {
+    let (file, print) = open_cert(path)?;
+    let pem = read_secret(file, print, MAX_CERT_BYTES, ("certificate", path))?;
+    ExpectedLeaf::from_pem(pem.expose_secret()).map_err(|source| TlsFileError::Leaf {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// The fingerprints of both files as they are now (the same opens and checks as [`load`], no read).
 fn prints(files: &TlsFiles) -> Result<PairPrint, TlsFileError> {
     Ok(PairPrint {
@@ -406,4 +429,4 @@ impl Accept for TlsListener {
 }
 
 #[cfg(test)]
-pub(in crate::wiring) mod tests;
+pub(crate) mod tests;
