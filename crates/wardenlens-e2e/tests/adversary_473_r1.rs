@@ -3,9 +3,10 @@
 //! directory, and the scripts under test are the repository's own files.
 
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+mod common;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -17,8 +18,7 @@ fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn write_exe(path: &Path, text: &str) -> std::io::Result<()> {
-    write(path, text.as_bytes())?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    common::write_script(path, text)
 }
 
 /// Runs the real guard on a canned capture and count file.
@@ -122,7 +122,7 @@ fn gate_ui_env_log(extra_env: &[(&str, &str)]) -> std::io::Result<(String, Outpu
     ] {
         std::fs::create_dir_all(t.join(d))?;
     }
-    std::fs::copy(root().join("scripts/gate-ui"), sb.join("scripts/gate-ui"))?;
+    common::copy_executable(&root().join("scripts/gate-ui"), &sb.join("scripts/gate-ui"))?;
     std::fs::copy(
         root().join("scripts/libtest-guard"),
         sb.join("scripts/libtest-guard"),
@@ -161,7 +161,7 @@ fn gate_ui_env_log(extra_env: &[(&str, &str)]) -> std::io::Result<(String, Outpu
         cmd.env(k, v);
     }
     // A refusal (gate-ui exits 1 before any cargo runs) leaves no log: that is "nothing reached the e2e cargo".
-    let out = cmd.output()?;
+    let out = common::run_output(&mut cmd);
     Ok((std::fs::read_to_string(log).unwrap_or_default(), out))
 }
 

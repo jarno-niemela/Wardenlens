@@ -21,13 +21,14 @@ use std::time::Duration;
 use wardenlens_e2e::error::Error;
 use wardenlens_e2e::{Browser, BrowserPermit};
 
+mod common;
+
 /// Answers the `--version` run like Chrome; everything after it is the "browser" body.
 const VERSION: &str = r#"for a in "$@"; do [ "$a" = "--version" ] && { echo 'Google Chrome 1.2.3.4'; exit 0; }; done"#;
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&p, &format!("#!/bin/sh\n{body}\n")).unwrap();
     p
 }
 

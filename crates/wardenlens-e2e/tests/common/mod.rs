@@ -11,11 +11,117 @@
 )]
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use wardenlens_e2e::error::Error;
 use wardenlens_e2e::{Fixture, Session, World, synthetic_bundle};
+
+/// Writes `contents` to `path` as an executable (mode 0755) so that a later `execve` of `path` cannot fail with
+/// `ETXTBSY` ("Text file busy", `io::ErrorKind::ExecutableFileBusy`) (#697).
+///
+/// The race it removes: Linux refuses `execve` of an inode that any process holds open for writing. A test
+/// binary runs its tests on parallel threads; while one thread has the script open for writing, another
+/// thread's `fork` (a `Command` spawn, anywhere in the binary) gives the child a copy of that descriptor,
+/// and the copy lives until the child's `exec` closes it (Rust's `std` opens every descriptor `O_CLOEXEC`,
+/// which only closes it at that `exec`, not at the `fork`). Closing the file in the writing thread therefore
+/// does not help if a sibling's child already holds a copy, and the window is a few hundred microseconds.
+///
+/// What does NOT fix it (measured in #697: about 5% of exec attempts failed under six threads spawning in a
+/// loop): writing under a temporary name, closing, and renaming into place. A rename keeps the inode, and
+/// the busy check is on the inode, not on the name, so a leaked copy still blocks the exec.
+///
+/// What this does: the descriptor open for writing belongs to a short-lived child (`sh -c 'cat > "$1"'`)
+/// that is waited for before this function returns. No thread of the test binary ever holds the file open
+/// for writing, so no later `fork` of ours can inherit it; the child's own descriptor is gone when it has
+/// exited. It prevents `ETXTBSY` from this test binary's own descriptors for every file written through it
+/// (0 of 3000 under the same load). It does not cover: a file written by other means (a plain
+/// `std::fs::write` of a file that is later executed), a file that is rewritten while it is being executed
+/// (the child's `cat >` then fails and this returns that error), or a descriptor opened for writing by an
+/// unrelated process.
+pub(crate) fn write_executable(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "write_executable"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("spawning sh to write {}: {e}", path.display()),
+            )
+        })?;
+    let fed = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(contents));
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "writing {} failed: {}: {}",
+            path.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    fed
+}
+
+/// [`write_executable`] with the text of a script.
+pub(crate) fn write_script(path: &Path, text: &str) -> std::io::Result<()> {
+    write_executable(path, text.as_bytes())
+}
+
+/// Copies `from` to `to` as an executable (mode 0755) in a child, for the same reason as
+/// [`write_executable`]: `std::fs::copy` holds a write descriptor on the destination inside this process.
+pub(crate) fn copy_executable(from: &Path, to: &Path) -> std::io::Result<()> {
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"cp -- "$1" "$2" && chmod 755 "$2""#,
+            "copy_executable",
+        ])
+        .arg(from)
+        .arg(to)
+        .output()
+        .map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("spawning sh to copy {}: {e}", from.display()),
+            )
+        })?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "copying {} to {} failed: {}: {}",
+            from.display(),
+            to.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )))
+    }
+}
+
+/// `cmd.output()` for a command that runs a script the test wrote: a failure to start it panics naming the
+/// `io::ErrorKind` (an `ExecutableFileBusy` is then recognisable at a glance) and the program.
+pub(crate) fn run_output(cmd: &mut Command) -> Output {
+    match cmd.output() {
+        Ok(out) => out,
+        Err(e) => panic!(
+            "starting {} failed: kind {:?}: {e}",
+            cmd.get_program().display(),
+            e.kind()
+        ),
+    }
+}
 
 /// The per-test hang guard (TEST-5 (a)). It wraps the whole test, so it also bounds the wait for a
 /// browser permit (at most `E2E_BROWSERS` run at once; the tests are short, so queueing is a few seconds).
