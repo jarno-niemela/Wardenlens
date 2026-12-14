@@ -110,6 +110,26 @@ check_compose() {
   return 0
 }
 
+# check_secrets CONFIG COMPOSE (#690): every /run/secrets/NAME named in the config's non-comment lines or in compose.yaml's
+# non-comment lines is a secret declared at the top level of compose.yaml AND mounted for the service.
+check_secrets() {
+  local cfg=$1 f=$2 name declared mounted
+  declared=$(awk '/^[^ #]/{s = ($0 ~ /^secrets:/); next} s && /^  [A-Za-z0-9_.-]+:/{sub(/^  /, ""); sub(/:.*/, ""); print}' "$f")
+  mounted=$(awk '/^    secrets:/{m=1; next} m && /^ *#/{next} m && /^      - /{sub(/^      - /, ""); sub(/[ ].*/, ""); print; next} {m=0}' "$f")
+  local -a names=()
+  mapfile -t names < <(cat "$cfg" "$f" | grep -vE '^[[:space:]]*#' | grep -oE '/run/secrets/[A-Za-z0-9_.-]+' | sed 's#^/run/secrets/##' | sort -u)
+  [[ ${#names[@]} -gt 0 ]] || echo "no /run/secrets path found in the config or compose.yaml"
+  for name in "${names[@]}"; do
+    grep -qxF -- "$name" <<<"$declared" || echo "secret $name is named in a /run/secrets path but not declared at the top level of compose.yaml"
+    grep -qxF -- "$name" <<<"$mounted" || echo "secret $name is not mounted for the service in compose.yaml"
+  done
+  # A declared secret nobody mounts is the same drift from the other side.
+  for name in $declared; do
+    grep -qxF -- "$name" <<<"$mounted" || echo "secret $name is declared but not mounted for the service in compose.yaml"
+  done
+  return 0
+}
+
 expect_clean() { local name=$1 out; shift; out=$("$@"); if [[ -z $out ]]; then ok "$name"; else bad "$name: $out"; fi; }
 expect_flagged() { local name=$1 pat=$2 out; shift 2; out=$("$@"); if grep -q -- "$pat" <<<"$out"; then ok "$name"; else bad "$name (got: ${out:-nothing})"; fi; }
 
@@ -118,6 +138,8 @@ expect_clean "the repository .dockerignore has every entry" check_dockerignore "
 expect_clean "the repository .gitignore has the secret entries" check_gitignore "$gi"
 expect_clean "the Dockerfile is pinned, multi-stage, non-root and curl-free" check_dockerfile "$df"
 expect_clean "compose.yaml carries every required setting" check_compose "$cf"
+cc=$root/docs/config.docker.toml
+expect_clean "every /run/secrets path in the config and compose.yaml is a declared, mounted secret" check_secrets "$cc" "$cf"
 
 # Mutants: each check must be able to fail.
 for e in '**/secrets/' '**/*.key' '**/*.secret*' '**/*.local.*' '**/.env' '**/.env.*'; do
@@ -191,6 +213,19 @@ sed -E 's#test: \["CMD", "wardenlens", "health"\]#test: ["CMD", "curl", "-f", "h
 expect_flagged "a curl healthcheck is flagged" "healthcheck" check_compose "$tmp/cf"
 sed -E 's#^( +WARDENLENS_VAULT_KEY_FILE: .*)#\1\n      WARDENLENS_VAULT_KEY: x#' "$cf" >"$tmp/cf"
 expect_flagged "key material in the environment is flagged" "environment" check_compose "$tmp/cf"
+# Secret drift mutants (#690).
+{ cat "$cc"; echo 'extra = "/run/secrets/wardenlens_other"'; } >"$tmp/cc"
+expect_flagged "a config secret path that compose.yaml does not declare is flagged" "wardenlens_other.*not declared" check_secrets "$tmp/cc" "$cf"
+grep -vxF '      - wardenlens_tls_cert' "$cf" >"$tmp/cf"
+expect_flagged "a declared secret that the service does not mount is flagged" "wardenlens_tls_cert is not mounted" check_secrets "$cc" "$tmp/cf"
+grep -vxF '      - wardenlens_tls_key' "$cf" | grep -vxF '  wardenlens_tls_key:' | grep -v 'WARDENLENS_TLS_KEY_FILE' >"$tmp/cf"
+expect_flagged "a config path whose secret is neither declared nor mounted is flagged" "wardenlens_tls_key not declared\|wardenlens_tls_key is named" check_secrets "$cc" "$tmp/cf"
+sed -E 's#^(  wardenlens_tls_key:)$#  wardenlens_unused:\n    file: /etc/wardenlens/tls/unused\n\1#' "$cf" >"$tmp/cf"
+expect_flagged "a declared secret nobody mounts is flagged" "wardenlens_unused is declared but not mounted" check_secrets "$cc" "$tmp/cf"
+sed -E 's#WARDENLENS_VAULT_KEY_FILE: /run/secrets/wardenlens_vault_key#&\n      WARDENLENS_X: /run/secrets/wardenlens_env_only#' "$cf" >"$tmp/cf"
+expect_flagged "a compose environment secret path that is not declared is flagged" "wardenlens_env_only" check_secrets "$cc" "$tmp/cf"
+: >"$tmp/empty"
+expect_flagged "files that name no secret are flagged" "no /run/secrets path" check_secrets "$tmp/empty" "$tmp/empty"
 
 # If Docker Compose is installed, it must accept the file and resolve the defaults safely (no daemon needed).
 if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then

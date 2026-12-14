@@ -128,6 +128,73 @@ is passed with `sudo env NAME=value ... setpriv ...`. If you prefer a host accou
 * Paths are the in-container mount points: hot `/srv/wardenlens/hot`, archive `/srv/wardenlens/archive`, index and vault in
   `/var/lib/wardenlens` (not on a recordings volume).
 
+## TLS
+
+TLS is mandatory on every non-loopback listener (ADR 0009 section 8.1), and the container listens on `0.0.0.0` (see Configuration).
+`docs/config.docker.toml` therefore sets `api.tls_cert_file = "/run/secrets/wardenlens_tls_cert"` and
+`api.tls_key_file = "/run/secrets/wardenlens_tls_key"`, and `compose.yaml` delivers both as file secrets. Without the two files the
+container exits with `invalid config: api.listen is not loopback and api.tls_cert_file / api.tls_key_file are not both set`.
+
+The host paths come from `.env`: `WARDENLENS_TLS_CERT_FILE` (default `/etc/wardenlens/tls/server.crt`, the certificate chain, leaf first)
+and `WARDENLENS_TLS_KEY_FILE` (default `/etc/wardenlens/tls/server.key`, the private key). Like the vault key they stay outside every work
+tree (never `./secrets/`) and out of backups, and like the vault key compose does not change their owner or mode: make them owned by the
+container uid, the private key mode `0400`.
+
+### A self-signed pair for a first local look
+
+```sh
+d=$(mktemp -d)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+    -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+    -keyout "$d"/server.key -out "$d"/server.crt
+sudo install -d -o 10001 -g 10001 -m 0700 /etc/wardenlens/tls
+sudo install -o 10001 -g 10001 -m 0444 "$d"/server.crt /etc/wardenlens/tls/server.crt
+sudo install -o 10001 -g 10001 -m 0400 "$d"/server.key /etc/wardenlens/tls/server.key
+rm -rf "$d"
+```
+
+Use the uid you set in `WARDENLENS_UID` if it is not 10001. Then set the origins below, `docker compose up -d`, and open
+`https://localhost:8080/` (or the port in `WARDENLENS_API_PORT`).
+
+**Browser warning.** A self-signed certificate is not signed by an authority the browser trusts, so the browser shows a full-page warning
+("Your connection is not private", `NET::ERR_CERT_AUTHORITY_INVALID`) on the first visit. For a local look, accept it once for
+`localhost`. Do not do this for a name other people use, and do not leave a self-signed certificate in a long-lived deployment: use a real
+one.
+
+### A real certificate
+
+Obtain a certificate for the name browsers will use (for example `nvr.example`, from a public CA or your own CA that the browsers
+trust), point `WARDENLENS_TLS_CERT_FILE` at the full chain (leaf first, then intermediates) and `WARDENLENS_TLS_KEY_FILE` at its private key,
+both PEM, both owned by the container uid, the key mode `0400`. The certificate's subject alternative names must include the host name
+(or address) in the URL. A renewed certificate is read at start-up: recreate the container (`docker compose up -d --force-recreate`), as
+for a rotated vault key.
+
+### `api.allowed_origins`
+
+The login refuses a browser origin that is not listed (ADR 0009 section 4.2), and a wildcard TLS listener needs at least one entry
+(`docs/config.docker.toml` ships `https://nvr.example`, a placeholder: replace it). Each entry is `scheme://host[:port]` with the
+port of the **published** address, no path and no trailing slash:
+
+```toml
+# self-signed local look, default port
+allowed_origins = ["https://localhost:8080", "https://127.0.0.1:8080"]
+# a real name, and a LAN address on a non-default port
+allowed_origins = ["https://nvr.example", "https://192.0.2.10:8443"]
+```
+
+(`https://nvr.example` is the default port 443 form; if the published port is 8080 it is `https://nvr.example:8080`.) At most 16 entries.
+
+### Upgrading a deployment from before ADR 0009
+
+A deployment whose `/etc/wardenlens/wardenlens.toml` was copied before ADR 0009 has no TLS keys and no origins, and the current image
+refuses to start with it. Before `docker compose up -d` with the new image:
+
+1. Create the certificate and key as above and set the two `WARDENLENS_TLS_*_FILE` variables in `.env` if you use other paths.
+2. Add to the `[api]` table of your config: `tls_cert_file = "/run/secrets/wardenlens_tls_cert"`,
+   `tls_key_file = "/run/secrets/wardenlens_tls_key"` and an `allowed_origins` list as above. Compare it with `docs/config.docker.toml`.
+3. Pull the new `compose.yaml` (it declares the two secrets). `scripts/tests/docker.test.sh` fails when a `/run/secrets/...` path
+   in `docs/config.docker.toml` or in `compose.yaml` is not a declared and mounted secret, so the two cannot drift apart again.
+
 ## Volumes
 
 | host (env var, default) | container | notes |
