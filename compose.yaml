@@ -22,7 +22,7 @@ services:
       WARDENLENS_VAULT_KEY_FILE: /run/secrets/wardenlens_vault_key
     secrets:
       - wardenlens_vault_key
-      # TLS is mandatory off loopback (ADR 0009 section 8.1); config.docker.toml names both paths.
+      # Config load requires both TLS files off loopback (ADR 0009 section 8.1); config.docker.toml names both paths.
       - wardenlens_tls_cert
       - wardenlens_tls_key
     ports:

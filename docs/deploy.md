@@ -132,8 +132,19 @@ is passed with `sudo env NAME=value ... setpriv ...`. If you prefer a host accou
 
 TLS is mandatory on every non-loopback listener (ADR 0009 section 8.1), and the container listens on `0.0.0.0` (see Configuration).
 `docs/config.docker.toml` therefore sets `api.tls_cert_file = "/run/secrets/wardenlens_tls_cert"` and
-`api.tls_key_file = "/run/secrets/wardenlens_tls_key"`, and `compose.yaml` delivers both as file secrets. Without the two files the
-container exits with `invalid config: api.listen is not loopback and api.tls_cert_file / api.tls_key_file are not both set`.
+`api.tls_key_file = "/run/secrets/wardenlens_tls_key"`, and `compose.yaml` delivers both as file secrets. Config load requires both
+files to be set: without them the container exits with `invalid config: api.listen is not loopback and api.tls_cert_file /
+api.tls_key_file are not both set`.
+
+> **Until #295 lands, `serve` requires the TLS files but does not use them.** The TLS listener is task #295; today `serve` serves
+> **plain HTTP** and logs `api.tls_cert_file is set but this listener serves plain HTTP`. So today:
+>
+> * Open `http://localhost:8080/` (not `https://`), and list `http://localhost:8080` in `api.allowed_origins`. Plain `http` is accepted
+>   as an origin for a loopback host only (`localhost`, `127.0.0.1`, `[::1]`).
+> * Because the TLS files are set, the session cookie is marked `Secure` (ADR 0009 section 8.7). A browser accepts a `Secure` cookie over
+>   plain http only on `localhost`. **A login from a LAN address over plain http therefore does not work until #295 lands.**
+> * The certificate and key can be any valid pair for now; nothing reads them. The sections below prepare them so the deployment needs no
+>   change when #295 lands.
 
 The host paths come from `.env`: `WARDENLENS_TLS_CERT_FILE` (default `/etc/wardenlens/tls/server.crt`, the certificate chain, leaf first)
 and `WARDENLENS_TLS_KEY_FILE` (default `/etc/wardenlens/tls/server.key`, the private key). Like the vault key they stay outside every work
@@ -153,36 +164,39 @@ sudo install -o 10001 -g 10001 -m 0400 "$d"/server.key /etc/wardenlens/tls/serve
 rm -rf "$d"
 ```
 
-Use the uid you set in `WARDENLENS_UID` if it is not 10001. Then set the origins below, `docker compose up -d`, and open
-`https://localhost:8080/` (or the port in `WARDENLENS_API_PORT`).
+Use the uid you set in `WARDENLENS_UID` if it is not 10001. Then set the origins below and `docker compose up -d`. Today, open
+`http://localhost:8080/` (or the port in `WARDENLENS_API_PORT`).
 
-**Browser warning.** A self-signed certificate is not signed by an authority the browser trusts, so the browser shows a full-page warning
-("Your connection is not private", `NET::ERR_CERT_AUTHORITY_INVALID`) on the first visit. For a local look, accept it once for
-`localhost`. Do not do this for a name other people use, and do not leave a self-signed certificate in a long-lived deployment: use a real
-one.
+**After #295 lands:** open `https://localhost:8080/`. A self-signed certificate is not signed by an authority the browser trusts, so the
+browser then shows a full-page warning ("Your connection is not private", `NET::ERR_CERT_AUTHORITY_INVALID`) on the first visit. For a
+local look, accept it once for `localhost`. Do not do this for a name other people use, and do not leave a self-signed certificate in a
+long-lived deployment: use a real one.
 
 ### A real certificate
 
 Obtain a certificate for the name browsers will use (for example `nvr.example`, from a public CA or your own CA that the browsers
 trust), point `WARDENLENS_TLS_CERT_FILE` at the full chain (leaf first, then intermediates) and `WARDENLENS_TLS_KEY_FILE` at its private key,
 both PEM, both owned by the container uid, the key mode `0400`. The certificate's subject alternative names must include the host name
-(or address) in the URL. A renewed certificate is read at start-up: recreate the container (`docker compose up -d --force-recreate`), as
-for a rotated vault key.
+(or address) in the URL. (After #295 lands, the listener is meant to use these files; how a renewed certificate is picked up, at start-up
+or live, is #295's to define. Until then recreate the container with `docker compose up -d --force-recreate` after replacing a file, as
+for a rotated vault key.)
 
 ### `api.allowed_origins`
 
-The login refuses a browser origin that is not listed (ADR 0009 section 4.2), and a wildcard TLS listener needs at least one entry
+The login refuses a browser origin that is not listed (ADR 0009 section 4.2), and a wildcard listener needs at least one entry
 (`docs/config.docker.toml` ships `https://nvr.example`, a placeholder: replace it). Each entry is `scheme://host[:port]` with the
-port of the **published** address, no path and no trailing slash:
+port of the **published** address, no path and no trailing slash. At most 16 entries.
 
 ```toml
-# self-signed local look, default port
+# today (before #295), plain http on loopback only
+allowed_origins = ["http://localhost:8080", "http://127.0.0.1:8080"]
+# after #295, self-signed local look
 allowed_origins = ["https://localhost:8080", "https://127.0.0.1:8080"]
-# a real name, and a LAN address on a non-default port
-allowed_origins = ["https://nvr.example", "https://192.0.2.10:8443"]
+# after #295, a real name, and a LAN address on a non-default port
+allowed_origins = ["https://nvr.example:8080", "https://192.0.2.10:8443"]
 ```
 
-(`https://nvr.example` is the default port 443 form; if the published port is 8080 it is `https://nvr.example:8080`.) At most 16 entries.
+(An origin without a port means the scheme's default port, 443 for `https`.)
 
 ### Upgrading a deployment from before ADR 0009
 
