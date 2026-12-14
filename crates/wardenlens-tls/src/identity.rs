@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use rustls::InconsistentKeys;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::pem::{PemObject, SectionKind};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
+use zeroize::Zeroizing;
 
 use crate::TlsPolicyError;
 
@@ -78,6 +79,33 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsPolicyErro
             },
         }
     })
+}
+
+/// How many private-key sections (PKCS#8 `PRIVATE KEY`, SEC1 `EC PRIVATE KEY`, PKCS#1 `RSA PRIVATE KEY`) the PEM
+/// parser itself yields from `pem`, counted by the very parser [`ServerIdentity::from_pem`] uses, so the count cannot
+/// differ from what the parser sees (line ends, spaced dashes). A caller that wants exactly one key refuses a count
+/// above 1 before the parse, because the parser takes the first and ignores the rest. Counting stops at the first
+/// section that does not parse (the parse itself reports it). Each decoded DER buffer is zeroized as it is dropped.
+///
+/// # Errors
+/// [`TlsPolicyError::PemTooLarge`] when `pem` is over [`MAX_PEM_BYTES`].
+pub fn private_key_section_count(pem: &[u8]) -> Result<usize, TlsPolicyError> {
+    if pem.len() > MAX_PEM_BYTES {
+        return Err(TlsPolicyError::PemTooLarge { len: pem.len() });
+    }
+    let mut count = 0_usize;
+    for item in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
+        let Ok((kind, der)) = item else { break };
+        let der = Zeroizing::new(der);
+        if matches!(
+            kind,
+            SectionKind::PrivateKey | SectionKind::EcPrivateKey | SectionKind::RsaPrivateKey
+        ) {
+            count = count.saturating_add(1);
+        }
+        drop(der);
+    }
+    Ok(count)
 }
 
 /// A server certificate chain and its private key, parsed and checked. Opaque: it holds no raw bytes a caller can read

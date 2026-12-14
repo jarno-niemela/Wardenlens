@@ -515,7 +515,11 @@ async fn a_completed_handshake_is_served_and_released() {
 /// own 10 s that is the combined bound of 20 s from the accept (documented in `http`).
 #[tokio::test(start_paused = true)]
 async fn a_client_silent_after_the_handshake_is_closed_at_the_header_timeout_and_released() {
-    let p = Pipes::start(HttpLimits::default());
+    // One permit: the health call at the end is served only if the silent client's was released.
+    let p = Pipes::start(HttpLimits {
+        max_connections: 1,
+        ..HttpLimits::default()
+    });
     let mut tls = p
         .pki
         .client(&[b"http/1.1"])

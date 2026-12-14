@@ -768,6 +768,26 @@ fn a_key_file_with_more_than_one_private_key_is_refused_with_a_typed_error_namin
         (format!("{two}{one}"), 2),
         (format!("{one}{}\njunk\n{two}", a.cert_pem), 2),
         (format!("{one}{one}{two}"), 3),
+        // Line ends the parser splits on (the PEM parser splits on `\n` and on `\r`).
+        (format!("{one}{two}").replace('\n', "\r"), 2),
+        (format!("{one}{two}").replace('\n', "\r\n"), 2),
+        (format!("{one}{}", two.replace('\n', "\r")), 2),
+        (format!("{}{two}", one.replace('\n', "\r")), 2),
+        // Spaces inside the closing dashes of a BEGIN line (the parser skips them).
+        (
+            format!(
+                "{one}{}",
+                two.replacen("PRIVATE KEY-----", "PRIVATE KEY--- --", 1)
+            ),
+            2,
+        ),
+        (
+            format!(
+                "{}{two}",
+                one.replacen("PRIVATE KEY-----", "PRIVATE KEY---- -", 1)
+            ),
+            2,
+        ),
     ];
     for (text, count) in cases {
         write_file(&files.key, text.as_bytes(), 0o600);
@@ -791,3 +811,4 @@ fn a_key_file_with_more_than_one_private_key_is_refused_with_a_typed_error_namin
 }
 
 mod adv_295;
+mod adv_702;

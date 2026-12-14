@@ -4,10 +4,12 @@
 //! * **Loading** (section 8.3): the key is opened through `wardenlens-fsutil`'s private-file
 //!   check (regular, no final-component symlink, owned by the service user, no group or other
 //!   access) and the certificate through its regular-file open plus the owner check (it may be
-//!   world-readable). Every check and the read use **one descriptor**. Size caps: the chain at most
-//!   64 KiB, the key at most 16 KiB the 4-certificate cap is `wardenlens-tls`'s). The key file holds **exactly one key**: a second
-//!   private-key block is refused ([`TlsFileError::KeyCount`], naming the path) before the parse,
-//!   because the parser would take the first and ignore the rest.
+//!   world-readable). Every check and the read use **one descriptor**. Size caps: the chain at
+//!   most 64 KiB, the key at most 16 KiB (the 4-certificate cap is `wardenlens-tls`'s). The key
+//!   file holds **exactly one key**: a second private-key section, as the PEM parser itself counts
+//!   them (`wardenlens_tls::private_key_section_count`), is refused
+//!   ([`TlsFileError::KeyCount`], naming the path) before the parse, because the parser would take
+//!   the first and ignore the rest.
 //!   The key bytes are read into a `secrecy` box in a single allocation (no copy is left behind)
 //!   and zeroized when it drops, which is right after `ServerIdentity::from_pem`. An error names the
 //!   file's **path** and the rule that failed, never its content.
@@ -32,7 +34,10 @@ use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::Signal;
 use wardenlens_fsutil::{FsError, open_existing_private_file, open_regular_nofollow};
-use wardenlens_tls::{ExpectedLeaf, ServerIdentity, ServerTlsConfig, TlsAcceptor, TlsPolicyError};
+use wardenlens_tls::{
+    ExpectedLeaf, ServerIdentity, ServerTlsConfig, TlsAcceptor, TlsPolicyError,
+    private_key_section_count,
+};
 
 use super::AbortOnDrop;
 use super::http::Accept;
@@ -245,7 +250,14 @@ pub(crate) fn load(files: &TlsFiles) -> Result<Loaded, TlsFileError> {
         ("certificate", &files.cert),
     )?;
     let key = read_secret(key_file, key_print, MAX_KEY_BYTES, ("key", &files.key))?;
-    let found = private_key_blocks(key.expose_secret());
+    // The rule (exactly one key) is here; the count is the PEM parser's own, so it cannot differ from it.
+    let found = private_key_section_count(key.expose_secret()).map_err(|source| {
+        TlsFileError::Identity {
+            cert: files.cert.clone(),
+            key: files.key.clone(),
+            source,
+        }
+    })?;
     if found > 1 {
         return Err(TlsFileError::KeyCount {
             path: files.key.clone(),
@@ -269,17 +281,6 @@ pub(crate) fn load(files: &TlsFiles) -> Result<Loaded, TlsFileError> {
             key: key_print,
         },
     })
-}
-
-/// How many private-key blocks `pem` opens: lines that are a `-----BEGIN ... PRIVATE KEY-----`
-/// marker (PKCS#8, SEC1, PKCS#1, encrypted). It copies nothing out of the key.
-fn private_key_blocks(pem: &[u8]) -> usize {
-    pem.split(|b| *b == b'\n')
-        .filter(|line| {
-            let line = line.trim_ascii();
-            line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----")
-        })
-        .count()
 }
 
 /// The leaf the health probe pins: the first certificate of `path`, through the same loader as the

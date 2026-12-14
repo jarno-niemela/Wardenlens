@@ -273,10 +273,11 @@ fn h2_big_request() -> Vec<u8> {
 
 /// #344's write stall over TLS (R3, kept by ADR 0009 section 8.5): a client that asks for a large
 /// body and never reads is cut at the write stall, on `http/1.1` and on `h2`, as it is on the
-/// plain listener (the control below). The stall wrapper sits above the TLS layer, so bytes that
-/// the TLS layer merely buffers (up to 64 KiB, while the socket takes nothing) count as progress and
-/// re-arm the timer; on h2, which hands the TLS layer one frame batch per wake-up, the 10 s stall never
-/// fires and the connection lives until the h2 keep-alive (20 s + 10 s) ends it.
+/// plain listener (the control below). The stall wrapper sits below the TLS layer (since #702), so
+/// it sees the bytes the socket actually takes: bytes the TLS layer merely buffers (up to 64 KiB)
+/// no longer count as progress. Before #702 the wrapper sat above the TLS layer, buffered bytes
+/// re-armed the timer, and on h2 the 10 s stall never fired; the connection lived until the h2
+/// keep-alive (20 s + 10 s) ended it. This test fails on that behaviour.
 #[tokio::test(start_paused = true)]
 async fn a_tls_client_that_never_reads_is_cut_by_the_write_stall() {
     for alpn in [&b"http/1.1"[..], &b"h2"[..]] {
@@ -304,7 +305,8 @@ async fn a_tls_client_that_never_reads_is_cut_by_the_write_stall() {
 }
 
 /// Control for the test above: the same never-reading h2 peer on the plain listener (prior
-/// knowledge), to tell a TLS-specific gap from one #344 already had.
+/// knowledge): it is cut at the write stall, as #344 made it, so a failure of the test above is
+/// specific to the TLS path.
 #[tokio::test(start_paused = true)]
 async fn control_a_plain_h2_client_that_never_reads_is_cut_by_the_write_stall() {
     let (feed, rx) = mpsc::unbounded_channel();

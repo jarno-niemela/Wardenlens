@@ -513,7 +513,7 @@ async fn the_stream_forwards_vectored_writes() {
         IoSlice::new(b"ef"),
     ];
     let n = server_tls.write_vectored(&parts).await.unwrap();
-    assert!(n > 0);
+    assert_eq!(n, 6, "every slice is written, not only the first");
     server_tls.flush().await.unwrap();
     let mut got = vec![0_u8; n];
     client_tls.read_exact(&mut got).await.unwrap();

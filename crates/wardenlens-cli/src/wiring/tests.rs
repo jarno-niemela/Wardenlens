@@ -40,6 +40,7 @@ mod adv_302_r2;
 mod adv_302_r3;
 mod adv_315_r3;
 mod adv_601_r2;
+mod adv_702;
 mod adversary;
 mod adversary_344;
 mod adversary_344_r2;
