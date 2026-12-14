@@ -351,7 +351,18 @@ async fn a_camera_in_the_overflow_with_motion_does_not_push_the_focused_tile_out
             // A camera that is not shown gets motion.
             let mover = if shown == "cam-yard" { "cam-main" } else { "cam-yard" };
             open_motion(f, 3, mover);
-            f.wait_for("Number(document.querySelector('.live-more, #live-more').dataset.moreCount) >= 1")
+            // An older event on the focused camera, sent after the mover's, is the barrier: the socket delivers in order, so once
+            // the focused tile is `active` the mover's event has been applied (and, newest first, outranks the focused tile).
+            f.world()
+                .open_event(&EventSeed {
+                    id: 4,
+                    camera: &shown,
+                    kind: "motion",
+                    started_at_ms: T0 - 5 * MIN,
+                    ended_at_ms: None,
+                })
+                .unwrap();
+            f.wait_for(&format!("{} === 'active'", tile_attr(&shown, "motion")))
                 .await
                 .unwrap();
             assert_eq!(page.evaluate(ACTIVE).await.unwrap(), json!(shown), "focus is kept");

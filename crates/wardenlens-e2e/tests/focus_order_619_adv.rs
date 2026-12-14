@@ -240,13 +240,26 @@ async fn a_reorder_that_pushes_the_focused_tile_into_overflow_does_not_drop_focu
             // `cam-yard` (not shown) gets motion and moves first: the last shown tile drops out.
             let mover = if last_shown == "cam-yard" { "cam-main" } else { "cam-yard" };
             open_motion(f, 7, mover);
+            // The #619 round-2 decision: the pin keeps the focused tile shown, so the mover waits in "+N more" and is not at place 0.
+            // An older event on the focused camera, sent after the mover's, is the barrier: the socket delivers in order, so once the
+            // focused tile is `active` the mover's event has been applied (and, newest first, the mover outranks the focused tile).
+            f.world()
+                .open_event(&EventSeed {
+                    id: 8,
+                    camera: &last_shown,
+                    kind: "motion",
+                    started_at_ms: T0 - 5 * MIN,
+                    ended_at_ms: None,
+                })
+                .unwrap();
             f.wait_for(&format!(
-                "document.querySelector('.live-tile[data-camera-id=\"{mover}\"]')?.dataset.position === '0'"
+                "document.querySelector('.live-tile[data-camera-id=\"{last_shown}\"]')?.dataset.motion === 'active'"
             ))
             .await
             .unwrap();
             let now = active(&page).await;
             assert_ne!(now, json!("BODY"), "focus was dropped to <body> by a reorder (it was on {last_shown})");
+            assert_eq!(now, json!(last_shown), "focus stays on the focused tile's link");
         })
         .await
         .unwrap();
