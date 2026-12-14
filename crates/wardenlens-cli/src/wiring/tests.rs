@@ -60,6 +60,7 @@ mod live_tee;
 mod round2;
 mod sessions_447;
 mod storage;
+mod tls_295;
 mod ui_289;
 
 const SPS: [u8; 7] = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];

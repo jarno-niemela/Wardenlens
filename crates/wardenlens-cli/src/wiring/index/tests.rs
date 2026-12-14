@@ -167,7 +167,7 @@ fn a_free_lock_is_taken_without_sleeping() {
     clock.set(Duration::from_secs(9));
     let g = lock_until(&m, Duration::from_secs(2), clock.as_ref(), &sleeper).unwrap();
     assert_eq!(*g, 7);
-    assert_eq!(sleeper.steps(), []);
+    assert_eq!(sleeper.steps(), Vec::<std::time::Duration>::new());
 }
 
 #[test]
@@ -210,7 +210,11 @@ fn a_clock_exactly_at_the_deadline_is_a_timeout_and_one_tick_before_is_another_t
     clock.set(Duration::from_secs(2));
     let r = lock_until(&m, Duration::from_secs(2), clock.as_ref(), &sleeper);
     assert_eq!(r.err(), Some(LockTimeout));
-    assert_eq!(sleeper.steps(), [], "no sleep at the deadline");
+    assert_eq!(
+        sleeper.steps(),
+        Vec::<std::time::Duration>::new(),
+        "no sleep at the deadline"
+    );
 
     let clock = Arc::new(FakeClock::default());
     let sleeper = StepSleeper::new(&clock);
@@ -289,7 +293,7 @@ fn the_deadline_is_not_extended_by_retries() {
     clock.set(Duration::from_secs(5));
     let r = lock_until(&m, Duration::from_secs(2), clock.as_ref(), &sleeper);
     assert_eq!(r.err(), Some(LockTimeout));
-    assert_eq!(sleeper.steps(), []);
+    assert_eq!(sleeper.steps(), Vec::<std::time::Duration>::new());
 }
 
 // ---- the request-path helper ----
