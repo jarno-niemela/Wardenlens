@@ -576,10 +576,10 @@ The eight questions of the first draft were answered the same day; the ADR now s
 
 1. **Allow-list:** frontier-class, listed by the owner; `claude-opus-5-5`, `claude-fable-5-2`, `claude-sonnet-5-5` now; other vendors' Opus-level ids filled in by the owner at #366.
 2. **Mode storage:** option A (section 5).
-3. **Camera at a tailnet address:** allowed in every mode (row E1).
+3. **Camera at a tailnet address:** allowed in every mode (row E1; that it is treated like a LAN camera is design).
 4. **LAN backup, notification and model targets:** each needs its row's named mode for now (2.2).
 5. **Owner identity:** the owner's GitHub account (9.4; that GitHub verifies it, and the `web-flow` signature check, are design).
-6. **Enforcement-set PRs:** merged by the owner only (9.3, 9.8).
+6. **Enforcement-set PRs:** merged by the owner (9.3, 9.8; "only" is design).
 7. **Runtime-model payloads:** opt-in (the per-feature payload class and none-by-default are design; row E12, section 6).
 8. **Failed mode read:** returns to the stored mode automatically (section 5; the next-good-read, log-line and no-audit-row details are design).
 
