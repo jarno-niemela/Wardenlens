@@ -22,8 +22,11 @@ services:
       WARDENLENS_VAULT_KEY_FILE: /run/secrets/wardenlens_vault_key
     secrets:
       - wardenlens_vault_key
+      # TLS is mandatory off loopback (ADR 0009 section 8.1): serve loads both files and serves HTTPS with them; config.docker.toml names both paths.
+      - wardenlens_tls_cert
+      - wardenlens_tls_key
     ports:
-      # Published on one host address, 127.0.0.1 unless .env names a LAN address; never 0.0.0.0 by default.
+      # Published on one host address, 127.0.0.1 by default, or the LAN address .env names (HTTPS, docs/deploy.md, TLS); never 0.0.0.0 by default.
       - "${WARDENLENS_LAN_ADDR:-127.0.0.1}:${WARDENLENS_API_PORT:-8080}:8080"
     volumes:
       - type: bind
@@ -73,3 +76,9 @@ secrets:
   wardenlens_vault_key:
     # Outside every work tree (ADR 0006 section 6), excluded from backups. Never ./secrets/ inside the repository.
     file: ${WARDENLENS_KEY_FILE_HOST:-/etc/wardenlens/key/vault.key}
+  # The TLS certificate chain and private key (docs/deploy.md). Same rules as the vault key: outside every work tree,
+  # owned by the container uid, key mode 0400. Never ./secrets/ inside the repository.
+  wardenlens_tls_cert:
+    file: ${WARDENLENS_TLS_CERT_FILE_HOST:-/etc/wardenlens/tls/server.crt}
+  wardenlens_tls_key:
+    file: ${WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server.key}

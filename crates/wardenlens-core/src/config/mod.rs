@@ -36,8 +36,9 @@
 //! # Docker
 //! On Docker's default bridge network the process must listen on all container interfaces, so the
 //! container config sets `api.listen = "0.0.0.0:<port>"` together with
-//! `api.allow_unspecified_bind = true`, and the compose file publishes the port to one host LAN
-//! address. With `network_mode: host` use a specific LAN address and leave the flag `false`.
+//! `api.allow_unspecified_bind = true`, and the compose file publishes the port on `127.0.0.1`
+//! by default or on a host LAN address named in `.env`; the listener is HTTPS (see `docs/deploy.md`,
+//! TLS). With `network_mode: host` use a specific LAN address and leave the flag `false`.
 //!
 //! # Paths
 //! A path is accepted only in one canonical lexical form: it starts with `/`, has no empty
