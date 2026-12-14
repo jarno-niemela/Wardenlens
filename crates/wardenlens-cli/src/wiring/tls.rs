@@ -5,7 +5,9 @@
 //!   check (regular, no final-component symlink, owned by the service user, no group or other
 //!   access) and the certificate through its regular-file open plus the owner check (it may be
 //!   world-readable). Every check and the read use **one descriptor**. Size caps: the chain at most
-//!   64 KiB, the key at most 16 KiB (the 4-certificate and one-key caps are `wardenlens-tls`'s).
+//!   64 KiB, the key at most 16 KiB the 4-certificate cap is `wardenlens-tls`'s). The key file holds **exactly one key**: a second
+//!   private-key block is refused ([`TlsFileError::KeyCount`], naming the path) before the parse,
+//!   because the parser would take the first and ignore the rest.
 //!   The key bytes are read into a `secrecy` box in a single allocation (no copy is left behind)
 //!   and zeroized when it drops, which is right after `ServerIdentity::from_pem`. An error names the
 //!   file's **path** and the rule that failed, never its content.
@@ -66,6 +68,9 @@ pub(crate) enum TlsFileError {
         found: u32,
         expected: u32,
     },
+    /// The key file holds more than one private key (ADR 0009 section 8.3: exactly one).
+    #[error("the TLS key file {path:?} holds {found} private keys, exactly one is allowed")]
+    KeyCount { path: PathBuf, found: usize },
     /// A file is over its size cap; it was not read.
     #[error("the TLS {what} file {path:?} is {len} bytes, over the {cap}-byte cap")]
     TooLarge {
@@ -240,6 +245,13 @@ pub(crate) fn load(files: &TlsFiles) -> Result<Loaded, TlsFileError> {
         ("certificate", &files.cert),
     )?;
     let key = read_secret(key_file, key_print, MAX_KEY_BYTES, ("key", &files.key))?;
+    let found = private_key_blocks(key.expose_secret());
+    if found > 1 {
+        return Err(TlsFileError::KeyCount {
+            path: files.key.clone(),
+            found,
+        });
+    }
     // The key box is zeroized when it drops at the end of this function, after the identity (which
     // holds the parsed key, opaquely) has been made.
     let identity =
@@ -257,6 +269,17 @@ pub(crate) fn load(files: &TlsFiles) -> Result<Loaded, TlsFileError> {
             key: key_print,
         },
     })
+}
+
+/// How many private-key blocks `pem` opens: lines that are a `-----BEGIN ... PRIVATE KEY-----`
+/// marker (PKCS#8, SEC1, PKCS#1, encrypted). It copies nothing out of the key.
+fn private_key_blocks(pem: &[u8]) -> usize {
+    pem.split(|b| *b == b'\n')
+        .filter(|line| {
+            let line = line.trim_ascii();
+            line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----")
+        })
+        .count()
 }
 
 /// The leaf the health probe pins: the first certificate of `path`, through the same loader as the
@@ -378,22 +401,26 @@ pub(crate) struct TlsListener {
 }
 
 impl TlsListener {
-    /// Builds the TLS config around `loaded` and starts the reload task (`poll`: its interval;
+    /// Builds the TLS config around `loaded`, which it consumes (the first private key is not kept
+    /// alive by the caller past a reload), and starts the reload task (`poll`: its interval;
     /// `hup`: its hangup source). Must run inside the runtime.
     ///
     /// # Errors
     /// [`TlsPolicyError`] if `wardenlens-tls` cannot build its config (not expected: the policy is fixed).
     pub(crate) fn start<H: Hangup>(
         tcp: TcpListener,
-        loaded: &Loaded,
+        loaded: Loaded,
         files: TlsFiles,
         (poll, hup): (Duration, H),
     ) -> Result<Self, TlsPolicyError> {
-        let tls = ServerTlsConfig::new(&loaded.identity)?;
+        let Loaded { identity, print } = loaded;
+        let tls = ServerTlsConfig::new(&identity)?;
+        // The config holds the key from here; this copy goes now, not with the serve loop.
+        drop(identity);
         let reloader = Reloader {
             files,
             config: tls.clone(),
-            loaded: loaded.print,
+            loaded: print,
             failed: None,
         };
         let task = tokio::spawn(watch(reloader, poll, hup));

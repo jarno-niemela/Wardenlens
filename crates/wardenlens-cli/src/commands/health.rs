@@ -453,9 +453,8 @@ mod tests {
         #[tokio::test]
         async fn it_works_against_a_listener_bound_to_a_specific_address() {
             let leaf = Pki::new().leaf();
-            let Some(addr) = serve_tls("127.0.0.2:0", server(&leaf)).await else {
-                return;
-            };
+            // Linux binds all of 127.0.0.0/8: a failure here is a broken environment, not a skip.
+            let addr = serve_tls("127.0.0.2:0", server(&leaf)).await.unwrap();
             assert_eq!(addr.ip().to_string(), "127.0.0.2");
             probe_pinned(addr, &leaf).await.unwrap();
         }

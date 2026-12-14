@@ -44,7 +44,7 @@ async fn tls_listener(pki: &Pki, dir: &Path) -> (TlsListener, SocketAddr) {
     let loaded = load(&files).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
-    let listener = TlsListener::start(tcp, &loaded, files, (HOUR, NeverHup)).unwrap();
+    let listener = TlsListener::start(tcp, loaded, files, (HOUR, NeverHup)).unwrap();
     (listener, addr)
 }
 
@@ -193,6 +193,67 @@ async fn alpn_negotiates_h2_and_http11_and_each_is_served_as_chosen() {
         "an h2 answer on an http/1.1 connection: {said:?}"
     );
 
+    let stats = svc.stats.clone();
+    eventually("every connection is released", || async {
+        stats.open() == 0
+    })
+    .await;
+    svc.stop().await;
+}
+
+/// A connection that negotiated `h2` is served h2 only (ADR 0008 section 4 parameters): an HTTP/1
+/// request line on it is a protocol error, never answered with an HTTP/1 response.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_h2_connection_that_sends_an_http1_request_gets_no_http1_answer() {
+    let (pki, dir) = (Pki::new(), tempfile::tempdir().unwrap());
+    let (listener, addr) = tls_listener(&pki, dir.path()).await;
+    let svc = Served::start(listener, HttpLimits::default());
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = pki.client(&[b"h2"]).connect(tcp).await.unwrap();
+    assert_eq!(tls.alpn_protocol(), Some(&b"h2"[..]));
+    tls.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let said = read_all(&mut tls).await;
+    let text = String::from_utf8_lossy(&said);
+    assert!(
+        !text.contains("HTTP/1") && !text.contains("ok"),
+        "an HTTP/1 answer on an h2 connection: {text:?}"
+    );
+    let stats = svc.stats.clone();
+    eventually("every connection is released", || async {
+        stats.open() == 0
+    })
+    .await;
+    svc.stop().await;
+}
+
+/// The server ends an HTTP/1 TLS connection (`Connection: close`) with a `close_notify`: the
+/// client reads a clean end of stream (`Ok(0)`), not an unexpected EOF.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_h1_connection_close_ends_with_a_clean_close_notify() {
+    let (pki, dir) = (Pki::new(), tempfile::tempdir().unwrap());
+    let (listener, addr) = tls_listener(&pki, dir.path()).await;
+    let svc = Served::start(listener, HttpLimits::default());
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = pki.client(&[b"http/1.1"]).connect(tcp).await.unwrap();
+    tls.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(GUARD, async {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match tls.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => panic!("the stream ended without a close_notify: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("the connection was never closed");
+    assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"));
     let stats = svc.stats.clone();
     eventually("every connection is released", || async {
         stats.open() == 0
@@ -446,5 +507,35 @@ async fn a_completed_handshake_is_served_and_released() {
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     p.until_open(0, Duration::from_millis(10)).await;
     assert_eq!(p.svc.stats.peak(), 1);
+    p.svc.stop().await;
+}
+
+/// Silence after a completed handshake: the connection (and its permit) is released at the
+/// header timeout of the first request, 10 s after the handshake. Together with the handshake's
+/// own 10 s that is the combined bound of 20 s from the accept (documented in `http`).
+#[tokio::test(start_paused = true)]
+async fn a_client_silent_after_the_handshake_is_closed_at_the_header_timeout_and_released() {
+    let p = Pipes::start(HttpLimits::default());
+    let mut tls = p
+        .pki
+        .client(&[b"http/1.1"])
+        .connect(p.connect())
+        .await
+        .unwrap();
+    let handshaken = Instant::now();
+    p.until_open(1, Duration::from_millis(10)).await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(p.svc.stats.open(), 1, "closed before the header timeout");
+    p.until_open(0, Duration::from_millis(100)).await;
+    let took = handshaken.elapsed();
+    assert!(took >= HEADER_READ_TIMEOUT, "{took:?}");
+    assert!(
+        took <= HEADER_READ_TIMEOUT + http::ABORT_GRACE + Duration::from_secs(1),
+        "{took:?}"
+    );
+    // The permit is back: another client is served at once.
+    let (text, _) = p.health().await;
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert_eq!(read_all(&mut tls).await, Vec::<u8>::new());
     p.svc.stop().await;
 }

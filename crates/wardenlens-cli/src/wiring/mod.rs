@@ -672,7 +672,6 @@ async fn session_settings(
     .await
     .map_err(|_| ServeError::Startup)?;
     let listen = bound.unwrap_or_else(|| config.listen());
-    sessions::warn_if_tls_unserved(config, tls);
     let (shared, background) = index::handles(index);
     Ok((
         shared,

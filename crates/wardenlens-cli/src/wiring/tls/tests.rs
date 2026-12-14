@@ -502,7 +502,7 @@ fn a_half_replaced_pair_keeps_the_old_certificate_until_the_pair_is_complete() {
 }
 
 /// Every refusal of the loader also refuses a reload and keeps the old identity: a key opened up
-/// to the group, a certificate that vanished, a symlink in its place.
+/// to the group, a certificate that vanished (the symlink swap is in `adv_295`).
 #[test]
 fn a_reload_refused_by_the_loader_keeps_the_old_certificate() {
     let _serial = SERIAL.blocking_lock();
@@ -753,3 +753,41 @@ fn the_probe_refuses_a_symlink_a_missing_a_foreign_an_unreadable_an_oversized_an
         );
     }
 }
+
+/// ADR 0009 section 8.3, exactly one key: a second private-key block is refused whichever
+/// order and whatever sits between (a certificate, text), with `KeyCount` naming the key file's
+/// path and the count and never the key; one key among surrounding text still loads.
+#[test]
+fn a_key_file_with_more_than_one_private_key_is_refused_with_a_typed_error_naming_the_path() {
+    let (pki, d) = (Pki::new(), dir());
+    let (a, b) = (pki.leaf(), pki.leaf());
+    let files = write_pair(d.path(), &a);
+    let (one, two) = (&a.key_pem, &b.key_pem);
+    let cases = [
+        (format!("{one}{two}"), 2),
+        (format!("{two}{one}"), 2),
+        (format!("{one}{}\njunk\n{two}", a.cert_pem), 2),
+        (format!("{one}{one}{two}"), 3),
+    ];
+    for (text, count) in cases {
+        write_file(&files.key, text.as_bytes(), 0o600);
+        match load(&files) {
+            Err(TlsFileError::KeyCount { path, found }) => {
+                assert_eq!((path, found), (files.key.clone(), count));
+            }
+            other => panic!("expected KeyCount, got {other:?}"),
+        }
+        let said = chain(&load(&files).unwrap_err());
+        assert!(said.contains("key.pem"), "{said}");
+        let body = one.lines().nth(1).unwrap();
+        assert!(
+            !said.contains(body),
+            "the key leaked into the error: {said}"
+        );
+    }
+    let one_among_text = format!("Bag Attributes\n{one}trailing text\n");
+    write_file(&files.key, one_among_text.as_bytes(), 0o600);
+    load(&files).unwrap();
+}
+
+mod adv_295;
