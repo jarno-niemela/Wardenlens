@@ -79,25 +79,18 @@ done
 sed -E 's/$/\r/' "$cf" >"$tmp/crlf"
 flagged "a CRLF compose.yaml is not silently accepted" both "$tmp/crlf"
 { grep -v '^WARDENLENS_LAN_ADDR=' "$ee"; printf 'WARDENLENS_LAN_ADDR=192.0.2.10\r\n'; } >"$tmp/ee"
-flagged "a CRLF LAN address line in env.example is flagged" check_lan "$tmp/ee" "$dd" "$cf"
+grep -vxF '      - wardenlens_tls_key' "$cf" >"$tmp/notls"
+flagged "a CRLF LAN address line in env.example is read (flagged without the TLS secrets mounted)" check_lan "$tmp/ee" "$tmp/notls"
 { grep -v '^WARDENLENS_LAN_ADDR=' "$ee"; printf '\texport\tWARDENLENS_LAN_ADDR\t=\t192.0.2.10\n'; } >"$tmp/ee"
-flagged "a tab-separated export LAN address line in env.example is flagged" check_lan "$tmp/ee" "$dd" "$cf"
+flagged "a tab-separated export LAN address line in env.example is read (flagged without the TLS secrets mounted)" check_lan "$tmp/ee" "$tmp/notls"
 sed -E 's#^  wardenlens_tls_key:$#  wardenlens_tls_key: {file: secrets/server.key}#' "$cf" | grep -vF '${WARDENLENS_TLS_KEY_FILE_HOST:-' >"$tmp/kflow"
 flagged "a TLS key source in a flow mapping is flagged" both "$tmp/kflow"
 printf 'x-k: &k\n  file: secrets/server.key\n' >"$tmp/alias"
 sed -E 's#^  wardenlens_tls_key:$#  wardenlens_tls_key: *k#' "$cf" | grep -vF '${WARDENLENS_TLS_KEY_FILE_HOST:-' >>"$tmp/alias"
 flagged "a TLS key source through a YAML alias is flagged" both "$tmp/alias"
 
-# --- Samples: while the #295 note stands, no config sample tells the reader to put the API on a LAN address.
-if grep -qF 'Until #295 lands' "$dd" \
-   && tr '\n' ' ' <"$root/docs/config.example.toml" | grep -qE 'publish the #? *port to a single host LAN address'; then
-  bad "docs/config.example.toml tells Docker users to publish the port on a host LAN address while the port serves plain HTTP (#295)"
-else ok "docs/config.example.toml gives no LAN publish advice while the #295 note stands"; fi
-# deploy.md says host networking "needs a LAN listener"; ADR 0009 section 8.8 (b) is network_mode: host with a loopback
-# api.listen (behind tailscale serve), which needs no LAN listener.
-if grep -qF 'network_mode: host`: it needs a LAN listener' "$dd" \
-   && grep -qE '\(b\) `network_mode: host` with `api\.listen = "127\.0\.0\.1' "$root"/docs/adr/0009-*.md; then
-  bad "deploy.md says network_mode: host needs a LAN listener; ADR 0009 section 8.8 (b) pairs it with a loopback api.listen"
-else ok "deploy.md's host-networking reason agrees with ADR 0009 section 8.8 (b)"; fi
+# --- Samples (r5: after #295 and #700 the pre-TLS-listener advice is gone): no sample or guide carries a stale statement, and
+# the LAN and host-networking advice names TLS or HTTPS.
+clean "the config samples and the guide carry no stale pre-TLS statement" check_lan_advice "$root/docs/config.example.toml" "$cc" "$dd" "$ee" "$cf"
 
 exit $fail

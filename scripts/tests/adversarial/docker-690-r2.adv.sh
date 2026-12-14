@@ -27,19 +27,23 @@ flagged() { local n=$1 out; shift; out=$("$@" 2>/dev/null); if [[ -n $out ]]; th
 both()    { check_compose "$1"; check_secrets "$cc" "$1"; }
 
 clean "the shipped files are clean" both "$cf"
-clean "the shipped env.example is clean" check_lan "$ee" "$dd" "$cf"
+clean "the shipped env.example is clean" check_lan "$ee" "$cf"
 
 # --- check_lan: every .env spelling Docker Compose accepts (compose-go dotenv: `export ` prefix, `=` or `:` as the
-# delimiter, spaces around the key) publishes the port on that address, so each must be flagged.
+# delimiter, spaces around the key) publishes the port on that address. Since the TLS listener (#295, #700) a LAN address is
+# allowed when compose.yaml declares and mounts the TLS secrets, so each spelling is read (flagged) against a compose.yaml that
+# does not mount them, and accepted against the real one.
+grep -vxF '      - wardenlens_tls_key' "$cf" >"$tmp/notls"
 for line in 'export WARDENLENS_LAN_ADDR=192.0.2.10' 'WARDENLENS_LAN_ADDR = 192.0.2.10' 'WARDENLENS_LAN_ADDR: 192.0.2.10' \
             'WARDENLENS_LAN_ADDR =192.0.2.10'; do
   { grep -v '^WARDENLENS_LAN_ADDR=' "$ee"; echo "$line"; } >"$tmp/ee"
-  flagged "env.example line '$line' (a LAN address) is flagged" check_lan "$tmp/ee" "$dd" "$cf"
+  flagged "env.example line '$line' (a LAN address) is flagged without the TLS secrets mounted" check_lan "$tmp/ee" "$tmp/notls"
+  clean "env.example line '$line' (a LAN address) is accepted with the TLS secrets mounted" check_lan "$tmp/ee" "$cf"
 done
 # Loopback written the ways compose reads as 127.0.0.1 is not a LAN address (false positives, fail closed).
-for line in 'WARDENLENS_LAN_ADDR="127.0.0.1"' 'WARDENLENS_LAN_ADDR=127.0.0.1 # loopback until #295'; do
+for line in 'WARDENLENS_LAN_ADDR="127.0.0.1"' 'WARDENLENS_LAN_ADDR=127.0.0.1 # loopback'; do
   { grep -v '^WARDENLENS_LAN_ADDR=' "$ee"; echo "$line"; } >"$tmp/ee"
-  clean "env.example line '$line' (loopback) is accepted" check_lan "$tmp/ee" "$dd" "$cf"
+  clean "env.example line '$line' (loopback) is accepted" check_lan "$tmp/ee" "$cf"
 done
 
 # --- check_compose: the TLS default pins must belong to the right secret, not merely appear on some line.
@@ -70,23 +74,18 @@ flagged "the key mounted at the cert path (cert secret declared, never mounted) 
 for v in './secrets/server.key' 'secrets/server.key' 'server.key'; do
   sed -E "s#^WARDENLENS_TLS_KEY_FILE_HOST=.*#WARDENLENS_TLS_KEY_FILE_HOST=$v#" "$ee" >"$tmp/ee"
   # The only docker.test.sh check that reads env.example is check_lan.
-  out="$(check_lan "$tmp/ee" "$dd" "$cf")"
+  out="$(check_lan "$tmp/ee" "$cf")"
   if [[ -n $out ]]; then ok "env.example TLS key path '$v' is flagged"
   else bad "env.example TLS key path '$v' (inside the work tree) is not flagged by any docker.test.sh check"; fi
 done
 
-# --- deploy.md: while the plain-HTTP (#295) note stands, the guide must not tell the reader to make the API listen on
-# a LAN address (host networking + a specific LAN api.listen serves plain HTTP to the LAN, passwords included).
-if grep -qF 'Until #295 lands' "$dd" && grep -qE 'network_mode: host.*set `api\.listen` to the host.s specific LAN address|set `api\.listen` to the host.s specific LAN address' "$dd"; then
-  bad "deploy.md tells host-networking users to set api.listen to a LAN address while the port serves plain HTTP (#295)"
-else ok "deploy.md gives no LAN api.listen advice while the #295 note stands"; fi
-if grep -qF 'Until #295 lands' "$dd" && grep -qE '^# With `network_mode: host` use a specific LAN address' "$cc"; then
-  bad "config.docker.toml tells host-networking users to listen on a LAN address while the port serves plain HTTP (#295)"
-else ok "config.docker.toml gives no LAN listen advice while the #295 note stands"; fi
-# The host-install way out (the two lines of the bullet that name it) cites ADR 0009 section 8.8's first bullet, not (b), which
-# is network_mode: host. (r4: deploy.md may still name 8.8 (b) elsewhere, as the case that is not covered by this guide.)
-if grep -A1 -E 'run on the host instead of in Docker' "$dd" | grep -qF '8.8 (b)'; then
-  bad "deploy.md cites ADR 0009 section 8.8 (b) (network_mode: host) for a host install"
-else ok "the host-install citation matches the ADR"; fi
+# --- deploy.md and config.docker.toml: since #295 and #700 no pre-TLS-listener statement is left, and the host-networking and LAN
+# advice names TLS or HTTPS (the pre-#295 cases asserted that the guide did not advise a LAN listener).
+clean "deploy.md and config.docker.toml carry no stale pre-TLS statement and name TLS near their LAN advice" check_lan_advice "$dd" "$cc"
+
+# deploy.md names ADR 0009 section 8.8 (b) only as the case this guide does not cover (r5: the host-install way out is gone with
+# the pre-#295 note).
+if grep -A2 -E '8\.8 \(b\)' "$dd" | grep -qF 'not covered'; then ok "deploy.md names ADR 0009 section 8.8 (b) as not covered"
+else bad "deploy.md does not say that ADR 0009 section 8.8 (b) is not covered"; fi
 
 exit $fail

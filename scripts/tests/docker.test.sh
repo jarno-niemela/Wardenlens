@@ -93,6 +93,12 @@ check_compose() {
   contains "$f" '^ +ulimits:' && contains "$f" '^ +nofile:' || echo "ulimits.nofile missing"
   contains "$f" 'max-size:' || echo "logging max-size missing"
   contains "$f" 'test: \["CMD", "wardenlens", "health"\]' || echo "healthcheck is not 'wardenlens health'"
+  contains "$f" '^    user: "\$\{WARDENLENS_UID:-10001\}:\$\{WARDENLENS_GID:-10001\}"$' || echo "the service user is not \${WARDENLENS_UID:-10001}:\${WARDENLENS_GID:-10001} (the pinned TLS probe must run as the service uid)"
+  # The probe fails with "pinned leaf mismatch" until the server reloads a rotated certificate (up to the 60 s poll, ADR 0009 8.6),
+  # so interval x retries must exceed 60 s or a rotation restarts the container (ADR 0016 Decision 4a, obligation 6).
+  local hi hr
+  hi=$(sed -nE 's/^      interval: ([0-9]+)s *$/\1/p' "$f"); hr=$(sed -nE 's/^      retries: ([0-9]+) *$/\1/p' "$f")
+  [[ $hi =~ ^[0-9]+$ && $hr =~ ^[0-9]+$ ]] && (( hi * hr > 60 )) || echo "healthcheck interval x retries (${hi:-?}s x ${hr:-?}) does not exceed 60 s"
   contains "$f" 'propagation: rslave' || echo "archive bind lacks rslave propagation"
   contains "$f" '^    read_only: true$' || echo "the service rootfs is not read_only"
   contains "$f" '^    stop_grace_period: 15s$' || echo "stop_grace_period 15s missing"
@@ -193,17 +199,25 @@ env_values() {
   grep -vE '^[[:space:]]*#' "$2" | sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*[=:][[:space:]]*//p" \
     | sed -E "s/^\"([^\"]*)\".*/\1/; t; s/^'([^']*)'.*/\1/; t; s/[[:space:]]+#.*//; s/[[:space:]]+\$//"
 }
-# check_lan ENV_EXAMPLE DEPLOY_MD COMPOSE (#690): while deploy.md carries the #295 note (the port serves plain HTTP), an uncommented
-# WARDENLENS_LAN_ADDR in env.example is a loopback address (empty means unset, compose falls back to 127.0.0.1). Always: each
-# *_FILE_HOST path in env.example (users copy it to .env) is absolute and equals the default compose.yaml uses.
+# check_lan ENV_EXAMPLE COMPOSE (#690, #700): the published address in env.example. An empty value means unset (compose falls back to
+# 127.0.0.1). Loopback is always fine; a LAN address is allowed only when compose.yaml declares and mounts the TLS secrets in the
+# canonical form (compose_shape reports nothing), because the listener is then HTTPS; a wildcard or a non-address is refused. Always:
+# each *_FILE_HOST path in env.example (users copy it to .env) is absolute and equals the default compose.yaml uses.
 check_lan() {
-  local env=$1 doc=$2 comp=${3:-} v n d
-  [[ -n $comp ]] || { echo "check_lan needs the compose.yaml path"; return 0; }
-  if grep -qF 'Until #295 lands' "$doc"; then
-    while read -r v; do
-      [[ -z $v || $v =~ ^127(\.[0-9]{1,3}){3}$ || $v == localhost || $v == '[::1]' ]] || echo "WARDENLENS_LAN_ADDR=$v is not loopback while the port serves plain HTTP (#295)"
-    done < <(env_values WARDENLENS_LAN_ADDR "$env")
-  fi
+  local env=${1:-} comp=${2:-} v n d shape
+  [[ -n $env && -n $comp ]] || { echo "check_lan needs the env.example and compose.yaml paths"; return 0; }
+  shape=$(compose_shape "$comp")
+  while read -r v; do
+    if [[ -z $v || $v =~ ^127(\.[0-9]{1,3}){3}$ || $v == localhost || $v == '[::1]' ]]; then
+      :
+    elif [[ $v == 0.0.0.0 || $v == '::' || $v == '[::]' ]]; then
+      echo "WARDENLENS_LAN_ADDR=$v is a wildcard address, not one host address"
+    elif [[ $v =~ ^(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(\.(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})){3}$ || $v =~ ^\[[0-9A-Fa-f:]+\]$ ]]; then
+      [[ -z $shape ]] || echo "WARDENLENS_LAN_ADDR=$v is a LAN address but compose.yaml does not declare and mount the TLS secrets canonically"
+    else
+      echo "WARDENLENS_LAN_ADDR=$v is not an IP address"
+    fi
+  done < <(env_values WARDENLENS_LAN_ADDR "$env")
   for n in WARDENLENS_TLS_CERT_FILE_HOST WARDENLENS_TLS_KEY_FILE_HOST WARDENLENS_KEY_FILE_HOST; do
     d=$(sed -nE "s#.*\\$\\{$n:-([^}]*)\\}.*#\\1#p" "$comp" | head -n1)
     while read -r v; do
@@ -213,17 +227,23 @@ check_lan() {
   done
   return 0
 }
-# check_lan_advice DEPLOY_MD FILE... (#690): while deploy.md carries the #295 note, no sample, config comment, rustdoc or deploy file
-# advises a LAN listener or a LAN publish without naming #295 within 300 characters (comment markers flattened, lines joined).
+# check_lan_advice FILE... (#690, #700): in the config samples, rustdoc and deploy files, (a) no statement from before the TLS listener
+# is left ("until/before/after #295", "#295 lands", "no browser login"), and (b) every mention of a LAN address, LAN listener or host
+# networking has TLS or HTTPS within 300 characters (comment markers flattened, lines joined).
 check_lan_advice() {
-  local doc=$1 f flat hit
-  shift
-  grep -qF 'Until #295 lands' "$doc" || return 0
+  local f flat hit
   for f in "$@"; do
     flat=$(sed -E 's~^[[:space:]]*(//[!/]?|#)[[:space:]]?~~' "$f" | tr '\n' ' ')
+    grep -qiE '(until|before|after) #295|#295 (lands|has landed)|no browser login' <<<"$flat" && echo "$f still carries a statement from before the TLS listener (#295)"
     while read -r hit; do
-      [[ $hit == *'#295'* ]] || echo "$f advises a LAN address or host networking without naming #295: ${hit:0:100}"
-    done < <(grep -oE '.{0,300}(LAN address|LAN api\.listen|LAN listener|network_mode: host).{0,300}' <<<"$flat")
+      echo "$f advises a LAN address or host networking without naming TLS or HTTPS: ${hit:0:100}"
+    done < <(FLAT=$flat awk 'BEGIN {
+      t = ENVIRON["FLAT"]; base = 0
+      while (match(substr(t, base + 1), /LAN address|LAN api\.listen|LAN listener|network_mode: host/)) {
+        pos = base + RSTART; lo = pos > 300 ? pos - 300 : 1
+        w = substr(t, lo, 600 + RLENGTH)
+        if (w !~ /TLS|HTTPS|https/) print w
+        base = pos + RLENGTH - 1 } }')
   done
   return 0
 }
@@ -237,7 +257,7 @@ expect_clean "the repository .gitignore has the secret entries" check_gitignore 
 expect_clean "the Dockerfile is pinned, multi-stage, non-root and curl-free" check_dockerfile "$df"
 expect_clean "compose.yaml carries every required setting" check_compose "$cf"
 cc=$root/docs/config.docker.toml ee=$root/docker/env.example dd=$root/docs/deploy.md
-expect_clean "env.example keeps the published port on loopback while the port serves plain HTTP" check_lan "$ee" "$dd" "$cf"
+expect_clean "env.example keeps the published port on loopback while the port serves plain HTTP" check_lan "$ee" "$cf"
 expect_clean "every /run/secrets path in the config and compose.yaml is a declared, mounted secret" check_secrets "$cc" "$cf"
 
 # Mutants: each check must be able to fail.
@@ -308,6 +328,18 @@ sed -E 's/\$\{WARDENLENS_LAN_ADDR:-127\.0\.0\.1\}/0.0.0.0/' "$cf" >"$tmp/cf"
 expect_flagged "a 0.0.0.0 publish is flagged" "0.0.0.0" check_compose "$tmp/cf"
 sed -E 's#file: \$\{WARDENLENS_KEY_FILE_HOST:-/etc/wardenlens/key/vault.key\}#file: ./secrets/vault.key#' "$cf" >"$tmp/cf"
 expect_flagged "a key inside the work tree is flagged" "work tree" check_compose "$tmp/cf"
+for iv in 10 20; do
+  sed -E "s/^      interval: 30s\$/      interval: ${iv}s/" "$cf" >"$tmp/cf"
+  expect_flagged "a ${iv} s healthcheck interval (x 3 retries, at most 60 s) is flagged" "does not exceed 60 s" check_compose "$tmp/cf"
+done
+sed -E 's/^      retries: 3$/      retries: 2/' "$cf" >"$tmp/cf"
+expect_flagged "30 s x 2 retries (exactly 60 s) is flagged" "does not exceed 60 s" check_compose "$tmp/cf"
+sed -E 's/^      interval: 30s$/      interval: 21s/' "$cf" >"$tmp/cf"
+expect_clean "21 s x 3 retries (63 s) is accepted" check_compose "$tmp/cf"
+grep -v '^      retries:' "$cf" >"$tmp/cf"
+expect_flagged "a healthcheck without retries is flagged" "does not exceed 60 s" check_compose "$tmp/cf"
+sed -E 's/^    user: .*$/    user: "0:0"/' "$cf" >"$tmp/cf"
+expect_flagged "a service user other than the pinned 10001 default is flagged" "service user" check_compose "$tmp/cf"
 sed -E 's#test: \["CMD", "wardenlens", "health"\]#test: ["CMD", "curl", "-f", "http://localhost:8080/api/v1/health"]#' "$cf" >"$tmp/cf"
 expect_flagged "a curl healthcheck is flagged" "healthcheck" check_compose "$tmp/cf"
 sed -E 's#^( +WARDENLENS_VAULT_KEY_FILE: .*)#\1\n      WARDENLENS_VAULT_KEY: x#' "$cf" >"$tmp/cf"
@@ -326,14 +358,22 @@ expect_flagged "a compose environment secret path that is not declared is flagge
 : >"$tmp/empty"
 expect_flagged "files that name no secret are flagged" "no /run/secrets path" check_secrets "$tmp/empty" "$tmp/empty"
 
-for v in 192.0.2.10 0.0.0.0 127.0.0.1.evil.invalid; do
+for v in 0.0.0.0 127.0.0.1.evil.invalid nvr.example 192.0.2.256; do
   sed -E "s#^WARDENLENS_LAN_ADDR=.*#WARDENLENS_LAN_ADDR=$v#" "$ee" >"$tmp/ee"
-  expect_flagged "an env.example LAN address '$v' is flagged while the plain-HTTP note stands" "not loopback" check_lan "$tmp/ee" "$dd" "$cf"
+  expect_flagged "an env.example published address '$v' is flagged" "wildcard\|not an IP" check_lan "$tmp/ee" "$cf"
 done
-{ cat "$ee"; echo 'WARDENLENS_LAN_ADDR=192.0.2.10'; } >"$tmp/ee"
-expect_flagged "a second, uncommented LAN address is flagged" "not loopback" check_lan "$tmp/ee" "$dd" "$cf"
-sed -E 's#^WARDENLENS_LAN_ADDR=.*#WARDENLENS_LAN_ADDR=192.0.2.10#' "$ee" >"$tmp/ee"; grep -vF 'Until #295 lands' "$dd" >"$tmp/dd"
-expect_clean "a LAN address is accepted once deploy.md no longer carries the #295 note" check_lan "$tmp/ee" "$tmp/dd" "$cf"
+sed -E 's#^WARDENLENS_LAN_ADDR=.*#WARDENLENS_LAN_ADDR=192.0.2.10#' "$ee" >"$tmp/ee"
+expect_clean "a LAN address is allowed when the TLS secrets are declared and mounted" check_lan "$tmp/ee" "$cf"
+grep -vxF '      - wardenlens_tls_key' "$cf" >"$tmp/cf"
+expect_flagged "a LAN address is refused when a TLS secret is not mounted" "does not declare and mount the TLS secrets" check_lan "$tmp/ee" "$tmp/cf"
+grep -vxF '      - wardenlens_tls_cert' "$cf" >"$tmp/cf"
+expect_flagged "a LAN address is refused when the other TLS secret is not mounted" "does not declare and mount the TLS secrets" check_lan "$tmp/ee" "$tmp/cf"
+{ echo 'services: {}'; } >"$tmp/cf"
+expect_flagged "a LAN address is refused when compose.yaml has no secrets at all" "does not declare and mount the TLS secrets" check_lan "$tmp/ee" "$tmp/cf"
+sed -E 's#^WARDENLENS_LAN_ADDR=.*#WARDENLENS_LAN_ADDR=127.0.0.1#' "$ee" >"$tmp/ee"; grep -vE '^      - wardenlens_tls_(cert|key)$' "$cf" >"$tmp/cf"
+expect_clean "loopback needs no TLS secrets" check_lan "$tmp/ee" "$tmp/cf"
+{ cat "$ee"; echo 'WARDENLENS_LAN_ADDR=0.0.0.0'; } >"$tmp/ee"
+expect_flagged "a second, uncommented wildcard address is flagged" "wildcard" check_lan "$tmp/ee" "$cf"
 # TLS default and secret-source mutants (#690).
 for d in 'secrets/server.key' './tls/server.key' 'server.key' 'tls/server.pem' '/etc/wardenlens/tls/other.key'; do
   sed -E "s#WARDENLENS_TLS_KEY_FILE_HOST:-/etc/wardenlens/tls/server.key#WARDENLENS_TLS_KEY_FILE_HOST:-$d#" "$cf" >"$tmp/cf"
@@ -363,22 +403,24 @@ expect_flagged "a quoted short-form mount is an error" "outside the short form" 
 
 # check_lan spellings and env.example paths (#690 r3).
 lan() { { grep -v '^WARDENLENS_LAN_ADDR=' "$ee"; printf '%s\n' "$1"; } >"$tmp/ee"; }
-for line in 'export WARDENLENS_LAN_ADDR=192.0.2.10' 'WARDENLENS_LAN_ADDR = 192.0.2.10' 'WARDENLENS_LAN_ADDR: 192.0.2.10' \
-            'WARDENLENS_LAN_ADDR =192.0.2.10' '  WARDENLENS_LAN_ADDR="192.0.2.10"' "WARDENLENS_LAN_ADDR='192.0.2.10' # x"; do
-  lan "$line"; expect_flagged "env.example line '$line' is flagged" "not loopback" check_lan "$tmp/ee" "$dd" "$cf"
+# Every spelling Docker Compose accepts is read: a LAN address is accepted with the TLS secrets in the canonical form, so the
+# flagged rows use a wildcard (always refused) and the accepted rows a LAN address and loopback.
+for line in 'export WARDENLENS_LAN_ADDR=0.0.0.0' 'WARDENLENS_LAN_ADDR = 0.0.0.0' 'WARDENLENS_LAN_ADDR: 0.0.0.0' \
+            'WARDENLENS_LAN_ADDR =0.0.0.0' '  WARDENLENS_LAN_ADDR="0.0.0.0"' "WARDENLENS_LAN_ADDR='0.0.0.0' # x"; do
+  lan "$line"; expect_flagged "env.example line '$line' is flagged" "wildcard" check_lan "$tmp/ee" "$cf"
 done
-for line in 'WARDENLENS_LAN_ADDR="127.0.0.1"' 'WARDENLENS_LAN_ADDR=127.0.0.1 # loopback until #295' 'export WARDENLENS_LAN_ADDR = localhost' \
-            '# WARDENLENS_LAN_ADDR=192.0.2.10'; do
-  lan "$line"; expect_clean "env.example line '$line' is accepted" check_lan "$tmp/ee" "$dd" "$cf"
+for line in 'WARDENLENS_LAN_ADDR="127.0.0.1"' 'WARDENLENS_LAN_ADDR=127.0.0.1 # loopback' 'export WARDENLENS_LAN_ADDR = localhost' \
+            'export WARDENLENS_LAN_ADDR = 192.0.2.10' 'WARDENLENS_LAN_ADDR: "192.0.2.10" # the LAN address' '# WARDENLENS_LAN_ADDR=0.0.0.0'; do
+  lan "$line"; expect_clean "env.example line '$line' is accepted" check_lan "$tmp/ee" "$cf"
 done
 for v in './secrets/server.key' 'secrets/server.key' 'server.key' '/etc/wardenlens/tls/other.key'; do
   sed -E "s#^WARDENLENS_TLS_KEY_FILE_HOST=.*#WARDENLENS_TLS_KEY_FILE_HOST=$v#" "$ee" >"$tmp/ee"
-  expect_flagged "env.example TLS key path '$v' is flagged" "WARDENLENS_TLS_KEY_FILE_HOST=" check_lan "$tmp/ee" "$dd" "$cf"
+  expect_flagged "env.example TLS key path '$v' is flagged" "WARDENLENS_TLS_KEY_FILE_HOST=" check_lan "$tmp/ee" "$cf"
 done
 sed -E 's#^WARDENLENS_TLS_CERT_FILE_HOST=.*#WARDENLENS_TLS_CERT_FILE_HOST=certs/server.crt#' "$ee" >"$tmp/ee"
-expect_flagged "env.example TLS cert path inside the work tree is flagged" "WARDENLENS_TLS_CERT_FILE_HOST=" check_lan "$tmp/ee" "$dd" "$cf"
+expect_flagged "env.example TLS cert path inside the work tree is flagged" "WARDENLENS_TLS_CERT_FILE_HOST=" check_lan "$tmp/ee" "$cf"
 sed -E 's#^WARDENLENS_KEY_FILE_HOST=.*#WARDENLENS_KEY_FILE_HOST=secrets/vault.key#' "$ee" >"$tmp/ee"
-expect_flagged "env.example vault key path inside the work tree is flagged" "WARDENLENS_KEY_FILE_HOST=" check_lan "$tmp/ee" "$dd" "$cf"
+expect_flagged "env.example vault key path inside the work tree is flagged" "WARDENLENS_KEY_FILE_HOST=" check_lan "$tmp/ee" "$cf"
 # Each TLS default belongs to its own secret; the source forms; an x- block is not a pin.
 sed -E 's#^(    file: \$\{WARDENLENS_TLS_)CERT(_FILE_HOST:-/etc/wardenlens/tls/server\.)crt\}$#\1@@\2@@}#;
         s#^(    file: \$\{WARDENLENS_TLS_)KEY(_FILE_HOST:-/etc/wardenlens/tls/server\.)key\}$#\1CERT\2crt}#;
@@ -427,18 +469,23 @@ shape_mut "a secrets key on another service is flagged" "not the canonical one" 
 shape_mut "a flow secrets list on the service is flagged" "not the canonical one" "    secrets:" "    secrets: [wardenlens_vault_key, wardenlens_tls_cert, wardenlens_tls_key]"
 shape_mut "a mount listed twice is flagged" "not mounted exactly once" "      - wardenlens_tls_key" $'      - wardenlens_tls_key\n      - wardenlens_tls_key'
 shape_mut "a YAML anchor anywhere is flagged" "anchor or alias" "services:" "services:" $'x-a: &a\n  k: v\n'
-# The LAN advice sweep: every file that carries LAN advice names #295 near it; removing it from any one is flagged.
-advice=("$root/docs/deploy.md" "$root/docs/config.example.toml" "$root/docs/config.docker.toml" "$cf" "$ee" "$root"/docker/Dockerfile "$root"/docker/entrypoint.sh "$root"/crates/wardenlens-core/src/config/*.rs)
-expect_clean "no config sample, rustdoc or deploy file advises a LAN listener or LAN publish without #295" check_lan_advice "$dd" "${advice[@]}"
-for f in docs/config.example.toml compose.yaml crates/wardenlens-core/src/config/mod.rs docs/config.docker.toml; do
-  sed 's/#295/#NNN/g' "$root/$f" >"$tmp/adv.txt"
-  expect_flagged "$f without #295 is flagged" "without naming #295" check_lan_advice "$dd" "$tmp/adv.txt"
+# The sweep: no statement from before the TLS listener is left, and LAN advice always names TLS or HTTPS.
+advice=("$dd" "$root/docs/config.example.toml" "$root/docs/config.docker.toml" "$cf" "$ee" "$root"/docker/Dockerfile "$root"/docker/entrypoint.sh "$root"/crates/wardenlens-core/src/config/*.rs)
+expect_clean "no sample, rustdoc or deploy file carries a pre-TLS-listener statement or LAN advice without TLS" check_lan_advice "${advice[@]}"
+for t in 'Until #295 lands the port serves plain HTTP' 'only before #295' 'a login works after #295' 'There is no browser login in Docker' 'when #295 lands the UI works'; do
+  printf '# %s\n' "$t" >"$tmp/adv.txt"
+  expect_flagged "the stale statement '$t' is flagged" "before the TLS listener" check_lan_advice "$tmp/adv.txt"
 done
 printf '# publish the port to a single host LAN address in the compose file.\n' >"$tmp/adv.txt"
-expect_flagged "the old config.example.toml advice is flagged" "without naming #295" check_lan_advice "$dd" "$tmp/adv.txt"
-expect_clean "the sweep is off once deploy.md no longer carries the #295 note" check_lan_advice "$tmp/dd" "$tmp/adv.txt"
-lan 'WARDENLENS_LAN_ADDR='; expect_clean "an empty WARDENLENS_LAN_ADDR is loopback to compose (:- treats empty as unset)" check_lan "$tmp/ee" "$dd" "$cf"
-expect_flagged "check_lan without the compose path is an error" "needs the compose" check_lan "$ee" "$dd"
+expect_flagged "LAN advice without TLS or HTTPS is flagged" "without naming TLS or HTTPS" check_lan_advice "$tmp/adv.txt"
+printf '# publish the port to a single host LAN address in the compose file (HTTPS).\n' >"$tmp/adv.txt"
+expect_clean "LAN advice that names HTTPS is accepted" check_lan_advice "$tmp/adv.txt"
+for f in docs/config.example.toml docs/deploy.md; do
+  sed -E 's/TLS|HTTPS|https/xxx/g' "$root/$f" >"$tmp/adv.txt"
+  expect_flagged "$f without TLS or HTTPS wording near its LAN advice is flagged" "without naming TLS or HTTPS" check_lan_advice "$tmp/adv.txt"
+done
+lan 'WARDENLENS_LAN_ADDR='; expect_clean "an empty WARDENLENS_LAN_ADDR is loopback to compose (:- treats empty as unset)" check_lan "$tmp/ee" "$cf"
+expect_flagged "check_lan without the compose path is an error" "needs the env.example and compose.yaml" check_lan "$ee"
 
 # If Docker Compose is installed, it must accept the file and resolve the defaults safely (no daemon needed).
 if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then

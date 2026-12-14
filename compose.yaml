@@ -22,11 +22,11 @@ services:
       WARDENLENS_VAULT_KEY_FILE: /run/secrets/wardenlens_vault_key
     secrets:
       - wardenlens_vault_key
-      # Config load requires both TLS files off loopback (ADR 0009 section 8.1); config.docker.toml names both paths.
+      # TLS is mandatory off loopback (ADR 0009 section 8.1): serve loads both files and serves HTTPS with them; config.docker.toml names both paths.
       - wardenlens_tls_cert
       - wardenlens_tls_key
     ports:
-      # Published on one host address, 127.0.0.1; a LAN address in .env only after #295 (docs/deploy.md, TLS); never 0.0.0.0 by default.
+      # Published on one host address, 127.0.0.1 by default, or the LAN address .env names (HTTPS, docs/deploy.md, TLS); never 0.0.0.0 by default.
       - "${WARDENLENS_LAN_ADDR:-127.0.0.1}:${WARDENLENS_API_PORT:-8080}:8080"
     volumes:
       - type: bind
