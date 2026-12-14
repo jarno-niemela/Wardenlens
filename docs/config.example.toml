@@ -5,12 +5,13 @@
 # Unknown keys are rejected. Durations are whole seconds.
 
 [api]
-# LAN-only: loopback, private (10/8, 172.16/12, 192.168/16), fc00::/7 or link-local.
+# LAN-only: loopback, private (10/8, 172.16/12, 192.168/16), fc00::/7 or link-local. A non-loopback listen needs the TLS
+# files below and serves HTTPS only (docs/deploy.md, TLS).
 # Use an explicit "ip:port"; a hostname, a missing port and port 0 are refused.
 listen = "127.0.0.1:8080"
 # Docker bridge network only: the process must listen on all container interfaces.
-# Set listen = "0.0.0.0:8080" together with allow_unspecified_bind = true, and publish the
-# port to a single host LAN address in the compose file.
+# Set listen = "0.0.0.0:8080" together with allow_unspecified_bind = true; compose publishes the
+# port on 127.0.0.1 by default, or on a host LAN address you name in .env (HTTPS, docs/deploy.md, TLS).
 allow_unspecified_bind = false
 # 100.64.0.0/10 (VPN overlays such as Tailscale). ISP carrier-grade NAT shares this range with
 # other subscribers, so it is refused unless you opt in.
