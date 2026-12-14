@@ -286,9 +286,16 @@ body {
 .tile-offline { margin: 0; padding: 0 0.625rem; color: #b3261e; font-weight: 600; font-size: 0.875rem; }
 :root[data-theme="dark"] .tile-offline,
 :root[data-theme="dark"] .live-tile[data-tile-state="offline"] { color: #ff8a80; border-color: #ff8a80; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .tile-offline,
+  :root:not([data-theme="light"]) .live-tile[data-tile-state="offline"] { color: #ff8a80; border-color: #ff8a80; }
+}
 .live-more { margin: 0; min-height: 1.5rem; text-align: center; color: var(--muted); font-weight: 600; }
 .live .stale { margin: 0; color: #b3261e; font-weight: 600; font-size: 0.875rem; }
 :root[data-theme="dark"] .live .stale { color: #ff8a80; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .live .stale { color: #ff8a80; }
+}
 
 /* Live video (#305). The tile is a column: the name, then the picture. The link covers the tile, so a click anywhere
    opens the full-screen view and the tile is one tab stop. */
@@ -564,6 +571,9 @@ a.event-link:hover { background: var(--bg); }
 .recent-cut { margin: 0; color: var(--muted); text-align: center; }
 .recent-error { margin: 0; color: #b3261e; font-weight: 600; }
 :root[data-theme="dark"] .recent-error { color: #ff8a80; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .recent-error { color: #ff8a80; }
+}
 
 /* Reduced motion (ADR 0011 section 5 item 4, also right for users who ask for it): nothing animates or eases. The browser
    tests emulate the preference, and this rule is what the shell shows under it. */

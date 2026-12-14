@@ -76,6 +76,8 @@ struct Db {
     users: Vec<UserRecord>,
     sessions: Vec<SessionRecord>,
     cameras: Vec<Camera>,
+    /// The connection status of a camera, where a test seeded one ([`World::with_link`]); none means "not supervised".
+    links: Vec<(CameraId, LinkStatus)>,
 }
 
 /// One test's backend state: the users, sessions and cameras (in memory), the fake clock and the
@@ -218,6 +220,29 @@ impl World {
                 return Err(Error::World(format!("the camera {id:?} is seeded twice")));
             }
             db.cameras.push(camera);
+        }
+        Ok(self)
+    }
+
+    /// Gives the seeded camera `camera` a connection status, which the camera routes serve as its `connection`
+    /// (a camera without one is not supervised, which the page shows as idle). A second call for the same camera replaces
+    /// the first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when `camera` is not a valid id or is not a seeded camera.
+    pub fn with_link(self, camera: &str, status: LinkStatus) -> Result<Self, Error> {
+        let id = CameraId::new(camera).map_err(|e| invalid("the camera id", e))?;
+        {
+            let mut db = lock(&self.db);
+            if !db.cameras.iter().any(|c| *c.id() == id) {
+                return Err(invalid(
+                    "a connection status",
+                    format!("camera {camera} is not seeded"),
+                ));
+            }
+            db.links.retain(|(c, _)| *c != id);
+            db.links.push((id, status));
         }
         Ok(self)
     }
@@ -524,8 +549,14 @@ impl CameraDirectory for World {
 }
 
 impl CameraStatus for World {
-    fn status(&self, _id: &CameraId) -> impl Future<Output = Option<LinkStatus>> + Send {
-        std::future::ready(None)
+    fn status(&self, id: &CameraId) -> impl Future<Output = Option<LinkStatus>> + Send {
+        std::future::ready(
+            lock(&self.db)
+                .links
+                .iter()
+                .find(|(c, _)| c == id)
+                .map(|(_, s)| *s),
+        )
     }
 }
 
