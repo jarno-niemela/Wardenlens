@@ -520,6 +520,7 @@ async fn a_blurred_window_does_not_pin_the_focused_tile() {
             f.wait_for(&format!("document.querySelector('.live-tile')?.dataset.cameraId === {}", json!(mover)))
                 .await
                 .unwrap();
+            wait_active(f, mover).await;
         })
         .await
         .unwrap();
@@ -577,6 +578,46 @@ async fn a_lost_shift_tab_key_up_never_redirects_a_later_focus() {
                 .unwrap();
                 assert_eq!(page.evaluate(ACTIVE).await.unwrap(), "cam-sub", "after {clear} with modifiers {modifiers}");
             }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A deep link to a camera's full screen, closed with Escape (not a navigation key): the focus the close puts on the tile in the
+/// grid is a script's and pins nothing, so motion on an overflow camera takes the one shown place at 360 px.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_deep_linked_full_screen_closed_with_escape_does_not_pin_the_tile() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            f.set_view(360, Theme::Light).await.unwrap();
+            f.open("/live/cam-main").await.unwrap();
+            f.wait_for("!!document.getElementById('live-full')").await.unwrap();
+            f.wait_for(&format!("{PAGE}?.dataset.motionFeed === 'synced'")).await.unwrap();
+            let page = f.page();
+            press(&page, "Escape", "Escape", 27, false, None).await;
+            f.wait_for("location.pathname === '/live' && !document.getElementById('live-full') && document.querySelectorAll('.live-tile').length === 1")
+                .await
+                .unwrap();
+            let shown = page
+                .evaluate("document.querySelector('.live-tile').dataset.cameraId")
+                .await
+                .unwrap();
+            let shown = shown.as_str().unwrap().to_owned();
+            wait_active(f, &shown).await;
+            let mover = if shown == "cam-yard" { "cam-main" } else { "cam-yard" };
+            open_motion(f, 8, mover);
+            f.wait_for(&format!("document.querySelector('.live-tile')?.dataset.cameraId === {}", json!(mover)))
+                .await
+                .unwrap();
         })
         .await
         .unwrap();

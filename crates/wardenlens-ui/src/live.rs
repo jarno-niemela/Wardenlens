@@ -488,11 +488,15 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // The tile link that holds keyboard focus, or last did while focus is in the grid (#619): the place of the roving tabindex.
     // It is `None` once focus has left the grid.
     let roving = RwSignal::new(None::<String>);
-    // How the last input arrived (#619): `true` for the keyboard (also before any input has been seen: a focus with no pointer in
-    // sight is a keyboard's or a script's), `false` once a pointer has pressed. And whether the window has focus: a blurred window
-    // (a wall display nobody is at) is not navigating.
-    let keyboard = RwSignal::new(true);
-    let window_focused = RwSignal::new(true);
+    // How the focus got here (#619): `true` once a navigation key (Tab, an arrow, Home, End) has been pressed, `false` before any
+    // has been and after a click. Unknown is not keyboard: focus a script placed (a close that restores it, a deep link) never
+    // pins on its own. And whether the window has focus: a blurred window (a wall display nobody is at) is not navigating.
+    let keyboard = RwSignal::new(false);
+    let window_focused = RwSignal::new(
+        web_sys::window()
+            .and_then(|w| w.document())
+            .is_none_or(|d| d.has_focus().unwrap_or(true)),
+    );
     // The tiles shown, in the order the grid shows them (motion first). A tile that holds keyboard focus is pinned (#619): when
     // motion would push it into the "+N more" overflow it keeps the last place instead, so a reorder never unmounts the element
     // a keyboard user is on (focus would drop to the page). The pin applies only to keyboard focus in a focused window and ends
@@ -553,9 +557,13 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let _ = shift_tab_down.try_set(false);
     });
     let press_listener = window_event_listener(leptos::ev::pointerdown, move |_| {
+        // A press does not end the pin: the tile under the pointer must stay put until the click has landed on it.
         let _ = shift_tab_down.try_set(false);
-        let _ = keyboard.try_set(false);
         let _ = window_focused.try_set(true);
+    });
+    // The click (after the tile's own handler) ends keyboard mode: from then on motion wins.
+    let click_listener = window_event_listener(leptos::ev::click, move |_| {
+        let _ = keyboard.try_set(false);
     });
     let blur_listener = window_event_listener(leptos::ev::blur, move |_| {
         let _ = shift_tab_down.try_set(false);
@@ -571,12 +579,23 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         down_listener.remove();
         up_listener.remove();
         press_listener.remove();
+        click_listener.remove();
         blur_listener.remove();
         focus_listener.remove();
         hidden_listener.remove();
     });
-    // Where the focused tile was in the visual order, for the tile that takes its place when it goes.
+    // Where the focused tile is in the visual order, for the tile that takes its place when it goes: kept current as motion
+    // moves it (it stops changing once the tile is not shown any more).
     let last_place = StoredValue::new(0_usize);
+    Effect::new(move |_| {
+        let at = roving.with(|r| {
+            let id = r.as_deref()?;
+            shown_ids.with(|shown| shown.iter().position(|x| x == id))
+        });
+        if let Some(at) = at {
+            let _ = last_place.try_set_value(at);
+        }
+    });
     let on_focus_in = move |ev: leptos::ev::FocusEvent| {
         let Some(id) = tile_link_camera(ev.target()) else {
             return;
@@ -586,9 +605,6 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let to = shown_ids.with_untracked(|shown| {
             let stop = roving.with_untracked(|r| tab_stop(r.as_deref(), shown));
             let at = shown.iter().position(|x| *x == id);
-            if let Some(at) = at {
-                last_place.set_value(at);
-            }
             let entered_backwards = shift_tab_down.get_untracked()
                 && stop.is_some()
                 && stop == at
@@ -609,15 +625,19 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     };
     // Declared below: the restore needs `shown_ids` and the roving place, and the focusout of a removed tile needs the restore.
     let restore_focus = move || {
-        let Some(grid) = grid_ref.get_untracked() else {
+        let Some(grid) = grid_ref.try_get_untracked().flatten() else {
             return;
         };
         let grid: &web_sys::Element = grid.as_ref();
-        let target = shown_ids.with_untracked(|shown| {
-            let at = roving
-                .with_untracked(|r| restore_target(r.as_deref(), last_place.get_value(), shown))?;
-            shown.get(at).cloned()
-        });
+        let target = shown_ids
+            .try_with_untracked(|shown| {
+                let place = last_place.try_get_value()?;
+                let at = roving
+                    .try_with_untracked(|r| restore_target(r.as_deref(), place, shown))
+                    .flatten()?;
+                shown.get(at).cloned()
+            })
+            .flatten();
         if let Some(target) = target {
             let _ = focus_tile_link(grid, &target);
         }

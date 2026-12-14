@@ -356,6 +356,8 @@ async fn narrowing_the_window_under_focus_keeps_the_budget_and_the_focus() {
             sign_in(f).await;
             open_live(f, 1280, 3).await;
             let page = f.page();
+            // A navigation key has been pressed: the focus that follows is a keyboard user's, and is pinned.
+            press(&page, "Tab", 9, false).await;
             focus(f, &link_of("cam-yard")).await;
             wait_active(f, "cam-yard").await;
             f.set_view(360, Theme::Light).await.unwrap();
