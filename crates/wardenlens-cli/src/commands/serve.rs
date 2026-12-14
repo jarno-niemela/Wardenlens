@@ -49,8 +49,9 @@ use super::import::vault_path;
 use super::{Context, report_error};
 use crate::config_file::{ConfigFileError, load, resolve_path};
 use crate::wiring::{
-    CameraInput, EventInput, EventInputs, ServeError, Stopped, SystemClock, Tuning, clean_budget,
-    raise_nofile_limit, release_runtime_within, run,
+    Accept, CameraInput, EventInput, EventInputs, RELOAD_POLL, ServeError, Stopped, SystemClock,
+    TlsFileError, TlsFiles, TlsListener, Tuning, clean_budget, load_tls, raise_nofile_limit,
+    release_runtime_within, run,
 };
 
 /// Why `serve` failed.
@@ -86,6 +87,12 @@ pub(super) enum CommandError {
     /// The async runtime or a signal handler could not be set up.
     #[error("the runtime cannot be started")]
     Runtime(#[source] io::Error),
+    /// The certificate and key (`api.tls_cert_file`, `api.tls_key_file`) cannot be used (ADR 0009 section 8.3).
+    #[error(transparent)]
+    Tls(#[from] TlsFileError),
+    /// The TLS configuration cannot be built (not expected: the policy is fixed).
+    #[error("the TLS configuration cannot be built")]
+    TlsConfig(#[source] wardenlens_tls::TlsPolicyError),
     /// `api.listen` cannot be bound.
     #[error("the API address cannot be bound")]
     Bind(#[source] io::Error),
@@ -120,6 +127,14 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
         tracing::warn!(error = %e, "could not raise the open-file limit");
     }
     let key = load_key(config.key_file())?;
+    // Before anything is created or bound: an unusable certificate or key refuses to serve (ADR 0009 section 8.6).
+    let tls = config
+        .tls_files()
+        .map(|(cert_path, key_path)| {
+            let files = TlsFiles::new(cert_path, key_path);
+            load_tls(&files).map(|loaded| (files, loaded))
+        })
+        .transpose()?;
     // Before the lock file is created in it: a refused directory gets no file.
     check_parent(state_dir(&config)).map_err(CommandError::StateDir)?;
     // Held (not read) until this function returns, i.e. for the life of the service.
@@ -150,20 +165,60 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
             // The 10 s of the deadline run from here.
             let _ = at.set(Instant::now());
         };
-        tracing::info!(port = config.listen().port(), "API listening");
-        run(
-            &config,
+        tracing::info!(
+            port = config.listen().port(),
+            tls = tls.is_some(),
+            "API listening"
+        );
+        let parts = Parts {
+            config: &config,
             index,
-            (cameras, events),
-            listener,
+            inputs: (cameras, events),
             shutdown,
             tuning,
-            StatvfsUsage,
-        )
-        .await
-        .map_err(CommandError::from)
+        };
+        match tls {
+            None => serve_on(listener, parts).await,
+            Some((files, loaded)) => {
+                // Registered here, in the runtime, before the first request: the default action of SIGHUP ends the process.
+                let hup = signal(SignalKind::hangup()).map_err(CommandError::Runtime)?;
+                let listener = TlsListener::start(listener, &loaded, files, (RELOAD_POLL, hup))
+                    .map_err(CommandError::TlsConfig)?;
+                serve_on(listener, parts).await
+            }
+        }
     });
     finish(runtime, result, signalled.get().copied(), limit)
+}
+
+/// What [`run`] is given besides the listener.
+struct Parts<'a, F> {
+    config: &'a Config,
+    index: Index,
+    inputs: (
+        Vec<CameraInput<RetinaSource<SystemClock>>>,
+        EventInputs<OnvifSource>,
+    ),
+    shutdown: F,
+    tuning: Tuning,
+}
+
+/// Runs the service on `listener` (plain, or with TLS).
+async fn serve_on<L: Accept, F>(listener: L, parts: Parts<'_, F>) -> Result<Stopped, CommandError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    run(
+        parts.config,
+        parts.index,
+        parts.inputs,
+        listener,
+        parts.shutdown,
+        parts.tuning,
+        StatvfsUsage,
+    )
+    .await
+    .map_err(CommandError::from)
 }
 
 /// The tail of [`start`]: releases the runtime, then reports the result. A clean stop gives

@@ -59,6 +59,18 @@ async fn request(
     body: &str,
 ) -> Reply {
     let mut s = TcpStream::connect(addr).await.unwrap();
+    exchange(&mut s, method, path, headers, body).await
+}
+
+/// One request on `s` (plain or TLS), then the reply up to the close. A TLS stream closed without
+/// a `close_notify` ends the read with an error: what was read is the reply.
+async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    s: &mut S,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Reply {
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     for (k, v) in headers {
         let _ = write!(req, "{k}: {v}\r\n");
@@ -70,7 +82,7 @@ async fn request(
     req.push_str(body);
     s.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await.unwrap();
+    let _ = s.read_to_end(&mut buf).await;
     let text = String::from_utf8_lossy(&buf).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     Reply {
@@ -552,4 +564,140 @@ async fn a_tls_listener_derives_https_origins_and_no_http_ones() {
         assert_eq!(r.status, want, "{origin}: {}", r.head);
     }
     svc.shutdown().await.1.unwrap();
+}
+
+// ---- the TLS listener and the session layer (#295) ----
+
+mod tls_295 {
+    use super::*;
+    use crate::wiring::tls::tests::{Pki, write_pair};
+    use crate::wiring::tls::{Hangup, TlsListener, load};
+    use wardenlens_tls::TlsAcceptor;
+
+    /// The `[api]` lines that say the service has TLS files (only the config reads them here: the
+    /// listener is handed to `run` already built).
+    const TLS_KEYS: &str = "tls_cert_file = \"/srv/wardenlens/tls/cert.pem\"\n\
+                            tls_key_file = \"/srv/wardenlens/tls/key.pem\"";
+
+    /// The address every connection of the test listeners claims to come from: a LAN host
+    /// (TEST-NET-1), not loopback.
+    fn lan_peer() -> SocketAddr {
+        "192.0.2.7:4000".parse().unwrap()
+    }
+
+    struct NeverHup;
+
+    impl Hangup for NeverHup {
+        async fn hangup(&mut self) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// The real TLS listener, with every peer reported as [`lan_peer`].
+    struct LanTls(TlsListener);
+
+    impl Accept for LanTls {
+        type Stream = TcpStream;
+        const TLS: bool = true;
+
+        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+            self.0.accept().await
+        }
+
+        fn peer(_: &TcpStream) -> Option<SocketAddr> {
+            Some(lan_peer())
+        }
+
+        fn local_addr(&self) -> Option<SocketAddr> {
+            self.0.local_addr()
+        }
+
+        fn acceptor(&self) -> Option<TlsAcceptor> {
+            self.0.acceptor()
+        }
+    }
+
+    /// A plain listener with the same claim: the control.
+    struct LanPlain(TcpListener);
+
+    impl Accept for LanPlain {
+        type Stream = TcpStream;
+
+        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+            self.0.accept().await.map(|(s, _)| s)
+        }
+
+        fn peer(_: &TcpStream) -> Option<SocketAddr> {
+            Some(lan_peer())
+        }
+
+        fn local_addr(&self) -> Option<SocketAddr> {
+            self.0.local_addr().ok()
+        }
+    }
+
+    fn login_body() -> String {
+        serde_json::json!({"username": "alice", "password": PASSWORD}).to_string()
+    }
+
+    /// A login from a non-loopback peer: refused `insecure_transport` on a plain listener, served
+    /// over the TLS listener, whose cookie is `__Host-` and `Secure` (ADR 0009 sections 5.1 and 8.7).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_from_a_lan_peer_is_served_over_tls_with_a_secure_cookie_and_refused_over_plain_http()
+     {
+        let site = Site::with_net(TLS_KEYS, "");
+        add_alice(&site);
+        let (pki, dir) = (Pki::new(), tempfile::tempdir().unwrap());
+        let files = write_pair(dir.path(), &pki.leaf());
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let tls = TlsListener::start(
+            tcp,
+            &load(&files).unwrap(),
+            files,
+            (Duration::from_secs(3600), NeverHup),
+        )
+        .unwrap();
+        let svc = site.start_on(
+            Vec::<CameraInput<Fake>>::new(),
+            quick(),
+            LanTls(tls),
+            addr,
+            StatvfsUsage,
+        );
+        let origin = format!("https://127.0.0.1:{}", addr.port());
+        let headers = [
+            ("Origin", origin.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut s = pki.client(&[b"http/1.1"]).connect(tcp).await.unwrap();
+        let r = exchange(&mut s, "POST", "/api/v1/session", &headers, &login_body()).await;
+        assert_eq!(r.status, 200, "{} {}", r.head, r.body);
+        let set = r.headers("set-cookie");
+        assert_eq!(set.len(), 1, "{}", r.head);
+        assert!(set[0].starts_with("__Host-wl_session="), "{}", set[0]);
+        assert!(set[0].contains(" Secure;"), "{}", set[0]);
+        svc.shutdown().await.1.unwrap();
+
+        // The control: the same peer over a plain listener is refused, the same request.
+        let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let paddr = plain.local_addr().unwrap();
+        let svc = site.start_on(
+            Vec::<CameraInput<Fake>>::new(),
+            quick(),
+            LanPlain(plain),
+            paddr,
+            StatvfsUsage,
+        );
+        let origin = format!("http://127.0.0.1:{}", paddr.port());
+        let headers = [
+            ("Origin", origin.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let r = request(paddr, "POST", "/api/v1/session", &headers, &login_body()).await;
+        assert_eq!(r.status, 403, "{} {}", r.head, r.body);
+        assert!(r.body.contains("insecure_transport"), "{}", r.body);
+        svc.shutdown().await.1.unwrap();
+    }
 }

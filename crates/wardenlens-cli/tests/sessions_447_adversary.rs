@@ -102,6 +102,17 @@ impl Site {
 
     /// Starts `serve` and waits until `health` answers.
     fn serve(&self) -> Service {
+        self.serve_when_up(|| {
+            try_raw(
+                self.addr,
+                "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            )
+            .is_some_and(|r| r.status == 200)
+        })
+    }
+
+    /// Starts `serve` and waits until `up` says it answers.
+    fn serve_when_up(&self, up: impl Fn() -> bool) -> Service {
         let mut child = self
             .command(&["serve"])
             .stdin(Stdio::null())
@@ -112,12 +123,7 @@ impl Site {
         let end = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(child.try_wait().unwrap().is_none(), "serve exited early");
-            if try_raw(
-                self.addr,
-                "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
-            )
-            .is_some_and(|r| r.status == 200)
-            {
+            if up() {
                 break;
             }
             assert!(Instant::now() < end, "the API did not come up");
@@ -875,10 +881,11 @@ fn a_corrupt_key_still_serves_the_ui() {
     drop(svc.stop());
 }
 
-/// A dual-stack wildcard listener (`[::]`, allowed with TLS configured; the TLS listener is not
-/// shipped, so it serves plain): an IPv4 loopback client arrives as `::ffff:127.0.0.1`, which the
-/// login must canonicalise to loopback; a wildcard implies no origin, so only the configured one
-/// may log in.
+/// A dual-stack wildcard listener (`[::]`, TLS configured, so served over TLS since #295): an
+/// IPv4 loopback client arrives as `::ffff:127.0.0.1`; a wildcard implies no origin, so only the
+/// configured one may log in. (Before #295 the listener was plain and the login had to
+/// canonicalise that peer to loopback to pass the plain-HTTP rule; over TLS that rule is not in
+/// play, and the TLS-but-plain warning is gone.)
 #[test]
 fn a_mapped_loopback_peer_on_a_dual_stack_wildcard_is_loopback() {
     let probe = std::net::TcpListener::bind("[::]:0");
@@ -898,21 +905,99 @@ fn a_mapped_loopback_peer_on_a_dual_stack_wildcard_is_loopback() {
     );
     fs::write(site.config(), text).unwrap();
     site.addr = format!("127.0.0.1:{port}").parse().unwrap();
-    let svc = site.serve();
-    let ok = login_with_origin(svc.addr, "https://nvr.example");
+    let ca = write_tls_pair(&site.dir.path().join("keys"));
+    let up = || {
+        tls_raw(
+            site.addr,
+            &ca,
+            b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .is_some_and(|r| r.status == 200)
+    };
+    let svc = site.serve_when_up(up);
+    let login = |origin: &str| {
+        let body = login_body();
+        let req = format!(
+            "POST /api/v1/session HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nOrigin: {origin}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            svc.addr,
+            body.len()
+        );
+        tls_raw(svc.addr, &ca, req.as_bytes()).unwrap()
+    };
+    let ok = login("https://nvr.example");
     assert_eq!(ok.status, 200, "{} {}", ok.head, ok.body);
+    assert!(ok.cookie_pair().starts_with("__Host-wl_session="));
     for origin in [
         format!("http://127.0.0.1:{port}"),
         format!("https://127.0.0.1:{port}"),
         format!("http://[::]:{port}"),
         format!("https://[::]:{port}"),
     ] {
-        let r = login_with_origin(svc.addr, &origin);
+        let r = login(&origin);
         assert_eq!(r.status, 403, "{origin}: {}", r.head);
     }
     let log = svc.stop();
     assert!(
-        log.contains("plain HTTP"),
-        "the TLS-but-plain warning: {log}"
+        !log.contains("plain HTTP"),
+        "the listener terminates TLS, so no TLS-but-plain warning: {log}"
     );
+}
+
+/// A synthetic CA and a certificate for `127.0.0.1` and `nvr.example` written to `dir` as
+/// `c.pem` (0644) and `k.pem` (0600); the CA's PEM.
+fn write_tls_pair(dir: &std::path::Path) -> String {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use std::os::unix::fs::OpenOptionsExt;
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["127.0.0.1".to_owned(), "nvr.example".to_owned()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    for (name, text, mode) in [
+        ("c.pem", cert.pem(), 0o644),
+        ("k.pem", key.serialize_pem(), 0o600),
+    ] {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(dir.join(name))
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+    ca_pem
+}
+
+/// Raw bytes over TLS (HTTP/1.1 only) on one connection; the first reply. `None` when the
+/// connection or the handshake failed.
+fn tls_raw(addr: SocketAddr, ca_pem: &str, req: &[u8]) -> Option<Reply> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let client =
+            wardenlens_tls::testing::TestClient::hybrid_first(ca_pem.as_bytes(), "127.0.0.1")
+                .unwrap()
+                .with_alpn(&[b"http/1.1"]);
+        let mut tls = client.connect(tcp).await.ok()?;
+        tls.write_all(req).await.ok()?;
+        let mut buf = Vec::new();
+        let _ = tls.read_to_end(&mut buf).await;
+        let text = text_of(&buf);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        Some(Reply {
+            status: head.split(' ').nth(1)?.parse().ok()?,
+            head: head.to_owned(),
+            body: body.to_owned(),
+        })
+    })
 }
