@@ -482,3 +482,50 @@ fn rotating_the_csrf_key_is_off_by_default_shared_by_clones_and_idempotent() {
     w.rotate_csrf_key();
     assert!(w.csrf_rotated());
 }
+
+// ---- #485: a seeded connection status ----
+
+fn offline_link(kind: wardenlens_core::connection::FailureKind) -> LinkStatus {
+    LinkStatus {
+        state: wardenlens_core::camera::LinkState::Degraded(kind),
+        since: Timestamp::from_unix_millis(START_UNIX_MS - 3_600_000),
+        last_failure: None,
+        attempts: 3,
+    }
+}
+
+#[tokio::test]
+async fn a_seeded_link_is_served_for_its_camera_only_and_a_second_one_replaces_it() {
+    use wardenlens_core::connection::FailureKind;
+    let a = CameraId::new("cam-a").unwrap();
+    let b = CameraId::new("cam-b").unwrap();
+    let w = World::new()
+        .with_camera("cam-a", "cam-a")
+        .unwrap()
+        .with_camera("cam-b", "cam-b")
+        .unwrap();
+    assert_eq!(w.status(&a).await, None, "no link: not supervised");
+    let w = w
+        .with_link("cam-a", offline_link(FailureKind::Timeout))
+        .unwrap();
+    assert_eq!(w.status(&a).await, Some(offline_link(FailureKind::Timeout)));
+    assert_eq!(w.status(&b).await, None, "another camera has none");
+    let w = w
+        .with_link("cam-a", offline_link(FailureKind::Auth))
+        .unwrap();
+    assert_eq!(w.status(&a).await, Some(offline_link(FailureKind::Auth)));
+    assert_eq!(lock(&w.db).links.len(), 1, "replaced, not appended");
+}
+
+#[test]
+fn a_link_for_a_camera_that_is_not_seeded_or_not_an_id_is_refused() {
+    use wardenlens_core::connection::FailureKind;
+    let w = World::new().with_camera("cam-a", "cam-a").unwrap();
+    let e = w
+        .clone()
+        .with_link("cam-z", offline_link(FailureKind::Other))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("cam-z is not seeded"), "{e}");
+    assert!(w.with_link("", offline_link(FailureKind::Other)).is_err());
+}
