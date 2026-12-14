@@ -486,6 +486,15 @@ impl FocusKey {
     }
 }
 
+impl FocusKey {
+    /// Whether the grid takes the key with the Shift state `shift`: Shift belongs to Tab, and with an arrow, Home or End the
+    /// browser keeps the key (selection, caret browsing).
+    #[must_use]
+    pub const fn taken_with_shift(self, shift: bool) -> bool {
+        matches!(self, Self::Tab) || !shift
+    }
+}
+
 /// The one tile link in the page's tab order (a roving tabindex, #619), as an index into the tiles in visual order: the tile that
 /// holds the roving place if it is shown, else the first visual tile; `None` for an empty grid.
 #[must_use]
@@ -955,8 +964,15 @@ mod tests {
         assert_eq!(step(Home, false, 0), None);
         assert_eq!(step(End, false, 2), Some(6));
         assert_eq!(step(End, false, 6), None);
-        // Shift changes only Tab.
+        // `focus_step` reads Shift for Tab only; whether the grid takes a shifted arrow is `taken_with_shift`.
         assert_eq!(step(Right, true, 2), Some(3));
+        for key in [Right, Left, Down, Up, Home, End] {
+            assert!(
+                key.taken_with_shift(false) && !key.taken_with_shift(true),
+                "{key:?}"
+            );
+        }
+        assert!(Tab.taken_with_shift(false) && Tab.taken_with_shift(true));
     }
 
     #[test]

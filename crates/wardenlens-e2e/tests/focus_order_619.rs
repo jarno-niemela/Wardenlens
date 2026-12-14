@@ -321,3 +321,54 @@ async fn arrows_home_and_end_follow_the_visual_order_and_enter_still_opens_the_t
     .await
     .expect("the test hung");
 }
+
+/// Overflow: at 360 px fewer tiles are shown than there are cameras. A camera in "+N more" that gets motion would take the focused
+/// tile's place; the focused tile is pinned instead, so focus stays on its link (not the page) and the camera with motion waits in
+/// the overflow until focus leaves the grid, then takes its place.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_camera_in_the_overflow_with_motion_does_not_push_the_focused_tile_out() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            open_live(f).await;
+            let page = f.page();
+            f.set_view(360, Theme::Light).await.unwrap();
+            f.wait_for("Number(document.getElementById('live-grid').dataset.visible) < 3 && document.querySelectorAll('.live-tile').length === Number(document.getElementById('live-grid').dataset.visible)")
+                .await
+                .unwrap();
+            let shown = page
+                .evaluate("document.querySelector('.live-tile').dataset.cameraId")
+                .await
+                .unwrap();
+            let shown = shown.as_str().unwrap().to_owned();
+            focus(f, "#before").await;
+            tab(f, false, &shown).await;
+            // A camera that is not shown gets motion.
+            let mover = if shown == "cam-yard" { "cam-main" } else { "cam-yard" };
+            open_motion(f, 3, mover);
+            f.wait_for("Number(document.querySelector('.live-more, #live-more').dataset.moreCount) >= 1")
+                .await
+                .unwrap();
+            assert_eq!(page.evaluate(ACTIVE).await.unwrap(), json!(shown), "focus is kept");
+            assert_eq!(
+                page.evaluate("[...document.querySelectorAll('.live-tile')].map((t) => t.dataset.cameraId)").await.unwrap(),
+                json!([shown.clone()]),
+                "the focused tile holds its place"
+            );
+            // Tab leaves the grid; the pin ends and the camera with motion takes the place.
+            tab(f, false, "after").await;
+            f.wait_for(&format!("document.querySelector('.live-tile')?.dataset.cameraId === {}", json!(mover)))
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}

@@ -211,6 +211,32 @@ pub fn focus_left_grid(grid: &web_sys::Element, to: Option<web_sys::EventTarget>
     }
 }
 
+/// Whether focus arrived on `target` from an element that follows its grid in the document. `from` is the focus event's related
+/// target. With Shift+Tab held down that is a backwards entry into the grid.
+pub fn focus_came_from_after(
+    from: Option<web_sys::EventTarget>,
+    target: Option<web_sys::EventTarget>,
+) -> bool {
+    let (Some(from), Some(target)) = (
+        from.and_then(|t| t.dyn_into::<web_sys::Node>().ok()),
+        target.and_then(|t| t.dyn_into::<web_sys::Element>().ok()),
+    ) else {
+        return false;
+    };
+    let Some(grid) = target
+        .closest(&format!("#{}", crate::tiles::hooks::GRID))
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    // `from.compareDocumentPosition(grid)`: the grid PRECEDING (2) `from` and `from` not an ancestor (CONTAINS, 8) of it.
+    let position = from.compare_document_position(&grid);
+    position & web_sys::Node::DOCUMENT_POSITION_PRECEDING != 0
+        && position & web_sys::Node::DOCUMENT_POSITION_CONTAINS == 0
+        && !grid.contains(Some(&from))
+}
+
 /// The current time, UTC Unix milliseconds.
 #[expect(
     clippy::as_conversions,
