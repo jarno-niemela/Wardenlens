@@ -40,7 +40,7 @@ use crate::tiles::{
 use crate::web::{
     SizeObserver, ViewObserver, VisibilityWatch, focus_came_from_after, focus_left_grid,
     focus_on_page, focus_tile_link, history_back, now_ms, page_visible, set_css_property,
-    tile_link_camera,
+    target_in, tile_link_camera,
 };
 
 /// How often the page's motion clock moves, seconds. A recent-motion window that has passed turns its tile idle within this long
@@ -549,21 +549,41 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             key == "Tab" && ev.shift_key() && !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key();
         let _ = shift_tab_down.try_set(bare_shift_tab);
         let _ = window_focused.try_set(true);
-        if FocusKey::from_key(&key).is_some() {
+        // The grid's own filter (`on_key_down`): no Ctrl, Alt or Meta, and Shift only with Tab, so Alt+Left (history), Shift+Arrow
+        // (selection) and Ctrl+Home are the browser's and do not make a keyboard user. Arrows, Home and End count only inside the
+        // grid (they scroll the page or drive the full-screen view elsewhere); Tab counts anywhere, it is how one gets in.
+        let plain = !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key();
+        if plain
+            && let Some(focus_key) = FocusKey::from_key(&key)
+            && focus_key.taken_with_shift(ev.shift_key())
+            && (matches!(focus_key, FocusKey::Tab)
+                || grid_ref
+                    .get_untracked()
+                    .is_some_and(|grid| target_in(grid.as_ref(), ev.target())))
+        {
             let _ = keyboard.try_set(true);
         }
     });
     let up_listener = window_event_listener(leptos::ev::keyup, move |_| {
         let _ = shift_tab_down.try_set(false);
     });
-    let press_listener = window_event_listener(leptos::ev::pointerdown, move |_| {
-        // A press does not end the pin: the tile under the pointer must stay put until the click has landed on it.
+    let press_listener = window_event_listener(leptos::ev::pointerdown, move |ev| {
+        // A primary press does not end the pin: the tile under the pointer must stay put until the click has landed on it. Any
+        // other button (right, middle) opens no tile and gets no `click`, only a focus move: it ends the mode here, before the
+        // browser focuses what is under it, so that a tile that took the press does not become pinned.
         let _ = shift_tab_down.try_set(false);
         let _ = window_focused.try_set(true);
+        if ev.button() != 0 {
+            let _ = keyboard.try_set(false);
+        }
     });
-    // The click (after the tile's own handler) ends keyboard mode: from then on motion wins.
-    let click_listener = window_event_listener(leptos::ev::click, move |_| {
-        let _ = keyboard.try_set(false);
+    // A pointer click (after the tile's own handler) ends keyboard mode: from then on motion wins. The `click` that Enter or Space
+    // makes on a link or button has `detail` 0 and is the keyboard's: it must not end the mode (the pin would drop under an open
+    // full-screen view and focus would go to the mover on Escape).
+    let click_listener = window_event_listener(leptos::ev::click, move |ev| {
+        if ev.detail() != 0 {
+            let _ = keyboard.try_set(false);
+        }
     });
     let blur_listener = window_event_listener(leptos::ev::blur, move |_| {
         let _ = shift_tab_down.try_set(false);

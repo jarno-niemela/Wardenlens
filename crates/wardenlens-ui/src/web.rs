@@ -175,6 +175,14 @@ pub fn tile_link_camera(target: Option<web_sys::EventTarget>) -> Option<String> 
         .get_attribute("data-camera-id")
 }
 
+/// Whether the event target is `grid` or a node inside it.
+#[must_use]
+pub fn target_in(grid: &web_sys::Element, target: Option<web_sys::EventTarget>) -> bool {
+    target
+        .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+        .is_some_and(|node| grid.contains(Some(&node)))
+}
+
 /// Moves focus to the open link of the tile of camera `id` inside `grid`. The tile is found by walking the grid's tiles, so an id
 /// never becomes part of a selector. Returns whether a link took the focus call.
 pub fn focus_tile_link(grid: &web_sys::Element, id: &str) -> bool {

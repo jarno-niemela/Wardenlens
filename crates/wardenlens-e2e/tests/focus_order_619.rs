@@ -625,3 +625,238 @@ async fn a_deep_linked_full_screen_closed_with_escape_does_not_pin_the_tile() {
     .await
     .expect("the test hung");
 }
+
+/// Opens `/live` at 360 px (one tile shown of three) with the sentinels, and returns the camera shown.
+async fn open_narrow(f: &Fixture) -> String {
+    f.set_view(360, Theme::Light).await.unwrap();
+    f.open("/live").await.unwrap();
+    f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+    f.wait_for(&format!("{PAGE}?.dataset.motionFeed === 'synced'"))
+        .await
+        .unwrap();
+    f.wait_for("document.querySelectorAll('.live-tile').length === 1 && innerWidth === 360")
+        .await
+        .unwrap();
+    f.page()
+        .evaluate(
+            "(() => { const g = document.getElementById('live-grid'); for (const [id, where] of [['before', 'beforebegin'], ['after', 'afterend']]) { const b = document.createElement('button'); b.id = id; b.textContent = id; g.insertAdjacentElement(where, b); } return true; })()",
+        )
+        .await
+        .unwrap();
+    let shown = f
+        .page()
+        .evaluate("document.querySelector('.live-tile').dataset.cameraId")
+        .await
+        .unwrap();
+    shown.as_str().unwrap().to_owned()
+}
+
+/// A camera that is not `shown`, to send motion to.
+fn other_than(shown: &str) -> &'static str {
+    if shown == "cam-yard" {
+        "cam-main"
+    } else {
+        "cam-yard"
+    }
+}
+
+/// Space on the pinned tile at 360 px with three cameras. The tile is a link, and a link is not activated by Space (only by
+/// Enter), so unlike Enter it opens nothing; like Enter, the key must not end keyboard mode: the tile stays shown, keeps focus and
+/// stays pinned when motion arrives on an overflow camera.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn space_on_a_pinned_tile_at_360_px_leaves_it_pinned_and_focused() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            let shown = open_narrow(f).await;
+            let page = f.page();
+            focus(f, "#before").await;
+            press(&page, "Tab", "Tab", 9, false, None).await;
+            wait_active(f, &shown).await;
+            press(&page, " ", "Space", 32, false, Some(" ")).await;
+            let mover = other_than(&shown);
+            let shown_static: &'static str = match shown.as_str() {
+                "cam-main" => "cam-main",
+                "cam-yard" => "cam-yard",
+                _ => "cam-sub",
+            };
+            open_motion(f, 9, mover);
+            // The barrier: an older event on the shown camera, sent after the mover's (the socket keeps order).
+            f.world()
+                .open_event(&EventSeed {
+                    id: 10,
+                    camera: shown_static,
+                    kind: "motion",
+                    started_at_ms: T0 - 5 * MIN,
+                    ended_at_ms: None,
+                })
+                .unwrap();
+            f.wait_for(&format!("{} === 'active'", tile_attr(&shown, "motion")))
+                .await
+                .unwrap();
+            assert_eq!(
+                page.evaluate(&format!(
+                    "[location.pathname, [...document.querySelectorAll('.live-tile')].map((t) => t.dataset.cameraId), {ACTIVE}]"
+                ))
+                .await
+                .unwrap(),
+                json!(["/live", [shown.clone()], shown.clone()]),
+                "Space opened nothing, and the pinned tile {shown} is still shown and focused while {mover} waits"
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A right-button press ends keyboard mode: it opens nothing and makes no `click`, so only the press can say the user has
+/// turned to the pointer. Then motion on an overflow camera takes the one shown place at 360 px.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_right_button_press_ends_keyboard_mode() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            let shown = open_narrow(f).await;
+            let page = f.page();
+            focus(f, "#before").await;
+            press(&page, "Tab", "Tab", 9, false, None).await;
+            wait_active(f, &shown).await;
+            let at = page
+                .evaluate("(() => { const b = document.querySelector('.tile-open').getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()")
+                .await
+                .unwrap();
+            let (x, y) = (at[0].as_f64().unwrap(), at[1].as_f64().unwrap());
+            for kind in ["mousePressed", "mouseReleased"] {
+                page.send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": kind, "x": x, "y": y, "button": "right", "buttons": 2, "clickCount": 1 }),
+                )
+                .await
+                .unwrap();
+            }
+            let mover = other_than(&shown);
+            open_motion(f, 11, mover);
+            f.wait_for(&format!(
+                "document.querySelector('.live-tile')?.dataset.cameraId === {}",
+                json!(mover)
+            ))
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// An arrow key pressed outside the grid is not grid navigation: it does not turn keyboard mode on. Focus a script then puts on
+/// the tile pins nothing, so motion on an overflow camera takes the one shown place at 360 px.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn an_arrow_key_outside_the_grid_does_not_turn_keyboard_mode_on() {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            let shown = open_narrow(f).await;
+            let page = f.page();
+            focus(f, "#before").await;
+            wait_active(f, "before").await;
+            press(&page, "ArrowDown", "ArrowDown", 40, false, None).await;
+            press(&page, "End", "End", 35, false, None).await;
+            focus(f, ".tile-open").await;
+            wait_active(f, &shown).await;
+            let mover = other_than(&shown);
+            open_motion(f, 12, mover);
+            f.wait_for(&format!(
+                "document.querySelector('.live-tile')?.dataset.cameraId === {}",
+                json!(mover)
+            ))
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A modified navigation key on a tile is the browser's, not grid navigation: it does not turn keyboard mode on. The tile has
+/// focus (a script put it there) and `key` is pressed on it with CDP `modifiers` (Alt 1, Ctrl 2, Meta 4, Shift 8); motion on an
+/// overflow camera then takes the one shown place at 360 px.
+async fn a_modified_key_pins_nothing(key: &str, vk: u32, modifiers: u32) {
+    tokio::time::timeout(GUARD, async {
+        let hub = LiveHub::new().unwrap();
+        let ui = dist::load_default().unwrap();
+        let live = hub.settings(ClientClass::Local).unwrap();
+        let f = Fixture::start_live(base_world(), ui, live).await.unwrap();
+        f.run(async |f| {
+            sign_in(f).await;
+            let shown = open_narrow(f).await;
+            let page = f.page();
+            focus(f, ".tile-open").await;
+            wait_active(f, &shown).await;
+            for kind in ["rawKeyDown", "keyUp"] {
+                page.send(
+                    "Input.dispatchKeyEvent",
+                    json!({ "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": vk, "modifiers": modifiers }),
+                )
+                .await
+                .unwrap();
+            }
+            let mover = other_than(&shown);
+            open_motion(f, 13, mover);
+            f.wait_for(&format!(
+                "document.querySelector('.live-tile')?.dataset.cameraId === {}",
+                json!(mover)
+            ))
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn alt_arrow_on_a_tile_does_not_turn_keyboard_mode_on() {
+    a_modified_key_pins_nothing("ArrowRight", 39, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn ctrl_end_on_a_tile_does_not_turn_keyboard_mode_on() {
+    a_modified_key_pins_nothing("End", 35, 2).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn meta_arrow_on_a_tile_does_not_turn_keyboard_mode_on() {
+    a_modified_key_pins_nothing("ArrowRight", 39, 4).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn shift_arrow_on_a_tile_does_not_turn_keyboard_mode_on() {
+    a_modified_key_pins_nothing("ArrowRight", 39, 8).await;
+}
