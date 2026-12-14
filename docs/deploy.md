@@ -121,9 +121,11 @@ is passed with `sudo env NAME=value ... setpriv ...`. If you prefer a host accou
   listen on all container interfaces; this is safe only because compose publishes the port on **one host address**, set by
   `WARDENLENS_LAN_ADDR` (default `127.0.0.1`). The publish address is never `0.0.0.0` by default. **Keep it on `127.0.0.1` until #295 lands** (see TLS): today the port serves plain HTTP, and a password or token sent to it from the LAN crosses the network unencrypted. Set it to the host's LAN address in `.env` only after #295.
 * **Host networking and WS-Discovery.** WS-Discovery multicast does not cross the default bridge network. `network_mode: host` would
-  let discovery work, but **not before #295 lands**: it needs a LAN `api.listen`, and until #295 a LAN listener serves plain HTTP, so
-  tokens and the login POST body would cross the network unencrypted (see TLS). Until then keep the bridge network and the loopback
-  publish address, and do not switch the compose file to `network_mode: host` (`scripts/tests/docker.test.sh` flags it). After #295:
+  let discovery work, but **not before #295 lands**: a LAN listener (what discovery needs) needs a LAN `api.listen`, and until #295 a
+  LAN listener serves plain HTTP, so tokens and the login POST body would cross the network unencrypted (see TLS). Until then keep
+  the bridge network and the loopback publish address, and do not switch the compose file to `network_mode: host`
+  (`scripts/tests/docker.test.sh` flags it). ADR 0009 section 8.8 (b) (host networking with a loopback `api.listen` behind
+  `tailscale serve`) is not covered by this guide or by `compose.yaml` yet. After #295:
   remove the `ports:` entry, give `api.listen` the host's own LAN address (not the wildcard) and leave `allow_unspecified_bind = false`: the API
   must not bind `0.0.0.0` then.
 * The config is chosen with `WARDENLENS_CONFIG` (set in `compose.yaml`). The entrypoint refuses a `--config` in the container command, because
@@ -148,8 +150,9 @@ api.tls_key_file are not both set`.
 > * wait for #295; or
 > * run on the host instead of in Docker, in the loopback-only setup ADR 0009 section 8.8 keeps working (first bullet): `api.listen =
 >   "127.0.0.1:<port>"`, plain HTTP, a browser on the same host. **No host-install guide exists yet**; see the ADR. (Do not switch the
->   compose file to `network_mode: host`: it needs a LAN listener, which serves plain HTTP until #295, and
->   `scripts/tests/docker.test.sh` flags it.)
+>   compose file to `network_mode: host`: a LAN listener (WS-Discovery) needs a LAN `api.listen`, which serves plain HTTP until #295;
+>   ADR 0009 section 8.8 (b), host networking with a loopback listen behind `tailscale serve`, is not covered by this guide or by
+>   `compose.yaml` yet; and `scripts/tests/docker.test.sh` flags `network_mode: host`.)
 >
 > **Do not set a LAN address in `WARDENLENS_LAN_ADDR` until #295 lands:** the port serves plain HTTP, and a password or token sent to it
 > crosses the network unencrypted. `docker/env.example` ships `127.0.0.1`. The certificate and key can be any valid pair for now; nothing

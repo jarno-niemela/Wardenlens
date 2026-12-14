@@ -13,7 +13,7 @@ cc=$root/docs/config.docker.toml
 
 # Load check_secrets (and the helpers check_compose needs) from the real test file.
 sed -n '/^has() /p; /^contains() /p; /^ncontains() /p' "$root/scripts/tests/docker.test.sh" >"$tmp/fns.sh"
-sed -n '/^check_compose() {/,/^}/p; /^check_secrets() {/,/^}/p' "$root/scripts/tests/docker.test.sh" >>"$tmp/fns.sh"
+sed -n '/^check_compose() {/,/^}/p; /^check_secrets() {/,/^}/p; /^compose_shape() {/,/^}/p' "$root/scripts/tests/docker.test.sh" >>"$tmp/fns.sh"
 # shellcheck disable=SC1091
 . "$tmp/fns.sh"
 declare -F check_secrets >/dev/null || { echo "FAIL check_secrets not found in docker.test.sh"; exit 1; }
@@ -51,10 +51,10 @@ clean "a tab-indented comment naming a path is ignored" check_secrets "$tmp/tabc
 # --- valid compose spellings must not be false positives -----------------------------------------------------------
 # Long syntax: compose mounts source at /run/secrets/<source> when target is omitted.
 sed -E 's#^      - wardenlens_tls_cert$#      - source: wardenlens_tls_cert#' "$cf" >"$tmp/long"
-clean "a long-form mount (- source: NAME) is accepted" check_secrets "$cc" "$tmp/long"
+flagged "a long-form mount (- source: NAME) is an error (r4: canonical short form only)" check_secrets "$cc" "$tmp/long"
 # Quoted short syntax is the same secret.
 sed -E 's#^      - wardenlens_tls_cert$#      - "wardenlens_tls_cert"#' "$cf" >"$tmp/quoted"
-clean "a quoted short-form mount is accepted" check_secrets "$cc" "$tmp/quoted"
+flagged "a quoted short-form mount is an error (r4: canonical form only)" check_secrets "$cc" "$tmp/quoted"
 # A long-form mount whose target renames the file: the config path /run/secrets/wardenlens_tls_cert no longer exists.
 sed -E 's#^      - wardenlens_tls_cert$#      - source: wardenlens_tls_cert\n        target: other_name#' "$cf" >"$tmp/target"
 flagged "a long-form mount that renames the target is flagged" check_secrets "$cc" "$tmp/target"

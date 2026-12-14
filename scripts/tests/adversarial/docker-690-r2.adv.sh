@@ -15,7 +15,7 @@ ee=$root/docker/env.example
 dd=$root/docs/deploy.md
 
 sed -n '/^has() /p; /^contains() /p; /^ncontains() /p' "$root/scripts/tests/docker.test.sh" >"$tmp/fns.sh"
-sed -n '/^check_compose() {/,/^}/p; /^check_secrets() {/,/^}/p; /^check_lan() {/,/^}/p' "$root/scripts/tests/docker.test.sh" >>"$tmp/fns.sh"
+sed -n '/^check_compose() {/,/^}/p; /^check_secrets() {/,/^}/p; /^check_lan() {/,/^}/p; /^compose_shape() {/,/^}/p; /^env_values() {/,/^}/p; /^check_lan_advice() {/,/^}/p' "$root/scripts/tests/docker.test.sh" >>"$tmp/fns.sh"
 # shellcheck disable=SC1091
 . "$tmp/fns.sh"
 for fn in check_compose check_secrets check_lan; do
@@ -27,19 +27,19 @@ flagged() { local n=$1 out; shift; out=$("$@" 2>/dev/null); if [[ -n $out ]]; th
 both()    { check_compose "$1"; check_secrets "$cc" "$1"; }
 
 clean "the shipped files are clean" both "$cf"
-clean "the shipped env.example is clean" check_lan "$ee" "$dd"
+clean "the shipped env.example is clean" check_lan "$ee" "$dd" "$cf"
 
 # --- check_lan: every .env spelling Docker Compose accepts (compose-go dotenv: `export ` prefix, `=` or `:` as the
 # delimiter, spaces around the key) publishes the port on that address, so each must be flagged.
 for line in 'export WARDENLENS_LAN_ADDR=192.0.2.10' 'WARDENLENS_LAN_ADDR = 192.0.2.10' 'WARDENLENS_LAN_ADDR: 192.0.2.10' \
             'WARDENLENS_LAN_ADDR =192.0.2.10'; do
   { grep -v '^WARDENLENS_LAN_ADDR=' "$ee"; echo "$line"; } >"$tmp/ee"
-  flagged "env.example line '$line' (a LAN address) is flagged" check_lan "$tmp/ee" "$dd"
+  flagged "env.example line '$line' (a LAN address) is flagged" check_lan "$tmp/ee" "$dd" "$cf"
 done
 # Loopback written the ways compose reads as 127.0.0.1 is not a LAN address (false positives, fail closed).
 for line in 'WARDENLENS_LAN_ADDR="127.0.0.1"' 'WARDENLENS_LAN_ADDR=127.0.0.1 # loopback until #295'; do
   { grep -v '^WARDENLENS_LAN_ADDR=' "$ee"; echo "$line"; } >"$tmp/ee"
-  clean "env.example line '$line' (loopback) is accepted" check_lan "$tmp/ee" "$dd"
+  clean "env.example line '$line' (loopback) is accepted" check_lan "$tmp/ee" "$dd" "$cf"
 done
 
 # --- check_compose: the TLS default pins must belong to the right secret, not merely appear on some line.
@@ -70,7 +70,7 @@ flagged "the key mounted at the cert path (cert secret declared, never mounted) 
 for v in './secrets/server.key' 'secrets/server.key' 'server.key'; do
   sed -E "s#^WARDENLENS_TLS_KEY_FILE_HOST=.*#WARDENLENS_TLS_KEY_FILE_HOST=$v#" "$ee" >"$tmp/ee"
   # The only docker.test.sh check that reads env.example is check_lan.
-  out="$(check_lan "$tmp/ee" "$dd")"
+  out="$(check_lan "$tmp/ee" "$dd" "$cf")"
   if [[ -n $out ]]; then ok "env.example TLS key path '$v' is flagged"
   else bad "env.example TLS key path '$v' (inside the work tree) is not flagged by any docker.test.sh check"; fi
 done
@@ -83,10 +83,10 @@ else ok "deploy.md gives no LAN api.listen advice while the #295 note stands"; f
 if grep -qF 'Until #295 lands' "$dd" && grep -qE '^# With `network_mode: host` use a specific LAN address' "$cc"; then
   bad "config.docker.toml tells host-networking users to listen on a LAN address while the port serves plain HTTP (#295)"
 else ok "config.docker.toml gives no LAN listen advice while the #295 note stands"; fi
-# The host-install way out cites ADR 0009 section 8.8 (b), which is network_mode: host in Docker, not a host install.
-if grep -qE 'run on the host instead of in Docker.*' "$dd" && grep -qF '8.8 (b)' "$dd" \
-   && grep -qE '\(b\) `network_mode: host`' "$root"/docs/adr/0009-*.md; then
-  bad "deploy.md cites ADR 0009 section 8.8 (b) (network_mode: host) for a host install it also forbids host networking for"
+# The host-install way out (the two lines of the bullet that name it) cites ADR 0009 section 8.8's first bullet, not (b), which
+# is network_mode: host. (r4: deploy.md may still name 8.8 (b) elsewhere, as the case that is not covered by this guide.)
+if grep -A1 -E 'run on the host instead of in Docker' "$dd" | grep -qF '8.8 (b)'; then
+  bad "deploy.md cites ADR 0009 section 8.8 (b) (network_mode: host) for a host install"
 else ok "the host-install citation matches the ADR"; fi
 
 exit $fail
