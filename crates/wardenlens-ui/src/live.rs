@@ -33,12 +33,13 @@ use crate::session::{
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
-    GridPrefs, Load, Notice, TileState, dedupe_by_id, flag, hooks, may_start_refresh,
-    offline_time_text, order, stale_text, tile_profile, tile_state, tile_streams,
+    FocusKey, GridPrefs, Load, Notice, TileState, dedupe_by_id, flag, focus_step, hooks,
+    may_start_refresh, offline_time_text, order, stale_text, tab_stop, tile_profile, tile_state,
+    tile_streams,
 };
 use crate::web::{
-    SizeObserver, ViewObserver, VisibilityWatch, history_back, now_ms, page_visible,
-    set_css_property,
+    SizeObserver, ViewObserver, VisibilityWatch, focus_left_grid, focus_tile_link, history_back,
+    now_ms, page_visible, set_css_property, tile_link_camera,
 };
 
 /// How often the page's motion clock moves, seconds. A recent-motion window that has passed turns its tile idle within this long
@@ -507,6 +508,52 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             })
         })
     });
+    // Keyboard focus follows the visual order, not the DOM's (#619). The DOM keeps the registry's order (a moved `<video>`
+    // pauses), so a plain Tab would walk the tiles in the wrong order after a motion reorder. One tile link is in the tab order
+    // (a roving tabindex: the tile that holds focus, else the first visual one), and Tab, the arrows, Home and End move focus to
+    // the tile at the wanted place. Focus never moves a tile, so a reorder under focus keeps it.
+    let roving = RwSignal::new(None::<String>);
+    let on_focus_in = move |ev: leptos::ev::FocusEvent| {
+        if let Some(id) = tile_link_camera(ev.target())
+            && roving.with_untracked(|r| r.as_deref() != Some(id.as_str()))
+        {
+            roving.set(Some(id));
+        }
+    };
+    let on_focus_out = move |ev: leptos::ev::FocusEvent| {
+        let Some(grid) = grid_ref.get_untracked() else {
+            return;
+        };
+        let grid: &web_sys::Element = grid.as_ref();
+        // Out of the grid, the next Tab in enters at the first visual tile.
+        if focus_left_grid(grid, ev.related_target()) && roving.with_untracked(Option::is_some) {
+            roving.set(None);
+        }
+    };
+    let on_key_down = move |ev: leptos::ev::KeyboardEvent| {
+        if ev.default_prevented() || ev.ctrl_key() || ev.alt_key() || ev.meta_key() {
+            return;
+        }
+        let (Some(key), Some(id), Some(grid)) = (
+            FocusKey::from_key(&ev.key()),
+            tile_link_camera(ev.target()),
+            grid_ref.get_untracked(),
+        ) else {
+            return;
+        };
+        let columns = usize::try_from(layout_now.get_untracked().columns).unwrap_or(1);
+        let to = shown_ids.with_untracked(|shown| {
+            let at = shown.iter().position(|x| *x == id)?;
+            let to = focus_step(key, ev.shift_key(), at, shown.len(), columns)?;
+            shown.get(to).cloned()
+        });
+        if let Some(to) = to {
+            let grid: &web_sys::Element = grid.as_ref();
+            if focus_tile_link(grid, &to) {
+                ev.prevent_default();
+            }
+        }
+    };
     let more = Memo::new(move |_| more_count(cameras.with(Vec::len), layout_now.get().visible));
 
     view! {
@@ -546,11 +593,14 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
                 data-tile-height=move || layout_now.get().tile_height
                 data-below-minimum=move || flag(layout_now.get().below_minimum)
                 inert=move || covered.get()
+                on:focusin=on_focus_in
+                on:focusout=on_focus_out
+                on:keydown=on_key_down
             >
                 <For
                     each=move || visible_ids.get()
                     key=|id| id.clone()
-                    children=move |id| view! { <Tile id cameras now shown_ids /> }
+                    children=move |id| view! { <Tile id cameras now shown_ids roving /> }
                 />
             </div>
             <p class="live-more" id=hooks::MORE data-more-count=move || more.get() aria-live="polite">
@@ -570,6 +620,7 @@ fn Tile(
     cameras: RwSignal<Vec<CameraDto>>,
     now: RwSignal<i64>,
     shown_ids: Memo<Vec<String>>,
+    roving: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let playback = expect_context::<Playback>();
     let motions = expect_context::<Motions>();
@@ -591,6 +642,11 @@ fn Tile(
         let id = id.clone();
         Memo::new(move |_| shown_ids.with(|ids| ids.iter().position(|x| *x == id)))
     };
+    // The one tile link in the tab order (#619).
+    let in_tab_order = Memo::new(move |_| {
+        position.get().is_some()
+            && roving.with(|r| shown_ids.with(|ids| tab_stop(r.as_deref(), ids)) == position.get())
+    });
     let recap_key = {
         let id = id.clone();
         Memo::new(move |_| motions.recap_key(&id))
@@ -805,6 +861,7 @@ fn Tile(
                 href=href
                 aria-label=label
                 data-hook=hooks::HOOK_OPEN
+                tabindex=move || if in_tab_order.get() { "0" } else { "-1" }
                 on:click=open
             ></a>
         </article>

@@ -450,6 +450,89 @@ pub fn order(
     keyed.into_iter().map(|(_, _, index)| index).collect()
 }
 
+/// A key the grid of tiles takes over (#619): `Tab` and the arrows, `Home` and `End`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusKey {
+    /// Tab, with Shift for the other way.
+    Tab,
+    /// Arrow right: the next tile.
+    Right,
+    /// Arrow left: the previous tile.
+    Left,
+    /// Arrow down: the tile one row below.
+    Down,
+    /// Arrow up: the tile one row above.
+    Up,
+    /// Home: the first tile.
+    Home,
+    /// End: the last tile.
+    End,
+}
+
+impl FocusKey {
+    /// The key a `KeyboardEvent.key` names, if the grid takes it.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "Tab" => Some(Self::Tab),
+            "ArrowRight" => Some(Self::Right),
+            "ArrowLeft" => Some(Self::Left),
+            "ArrowDown" => Some(Self::Down),
+            "ArrowUp" => Some(Self::Up),
+            "Home" => Some(Self::Home),
+            "End" => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+
+/// The one tile link in the page's tab order (a roving tabindex, #619), as an index into the tiles in visual order: the tile that
+/// holds the roving place if it is shown, else the first visual tile; `None` for an empty grid.
+#[must_use]
+pub fn tab_stop(roving: Option<&str>, shown: &[String]) -> Option<usize> {
+    if shown.is_empty() {
+        return None;
+    }
+    Some(
+        roving
+            .and_then(|id| shown.iter().position(|x| x == id))
+            .unwrap_or(0),
+    )
+}
+
+/// Where focus goes from visual place `at` of `count` tiles in a grid `columns` wide for `key`, or `None` when the browser's own
+/// handling stands: `Tab` past either end leaves the grid, and an arrow with nowhere to go is not taken. Only `Tab` reads `shift`.
+/// Down onto a short last row lands on its last tile.
+#[must_use]
+pub fn focus_step(
+    key: FocusKey,
+    shift: bool,
+    at: usize,
+    count: usize,
+    columns: usize,
+) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    if at > last {
+        return None;
+    }
+    let columns = columns.max(1);
+    let to = match key {
+        FocusKey::Tab if shift => at.checked_sub(1)?,
+        FocusKey::Tab | FocusKey::Right => at.saturating_add(1),
+        FocusKey::Left => at.checked_sub(1)?,
+        FocusKey::Down => {
+            if at == last || at.checked_div(columns) == last.checked_div(columns) {
+                return None;
+            }
+            at.saturating_add(columns).min(last)
+        }
+        FocusKey::Up => at.checked_sub(columns)?,
+        FocusKey::Home => 0,
+        FocusKey::End => last,
+    };
+    (to <= last && to != at).then_some(to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +901,99 @@ mod tests {
                 id.starts_with("live-") && id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
             );
         }
+    }
+
+    fn id_list(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_tab_stop_is_the_roving_tile_when_shown_else_the_first_visual_one() {
+        let shown = id_list(&["b", "a", "c"]);
+        assert_eq!(tab_stop(None, &shown), Some(0));
+        assert_eq!(tab_stop(Some("c"), &shown), Some(2));
+        assert_eq!(tab_stop(Some("b"), &shown), Some(0));
+        // A tile that is no longer shown (the grid shrank, the camera is gone) leaves the first visual tile the stop.
+        assert_eq!(tab_stop(Some("gone"), &shown), Some(0));
+        assert_eq!(tab_stop(None, &[]), None);
+        assert_eq!(tab_stop(Some("a"), &[]), None);
+    }
+
+    #[test]
+    fn keys_move_focus_in_visual_order_and_leave_the_edges_to_the_browser() {
+        use FocusKey::*;
+        // Three columns, seven tiles: rows of 3, 3, 1.
+        let step = |key, shift, at| focus_step(key, shift, at, 7, 3);
+        assert_eq!(step(Tab, false, 0), Some(1));
+        assert_eq!(step(Tab, false, 5), Some(6));
+        assert_eq!(
+            step(Tab, false, 6),
+            None,
+            "Tab from the last tile leaves the grid"
+        );
+        assert_eq!(step(Tab, true, 6), Some(5));
+        assert_eq!(step(Tab, true, 1), Some(0));
+        assert_eq!(
+            step(Tab, true, 0),
+            None,
+            "Shift+Tab from the first tile leaves the grid"
+        );
+        assert_eq!(step(Right, false, 2), Some(3));
+        assert_eq!(step(Right, false, 6), None);
+        assert_eq!(step(Left, false, 3), Some(2));
+        assert_eq!(step(Left, false, 0), None);
+        assert_eq!(step(Down, false, 0), Some(3));
+        assert_eq!(
+            step(Down, false, 4),
+            Some(7 - 1),
+            "a short last row: the last tile"
+        );
+        assert_eq!(step(Down, false, 6), None);
+        assert_eq!(step(Up, false, 3), Some(0));
+        assert_eq!(step(Up, false, 2), None);
+        assert_eq!(step(Home, false, 4), Some(0));
+        assert_eq!(step(Home, false, 0), None);
+        assert_eq!(step(End, false, 2), Some(6));
+        assert_eq!(step(End, false, 6), None);
+        // Shift changes only Tab.
+        assert_eq!(step(Right, true, 2), Some(3));
+    }
+
+    #[test]
+    fn focus_steps_are_total_over_degenerate_grids() {
+        use FocusKey::*;
+        for key in [Tab, Right, Left, Down, Up, Home, End] {
+            for shift in [false, true] {
+                for count in 0..6 {
+                    for columns in 0..6 {
+                        for at in 0..8 {
+                            let got = focus_step(key, shift, at, count, columns);
+                            if let Some(i) = got {
+                                assert!(
+                                    i < count && i != at,
+                                    "{key:?} {shift} {at} {count} {columns}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A grid reporting no columns moves down by one, not by zero.
+        assert_eq!(focus_step(Down, false, 0, 3, 0), Some(1));
+    }
+
+    #[test]
+    fn the_key_names_are_the_dom_ones() {
+        assert_eq!(FocusKey::from_key("Tab"), Some(FocusKey::Tab));
+        assert_eq!(FocusKey::from_key("ArrowRight"), Some(FocusKey::Right));
+        assert_eq!(FocusKey::from_key("ArrowLeft"), Some(FocusKey::Left));
+        assert_eq!(FocusKey::from_key("ArrowDown"), Some(FocusKey::Down));
+        assert_eq!(FocusKey::from_key("ArrowUp"), Some(FocusKey::Up));
+        assert_eq!(FocusKey::from_key("Home"), Some(FocusKey::Home));
+        assert_eq!(FocusKey::from_key("End"), Some(FocusKey::End));
+        assert_eq!(FocusKey::from_key("Enter"), None);
+        assert_eq!(FocusKey::from_key("tab"), None);
+        assert_eq!(FocusKey::from_key(""), None);
     }
 }
