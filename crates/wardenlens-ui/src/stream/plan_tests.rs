@@ -426,13 +426,15 @@ fn the_protocol_is_read_from_the_next_hop_string() {
         ("h3", Protocol::Multiplexed),
         ("http/1.1", Protocol::Http1),
         ("http/1.0", Protocol::Http1),
-        ("", Protocol::Http1),
-        ("H2", Protocol::Http1),
-        ("h2c", Protocol::Http1),
-        ("h3-29", Protocol::Http1),
-        ("spdy/3.1", Protocol::Http1),
-        ("quic", Protocol::Http1),
-        (" h2", Protocol::Http1),
+        ("", Protocol::Unknown),
+        ("H2", Protocol::Unknown),
+        ("HTTP/1.1", Protocol::Unknown),
+        ("h2c", Protocol::Unknown),
+        ("h3-29", Protocol::Unknown),
+        ("spdy/3.1", Protocol::Unknown),
+        ("quic", Protocol::Unknown),
+        (" h2", Protocol::Unknown),
+        ("http/1.1 ", Protocol::Unknown),
     ];
     for (hop, want) in table {
         assert_eq!(Protocol::from_next_hop(hop), want, "{hop:?}");
@@ -444,7 +446,7 @@ fn the_protocol_is_read_from_the_next_hop_string() {
 #[test]
 fn the_transport_table_by_protocol_class_and_open_http_tiles() {
     use Class::{Local, Remote};
-    use Protocol::{Http1, Multiplexed};
+    use Protocol::{Http1, Multiplexed, Unknown};
     use Transport::{Http, Ws};
     let last = LIVE_STREAMS_PER_CONNECTION - 1;
     let full = LIVE_STREAMS_PER_CONNECTION;
@@ -462,6 +464,9 @@ fn the_transport_table_by_protocol_class_and_open_http_tiles() {
         (Http1, Local, full, Ws),
         (Http1, Remote, 0, Ws),
         (Http1, Remote, full, Ws),
+        (Unknown, Local, 0, Ws),
+        (Unknown, Local, full, Ws),
+        (Unknown, Remote, 0, Ws),
     ];
     for (protocol, class, open, want) in table {
         assert_eq!(
@@ -509,7 +514,7 @@ fn only_a_401_answer_is_the_session_ending_answer() {
 /// server advises, the page's class and the number of HTTP tiles open, with the budget at -1, exact and +1.
 #[test]
 fn the_server_advice_decides_when_it_is_given_and_detection_when_it_is_not() {
-    let protocols = [Protocol::Multiplexed, Protocol::Http1];
+    let protocols = [Protocol::Multiplexed, Protocol::Http1, Protocol::Unknown];
     let classes = [Class::Local, Class::Remote];
     let advice = [None, Some(Transport::Http), Some(Transport::Ws)];
     let budgets = [None, Some(1_usize), Some(4), Some(10)];
@@ -525,7 +530,7 @@ fn the_server_advice_decides_when_it_is_given_and_detection_when_it_is_not() {
                     for open in [0, cap.saturating_sub(1), cap, cap + 1] {
                         // The expectation is spelled out, not computed by the code under test.
                         let multiplexed = match advised {
-                            Some(Transport::Http) => true,
+                            Some(Transport::Http) => protocol != Protocol::Http1,
                             Some(Transport::Ws) => false,
                             None => protocol == Protocol::Multiplexed,
                         };
@@ -549,7 +554,7 @@ fn the_server_advice_decides_when_it_is_given_and_detection_when_it_is_not() {
 /// Without any advice the new function is the old one, so a failed or invalid fetch changes nothing.
 #[test]
 fn no_advice_is_the_detection_of_before() {
-    for protocol in [Protocol::Multiplexed, Protocol::Http1] {
+    for protocol in [Protocol::Multiplexed, Protocol::Http1, Protocol::Unknown] {
         for class in [Class::Local, Class::Remote] {
             for open in 0..=LIVE_STREAMS_PER_CONNECTION + 1 {
                 assert_eq!(
@@ -561,29 +566,40 @@ fn no_advice_is_the_detection_of_before() {
     }
 }
 
-/// The server says `ws` for a connection the page thinks is multiplexed (HTTP/1.1 in front of an h2 page, a
-/// proxy): the advice wins, and so the other way round for `http`.
+/// The precedence of the advice (ADR 0008 section 8, #570 round 2), one row per protocol and advice: `ws` always wins;
+/// `http` applies unless the page positively read HTTP/1.x (behind a trusted proxy the server describes the proxy's hop,
+/// not the browser's); with no advice the page's own reading decides, and an unknown reading is not multiplexed.
+/// Round 1 pinned `(Http1, http) -> Http` here, which was the defect.
 #[test]
-fn the_advice_overrides_the_detected_protocol() {
-    let ws = Capabilities {
-        recommended: Some(Transport::Ws),
-        live_streams_per_connection: None,
-    };
-    let http = Capabilities {
-        recommended: Some(Transport::Http),
-        live_streams_per_connection: None,
-    };
-    assert_eq!(
-        pick_transport_with(Protocol::Multiplexed, Class::Local, 0, ws),
-        Transport::Ws
-    );
-    assert_eq!(
-        pick_transport_with(Protocol::Http1, Class::Local, 0, http),
-        Transport::Http
-    );
-    // A page that was refused HTTP stays on the WebSocket whatever the advice says.
-    assert_eq!(
-        pick_transport_with(Protocol::Multiplexed, Class::Remote, 0, http),
-        Transport::Ws
-    );
+fn the_advice_and_the_pages_own_reading_by_protocol() {
+    use Protocol::{Http1, Multiplexed, Unknown};
+    use Transport::{Http, Ws};
+    let table = [
+        (Multiplexed, None, Http),
+        (Multiplexed, Some(Http), Http),
+        (Multiplexed, Some(Ws), Ws),
+        (Http1, None, Ws),
+        (Http1, Some(Http), Ws),
+        (Http1, Some(Ws), Ws),
+        (Unknown, None, Ws),
+        (Unknown, Some(Http), Http),
+        (Unknown, Some(Ws), Ws),
+    ];
+    for (protocol, recommended, want) in table {
+        let known = Capabilities {
+            recommended,
+            live_streams_per_connection: None,
+        };
+        assert_eq!(
+            pick_transport_with(protocol, Class::Local, 0, known),
+            want,
+            "{protocol:?} advised {recommended:?}"
+        );
+        // A page that was refused HTTP stays on the WebSocket whatever the advice says.
+        assert_eq!(
+            pick_transport_with(protocol, Class::Remote, 0, known),
+            Ws,
+            "remote {protocol:?} advised {recommended:?}"
+        );
+    }
 }

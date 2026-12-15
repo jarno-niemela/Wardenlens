@@ -512,10 +512,7 @@ where
     };
     // From the pre-roll to the event's end, the cap cutting the end (and never past the clip span).
     let from_ms = event.start_ms.saturating_sub(RECAP_PRE_ROLL_MS);
-    let cap_secs = settings
-        .limits
-        .recap_max_secs()
-        .min(settings.limits.max_span_secs());
+    let cap_secs = settings.limits.recap_cap_secs();
     let cap_to = from_ms.saturating_add(i64::from(cap_secs).saturating_mul(1000));
     let capped = event.end_ms > cap_to;
     // A recap has no range in its query, so a range that cannot be cut (an event ahead of the

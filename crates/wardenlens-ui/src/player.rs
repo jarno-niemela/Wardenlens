@@ -90,7 +90,7 @@ thread_local! {
 }
 
 /// The negotiated protocol of the page, `performance.getEntriesByType('navigation')[0].nextHopProtocol`, read once.
-/// Anything unreadable is HTTP/1.1, the conservative answer (every tile then uses a WebSocket).
+/// Anything unreadable is [`Protocol::Unknown`]: not multiplexed (every tile uses a WebSocket) unless the server advises `http`.
 fn page_protocol() -> Protocol {
     if let Some(known) = PROTOCOL.with(Cell::get) {
         return known;
@@ -125,6 +125,7 @@ async fn page_capabilities(session: RwSignal<SessionState>) -> Capabilities {
             .get_or_insert_with(|| start_capabilities_fetch(session))
             .clone()
     });
+    // The promise only resolves (never rejects); the answer is read from CAPABILITIES, so its value is not needed.
     let _ = JsFuture::from(waiting).await;
     CAPABILITIES.with(Cell::get).unwrap_or(Capabilities::NONE)
 }
@@ -141,6 +142,7 @@ fn start_capabilities_fetch(session: RwSignal<SessionState>) -> js_sys::Promise 
             if CAPABILITIES.with(Cell::get).is_none() {
                 CAPABILITIES.with(|c| c.set(Some(known)));
                 if let Some(resolve) = wake.borrow().as_ref() {
+                    // `call0` on a promise resolver cannot fail in a way a tile could act on; waiters then read CAPABILITIES.
                     let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
                 }
             }

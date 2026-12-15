@@ -489,7 +489,7 @@
             "type": "integer"
           },
           "recap_max_secs": {
-            "description": "`recap.max_secs`: the longest recap.",
+            "description": "The longest recap the server cuts: `recap.max_secs`, and never past `clip.max_span_secs`\n(`ClipLimits::recap_cap_secs`, the value the recap route enforces).",
             "format": "int32",
             "minimum": 0,
             "type": "integer"

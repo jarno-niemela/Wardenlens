@@ -27,4 +27,5 @@ mod adversary_598;
 mod budget_500;
 mod c3_304;
 mod capabilities_570;
+mod capabilities_570_adv;
 mod compose_308_r4;

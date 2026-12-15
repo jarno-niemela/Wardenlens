@@ -4,8 +4,9 @@
 //! the advice is [`Transport::Http`] only on an h2 connection from a [`ClientClass::Local`] client,
 //! and [`Transport::Ws`] for every plain HTTP/1.1 connection (loopback included, because an h1 page
 //! would hit the browser's limit of about six connections per host with a few HTTP tiles) and for
-//! every `Remote` client (who may not use HTTP live at all). Both the HTTP route and the
-//! capabilities document use these two functions, so they cannot drift apart.
+//! every `Remote` client (who may not use HTTP live at all). The HTTP live route admits a client
+//! only if [`transports`] lists [`Transport::Http`] for its class, and the capabilities document
+//! reports [`recommended`] and [`transports`], so the route and the document cannot drift apart.
 
 use super::ClientClass;
 

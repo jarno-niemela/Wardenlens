@@ -69,7 +69,7 @@ use tokio::time::Instant;
 use wardenlens_core::camera::{CameraDirectory, CameraId, CameraStatus};
 use wardenlens_core::live::{
     ClassifierConfig, ClientClass, ClientClassifier, LiveError, LiveInit, LiveItem, LiveLimits,
-    LiveSource, LiveSubscription, Mode, Stream,
+    LiveSource, LiveSubscription, Mode, Stream, Transport, transports,
 };
 
 use self::class::client_class;
@@ -319,7 +319,7 @@ where
 {
     // The class comes first (ADR 0008 section 6 rule 4): a refused class costs nothing else.
     if let Some(settings) = &facts.settings
-        && settings.client_class(facts.peer, &facts.headers) != ClientClass::Local
+        && !transports(settings.client_class(facts.peer, &facts.headers)).contains(&Transport::Http)
     {
         return coded_response(StatusCode::FORBIDDEN, "transport_not_allowed");
     }

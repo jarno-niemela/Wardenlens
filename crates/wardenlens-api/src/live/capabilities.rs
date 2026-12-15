@@ -59,7 +59,8 @@ pub(crate) struct LiveCapabilityLimits {
     clip_max_span_secs: u32,
     /// `clip.max_bytes`: the largest clip.
     clip_max_bytes: u64,
-    /// `recap.max_secs`: the longest recap.
+    /// The longest recap the server cuts: `recap.max_secs`, and never past `clip.max_span_secs`
+    /// (`ClipLimits::recap_cap_secs`, the value the recap route enforces).
     recap_max_secs: u32,
     /// `recap.window_secs`: a recap considers events that ended within this many seconds of now.
     recap_window_secs: u32,
@@ -131,7 +132,7 @@ pub(crate) fn document(
             live_window_bytes: live.window_bytes(),
             clip_max_span_secs: clip.max_span_secs(),
             clip_max_bytes: clip.max_bytes(),
-            recap_max_secs: clip.recap_max_secs(),
+            recap_max_secs: clip.recap_cap_secs(),
             recap_window_secs: clip.recap_window_secs(),
         },
     }

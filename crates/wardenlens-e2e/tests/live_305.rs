@@ -301,15 +301,24 @@ async fn a_recommended_ws_makes_the_tiles_of_a_page_that_detects_h2_use_the_webs
     .expect("the test hung");
 }
 
-/// #570, the other way: the server sees (is told to describe) an h2 connection and recommends `http`, while the page's own
-/// detection reads HTTP/1.1 (which alone would pick the WebSocket): both tiles play over HTTP.
+/// #570, the other way: the server sees (is told to describe) an h2 connection and recommends `http`, while the page
+/// could not read its protocol (an empty `nextHopProtocol`: unknown, which alone would pick the WebSocket): both tiles
+/// play over HTTP. (Round 1 pinned a page that read HTTP/1.1 here; that is the defect, see the next test.)
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
-async fn a_recommended_http_makes_the_tiles_of_a_page_that_detects_http1_use_http() {
+async fn a_recommended_http_makes_the_tiles_of_a_page_that_cannot_read_its_protocol_use_http() {
     tokio::time::timeout(GUARD, async {
         let (f, _hub) = start(ClientClass::Local).await;
         f.run(async |f| {
             f.world().describe_connections_as_h2();
+            // Only the page pretends: its navigation entry reports this `nextHopProtocol`.
+            f.page()
+                .send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": "(() => { const real = performance.getEntriesByType.bind(performance); performance.getEntriesByType = (t) => (t === 'navigation' ? [{ nextHopProtocol: '' }] : real(t)); })();" }),
+                )
+                .await
+                .unwrap();
             open_live(f).await;
             let page = f.page();
             for camera in ["cam-sub", "cam-main"] {
@@ -324,6 +333,47 @@ async fn a_recommended_http_makes_the_tiles_of_a_page_that_detects_http1_use_htt
                     .await
                     .unwrap();
                 assert_eq!(transport, "http", "{camera}");
+            }
+            assert_eq!(capability_requests(f), 1, "{:?}", f.world().requests());
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// #570 round 2: a page that positively read `http/1.1` never opens HTTP tiles, even when the server (told to describe
+/// an h2 connection, as a trusted proxy's hop would be) recommends `http`: both tiles play over the WebSocket.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_recommended_http_does_not_move_the_tiles_of_a_page_that_read_http1_off_the_websocket() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start(ClientClass::Local).await;
+        f.run(async |f| {
+            f.world().describe_connections_as_h2();
+            // Only the page pretends: its navigation entry reports this `nextHopProtocol`.
+            f.page()
+                .send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": "(() => { const real = performance.getEntriesByType.bind(performance); performance.getEntriesByType = (t) => (t === 'navigation' ? [{ nextHopProtocol: 'http/1.1' }] : real(t)); })();" }),
+                )
+                .await
+                .unwrap();
+            open_live(f).await;
+            let page = f.page();
+            for camera in ["cam-sub", "cam-main"] {
+                page.wait_for(&plays(&format!("{} video", tile(camera))))
+                    .await
+                    .unwrap();
+                let transport = page
+                    .evaluate(&format!(
+                        "document.querySelector({:?}).dataset.transport",
+                        tile(camera)
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(transport, "ws", "{camera}");
             }
             assert_eq!(capability_requests(f), 1, "{:?}", f.world().requests());
         })

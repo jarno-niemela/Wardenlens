@@ -16,23 +16,28 @@ pub enum Transport {
 /// The live streams one connection may carry over HTTP at once (ADR 0008 section 8's default); the rest use `WebSockets`.
 pub const LIVE_STREAMS_PER_CONNECTION: usize = 10;
 
-/// What the page's connection to the server multiplexes.
+/// What the page's connection to the server multiplexes, as the page itself read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     /// HTTP/2 or HTTP/3: many live requests share the connection.
     Multiplexed,
-    /// HTTP/1.x, or a protocol the page does not know: a browser opens about six connections per host, so a few HTTP
-    /// live tiles would starve every other request.
+    /// A positive reading of HTTP/1.0 or HTTP/1.1: a browser opens about six connections per host, so a few HTTP live
+    /// tiles would starve every other request. The server's advice never overrides this reading.
     Http1,
+    /// The page could not tell (an empty `nextHopProtocol`, or a value it does not recognise). Not multiplexed, but the
+    /// server's `http` advice may apply.
+    Unknown,
 }
 
 impl Protocol {
-    /// Reads `PerformanceNavigationTiming.nextHopProtocol`: only `h2` and `h3` are multiplexed; empty or unknown is not.
+    /// Reads `PerformanceNavigationTiming.nextHopProtocol`: `h2` and `h3` are multiplexed, exactly `http/1.0` and
+    /// `http/1.1` are a positive HTTP/1.x reading, and anything else (empty, a draft, another case) is unknown.
     #[must_use]
     pub fn from_next_hop(next_hop: &str) -> Self {
         match next_hop {
             "h2" | "h3" => Protocol::Multiplexed,
-            _ => Protocol::Http1,
+            "http/1.0" | "http/1.1" => Protocol::Http1,
+            _ => Protocol::Unknown,
         }
     }
 }
@@ -54,11 +59,12 @@ pub const fn pick_transport(protocol: Protocol, class: Class, open_http: usize) 
 }
 
 /// [`pick_transport`] when the server has said what it knows (the live capabilities document, ADR 0008 section 8, #570):
-/// the server's `recommended` replaces the page's own reading of the protocol (it classes the client and sees the
-/// connection itself: `ws` for a plain HTTP/1.1 connection and for every remote client, `http` only on h2 for a local
-/// one), and `live_streams_per_connection` replaces the default budget. A value the document did not give is detected as
-/// before, so [`Capabilities::NONE`] is exactly [`pick_transport`]. The page's own class still counts: a page that was
-/// refused HTTP (`class` remote) uses the WebSocket whatever the server advised.
+/// `recommended: ws` always wins, and `recommended: http` replaces the page's reading of the protocol unless the page
+/// positively read HTTP/1.x ([`Protocol::Http1`]): behind a trusted proxy the server describes the proxy's hop, not the
+/// browser's, and the browser's own pool of about six connections per host is what an HTTP tile would starve.
+/// `live_streams_per_connection` replaces the default budget. A value the document did not give is detected as before,
+/// so [`Capabilities::NONE`] is exactly [`pick_transport`]. The page's own class still counts: a page that was refused
+/// HTTP (`class` remote) uses the WebSocket whatever the server advised.
 #[must_use]
 pub const fn pick_transport_with(
     protocol: Protocol,
@@ -71,7 +77,7 @@ pub const fn pick_transport_with(
         None => LIVE_STREAMS_PER_CONNECTION,
     };
     let multiplexed = match known.recommended {
-        Some(Transport::Http) => true,
+        Some(Transport::Http) => !matches!(protocol, Protocol::Http1),
         Some(Transport::Ws) => false,
         None => matches!(protocol, Protocol::Multiplexed),
     };

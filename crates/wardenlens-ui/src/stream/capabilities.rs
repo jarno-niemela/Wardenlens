@@ -69,7 +69,8 @@ impl Capabilities {
         }
     }
 
-    /// Reads a response body: a body that is not JSON is [`Capabilities::NONE`].
+    /// Reads a response body from raw bytes (the parse entry point for a caller that has no `Value`; the player reads
+    /// the already-parsed document with [`Capabilities::from_value`]): a body that is not JSON is [`Capabilities::NONE`].
     #[must_use]
     pub fn from_body(body: &[u8]) -> Self {
         serde_json::from_slice::<Value>(body).map_or(Self::NONE, |doc| Self::from_value(&doc))
