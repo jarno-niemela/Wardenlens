@@ -143,8 +143,8 @@ async fn a_failed_handshake_gives_back_the_only_permit() {
     );
 }
 
-/// The refusal of a client offering only the pure ML-KEM-768 is the server's handshake-failure alert (rustls's
-/// answer to "no group in common"), not any other refusal: a wrong issuer, a wrong name or a protocol version
+/// The refusal of a client offering only the pure ML-KEM-768 is the server's handshake-failure alert (the TLS
+/// library's answer to "no group in common"), not any other refusal: a wrong issuer, a wrong name or a protocol version
 /// refusal also arrive as `Refused`, so `Refused { .. }` alone does not show that the group was the cause.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_unsupported_group_refusal_is_the_handshake_failure_alert() {
