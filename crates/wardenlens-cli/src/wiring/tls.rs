@@ -4,8 +4,15 @@
 //! * **Loading** (section 8.3): the key is opened through `wardenlens-fsutil`'s private-file
 //!   check (regular, no final-component symlink, owned by the service user, no group or other
 //!   access) and the certificate through its regular-file open plus the owner check (it may be
-//!   world-readable). Every check and the read use **one descriptor**. Size caps: the chain at most
-//!   64 KiB, the key at most 16 KiB (the 4-certificate and one-key caps are `wardenlens-tls`'s).
+//!   world-readable). Every check and the read use **one descriptor**. Size caps: the chain at
+//!   most 64 KiB, the key at most 16 KiB (the 4-certificate cap is `wardenlens-tls`'s). The key
+//!   file holds **exactly one key**: a second private-key section, as the PEM parser itself counts
+//!   them (`wardenlens_tls::private_key_section_count`), is refused
+//!   ([`TlsFileError::KeyCount`], naming the path) before the parse, because the parser would take
+//!   the first and ignore the rest. An encrypted key anywhere in the file, a `BEGIN` label naming a private key of an
+//!   unknown kind, a section the parser cannot read and a key section with data after the key are refused in the same
+//!   place, before the parse, as [`TlsFileError::Identity`] (the source is a `wardenlens_tls::TlsPolicyError` with
+//!   fixed text, never key bytes).
 //!   The key bytes are read into a `secrecy` box in a single allocation (no copy is left behind)
 //!   and zeroized when it drops, which is right after `ServerIdentity::from_pem`. An error names the
 //!   file's **path** and the rule that failed, never its content.
@@ -30,7 +37,10 @@ use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::Signal;
 use wardenlens_fsutil::{FsError, open_existing_private_file, open_regular_nofollow};
-use wardenlens_tls::{ExpectedLeaf, ServerIdentity, ServerTlsConfig, TlsAcceptor, TlsPolicyError};
+use wardenlens_tls::{
+    ExpectedLeaf, ServerIdentity, ServerTlsConfig, TlsAcceptor, TlsPolicyError,
+    private_key_section_count,
+};
 
 use super::AbortOnDrop;
 use super::http::Accept;
@@ -66,6 +76,9 @@ pub(crate) enum TlsFileError {
         found: u32,
         expected: u32,
     },
+    /// The key file holds more than one private key (ADR 0009 section 8.3: exactly one).
+    #[error("the TLS key file {path:?} holds {found} private keys, exactly one is allowed")]
+    KeyCount { path: PathBuf, found: usize },
     /// A file is over its size cap; it was not read.
     #[error("the TLS {what} file {path:?} is {len} bytes, over the {cap}-byte cap")]
     TooLarge {
@@ -240,6 +253,20 @@ pub(crate) fn load(files: &TlsFiles) -> Result<Loaded, TlsFileError> {
         ("certificate", &files.cert),
     )?;
     let key = read_secret(key_file, key_print, MAX_KEY_BYTES, ("key", &files.key))?;
+    // The rule (exactly one key) is here; the count is the PEM parser's own, so it cannot differ from it.
+    let found = private_key_section_count(key.expose_secret()).map_err(|source| {
+        TlsFileError::Identity {
+            cert: files.cert.clone(),
+            key: files.key.clone(),
+            source,
+        }
+    })?;
+    if found > 1 {
+        return Err(TlsFileError::KeyCount {
+            path: files.key.clone(),
+            found,
+        });
+    }
     // The key box is zeroized when it drops at the end of this function, after the identity (which
     // holds the parsed key, opaquely) has been made.
     let identity =
@@ -378,22 +405,26 @@ pub(crate) struct TlsListener {
 }
 
 impl TlsListener {
-    /// Builds the TLS config around `loaded` and starts the reload task (`poll`: its interval;
+    /// Builds the TLS config around `loaded`, which it consumes (the first private key is not kept
+    /// alive by the caller past a reload), and starts the reload task (`poll`: its interval;
     /// `hup`: its hangup source). Must run inside the runtime.
     ///
     /// # Errors
     /// [`TlsPolicyError`] if `wardenlens-tls` cannot build its config (not expected: the policy is fixed).
     pub(crate) fn start<H: Hangup>(
         tcp: TcpListener,
-        loaded: &Loaded,
+        loaded: Loaded,
         files: TlsFiles,
         (poll, hup): (Duration, H),
     ) -> Result<Self, TlsPolicyError> {
-        let tls = ServerTlsConfig::new(&loaded.identity)?;
+        let Loaded { identity, print } = loaded;
+        let tls = ServerTlsConfig::new(&identity)?;
+        // The config holds the key from here; this copy goes now, not with the serve loop.
+        drop(identity);
         let reloader = Reloader {
             files,
             config: tls.clone(),
-            loaded: loaded.print,
+            loaded: print,
             failed: None,
         };
         let task = tokio::spawn(watch(reloader, poll, hup));

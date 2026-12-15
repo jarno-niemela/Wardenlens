@@ -42,6 +42,8 @@ mod adv_315_r3;
 mod adv_499_r1;
 mod adv_499_r2;
 mod adv_601_r2;
+mod adv_702;
+mod adv_702_r2;
 mod adversary;
 mod adversary_344;
 mod adversary_344_r2;
@@ -63,6 +65,7 @@ mod round2;
 mod sessions_447;
 mod storage;
 mod tls_295;
+mod tls_295_adv;
 mod tls_pq;
 mod ui_289;
 

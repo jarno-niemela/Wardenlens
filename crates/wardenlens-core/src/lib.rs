@@ -16,6 +16,7 @@ pub mod live;
 pub mod mp4box;
 pub mod preferences;
 pub mod recording;
+pub mod remote;
 pub mod session;
 pub mod storage;
 pub mod text;

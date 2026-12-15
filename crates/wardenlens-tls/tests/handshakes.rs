@@ -489,6 +489,37 @@ async fn acceptor_and_client_exchange_data_and_report_group_and_alpn() {
     assert_eq!(client_tls.read(&mut buf).await.unwrap(), 0);
 }
 
+/// The stream forwards the vectored write of the TLS layer beneath it (hyper picks queued or
+/// flat writes by `is_write_vectored`; a default `false` would copy every body byte), and the
+/// bytes of every slice arrive, in order.
+#[tokio::test]
+async fn the_stream_forwards_vectored_writes() {
+    use std::io::IoSlice;
+    use tokio::io::AsyncWrite;
+    let fx = fixture();
+    let acceptor = fx.server.acceptor();
+    let client = TestClient::hybrid_first(fx.pki.ca_pem.as_bytes(), NAME).unwrap();
+    let (client_end, server_end) = duplex(16 * 1024);
+    let (client_tls, server_tls) =
+        tokio::join!(client.connect(client_end), acceptor.accept(server_end));
+    let (mut client_tls, mut server_tls) = (client_tls.unwrap(), server_tls.unwrap());
+    assert!(
+        server_tls.is_write_vectored(),
+        "tokio-rustls's stream takes vectored writes; the wrapper must say so"
+    );
+    let parts = [
+        IoSlice::new(b"ab"),
+        IoSlice::new(b"cd"),
+        IoSlice::new(b"ef"),
+    ];
+    let n = server_tls.write_vectored(&parts).await.unwrap();
+    assert_eq!(n, 6, "every slice is written, not only the first");
+    server_tls.flush().await.unwrap();
+    let mut got = vec![0_u8; n];
+    client_tls.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got[..], &b"abcdef"[..n]);
+}
+
 #[tokio::test]
 async fn acceptor_reports_each_handshake_failure_by_cause() {
     let f = fixture();

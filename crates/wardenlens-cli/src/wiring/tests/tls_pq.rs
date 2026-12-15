@@ -46,7 +46,7 @@ impl Server {
         let loaded = load(&files).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let listener = TlsListener::start(tcp, &loaded, files, (HOUR, NeverHup)).unwrap();
+        let listener = TlsListener::start(tcp, loaded, files, (HOUR, NeverHup)).unwrap();
         let stats = ConnectionStats::default();
         let stop = CancelToken::new();
         let router = Router::new().route("/api/v1/health", get(|| async { "ok" }));
