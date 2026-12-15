@@ -704,7 +704,7 @@ fn every_answer_to_a_clip_request_has_a_notice() {
         let ans = answer(status, code, None);
         notice_for(status, code, ans)
     };
-    let table: [(u16, Option<&str>, Notice); 17] = [
+    let table: [(u16, Option<&str>, Notice); 19] = [
         (404, None, Notice::NoRecording),
         (404, Some("not_found"), Notice::NoRecording),
         (400, Some("empty_range"), Notice::NoRecording),
@@ -714,6 +714,8 @@ fn every_answer_to_a_clip_request_has_a_notice() {
         (403, None, Notice::Unplayable),
         (413, Some("clip_too_large"), Notice::TooLarge),
         (413, None, Notice::TooLarge),
+        (425, None, Notice::NotIndexed),
+        (425, Some("not_indexed"), Notice::NotIndexed),
         (422, Some("no_sync_start"), Notice::Unplayable),
         (429, None, Notice::Busy),
         (503, Some("connection_busy"), Notice::Busy),

@@ -565,9 +565,12 @@ async fn at_most_four_tiles_hold_a_recap() {
     .expect("the test hung");
 }
 
-/// A recap the server refuses (no recording covers the event: `404`) leaves the tile amber with its live picture, says so
-/// (`data-recap="failed"`) and asks once: a `404` is final for the event (ADR 0008 section 10; only `425` is "not indexed
-/// yet"), so the page gives up at once and "asks once" holds by construction, not by the clock standing still.
+/// A recap the server refuses (no recording covers the event: `404`) leaves the tile amber with its live picture and says so
+/// (`data-recap="gave-up"`): a `404` is final for the event (ADR 0008 section 10; only `425` is "not indexed yet"), so the page
+/// gives up on it. The attribute is the page's decision made visible (`motion::recap_attribute`), and the one request is the
+/// consequence, not the proof: this test fails if the page asks again for a refusal that cannot change (the other half is
+/// `a_recap_that_may_come_good_is_asked_again_not_given_up`). The wait before any ask again is 30 s of the page's own timer, so
+/// the count of requests alone could not tell "gave up" from "is waiting" inside this test's budget.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_refused_recap_keeps_the_live_picture_on_an_amber_tile() {
@@ -584,7 +587,7 @@ async fn a_refused_recap_keeps_the_live_picture_on_an_amber_tile() {
             sign_in(f).await;
             open_live(f).await;
             let page = f.page();
-            f.wait_for(&format!("{} === 'failed'", tile_attr("cam-main", "recap")))
+            f.wait_for(&format!("{} === 'gave-up'", tile_attr("cam-main", "recap")))
                 .await
                 .unwrap();
             assert_eq!(attr(&page, "cam-main", "motion").await, "recent");
@@ -608,6 +611,50 @@ async fn a_refused_recap_keeps_the_live_picture_on_an_amber_tile() {
                 .await
                 .unwrap();
             assert_eq!(recap_requests(f), 1);
+            // Still given up once the page has settled: the attribute is the decision, not a phase of a retry.
+            assert_eq!(attr(&page, "cam-main", "recap").await, "gave-up");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// Answers every recap request with a `425` (not indexed yet) from inside the page, and counts them in `window.__r425`.
+const ANSWER_425: &str = "(() => { window.__r425 = 0; const f = window.fetch.bind(window); window.fetch = (...a) => { if (!String(a[0]).includes('/recap')) return f(...a); window.__r425 += 1; return Promise.resolve(new Response('{\"error\":\"too_early\"}', { status: 425, headers: { 'content-type': 'application/json' } })); }; return true; })()";
+
+/// A recap the server answers `425` (the event's recording is not indexed yet) is asked for again: the tile says `failed` (it
+/// will ask again after 30 s), keeps the live picture and has not given up. The mirror of the test above: a page that ignored
+/// `recap_is_asked_again` and gave up on every refusal would say `gave-up` here and never get to `failed`.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_recap_that_may_come_good_is_asked_again_not_given_up() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start(five_cameras_world()).await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_live(f).await;
+            let page = f.page();
+            page.evaluate(ANSWER_425).await.unwrap();
+            events_open_and_close(f, 1).await;
+            f.wait_for(&format!("{} === 'failed'", tile_attr("cam-1", "recap")))
+                .await
+                .unwrap();
+            assert_eq!(attr(&page, "cam-1", "motion").await, "recent");
+            assert_eq!(page.evaluate("window.__r425").await.unwrap(), json!(1));
+            assert_eq!(
+                page.evaluate(&format!(
+                    "{}.querySelector('.tile-recap').hidden",
+                    tile("cam-1")
+                ))
+                .await
+                .unwrap(),
+                true
+            );
+            // It is waiting, not finished: the status is `failed`, never `gave-up`, and nothing else asked.
+            assert_eq!(attr(&page, "cam-1", "recap").await, "failed");
+            assert_eq!(page.evaluate("window.__r425").await.unwrap(), json!(1));
         })
         .await
         .unwrap();
