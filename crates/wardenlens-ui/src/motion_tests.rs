@@ -1110,6 +1110,11 @@ fn a_final_refusal_gives_up_at_once_and_forever() {
     l.succeeded("a", 1);
     assert_eq!(l.ask("a", 1, 0), Ask::Now);
     assert!(l.is_empty());
+    // A retried event that then worked starts clean: no failure carried over, no cooldown.
+    l.fail("a", 2, true, 0);
+    l.succeeded("a", 2);
+    assert_eq!((l.ask("a", 2, 1), l.failures("a", 2)), (Ask::Now, 0));
+    assert!(l.is_empty());
     l.fail("b", 2, true, 0);
     l.give_up("b", 2);
     assert_eq!((l.ask("b", 2, 0), l.failures("b", 2)), (Ask::Never, 0));
