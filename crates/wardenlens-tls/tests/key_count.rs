@@ -56,76 +56,208 @@ fn a_key_the_parser_would_load_is_counted_and_an_oversized_input_is_refused() {
     ));
 }
 
-/// Fail closed (#702 round 3): a section the parser cannot read anywhere in the file, even after a good
-/// key, and an encrypted key anywhere, beside a plain key or not, refuse the file with a typed error that
-/// carries the parser's cause, never key bytes.
-#[test]
-fn a_section_that_does_not_parse_or_an_encrypted_key_refuses_the_file() {
-    let pki = Pki::new();
-    let (a, b) = (pki.leaf(&[NAME]), pki.leaf(&[NAME]));
-    let (one, two) = (a.key_pem.as_str(), b.key_pem.as_str());
-    let encrypted = two.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
-    let body = two
-        .lines()
+/// The expected refusal of one row: the encrypted variant, or `BadPrivateKeyPem` with exactly this fixed text.
+enum Want {
+    Encrypted,
+    Cause(&'static str),
+}
+
+const NO_END: &str = "a pem section has no end marker line";
+const BAD_START: &str = "a pem section start line is malformed";
+const BAD_B64: &str = "a pem section is not valid base64";
+const AFTER_KEY: &str = "a private key section has data after the key";
+const UNKNOWN_LABEL: &str = "a pem section has an unsupported private key label";
+
+/// The base64 lines of a PEM block, without the BEGIN and END lines.
+fn body_of(pem: &str) -> String {
+    pem.lines()
         .filter(|l| !l.starts_with("-----"))
         .fold(String::new(), |mut acc, l| {
             acc.push_str(l);
             acc.push('\n');
             acc
-        });
+        })
+}
+
+/// A key PEM minus its END line, so the next BEGIN line opens inside the open section.
+fn without_end_line(pem: &str) -> String {
+    pem.lines()
+        .filter(|l| !l.starts_with("-----END "))
+        .fold(String::new(), |mut acc, l| {
+            acc.push_str(l);
+            acc.push('\n');
+            acc
+        })
+}
+
+/// The rows of the fail-closed table: input text, the expected refusal, and what the row is.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a fixture table, one short row per refusal"
+)]
+fn refusal_cases() -> Vec<(String, Want, &'static str)> {
+    let pki = Pki::new();
+    let (a, b) = (pki.leaf(&[NAME]), pki.leaf(&[NAME]));
+    let (one, two) = (a.key_pem.as_str(), b.key_pem.as_str());
+    let encrypted = two.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+    let spaced_encrypted = encrypted.replacen(
+        "ENCRYPTED PRIVATE KEY-----",
+        "ENCRYPTED PRIVATE KEY--- --",
+        1,
+    );
+    let relabel = |label: &str| {
+        let upper = format!("{label} PRIVATE KEY");
+        two.replace("PRIVATE KEY", &upper).replace("  ", " ")
+    };
+    let openssh = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{}-----END OPENSSH PRIVATE KEY-----\n",
+        body_of(two)
+    );
+    let dsa = relabel("DSA");
+    let body = body_of(two);
     let legacy = format!(
         "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
          DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n{body}-----END RSA PRIVATE KEY-----\n"
     );
     let bad_cert = a.cert_pem.replacen("\nMII", "\nM!I", 1);
     assert_ne!(bad_cert, a.cert_pem);
-    let cases: Vec<(String, bool, &str)> = vec![
+    let lower_encrypted = two.replace("PRIVATE KEY", "encrypted private key");
+    let lower_plain = two.replace("PRIVATE KEY", "private key");
+    // Key A with its END line missing, then a complete key B: the parser keeps A's base64 and appends B's.
+    let a_no_end = without_end_line(one);
+    // One section whose base64 is A then B (a 138-byte P-256 key has no base64 padding to break the join).
+    let single_glued = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}{}-----END PRIVATE KEY-----\n",
+        body_of(one),
+        body_of(two)
+    );
+    vec![
         (
             format!("{one}-----BEGIN CERTIFICATE----\n{two}"),
-            false,
+            Want::Cause(BAD_START),
             "bad start line",
         ),
         (
             format!("{one}-----BEGIN PRIVATE KEY----\n{two}"),
-            false,
+            Want::Cause(BAD_START),
             "bad key start line",
         ),
         (
             format!("{one}{bad_cert}{two}"),
-            false,
+            Want::Cause(BAD_B64),
             "bad base64 certificate",
         ),
         (
             format!("{one}-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n{two}"),
-            false,
+            Want::Cause(BAD_B64),
             "bad base64 key",
         ),
         (
             format!("{one}-----BEGIN PRIVATE KEY-----\nAAAA\n"),
-            false,
+            Want::Cause(NO_END),
             "unterminated section",
         ),
-        (encrypted.clone(), true, "encrypted alone"),
-        (format!("{one}{encrypted}"), true, "plain then encrypted"),
-        (format!("{encrypted}{one}"), true, "encrypted then plain"),
+        (encrypted.clone(), Want::Encrypted, "encrypted alone"),
+        (
+            format!("{one}{encrypted}"),
+            Want::Encrypted,
+            "plain then encrypted",
+        ),
+        (
+            format!("{encrypted}{one}"),
+            Want::Encrypted,
+            "encrypted then plain",
+        ),
+        (
+            format!("{one}{spaced_encrypted}"),
+            Want::Encrypted,
+            "plain then spaced-dash encrypted",
+        ),
+        (
+            format!("{spaced_encrypted}{one}"),
+            Want::Encrypted,
+            "spaced-dash encrypted then plain",
+        ),
+        (
+            format!("{one}{lower_encrypted}"),
+            Want::Encrypted,
+            "plain then lowercase encrypted label (refused as encrypted: the search ignores case)",
+        ),
         (
             format!("{one}{legacy}"),
-            true,
+            Want::Encrypted,
             "plain then legacy encrypted",
         ),
-        (legacy.clone(), true, "legacy encrypted alone"),
-    ];
-    for (text, is_encrypted, what) in cases {
-        let got = private_key_section_count(text.as_bytes());
-        match (got, is_encrypted) {
-            (Err(TlsPolicyError::EncryptedPrivateKey), true) => {}
-            (Err(TlsPolicyError::BadPrivateKeyPem { cause }), false) => {
-                assert!(
-                    !cause.is_empty() && !cause.contains(&body),
-                    "{what}: {cause}"
-                );
+        (legacy.clone(), Want::Encrypted, "legacy encrypted alone"),
+        (
+            format!("{one}{openssh}"),
+            Want::Cause(UNKNOWN_LABEL),
+            "plain then OpenSSH",
+        ),
+        (
+            format!("{openssh}{one}"),
+            Want::Cause(UNKNOWN_LABEL),
+            "OpenSSH then plain",
+        ),
+        (
+            format!("{one}{dsa}"),
+            Want::Cause(UNKNOWN_LABEL),
+            "plain then DSA",
+        ),
+        (
+            format!("{dsa}{one}"),
+            Want::Cause(UNKNOWN_LABEL),
+            "DSA then plain",
+        ),
+        (
+            format!("{one}{lower_plain}"),
+            Want::Cause(UNKNOWN_LABEL),
+            "plain then lowercase private key label",
+        ),
+        (
+            format!("{a_no_end}{two}"),
+            Want::Cause(AFTER_KEY),
+            "key without END line, then a second key",
+        ),
+        (
+            single_glued,
+            Want::Cause(AFTER_KEY),
+            "one section holding two keys",
+        ),
+    ]
+}
+
+/// Fail closed (#702 rounds 3 and 4): a section the parser cannot read anywhere in the file, even after a good key,
+/// an encrypted key anywhere (beside a plain key or not), a private-key label the parser skips, and a key section
+/// with data after the key each refuse the file with a typed error. Every row pins the exact error kind and, for
+/// `BadPrivateKeyPem`, the exact fixed text: that text is a constant of the crate, so it carries no key bytes.
+#[test]
+fn a_section_that_does_not_parse_or_an_encrypted_key_refuses_the_file() {
+    for (text, want, what) in refusal_cases() {
+        match (private_key_section_count(text.as_bytes()), want) {
+            (Err(TlsPolicyError::EncryptedPrivateKey), Want::Encrypted) => {}
+            (Err(TlsPolicyError::BadPrivateKeyPem { cause }), Want::Cause(expected)) => {
+                assert_eq!(cause, expected, "{what}");
             }
             (other, _) => panic!("{what}: unexpected {other:?}"),
         }
     }
+}
+
+/// The glued shapes are not only counted wrong: the loader really would take the first key (the reason for the
+/// check), so the file must never reach it as a one-key file.
+#[test]
+fn a_glued_second_key_would_load_unseen_without_the_check() {
+    let pki = Pki::new();
+    let (a, b) = (pki.leaf(&[NAME]), pki.leaf(&[NAME]));
+    let glued = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}{}-----END PRIVATE KEY-----\n",
+        body_of(&a.key_pem),
+        body_of(&b.key_pem)
+    );
+    assert!(ServerIdentity::from_pem(a.cert_pem.as_bytes(), glued.as_bytes()).is_ok());
+    assert!(matches!(
+        private_key_section_count(glued.as_bytes()),
+        Err(TlsPolicyError::BadPrivateKeyPem { .. })
+    ));
 }

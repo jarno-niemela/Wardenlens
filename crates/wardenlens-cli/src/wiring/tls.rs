@@ -9,7 +9,10 @@
 //!   file holds **exactly one key**: a second private-key section, as the PEM parser itself counts
 //!   them (`wardenlens_tls::private_key_section_count`), is refused
 //!   ([`TlsFileError::KeyCount`], naming the path) before the parse, because the parser would take
-//!   the first and ignore the rest.
+//!   the first and ignore the rest. An encrypted key anywhere in the file, a `BEGIN` label naming a private key of an
+//!   unknown kind, a section the parser cannot read and a key section with data after the key are refused in the same
+//!   place, before the parse, as [`TlsFileError::Identity`] (the source is a `wardenlens_tls::TlsPolicyError` with
+//!   fixed text, never key bytes).
 //!   The key bytes are read into a `secrecy` box in a single allocation (no copy is left behind)
 //!   and zeroized when it drops, which is right after `ServerIdentity::from_pem`. An error names the
 //!   file's **path** and the rule that failed, never its content.

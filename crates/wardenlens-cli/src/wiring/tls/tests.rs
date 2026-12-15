@@ -810,7 +810,18 @@ fn a_key_file_with_more_than_one_private_key_is_refused_with_a_typed_error_namin
     load(&files).unwrap();
 }
 
-/// Fail closed (#702 round 3): a section the parser cannot read anywhere in the key file (even after a
+/// The lines of `pem` that `keep` accepts, each ended by `\n`.
+fn pem_lines(pem: &str, keep: impl Fn(&str) -> bool) -> String {
+    pem.lines()
+        .filter(|l| keep(l))
+        .fold(String::new(), |mut acc, l| {
+            acc.push_str(l);
+            acc.push('\n');
+            acc
+        })
+}
+
+/// Fail closed (#702 rounds 3 and 4): a section the parser cannot read anywhere in the key file (even after a
 /// good key) or an encrypted key anywhere (beside a plain key or not) is refused with the typed
 /// identity error, never loaded as the first key, and the error carries no key material.
 #[test]
@@ -833,6 +844,20 @@ fn a_key_file_with_an_unreadable_section_or_an_encrypted_key_is_refused() {
          DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n{body}-----END RSA PRIVATE KEY-----\n"
     );
     let bad_cert = a.cert_pem.replacen("\nMII", "\nM!I", 1);
+    let spaced_encrypted = encrypted.replacen(
+        "ENCRYPTED PRIVATE KEY-----",
+        "ENCRYPTED PRIVATE KEY--- --",
+        1,
+    );
+    let lower_encrypted = two.replace("PRIVATE KEY", "encrypted private key");
+    let openssh =
+        format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{body}-----END OPENSSH PRIVATE KEY-----\n");
+    let dsa = two.replace("PRIVATE KEY", "DSA PRIVATE KEY");
+    let a_no_end = pem_lines(one, |l| !l.starts_with("-----END "));
+    // A 138-byte P-256 key has no base64 padding, so A's and B's lines join into one valid section.
+    let a_body = pem_lines(one, |l| !l.starts_with("-----"));
+    let single_glued =
+        format!("-----BEGIN PRIVATE KEY-----\n{a_body}{body}-----END PRIVATE KEY-----\n");
     let cases = [
         (format!("{one}-----BEGIN CERTIFICATE----\n{two}"), false),
         (format!("{one}-----BEGIN PRIVATE KEY----\n{two}"), false),
@@ -847,6 +872,15 @@ fn a_key_file_with_an_unreadable_section_or_an_encrypted_key_is_refused() {
         (format!("{encrypted}{one}"), true),
         (format!("{one}{legacy}"), true),
         (legacy.clone(), true),
+        (format!("{one}{spaced_encrypted}"), true),
+        (format!("{spaced_encrypted}{one}"), true),
+        (format!("{one}{lower_encrypted}"), true),
+        (format!("{one}{openssh}"), false),
+        (format!("{openssh}{one}"), false),
+        (format!("{one}{dsa}"), false),
+        // Glued keys (#702 round 4): key A without its END line then key B; one section holding A then B.
+        (format!("{a_no_end}{two}"), false),
+        (single_glued, false),
     ];
     for (text, is_encrypted) in cases {
         write_file(&files.key, text.as_bytes(), 0o600);
@@ -872,3 +906,4 @@ fn a_key_file_with_an_unreadable_section_or_an_encrypted_key_is_refused() {
 mod adv_295;
 mod adv_702;
 mod adv_702_r2;
+mod adv_702_r3;
