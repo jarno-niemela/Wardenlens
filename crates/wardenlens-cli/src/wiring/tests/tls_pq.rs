@@ -37,6 +37,10 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::start_with(HttpLimits::default()).await
+    }
+
+    async fn start_with(limits: HttpLimits) -> Self {
         let (pki, dir) = (Pki::new(), tempfile::tempdir().unwrap());
         let files = write_pair(dir.path(), &pki.leaf());
         let loaded = load(&files).unwrap();
@@ -49,7 +53,7 @@ impl Server {
         let task = tokio::spawn(http::serve(
             listener,
             router,
-            HttpLimits::default(),
+            limits,
             stats.clone(),
             stop.clone(),
         ));
@@ -136,31 +140,36 @@ async fn secp256r1_only_client_gets_200_and_secp256r1() {
     srv.stop().await;
 }
 
-/// A client offering only a group the server does not support (the pure ML-KEM-768) fails the handshake, and the
-/// connection permit comes back: the open count returns to its starting value (0) after the loop counted it.
+/// A client offering only a group the server does not support (the pure ML-KEM-768) fails the handshake with the
+/// handshake-failure alert, and the connection permit comes back. The server has ONE permit, so the good client
+/// that follows can only be served if the failed handshake gave it back (a leaked permit would hang it, and the
+/// hang guard would fire). The open count is also back to 0 once `serve` has joined (no polling).
 #[tokio::test(flavor = "multi_thread")]
 async fn unsupported_group_fails_the_handshake_and_releases_the_permit() {
-    let srv = Server::start().await;
+    let srv = Server::start_with(HttpLimits {
+        max_connections: 1,
+        ..HttpLimits::default()
+    })
+    .await;
     assert_eq!(srv.stats.open(), 0);
     let client = TestClient::pure_mlkem768(srv.trust(), NAME).unwrap();
     let tcp = TcpStream::connect(srv.addr).await.unwrap();
     let failed = tokio::time::timeout(GUARD, client.connect(tcp))
         .await
         .expect("the handshake hung");
-    assert!(
-        matches!(
-            failed,
-            Err(TlsHandshakeError::NoKxGroupsInCommon | TlsHandshakeError::Refused { .. })
+    match failed {
+        Err(TlsHandshakeError::Refused { cause }) if cause.contains("HandshakeFailure") => {}
+        other => panic!(
+            "an unsupported group was not refused with the handshake-failure alert: {:?}",
+            other.map(|_| ())
         ),
-        "an unsupported group was not refused as a group or policy failure: {:?}",
-        failed.map(|_| ())
-    );
-    let stats = srv.stats.clone();
-    eventually("the permit is released", || async { stats.open() == 0 }).await;
-    assert!(srv.stats.peak() >= 1, "the connection was never counted");
-    // The listener still serves a good client afterwards.
+    }
+    // The listener serves a good client afterwards: only possible if the single permit came back.
     let good = TestClient::hybrid_first(srv.trust(), NAME).unwrap();
     let (line, _) = srv.health(&good).await;
     assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    let stats = srv.stats.clone();
     srv.stop().await;
+    assert_eq!(stats.open(), 0, "a connection is still counted");
+    assert!(stats.peak() >= 1, "the connection was never counted");
 }
