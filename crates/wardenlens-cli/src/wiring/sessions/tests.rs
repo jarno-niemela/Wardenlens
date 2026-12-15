@@ -291,28 +291,3 @@ fn an_ipv4_mapped_address_is_judged_as_the_v4_address() {
         ]
     );
 }
-
-#[test]
-fn the_plain_listener_warning_is_logged_only_for_tls_files_on_a_plain_listener() {
-    let with_tls = config("127.0.0.1:8443", true, "");
-    let without = config("127.0.0.1:8080", false, "");
-    for (c, listener_tls, warned) in [
-        (&with_tls, false, true),
-        (&with_tls, true, false),
-        (&without, false, false),
-        (&without, true, false),
-    ] {
-        let log = super::super::ui::tests::Capture::default();
-        crate::test_support::with_default(log.subscriber(), || {
-            warn_if_tls_unserved(c, listener_tls);
-        });
-        let text = log.text();
-        assert_eq!(
-            text.contains("WARN")
-                && text.contains("tls_cert_file is set but this listener serves plain HTTP"),
-            warned,
-            "{text}"
-        );
-        assert_eq!(text.lines().count(), usize::from(warned), "{text}");
-    }
-}

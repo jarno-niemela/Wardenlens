@@ -59,17 +59,19 @@ async fn request(
     body: &str,
 ) -> Reply {
     let mut s = TcpStream::connect(addr).await.unwrap();
-    exchange(&mut s, method, path, headers, body).await
+    exchange(&mut s, method, path, headers, body, false).await
 }
 
-/// One request on `s` (plain or TLS), then the reply up to the close. A TLS stream closed without
-/// a `close_notify` ends the read with an error: what was read is the reply.
+/// One request on `s`, then the reply up to the close. `tls`: a TLS stream closed without a
+/// `close_notify` ends the read with an error, and what was read is the reply; on a plain stream
+/// a read error is a failure.
 async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     s: &mut S,
     method: &str,
     path: &str,
     headers: &[(&str, &str)],
     body: &str,
+    tls: bool,
 ) -> Reply {
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     for (k, v) in headers {
@@ -82,7 +84,10 @@ async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     req.push_str(body);
     s.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf).await;
+    let read = s.read_to_end(&mut buf).await;
+    if !tls {
+        read.unwrap();
+    }
     let text = String::from_utf8_lossy(&buf).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     Reply {
@@ -653,7 +658,7 @@ mod tls_295 {
         let addr = tcp.local_addr().unwrap();
         let tls = TlsListener::start(
             tcp,
-            &load(&files).unwrap(),
+            load(&files).unwrap(),
             files,
             (Duration::from_secs(3600), NeverHup),
         )
@@ -672,7 +677,15 @@ mod tls_295 {
         ];
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut s = pki.client(&[b"http/1.1"]).connect(tcp).await.unwrap();
-        let r = exchange(&mut s, "POST", "/api/v1/session", &headers, &login_body()).await;
+        let r = exchange(
+            &mut s,
+            "POST",
+            "/api/v1/session",
+            &headers,
+            &login_body(),
+            true,
+        )
+        .await;
         assert_eq!(r.status, 200, "{} {}", r.head, r.body);
         let set = r.headers("set-cookie");
         assert_eq!(set.len(), 1, "{}", r.head);

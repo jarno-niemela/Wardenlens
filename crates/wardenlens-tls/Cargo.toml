@@ -17,6 +17,8 @@ tokio-rustls = { workspace = true }
 # Only the AsyncRead and AsyncWrite traits of the opaque stream types; no runtime feature is enabled here.
 tokio = { version = "1.54.1", default-features = false }
 thiserror = { workspace = true }
+# The decoded DER of a counted key section is wiped when dropped.
+zeroize = "1"
 tracing = "0.1.44"
 
 [dev-dependencies]

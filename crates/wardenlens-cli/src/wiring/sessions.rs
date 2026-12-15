@@ -69,13 +69,6 @@ pub(super) fn log_disabled(e: KeyError) {
     );
 }
 
-/// Warns when TLS files are configured but the listener serves plain HTTP.
-pub(super) fn warn_if_tls_unserved(config: &Config, listener_tls: bool) {
-    if config.has_tls() && !listener_tls {
-        tracing::warn!("api.tls_cert_file is set but this listener serves plain HTTP");
-    }
-}
-
 impl From<&IndexError> for KeyError {
     fn from(e: &IndexError) -> Self {
         match e {
