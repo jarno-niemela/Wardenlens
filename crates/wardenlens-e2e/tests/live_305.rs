@@ -187,6 +187,8 @@ async fn a_local_clients_tiles_on_an_http1_page_play_over_the_websocket() {
 /// runs. The e2e server speaks plain HTTP/1.1, so this is the only way to reach the HTTP transport in a browser: the
 /// decision itself is in `stream::plan::pick_transport` (table-tested), and the player reads the protocol once per page.
 async fn pretend_http2(f: &Fixture) {
+    // The server describes the connection the same way (#570): the page reads the capabilities before it decides.
+    f.world().describe_connections_as_h2();
     f.page()
         .send(
             "Page.addScriptToEvaluateOnNewDocument",
@@ -239,6 +241,91 @@ async fn a_local_clients_tiles_on_an_http2_page_play_over_http() {
                     && r.mode == Mode::All),
                 "{snap:?}"
             );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// How many times the page asked for the capabilities (#570): once per page, whatever the number of tiles.
+fn capability_requests(f: &Fixture) -> usize {
+    f.world()
+        .requests()
+        .iter()
+        .filter(|r| r.as_str() == "/api/v1/live/capabilities")
+        .count()
+}
+
+/// #570: the server's `recommended` decides over what the page detects. The page believes it is on HTTP/2 (its own
+/// detection alone would pick HTTP), the server sees the plain HTTP/1.1 connection and recommends `ws`: both tiles play over
+/// the WebSocket, and the page asked for the capabilities exactly once for its two tiles.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_recommended_ws_makes_the_tiles_of_a_page_that_detects_h2_use_the_websocket() {
+    tokio::time::timeout(GUARD, async {
+        let (f, hub) = start(ClientClass::Local).await;
+        f.run(async |f| {
+            // Only the page pretends (not `pretend_http2`, which also tells the server).
+            f.page()
+                .send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": "(() => { const real = performance.getEntriesByType.bind(performance); performance.getEntriesByType = (t) => (t === 'navigation' ? [{ nextHopProtocol: 'h2' }] : real(t)); })();" }),
+                )
+                .await
+                .unwrap();
+            open_live(f).await;
+            let page = f.page();
+            for camera in ["cam-sub", "cam-main"] {
+                page.wait_for(&plays(&format!("{} video", tile(camera))))
+                    .await
+                    .unwrap();
+                let transport = page
+                    .evaluate(&format!(
+                        "document.querySelector({:?}).dataset.transport",
+                        tile(camera)
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(transport, "ws", "{camera}");
+            }
+            assert_eq!(capability_requests(f), 1, "{:?}", f.world().requests());
+            let snap = hub.snapshot();
+            assert_eq!(snap.asked("cam-sub", Stream::Sub), 1, "{snap:?}");
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// #570, the other way: the server sees (is told to describe) an h2 connection and recommends `http`, while the page's own
+/// detection reads HTTP/1.1 (which alone would pick the WebSocket): both tiles play over HTTP.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_recommended_http_makes_the_tiles_of_a_page_that_detects_http1_use_http() {
+    tokio::time::timeout(GUARD, async {
+        let (f, _hub) = start(ClientClass::Local).await;
+        f.run(async |f| {
+            f.world().describe_connections_as_h2();
+            open_live(f).await;
+            let page = f.page();
+            for camera in ["cam-sub", "cam-main"] {
+                page.wait_for(&plays(&format!("{} video", tile(camera))))
+                    .await
+                    .unwrap();
+                let transport = page
+                    .evaluate(&format!(
+                        "document.querySelector({:?}).dataset.transport",
+                        tile(camera)
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(transport, "http", "{camera}");
+            }
+            assert_eq!(capability_requests(f), 1, "{:?}", f.world().requests());
         })
         .await
         .unwrap();
@@ -826,13 +913,15 @@ async fn at_most_ten_tiles_use_http_on_a_multiplexed_page_and_the_rest_use_the_w
 
 /// A remote client on a multiplexed page tries HTTP first (the page cannot know its class), is refused
 /// `403 transport_not_allowed`, and from then on uses the socket for that tile: it plays, over `ws`, and the refused
-/// requests never reached the hub.
+/// requests never reached the hub. The capabilities fetch fails here (`503`, as for a server that cannot answer it), so the
+/// page detects on its own, as before the document existed (#570): that is the path this test is about.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_remote_client_on_an_http2_page_is_refused_http_and_plays_over_the_websocket() {
     tokio::time::timeout(GUARD, async {
         let (f, hub) = start(ClientClass::Remote).await;
         f.run(async |f| {
+            f.world().answer_503_on("/api/v1/live/capabilities");
             pretend_http2(f).await;
             open_live(f).await;
             let page = f.page();

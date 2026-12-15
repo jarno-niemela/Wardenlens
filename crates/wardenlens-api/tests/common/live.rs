@@ -291,6 +291,32 @@ pub(crate) fn rig_built(
     Rig { app, auth, hub }
 }
 
+/// A router with the API's own routes and one bearer token, and **no** live settings: the router
+/// of a service that never called `with_live`. Returns the router and the token's header value.
+pub(crate) fn bare_router() -> (Router, String) {
+    let registry = Tokens::default();
+    let token = Token::generate().unwrap();
+    registry.records.lock().unwrap().insert(
+        token.id().as_str().to_owned(),
+        TokenRecord {
+            digest: token.secret().digest(),
+            revoked: false,
+            role: Role::Viewer,
+        },
+    );
+    let app = wardenlens_api::router(
+        Arc::new(registry),
+        Dir {
+            delay: Duration::ZERO,
+        },
+        NoStatus,
+        NoStorage,
+        common::NoLister,
+        MemorySegmentFiles::new(),
+    );
+    (app, format!("Bearer {}", token.expose()))
+}
+
 pub(crate) fn rig_full(
     limits: LiveLimits,
     shutdown: ShutdownSignal,

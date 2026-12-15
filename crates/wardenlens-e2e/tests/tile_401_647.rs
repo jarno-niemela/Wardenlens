@@ -55,6 +55,8 @@ async fn start(class: ClientClass) -> (Fixture, LiveHub) {
 /// Makes the page believe its connection is HTTP/2, so that a local client's tiles use the HTTP transport (see
 /// `live_305::pretend_http2`).
 async fn pretend_http2(f: &Fixture) {
+    // The server describes the connection the same way (#570): the page reads the capabilities before it decides.
+    f.world().describe_connections_as_h2();
     f.page()
         .send(
             "Page.addScriptToEvaluateOnNewDocument",

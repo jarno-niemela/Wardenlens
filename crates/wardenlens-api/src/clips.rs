@@ -165,6 +165,13 @@ impl ClipSettings {
     }
 }
 
+impl ClipSettings {
+    /// The configured clip and recap caps, for the capabilities document.
+    pub(crate) fn limits(&self) -> ClipLimits {
+        self.limits
+    }
+}
+
 impl std::fmt::Debug for ClipSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClipSettings")

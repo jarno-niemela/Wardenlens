@@ -24,6 +24,7 @@ use web_sys::{
 };
 
 use crate::api::client::{CSRF_HEADER, MAX_BODY, parse_error_code, parse_retry_after};
+use crate::api::ops::GET_LIVE_CAPABILITIES;
 use crate::api::resilience::{Recovery, media_csrf_stale};
 use crate::api::urls::{LiveStream, live_stream_url};
 use crate::event_link::RECHECK_TIMEOUT_MS;
@@ -32,10 +33,11 @@ use crate::session::{
     SessionState, authed_client, end_session_from, recheck_session, session_token,
 };
 use crate::stream::boxes::BoxReader;
+use crate::stream::capabilities::Capabilities;
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{
     Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, ends_session,
-    pick_transport, retry_wait_ms, ws_url,
+    pick_transport_with, retry_wait_ms, ws_url,
 };
 use crate::stream::queue::AppendQueue;
 use crate::stream::socket::{Event, MAX_TEXT, Session};
@@ -76,6 +78,11 @@ impl Status {
 thread_local! {
     /// The page's protocol, read once (`None` until first asked).
     static PROTOCOL: Cell<Option<Protocol>> = const { Cell::new(None) };
+    /// What the server said about the page's connection (the live capabilities document, #570): `None` until the one
+    /// fetch of the page has finished, then what it gave (nothing known when it failed).
+    static CAPABILITIES: Cell<Option<Capabilities>> = const { Cell::new(None) };
+    /// The one capabilities fetch in flight: every tile that asks while it runs waits on this promise.
+    static CAPABILITIES_WAIT: RefCell<Option<js_sys::Promise>> = const { RefCell::new(None) };
     /// Tiles that hold an HTTP live stream now.
     static HTTP_OPEN: Cell<usize> = const { Cell::new(0) };
     /// `run_ws` calls that have not returned: a stopped stream whose session task never ends shows here.
@@ -99,6 +106,64 @@ fn page_protocol() -> Protocol {
     let protocol = Protocol::from_next_hop(&next_hop);
     PROTOCOL.with(|p| p.set(Some(protocol)));
     protocol
+}
+
+/// How long a tile waits for the capabilities before it detects instead, milliseconds. A server that does not answer
+/// must not hold every tile back; an answer that comes later is ignored (the page then detects for good).
+const CAPABILITIES_TIMEOUT_MS: i32 = 5_000;
+
+/// What the server says about the page's connection, fetched **once per page** (ADR 0008 section 8, #570) and shared by
+/// every tile: the first caller starts the fetch, the others wait for it. A fetch that fails, times out or answers
+/// something that is not the document knows nothing ([`Capabilities::NONE`]), so the tile detects as it did before; the
+/// failure is kept for the page like an answer (no tile re-asks).
+async fn page_capabilities(session: RwSignal<SessionState>) -> Capabilities {
+    if let Some(known) = CAPABILITIES.with(Cell::get) {
+        return known;
+    }
+    let waiting = CAPABILITIES_WAIT.with(|slot| {
+        slot.borrow_mut()
+            .get_or_insert_with(|| start_capabilities_fetch(session))
+            .clone()
+    });
+    let _ = JsFuture::from(waiting).await;
+    CAPABILITIES.with(Cell::get).unwrap_or(Capabilities::NONE)
+}
+
+/// Starts the fetch and its timeout, and returns the promise both settle (the first one wins).
+fn start_capabilities_fetch(session: RwSignal<SessionState>) -> js_sys::Promise {
+    let wake: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        *wake.borrow_mut() = Some(resolve);
+    });
+    let settle = {
+        let wake = Rc::clone(&wake);
+        Rc::new(move |known: Capabilities| {
+            if CAPABILITIES.with(Cell::get).is_none() {
+                CAPABILITIES.with(|c| c.set(Some(known)));
+                if let Some(resolve) = wake.borrow().as_ref() {
+                    let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+                }
+            }
+        })
+    };
+    {
+        let settle = Rc::clone(&settle);
+        spawn_local(async move {
+            let known = match authed_client(session)
+                .get::<serde_json::Value>(&GET_LIVE_CAPABILITIES, &[], &[])
+                .await
+            {
+                Ok(document) => Capabilities::from_value(&document),
+                Err(_) => Capabilities::NONE,
+            };
+            settle(known);
+        });
+    }
+    spawn_local(async move {
+        sleep_ms(CAPABILITIES_TIMEOUT_MS).await;
+        settle(Capabilities::NONE);
+    });
+    promise
 }
 
 /// One tile's place among the HTTP live streams. Released once, by whichever comes first: `close_connection` (a stop
@@ -351,6 +416,28 @@ impl Drop for TileStream {
     }
 }
 
+/// The transport of the connection a tile opens next, or `None` when the tile was stopped while it waited for the
+/// capabilities. The wait is the only await: the decision itself reads the page's counters at once, so the caller takes
+/// its HTTP slot with nothing in between. The page is a `remote` client once HTTP was refused (`forced_ws`); the server's
+/// own advice and sub-cap (#570) replace what the page would detect, where the server gave them.
+async fn next_transport(inner: &Inner, generation: u32) -> Option<Transport> {
+    let known = page_capabilities(inner.session).await;
+    if !inner.current(generation) {
+        return None;
+    }
+    let class = if inner.forced_ws.get() {
+        Class::Remote
+    } else {
+        Class::Local
+    };
+    Some(pick_transport_with(
+        page_protocol(),
+        class,
+        HTTP_OPEN.with(Cell::get),
+        known,
+    ))
+}
+
 /// Connects, reads until the stream ends, waits, and connects again, until the stream is stopped or cannot work.
 async fn session_loop(inner: Rc<Inner>, generation: u32) {
     // Set while a `403 csrf_failed` was already recovered for the connection attempt that follows it (#666): one bootstrap
@@ -365,13 +452,10 @@ async fn session_loop(inner: Rc<Inner>, generation: u32) {
         }
         inner.set_status(Status::Connecting);
         // Decided afresh for every connection (a tile that lost HTTP room may get it back), and the HTTP slot is taken
-        // here, with no await between the decision and the take, so tiles that start together count each other.
-        let class = if inner.forced_ws.get() {
-            Class::Remote
-        } else {
-            Class::Local
+        // below with no await between the decision and the take, so tiles that start together count each other.
+        let Some(transport) = next_transport(&inner, generation).await else {
+            return;
         };
-        let transport = pick_transport(page_protocol(), class, HTTP_OPEN.with(Cell::get));
         inner.set_transport(transport);
         let profile = inner.escalation.borrow().profile();
         // The session this connection is opened under, read now as `EventLink::open` reads it, never when the page was

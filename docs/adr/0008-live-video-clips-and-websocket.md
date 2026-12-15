@@ -571,6 +571,18 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
   `limits` are the effective configured values. `recommended` is **`http` only on an h2 connection and `ws` for every
   plain-HTTP/1.1 connection**, loopback included (simple, and an h1 page would otherwise hit the browser's per-host limit of
   about 6 connections with several HTTP tiles); a `Remote` client is always told `ws`. `transports` is an open list (`webrtc` joins it with spike #341).
+  *Amended by #570 (the route is built):* the document describes **this request**: `http_version` is the version the accept
+  loop's connection parsed (exactly `h2` is `h2`; every other version is `http/1.1`, the fail-safe that makes the advice `ws`)
+  and `tls` is whether that connection completed a TLS handshake (a request that reached the router with no accept-loop
+  handle reports `false`). The route sits in the route table as a viewer `GET` with the CSRF header for a cookie caller (rule 1
+  above) and is `503` when live settings or clip settings are missing (the effective limits are then unknown, so none are
+  guessed). `transports` lists what **this client** may use: `["http","ws"]` for a `Local` client and `["ws"]` for a `Remote`
+  one, whom HTTP live answers `403` (the example above is the `Local` document). `limits` holds twelve keys, each read from the
+  configuration the routes enforce with (`live_streams_per_connection` is the derived sub-cap, `h2_max_concurrent_streams` the
+  fixed 16, and `clip_max_span_secs`, `clip_max_bytes`, `recap_max_secs`, `recap_window_secs` the `ClipLimits`). The player
+  asks once per page and reads two values only, each validated alone: `recommended` (`http` or `ws`, and one of the
+  document's own `transports`) and `limits.live_streams_per_connection` (1 to 10); a value that is missing or invalid is not
+  set, and the player detects as before (the Performance API's protocol, and the refusals).
 - **Client live-edge policy** (also what the measurement used; the player task keeps it): `sourceBuffer.mode = 'segments'`;
   every 100 ms, if `currentTime` is outside the buffered range or more than 1.0 s behind its end, seek to `end - 0.15 s`
   (this also hops loss gaps); `playbackRate = 1.1` while more than 0.4 s behind, else 1.0; `play()`; every 10 s

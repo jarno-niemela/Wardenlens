@@ -413,8 +413,9 @@ impl Protocols {
 pub(crate) const H2_STREAM_WINDOW: u32 = 64 * 1024;
 /// ADR 0008 section 4: `initial_connection_window_size` 256 KiB.
 pub(crate) const H2_CONNECTION_WINDOW: u32 = 256 * 1024;
-/// ADR 0008 section 4: `max_concurrent_streams` 16, fixed.
-pub(crate) const H2_MAX_STREAMS: u32 = 16;
+/// ADR 0008 section 4: `max_concurrent_streams` 16, fixed. The capabilities document reports the
+/// same constant (`GET /api/v1/live/capabilities`, ADR 0008 section 8).
+pub(crate) const H2_MAX_STREAMS: u32 = wardenlens_core::live::H2_MAX_CONCURRENT_STREAMS;
 /// ADR 0008 section 4: `max_frame_size` 32 KiB.
 pub(crate) const H2_MAX_FRAME: u32 = 32 * 1024;
 /// ADR 0008 section 4: `max_header_list_size` 16 KiB.
@@ -542,7 +543,10 @@ impl Connection {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let limits = self.limits;
+        // Whether this connection is TLS is the accept loop's to say: the handshake ran or it did not
+        // (`Alpn::Unspecified` is only ever a plain stream). The capabilities document reports it.
         let (control, end) = connection_control(limits.asset_deadline);
+        let control = control.with_tls(alpn != Alpn::Unspecified);
         let mut abort = end.signal();
         let (activity, watcher) = tracker();
         let cell = SocketCell::new(stream);

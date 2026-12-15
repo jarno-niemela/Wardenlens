@@ -1,6 +1,7 @@
 //! The player's decisions, as pure functions (ADR 0008 sections 1, 4 and 8): which transport, what an HTTP answer
 //! means, how long to wait before a reconnect, when a tile falls back to a cheaper stream, and when a tile streams at all.
 
+use super::capabilities::Capabilities;
 use super::{EndReason, Mode, Role};
 
 /// How a tile receives video.
@@ -49,10 +50,33 @@ pub enum Class {
 /// section 8): HTTP only on a multiplexed connection, for a local client, and within the per-connection budget.
 #[must_use]
 pub const fn pick_transport(protocol: Protocol, class: Class, open_http: usize) -> Transport {
-    match (protocol, class) {
-        (Protocol::Multiplexed, Class::Local) if open_http < LIVE_STREAMS_PER_CONNECTION => {
-            Transport::Http
-        }
+    pick_transport_with(protocol, class, open_http, Capabilities::NONE)
+}
+
+/// [`pick_transport`] when the server has said what it knows (the live capabilities document, ADR 0008 section 8, #570):
+/// the server's `recommended` replaces the page's own reading of the protocol (it classes the client and sees the
+/// connection itself: `ws` for a plain HTTP/1.1 connection and for every remote client, `http` only on h2 for a local
+/// one), and `live_streams_per_connection` replaces the default budget. A value the document did not give is detected as
+/// before, so [`Capabilities::NONE`] is exactly [`pick_transport`]. The page's own class still counts: a page that was
+/// refused HTTP (`class` remote) uses the WebSocket whatever the server advised.
+#[must_use]
+pub const fn pick_transport_with(
+    protocol: Protocol,
+    class: Class,
+    open_http: usize,
+    known: Capabilities,
+) -> Transport {
+    let budget = match known.live_streams_per_connection {
+        Some(n) => n,
+        None => LIVE_STREAMS_PER_CONNECTION,
+    };
+    let multiplexed = match known.recommended {
+        Some(Transport::Http) => true,
+        Some(Transport::Ws) => false,
+        None => matches!(protocol, Protocol::Multiplexed),
+    };
+    match class {
+        Class::Local if multiplexed && open_http < budget => Transport::Http,
         _ => Transport::Ws,
     }
 }

@@ -47,6 +47,7 @@
 //! its credential re-validation (#522: `end` `auth` and `4401`, `1011`, the same fail-closed
 //! `503`).
 
+pub(crate) mod capabilities;
 mod class;
 mod facts;
 mod feed;

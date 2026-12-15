@@ -466,6 +466,59 @@ api_type! {
     }
 }
 
+api_type! {
+    /// The effective live and clip limits of the capabilities document (`LiveCapabilityLimits`).
+    LiveCapabilityLimits = "LiveCapabilityLimits" {
+        /// Live streams, every transport together.
+        live_streams: u32,
+        /// Live streams of one principal.
+        live_streams_per_principal: u32,
+        /// Media streams (live, clip, recap, download) of one h2 connection.
+        media_streams_per_connection: u32,
+        /// The live share of that budget: how many HTTP tiles a page opens.
+        live_streams_per_connection: u32,
+        /// Live streams of remote clients.
+        remote_streams: u32,
+        /// Live streams of one remote principal.
+        remote_streams_per_principal: u32,
+        /// `max_concurrent_streams` of an h2 connection.
+        h2_max_concurrent_streams: u32,
+        /// The hard cap of one hub's retained window, bytes.
+        live_window_bytes: u64,
+        /// The longest requested clip range, seconds.
+        clip_max_span_secs: u32,
+        /// The largest clip, bytes.
+        clip_max_bytes: u64,
+        /// The longest recap, seconds.
+        recap_max_secs: u32,
+        /// A recap considers events that ended within this many seconds of now.
+        recap_window_secs: u32,
+    }
+}
+
+api_type! {
+    /// What this connection may use for live video and what the server advises (`get_live_capabilities`). The names are
+    /// read as text, never as enums: the server may add a transport (`transports` is an open list).
+    LiveCapabilities = "LiveCapabilities" {
+        /// `local` or `remote`.
+        client_class: String,
+        /// Whether the connection runs over TLS.
+        tls: bool,
+        /// `h2` or `http/1.1`.
+        http_version: String,
+        /// The transports this client may use.
+        transports: Vec<String>,
+        /// The advised transport: `http` or `ws`.
+        recommended: String,
+        /// The stream names.
+        streams: Vec<String>,
+        /// The mode names.
+        modes: Vec<String>,
+        /// The effective limits.
+        limits: LiveCapabilityLimits,
+    }
+}
+
 /// A type's schema description, for the registry below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeInfo {
@@ -504,6 +557,8 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<BootstrapUser>(),
     TypeInfo::of::<Bootstrap>(),
     TypeInfo::of::<Preferences>(),
+    TypeInfo::of::<LiveCapabilityLimits>(),
+    TypeInfo::of::<LiveCapabilities>(),
 ];
 
 /// A string enum's name and values, for the registry below.

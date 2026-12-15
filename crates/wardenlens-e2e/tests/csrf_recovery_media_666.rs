@@ -71,6 +71,8 @@ async fn run_row(body: impl AsyncFnOnce(&Fixture, &LiveHub)) {
 /// Makes the page believe its connection is HTTP/2, so that a local client's tiles use the HTTP transport
 /// (`live_305::pretend_http2`).
 async fn pretend_http2(f: &Fixture) {
+    // The server describes the connection the same way (#570): the page reads the capabilities before it decides.
+    f.world().describe_connections_as_h2();
     f.page()
         .send(
             "Page.addScriptToEvaluateOnNewDocument",
@@ -231,6 +233,16 @@ async fn a_clip_refused_csrf_failed_once_recovers_and_plays() {
 // rotation.
 
 /// Loads the settings page (no tile, no clip) as the signed-in user, so the page holds the session's token of the first key.
+/// Follows the navigation link to `path` inside the page (no reload: the page keeps what it has read).
+async fn click_nav(f: &Fixture, path: &str) {
+    f.page()
+        .evaluate(&format!(
+            "document.querySelector('nav.nav a[href=\"{path}\"]').click()"
+        ))
+        .await
+        .unwrap();
+}
+
 async fn load_settings_page(f: &Fixture) {
     f.open("/settings").await.unwrap();
     f.wait_for(&format!("{READY} === 'settings'"))
@@ -247,7 +259,26 @@ async fn a_live_tile_started_after_the_key_rotation_repeats_with_the_new_token_a
         pretend_http2(f).await;
         sign_in(f).await;
         load_settings_page(f).await;
+        // The page asks the server for the live capabilities once, when its first tile starts (#570), through the same client
+        // that recovers a `csrf_failed` once. Start a tile before the rotation so that the answer is already in (under the
+        // old key) and the tile that starts after the rotation is the first request the new key refuses, which is what this
+        // row is about. The tile is left again for the settings page before the key is rotated.
+        click_nav(f, "/live").await;
+        f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+        f.page()
+            .wait_for(&plays(".live-tile[data-camera-id=\"cam-sub\"] video"))
+            .await
+            .unwrap();
+        click_nav(f, "/settings").await;
+        f.wait_for(&format!("{READY} === 'settings'"))
+            .await
+            .unwrap();
+        // `plays` keeps what it saw on `window`: forget the first tile, so the wait below is for the tile after the rotation.
+        f.page().evaluate("delete window.__plays").await.unwrap();
         let before = f.world().requests().len();
+        // The tile before the rotation subscribed once; the one after it must add exactly one (the repeat).
+        let subscribed = hub.snapshot().asked("cam-sub", Stream::Sub);
+        assert_eq!(subscribed, 1, "the tile before the rotation");
         f.world().rotate_csrf_key();
         f.page()
             .evaluate("document.querySelector('nav.nav a[href=\"/live\"]').click()")
@@ -270,9 +301,13 @@ async fn a_live_tile_started_after_the_key_rotation_repeats_with_the_new_token_a
         );
         let log = asked(f, before, LIVE_PATH);
         assert_one_recovery(&log, LIVE_PATH);
-        // The refused request never reached the hub: one subscription, made by the repeat.
+        // The refused request never reached the hub: one more subscription, made by the repeat.
         let snap = hub.snapshot();
-        assert_eq!(snap.asked("cam-sub", Stream::Sub), 1, "{snap:?}");
+        assert_eq!(
+            snap.asked("cam-sub", Stream::Sub),
+            subscribed + 1,
+            "{snap:?}"
+        );
     })
     .await;
 }

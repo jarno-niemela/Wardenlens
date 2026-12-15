@@ -1,6 +1,7 @@
 //! The player's pure decisions.
 
 use super::*;
+use crate::stream::capabilities::Capabilities;
 
 #[test]
 fn the_answer_table() {
@@ -502,4 +503,87 @@ fn only_a_401_answer_is_the_session_ending_answer() {
         );
         assert_eq!(ends, status == 401, "status {status} with a code");
     }
+}
+
+/// #570: the transport with and without the server's advice, over every combination of what the page detects, what the
+/// server advises, the page's class and the number of HTTP tiles open, with the budget at -1, exact and +1.
+#[test]
+fn the_server_advice_decides_when_it_is_given_and_detection_when_it_is_not() {
+    let protocols = [Protocol::Multiplexed, Protocol::Http1];
+    let classes = [Class::Local, Class::Remote];
+    let advice = [None, Some(Transport::Http), Some(Transport::Ws)];
+    let budgets = [None, Some(1_usize), Some(4), Some(10)];
+    for protocol in protocols {
+        for class in classes {
+            for advised in advice {
+                for budget in budgets {
+                    let known = Capabilities {
+                        recommended: advised,
+                        live_streams_per_connection: budget,
+                    };
+                    let cap = budget.unwrap_or(LIVE_STREAMS_PER_CONNECTION);
+                    for open in [0, cap.saturating_sub(1), cap, cap + 1] {
+                        // The expectation is spelled out, not computed by the code under test.
+                        let multiplexed = match advised {
+                            Some(Transport::Http) => true,
+                            Some(Transport::Ws) => false,
+                            None => protocol == Protocol::Multiplexed,
+                        };
+                        let want = if multiplexed && class == Class::Local && open < cap {
+                            Transport::Http
+                        } else {
+                            Transport::Ws
+                        };
+                        assert_eq!(
+                            pick_transport_with(protocol, class, open, known),
+                            want,
+                            "{protocol:?} {class:?} advised {advised:?} budget {budget:?} open {open}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Without any advice the new function is the old one, so a failed or invalid fetch changes nothing.
+#[test]
+fn no_advice_is_the_detection_of_before() {
+    for protocol in [Protocol::Multiplexed, Protocol::Http1] {
+        for class in [Class::Local, Class::Remote] {
+            for open in 0..=LIVE_STREAMS_PER_CONNECTION + 1 {
+                assert_eq!(
+                    pick_transport_with(protocol, class, open, Capabilities::NONE),
+                    pick_transport(protocol, class, open)
+                );
+            }
+        }
+    }
+}
+
+/// The server says `ws` for a connection the page thinks is multiplexed (HTTP/1.1 in front of an h2 page, a
+/// proxy): the advice wins, and so the other way round for `http`.
+#[test]
+fn the_advice_overrides_the_detected_protocol() {
+    let ws = Capabilities {
+        recommended: Some(Transport::Ws),
+        live_streams_per_connection: None,
+    };
+    let http = Capabilities {
+        recommended: Some(Transport::Http),
+        live_streams_per_connection: None,
+    };
+    assert_eq!(
+        pick_transport_with(Protocol::Multiplexed, Class::Local, 0, ws),
+        Transport::Ws
+    );
+    assert_eq!(
+        pick_transport_with(Protocol::Http1, Class::Local, 0, http),
+        Transport::Http
+    );
+    // A page that was refused HTTP stays on the WebSocket whatever the advice says.
+    assert_eq!(
+        pick_transport_with(Protocol::Multiplexed, Class::Remote, 0, http),
+        Transport::Ws
+    );
 }
