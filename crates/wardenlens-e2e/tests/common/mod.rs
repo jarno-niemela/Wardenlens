@@ -40,14 +40,34 @@ use wardenlens_e2e::{Fixture, Session, World, synthetic_bundle};
 /// exited. It prevents `ETXTBSY` from this test binary's own descriptors for every file written through it
 /// (0 of 3000 under the same load). It does not cover: a file written by other means (a plain
 /// `std::fs::write` of a file that is later executed), a file that is rewritten while it is being executed
-/// (the child's `cat >` then fails and this returns that error), or a descriptor opened for writing by an
-/// unrelated process.
+/// (the child's `cat >` then fails), or a descriptor opened for writing by an unrelated process.
+///
+/// Errors: a parent that cannot be created keeps the kind `create_dir_all` reports (the message names the
+/// path); a destination that is an existing directory is `IsADirectory`, checked here before the child runs;
+/// a failed spawn keeps its kind. Any other failure of the child (permission denied, a full disk, a busy
+/// file) is `ErrorKind::Other` whose message holds the path, the exit status and the child's stderr: the
+/// child's errno is not recovered.
 pub(crate) fn write_executable(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("creating the parent of {}: {e}", path.display()),
+            )
+        })?;
+    }
+    if path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("writing {}: it is a directory", path.display()),
+        ));
     }
     let mut child = Command::new("/bin/sh")
-        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "write_executable"])
+        .args([
+            "-c",
+            r#"cat > "$1" && chmod 755 -- "$1""#,
+            "write_executable",
+        ])
         .arg(path)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -81,11 +101,32 @@ pub(crate) fn write_script(path: &Path, text: &str) -> std::io::Result<()> {
 
 /// Copies `from` to `to` as an executable (mode 0755) in a child, for the same reason as
 /// [`write_executable`]: `std::fs::copy` holds a write descriptor on the destination inside this process.
+///
+/// Errors: a missing source is `NotFound` and a destination that is an existing directory is `IsADirectory`
+/// (both checked here before the child runs, and `cp -T` would refuse the directory anyway instead of copying
+/// into it); a failed spawn keeps its kind; any other failure of the child is `ErrorKind::Other` with the
+/// paths, the exit status and the child's stderr.
 pub(crate) fn copy_executable(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Err(e) = std::fs::metadata(from) {
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!(
+                "copying {} to {}: source: {e}",
+                from.display(),
+                to.display()
+            ),
+        ));
+    }
+    if to.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("copying to {}: it is a directory", to.display()),
+        ));
+    }
     let out = Command::new("/bin/sh")
         .args([
             "-c",
-            r#"cp -- "$1" "$2" && chmod 755 "$2""#,
+            r#"cp -T -- "$1" "$2" && chmod 755 -- "$2""#,
             "copy_executable",
         ])
         .arg(from)

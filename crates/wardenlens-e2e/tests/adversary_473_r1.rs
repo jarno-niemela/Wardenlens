@@ -123,9 +123,9 @@ fn gate_ui_env_log(extra_env: &[(&str, &str)]) -> std::io::Result<(String, Outpu
         std::fs::create_dir_all(t.join(d))?;
     }
     common::copy_executable(&root().join("scripts/gate-ui"), &sb.join("scripts/gate-ui"))?;
-    std::fs::copy(
-        root().join("scripts/libtest-guard"),
-        sb.join("scripts/libtest-guard"),
+    common::copy_executable(
+        &root().join("scripts/libtest-guard"),
+        &sb.join("scripts/libtest-guard"),
     )?;
     std::fs::copy(
         root().join("rust-toolchain.toml"),
