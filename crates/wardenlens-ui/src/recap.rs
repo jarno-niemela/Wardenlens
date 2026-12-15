@@ -10,6 +10,9 @@
 //!   for clips, recaps and downloads, ADR 0008 section 4). A tile that finds the gate taken waits: its effect tracks the gate.
 //! * **No leaked object URL.** The URL of the attached `Blob` is revoked when the recap is stopped, replaced or dropped, and a
 //!   fetch that outlives its tile ends itself (the generation and `alive` checks) and takes its request down with it.
+//! * **The retry state is the event's, not the tile's.** How often an event's recap failed, when it may be asked for again and
+//!   that it was given up on live in the page's `RecapLedger` (`motion`), so a tile that loses its slot and regains it keeps its
+//!   failures, its cooldown and its give-up. The player asks the ledger before every fetch and reports every failure to it.
 //! * **No timer outlives its tile.** The wait before asking again is one `sleep_ms` that checks the generation when it wakes.
 
 use std::cell::{Cell, RefCell};
@@ -21,10 +24,10 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use web_sys::{AbortController, HtmlVideoElement};
 
-use crate::motion::{RecapStatus, recap_is_asked_again, recap_retry_delay_ms};
+use crate::motion::{Ask, Failure, RecapLedger, RecapStatus, recap_is_asked_again};
 use crate::recorded::{ClipSource, fetch_recap};
 use crate::session::SessionState;
-use crate::web::sleep_ms;
+use crate::web::{monotonic_ms, sleep_ms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -38,7 +41,7 @@ enum Phase {
     Held,
     /// The fetch failed; the next one starts after the delay.
     Cooling,
-    /// Refused too often (or the browser cannot play it): no more asks for this event.
+    /// Refused too often (or the browser cannot play it): no more asks for this event (the ledger says so).
     GaveUp,
 }
 
@@ -50,6 +53,8 @@ struct Inner {
     status: RwSignal<RecapStatus>,
     /// The page's one-fetch-at-a-time gate: `true` while a tile's recap is on its way.
     gate: RwSignal<bool>,
+    /// What the page has learnt about each event's recap: failures, cooldown, give-up.
+    ledger: RwSignal<RecapLedger>,
     /// Bumped when a refused recap's wait is over, so the tile's effect asks the player again.
     nudge: RwSignal<u32>,
     alive: Cell<bool>,
@@ -57,7 +62,6 @@ struct Inner {
     generation: Cell<u32>,
     phase: Cell<Phase>,
     key: Cell<Option<u64>>,
-    failures: Cell<u32>,
     /// Whether this player holds the gate.
     holds_gate: Cell<bool>,
     abort: RefCell<Option<AbortController>>,
@@ -70,6 +74,15 @@ struct Inner {
 impl Inner {
     fn current(&self, generation: u32) -> bool {
         self.alive.get() && self.generation.get() == generation
+    }
+
+    /// Gives up on the current event for good (the ledger keeps it, so a tile that comes back does not ask again).
+    fn give_up(&self) {
+        if let Some(key) = self.key.get() {
+            let _ = self.ledger.try_update(|l| l.give_up(&self.camera, key));
+        }
+        self.phase.set(Phase::GaveUp);
+        self.set_status(RecapStatus::Failed);
     }
 
     fn set_status(&self, status: RecapStatus) {
@@ -135,8 +148,7 @@ impl Inner {
 
     fn attach(&self, blob: &web_sys::Blob) {
         let Ok(url) = web_sys::Url::create_object_url_with_blob(blob) else {
-            self.phase.set(Phase::GaveUp);
-            self.set_status(RecapStatus::Failed);
+            self.give_up();
             return;
         };
         *self.url.borrow_mut() = Some(url.clone());
@@ -144,6 +156,19 @@ impl Inner {
         self.phase.set(Phase::Held);
         self.apply_run();
     }
+}
+
+/// The signals a tile's recap loop shares with its tile and the page.
+#[derive(Clone, Copy)]
+pub(crate) struct RecapSignals {
+    /// The tile's `data-recap`.
+    pub(crate) status: RwSignal<RecapStatus>,
+    /// The page's one-fetch-at-a-time gate.
+    pub(crate) gate: RwSignal<bool>,
+    /// The page's per-event retry state.
+    pub(crate) ledger: RwSignal<RecapLedger>,
+    /// Bumped when a wait is over, so the tile's effect drives the player again.
+    pub(crate) nudge: RwSignal<u32>,
 }
 
 /// The recap loop of one tile.
@@ -158,10 +183,14 @@ impl RecapPlayer {
         camera: String,
         csrf: Rc<dyn Fn() -> Option<String>>,
         session: RwSignal<SessionState>,
-        status: RwSignal<RecapStatus>,
-        gate: RwSignal<bool>,
-        nudge: RwSignal<u32>,
+        signals: RecapSignals,
     ) -> Self {
+        let RecapSignals {
+            status,
+            gate,
+            ledger,
+            nudge,
+        } = signals;
         video.set_muted(true);
         video.set_loop(true);
         let inner = Rc::new(Inner {
@@ -171,12 +200,12 @@ impl RecapPlayer {
             session,
             status,
             gate,
+            ledger,
             nudge,
             alive: Cell::new(true),
             generation: Cell::new(0),
             phase: Cell::new(Phase::Idle),
             key: Cell::new(None),
-            failures: Cell::new(0),
             holds_gate: Cell::new(false),
             abort: RefCell::new(None),
             url: RefCell::new(None),
@@ -190,8 +219,7 @@ impl RecapPlayer {
                 if inner.phase.get() == Phase::Held {
                     inner.generation.set(inner.generation.get().wrapping_add(1));
                     inner.detach();
-                    inner.phase.set(Phase::GaveUp);
-                    inner.set_status(RecapStatus::Failed);
+                    inner.give_up();
                 }
             })
         };
@@ -219,22 +247,43 @@ impl RecapPlayer {
         if inner.key.get() != Some(key) {
             inner.stop();
             inner.key.set(Some(key));
-            inner.failures.set(0);
             inner.phase.set(Phase::Waiting);
         }
         match inner.phase.get() {
             Phase::Waiting => {
-                if run && gate_free {
-                    start_fetch(inner);
-                } else if run {
-                    inner.set_status(RecapStatus::Loading);
-                } else {
-                    inner.set_status(RecapStatus::None);
+                // The event's own retry state decides first: a cooldown or a give-up from an earlier life of this tile (or of
+                // this event on another) still stands.
+                let ask = inner
+                    .ledger
+                    .try_with_untracked(|l| l.ask(&inner.camera, key, monotonic_ms()))
+                    .unwrap_or(Ask::Never);
+                match ask {
+                    Ask::Never => {
+                        inner.phase.set(Phase::GaveUp);
+                        inner.set_status(RecapStatus::Failed);
+                    }
+                    Ask::Wait(millis) => {
+                        inner.phase.set(Phase::Cooling);
+                        inner.set_status(RecapStatus::Failed);
+                        wake_after(inner, inner.generation.get(), millis);
+                    }
+                    Ask::Now => ask_now(inner, run, gate_free),
                 }
             }
             Phase::Held => inner.apply_run(),
             Phase::Idle | Phase::Fetching | Phase::Cooling | Phase::GaveUp => {}
         }
+    }
+}
+
+/// The ledger allows asking: fetch now when the tile may play and the gate is free, otherwise wait for either.
+fn ask_now(inner: &Rc<Inner>, run: bool, gate_free: bool) {
+    if run && gate_free {
+        start_fetch(inner);
+    } else if run {
+        inner.set_status(RecapStatus::Loading);
+    } else {
+        inner.set_status(RecapStatus::None);
     }
 }
 
@@ -256,6 +305,8 @@ fn start_fetch(inner: &Rc<Inner>) {
     inner.holds_gate.set(true);
     let _ = inner.gate.try_set(true);
     let generation = inner.generation.get();
+    // The event the fetch is for; the generation check below drops the answer if the tile moved on.
+    let key = inner.key.get();
     let inner = Rc::clone(inner);
     spawn_local(async move {
         let result = {
@@ -272,32 +323,46 @@ fn start_fetch(inner: &Rc<Inner>) {
         }
         inner.release_gate();
         match result {
-            Ok((blob, _info)) => inner.attach(&blob),
+            Ok((blob, _info)) => {
+                if let Some(key) = key {
+                    let _ = inner.ledger.try_update(|l| l.succeeded(&inner.camera, key));
+                }
+                inner.attach(&blob);
+            }
             // Only an answer that asking again can change is asked again: a `404` or a `403` is final for the event.
             Err(notice) => failed(&inner, generation, recap_is_asked_again(notice)),
         }
     });
 }
 
-/// The fetch was refused or failed: keep the live picture, and, when `retry` (asking again can change the answer), ask again
-/// after the delay while the schedule allows. Otherwise the event's recap is given up on at once.
+/// The fetch was refused or failed: keep the live picture, report it to the event's ledger entry and, when the ledger says so
+/// (`retry`: asking again can change the answer, and the schedule is not spent), ask again after the delay. Otherwise the event's
+/// recap is given up on at once, for every tile life it may still have.
 fn failed(inner: &Rc<Inner>, generation: u32, retry: bool) {
-    let failures = inner.failures.get().saturating_add(1);
-    inner.failures.set(failures);
-    inner.set_status(RecapStatus::Failed);
-    let delay = if retry {
-        recap_retry_delay_ms(failures)
-    } else {
-        None
-    };
-    let Some(delay) = delay else {
-        inner.phase.set(Phase::GaveUp);
+    let Some(key) = inner.key.get() else {
         return;
     };
-    inner.phase.set(Phase::Cooling);
+    // The ledger first, then the status: a tile that gave up never shows `failed` (which means "will ask again") on its way to
+    // `gave-up` (`motion::recap_attribute`).
+    let outcome = inner
+        .ledger
+        .try_update(|l| l.fail(&inner.camera, key, retry, monotonic_ms()));
+    inner.set_status(RecapStatus::Failed);
+    match outcome {
+        Some(Failure::Retry(delay)) => {
+            inner.phase.set(Phase::Cooling);
+            wake_after(inner, generation, u64::from(delay));
+        }
+        Some(Failure::GaveUp) | None => inner.phase.set(Phase::GaveUp),
+    }
+}
+
+/// Wakes the tile's effect after `millis`, if the player is still for the same generation: one timer per wait, and a stop
+/// (which bumps the generation) makes it do nothing when it fires.
+fn wake_after(inner: &Rc<Inner>, generation: u32, millis: u64) {
     let inner = Rc::clone(inner);
     spawn_local(async move {
-        sleep_ms(i32::try_from(delay).unwrap_or(i32::MAX)).await;
+        sleep_ms(i32::try_from(millis).unwrap_or(i32::MAX)).await;
         if inner.current(generation) {
             inner.phase.set(Phase::Waiting);
             // The tile's effect tracks this and drives the player again.

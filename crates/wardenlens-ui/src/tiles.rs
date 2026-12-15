@@ -37,7 +37,7 @@ pub mod hooks {
     /// `data-offline-reason` and `data-offline-since` (Unix milliseconds of the latest failure, else of the state start;
     /// not the start of the outage). Also (task #326): `data-motion` (`active`, `recent` or `idle`, `motion::Motion`),
     /// `data-position` (the tile's place in the order, 0 first, among the tiles shown) and `data-recap` (`none`,
-    /// `loading`, `playing`, `paused` or `failed`: the amber tile's recap loop; `data-recap-speed` is its playback rate
+    /// `loading`, `playing`, `paused`, `failed` (will ask again) or `gave-up` (refused for good): the amber tile's recap loop; `data-recap-speed` is its playback rate
     /// while it plays).
     pub const TILE_CLASS: &str = "live-tile";
     /// `data-hook` of the camera name inside a tile.
