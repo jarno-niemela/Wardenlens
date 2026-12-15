@@ -1052,9 +1052,14 @@ fn a_page_with_more_events_than_the_bound_is_cut() {
 
 #[test]
 fn the_listing_query_has_a_cursor_only_after_the_first_page() {
-    let first = list_pairs_after(1_768_478_400_000, None).unwrap();
+    let mut read = ListingRead::new();
+    let first = read.query(1_768_478_400_000).unwrap();
     assert_eq!(first, list_pairs(1_768_478_400_000).unwrap());
-    let next = list_pairs_after(1_768_478_400_000, Some("c1:ab")).unwrap();
+    assert_eq!(
+        read.take(page(Vec::new(), Some("c1:ab"))),
+        NextPage::Read("c1:ab".to_owned())
+    );
+    let next = read.query(1_768_478_400_000).unwrap();
     assert_eq!(next[..2], first[..]);
     assert_eq!(next[2], ("cursor", "c1:ab".to_owned()));
     assert_eq!(next.len(), 3);
@@ -1066,7 +1071,100 @@ fn the_listing_query_has_a_cursor_only_after_the_first_page() {
                 .any(|q| q.name == *name)
         );
     }
-    assert_eq!(list_pairs_after(i64::MIN, Some("c")), None);
+    // A date that cannot be written is no query, on every call.
+    let mut bad = ListingRead::new();
+    assert_eq!(bad.query(i64::MIN), None);
+    assert_eq!(bad.query(1_768_478_400_000).map(|p| p.len()), Some(2));
+}
+
+/// The server binds a cursor to the filter of the page that issued it, `from` included. Whatever the clock reads on later pages,
+/// every page repeats the first page's pairs and adds only the cursor, passed back unchanged (#617 r1: page 2 was a `400`).
+#[test]
+fn every_page_of_a_listing_repeats_the_first_pages_query_whatever_the_clock_says() {
+    let mut read = ListingRead::new();
+    let t0 = 1_768_478_400_000_i64;
+    let first = read.query(t0).unwrap();
+    let cursors = ["c1:ab", "c2:cd/+=", "c3"];
+    for (n, cursor) in cursors.iter().enumerate() {
+        assert!(read.accept::<()>(Ok(page(Vec::new(), Some(cursor)))));
+        // A different clock reading each page, forwards and backwards.
+        let clock = t0 + 1 + i64::try_from(n).unwrap() * 7_919 - if n == 2 { 90_000 } else { 0 };
+        let q = read.query(clock).unwrap();
+        assert_eq!(q[..2], first[..], "page {}: from and limit", n + 2);
+        assert_eq!(q.len(), 3, "page {}", n + 2);
+        assert_eq!(q[2], ("cursor", (*cursor).to_owned()), "page {}", n + 2);
+    }
+}
+
+#[test]
+fn a_page_that_fails_after_two_good_ones_keeps_the_two() {
+    let mut read = ListingRead::new();
+    assert!(read.accept::<()>(Ok(page(
+        vec![closed_ev(1, "a", NOW - MIN, "stopped")],
+        Some("c1")
+    ))));
+    assert!(read.accept::<()>(Ok(page(
+        vec![closed_ev(2, "b", NOW - MIN, "stopped")],
+        Some("c2")
+    ))));
+    assert_eq!(read.warning(), None, "nothing is wrong yet");
+    assert!(
+        !read.accept::<&str>(Err("503")),
+        "a failed page ends the read"
+    );
+    assert_eq!(read.pages(), 2);
+    let warning = read.warning().unwrap();
+    assert!(warning.contains("page 3"), "{warning}");
+    let events = read.into_result().unwrap();
+    assert_eq!(events.iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
+fn a_page_that_fails_second_names_page_two() {
+    let mut read = ListingRead::new();
+    assert!(read.accept::<()>(Ok(page(
+        vec![closed_ev(1, "a", NOW - MIN, "stopped")],
+        Some("c1")
+    ))));
+    assert!(!read.accept::<()>(Err(())));
+    assert!(read.warning().unwrap().contains("page 2"));
+    assert_eq!(read.into_result().unwrap().len(), 1);
+}
+
+#[test]
+fn a_first_page_that_fails_applies_nothing_and_logs_nothing() {
+    let mut read = ListingRead::new();
+    assert!(!read.accept::<&str>(Err("401")));
+    assert_eq!(read.pages(), 0);
+    assert_eq!(read.warning(), None);
+    assert_eq!(read.into_result(), None);
+}
+
+#[test]
+fn a_listing_that_ended_well_has_events_and_no_warning() {
+    let mut read = ListingRead::new();
+    assert!(!read.accept::<()>(Ok(page(Vec::new(), None))));
+    assert_eq!(read.warning(), None);
+    // An empty listing is still a listing: the store is told, with nothing.
+    assert_eq!(read.into_result(), Some(Vec::new()));
+}
+
+#[test]
+fn the_bound_is_a_warning_and_a_complete_listing_is_not() {
+    let mut read = ListingRead::new();
+    let mut more = true;
+    let mut n = 0_u32;
+    while more {
+        n += 1;
+        more = read.accept::<()>(Ok(page(Vec::new(), Some("more"))));
+    }
+    assert_eq!(n, LIST_MAX_PAGES);
+    assert!(
+        read.warning()
+            .unwrap()
+            .contains("more events than the page reads")
+    );
+    assert!(read.capped());
 }
 
 #[test]
@@ -1135,7 +1233,7 @@ fn the_ledger_does_not_overflow_at_the_edge_of_the_clock() {
 }
 
 #[test]
-fn the_ledger_is_bounded_and_drops_the_oldest_events_first() {
+fn the_ledger_is_bounded_and_drops_the_least_recently_written_first() {
     let mut l = RecapLedger::new();
     let cap = u64::try_from(MAX_LEDGER_ENTRIES).unwrap();
     for id in 1..=cap {
@@ -1152,7 +1250,7 @@ fn the_ledger_is_bounded_and_drops_the_oldest_events_first() {
     assert_eq!(
         l.ask("a", 1, 0),
         Ask::Now,
-        "one over: the lowest event id went"
+        "one over: the least recently written went"
     );
     assert_eq!(l.ask("a", 2, 0), Ask::Wait(u64::from(RECAP_RETRY_MS)));
     // Given-up entries count against the same cap and go by the same order.
@@ -1236,4 +1334,193 @@ fn data_recap_says_gave_up_only_for_a_tile_the_player_has_let_go_of() {
             "{status:?} {given_up}"
         );
     }
+}
+
+/// An event given up on that is still inside the recap window is the decision the ledger exists to keep: 1,024 later failures
+/// (cooldowns) crowd out cooldowns, not it, and the failure just written is never the one dropped.
+#[test]
+fn a_give_up_in_the_window_survives_1024_later_failures() {
+    let mut l = RecapLedger::new();
+    // A long event that closed late has a LOW id; ids of the later failures are all higher.
+    l.give_up("long", 5);
+    for id in 100..100 + u64::try_from(MAX_LEDGER_ENTRIES).unwrap() {
+        l.fail("a", id, true, 0);
+        assert_eq!(l.ask("long", 5, 0), Ask::Never, "after the failure of {id}");
+        assert_eq!(l.failures("a", id), 1, "the failure just written stays");
+    }
+    assert_eq!(l.len(), MAX_LEDGER_ENTRIES);
+    // The cooldown dropped is the least recently written, not the lowest id of a give-up.
+    assert_eq!(l.ask("a", 100, 0), Ask::Now);
+    assert_eq!(l.ask("a", 101, 0), Ask::Wait(u64::from(RECAP_RETRY_MS)));
+}
+
+/// With nothing but give-ups, the least recently written goes, whatever its id, and never the one just written.
+#[test]
+fn give_ups_alone_are_dropped_least_recently_written_first() {
+    let mut l = RecapLedger::new();
+    let cap = u64::try_from(MAX_LEDGER_ENTRIES).unwrap();
+    for n in 0..cap {
+        l.give_up("a", 5_000 - n);
+    }
+    // The first written has the highest id (5,000): the lowest id is the newest.
+    l.give_up("a", 1);
+    assert_eq!(l.len(), MAX_LEDGER_ENTRIES);
+    assert!(
+        !l.is_given_up("a", 5_000),
+        "the least recently written went"
+    );
+    assert!(l.is_given_up("a", 4_999));
+    assert!(l.is_given_up("a", 1), "the entry just written stays");
+    // A write of an existing key makes it the most recent: the next one over takes 4,998, not 4,999.
+    l.give_up("a", 4_999);
+    l.give_up("a", 2);
+    assert!(l.is_given_up("a", 4_999));
+    assert!(!l.is_given_up("a", 4_998));
+}
+
+#[test]
+fn a_cooldown_goes_before_a_give_up_even_when_written_later() {
+    let mut l = RecapLedger::new();
+    let cap = u64::try_from(MAX_LEDGER_ENTRIES).unwrap();
+    for id in 1..cap {
+        l.give_up("g", id);
+    }
+    l.fail("c", 5_000, true, 0);
+    l.fail("c", 5_001, true, 0);
+    assert_eq!(l.len(), MAX_LEDGER_ENTRIES);
+    assert_eq!(
+        l.failures("c", 5_000),
+        0,
+        "the cooldown went, not a give-up"
+    );
+    assert!(l.is_given_up("g", 1));
+    assert_eq!(l.failures("c", 5_001), 1);
+}
+
+#[test]
+fn the_ledger_drops_the_entries_whose_event_left_the_window() {
+    let mut l = RecapLedger::new();
+    l.give_up("a", 1);
+    l.give_up("a", 2);
+    l.fail("a", 3, true, 0);
+    l.fail("b", 3, true, 0);
+    l.retain(|c, id| c == "a" && id == 2);
+    assert!(!l.is_given_up("a", 1));
+    assert!(l.is_given_up("a", 2));
+    assert_eq!((l.failures("a", 3), l.failures("b", 3)), (0, 0));
+    assert_eq!(l.len(), 1);
+    assert_eq!(l.written.len(), 1, "the write order of what stays is kept");
+    // The dropped ones leave nothing behind.
+    l.retain(|_, _| false);
+    assert!(l.is_empty());
+    assert!(l.written.is_empty());
+}
+
+/// `data-recap` says `gave-up` only for a tile that can hold a recap. After a give-up a new event makes the tile active (red):
+/// it has no recap loop and says nothing of the old give-up (#617 r1).
+#[test]
+fn only_a_recent_tile_reports_a_given_up_recap() {
+    let gave_up = BTreeSet::from([("a".to_owned(), 1_u64)]);
+    let none = no_gave_up();
+    let closed = closed_ev(1, "a", NOW - 2 * MIN, "stopped");
+    let mut s = store(&[closed]);
+    let given_up =
+        |s: &MotionStore, g: &BTreeSet<(String, u64)>, now| s.recap_given_up("a", g, now, WINDOW);
+    assert!(given_up(&s, &gave_up, NOW), "recent, event given up");
+    assert!(!given_up(&s, &none, NOW), "recent, not given up");
+    assert!(
+        !given_up(&s, &gave_up, NOW + 20 * MIN),
+        "idle: the window passed"
+    );
+    // A new event opens: the tile is active.
+    s.apply(&ev(2, "a", NOW - 1_000, None));
+    assert_eq!(s.state("a", NOW, WINDOW), Motion::Active);
+    assert!(
+        !given_up(&s, &gave_up, NOW),
+        "an active tile has no recap loop"
+    );
+    // It closes with a reason that gives no recap: recent again, but its recap event is still the old one.
+    s.apply(&ev_reason(2, "a", NOW - 1_000, NOW - 500, "restart"));
+    assert!(
+        given_up(&s, &gave_up, NOW),
+        "recent again, old event still the recap's"
+    );
+    assert!(!s.recap_given_up("nobody", &gave_up, NOW, WINDOW));
+}
+
+#[test]
+fn a_ledger_entry_is_a_candidate_while_its_event_is_closed_and_inside_the_server_window() {
+    let s = store(&[
+        closed_ev(1, "a", NOW - MIN, "stopped"),
+        ev(2, "b", NOW - MIN, None),
+    ]);
+    assert!(s.recap_candidate("a", 1, NOW));
+    assert!(s.recap_candidate("a", 1, NOW + RECAP_SERVER_WINDOW_MS - MIN - 1));
+    assert!(
+        !s.recap_candidate("a", 1, NOW + RECAP_SERVER_WINDOW_MS - MIN),
+        "exactly the window: not recent"
+    );
+    assert!(
+        !s.recap_candidate("a", 2, NOW),
+        "an event the store does not hold"
+    );
+    assert!(!s.recap_candidate("b", 2, NOW), "an open event");
+    assert!(
+        !s.recap_candidate("c", 1, NOW),
+        "a camera the store does not hold"
+    );
+}
+
+/// The holders worked out once agree with the key of every camera, which is what the tiles look up.
+#[test]
+fn the_holders_are_the_keys_of_every_camera() {
+    let names = ["a", "b", "c", "d", "e", "f", "g"];
+    let events: Vec<EventDto> = names
+        .iter()
+        .enumerate()
+        .map(|(n, c)| {
+            let n = i64::try_from(n).unwrap();
+            let reason = if n == 1 { "restart" } else { "stopped" };
+            closed_ev(
+                u64::try_from(n).unwrap() + 1,
+                c,
+                NOW - MIN - n * 1_000,
+                reason,
+            )
+        })
+        .collect();
+    let s = store(&events);
+    let lists = s.lists(NOW, WINDOW);
+    let gave_up = BTreeSet::from([("c".to_owned(), 3_u64)]);
+    let h = s.recap_holders(&lists, &gave_up, NOW, WINDOW);
+    assert_eq!(h.len(), MAX_RECAP_TILES);
+    assert_eq!(
+        h.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["a", "d", "e", "f"]
+    );
+    for c in names {
+        assert_eq!(
+            s.recap_key(c, &lists, &gave_up, NOW, WINDOW),
+            h.get(c).copied(),
+            "{c}"
+        );
+    }
+}
+
+/// Cooldowns go by write order too, whatever their ids; a failure written again is the most recent.
+#[test]
+fn cooldowns_are_dropped_least_recently_written_first_whatever_their_ids() {
+    let mut l = RecapLedger::new();
+    let cap = u64::try_from(MAX_LEDGER_ENTRIES).unwrap();
+    for n in 0..cap {
+        l.fail("a", 5_000 - n, true, 0);
+    }
+    // Written again: now the most recent, with its second failure.
+    l.fail("a", 5_000, true, 0);
+    assert_eq!(l.failures("a", 5_000), 2);
+    l.fail("a", 1, true, 0);
+    assert_eq!(l.len(), MAX_LEDGER_ENTRIES);
+    assert_eq!(l.failures("a", 4_999), 0, "the least recently written went");
+    assert_eq!(l.failures("a", 5_000), 2, "the one written again stays");
+    assert_eq!(l.failures("a", 1), 1, "the entry just written stays");
 }

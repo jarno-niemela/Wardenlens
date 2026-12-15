@@ -66,7 +66,7 @@ pub const LIST_MAX_PAGES: u32 = 10;
 /// The longest cursor the page sends back (the server refuses more than 256 bytes). A longer one ends the listing as capped.
 pub const MAX_CURSOR_BYTES: usize = 256;
 /// The most `(camera, event)` pairs the [`RecapLedger`] holds: every event the store can hold (512 cameras of 32 events is
-/// 16,384) is more than a page ever asks for, so the cap is 1,024 and the lowest event id goes first.
+/// 16,384) is more than a page ever asks for, so the cap is 1,024 and the least recently written cooldown goes first ([`RecapLedger`]).
 pub const MAX_LEDGER_ENTRIES: usize = 1024;
 /// How far back the listing reaches: the longest recent-motion window a preference allows (120 minutes), which also covers
 /// the hour of the full-screen timeline, so the listing never depends on whether the preferences have arrived.
@@ -177,19 +177,56 @@ pub fn next_page(pages_read: u32, next_cursor: Option<&str>) -> NextPage {
     }
 }
 
-/// The pages of one listing read so far ([`LIST_MAX_PAGES`] of [`LIST_LIMIT`] at most). Pure: the page's async loop reads a page,
-/// hands it to [`ListingRead::take`] and follows the answer, so the bound is tested natively.
+/// One listing read: the query of each page, the pages taken so far ([`LIST_MAX_PAGES`] of [`LIST_LIMIT`] at most) and what to log
+/// at its end. Pure: the page's async loop is a thin driver that asks [`ListingRead::query`], sends it, and hands the answer to
+/// [`ListingRead::accept`] until that says stop, so the decisions are tested natively.
+///
+/// The first page's query is built once, from the clock at that moment, and kept: the server binds a cursor to the filter it was
+/// issued for (`from` included), so every later page repeats the first page's pairs and adds only the cursor, passed back as it
+/// came (as `recent.rs` does). A clock read per page would make page 2 a `400`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListingRead {
     pages: u32,
     events: Vec<EventDto>,
     capped: bool,
+    /// The number of the page that failed after at least one page was read.
+    failed_page: Option<u32>,
+    /// The first page's query, fixed for the whole listing.
+    base: Option<Vec<(&'static str, String)>>,
+    /// The cursor the last page answered with.
+    cursor: Option<String>,
 }
 
 impl ListingRead {
     /// Nothing read yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The query of the next page. The first call reads `now_ms` (see [`list_pairs`]) and fixes the query for the listing; later
+    /// calls ignore the clock and add the last page's cursor. `None` only if the date cannot be written (nothing is read).
+    pub fn query(&mut self, now_ms: i64) -> Option<Vec<(&'static str, String)>> {
+        if self.base.is_none() {
+            self.base = Some(list_pairs(now_ms)?);
+        }
+        let mut pairs = self.base.clone()?;
+        if let Some(cursor) = &self.cursor {
+            pairs.push(("cursor", cursor.clone()));
+        }
+        Some(pairs)
+    }
+
+    /// Takes one page's answer; `true` means read the next page. A page that failed ends the read and the pages before it are
+    /// kept; one that fails after the first is remembered for [`ListingRead::warning`]. The error is not inspected: the client
+    /// has handled it (a `401` already ended the session).
+    pub fn accept<E>(&mut self, result: Result<EventList, E>) -> bool {
+        let Ok(list) = result else {
+            if self.pages > 0 {
+                self.failed_page = Some(self.pages.saturating_add(1));
+            }
+            return false;
+        };
+        matches!(self.take(list), NextPage::Read(_))
     }
 
     /// Takes one page and says what to read next. The events kept are bounded by the listing's own bound
@@ -202,6 +239,10 @@ impl ListingRead {
         self.events.extend(list.events.into_iter().take(room));
         let next = next_page(self.pages, list.next_cursor.as_deref());
         self.capped = next == NextPage::Capped;
+        self.cursor = match &next {
+            NextPage::Read(c) => Some(c.clone()),
+            NextPage::Done | NextPage::Capped => None,
+        };
         next
     }
 
@@ -213,6 +254,26 @@ impl ListingRead {
     /// Whether the bound stopped the listing with events left unread.
     pub const fn capped(&self) -> bool {
         self.capped
+    }
+
+    /// The one console `warn` line the listing's end calls for: the bound was hit, or a page after the first failed (naming it).
+    /// A first page that failed is not a warning (the store is left as it is and the next listing tries again).
+    pub fn warning(&self) -> Option<String> {
+        if let Some(page) = self.failed_page {
+            return Some(format!(
+                "motion listing: page {page} failed; the pages before it are kept and the cameras whose events are only in the rest show as idle"
+            ));
+        }
+        self.capped.then(|| {
+            "motion listing: more events than the page reads; the cameras whose events are only in the rest show as idle"
+                .to_owned()
+        })
+    }
+
+    /// The events to apply: `None` when no page was read (the store is left as it is), else every event of the pages read,
+    /// newest first as the pages came.
+    pub fn into_result(self) -> Option<Vec<EventDto>> {
+        (self.pages > 0).then_some(self.events)
     }
 
     /// The events read, newest first as the pages came.
@@ -252,12 +313,22 @@ struct Attempts {
 /// The retry decision lives here and not in the tile, so it survives a tile losing and regaining a recap slot. Times are a
 /// monotonic millisecond count the caller passes in (`performance.now()`, never the wall clock: P5).
 ///
+/// **Bound.** At the cap the entry being written is never the one dropped (a long event that has just closed has a low id, and
+/// its fresh give-up or cooldown is the decision the tile needs next). The victim is a cooldown before a give-up (a cooldown
+/// only delays a retry the schedule bounds; a give-up forgotten means asking again for a recap refused for good), and the least
+/// recently written of its kind. The page also drops, when it lists, the entries whose event has left the recap window
+/// ([`RecapLedger::retain`]), so a give-up for an event that can still be asked for is not crowded out by old ones.
+///
 /// Residual: the ledger is per page load; a reload starts every event again, which costs at most the schedule's nine requests
-/// per event.
+/// per event. If more than [`MAX_LEDGER_ENTRIES`] events inside the window fail, the least recently written cooldown (and, with
+/// none left, give-up) is forgotten and that event is asked again, which costs at most the schedule's nine requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecapLedger {
     attempts: BTreeMap<(String, u64), Attempts>,
     gave_up: BTreeSet<(String, u64)>,
+    /// When each entry was last written (a counter, not a time), for the eviction order.
+    written: BTreeMap<(String, u64), u64>,
+    writes: u64,
 }
 
 impl RecapLedger {
@@ -297,13 +368,14 @@ impl RecapLedger {
             return Failure::GaveUp;
         };
         self.attempts.insert(
-            key,
+            key.clone(),
             Attempts {
                 failures,
                 retry_at: now_ms.saturating_add(u64::from(delay)),
             },
         );
-        self.enforce_cap();
+        self.touch(&key);
+        self.enforce_cap(&key);
         Failure::Retry(delay)
     }
 
@@ -311,8 +383,9 @@ impl RecapLedger {
     pub fn give_up(&mut self, camera: &str, event: u64) {
         let key = (camera.to_owned(), event);
         self.attempts.remove(&key);
-        self.gave_up.insert(key);
-        self.enforce_cap();
+        self.gave_up.insert(key.clone());
+        self.touch(&key);
+        self.enforce_cap(&key);
     }
 
     /// Forgets `(camera, event)`: its recap was fetched.
@@ -320,6 +393,22 @@ impl RecapLedger {
         let key = (camera.to_owned(), event);
         self.attempts.remove(&key);
         self.gave_up.remove(&key);
+        self.written.remove(&key);
+    }
+
+    /// Keeps the entries `keep(camera, event)` says yes to, and drops the rest. The page calls it when it lists, with "the event
+    /// is still in the store and inside the recap window" ([`MotionStore::recap_candidate`]).
+    pub fn retain(&mut self, mut keep: impl FnMut(&str, u64) -> bool) {
+        self.attempts.retain(|(c, id), _| keep(c, *id));
+        self.gave_up.retain(|(c, id)| keep(c, *id));
+        let (attempts, gave_up) = (&self.attempts, &self.gave_up);
+        self.written
+            .retain(|k, _| attempts.contains_key(k) || gave_up.contains(k));
+    }
+
+    fn touch(&mut self, key: &(String, u64)) {
+        self.writes = self.writes.saturating_add(1);
+        self.written.insert(key.clone(), self.writes);
     }
 
     /// The events given up on, for [`MotionStore::recap_key`].
@@ -349,22 +438,23 @@ impl RecapLedger {
         self.attempts.is_empty() && self.gave_up.is_empty()
     }
 
-    /// Drops the entries with the lowest event id (the oldest events) until at most [`MAX_LEDGER_ENTRIES`] remain.
-    fn enforce_cap(&mut self) {
+    /// Drops entries until at most [`MAX_LEDGER_ENTRIES`] remain, never `keep` (the entry just written): the least recently
+    /// written cooldown first, then the least recently written give-up.
+    fn enforce_cap(&mut self, keep: &(String, u64)) {
         while self.len() > MAX_LEDGER_ENTRIES {
-            let lowest_attempt = self.attempts.keys().min_by_key(|(_, id)| *id).cloned();
-            let lowest_gave_up = self.gave_up.iter().min_by_key(|(_, id)| *id).cloned();
-            match (lowest_attempt, lowest_gave_up) {
-                (Some(a), Some(g)) if a.1 <= g.1 => {
-                    self.attempts.remove(&a);
-                }
-                (Some(a), None) => {
-                    self.attempts.remove(&a);
-                }
-                (_, Some(g)) => {
-                    self.gave_up.remove(&g);
-                }
-                (None, None) => break,
+            let oldest = |keys: &mut dyn Iterator<Item = &(String, u64)>| {
+                keys.filter(|k| *k != keep)
+                    .min_by_key(|k| self.written.get(*k).copied().unwrap_or(0))
+                    .cloned()
+            };
+            if let Some(victim) = oldest(&mut self.attempts.keys()) {
+                self.attempts.remove(&victim);
+                self.written.remove(&victim);
+            } else if let Some(victim) = oldest(&mut self.gave_up.iter()) {
+                self.gave_up.remove(&victim);
+                self.written.remove(&victim);
+            } else {
+                break;
             }
         }
     }
@@ -691,12 +781,38 @@ impl MotionStore {
             .filter(|e| is_recent(e.ended_at, now_ms, window))
     }
 
-    /// The event whose recap `camera`'s tile should play: `Some` only when the camera is among the first [`MAX_RECAP_TILES`] of
-    /// the recent cameras that *can* hold a recap, ranked in the order of `lists.recent`: on the grid (`lists` is built with
-    /// [`MotionStore::lists_on`]), with an event [`MotionStore::recap_event`] names, and whose event is not in `gave_up` (the
-    /// [`RecapLedger`]'s). An amber tile with no eligible event, a camera that is not a tile and a tile whose recap was refused for
-    /// good take no slot, so a camera that can hold a recap is never left without one for them. The id changes when a newer
-    /// eligible event closes, which is when the recap is fetched again.
+    /// The events that hold a recap slot: the first [`MAX_RECAP_TILES`] of the recent cameras that *can* hold a recap, ranked in
+    /// the order of `lists.recent`, each with the event [`MotionStore::recap_event`] names. A camera can when it is on the grid
+    /// (`lists` is built with [`MotionStore::lists_on`]), has such an event and that event is not in `gave_up` (the
+    /// [`RecapLedger`]'s). An amber tile with no eligible event, a camera that is not a tile and a tile whose recap was refused
+    /// for good take no slot, so a camera that can hold a recap is never left without one for them. One walk of the list, so the
+    /// page computes it once per tick and each tile looks itself up ([`MotionStore::recap_key`] does both for one camera).
+    pub fn recap_holders(
+        &self,
+        lists: &Lists,
+        gave_up: &BTreeSet<(String, u64)>,
+        now_ms: i64,
+        window_ms: i64,
+    ) -> BTreeMap<String, u64> {
+        let mut holders = BTreeMap::new();
+        for candidate in &lists.recent {
+            if holders.len() >= MAX_RECAP_TILES {
+                break;
+            }
+            let Some(event) = self.recap_event(candidate, now_ms, window_ms) else {
+                continue;
+            };
+            if gave_up.contains(&(candidate.clone(), event.id)) {
+                continue;
+            }
+            holders.insert(candidate.clone(), event.id);
+        }
+        holders
+    }
+
+    /// The event whose recap `camera`'s tile should play: `Some` only when the camera is one of
+    /// [`MotionStore::recap_holders`]. The id changes when a newer eligible event closes, which is when the recap is fetched
+    /// again.
     pub fn recap_key(
         &self,
         camera: &str,
@@ -705,23 +821,35 @@ impl MotionStore {
         now_ms: i64,
         window_ms: i64,
     ) -> Option<u64> {
-        let mut slots = MAX_RECAP_TILES;
-        for candidate in &lists.recent {
-            let Some(event) = self.recap_event(candidate, now_ms, window_ms) else {
-                continue;
-            };
-            if gave_up.contains(&(candidate.clone(), event.id)) {
-                continue;
-            }
-            if candidate == camera {
-                return Some(event.id);
-            }
-            slots = slots.saturating_sub(1);
-            if slots == 0 {
-                return None;
-            }
-        }
-        None
+        self.recap_holders(lists, gave_up, now_ms, window_ms)
+            .get(camera)
+            .copied()
+    }
+
+    /// Whether the tile of `camera` says its recap was given up on (`data-recap="gave-up"`): only a tile that can hold a recap
+    /// ([`Motion::Recent`]) and whose [`MotionStore::recap_event`] is in `gave_up`. A tile that has turned active (new motion) or
+    /// idle has no recap loop, so it says nothing of an old give-up.
+    pub fn recap_given_up(
+        &self,
+        camera: &str,
+        gave_up: &BTreeSet<(String, u64)>,
+        now_ms: i64,
+        window_ms: i64,
+    ) -> bool {
+        self.state(camera, now_ms, window_ms) == Motion::Recent
+            && self
+                .recap_event(camera, now_ms, window_ms)
+                .is_some_and(|e| gave_up.contains(&(camera.to_owned(), e.id)))
+    }
+
+    /// Whether `(camera, event)` can still be asked for: the store holds it, closed, with an end the server's recap window
+    /// ([`RECAP_SERVER_WINDOW_MS`]) still covers. The ledger drops the entries for which this is false ([`RecapLedger::retain`]).
+    pub fn recap_candidate(&self, camera: &str, event: u64, now_ms: i64) -> bool {
+        self.cameras
+            .get(camera)
+            .and_then(|events| events.get(&event))
+            .and_then(|e| e.ended)
+            .is_some_and(|end| is_recent(end, now_ms, RECAP_SERVER_WINDOW_MS))
     }
 }
 
@@ -755,21 +883,15 @@ pub fn motion_order(
     crate::tiles::order(cameras, &lists.active, &lists.recent, pinned)
 }
 
-/// The query of one page of the listing that seeds the grid: events that had not ended before `now - LIST_SPAN_MS`, newest first,
-/// [`LIST_LIMIT`] a page, after `cursor` when there is one (the previous page's `next_cursor`, passed back as it came). No
-/// `kind`, so no upper bound is needed. `None` only if the date cannot be written.
-pub fn list_pairs_after(now_ms: i64, cursor: Option<&str>) -> Option<Vec<(&'static str, String)>> {
-    let from = now_ms.saturating_sub(LIST_SPAN_MS);
-    let mut pairs = vec![("from", rfc3339(from)?), ("limit", LIST_LIMIT.to_string())];
-    if let Some(cursor) = cursor {
-        pairs.push(("cursor", cursor.to_owned()));
-    }
-    Some(pairs)
-}
-
-/// The query of the first page of the listing ([`list_pairs_after`] with no cursor).
+/// The query of the first page of the listing that seeds the grid: events that had not ended before `now - LIST_SPAN_MS`, newest
+/// first, [`LIST_LIMIT`] a page. No `kind`, so no upper bound is needed. `None` only if the date cannot be written. The later
+/// pages repeat it and add the cursor ([`ListingRead::query`]).
 pub fn list_pairs(now_ms: i64) -> Option<Vec<(&'static str, String)>> {
-    list_pairs_after(now_ms, None)
+    let from = now_ms.saturating_sub(LIST_SPAN_MS);
+    Some(vec![
+        ("from", rfc3339(from)?),
+        ("limit", LIST_LIMIT.to_string()),
+    ])
 }
 
 #[cfg(test)]
