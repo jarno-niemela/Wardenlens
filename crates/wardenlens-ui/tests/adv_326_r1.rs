@@ -10,7 +10,7 @@
     reason = "test code over bounded synthetic values; a failing helper must fail the test loudly"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use wardenlens_ui::api::types::{CameraDto, EventDto, ModelDto, Preferences, StreamsDto};
@@ -241,7 +241,11 @@ fn only_the_first_four_recent_cameras_get_a_key_and_never_an_active_one() {
     assert_eq!(lists.recent, s(&["c1", "c2", "c3", "c4", "c5"]));
     let keyed: Vec<String> = (0..6)
         .map(|i| format!("c{i}"))
-        .filter(|c| store.recap_key(c, &lists, NOW, WINDOW).is_some())
+        .filter(|c| {
+            store
+                .recap_key(c, &lists, &BTreeSet::new(), NOW, WINDOW)
+                .is_some()
+        })
         .collect();
     assert_eq!(keyed.len(), MAX_RECAP_TILES);
     assert_eq!(keyed, s(&["c1", "c2", "c3", "c4"]));
@@ -259,7 +263,10 @@ fn the_recap_key_is_the_latest_end_not_the_latest_start() {
     store.apply(&ev(1, "a", NOW - 8 * MIN, Some(NOW - MIN)));
     store.apply(&ev(2, "a", NOW - 5 * MIN, Some(NOW - 4 * MIN)));
     let lists = store.lists(NOW, WINDOW);
-    assert_eq!(store.recap_key("a", &lists, NOW, WINDOW), Some(1));
+    assert_eq!(
+        store.recap_key("a", &lists, &BTreeSet::new(), NOW, WINDOW),
+        Some(1)
+    );
     assert_eq!(
         store.fullscreen_start("a", NOW, WINDOW),
         Some(NOW - 8 * MIN)

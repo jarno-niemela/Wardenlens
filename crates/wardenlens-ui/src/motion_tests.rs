@@ -474,7 +474,7 @@ fn only_the_first_four_recent_cameras_hold_a_recap() {
     assert_eq!(lists.recent, ids(&["f", "e", "d", "c", "b", "a"]));
     let keys: Vec<Option<u64>> = names
         .iter()
-        .map(|c| s.recap_key(c, &lists, NOW, WINDOW))
+        .map(|c| s.recap_key(c, &lists, &BTreeSet::new(), NOW, WINDOW))
         .collect();
     // The first four of the recent list: f, e, d, c (ids 6, 5, 4, 3); b and a hold none.
     assert_eq!(keys, [None, None, Some(3), Some(4), Some(5), Some(6)]);
@@ -484,14 +484,21 @@ fn only_the_first_four_recent_cameras_hold_a_recap() {
         ev(2, "b", NOW - 40 * MIN, Some(NOW - 30 * MIN)),
     ]);
     let lists = s.lists(NOW, WINDOW);
-    assert_eq!(s.recap_key("a", &lists, NOW, WINDOW), None);
-    assert_eq!(s.recap_key("b", &lists, NOW, WINDOW), None);
+    assert_eq!(
+        s.recap_key("a", &lists, &BTreeSet::new(), NOW, WINDOW),
+        None
+    );
+    assert_eq!(
+        s.recap_key("b", &lists, &BTreeSet::new(), NOW, WINDOW),
+        None
+    );
 }
 
 #[test]
 fn the_recap_key_follows_the_latest_closed_event() {
     let mut s = store(&[ev(1, "a", NOW - 9 * MIN, Some(NOW - 8 * MIN))]);
-    let key = |s: &MotionStore| s.recap_key("a", &s.lists(NOW, WINDOW), NOW, WINDOW);
+    let key =
+        |s: &MotionStore| s.recap_key("a", &s.lists(NOW, WINDOW), &BTreeSet::new(), NOW, WINDOW);
     assert_eq!(key(&s), Some(1));
     s.apply(&ev(2, "a", NOW - 5 * MIN, Some(NOW - 4 * MIN)));
     assert_eq!(key(&s), Some(2));
@@ -612,7 +619,7 @@ fn only_events_the_server_would_serve_get_a_recap_key() {
         let lists = s.lists(NOW, WINDOW);
         assert_eq!(s.state("a", NOW, WINDOW), Motion::Recent, "{reason}");
         assert_eq!(
-            s.recap_key("a", &lists, NOW, WINDOW),
+            s.recap_key("a", &lists, &BTreeSet::new(), NOW, WINDOW),
             eligible.then_some(1),
             "{reason}"
         );
@@ -625,7 +632,10 @@ fn the_key_is_the_latest_eligible_event_not_a_later_ineligible_one() {
     let mut s = store(&[ev(1, "a", NOW - 9 * MIN, Some(NOW - 8 * MIN))]);
     s.apply(&ev_reason(2, "a", NOW - 5 * MIN, NOW - 2 * MIN, "restart"));
     let lists = s.lists(NOW, WINDOW);
-    assert_eq!(s.recap_key("a", &lists, NOW, WINDOW), Some(1));
+    assert_eq!(
+        s.recap_key("a", &lists, &BTreeSet::new(), NOW, WINDOW),
+        Some(1)
+    );
     // The close that arrives later on an open event carries its reason too.
     let mut s = store(&[ev(1, "a", NOW - 9 * MIN, Some(NOW - 8 * MIN))]);
     s.apply(&ev(2, "a", NOW - 5 * MIN, None));
@@ -637,10 +647,16 @@ fn the_key_is_the_latest_eligible_event_not_a_later_ineligible_one() {
         "abandoned",
     ));
     let lists = s.lists(NOW, WINDOW);
-    assert_eq!(s.recap_key("a", &lists, NOW, WINDOW), Some(1));
+    assert_eq!(
+        s.recap_key("a", &lists, &BTreeSet::new(), NOW, WINDOW),
+        Some(1)
+    );
     s.apply(&ev(3, "a", NOW - 4 * MIN, Some(NOW - 3 * MIN)));
     let lists = s.lists(NOW, WINDOW);
-    assert_eq!(s.recap_key("a", &lists, NOW, WINDOW), Some(3));
+    assert_eq!(
+        s.recap_key("a", &lists, &BTreeSet::new(), NOW, WINDOW),
+        Some(3)
+    );
 }
 
 /// The user's window can be longer than the server's recap window: past the server's, the tile is amber with no recap key.
@@ -661,7 +677,7 @@ fn no_recap_is_asked_for_an_event_older_than_the_servers_recap_window() {
             "{ended_ago}"
         );
         assert_eq!(
-            s.recap_key("a", &lists, NOW, user_window),
+            s.recap_key("a", &lists, &BTreeSet::new(), NOW, user_window),
             key,
             "{ended_ago}"
         );
@@ -669,7 +685,10 @@ fn no_recap_is_asked_for_an_event_older_than_the_servers_recap_window() {
     // A shorter user window still wins.
     let s = store(&[ev(1, "a", NOW - 4 * MIN, Some(NOW - 3 * MIN))]);
     let lists = s.lists(NOW, 2 * MIN);
-    assert_eq!(s.recap_key("a", &lists, NOW, 2 * MIN), None);
+    assert_eq!(
+        s.recap_key("a", &lists, &BTreeSet::new(), NOW, 2 * MIN),
+        None
+    );
 }
 
 /// What a refused recap comes to, status by status, through the page's own answer and notice rules: only `425` (not indexed
@@ -750,4 +769,466 @@ fn eviction_goes_by_the_end_of_a_closed_event() {
         .map(|m| m.id)
         .collect();
     assert!(!ids.contains(&2) && ids.contains(&3));
+}
+
+// ---- #617: recap slots, the listing's pages and the retry ledger -------------------------------------------------------
+
+fn closed_ev(id: u64, camera: &str, ended: i64, reason: &str) -> EventDto {
+    ev_reason(id, camera, ended.saturating_sub(MIN), ended, reason)
+}
+
+fn grid(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn no_gave_up() -> BTreeSet<(String, u64)> {
+    BTreeSet::new()
+}
+
+/// Which of `names` hold a recap key.
+fn holders(
+    s: &MotionStore,
+    names: &[&str],
+    lists: &Lists,
+    gave_up: &BTreeSet<(String, u64)>,
+) -> Vec<String> {
+    names
+        .iter()
+        .filter(|c| s.recap_key(c, lists, gave_up, NOW, WINDOW).is_some())
+        .map(|c| (*c).to_owned())
+        .collect()
+}
+
+#[test]
+fn lists_on_leaves_out_cameras_that_are_not_on_the_grid() {
+    let s = store(&[
+        ev(1, "a", NOW - 5 * MIN, None),
+        ev(2, "b", NOW - 5 * MIN, Some(NOW - 4 * MIN)),
+        ev(3, "gone", NOW - 5 * MIN, None),
+        ev(4, "gone2", NOW - 5 * MIN, Some(NOW - MIN)),
+    ]);
+    let on = s.lists_on(NOW, WINDOW, &grid(&["a", "b"]));
+    assert_eq!((on.active, on.recent), (ids(&["a"]), ids(&["b"])));
+    // The unfiltered lists still hold every camera the store knows.
+    let all = s.lists(NOW, WINDOW);
+    assert_eq!(all.active, ids(&["a", "gone"]));
+    assert_eq!(all.recent, ids(&["gone2", "b"]));
+    // An empty grid is no camera; the full registry is the unfiltered list.
+    assert_eq!(s.lists_on(NOW, WINDOW, &grid(&[])), Lists::default());
+    assert_eq!(
+        s.lists_on(NOW, WINDOW, &grid(&["a", "b", "gone", "gone2"])),
+        all
+    );
+}
+
+#[test]
+fn slots_go_only_to_cameras_that_can_hold_a_recap() {
+    // Five cameras, newest end first: r0..r3 closed with `restart` (no recap), e0..e3 with `stopped`, and `off` not on the grid.
+    let mut events = vec![closed_ev(100, "off", NOW - MIN, "stopped")];
+    for (n, c) in ["r0", "r1", "r2", "r3"].iter().enumerate() {
+        let n = i64::try_from(n).unwrap();
+        events.push(closed_ev(
+            10 + u64::try_from(n).unwrap(),
+            c,
+            NOW - 2 * MIN - n * 1_000,
+            "restart",
+        ));
+    }
+    for (n, c) in ["e0", "e1", "e2", "e3", "e4"].iter().enumerate() {
+        let n = i64::try_from(n).unwrap();
+        events.push(closed_ev(
+            20 + u64::try_from(n).unwrap(),
+            c,
+            NOW - 3 * MIN - n * 1_000,
+            "stopped",
+        ));
+    }
+    let s = store(&events);
+    let names = ["off", "r0", "r1", "r2", "r3", "e0", "e1", "e2", "e3", "e4"];
+    let on_grid = grid(&names[1..]);
+    let lists = s.lists_on(NOW, WINDOW, &on_grid);
+    assert!(!lists.recent.contains(&"off".to_owned()));
+    // Only the four newest eligible ones on the grid: e0..e3.
+    assert_eq!(
+        holders(&s, &names, &lists, &no_gave_up()),
+        ids(&["e0", "e1", "e2", "e3"])
+    );
+    // A camera outside the lists never has a key, whatever it holds.
+    assert_eq!(s.recap_key("off", &lists, &no_gave_up(), NOW, WINDOW), None);
+}
+
+#[test]
+fn a_camera_given_up_on_takes_no_slot_and_the_next_one_takes_it() {
+    let names = ["a", "b", "c", "d", "e"];
+    let events: Vec<EventDto> = names
+        .iter()
+        .enumerate()
+        .map(|(n, c)| {
+            closed_ev(
+                u64::try_from(n).unwrap() + 1,
+                c,
+                NOW - MIN - i64::try_from(n).unwrap() * 1_000,
+                "stopped",
+            )
+        })
+        .collect();
+    let s = store(&events);
+    let lists = s.lists(NOW, WINDOW);
+    assert_eq!(
+        holders(&s, &names, &lists, &no_gave_up()),
+        ids(&["a", "b", "c", "d"])
+    );
+    let mut gave_up = no_gave_up();
+    gave_up.insert(("b".to_owned(), 2));
+    assert_eq!(
+        holders(&s, &names, &lists, &gave_up),
+        ids(&["a", "c", "d", "e"])
+    );
+    // Given up on an older event of the camera: the camera's key is its latest event, which is not given up on.
+    let mut older = no_gave_up();
+    older.insert(("b".to_owned(), 1));
+    assert_eq!(
+        holders(&s, &names, &lists, &older),
+        ids(&["a", "b", "c", "d"])
+    );
+    // Given up on a newer event closing makes the camera ask again for the new one.
+    let mut s2 = s.clone();
+    s2.apply(&closed_ev(50, "b", NOW - 30_000, "stopped"));
+    let lists2 = s2.lists(NOW, WINDOW);
+    assert_eq!(s2.recap_key("b", &lists2, &gave_up, NOW, WINDOW), Some(50));
+}
+
+#[test]
+fn the_slots_keep_the_order_of_the_recent_list_among_the_cameras_that_can_hold_one() {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let events: Vec<EventDto> = names
+        .iter()
+        .enumerate()
+        .map(|(n, c)| {
+            closed_ev(
+                u64::try_from(n).unwrap() + 1,
+                c,
+                NOW - MIN - i64::try_from(n).unwrap() * 1_000,
+                "stopped",
+            )
+        })
+        .collect();
+    let s = store(&events);
+    let lists = s.lists(NOW, WINDOW);
+    // Pre-#617 behaviour for a registry in which every camera can hold one: the first four.
+    assert_eq!(
+        holders(&s, &names, &lists, &no_gave_up()),
+        ids(&["a", "b", "c", "d"])
+    );
+}
+
+fn page(events: Vec<EventDto>, next: Option<&str>) -> EventList {
+    EventList {
+        events,
+        next_cursor: next.map(str::to_owned),
+    }
+}
+
+#[test]
+fn next_page_follows_the_cursor_up_to_the_bound() {
+    assert_eq!(next_page(1, None), NextPage::Done);
+    assert_eq!(next_page(1, Some("")), NextPage::Done);
+    assert_eq!(
+        next_page(LIST_MAX_PAGES, None),
+        NextPage::Done,
+        "the last allowed page was the last one"
+    );
+    for read in 1..LIST_MAX_PAGES {
+        assert_eq!(
+            next_page(read, Some("c")),
+            NextPage::Read("c".to_owned()),
+            "{read} pages read"
+        );
+    }
+    // -1, exact and +1 around the bound.
+    assert_eq!(
+        next_page(LIST_MAX_PAGES - 1, Some("c")),
+        NextPage::Read("c".to_owned())
+    );
+    assert_eq!(next_page(LIST_MAX_PAGES, Some("c")), NextPage::Capped);
+    assert_eq!(next_page(LIST_MAX_PAGES + 1, Some("c")), NextPage::Capped);
+    assert_eq!(next_page(u32::MAX, Some("c")), NextPage::Capped);
+    // The cursor's own bound: 256 bytes go back, 257 end the listing as capped.
+    let long = "x".repeat(MAX_CURSOR_BYTES);
+    assert_eq!(next_page(1, Some(&long)), NextPage::Read(long.clone()));
+    assert_eq!(next_page(1, Some(&format!("{long}x"))), NextPage::Capped);
+    // Bytes, not characters.
+    let wide = "é".repeat(MAX_CURSOR_BYTES / 2 + 1);
+    assert_eq!(next_page(1, Some(&wide)), NextPage::Capped);
+}
+
+/// A busy site: 250 events of 25 cameras in three pages. Every camera loads, not just the first page's.
+#[test]
+fn a_listing_of_several_pages_loads_every_camera() {
+    let all: Vec<EventDto> = (0..250_u64)
+        .map(|n| {
+            let camera = format!("cam-{}", n % 25);
+            // Newest first, as the server lists them; every camera's newest event is on the first pages, the camera `late`
+            // has its only event on the last page.
+            let end = NOW - MIN - i64::try_from(n).unwrap() * 100;
+            closed_ev(1000 - n, &camera, end, "stopped")
+        })
+        .chain(std::iter::once(closed_ev(
+            5,
+            "late",
+            NOW - 2 * MIN,
+            "stopped",
+        )))
+        .collect();
+    let mut read = ListingRead::new();
+    let mut chunks = all
+        .chunks(100)
+        .map(<[EventDto]>::to_vec)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
+    let mut cursor_n = 0;
+    let mut next = NextPage::Read(String::new());
+    while matches!(next, NextPage::Read(_)) {
+        let chunk = chunks.next().unwrap();
+        cursor_n += 1;
+        let more = chunks.peek().is_some().then(|| format!("c{cursor_n}"));
+        next = read.take(page(chunk, more.as_deref()));
+    }
+    assert_eq!(next, NextPage::Done);
+    assert_eq!((read.pages(), read.capped()), (3, false));
+    let mut s = MotionStore::new();
+    s.apply_listing(&read.into_events(), false);
+    assert_eq!(s.camera_count(), 26);
+    assert_eq!(
+        s.state("late", NOW, WINDOW),
+        Motion::Recent,
+        "the camera whose event is on the last page"
+    );
+}
+
+/// A server that always has one more page: exactly `LIST_MAX_PAGES` are read, the rest load as idle and the read says so.
+#[test]
+fn a_listing_that_never_ends_stops_at_the_bound_and_says_so() {
+    let mut read = ListingRead::new();
+    let mut requests = 0_u32;
+    let mut next = NextPage::Read(String::new());
+    while matches!(next, NextPage::Read(_)) {
+        requests += 1;
+        let n = u64::from(requests);
+        let events = (0..u64::from(LIST_LIMIT))
+            .map(|i| closed_ev(n * 1000 + i, &format!("p{requests}"), NOW - MIN, "stopped"))
+            .collect();
+        next = read.take(page(events, Some("more")));
+        assert!(
+            requests <= LIST_MAX_PAGES,
+            "never more requests than the bound"
+        );
+    }
+    assert_eq!(next, NextPage::Capped);
+    assert_eq!(requests, LIST_MAX_PAGES);
+    assert!(read.capped());
+    let mut s = MotionStore::new();
+    s.apply_listing(&read.into_events(), false);
+    // The camera of a page that was never read is idle.
+    assert_eq!(
+        s.state(&format!("p{}", LIST_MAX_PAGES + 1), NOW, WINDOW),
+        Motion::Idle
+    );
+    assert_eq!(s.state("p1", NOW, WINDOW), Motion::Recent);
+}
+
+/// A server that answers more than it was asked for does not make the page hold more than the bound.
+#[test]
+fn a_page_with_more_events_than_the_bound_is_cut() {
+    let bound = usize::try_from(LIST_MAX_PAGES * LIST_LIMIT).unwrap();
+    let mut read = ListingRead::new();
+    let events = (0..u64::try_from(bound + 50).unwrap())
+        .map(|n| closed_ev(n, "a", NOW - MIN, "stopped"))
+        .collect();
+    read.take(page(events, None));
+    assert_eq!(read.into_events().len(), bound);
+}
+
+#[test]
+fn the_listing_query_has_a_cursor_only_after_the_first_page() {
+    let first = list_pairs_after(1_768_478_400_000, None).unwrap();
+    assert_eq!(first, list_pairs(1_768_478_400_000).unwrap());
+    let next = list_pairs_after(1_768_478_400_000, Some("c1:ab")).unwrap();
+    assert_eq!(next[..2], first[..]);
+    assert_eq!(next[2], ("cursor", "c1:ab".to_owned()));
+    assert_eq!(next.len(), 3);
+    for (name, _) in &next {
+        assert!(
+            crate::api::ops::LIST_EVENTS
+                .query
+                .iter()
+                .any(|q| q.name == *name)
+        );
+    }
+    assert_eq!(list_pairs_after(i64::MIN, Some("c")), None);
+}
+
+#[test]
+fn the_ledger_keeps_failures_and_the_cooldown_per_event_not_per_tile() {
+    let mut l = RecapLedger::new();
+    assert_eq!(l.ask("a", 1, 0), Ask::Now);
+    assert_eq!(l.fail("a", 1, true, 1_000), Failure::Retry(RECAP_RETRY_MS));
+    assert_eq!(l.failures("a", 1), 1);
+    // The tile is gone and comes back 10 s later: still 20 s to wait, never a free ask.
+    assert_eq!(l.ask("a", 1, 11_000), Ask::Wait(20_000));
+    assert_eq!(
+        l.ask("a", 1, 1_000 + u64::from(RECAP_RETRY_MS) - 1),
+        Ask::Wait(1)
+    );
+    assert_eq!(l.ask("a", 1, 1_000 + u64::from(RECAP_RETRY_MS)), Ask::Now);
+    // Another event of the camera and another camera are not affected.
+    assert_eq!(l.ask("a", 2, 11_000), Ask::Now);
+    assert_eq!(l.ask("b", 1, 11_000), Ask::Now);
+    // The count carries on over tile lives: the ninth failure is the end.
+    for failure in 2..=RECAP_RETRIES {
+        assert_eq!(
+            l.fail("a", 1, true, 100_000),
+            Failure::Retry(RECAP_RETRY_MS),
+            "failure {failure}"
+        );
+        assert_eq!(l.failures("a", 1), failure);
+    }
+    assert_eq!(l.fail("a", 1, true, 100_000), Failure::GaveUp);
+    assert!(l.is_given_up("a", 1));
+    assert_eq!(l.ask("a", 1, u64::MAX), Ask::Never);
+    assert_eq!(l.gave_up(), &BTreeSet::from([("a".to_owned(), 1)]));
+}
+
+#[test]
+fn a_final_refusal_gives_up_at_once_and_forever() {
+    let mut l = RecapLedger::new();
+    assert_eq!(l.fail("a", 1, false, 0), Failure::GaveUp);
+    assert_eq!(l.ask("a", 1, 0), Ask::Never);
+    assert_eq!(l.ask("a", 1, u64::MAX), Ask::Never);
+    // Giving up on a retried event keeps it given up; a fetch that worked clears it.
+    l.succeeded("a", 1);
+    assert_eq!(l.ask("a", 1, 0), Ask::Now);
+    assert!(l.is_empty());
+    l.fail("b", 2, true, 0);
+    l.give_up("b", 2);
+    assert_eq!((l.ask("b", 2, 0), l.failures("b", 2)), (Ask::Never, 0));
+    l.succeeded("b", 2);
+    assert!(l.is_empty());
+}
+
+/// The cooldown arithmetic does not overflow at the edge of the clock.
+#[test]
+fn the_ledger_does_not_overflow_at_the_edge_of_the_clock() {
+    let mut l = RecapLedger::new();
+    assert_eq!(
+        l.fail("a", 1, true, u64::MAX),
+        Failure::Retry(RECAP_RETRY_MS)
+    );
+    assert_eq!(l.ask("a", 1, u64::MAX), Ask::Now);
+    assert_eq!(l.ask("a", 1, 0), Ask::Wait(u64::MAX));
+}
+
+#[test]
+fn the_ledger_is_bounded_and_drops_the_oldest_events_first() {
+    let mut l = RecapLedger::new();
+    let cap = u64::try_from(MAX_LEDGER_ENTRIES).unwrap();
+    for id in 1..=cap {
+        l.fail("a", id, true, 0);
+    }
+    assert_eq!(l.len(), MAX_LEDGER_ENTRIES);
+    assert_eq!(
+        l.ask("a", 1, 0),
+        Ask::Wait(u64::from(RECAP_RETRY_MS)),
+        "exactly at the cap nothing goes"
+    );
+    l.fail("a", cap + 1, true, 0);
+    assert_eq!(l.len(), MAX_LEDGER_ENTRIES);
+    assert_eq!(
+        l.ask("a", 1, 0),
+        Ask::Now,
+        "one over: the lowest event id went"
+    );
+    assert_eq!(l.ask("a", 2, 0), Ask::Wait(u64::from(RECAP_RETRY_MS)));
+    // Given-up entries count against the same cap and go by the same order.
+    for id in cap + 2..cap + 10 {
+        l.give_up("b", id);
+    }
+    assert_eq!(l.len(), MAX_LEDGER_ENTRIES);
+    assert_eq!(l.ask("a", 2, 0), Ask::Now);
+    assert_eq!(
+        l.ask("b", cap + 9, 0),
+        Ask::Never,
+        "the newest give-up is kept"
+    );
+}
+
+/// A tile that leaves the top four and comes back keeps what it had learnt: `failures`, the cooldown and a give-up (#617).
+#[test]
+fn a_tile_leaving_and_re_entering_the_top_four_keeps_its_retry_state() {
+    let names = ["a", "b", "c", "d", "e"];
+    let base: Vec<EventDto> = names
+        .iter()
+        .enumerate()
+        .map(|(n, c)| {
+            let n = i64::try_from(n).unwrap();
+            closed_ev(
+                u64::try_from(n).unwrap() + 1,
+                c,
+                NOW - MIN - n * 1_000,
+                "stopped",
+            )
+        })
+        .collect();
+    let key = |s: &MotionStore, l: &RecapLedger, c: &str| {
+        s.recap_key(c, &s.lists(NOW, WINDOW), l.gave_up(), NOW, WINDOW)
+    };
+    let mut ledger = RecapLedger::new();
+    let without_z = store(&base);
+    // `d` holds the fourth slot and its recap fails once, at monotonic 5 s.
+    assert_eq!(key(&without_z, &ledger, "d"), Some(4));
+    assert_eq!(
+        ledger.fail("d", 4, true, 5_000),
+        Failure::Retry(RECAP_RETRY_MS)
+    );
+    // A newer camera takes the front: `d` is the fifth and loses its key (the tile left the top four) ...
+    let mut with_z = without_z.clone();
+    with_z.apply(&closed_ev(9, "z", NOW - 100, "stopped"));
+    assert_eq!(key(&with_z, &ledger, "d"), None);
+    // ... and comes back when `z` is gone: the failure and the cooldown (from 5 s, 30 s long) are still there at 12 s.
+    assert_eq!(key(&without_z, &ledger, "d"), Some(4), "re-entered");
+    assert_eq!(ledger.ask("d", 4, 12_000), Ask::Wait(23_000));
+    assert_eq!(ledger.failures("d", 4), 1);
+    // The give-up survives too, and the freed slot goes to `e`.
+    assert_eq!(ledger.fail("d", 4, false, 12_000), Failure::GaveUp);
+    assert_eq!(key(&without_z, &ledger, "d"), None);
+    assert_eq!(key(&without_z, &ledger, "e"), Some(5));
+    // Out and back again: still given up, and still no slot.
+    assert_eq!(key(&with_z, &ledger, "d"), None);
+    assert_eq!(ledger.ask("d", 4, 99_000), Ask::Never);
+    assert_eq!(key(&without_z, &ledger, "d"), None);
+}
+
+#[test]
+fn data_recap_says_gave_up_only_for_a_tile_the_player_has_let_go_of() {
+    use RecapStatus::{Failed, Loading, None as Nothing, Paused, Playing};
+    let table = [
+        (Nothing, false, "none"),
+        (Nothing, true, "gave-up"),
+        (Failed, false, "failed"),
+        (Failed, true, "gave-up"),
+        (Loading, false, "loading"),
+        (Loading, true, "loading"),
+        (Playing, false, "playing"),
+        (Playing, true, "playing"),
+        (Paused, false, "paused"),
+        (Paused, true, "paused"),
+    ];
+    for (status, given_up, want) in table {
+        assert_eq!(
+            recap_attribute(status, given_up),
+            want,
+            "{status:?} {given_up}"
+        );
+    }
 }

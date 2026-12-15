@@ -5,6 +5,7 @@
 //! what the pure functions return. Video in tiles is task #305.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -17,14 +18,17 @@ use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS, LIST_EVENTS};
-use crate::api::types::{CameraDto, CameraList, EventList, Preferences};
+use crate::api::types::{CameraDto, CameraList, EventDto, EventList, Preferences};
 use crate::event_link::EventLink;
 use crate::event_stream::LinkState;
 use crate::layout::{Layout, Viewport, layout, more_count};
-use crate::motion::{Lists, Motion, MotionStore, RecapStatus, list_pairs};
+use crate::motion::{
+    ListingRead, Lists, Motion, MotionStore, NextPage, RecapLedger, RecapStatus, list_pairs_after,
+    recap_attribute,
+};
 use crate::player::{Status, TileStream};
 use crate::ready::live_data_ready;
-use crate::recap::RecapPlayer;
+use crate::recap::{RecapPlayer, RecapSignals};
 use crate::recorded::{EventSpans, playback_bar};
 use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_path, playback_time};
 use crate::session::{
@@ -86,6 +90,8 @@ struct Motions {
     lists: Memo<Lists>,
     /// The page's one-recap-fetch-at-a-time gate (`recap`).
     gate: RwSignal<bool>,
+    /// What the page has learnt about asking for each event's recap, per event and not per tile (`motion::RecapLedger`).
+    ledger: RwSignal<RecapLedger>,
     /// The listing has answered, well or not.
     answered: RwSignal<bool>,
 }
@@ -100,8 +106,21 @@ impl Motions {
     fn recap_key(self, camera: &str) -> Option<u64> {
         let window = self.prefs.with(|p| p.recent_window_ms);
         let now = self.clock.get();
-        self.lists
-            .with(|l| self.store.with(|s| s.recap_key(camera, l, now, window)))
+        self.lists.with(|l| {
+            self.store.with(|s| {
+                self.ledger
+                    .with(|g| s.recap_key(camera, l, g.gave_up(), now, window))
+            })
+        })
+    }
+
+    /// Whether the recap of the event the tile of `camera` would ask for was given up on (`data-recap="gave-up"`).
+    fn recap_given_up(self, camera: &str) -> bool {
+        let window = self.prefs.with(|p| p.recent_window_ms);
+        let now = self.clock.get();
+        self.store
+            .with(|s| s.recap_event(camera, now, window))
+            .is_some_and(|e| self.ledger.with(|g| g.is_given_up(camera, e.id)))
     }
 }
 
@@ -121,18 +140,16 @@ fn finish_listing(
     link: &Rc<MotionLink>,
     m: Motions,
     session: RwSignal<SessionState>,
-    result: Result<EventList, crate::api::client::ApiError>,
+    result: Option<Vec<EventDto>>,
 ) {
     link.running.set(false);
     if !link.alive.get() {
         return;
     }
-    // A `401` already ended the session (`authed_client`). Any failure leaves the store as it is.
-    if let Ok(list) = result {
+    // A `401` already ended the session (`authed_client`). A listing whose first page failed leaves the store as it is.
+    if let Some(events) = result {
         let synced = link.synced.get();
-        let _ = m
-            .store
-            .try_update(|s| s.apply_listing(&list.events, synced));
+        let _ = m.store.try_update(|s| s.apply_listing(&events, synced));
     }
     let _ = m.answered.try_set(true);
     if link.again.replace(false) {
@@ -140,25 +157,47 @@ fn finish_listing(
     }
 }
 
-/// Reads the listing that seeds (and, after a gap, completes) the motion store: one page, newest first. One at a time: a request
-/// made while one runs is run once more after it. Every reactive access after the `.await` is a `try_*` form.
+/// Reads the listing that seeds (and, after a gap, completes) the motion store: the pages of the window, newest first, up to
+/// `motion::LIST_MAX_PAGES` (one `warn` console line when the bound is hit: the cameras whose events are only in the unread rest
+/// load as idle). A page that fails ends the read: the pages before it are kept. One listing at a time: a request made while one
+/// runs is run once more after it. Every reactive access after an `.await` is a `try_*` form.
 fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState>) {
     if link.running.replace(true) {
         link.again.set(true);
         return;
     }
-    let Some(pairs) = list_pairs(now_ms()) else {
+    if list_pairs_after(now_ms(), None).is_none() {
         link.running.set(false);
         let _ = m.answered.try_set(true);
         return;
-    };
+    }
     let link = Rc::clone(link);
     spawn_local(async move {
-        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let result = authed_client(session)
-            .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
-            .await;
-        finish_listing(&link, m, session, result);
+        let mut read = ListingRead::new();
+        let mut cursor: Option<String> = None;
+        // The window's start moves with the clock, and the cursor is the server's: it belongs to the first page's query.
+        while let Some(pairs) = list_pairs_after(now_ms(), cursor.as_deref()) {
+            let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let result = authed_client(session)
+                .get::<EventList>(&LIST_EVENTS, &[], &borrowed)
+                .await;
+            let Ok(list) = result else {
+                break;
+            };
+            match read.take(list) {
+                NextPage::Read(next) => cursor = Some(next),
+                NextPage::Done => break,
+                NextPage::Capped => {
+                    web_sys::console::warn_1(
+                        &"motion listing: more events than the page reads; the cameras whose events are only in the rest show as idle"
+                            .into(),
+                    );
+                    break;
+                }
+            }
+        }
+        let events = (read.pages() > 0).then(|| read.into_events());
+        finish_listing(&link, m, session, events);
     });
 }
 
@@ -360,10 +399,15 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // clock moves every second, so a window that has passed turns its tile idle.
     let clock = RwSignal::new(now_ms());
     let store = RwSignal::new(MotionStore::new());
+    // Built for the cameras on the grid only: a camera removed from the registry in the last two hours is still in the listing
+    // and must take neither a place nor a recap slot.
+    let grid = Memo::new(move |_| {
+        cameras.with(|c| c.iter().map(|c| c.id.clone()).collect::<BTreeSet<String>>())
+    });
     let lists = Memo::new(move |_| {
         let window = prefs.with(|p| p.recent_window_ms);
         let now = clock.get();
-        store.with(|s| s.lists(now, window))
+        grid.with(|g| store.with(|s| s.lists_on(now, window, g)))
     });
     let motions = Motions {
         store,
@@ -371,6 +415,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         prefs,
         lists,
         gate: RwSignal::new(false),
+        ledger: RwSignal::new(RecapLedger::new()),
         answered: RwSignal::new(false),
     };
     provide_context(motions);
@@ -860,6 +905,10 @@ fn Tile(
         let id = id.clone();
         Memo::new(move |_| motions.recap_key(&id))
     };
+    let recap_given_up = {
+        let id = id.clone();
+        Memo::new(move |_| motions.recap_given_up(&id))
+    };
     let recap_status = RwSignal::new(RecapStatus::None);
     let recap_nudge = RwSignal::new(0_u32);
 
@@ -954,9 +1003,12 @@ fn Tile(
                         id.clone(),
                         playback.csrf(),
                         playback.session,
-                        recap_status,
-                        motions.gate,
-                        recap_nudge,
+                        RecapSignals {
+                            status: recap_status,
+                            gate: motions.gate,
+                            ledger: motions.ledger,
+                            nudge: recap_nudge,
+                        },
                     )
                 });
                 player.drive(key, run, speed, gate_free);
@@ -1012,7 +1064,7 @@ fn Tile(
             data-transport=move || transport.get()
             data-motion=move || motion.get().attribute()
             data-position=move || position.get()
-            data-recap=move || recap_status.get().attribute()
+            data-recap=move || recap_attribute(recap_status.get(), recap_given_up.get())
             data-recap-speed=move || {
                 recap_status.get().shows_recap().then(|| motions.prefs.with(|p| p.recap_speed))
             }
