@@ -502,7 +502,7 @@ fn a_half_replaced_pair_keeps_the_old_certificate_until_the_pair_is_complete() {
 }
 
 /// Every refusal of the loader also refuses a reload and keeps the old identity: a key opened up
-/// to the group, a certificate that vanished, a symlink in its place.
+/// to the group, a certificate that vanished (the symlink swap is in `adv_295`).
 #[test]
 fn a_reload_refused_by_the_loader_keeps_the_old_certificate() {
     let _serial = SERIAL.blocking_lock();
@@ -753,3 +753,192 @@ fn the_probe_refuses_a_symlink_a_missing_a_foreign_an_unreadable_an_oversized_an
         );
     }
 }
+
+/// ADR 0009 section 8.3, exactly one key: a second private-key block is refused whichever
+/// order and whatever sits between (a certificate, text), with `KeyCount` naming the key file's
+/// path and the count and never the key; one key among surrounding text still loads.
+#[test]
+fn a_key_file_with_more_than_one_private_key_is_refused_with_a_typed_error_naming_the_path() {
+    let (pki, d) = (Pki::new(), dir());
+    let (a, b) = (pki.leaf(), pki.leaf());
+    let files = write_pair(d.path(), &a);
+    let (one, two) = (&a.key_pem, &b.key_pem);
+    let cases = [
+        (format!("{one}{two}"), 2),
+        (format!("{two}{one}"), 2),
+        (format!("{one}{}\njunk\n{two}", a.cert_pem), 2),
+        (format!("{one}{one}{two}"), 3),
+        // Line ends the parser splits on (the PEM parser splits on `\n` and on `\r`).
+        (format!("{one}{two}").replace('\n', "\r"), 2),
+        (format!("{one}{two}").replace('\n', "\r\n"), 2),
+        (format!("{one}{}", two.replace('\n', "\r")), 2),
+        (format!("{}{two}", one.replace('\n', "\r")), 2),
+        // Spaces inside the closing dashes of a BEGIN line (the parser skips them).
+        (
+            format!(
+                "{one}{}",
+                two.replacen("PRIVATE KEY-----", "PRIVATE KEY--- --", 1)
+            ),
+            2,
+        ),
+        (
+            format!(
+                "{}{two}",
+                one.replacen("PRIVATE KEY-----", "PRIVATE KEY---- -", 1)
+            ),
+            2,
+        ),
+    ];
+    for (text, count) in cases {
+        write_file(&files.key, text.as_bytes(), 0o600);
+        match load(&files) {
+            Err(TlsFileError::KeyCount { path, found }) => {
+                assert_eq!((path, found), (files.key.clone(), count));
+            }
+            other => panic!("expected KeyCount, got {other:?}"),
+        }
+        let said = chain(&load(&files).unwrap_err());
+        assert!(said.contains("key.pem"), "{said}");
+        let body = one.lines().nth(1).unwrap();
+        assert!(
+            !said.contains(body),
+            "the key leaked into the error: {said}"
+        );
+    }
+    let one_among_text = format!("Bag Attributes\n{one}trailing text\n");
+    write_file(&files.key, one_among_text.as_bytes(), 0o600);
+    load(&files).unwrap();
+}
+
+/// The lines of `pem` that `keep` accepts, each ended by `\n`.
+fn pem_lines(pem: &str, keep: impl Fn(&str) -> bool) -> String {
+    pem.lines()
+        .filter(|l| keep(l))
+        .fold(String::new(), |mut acc, l| {
+            acc.push_str(l);
+            acc.push('\n');
+            acc
+        })
+}
+
+/// Fail closed (#702 rounds 3 and 4): a section the parser cannot read anywhere in the key file (even after a
+/// good key) or an encrypted key anywhere (beside a plain key or not) is refused with the typed
+/// identity error, never loaded as the first key, and the error carries no key material.
+#[test]
+fn a_key_file_with_an_unreadable_section_or_an_encrypted_key_is_refused() {
+    let (pki, d) = (Pki::new(), dir());
+    let (a, b) = (pki.leaf(), pki.leaf());
+    let files = write_pair(d.path(), &a);
+    let (one, two) = (&a.key_pem, &b.key_pem);
+    let encrypted = two.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+    let body = two
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .fold(String::new(), |mut acc, l| {
+            acc.push_str(l);
+            acc.push('\n');
+            acc
+        });
+    let legacy = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
+         DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n{body}-----END RSA PRIVATE KEY-----\n"
+    );
+    let bad_cert = a.cert_pem.replacen("\nMII", "\nM!I", 1);
+    let spaced_encrypted = encrypted.replacen(
+        "ENCRYPTED PRIVATE KEY-----",
+        "ENCRYPTED PRIVATE KEY--- --",
+        1,
+    );
+    let lower_encrypted = two.replace("PRIVATE KEY", "encrypted private key");
+    let openssh =
+        format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{body}-----END OPENSSH PRIVATE KEY-----\n");
+    let dsa = two.replace("PRIVATE KEY", "DSA PRIVATE KEY");
+    let a_no_end = pem_lines(one, |l| !l.starts_with("-----END "));
+    // A 138-byte P-256 key has no base64 padding, so A's and B's lines join into one valid section.
+    let a_body = pem_lines(one, |l| !l.starts_with("-----"));
+    let single_glued =
+        format!("-----BEGIN PRIVATE KEY-----\n{a_body}{body}-----END PRIVATE KEY-----\n");
+    let cases = [
+        (format!("{one}-----BEGIN CERTIFICATE----\n{two}"), false),
+        (format!("{one}-----BEGIN PRIVATE KEY----\n{two}"), false),
+        (format!("{one}{bad_cert}{two}"), false),
+        (
+            format!("{one}-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n{two}"),
+            false,
+        ),
+        (format!("{one}-----BEGIN PRIVATE KEY-----\nAAAA\n"), false),
+        (encrypted.clone(), true),
+        (format!("{one}{encrypted}"), true),
+        (format!("{encrypted}{one}"), true),
+        (format!("{one}{legacy}"), true),
+        (legacy.clone(), true),
+        (format!("{one}{spaced_encrypted}"), true),
+        (format!("{spaced_encrypted}{one}"), true),
+        (format!("{one}{lower_encrypted}"), true),
+        (format!("{one}{openssh}"), false),
+        (format!("{openssh}{one}"), false),
+        (format!("{one}{dsa}"), false),
+        // Glued keys (#702 round 4): key A without its END line then key B; one section holding A then B.
+        (format!("{a_no_end}{two}"), false),
+        (single_glued, false),
+    ];
+    for (text, is_encrypted) in cases {
+        write_file(&files.key, text.as_bytes(), 0o600);
+        match load(&files) {
+            Err(TlsFileError::Identity { source, .. }) => {
+                assert_eq!(
+                    matches!(source, TlsPolicyError::EncryptedPrivateKey),
+                    is_encrypted,
+                    "{source:?}"
+                );
+                assert!(
+                    is_encrypted || matches!(source, TlsPolicyError::BadPrivateKeyPem { .. }),
+                    "{source:?}"
+                );
+            }
+            other => panic!("expected an Identity refusal, got {other:?}"),
+        }
+        let said = chain(&load(&files).unwrap_err());
+        assert!(!said.contains(body.lines().next().unwrap()), "{said}");
+    }
+}
+
+/// A section that starts before the previous one ends (#702 round 5), in both orders and for each kind of section
+/// that follows, is refused with exactly the fixed open-section cause (no key bytes), at load and as a typed
+/// identity error.
+#[test]
+fn a_section_starting_inside_an_open_one_is_refused_with_the_exact_cause() {
+    let (pki, d) = (Pki::new(), dir());
+    let (a, b) = (pki.leaf(), pki.leaf());
+    let files = write_pair(d.path(), &a);
+    let (one, two) = (&a.key_pem, &b.key_pem);
+    let (a_open, b_open) = (
+        pem_lines(one, |l| !l.starts_with("-----END ")),
+        pem_lines(two, |l| !l.starts_with("-----END ")),
+    );
+    for next in [
+        "-----BEGIN X-----\n-----END X-----\n",
+        "-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----\n",
+        a.cert_pem.as_str(),
+    ] {
+        for text in [
+            format!("{one}{b_open}{next}"),
+            format!("{a_open}{next}{two}"),
+        ] {
+            write_file(&files.key, text.as_bytes(), 0o600);
+            match load(&files) {
+                Err(TlsFileError::Identity {
+                    source: TlsPolicyError::BadPrivateKeyPem { cause },
+                    ..
+                }) => assert_eq!(cause, "a pem section starts before the previous one ends"),
+                other => panic!("expected the open-section refusal, got {other:?}"),
+            }
+        }
+    }
+}
+
+mod adv_295;
+mod adv_702;
+mod adv_702_r2;
+mod adv_702_r3;
+mod adv_702_r4;

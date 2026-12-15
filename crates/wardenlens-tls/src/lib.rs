@@ -22,7 +22,7 @@ pub mod testing;
 
 pub use error::{TlsHandshakeError, TlsPolicyError};
 pub use group::KxGroup;
-pub use identity::{ExpectedLeaf, ServerIdentity};
+pub use identity::{ExpectedLeaf, ServerIdentity, private_key_section_count};
 pub use probe::{TlsConnector, pinned_probe_connector};
 pub use server::{ServerTlsConfig, TlsAcceptor};
 pub use stream::TlsStream;

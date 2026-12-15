@@ -887,7 +887,7 @@ fn a_corrupt_key_still_serves_the_ui() {
 /// canonicalise that peer to loopback to pass the plain-HTTP rule; over TLS that rule is not in
 /// play, and the TLS-but-plain warning is gone.)
 #[test]
-fn a_mapped_loopback_peer_on_a_dual_stack_wildcard_is_loopback() {
+fn a_dual_stack_wildcard_tls_listener_logs_in_only_from_the_configured_origin() {
     let probe = std::net::TcpListener::bind("[::]:0");
     let Ok(probe) = probe else { return };
     let port = probe.local_addr().unwrap().port();
