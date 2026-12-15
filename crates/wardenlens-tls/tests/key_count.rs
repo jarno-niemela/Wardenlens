@@ -31,6 +31,10 @@ fn the_count_is_the_parsers_whatever_the_line_ends_or_dashes() {
         (format!("{one}{}", spaced(two)), 2),
         (format!("{}{two}", spaced(one)), 2),
         (format!("{one}{two}{one}"), 3),
+        (
+            format!("{one}-----BEGIN JUNK-----\nAAAA\n-----END JUNK-----\n{two}"),
+            2,
+        ),
         (format!("{one}{}{two}", a.cert_pem), 2),
     ];
     for (text, want) in cases {
@@ -50,4 +54,78 @@ fn a_key_the_parser_would_load_is_counted_and_an_oversized_input_is_refused() {
         private_key_section_count(&big),
         Err(TlsPolicyError::PemTooLarge { .. })
     ));
+}
+
+/// Fail closed (#702 round 3): a section the parser cannot read anywhere in the file, even after a good
+/// key, and an encrypted key anywhere, beside a plain key or not, refuse the file with a typed error that
+/// carries the parser's cause, never key bytes.
+#[test]
+fn a_section_that_does_not_parse_or_an_encrypted_key_refuses_the_file() {
+    let pki = Pki::new();
+    let (a, b) = (pki.leaf(&[NAME]), pki.leaf(&[NAME]));
+    let (one, two) = (a.key_pem.as_str(), b.key_pem.as_str());
+    let encrypted = two.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+    let body = two
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .fold(String::new(), |mut acc, l| {
+            acc.push_str(l);
+            acc.push('\n');
+            acc
+        });
+    let legacy = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
+         DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n{body}-----END RSA PRIVATE KEY-----\n"
+    );
+    let bad_cert = a.cert_pem.replacen("\nMII", "\nM!I", 1);
+    assert_ne!(bad_cert, a.cert_pem);
+    let cases: Vec<(String, bool, &str)> = vec![
+        (
+            format!("{one}-----BEGIN CERTIFICATE----\n{two}"),
+            false,
+            "bad start line",
+        ),
+        (
+            format!("{one}-----BEGIN PRIVATE KEY----\n{two}"),
+            false,
+            "bad key start line",
+        ),
+        (
+            format!("{one}{bad_cert}{two}"),
+            false,
+            "bad base64 certificate",
+        ),
+        (
+            format!("{one}-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n{two}"),
+            false,
+            "bad base64 key",
+        ),
+        (
+            format!("{one}-----BEGIN PRIVATE KEY-----\nAAAA\n"),
+            false,
+            "unterminated section",
+        ),
+        (encrypted.clone(), true, "encrypted alone"),
+        (format!("{one}{encrypted}"), true, "plain then encrypted"),
+        (format!("{encrypted}{one}"), true, "encrypted then plain"),
+        (
+            format!("{one}{legacy}"),
+            true,
+            "plain then legacy encrypted",
+        ),
+        (legacy.clone(), true, "legacy encrypted alone"),
+    ];
+    for (text, is_encrypted, what) in cases {
+        let got = private_key_section_count(text.as_bytes());
+        match (got, is_encrypted) {
+            (Err(TlsPolicyError::EncryptedPrivateKey), true) => {}
+            (Err(TlsPolicyError::BadPrivateKeyPem { cause }), false) => {
+                assert!(
+                    !cause.is_empty() && !cause.contains(&body),
+                    "{what}: {cause}"
+                );
+            }
+            (other, _) => panic!("{what}: unexpected {other:?}"),
+        }
+    }
 }

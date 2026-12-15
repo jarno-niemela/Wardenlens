@@ -84,18 +84,27 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsPolicyErro
 /// How many private-key sections (PKCS#8 `PRIVATE KEY`, SEC1 `EC PRIVATE KEY`, PKCS#1 `RSA PRIVATE KEY`) the PEM
 /// parser itself yields from `pem`, counted by the very parser [`ServerIdentity::from_pem`] uses, so the count cannot
 /// differ from what the parser sees (line ends, spaced dashes). A caller that wants exactly one key refuses a count
-/// above 1 before the parse, because the parser takes the first and ignores the rest. Counting stops at the first
-/// section that does not parse (the parse itself reports it). Each decoded DER buffer is zeroized as it is dropped.
+/// above 1 before the parse, because the parse takes the first key and ignores the rest. Fails closed (ADR 0009
+/// section 8.3, "exactly one key"): a file that holds an encrypted key anywhere, beside a plain key or not, and a file
+/// with any section the parser cannot read, even one after the first key, is refused, so nothing past a broken
+/// section goes uncounted. Each decoded DER buffer is zeroized as it is dropped.
 ///
 /// # Errors
-/// [`TlsPolicyError::PemTooLarge`] when `pem` is over the 64 KiB limit.
+/// [`TlsPolicyError::PemTooLarge`] when `pem` is over the 64 KiB limit; [`TlsPolicyError::EncryptedPrivateKey`] when
+/// it holds an encrypted key; [`TlsPolicyError::BadPrivateKeyPem`] with the parser's error text (never key bytes) for
+/// the first section that does not parse.
 pub fn private_key_section_count(pem: &[u8]) -> Result<usize, TlsPolicyError> {
     if pem.len() > MAX_PEM_BYTES {
         return Err(TlsPolicyError::PemTooLarge { len: pem.len() });
     }
+    if holds_encrypted_key(pem) {
+        return Err(TlsPolicyError::EncryptedPrivateKey);
+    }
     let mut count = 0_usize;
     for item in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
-        let Ok((kind, der)) = item else { break };
+        let (kind, der) = item.map_err(|e| TlsPolicyError::BadPrivateKeyPem {
+            cause: pem_error_text(&e).to_owned(),
+        })?;
         let der = Zeroizing::new(der);
         if matches!(
             kind,

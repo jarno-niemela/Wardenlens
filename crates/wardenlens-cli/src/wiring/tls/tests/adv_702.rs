@@ -21,8 +21,8 @@ fn refused_as_two_keys(files: &TlsFiles, alone: &str, text: &str) {
 
 /// The PEM parser splits lines on `\r` as well as `\n` (the parser's slice iterator): a key
 /// file whose lines end in a bare CR (classic Mac line ends, or a tool that wrote them) holds two
-/// keys for the parser, which takes the first. The counter splits on `\n` only and must still
-/// see two.
+/// keys for the parser, which takes the first. The counter uses the parser's own line splitting
+/// and must still see two.
 #[test]
 fn a_two_key_file_with_bare_cr_line_ends_is_refused() {
     let (pki, d) = (Pki::new(), dir());

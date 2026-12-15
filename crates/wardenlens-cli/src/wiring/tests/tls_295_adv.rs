@@ -158,7 +158,7 @@ async fn an_h2_client_silent_after_the_handshake_is_closed_at_the_header_timeout
     t.svc.stop().await;
 }
 
-/// The same with a partial h2 preface, which keeps the auto builder in its version sniffing.
+/// The same with a partial h2 preface, which the h2-only builder (ALPN `h2` negotiated) reads as an unfinished preface.
 #[tokio::test(start_paused = true)]
 async fn an_h2_client_that_sends_half_the_preface_is_closed_at_the_header_timeout() {
     let t = Tls::start(HttpLimits::default());

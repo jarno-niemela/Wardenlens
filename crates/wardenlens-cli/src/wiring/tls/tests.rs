@@ -810,5 +810,65 @@ fn a_key_file_with_more_than_one_private_key_is_refused_with_a_typed_error_namin
     load(&files).unwrap();
 }
 
+/// Fail closed (#702 round 3): a section the parser cannot read anywhere in the key file (even after a
+/// good key) or an encrypted key anywhere (beside a plain key or not) is refused with the typed
+/// identity error, never loaded as the first key, and the error carries no key material.
+#[test]
+fn a_key_file_with_an_unreadable_section_or_an_encrypted_key_is_refused() {
+    let (pki, d) = (Pki::new(), dir());
+    let (a, b) = (pki.leaf(), pki.leaf());
+    let files = write_pair(d.path(), &a);
+    let (one, two) = (&a.key_pem, &b.key_pem);
+    let encrypted = two.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+    let body = two
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .fold(String::new(), |mut acc, l| {
+            acc.push_str(l);
+            acc.push('\n');
+            acc
+        });
+    let legacy = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
+         DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n{body}-----END RSA PRIVATE KEY-----\n"
+    );
+    let bad_cert = a.cert_pem.replacen("\nMII", "\nM!I", 1);
+    let cases = [
+        (format!("{one}-----BEGIN CERTIFICATE----\n{two}"), false),
+        (format!("{one}-----BEGIN PRIVATE KEY----\n{two}"), false),
+        (format!("{one}{bad_cert}{two}"), false),
+        (
+            format!("{one}-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n{two}"),
+            false,
+        ),
+        (format!("{one}-----BEGIN PRIVATE KEY-----\nAAAA\n"), false),
+        (encrypted.clone(), true),
+        (format!("{one}{encrypted}"), true),
+        (format!("{encrypted}{one}"), true),
+        (format!("{one}{legacy}"), true),
+        (legacy.clone(), true),
+    ];
+    for (text, is_encrypted) in cases {
+        write_file(&files.key, text.as_bytes(), 0o600);
+        match load(&files) {
+            Err(TlsFileError::Identity { source, .. }) => {
+                assert_eq!(
+                    matches!(source, TlsPolicyError::EncryptedPrivateKey),
+                    is_encrypted,
+                    "{source:?}"
+                );
+                assert!(
+                    is_encrypted || matches!(source, TlsPolicyError::BadPrivateKeyPem { .. }),
+                    "{source:?}"
+                );
+            }
+            other => panic!("expected an Identity refusal, got {other:?}"),
+        }
+        let said = chain(&load(&files).unwrap_err());
+        assert!(!said.contains(body.lines().next().unwrap()), "{said}");
+    }
+}
+
 mod adv_295;
 mod adv_702;
+mod adv_702_r2;
