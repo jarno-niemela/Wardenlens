@@ -20,8 +20,7 @@
 
 use axum::Json;
 use axum::extract::Extension;
-use axum::http::header::CACHE_CONTROL;
-use axum::http::{HeaderValue, StatusCode, Version};
+use axum::http::{StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -165,9 +164,7 @@ pub(crate) async fn live_capabilities(
         &settings.inner.limits,
         &clips.limits(),
     );
-    let mut resp = Json(doc).into_response();
-    // The answer is about this connection and this peer: nothing may reuse it for another.
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
+    // The answer is about this connection and this peer; the router's own layer marks every `/api/` response `no-store`, so
+    // nothing may reuse it for another.
+    Json(doc).into_response()
 }
