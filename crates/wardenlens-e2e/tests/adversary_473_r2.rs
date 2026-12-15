@@ -8,9 +8,10 @@
 )]
 
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod common;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -25,8 +26,7 @@ fn write(path: &Path, bytes: &[u8]) {
 }
 
 fn write_exe(path: &Path, text: &str) {
-    write(path, text.as_bytes());
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(path, text).unwrap();
 }
 
 /// The real cargo of this toolchain (the binary, not the rustup proxy) and the rustc beside it.
@@ -45,13 +45,14 @@ fn run_gate_ui(parent: &Path, extra_env: &[(&str, &Path)]) -> (bool, String, Str
     let tree = parent.join("tree");
     let t = parent.parent().unwrap();
     std::fs::create_dir_all(tree.join("scripts")).unwrap();
-    for s in [
-        "scripts/gate-ui",
-        "scripts/libtest-guard",
-        "rust-toolchain.toml",
-    ] {
-        std::fs::copy(root().join(s), tree.join(s)).unwrap();
+    for s in ["scripts/gate-ui", "scripts/libtest-guard"] {
+        common::copy_executable(&root().join(s), &tree.join(s)).unwrap();
     }
+    std::fs::copy(
+        root().join("rust-toolchain.toml"),
+        tree.join("rust-toolchain.toml"),
+    )
+    .unwrap();
     write_exe(
         &tree.join("scripts/ui-build"),
         "#!/usr/bin/env bash\nexit 0\n",
@@ -117,7 +118,7 @@ fn run_gate_ui(parent: &Path, extra_env: &[(&str, &Path)]) -> (bool, String, Str
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd.output().unwrap();
+    let out = common::run_output(&mut cmd);
     let detail = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
