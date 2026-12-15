@@ -35,17 +35,22 @@ fn pem_error_text(error: &rustls::pki_types::pem::Error) -> &'static str {
     }
 }
 
-/// What the `-----BEGIN` lines of a PEM input say about private keys.
+/// What the `-----BEGIN` and `-----END` lines of a PEM input say about private keys and section boundaries.
 #[derive(Debug, PartialEq, Eq)]
 enum LabelScan {
-    /// No encrypted key and no private-key label the parser would skip.
+    /// No encrypted key, no private-key label the parser would skip, no section opened inside another.
     Clean,
-    /// An encrypted key: a label naming `ENCRYPTED PRIVATE KEY` (any case) or the legacy `Proc-Type: 4,ENCRYPTED`.
+    /// An encrypted key: a label naming `ENCRYPTED PRIVATE KEY` (any case, any run of spaces) or the legacy
+    /// `Proc-Type: 4,ENCRYPTED`.
     Encrypted,
-    /// A label that contains `PRIVATE KEY` and is not one of the three kinds the parser yields (`OPENSSH PRIVATE KEY`,
-    /// `DSA PRIVATE KEY`, a lowercase spelling, a label with a stray space): the parser skips such a section, so a
-    /// plain key beside it would load as if the file held one key.
+    /// A label that contains `PRIVATE KEY` (any case, a run of spaces counting as one) and is not one of the three
+    /// kinds the parser yields (`OPENSSH PRIVATE KEY`, `DSA PRIVATE KEY`, a lowercase spelling, a label with a stray
+    /// space): the parser skips such a section, so a plain key beside it would load as if the file held one key.
     UnknownPrivateKey,
+    /// A `-----BEGIN` line while an earlier section has no `-----END` line yet. The parser keeps the open section's
+    /// base64 buffer across the new `BEGIN`, so the next section swallows it (an unknown label clears it, a known one
+    /// decodes it as that kind) and a key can vanish from the count without an error.
+    OpenSection,
 }
 
 /// The label of a PEM `-----BEGIN` line, cut the way the parser (rustls-pki-types 1.16 `pem.rs` `read`) cuts it: the
@@ -68,26 +73,60 @@ fn begin_label(line: &[u8]) -> Option<&[u8]> {
     (dashes == 5).then(|| rest.get(..cut)).flatten()
 }
 
-/// Scan every `-----BEGIN` line of `pem` (split on `\n` or `\r`, as the parser does) for encrypted and unknown
-/// private-key labels. Known kinds are compared exactly, as the parser does; the `ENCRYPTED PRIVATE KEY` and
-/// `PRIVATE KEY` searches ignore case, so a lowercase `encrypted private key` section is refused as encrypted (the
-/// parser would skip it, and a key beside it must not load) and a lowercase `private key` as an unknown label.
+/// Whether `line` closes the open section `label`, by the parser's end-line rule (`SectionLabel::is_end`): the line
+/// starts with `-----END `, then the exact label, then at least five dashes (anything may follow them).
+fn is_end_line(line: &[u8], label: &[u8]) -> bool {
+    line.strip_prefix(b"-----END ")
+        .and_then(|rest| rest.strip_prefix(label))
+        .is_some_and(|rest| rest.starts_with(b"-----"))
+}
+
+/// `label` upper-cased with every run of spaces and tabs collapsed to one space, so `private  key` reads as
+/// `PRIVATE KEY` for the substring searches.
+fn normalized_label(label: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(label.len());
+    let mut in_gap = false;
+    for &b in label {
+        if b == b' ' || b == b'\t' {
+            if !in_gap {
+                out.push(b' ');
+            }
+            in_gap = true;
+        } else {
+            out.push(b.to_ascii_uppercase());
+            in_gap = false;
+        }
+    }
+    out
+}
+
+/// Scan every line of `pem` (split on `\n` or `\r`, as the parser does) for encrypted and unknown private-key labels
+/// and for a `BEGIN` line that arrives while a section is still open. Known kinds are compared exactly, as the parser
+/// does; the `ENCRYPTED PRIVATE KEY` and `PRIVATE KEY` searches run on the label with its case folded and its space
+/// runs collapsed, so a lowercase `encrypted private key` section is refused as encrypted (the parser would skip it,
+/// and a key beside it must not load) and `PRIVATE  KEY` as an unknown label. A real single-key file is exact, so
+/// none of this refuses one.
 fn scan_labels(pem: &[u8]) -> LabelScan {
     const KNOWN: [&[u8]; 3] = [b"PRIVATE KEY", b"EC PRIVATE KEY", b"RSA PRIVATE KEY"];
-    let has = |hay: &[u8], needle: &[u8]| {
-        hay.windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
-    };
-    let mut unknown = false;
+    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    let (mut unknown, mut overlap) = (false, false);
+    let mut open: Option<&[u8]> = None;
     for line in pem.split(|b| *b == b'\n' || *b == b'\r') {
-        let Some(label) = begin_label(line) else {
-            continue;
-        };
-        if has(label, b"ENCRYPTED PRIVATE KEY") {
-            return LabelScan::Encrypted;
-        }
-        if has(label, b"PRIVATE KEY") && !KNOWN.contains(&label) {
-            unknown = true;
+        // The parser tests for a BEGIN line first, so a BEGIN line never closes a section.
+        if let Some(label) = begin_label(line) {
+            if open.is_some() {
+                overlap = true;
+            }
+            open = Some(label);
+            let norm = normalized_label(label);
+            if has(&norm, b"ENCRYPTED PRIVATE KEY") {
+                return LabelScan::Encrypted;
+            }
+            if has(&norm, b"PRIVATE KEY") && !KNOWN.contains(&label) {
+                unknown = true;
+            }
+        } else if open.is_some_and(|label| is_end_line(line, label)) {
+            open = None;
         }
     }
     if pem
@@ -98,6 +137,8 @@ fn scan_labels(pem: &[u8]) -> LabelScan {
     }
     if unknown {
         LabelScan::UnknownPrivateKey
+    } else if overlap {
+        LabelScan::OpenSection
     } else {
         LabelScan::Clean
     }
@@ -185,22 +226,28 @@ fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsPolicyErro
 /// parser itself yields from `pem`, counted by the very parser [`ServerIdentity::from_pem`] uses, so the count cannot
 /// differ from what the parser sees (line ends, spaced dashes). A caller that wants exactly one key refuses a count
 /// above 1 before the parse, because the parse takes the first key and ignores the rest. Fails closed (ADR 0009
-/// section 8.3, "exactly one key"), before anything is counted:
+/// section 8.3, "exactly one key"), on any of:
 /// * a file that holds an encrypted key anywhere (a label naming `ENCRYPTED PRIVATE KEY` in any case, or the legacy
 ///   `Proc-Type: 4,ENCRYPTED` header), beside a plain key or not;
 /// * a file with any other `BEGIN` label containing `PRIVATE KEY` that is not one of the three kinds (`OPENSSH
 ///   PRIVATE KEY`, `DSA PRIVATE KEY`, ...), which the parser would skip;
+/// * a file with any `BEGIN` line (of any label) that arrives while an earlier section has no `END` line yet: the
+///   parser keeps the open section's base64 across the new `BEGIN`, so the next section would swallow it and the key
+///   would vanish from the count;
 /// * a file with any section the parser cannot read, even one after the first key (the first error ends the count);
 /// * a key section whose decoded bytes are not exactly one DER `SEQUENCE`. The parser does not clear its base64
 ///   buffer at a second `BEGIN` line, so a key that lost its `END` line followed by a second key, or one section whose
 ///   base64 is key A then key B, decodes as one section, and the key loader would take A and ignore B.
+///
+/// Accepted case, not a defect: a PKCS#8 key whose optional `[0]` attributes field holds another key's DER is one
+/// key with opaque attributes. No reader can load the inner key, so the count is 1 and the outer key loads.
 ///
 /// Each decoded DER buffer is zeroized as it is dropped.
 ///
 /// # Errors
 /// [`TlsPolicyError::PemTooLarge`] when `pem` is over the 64 KiB limit; [`TlsPolicyError::EncryptedPrivateKey`] when
 /// it holds an encrypted key; [`TlsPolicyError::BadPrivateKeyPem`] with fixed text (never key bytes) for an unknown
-/// private-key label, the first section that does not parse, or a key section with data after the key.
+/// private-key label, a section that starts inside another, the first section that does not parse, or a key section with data after the key.
 pub fn private_key_section_count(pem: &[u8]) -> Result<usize, TlsPolicyError> {
     if pem.len() > MAX_PEM_BYTES {
         return Err(TlsPolicyError::PemTooLarge { len: pem.len() });
@@ -210,6 +257,11 @@ pub fn private_key_section_count(pem: &[u8]) -> Result<usize, TlsPolicyError> {
         LabelScan::UnknownPrivateKey => {
             return Err(TlsPolicyError::BadPrivateKeyPem {
                 cause: UNKNOWN_PRIVATE_KEY_LABEL.to_owned(),
+            });
+        }
+        LabelScan::OpenSection => {
+            return Err(TlsPolicyError::BadPrivateKeyPem {
+                cause: OPEN_SECTION.to_owned(),
             });
         }
         LabelScan::Clean => {}
@@ -237,6 +289,8 @@ pub fn private_key_section_count(pem: &[u8]) -> Result<usize, TlsPolicyError> {
 
 /// Fixed cause for a `BEGIN` label that names a private key of a kind the parser skips.
 const UNKNOWN_PRIVATE_KEY_LABEL: &str = "a pem section has an unsupported private key label";
+/// Fixed cause for a `BEGIN` line that arrives before the previous section's `END` line.
+const OPEN_SECTION: &str = "a pem section starts before the previous one ends";
 /// Fixed cause for a key section whose bytes are not exactly one DER value.
 const DATA_AFTER_KEY: &str = "a private key section has data after the key";
 

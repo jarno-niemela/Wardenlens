@@ -903,7 +903,42 @@ fn a_key_file_with_an_unreadable_section_or_an_encrypted_key_is_refused() {
     }
 }
 
+/// A section that starts before the previous one ends (#702 round 5), in both orders and for each kind of section
+/// that follows, is refused with exactly the fixed open-section cause (no key bytes), at load and as a typed
+/// identity error.
+#[test]
+fn a_section_starting_inside_an_open_one_is_refused_with_the_exact_cause() {
+    let (pki, d) = (Pki::new(), dir());
+    let (a, b) = (pki.leaf(), pki.leaf());
+    let files = write_pair(d.path(), &a);
+    let (one, two) = (&a.key_pem, &b.key_pem);
+    let (a_open, b_open) = (
+        pem_lines(one, |l| !l.starts_with("-----END ")),
+        pem_lines(two, |l| !l.starts_with("-----END ")),
+    );
+    for next in [
+        "-----BEGIN X-----\n-----END X-----\n",
+        "-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----\n",
+        a.cert_pem.as_str(),
+    ] {
+        for text in [
+            format!("{one}{b_open}{next}"),
+            format!("{a_open}{next}{two}"),
+        ] {
+            write_file(&files.key, text.as_bytes(), 0o600);
+            match load(&files) {
+                Err(TlsFileError::Identity {
+                    source: TlsPolicyError::BadPrivateKeyPem { cause },
+                    ..
+                }) => assert_eq!(cause, "a pem section starts before the previous one ends"),
+                other => panic!("expected the open-section refusal, got {other:?}"),
+            }
+        }
+    }
+}
+
 mod adv_295;
 mod adv_702;
 mod adv_702_r2;
 mod adv_702_r3;
+mod adv_702_r4;

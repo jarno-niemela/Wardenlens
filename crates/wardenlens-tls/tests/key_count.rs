@@ -66,6 +66,7 @@ const NO_END: &str = "a pem section has no end marker line";
 const BAD_START: &str = "a pem section start line is malformed";
 const BAD_B64: &str = "a pem section is not valid base64";
 const AFTER_KEY: &str = "a private key section has data after the key";
+const OPEN: &str = "a pem section starts before the previous one ends";
 const UNKNOWN_LABEL: &str = "a pem section has an unsupported private key label";
 
 /// The base64 lines of a PEM block, without the BEGIN and END lines.
@@ -131,7 +132,59 @@ fn refusal_cases() -> Vec<(String, Want, &'static str)> {
         body_of(one),
         body_of(two)
     );
-    vec![
+    let (b_open, a_open) = (without_end_line(two), without_end_line(one));
+    let followers = [
+        (
+            "an unknown label",
+            "-----BEGIN X-----\n-----END X-----\n".to_owned(),
+        ),
+        (
+            "PUBLIC KEY",
+            "-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----\n".to_owned(),
+        ),
+        ("CERTIFICATE", a.cert_pem.clone()),
+    ];
+    let mut rows: Vec<(String, Want, &'static str)> = Vec::new();
+    for (name, next) in &followers {
+        // Leaked names are fine in a test fixture table.
+        let second_open: &'static str =
+            Box::leak(format!("second key without END, then {name}").into_boxed_str());
+        let first_open: &'static str =
+            Box::leak(format!("first key without END, then {name}, then a key").into_boxed_str());
+        rows.push((
+            format!("{one}{b_open}{next}"),
+            Want::Cause(OPEN),
+            second_open,
+        ));
+        rows.push((
+            format!("{a_open}{next}{two}"),
+            Want::Cause(OPEN),
+            first_open,
+        ));
+    }
+    // The rule is for every label, not only key labels.
+    rows.push((
+        "-----BEGIN X-----\nAAAA\n-----BEGIN Y-----\n-----END Y-----\n".to_owned(),
+        Want::Cause(OPEN),
+        "open unknown section, then another section",
+    ));
+    // A space run or a case change in a private-key label is refused beside a plain key.
+    for label in [
+        "PRIVATE  KEY",
+        "ENCRYPTED PRIVATE  KEY",
+        "private  key",
+        "EC  PRIVATE KEY",
+    ] {
+        let section = format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n");
+        let want = if label.starts_with("ENCRYPTED") {
+            Want::Encrypted
+        } else {
+            Want::Cause(UNKNOWN_LABEL)
+        };
+        let what: &'static str = Box::leak(format!("plain key beside {label:?}").into_boxed_str());
+        rows.push((format!("{one}{section}"), want, what));
+    }
+    let mut table = vec![
         (
             format!("{one}-----BEGIN CERTIFICATE----\n{two}"),
             Want::Cause(BAD_START),
@@ -216,7 +269,7 @@ fn refusal_cases() -> Vec<(String, Want, &'static str)> {
         ),
         (
             format!("{a_no_end}{two}"),
-            Want::Cause(AFTER_KEY),
+            Want::Cause(OPEN),
             "key without END line, then a second key",
         ),
         (
@@ -224,7 +277,59 @@ fn refusal_cases() -> Vec<(String, Want, &'static str)> {
             Want::Cause(AFTER_KEY),
             "one section holding two keys",
         ),
-    ]
+    ];
+    table.append(&mut rows);
+    table
+}
+
+/// Files real tools write stay one key: every section is closed before the next `BEGIN`, whatever the text between
+/// sections or the end-line spelling (trailing spaces, CRLF, more than five closing dashes).
+#[test]
+fn closed_sections_and_text_between_them_are_not_an_open_section() {
+    let pki = Pki::new();
+    let a = pki.leaf(&[NAME]);
+    let k = a.key_pem.as_str();
+    for (what, text) in [
+        (
+            "ec parameters, key, pkey -text",
+            format!(
+                "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n{k}Private-Key: (256 bit)\n"
+            ),
+        ),
+        ("cert, key", format!("{}{k}", a.cert_pem)),
+        ("key, cert", format!("{k}{}", a.cert_pem)),
+        (
+            "end line with trailing spaces",
+            k.replace("KEY-----\n", "KEY----- \n"),
+        ),
+        (
+            "end line with extra dashes",
+            k.replace("END PRIVATE KEY-----", "END PRIVATE KEY-------"),
+        ),
+        (
+            "end line with trailing spaces, then a certificate",
+            format!("{}{}", k.replace("KEY-----\n", "KEY----- \n"), a.cert_pem),
+        ),
+        (
+            "end line with extra dashes, then a certificate",
+            format!(
+                "{}{}",
+                k.replace("END PRIVATE KEY-----", "END PRIVATE KEY-------"),
+                a.cert_pem
+            ),
+        ),
+        (
+            "crlf, then a certificate",
+            format!("{}{}", k.replace('\n', "\r\n"), a.cert_pem),
+        ),
+        ("crlf", k.replace('\n', "\r\n")),
+    ] {
+        assert_eq!(
+            private_key_section_count(text.as_bytes()).unwrap(),
+            1,
+            "{what}"
+        );
+    }
 }
 
 /// Fail closed (#702 rounds 3 and 4): a section the parser cannot read anywhere in the file, even after a good key,
