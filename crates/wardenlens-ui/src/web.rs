@@ -160,6 +160,104 @@ pub fn set_css_property(element: &web_sys::Element, name: &str, value: &str) {
     }
 }
 
+/// The camera id of the tile that holds `target` (a focus or key event's target), when `target` is that tile's open link (#619).
+pub fn tile_link_camera(target: Option<web_sys::EventTarget>) -> Option<String> {
+    let element = target?.dyn_into::<web_sys::Element>().ok()?;
+    if !element
+        .class_list()
+        .contains(crate::tiles::hooks::OPEN_CLASS)
+    {
+        return None;
+    }
+    element
+        .closest(&format!(".{}", crate::tiles::hooks::TILE_CLASS))
+        .ok()??
+        .get_attribute("data-camera-id")
+}
+
+/// Whether the event target is `grid` or a node inside it.
+#[must_use]
+pub fn target_in(grid: &web_sys::Element, target: Option<web_sys::EventTarget>) -> bool {
+    target
+        .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+        .is_some_and(|node| grid.contains(Some(&node)))
+}
+
+/// Moves focus to the open link of the tile of camera `id` inside `grid`. The tile is found by walking the grid's tiles, so an id
+/// never becomes part of a selector. Returns whether a link took the focus call.
+pub fn focus_tile_link(grid: &web_sys::Element, id: &str) -> bool {
+    let tiles = grid.get_elements_by_class_name(crate::tiles::hooks::TILE_CLASS);
+    for i in 0..tiles.length() {
+        let Some(tile) = tiles.item(i) else {
+            continue;
+        };
+        if tile.get_attribute("data-camera-id").as_deref() != Some(id) {
+            continue;
+        }
+        let link = tile
+            .query_selector(&format!(".{}", crate::tiles::hooks::OPEN_CLASS))
+            .ok()
+            .flatten()
+            .and_then(|l| l.dyn_into::<web_sys::HtmlElement>().ok());
+        if let Some(link) = link {
+            return link.focus().is_ok();
+        }
+    }
+    false
+}
+
+/// Whether focus left `grid` for good: it went to an element outside it, or to nothing while the document's focused element is no
+/// longer inside it (a window that merely lost focus keeps its focused element, and the grid keeps its place).
+pub fn focus_left_grid(grid: &web_sys::Element, to: Option<web_sys::EventTarget>) -> bool {
+    let inside = |node: &web_sys::Node| grid.contains(Some(node));
+    match to.and_then(|t| t.dyn_into::<web_sys::Node>().ok()) {
+        Some(node) => !inside(&node),
+        None => !web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .is_some_and(|a| inside(&a)),
+    }
+}
+
+/// Whether focus arrived on `target` from an element that follows its grid in the document. `from` is the focus event's related
+/// target. With Shift+Tab held down that is a backwards entry into the grid.
+pub fn focus_came_from_after(
+    from: Option<web_sys::EventTarget>,
+    target: Option<web_sys::EventTarget>,
+) -> bool {
+    let (Some(from), Some(target)) = (
+        from.and_then(|t| t.dyn_into::<web_sys::Node>().ok()),
+        target.and_then(|t| t.dyn_into::<web_sys::Element>().ok()),
+    ) else {
+        return false;
+    };
+    let Some(grid) = target
+        .closest(&format!("#{}", crate::tiles::hooks::GRID))
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    // `from.compareDocumentPosition(grid)`: the grid PRECEDING (2) `from` and `from` not an ancestor (CONTAINS, 8) of it.
+    let position = from.compare_document_position(&grid);
+    position & web_sys::Node::DOCUMENT_POSITION_PRECEDING != 0
+        && position & web_sys::Node::DOCUMENT_POSITION_CONTAINS == 0
+        && !grid.contains(Some(&from))
+}
+
+/// Whether focus is on the page itself (no element holds it): the document's body, or nothing.
+pub fn focus_on_page() -> bool {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    match document.active_element() {
+        None => true,
+        Some(a) => {
+            document.body().is_some_and(|b| a.is_same_node(Some(&b))) || a.tag_name() == "HTML"
+        }
+    }
+}
+
 /// The current time, UTC Unix milliseconds.
 #[expect(
     clippy::as_conversions,
