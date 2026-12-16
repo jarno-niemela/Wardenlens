@@ -68,6 +68,9 @@ pub(crate) fn browser_permits() -> &'static Permits {
 const EVENT_SOCKETS: usize = 8;
 const EVENT_SOCKETS_PER_USER: usize = 4;
 
+/// The live capabilities route (`World::describe_connections_as_h2` acts on this one path).
+const CAPABILITIES_PATH: &str = "/api/v1/live/capabilities";
+
 /// The CSRF key of the test router: synthetic, a key for nothing.
 const CSRF_KEY: [u8; 32] = [9; 32];
 
@@ -212,7 +215,7 @@ fn build_router(
     let log = world.request_log();
     let denied = world.clone();
     Ok(first.layer(axum::middleware::from_fn(
-        move |request: axum::extract::Request, next: axum::middleware::Next| {
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
             if let Some(target) = request.uri().path_and_query() {
                 // Whether the request carries the CSRF header (never its value): a test reads it back (#666).
                 let csrf = request.headers().contains_key("x-wardenlens-csrf");
@@ -222,8 +225,15 @@ fn build_router(
             let refused = denied.answers_401(request.uri().path());
             // The test-only switch (`World::answer_csrf_failed_once_on`): this one request is answered as a rotated CSRF key
             // answers it; the repeat gets through.
-            let csrf_failed = !refused && denied.take_csrf_failed(request.uri().path());
+            let unavailable = !refused && denied.answers_503(request.uri().path());
+            let csrf_failed =
+                !refused && !unavailable && denied.take_csrf_failed(request.uri().path());
             let use_rotated = denied.csrf_rotated();
+            // The test-only switch (`World::describe_connections_as_h2`): the capabilities route reads the request's HTTP
+            // version, which this plain HTTP/1.1 harness cannot make h2; only that route's request is changed.
+            if denied.describes_h2() && request.uri().path() == CAPABILITIES_PATH {
+                *request.version_mut() = axum::http::Version::HTTP_2;
+            }
             let rotated = rotated.clone();
             async move {
                 if csrf_failed {
@@ -236,6 +246,11 @@ fn build_router(
                 if refused {
                     return axum::response::IntoResponse::into_response(
                         axum::http::StatusCode::UNAUTHORIZED,
+                    );
+                }
+                if unavailable {
+                    return axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     );
                 }
                 if use_rotated {

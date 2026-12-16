@@ -68,6 +68,12 @@
 //! (`live.remote_streams`), and it needs the same [`with_live`] settings. Its text messages are
 //! described by `crates/wardenlens-api/live-ws.schema.json`.
 //!
+//! `GET /api/v1/live/capabilities` (ADR 0008 section 8, `live::capabilities` module) is the discovery
+//! document: this client's class, this connection's TLS and HTTP version, the transports it may use,
+//! the recommended one (`http` only on an h2 connection from a `local` client) and the effective
+//! limits. A viewer `GET` that needs the CSRF header of a cookie caller; it needs both
+//! [`with_live`] and [`with_clips`] (the limits come from both), and is `503` without either.
+//!
 //! The layers wrap the whole router as **one service**, so the concurrency cap is global
 //! (one semaphore for every route, method and unknown path), not per route.
 //!
@@ -426,6 +432,7 @@ where
         .merge(storage)
         .merge(events)
         .routes(routes!(events::list_events))
+        .routes(routes!(live::capabilities::live_capabilities))
         .merge(recordings)
         .merge(clips)
         .routes(routes!(routes::openapi_json));

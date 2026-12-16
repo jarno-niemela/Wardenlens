@@ -30,7 +30,7 @@ fn the_transport_is_http_only_below_the_budget_on_h2_for_a_local_client() {
         LIVE_STREAMS_PER_CONNECTION + 1,
         usize::MAX,
     ];
-    for protocol in [Protocol::Multiplexed, Protocol::Http1] {
+    for protocol in [Protocol::Multiplexed, Protocol::Http1, Protocol::Unknown] {
         for class in [Class::Local, Class::Remote] {
             for open in counts {
                 let want = if protocol == Protocol::Multiplexed
@@ -72,10 +72,14 @@ fn only_exact_h2_and_h3_are_multiplexed() {
     for hop in ["h2", "h3"] {
         assert_eq!(Protocol::from_next_hop(hop), Protocol::Multiplexed, "{hop}");
     }
-    for hop in [
-        "", "http/1.1", "http/1.0", "h2c", "H2", " h2", "h2 ", "h3-29", "hq", "http/2", "spdy/3",
-    ] {
+    // Round 2 of #570 split the rest: exactly the HTTP/1.x ids are a positive reading, everything else is unknown.
+    for hop in ["http/1.1", "http/1.0"] {
         assert_eq!(Protocol::from_next_hop(hop), Protocol::Http1, "{hop:?}");
+    }
+    for hop in [
+        "", "h2c", "H2", " h2", "h2 ", "h3-29", "hq", "http/2", "spdy/3",
+    ] {
+        assert_eq!(Protocol::from_next_hop(hop), Protocol::Unknown, "{hop:?}");
     }
 }
 

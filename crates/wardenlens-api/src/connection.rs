@@ -51,6 +51,7 @@ pub fn connection_control(asset_deadline: Duration) -> (ConnectionControl, Conne
             ended: ended_rx,
             asset_deadline,
             media: MediaBudget::default(),
+            tls: false,
         },
         ConnectionEnd {
             abort: AbortSignal(abort_rx),
@@ -66,9 +67,25 @@ pub struct ConnectionControl {
     ended: watch::Receiver<()>,
     asset_deadline: Duration,
     media: MediaBudget,
+    tls: bool,
 }
 
 impl ConnectionControl {
+    /// This handle for a connection that is (`true`) or is not TLS, as the accept loop knows it
+    /// from the handshake. A handle starts as plain. `GET /api/v1/live/capabilities` reports it.
+    #[must_use]
+    pub fn with_tls(mut self, tls: bool) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    /// Whether the connection runs over TLS, as the accept loop's [`ConnectionControl::with_tls`]
+    /// said (plain when it never did).
+    #[must_use]
+    pub fn tls(&self) -> bool {
+        self.tls
+    }
+
     /// This connection's media-stream budget (ADR 0008 section 4): shared by every request on
     /// the connection, because every request carries a clone of this handle.
     pub(crate) fn media(&self) -> &MediaBudget {
@@ -183,6 +200,19 @@ mod tests {
         tokio::time::timeout(wait, end.aborted())
             .await
             .expect("the abort is not sticky");
+    }
+
+    /// A handle is plain until the accept loop says otherwise, and its clones agree (every request
+    /// of a connection carries a clone).
+    #[test]
+    fn a_handle_is_plain_until_marked_tls_and_its_clones_agree() {
+        let (control, _end) = connection_control(Duration::from_secs(1));
+        assert!(!control.tls());
+        let tls = control.clone().with_tls(true);
+        assert!(tls.tls());
+        assert!(tls.clone().tls());
+        assert!(!tls.with_tls(false).tls());
+        assert!(!control.tls());
     }
 
     #[tokio::test(start_paused = true)]

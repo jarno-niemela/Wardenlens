@@ -529,3 +529,23 @@ fn a_link_for_a_camera_that_is_not_seeded_or_not_an_id_is_refused() {
     assert!(e.contains("cam-z is not seeded"), "{e}");
     assert!(w.with_link("", offline_link(FailureKind::Other)).is_err());
 }
+
+/// #570: the capabilities route is described as HTTP/2 only after the switch, and every clone of the world sees it.
+#[test]
+fn the_h2_description_is_off_until_switched_and_shared_by_clones() {
+    let w = World::new();
+    assert!(!w.describes_h2());
+    w.clone().describe_connections_as_h2();
+    assert!(w.describes_h2(), "every clone is the same world");
+}
+
+/// The `503` switch is per exact path and shared by clones.
+#[test]
+fn a_503_is_answered_for_the_exact_path_only() {
+    let w = World::new();
+    assert!(!w.answers_503("/a"));
+    w.clone().answer_503_on("/a");
+    assert!(w.answers_503("/a"));
+    assert!(!w.answers_503("/a/b"));
+    assert!(!w.answers_503("/"));
+}

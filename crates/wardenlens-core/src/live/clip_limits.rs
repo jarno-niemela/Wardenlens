@@ -88,6 +88,17 @@ impl ClipLimits {
         self.recap_max_secs
     }
 
+    /// The longest a recap really is, seconds: `recap.max_secs`, and never past the clip span (`clip.max_span_secs`).
+    /// The recap route cuts at this value and the capabilities document reports it, so the two cannot differ.
+    #[must_use]
+    pub const fn recap_cap_secs(&self) -> u32 {
+        if self.recap_max_secs < self.span_secs {
+            self.recap_max_secs
+        } else {
+            self.span_secs
+        }
+    }
+
     /// `recap.window_secs`: a recap considers events that ended within this many seconds of now.
     #[must_use]
     pub const fn recap_window_secs(&self) -> u32 {
@@ -189,6 +200,23 @@ mod tests {
         );
         assert_eq!(new(D.0, D.1, 999), Err(oor(k, 999, 1000, 100_000)));
         assert_eq!(new(D.0, D.1, 100_001), Err(oor(k, 100_001, 1000, 100_000)));
+    }
+
+    #[test]
+    fn the_recap_cap_never_passes_the_clip_span() {
+        // (span, recap max, effective cap): the span is below, equal to and above the recap cap.
+        for (span, recap, want) in [
+            (300, 30, 30),
+            (10, 120, 10),
+            (30, 30, 30),
+            (29, 30, 29),
+            (31, 30, 30),
+        ] {
+            let l = ClipLimits::new(span, D.1, D.2)
+                .and_then(|l| l.with_recap(recap, 600))
+                .map(|l| l.recap_cap_secs());
+            assert_eq!(l, Ok(want), "span {span} recap {recap}");
+        }
     }
 
     #[test]

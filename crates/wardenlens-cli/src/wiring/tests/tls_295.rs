@@ -316,6 +316,109 @@ async fn requests_over_tls_carry_the_peer_of_their_socket() {
     task.await.unwrap();
 }
 
+/// What a handler sees of its connection: the control handle's TLS flag and the request's HTTP
+/// version, the two facts `GET /api/v1/live/capabilities` reports (#570, ADR 0008 section 8).
+fn connection_facts() -> Router {
+    use axum::extract::Request as AxumRequest;
+    Router::new().fallback(|req: AxumRequest| async move {
+        let tls = req
+            .extensions()
+            .get::<wardenlens_api::ConnectionControl>()
+            .map_or("no-handle".to_owned(), |c| c.tls().to_string());
+        format!("{tls} {:?}", req.version())
+    })
+}
+
+/// One `GET /x` over h2 on `io`; the body text.
+async fn h2_fact<T>(io: T) -> String
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(conn);
+    let response = tokio::time::timeout(
+        GUARD,
+        send.send_request(Request::get("/x").body(Body::empty()).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let body = axum::body::to_bytes(Body::new(response.into_body()), 1024)
+        .await
+        .unwrap();
+    drop(send);
+    driver.abort();
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// The accept loop tells each connection's handle whether it is TLS, and the request's version is
+/// the one the connection speaks: TLS with ALPN `h2`, TLS with `http/1.1`, a plain listener over
+/// HTTP/1.1, and a plain listener over h2 with prior knowledge (#570).
+#[tokio::test(flavor = "multi_thread")]
+async fn each_connection_reports_its_tls_and_its_http_version() {
+    let (pki, dir) = (Pki::new(), tempfile::tempdir().unwrap());
+    let (listener, addr) = tls_listener(&pki, dir.path()).await;
+    let tls_stats = ConnectionStats::default();
+    let tls_stop = CancelToken::new();
+    let tls_task = tokio::spawn(http::serve(
+        listener,
+        connection_facts(),
+        HttpLimits::default(),
+        tls_stats.clone(),
+        tls_stop.clone(),
+    ));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = pki.client(&[b"h2"]).connect(tcp).await.unwrap();
+    assert_eq!(h2_fact(tls).await, "true HTTP/2.0");
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = pki.client(&[b"http/1.1"]).connect(tcp).await.unwrap();
+    let text = health_h1(&mut tls).await;
+    assert_eq!(
+        text.rsplit("\r\n\r\n").next(),
+        Some("true HTTP/1.1"),
+        "{text}"
+    );
+
+    let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_addr = plain.local_addr().unwrap();
+    let plain_stats = ConnectionStats::default();
+    let plain_stop = CancelToken::new();
+    let plain_task = tokio::spawn(http::serve(
+        plain,
+        connection_facts(),
+        HttpLimits {
+            http2: true,
+            ..HttpLimits::default()
+        },
+        plain_stats.clone(),
+        plain_stop.clone(),
+    ));
+    let mut tcp = TcpStream::connect(plain_addr).await.unwrap();
+    let text = health_h1(&mut tcp).await;
+    assert_eq!(
+        text.rsplit("\r\n\r\n").next(),
+        Some("false HTTP/1.1"),
+        "{text}"
+    );
+    let tcp = TcpStream::connect(plain_addr).await.unwrap();
+    assert_eq!(h2_fact(tcp).await, "false HTTP/2.0");
+
+    for (stats, stop, task) in [
+        (tls_stats, tls_stop, tls_task),
+        (plain_stats, plain_stop, plain_task),
+    ] {
+        eventually("every connection is released", || async {
+            stats.open() == 0
+        })
+        .await;
+        stop.cancel();
+        task.await.unwrap();
+    }
+}
+
 /// The listener's server name and the TLS flag: what the session layer reads.
 #[test]
 fn the_tls_listener_says_it_terminates_tls() {

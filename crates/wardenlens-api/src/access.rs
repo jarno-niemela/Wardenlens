@@ -179,6 +179,15 @@ pub(crate) const ROUTES: &[Row] = &[
     ws_stream_row("/api/v1/cameras/{id}/live/ws"),
     stream_row("/api/v1/cameras/{id}/clip"),
     stream_row("/api/v1/cameras/{id}/recap"),
+    // The live discovery document (ADR 0008 sections 6 rule 1 and 8): an HTTP route of the live
+    // set, so a cookie caller needs the CSRF header. It opens no stream, so its `HEAD` is the
+    // verdict of the `GET` row.
+    row(
+        Method::GET,
+        "/api/v1/live/capabilities",
+        Access::Viewer,
+        Csrf::Always,
+    ),
     row(Method::GET, "/api/v1/storage", Access::Viewer, Csrf::Never),
     row(Method::GET, "/api/v1/events", Access::Viewer, Csrf::Never),
     // The event WebSocket upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller must
