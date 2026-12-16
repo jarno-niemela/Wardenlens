@@ -39,6 +39,8 @@ mod adv_302;
 mod adv_302_r2;
 mod adv_302_r3;
 mod adv_315_r3;
+mod adv_499_r1;
+mod adv_499_r2;
 mod adv_601_r2;
 mod adv_702;
 mod adv_702_r2;
@@ -64,6 +66,7 @@ mod sessions_447;
 mod storage;
 mod tls_295;
 mod tls_295_adv;
+mod tls_pq;
 mod ui_289;
 
 const SPS: [u8; 7] = [0x67, 0x42, 0xc0, 0x0a, 0xf8, 0x41, 0xa2];
