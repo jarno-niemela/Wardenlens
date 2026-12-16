@@ -12,6 +12,8 @@ use super::super::tls::{Hangup, TlsListener, load};
 use super::*;
 
 /// Longer than any test runs.
+/// Only HTTP/1.1 is offered: these tests write a raw HTTP/1 request, and an `h2` ALPN would be served as HTTP/2 only (#702).
+const H1: &[&[u8]] = &[b"http/1.1"];
 const HOUR: Duration = Duration::from_secs(3600);
 /// A hang guard on the real clock (TEST-5 (a)): only a hang reaches it.
 const GUARD: Duration = Duration::from_secs(60);
@@ -111,7 +113,9 @@ impl Server {
 #[tokio::test(flavor = "multi_thread")]
 async fn hybrid_first_client_gets_200_and_x25519mlkem768() {
     let srv = Server::start().await;
-    let client = TestClient::hybrid_first(srv.trust(), NAME).unwrap();
+    let client = TestClient::hybrid_first(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let (status, group) = srv.health(&client).await;
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     assert_eq!(group, Some(KxGroup::X25519Mlkem768));
@@ -122,7 +126,9 @@ async fn hybrid_first_client_gets_200_and_x25519mlkem768() {
 #[tokio::test(flavor = "multi_thread")]
 async fn x25519_only_client_gets_200_and_x25519() {
     let srv = Server::start().await;
-    let client = TestClient::x25519_only(srv.trust(), NAME).unwrap();
+    let client = TestClient::x25519_only(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let (status, group) = srv.health(&client).await;
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     assert_eq!(group, Some(KxGroup::X25519));
@@ -133,7 +139,9 @@ async fn x25519_only_client_gets_200_and_x25519() {
 #[tokio::test(flavor = "multi_thread")]
 async fn secp256r1_only_client_gets_200_and_secp256r1() {
     let srv = Server::start().await;
-    let client = TestClient::secp256r1_only(srv.trust(), NAME).unwrap();
+    let client = TestClient::secp256r1_only(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let (status, group) = srv.health(&client).await;
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     assert_eq!(group, Some(KxGroup::Secp256r1));
@@ -152,7 +160,9 @@ async fn unsupported_group_fails_the_handshake_and_releases_the_permit() {
     })
     .await;
     assert_eq!(srv.stats.open(), 0);
-    let client = TestClient::pure_mlkem768(srv.trust(), NAME).unwrap();
+    let client = TestClient::pure_mlkem768(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let tcp = TcpStream::connect(srv.addr).await.unwrap();
     let failed = tokio::time::timeout(GUARD, client.connect(tcp))
         .await
@@ -165,7 +175,9 @@ async fn unsupported_group_fails_the_handshake_and_releases_the_permit() {
         ),
     }
     // The listener serves a good client afterwards: only possible if the single permit came back.
-    let good = TestClient::hybrid_first(srv.trust(), NAME).unwrap();
+    let good = TestClient::hybrid_first(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let (line, _) = srv.health(&good).await;
     assert!(line.starts_with("HTTP/1.1 200"), "{line}");
     let stats = srv.stats.clone();

@@ -11,6 +11,8 @@ use super::super::tls::tests::{NAME, Pki, write_pair};
 use super::super::tls::{Hangup, TlsListener, load};
 use super::*;
 
+/// Only HTTP/1.1 is offered: these tests write a raw HTTP/1 request, and an `h2` ALPN would be served as HTTP/2 only (#702).
+const H1: &[&[u8]] = &[b"http/1.1"];
 const HOUR: Duration = Duration::from_secs(3600);
 /// A hang guard on the real clock (TEST-5 (a)); a passing run takes well under 1 s.
 const GUARD: Duration = Duration::from_secs(60);
@@ -122,11 +124,15 @@ async fn a_failed_handshake_gives_back_the_only_permit() {
         ..HttpLimits::default()
     })
     .await;
-    let bad = TestClient::pure_mlkem768(srv.trust(), NAME).unwrap();
+    let bad = TestClient::pure_mlkem768(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     for _ in 0..3 {
         let _ = srv.refused(&bad).await;
     }
-    let good = TestClient::hybrid_first(srv.trust(), NAME).unwrap();
+    let good = TestClient::hybrid_first(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let (line, group) = srv.health(&good).await;
     assert!(line.starts_with("HTTP/1.1 200"), "{line}");
     assert_eq!(group, Some(KxGroup::X25519Mlkem768));
@@ -149,7 +155,9 @@ async fn a_failed_handshake_gives_back_the_only_permit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_unsupported_group_refusal_is_the_handshake_failure_alert() {
     let srv = Server::start(HttpLimits::default()).await;
-    let bad = TestClient::pure_mlkem768(srv.trust(), NAME).unwrap();
+    let bad = TestClient::pure_mlkem768(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let err = srv.refused(&bad).await;
     match &err {
         TlsHandshakeError::NoKxGroupsInCommon => {}
@@ -161,7 +169,9 @@ async fn the_unsupported_group_refusal_is_the_handshake_failure_alert() {
     }
     // A control: an unrelated refusal (a client that does not trust the server) is not taken for a group refusal.
     let other = Pki::new();
-    let stranger = TestClient::hybrid_first(other.ca_pem.as_bytes(), NAME).unwrap();
+    let stranger = TestClient::hybrid_first(other.ca_pem.as_bytes(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let unrelated = srv.refused(&stranger).await;
     assert!(
         !matches!(&unrelated, TlsHandshakeError::NoKxGroupsInCommon)
@@ -177,12 +187,16 @@ async fn the_unsupported_group_refusal_is_the_handshake_failure_alert() {
 async fn hybrid_first_client_with_a_classical_share_is_retried_into_the_hybrid() {
     let srv = Server::start(HttpLimits::default()).await;
     // A client that lists the hybrid first but predicts X25519: the server must ask for the hybrid (ADR 0016 8.5).
-    let c = TestClient::hybrid_first_x25519_share(srv.trust(), NAME).unwrap();
+    let c = TestClient::hybrid_first_x25519_share(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let (line, group) = srv.health(&c).await;
     assert!(line.starts_with("HTTP/1.1 200"), "{line}");
     assert_eq!(group, Some(KxGroup::X25519Mlkem768));
     // The control: a client listing X25519 first stays classical.
-    let c = TestClient::x25519_first(srv.trust(), NAME).unwrap();
+    let c = TestClient::x25519_first(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let (line, group) = srv.health(&c).await;
     assert!(line.starts_with("HTTP/1.1 200"), "{line}");
     assert_eq!(group, Some(KxGroup::X25519));

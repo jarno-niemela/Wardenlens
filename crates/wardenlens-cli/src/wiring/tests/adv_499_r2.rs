@@ -13,6 +13,8 @@ use super::super::tls::tests::{NAME, Pki, write_pair};
 use super::super::tls::{Hangup, TlsListener, load};
 use super::*;
 
+/// Only HTTP/1.1 is offered: these tests write a raw HTTP/1 request, and an `h2` ALPN would be served as HTTP/2 only (#702).
+const H1: &[&[u8]] = &[b"http/1.1"];
 const HOUR: Duration = Duration::from_secs(3600);
 /// A hang guard on the real clock (TEST-5 (a)). The slowest whole run measured under 16 busy loops on 4 cores
 /// (4x nproc) was 0.25 s, so 60 s is far beyond 10x.
@@ -157,13 +159,20 @@ async fn every_handshake_failure_cause_gives_back_the_only_permit() {
     let srv = Server::start(Server::one_permit()).await;
     let stranger = Pki::new();
     let causes = [
-        TestClient::tls12_only(srv.trust(), NAME).unwrap(),
-        TestClient::hybrid_first(stranger.ca_pem.as_bytes(), NAME).unwrap(),
+        TestClient::tls12_only(srv.trust(), NAME)
+            .unwrap()
+            .with_alpn(H1),
+        TestClient::hybrid_first(stranger.ca_pem.as_bytes(), NAME)
+            .unwrap()
+            .with_alpn(H1),
         TestClient::hybrid_first(srv.trust(), NAME)
             .unwrap()
             .with_server_name("other.invalid")
-            .unwrap(),
-        TestClient::pure_mlkem768(srv.trust(), NAME).unwrap(),
+            .unwrap()
+            .with_alpn(H1),
+        TestClient::pure_mlkem768(srv.trust(), NAME)
+            .unwrap()
+            .with_alpn(H1),
     ];
     for client in &causes {
         let _ = srv.refused(client).await;
@@ -175,7 +184,9 @@ async fn every_handshake_failure_cause_gives_back_the_only_permit() {
     for client in &causes {
         let _ = srv.refused(client).await;
     }
-    let good = TestClient::hybrid_first(srv.trust(), NAME).unwrap();
+    let good = TestClient::hybrid_first(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     let (line, group) = srv.health(&good).await;
     assert!(line.starts_with("HTTP/1.1 200"), "{line}");
     assert_eq!(group, Some(KxGroup::X25519Mlkem768));
@@ -189,8 +200,12 @@ async fn every_handshake_failure_cause_gives_back_the_only_permit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hello_retry_fits_in_one_permit_and_survives_a_refusal_in_between() {
     let srv = Server::start(Server::one_permit()).await;
-    let retry = TestClient::hybrid_first_x25519_share(srv.trust(), NAME).unwrap();
-    let bad = TestClient::pure_mlkem768(srv.trust(), NAME).unwrap();
+    let retry = TestClient::hybrid_first_x25519_share(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
+    let bad = TestClient::pure_mlkem768(srv.trust(), NAME)
+        .unwrap()
+        .with_alpn(H1);
     for _ in 0..2 {
         let (line, group) = srv.health(&retry).await;
         assert!(line.starts_with("HTTP/1.1 200"), "{line}");
@@ -221,7 +236,8 @@ async fn concurrent_mixed_clients_each_get_their_own_group() {
             3 => TestClient::hybrid_first_x25519_share(&trust, NAME),
             _ => TestClient::pure_mlkem768(&trust, NAME),
         }
-        .unwrap();
+        .unwrap()
+        .with_alpn(H1);
         set.spawn(async move {
             let got = if kind == 4 {
                 match refused_at(addr, &client).await {
