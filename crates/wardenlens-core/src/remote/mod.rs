@@ -54,28 +54,120 @@ impl RemoteState {
     /// input is never echoed.
     #[must_use]
     pub fn from_backend_state(raw: &str) -> Self {
+        ProbeKind::from_backend_state(raw).state()
+    }
+
+    /// The one mapping from a probe outcome to a state: classify once, then derive.
+    #[must_use]
+    pub fn from_probe(outcome: ProbeOutcome<'_>) -> Self {
+        ProbeKind::from_probe(outcome).state()
+    }
+}
+
+/// An owned, text-free classification of what the probe observed (ADR 0015 section 4 point 3,
+/// section 11). It keeps the distinctions [`RemoteState`] merges into `Down` or `Unknown`, so
+/// doctor and `serve` decide severity from it without matching `BackendState` text a second
+/// time (SEC-10). Built once by [`ProbeKind::from_probe`]; it holds no input text, so its
+/// derived `Debug` shows variant names only (TYPE-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProbeKind {
+    /// `remote.access = "none"`; the socket was never opened.
+    NotConfigured,
+    /// The socket does not exist; `default_path` says whether it was the default path.
+    SocketMissing {
+        /// True only when the missing socket was at the default path.
+        default_path: bool,
+    },
+    /// The connection was refused.
+    Refused,
+    /// The request timed out.
+    TimedOut,
+    /// The body was over the cap and was not parsed.
+    Oversize,
+    /// The body was not the expected shape.
+    Malformed,
+    /// Another I/O or HTTP failure (EACCES, a non-200 reply, a reset mid-body).
+    Failed,
+    /// `BackendState` was exactly `Running`.
+    Running,
+    /// `BackendState` was exactly `NeedsLogin` or `NeedsMachineAuth`.
+    LoginRequired,
+    /// `BackendState` was exactly `Stopped`.
+    Stopped,
+    /// Any other `BackendState` text (not kept).
+    Other,
+}
+
+impl ProbeKind {
+    /// Classifies tailscaled's `BackendState` text: the one pass-list (SEC-10). Exact and
+    /// case-sensitive; over-long or unlisted text is `Other`. The text is not kept or echoed.
+    #[must_use]
+    pub fn from_backend_state(raw: &str) -> Self {
         let Some(text) = bound_backend_state(raw) else {
-            return Self::Unknown;
+            return Self::Other;
         };
         match text {
-            RUNNING => Self::Up,
+            RUNNING => Self::Running,
             NEEDS_LOGIN | NEEDS_MACHINE_AUTH => Self::LoginRequired,
-            STOPPED => Self::Down,
-            _ => Self::Unknown,
+            STOPPED => Self::Stopped,
+            _ => Self::Other,
         }
     }
 
-    /// The one mapping from a probe outcome to a state.
+    /// Builds the classification from a probe outcome. The borrowed `Backend` text ends here.
     #[must_use]
     pub fn from_probe(outcome: ProbeOutcome<'_>) -> Self {
         match outcome {
             ProbeOutcome::NotConfigured => Self::NotConfigured,
-            ProbeOutcome::SocketMissing | ProbeOutcome::Refused | ProbeOutcome::TimedOut => {
-                Self::Down
-            }
-            ProbeOutcome::Oversize | ProbeOutcome::Malformed => Self::Unknown,
+            ProbeOutcome::SocketMissing => Self::SocketMissing {
+                default_path: false,
+            },
+            ProbeOutcome::SocketMissingAtDefault => Self::SocketMissing { default_path: true },
+            ProbeOutcome::Refused => Self::Refused,
+            ProbeOutcome::TimedOut => Self::TimedOut,
+            ProbeOutcome::Oversize => Self::Oversize,
+            ProbeOutcome::Malformed => Self::Malformed,
+            ProbeOutcome::Failed => Self::Failed,
             ProbeOutcome::Backend(raw) => Self::from_backend_state(raw),
         }
+    }
+
+    /// The health-body state derived from this classification (ADR 0015 section 10).
+    #[must_use]
+    pub const fn state(self) -> RemoteState {
+        match self {
+            Self::NotConfigured => RemoteState::NotConfigured,
+            Self::Running => RemoteState::Up,
+            Self::LoginRequired => RemoteState::LoginRequired,
+            Self::Stopped | Self::SocketMissing { .. } | Self::Refused | Self::TimedOut => {
+                RemoteState::Down
+            }
+            Self::Oversize | Self::Malformed | Self::Failed | Self::Other => RemoteState::Unknown,
+        }
+    }
+}
+
+/// Whether the userspace-hazard severity may be lowered (ADR 0015 section 11): only for
+/// `Stopped` or a socket missing at the default path. Never for refused, a timeout, a wrong
+/// path, a failure or any other kind. The match is exhaustive on purpose: a new variant must
+/// be decided here.
+#[must_use]
+pub const fn lowers_userspace_hazard(kind: ProbeKind) -> bool {
+    match kind {
+        ProbeKind::Stopped | ProbeKind::SocketMissing { default_path: true } => true,
+        ProbeKind::SocketMissing {
+            default_path: false,
+        }
+        | ProbeKind::NotConfigured
+        | ProbeKind::Refused
+        | ProbeKind::TimedOut
+        | ProbeKind::Oversize
+        | ProbeKind::Malformed
+        | ProbeKind::Failed
+        | ProbeKind::Running
+        | ProbeKind::LoginRequired
+        | ProbeKind::Other => false,
     }
 }
 
@@ -91,15 +183,18 @@ fn bound_backend_state(raw: &str) -> Option<&str> {
     (raw.len() <= MAX_BACKEND_STATE_LEN).then_some(raw)
 }
 
-/// What the tailscaled probe observed, for [`RemoteState::from_probe`]. The adapter builds it; it
+/// What the tailscaled probe observed, for [`ProbeKind::from_probe`] and [`RemoteState::from_probe`]. The adapter builds it; it
 /// does no mapping of its own. `Debug` never prints the `Backend` text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProbeOutcome<'a> {
     /// `remote.access = "none"`: the socket is never opened.
     NotConfigured,
-    /// The socket does not exist.
+    /// The socket does not exist, and it was not the default path (or that is unknown). Never
+    /// lowers the hazard severity.
     SocketMissing,
+    /// The socket does not exist at the default path.
+    SocketMissingAtDefault,
     /// The connection was refused.
     Refused,
     /// The request timed out.
@@ -108,6 +203,8 @@ pub enum ProbeOutcome<'a> {
     Oversize,
     /// The body was not the expected shape.
     Malformed,
+    /// Another I/O or HTTP failure (EACCES, a non-200 reply, a reset mid-body).
+    Failed,
     /// The body parsed; this is its `BackendState` text (untrusted).
     Backend(&'a str),
 }
@@ -117,10 +214,12 @@ impl fmt::Debug for ProbeOutcome<'_> {
         f.write_str(match self {
             Self::NotConfigured => "NotConfigured",
             Self::SocketMissing => "SocketMissing",
+            Self::SocketMissingAtDefault => "SocketMissingAtDefault",
             Self::Refused => "Refused",
             Self::TimedOut => "TimedOut",
             Self::Oversize => "Oversize",
             Self::Malformed => "Malformed",
+            Self::Failed => "Failed",
             Self::Backend(_) => "Backend(..)",
         })
     }
