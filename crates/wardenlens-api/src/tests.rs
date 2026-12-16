@@ -257,7 +257,10 @@ async fn health_is_open_and_has_no_version() {
     let (app, _) = app();
     let resp = app.oneshot(get_req("/api/v1/health", None)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_string(resp).await, r#"{"status":"ok"}"#);
+    assert_eq!(
+        body_string(resp).await,
+        r#"{"status":"ok","remote":"unknown"}"#
+    );
 }
 
 #[tokio::test]
@@ -843,6 +846,7 @@ pub(crate) mod events;
 mod events_adversary_313;
 pub(crate) mod events_fake;
 mod headers_288;
+mod health_remote_377;
 pub(crate) mod live;
 mod live_ws;
 mod recordings;

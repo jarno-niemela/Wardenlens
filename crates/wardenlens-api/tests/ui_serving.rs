@@ -473,7 +473,7 @@ async fn api_routes_keep_requiring_auth_and_ui_paths_never_do() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _, body) = get(&app, "/api/v1/health").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(&body[..], br#"{"status":"ok"}"#);
+    assert_eq!(&body[..], br#"{"status":"ok","remote":"unknown"}"#);
     let (status, ..) = send(
         &app,
         Method::GET,

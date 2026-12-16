@@ -176,6 +176,7 @@ use crate::headers::{is_api_path, security_headers};
 pub use crate::live::{LiveSettings, with_live};
 pub use crate::password::{PasswordError, hash_new_password, verify_stored};
 use crate::recordings::{DOWNLOAD_IDLE, MAX_DOWNLOADS, RecordingPorts};
+pub use crate::routes::with_remote_status;
 pub use crate::session_codec::CsrfKey;
 use crate::sessions::Sessions;
 pub use crate::sessions::{SessionConfig, SessionSetupError, SessionUsers};
