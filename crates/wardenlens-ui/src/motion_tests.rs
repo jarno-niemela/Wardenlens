@@ -664,9 +664,9 @@ fn the_key_is_the_latest_eligible_event_not_a_later_ineligible_one() {
 fn no_recap_is_asked_for_an_event_older_than_the_servers_recap_window() {
     let user_window = window_ms(120);
     for (ended_ago, key) in [
-        (RECAP_SERVER_WINDOW_MS - 1, Some(1)),
-        (RECAP_SERVER_WINDOW_MS, None),
-        (RECAP_SERVER_WINDOW_MS + 1, None),
+        (RECAP_WINDOW_FALLBACK_MS - 1, Some(1)),
+        (RECAP_WINDOW_FALLBACK_MS, None),
+        (RECAP_WINDOW_FALLBACK_MS + 1, None),
         (60 * MIN, None),
     ] {
         let s = store(&[ev(1, "a", NOW - ended_ago - MIN, Some(NOW - ended_ago))]);
@@ -1455,9 +1455,9 @@ fn a_ledger_entry_is_a_candidate_while_its_event_is_closed_and_inside_the_server
         ev(2, "b", NOW - MIN, None),
     ]);
     assert!(s.recap_candidate("a", 1, NOW));
-    assert!(s.recap_candidate("a", 1, NOW + RECAP_SERVER_WINDOW_MS - MIN - 1));
+    assert!(s.recap_candidate("a", 1, NOW + RECAP_WINDOW_FALLBACK_MS - MIN - 1));
     assert!(
-        !s.recap_candidate("a", 1, NOW + RECAP_SERVER_WINDOW_MS - MIN),
+        !s.recap_candidate("a", 1, NOW + RECAP_WINDOW_FALLBACK_MS - MIN),
         "exactly the window: not recent"
     );
     assert!(
@@ -1523,4 +1523,68 @@ fn cooldowns_are_dropped_least_recently_written_first_whatever_their_ids() {
     assert_eq!(l.failures("a", 4_999), 0, "the least recently written went");
     assert_eq!(l.failures("a", 5_000), 2, "the one written again stays");
     assert_eq!(l.failures("a", 1), 1, "the entry just written stays");
+}
+
+/// The server's recap window (#618): what the capabilities document says replaces the 600 s fallback for the recap key, the slots
+/// and the ledger's candidates; unknown, zero and `None` are the fallback.
+#[test]
+fn the_server_recap_window_replaces_the_fallback() {
+    let user_window = window_ms(120);
+    let ended_ago = 20 * MIN;
+    let mut s = store(&[ev(1, "a", NOW - ended_ago - MIN, Some(NOW - ended_ago))]);
+    let key = |s: &MotionStore| {
+        let lists = s.lists(NOW, user_window);
+        s.recap_key("a", &lists, &BTreeSet::new(), NOW, user_window)
+    };
+    assert_eq!(s.recap_window_ms(), RECAP_WINDOW_FALLBACK_MS);
+    assert_eq!(key(&s), None, "20 minutes is past the 600 s fallback");
+    assert!(!s.recap_candidate("a", 1, NOW));
+    // A server set longer: the amber tile now has a recap to ask for.
+    s.set_recap_window_secs(Some(3600));
+    assert_eq!(s.recap_window_ms(), 3_600_000);
+    assert_eq!(key(&s), Some(1));
+    assert!(s.recap_candidate("a", 1, NOW));
+    // The window boundary is exclusive, in the server's seconds.
+    s.set_recap_window_secs(Some(1200));
+    assert_eq!(key(&s), None, "exactly the window: not recent");
+    s.set_recap_window_secs(Some(1201));
+    assert_eq!(key(&s), Some(1));
+    // Not known, and a zero, are the fallback.
+    for unknown in [None, Some(0)] {
+        s.set_recap_window_secs(unknown);
+        assert_eq!(s.recap_window_ms(), RECAP_WINDOW_FALLBACK_MS, "{unknown:?}");
+        assert_eq!(key(&s), None, "{unknown:?}");
+    }
+}
+
+/// A server set shorter than the fallback changes which tiles hold a recap slot: an event the server would refuse (`404`, final)
+/// takes none, and the rule of #617 (only a tile that can hold a recap takes a slot) is kept.
+#[test]
+fn a_shorter_server_window_changes_which_tiles_hold_a_recap_slot() {
+    let mut s = store(&[
+        closed_ev(1, "a", NOW - 30_000, "stopped"),
+        closed_ev(2, "b", NOW - 60_000, "stopped"),
+        closed_ev(3, "c", NOW - 5 * MIN, "stopped"),
+        closed_ev(4, "d", NOW - 6 * MIN, "stopped"),
+        closed_ev(5, "e", NOW - 7 * MIN, "stopped"),
+    ]);
+    let holders = |s: &MotionStore| {
+        let lists = s.lists(NOW, WINDOW);
+        s.recap_holders(&lists, &BTreeSet::new(), NOW, WINDOW)
+    };
+    let fallback: Vec<_> = holders(&s).into_keys().collect();
+    assert_eq!(fallback, ["a", "b", "c", "d"], "four slots, e has none");
+    s.set_recap_window_secs(Some(120));
+    let short: Vec<_> = holders(&s).into_keys().collect();
+    assert_eq!(short, ["a", "b"], "c, d and e are past the server's window");
+    // Their tiles are still amber (the user's window), only without a recap.
+    assert_eq!(s.state("c", NOW, WINDOW), Motion::Recent);
+    let lists = s.lists(NOW, WINDOW);
+    assert_eq!(
+        s.recap_key("c", &lists, &BTreeSet::new(), NOW, WINDOW),
+        None
+    );
+    // A longer server window never goes past the user's: the shorter of the two wins.
+    s.set_recap_window_secs(Some(3600));
+    assert_eq!(s.recap_event("a", NOW, 10_000), None);
 }

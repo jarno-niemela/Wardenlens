@@ -525,6 +525,7 @@ fn the_server_advice_decides_when_it_is_given_and_detection_when_it_is_not() {
                     let known = Capabilities {
                         recommended: advised,
                         live_streams_per_connection: budget,
+                        recap_window_secs: None,
                     };
                     let cap = budget.unwrap_or(LIVE_STREAMS_PER_CONNECTION);
                     for open in [0, cap.saturating_sub(1), cap, cap + 1] {
@@ -589,6 +590,7 @@ fn the_advice_and_the_pages_own_reading_by_protocol() {
         let known = Capabilities {
             recommended,
             live_streams_per_connection: None,
+            recap_window_secs: None,
         };
         assert_eq!(
             pick_transport_with(protocol, Class::Local, 0, known),

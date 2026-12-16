@@ -48,6 +48,7 @@ fn a_present_document_gives_both_values() {
         Capabilities {
             recommended: Some(Transport::Http),
             live_streams_per_connection: Some(10),
+            recap_window_secs: Some(600),
         }
     );
     let ws = with(&["recommended"], json!("ws"));
@@ -89,6 +90,7 @@ fn a_limit_alone_is_read() {
         Capabilities {
             recommended: None,
             live_streams_per_connection: Some(4),
+            recap_window_secs: None,
         }
     );
 }
@@ -122,6 +124,7 @@ fn a_missing_field_loses_only_what_it_carries() {
             "limits",
             Capabilities {
                 live_streams_per_connection: None,
+                recap_window_secs: None,
                 ..full
             },
         ),
@@ -241,4 +244,63 @@ fn extra_members_are_ignored() {
     doc["future"] = json!({"a": 1});
     doc["limits"]["future_limit"] = json!(7);
     assert_eq!(read(&doc), read(&document()));
+}
+
+/// The server's recap window (#618): present, absent, and every invalid shape. A value that is not a whole number of seconds
+/// from 1 to `MAX_RECAP_WINDOW_SECS` is not set (the page then uses its 600 s fallback); the other fields are untouched.
+#[test]
+fn the_recap_window_is_read_and_bounded() {
+    let table: &[(Value, Option<u32>)] = &[
+        (json!(600), Some(600)),
+        (json!(60), Some(60)),
+        (json!(120), Some(120)),
+        (json!(1), Some(1)),
+        (json!(3600), Some(3600)),
+        // Out of range.
+        (json!(0), None),
+        (json!(3601), None),
+        (json!(u32::MAX), None),
+        (json!(u64::MAX), None),
+        (json!(-1), None),
+        (json!(-600), None),
+        (json!(i64::MIN), None),
+        // Not an integer.
+        (json!(600.5), None),
+        (json!(600.0), None),
+        (json!(1e30), None),
+        (json!("600"), None),
+        (json!(true), None),
+        (json!(null), None),
+        (json!([600]), None),
+        (json!({"secs": 600}), None),
+    ];
+    for (value, want) in table {
+        let got = read(&with(&["limits", "recap_window_secs"], value.clone()));
+        assert_eq!(got.recap_window_secs, *want, "{value}");
+        // Alone: the other two fields are still read.
+        assert_eq!(got.recommended, Some(Transport::Http), "{value}");
+        assert_eq!(got.live_streams_per_connection, Some(10), "{value}");
+    }
+}
+
+/// A missing `recap_window_secs`, a missing `limits` and a `limits` of another type each leave it unknown.
+#[test]
+fn a_missing_recap_window_is_not_set() {
+    let mut doc = document();
+    doc["limits"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recap_window_secs");
+    let got = read(&doc);
+    assert_eq!(got.recap_window_secs, None);
+    assert_eq!(got.live_streams_per_connection, Some(10));
+    assert_eq!(read(&without("limits")).recap_window_secs, None);
+    assert_eq!(
+        read(&with(&["limits"], json!([600]))).recap_window_secs,
+        None
+    );
+    assert_eq!(
+        Capabilities::from_body(br#"{"limits":{"recap_window_secs":900}}"#).recap_window_secs,
+        Some(900)
+    );
 }

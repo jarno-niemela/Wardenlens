@@ -17,7 +17,8 @@ use wardenlens_ui::api::types::EventDto;
 use wardenlens_ui::event_stream::Step;
 use wardenlens_ui::motion::{
     MAX_EVENTS_PER_CAMERA, MAX_RECAP_TILES, Motion, MotionStore, RECAP_RETRIES, RECAP_RETRY_MS,
-    RECAP_SERVER_WINDOW_MS, recap_eligible, recap_is_asked_again, recap_retry_delay_ms, window_ms,
+    RECAP_WINDOW_FALLBACK_MS, recap_eligible, recap_is_asked_again, recap_retry_delay_ms,
+    window_ms,
 };
 use wardenlens_ui::stream::plan::answer;
 use wardenlens_ui::timeline::notice_for;
@@ -153,7 +154,7 @@ fn at_most_four_keys_each_for_an_amber_camera_and_an_eligible_event() {
                 assert_eq!(store.state(&name, NOW, window), Motion::Recent);
                 let e = store.recap_event(&name, NOW, window).unwrap();
                 assert_eq!(e.id, key);
-                assert!(NOW - e.ended_at < window.min(RECAP_SERVER_WINDOW_MS));
+                assert!(NOW - e.ended_at < window.min(RECAP_WINDOW_FALLBACK_MS));
             }
         }
         assert!(count <= MAX_RECAP_TILES, "{count} keys at window {window}");
@@ -238,7 +239,7 @@ fn the_key_is_stable_across_ticks_and_ends_at_the_shorter_window() {
     };
     for minutes in [1_u32, 5, 10, 11, 30, 120] {
         let window = window_ms(minutes);
-        let limit = window.min(RECAP_SERVER_WINDOW_MS);
+        let limit = window.min(RECAP_WINDOW_FALLBACK_MS);
         for now in [end, end + 1, end + limit - 1, end + limit, end + limit + 1] {
             let lists = store.lists(now, window);
             let want = (now - end < limit).then_some(5);
@@ -423,7 +424,7 @@ proptest! {
                 .filter(|(_, e)| e.camera == c && e.end.is_some() && e.reason < 3)
                 .map(|(i, e)| (e.end.unwrap(), u64::try_from(i).unwrap()))
                 .max()
-                .filter(|(end, _)| NOW - end < window.min(RECAP_SERVER_WINDOW_MS))
+                .filter(|(end, _)| NOW - end < window.min(RECAP_WINDOW_FALLBACK_MS))
                 .map(|(_, id)| id);
             let got = store.recap_event(&format!("c{c}"), NOW, window).map(|e| e.id);
             prop_assert_eq!(got, want, "camera {}", c);
