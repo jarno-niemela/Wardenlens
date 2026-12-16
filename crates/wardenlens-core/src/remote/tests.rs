@@ -133,3 +133,138 @@ fn memory_fake_reports_and_changes_state() {
         RemoteState::Up
     );
 }
+
+const KINDS: [ProbeKind; 12] = [
+    ProbeKind::NotConfigured,
+    ProbeKind::SocketMissing { default_path: true },
+    ProbeKind::SocketMissing {
+        default_path: false,
+    },
+    ProbeKind::Refused,
+    ProbeKind::TimedOut,
+    ProbeKind::Oversize,
+    ProbeKind::Malformed,
+    ProbeKind::Failed,
+    ProbeKind::Running,
+    ProbeKind::LoginRequired,
+    ProbeKind::Stopped,
+    ProbeKind::Other,
+];
+
+#[test]
+fn lowers_userspace_hazard_table_over_every_kind() {
+    for kind in KINDS {
+        let want = matches!(
+            kind,
+            ProbeKind::Stopped | ProbeKind::SocketMissing { default_path: true }
+        );
+        assert_eq!(lowers_userspace_hazard(kind), want, "{kind:?}");
+    }
+    assert!(!lowers_userspace_hazard(ProbeKind::Refused));
+    assert!(!lowers_userspace_hazard(ProbeKind::TimedOut));
+    assert!(!lowers_userspace_hazard(ProbeKind::Failed));
+    assert!(!lowers_userspace_hazard(ProbeKind::SocketMissing {
+        default_path: false
+    }));
+}
+
+#[test]
+fn probe_kind_from_probe_table() {
+    let rows = [
+        (ProbeOutcome::NotConfigured, ProbeKind::NotConfigured),
+        (
+            ProbeOutcome::SocketMissing,
+            ProbeKind::SocketMissing {
+                default_path: false,
+            },
+        ),
+        (
+            ProbeOutcome::SocketMissingAtDefault,
+            ProbeKind::SocketMissing { default_path: true },
+        ),
+        (ProbeOutcome::Refused, ProbeKind::Refused),
+        (ProbeOutcome::TimedOut, ProbeKind::TimedOut),
+        (ProbeOutcome::Oversize, ProbeKind::Oversize),
+        (ProbeOutcome::Malformed, ProbeKind::Malformed),
+        (ProbeOutcome::Failed, ProbeKind::Failed),
+        (ProbeOutcome::Backend("Running"), ProbeKind::Running),
+        (
+            ProbeOutcome::Backend("NeedsLogin"),
+            ProbeKind::LoginRequired,
+        ),
+        (
+            ProbeOutcome::Backend("NeedsMachineAuth"),
+            ProbeKind::LoginRequired,
+        ),
+        (ProbeOutcome::Backend("Stopped"), ProbeKind::Stopped),
+        (ProbeOutcome::Backend("stopped"), ProbeKind::Other),
+        (ProbeOutcome::Backend("STOPPED"), ProbeKind::Other),
+        (ProbeOutcome::Backend("Stopped "), ProbeKind::Other),
+        (ProbeOutcome::Backend(""), ProbeKind::Other),
+    ];
+    for (outcome, want) in rows {
+        assert_eq!(ProbeKind::from_probe(outcome), want, "{outcome:?}");
+    }
+}
+
+#[test]
+fn failed_is_unknown_and_never_down() {
+    assert_eq!(
+        RemoteState::from_probe(ProbeOutcome::Failed),
+        RemoteState::Unknown
+    );
+    assert_eq!(ProbeKind::Failed.state(), RemoteState::Unknown);
+}
+
+#[test]
+fn kind_state_table_keeps_every_existing_row() {
+    let rows = [
+        (ProbeKind::NotConfigured, RemoteState::NotConfigured),
+        (
+            ProbeKind::SocketMissing { default_path: true },
+            RemoteState::Down,
+        ),
+        (
+            ProbeKind::SocketMissing {
+                default_path: false,
+            },
+            RemoteState::Down,
+        ),
+        (ProbeKind::Refused, RemoteState::Down),
+        (ProbeKind::TimedOut, RemoteState::Down),
+        (ProbeKind::Oversize, RemoteState::Unknown),
+        (ProbeKind::Malformed, RemoteState::Unknown),
+        (ProbeKind::Failed, RemoteState::Unknown),
+        (ProbeKind::Running, RemoteState::Up),
+        (ProbeKind::LoginRequired, RemoteState::LoginRequired),
+        (ProbeKind::Stopped, RemoteState::Down),
+        (ProbeKind::Other, RemoteState::Unknown),
+    ];
+    assert_eq!(rows.len(), KINDS.len());
+    for (kind, want) in rows {
+        assert_eq!(kind.state(), want, "{kind:?}");
+    }
+}
+
+#[test]
+fn kind_is_text_free() {
+    // TYPE-1: a small Copy value with no heap or borrowed field.
+    assert!(std::mem::size_of::<ProbeKind>() <= 2);
+    let secret = "tskey-auth-SECRET100.example.ts.net";
+    let kind = ProbeKind::from_probe(ProbeOutcome::Backend(secret));
+    assert_eq!(kind, ProbeKind::Other);
+    assert!(!format!("{kind:?}").contains("SECRET"));
+    for k in KINDS {
+        let d = format!("{k:?}");
+        assert!(!d.contains('"'), "{d}");
+    }
+}
+
+#[test]
+fn probe_outcome_debug_covers_new_variants() {
+    assert_eq!(format!("{:?}", ProbeOutcome::Failed), "Failed");
+    assert_eq!(
+        format!("{:?}", ProbeOutcome::SocketMissingAtDefault),
+        "SocketMissingAtDefault"
+    );
+}
