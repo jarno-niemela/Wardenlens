@@ -18,8 +18,9 @@
 //!
 //! **Recap.** The tile's recap is keyed to the camera's latest *eligible* closed event (ADR 0008 section 10: `stopped`,
 //! `max_duration` and `source_lost` are; `restart` and `abandoned` are not, and an unknown reason is treated as not) that ended
-//! inside the user's window and inside the server's recap window ([`RECAP_SERVER_WINDOW_MS`], the default of
-//! `recap.window_secs`; the user's window can be up to 120 minutes). With no such event the tile is amber with its live
+//! inside the user's window and inside the server's recap window ([`MotionStore::recap_window_ms`]: the server's
+//! `recap.window_secs` from the capabilities document, [`RECAP_WINDOW_FALLBACK_MS`] when unknown; the user's window can be up to
+//! 120 minutes). With no such event the tile is amber with its live
 //! picture and `data-recap="none"`: no recap is asked for.
 //!
 //! **Recap slots.** At most [`MAX_RECAP_TILES`] tiles hold a recap. The slots go to cameras that are on the grid (the lists are
@@ -72,10 +73,11 @@ pub const MAX_LEDGER_ENTRIES: usize = 1024;
 /// the hour of the full-screen timeline, so the listing never depends on whether the preferences have arrived.
 pub const LIST_SPAN_MS: i64 = 120 * 60_000;
 
-/// The server's recap window, milliseconds: its default `recap.window_secs` (600, ADR 0008 section 10). The page has no way to
-/// read the configured value, so an event that ended longer ago than this is not asked for (a server set shorter answers `404`,
-/// which is final).
-pub const RECAP_SERVER_WINDOW_MS: i64 = 600_000;
+/// The server's recap window when the page does not know it, milliseconds: the default of `recap.window_secs` (600, ADR 0008
+/// section 10). The page reads the configured value from `limits.recap_window_secs` of the capabilities document (#618,
+/// [`MotionStore::set_recap_window_secs`]) and uses this only while that is missing or invalid, or until the document has
+/// answered. An event that ended longer ago than the window is not asked for (a server set shorter answers `404`, which is final).
+pub const RECAP_WINDOW_FALLBACK_MS: i64 = 600_000;
 /// How long a tile waits before asking for its recap again, milliseconds, after an answer that asking again can change: `425`
 /// (the event's recording is not indexed yet, up to 240 s, ADR 0008 section 10) or a busy or failing server. Any other refusal
 /// (`404`, `403`, `400`, `422`, `413`) is final for the event and not asked again ([`recap_is_asked_again`]).
@@ -527,6 +529,8 @@ pub struct Marker {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MotionStore {
     cameras: BTreeMap<String, BTreeMap<u64, Tracked>>,
+    /// The server's recap window, seconds, as the capabilities document gave it (validated by the caller); `None` until known.
+    recap_window_secs: Option<u32>,
 }
 
 /// The latest closed event of a camera inside the window.
@@ -553,6 +557,20 @@ impl MotionStore {
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the server's recap window from `limits.recap_window_secs` of the capabilities document (#618): `None` (not known, or
+    /// not valid) goes back to [`RECAP_WINDOW_FALLBACK_MS`]. A zero is not a window and is treated as `None`.
+    pub fn set_recap_window_secs(&mut self, secs: Option<u32>) {
+        self.recap_window_secs = secs.filter(|s| *s > 0);
+    }
+
+    /// The server's recap window in milliseconds: what the capabilities document said, else [`RECAP_WINDOW_FALLBACK_MS`].
+    pub fn recap_window_ms(&self) -> i64 {
+        self.recap_window_secs
+            .map_or(RECAP_WINDOW_FALLBACK_MS, |s| {
+                i64::from(s).saturating_mul(1000)
+            })
     }
 
     /// Takes one event (from the listing or the socket): new events are added, a known event is closed if the message
@@ -755,7 +773,7 @@ impl MotionStore {
     }
 
     /// The event whose recap the server serves for `camera` (its latest eligible closed event) when it ended inside the user's
-    /// window and inside [`RECAP_SERVER_WINDOW_MS`]: the latest end, then the highest id.
+    /// window and inside [`MotionStore::recap_window_ms`]: the latest end, then the highest id.
     ///
     /// **Latest end here, newest start there.** The server's `/recap` (`wardenlens-api` `clips.rs`) takes the eligible event with
     /// the newest *start* and the page asks for the camera's recap, not for an event. The two picks differ when an event that
@@ -765,7 +783,7 @@ impl MotionStore {
     /// without changing the server's pick. Both are of the same camera and inside the window; the key is only the trigger of
     /// a fetch, never a claim about the clip's content.
     pub fn recap_event(&self, camera: &str, now_ms: i64, window_ms: i64) -> Option<RecentEvent> {
-        let window = window_ms.min(RECAP_SERVER_WINDOW_MS);
+        let window = window_ms.min(self.recap_window_ms());
         self.cameras
             .get(camera)?
             .iter()
@@ -843,13 +861,13 @@ impl MotionStore {
     }
 
     /// Whether `(camera, event)` can still be asked for: the store holds it, closed, with an end the server's recap window
-    /// ([`RECAP_SERVER_WINDOW_MS`]) still covers. The ledger drops the entries for which this is false ([`RecapLedger::retain`]).
+    /// ([`MotionStore::recap_window_ms`]) still covers. The ledger drops the entries for which this is false ([`RecapLedger::retain`]).
     pub fn recap_candidate(&self, camera: &str, event: u64, now_ms: i64) -> bool {
         self.cameras
             .get(camera)
             .and_then(|events| events.get(&event))
             .and_then(|e| e.ended)
-            .is_some_and(|end| is_recent(end, now_ms, RECAP_SERVER_WINDOW_MS))
+            .is_some_and(|end| is_recent(end, now_ms, self.recap_window_ms()))
     }
 }
 

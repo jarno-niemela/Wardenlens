@@ -11,8 +11,22 @@ use wardenlens_core::camera::{
     Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, LastFailure, LinkStatus,
 };
 use wardenlens_core::connection::{ConnectionState, FailureKind};
+use wardenlens_core::remote::{RemoteState, RemoteStatus};
 use wardenlens_core::storage::{StorageSnapshot, StorageStatus, StorageStatusError};
 use wardenlens_core::time::Timestamp;
+
+/// The remote-access state while the service has no remote-access configuration key and no
+/// tailscaled adapter (#380 builds the probe): always [`RemoteState::NotConfigured`], which is true
+/// of this build: it never opens a tailscaled socket (ADR 0015 section 10). It is not a probe and
+/// does no I/O. #380 replaces it with the adapter's handle when `remote.access` exists.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NoRemote;
+
+impl RemoteStatus for NoRemote {
+    fn current(&self) -> RemoteState {
+        RemoteState::NotConfigured
+    }
+}
 
 /// The cameras that were registered when the service started (host and name read from the vault
 /// once, at start-up; there is no hot reload). A [`Camera`] holds no credential.

@@ -41,7 +41,7 @@ impl Transport for &Fake {
         self.seen.borrow_mut().push(req);
         std::future::ready(Ok(Response {
             status: 200,
-            body: br#"{"status":"ok"}"#.to_vec(),
+            body: br#"{"status":"ok","remote":"up"}"#.to_vec(),
             retry_after: None,
         }))
     }

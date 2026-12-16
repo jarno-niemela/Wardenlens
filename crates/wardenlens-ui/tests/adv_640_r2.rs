@@ -100,7 +100,7 @@ fn a_401_keeps_its_code_and_retry_after_through_the_hook_and_any_401_body_runs_i
 fn the_hook_runs_once_per_401_over_many_calls_and_never_for_a_success() {
     let runs = Rc::new(Cell::new(0));
     let bad = Fake::new(401, "");
-    let good = Fake::new(200, r#"{"status":"ok"}"#);
+    let good = Fake::new(200, r#"{"status":"ok","remote":"up"}"#);
     let c401 = hooked(&bad, &runs);
     let c200 = hooked(&good, &runs);
     for i in 1..=50_u32 {

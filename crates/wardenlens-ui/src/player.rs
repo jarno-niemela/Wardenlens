@@ -116,7 +116,7 @@ const CAPABILITIES_TIMEOUT_MS: i32 = 5_000;
 /// every tile: the first caller starts the fetch, the others wait for it. A fetch that fails, times out or answers
 /// something that is not the document knows nothing ([`Capabilities::NONE`]), so the tile detects as it did before; the
 /// failure is kept for the page like an answer (no tile re-asks).
-async fn page_capabilities(session: RwSignal<SessionState>) -> Capabilities {
+pub(crate) async fn page_capabilities(session: RwSignal<SessionState>) -> Capabilities {
     if let Some(known) = CAPABILITIES.with(Cell::get) {
         return known;
     }

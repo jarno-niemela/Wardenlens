@@ -597,6 +597,10 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
   it on a session change is a follow-up. `limits.recap_max_secs` is the cap the recap route really applies,
   `min(recap.max_secs, clip.max_span_secs)` (`ClipLimits::recap_cap_secs`, one accessor used by the route and the
   document), not the raw configured value.
+  *Amended by #618 (the page reads the recap window).* The live grid reads `limits.recap_window_secs` from the same
+  one fetch: a whole number of seconds from 1 to 3600 (the top of `recap.window_secs`) sets the window inside which an amber
+  tile asks for a recap; a value that is missing, null, zero, negative, not an integer or above 3600 is ignored and the
+  600 s default is used (`motion::RECAP_WINDOW_FALLBACK_MS`). The user's window still bounds it from above.
 - **Client live-edge policy** (also what the measurement used; the player task keeps it): `sourceBuffer.mode = 'segments'`;
   every 100 ms, if `currentTime` is outside the buffered range or more than 1.0 s behind its end, seek to `end - 0.15 s`
   (this also hops loss gaps); `playbackRate = 1.1` while more than 0.4 s behind, else 1.0; `play()`; every 10 s

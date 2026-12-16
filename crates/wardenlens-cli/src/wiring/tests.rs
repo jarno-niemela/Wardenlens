@@ -523,6 +523,21 @@ async fn a_service_without_cameras_serves_the_api() {
     svc.shutdown().await.1.unwrap();
 }
 
+/// Until the tailscaled adapter exists (#380) the service wires no remote-access source, so the
+/// open health route says `not_configured`: the production wiring reaches the handler (#377).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_health_body_reports_remote_not_configured() {
+    let site = Site::new();
+    let svc = site.start::<Fake>(Vec::new(), quick()).await;
+    let (status, body) = svc.get("/api/v1/health").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        serde_json::json!({"status": "ok", "remote": "not_configured"})
+    );
+    svc.shutdown().await.1.unwrap();
+}
+
 /// The ENOSPC wake: a rising edge sends one tick; staying true sends no more; a new edge sends
 /// again; the task ends when the sender of the channel is dropped. Nothing here sleeps: the
 /// predicate counts the states it has judged, so "no tick" is asserted only after the task has

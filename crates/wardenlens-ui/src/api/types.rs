@@ -245,6 +245,22 @@ api_enum! {
     }
 }
 
+api_enum! {
+    /// The remote-access state the health body reports (ADR 0015 section 10).
+    RemoteState {
+        /// Remote access is off, or no source was wired.
+        NotConfigured = "not_configured",
+        /// tailscaled is running.
+        Up = "up",
+        /// tailscaled needs a login or machine approval.
+        LoginRequired = "login_required",
+        /// tailscaled is missing, refused, timed out or stopped.
+        Down = "down",
+        /// Anything else.
+        Unknown = "unknown",
+    }
+}
+
 api_type! {
     /// The vendor and model of a camera.
     ModelDto = "ModelDto" {
@@ -324,6 +340,8 @@ api_type! {
     Health = "Health" {
         /// Always `ok` when the service answers.
         status: String,
+        /// The remote-access state (ADR 0015 section 10).
+        remote: RemoteState,
     }
 }
 
@@ -580,6 +598,10 @@ pub const ENUMS: &[EnumInfo] = &[
     EnumInfo {
         schema: "FailureKindDto",
         values: FailureKind::VALUES,
+    },
+    EnumInfo {
+        schema: "RemoteStateDto",
+        values: RemoteState::VALUES,
     },
     EnumInfo {
         schema: "StorageTierDto",
