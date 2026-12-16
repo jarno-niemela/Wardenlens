@@ -831,7 +831,10 @@ mod tests {
 
     #[test]
     fn body_cap_is_an_error_not_a_truncation() {
-        let at_cap = format!("{{\"status\":\"{}\"}}", "a".repeat(MAX_BODY - 13));
+        let at_cap = format!(
+            "{{\"status\":\"{}\",\"remote\":\"up\"}}",
+            "a".repeat(MAX_BODY - 27)
+        );
         assert_eq!(at_cap.len(), MAX_BODY);
         let fake = Fake::ok(200, &at_cap);
         assert!(block_on(Client::new(&fake).get::<Health>(&HEALTH, &[], &[])).is_ok());
