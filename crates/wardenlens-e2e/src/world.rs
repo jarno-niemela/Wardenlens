@@ -483,6 +483,12 @@ impl World {
         lock_list(&self.unavailable).push(path.to_owned());
     }
 
+    /// Undoes [`World::answer_503_on`] for `path`: from the next request on the route answers as usual (#717: a server that
+    /// recovers). A path never set is left alone.
+    pub fn stop_answering_503_on(&self, path: &str) {
+        lock_list(&self.unavailable).retain(|p| p != path);
+    }
+
     /// Whether [`World::answer_503_on`] was set for `path`.
     pub(crate) fn answers_503(&self, path: &str) -> bool {
         lock_list(&self.unavailable).iter().any(|p| p == path)

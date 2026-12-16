@@ -592,9 +592,17 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
   the server** (a TLS-terminating proxy reports `tls: false`, and an h2c upstream `h2` while the browser speaks
   HTTP/1.1 to the proxy), not the browser's connection, so only the page can know that its own connection is HTTP/1.x
   and has the browser's pool of about 6 connections per host to protect; the server's `http` advice may only move a
-  page that could not tell. **The result of the one fetch is kept for the life of the page, a failure included** (a
-  `401` or `503` answer, a timeout, a body that is not the document: every tile then detects, as before #570); clearing
-  it on a session change is a follow-up. `limits.recap_max_secs` is the cap the recap route really applies,
+  page that could not tell. **A document is kept for the life of the page** (nothing in it is per user).
+  *Amended by #717 (the failure cache).* **A failure is kept only for the session it happened under**: a `401` or `503`
+  answer, a timeout, a network error or a body that is not the document makes every tile detect, as before #570, until
+  the session changes. The session is the CSRF token of the signed-in session (`None` when signed out): a sign-in after a
+  `401`, or any other new token, asks again at once, without a page load. A **transient** failure (a `5xx` or `429`, a
+  network error, the 5 s timeout) is also asked again after a backoff of **10 s** (longer than the timeout, so a retry
+  never overlaps the fetch it follows), on the next tile that asks; a failure that cannot change (a `401`, another status, a
+  body that is not JSON) is not retried under the same session. **A session gets at most two fetches** (the first and one
+  retry), so a server that keeps failing is asked a bounded number of times; a new session starts again at one. Only the
+  fetch in flight settles the cache (a ticket per fetch), so a late timeout of an earlier fetch cannot end a retry. The rules
+  are the pure `stream::capabilities_cache::Cache`; the browser test is `tests/capabilities_717.rs`. `limits.recap_max_secs` is the cap the recap route really applies,
   `min(recap.max_secs, clip.max_span_secs)` (`ClipLimits::recap_cap_secs`, one accessor used by the route and the
   document), not the raw configured value.
   *Amended by #618 (the page reads the recap window).* The live grid reads `limits.recap_window_secs` from the same

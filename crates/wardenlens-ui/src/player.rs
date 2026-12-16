@@ -34,6 +34,7 @@ use crate::session::{
 };
 use crate::stream::boxes::BoxReader;
 use crate::stream::capabilities::Capabilities;
+use crate::stream::capabilities_cache::{Cache as CapabilitiesCache, Failure, Step};
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{
     Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, ends_session,
@@ -78,10 +79,10 @@ impl Status {
 thread_local! {
     /// The page's protocol, read once (`None` until first asked).
     static PROTOCOL: Cell<Option<Protocol>> = const { Cell::new(None) };
-    /// What the server said about the page's connection (the live capabilities document, #570): `None` until the one
-    /// fetch of the page has finished, then what it gave (nothing known when it failed).
-    static CAPABILITIES: Cell<Option<Capabilities>> = const { Cell::new(None) };
-    /// The one capabilities fetch in flight: every tile that asks while it runs waits on this promise.
+    /// What the server said about the page's connection (the live capabilities document, #570, #717): the document for the
+    /// life of the page, a failure for its session only (`CapabilitiesCache`).
+    static CAPABILITIES: RefCell<CapabilitiesCache> = const { RefCell::new(CapabilitiesCache::new()) };
+    /// The capabilities fetch in flight: every tile that asks while it runs waits on this promise.
     static CAPABILITIES_WAIT: RefCell<Option<js_sys::Promise>> = const { RefCell::new(None) };
     /// Tiles that hold an HTTP live stream now.
     static HTTP_OPEN: Cell<usize> = const { Cell::new(0) };
@@ -109,61 +110,67 @@ fn page_protocol() -> Protocol {
 }
 
 /// How long a tile waits for the capabilities before it detects instead, milliseconds. A server that does not answer
-/// must not hold every tile back; an answer that comes later is ignored (the page then detects for good).
+/// must not hold every tile back; an answer that comes later is ignored (the timeout is a transient failure: the page detects,
+/// and asks again after the backoff of `CapabilitiesCache`).
 const CAPABILITIES_TIMEOUT_MS: i32 = 5_000;
 
-/// What the server says about the page's connection, fetched **once per page** (ADR 0008 section 8, #570) and shared by
-/// every tile: the first caller starts the fetch, the others wait for it. A fetch that fails, times out or answers
-/// something that is not the document knows nothing ([`Capabilities::NONE`]), so the tile detects as it did before; the
-/// failure is kept for the page like an answer (no tile re-asks).
+/// What the server says about the page's connection (ADR 0008 section 8, #570, #717), shared by every tile: the first
+/// caller starts the fetch, the others wait for it. The document is kept for the life of the page. A fetch that fails, times
+/// out or answers something that is not the document knows nothing ([`Capabilities::NONE`]), so the tile detects as it did
+/// before; that failure is kept for the session it happened under, and a new session (another CSRF token: a sign-in after a
+/// `401`) or, for a transient failure, the backoff of `CapabilitiesCache` asks again, at most twice per session.
 pub(crate) async fn page_capabilities(session: RwSignal<SessionState>) -> Capabilities {
-    if let Some(known) = CAPABILITIES.with(Cell::get) {
-        return known;
+    let token = session_token(session);
+    let step = CAPABILITIES.with(|c| c.borrow_mut().ask(token.as_deref(), monotonic_ms()));
+    let waiting = match step {
+        Step::Use(known) => return known,
+        Step::Wait => CAPABILITIES_WAIT.with(|slot| slot.borrow().clone()),
+        Step::Fetch(ticket) => {
+            let promise = start_capabilities_fetch(session, ticket);
+            CAPABILITIES_WAIT.with(|slot| *slot.borrow_mut() = Some(promise.clone()));
+            Some(promise)
+        }
+    };
+    if let Some(waiting) = waiting {
+        // The promise only resolves (never rejects); the answer is read from the cache, so its value is not needed.
+        let _ = JsFuture::from(waiting).await;
     }
-    let waiting = CAPABILITIES_WAIT.with(|slot| {
-        slot.borrow_mut()
-            .get_or_insert_with(|| start_capabilities_fetch(session))
-            .clone()
-    });
-    // The promise only resolves (never rejects); the answer is read from CAPABILITIES, so its value is not needed.
-    let _ = JsFuture::from(waiting).await;
-    CAPABILITIES.with(Cell::get).unwrap_or(Capabilities::NONE)
+    CAPABILITIES.with(|c| c.borrow().known())
 }
 
-/// Starts the fetch and its timeout, and returns the promise both settle (the first one wins).
-fn start_capabilities_fetch(session: RwSignal<SessionState>) -> js_sys::Promise {
+/// Starts the fetch of `ticket` and its timeout, and returns the promise both settle (the first one wins).
+fn start_capabilities_fetch(session: RwSignal<SessionState>, ticket: u32) -> js_sys::Promise {
     let wake: Rc<RefCell<Option<js_sys::Function>>> = Rc::new(RefCell::new(None));
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         *wake.borrow_mut() = Some(resolve);
     });
     let settle = {
         let wake = Rc::clone(&wake);
-        Rc::new(move |known: Capabilities| {
-            if CAPABILITIES.with(Cell::get).is_none() {
-                CAPABILITIES.with(|c| c.set(Some(known)));
-                if let Some(resolve) = wake.borrow().as_ref() {
-                    // `call0` on a promise resolver cannot fail in a way a tile could act on; waiters then read CAPABILITIES.
-                    let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
-                }
+        Rc::new(move |outcome: Result<Capabilities, Failure>| {
+            let counted =
+                CAPABILITIES.with(|c| c.borrow_mut().settle(ticket, outcome, monotonic_ms()));
+            if counted && let Some(resolve) = wake.borrow().as_ref() {
+                // `call0` on a promise resolver cannot fail in a way a tile could act on; waiters then read the cache.
+                let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
             }
         })
     };
     {
         let settle = Rc::clone(&settle);
         spawn_local(async move {
-            let known = match authed_client(session)
+            let outcome = match authed_client(session)
                 .get::<serde_json::Value>(&GET_LIVE_CAPABILITIES, &[], &[])
                 .await
             {
-                Ok(document) => Capabilities::from_value(&document),
-                Err(_) => Capabilities::NONE,
+                Ok(document) => Ok(Capabilities::from_value(&document)),
+                Err(error) => Err(Failure::of(&error)),
             };
-            settle(known);
+            settle(outcome);
         });
     }
     spawn_local(async move {
         sleep_ms(CAPABILITIES_TIMEOUT_MS).await;
-        settle(Capabilities::NONE);
+        settle(Err(Failure::Transient));
     });
     promise
 }
