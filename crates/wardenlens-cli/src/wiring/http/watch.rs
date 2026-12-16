@@ -1,7 +1,8 @@
 //! Which of the bytes HTTP/2 writes are response body (#704).
 //!
-//! hyper polls a response body into h2's send buffer (up to `max_send_buf_size`, 400 KiB) and
-//! drops it at its end, long before the last byte has left the socket. "A stream is open until
+//! hyper polls a response body into h2's send buffer (`max_send_buf_size`, 400 KiB, **plus the last
+//! chunk polled**: a single-chunk body is buffered whole, whatever its size) and drops it at its
+//! end, long before the last byte has left the socket. "A stream is open until
 //! its body is polled to the end" therefore lets the h2 idle bound close a connection that is
 //! still sending the tail of a download to a slow reader. Neither hyper nor h2 says when a
 //! stream's last `DATA` frame has gone out, so the connection's own output is watched instead:
@@ -15,6 +16,16 @@
 //! this server produced. A reader that stops reading is cut by the write stall; one that stops
 //! granting flow-control window leaves no `DATA` going out, and the idle bound closes the
 //! connection `h2_idle` after the last `DATA` byte.
+//!
+//! **Residual, stated:** a peer that grants one byte of window per under-`h2_idle` seconds to a
+//! response tail (a window drip), or sends a cheap request every under-`h2_idle` seconds, holds
+//! its connection for as long as it likes: about `h2_idle` times the tail's bytes, and the
+//! tail is the last chunk polled plus up to 400 KiB (a single-chunk body: the whole body). The
+//! real bound is the connection cap (`MAX_CONNECTIONS`, ADR 0004 section 9). A stream held at
+//! window 0 before its body is polled is held just as long (as before #704).
+//!
+//! The same wrapper feeds the keep-alive judgement (`super::track::unresponsive`): it notes the
+//! write of a `PING` request, any accepted write, and any byte read from the peer.
 
 use std::io::{self, IoSlice};
 use std::pin::Pin;
@@ -28,6 +39,9 @@ use super::track::ActivityTx;
 const HEADER: usize = 9;
 /// Frame type of `DATA` (RFC 9113 section 6.1).
 const DATA: u8 = 0;
+/// Frame type of `PING` (RFC 9113 section 6.7) and its `ACK` flag.
+const PING: u8 = 6;
+const ACK: u8 = 1;
 
 /// Follows h2 frame boundaries over an arbitrary split of the byte stream, counting `DATA`
 /// payload bytes. Keeps nine bytes of state and never buffers the payload.
@@ -39,6 +53,8 @@ struct FrameCounter {
     left: usize,
     /// The current frame is `DATA`.
     data: bool,
+    /// `PING` requests (not acks) whose header has gone by since [`Self::take_pings`].
+    pings: usize,
 }
 
 impl FrameCounter {
@@ -71,7 +87,10 @@ impl FrameCounter {
             }
             if self.head_len >= HEADER {
                 self.head_len = 0;
-                let [len0, len1, len2, ty, ..] = self.head;
+                let [len0, len1, len2, ty, flags, ..] = self.head;
+                if ty == PING && flags & ACK == 0 {
+                    self.pings = self.pings.saturating_add(1);
+                }
                 let len = u32::from_be_bytes([0, len0, len1, len2]);
                 self.left = usize::try_from(len).unwrap_or(usize::MAX);
                 self.data = ty == DATA;
@@ -79,14 +98,25 @@ impl FrameCounter {
         }
         seen
     }
+
+    /// How many `PING` requests went by since the last call.
+    fn take_pings(&mut self) -> usize {
+        std::mem::take(&mut self.pings)
+    }
 }
 
 /// The stream hyper's HTTP/2 connection writes to, reporting `DATA` writes (see the module).
-/// Off (a pass-through) for HTTP/1, whose bytes are no frames.
+/// A pass-through when the connection can only be HTTP/1 (`frames` is `None`). On the plain
+/// auto listener (`Alpn::Unspecified`) it is on for HTTP/1 connections too, since the protocol is
+/// known only from the first bytes: their text is then parsed as frames, which is junk but
+/// harmless, because every report is gated on the connection having served an HTTP/2 request
+/// (`Activity::h2`), which an HTTP/1 connection never does.
 pub(super) struct Watched<T> {
     inner: T,
     /// `Some` while the stream is HTTP/2.
     frames: Option<(FrameCounter, ActivityTx)>,
+    /// A `PING` request was written and no byte has been read from the peer since.
+    pinged: bool,
 }
 
 impl<T> Watched<T> {
@@ -94,6 +124,7 @@ impl<T> Watched<T> {
         Self {
             inner,
             frames: h2.map(|tx| (FrameCounter::default(), tx)),
+            pinged: false,
         }
     }
 
@@ -102,6 +133,9 @@ impl<T> Watched<T> {
         let Some((counter, tx)) = self.frames.as_mut() else {
             return;
         };
+        if n == 0 {
+            return;
+        }
         let mut data = 0usize;
         for b in bufs {
             if n == 0 {
@@ -114,6 +148,11 @@ impl<T> Watched<T> {
         if data > 0 {
             super::track::data_sent(tx);
         }
+        if counter.take_pings() > 0 {
+            super::track::ping_sent(tx);
+            self.pinged = true;
+        }
+        super::track::written(tx);
     }
 }
 
@@ -123,7 +162,19 @@ impl<T: AsyncRead + Unpin> AsyncRead for Watched<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.inner).poll_read(cx, buf);
+        // Any byte from the peer answers the keep-alive question "is it there?".
+        if this.pinged
+            && matches!(r, Poll::Ready(Ok(())))
+            && buf.filled().len() > before
+            && let Some((_, tx)) = this.frames.as_ref()
+        {
+            this.pinged = false;
+            super::track::peer_heard(tx);
+        }
+        r
     }
 }
 
@@ -258,6 +309,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ping_request_starts_the_keep_alive_clock_and_a_byte_from_the_peer_ends_it() {
+        use tokio::io::AsyncReadExt;
+        let (tx, _rx) = super::super::track::tracker();
+        tx.send_modify(|a| a.h2 = true);
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let mut w = Watched::new(near, Some(tx.clone()));
+        let mut ack = frame(PING, &[0; 8]);
+        ack[4] = ACK;
+        w.write_all(&ack).await.unwrap();
+        assert!(tx.borrow().ping.is_none(), "an ack is not a request");
+        assert!(tx.borrow().wrote.is_some(), "a write is progress");
+        w.write_all(&frame(PING, &[0; 8])).await.unwrap();
+        assert!(tx.borrow().ping.is_some());
+        // A read that returns nothing yet is no answer.
+        let mut b = [0u8; 4];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), w.read(&mut b))
+                .await
+                .is_err()
+        );
+        assert!(tx.borrow().ping.is_some());
+        tokio::io::AsyncWriteExt::write_all(&mut far, &[1])
+            .await
+            .unwrap();
+        assert_eq!(w.read(&mut b).await.unwrap(), 1);
+        assert!(tx.borrow().ping.is_none());
+    }
+
+    #[tokio::test]
     async fn control_frames_are_not_reported_and_neither_is_h1() {
         let mut control = frame(6, &[0; 8]);
         control.extend(frame(4, &[]));
@@ -267,5 +347,116 @@ mod tests {
             assert_eq!(changes(&control, control.len(), true, vectored).await, 0);
             assert_eq!(changes(&frame(DATA, &[1; 40]), 5, false, vectored).await, 0);
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::many_single_char_names,
+    reason = "test code: a deterministic frame generator over small, bounded counters"
+)]
+mod adv_704 {
+    use super::*;
+
+    /// A deterministic generator (no clock, no `rand`).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: u64) -> usize {
+            usize::try_from(self.next() % n).unwrap()
+        }
+    }
+
+    /// A random server frame stream and its `DATA` payload byte count (the oracle).
+    fn random_stream(g: &mut Lcg) -> (Vec<u8>, usize) {
+        let mut out = Vec::new();
+        let mut data = 0;
+        for _ in 0..g.below(40) {
+            let ty = [0u8, 0, 0, 1, 3, 4, 6, 7, 8, 9, 0xff][g.below(11)];
+            let len = match g.below(4) {
+                0 => 0,
+                1 => g.below(16),
+                2 => g.below(20_000),
+                _ => 16_384,
+            };
+            let payload: Vec<u8> = (0..len)
+                .map(|_| u8::try_from(g.below(256)).unwrap())
+                .collect();
+            let l = u32::try_from(len).unwrap().to_be_bytes();
+            out.extend_from_slice(&l[1..]);
+            out.extend_from_slice(&[ty, u8::try_from(g.below(256)).unwrap(), 0, 0, 0, 1]);
+            out.extend_from_slice(&payload);
+            if ty == DATA {
+                data += len;
+            }
+        }
+        (out, data)
+    }
+
+    #[test]
+    fn random_streams_random_splits_match_the_oracle() {
+        let mut g = Lcg(0x704);
+        for case in 0..400 {
+            let (s, want) = random_stream(&mut g);
+            let mut c = FrameCounter::default();
+            let mut rest = &s[..];
+            let mut got = 0;
+            while !rest.is_empty() {
+                let k = 1 + g.below(u64::try_from(rest.len()).unwrap().min(40_000));
+                got += c.feed(&rest[..k]);
+                rest = &rest[k..];
+            }
+            assert_eq!(got, want, "case {case}");
+            assert_eq!(
+                (c.head_len, c.left),
+                (0, 0),
+                "case {case}: not at a boundary"
+            );
+        }
+    }
+
+    /// Vectored writes that the stream accepts only partly (`n` below the total, cutting a
+    /// slice) feed exactly the accepted prefix, in order.
+    #[tokio::test]
+    async fn partial_vectored_acceptance_feeds_exactly_the_accepted_prefix() {
+        let mut g = Lcg(0x7041);
+        for case in 0..200 {
+            let (s, want) = random_stream(&mut g);
+            let (tx, _rx) = super::super::track::tracker();
+            let mut w = Watched::new(tokio::io::sink(), Some(tx));
+            let mut rest = &s[..];
+            while !rest.is_empty() {
+                let a = g.below(u64::try_from(rest.len()).unwrap() + 1);
+                let b = g.below(u64::try_from(rest.len() - a).unwrap() + 1);
+                let (x, yz) = rest.split_at(a);
+                let (y, z) = yz.split_at(b);
+                let bufs = [IoSlice::new(x), IoSlice::new(y), IoSlice::new(z)];
+                let n = 1 + g.below(u64::try_from(rest.len()).unwrap());
+                w.accepted(&bufs, n);
+                rest = &rest[n..];
+            }
+            let (c, _) = w.frames.as_ref().unwrap();
+            assert_eq!((c.head_len, c.left), (0, 0), "case {case}: desynced");
+            let _ = want;
+        }
+    }
+
+    /// A write the inner stream reports as larger than the buffer (a misbehaving stream) does
+    /// not panic or over-read.
+    #[test]
+    fn an_n_beyond_the_buffers_is_clamped() {
+        let (tx, _rx) = super::super::track::tracker();
+        let mut w = Watched::new(tokio::io::sink(), Some(tx));
+        let f = [0u8, 0, 2, DATA, 0, 0, 0, 0, 1, 7, 7];
+        w.accepted(&[IoSlice::new(&f)], usize::MAX);
+        let (c, _) = w.frames.as_ref().unwrap();
+        assert_eq!((c.head_len, c.left), (0, 0));
     }
 }

@@ -551,7 +551,7 @@ async fn read_until_closed<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
 }
 
-/// #704 criterion 1 and 3: a body hyper has finished with (200 KiB, buffered in h2 at once) to a
+/// #704 criterion 3 and 4: a body hyper has finished with (200 KiB, buffered in h2 at once) to a
 /// reader whose flow-control window never opens beyond 64 KiB. The rest of it can never go out,
 /// so the connection is closed `h2_idle` after the last `DATA` byte that did (a stream that
 /// ended is not open), not at once and not for ever, though the peer answers every `PING`.

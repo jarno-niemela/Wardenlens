@@ -27,10 +27,21 @@
 //!   - the **h2 idle** bound: an HTTP/2 connection with no open stream for `h2_idle` gets
 //!     `GOAWAY` and is closed, and one that sends no request in `header_read_timeout` too
 //!     (`track`). A stream ends for it when hyper has polled the body to its end, which is when
-//!     h2 has *buffered* the tail (up to 400 KiB), not sent it: so `DATA` that h2 writes after
-//!     that restarts the clock too (`watch`, #704), and only `DATA` does (a `PING` ack must not).
-//!     TLS buffers at most 16 KiB of plaintext (`TlsAcceptor::accept`) so that a keep-alive
-//!     `PING` does not wait behind a slow reader's whole buffer;
+//!     h2 has *buffered* the tail (400 KiB, plus the last chunk polled: a single-chunk body is
+//!     buffered whole), not sent it: so `DATA` that h2 writes after that restarts the clock too
+//!     (`watch`, #704), and only `DATA` does (a `PING` ack must not). TLS buffers at most 16 KiB
+//!     of plaintext (`TlsAcceptor::accept`) so that a keep-alive `PING` is not queued behind a
+//!     slow reader's whole buffer. **Residuals, bounded by the connection cap** (`MAX_CONNECTIONS`,
+//!     ADR 0004 section 9): a peer that sends a cheap request every under-30 s, or grants one byte
+//!     of window every under-30 s to a response tail, holds its connection for as long as it
+//!     likes (a window drip: about 30 s times the tail's bytes);
+//!   - the **h2 keep-alive** (#704): hyper sends the `PING` every `H2_KEEP_ALIVE_INTERVAL`, but
+//!     the verdict is `track::unresponsive`'s, not hyper's own timeout (set to a day so that it
+//!     never fires first). The peer is dead when `H2_KEEP_ALIVE_TIMEOUT` has passed since the
+//!     `PING` was *written*, no byte has come from the peer **and** no write was accepted
+//!     meanwhile. hyper's timeout counts from the `PING`'s queueing, so a steady slow reader of
+//!     a large body, whose `PING` waits behind the buffered body in the kernel's socket buffers
+//!     (any size: about 10 s of the reader's rate is enough), was cut though it was reading;
 //!   - the **abort handle** (`wardenlens_api::ConnectionControl`, a request extension): `GOAWAY`,
 //!     then a hard close after [`ABORT_GRACE`]; also the way a public asset response gets its
 //!     total deadline (`asset_deadline`).
@@ -78,7 +89,7 @@ use wardenlens_tls::TlsAcceptor;
 use self::exec::{SharedTasks, TaskSet};
 use self::secure::{Alpn, Served};
 use self::stall::{SocketCell, StallIo, locked};
-use self::track::{Tracking, idle, tracker};
+use self::track::{Tracking, idle, tracker, unresponsive};
 use self::watch::Watched;
 
 /// Open connections allowed at once (ADR 0004). A hostile LAN peer can fill them and deny the
@@ -404,7 +415,7 @@ impl Protocols {
                     .max_pending_accept_reset_streams(H2_MAX_PENDING_RESETS)
                     .max_send_buf_size(H2_SEND_BUF)
                     .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
-                    .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT);
+                    .keep_alive_timeout(H2_HYPER_KEEP_ALIVE_TIMEOUT);
                 Conn::H2(Box::pin(h2.serve_connection(io, service)))
             }
             (Some(limits), Alpn::Unspecified) => {
@@ -426,7 +437,7 @@ impl Protocols {
                     .max_pending_accept_reset_streams(H2_MAX_PENDING_RESETS)
                     .max_send_buf_size(H2_SEND_BUF)
                     .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
-                    .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT);
+                    .keep_alive_timeout(H2_HYPER_KEEP_ALIVE_TIMEOUT);
                 Conn::Auto(Box::pin(
                     auto.serve_connection_with_upgrades(io, service)
                         .into_owned(),
@@ -456,8 +467,14 @@ pub(crate) const H2_MAX_PENDING_RESETS: usize = 20;
 pub(crate) const H2_SEND_BUF: usize = 400 * 1024;
 /// ADR 0008 section 4: `keep_alive_interval` 20 s.
 pub(crate) const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
-/// ADR 0008 section 4: `keep_alive_timeout` 10 s.
+/// ADR 0008 section 4: `keep_alive_timeout` 10 s, **enforced by `track::unresponsive`**, not by
+/// hyper (#704): it counts from the `PING`'s write and only when the connection has also accepted
+/// no write meanwhile, which hyper's timeout (from the `PING`'s queueing, whatever the body
+/// buffered ahead of it) cannot tell, and so cut a steady slow reader of a large body.
 pub(crate) const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// What hyper itself is told as `keep_alive_timeout`: a day, so that it never fires first. hyper
+/// still needs a value to send the `PING`s; the judgement is `track::unresponsive`'s.
+const H2_HYPER_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_hours(24);
 
 /// One served connection, whichever protocol machinery runs it.
 enum Conn<S> {
@@ -618,7 +635,9 @@ impl Connection {
             forced,
         } = wired;
         let (activity, watcher) = tracker();
-        // HTTP/2 output is watched for the tail of a body (`watch`); HTTP/1's is no frames.
+        // HTTP/2 output is watched for the tail of a body and for keep-alive `PING`s (`watch`). It is
+        // on for HTTP/1 too on the plain auto listener, where the protocol is not known yet; that
+        // is harmless, see `Watched`.
         let io = TokioIo::new(Watched::new(
             served,
             (limits.http2 && alpn != Alpn::Http1).then(|| Arc::clone(&activity)),
@@ -629,6 +648,7 @@ impl Connection {
             conn: self.protocols.serve(io, service, exec.clone(), alpn),
             _release: release,
         };
+        let mut dead = pin!(unresponsive(watcher.clone(), H2_KEEP_ALIVE_TIMEOUT));
         let mut idle = pin!(idle(watcher, limits.header_read_timeout, limits.h2_idle));
         let mut closing = false;
         let mut draining = false;
@@ -651,6 +671,9 @@ impl Connection {
                     draining = true;
                     live.conn.graceful();
                 }
+                // An HTTP/2 peer that has gone silent: nothing to say goodbye to (hyper's own
+                // keep-alive timeout ended the connection the same way).
+                () = &mut dead => break Err("the peer did not answer a keep-alive PING".to_owned()),
                 () = at(force_close_at) => break Err("closed after the abort grace".to_owned()),
                 () = self.force.cancelled() => break Err("torn down after the stop grace".to_owned()),
             }
