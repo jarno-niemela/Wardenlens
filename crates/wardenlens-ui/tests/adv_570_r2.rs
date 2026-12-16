@@ -129,6 +129,7 @@ fn http_advice_adds_http_tiles_only_to_a_page_that_could_not_tell() {
                 let known = Capabilities {
                     recommended,
                     live_streams_per_connection: budget,
+                    recap_window_secs: None,
                 };
                 for open in 0..=LIVE_STREAMS_PER_CONNECTION + 1 {
                     let advised = pick_transport_with(protocol, Class::Local, open, known);
@@ -139,6 +140,7 @@ fn http_advice_adds_http_tiles_only_to_a_page_that_could_not_tell() {
                         Capabilities {
                             recommended: None,
                             live_streams_per_connection: budget,
+                            recap_window_secs: None,
                         },
                     );
                     if advised == Transport::Http && detected == Transport::Ws {
@@ -168,6 +170,7 @@ fn no_advice_opens_an_http_tile_at_or_past_the_budget() {
                 let known = Capabilities {
                     recommended,
                     live_streams_per_connection: Some(budget),
+                    recap_window_secs: None,
                 };
                 for open in budget..=budget + 2 {
                     assert_eq!(

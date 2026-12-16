@@ -18,6 +18,7 @@ fn a_page_that_read_http1_never_opens_http_live_whatever_the_advice() {
     let advice = Capabilities {
         recommended: Some(Transport::Http),
         live_streams_per_connection: Some(10),
+        recap_window_secs: None,
     };
     for hop in ["http/1.1", "http/1.0"] {
         let protocol = Protocol::from_next_hop(hop);
@@ -124,6 +125,7 @@ fn the_sub_cap_bounds_http_tiles_over_many_ticks() {
         let known = Capabilities {
             recommended: Some(Transport::Http),
             live_streams_per_connection: Some(cap),
+            recap_window_secs: None,
         };
         let mut open = 0_usize;
         let mut state = 0x2545_f491_u32;
