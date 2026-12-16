@@ -155,6 +155,13 @@ fn the_table_has_the_adr_rows() {
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Always));
     let r = find(Method::GET, "/api/v1/cameras");
     assert_eq!((r.access, r.csrf), (Access::Viewer, Csrf::Never));
+    // The live discovery document (ADR 0008 sections 6 rule 1 and 8, #570): a viewer `GET` whose
+    // cookie caller needs the CSRF header. It opens no stream, so its `HEAD` is its `GET` row's.
+    let r = find(Method::GET, "/api/v1/live/capabilities");
+    assert_eq!(
+        (r.access, r.csrf, r.head, r.touches),
+        (Access::Viewer, Csrf::Always, Head::Inherit, true)
+    );
     // The event socket's upgrade (ADR 0007 section 9, ADR 0009 rule R1): a cookie caller needs an
     // allowed `Origin`; there is no CSRF header on an upgrade.
     let r = find(Method::GET, "/api/v1/events/ws");

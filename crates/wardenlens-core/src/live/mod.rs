@@ -3,8 +3,10 @@
 //! - `ports` (private, re-exported below): `LiveSource`, `LiveSubscription`, `SubSessionControl` and their data and error types.
 //! - [`clip_limits`]: [`ClipLimits`], the caps of one clip (ADR 0008 section 10).
 //! - [`limits`]: [`LiveLimits`], every default and bound, and the cap-sum invariant.
+//! - [`capabilities`]: the transport advice of `GET /api/v1/live/capabilities`.
 //! - [`classify`]: [`ClientClassifier`], the local-or-remote rule.
 
+pub mod capabilities;
 pub mod classify;
 pub mod clip_limits;
 pub mod limits;
@@ -13,6 +15,9 @@ mod ports;
 #[cfg(test)]
 mod ports_tests;
 
+pub use capabilities::{
+    H2_MAX_CONCURRENT_STREAMS, HttpVersion, Transport, recommended, transports,
+};
 pub use classify::{
     ClassifierConfig, ClientClass, ClientClassifier, ForwardHeaders, IpNet, MAX_FORWARDED_ENTRIES,
     NetNotes, NetParseError,

@@ -224,6 +224,19 @@ pub const GET_PREFERENCES: Op = Op {
     response: Some("Preferences"),
 };
 
+/// `GET /api/v1/live/capabilities`: what this connection may use for live video and what the server recommends (ADR 0008
+/// section 8, task #570). The player reads it once per page for `recommended` and `limits.live_streams_per_connection`,
+/// through `stream::capabilities`, and falls back to its own detection when the answer is missing or invalid.
+pub const GET_LIVE_CAPABILITIES: Op = Op {
+    id: "get_live_capabilities",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/live/capabilities"),
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("LiveCapabilities"),
+};
+
 /// `GET /api/v1/cameras/{id}/live`: the live fMP4 stream over HTTP (ADR 0008 section 4). The body is read as a stream
 /// by the player, never as JSON, so there is no response type. `stream` and `mode` take the values of
 /// `crate::stream::Role` and `crate::stream::Mode`.
@@ -389,6 +402,7 @@ pub const OPS: &[Op] = &[
     LOGIN,
     LOGOUT,
     GET_PREFERENCES,
+    GET_LIVE_CAPABILITIES,
     LIVE_STREAM,
     LIVE_STREAM_WS,
     GET_CLIP,

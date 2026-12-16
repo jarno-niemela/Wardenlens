@@ -306,6 +306,7 @@ async fn openapi_lists_every_route_and_declares_bearer_scheme() {
             "/api/v1/events",
             "/api/v1/events/ws",
             "/api/v1/health",
+            "/api/v1/live/capabilities",
             "/api/v1/openapi.json",
             "/api/v1/recordings",
             "/api/v1/recordings/{id}/file",

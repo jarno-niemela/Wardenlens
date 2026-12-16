@@ -380,6 +380,155 @@
         ],
         "type": "object"
       },
+      "LiveCapabilities": {
+        "description": "What this connection may use for live video and what the server advises.",
+        "properties": {
+          "client_class": {
+            "description": "`local` or `remote`: how the server classes this client (`live.local_networks`,\n`api.trusted_proxies`).",
+            "type": "string"
+          },
+          "http_version": {
+            "description": "`h2` or `http/1.1`: the HTTP version of this connection.",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/LiveCapabilityLimits",
+            "description": "The effective limits."
+          },
+          "modes": {
+            "description": "The mode names a live request accepts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recommended": {
+            "description": "The advised transport: `http` only on an h2 connection from a `local` client, `ws` otherwise.",
+            "type": "string"
+          },
+          "streams": {
+            "description": "The stream names a live request accepts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tls": {
+            "description": "Whether this connection runs over TLS.",
+            "type": "boolean"
+          },
+          "transports": {
+            "description": "The live transports this client may use: `http` and `ws` for a `local` client, `ws` only for\na `remote` one. An open list.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_class",
+          "tls",
+          "http_version",
+          "transports",
+          "recommended",
+          "streams",
+          "modes",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "LiveCapabilityLimits": {
+        "description": "The effective limits a client plans with (ADR 0008 section 8).",
+        "properties": {
+          "clip_max_bytes": {
+            "description": "`clip.max_bytes`: the largest clip.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "clip_max_span_secs": {
+            "description": "`clip.max_span_secs`: the longest requested clip range.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "h2_max_concurrent_streams": {
+            "description": "`max_concurrent_streams` of an h2 connection: fixed.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live_streams": {
+            "description": "`live.max_streams`: live streams, every transport together.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live_streams_per_connection": {
+            "description": "`live.max_live_streams_per_connection`: the live share of that budget; a player opens at\nmost this many HTTP tiles and the rest over the WebSocket.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live_streams_per_principal": {
+            "description": "`live.max_streams_per_principal`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live_window_bytes": {
+            "description": "`live.window_bytes`: the hard cap of one hub's retained window.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "media_streams_per_connection": {
+            "description": "`live.max_media_streams_per_connection`: live, clip, recap and download streams of one h2\nconnection.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recap_max_secs": {
+            "description": "The longest recap the server cuts: `recap.max_secs`, and never past `clip.max_span_secs`\n(`ClipLimits::recap_cap_secs`, the value the recap route enforces).",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recap_window_secs": {
+            "description": "`recap.window_secs`: a recap considers events that ended within this many seconds of now.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remote_streams": {
+            "description": "`live.remote_streams`: the live streams of `remote` clients.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remote_streams_per_principal": {
+            "description": "`live.remote_streams_per_principal`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "live_streams",
+          "live_streams_per_principal",
+          "media_streams_per_connection",
+          "live_streams_per_connection",
+          "remote_streams",
+          "remote_streams_per_principal",
+          "h2_max_concurrent_streams",
+          "live_window_bytes",
+          "clip_max_span_secs",
+          "clip_max_bytes",
+          "recap_max_secs",
+          "recap_window_secs"
+        ],
+        "type": "object"
+      },
       "LoginRequest": {
         "additionalProperties": false,
         "description": "The login request body. `deny_unknown_fields`: no other key is ever interpreted, and a missing\none is a `400`. It has no `Debug`; the password is wrapped the moment it is parsed.",
@@ -1601,6 +1750,54 @@
           {}
         ],
         "summary": "Liveness probe. Unauthenticated; carries no version, build or camera data."
+      }
+    },
+    "/api/v1/live/capabilities": {
+      "get": {
+        "operationId": "live_capabilities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveCapabilities"
+                }
+              }
+            },
+            "description": "The capabilities document: this client's class, this connection's TLS and HTTP version, the transports it may use, the recommended one (`http` only on an h2 connection from a `local` client, `ws` otherwise), the stream and mode names, and the effective limits"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing or invalid credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A cookie-authenticated request without the CSRF header (`csrf_failed`)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Live video or the clip caps are not configured, so the effective limits are unknown"
+          }
+        },
+        "summary": "What this connection may use for live video, and what the server advises."
       }
     },
     "/api/v1/me/preferences": {

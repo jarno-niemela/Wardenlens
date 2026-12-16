@@ -93,12 +93,16 @@ pub struct World {
     requests: RequestLog,
     /// Paths the server answers `401` whatever the session (a test-only switch, [`World::answer_401_on`]).
     denied: Arc<Mutex<Vec<String>>>,
+    /// Paths the server answers `503` whatever the session ([`World::answer_503_on`]).
+    unavailable: Arc<Mutex<Vec<String>>>,
     /// Paths whose next request the server answers `403 csrf_failed`, once each ([`World::answer_csrf_failed_once_on`]).
     csrf_failed: Arc<Mutex<Vec<String>>>,
     /// Whether the event socket's session re-validation fails ([`World::fail_session_revalidation`]).
     revalidation_fails: Arc<AtomicBool>,
     /// Whether the server answers with the rotated CSRF key ([`World::rotate_csrf_key`]).
     csrf_rotated: Arc<AtomicBool>,
+    /// Whether the live capabilities route describes every connection as HTTP/2 ([`World::describe_connections_as_h2`]).
+    h2_described: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for World {
@@ -137,9 +141,11 @@ impl World {
             events: FakeEvents::new(),
             requests: RequestLog::default(),
             denied: Arc::default(),
+            unavailable: Arc::default(),
             csrf_failed: Arc::default(),
             revalidation_fails: Arc::default(),
             csrf_rotated: Arc::default(),
+            h2_described: Arc::default(),
         }
     }
 
@@ -470,6 +476,18 @@ impl World {
         lock_list(&self.denied).iter().any(|p| p == path)
     }
 
+    /// From now on the server answers `503` to every request for exactly `path` (no query, no prefix), as a server whose
+    /// settings for that route are missing does, so a test can make one call of a page fail and leave the others alone
+    /// (#570: the live capabilities, whose failure the player answers by detecting). The session stays valid.
+    pub fn answer_503_on(&self, path: &str) {
+        lock_list(&self.unavailable).push(path.to_owned());
+    }
+
+    /// Whether [`World::answer_503_on`] was set for `path`.
+    pub(crate) fn answers_503(&self, path: &str) -> bool {
+        lock_list(&self.unavailable).iter().any(|p| p == path)
+    }
+
     /// The next request for exactly `path` (no query, no prefix) is answered `403 csrf_failed`, as when the CSRF key was
     /// rotated; the one after it is answered as usual (#542). Calling it twice for a path arms two answers.
     pub fn answer_csrf_failed_once_on(&self, path: &str) {
@@ -482,6 +500,20 @@ impl World {
     /// first key never comes back (the call is idempotent).
     pub fn rotate_csrf_key(&self) {
         self.csrf_rotated.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on the live capabilities route (`GET /api/v1/live/capabilities`, #570) is answered as if the connection were
+    /// HTTP/2: the harness listens on plain HTTP/1.1, so without this the real handler says `http/1.1` and recommends
+    /// `ws` to every client. It changes the one fact the handler reads from the request (its HTTP version) on that one
+    /// route and nothing else, so the real handler still classes the client and builds the document. A browser test that
+    /// makes the page believe it is on h2 (`pretend_http2`) calls this too, so the server and the page agree.
+    pub fn describe_connections_as_h2(&self) {
+        self.h2_described.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`World::describe_connections_as_h2`] was called.
+    pub(crate) fn describes_h2(&self) -> bool {
+        self.h2_described.load(Ordering::SeqCst)
     }
 
     /// Whether [`World::rotate_csrf_key`] was called.

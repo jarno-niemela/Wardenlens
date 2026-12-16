@@ -6,6 +6,7 @@
 //! (wasm only) only moves bytes between the network, these types and the `MediaSource`.
 
 pub mod boxes;
+pub mod capabilities;
 pub mod edge;
 pub mod plan;
 pub mod queue;
