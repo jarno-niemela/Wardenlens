@@ -10,10 +10,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use leptos::leptos_dom::helpers::{
-    IntervalHandle, WindowListenerHandle, set_interval_with_handle, window_event_listener,
+    IntervalHandle, WindowListenerHandle, set_interval_with_handle, set_timeout,
+    window_event_listener,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos::wasm_bindgen::JsCast;
 use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
 
@@ -34,9 +36,9 @@ use crate::session::{
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
-    FocusKey, GridPrefs, Load, Notice, TileState, dedupe_by_id, flag, focus_step, hooks,
-    may_start_refresh, offline_time_text, order, restore_target, stale_text, tab_stop,
-    tile_profile, tile_state, tile_streams,
+    FocusKey, GridPrefs, Load, Notice, TileState, click_is_keyboard, dedupe_by_id, flag,
+    focus_step, hooks, keyboard_fresh, may_start_refresh, offline_time_text, order, restore_target,
+    stale_text, tab_stop, tile_profile, tile_state, tile_streams,
 };
 use crate::web::{
     SizeObserver, ViewObserver, VisibilityWatch, focus_came_from_after, focus_left_grid,
@@ -552,10 +554,19 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // The tile link that holds keyboard focus, or last did while focus is in the grid (#619): the place of the roving tabindex.
     // It is `None` once focus has left the grid.
     let roving = RwSignal::new(None::<String>);
-    // How the focus got here (#619): `true` once a navigation key (Tab, an arrow, Home, End) has been pressed, `false` before any
-    // has been and after a click. Unknown is not keyboard: focus a script placed (a close that restores it, a deep link) never
-    // pins on its own. And whether the window has focus: a blurred window (a wall display nobody is at) is not navigating.
+    // How the focus got here (#619, #706). `keyboard` is `true` once a navigation key (Tab, an arrow in the grid, Home, End, no
+    // Ctrl/Alt/Meta) has been pressed, and `false` before any has been. It ends on: a pointer click (`detail` and `pointerType`
+    // say a pointer made it, not Enter or Space on a link or button); a focus move that came with a pointer press (a drag off the
+    // tile, Ctrl+click on macOS, a long press, which make no click); a right or middle press, once it is over (`pointerup`, after
+    // `mouseup` and `auxclick`, so the pinned tile stays under the pointer for the whole gesture); and `KEYBOARD_IDLE_MS` with no
+    // key down (a wall display nobody is at). Unknown is not keyboard: focus a script placed (a close that restores it, a deep
+    // link) never pins on its own. `last_key` is the clock of the last key down; and whether the window has focus: a blurred
+    // window is not navigating.
     let keyboard = RwSignal::new(false);
+    let last_key = RwSignal::new(now_ms());
+    // A pointer press is down (set by `pointerdown`, cleared by `pointerup`, a key down or a blur): a focus move while it is set
+    // is the pointer's, whatever happens to the click. A plain cell, nothing renders from it.
+    let pressing = StoredValue::new(false);
     let window_focused = RwSignal::new(
         web_sys::window()
             .and_then(|w| w.document())
@@ -565,11 +576,14 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // motion would push it into the "+N more" overflow it keeps the last place instead, so a reorder never unmounts the element
     // a keyboard user is on (focus would drop to the page). The pin applies only to keyboard focus in a focused window and ends
     // when focus leaves the grid; for a pointer, motion wins and focus moves to the tile now at the old place.
+    // Keyboard mode that counts: set, in a focused window, with a key down in the last `KEYBOARD_IDLE_MS` (the page clock ticks
+    // every second, so the pin drops within a second of the limit).
+    let pin_on = Memo::new(move |_| {
+        keyboard.get() && window_focused.get() && keyboard_fresh(last_key.get(), clock.get())
+    });
     let shown_ids = Memo::new(move |_| {
         let shown = usize::try_from(layout_now.get().visible).unwrap_or(0);
-        let pinned = roving
-            .get()
-            .filter(|_| keyboard.get() && window_focused.get());
+        let pinned = roving.get().filter(|_| pin_on.get());
         cameras.with(|c| {
             let mut ids = ordered
                 .get()
@@ -613,6 +627,17 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             key == "Tab" && ev.shift_key() && !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key();
         let _ = shift_tab_down.try_set(bare_shift_tab);
         let _ = window_focused.try_set(true);
+        // A key is the keyboard's: no pointer press is in progress any more. A mode that expired is over for good (a later key
+        // that is no navigation key must not bring it back), and any key down restarts the idle count.
+        let _ = pressing.try_set_value(false);
+        let now = now_ms();
+        if !last_key
+            .try_get_untracked()
+            .is_some_and(|at| keyboard_fresh(at, now))
+        {
+            let _ = keyboard.try_set(false);
+        }
+        let _ = last_key.try_set(now);
         // The grid's own filter (`on_key_down`): no Ctrl, Alt or Meta, and Shift only with Tab, so Alt+Left (history), Shift+Arrow
         // (selection) and Ctrl+Home are the browser's and do not make a keyboard user. Arrows, Home and End count only inside the
         // grid (they scroll the page or drive the full-screen view elsewhere); Tab counts anywhere, it is how one gets in.
@@ -631,26 +656,43 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     let up_listener = window_event_listener(leptos::ev::keyup, move |_| {
         let _ = shift_tab_down.try_set(false);
     });
-    let press_listener = window_event_listener(leptos::ev::pointerdown, move |ev| {
-        // A primary press does not end the pin: the tile under the pointer must stay put until the click has landed on it. Any
-        // other button (right, middle) opens no tile and gets no `click`, only a focus move: it ends the mode here, before the
-        // browser focuses what is under it, so that a tile that took the press does not become pinned.
+    let press_listener = window_event_listener(leptos::ev::pointerdown, move |_| {
+        // No press ends keyboard mode here: the tile under the pointer must stay put until the gesture is over (a click on it,
+        // a right press's menu, a middle click's `auxclick`). A right or middle press ends the mode on `pointerup`, a click on
+        // `click`, and a press that moves focus to another tile in `on_focus_in` (`pressing`).
         let _ = shift_tab_down.try_set(false);
         let _ = window_focused.try_set(true);
+        let _ = pressing.try_set_value(true);
+    });
+    let release_listener = window_event_listener(leptos::ev::pointerup, move |ev| {
+        let _ = pressing.try_set_value(false);
         if ev.button() != 0 {
-            let _ = keyboard.try_set(false);
+            // Right or middle: no `click` comes, only `mouseup` and `auxclick` (and `contextmenu`), which are dispatched in the
+            // same task, after this event. A task later the gesture is over and the mode ends; the tile that took the press
+            // had its focus placed in `on_focus_in`.
+            set_timeout(
+                move || {
+                    let _ = keyboard.try_set(false);
+                },
+                Duration::ZERO,
+            );
         }
     });
     // A pointer click (after the tile's own handler) ends keyboard mode: from then on motion wins. The `click` that Enter or Space
-    // makes on a link or button has `detail` 0 and is the keyboard's: it must not end the mode (the pin would drop under an open
-    // full-screen view and focus would go to the mover on Escape).
+    // makes on a link or button is the keyboard's and must not end the mode (the pin would drop under an open full-screen view
+    // and focus would go to the mover on Escape). Chromium gives it `detail` 0; `pointerType` "" is the standard's mark of it,
+    // for an engine that gives it a `detail` of 1 (Firefox and Safari were not checked here: see `click_is_keyboard`).
     let click_listener = window_event_listener(leptos::ev::click, move |ev| {
-        if ev.detail() != 0 {
+        let pointer_type = ev
+            .dyn_ref::<web_sys::PointerEvent>()
+            .map(web_sys::PointerEvent::pointer_type);
+        if !click_is_keyboard(ev.detail(), pointer_type.as_deref()) {
             let _ = keyboard.try_set(false);
         }
     });
     let blur_listener = window_event_listener(leptos::ev::blur, move |_| {
         let _ = shift_tab_down.try_set(false);
+        let _ = pressing.try_set_value(false);
         let _ = window_focused.try_set(false);
     });
     let focus_listener = window_event_listener(leptos::ev::focus, move |_| {
@@ -663,6 +705,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         down_listener.remove();
         up_listener.remove();
         press_listener.remove();
+        release_listener.remove();
         click_listener.remove();
         blur_listener.remove();
         focus_listener.remove();
@@ -702,6 +745,11 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             if focus_tile_link(grid, &last) {
                 return;
             }
+        }
+        // Focus that came with a pointer press is the pointer's, not the keyboard's, whether or not a click follows (a press dragged
+        // off the tile, Ctrl+click on macOS, a touch long press): the new tile must not be pinned.
+        if pressing.try_get_value().unwrap_or(false) {
+            let _ = keyboard.try_set(false);
         }
         if roving.with_untracked(|r| r.as_deref() != Some(id.as_str())) {
             roving.set(Some(id));
