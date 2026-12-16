@@ -323,8 +323,8 @@ async fn wait_closed(f: &Fixture) {
 }
 
 /// A right press on the keyboard-pinned tile (the user is about to pick "Open link in new tab" for the camera they see) must not
-/// swap the tile under the pointer: the context menu has to be the pressed tile's. The press ends keyboard mode, which drops the
-/// pin before the browser has hit-tested the rest of the gesture.
+/// swap the tile under the pointer: the context menu has to be the pressed tile's. The press does not end keyboard mode until the
+/// gesture is over (#706), so the pin holds for `mouseup` and `auxclick` and the tile stays where the pointer is.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_right_press_on_the_pinned_tile_keeps_that_tile_under_the_pointer() {
@@ -582,8 +582,8 @@ async fn keys_in_the_full_screen_view_and_ime_keys_do_not_turn_keyboard_mode_on(
     .await;
 }
 
-/// A press that starts on the pinned tile and is dragged off (no click) leaves the user a pointer user: the press-and-drag must not
-/// leave the tile pinned for good. Documents the gap: keyboard mode only ends on a click.
+/// A press that starts on a tile the mouse focused and is dragged off (no click) leaves the user a pointer user: the press-and-drag
+/// must not leave the tile pinned for good. The focus move that came with the press ends keyboard mode (#706).
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_press_dragged_off_a_mouse_focused_tile_does_not_pin_it() {
