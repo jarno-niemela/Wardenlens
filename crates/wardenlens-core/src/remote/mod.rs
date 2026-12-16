@@ -12,6 +12,12 @@ use std::fmt;
 /// without being compared. Chosen well above the longest pass-list entry (`NeedsMachineAuth`).
 pub const MAX_BACKEND_STATE_LEN: usize = 32;
 
+/// The default tailscaled socket path (ADR 0015 section 4 point 3 and section 6). The one value
+/// the adapters (#379, #380) use to decide `ProbeOutcome::SocketMissingAtDefault`. Compare
+/// canonical forms of both paths, not strings: `/var/run` is often a symlink to `/run`. Core
+/// does no I/O, so it only owns the value; the canonicalisation is the adapter's.
+pub const DEFAULT_TAILSCALED_SOCKET: &str = "/var/run/tailscale/tailscaled.sock";
+
 /// The pass-list: the only `BackendState` strings with a meaning (ADR 0015 section 10, U9).
 const RUNNING: &str = "Running";
 const NEEDS_LOGIN: &str = "NeedsLogin";
@@ -32,7 +38,9 @@ pub enum RemoteState {
     LoginRequired,
     /// The socket is missing, refused or timed out, or `BackendState` is exactly `Stopped`.
     Down,
-    /// Anything else: another string, an over-long or malformed body, an empty string.
+    /// Anything else: another string, an over-long or malformed body, an empty string, or
+    /// another probe I/O or HTTP failure (`ProbeOutcome::Failed`: EACCES, a non-200 reply, a
+    /// reset mid-body).
     Unknown,
 }
 
@@ -69,33 +77,59 @@ impl RemoteState {
 /// doctor and `serve` decide severity from it without matching `BackendState` text a second
 /// time (SEC-10). Built once by [`ProbeKind::from_probe`]; it holds no input text, so its
 /// derived `Debug` shows variant names only (TYPE-1).
+///
+/// Every variant is `#[non_exhaustive]`, so outside this crate none can be built or named in a
+/// pattern: the only constructor is [`ProbeKind::from_probe`] (#727), and severity goes through
+/// [`ProbeKind::state`] and [`lowers_userspace_hazard`]. A caller cannot forge the lowering
+/// kinds:
+///
+/// ```compile_fail,E0603
+/// use wardenlens_core::remote::ProbeKind;
+/// let _ = ProbeKind::Stopped;
+/// ```
+///
+/// ```compile_fail,E0639
+/// use wardenlens_core::remote::ProbeKind;
+/// let _ = ProbeKind::SocketMissing { default_path: true };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProbeKind {
     /// `remote.access = "none"`; the socket was never opened.
+    #[non_exhaustive]
     NotConfigured,
     /// The socket does not exist; `default_path` says whether it was the default path.
+    #[non_exhaustive]
     SocketMissing {
         /// True only when the missing socket was at the default path.
         default_path: bool,
     },
     /// The connection was refused.
+    #[non_exhaustive]
     Refused,
     /// The request timed out.
+    #[non_exhaustive]
     TimedOut,
     /// The body was over the cap and was not parsed.
+    #[non_exhaustive]
     Oversize,
     /// The body was not the expected shape.
+    #[non_exhaustive]
     Malformed,
     /// Another I/O or HTTP failure (EACCES, a non-200 reply, a reset mid-body).
+    #[non_exhaustive]
     Failed,
     /// `BackendState` was exactly `Running`.
+    #[non_exhaustive]
     Running,
     /// `BackendState` was exactly `NeedsLogin` or `NeedsMachineAuth`.
+    #[non_exhaustive]
     LoginRequired,
     /// `BackendState` was exactly `Stopped`.
+    #[non_exhaustive]
     Stopped,
     /// Any other `BackendState` text (not kept).
+    #[non_exhaustive]
     Other,
 }
 
@@ -183,8 +217,9 @@ fn bound_backend_state(raw: &str) -> Option<&str> {
     (raw.len() <= MAX_BACKEND_STATE_LEN).then_some(raw)
 }
 
-/// What the tailscaled probe observed, for [`ProbeKind::from_probe`] and [`RemoteState::from_probe`]. The adapter builds it; it
-/// does no mapping of its own. `Debug` never prints the `Backend` text.
+/// What the tailscaled probe observed, for [`ProbeKind::from_probe`] and
+/// [`RemoteState::from_probe`]. The adapter builds it; it does no mapping of its own. `Debug`
+/// never prints the `Backend` text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProbeOutcome<'a> {

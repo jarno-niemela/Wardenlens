@@ -20,6 +20,19 @@ const FIXED_OUTCOMES: [ProbeOutcome<'static>; 8] = [
     ProbeOutcome::Failed,
 ];
 
+/// Kinds are built only by `from_probe` outside core (#727).
+fn stopped_kind() -> ProbeKind {
+    ProbeKind::from_probe(ProbeOutcome::Backend("Stopped"))
+}
+
+fn other_kind() -> ProbeKind {
+    ProbeKind::from_probe(ProbeOutcome::Backend("Nope"))
+}
+
+fn failed_kind() -> ProbeKind {
+    ProbeKind::from_probe(ProbeOutcome::Failed)
+}
+
 /// The pre-#720 mapping (main at 618b7a4), written out independently, for the outcomes that
 /// existed then. `None` for the outcomes #720 adds.
 fn old_mapping(outcome: ProbeOutcome<'_>) -> Option<RemoteState> {
@@ -106,7 +119,7 @@ fn stopped_near_misses_never_lower() {
         over_cap.as_str(),
     ] {
         let kind = ProbeKind::from_probe(ProbeOutcome::Backend(raw));
-        assert_eq!(kind, ProbeKind::Other, "{raw:?}");
+        assert_eq!(kind, other_kind(), "{raw:?}");
         assert!(!lowers_userspace_hazard(kind), "{raw:?}");
         assert_eq!(kind.state(), RemoteState::Unknown, "{raw:?}");
     }
@@ -114,16 +127,16 @@ fn stopped_near_misses_never_lower() {
 
 #[test]
 fn default_path_true_never_comes_from_a_plain_socket_missing() {
-    assert_eq!(
-        ProbeKind::from_probe(ProbeOutcome::SocketMissing),
-        ProbeKind::SocketMissing {
-            default_path: false
-        }
-    );
+    // A `ProbeKind` cannot be built outside core (#727), so the plain and default-path kinds are
+    // told apart through `from_probe`, `lowers_userspace_hazard` and `Eq`.
+    let plain = ProbeKind::from_probe(ProbeOutcome::SocketMissing);
+    let at_default = ProbeKind::from_probe(ProbeOutcome::SocketMissingAtDefault);
+    assert_ne!(plain, at_default);
+    assert!(!lowers_userspace_hazard(plain));
     // Only the explicit default-path outcome can produce the lowering kind.
     let mut producers = Vec::new();
     for o in FIXED_OUTCOMES {
-        if ProbeKind::from_probe(o) == (ProbeKind::SocketMissing { default_path: true }) {
+        if ProbeKind::from_probe(o) == at_default {
             producers.push(o);
         }
     }
@@ -227,15 +240,22 @@ fn kind_is_copy_and_owned_beyond_the_borrow() {
         let body = String::from("Stopped");
         ProbeKind::from_probe(ProbeOutcome::Backend(&body))
     };
-    assert_eq!(owned(kind), ProbeKind::Stopped);
+    assert_eq!(owned(kind), stopped_kind());
     assert!(lowers_userspace_hazard(kind));
 }
 
 #[test]
 fn hazard_and_state_are_const_evaluable() {
-    const STATE: RemoteState = ProbeKind::Failed.state();
-    const { assert!(lowers_userspace_hazard(ProbeKind::Stopped)) };
-    assert_eq!(STATE, RemoteState::Unknown);
+    // The kinds cannot be named here (#727): these `const fn` wrappers compile only while
+    // `state` and `lowers_userspace_hazard` stay `const fn`.
+    const fn state_of(kind: ProbeKind) -> RemoteState {
+        kind.state()
+    }
+    const fn hazard_of(kind: ProbeKind) -> bool {
+        lowers_userspace_hazard(kind)
+    }
+    assert_eq!(state_of(failed_kind()), RemoteState::Unknown);
+    assert!(hazard_of(stopped_kind()));
 }
 
 #[test]
