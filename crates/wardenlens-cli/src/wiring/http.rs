@@ -26,7 +26,11 @@
 //!     response (live, upgraded, download);
 //!   - the **h2 idle** bound: an HTTP/2 connection with no open stream for `h2_idle` gets
 //!     `GOAWAY` and is closed, and one that sends no request in `header_read_timeout` too
-//!     (`track`);
+//!     (`track`). A stream ends for it when hyper has polled the body to its end, which is when
+//!     h2 has *buffered* the tail (up to 400 KiB), not sent it: so `DATA` that h2 writes after
+//!     that restarts the clock too (`watch`, #704), and only `DATA` does (a `PING` ack must not).
+//!     TLS buffers at most 16 KiB of plaintext (`TlsAcceptor::accept`) so that a keep-alive
+//!     `PING` does not wait behind a slow reader's whole buffer;
 //!   - the **abort handle** (`wardenlens_api::ConnectionControl`, a request extension): `GOAWAY`,
 //!     then a hard close after [`ABORT_GRACE`]; also the way a public asset response gets its
 //!     total deadline (`asset_deadline`).
@@ -50,6 +54,7 @@ mod exec;
 mod secure;
 mod stall;
 mod track;
+mod watch;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -74,6 +79,7 @@ use self::exec::{SharedTasks, TaskSet};
 use self::secure::{Alpn, Served};
 use self::stall::{SocketCell, StallIo, locked};
 use self::track::{Tracking, idle, tracker};
+use self::watch::Watched;
 
 /// Open connections allowed at once (ADR 0004). A hostile LAN peer can fill them and deny the
 /// API, but not recording (accepted residual risk).
@@ -347,7 +353,7 @@ pub(crate) async fn serve<L: Accept>(
 }
 
 /// What hyper reads and writes: the connection's stream (plain, or TLS over the stall wrapper).
-type Io<S> = TokioIo<Served<StallIo<S, Arc<Release>>>>;
+type Io<S> = TokioIo<Watched<Served<StallIo<S, Arc<Release>>>>>;
 type H1Conn<S> = http1::UpgradeableConnection<Io<S>, Tracking>;
 type H2Conn<S> = http2::Connection<Io<S>, Tracking, SharedTasks>;
 type AutoConn<S> = auto::UpgradeableConnection<'static, Io<S>, Tracking, SharedTasks>;
@@ -612,7 +618,11 @@ impl Connection {
             forced,
         } = wired;
         let (activity, watcher) = tracker();
-        let io = TokioIo::new(served);
+        // HTTP/2 output is watched for the tail of a body (`watch`); HTTP/1's is no frames.
+        let io = TokioIo::new(Watched::new(
+            served,
+            (limits.http2 && alpn != Alpn::Http1).then(|| Arc::clone(&activity)),
+        ));
         let service = Tracking::new(self.router.clone(), control.clone(), activity, self.peer);
         let exec = SharedTasks::new();
         let mut live = Live {

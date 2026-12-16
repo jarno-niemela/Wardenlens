@@ -31,6 +31,21 @@ pub(super) struct Activity {
     pub(super) open: usize,
     /// A request arrived over HTTP/2.
     pub(super) h2: bool,
+    /// Writes of response `DATA` so far while no stream was open: the tail of a body that hyper
+    /// has handed to h2 and h2 is still sending (#704, `watch`). Only its changes matter.
+    pub(super) tail_writes: u64,
+}
+
+/// h2 wrote response `DATA` to the socket. While a stream is open the count of open streams
+/// already says so; with none open this is the tail of a body, and the idle clock restarts.
+pub(super) fn data_sent(tx: &ActivityTx) {
+    tx.send_if_modified(|a| {
+        let tail = a.h2 && a.open == 0;
+        if tail {
+            a.tail_writes = a.tail_writes.wrapping_add(1);
+        }
+        tail
+    });
 }
 
 /// The shared writer of [`Activity`].
@@ -141,7 +156,9 @@ impl Service<Request<Incoming>> for Tracking {
 ///
 /// * no request at all within `first_request` of the connection opening (the first-`HEADERS`
 ///   deadline of an HTTP/2 connection; HTTP/1 has its own header timeout);
-/// * an HTTP/2 connection with no open stream for `h2_idle`.
+/// * an HTTP/2 connection with no open stream for `h2_idle`, counted from the later of the last
+///   stream's end and the last `DATA` write after it (#704: hyper ends a body when h2 has
+///   buffered it, not when h2 has sent it; `watch` reports the sending).
 pub(super) async fn idle(
     mut rx: watch::Receiver<Activity>,
     first_request: Duration,
@@ -233,6 +250,39 @@ mod tests {
         let (tx, mut h) = monitor();
         drop(OpenStream::open(&tx, false));
         assert!(!fires_within(&mut h, IDLE * 1000).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_written_after_the_last_stream_ended_restarts_the_idle_clock() {
+        let (tx, mut h) = monitor();
+        drop(OpenStream::open(&tx, true));
+        // A slow reader takes the tail of a body, a write every 20 s: never idle for 30 s.
+        for _ in 0..5 {
+            assert!(!fires_within(&mut h, Duration::from_secs(20)).await);
+            data_sent(&tx);
+        }
+        // The last byte went out; now the clock runs out from the last write, not before.
+        assert!(!fires_within(&mut h, Duration::from_millis(29_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_is_no_activity_on_h1_and_no_notification_while_a_stream_is_open() {
+        let (tx, rx) = tracker();
+        let mut rx = rx;
+        drop(OpenStream::open(&tx, false));
+        let _ = rx.borrow_and_update();
+        data_sent(&tx);
+        assert!(!rx.has_changed().unwrap(), "h1 data woke the monitor");
+        let (tx, rx) = tracker();
+        let mut rx = rx;
+        let _open = OpenStream::open(&tx, true);
+        let _ = rx.borrow_and_update();
+        data_sent(&tx);
+        assert!(
+            !rx.has_changed().unwrap(),
+            "a write woke the monitor mid-stream"
+        );
     }
 
     #[test]

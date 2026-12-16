@@ -267,7 +267,7 @@ the camera has no sub stream configured** (the response says which in `Wardenlen
   this ADR relies on them instead of restating them: a write pending more than 10 s fails the connection (the **write
   stall**); an h2 connection with **no open stream for 30 s** gets `GOAWAY` and is closed (the **h2 idle** bound, which
   replaces the idle and slow-header bound ADR 0004 section 9 gave h1, that h2 would otherwise drop); a **deadline for the
-  first `HEADERS`** on a new connection; h1 keep-alive idle stays 10 s. Live, upgraded and download responses are exempt
+  first `HEADERS`** on a new connection; h1 keep-alive idle stays 10 s. The 30 s of the h2 idle bound run from the later of the last stream's end and the last response `DATA` frame h2 wrote after it (#704: a body is polled to its end when h2 has buffered it, up to 400 KiB, not when it has sent it); a `PING` ack does not restart it. Live, upgraded and download responses are exempt
   from #344's total response deadline but **not** from the write stall. The TLS handshake timeout is owned by ADR 0009.
   The ADR 0004 / #68 stuck-connection test (300 stuck connections while recording continues) is **extended to an idle h2
   connection and a slow-`HEADERS` connection**.

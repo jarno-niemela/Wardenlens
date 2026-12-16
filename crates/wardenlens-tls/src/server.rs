@@ -157,11 +157,12 @@ impl TlsAcceptor {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let accepted = self
+        let mut accepted = self
             .inner
             .accept(stream)
             .await
             .map_err(|e| crate::classify::from_io(&e))?;
+        accepted.get_mut().1.set_buffer_limit(Some(16 * 1024));
         let stream = TlsStream::new(tokio_rustls::TlsStream::Server(accepted));
         tracing::debug!(kx_group = ?stream.negotiated_group(), "tls handshake complete");
         Ok(stream)

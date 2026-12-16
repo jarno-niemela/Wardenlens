@@ -23,6 +23,8 @@ use http::{ABORT_GRACE, HEADER_READ_TIMEOUT};
 const HOUR: Duration = Duration::from_secs(3600);
 const PIPE: usize = 16 * 1024;
 const BIG: usize = 4 * 1024 * 1024;
+/// A body that fits h2's 400 KiB send buffer, so hyper ends it before most of it is sent.
+const MID: usize = 200 * 1024;
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// A body no two adjacent 251-byte windows of which are equal: a lost, doubled or reordered
@@ -37,6 +39,7 @@ fn router() -> Router {
     Router::new()
         .route("/api/v1/health", get(|| async { "ok" }))
         .route("/big", get(|| async { pattern() }))
+        .route("/mid", get(|| async { vec![7u8; MID] }))
 }
 
 /// A pipe listener for any stream type, TLS when it has an acceptor.
@@ -363,6 +366,38 @@ async fn a_slow_but_steady_tls_h1_reader_is_not_cut_by_the_write_stall() {
     svc.stop().await;
 }
 
+/// The same reader on h2, over TLS (ALPN) and plain (prior knowledge): the response stream is
+/// still open (its 4 MiB body is being sent), so neither the write stall nor the h2 idle bound
+/// ("no open stream for 30 s", ADR 0008 section 4) may close the connection.
+#[tokio::test(start_paused = true)]
+async fn a_slow_but_steady_h2_reader_of_a_large_body_is_not_cut() {
+    for tls in [false, true] {
+        let svc = Svc::<DuplexStream>::start(
+            HttpLimits {
+                http2: true,
+                ..HttpLimits::default()
+            },
+            tls,
+        );
+        if tls {
+            let mut s = svc
+                .pki
+                .client(&[b"h2"])
+                .connect(svc.connect())
+                .await
+                .unwrap();
+            ask_big(&mut s, true).await;
+            read_slowly(&mut s, true, &svc.stats, "tls h2").await;
+        } else {
+            let mut s = svc.connect();
+            ask_big(&mut s, true).await;
+            read_slowly(&mut s, true, &svc.stats, "plain h2").await;
+        }
+        svc.until_open(0, Duration::from_millis(100)).await;
+        svc.stop().await;
+    }
+}
+
 /// The vectored write path over TLS loses, doubles or reorders nothing: a 4 MiB patterned body
 /// arrives byte-exact on `http/1.1` and on `h2` through a 16 KiB pipe.
 #[tokio::test(start_paused = true)]
@@ -447,4 +482,223 @@ async fn a_late_handshake_then_silence_is_closed_within_the_documented_sum() {
         );
         svc.stop().await;
     }
+}
+
+/// `GET path` on h2; `wide` opens the client's windows all the way, otherwise they stay at the
+/// protocol default of 65,535 bytes, which the client never raises.
+async fn ask_h2<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S, path: &str, wide: bool) {
+    let mut hello = PREFACE.to_vec();
+    if wide {
+        hello.extend(h2_frame(4, 0, 0, &[0, 4, 0x7f, 0xff, 0xff, 0xff]));
+        hello.extend(h2_frame(8, 0, 0, &(0x7fff_ffffu32 - 65_535).to_be_bytes()));
+    } else {
+        hello.extend(h2_frame(4, 0, 0, &[]));
+    }
+    let mut block = vec![0x82, 0x86, 0x04, u8::try_from(path.len()).unwrap()];
+    block.extend_from_slice(path.as_bytes());
+    block.extend_from_slice(&[0x01, 4]);
+    block.extend_from_slice(b"test");
+    hello.extend(h2_frame(1, 0x5, 1, &block));
+    s.write_all(&hello).await.unwrap();
+    s.flush().await.unwrap();
+}
+
+/// Reads everything the server sends, promptly, answering its `PING`s, and sending a `PING`
+/// of its own every `ping_every` when that is set, until the server closes the connection.
+/// Returns how long that took and the `DATA` payload bytes received.
+async fn read_until_closed<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    s: &mut S,
+    ping_every: Option<Duration>,
+) -> (Duration, usize) {
+    let start = Instant::now();
+    let mut chunk = vec![0u8; 8192];
+    let mut frames = Vec::new();
+    let mut data = 0usize;
+    let mut next_ping = ping_every.map(|d| start + d);
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(600),
+            "the connection was never closed"
+        );
+        if let (Some(at), Some(every)) = (next_ping, ping_every)
+            && Instant::now() >= at
+        {
+            s.write_all(&h2_frame(6, 0, 0, b"clientpg")).await.unwrap();
+            s.flush().await.unwrap();
+            next_ping = Some(at + every);
+        }
+        let n = match tokio::time::timeout(Duration::from_secs(1), s.read(&mut chunk)).await {
+            Err(tokio::time::error::Elapsed { .. }) => continue,
+            Ok(Err(_) | Ok(0)) => return (start.elapsed(), data),
+            Ok(Ok(n)) => n,
+        };
+        frames.extend_from_slice(&chunk[..n]);
+        while frames.len() >= 9 {
+            let len =
+                usize::try_from(u32::from_be_bytes([0, frames[0], frames[1], frames[2]])).unwrap();
+            if frames.len() < 9 + len {
+                break;
+            }
+            let frame: Vec<u8> = frames.drain(..9 + len).collect();
+            if frame[3] == 0 {
+                data += len;
+            }
+            if frame[3] == 6 && frame[4] & 1 == 0 {
+                s.write_all(&h2_frame(6, 1, 0, &frame[9..])).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        }
+    }
+}
+
+/// #704 criterion 1 and 3: a body hyper has finished with (200 KiB, buffered in h2 at once) to a
+/// reader whose flow-control window never opens beyond 64 KiB. The rest of it can never go out,
+/// so the connection is closed `h2_idle` after the last `DATA` byte that did (a stream that
+/// ended is not open), not at once and not for ever, though the peer answers every `PING`.
+#[tokio::test(start_paused = true)]
+async fn a_tail_that_flow_control_never_lets_out_is_cut_by_the_idle_bound() {
+    for tls in [false, true] {
+        let svc = Svc::<DuplexStream>::start(
+            HttpLimits {
+                http2: true,
+                ..HttpLimits::default()
+            },
+            tls,
+        );
+        let (took, data) = if tls {
+            let mut s = svc
+                .pki
+                .client(&[b"h2"])
+                .connect(svc.connect())
+                .await
+                .unwrap();
+            ask_h2(&mut s, "/mid", false).await;
+            read_until_closed(&mut s, None).await
+        } else {
+            let mut s = svc.connect();
+            ask_h2(&mut s, "/mid", false).await;
+            read_until_closed(&mut s, None).await
+        };
+        let what = format!("tls {tls}: {took:?}, {data} bytes");
+        assert!(data > 0 && data < MID, "{what}");
+        assert!(took >= http::H2_IDLE, "{what}");
+        assert!(
+            took <= http::H2_IDLE + ABORT_GRACE + Duration::from_secs(2),
+            "{what}"
+        );
+        svc.until_open(0, Duration::from_millis(100)).await;
+        svc.stop().await;
+    }
+}
+
+/// #704 criterion 3: a peer with no stream that keeps sending `PING`s (each answered by a `PING`
+/// ack written by the server) is still closed `h2_idle` after its last response. Only `DATA`
+/// restarts the clock; an ack must not.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_only_pings_is_still_idle_closed() {
+    let svc = Svc::<DuplexStream>::start(
+        HttpLimits {
+            http2: true,
+            ..HttpLimits::default()
+        },
+        false,
+    );
+    let mut s = svc.connect();
+    ask_h2(&mut s, "/api/v1/health", true).await;
+    let (took, data) = read_until_closed(&mut s, Some(Duration::from_secs(5))).await;
+    assert!(data > 0, "the response never came");
+    assert!(took >= http::H2_IDLE, "{took:?}");
+    assert!(
+        took <= http::H2_IDLE + ABORT_GRACE + Duration::from_secs(2),
+        "{took:?}"
+    );
+    svc.until_open(0, Duration::from_millis(100)).await;
+    svc.stop().await;
+}
+
+/// #704 criterion 4: a reader that reads a little and then stops reading entirely is cut by the
+/// write stall (10 s), with the body of 4 MiB far from sent; on h2 plain and over TLS.
+#[tokio::test(start_paused = true)]
+async fn an_h2_reader_that_stops_reading_is_cut_by_the_write_stall() {
+    for tls in [false, true] {
+        let svc = Svc::<DuplexStream>::start(
+            HttpLimits {
+                http2: true,
+                ..HttpLimits::default()
+            },
+            tls,
+        );
+        let (_secure, _plain);
+        let stopped = if tls {
+            let mut c = svc
+                .pki
+                .client(&[b"h2"])
+                .connect(svc.connect())
+                .await
+                .unwrap();
+            ask_big(&mut c, true).await;
+            read_slowly_for(&mut c, 3).await;
+            _secure = c;
+            Instant::now()
+        } else {
+            let mut c = svc.connect();
+            ask_big(&mut c, true).await;
+            read_slowly_for(&mut c, 3).await;
+            _plain = c;
+            Instant::now()
+        };
+        svc.until_open(0, Duration::from_millis(100)).await;
+        let took = stopped.elapsed();
+        assert!(
+            took <= http::WRITE_STALL + ABORT_GRACE + Duration::from_secs(2),
+            "tls {tls}: held {took:?} after the reader stopped"
+        );
+        svc.stop().await;
+    }
+}
+
+/// Reads 32 KiB a round for `rounds` rounds of 4 s, then returns (the caller stops reading).
+async fn read_slowly_for<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S, rounds: usize) {
+    let mut chunk = vec![0u8; 4096];
+    for _ in 0..rounds {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut got = 0usize;
+        while got < 32 * 1024 {
+            got += s.read(&mut chunk).await.unwrap();
+        }
+    }
+}
+
+/// #704: the TLS layer queues at most 16 KiB of plaintext (and as much ciphertext) ahead of
+/// what the peer has read, so a keep-alive `PING` or any control frame waits behind about 36 KiB
+/// of a slow reader's data, not behind the TLS stack's default 64 KiB twice over (which, at 8 KiB/s, is more
+/// than the 10 s keep-alive timeout). A client that never reads after the handshake: count what
+/// the server's stream accepts before a write stays pending.
+#[tokio::test(start_paused = true)]
+async fn a_tls_server_stream_queues_a_bounded_amount_ahead_of_a_peer_that_does_not_read() {
+    let pki = Pki::new();
+    let leaf = pki.leaf();
+    let acceptor = ServerTlsConfig::new(
+        &ServerIdentity::from_pem(leaf.cert_pem.as_bytes(), leaf.key_pem.as_bytes()).unwrap(),
+    )
+    .unwrap()
+    .acceptor();
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let client = pki.client(&[b"h2"]);
+    let (server, _client) = tokio::join!(acceptor.accept(server_io), client.connect(client_io));
+    let mut server = server.unwrap();
+    let chunk = [0u8; 1024];
+    let mut accepted = 0usize;
+    while let Ok(n) = tokio::time::timeout(Duration::from_millis(50), server.write(&chunk)).await {
+        accepted += n.unwrap();
+        assert!(accepted < 1 << 20, "never pending");
+    }
+    assert!(
+        accepted <= 40 * 1024,
+        "{accepted} bytes queued ahead of a peer that reads nothing"
+    );
+    assert!(
+        accepted >= 16 * 1024,
+        "{accepted}: the limit is too small to stream"
+    );
 }
