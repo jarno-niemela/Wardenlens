@@ -73,6 +73,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use wardenlens_api::{
     ClipSettings, EventSettings, EventSocketSettings, with_clips, with_event_socket, with_events,
+    with_remote_status,
 };
 use wardenlens_core::camera::{Camera, CameraId};
 use wardenlens_core::config::Config;
@@ -568,6 +569,9 @@ fn layer_routes(
     let router = with_event_socket(router, event_socket_settings(config, stop_http));
     let router = with_events(router, EventSettings::new(event_ports.clone()));
     let router = with_clips(router, clip_settings(config, event_ports));
+    // The `remote` field of the health body: no remote-access config exists yet (#380), so it is
+    // always `not_configured`.
+    let router = with_remote_status(router, status::NoRemote);
     live::with_route(router, config, hubs, live_limits, stop_http)
 }
 

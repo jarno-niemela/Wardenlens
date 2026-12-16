@@ -779,7 +779,7 @@ mod tests {
 
     #[test]
     fn decodes_a_success_body_and_attaches_the_csrf_header_to_get() {
-        let fake = Fake::ok(200, r#"{"status":"ok"}"#);
+        let fake = Fake::ok(200, r#"{"status":"ok","remote":"up"}"#);
         let client = Client::new(&fake).with_csrf("tok".into());
         let health: Health = block_on(client.get(&HEALTH, &[], &[])).expect("ok");
         assert_eq!(health.status, "ok");
@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn no_session_means_no_csrf_header() {
-        let fake = Fake::ok(200, r#"{"status":"ok"}"#);
+        let fake = Fake::ok(200, r#"{"status":"ok","remote":"up"}"#);
         let client = Client::new(&fake);
         let _: Health = block_on(client.get(&HEALTH, &[], &[])).expect("ok");
         assert!(
@@ -821,11 +821,11 @@ mod tests {
             (199, ApiError::Status(199)),
             (300, ApiError::Status(300)),
         ] {
-            let fake = Fake::ok(status, r#"{"status":"ok"}"#);
+            let fake = Fake::ok(status, r#"{"status":"ok","remote":"up"}"#);
             let r: Result<Health, _> = block_on(Client::new(&fake).get(&HEALTH, &[], &[]));
             assert_eq!(r, Err(want), "{status}");
         }
-        let fake = Fake::ok(204, r#"{"status":"ok"}"#);
+        let fake = Fake::ok(204, r#"{"status":"ok","remote":"up"}"#);
         assert!(block_on(Client::new(&fake).get::<Health>(&HEALTH, &[], &[])).is_ok());
     }
 
@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn a_body_is_serialised_with_a_content_type_and_the_csrf_header() {
-        let fake = Fake::ok(200, r#"{"status":"ok"}"#);
+        let fake = Fake::ok(200, r#"{"status":"ok","remote":"up"}"#);
         let op = Op {
             kind: OpKind::Http(Method::Post),
             ..HEALTH
@@ -1014,7 +1014,7 @@ mod tests {
     fn only_a_401_runs_the_hook() {
         let runs = std::rc::Rc::new(std::cell::Cell::new(0));
         for status in [200, 204, 400, 403, 404, 409, 429, 500, 502, 503] {
-            let fake = Fake::ok(status, r#"{"status":"ok"}"#);
+            let fake = Fake::ok(status, r#"{"status":"ok","remote":"up"}"#);
             let _: Result<Health, _> = block_on(counted(&fake, &runs).get(&HEALTH, &[], &[]));
         }
         // A transport failure, an oversized body, a bad parameter and a non-HTTP operation are not a `401`.

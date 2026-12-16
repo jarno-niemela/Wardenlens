@@ -143,7 +143,11 @@ async fn path_variants_of_health_need_token() {
     for p in ["/API/V1/HEALTH", "/"] {
         let resp = app.clone().oneshot(get_req(p, None)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{p}");
-        assert_ne!(body_string(resp).await, r#"{"status":"ok"}"#, "{p}");
+        assert_ne!(
+            body_string(resp).await,
+            r#"{"status":"ok","remote":"unknown"}"#,
+            "{p}"
+        );
     }
 }
 

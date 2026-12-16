@@ -352,13 +352,18 @@
       "Health": {
         "description": "Response body of the health endpoint.",
         "properties": {
+          "remote": {
+            "$ref": "#/components/schemas/RemoteStateDto",
+            "description": "The remote-access state (ADR 0015 section 10). A fixed set of values; never an address, a\nname or a key."
+          },
           "status": {
             "description": "Always `ok` when the service answers.",
             "type": "string"
           }
         },
         "required": [
-          "status"
+          "status",
+          "remote"
         ],
         "type": "object"
       },
@@ -606,6 +611,17 @@
           "recap_speed"
         ],
         "type": "object"
+      },
+      "RemoteStateDto": {
+        "description": "The remote-access state as the health body spells it (ADR 0015 section 10).",
+        "enum": [
+          "not_configured",
+          "up",
+          "login_required",
+          "down",
+          "unknown"
+        ],
+        "type": "string"
       },
       "SegmentDto": {
         "description": "One recorded segment.",
@@ -1733,6 +1749,7 @@
     },
     "/api/v1/health": {
       "get": {
+        "description": "The only other field is the enumerated remote-access state: no address, name or key.",
         "operationId": "health",
         "responses": {
           "200": {
