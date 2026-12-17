@@ -25,7 +25,8 @@
 //! window 0 before its body is polled is held just as long (as before #704).
 //!
 //! The same wrapper feeds the keep-alive judgement (`super::track::unresponsive`): it notes the
-//! write of a `PING` request, any accepted write, and any byte read from the peer.
+//! write of a `PING` request, any accepted write, any byte read from the peer, and the ack of the
+//! `PING` (the peer's frames are parsed after the 24-byte client preface).
 
 use std::io::{self, IoSlice};
 use std::pin::Pin;
@@ -43,24 +44,53 @@ const DATA: u8 = 0;
 const PING: u8 = 6;
 const ACK: u8 = 1;
 
+/// Length of the client connection preface (RFC 9113 section 3.4), which the inbound side skips.
+const PREFACE: usize = 24;
+
 /// Follows h2 frame boundaries over an arbitrary split of the byte stream, counting `DATA`
-/// payload bytes. Keeps nine bytes of state and never buffers the payload.
+/// payload bytes and reporting each complete `PING` frame. Keeps nine bytes of header state and
+/// the eight of a `PING` payload, and never buffers any other payload.
 #[derive(Debug, Default)]
 struct FrameCounter {
     head: [u8; HEADER],
     head_len: usize,
     /// Payload bytes of the current frame still to come.
     left: usize,
+    /// Declared payload length of the current frame.
+    len: usize,
     /// The current frame is `DATA`.
     data: bool,
-    /// `PING` requests (not acks) whose header has gone by since [`Self::take_pings`].
-    pings: usize,
+    /// The current frame is a `PING`: whether it is an `ACK`.
+    ping: Option<bool>,
+    /// The current frame's first eight payload bytes, when it is a `PING`.
+    payload: [u8; 8],
+    /// Bytes still to skip before the first frame (the client preface), zero for the output.
+    skip: usize,
 }
 
 impl FrameCounter {
+    /// A counter for what the peer sends: the client preface comes first.
+    fn inbound() -> Self {
+        Self {
+            skip: PREFACE,
+            ..Self::default()
+        }
+    }
+
     /// Takes the next `bytes` of the stream; returns how many of them were `DATA` payload.
-    fn feed(&mut self, mut bytes: &[u8]) -> usize {
+    #[cfg(test)]
+    fn feed(&mut self, bytes: &[u8]) -> usize {
+        self.feed_with(bytes, &mut |_, _| {})
+    }
+
+    /// As [`Self::feed`]; `on_ping(ack, payload)` is called for each complete eight-byte `PING`.
+    fn feed_with(&mut self, mut bytes: &[u8], on_ping: &mut impl FnMut(bool, [u8; 8])) -> usize {
         let mut seen = 0usize;
+        if self.skip > 0 {
+            let n = self.skip.min(bytes.len());
+            self.skip = self.skip.saturating_sub(n);
+            bytes = bytes.get(n..).unwrap_or_default();
+        }
         while !bytes.is_empty() {
             let payload = self.left > 0;
             let want = if payload {
@@ -73,9 +103,23 @@ impl FrameCounter {
             };
             bytes = rest;
             if payload {
+                if self.ping.is_some() {
+                    let at = self.len.saturating_sub(self.left);
+                    for (i, byte) in used.iter().enumerate() {
+                        if let Some(slot) = self.payload.get_mut(at.saturating_add(i)) {
+                            *slot = *byte;
+                        }
+                    }
+                }
                 self.left = self.left.saturating_sub(used.len());
                 if self.data {
                     seen = seen.saturating_add(used.len());
+                }
+                if self.left == 0
+                    && self.len == 8
+                    && let Some(ack) = self.ping
+                {
+                    on_ping(ack, self.payload);
                 }
                 continue;
             }
@@ -88,21 +132,27 @@ impl FrameCounter {
             if self.head_len >= HEADER {
                 self.head_len = 0;
                 let [len0, len1, len2, ty, flags, ..] = self.head;
-                if ty == PING && flags & ACK == 0 {
-                    self.pings = self.pings.saturating_add(1);
-                }
                 let len = u32::from_be_bytes([0, len0, len1, len2]);
                 self.left = usize::try_from(len).unwrap_or(usize::MAX);
+                self.len = self.left;
                 self.data = ty == DATA;
+                self.ping = (ty == PING).then_some(flags & ACK != 0);
             }
         }
         seen
     }
+}
 
-    /// How many `PING` requests went by since the last call.
-    fn take_pings(&mut self) -> usize {
-        std::mem::take(&mut self.pings)
-    }
+/// What [`Watched`] follows while the stream is HTTP/2.
+struct Frames {
+    /// The server's output.
+    out: FrameCounter,
+    /// The peer's input.
+    inbound: FrameCounter,
+    tx: ActivityTx,
+    /// Payload of the `PING` request whose ack is awaited: only an ack carrying it answers the
+    /// keep-alive (h2 itself ignores any other ack).
+    awaiting: Option<[u8; 8]>,
 }
 
 /// The stream hyper's HTTP/2 connection writes to, reporting `DATA` writes (see the module).
@@ -114,45 +164,56 @@ impl FrameCounter {
 pub(super) struct Watched<T> {
     inner: T,
     /// `Some` while the stream is HTTP/2.
-    frames: Option<(FrameCounter, ActivityTx)>,
-    /// A `PING` request was written and no byte has been read from the peer since.
-    pinged: bool,
+    frames: Option<Frames>,
 }
 
 impl<T> Watched<T> {
     pub(super) fn new(inner: T, h2: Option<ActivityTx>) -> Self {
         Self {
             inner,
-            frames: h2.map(|tx| (FrameCounter::default(), tx)),
-            pinged: false,
+            frames: h2.map(|tx| Frames {
+                out: FrameCounter::default(),
+                inbound: FrameCounter::inbound(),
+                tx,
+                awaiting: None,
+            }),
         }
     }
 
     /// `n` bytes of `bufs`, in order, were accepted by the stream.
     fn accepted(&mut self, bufs: &[IoSlice<'_>], mut n: usize) {
-        let Some((counter, tx)) = self.frames.as_mut() else {
+        let Some(frames) = self.frames.as_mut() else {
             return;
         };
         if n == 0 {
             return;
         }
         let mut data = 0usize;
+        let mut pinged = None;
         for b in bufs {
             if n == 0 {
                 break;
             }
             let take = n.min(b.len());
-            data = data.saturating_add(counter.feed(b.get(..take).unwrap_or_default()));
+            data = data.saturating_add(frames.out.feed_with(
+                b.get(..take).unwrap_or_default(),
+                &mut |ack, payload| {
+                    if !ack {
+                        pinged = Some(payload);
+                    }
+                },
+            ));
             n = n.saturating_sub(take);
         }
         if data > 0 {
-            super::track::data_sent(tx);
+            super::track::data_sent(&frames.tx);
         }
-        if counter.take_pings() > 0 {
-            super::track::ping_sent(tx);
-            self.pinged = true;
+        if let Some(payload) = pinged {
+            // One `PING` is awaited at a time, like the clock of `track::ping_sent`.
+            frames.awaiting.get_or_insert(payload);
+            super::track::ping_sent(&frames.tx);
         }
-        super::track::written(tx);
+        super::track::written(&frames.tx, data > 0);
     }
 }
 
@@ -165,14 +226,22 @@ impl<T: AsyncRead + Unpin> AsyncRead for Watched<T> {
         let this = self.get_mut();
         let before = buf.filled().len();
         let r = Pin::new(&mut this.inner).poll_read(cx, buf);
-        // Any byte from the peer answers the keep-alive question "is it there?".
-        if this.pinged
-            && matches!(r, Poll::Ready(Ok(())))
+        if matches!(r, Poll::Ready(Ok(())))
             && buf.filled().len() > before
-            && let Some((_, tx)) = this.frames.as_ref()
+            && let (Some(frames), Some(new)) = (this.frames.as_mut(), buf.filled().get(before..))
         {
-            this.pinged = false;
-            super::track::peer_heard(tx);
+            // Any byte from the peer defers the keep-alive verdict; only the ack of the `PING`
+            // answers it (hyper sends no second `PING` while one is unanswered).
+            super::track::peer_heard(&frames.tx);
+            let awaiting = frames.awaiting;
+            let mut acked = false;
+            frames.inbound.feed_with(new, &mut |ack, payload| {
+                acked |= ack && Some(payload) == awaiting;
+            });
+            if acked {
+                frames.awaiting = None;
+                super::track::ping_acked(&frames.tx);
+            }
         }
         r
     }
@@ -308,33 +377,137 @@ mod tests {
         }
     }
 
+    /// The client's side: the preface, then `frames`.
+    fn client_bytes(frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        for f in frames {
+            v.extend_from_slice(f);
+        }
+        v
+    }
+
+    fn ping(ack: bool, payload: [u8; 8]) -> Vec<u8> {
+        let mut f = frame(PING, &payload);
+        f[4] = u8::from(ack) * ACK;
+        f
+    }
+
     #[tokio::test]
-    async fn a_ping_request_starts_the_keep_alive_clock_and_a_byte_from_the_peer_ends_it() {
+    async fn a_ping_request_starts_the_clock_and_only_its_ack_ends_it() {
         use tokio::io::AsyncReadExt;
         let (tx, _rx) = super::super::track::tracker();
         tx.send_modify(|a| a.h2 = true);
         let (near, mut far) = tokio::io::duplex(1 << 16);
         let mut w = Watched::new(near, Some(tx.clone()));
-        let mut ack = frame(PING, &[0; 8]);
-        ack[4] = ACK;
-        w.write_all(&ack).await.unwrap();
+        w.write_all(&ping(true, [3; 8])).await.unwrap();
         assert!(tx.borrow().ping.is_none(), "an ack is not a request");
         assert!(tx.borrow().wrote.is_some(), "a write is progress");
-        w.write_all(&frame(PING, &[0; 8])).await.unwrap();
+        w.write_all(&ping(false, [3; 8])).await.unwrap();
         assert!(tx.borrow().ping.is_some());
         // A read that returns nothing yet is no answer.
-        let mut b = [0u8; 4];
+        let mut b = [0u8; 64];
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), w.read(&mut b))
                 .await
                 .is_err()
         );
-        assert!(tx.borrow().ping.is_some());
-        tokio::io::AsyncWriteExt::write_all(&mut far, &[1])
+        assert!(tx.borrow().heard.is_none());
+        // The preface, a WINDOW_UPDATE, an ack of another payload, a PING request of the peer's
+        // own: bytes heard, none an answer.
+        let stray = client_bytes(&[frame(8, &[0; 4]), ping(true, [4; 8]), ping(false, [3; 8])]);
+        tokio::io::AsyncWriteExt::write_all(&mut far, &stray)
             .await
             .unwrap();
-        assert_eq!(w.read(&mut b).await.unwrap(), 1);
+        let mut got = 0;
+        while got < stray.len() {
+            got += w.read(&mut b).await.unwrap();
+        }
+        assert!(tx.borrow().heard.is_some());
+        assert!(tx.borrow().ping.is_some(), "no ack of ours came");
+        // The ack of ours, split in two reads.
+        let ack = ping(true, [3; 8]);
+        tokio::io::AsyncWriteExt::write_all(&mut far, &ack[..4])
+            .await
+            .unwrap();
+        assert_eq!(w.read(&mut b).await.unwrap(), 4);
+        assert!(tx.borrow().ping.is_some(), "half an ack");
+        tokio::io::AsyncWriteExt::write_all(&mut far, &ack[4..])
+            .await
+            .unwrap();
+        assert_eq!(w.read(&mut b).await.unwrap(), ack.len() - 4);
         assert!(tx.borrow().ping.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_h1_request_on_the_auto_listener_answers_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (tx, _rx) = super::super::track::tracker();
+        tx.send_modify(|a| a.h2 = true);
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let mut w = Watched::new(near, Some(tx.clone()));
+        w.write_all(&ping(false, [3; 8])).await.unwrap();
+        let req = b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\n\r\n";
+        tokio::io::AsyncWriteExt::write_all(&mut far, req)
+            .await
+            .unwrap();
+        let mut b = [0u8; 128];
+        assert_eq!(w.read(&mut b).await.unwrap(), req.len());
+        assert!(tx.borrow().ping.is_some());
+    }
+
+    #[test]
+    fn inbound_acks_are_found_whatever_the_split_and_preface() {
+        let mut s = client_bytes(&[
+            frame(4, &[0; 6]),
+            ping(false, [1; 8]),
+            frame(DATA, &[5; 30]),
+            ping(true, [2; 8]),
+            frame(8, &[0; 4]),
+            ping(true, [7; 8]),
+        ]);
+        let mut short = frame(PING, &[9; 7]); // a malformed length is no ack
+        short[4] = ACK;
+        s.extend(short);
+        let want = vec![[2u8; 8], [7u8; 8]];
+        for step in 1..=s.len() {
+            let mut c = FrameCounter::inbound();
+            let mut got = Vec::new();
+            for ch in s.chunks(step) {
+                c.feed_with(ch, &mut |ack, p| {
+                    if ack {
+                        got.push(p);
+                    }
+                });
+            }
+            assert_eq!(got, want, "step {step}");
+        }
+        for cut in 0..s.len() {
+            let mut c = FrameCounter::inbound();
+            let mut got = Vec::new();
+            for part in [&s[..cut], &s[cut..]] {
+                c.feed_with(part, &mut |ack, p| {
+                    if ack {
+                        got.push(p);
+                    }
+                });
+            }
+            assert_eq!(got, want, "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn a_huge_inbound_length_and_garbage_are_not_buffered_and_never_panic() {
+        let mut c = FrameCounter::inbound();
+        let mut n = 0;
+        c.feed_with(&[0xff; 24], &mut |_, _| n += 1);
+        c.feed_with(&[0xff, 0xff, 0xff, PING, ACK, 0, 0, 0, 1], &mut |_, _| {
+            n += 1;
+        });
+        for _ in 0..1000 {
+            c.feed_with(&[0xab; 4096], &mut |_, _| n += 1);
+        }
+        assert_eq!(n, 0);
+        assert!(c.left > 0 && c.len == 0xff_ffff);
     }
 
     #[tokio::test]
@@ -429,9 +602,27 @@ mod adv_704 {
         let mut g = Lcg(0x7041);
         for case in 0..200 {
             let (s, want) = random_stream(&mut g);
+            // The oracle: DATA payload bytes among the first `i` bytes, by a plain walk.
+            let mut upto = vec![0usize; s.len() + 1];
+            let (mut at, mut total) = (0usize, 0usize);
+            while at + HEADER <= s.len() {
+                let len =
+                    usize::try_from(u32::from_be_bytes([0, s[at], s[at + 1], s[at + 2]])).unwrap();
+                let is_data = s[at + 3] == DATA;
+                for i in 0..HEADER + len {
+                    if is_data && i >= HEADER {
+                        total += 1;
+                    }
+                    upto[at + i + 1] = total;
+                }
+                at += HEADER + len;
+            }
+            assert_eq!(total, want, "case {case}: oracle");
             let (tx, _rx) = super::super::track::tracker();
-            let mut w = Watched::new(tokio::io::sink(), Some(tx));
+            tx.send_modify(|a| a.h2 = true);
+            let mut w = Watched::new(tokio::io::sink(), Some(tx.clone()));
             let mut rest = &s[..];
+            let (mut done, mut expect_writes) = (0usize, 0u64);
             while !rest.is_empty() {
                 let a = g.below(u64::try_from(rest.len()).unwrap() + 1);
                 let b = g.below(u64::try_from(rest.len() - a).unwrap() + 1);
@@ -440,11 +631,15 @@ mod adv_704 {
                 let bufs = [IoSlice::new(x), IoSlice::new(y), IoSlice::new(z)];
                 let n = 1 + g.below(u64::try_from(rest.len()).unwrap());
                 w.accepted(&bufs, n);
+                if upto[done + n] > upto[done] {
+                    expect_writes += 1;
+                }
+                done += n;
                 rest = &rest[n..];
             }
-            let (c, _) = w.frames.as_ref().unwrap();
+            let c = &w.frames.as_ref().unwrap().out;
             assert_eq!((c.head_len, c.left), (0, 0), "case {case}: desynced");
-            let _ = want;
+            assert_eq!(tx.borrow().tail_writes, expect_writes, "case {case}");
         }
     }
 
@@ -456,7 +651,7 @@ mod adv_704 {
         let mut w = Watched::new(tokio::io::sink(), Some(tx));
         let f = [0u8, 0, 2, DATA, 0, 0, 0, 0, 1, 7, 7];
         w.accepted(&[IoSlice::new(&f)], usize::MAX);
-        let (c, _) = w.frames.as_ref().unwrap();
+        let c = &w.frames.as_ref().unwrap().out;
         assert_eq!((c.head_len, c.left), (0, 0));
     }
 }

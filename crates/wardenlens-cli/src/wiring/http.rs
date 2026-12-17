@@ -36,11 +36,12 @@
 //!     of window every under-30 s to a response tail, holds its connection for as long as it
 //!     likes (a window drip: about 30 s times the tail's bytes);
 //!   - the **h2 keep-alive** (#704): hyper sends the `PING` every `H2_KEEP_ALIVE_INTERVAL`, but
-//!     the verdict is `track::unresponsive`'s, not hyper's own timeout (set to a day so that it
-//!     never fires first). The peer is dead when `H2_KEEP_ALIVE_TIMEOUT` has passed since the
-//!     `PING` was *written*, no byte has come from the peer **and** no write was accepted
-//!     meanwhile. hyper's timeout counts from the `PING`'s queueing, so a steady slow reader of
-//!     a large body, whose `PING` waits behind the buffered body in the kernel's socket buffers
+//!     the verdict is `track::unresponsive`'s; hyper's own timeout is a ten-minute backstop. The
+//!     peer is dead when `H2_KEEP_ALIVE_TIMEOUT` has passed since the latest of the `PING`'s
+//!     *write*, an accepted write and any byte from the peer (only the `PING`'s ack answers it,
+//!     `watch` parses the peer's frames for it), or `h2_idle` after the last response `DATA`
+//!     write. hyper's timeout counts from the `PING`'s queueing, so a steady slow reader of a
+//!     large body, whose `PING` waits behind the buffered body in the kernel's socket buffers
 //!     (any size: about 10 s of the reader's rate is enough), was cut though it was reading;
 //!   - the **abort handle** (`wardenlens_api::ConnectionControl`, a request extension): `GOAWAY`,
 //!     then a hard close after [`ABORT_GRACE`]; also the way a public asset response gets its
@@ -468,13 +469,17 @@ pub(crate) const H2_SEND_BUF: usize = 400 * 1024;
 /// ADR 0008 section 4: `keep_alive_interval` 20 s.
 pub(crate) const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// ADR 0008 section 4: `keep_alive_timeout` 10 s, **enforced by `track::unresponsive`**, not by
-/// hyper (#704): it counts from the `PING`'s write and only when the connection has also accepted
-/// no write meanwhile, which hyper's timeout (from the `PING`'s queueing, whatever the body
+/// hyper (#704): it counts from the latest of the `PING`'s write, an accepted write and a byte from
+/// the peer, which hyper's timeout (from the `PING`'s queueing, whatever the body
 /// buffered ahead of it) cannot tell, and so cut a steady slow reader of a large body.
 pub(crate) const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-/// What hyper itself is told as `keep_alive_timeout`: a day, so that it never fires first. hyper
-/// still needs a value to send the `PING`s; the judgement is `track::unresponsive`'s.
-const H2_HYPER_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_hours(24);
+/// What hyper itself is told as `keep_alive_timeout`: a backstop, ten minutes. The judgement is
+/// `track::unresponsive`'s (a connection that hears or writes is deferred there for as long as it
+/// goes on), so hyper's must not fire first on a steady reader: its `PING` waits behind at most
+/// the kernel's send buffer (autotuned to 4 MiB at most, 16 KiB of TLS plaintext on top), which a
+/// reader at 7 KiB/s or more drains within ten minutes. What it bounds is a peer that goes on
+/// sending bytes, or accepting writes, and never acknowledges: held ten minutes, not a day.
+const H2_HYPER_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// One served connection, whichever protocol machinery runs it.
 enum Conn<S> {
@@ -648,7 +653,11 @@ impl Connection {
             conn: self.protocols.serve(io, service, exec.clone(), alpn),
             _release: release,
         };
-        let mut dead = pin!(unresponsive(watcher.clone(), H2_KEEP_ALIVE_TIMEOUT));
+        let mut dead = pin!(unresponsive(
+            watcher.clone(),
+            H2_KEEP_ALIVE_TIMEOUT,
+            limits.h2_idle.min(H2_IDLE),
+        ));
         let mut idle = pin!(idle(watcher, limits.header_read_timeout, limits.h2_idle));
         let mut closing = false;
         let mut draining = false;

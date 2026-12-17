@@ -27,6 +27,14 @@ fn router() -> Router {
     Router::new()
         .route("/api/v1/health", get(|| async { "ok" }))
         .route("/big", get(|| async { pattern() }))
+        .route(
+            "/late",
+            get(|| async {
+                // Nothing for 15 s, then the whole body at once.
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                vec![5u8; 100 * 1024]
+            }),
+        )
 }
 
 struct Pipes {
@@ -182,9 +190,9 @@ async fn read_some<S: AsyncRead + Unpin>(
 /// #704 at the next layer down: on a real connection the socket accepts the tail of a body into
 /// the kernel's buffers (the server's send buffer, the peer's receive buffer), so h2's last
 /// `DATA` write happens while that much is still unread. A steady reader of 8 KiB/s (the rate
-/// of the kept #704 test) behind 512 KiB of socket buffering must not see the connection
-/// closed (and, on TCP, its WINDOW_UPDATE/PING-ack answered by a reset that discards the rest)
-/// before it has the body.
+/// of the kept #704 test) behind the socket buffering of the tests below (16 to 128 KiB) must
+/// not see the connection closed (and, on TCP, its WINDOW_UPDATE/PING-ack answered by a reset
+/// that discards the rest) before it has the body.
 /// Reads `/big` at 32 KiB every 4 s (8 KiB/s, the kept #704 test's rate) through a pipe of
 /// `pipe` bytes; returns `Err` naming when the server closed it before the body was read.
 async fn steady_reader(limits: HttpLimits, pipe: usize) -> Result<(), String> {
@@ -241,11 +249,11 @@ async fn a_steady_reader_is_not_cut_behind_128_kib_of_socket_buffering() {
     steady_reader(h2_limits(), 128 * 1024).await.unwrap();
 }
 
-/// The same with the h2 idle bound out of the way (an hour): the cut stays (at 36 s), so it is
-/// not the idle bound but hyper's keep-alive `PING` (20 s interval, 10 s timeout) waiting behind
-/// the buffered body, as it did behind the TLS buffer before `set_buffer_limit`. A 16 or 64 KiB
-/// pipe passes; 96 KiB and more fail: the cut comes once the buffered bytes exceed 10 s of the
-/// reader's rate.
+/// The same with the h2 idle bound out of the way (an hour), so that only the keep-alive can cut:
+/// the `PING` (20 s interval, 10 s timeout) waits behind the buffered body, as it did behind the
+/// TLS buffer before `set_buffer_limit`. Round 1 failed here from 96 KiB of buffering (the
+/// buffered bytes exceeding 10 s of the reader's rate); the 16, 64 and 128 KiB pipes must all
+/// deliver the whole body.
 #[tokio::test(start_paused = true)]
 async fn a_steady_reader_behind_128_kib_is_not_cut_by_the_keep_alive_either() {
     let limits = HttpLimits {
@@ -255,6 +263,51 @@ async fn a_steady_reader_behind_128_kib_is_not_cut_by_the_keep_alive_either() {
     steady_reader(limits, 16 * 1024).await.unwrap();
     steady_reader(limits, 64 * 1024).await.unwrap();
     steady_reader(limits, 128 * 1024).await.unwrap();
+}
+
+/// The end of a body (#704 r3): the whole 100 KiB body is written at 15 s into a 128 KiB pipe,
+/// the keep-alive `PING` at 20 s lands behind it, and the reader (4 KiB/s, from 15 s) reaches
+/// the `PING` only at about 40 s. h2 has nothing left to write, the reader sends nothing, and
+/// the `PING` is 20 s old at 40 s: judged by `PING` + 10 s it is cut at 30 s mid-body. Judged
+/// against `h2_idle` after the last `DATA` write (15 + 30 s) the reader has the whole body.
+#[tokio::test(start_paused = true)]
+async fn a_steady_reader_is_not_cut_by_a_ping_queued_behind_the_end_of_the_body() {
+    let svc = Svc::start();
+    let mut s = svc.connect(128 * 1024);
+    hello(&mut s, "/late", 0x7fff_ffff).await;
+    let mut reader = Reader::default();
+    let mut chunk = vec![0u8; 4096];
+    let start = Instant::now();
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    while !reader.end_stream {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(n) = read_some(&mut s, &mut chunk, Duration::from_millis(10)).await else {
+            break;
+        };
+        reader.take(&mut s, &chunk[..n.min(4096)]).await;
+        // A closed pipe still lets the client drain what was written: the server's side is the
+        // witness.
+        assert_eq!(
+            svc.stats.open(),
+            1,
+            "closed by {:?} with {} of {} body bytes read",
+            start.elapsed(),
+            reader.data,
+            100 * 1024
+        );
+        assert!(start.elapsed() < Duration::from_secs(600), "never finished");
+    }
+    assert!(
+        reader.end_stream,
+        "cut after {:?} with {} of {} body bytes read",
+        start.elapsed(),
+        reader.data,
+        100 * 1024
+    );
+    assert_eq!(reader.data, 100 * 1024);
+    drop(s);
+    svc.until_open(0).await;
+    svc.stop().await;
 }
 
 /// The bound on a window drip: the peer grants one byte of stream window at a time after the

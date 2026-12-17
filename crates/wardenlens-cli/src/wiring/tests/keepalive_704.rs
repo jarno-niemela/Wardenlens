@@ -173,3 +173,52 @@ async fn a_dead_peer_that_reads_nothing_of_a_download_is_cut_within_the_bound() 
         assert!(took <= LIMIT, "tls {tls}: held {took:?}");
     }
 }
+
+/// The backstop (`H2_HYPER_KEEP_ALIVE_TIMEOUT`, ten minutes): a peer that goes on sending a byte
+/// every 5 s, so that `unresponsive` defers for ever, and never acknowledges the `PING`. Only
+/// hyper's own timeout (from the `PING`, whatever else arrives) can end it.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_chatters_and_never_acks_is_cut_by_the_backstop() {
+    for tls in [false, true] {
+        let pki = Pki::new();
+        let (feed, stop, task) = start(tls.then_some(&pki));
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        feed.send(s).unwrap();
+        let took = if tls {
+            let mut c = pki.client(&[b"h2"]).connect(c).await.unwrap();
+            chatter_until_closed(&mut c).await
+        } else {
+            let mut c = c;
+            chatter_until_closed(&mut c).await
+        };
+        stop.cancel();
+        tokio::time::timeout(HOUR, task).await.unwrap().unwrap();
+        assert!(
+            took >= Duration::from_secs(590),
+            "tls {tls}: cut early {took:?}"
+        );
+        assert!(took <= Duration::from_secs(640), "tls {tls}: held {took:?}");
+    }
+}
+
+async fn chatter_until_closed<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S) -> Duration {
+    s.write_all(&hello("/hang")).await.unwrap();
+    s.flush().await.unwrap();
+    let from = Instant::now();
+    let wu = h2_frame(8, 0, 0, &1u32.to_be_bytes());
+    let mut b = [0u8; 4096];
+    tokio::time::timeout(HOUR, async {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    if s.write_all(&wu).await.is_err() { return; }
+                    let _ = s.flush().await;
+                }
+                r = s.read(&mut b) => if r.map_or(true, |n| n == 0) { return; },
+            }
+        }
+    })
+    .await
+    .expect("never closed");
+    from.elapsed()
+}
