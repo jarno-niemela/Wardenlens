@@ -660,12 +660,13 @@ fn other_than(shown: &str) -> &'static str {
     }
 }
 
-/// Space on the pinned tile at 360 px with three cameras. The tile is a link, and a link is not activated by Space (only by
-/// Enter), so unlike Enter it opens nothing; like Enter, the key must not end keyboard mode: the tile stays shown, keeps focus and
-/// stays pinned when motion arrives on an overflow camera.
+/// Space on the pinned tile at 360 px with three cameras. A link is not activated by Space (only by Enter): the key makes no
+/// `click`, so this does not reach the `detail` rule of the click listener (the keyboard-made clicks on the full-screen close
+/// button, Enter and Space on a `<button>`, are covered by `adv_619_r5.rs`). What it proves is that the key itself leaves the pin
+/// alone: the tile stays shown, keeps focus and stays pinned when motion arrives on an overflow camera.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
-async fn space_on_a_pinned_tile_at_360_px_leaves_it_pinned_and_focused() {
+async fn space_on_a_pinned_link_tile_makes_no_click_and_the_pin_holds() {
     tokio::time::timeout(GUARD, async {
         let hub = LiveHub::new().unwrap();
         let ui = dist::load_default().unwrap();

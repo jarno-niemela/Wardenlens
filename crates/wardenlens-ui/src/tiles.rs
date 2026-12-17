@@ -522,6 +522,27 @@ pub fn tab_stop(roving: Option<&str>, shown: &[String]) -> Option<usize> {
     )
 }
 
+/// How long keyboard mode lasts without a key down, milliseconds (#706). The keyboard pin (#619) keeps a focused tile shown
+/// against motion; on a wall display or kiosk (a one-tile phone layout) one Tab and no one at the keys would hide the camera that
+/// has motion for good. Chosen over "never push out a tile with active motion": it is one comparison, it needs no rule for the
+/// order of tiles with motion, and a person who walks away loses nothing (focus moves to the tile now at the place).
+pub const KEYBOARD_IDLE_MS: i64 = 60_000;
+
+/// Whether the last key down, at `last_key_ms`, is recent enough at `now_ms` for keyboard mode to count (#706). A clock that went
+/// backwards counts as recent (a key just pressed), never as expired.
+#[must_use]
+pub fn keyboard_fresh(last_key_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(last_key_ms) < KEYBOARD_IDLE_MS
+}
+
+/// Whether a `click` is the keyboard's or a script's, not a pointer's (#706): `detail` 0 (Chromium: Enter on a link, Enter or
+/// Space on a button, `click()`), or a `pointerType` of `""` (the standard's mark of a click with no pointer behind it, which
+/// engines that give a keyboard click a `detail` of 1 still set). `pointer_type` is `None` where the event is no `PointerEvent`.
+#[must_use]
+pub fn click_is_keyboard(detail: i32, pointer_type: Option<&str>) -> bool {
+    detail == 0 || pointer_type == Some("")
+}
+
 /// Where focus goes from visual place `at` of `count` tiles in a grid `columns` wide for `key`, or `None` when the browser's own
 /// handling stands: `Tab` past either end leaves the grid, and an arrow with nowhere to go is not taken. Only `Tab` reads `shift`.
 /// Down onto a short last row lands on its last tile.
@@ -1047,5 +1068,27 @@ mod tests {
         assert_eq!(FocusKey::from_key("Enter"), None);
         assert_eq!(FocusKey::from_key("tab"), None);
         assert_eq!(FocusKey::from_key(""), None);
+    }
+
+    #[test]
+    fn keyboard_mode_expires_after_the_idle_limit_and_not_before() {
+        assert!(keyboard_fresh(1_000, 1_000));
+        assert!(keyboard_fresh(1_000, 1_000 + KEYBOARD_IDLE_MS - 1));
+        assert!(!keyboard_fresh(1_000, 1_000 + KEYBOARD_IDLE_MS));
+        assert!(!keyboard_fresh(0, i64::MAX));
+        // A clock that went back, or that saturates, never expires the mode.
+        assert!(keyboard_fresh(5_000, 1_000));
+        assert!(keyboard_fresh(i64::MAX, i64::MIN));
+    }
+
+    #[test]
+    fn only_a_click_with_no_pointer_behind_it_is_the_keyboards() {
+        assert!(click_is_keyboard(0, None));
+        assert!(click_is_keyboard(0, Some("mouse")));
+        assert!(click_is_keyboard(1, Some("")));
+        assert!(!click_is_keyboard(1, Some("mouse")));
+        assert!(!click_is_keyboard(1, Some("touch")));
+        assert!(!click_is_keyboard(2, Some("pen")));
+        assert!(!click_is_keyboard(1, None));
     }
 }
