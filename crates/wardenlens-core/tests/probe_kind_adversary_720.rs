@@ -25,10 +25,6 @@ fn stopped_kind() -> ProbeKind {
     ProbeKind::from_probe(ProbeOutcome::Backend("Stopped"))
 }
 
-fn other_kind() -> ProbeKind {
-    ProbeKind::from_probe(ProbeOutcome::Backend("Nope"))
-}
-
 fn failed_kind() -> ProbeKind {
     ProbeKind::from_probe(ProbeOutcome::Failed)
 }
@@ -119,7 +115,7 @@ fn stopped_near_misses_never_lower() {
         over_cap.as_str(),
     ] {
         let kind = ProbeKind::from_probe(ProbeOutcome::Backend(raw));
-        assert_eq!(kind, other_kind(), "{raw:?}");
+        assert!(matches!(kind, ProbeKind::Other { .. }), "{raw:?}");
         assert!(!lowers_userspace_hazard(kind), "{raw:?}");
         assert_eq!(kind.state(), RemoteState::Unknown, "{raw:?}");
     }
@@ -127,10 +123,14 @@ fn stopped_near_misses_never_lower() {
 
 #[test]
 fn default_path_true_never_comes_from_a_plain_socket_missing() {
-    // A `ProbeKind` cannot be built outside core (#727), so the plain and default-path kinds are
-    // told apart through `from_probe`, `lowers_userspace_hazard` and `Eq`.
+    // A `ProbeKind` cannot be constructed outside core (#727); it can be matched with `{ .. }`.
     let plain = ProbeKind::from_probe(ProbeOutcome::SocketMissing);
     let at_default = ProbeKind::from_probe(ProbeOutcome::SocketMissingAtDefault);
+    assert!(matches!(plain, ProbeKind::SocketMissing { .. }));
+    assert!(matches!(
+        at_default,
+        ProbeKind::SocketMissingAtDefault { .. }
+    ));
     assert_ne!(plain, at_default);
     assert!(!lowers_userspace_hazard(plain));
     // Only the explicit default-path outcome can produce the lowering kind.
@@ -246,7 +246,8 @@ fn kind_is_copy_and_owned_beyond_the_borrow() {
 
 #[test]
 fn hazard_and_state_are_const_evaluable() {
-    // The kinds cannot be named here (#727): these `const fn` wrappers compile only while
+    // A kind cannot be constructed in a const here (#727; `from_probe` is not `const`): these
+    // `const fn` wrappers compile only while
     // `state` and `lowers_userspace_hazard` stay `const fn`.
     const fn state_of(kind: ProbeKind) -> RemoteState {
         kind.state()

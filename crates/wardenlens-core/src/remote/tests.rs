@@ -134,34 +134,29 @@ fn memory_fake_reports_and_changes_state() {
     );
 }
 
-/// Test-only exhaustive match: a new `ProbeKind` variant fails the build here until it is
-/// decided, and [`kinds_table_lists_every_variant`] then fails until it is in `KINDS` (TEST-9).
-/// Returns a distinct index per variant (both `SocketMissing` values separately).
-const fn kind_index(kind: ProbeKind) -> usize {
-    match kind {
-        ProbeKind::NotConfigured => 0,
-        ProbeKind::SocketMissing { default_path: true } => 1,
-        ProbeKind::SocketMissing {
-            default_path: false,
-        } => 2,
-        ProbeKind::Refused => 3,
-        ProbeKind::TimedOut => 4,
-        ProbeKind::Oversize => 5,
-        ProbeKind::Malformed => 6,
-        ProbeKind::Failed => 7,
-        ProbeKind::Running => 8,
-        ProbeKind::LoginRequired => 9,
-        ProbeKind::Stopped => 10,
-        ProbeKind::Other => 11,
-    }
+/// The one list of every `ProbeKind`. The macro builds `KINDS` and, from the same list, an
+/// exhaustive `match` with no wildcard: adding a variant to `ProbeKind` fails to compile here
+/// until it is listed (E0004), so `KINDS` cannot silently miss one and its length is the
+/// match's (TEST-9). A duplicate fails as an unreachable pattern under `-D warnings` and in
+/// [`kinds_are_distinct`].
+macro_rules! every_kind {
+    ($($kind:path),+ $(,)?) => {
+        const KINDS: [ProbeKind; [$($kind),+].len()] = [$($kind),+];
+
+        /// Never called for its result; it exists to be an exhaustive match.
+        #[expect(dead_code, reason = "exists only so the match must be exhaustive")]
+        const fn is_listed(kind: ProbeKind) -> bool {
+            match kind {
+                $($kind => true,)+
+            }
+        }
+    };
 }
 
-const KINDS: [ProbeKind; 12] = [
+every_kind!(
     ProbeKind::NotConfigured,
-    ProbeKind::SocketMissing { default_path: true },
-    ProbeKind::SocketMissing {
-        default_path: false,
-    },
+    ProbeKind::SocketMissing,
+    ProbeKind::SocketMissingAtDefault,
     ProbeKind::Refused,
     ProbeKind::TimedOut,
     ProbeKind::Oversize,
@@ -171,51 +166,37 @@ const KINDS: [ProbeKind; 12] = [
     ProbeKind::LoginRequired,
     ProbeKind::Stopped,
     ProbeKind::Other,
-];
+);
 
 #[test]
-fn kinds_table_lists_every_variant() {
-    // One slot per index `kind_index` can return; independent of the length of `KINDS`.
-    let mut seen = [false; 12];
-    for kind in KINDS {
-        let i = kind_index(kind);
-        assert!(i < seen.len(), "{kind:?}");
-        assert!(!seen[i], "listed twice: {kind:?}");
-        seen[i] = true;
+fn kinds_are_distinct() {
+    for (i, a) in KINDS.iter().enumerate() {
+        for b in &KINDS[i + 1..] {
+            assert_ne!(a, b);
+        }
     }
-    assert!(seen.iter().all(|s| *s), "KINDS misses a variant");
 }
 
 #[test]
 fn lowers_userspace_hazard_table_over_every_kind() {
     for kind in KINDS {
-        let want = matches!(
-            kind,
-            ProbeKind::Stopped | ProbeKind::SocketMissing { default_path: true }
-        );
+        let want = matches!(kind, ProbeKind::Stopped | ProbeKind::SocketMissingAtDefault);
         assert_eq!(lowers_userspace_hazard(kind), want, "{kind:?}");
     }
     assert!(!lowers_userspace_hazard(ProbeKind::Refused));
     assert!(!lowers_userspace_hazard(ProbeKind::TimedOut));
     assert!(!lowers_userspace_hazard(ProbeKind::Failed));
-    assert!(!lowers_userspace_hazard(ProbeKind::SocketMissing {
-        default_path: false
-    }));
+    assert!(!lowers_userspace_hazard(ProbeKind::SocketMissing));
 }
 
 #[test]
 fn probe_kind_from_probe_table() {
     let rows = [
         (ProbeOutcome::NotConfigured, ProbeKind::NotConfigured),
-        (
-            ProbeOutcome::SocketMissing,
-            ProbeKind::SocketMissing {
-                default_path: false,
-            },
-        ),
+        (ProbeOutcome::SocketMissing, ProbeKind::SocketMissing),
         (
             ProbeOutcome::SocketMissingAtDefault,
-            ProbeKind::SocketMissing { default_path: true },
+            ProbeKind::SocketMissingAtDefault,
         ),
         (ProbeOutcome::Refused, ProbeKind::Refused),
         (ProbeOutcome::TimedOut, ProbeKind::TimedOut),
@@ -255,16 +236,8 @@ fn failed_is_unknown_and_never_down() {
 fn kind_state_table_keeps_every_existing_row() {
     let rows = [
         (ProbeKind::NotConfigured, RemoteState::NotConfigured),
-        (
-            ProbeKind::SocketMissing { default_path: true },
-            RemoteState::Down,
-        ),
-        (
-            ProbeKind::SocketMissing {
-                default_path: false,
-            },
-            RemoteState::Down,
-        ),
+        (ProbeKind::SocketMissingAtDefault, RemoteState::Down),
+        (ProbeKind::SocketMissing, RemoteState::Down),
         (ProbeKind::Refused, RemoteState::Down),
         (ProbeKind::TimedOut, RemoteState::Down),
         (ProbeKind::Oversize, RemoteState::Unknown),
