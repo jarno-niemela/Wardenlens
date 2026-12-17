@@ -30,7 +30,8 @@ use crate::api::urls::{LiveStream, live_stream_url};
 use crate::event_link::RECHECK_TIMEOUT_MS;
 use crate::event_stream::{Recheck, TileAuth, TileAuthEnd, TileNext};
 use crate::session::{
-    SessionState, authed_client, end_session_from, recheck_session, session_token,
+    SessionState, authed_client, authed_client_abortable, end_session_from, recheck_session,
+    session_token,
 };
 use crate::stream::boxes::BoxReader;
 use crate::stream::capabilities::Capabilities;
@@ -76,6 +77,9 @@ impl Status {
     }
 }
 
+/// A one-shot call for the capabilities document (`when_capabilities_known`).
+type Watcher = Box<dyn FnOnce(Capabilities)>;
+
 thread_local! {
     /// The page's protocol, read once (`None` until first asked).
     static PROTOCOL: Cell<Option<Protocol>> = const { Cell::new(None) };
@@ -84,6 +88,9 @@ thread_local! {
     static CAPABILITIES: RefCell<CapabilitiesCache> = const { RefCell::new(CapabilitiesCache::new()) };
     /// The capabilities fetch in flight: every tile that asks while it runs waits on this promise.
     static CAPABILITIES_WAIT: RefCell<Option<js_sys::Promise>> = const { RefCell::new(None) };
+    /// Who wants the document when it becomes known, later than they asked (the live grid's recap window, #618): each runs
+    /// once, with the document, and is dropped.
+    static CAPABILITIES_WATCHERS: RefCell<Vec<Watcher>> = const { RefCell::new(Vec::new()) };
     /// Tiles that hold an HTTP live stream now.
     static HTTP_OPEN: Cell<usize> = const { Cell::new(0) };
     /// `run_ws` calls that have not returned: a stopped stream whose session task never ends shows here.
@@ -110,9 +117,41 @@ fn page_protocol() -> Protocol {
 }
 
 /// How long a tile waits for the capabilities before it detects instead, milliseconds. A server that does not answer
-/// must not hold every tile back; an answer that comes later is ignored (the timeout is a transient failure: the page detects,
-/// and asks again after the backoff of `CapabilitiesCache`).
+/// must not hold every tile back; the fetch is aborted then (its connection is released), and the timeout is a transient
+/// failure: the page detects, and asks again after the backoff of `CapabilitiesCache`.
 const CAPABILITIES_TIMEOUT_MS: i32 = 5_000;
+
+/// How many watchers of the document are kept at once; the oldest is dropped (a page that is mounted again and again while
+/// the server stays down must not grow them without end).
+const CAPABILITIES_WATCHERS_MAX: usize = 8;
+
+/// Calls `on_known` once with the capabilities document, now if the page has it, else when a fetch (the first, or a retry
+/// after a transient failure) delivers it. It never runs for a failure: whoever asks keeps its own fallback until then.
+pub(crate) fn when_capabilities_known(on_known: impl FnOnce(Capabilities) + 'static) {
+    if let Some(known) = CAPABILITIES.with(|c| c.borrow().document()) {
+        on_known(known);
+        return;
+    }
+    CAPABILITIES_WATCHERS.with(|w| {
+        let mut watchers = w.borrow_mut();
+        if watchers.len() >= CAPABILITIES_WATCHERS_MAX {
+            drop(watchers.remove(0));
+        }
+        watchers.push(Box::new(on_known));
+    });
+}
+
+/// Hands the document to every watcher, once it is known.
+fn tell_capabilities_watchers() {
+    let Some(known) = CAPABILITIES.with(|c| c.borrow().document()) else {
+        return;
+    };
+    // Taken out first: a watcher may register another, and none may run while the list is borrowed.
+    let watchers = CAPABILITIES_WATCHERS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    for watcher in watchers {
+        watcher(known);
+    }
+}
 
 /// What the server says about the page's connection (ADR 0008 section 8, #570, #717), shared by every tile: the first
 /// caller starts the fetch, the others wait for it. The document is kept for the life of the page. A fetch that fails, times
@@ -153,12 +192,21 @@ fn start_capabilities_fetch(session: RwSignal<SessionState>, ticket: u32) -> js_
                 // `call0` on a promise resolver cannot fail in a way a tile could act on; waiters then read the cache.
                 let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
             }
+            if counted {
+                tell_capabilities_watchers();
+            }
         })
     };
+    // One controller per fetch: the timeout aborts it, so a hung request never overlaps the retry that follows it.
+    let controller = web_sys::AbortController::new().ok();
+    let client = authed_client_abortable(
+        session,
+        controller.as_ref().map(web_sys::AbortController::signal),
+    );
     {
         let settle = Rc::clone(&settle);
         spawn_local(async move {
-            let outcome = match authed_client(session)
+            let outcome = match client
                 .get::<serde_json::Value>(&GET_LIVE_CAPABILITIES, &[], &[])
                 .await
             {
@@ -170,7 +218,11 @@ fn start_capabilities_fetch(session: RwSignal<SessionState>, ticket: u32) -> js_
     }
     spawn_local(async move {
         sleep_ms(CAPABILITIES_TIMEOUT_MS).await;
+        // Settle first (the fetch's own report of the abort then counts for nothing), then release the connection.
         settle(Err(Failure::Transient));
+        if let Some(controller) = &controller {
+            controller.abort();
+        }
     });
     promise
 }

@@ -5,22 +5,30 @@
 //! * a **success** is kept for the life of the page (nothing in the document is per user);
 //! * a **failure** is kept only for the session it happened under. It is asked again when the session changes (a sign-in
 //!   after a `401`, a new CSRF token), and a **transient** failure (a `5xx`, a timeout, a network error) is also asked again
-//!   after [`RETRY_BACKOFF_MS`]. A session gets at most [`MAX_ATTEMPTS_PER_SESSION`] asks, so a server that keeps failing
-//!   is asked a bounded number of times and a tile never waits on it more than once per open.
+//!   after [`RETRY_BACKOFF_MS`]. A session gets at most [`MAX_ATTEMPTS_PER_SESSION`] asks, counted per session (the last
+//!   [`SESSIONS_KEPT`] are remembered), so a server that keeps failing is asked a bounded number of times even when another
+//!   key (the signed-out `None` of a disposed tile) comes in between.
+//!
+//! The session key is the CSRF token, so it is held as a [`Secret`]: nothing here can print it (SEC-6).
 //!
 //! The caller moves time and the network: it calls [`Cache::ask`] when a tile wants the document, does what the
 //! [`Step`] says, and reports the end of a fetch with [`Cache::settle`]. Nothing here reads a clock or a browser type.
 
 use super::capabilities::Capabilities;
 use crate::api::client::{ApiError, TransportError};
+use crate::api::types::Secret;
 
 /// How long a transient failure is kept before the next ask goes to the server again, milliseconds. It is longer than the
-/// fetch's own timeout (5 s), so a retry never overlaps the fetch it follows, and short enough that the next tile the user
-/// opens after the server recovered benefits.
+/// fetch's own timeout (5 s), and the caller aborts a fetch that times out, so a retry never overlaps the fetch it follows;
+/// it is short enough that the next tile the user opens after the server recovered benefits.
 pub const RETRY_BACKOFF_MS: u64 = 10_000;
 
 /// How many fetches one session gets: the first and one retry.
 pub const MAX_ATTEMPTS_PER_SESSION: u8 = 2;
+
+/// How many sessions the cache counts fetches for. A page sees a handful (signed out, then each sign-in); the oldest is
+/// forgotten first, so the memory is fixed.
+pub const SESSIONS_KEPT: usize = 4;
 
 /// Why a fetch gave nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,18 +67,16 @@ pub enum Step {
 enum State {
     /// Never asked.
     Empty,
-    /// A fetch runs: its ticket, the session it was made under and how many fetches this session has had (this one included).
+    /// A fetch runs: its ticket and the session it was made under.
     InFlight {
         ticket: u32,
-        session: Option<String>,
-        attempts: u8,
+        session: Option<Secret>,
     },
     /// The document, for the life of the page.
     Known(Capabilities),
-    /// The last fetch failed, under `session`, at `at_ms`; the session has had `attempts` fetches.
+    /// The last fetch failed, under `session`, at `at_ms`.
     Failed {
-        session: Option<String>,
-        attempts: u8,
+        session: Option<Secret>,
         failure: Failure,
         at_ms: u64,
     },
@@ -81,6 +87,8 @@ enum State {
 pub struct Cache {
     state: State,
     next_ticket: u32,
+    /// How many fetches each recent session has had, the most recently asked last (at most [`SESSIONS_KEPT`]).
+    tried: Vec<(Option<Secret>, u8)>,
 }
 
 impl Default for Cache {
@@ -96,43 +104,61 @@ impl Cache {
         Self {
             state: State::Empty,
             next_ticket: 0,
+            tried: Vec::new(),
         }
     }
 
     /// A tile wants the document under `session` (the CSRF token of the signed-in session, `None` when not signed in) at
     /// `now_ms` (a monotonic clock).
     pub fn ask(&mut self, session: Option<&str>, now_ms: u64) -> Step {
-        let attempts = match &self.state {
+        match &self.state {
             State::Known(known) => return Step::Use(*known),
             State::InFlight { .. } => return Step::Wait,
-            State::Empty => 1,
+            State::Empty => {}
             State::Failed {
                 session: failed_under,
-                attempts,
                 failure,
                 at_ms,
             } => {
-                if failed_under.as_deref() != session {
-                    // A new session: the failure says nothing about it.
-                    1
-                } else if *failure == Failure::Transient
-                    && *attempts < MAX_ATTEMPTS_PER_SESSION
-                    && now_ms.saturating_sub(*at_ms) >= RETRY_BACKOFF_MS
-                {
-                    attempts.saturating_add(1)
-                } else {
+                // The failure binds its own session only; under it, a transient one is asked again after the backoff.
+                let same = failed_under.as_ref().map(Secret::expose) == session;
+                let due = *failure == Failure::Transient
+                    && now_ms.saturating_sub(*at_ms) >= RETRY_BACKOFF_MS;
+                if same && !due {
                     return Step::Use(Capabilities::NONE);
                 }
             }
-        };
+        }
+        if !self.count_attempt(session) {
+            return Step::Use(Capabilities::NONE);
+        }
         let ticket = self.next_ticket;
         self.next_ticket = self.next_ticket.wrapping_add(1);
         self.state = State::InFlight {
             ticket,
-            session: session.map(str::to_owned),
-            attempts,
+            session: session.map(|token| Secret::new(token.to_owned())),
         };
         Step::Fetch(ticket)
+    }
+
+    /// Counts one more fetch for `session`; `false` (nothing counted) when it has had [`MAX_ATTEMPTS_PER_SESSION`].
+    fn count_attempt(&mut self, session: Option<&str>) -> bool {
+        let at = self
+            .tried
+            .iter()
+            .position(|(key, _)| key.as_ref().map(Secret::expose) == session);
+        let (key, had) = match at {
+            Some(i) => self.tried.remove(i),
+            None => (session.map(|token| Secret::new(token.to_owned())), 0),
+        };
+        let allowed = had < MAX_ATTEMPTS_PER_SESSION;
+        let now_had = if allowed { had.saturating_add(1) } else { had };
+        // Most recently asked last; the oldest goes when the list is full.
+        if self.tried.len() >= SESSIONS_KEPT {
+            self.tried.remove(0);
+        }
+        self.tried.push((key, now_had));
+        allowed
     }
 
     /// The fetch of `ticket` ended (the answer, or the failure, or its timeout). Only the fetch in flight settles the cache:
@@ -147,7 +173,6 @@ impl Cache {
         let State::InFlight {
             ticket: running,
             session,
-            attempts,
         } = &self.state
         else {
             return false;
@@ -159,12 +184,20 @@ impl Cache {
             Ok(known) => State::Known(known),
             Err(failure) => State::Failed {
                 session: session.clone(),
-                attempts: *attempts,
                 failure,
                 at_ms: now_ms,
             },
         };
         true
+    }
+
+    /// The document, once known (`None` while it is not: never asked, in flight, or failed).
+    #[must_use]
+    pub const fn document(&self) -> Option<Capabilities> {
+        match &self.state {
+            State::Known(known) => Some(*known),
+            _ => None,
+        }
     }
 
     /// What the cache knows now: the document, or nothing known.

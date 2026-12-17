@@ -5,6 +5,10 @@
 //! HTTP/1.1, so the real handler recommends `ws`). Before the fix the failure was kept for the life of the page and the
 //! tile stayed on what the page detected.
 //!
+//! The page's monotonic clock (`performance.now()`) is **frozen** once the first failure has been seen, so the 10 s backoff of a
+//! transient failure can never pass: only the session change explains the second request. (The backoff inside one session is
+//! `adv_717_r1.rs`.)
+//!
 //! The revoke is noticed by the page's own camera refresh (every 10 s of real time); nothing sleeps: every wait is a
 //! condition on the page, under a hang guard.
 //!
@@ -78,7 +82,7 @@ async fn a_503_of_the_capabilities_is_asked_again_in_a_new_session_and_the_next_
             f.page()
                 .send(
                     "Page.addScriptToEvaluateOnNewDocument",
-                    json!({ "source": "(() => { const real = performance.getEntriesByType.bind(performance); performance.getEntriesByType = (t) => (t === 'navigation' ? [{ nextHopProtocol: 'h2' }] : real(t)); })();" }),
+                    json!({ "source": "(() => { const real = performance.getEntriesByType.bind(performance); performance.getEntriesByType = (t) => (t === 'navigation' ? [{ nextHopProtocol: 'h2' }] : real(t)); const now = performance.now.bind(performance); window.__wl_frozen = null; performance.now = () => (window.__wl_frozen === null ? now() : window.__wl_frozen); })();" }),
                 )
                 .await
                 .unwrap();
@@ -99,7 +103,7 @@ async fn a_503_of_the_capabilities_is_asked_again_in_a_new_session_and_the_next_
             f.wait_for(&tile_plays_over("http")).await.unwrap();
             assert_eq!(capability_requests(f), 1, "{:?}", f.world().requests());
             f.page()
-                .evaluate("(() => { window.__same_page = true; return true; })()")
+                .evaluate("(() => { window.__same_page = true; window.__wl_frozen = performance.now(); return true; })()")
                 .await
                 .unwrap();
 

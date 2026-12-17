@@ -23,7 +23,7 @@ use crate::event_link::EventLink;
 use crate::event_stream::LinkState;
 use crate::layout::{Layout, Viewport, layout, more_count};
 use crate::motion::{ListingRead, Motion, MotionStore, RecapLedger, RecapStatus, recap_attribute};
-use crate::player::{Status, TileStream, page_capabilities};
+use crate::player::{Status, TileStream, page_capabilities, when_capabilities_known};
 use crate::ready::live_data_ready;
 use crate::recap::{RecapPlayer, RecapSignals};
 use crate::recorded::{EventSpans, playback_bar};
@@ -417,9 +417,13 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     });
     // The server's recap window (#618): the one capabilities fetch of the page (shared with the player) says how long an event
     // stays recap-able. Until it answers, or when it says nothing valid, the store uses `RECAP_WINDOW_FALLBACK_MS`.
-    spawn_local(async move {
-        let known = page_capabilities(session).await;
+    // A fetch that failed is asked again later (a tile's restart, #717), so the window is taken when the document arrives, not
+    // only from this first answer.
+    when_capabilities_known(move |known| {
         let _ = store.try_update(|s| s.set_recap_window_secs(known.recap_window_secs));
+    });
+    spawn_local(async move {
+        let _ = page_capabilities(session).await;
     });
     let ledger = RwSignal::new(RecapLedger::new());
     let holders = Memo::new(move |_| {

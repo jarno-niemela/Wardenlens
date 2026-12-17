@@ -156,13 +156,93 @@ fn a_new_session_gets_its_own_two_asks() {
 }
 
 #[test]
-fn going_back_to_an_earlier_session_is_a_change_too() {
+fn going_back_to_an_earlier_session_is_a_change_too_until_it_has_had_its_two() {
     let mut cache = Cache::new();
     let t = fetch(&mut cache, A, 0);
     assert!(cache.settle(t, Err(Failure::Final), 0));
     let t = fetch(&mut cache, B, 1);
     assert!(cache.settle(t, Err(Failure::Final), 1));
-    assert!(matches!(cache.ask(A, 2), Step::Fetch(_)));
+    // A is back: its second (and last) fetch.
+    let t = fetch(&mut cache, A, 2);
+    assert!(cache.settle(t, Err(Failure::Final), 2));
+    let t = fetch(&mut cache, B, 3);
+    assert!(cache.settle(t, Err(Failure::Final), 3), "B's second");
+    // Both have had their two: nothing more, whatever the order.
+    assert_eq!(cache.ask(A, 4), Step::Use(Capabilities::NONE));
+    assert_eq!(cache.ask(B, 5), Step::Use(Capabilities::NONE));
+}
+
+/// The ADR's "at most two fetches per session" holds when another key interleaves (the adversary's attack): the count is
+/// per session, so a switch of key does not reset it.
+#[test]
+fn a_session_keeps_its_count_when_another_key_interleaves() {
+    let mut cache = Cache::new();
+    let mut under_a = 0;
+    let mut under_none = 0;
+    for round in 0..10_u64 {
+        for key in [A, None] {
+            if let Step::Fetch(t) = cache.ask(key, round) {
+                if key.is_some() {
+                    under_a += 1;
+                } else {
+                    under_none += 1;
+                }
+                assert!(cache.settle(t, Err(Failure::Final), round));
+            }
+        }
+    }
+    assert_eq!(
+        (under_a, under_none),
+        (
+            usize::from(MAX_ATTEMPTS_PER_SESSION),
+            usize::from(MAX_ATTEMPTS_PER_SESSION)
+        )
+    );
+}
+
+/// The memory is bounded: only the last [`SESSIONS_KEPT`] sessions are counted, the oldest is forgotten first.
+#[test]
+fn only_the_last_sessions_are_counted() {
+    let mut cache = Cache::new();
+    let tokens: Vec<String> = (0..=SESSIONS_KEPT).map(|i| format!("token-{i}")).collect();
+    for (at, token) in (0_u64..).zip(&tokens) {
+        let t = fetch(&mut cache, Some(token), at);
+        assert!(cache.settle(t, Err(Failure::Final), at));
+    }
+    assert_eq!(cache.tried.len(), SESSIONS_KEPT);
+    // The first token was forgotten: it starts again at one, not two.
+    let first = Some(tokens[0].as_str());
+    let t = fetch(&mut cache, first, 100);
+    assert!(cache.settle(t, Err(Failure::Final), 100));
+    assert!(matches!(
+        cache.ask(Some(tokens[SESSIONS_KEPT].as_str()), 101),
+        Step::Fetch(_)
+    ));
+}
+
+/// SEC-6: the session key is the CSRF token; no `Debug` output of the cache shows it, in any state.
+#[test]
+fn the_cache_never_prints_the_token() {
+    const TOKEN: &str = "csrf-0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let mut cache = Cache::new();
+    let t = fetch(&mut cache, Some(TOKEN), 0);
+    assert!(!format!("{cache:?}").contains(TOKEN), "in flight");
+    assert!(cache.settle(t, Err(Failure::Final), 1));
+    assert!(!format!("{cache:?}").contains(TOKEN), "failed");
+    assert!(format!("{cache:?}").contains("redacted"));
+}
+
+#[test]
+fn the_document_is_reported_once_known() {
+    let mut cache = Cache::new();
+    assert_eq!(cache.document(), None);
+    let t = fetch(&mut cache, A, 0);
+    assert_eq!(cache.document(), None, "in flight");
+    assert!(cache.settle(t, Err(Failure::Transient), 1));
+    assert_eq!(cache.document(), None, "failed");
+    let t = fetch(&mut cache, A, RETRY_BACKOFF_MS + 1);
+    assert!(cache.settle(t, Ok(Capabilities::NONE), RETRY_BACKOFF_MS + 2));
+    assert_eq!(cache.document(), Some(Capabilities::NONE));
 }
 
 #[test]
@@ -217,8 +297,8 @@ fn a_retry_that_succeeds_is_kept_for_good() {
 #[test]
 fn tickets_wrap_instead_of_overflowing() {
     let mut cache = Cache {
-        state: State::Empty,
         next_ticket: u32::MAX,
+        ..Cache::new()
     };
     assert_eq!(fetch(&mut cache, A, 0), u32::MAX);
     assert!(cache.settle(u32::MAX, Err(Failure::Final), 0));

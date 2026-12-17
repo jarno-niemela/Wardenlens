@@ -109,6 +109,15 @@ const ALLOWED: &[Allowed] = &[
                  `tests/session_client_542.rs`)",
     },
     Allowed {
+        file: "session.rs",
+        function: "authed_client_abortable",
+        uses: &[("SessionClient", 2)],
+        proof: "SessionClient::new(",
+        reason: "the same session-aware entry as `authed_client` over a transport that a caller's `AbortController` can end (#717: \
+                 the capabilities fetch aborted on its timeout); it differs only in the transport, so the CSRF token, the \
+                 `csrf_failed` recovery and the `401` hook are the same code",
+    },
+    Allowed {
         file: "app.rs",
         function: "fetch_session",
         uses: &[("fetch_bootstrap", 1), ("FetchTransport", 1)],
@@ -282,10 +291,11 @@ const ALLOWED: &[Allowed] = &[
     },
     Allowed {
         file: "web.rs",
-        function: "send",
+        function: "send_fetch",
         uses: &[("fetch_with_str_and_init", 1)],
         proof: "TransportError::Network",
-        reason: "the browser transport itself: it reports the status, the client decides",
+        reason: "the browser transport itself (`FetchTransport::send` and `AbortableFetchTransport::send` both call it, #717): it \
+                 reports the status, the client decides",
     },
     Allowed {
         file: "web.rs",
@@ -2620,12 +2630,12 @@ fn adv5_a_path_set_by_cfg_attr_is_resolved() {
 /// A proof token must end where the token ends too: `TransportError::NetworkX` is not `TransportError::Network`.
 #[test]
 fn adv5_a_proof_must_not_be_the_start_of_a_longer_name() {
-    let src = "fn send() {\n    let p = window.fetch_with_str_and_init(url, &init);\n    let e = TransportError::NetworkUnused;\n}\n";
+    let src = "fn send_fetch() {\n    let p = window.fetch_with_str_and_init(url, &init);\n    let e = TransportError::NetworkUnused;\n}\n";
     let found = problems(&[("web.rs".into(), src.into())], ALLOWED);
     assert!(
         found
             .iter()
-            .any(|p| p.contains("send lost `TransportError::Network`")),
+            .any(|p| p.contains("send_fetch lost `TransportError::Network`")),
         "`TransportError::NetworkUnused` passed as the proof: {found:?}"
     );
 }
