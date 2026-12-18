@@ -7,6 +7,7 @@
 
 pub mod boxes;
 pub mod capabilities;
+pub mod capabilities_cache;
 pub mod edge;
 pub mod plan;
 pub mod queue;
