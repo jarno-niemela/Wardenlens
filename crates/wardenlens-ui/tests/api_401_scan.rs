@@ -53,6 +53,9 @@ const GUARDED: &[&str] = &[
     // request the scan has not checked, so it has exactly two callers, each next to the fetch it recovers.
     "recover_csrf",
     "FetchTransport",
+    // The same transport tied to an `AbortSignal` (#717): sending through it directly skips the `401` hook and the CSRF
+    // header just as `FetchTransport` would, so it is guarded the same way.
+    "AbortableFetchTransport",
     "fetch_bootstrap",
     "call_with_csrf_refresh",
     "XmlHttpRequest",
@@ -111,7 +114,7 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         file: "session.rs",
         function: "authed_client_abortable",
-        uses: &[("SessionClient", 2)],
+        uses: &[("SessionClient", 2), ("AbortableFetchTransport", 2)],
         proof: "SessionClient::new(",
         reason: "the same session-aware entry as `authed_client` over a transport that a caller's `AbortController` can end (#717: \
                  the capabilities fetch aborted on its timeout); it differs only in the transport, so the CSRF token, the \
@@ -304,11 +307,32 @@ const ALLOWED: &[Allowed] = &[
         proof: "",
         reason: "the transport's own declaration and impl",
     },
+    // `AbortableFetchTransport` (#717): the scan books its three uses (the struct, the constructor's impl, the
+    // `impl Transport for`) under the functions `new` and `send` of `web.rs`, not under the file level, as it observed. The
+    // counts are exact, so a fourth use anywhere in `web.rs` fails; the trait impl is allowed under `new` in
+    // `MAY_IMPLEMENT_FOR`.
+    Allowed {
+        file: "web.rs",
+        function: "new",
+        uses: &[("AbortableFetchTransport", 1)],
+        proof: "",
+        reason: "the declaration of the abortable transport and its constructor, which only `session::authed_client_abortable` calls",
+    },
+    Allowed {
+        file: "web.rs",
+        function: "send",
+        uses: &[("AbortableFetchTransport", 2)],
+        proof: "",
+        reason: "the abortable transport's `impl Transport`, whose `send` runs `send_fetch` like `FetchTransport`'s",
+    },
 ];
 
 /// The type-only pins that may implement a trait for their guarded word, as `(file, function, word)`: the transport's
 /// own `impl Transport for FetchTransport`, the one place that type is given behaviour.
-const MAY_IMPLEMENT_FOR: &[(&str, &str, &str)] = &[("web.rs", "", "FetchTransport")];
+const MAY_IMPLEMENT_FOR: &[(&str, &str, &str)] = &[
+    ("web.rs", "", "FetchTransport"),
+    ("web.rs", "new", "AbortableFetchTransport"),
+];
 
 // ---- reading the source --------------------------------------------------------------------------------------------
 
@@ -1051,7 +1075,14 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Words the client module (`src/api/`) may not use outside comments, so it can never hand out an unhooked browser
 /// client: the browser transport, the `web` module that holds it, and the raw browser bindings.
-const API_FORBIDDEN: &[&str] = &["FetchTransport", "web", "web_sys", "js_sys", "wasm_bindgen"];
+const API_FORBIDDEN: &[&str] = &[
+    "FetchTransport",
+    "AbortableFetchTransport",
+    "web",
+    "web_sys",
+    "js_sys",
+    "wasm_bindgen",
+];
 
 /// The words of [`API_FORBIDDEN`] that `source` uses as code.
 fn api_problems(files: &[(String, String)]) -> Vec<String> {
@@ -3292,4 +3323,47 @@ fn the_generic_position_walk_skips_brackets_inside_string_literals() {
         let at = src[..at].chars().count();
         assert_eq!(previous_is_generic_punctuation(&c, at), want, "{src}");
     }
+}
+
+/// #717 r2 adversary: the abortable transport is a browser transport like `FetchTransport`; a page that sends through it
+/// directly reaches the network without the `401` hook, so the scan must report it. The real page sources are scanned
+/// with one fabricated page added, and the report must name that page.
+fn adv717_found_in_extra_page(src: &str) -> Vec<String> {
+    let mut files = page_sources();
+    files.push(("adv717_page.rs".into(), src.into()));
+    problems(&files, ALLOWED)
+        .into_iter()
+        .filter(|p| p.contains("adv717_page"))
+        .collect()
+}
+
+#[test]
+fn adv717_a_page_sending_through_the_abortable_transport_is_reported() {
+    let found = adv717_found_in_extra_page(
+        "fn load() {\n    let r = AbortableFetchTransport::new(None).send(req);\n}\n",
+    );
+    assert!(
+        !found.is_empty(),
+        "a raw send through `AbortableFetchTransport` passed the scan"
+    );
+}
+
+/// #717 r2 adversary: the same, built through `Default` and named through a `use` alias.
+#[test]
+fn adv717_an_aliased_default_abortable_transport_is_reported() {
+    let found = adv717_found_in_extra_page(
+        "use crate::web::AbortableFetchTransport as T;\nfn load() {\n    let r = T::default().send(req);\n}\n",
+    );
+    assert!(
+        !found.is_empty(),
+        "an aliased raw send through `AbortableFetchTransport` passed the scan"
+    );
+}
+
+/// #717 r2 adversary (control): the same page through `FetchTransport` is reported, so the harness can see a page.
+#[test]
+fn adv717_control_a_page_sending_through_fetch_transport_is_reported() {
+    let found =
+        adv717_found_in_extra_page("fn load() {\n    let r = FetchTransport.send(req);\n}\n");
+    assert!(!found.is_empty(), "the control page passed the scan");
 }

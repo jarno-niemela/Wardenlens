@@ -331,3 +331,40 @@ fn failures_are_classified_from_the_error() {
         assert_eq!(Failure::of(&error), expected, "{error:?}");
     }
 }
+
+#[test]
+fn a_list_below_its_bound_only_grows() {
+    let mut list = vec![1, 2];
+    push_bounded(&mut list, 3, 8);
+    assert_eq!(list, [1, 2, 3]);
+}
+
+#[test]
+fn the_ninth_watcher_drops_the_oldest_and_the_list_stays_at_eight() {
+    let mut list = Vec::new();
+    for i in 1..=8 {
+        push_bounded(&mut list, i, 8);
+    }
+    assert_eq!(list, [1, 2, 3, 4, 5, 6, 7, 8], "the eighth still fits");
+    push_bounded(&mut list, 9, 8);
+    assert_eq!(list, [2, 3, 4, 5, 6, 7, 8, 9]);
+    push_bounded(&mut list, 10, 8);
+    assert_eq!(list, [3, 4, 5, 6, 7, 8, 9, 10]);
+}
+
+#[test]
+fn a_list_already_over_its_bound_is_cut_back_to_it() {
+    let mut list = vec![1, 2, 3, 4, 5];
+    push_bounded(&mut list, 6, 3);
+    assert_eq!(list, [4, 5, 6]);
+}
+
+#[test]
+fn a_bound_of_zero_keeps_nothing_and_does_not_panic() {
+    let mut list = vec![1_u8];
+    push_bounded(&mut list, 2, 0);
+    assert_eq!(list, Vec::<u8>::new());
+    let mut one = vec![1];
+    push_bounded(&mut one, 2, 1);
+    assert_eq!(one, [2]);
+}

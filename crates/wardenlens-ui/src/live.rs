@@ -417,7 +417,7 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let now = clock.get();
         grid.with(|g| store.with(|s| s.lists_on(now, window, g)))
     });
-    // The server's recap window (#618): the one capabilities fetch of the page (shared with the player) says how long an event
+    // The server's recap window (#618): the capabilities document of the page (one fetch, or a later retry; shared with the player) says how long an event
     // stays recap-able. Until it answers, or when it says nothing valid, the store uses `RECAP_WINDOW_FALLBACK_MS`.
     // A fetch that failed is asked again later (a tile's restart, #717), so the window is taken when the document arrives, not
     // only from this first answer.

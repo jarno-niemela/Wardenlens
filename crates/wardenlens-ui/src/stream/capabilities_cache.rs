@@ -5,9 +5,10 @@
 //! * a **success** is kept for the life of the page (nothing in the document is per user);
 //! * a **failure** is kept only for the session it happened under. It is asked again when the session changes (a sign-in
 //!   after a `401`, a new CSRF token), and a **transient** failure (a `5xx`, a timeout, a network error) is also asked again
-//!   after [`RETRY_BACKOFF_MS`]. A session gets at most [`MAX_ATTEMPTS_PER_SESSION`] asks, counted per session (the last
-//!   [`SESSIONS_KEPT`] are remembered), so a server that keeps failing is asked a bounded number of times even when another
-//!   key (the signed-out `None` of a disposed tile) comes in between.
+//!   after [`RETRY_BACKOFF_MS`]. A session gets at most [`MAX_ATTEMPTS_PER_SESSION`] asks, counted per session over the last
+//!   [`SESSIONS_KEPT`] distinct keys, so a server that keeps failing is asked a bounded number of times even when another
+//!   key (the signed-out `None` of a disposed tile) comes in between. Beyond [`SESSIONS_KEPT`] distinct keys the oldest key
+//!   is forgotten and starts again; each new key needs a new CSRF token, so that is a sign-in a page cannot make up.
 //!
 //! The session key is the CSRF token, so it is held as a [`Secret`]: nothing here can print it (SEC-6).
 //!
@@ -208,6 +209,19 @@ impl Cache {
             _ => Capabilities::NONE,
         }
     }
+}
+
+/// Adds `item` to the end of `list`, first dropping the oldest entries so that at most `max` remain (the page's list of
+/// watchers of the document: a page mounted again and again while the server stays down must not grow it without end).
+/// With `max` of zero nothing is kept.
+pub fn push_bounded<T>(list: &mut Vec<T>, item: T, max: usize) {
+    if max == 0 {
+        list.clear();
+        return;
+    }
+    let excess = list.len().saturating_sub(max.saturating_sub(1));
+    list.drain(..excess);
+    list.push(item);
 }
 
 #[cfg(test)]

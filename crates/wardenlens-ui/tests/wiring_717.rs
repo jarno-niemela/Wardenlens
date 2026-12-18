@@ -78,7 +78,7 @@ fn watchers_get_the_document_now_or_when_it_is_known() {
     let text = squashed("player.rs");
     assert_eq!(
         function(&text, "when_capabilities_known("),
-        "fnwhen_capabilities_known(on_known:implFnOnce(Capabilities)+'static){ifletSome(known)=CAPABILITIES.with(|c|c.borrow().document()){on_known(known);return;}CAPABILITIES_WATCHERS.with(|w|{letmutwatchers=w.borrow_mut();ifwatchers.len()>=CAPABILITIES_WATCHERS_MAX{drop(watchers.remove(0));}watchers.push(Box::new(on_known));});}"
+        "fnwhen_capabilities_known(on_known:implFnOnce(Capabilities)+'static){ifletSome(known)=CAPABILITIES.with(|c|c.borrow().document()){on_known(known);return;}CAPABILITIES_WATCHERS.with(|w|{push_bounded(&mutw.borrow_mut(),Box::new(on_known),CAPABILITIES_WATCHERS_MAX,);});}"
     );
     assert_eq!(
         function(&text, "tell_capabilities_watchers("),

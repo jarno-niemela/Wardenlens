@@ -35,7 +35,7 @@ use crate::session::{
 };
 use crate::stream::boxes::BoxReader;
 use crate::stream::capabilities::Capabilities;
-use crate::stream::capabilities_cache::{Cache as CapabilitiesCache, Failure, Step};
+use crate::stream::capabilities_cache::{Cache as CapabilitiesCache, Failure, Step, push_bounded};
 use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
 use crate::stream::plan::{
     Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, ends_session,
@@ -133,11 +133,11 @@ pub(crate) fn when_capabilities_known(on_known: impl FnOnce(Capabilities) + 'sta
         return;
     }
     CAPABILITIES_WATCHERS.with(|w| {
-        let mut watchers = w.borrow_mut();
-        if watchers.len() >= CAPABILITIES_WATCHERS_MAX {
-            drop(watchers.remove(0));
-        }
-        watchers.push(Box::new(on_known));
+        push_bounded(
+            &mut w.borrow_mut(),
+            Box::new(on_known),
+            CAPABILITIES_WATCHERS_MAX,
+        );
     });
 }
 

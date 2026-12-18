@@ -27,15 +27,15 @@ impl Transport for FetchTransport {
 /// The same `fetch` transport, tied to an `AbortSignal` (#717): when the signal's controller aborts, the request ends at
 /// once (as a network error) and its connection is released. For a call whose caller gives up on a timeout, so a hung
 /// request never outlives the wait for it. Without a signal (`None`) it is [`FetchTransport`].
-#[derive(Debug, Clone, Default)]
-pub struct AbortableFetchTransport {
+#[derive(Debug, Clone)]
+pub(crate) struct AbortableFetchTransport {
     signal: Option<web_sys::AbortSignal>,
 }
 
 impl AbortableFetchTransport {
     /// A transport whose requests end when `signal`'s controller aborts.
     #[must_use]
-    pub fn new(signal: Option<web_sys::AbortSignal>) -> Self {
+    pub(crate) fn new(signal: Option<web_sys::AbortSignal>) -> Self {
         Self { signal }
     }
 }
