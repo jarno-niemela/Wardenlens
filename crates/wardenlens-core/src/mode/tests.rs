@@ -123,9 +123,9 @@ fn expected(mode: Mode, purpose: EgressPurpose, class: BindClass) -> Decision {
         .iter()
         .find(|(_, p, _, classes)| *p == purpose && classes.contains(&class));
     match row {
-        None => Decision::DenyAddress { class },
+        None => Decision::DenyClass { class },
         Some((_, _, needed, _)) if mode >= *needed => Decision::Allow,
-        Some((_, _, needed, _)) => Decision::Deny { needed: *needed },
+        Some((_, _, needed, _)) => Decision::DenyMode { needed: *needed },
     }
 }
 
@@ -209,7 +209,7 @@ fn public_peers_of_the_two_row_purposes_need_full() {
         }
         assert_eq!(
             decide(M::Backup, p, C::Public),
-            Decision::Deny { needed: M::Full }
+            Decision::DenyMode { needed: M::Full }
         );
     }
 }
@@ -242,8 +242,8 @@ fn decide_matches_the_adr_for_every_mode_purpose_and_class() {
                 );
                 match got {
                     Decision::Allow => allowed += 1,
-                    Decision::Deny { .. } => deny_mode += 1,
-                    Decision::DenyAddress { .. } => deny_class += 1,
+                    Decision::DenyMode { .. } => deny_mode += 1,
+                    Decision::DenyClass { .. } => deny_class += 1,
                 }
             }
         }
@@ -276,7 +276,7 @@ fn tailnet_camera_is_allowed_in_privacy_and_public_camera_only_in_full() {
     }
     assert_eq!(
         decide(M::Backup, P::Camera, C::Public),
-        Decision::Deny { needed: M::Full }
+        Decision::DenyMode { needed: M::Full }
     );
     assert_eq!(decide(M::Full, P::Camera, C::Public), Decision::Allow);
 }
@@ -305,7 +305,7 @@ fn a_deny_names_a_mode_that_would_allow_and_is_above_the_current_one() {
     for mode in M::ALL {
         for purpose in EgressPurpose::ALL {
             for class in CLASSES {
-                if let Decision::Deny { needed } = decide(mode, purpose, class) {
+                if let Decision::DenyMode { needed } = decide(mode, purpose, class) {
                     assert!(needed > mode);
                     assert_eq!(decide(needed, purpose, class), Decision::Allow);
                 }
@@ -336,7 +336,7 @@ fn check_mode_refuses_below_min_mode_and_names_mode_and_purpose() {
 fn into_result_maps_each_decision() {
     for needed in [M::Agents, M::Backup, M::Full] {
         assert_eq!(
-            Decision::Deny { needed }.into_result(M::Privacy, P::Backup),
+            Decision::DenyMode { needed }.into_result(M::Privacy, P::Backup),
             Err(EgressError::Denied {
                 mode: M::Privacy,
                 purpose: P::Backup,
@@ -346,7 +346,7 @@ fn into_result_maps_each_decision() {
     }
     for class in CLASSES {
         assert_eq!(
-            Decision::DenyAddress { class }.into_result(M::Agents, P::Notify),
+            Decision::DenyClass { class }.into_result(M::Agents, P::Notify),
             Err(EgressError::DeniedAddress {
                 mode: M::Agents,
                 purpose: P::Notify,
@@ -356,7 +356,7 @@ fn into_result_maps_each_decision() {
     }
     assert_eq!(Decision::Allow.into_result(M::Full, P::Camera), Ok(()));
     assert_eq!(
-        Decision::Deny { needed: M::Full }.into_result(M::Privacy, P::Notify),
+        Decision::DenyMode { needed: M::Full }.into_result(M::Privacy, P::Notify),
         Err(EgressError::Denied {
             mode: M::Privacy,
             purpose: P::Notify,
@@ -364,7 +364,7 @@ fn into_result_maps_each_decision() {
         })
     );
     assert_eq!(
-        Decision::DenyAddress { class: C::Refused }.into_result(M::Full, P::Camera),
+        Decision::DenyClass { class: C::Refused }.into_result(M::Full, P::Camera),
         Err(EgressError::DeniedAddress {
             mode: M::Full,
             purpose: P::Camera,
@@ -376,9 +376,8 @@ fn into_result_maps_each_decision() {
 // ---- Mode ----
 
 #[test]
-fn modes_are_ordered_privacy_to_full_and_default_is_privacy() {
+fn modes_are_ordered_privacy_to_full() {
     assert!(M::Privacy < M::Agents && M::Agents < M::Backup && M::Backup < M::Full);
-    assert_eq!(M::default(), M::Privacy);
     let mut sorted = M::ALL;
     sorted.sort();
     assert_eq!(sorted, M::ALL);
@@ -482,13 +481,14 @@ impl Fake {
             mode: self.mode,
             purpose: request.purpose,
         };
+        // Fake-only behaviour: the real adapter resolves a name; this fake takes IP literals only
+        // and answers `Unreachable` for anything else, though `decide` never ran for that host.
         let ip: IpAddr = request.host.expose().parse().map_err(|_| unreachable)?;
-        let class = classify(ip);
+        let class = classify(ip.to_canonical());
         decide(self.mode, request.purpose, class).into_result(self.mode, request.purpose)?;
         Ok(ApprovedAddr::new(
             (ip, request.port).into(),
             request.purpose,
-            class,
         ))
     }
 }
@@ -630,6 +630,7 @@ fn errors_and_leases_name_mode_and_purpose_and_never_a_host_or_address() {
     let ip = "198.51.100.77";
     let req = request(P::Camera, host, 554);
     assert!(!format!("{req:?}").contains("nvr-secret"));
+    assert!(!format!("{req:?} {req:#?}").contains("554"));
     let errors = [
         EgressError::Denied {
             mode: M::Privacy,
@@ -655,11 +656,49 @@ fn errors_and_leases_name_mode_and_purpose_and_never_a_host_or_address() {
         assert_eq!(e.to_string(), w);
         assert!(!format!("{e} {e:?}").contains(host));
     }
-    let lease = ApprovedAddr::new(
-        (ip.parse::<IpAddr>().unwrap(), 554).into(),
-        P::Camera,
-        C::Public,
-    );
+    let lease = ApprovedAddr::new((ip.parse::<IpAddr>().unwrap(), 554).into(), P::Camera);
     assert!(!format!("{lease:?}").contains(ip));
     assert!(!format!("{lease:?}").contains("554"));
+}
+
+// ---- ApprovedAddr derives its own class ----
+
+#[test]
+fn a_lease_derives_its_class_from_the_canonical_address_and_cannot_misstate_it() {
+    let cases: [(&str, BindClass); 10] = [
+        ("127.0.0.1", C::Loopback),
+        ("11.0.0.1", C::Public),
+        ("192.0.2.1", C::Refused),
+        ("10.1.2.3", C::Private),
+        ("169.254.169.254", C::LinkLocal),
+        ("100.64.0.9", C::Cgnat),
+        ("fd00::1", C::UniqueLocal),
+        // IPv4-mapped: classified by its IPv4 form, not as an opaque IPv6 address.
+        ("::ffff:10.1.2.3", C::Private),
+        ("::ffff:169.254.169.254", C::LinkLocal),
+        ("::ffff:11.0.0.1", C::Public),
+    ];
+    for (text, class) in cases {
+        let addr = (text.parse::<IpAddr>().unwrap(), 554).into();
+        for purpose in P::ALL {
+            let lease = ApprovedAddr::new(addr, purpose);
+            assert_eq!(lease.class(), class, "{text}");
+            assert_eq!(lease.purpose(), purpose);
+            assert_eq!(lease.addr(), addr);
+        }
+    }
+}
+
+// ---- Rows with no variant ----
+
+#[test]
+fn inventory_rows_without_a_variant_map_to_no_purpose() {
+    // E13 dns is a step of another purpose, E14 and E15 are not sockets of Wardenlens (ADR 0014 2.2).
+    let rows_without_variant = ["dns", "cloud_agent_ops", "tailscaled"];
+    for purpose in P::ALL {
+        assert!(
+            !rows_without_variant.contains(&purpose.as_str()),
+            "{purpose} would give a no-variant row a purpose"
+        );
+    }
 }

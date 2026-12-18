@@ -22,10 +22,12 @@ mod connector;
 pub use connector::{ApprovedAddr, Connector, EgressError, EgressRequest};
 
 /// The operating mode. The declaration order is the nesting: a mode allows what every lower mode allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+///
+/// There is no `Default`: the only default is the one `effective_or_default` of ADR 0014 section 5
+/// supplies, so there is no second, divergent default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Mode {
-    /// Cameras on local classes, no cloud service. The default.
-    #[default]
+    /// Cameras on local classes, no cloud service.
     Privacy,
     /// `privacy` plus cloud development and operations agents and opted-in cloud model calls.
     Agents,
@@ -82,7 +84,9 @@ impl FromStr for Mode {
 pub enum EgressPurpose {
     /// E1, E2: a camera (RTSP, ONVIF, Baichuan, Dahua, Tapo local, vendor-local).
     Camera,
-    /// E3: WS-Discovery; peers are LAN only.
+    /// E3: WS-Discovery; peers are LAN only. Datagram-only: the adapter's obligation is that no TCP
+    /// connect or lease is made with this purpose, and that a send goes only to
+    /// `239.255.255.250:3702` (ADR 0014 4.6). `decide` judges the class of a reply source.
     Discovery,
     /// E4, E4b: `wardenlens health` to the configured `api.listen`.
     LocalProbe,
@@ -101,6 +105,8 @@ pub enum EgressPurpose {
     /// E12, E12b: the running service calls a model API the owner opted into.
     RuntimeModelCloud,
     /// E16: `wardenlens doctor` detects `UPnP` port mappings; peers are the default route's next hops.
+    /// Datagram-only except TCP to the next-hop set: the adapter's obligation is to refuse any other
+    /// TCP connect or lease with this purpose, whatever `decide` says about the class (ADR 0014 4.6).
     DoctorUpnp,
 }
 
@@ -255,13 +261,13 @@ impl fmt::Display for EgressPurpose {
 pub enum Decision {
     /// A row of the inventory allows this purpose to this class in this mode.
     Allow,
-    /// A row lists the class but needs a higher mode.
-    Deny {
+    /// A row lists the class but needs a higher mode (log reason `deny_mode`, ADR 0014 4.3).
+    DenyMode {
         /// The lowest mode in which that row allows the connection.
         needed: Mode,
     },
-    /// No row of the purpose lists the class: denied in every mode.
-    DenyAddress {
+    /// No row of the purpose lists the class: denied in every mode (log reason `deny_class`).
+    DenyClass {
         /// The class of the refused address.
         class: BindClass,
     },
@@ -271,12 +277,17 @@ pub enum Decision {
 ///
 /// The caller classifies the vetted address with [`crate::config::bind::classify`] (an IPv4-mapped
 /// IPv6 address by its IPv4 form) and applies the metadata deny set first.
+///
+/// The adapter's obligation: `Allow` is a verdict on the class of a peer, not a licence to open
+/// any socket. `Discovery` and `DoctorUpnp` are datagram-only purposes (`DoctorUpnp` may also use
+/// TCP to the default route's next-hop set, ADR 0014 4.6); an `Allow` for them does not permit an
+/// arbitrary TCP connect.
 #[must_use]
 pub fn decide(mode: Mode, purpose: EgressPurpose, peer: BindClass) -> Decision {
     match purpose.row_mode(peer) {
-        None => Decision::DenyAddress { class: peer },
+        None => Decision::DenyClass { class: peer },
         Some(needed) if mode >= needed => Decision::Allow,
-        Some(needed) => Decision::Deny { needed },
+        Some(needed) => Decision::DenyMode { needed },
     }
 }
 
@@ -288,12 +299,12 @@ impl Decision {
     pub fn into_result(self, mode: Mode, purpose: EgressPurpose) -> Result<(), EgressError> {
         match self {
             Self::Allow => Ok(()),
-            Self::Deny { needed } => Err(EgressError::Denied {
+            Self::DenyMode { needed } => Err(EgressError::Denied {
                 mode,
                 purpose,
                 needed,
             }),
-            Self::DenyAddress { class } => Err(EgressError::DeniedAddress {
+            Self::DenyClass { class } => Err(EgressError::DeniedAddress {
                 mode,
                 purpose,
                 class,

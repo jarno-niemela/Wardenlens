@@ -6,10 +6,11 @@ use std::net::SocketAddr;
 
 use super::{EgressPurpose, Mode};
 use crate::camera::Host;
-use crate::config::bind::BindClass;
+use crate::config::bind::{BindClass, classify};
 
-/// One outbound connection request. `Debug` prints the host redacted (it is a [`Host`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One outbound connection request. `Debug` prints the host redacted (it is a [`Host`]) and omits
+/// the port (SEC-6; ADR 0014 4.3: a log never carries a host, an address or a port).
+#[derive(Clone, PartialEq, Eq)]
 pub struct EgressRequest {
     /// Why the connection is made; the caller chooses it and code review checks it (ADR 0014 2.2).
     pub purpose: EgressPurpose,
@@ -19,8 +20,22 @@ pub struct EgressRequest {
     pub port: u16,
 }
 
+impl fmt::Debug for EgressRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EgressRequest")
+            .field("purpose", &self.purpose)
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Why a request was refused or failed. No variant carries a host, an address or a port (SEC-6);
 /// each names the mode and the purpose.
+///
+/// Mapping to the `egress_denied` reasons of ADR 0014 4.3: [`Denied`](Self::Denied) is
+/// `deny_mode` and [`DeniedAddress`](Self::DeniedAddress) is `deny_class` (the `Decision` variants
+/// `DenyMode` and `DenyClass` map the same way). A log field is built from this mapping, never
+/// from a `Debug` name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EgressError {
@@ -47,6 +62,10 @@ pub enum EgressError {
         class: BindClass,
     },
     /// The request was allowed but the connection could not be made.
+    ///
+    /// The adapter adds the specific causes (the metadata deny set, `deny_answers`, too many or
+    /// zero answers, a resolver timeout) as new variants of this `#[non_exhaustive]` enum; this
+    /// one carries no cause.
     #[error("egress for purpose {purpose} in mode {mode} was allowed but the connection failed")]
     Unreachable {
         /// The mode in force.
@@ -59,7 +78,11 @@ pub enum EgressError {
 /// A vetted address a library may dial itself (a lease, ADR 0014 4.1). `Debug` omits the address.
 ///
 /// The revocation handle of ADR 0014 4.4 belongs to the adapter crate, which wraps this value.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// Not `Clone`: a lease is handed to one holder (nothing needs a copy; the adapter wraps it).
+/// Core cannot restrict a constructor to one crate, so [`ApprovedAddr::new`] is on the
+/// `disallowed-methods` list of ADR 0014 4.7, allowed only in `crates/wardenlens-egress/src`.
+#[derive(PartialEq, Eq)]
 pub struct ApprovedAddr {
     addr: SocketAddr,
     purpose: EgressPurpose,
@@ -67,9 +90,12 @@ pub struct ApprovedAddr {
 }
 
 impl ApprovedAddr {
-    /// For connector implementations: `addr` must be an address `decide` allowed for `purpose` at `class`.
+    /// For connector implementations only (ADR 0014 4.7 lists it): `addr` must be an address
+    /// `decide` allowed for `purpose`. The class is derived here from the canonical form of
+    /// `addr` (an IPv4-mapped address by its IPv4 form), so a lease cannot misstate it.
     #[must_use]
-    pub const fn new(addr: SocketAddr, purpose: EgressPurpose, class: BindClass) -> Self {
+    pub fn new(addr: SocketAddr, purpose: EgressPurpose) -> Self {
+        let class = classify(addr.ip().to_canonical());
         Self {
             addr,
             purpose,
@@ -112,6 +138,10 @@ pub trait Connector {
     type Stream: Send;
 
     /// Decides, resolves, vets and connects. A denied request opens no socket.
+    ///
+    /// `Allow` from [`decide`](super::decide) does not license an arbitrary TCP connect:
+    /// `discovery` and `doctor_upnp` are datagram-only purposes (the adapter refuses them here),
+    /// except `doctor_upnp` TCP to the default route's next-hop set (ADR 0014 4.6).
     ///
     /// # Errors
     /// [`EgressError`]: denied by the mode or the address class, or the connection failed.
