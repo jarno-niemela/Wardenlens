@@ -56,6 +56,9 @@ const GUARDED: &[&str] = &[
     // The same transport tied to an `AbortSignal` (#717): sending through it directly skips the `401` hook and the CSRF
     // header just as `FetchTransport` would, so it is guarded the same way.
     "AbortableFetchTransport",
+    // The private helper both transports' `send` call to run the raw fetch (#717): a new caller in `web.rs` would send
+    // with neither the `401` hook nor the CSRF header, and its name carries no other guarded word.
+    "send_fetch",
     "fetch_bootstrap",
     "call_with_csrf_refresh",
     "XmlHttpRequest",
@@ -295,10 +298,11 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         file: "web.rs",
         function: "send_fetch",
-        uses: &[("fetch_with_str_and_init", 1)],
+        uses: &[("fetch_with_str_and_init", 1), ("send_fetch", 1)],
         proof: "TransportError::Network",
         reason: "the browser transport itself (`FetchTransport::send` and `AbortableFetchTransport::send` both call it, #717): it \
-                 reports the status, the client decides",
+                 reports the status, the client decides. Its own header is the one `send_fetch` use here; the helper is guarded, \
+                 so a new caller anywhere else in `web.rs` is reported",
     },
     Allowed {
         file: "web.rs",
@@ -307,23 +311,28 @@ const ALLOWED: &[Allowed] = &[
         proof: "",
         reason: "the transport's own declaration and impl",
     },
-    // `AbortableFetchTransport` (#717): the scan books its three uses (the struct, the constructor's impl, the
-    // `impl Transport for`) under the functions `new` and `send` of `web.rs`, not under the file level, as it observed. The
-    // counts are exact, so a fourth use anywhere in `web.rs` fails; the trait impl is allowed under `new` in
-    // `MAY_IMPLEMENT_FOR`.
+    // `AbortableFetchTransport` (#717): the scan books its uses under the function above each item, not under the file
+    // level. `impl Transport for AbortableFetchTransport` follows `new`, so `new` holds it; the struct and its inherent
+    // impl follow `FetchTransport`'s `send`, so `send` holds them. The counts are exact, so a further use anywhere in
+    // `web.rs` fails; the trait impl is allowed under `new` in `MAY_IMPLEMENT_FOR`.
     Allowed {
         file: "web.rs",
         function: "new",
         uses: &[("AbortableFetchTransport", 1)],
         proof: "",
-        reason: "the declaration of the abortable transport and its constructor, which only `session::authed_client_abortable` calls",
+        reason: "the `impl Transport for AbortableFetchTransport` (declared after the constructor, which only \
+                 `session::authed_client_abortable` calls)",
     },
+    // Both transports' `send` (every function of the name needs the proof): each is one call of the guarded `send_fetch`,
+    // so a third `send`, or a second call in either, changes the count of 2 and is reported. The struct and the inherent
+    // impl of `AbortableFetchTransport` are booked here too (the two uses of it).
     Allowed {
         file: "web.rs",
         function: "send",
-        uses: &[("AbortableFetchTransport", 2)],
-        proof: "",
-        reason: "the abortable transport's `impl Transport`, whose `send` runs `send_fetch` like `FetchTransport`'s",
+        uses: &[("AbortableFetchTransport", 2), ("send_fetch", 2)],
+        proof: "send_fetch(",
+        reason: "the two transports' `send`, each running `send_fetch`; plus the abortable transport's struct and inherent impl, \
+                 which follow `FetchTransport`'s `send`",
     },
 ];
 
@@ -3366,4 +3375,91 @@ fn adv717_control_a_page_sending_through_fetch_transport_is_reported() {
     let found =
         adv717_found_in_extra_page("fn load() {\n    let r = FetchTransport.send(req);\n}\n");
     assert!(!found.is_empty(), "the control page passed the scan");
+}
+
+// ---- #717 r3 adversary ---------------------------------------------------------------------------------------------
+
+/// The real page sources with `web.rs` replaced by its real text plus `extra`, and the problems that name `web.rs`.
+fn adv717r3_found_with_web_rs_extra(extra: &str) -> Vec<String> {
+    let mut files = page_sources();
+    let web = files
+        .iter_mut()
+        .find(|(name, _)| name == "web.rs")
+        .expect("web.rs is scanned");
+    web.1.push_str(extra);
+    problems(&files, ALLOWED)
+}
+
+/// #717 r3 adversary: before #717 the raw `fetch` lived inside `FetchTransport::send`, so any new function that reached the
+/// network had to name a guarded word (`FetchTransport` or `fetch_with*`). The PR moved it into the private helper
+/// `send_fetch`, whose name is not guarded: a new public function in `web.rs` that forwards to it sends a request with
+/// neither the `401` hook nor the CSRF header, and a page can call it without naming any guarded word.
+#[test]
+fn adv717r3_a_new_web_rs_function_forwarding_to_send_fetch_is_reported() {
+    let found = adv717r3_found_with_web_rs_extra(
+        "\npub async fn raw_send(req: Request) -> Result<Response, TransportError> {\n    send_fetch(req, None).await\n}\n",
+    );
+    assert!(
+        !found.is_empty(),
+        "a raw, unhooked send through `send_fetch` passed the scan"
+    );
+}
+
+/// #717 r3 adversary: the same through a second `impl Transport` on an unguarded public type of `web.rs`: the new `send`
+/// is summed into the pinned `web.rs::send` (which holds no guarded word of its own), so the exact count still matches,
+/// and a page then sends with `BrowserSleeper.send(req)`.
+#[test]
+fn adv717r3_a_second_transport_impl_over_send_fetch_is_reported() {
+    let found = adv717r3_found_with_web_rs_extra(
+        "\nimpl Transport for BrowserSleeper {\n    async fn send(&self, req: Request) -> Result<Response, TransportError> {\n        send_fetch(req, None).await\n    }\n}\n",
+    );
+    assert!(
+        !found.is_empty(),
+        "an unhooked `impl Transport` over `send_fetch` passed the scan"
+    );
+}
+
+/// #717 r3 adversary (control): the page calling such a helper names no guarded word, so only the `web.rs` side can be
+/// caught; this pins that a plain call from a page really is silent, which is why the helper itself must be guarded.
+#[test]
+fn adv717r3_control_a_page_calling_a_web_helper_names_no_guarded_word() {
+    let found = adv717_found_in_extra_page(
+        "fn load() {\n    let r = crate::web::raw_send(req);\n    let s = crate::web::BrowserSleeper.send(req);\n}\n",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// #717 r3 adversary: a page that builds the abortable transport by a struct literal, a qualified path, a turbofish, a
+/// closure or a generic argument is still reported (the word itself is guarded wherever it appears in a page).
+#[test]
+fn adv717r3_every_page_spelling_of_the_abortable_transport_is_reported() {
+    for src in [
+        "fn load() {\n    let t = AbortableFetchTransport { signal: None };\n}\n",
+        "fn load() {\n    let r = <AbortableFetchTransport as Transport>::send(&t, req);\n}\n",
+        "fn load() {\n    let c = SessionClientLike::<AbortableFetchTransport>::build();\n}\n",
+        "fn load() {\n    let f = || crate::web::AbortableFetchTransport::new(None);\n}\n",
+        "fn load<T: Transport>() {}\nfn go() { load::<r#AbortableFetchTransport>(); }\n",
+        "use crate::web::*;\nstatic T: Option<AbortableFetchTransport> = None;\n",
+    ] {
+        assert!(
+            !adv717_found_in_extra_page(src).is_empty(),
+            "passed the scan: {src}"
+        );
+    }
+}
+
+/// #717 r3 adversary: in `web.rs`, a new function that builds the abortable transport by a struct literal (which the
+/// type-only check of `used_as_a_value` does not see) is still reported by the exact count of its function.
+#[test]
+fn adv717r3_a_struct_literal_in_a_new_web_rs_function_is_reported() {
+    for extra in [
+        "\npub fn unhooked() -> impl Transport { AbortableFetchTransport { signal: None } }\n",
+        "\nimpl Default for AbortableFetchTransport {\n    fn default() -> Self { Self { signal: None } }\n}\n",
+        "\npub type Raw = AbortableFetchTransport;\n",
+    ] {
+        assert!(
+            !adv717r3_found_with_web_rs_extra(extra).is_empty(),
+            "passed the scan: {extra}"
+        );
+    }
 }

@@ -214,7 +214,14 @@ impl Cache {
 /// Adds `item` to the end of `list`, first dropping the oldest entries so that at most `max` remain (the page's list of
 /// watchers of the document: a page mounted again and again while the server stays down must not grow it without end).
 /// With `max` of zero nothing is kept.
-pub fn push_bounded<T>(list: &mut Vec<T>, item: T, max: usize) {
+#[cfg_attr(
+    all(not(test), not(target_arch = "wasm32")),
+    expect(
+        dead_code,
+        reason = "its only non-test caller is `player.rs`, which is built for wasm only"
+    )
+)]
+pub(crate) fn push_bounded<T>(list: &mut Vec<T>, item: T, max: usize) {
     if max == 0 {
         list.clear();
         return;
