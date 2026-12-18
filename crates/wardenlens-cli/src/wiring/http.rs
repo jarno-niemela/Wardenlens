@@ -26,7 +26,23 @@
 //!     response (live, upgraded, download);
 //!   - the **h2 idle** bound: an HTTP/2 connection with no open stream for `h2_idle` gets
 //!     `GOAWAY` and is closed, and one that sends no request in `header_read_timeout` too
-//!     (`track`);
+//!     (`track`). A stream ends for it when hyper has polled the body to its end, which is when
+//!     h2 has *buffered* the tail (400 KiB, plus the last chunk polled: a single-chunk body is
+//!     buffered whole), not sent it: so `DATA` that h2 writes after that restarts the clock too
+//!     (`watch`, #704), and only `DATA` does (a `PING` ack must not). TLS buffers at most 16 KiB
+//!     of plaintext (`TlsAcceptor::accept`) so that a keep-alive `PING` is not queued behind a
+//!     slow reader's whole buffer. **Residuals, bounded by the connection cap** (`MAX_CONNECTIONS`,
+//!     ADR 0004 section 9): a peer that sends a cheap request every under-30 s, or grants one byte
+//!     of window every under-30 s to a response tail, holds its connection for as long as it
+//!     likes (a window drip: about 30 s times the tail's bytes);
+//!   - the **h2 keep-alive** (#704): hyper sends the `PING` every `H2_KEEP_ALIVE_INTERVAL`, but
+//!     the verdict is `track::unresponsive`'s; hyper's own timeout is a ten-minute backstop. The
+//!     peer is dead when `H2_KEEP_ALIVE_TIMEOUT` has passed since the latest of the `PING`'s
+//!     *write*, an accepted write and any byte from the peer (only the `PING`'s ack answers it,
+//!     `watch` parses the peer's frames for it), or `h2_idle` after the last response `DATA`
+//!     write. hyper's timeout counts from the `PING`'s queueing, so a steady slow reader of a
+//!     large body, whose `PING` waits behind the buffered body in the kernel's socket buffers
+//!     (any size: about 10 s of the reader's rate is enough), was cut though it was reading;
 //!   - the **abort handle** (`wardenlens_api::ConnectionControl`, a request extension): `GOAWAY`,
 //!     then a hard close after [`ABORT_GRACE`]; also the way a public asset response gets its
 //!     total deadline (`asset_deadline`).
@@ -50,6 +66,7 @@ mod exec;
 mod secure;
 mod stall;
 mod track;
+mod watch;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,7 +90,8 @@ use wardenlens_tls::TlsAcceptor;
 use self::exec::{SharedTasks, TaskSet};
 use self::secure::{Alpn, Served};
 use self::stall::{SocketCell, StallIo, locked};
-use self::track::{Tracking, idle, tracker};
+use self::track::{Tracking, idle, tracker, unresponsive};
+use self::watch::Watched;
 
 /// Open connections allowed at once (ADR 0004). A hostile LAN peer can fill them and deny the
 /// API, but not recording (accepted residual risk).
@@ -347,7 +365,7 @@ pub(crate) async fn serve<L: Accept>(
 }
 
 /// What hyper reads and writes: the connection's stream (plain, or TLS over the stall wrapper).
-type Io<S> = TokioIo<Served<StallIo<S, Arc<Release>>>>;
+type Io<S> = TokioIo<Watched<Served<StallIo<S, Arc<Release>>>>>;
 type H1Conn<S> = http1::UpgradeableConnection<Io<S>, Tracking>;
 type H2Conn<S> = http2::Connection<Io<S>, Tracking, SharedTasks>;
 type AutoConn<S> = auto::UpgradeableConnection<'static, Io<S>, Tracking, SharedTasks>;
@@ -398,7 +416,7 @@ impl Protocols {
                     .max_pending_accept_reset_streams(H2_MAX_PENDING_RESETS)
                     .max_send_buf_size(H2_SEND_BUF)
                     .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
-                    .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT);
+                    .keep_alive_timeout(H2_HYPER_KEEP_ALIVE_TIMEOUT);
                 Conn::H2(Box::pin(h2.serve_connection(io, service)))
             }
             (Some(limits), Alpn::Unspecified) => {
@@ -420,7 +438,7 @@ impl Protocols {
                     .max_pending_accept_reset_streams(H2_MAX_PENDING_RESETS)
                     .max_send_buf_size(H2_SEND_BUF)
                     .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
-                    .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT);
+                    .keep_alive_timeout(H2_HYPER_KEEP_ALIVE_TIMEOUT);
                 Conn::Auto(Box::pin(
                     auto.serve_connection_with_upgrades(io, service)
                         .into_owned(),
@@ -450,8 +468,18 @@ pub(crate) const H2_MAX_PENDING_RESETS: usize = 20;
 pub(crate) const H2_SEND_BUF: usize = 400 * 1024;
 /// ADR 0008 section 4: `keep_alive_interval` 20 s.
 pub(crate) const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
-/// ADR 0008 section 4: `keep_alive_timeout` 10 s.
+/// ADR 0008 section 4: `keep_alive_timeout` 10 s, **enforced by `track::unresponsive`**, not by
+/// hyper (#704): it counts from the latest of the `PING`'s write, an accepted write and a byte from
+/// the peer, which hyper's timeout (from the `PING`'s queueing, whatever the body
+/// buffered ahead of it) cannot tell, and so cut a steady slow reader of a large body.
 pub(crate) const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// What hyper itself is told as `keep_alive_timeout`: a backstop, ten minutes. The judgement is
+/// `track::unresponsive`'s (a connection that hears or writes is deferred there for as long as it
+/// goes on), so hyper's must not fire first on a steady reader: its `PING` waits behind at most
+/// the kernel's send buffer (autotuned to 4 MiB at most, 16 KiB of TLS plaintext on top), which a
+/// reader at 7 KiB/s or more drains within ten minutes. What it bounds is a peer that goes on
+/// sending bytes, or accepting writes, and never acknowledges: held ten minutes, not a day.
+const H2_HYPER_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// One served connection, whichever protocol machinery runs it.
 enum Conn<S> {
@@ -612,13 +640,24 @@ impl Connection {
             forced,
         } = wired;
         let (activity, watcher) = tracker();
-        let io = TokioIo::new(served);
+        // HTTP/2 output is watched for the tail of a body and for keep-alive `PING`s (`watch`). It is
+        // on for HTTP/1 too on the plain auto listener, where the protocol is not known yet; that
+        // is harmless, see `Watched`.
+        let io = TokioIo::new(Watched::new(
+            served,
+            (limits.http2 && alpn != Alpn::Http1).then(|| Arc::clone(&activity)),
+        ));
         let service = Tracking::new(self.router.clone(), control.clone(), activity, self.peer);
         let exec = SharedTasks::new();
         let mut live = Live {
             conn: self.protocols.serve(io, service, exec.clone(), alpn),
             _release: release,
         };
+        let mut dead = pin!(unresponsive(
+            watcher.clone(),
+            H2_KEEP_ALIVE_TIMEOUT,
+            limits.h2_idle.min(H2_IDLE),
+        ));
         let mut idle = pin!(idle(watcher, limits.header_read_timeout, limits.h2_idle));
         let mut closing = false;
         let mut draining = false;
@@ -641,6 +680,9 @@ impl Connection {
                     draining = true;
                     live.conn.graceful();
                 }
+                // An HTTP/2 peer that has gone silent: nothing to say goodbye to (hyper's own
+                // keep-alive timeout ended the connection the same way).
+                () = &mut dead => break Err("the peer did not answer a keep-alive PING".to_owned()),
                 () = at(force_close_at) => break Err("closed after the abort grace".to_owned()),
                 () = self.force.cancelled() => break Err("torn down after the stop grace".to_owned()),
             }

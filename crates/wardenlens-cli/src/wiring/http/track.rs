@@ -20,6 +20,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use wardenlens_api::ConnectionControl;
 
 /// A connection's request activity.
@@ -31,6 +32,64 @@ pub(super) struct Activity {
     pub(super) open: usize,
     /// A request arrived over HTTP/2.
     pub(super) h2: bool,
+    /// Writes of response `DATA` so far while no stream was open: the tail of a body that hyper
+    /// has handed to h2 and h2 is still sending (#704, `watch`). Only its changes matter.
+    pub(super) tail_writes: u64,
+    /// When h2 wrote a keep-alive `PING` whose ack has not come (`watch`).
+    pub(super) ping: Option<Instant>,
+    /// When the stream last accepted a write, and when the last one that carried response
+    /// `DATA`. Changes are silent (no wake-up): the keep-alive monitor reads them when its own
+    /// timer fires.
+    pub(super) wrote: Option<Instant>,
+    pub(super) wrote_data: Option<Instant>,
+    /// When a byte last came from the peer (silent, like `wrote`).
+    pub(super) heard: Option<Instant>,
+}
+
+/// h2 wrote response `DATA` to the socket. While a stream is open the count of open streams
+/// already says so; with none open this is the tail of a body, and the idle clock restarts.
+pub(super) fn data_sent(tx: &ActivityTx) {
+    tx.send_if_modified(|a| {
+        let tail = a.h2 && a.open == 0;
+        if tail {
+            a.tail_writes = a.tail_writes.wrapping_add(1);
+        }
+        tail
+    });
+}
+
+/// The stream accepted a write, `data` when it carried response `DATA`. Silent: nobody is woken,
+/// see [`Activity::wrote`].
+pub(super) fn written(tx: &ActivityTx, data: bool) {
+    tx.send_if_modified(|a| {
+        let now = Instant::now();
+        a.wrote = Some(now);
+        if data {
+            a.wrote_data = Some(now);
+        }
+        false
+    });
+}
+
+/// h2 wrote a keep-alive `PING` request. Starts the clock of [`unresponsive`] unless one runs.
+pub(super) fn ping_sent(tx: &ActivityTx) {
+    tx.send_modify(|a| {
+        a.ping.get_or_insert_with(Instant::now);
+    });
+}
+
+/// A byte arrived from the peer: it is there, which defers the verdict on an unanswered `PING`
+/// but does not answer it (hyper sends no second `PING` while one is unanswered). Silent.
+pub(super) fn peer_heard(tx: &ActivityTx) {
+    tx.send_if_modified(|a| {
+        a.heard = Some(Instant::now());
+        false
+    });
+}
+
+/// The ack of the `PING` came: the question is answered.
+pub(super) fn ping_acked(tx: &ActivityTx) {
+    tx.send_if_modified(|a| a.ping.take().is_some());
 }
 
 /// The shared writer of [`Activity`].
@@ -141,25 +200,36 @@ impl Service<Request<Incoming>> for Tracking {
 ///
 /// * no request at all within `first_request` of the connection opening (the first-`HEADERS`
 ///   deadline of an HTTP/2 connection; HTTP/1 has its own header timeout);
-/// * an HTTP/2 connection with no open stream for `h2_idle`.
+/// * an HTTP/2 connection with no open stream for `h2_idle`, counted from the later of the last
+///   stream's end and the last `DATA` write after it (#704: hyper ends a body when h2 has
+///   buffered it, not when h2 has sent it; `watch` reports the sending).
 pub(super) async fn idle(
     mut rx: watch::Receiver<Activity>,
     first_request: Duration,
     h2_idle: Duration,
 ) {
+    // The clock restarts when the request activity changes, and only then: the keep-alive fields
+    // of `Activity` (`ping`, `wrote`) change often and are not idleness.
+    let mut seen = None;
+    let mut deadline: Option<Instant> = None;
     loop {
         let now = *rx.borrow_and_update();
-        let wait = if now.requests == 0 {
-            Some(first_request)
-        } else if now.h2 && now.open == 0 {
-            Some(h2_idle)
-        } else {
-            None
-        };
-        match wait {
-            Some(limit) => {
+        let key = (now.requests, now.open, now.h2, now.tail_writes);
+        if seen != Some(key) {
+            seen = Some(key);
+            let wait = if now.requests == 0 {
+                Some(first_request)
+            } else if now.h2 && now.open == 0 {
+                Some(h2_idle)
+            } else {
+                None
+            };
+            deadline = wait.and_then(|limit| Instant::now().checked_add(limit));
+        }
+        match deadline {
+            Some(at) => {
                 tokio::select! {
-                    () = tokio::time::sleep(limit) => return,
+                    () = tokio::time::sleep_until(at) => return,
                     changed = rx.changed() => if changed.is_err() {
                         std::future::pending::<()>().await;
                     },
@@ -170,6 +240,54 @@ pub(super) async fn idle(
                     std::future::pending::<()>().await;
                 }
             }
+        }
+    }
+}
+
+/// Resolves when an HTTP/2 peer has gone silent, and never otherwise (the keep-alive of ADR 0008
+/// section 4, #704). hyper sends the `PING` every `keep_alive_interval`; this decides what an
+/// unanswered one means. The peer is **dead** when `timeout` has passed since the latest of: the
+/// `PING`'s write, any write the stream accepted, and any byte from the peer (only the `PING`'s
+/// ack answers it, and ends the question); and, once response `DATA` has gone out, `tail` after
+/// the last such write (the `PING` may sit behind that many bytes in the kernel's socket buffer
+/// while the reader reads them steadily, and h2 has nothing left to write to show it). A write
+/// pending too long is the write stall's, 10 s. hyper's own timeout cannot say any of this: a
+/// `PING` queued behind the body of a slow but steady reader is acknowledged late for as long as
+/// the buffers hold (about 10 s of the reader's rate, minutes for a modem), and hyper would cut a
+/// connection that is delivering.
+pub(super) async fn unresponsive(
+    mut rx: watch::Receiver<Activity>,
+    timeout: Duration,
+    tail: Duration,
+) {
+    loop {
+        let now = *rx.borrow_and_update();
+        let due = match now.ping {
+            Some(p) if now.h2 => [now.wrote, now.heard]
+                .into_iter()
+                .flatten()
+                .fold(p, Instant::max)
+                .checked_add(timeout)
+                .into_iter()
+                .chain(now.wrote_data.and_then(|d| d.checked_add(tail)))
+                .max(),
+            _ => None,
+        };
+        let Some(due) = due else {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            continue;
+        };
+        if Instant::now() >= due {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(due) => {}
+            changed = rx.changed() => if changed.is_err() {
+                // No writer is left: the connection is ending anyway; the clock still runs.
+                tokio::time::sleep_until(due).await;
+            },
         }
     }
 }
@@ -233,6 +351,165 @@ mod tests {
         let (tx, mut h) = monitor();
         drop(OpenStream::open(&tx, false));
         assert!(!fires_within(&mut h, IDLE * 1000).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_written_after_the_last_stream_ended_restarts_the_idle_clock() {
+        let (tx, mut h) = monitor();
+        drop(OpenStream::open(&tx, true));
+        // A slow reader takes the tail of a body, a write every 20 s: never idle for 30 s.
+        for _ in 0..5 {
+            assert!(!fires_within(&mut h, Duration::from_secs(20)).await);
+            data_sent(&tx);
+        }
+        // The last byte went out; now the clock runs out from the last write, not before.
+        assert!(!fires_within(&mut h, Duration::from_millis(29_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_is_no_activity_on_h1_and_no_notification_while_a_stream_is_open() {
+        let (tx, rx) = tracker();
+        let mut rx = rx;
+        drop(OpenStream::open(&tx, false));
+        let _ = rx.borrow_and_update();
+        data_sent(&tx);
+        assert!(!rx.has_changed().unwrap(), "h1 data woke the monitor");
+        let (tx, rx) = tracker();
+        let mut rx = rx;
+        let _open = OpenStream::open(&tx, true);
+        let _ = rx.borrow_and_update();
+        data_sent(&tx);
+        assert!(
+            !rx.has_changed().unwrap(),
+            "a write woke the monitor mid-stream"
+        );
+    }
+
+    const KEEP: Duration = Duration::from_secs(10);
+    const TAIL: Duration = Duration::from_secs(30);
+
+    fn watchdog(h2: bool) -> (ActivityTx, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = tracker();
+        drop(OpenStream::open(&tx, h2));
+        (tx, tokio::spawn(unresponsive(rx, KEEP, TAIL)))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_ping_ends_the_connection_after_the_timeout_and_not_before() {
+        let (tx, mut h) = watchdog(true);
+        assert!(
+            !fires_within(&mut h, IDLE * 10).await,
+            "no PING, no verdict"
+        );
+        ping_sent(&tx);
+        assert!(!fires_within(&mut h, Duration::from_millis(9_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ack_answers_the_ping() {
+        let (tx, mut h) = watchdog(true);
+        ping_sent(&tx);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        ping_acked(&tx);
+        assert!(!fires_within(&mut h, IDLE * 10).await);
+        // The next PING starts a fresh clock.
+        ping_sent(&tx);
+        assert!(!fires_within(&mut h, Duration::from_millis(9_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_byte_from_the_peer_defers_the_verdict_and_does_not_answer_the_ping() {
+        let (tx, mut h) = watchdog(true);
+        ping_sent(&tx);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        peer_heard(&tx);
+        assert!(tx.borrow().ping.is_some(), "a stray byte is no answer");
+        // Ten seconds after that byte, and not before; then silence ends it, not 24 h.
+        assert!(!fires_within(&mut h, Duration::from_millis(9_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bytes_from_the_peer_keep_deferring_while_they_come() {
+        let (tx, mut h) = watchdog(true);
+        ping_sent(&tx);
+        for _ in 0..7 {
+            assert!(!fires_within(&mut h, Duration::from_secs(9)).await);
+            peer_heard(&tx);
+        }
+        assert!(!fires_within(&mut h, Duration::from_millis(9_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_response_data_a_ping_gets_the_tail_not_ten_seconds() {
+        // The last DATA went out at T; the PING (written at T too) sits behind the kernel's
+        // buffer while the reader reads. Cut 30 s after T, not 10.
+        let (tx, mut h) = watchdog(true);
+        written(&tx, true);
+        ping_sent(&tx);
+        assert!(!fires_within(&mut h, Duration::from_millis(29_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_tail_is_for_data_not_for_other_writes() {
+        let (tx, mut h) = watchdog(true);
+        written(&tx, false);
+        ping_sent(&tx);
+        assert!(!fires_within(&mut h, Duration::from_millis(9_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_data_write_does_not_shorten_a_newer_ping_clock() {
+        let (tx, mut h) = watchdog(true);
+        written(&tx, true);
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        written(&tx, false);
+        ping_sent(&tx);
+        assert!(!fires_within(&mut h, Duration::from_millis(9_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_progresses_defers_the_verdict_to_ten_seconds_after_it() {
+        let (tx, mut h) = watchdog(true);
+        ping_sent(&tx);
+        // The PING sits behind a buffered body: writes keep being accepted every 9 s, a minute.
+        for _ in 0..7 {
+            assert!(!fires_within(&mut h, Duration::from_secs(9)).await);
+            written(&tx, false);
+        }
+        // The writes stop: ten seconds after the last one, and not before.
+        assert!(!fires_within(&mut h, Duration::from_millis(9_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_on_a_connection_that_is_not_h2_is_no_verdict() {
+        let (tx, mut h) = watchdog(false);
+        ping_sent(&tx);
+        assert!(!fires_within(&mut h, IDLE * 10).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_chatter_does_not_restart_the_idle_clock() {
+        // `ping` and `wrote` change often; only requests, streams and DATA restart idleness.
+        let (tx, mut h) = monitor();
+        drop(OpenStream::open(&tx, true));
+        for _ in 0..5 {
+            assert!(!fires_within(&mut h, Duration::from_secs(5)).await);
+            ping_sent(&tx);
+            written(&tx, false);
+            peer_heard(&tx);
+            ping_acked(&tx);
+        }
+        assert!(!fires_within(&mut h, Duration::from_millis(4_999)).await);
+        assert!(fires_within(&mut h, Duration::from_millis(2)).await);
     }
 
     #[test]
