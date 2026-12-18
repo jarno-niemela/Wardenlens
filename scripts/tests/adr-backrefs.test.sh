@@ -1,19 +1,64 @@
 #!/usr/bin/env bash
-# Both directions of ADR 0015's amendments hold: every ADR its "Amends:" header
-# names says "Amended by ADR 0015", and the ADR 0015 files named exist.
+# Both directions of ADR 0015's amendments hold, at section level (#388):
+#  - every "ADR 00NN section(s) ..." entry of ADR 0015's "Amends:" header names an ADR file that exists;
+#  - for every section (and open risk) the entry names, that section carries a line starting
+#    "- Amended by ADR 0015" or "> Amended by ADR 0015" between its heading and the next heading.
+# An entry must sit on one line (a wrapped "ADR\n00NN" is not read, so the required list below fails).
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 adr=$root/docs/adr
-a15=$(compgen -G "$adr/0015-*.md" | head -n1)
+a15=$(compgen -G "$adr/0015-*.md" | head -n1 || true)
+[ -n "$a15" ] || { echo "FAIL no ADR 0015 file under $adr"; exit 1; }
 fail=0
 # The Amends: header entry runs from "- Amends:" to the next header bullet.
 header=$(awk '/^- Amends:/{f=1} f&&/^- (Constrains|Number):/{exit} f' "$a15")
-nums=$(grep -o 'ADR 00[0-9][0-9]' <<<"$header" | sort -u | awk '{print $2}')
-[ -n "$nums" ] || { echo "FAIL no ADRs found in ADR 0015 Amends header"; exit 1; }
+entries=$(grep -oE 'ADR 00[0-9]{2} sections? [^(]*' <<<"$header" || true)
+[ -n "$entries" ] || { echo "FAIL no 'ADR 00NN section' entries in ADR 0015 Amends header"; exit 1; }
+nums=$(grep -oE '^ADR 00[0-9]{2}' <<<"$entries" | sort -u | awk '{print $2}')
+
+# has_pointer FILE KIND KEY: 0 when the section (KIND sec) or open risk (KIND risk) KEY has its pointer.
+# Exit 0 found, 1 heading present without a pointer, 2 heading absent.
+has_pointer() {
+  awk -v kind="$2" -v key="$3" '
+    BEGIN { esc = key; gsub(/\./, "\\.", esc) }
+    kind == "risk" && /^## / { inrisk = ($0 ~ /^## Open risks/); if (!inrisk && start) exit }
+    !start {
+      if (kind == "sec" && $0 ~ ("^(#+ |\\*\\*)" esc "[ .]")) { start = 1; next }
+      if (kind == "risk" && inrisk && $0 ~ ("^" esc "\\. ")) { start = 1; next }
+      next
+    }
+    kind == "sec" && ($0 ~ /^#+ / || $0 ~ /^\*\*[0-9]+(\.[0-9]+)*[ .]/) { exit }
+    kind == "risk" && ($0 ~ /^[0-9]+\. / || $0 ~ /^#/) { exit }
+    /^(- |> )Amended by ADR 0015/ { found = 1; exit }
+    END { if (!start) exit 2; exit !found }
+  ' "$1"
+}
+
 for n in $nums; do
   f=$(compgen -G "$adr/$n-*.md" | head -n1 || true)
   if [ -z "$f" ]; then echo "FAIL ADR $n named in ADR 0015 header has no file"; fail=1; continue; fi
-  if grep -q 'Amended by ADR 0015' "$f"; then echo "ok   ADR $n points back"; else echo "FAIL ADR $n lacks 'Amended by ADR 0015'"; fail=1; fi
+  if grep -qE '^(- |> )Amended by ADR 0015' "$f"; then echo "ok   ADR $n points back"; else echo "FAIL ADR $n lacks a line starting 'Amended by ADR 0015'"; fail=1; fi
+  while IFS= read -r entry; do
+    secpart=${entry#ADR "$n" }
+    riskpart=""
+    if [[ $secpart == *"open risks"* ]]; then riskpart=${secpart#*open risks}; secpart=${secpart%%open risks*}; fi
+    for s in $(grep -oE '[0-9]+(\.[0-9]+)*' <<<"${secpart#* }" || true); do
+      rc=0; has_pointer "$f" sec "$s" || rc=$?
+      case $rc in
+        0) echo "ok   ADR $n section $s carries its pointer" ;;
+        1) echo "FAIL ADR $n section $s has no 'Amended by ADR 0015' line before the next heading"; fail=1 ;;
+        *) echo "FAIL ADR $n has no heading for section $s"; fail=1 ;;
+      esac
+    done
+    for s in $(grep -oE '[0-9]+' <<<"$riskpart" || true); do
+      rc=0; has_pointer "$f" risk "$s" || rc=$?
+      case $rc in
+        0) echo "ok   ADR $n open risk $s carries its pointer" ;;
+        1) echo "FAIL ADR $n open risk $s has no 'Amended by ADR 0015' line" ; fail=1 ;;
+        *) echo "FAIL ADR $n has no open risk $s"; fail=1 ;;
+      esac
+    done
+  done < <(grep -E "^ADR $n " <<<"$entries")
 done
 # The set must cover the ADRs the spike already back-referenced and these three.
 for n in 0004 0008 0009 0014; do

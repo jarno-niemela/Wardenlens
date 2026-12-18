@@ -17,7 +17,7 @@
   roles, CSRF, the reserved bootstrap key `mode` of 6.4 and the health field of 6.5), ADR 0012 section 8 (what it asked of this ADR), ADR 0013
   (the restream row), ADR 0016 (TLS provider).
 - Defers to: **ADR 0015** (#372, epic #371) for everything about Tailscale. This ADR owns only the mode rows for it.
-- Amended by ADR 0015 (#372): sections 2.1, 2.2, 3 and 6 (the classifier gains `TailnetV6` and `Public`, the tailnet and UPnP inventory rows, the inbound peer tables A, S and L, and the `api.allow_public_bind` config row; ADR 0015 sections 3, 11 and 12).
+- Amended by ADR 0015 (#372): sections 2.1, 2.2, 3, 4.6 and 6 (the classifier gains `TailnetV6` and `Public`, the tailnet and UPnP inventory rows, the inbound peer tables A, S and L, and the `api.allow_public_bind` config row; ADR 0015 sections 3, 6, 11 and 12).
 
 Examples use only synthetic values: `192.0.2.x`, `*.invalid`, `nvr.example.ts.net`, `owner@example.invalid`, and placeholder model ids. No camera
 name, address, hostname, tailnet name or key of any real site appears here (ARCH-7, SEC-6).
@@ -252,6 +252,8 @@ say the same for a workspace crate was not measured here (UNMEASURED); the metad
 
 **4.6 retina and UDP.**
 
+> Amended by ADR 0015 (#372): the `doctor_upnp` arm of `Connector::datagram` is ADR 0015 sections 11 and 12.
+
 - **retina is dialled by an approved IP literal (chosen), with a small patch: **three edit sites plus one `SessionOptions` field** carrying the approved `SocketAddr` (a #352 task; the sites are the `Host::Domain` error in `Connection::connect`, the same error in `connect_bound`, and the target check in `RtspConnection::connect`, all below).** `wardenlens-ingest` asks `Connector::approve` (purpose `camera`) for an `ApprovedAddr` lease and keeps it for the session (4.4), then gives retina an RTSP URL
   **whose host is that IP literal**, with the **TCP interleaved transport only** (`ingest/src/session.rs` already selects `Transport::Tcp`; retina then binds no UDP socket). In the vendored
   `third_party/retina/src/tokio.rs`, `Connection::connect` with an IP-literal host takes the `Host::Ipv4` or `Host::Ipv6` arm, which dials the address with no lookup (read on 2026-12-12; the
@@ -338,7 +340,7 @@ fails on any non-test `#[expect(clippy::disallowed_methods` outside `crates/ward
 
 ### 6. Config gating
 
-> Amended by ADR 0015 (#372): `api.allow_public_bind` is a mode-gated key at `full` and the `remote.*` keys are no-egress keys (ADR 0015 section 12).
+> Amended by ADR 0015 (#372): `api.allow_public_bind` is a mode-gated key at `full` and the `remote.*` keys are no-egress keys (ADR 0015 sections 6 and 12).
 
 **Rule.** Config load validates the configuration against the effective mode (`Config::check_mode(effective)`). Every key the parser accepts is in **exactly one** of two lists in core: `MODE_GATED_KEYS` (key, needed
 mode) or `NO_EGRESS_KEYS` (the key cannot make a connection or widen who may connect). A test enumerates the keys the parser accepts and fails if one is in neither or in both, so **a new key cannot skip the decision** (SEC-10).

@@ -601,6 +601,8 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
   name)`** (a random key, so the digest cannot be reversed by a dictionary of names, and a name typed as a password stays secret),
   never the name or the password; sampled one in 64 as the token failures are.
 
+> Amended by ADR 0015 (#372): the peer key of the scopes above is the listener a connection arrived on, and the proxy listener has its own key (ADR 0015 sections 1 and 4).
+
 ### 6. One authentication layer and one route table (SEC-10)
 
 **6.1 Order of checks** for every request (a refusal never holds a permit and never reaches the handler):
@@ -844,6 +846,8 @@ classes, `allow_unspecified_bind` and `allow_cgnat_bind` of ADR 0004 section 9 a
 bind must pass both); ADR 0015 (#375) adds the mode ceiling on top. Plain HTTP is served on a loopback listener only. The rule
 covers the HTTP listener only (API, UI, HTTP live, `wss`, WebRTC signalling); camera protocols are not served by it.
 
+> Amended by ADR 0015 (#372): the proxy listener `remote.proxy_listen` is loopback and plain HTTP behind `tailscale serve`, and the bind obeys the mode ceiling (ADR 0015 sections 1 to 3).
+
 **8.2 Config keys** (`[api]`, task #287; absolute paths with the path rules of the other keys; all validation is pure, files are
 opened by the shell through `wardenlens-fsutil`, SEC-4):
 
@@ -930,6 +934,8 @@ instead of offering a click-through (intended, and the reason the recipe install
 https origin, browser at `http://localhost`) gets the Secure cookie, which Safari does not accept over `http://localhost`; use the
 https origin.
 
+> Amended by ADR 0015 (#372): HSTS is sent unconditionally on the proxy listener (ADR 0015 section 1).
+
 **8.8 Loopback and Tailscale deployments.**
 
 - **Existing loopback-only deployments keep working unchanged:** `api.listen = "127.0.0.1:<port>"`, plain HTTP, no TLS keys,
@@ -960,6 +966,8 @@ https origin.
   it (`wardenlens-tls::pinned_probe_connector`; it skips the name, chain, validity-period and serverAuth EKU checks, and the TLS 1.3
   handshake signature is still verified against the pinned key; an expired leaf therefore passes the probe, consistent with risk 3), so it works for a
   loopback, wildcard or specific-address bind. No client in the workspace disables certificate verification.
+
+> Amended by ADR 0015 (#372): `api.trusted_proxies` must not hold loopback, and the tailnet deployment is the proxy listener (ADR 0015 sections 1 to 4).
 
 ### 9. What is logged and never logged
 
@@ -1072,6 +1080,8 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    the running process, so it is not built here)** and the /64 lock for IPv6 logins from a compromised
    device in the household's own /64. **Aliases:** any LAN host that can claim **360 / (2 + 3h) addresses (h the measured hash median: about 135 to 140 at 0.2 s, about 95 at 0.6 s; about 35 to 48 with legacy hashes after a parameter raise, section 5.1)** (a valid-account holder, 8) can sustain a denial of new
    browser logins for everybody with slow, malformed or reset logins (section 5.1); each such login costs its key one failure, but there is no per-host bound. **Docker bridge:** peers behind `docker-proxy` share one hard-limited gateway key (sections 5.1 and 8.8).
+
+> Amended by ADR 0015 (#372): the peer key behind `tailscale serve` is the proxy listener's own key (ADR 0015 section 4).
 6. **No common-password list**; length 12 and Argon2id are the only defence against a weak password. A follow-up may embed a
    small denylist.
 7. **Role and session facts live in the snapshot**, so a role change by the CLI applies within the poll bound, not instantly; a
@@ -1096,6 +1106,8 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    section 5.3 key tailnet IPv6 peers on the full address, **and that addresses in the Tailscale prefix can arrive only over the
    tailnet interface**, including against a forged on-link route or a route advertised by another node: the key is by address
    alone, so a prefix address reachable by another path would let a LAN host pick its own buckets.
+
+> Amended by ADR 0015 (#372): the header trust of `tailscale serve` is answered by ADR 0015 (sections 1 and 4).
 10. **WebRTC** (spike #341) signals over this listener and so inherits sections 4 and 6; it adds no rule here.
 11. **Request-path index closures outside the authentication path are not yet bounded** (section 7 rule 4). **No index wedge is
     needed**: any holder of one credential (a viewer session or a bearer token) can loop request-then-close on a route that calls the
