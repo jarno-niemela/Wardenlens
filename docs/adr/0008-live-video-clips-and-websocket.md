@@ -563,6 +563,8 @@ aborts the whole connection through #344's handle, **R9**, because an h2 stream 
 
 ### 8. Local or remote: who may use which transport
 
+> Amended by ADR 0015 (#372): a tailnet peer is `Remote`, and its class comes from the listener the connection arrived on (ADR 0015 section 4).
+
 The client **picks** the transport; the server **classes** the peer and **enforces** one rule: a `Remote` client may not use
 HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use the same auth, hub and caps.
 

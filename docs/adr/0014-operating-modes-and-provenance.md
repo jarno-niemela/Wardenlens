@@ -17,6 +17,7 @@
   roles, CSRF, the reserved bootstrap key `mode` of 6.4 and the health field of 6.5), ADR 0012 section 8 (what it asked of this ADR), ADR 0013
   (the restream row), ADR 0016 (TLS provider).
 - Defers to: **ADR 0015** (#372, epic #371) for everything about Tailscale. This ADR owns only the mode rows for it.
+- Amended by ADR 0015 (#372): sections 2.1, 2.2, 3 and 6 (the classifier gains `TailnetV6` and `Public`, the tailnet and UPnP inventory rows, the inbound peer tables A, S and L, and the `api.allow_public_bind` config row; ADR 0015 sections 3, 11 and 12).
 
 Examples use only synthetic values: `192.0.2.x`, `*.invalid`, `nvr.example.ts.net`, `owner@example.invalid`, and placeholder model ids. No camera
 name, address, hostname, tailnet name or key of any real site appears here (ARCH-7, SEC-6).
@@ -92,6 +93,8 @@ govern other processes on the host (operating-system updates, time sync, contain
 
 #### 2.1 Peer classes: one classifier, ADR 0015's vocabulary
 
+> Amended by ADR 0015 (#372): the classes `TailnetV6` and `Public` are added to the classifier by ADR 0015 section 3.
+
 **There is one classifier**, the existing `config::bind::classify(IpAddr) -> BindClass` of ADR 0004 section 9, extended by **ADR 0015 section 3** with two classes (`TailnetV6`, carved out of `UniqueLocal` and tested first, and `Public`, carved out of `Refused`). **ADR 0015 owns those two definitions and the registry list for `Public`; this ADR uses them unchanged.** #346 and #358 call that function; there is no second classifier and no `classify_peer`. The classes, with this ADR's first-draft names in the last column (the draft is gone; the column is only for readers of the first review):
 
 | Class (ADR 0015 / `bind.rs`) | Members | First-draft name here |
@@ -115,6 +118,8 @@ An IPv4-mapped IPv6 address is classified by its IPv4 form. A scope id is ignore
 The test of the classifier is a table over every registry entry plus the boundary addresses on both sides of each range, and it fails if a class is added without a row (TEST-9). The tasks that change `bind.rs` are ADR 0015's; this ADR adds no class.
 
 #### 2.2 The inventory
+
+> Amended by ADR 0015 (#372): rows E15 and E16 (`tailscaled`, `doctor_upnp`) are decided by ADR 0015 sections 11 and 12.
 
 **This is the one table every later task tests against.** `EgressPurpose` has one variant per **purpose** (the names in the second column of rows E1 to E12 (E4b and E12b are the second rows of `local_probe` and `runtime_model_cloud`) and E16; eleven variants), and the test that encodes this table holds a
 literal copy of it (never `min_mode()` itself, TEST-8). A purpose occupies several rows when the peer class changes the mode (`camera` is E1 and E2, `ice_server` is E6 and E7); the connector picks the row by the
@@ -165,6 +170,8 @@ warning** when set, and the warning ("this camera is reachable from the internet
 records it, as the owner ruled. Below `full` the camera is not dialled: its health is `denied_by_mode` and the refusal names the mode.
 
 ### 3. Inbound peers
+
+> Amended by ADR 0015 (#372): the peers admitted per mode, by arrival, are ADR 0015 section 3 (tables A, S and L).
 
 **ADR 0015 section 3 (tables A, S and L, with the precedence "a refusal wins") is authoritative for every tailnet, arrival, bind and local-address rule, and this ADR does not restate those tables, so that they cannot drift.** #358 and the mode tests implement ADR 0015's three tables over the four modes of section 1 (their columns are this ADR's modes) and the one classifier of section 2.1. What this ADR adds or decides is below; where ADR 0015 and this section differ, ADR 0015 wins, except `LinkLocal`, which section 2.1 decides and ADR 0015 follows.
 
@@ -330,6 +337,8 @@ fails on any non-test `#[expect(clippy::disallowed_methods` outside `crates/ward
   The restore is automatic, logged as one line, and the audit table does not record it, because nobody changed the mode (the Q8 ruling covers only the automatic return; the log line and the absence of an audit row are this ADR's design).
 
 ### 6. Config gating
+
+> Amended by ADR 0015 (#372): `api.allow_public_bind` is a mode-gated key at `full` and the `remote.*` keys are no-egress keys (ADR 0015 section 12).
 
 **Rule.** Config load validates the configuration against the effective mode (`Config::check_mode(effective)`). Every key the parser accepts is in **exactly one** of two lists in core: `MODE_GATED_KEYS` (key, needed
 mode) or `NO_EGRESS_KEYS` (the key cannot make a connection or widen who may connect). A test enumerates the keys the parser accepts and fails if one is in neither or in both, so **a new key cannot skip the decision** (SEC-10).

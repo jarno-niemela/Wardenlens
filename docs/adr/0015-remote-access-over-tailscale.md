@@ -6,7 +6,8 @@
 - Amends: ADR 0004 section 9 (the bind rules: the mode ceiling, two new bind classes, `api.allow_public_bind`, the fate of `api.allow_cgnat_bind`; the
   health body gains the field `remote`), ADR 0008 section 8 (who is `Local` or `Remote`: the class of a tailnet peer is decided by the listener a
   connection arrived on, not by an address or a header), ADR 0009 sections 5.3, 8.1, 8.7 and 8.8 and open risks 5 and 9 (the proxy listener, the
-  peer key behind `tailscale serve`, HSTS on the proxy listener, the answers ADR 0009 asked this ADR for).
+  peer key behind `tailscale serve`, HSTS on the proxy listener, the answers ADR 0009 asked this ADR for), ADR 0014 sections 2.1, 2.2, 3 and 6 (the one
+  classifier and its two added classes, the tailnet and UPnP rows of the egress inventory, the inbound peer tables, the `api.allow_public_bind` config row; ADR 0014 carries them, section 12 here).
 - Constrains: ADR 0014 (#345, branch `docs/345-adr-0014-operating-modes`, not merged; read at its commit `a53c4d8` (the local worktree of that branch) on 2026-12-13; the commit that merges is cited when it lands). **ADR 0015 section 3 is authoritative for
   the tailnet, arrival and bind rows, and ADR 0014 carries them; `LinkLocal` is decided by ADR 0014 section 2.1 (section 12 here).** Also ADR 0013 section 2 (staging is
   not exposed) and ADR 0016 section 5 row 23 (the `tailscale serve` front end: not observed, section 15 M12).

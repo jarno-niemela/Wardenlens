@@ -833,6 +833,8 @@ pure). Unknown ids in a fresh snapshot are `401` without a store call.
 
 ### 8. TLS
 
+> Amended by ADR 0015 (#372): sections 8.1, 8.7 and 8.8 gain the proxy listener `remote.proxy_listen`, HSTS unconditional on it and the mode ceiling on the bind (ADR 0015 sections 1 to 4).
+
 **8.1 Mandatory off loopback.** The listener is classified by `api.listen`: **loopback** is `127.0.0.0/8`, `::1` and the
 IPv4-mapped forms of loopback; **everything else** (RFC 1918, unique-local, link-local, CGNAT with its opt-in, and every wildcard
 including `0.0.0.0`, `::` and `::ffff:0.0.0.0`) is non-loopback. **Config load refuses a non-loopback `api.listen` unless both
