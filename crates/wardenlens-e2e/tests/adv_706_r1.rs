@@ -210,10 +210,15 @@ async fn two_frames(page: &Session) {
 
 /// Runs `body` against a signed-in live page of the three-camera world, under the hang guard.
 async fn with_live(body: impl AsyncFnOnce(&Fixture)) {
+    with_live_world(three_world(), body).await;
+}
+
+/// [`with_live`] against `world`.
+async fn with_live_world(world: World, body: impl AsyncFnOnce(&Fixture)) {
     tokio::time::timeout(GUARD, async {
         let hub = LiveHub::new().unwrap();
         let live = hub.settings(ClientClass::Local).unwrap();
-        let f = Fixture::start_live(three_world(), dist::load_default().unwrap(), live)
+        let f = Fixture::start_live(world, dist::load_default().unwrap(), live)
             .await
             .unwrap();
         f.run(async |f| {
@@ -651,5 +656,168 @@ async fn a_press_on_the_other_tile_of_a_pinned_two_tile_grid_lands_on_that_tile(
             }
         })
         .await;
+    }
+}
+
+/// Pre-existing (#619, reproduces at the base of #706): two tiles of three shown, the keyboard user moves to the SECOND tile
+/// (Tab in, `ArrowDown` in the one-column grid) and motion arrives on the overflow camera. The pin must keep the focused tile in
+/// the last place and keep focus on it; observed, the tile is unmounted and focus falls to the page (BODY), with no restore.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_keyboard_pin_holds_a_focused_second_tile_of_two() {
+    with_live(async |f| {
+        let page = f.page();
+        let (first, second, third) = open_two_of_three(f).await;
+        focus(f, "#before").await;
+        press(&page, "Tab", 9, false).await;
+        wait_active(f, &first).await;
+        press(&page, "ArrowDown", 40, false).await;
+        wait_active(f, &second).await;
+        open_motion(f, 7, &third);
+        f.wait_for(&format!("{VISUAL}[0] === {}", json!(third)))
+            .await
+            .unwrap();
+        two_frames(&page).await;
+        assert_eq!(
+            (page.evaluate(VISUAL).await.unwrap(), active(&page).await),
+            (
+                json!([third.clone(), second.clone()]),
+                json!(second.clone())
+            ),
+            "the keyboard-focused {second} was not pinned against motion on {third}"
+        );
+    })
+    .await;
+}
+
+/// Five cameras: the three of [`three_world`] and two more, for a grid that shows four of them in two columns.
+fn five_world() -> World {
+    three_world()
+        .with_camera("cam-lot", "Car park")
+        .unwrap()
+        .with_camera("cam-dock", "Loading dock")
+        .unwrap()
+}
+
+/// Signs in again, sets the `grid_max` preference to `grid_max` and opens the live page at `width` px with `total` cameras.
+/// Returns the shown cameras in visual order, the cameras in the overflow, and the grid's column count.
+async fn open_grid(
+    f: &Fixture,
+    grid_max: u32,
+    width: u32,
+    total: usize,
+) -> (Vec<String>, Vec<String>, u64) {
+    let page = f.page();
+    let body = json!({ "username": "viewer-1", "password": password() }).to_string();
+    let status = page
+        .evaluate_awaited(&format!(
+            "fetch('/api/v1/session', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: {body:?} }}).then((r) => r.json().then((j) => fetch('/api/v1/me/preferences', {{ method: 'PUT', headers: {{ 'Content-Type': 'application/json', 'X-Wardenlens-Csrf': j.csrf_token }}, body: JSON.stringify({{ grid_max: {grid_max} }}) }})).then((r) => r.text().then(() => r.status)))"
+        ))
+        .await
+        .unwrap();
+    assert!(
+        status == json!(200) || status == json!(204),
+        "preferences: {status}"
+    );
+    open_live(f, width, total).await;
+    let visible = page
+        .evaluate("Number(document.getElementById('live-grid').dataset.visible)")
+        .await
+        .unwrap();
+    assert_eq!(
+        visible,
+        json!(grid_max),
+        "precondition: {grid_max} tiles shown"
+    );
+    let columns = page
+        .evaluate("Number(document.getElementById('live-grid').dataset.columns)")
+        .await
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    let shown: Vec<String> = page
+        .evaluate(VISUAL)
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let overflow = ["cam-sub", "cam-main", "cam-yard", "cam-lot", "cam-dock"]
+        .into_iter()
+        .take(total)
+        .filter(|c| !shown.iter().any(|s| s == c))
+        .map(str::to_owned)
+        .collect();
+    (shown, overflow, columns)
+}
+
+/// A keyboard user Tabs into the grid and moves to visual place `place` with `ArrowRight`, then motion arrives on the first
+/// overflow camera. The focused tile must stay shown and keep focus, and the mover must take the first place.
+async fn pin_holds_at_place(
+    world: World,
+    grid_max: u32,
+    width: u32,
+    total: usize,
+    place: usize,
+) -> u64 {
+    let columns = std::cell::Cell::new(0);
+    with_live_world(world, async |f| {
+        let page = f.page();
+        let (shown, overflow, cols) = open_grid(f, grid_max, width, total).await;
+        columns.set(cols);
+        focus(f, "#before").await;
+        press(&page, "Tab", 9, false).await;
+        wait_active(f, shown.first().unwrap()).await;
+        for step in 1..=place {
+            press(&page, "ArrowRight", 39, false).await;
+            wait_active(f, shown.get(step).unwrap()).await;
+        }
+        let focused = shown.get(place).unwrap().clone();
+        let mover = overflow.first().unwrap().clone();
+        open_motion(f, 20, &mover);
+        f.wait_for(&format!("{VISUAL}[0] === {}", json!(mover)))
+            .await
+            .unwrap();
+        two_frames(&page).await;
+        let after = page.evaluate(VISUAL).await.unwrap();
+        assert!(
+            after.as_array().unwrap().contains(&json!(focused)),
+            "{columns:?} columns, place {place}: the keyboard-focused {focused} was unmounted: shown {after}"
+        );
+        assert_eq!(
+            active(&page).await,
+            json!(focused),
+            "{} columns, place {place}: focus left {focused}: shown {after}",
+            columns.get()
+        );
+        assert_eq!(
+            after.as_array().unwrap().len(),
+            shown.len(),
+            "the grid still shows {} tiles",
+            shown.len()
+        );
+    })
+    .await;
+    columns.get()
+}
+
+/// The pin holds a focused tile in the last place of a full grid: two of three shown in one column, the focused tile the second.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_keyboard_pin_holds_the_last_tile_of_a_full_grid_of_two_rows() {
+    let columns = pin_holds_at_place(three_world(), 2, 1280, 3, 1).await;
+    assert_eq!(columns, 1, "precondition: one column");
+}
+
+/// The pin holds a focused tile at every place of a full two-column grid (four of five shown), including the last place and a
+/// place in the middle, where the tile keeps its index but the ones around it come and go.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_keyboard_pin_holds_a_focused_tile_at_every_place_of_a_two_column_grid() {
+    for place in 0..4 {
+        let columns = pin_holds_at_place(five_world(), 4, 1280, 5, place).await;
+        assert_eq!(columns, 2, "precondition: two columns");
     }
 }

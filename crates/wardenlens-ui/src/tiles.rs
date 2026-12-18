@@ -495,6 +495,50 @@ impl FocusKey {
     }
 }
 
+/// The ids of the shown tiles in the order of the DOM, keeping every tile that stays shown at the index it had in `previous`
+/// (#731). The grid's keyed `<For>` diffs by index: a tile that stays but sits at another index afterwards is taken out of the
+/// document and put back, and Chromium blurs a focused element that is taken out, so the focus is lost and the pin with it. A
+/// tile therefore keeps its slot while it is shown; a tile that goes frees its slot for a newcomer, and the diff then only
+/// removes and adds. Newcomers fill free slots in registry order (`registry` is every camera id, in registry order), so with
+/// nothing `previous` the result is the registry order. Visual order is the CSS `order` of each tile and does not depend on
+/// this. When the grid shrinks, a tile beyond the new end moves into a free slot: a resize has to move it.
+#[must_use]
+pub fn dom_slots(previous: &[String], shown: &[String], registry: &[String]) -> Vec<String> {
+    let wanted: BTreeSet<&str> = shown.iter().map(String::as_str).collect();
+    let total = wanted.len();
+    let mut placed: BTreeSet<&str> = BTreeSet::new();
+    let mut slots: Vec<Option<&str>> = previous
+        .iter()
+        .take(total)
+        .map(|id| {
+            let id = id.as_str();
+            (wanted.contains(id) && placed.insert(id)).then_some(id)
+        })
+        .collect();
+    // Tiles that stay but sat beyond the new end come first (in their old order), then the newcomers in registry order.
+    let mut waiting: Vec<&str> = previous
+        .iter()
+        .skip(total)
+        .map(String::as_str)
+        .filter(|id| wanted.contains(id) && placed.insert(id))
+        .collect();
+    let mut newcomers: Vec<&str> = shown
+        .iter()
+        .map(String::as_str)
+        .filter(|id| placed.insert(id))
+        .collect();
+    newcomers.sort_by_key(|id| registry.iter().position(|r| r == id).unwrap_or(usize::MAX));
+    waiting.extend(newcomers);
+    let mut waiting = waiting.into_iter();
+    for slot in &mut slots {
+        if slot.is_none() {
+            *slot = waiting.next();
+        }
+    }
+    slots.extend(waiting.map(Some));
+    slots.into_iter().flatten().map(str::to_owned).collect()
+}
+
 /// The tile that takes focus when the tile that had it is gone (#619), as an index into the tiles in visual order: the roving tile
 /// if it is shown, else the tile now at its old visual place `place` (the last tile when the grid is shorter now); `None` for an
 /// empty grid.
@@ -1090,5 +1134,78 @@ mod tests {
         assert!(!click_is_keyboard(1, Some("touch")));
         assert!(!click_is_keyboard(2, Some("pen")));
         assert!(!click_is_keyboard(1, None));
+    }
+
+    #[test]
+    fn dom_slots_with_nothing_before_is_the_registry_order() {
+        let registry = ids(&["a", "b", "c", "d"]);
+        assert_eq!(
+            dom_slots(&[], &ids(&["c", "a"]), &registry),
+            ids(&["a", "c"])
+        );
+        assert_eq!(dom_slots(&[], &[], &registry), Vec::<String>::new());
+    }
+
+    #[test]
+    fn dom_slots_keeps_a_staying_tile_at_its_index() {
+        // The #731 case: [sub, main] shown, motion on yard shows [yard, main]; main must stay at index 1.
+        let registry = ids(&["sub", "main", "yard"]);
+        let got = dom_slots(&ids(&["sub", "main"]), &ids(&["yard", "main"]), &registry);
+        assert_eq!(got, ids(&["yard", "main"]));
+        let got = dom_slots(&ids(&["sub", "main"]), &ids(&["yard", "sub"]), &registry);
+        assert_eq!(got, ids(&["sub", "yard"]));
+    }
+
+    #[test]
+    fn dom_slots_is_total_and_stable_over_every_change_of_three_of_five() {
+        let registry = ids(&["a", "b", "c", "d", "e"]);
+        let sets = |n: usize| -> Vec<Vec<String>> {
+            let mut out = Vec::new();
+            for mask in 0_u32..32 {
+                if usize::try_from(mask.count_ones()) == Ok(n) {
+                    out.push(
+                        registry
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| (mask >> i) & 1 == 1)
+                            .map(|(_, id)| id.clone())
+                            .collect(),
+                    );
+                }
+            }
+            out
+        };
+        for (before, after) in [(3, 3), (3, 2), (2, 3), (3, 4), (4, 1)] {
+            for old in sets(before) {
+                for new in sets(after) {
+                    let mut reversed = new.clone();
+                    reversed.reverse();
+                    let got = dom_slots(&old, &reversed, &registry);
+                    let (mut a, mut b) = (got.clone(), new.clone());
+                    a.sort();
+                    b.sort();
+                    assert_eq!(a, b, "a permutation of the shown tiles: {old:?} -> {new:?}");
+                    for (at, id) in old.iter().enumerate().take(got.len()) {
+                        if new.contains(id) {
+                            assert_eq!(got.get(at), Some(id), "{id} moved: {old:?} -> {got:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dom_slots_moves_a_tile_beyond_the_new_end_into_a_free_slot_only() {
+        let registry = ids(&["a", "b", "c"]);
+        assert_eq!(
+            dom_slots(&ids(&["a", "b", "c"]), &ids(&["a", "c"]), &registry),
+            ids(&["a", "c"])
+        );
+        // A duplicate in either list never duplicates or drops a tile.
+        assert_eq!(
+            dom_slots(&ids(&["a", "a"]), &ids(&["a", "a", "b"]), &registry),
+            ids(&["a", "b"])
+        );
     }
 }

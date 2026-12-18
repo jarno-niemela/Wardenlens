@@ -36,7 +36,7 @@ use crate::session::{
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
-    FocusKey, GridPrefs, Load, Notice, TileState, click_is_keyboard, dedupe_by_id, flag,
+    FocusKey, GridPrefs, Load, Notice, TileState, click_is_keyboard, dedupe_by_id, dom_slots, flag,
     focus_step, hooks, keyboard_fresh, may_start_refresh, offline_time_text, order, restore_target,
     stale_text, tab_stop, tile_profile, tile_state, tile_streams,
 };
@@ -605,19 +605,16 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             ids
         })
     });
-    // The same tiles in the registry's order, which is the order of the DOM: a tile that moves up the grid keeps its place in the
-    // document (moving a `<video>` in the DOM would pause it) and is placed by its `--tile-order` (CSS `order`).
-    let visible_ids = Memo::new(move |_| {
-        cameras.with(|c| {
-            shown_ids.with(|shown| {
-                c.iter()
-                    .filter(|camera| shown.contains(&camera.id))
-                    .map(|camera| camera.id.clone())
-                    .collect::<Vec<String>>()
-            })
-        })
+    // The same tiles in the order of the DOM: a tile keeps its slot while it is shown (`dom_slots`, #731), and is placed by its
+    // `--tile-order` (CSS `order`). A tile that moves up the grid keeps its place in the document (moving a `<video>` in the DOM
+    // would pause it), and so does a tile that stays shown while others come and go: the keyed `<For>` takes a tile whose index
+    // changed out of the document and puts it back, which blurs a focused tile and ends the pin with its roving place.
+    let visible_ids = Memo::new(move |previous: Option<&Vec<String>>| {
+        let registry: Vec<String> =
+            cameras.with(|c| c.iter().map(|camera| camera.id.clone()).collect());
+        shown_ids.with(|shown| dom_slots(previous.map_or(&[][..], Vec::as_slice), shown, &registry))
     });
-    // Keyboard focus follows the visual order, not the DOM's (#619). The DOM keeps the registry's order (a moved `<video>`
+    // Keyboard focus follows the visual order, not the DOM's (#619). The DOM keeps each tile's slot (a moved `<video>`
     // pauses), so a plain Tab would walk the tiles in the wrong order after a motion reorder. One tile link is in the tab order
     // (a roving tabindex: the tile that holds focus, else the first visual one), and Tab, the arrows, Home and End move focus to
     // the tile at the wanted place. Focus never moves a tile, so a reorder under focus keeps it.
