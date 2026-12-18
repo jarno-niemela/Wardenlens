@@ -396,6 +396,22 @@ pub(crate) fn authed_client(
     crate::api::resilience::SessionClient::new(crate::web::FetchTransport, session)
 }
 
+/// [`authed_client`] over a transport that ends its requests when `signal`'s controller aborts (#717): for the one call
+/// whose caller gives up on a timeout and must not leave the request hanging. Everything else is the same client.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn authed_client_abortable(
+    session: leptos::prelude::RwSignal<SessionState>,
+    signal: Option<web_sys::AbortSignal>,
+) -> crate::api::resilience::SessionClient<
+    crate::web::AbortableFetchTransport,
+    leptos::prelude::RwSignal<SessionState>,
+> {
+    crate::api::resilience::SessionClient::new(
+        crate::web::AbortableFetchTransport::new(signal),
+        session,
+    )
+}
+
 /// The CSRF token of the session as it is now (`None`: not signed in, or the signal's owner is gone): the identity a
 /// request carries to the `401` that answers it, for [`end_session_from`].
 #[cfg(target_arch = "wasm32")]
