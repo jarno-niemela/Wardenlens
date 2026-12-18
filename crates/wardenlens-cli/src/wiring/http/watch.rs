@@ -83,7 +83,7 @@ impl FrameCounter {
         self.feed_with(bytes, &mut |_, _| {})
     }
 
-    /// As [`Self::feed`]; `on_ping(ack, payload)` is called for each complete eight-byte `PING`.
+    /// Takes the next `bytes` of the stream and returns how many were `DATA` payload; `on_ping(ack, payload)` is called for each complete eight-byte `PING`.
     fn feed_with(&mut self, mut bytes: &[u8], on_ping: &mut impl FnMut(bool, [u8; 8])) -> usize {
         let mut seen = 0usize;
         if self.skip > 0 {
