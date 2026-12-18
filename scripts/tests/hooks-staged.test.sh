@@ -114,6 +114,158 @@ check "a staged pre-commit truncated inside the added block (the scan failure no
 # shellcheck disable=SC2329 # called through `check`
 pc_flip_added() { resetset; sed 's/vault scan found a vault value, or could not run (see above)" >&2; exit 1;/vault scan found a vault value, or could not run (see above)" >\&2; exit 0;/' "$tmp/bsd/pre-commit" >"$tmp/sd/pre-commit"; ! cmp -s "$tmp/sd/pre-commit" "$tmp/bsd/pre-commit" && test "$(setgap)" -gt 0; }
 check "a one-byte flip inside the added block (the scan failure exits 0) fails" pc_flip_added
+# The provenance allow-list (#366, ADR 0014 9.3): installed as .claude/hooks/provenance/allowlist.json, which lives under the
+# parent of the installed-hooks directory ($tmp/.claude/... for the fixture $tmp/inst). Pinned `INSTALLED_SHA256=ABSENT` while
+# not installed. Every case below builds on the fixture plus the REAL staged file (a synthetic one when it is absent).
+al=provenance-allowlist.json
+al_src=$staged/$al; [[ -f "$al_src" && ! -L "$al_src" ]] || al_src=$tmp/al.fixture
+[[ -f "$al_src" ]] || printf '{"version":1}\n' >"$al_src"
+al_inst=$tmp/.claude/hooks/provenance/allowlist.json
+al_sha() { sha256sum <"$1" | cut -d' ' -f1; }
+# shellcheck disable=SC2329 # called through `check`
+alset() { resetset; rm -rf "$tmp/.claude"; cp "$al_src" "$tmp/sd/$al"; printf '%s INSTALLED_SHA256=ABSENT STAGED_SHA256=%s\n' "$al" "$(al_sha "$tmp/sd/$al")" >>"$tmp/sd/REVIEWED_DIFF"; }
+# shellcheck disable=SC2329 # called through `check`
+alinstall() { mkdir -p "$(dirname "$al_inst")"; cp "$1" "$al_inst"; }
+# shellcheck disable=SC2329 # called through `check`
+al_absent_ok() { alset; test "$(setgap)" -eq 0; }
+check "allow-list: pinned ABSENT while the installed file is missing: accepted" al_absent_ok
+# shellcheck disable=SC2329 # called through `check`
+al_other_bytes() { alset; echo '{"version":1,"x":1}' >"$tmp/other.json"; alinstall "$tmp/other.json"; test "$(setgap)" -gt 0; }
+check "allow-list: the installed file appears with other bytes: refused" al_other_bytes
+# shellcheck disable=SC2329 # called through `check`
+al_identical() { alset; alinstall "$tmp/sd/$al"; test "$(setgap 2>/dev/null)" -eq 0; }
+check "allow-list: installed byte-identical: accepted (the pin is moot)" al_identical
+# shellcheck disable=SC2329 # called through `check`
+al_identical_noted() { local o; alset; alinstall "$tmp/sd/$al"; o=$(setgap 2>&1 >/dev/null); grep -q "stale pin for $al" <<<"$o"; }
+check "allow-list: the ABSENT pin is noted stale once installed byte-identical" al_identical_noted
+# shellcheck disable=SC2329 # called through `check`
+al_dangling() { alset; mkdir -p "$(dirname "$al_inst")"; ln -s /nonexistent "$al_inst"; test "$(setgap)" -gt 0; }
+check "allow-list: a dangling symlink at the installed path is not ABSENT: refused" al_dangling
+# shellcheck disable=SC2329 # called through `check`
+al_dir() { alset; mkdir -p "$al_inst"; test "$(setgap)" -gt 0; }
+check "allow-list: a directory at the installed path is refused" al_dir
+# shellcheck disable=SC2329 # called through `check`
+al_staged_byte() { alset; printf ' ' >>"$tmp/sd/$al"; test "$(setgap)" -gt 0; }
+check "allow-list: a one-byte change to the staged file fails the ABSENT pin" al_staged_byte
+# shellcheck disable=SC2329 # called through `check`
+al_unpinned() { alset; grep -v "^$al " "$tmp/sd/REVIEWED_DIFF" >"$tmp/pin.new"; cp "$tmp/pin.new" "$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
+check "allow-list: an unpinned staged file fails" al_unpinned
+# shellcheck disable=SC2329 # called through `check`
+al_pin_no_file() { alset; rm "$tmp/sd/$al"; test "$(setgap)" -gt 0; }
+check "allow-list: a pin whose staged file is missing fails" al_pin_no_file
+# shellcheck disable=SC2329 # called through `check`
+al_dup_pin() { local l; alset; l=$(grep "^$al " "$tmp/sd/REVIEWED_DIFF"); echo "$l" >>"$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
+check "allow-list: a duplicate pin line fails" al_dup_pin
+# shellcheck disable=SC2329 # called through `check`
+al_unknown_key() { alset; echo "$al INSTALLED_SHA256=ABSENT STAGED_SHA256=$(al_sha "$tmp/sd/$al") EXTRA=1" >"$tmp/pin.new"; grep -v "^$al " "$tmp/sd/REVIEWED_DIFF" >>"$tmp/pin.new"; cp "$tmp/pin.new" "$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
+check "allow-list: an unknown key on the pin line fails" al_unknown_key
+# shellcheck disable=SC2329 # called through `check`
+al_lower_absent() { alset; sed -i "s/INSTALLED_SHA256=ABSENT/INSTALLED_SHA256=absent/" "$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
+check "allow-list: a mis-spelt marker fails" al_lower_absent
+# shellcheck disable=SC2329 # called through `check`
+al_symlink() { alset; rm "$tmp/sd/$al"; ln -s "$al_src" "$tmp/sd/$al"; test "$(setgap)" -gt 0; }
+check "allow-list: a staged symlink fails" al_symlink
+# ABSENT is for the mapped name only: a hook pinned ABSENT with no installed file still fails.
+# shellcheck disable=SC2329 # called through `check`
+hook_absent() { resetset; rm "$tmp/inst/pre-push"; sed -i "s/^pre-push INSTALLED_SHA256=[0-9a-f]*/pre-push INSTALLED_SHA256=ABSENT/" "$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
+check "an ABSENT pin for a hook that has no installed file still fails" hook_absent
+# shellcheck disable=SC2329 # called through `check`
+hook_absent_present() { resetset; sed -i "s/^pre-push INSTALLED_SHA256=[0-9a-f]*/pre-push INSTALLED_SHA256=ABSENT/" "$tmp/sd/REVIEWED_DIFF"; test "$(setgap)" -gt 0; }
+check "an ABSENT pin for an installed hook fails" hook_absent_present
+# shellcheck disable=SC2329 # called through `check`
+al_other_still_checked() { alset; printf '#' >>"$tmp/sd/pre-push"; test "$(setgap)" -gt 0; }
+check "allow-list pinned: the other staged files are still checked" al_other_still_checked
+# shellcheck disable=SC2329 # called through `check`
+al_after_cleanup() { alset; rm -rf "$tmp/.claude"; }
+al_after_cleanup
+if [[ "$staged_present" -eq 1 && -f "$staged/$al" ]]; then
+  # the real pin line of the real file is ABSENT or stale: the real set passes either way (checked above); here the line itself.
+  check "the real staged allow-list has exactly one pin line" test "$(grep -c "^$al " "$staged/REVIEWED_DIFF")" -eq 1
+  check "--sha prints the ABSENT line for the real allow-list while it is not installed" bash -c "test -e '$root/.claude/hooks/provenance/allowlist.json' || '$root/scripts/tests/lib/hook-pairing.sh' --sha 2>/dev/null | grep -q '^$al INSTALLED_SHA256=ABSENT STAGED_SHA256='"
+fi
+
+# The staged allow-list matches the exact ADR 0014 9.3 schema (jq), and the strictness has teeth: synthetic variants are refused.
+# shellcheck disable=SC2016 # jq program
+al_schema='
+  def cs($re): type == "string" and test($re);
+  def keys_are($k): (keys | sort) == ($k | sort);
+  ["adversary","controller","implementer","planner","reviewer","security-auditor"] as $roles
+  | ["medium","large","huge"] as $tiers
+  | ([.models[].id] ) as $ids
+  | keys_are(["version","role_min_tier","models","aliases","owner"])
+  and .version == 1
+  and (.role_min_tier | keys_are($roles) and ([.[]] | all(. as $t | $tiers | index($t))))
+  and (.models | length >= 1 and all(keys_are(["vendor","id","tier","roles"])
+        and (.vendor | cs("^[a-z0-9-]{1,32}$")) and (.id | cs("^[A-Za-z0-9._:/-]{1,64}$"))
+        and (.tier as $t | $tiers | index($t)) and (.roles | length >= 1 and all(cs("^[a-z0-9-]{1,32}$") and (. as $r | $roles | index($r))))))
+  and ($ids | length) == ($ids | unique | length)
+  and (.aliases | (to_entries | all(.key | cs("^[a-z0-9-]{1,32}$"))) and ([.[]] | all(. as $i | $ids | index($i))))
+  and (.owner | keys_are(["github_login"]) and (.github_login | cs("^[A-Za-z0-9-]{1,39}$")))'
+# shellcheck disable=SC2329 # called through `check`
+schema_ok() { jq -e "$al_schema" "$1" >/dev/null; }
+# shellcheck disable=SC2329 # called through `check`
+variant_refused() { jq "$1" "$al_src" >"$tmp/variant.json" && ! schema_ok "$tmp/variant.json"; }
+if [[ -f "$staged/$al" ]]; then
+  check "the staged allow-list matches the 9.3 schema" schema_ok "$staged/$al"
+  check "the staged allow-list has exactly the three ruled models" bash -c "test \"\$(jq -c '[.models[]|[.id,.tier]]' '$staged/$al')\" = '[[\"claude-opus-5-5\",\"large\"],[\"claude-fable-5-2\",\"huge\"],[\"claude-sonnet-5-5\",\"medium\"]]'"
+  check "the staged allow-list role minimums are the ruled ones" bash -c "test \"\$(jq -c '.role_min_tier' '$staged/$al')\" = '{\"adversary\":\"large\",\"controller\":\"large\",\"implementer\":\"medium\",\"planner\":\"large\",\"reviewer\":\"large\",\"security-auditor\":\"large\"}'"
+  check "the staged allow-list has the two aliases and the owner login" bash -c "jq -e '.aliases == {\"opus\":\"claude-opus-5-5\",\"sonnet\":\"claude-sonnet-5-5\"} and .owner == {\"github_login\":\"jarno-niemela\"}' '$staged/$al'"
+  check "the staged allow-list ends with exactly one newline and has no CR" bash -c "test \"\$(tail -c1 '$staged/$al' | xxd -p)\" = 0a && ! grep -q \$'\\r' '$staged/$al' && test \"\$(tail -c2 '$staged/$al' | xxd -p)\" != 0a0a"
+  check "schema: an unknown top-level key is refused" variant_refused '. + {extra: 1}'
+  check "schema: an unknown model key is refused" variant_refused '.models[0].extra = 1'
+  check "schema: a duplicate model id is refused" variant_refused '.models += [.models[0]]'
+  check "schema: an unknown role in role_min_tier is refused" variant_refused '.role_min_tier.janitor = "large"'
+  check "schema: an unknown role in a model is refused" variant_refused '.models[0].roles += ["janitor"]'
+  check "schema: an unknown tier is refused" variant_refused '.models[0].tier = "giant"'
+  check "schema: a bad model id charset is refused" variant_refused '.models[0].id = "claude opus"'
+  check "schema: a bad vendor charset is refused" variant_refused '.models[0].vendor = "Anthropic"'
+  check "schema: an alias to an unlisted id is refused" variant_refused '.aliases.opus = "claude-opus-9"'
+  check "schema: a wrong version is refused" variant_refused '.version = 2'
+  check "schema: an owner with an extra key is refused" variant_refused '.owner.email = "x"'
+  check "schema control: the unmodified file passes the same program" bash -c "jq -e . '$al_src' >/dev/null && jq '.' '$al_src' >'$tmp/variant.json'" 
+  check "schema control: a harmless variant (a second listed model) passes" bash -c "jq '.models += [{vendor:\"other\",id:\"other-model-1\",tier:\"large\",roles:[\"reviewer\"]}]' '$al_src' >'$tmp/variant.json'"
+  check "schema control: that variant is accepted by the program" schema_ok "$tmp/variant.json"
+fi
+
+# No shellcheck glob in scripts/gate or .github/workflows/ci.yml can match the installed allow-list path (9.3): shellcheck would
+# read JSON as shell. Every unquoted word of every shellcheck command line is expanded as a glob against a scratch tree that
+# holds the file, plus every directory level above it.
+# shellcheck disable=SC2329 # called through `check`
+no_glob_matches() {
+  local f=$1 tree=$tmp/globtree w rel hit=0 line
+  rm -rf "$tree"; mkdir -p "$tree/.claude/hooks/provenance" "$tree/.githooks"
+  : >"$tree/.claude/hooks/provenance/allowlist.json"; : >"$tree/.claude/hooks/guard-bash.sh"
+  while IFS= read -r line; do
+    for w in $line; do
+      case "$w" in *'*'*|*'?'*|*'['*) ;; *) continue ;; esac
+      # shellcheck disable=SC2086 # the glob is the point
+      for rel in $(cd "$tree" && compgen -G "$w" || true); do
+        if [[ "$rel" == .claude/hooks/provenance/* || "$rel" == .claude/hooks/provenance || "$rel" == *allowlist.json ]]; then hit=1; fi
+      done
+    done
+  done < <(grep -h 'shellcheck' "$f" | grep -v '^[[:space:]]*#' | sed 's/^[[:space:]]*-[[:space:]]*run:[[:space:]]*//')
+  # a recursive or directory-wide glob over .claude/hooks is itself a refusal, whatever it matches today
+  if grep -h 'shellcheck' "$f" | grep -v '^[[:space:]]*#' | grep -qE '\.claude/(\*\*|hooks/(\*\*|\*(/|[[:space:]]|$)|provenance))'; then hit=1; fi
+  test "$hit" -eq 0
+}
+check "scripts/gate: no shellcheck glob matches .claude/hooks/provenance/allowlist.json" no_glob_matches "$root/scripts/gate"
+if [[ -f "$root/.github/workflows/ci.yml" ]]; then
+  check ".github/workflows/ci.yml: no shellcheck glob matches .claude/hooks/provenance/allowlist.json" no_glob_matches "$root/.github/workflows/ci.yml"
+else skip "ci.yml has no shellcheck glob over the allow-list"; fi
+# the check has teeth: a widened glob is caught.
+# shellcheck disable=SC2329 # called through `check`
+widened() { printf 'shellcheck -x .claude/hooks/**/*\n' >"$tmp/gate.widened"; no_glob_matches "$tmp/gate.widened"; }
+checkf "a widened glob (.claude/hooks/**) is caught" widened
+# shellcheck disable=SC2329 # called through `check`
+widened2() { printf 'shellcheck .claude/hooks/*/*\n' >"$tmp/gate.widened"; no_glob_matches "$tmp/gate.widened"; }
+checkf "a one-level-deeper glob (.claude/hooks/*/*) is caught" widened2
+# shellcheck disable=SC2329 # called through `check`
+widened3() { printf 'shellcheck .claude/hooks/provenance/*\n' >"$tmp/gate.widened"; no_glob_matches "$tmp/gate.widened"; }
+checkf "a glob over the provenance directory is caught" widened3
+# shellcheck disable=SC2329 # called through `check`
+narrow_ok() { printf 'shellcheck .claude/hooks/*.sh .githooks/*\n' >"$tmp/gate.narrow"; no_glob_matches "$tmp/gate.narrow"; }
+check "control: the current globs (.claude/hooks/*.sh, .githooks/*) are not caught" narrow_ok
+
 # Install compatibility (#268 round 2): after the owner installs the staged hooks, nothing may break.
 # shellcheck disable=SC2329 # called through `check`
 installed_all() { resetset; cp "$tmp/sd/pre-push" "$tmp/inst/pre-push"; cp "$tmp/sd/pre-commit" "$tmp/inst/pre-commit"; }
