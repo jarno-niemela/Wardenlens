@@ -45,9 +45,21 @@ hook_pin_file() {
 # hook_installed_map: the staged names whose installed counterpart is NOT .githooks/<name> (ADR 0014 9.3), as
 # `NAME=path relative to the repository root`. The root is the parent of the installed directory (INSTALLEDDIR). Only these
 # names may be pinned with the marker ABSENT (see hook_pins_parse): a staged file waiting for its FIRST install.
-declare -A hook_installed_map=(
+declare -gA hook_installed_map=(
   [provenance-allowlist.json]=.claude/hooks/provenance/allowlist.json
 )
+
+# hook_enoent PATH: 0 iff a lookup of PATH really gives ENOENT: nothing exists at PATH (not even a dangling symlink) and the
+# nearest existing ancestor is a searchable directory. `-e` and `-L` are also false on EACCES (a non-searchable parent) and on
+# ENOTDIR, which are NOT absence, so those return 1 (fails closed). A relative PATH is read from the current directory.
+hook_enoent() {
+  local p=$1
+  while [[ ! -e "$p" && ! -L "$p" ]]; do
+    [[ "$p" == / || "$p" == . ]] && return 1
+    p=$(dirname -- "$p")
+  done
+  [[ "$p" != "$1" && -d "$p" && -x "$p" ]]
+}
 
 # hook_installed_path INSTALLEDDIR NAME: where the installed counterpart of the staged file NAME lives.
 hook_installed_path() {
@@ -94,7 +106,8 @@ hook_staged_bad_entries() {
 # hook_pins_parse PINFILE: prints "NAME INSTALLED STAGED" per pin, and returns 0, iff the whole file is well formed. A pin is
 # exactly `NAME INSTALLED_SHA256=<64 lower-case hex> STAGED_SHA256=<64 lower-case hex>`; the only other lines allowed are
 # blank lines and lines starting with `#`. An unknown key, a duplicate NAME, a malformed hex value, CRLF, stray spaces or a
-# NAME with a `/` make the whole file invalid (returns 1, so nothing is pinned).
+# NAME with a `/` make the whole file invalid (returns 1, so nothing is pinned). The marker ABSENT is valid only for a NAME
+# in hook_installed_map: ABSENT for any other name (a hook included) makes the whole file invalid too.
 hook_pins_parse() {
   local line seen=$'\n' out=''
   local re='^([A-Za-z0-9._-]+) INSTALLED_SHA256=([0-9a-f]{64}|ABSENT) STAGED_SHA256=([0-9a-f]{64})$'
@@ -102,6 +115,7 @@ hook_pins_parse() {
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" || "$line" == '#'* ]] && continue
     [[ "$line" =~ $re ]] || return 1
+    [[ "${BASH_REMATCH[2]}" != ABSENT || -n "${hook_installed_map[${BASH_REMATCH[1]}]:-}" ]] || return 1
     [[ "$seen" == *$'\n'"${BASH_REMATCH[1]}"$'\n'* ]] && return 1
     seen+="${BASH_REMATCH[1]}"$'\n'
     out+="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"$'\n'
@@ -109,19 +123,23 @@ hook_pins_parse() {
   printf '%s' "$out"
 }
 
-# hook_pins_match_in PINFILE INSTALLED STAGED [NAME]: 0 iff PINFILE is well formed and has an entry for NAME (default
+# hook_pins_match_in PINFILE INSTALLED STAGED [NAME [INSTALLEDDIR]]: 0 iff PINFILE is well formed and has an entry for NAME (default
 # basename(INSTALLED)) whose INSTALLED and STAGED raw sha256 both match the two files. An entry whose INSTALLED value is the
-# marker ABSENT ("staged, not yet installed", only for a name in hook_installed_map) matches iff INSTALLED does not exist at all
-# (not even as a dangling symlink) and the STAGED sha256 matches: the moment any file appears there the pin stops matching, so
+# marker ABSENT ("staged, not yet installed", only for a name in hook_installed_map) matches iff nothing exists at INSTALLED and
+# at the MAPPED installed path of NAME (hook_installed_path INSTALLEDDIR NAME; INSTALLEDDIR defaults to dirname(INSTALLED)),
+# each checked by hook_enoent (not even a dangling symlink, and a parent that cannot be searched is no absence), and the STAGED
+# sha256 matches: the moment any file appears there the pin stops matching, so
 # it can never vouch for an installed file. Whatever the installed file then holds, it must be byte-identical or pinned afresh.
 hook_pins_match_in() {
-  local pins name pi ps si ss
+  local pins name pi ps si ss mapped
   pins=$(hook_pins_parse "$1") || return 1
   name=${4:-${2##*/}}   # the trusted installed side names the pin; the staged path may be a temp copy
   while read -r n pi ps; do
     [[ "$n" == "$name" ]] || continue
     if [[ "$pi" == ABSENT ]]; then
-      [[ -n "${hook_installed_map[$name]:-}" && ! -e "$2" && ! -L "$2" ]] || return 1
+      [[ -n "${hook_installed_map[$name]:-}" ]] || return 1
+      mapped=$(hook_installed_path "${5:-$(dirname -- "$2")}" "$name")
+      hook_enoent "$2" && hook_enoent "$mapped" || return 1
       ss=$(sha256sum <"$3" 2>/dev/null | cut -d' ' -f1)
       [[ -n "$ss" && "$ss" == "$ps" ]]
       return
@@ -134,7 +152,7 @@ hook_pins_match_in() {
 }
 
 # hook_pins_match INSTALLED STAGED: the pin of basename(INSTALLED) in hook_pin_file matches both files.
-hook_pins_match() { hook_pins_match_in "$(hook_pin_file)" "$1" "$2"; }
+hook_pins_match() { hook_pins_match_in "$(hook_pin_file)" "$1" "$2" "" "$(dirname -- "$1")"; }
 
 # hook_staged_gap [STAGEDDIR [INSTALLEDDIR [PINFILE]]]: THE check, one code path for every staged file. Prints the number of
 # problems (0 = pass). For every file F listed by hook_staged_list:
@@ -169,11 +187,11 @@ hook_staged_gap() {
     if [[ -L "$sd/$f" ]]; then problems=$((problems + 1)); continue; fi
     if [[ ! -f "$ip" ]]; then
       # no installed regular file: a problem, except a mapped name pinned ABSENT while nothing at all exists at its path
-      if [[ -z "${hook_installed_map[$f]:-}" ]] || ! hook_pins_match_in "$pf" "$ip" "$sd/$f" "$f"; then problems=$((problems + 1)); fi
+      if [[ -z "${hook_installed_map[$f]:-}" ]] || ! hook_pins_match_in "$pf" "$ip" "$sd/$f" "$f" "$id"; then problems=$((problems + 1)); fi
       continue
     fi
     if cmp -s "$ip" "$sd/$f"; then continue; fi
-    hook_pins_match_in "$pf" "$ip" "$sd/$f" "$f" || problems=$((problems + 1))
+    hook_pins_match_in "$pf" "$ip" "$sd/$f" "$f" "$id" || problems=$((problems + 1))
   done <<<"$list"
   echo "$problems"
 }
@@ -234,7 +252,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         [[ -z "$n" ]] && continue
         [[ -z "${2:-}" || "$2" == "$n" ]] || continue
         ip=$(hook_installed_path "$id" "$n")
-        shown=1; echo "=== $n"; if [[ -e "$ip" ]]; then diff -u "$ip" "$sd/$n" || true; else echo "(not installed yet: the whole staged file is new)"; diff -u /dev/null "$sd/$n" || true; fi
+        shown=1; echo "=== $n"
+        if [[ -f "$ip" ]]; then diff -u "$ip" "$sd/$n" || true
+        elif [[ -n "${hook_installed_map[$n]:-}" ]] && hook_enoent "$ip"; then echo "(not installed yet: the whole staged file is new)"; diff -u /dev/null "$sd/$n" || true
+        else echo "(the installed file $ip is missing or not a regular file: review it before anything is pinned)"; diff -u /dev/null "$sd/$n" || true; fi
       done <<<"$pins"
       [[ "$shown" -eq 1 ]] || { echo "$0: no pinned file${2:+ named $2}" >&2; exit 1; } ;;
     --sha)
@@ -242,7 +263,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       while IFS= read -r f; do
         [[ -z "$f" ]] && continue
         ip=$(hook_installed_path "$id" "$f")
-        if [[ ! -e "$ip" && ! -L "$ip" && -n "${hook_installed_map[$f]:-}" ]]; then
+        if [[ -n "${hook_installed_map[$f]:-}" ]] && hook_enoent "$ip"; then
           echo "$f INSTALLED_SHA256=ABSENT STAGED_SHA256=$(sha256sum <"$sd/$f" | cut -d' ' -f1)"; continue
         fi
         [[ -f "$ip" ]] || { echo "$0: no installed counterpart for $f" >&2; exit 1; }

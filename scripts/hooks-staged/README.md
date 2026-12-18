@@ -109,6 +109,10 @@ mkdir -p .claude/hooks/provenance && cp scripts/hooks-staged/provenance-allowlis
 
 and commits it. The owner adds the ids of other vendors' frontier-class models at that point.
 
+In the same commit, delete the `provenance-allowlist.json ... INSTALLED_SHA256=ABSENT ...` line from `REVIEWED_DIFF`: once the file
+is installed the pin is moot (the staged and the installed file are byte-identical, and the check only notes it as stale), and a
+stale ABSENT line left behind could accept a later deletion of the installed file.
+
 How it is checked: the pairing helper maps this name to the installed path above (`hook_installed_map`). Until it is
 installed, its `REVIEWED_DIFF` line is `provenance-allowlist.json INSTALLED_SHA256=ABSENT STAGED_SHA256=<sha256>`: that is
 accepted only while nothing exists at the installed path, and the staged bytes must match the sha256. Once any file is
