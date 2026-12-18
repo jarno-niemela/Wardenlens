@@ -744,12 +744,14 @@ async fn open_grid(
         .iter()
         .map(|v| v.as_str().unwrap().to_owned())
         .collect();
-    let overflow = ["cam-sub", "cam-main", "cam-yard", "cam-lot", "cam-dock"]
-        .into_iter()
-        .take(total)
-        .filter(|c| !shown.iter().any(|s| s == c))
-        .map(str::to_owned)
-        .collect();
+    let overflow = [
+        "cam-sub", "cam-main", "cam-yard", "cam-lot", "cam-dock", "cam-barn", "cam-gate",
+    ]
+    .into_iter()
+    .take(total)
+    .filter(|c| !shown.iter().any(|s| s == c))
+    .map(str::to_owned)
+    .collect();
     (shown, overflow, columns)
 }
 
@@ -784,7 +786,8 @@ async fn pin_holds_at_place(
         let after = page.evaluate(VISUAL).await.unwrap();
         assert!(
             after.as_array().unwrap().contains(&json!(focused)),
-            "{columns:?} columns, place {place}: the keyboard-focused {focused} was unmounted: shown {after}"
+            "{} columns, place {place}: the keyboard-focused {focused} was unmounted: shown {after}",
+            columns.get()
         );
         assert_eq!(
             active(&page).await,
@@ -803,12 +806,21 @@ async fn pin_holds_at_place(
     columns.get()
 }
 
-/// The pin holds a focused tile in the last place of a full grid: two of three shown in one column, the focused tile the second.
+/// Seven cameras: the five of [`five_world`] and two more, for a grid that shows six of them in three columns.
+fn seven_world() -> World {
+    five_world()
+        .with_camera("cam-barn", "Barn")
+        .unwrap()
+        .with_camera("cam-gate", "Gate")
+        .unwrap()
+}
+
+/// The pin holds a focused tile in the last place of a full grid: place 5 of six shown, in three columns (two full rows).
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn the_keyboard_pin_holds_the_last_tile_of_a_full_grid_of_two_rows() {
-    let columns = pin_holds_at_place(three_world(), 2, 1280, 3, 1).await;
-    assert_eq!(columns, 1, "precondition: one column");
+    let columns = pin_holds_at_place(seven_world(), 6, 1800, 7, 5).await;
+    assert_eq!(columns, 3, "precondition: three columns");
 }
 
 /// The pin holds a focused tile at every place of a full two-column grid (four of five shown), including the last place and a
