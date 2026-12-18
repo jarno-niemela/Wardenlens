@@ -543,3 +543,41 @@ async fn acceptor_reports_each_handshake_failure_by_cause() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+/// #704: an accepted connection buffers at most 16 KiB of outgoing plaintext (`SEND_BUFFER_LIMIT`),
+/// so that what an application queues behind a body (an HTTP/2 keep-alive `PING`) is not stuck
+/// behind a slow reader's whole buffer. A peer that reads nothing sees writes wait after the
+/// limit plus what the transport itself holds, however large each write is.
+#[tokio::test]
+async fn an_accepted_stream_takes_only_a_bounded_amount_of_plaintext_from_a_peer_that_reads_nothing()
+ {
+    let fx = fixture();
+    let acceptor = fx.server.acceptor();
+    let client = TestClient::hybrid_first(fx.pki.ca_pem.as_bytes(), NAME).unwrap();
+    let transport = 1024;
+    let (client_end, server_end) = duplex(transport);
+    let (client_tls, server_tls) =
+        tokio::join!(client.connect(client_end), acceptor.accept(server_end));
+    let (_client_tls, mut server_tls) = (client_tls.unwrap(), server_tls.unwrap());
+    let big = vec![9_u8; 1024 * 1024];
+    let mut taken = 0_usize;
+    for _ in 0..64 {
+        match tokio::time::timeout(std::time::Duration::from_millis(50), server_tls.write(&big))
+            .await
+        {
+            Ok(n) => taken = taken.saturating_add(n.unwrap()),
+            Err(_) => break,
+        }
+    }
+    assert!(taken > 0, "nothing was accepted");
+    // The limit, one record's overhead and what the transport holds; a mutant without the limit
+    // takes the whole 1 MiB in its first write.
+    assert!(
+        taken
+            <= 16_usize
+                .saturating_mul(1024)
+                .saturating_add(transport)
+                .saturating_add(1024),
+        "the stream took {taken} bytes of plaintext from a peer that reads nothing"
+    );
+}

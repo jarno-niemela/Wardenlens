@@ -267,7 +267,7 @@ the camera has no sub stream configured** (the response says which in `Wardenlen
   this ADR relies on them instead of restating them: a write pending more than 10 s fails the connection (the **write
   stall**); an h2 connection with **no open stream for 30 s** gets `GOAWAY` and is closed (the **h2 idle** bound, which
   replaces the idle and slow-header bound ADR 0004 section 9 gave h1, that h2 would otherwise drop); a **deadline for the
-  first `HEADERS`** on a new connection; h1 keep-alive idle stays 10 s. Live, upgraded and download responses are exempt
+  first `HEADERS`** on a new connection; h1 keep-alive idle stays 10 s. The 30 s of the h2 idle bound run from the later of the last stream's end and the last response `DATA` frame h2 wrote after it (#704: a body is polled to its end when h2 has buffered it, not when it has sent it; what is buffered is up to 400 KiB **plus the last chunk polled**, which for a single-chunk body is the whole body); a `PING` ack does not restart it. **Residuals, bounded by the ADR 0004 connection cap (256 permits)**: a peer that sends a cheap request every under-30 s, or that grants one byte of flow-control window every under-30 s to a response tail (a window drip: each byte out restarts the clock, so about 30 s times the tail's bytes), holds its connection for as long as it likes; a stream held at window 0 before its body is polled is held as long (as before #704). Live, upgraded and download responses are exempt
   from #344's total response deadline but **not** from the write stall. The TLS handshake timeout is owned by ADR 0009.
   The ADR 0004 / #68 stuck-connection test (300 stuck connections while recording continues) is **extended to an idle h2
   connection and a slow-`HEADERS` connection**.
@@ -286,7 +286,30 @@ the camera has no sub stream configured** (the response says which in `Wardenlen
   - `max_concurrent_streams` **16, fixed (not configurable)** (the per-principal live cap of 16 counts streams
     across all of a principal's connections, and a **server-side per-connection media-stream budget of 12, with a live sub-cap of 10**, keeps streams free for ordinary requests and for clips, recaps and downloads, below), `max_frame_size` **32 KiB**,
     `max_header_list_size` **16 KiB**, `max_pending_accept_reset_streams` **20**, `keep_alive_interval` **20 s** with
-    `keep_alive_timeout` **10 s**.
+    `keep_alive_timeout` **10 s** (#704 amends *who* judges it, not the values): hyper sends the `PING` every 20 s, but
+    its own timeout, counted from the moment the `PING` is queued, cut a steady slow reader of a large body (the `PING`
+    waits behind the buffered body in the kernel's socket buffers, so the ack is late by the buffered bytes over the
+    reader's rate, about 10 s of it being enough; no fixed timeout is safe). hyper's timeout is therefore a **ten-minute
+    backstop**, and the accept loop's own check decides. It watches the connection's bytes: the server's output for the
+    `PING` request and for accepted writes, the peer's input for the **ack of that `PING`** (a `PING` frame with the `ACK`
+    flag and the payload the server sent; hyper sends no second `PING` while one is unanswered, so no other byte answers
+    it). The peer is **dead** when 10 s have passed since the latest of: the `PING` was *written*, the socket accepted a
+    write, any byte came from the peer; or, once response `DATA` has gone out, 30 s (the h2 idle bound) after the last
+    `DATA` write (the `PING` can sit behind the buffered tail of a body that the reader is still reading, and h2 has
+    nothing left to write to show it). A connection whose writes progress is never cut by the keep-alive; one that does
+    not read cannot make writes progress for long (the kernel buffer fills, and the 10 s write stall ends it). A quiet
+    open stream (nothing to write) with a silent peer is cut 10 s after its first unanswered `PING`, 30 s after the last
+    byte from the peer (30 s after the last `DATA` write, if that is later); **a peer that goes on sending bytes without the ack defers the verdict for as long as the bytes
+    come, 10 s after the last one, and the backstop ends it ten minutes after the `PING`**. The backstop is safe for a
+    steady reader because its `PING` waits behind at most the kernel's send buffer (4 MiB autotuned at most, plus 16 KiB
+    of TLS plaintext), which a reader at 7 KiB/s drains in ten minutes. **Residuals** (each bounded by the ADR 0004
+    connection cap): a *drip reader* that takes a few bytes every under-10 s keeps its writes progressing and is held for
+    the body size divided by its rate; a server writing a slow trickle into a dead peer's socket buffer keeps the
+    verdict deferred until the buffer fills (then the 10 s write stall) or TCP gives up retransmitting
+    (`tcp_retries2`, about 15 min), whichever is first; a frozen application whose kernel still acks is held for (the
+    peer's receive buffer plus the h2 window) divided by the server's write rate; and a steady reader whose kernel
+    buffer holds more than 30 s of its rate at the end of a body is closed by the h2 idle bound while it reads (the
+    idle bound above, which #704 narrowed but did not remove).
   - *Pre-authentication bound (an ADR 0004 section 9 amendment).* Before authentication a peer can open
     `max_concurrent_streams` streams on each connection, each with up to 16 KiB of headers: at most **256 connections x 16
     streams x 16 KiB** of headers plus the **256 KiB connection receive window** (request bodies) per connection, that is

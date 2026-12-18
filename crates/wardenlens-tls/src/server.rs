@@ -141,6 +141,16 @@ impl fmt::Debug for ServerTlsConfig {
     }
 }
 
+/// How much plaintext the TLS layer of an accepted connection buffers before a write waits for the
+/// peer to take what is already encrypted (#704).
+///
+/// Without a limit rustls takes a whole write (a 400 KiB HTTP/2 send buffer, a clip) into memory
+/// at once, and anything queued behind it, such as an HTTP/2 keep-alive `PING`, is not even handed to the socket
+/// until a slow reader has drained it. 16 KiB is one maximal TLS record: the smallest limit that
+/// still fills a record, so throughput is unchanged while the queue under the application stays
+/// short. It bounds the buffer of this layer only; the kernel's socket buffers lie beneath it.
+pub(crate) const SEND_BUFFER_LIMIT: usize = 16 * 1024;
+
 /// Accepts TLS connections over any stream the caller passes in (the caller owns the socket).
 #[derive(Clone)]
 pub struct TlsAcceptor {
@@ -149,7 +159,8 @@ pub struct TlsAcceptor {
 
 impl TlsAcceptor {
     /// Run the server handshake over `stream` and return the opaque TLS stream. Logs one `debug` event with the
-    /// negotiated group (never key material, SEC-6).
+    /// negotiated group (never key material, SEC-6). The accepted stream buffers at most
+    /// `SEND_BUFFER_LIMIT` (16 KiB) of outgoing plaintext: a write waits for the peer beyond it.
     ///
     /// # Errors
     /// A [`TlsHandshakeError`] naming the cause: no group in common, a refusal, or a transport failure.
@@ -157,11 +168,15 @@ impl TlsAcceptor {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let accepted = self
+        let mut accepted = self
             .inner
             .accept(stream)
             .await
             .map_err(|e| crate::classify::from_io(&e))?;
+        accepted
+            .get_mut()
+            .1
+            .set_buffer_limit(Some(SEND_BUFFER_LIMIT));
         let stream = TlsStream::new(tokio_rustls::TlsStream::Server(accepted));
         tracing::debug!(kx_group = ?stream.negotiated_group(), "tls handshake complete");
         Ok(stream)
