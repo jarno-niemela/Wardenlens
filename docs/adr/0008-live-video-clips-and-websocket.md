@@ -615,13 +615,29 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
   the server** (a TLS-terminating proxy reports `tls: false`, and an h2c upstream `h2` while the browser speaks
   HTTP/1.1 to the proxy), not the browser's connection, so only the page can know that its own connection is HTTP/1.x
   and has the browser's pool of about 6 connections per host to protect; the server's `http` advice may only move a
-  page that could not tell. **The result of the one fetch is kept for the life of the page, a failure included** (a
-  `401` or `503` answer, a timeout, a body that is not the document: every tile then detects, as before #570); clearing
-  it on a session change is a follow-up. `limits.recap_max_secs` is the cap the recap route really applies,
+  page that could not tell. **A document is kept for the life of the page** (nothing in it is per user).
+  *Amended by #717 (the failure cache).* **A failure is kept only for the session it happened under**: a `401` or `503`
+  answer, a timeout, a network error or a body that is not JSON makes every tile detect, as before #570, until the session
+  changes. (A `200` whose JSON is not the document is an answer, not a failure: it is the server's, it would be the same
+  next time, and it is kept like a document: nothing known.) The session is the CSRF token of the signed-in session
+  (`None` when signed out), held as a redacting `Secret` so that no `Debug` output of the cache can show it: a sign-in
+  after a `401`, or any other new token, asks again at once, without a page load. A **transient** failure (a `5xx` or
+  `429`, a network error, the 5 s timeout) is also asked again after a backoff of **10 s** on the next tile that asks; the
+  timeout **aborts** the fetch (an `AbortController`), so a retry never overlaps the request it follows and a hung server
+  holds no connection. A failure that cannot change (a `401`, another status, a body that is not JSON) is not retried
+  under the same session. **A session gets at most two fetches** (the first and one retry), counted **per session** over
+  the last four distinct sessions seen, so a server that keeps failing is asked a bounded number of times even when another
+  key (the signed-out `None` of a disposed tile) comes in between; a new session starts again at one. Beyond four distinct
+  keys the oldest is forgotten and starts again, but each new key needs a new CSRF token, which only a sign-in makes. Only the fetch in flight
+  settles the cache (a ticket per fetch), so the late report of an earlier fetch cannot end a retry. A document that
+  arrives from a retry reaches the live grid's recap window (#618) too: the grid registers for it and takes it when it is
+  known, not only from the first answer. The rules are the pure `stream::capabilities_cache::Cache`; the browser tests are
+  `tests/capabilities_717.rs` (the session change, with the page's clock frozen) and `tests/adv_717_r1.rs` (the backoff).
+  `limits.recap_max_secs` is the cap the recap route really applies,
   `min(recap.max_secs, clip.max_span_secs)` (`ClipLimits::recap_cap_secs`, one accessor used by the route and the
   document), not the raw configured value.
   *Amended by #618 (the page reads the recap window).* The live grid reads `limits.recap_window_secs` from the same
-  one fetch: a whole number of seconds from 1 to 3600 (the top of `recap.window_secs`) sets the window inside which an amber
+  capabilities document (the first fetch, or a later retry that delivers it, #717): a whole number of seconds from 1 to 3600 (the top of `recap.window_secs`) sets the window inside which an amber
   tile asks for a recap; a value that is missing, null, zero, negative, not an integer or above 3600 is ignored and the
   600 s default is used (`motion::RECAP_WINDOW_FALLBACK_MS`). The user's window still bounds it from above.
 - **Client live-edge policy** (also what the measurement used; the player task keeps it): `sourceBuffer.mode = 'segments'`;
