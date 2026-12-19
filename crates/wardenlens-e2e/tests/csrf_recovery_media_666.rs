@@ -7,7 +7,8 @@
 //!
 //! Rows: (a) the HTTP stream of a live tile (`player.rs`), (b) a recorded clip (`recorded.rs::fetch_media`); (c) and (d) the
 //! same two with the key **really rotated** (`World::rotate_csrf_key`, #672): the real check refuses the old token, so a repeat
-//! that carries it fails in the browser.
+//! that carries it fails in the browser; (e) the key rotated before the first tile opens, so the live-capabilities fetch (#570)
+//! is the first request the real check refuses (#718).
 //!
 //! Every wait is a condition on the page. The hang guard starts when the browser permit is taken (ADR 0011 section 4) and is
 //! [`GUARD`] (60 s): over seven runs a row (a) or (b) alone took 1.2 to 1.5 s and both in sequence 2.4 to 2.7 s (Chrome launch
@@ -35,6 +36,7 @@ const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
 const SESSION: &str = "/api/v1/session";
 const LIVE_PATH: &str = "/api/v1/cameras/cam-sub/live";
 const CLIP_PATH: &str = "/api/v1/cameras/cam-sub/clip";
+const CAPABILITIES_PATH: &str = "/api/v1/live/capabilities";
 
 fn world() -> World {
     World::new()
@@ -344,6 +346,76 @@ async fn a_clip_requested_after_the_key_rotation_repeats_with_the_new_token_and_
         let clips = f.world().clip_requests();
         assert_eq!(clips.len(), 2, "{clips:?}");
         assert_eq!(clips[0], clips[1]);
+    })
+    .await;
+}
+
+/// (e) #718: the key is rotated before any tile has opened, so the page's live-capabilities fetch is the **first** request the
+/// real check refuses. `SessionClient` recovers it once (one bootstrap re-fetch, one repeat under the new token); the
+/// capabilities document then arrives and the tile plays over HTTP.
+///
+/// The recovery is the `SessionClient` one, not the cache's retry: a `csrf_failed` is a final failure of the cache (it is
+/// retried only after `RETRY_BACKOFF_MS`, 10 s, and only a transient one), so a tile that plays within the guard of a few
+/// seconds, behind exactly the refused / bootstrap / repeat sequence on the capabilities path, was rescued by the client.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn the_capabilities_fetch_refused_after_the_key_rotation_recovers_once_and_the_tile_plays() {
+    run_row(async |f, hub| {
+        pretend_http2(f).await;
+        sign_in(f).await;
+        // No tile has opened: the page holds the first key's token and has never asked for the capabilities.
+        load_settings_page(f).await;
+        assert_eq!(
+            f.world()
+                .requests()
+                .iter()
+                .filter(|r| r.split('?').next() == Some(CAPABILITIES_PATH))
+                .count(),
+            0,
+            "the capabilities were not asked before the rotation"
+        );
+        let before = f.world().requests().len();
+        f.world().rotate_csrf_key();
+        click_nav(f, "/live").await;
+        f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+        let tile = ".live-tile[data-camera-id=\"cam-sub\"]";
+        f.page()
+            .wait_for(&plays(&format!("{tile} video")))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.page()
+                .evaluate(&format!(
+                    "document.querySelector({tile:?}).dataset.transport"
+                ))
+                .await
+                .unwrap(),
+            "http"
+        );
+        // The capabilities path: the refused request, the one re-fetch, the one repeat, each with the CSRF header.
+        let caps = asked(f, before, CAPABILITIES_PATH);
+        assert_one_recovery(&caps, CAPABILITIES_PATH);
+        assert_eq!(
+            caps.iter().filter(|(p, _)| p == CAPABILITIES_PATH).count(),
+            2,
+            "the refused request and its one repeat, no third ask (no backoff retry): {caps:?}"
+        );
+        // The tile's own request went out once, under the new token, and needed no recovery of its own: the bootstrap was
+        // fetched exactly once in all since the rotation.
+        let live = asked(f, before, LIVE_PATH);
+        assert_eq!(
+            live.iter().filter(|(p, _)| p == LIVE_PATH).count(),
+            1,
+            "{live:?}"
+        );
+        assert_eq!(
+            live.iter().filter(|(p, _)| p == SESSION).count(),
+            1,
+            "one bootstrap re-fetch in all: {live:?}"
+        );
+        assert!(live.iter().all(|(_, csrf)| *csrf), "{live:?}");
+        let snap = hub.snapshot();
+        assert_eq!(snap.asked("cam-sub", Stream::Sub), 1, "{snap:?}");
     })
     .await;
 }
