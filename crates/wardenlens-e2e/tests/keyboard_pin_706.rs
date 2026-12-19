@@ -4,7 +4,6 @@
 
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "integration-test helpers outside #[test] fns; clippy.toml's in-test allowances do not reach them"
 )]
 
@@ -13,76 +12,11 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    GUARD, MIN, PAGE, T0, VISUAL, active, centre, focus, link_of, open_live, open_motion, press,
-    sign_in, three_world, tiles, wait_active,
+    MIN, T0, VISUAL, active, advance_and_tick, centre, focus, keyboard_pin_one_tile, link_of,
+    open_live, open_motion, press, tiles, two_frames, wait_active, with_live,
 };
 use serde_json::json;
-use wardenlens_core::live::ClientClass;
-use wardenlens_e2e::{EventSeed, Fixture, LiveHub, Session, dist};
-
-/// At 360 px (one tile shown) a keyboard user Tabs onto the only tile, then motion on an overflow camera arrives: the pin keeps
-/// the focused tile. Returns (the focused, pinned camera, the mover waiting in the overflow).
-async fn keyboard_pin_one_tile(f: &Fixture) -> (String, String) {
-    open_live(f, 360, 3).await;
-    let page = f.page();
-    let visible = page
-        .evaluate("Number(document.getElementById('live-grid').dataset.visible)")
-        .await
-        .unwrap();
-    assert_eq!(visible, json!(1), "precondition: one tile shown at 360 px");
-    let shown = page.evaluate(&format!("{VISUAL}[0]")).await.unwrap();
-    let shown = shown.as_str().unwrap().to_owned();
-    focus(f, "#before").await;
-    press(&page, "Tab", 9, false).await;
-    wait_active(f, &shown).await;
-    let mover = if shown == "cam-yard" {
-        "cam-main"
-    } else {
-        "cam-yard"
-    }
-    .to_owned();
-    open_motion(f, 7, &mover);
-    // Barrier: an older event on the focused camera, sent after the mover's; the socket keeps order.
-    f.world()
-        .open_event(&EventSeed {
-            id: 8,
-            camera: &shown,
-            kind: "motion",
-            started_at_ms: T0 - 5 * MIN,
-            ended_at_ms: None,
-        })
-        .unwrap();
-    f.wait_for(&format!(
-        "document.querySelector('.live-tile[data-camera-id=\"{shown}\"]')?.dataset.motion === 'active'"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(
-        active(&page).await,
-        json!(shown),
-        "precondition: the pin holds"
-    );
-    (shown, mover)
-}
-
-/// Runs `body` against a signed-in live page of the three-camera world, under the hang guard.
-async fn with_live(body: impl AsyncFnOnce(&Fixture)) {
-    tokio::time::timeout(GUARD, async {
-        let hub = LiveHub::new().unwrap();
-        let live = hub.settings(ClientClass::Local).unwrap();
-        let f = Fixture::start_live(three_world(), dist::load_default().unwrap(), live)
-            .await
-            .unwrap();
-        f.run(async |f| {
-            sign_in(f).await;
-            body(f).await;
-        })
-        .await
-        .unwrap();
-    })
-    .await
-    .expect("the test hung");
-}
+use wardenlens_e2e::{EventSeed, Session};
 
 /// A right press and release at (x, y).
 async fn right_click(page: &Session, x: f64, y: f64) {
@@ -112,25 +46,6 @@ fn other_than(a: &str, b: &str) -> String {
         .find(|c| *c != a && *c != b)
         .unwrap()
         .to_owned()
-}
-
-/// Waits until the page's motion clock has reached `at` (it ticks every second, from `Date`, which `Fixture::advance` moves).
-async fn wait_clock(f: &Fixture, at: i64) {
-    f.wait_for(&format!("Number({PAGE}?.dataset.motionNow) >= {at}"))
-        .await
-        .unwrap();
-}
-
-async fn advance_and_tick(f: &Fixture, by: Duration) {
-    f.advance(by).await.unwrap();
-    let now = f
-        .page()
-        .evaluate("Date.now()")
-        .await
-        .unwrap()
-        .as_i64()
-        .unwrap();
-    wait_clock(f, now).await;
 }
 
 /// Ctrl+left press on a tile that is not pinned (what a macOS Ctrl+click is: a press that makes a context menu, no click) after
@@ -257,14 +172,6 @@ async fn a_right_click_on_the_pinned_tile_ends_the_pin_when_it_is_over() {
         });
     })
     .await;
-}
-
-async fn two_frames(page: &Session) {
-    page.evaluate_awaited(
-        "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))",
-    )
-    .await
-    .unwrap();
 }
 
 /// A mouse event of `kind` with the right button at (x, y).
