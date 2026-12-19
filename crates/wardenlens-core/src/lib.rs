@@ -13,6 +13,7 @@ pub mod connection;
 pub mod entry;
 pub mod events;
 pub mod live;
+pub mod mode;
 pub mod mp4box;
 pub mod preferences;
 pub mod recording;

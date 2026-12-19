@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-12-12 (revised on 2026-12-12 and 2026-12-13 after the owner's answers and ADR 0015's rounds; every ruling is recorded below)
 - Ticket: #345 (epic #343). Merged as commit `613c2c0` (PR #689, `docs(adr): ADR 0014 operating modes and code provenance (#345) (#689)`), after five verification rounds on the owner's standing rule (after 5 rounds merge and file a follow-up). **Round-5 follow-ups: #707** (this revision, 2026-12-16): the launcher of 9.6, the metadata deny set of 4.2 step 2a, the clamp of 5, the merge rows of 9.4 and wording fixes. #707 blocks #367, the launcher install, #346, #356 and #352.
+- Amendments: #346 (2026-12-18): 4.1 and 4.7, `ApprovedAddr::new` is a `disallowed-methods` entry allowed only in `crates/wardenlens-egress/src`; the constructor derives the class itself.
 - Number: `docs/adr/0014-*` was free on `origin/main` on 2026-12-12 (0013 and 0016 are merged; 0015, Tailscale, is its companion from spike #372).
   **#341 (WebRTC) has no number yet: it takes the next free one at the time it is written.**
 - Amends:
@@ -209,7 +210,7 @@ records it, as the owner ruled. Below `full` the camera is not dialled: its heal
 - the pure `decide(mode, purpose, class) -> Decision` with `Allow`, `DenyMode { needed }` and `DenyClass`;
 - `EgressRequest { purpose, host, port }` (host is the core camera host type: a name or an IP literal) and `EgressError`;
 - the port `Connector`, written per ADR 0004 section 1 (generics, `impl Future + Send`, an associated stream type, never `dyn`): `connect(request) -> stream`,
-  `approve(request) -> ApprovedAddr` (a **lease**, for a library that dials itself, 4.6), and `datagram(request, arm, interface) -> socket` (UDP, 4.6; the arm is `discovery` or `doctor_upnp`). `ApprovedAddr` holds the vetted `SocketAddr`, the (purpose, class) of the row that admitted it and a **revocation handle** into the registry of 4.4; it cannot be built outside `wardenlens-egress`.
+  `approve(request) -> ApprovedAddr` (a **lease**, for a library that dials itself, 4.6), and `datagram(request, arm, interface) -> socket` (UDP, 4.6; the arm is `discovery` or `doctor_upnp`). `ApprovedAddr` holds the vetted `SocketAddr`, the (purpose, class) of the row that admitted it and a **revocation handle** into the registry of 4.4; it is meant to be built only in `wardenlens-egress`. **Amended by #346 (2026-12-18): core cannot restrict a constructor to one crate, so `wardenlens_core::mode::ApprovedAddr::new` is in `disallowed-methods` (4.7), allowed only in `crates/wardenlens-egress/src` under a pinned `#[expect]`; #354 adds it to `clippy.toml`. The constructor takes no class: it derives it with `classify` on the canonical address, so a lease cannot misstate its class.**
 
 **4.2 The order inside one request (each step is a test; section 4.7).**
 
@@ -277,6 +278,7 @@ socket2::Socket::connect              socket2::Socket::connect_timeout   socket2
 socket2::Socket::send_to_with_flags   socket2::Socket::send_to_vectored  socket2::Socket::send_to_vectored_with_flags
 socket2::Socket::sendmsg              (MSG_FASTOPEN opens a TCP connection from sendmsg)
 std::process::Command::new            tokio::process::Command::new       (a child can dial anything)
+wardenlens_core::mode::ApprovedAddr::new   (#346: a lease is built only by the connector; allowed only in wardenlens-egress)
 retina session entry points           (the list is measured by #352; allowed only in the one ingest function of 4.6)
 disallowed-types: hyper_util::client::legacy::connect::HttpConnector   (it dials and resolves by itself; measured)
                   hyper_util::client::legacy::connect::dns::GaiResolver   (resolves by itself; not measured)
