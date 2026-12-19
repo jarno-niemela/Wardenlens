@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-12-12 (revised on 2026-12-12 and 2026-12-13 after the owner's answers and ADR 0015's rounds; every ruling is recorded below)
 - Ticket: #345 (epic #343). Merged as commit `613c2c0` (PR #689, `docs(adr): ADR 0014 operating modes and code provenance (#345) (#689)`), after five verification rounds on the owner's standing rule (after 5 rounds merge and file a follow-up). **Round-5 follow-ups: #707** (this revision, 2026-12-16): the launcher of 9.6, the metadata deny set of 4.2 step 2a, the clamp of 5, the merge rows of 9.4 and wording fixes. #707 blocks #367, the launcher install, #346, #356 and #352.
+- Amended by #366 (2026-12-18): 9.3 gains the `INSTALLED_SHA256=ABSENT` marker of the SEC-11 staged pin (a staged file waiting for its first install).
 - Number: `docs/adr/0014-*` was free on `origin/main` on 2026-12-12 (0013 and 0016 are merged; 0015, Tailscale, is its companion from spike #372).
   **#341 (WebRTC) has no number yet: it takes the next free one at the time it is written.**
 - Amends:
@@ -435,7 +436,7 @@ model is simply not listed (and a listing does not prove locality either way; 9.
   and break shellcheck, and a new top-level directory would need three new locks. A test asserts that no shellcheck glob in `scripts/gate` or `ci.yml` can match the file (it fails if a glob is widened to `.claude/hooks/**`).
 - **Read by the gate from main's verified SHA, never from the PR tree and never from a local `origin/main`** (the fetch is hardened in 9.6): `git show <MAIN SHA>:.claude/hooks/provenance/allowlist.json`, run in the temporary repository that 9.6 defines, after the verified fetch. A PR that edits the list is judged by `main`'s list, so it cannot widen its own authority; the change takes effect when it merges.
 - **SEC-11 staged pin.** Until the owner installs it, the file is staged as `scripts/hooks-staged/provenance-allowlist.json` and pinned by **exact sha256 of both sides** in `scripts/hooks-staged/REVIEWED_DIFF`, or byte-identical to the installed one, by the existing rule. The pairing code
-  (`scripts/tests/lib/hook-pairing.sh`) maps a staged name to `.githooks/<name>`; it gains one table entry mapping `provenance-allowlist.json` to `.claude/hooks/provenance/allowlist.json`. That change is itself in the enforcement set (9.8).
+  (`scripts/tests/lib/hook-pairing.sh`) maps a staged name to `.githooks/<name>`; it gains one table entry mapping `provenance-allowlist.json` to `.claude/hooks/provenance/allowlist.json`. That change is itself in the enforcement set (9.8). **The marker `ABSENT` (#366).** Before the owner's first install there is nothing to take a sha256 of, so the installed side of the pin may be the literal `ABSENT`. It is accepted only for a name in that table, only while the lookup of the installed path gives ENOENT (a dangling symlink, a non-searchable parent directory and any other entry are not absence), and only when the staged sha256 matches; it is never accepted for a hook (`pre-commit`, `pre-push`). The owner deletes the `ABSENT` line from `REVIEWED_DIFF` in the install commit.
 - **Changing the list is a privilege change**: a full `diff -u` review, and the PR is merged by the owner (owner ruling 2026-12-12).
 
 #### 9.4 The ledger and owner-authored commits
