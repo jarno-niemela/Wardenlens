@@ -394,11 +394,11 @@ mod browser {
     }
 
     /// Waits until both tiles of a plain-hub page have run dry: the hub served its 2 s and the playhead sits at the end of
-    /// what is buffered (`waiting` fired on each).
+    /// what is buffered or past it (#685: the policy no longer seeks a stalled playhead back, so Chrome fires no `waiting`
+    /// there and the playhead is not held under the end).
     async fn stall(f: &Fixture) {
         let page = f.page();
-        page.evaluate("(() => { window.__waited = 0; for (const v of document.querySelectorAll('.tile-video')) v.addEventListener('waiting', () => { window.__waited += 1; }); return true; })()").await.unwrap();
-        page.wait_for("(() => { const v = [...document.querySelectorAll('.tile-video')]; return window.__waited >= 2 && v.length === 2 && v.every((e) => e.buffered.length > 0 && e.buffered.end(e.buffered.length - 1) >= 1.9 && e.buffered.end(e.buffered.length - 1) - e.currentTime < 0.1); })()").await.unwrap();
+        page.wait_for("(() => { const v = [...document.querySelectorAll('.tile-video')]; return v.length === 2 && v.every((e) => e.buffered.length > 0 && e.buffered.end(e.buffered.length - 1) >= 1.9 && e.buffered.end(e.buffered.length - 1) - e.currentTime < 0.1); })()").await.unwrap();
     }
 
     /// `live_mask_637` and ADR 0011 risk 12 take **new media and a playhead that moved on through it** (`common::media_moved`) as
