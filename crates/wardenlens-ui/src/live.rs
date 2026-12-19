@@ -630,26 +630,15 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             .and_then(|w| w.document())
             .is_none_or(|d| d.has_focus().unwrap_or(true)),
     );
-    // Whether the mode was live when the view that now covers the grid opened, decided once, in the memo that reads `covered`, so
-    // that no effect's order matters: a view opened over a mode that had already expired must not hold the pin, not even for one
-    // reactive pass before the effect on `covered` ends the mode. `false` while nothing covers the grid.
-    let held_at_open = Memo::new(move |previous: Option<&bool>| {
-        covered.get()
-            && (previous == Some(&true)
-                || keyboard_fresh(last_key.get_untracked(), clock.get_untracked()))
-    });
     // Keyboard mode that counts: set, in a focused window, with a key down in the last `KEYBOARD_IDLE_MS` (the page clock ticks
-    // every second, so the pin drops within a second of the limit). The count is paused while a full-screen view is open (the
-    // user is watching, so a gap between ticks cannot end the mode under it): see the effect on `covered` below.
+    // every second, so the pin drops within a second of the limit), or with a full-screen view open over the grid: the count is
+    // paused while the view is open (the user is watching, not away), so a gap between ticks cannot end the mode under it. A mode
+    // that had expired before the view opened is ended when it opens (the effect on `covered` below), so it cannot be held.
     let pin_on = Memo::new(move |_| {
-        // Every input is read on every run (no short-circuit): `held_at_open` keeps its state between runs and must see each
-        // change of `covered`, whether or not keyboard mode is set at that moment.
-        let (keyboard, focused) = (keyboard.get(), window_focused.get());
-        let (covered, held) = (covered.get(), held_at_open.get());
-        let fresh = keyboard_fresh(last_key.get(), clock.get());
-        keyboard && focused && ((covered && held) || fresh)
+        keyboard.get()
+            && window_focused.get()
+            && (covered.get() || keyboard_fresh(last_key.get(), clock.get()))
     });
-
     // The tiles shown, in the order the grid shows them (motion first). A tile that holds keyboard focus is pinned (#619): when
     // motion would push it into the "+N more" overflow it keeps the last place instead, so a reorder never unmounts the element
     // a keyboard user is on (focus would drop to the page). The pin applies only to keyboard focus in a focused window and ends
@@ -962,11 +951,11 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // gone (moved into the overflow by motion for a pointer, or removed): never on the page while the grid has tiles.
     // Closing the full-screen view puts focus back on the tile that opened it, which is the tab stop again.
     Effect::new(move |was_covered: Option<bool>| {
-        let now = covered.get();
-        if was_covered == Some(true) && !now {
+        let is_covered = covered.get();
+        if was_covered == Some(true) && !is_covered {
             restore_focus();
         }
-        now
+        is_covered
     });
     // The focused tile left the shown set (a pointer's reorder, no pin) or the camera list, and focus fell to the page: restore it.
     // A roving place whose camera is gone is cleared (no focusout comes when an element is removed).
