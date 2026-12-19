@@ -1,6 +1,9 @@
 //! The response for a non-`/api/` request.
 
-use axum::body::Body;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::header::{
     ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, VARY,
@@ -8,8 +11,12 @@ use axum::http::header::{
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::Response;
 
+use http_body::Frame;
+use http_body_util::Full;
+
 use super::assets::Asset;
 use super::{Route, UiAssets, route};
+use crate::connection::{AssetDeadline, ConnectionControl};
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_STORE: &str = "no-store";
@@ -34,12 +41,41 @@ pub(crate) fn serve(ui: Option<&UiAssets>, req: &Request) -> Response {
         return resp;
     }
     let accept = join_accept_encoding(req);
-    body(
-        asset,
-        cache,
-        accepts_gzip(&accept),
-        req.method() == Method::HEAD,
-    )
+    let head = req.method() == Method::HEAD;
+    // The total deadline of a public asset response (ADR 0010 section 5, #344): started here,
+    // carried by the body so it ends when hyper drops the finished (or abandoned) body. A `HEAD`
+    // has no body to take time; a request without a handle (a test router) has no deadline.
+    let deadline = (!head)
+        .then(|| req.extensions().get::<ConnectionControl>())
+        .flatten()
+        .map(ConnectionControl::start_asset_deadline);
+    body(asset, cache, accepts_gzip(&accept), head, deadline)
+}
+
+/// An asset's bytes, holding the deadline guard until the body is dropped.
+struct Timed {
+    bytes: Full<Bytes>,
+    _deadline: AssetDeadline,
+}
+
+impl http_body::Body for Timed {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.bytes).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.bytes.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.bytes.size_hint()
+    }
 }
 
 /// A bodyless status response; a non-`/api/` error is never cacheable.
@@ -51,15 +87,24 @@ fn plain(status: StatusCode) -> Response {
     resp
 }
 
-fn body(asset: &Asset, cache: &'static str, gzip: bool, head: bool) -> Response {
+fn body(
+    asset: &Asset,
+    cache: &'static str,
+    gzip: bool,
+    head: bool,
+    deadline: Option<AssetDeadline>,
+) -> Response {
     let (bytes, encoded) = match (&asset.gzip, gzip) {
         (Some(gz), true) => (gz, true),
         _ => (&asset.raw, false),
     };
-    let mut resp = Response::new(if head {
-        Body::empty()
-    } else {
-        Body::from(bytes.clone())
+    let mut resp = Response::new(match (head, deadline) {
+        (true, _) => Body::empty(),
+        (false, Some(deadline)) => Body::new(Timed {
+            bytes: Full::new(bytes.clone()),
+            _deadline: deadline,
+        }),
+        (false, None) => Body::from(bytes.clone()),
     });
     let headers = resp.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
