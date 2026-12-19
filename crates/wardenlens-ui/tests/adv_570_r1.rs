@@ -10,7 +10,7 @@ use wardenlens_ui::stream::plan::{
 
 /// ADR 0008 section 8: `ws` for every plain HTTP/1.1 connection, because an h1 page with several HTTP tiles hits the
 /// browser's limit of about six connections per host. The browser's own hop is the connection whose pool runs out; the
-/// server only sees its own peer, which behind a trusted proxy (an h2c upstream, `api.trusted_proxies`) is not the
+/// server only sees its own peer, which behind a trusted proxy (a re-encrypting proxy whose TLS upstream negotiates `h2`, `api.trusted_proxies`; the plain listener has no h2c) is not the
 /// browser's hop. A page that *read* `http/1.1` as its negotiated protocol must therefore never open HTTP live tiles,
 /// whatever the server advises.
 #[test]

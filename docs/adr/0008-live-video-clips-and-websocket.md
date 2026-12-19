@@ -623,8 +623,8 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
   HTTP/1.x**; with no advice the page's reading decides as before #570 (only multiplexed opens HTTP tiles; unknown is
   detected like HTTP/1, so `ws`). A page's class `remote` (it was refused HTTP) still means `ws` whatever the advice. The
   reason is the hop: behind `api.trusted_proxies` the document's `tls` and `http_version` describe **the proxy's hop to
-  the server** (a TLS-terminating proxy reports `tls: false`, and an h2c upstream `h2` while the browser speaks
-  HTTP/1.1 to the proxy), not the browser's connection, so only the page can know that its own connection is HTTP/1.x
+  the server** (a TLS-terminating proxy reports `tls: false`, and a re-encrypting proxy whose TLS upstream negotiates `h2`
+  reports `h2` while the browser speaks HTTP/1.1 to the proxy; the plain listener has no h2c, ADR 0009 section 8.5), not the browser's connection, so only the page can know that its own connection is HTTP/1.x
   and has the browser's pool of about 6 connections per host to protect; the server's `http` advice may only move a
   page that could not tell. **A document is kept for the life of the page** (nothing in it is per user).
   *Amended by #717 (the failure cache).* **A failure is kept only for the session it happened under**: a `401` or `503`

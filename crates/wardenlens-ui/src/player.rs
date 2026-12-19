@@ -3,8 +3,10 @@
 //! Everything that is a decision lives in the pure [`crate::stream`] modules and is tested natively; this file moves
 //! bytes: a long-lived `fetch` (a client classed `local`) or a WebSocket (`remote`, or when HTTP says `use_ws`) into the
 //! box reader or the message state machine, those into the bounded append queue, and the queue into a `SourceBuffer`
-//! behind a `<video>`. Which transport a tile uses is decided by `stream::plan::pick_transport` (ADR 0008 section 8): HTTP
-//! only on a multiplexed (h2 or h3) page and within the connection's budget, a WebSocket otherwise. It stops a stream by aborting its `fetch` (never by pausing the reader) or closing its socket.
+//! behind a `<video>`. Which transport a tile uses is decided by `stream::plan::pick_transport_with` (ADR 0008 section 8): `ws`
+//! advice always wins; `http` advice opens HTTP unless the page positively read HTTP/1.x (an Unknown page told `http` opens
+//! HTTP); with no advice only a multiplexed (h2 or h3) page does. HTTP also needs a local client and room in the
+//! connection's budget; a WebSocket otherwise. It stops a stream by aborting its `fetch` (never by pausing the reader) or closing its socket.
 //!
 //! No JavaScript is written: only `web-sys` (ADR 0010 section 3). The video comes from the page's own origin
 //! only (`mode: "same-origin"`, a same-origin WebSocket URL, CSP `connect-src 'self'` and `media-src blob:`).
@@ -479,8 +481,10 @@ impl Drop for TileStream {
 
 /// The transport of the connection a tile opens next, or `None` when the tile was stopped while it waited for the
 /// capabilities. The wait is the only await: the decision itself reads the page's counters at once, so the caller takes
-/// its HTTP slot with nothing in between. The page is a `remote` client once HTTP was refused (`forced_ws`); the server's
-/// own advice and sub-cap (#570) replace what the page would detect, where the server gave them.
+/// its HTTP slot with nothing in between. The page is a `remote` client once HTTP was refused (`forced_ws`), and then the
+/// answer is `ws` whatever the advice. Otherwise [`pick_transport_with`] decides: the server's `ws` advice always wins, its
+/// `http` advice replaces what the page detects unless the page positively read HTTP/1.x (then it stays `ws`), and with
+/// no advice only a multiplexed page opens HTTP. The server's sub-cap (#570) replaces the default budget where given.
 async fn next_transport(inner: &Inner, generation: u32) -> Option<Transport> {
     let known = page_capabilities(inner.session).await;
     if !inner.current(generation) {
