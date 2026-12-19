@@ -33,6 +33,7 @@ use crate::routes::{Section, fullscreen_camera, fullscreen_path, playback_path, 
 use crate::session::{
     SessionState, authed_client, end_session_from, recheck_session, session_token,
 };
+use crate::stream::capabilities_cache::RETRY_BACKOFF_MS;
 use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
@@ -42,7 +43,7 @@ use crate::tiles::{
 };
 use crate::web::{
     SizeObserver, ViewObserver, VisibilityWatch, focus_came_from_after, focus_left_grid,
-    focus_on_page, focus_tile_link, history_back, now_ms, page_visible, set_css_property,
+    focus_on_page, focus_tile_link, history_back, now_ms, page_visible, set_css_property, sleep_ms,
     target_in, tile_link_camera,
 };
 
@@ -117,6 +118,43 @@ impl Motions {
                 .with(|g| s.recap_given_up(camera, g.gave_up(), now, window))
         })
     }
+}
+
+/// Asks the page's capabilities document for the server's recap window, and says when the first ask has settled.
+///
+/// `recap_ready` turns true once the first fetch has ended, well or not (a fetch is bounded by the player's own timeout), so no
+/// recap is asked for under a window that is not known. If that fetch gave no document, the page asks once more after the
+/// cache's backoff: `page_capabilities` goes to the server only when the cache allows it (a transient failure, at most twice per
+/// session; a final one is not asked again), and a document that arrives takes the window through `when_capabilities_known`.
+/// This is the only thing a late document does here: it sets the window. (The transport of a stream that is running is never
+/// changed by it; a tile that connects afterwards reads the document as it reads any other, ADR 0008 section 8, #717.)
+fn ask_capabilities_for_the_window(
+    session: RwSignal<SessionState>,
+    store: RwSignal<MotionStore>,
+    recap_ready: RwSignal<bool>,
+) {
+    let got = Rc::new(Cell::new(false));
+    {
+        let got = Rc::clone(&got);
+        when_capabilities_known(move |known| {
+            got.set(true);
+            let _ = store.try_update(|s| s.set_recap_window_secs(known.recap_window_secs));
+        });
+    }
+    spawn_local(async move {
+        let _ = page_capabilities(session).await;
+        // The page may be gone by now.
+        if recap_ready.try_set(true).is_some() || got.get() {
+            return;
+        }
+        let backoff = i32::try_from(RETRY_BACKOFF_MS.saturating_add(CAPABILITIES_RETRY_MARGIN_MS))
+            .unwrap_or(i32::MAX);
+        sleep_ms(backoff).await;
+        if recap_ready.try_get_untracked().is_none() {
+            return;
+        }
+        let _ = page_capabilities(session).await;
+    });
 }
 
 /// What the event socket's handlers and the listing share; dropped with the page.
@@ -208,6 +246,10 @@ fn list_motion(link: &Rc<MotionLink>, m: Motions, session: RwSignal<SessionState
         finish_listing(&link, m, session, read.into_result());
     });
 }
+
+/// How much longer than the cache's backoff the page waits before it asks for the capabilities again, so the ask is due when it
+/// comes (the cache reads a monotonic clock, the wait is a timer).
+const CAPABILITIES_RETRY_MARGIN_MS: u64 = 500;
 
 /// How often the camera list is read again, seconds. The tile states come from this until the push of task #300.
 const REFRESH_SECONDS: u64 = 10;
@@ -421,16 +463,20 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // stays recap-able. Until it answers, or when it says nothing valid, the store uses `RECAP_WINDOW_FALLBACK_MS`.
     // A fetch that failed is asked again later (a tile's restart, #717), so the window is taken when the document arrives, not
     // only from this first answer.
-    when_capabilities_known(move |known| {
-        let _ = store.try_update(|s| s.set_recap_window_secs(known.recap_window_secs));
-    });
-    spawn_local(async move {
-        let _ = page_capabilities(session).await;
-    });
+    //
+    // No recap is asked for before the first fetch has settled (`recap_ready`, #724): a server window shorter than the fallback
+    // would otherwise be asked for an event it refuses. And a first fetch that failed is asked again by the page itself once
+    // (`ask_capabilities_for_the_window`), so a tile that never restarts still gets the window (ADR 0008 section 8, #724).
+    let recap_ready = RwSignal::new(false);
+    ask_capabilities_for_the_window(session, store, recap_ready);
     let ledger = RwSignal::new(RecapLedger::new());
     let holders = Memo::new(move |_| {
         let window = prefs.with(|p| p.recent_window_ms);
         let now = clock.get();
+        // Nothing holds a recap slot until the capabilities have settled: the window is not known before (#724).
+        if !recap_ready.get() {
+            return BTreeMap::new();
+        }
         lists
             .with(|l| store.with(|s| ledger.with(|g| s.recap_holders(l, g.gave_up(), now, window))))
     });

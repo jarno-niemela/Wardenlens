@@ -42,7 +42,7 @@ fn without(key: &str) -> Value {
 }
 
 #[test]
-fn a_present_document_gives_both_values() {
+fn a_present_document_gives_its_three_values() {
     assert_eq!(
         read(&document()),
         Capabilities {
@@ -247,17 +247,18 @@ fn extra_members_are_ignored() {
 }
 
 /// The server's recap window (#618): present, absent, and every invalid shape. A value that is not a whole number of seconds
-/// from 1 to `MAX_RECAP_WINDOW_SECS` is not set (the page then uses its 600 s fallback); the other fields are untouched.
+/// from 60 to `MAX_RECAP_WINDOW_SECS` is not set (the page then uses its 600 s fallback); the other fields are untouched.
 #[test]
 fn the_recap_window_is_read_and_bounded() {
     let table: &[(Value, Option<u32>)] = &[
         (json!(600), Some(600)),
         (json!(60), Some(60)),
         (json!(120), Some(120)),
-        (json!(1), Some(1)),
         (json!(3600), Some(3600)),
-        // Out of range.
+        // Out of range: below the server's 60 (#724), and above its 3600.
         (json!(0), None),
+        (json!(1), None),
+        (json!(59), None),
         (json!(3601), None),
         (json!(u32::MAX), None),
         (json!(u64::MAX), None),

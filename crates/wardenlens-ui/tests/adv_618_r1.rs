@@ -18,7 +18,9 @@ use wardenlens_ui::api::types::EventDto;
 use wardenlens_ui::motion::{
     MAX_RECAP_TILES, MotionStore, RECAP_WINDOW_FALLBACK_MS, RecapLedger, window_ms,
 };
-use wardenlens_ui::stream::capabilities::{Capabilities, MAX_RECAP_WINDOW_SECS};
+use wardenlens_ui::stream::capabilities::{
+    Capabilities, MAX_RECAP_WINDOW_SECS, MIN_RECAP_WINDOW_SECS,
+};
 
 const NOW: i64 = 1_768_478_400_000;
 const SEC: i64 = 1_000;
@@ -130,7 +132,7 @@ fn the_window_is_read_only_from_limits_recap_window_secs() {
     );
 }
 
-/// No value the parser lets through is above the documented cap, or zero.
+/// No value the parser lets through is above the documented cap or below the server's own floor (60, #724).
 #[test]
 fn every_accepted_window_is_inside_the_cap() {
     for n in (0_u64..=4000).chain([u64::from(u32::MAX), u64::MAX]) {
@@ -139,12 +141,15 @@ fn every_accepted_window_is_inside_the_cap() {
         match got {
             Some(s) => {
                 assert!(
-                    s >= 1 && u64::from(s) <= MAX_RECAP_WINDOW_SECS,
+                    (MIN_RECAP_WINDOW_SECS..=MAX_RECAP_WINDOW_SECS).contains(&s),
                     "{n} read as {s}"
                 );
                 assert_eq!(u64::from(s), n);
             }
-            None => assert!(n == 0 || n > MAX_RECAP_WINDOW_SECS, "{n} refused"),
+            None => assert!(
+                n < u64::from(MIN_RECAP_WINDOW_SECS) || n > u64::from(MAX_RECAP_WINDOW_SECS),
+                "{n} refused"
+            ),
         }
     }
 }

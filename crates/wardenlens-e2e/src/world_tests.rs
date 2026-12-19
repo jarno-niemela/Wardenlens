@@ -549,3 +549,24 @@ fn a_503_is_answered_for_the_exact_path_only() {
     assert!(!w.answers_503("/a/b"));
     assert!(!w.answers_503("/"));
 }
+
+/// #724: a world runs the default clip limits until a test sets others, and the other limits are the world's (not a global).
+#[test]
+fn the_clip_limits_are_the_defaults_until_a_test_sets_them() {
+    let limits = wardenlens_core::live::ClipLimits::default()
+        .with_recap(30, 900)
+        .unwrap();
+    assert_eq!(
+        World::new().clip_limits(),
+        wardenlens_core::live::ClipLimits::default()
+    );
+    assert_eq!(World::new().with_clip_limits(limits).clip_limits(), limits);
+    assert_eq!(
+        World::new()
+            .with_clip_limits(limits)
+            .clip_limits()
+            .recap_window_secs(),
+        900
+    );
+    assert_eq!(World::new().clip_limits().recap_window_secs(), 600);
+}

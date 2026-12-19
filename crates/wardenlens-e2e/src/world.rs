@@ -15,6 +15,7 @@ use wardenlens_core::camera::{
     Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, DisplayName, Host, LinkStatus,
     ModelRef, RtspPath, StreamSet,
 };
+use wardenlens_core::live::ClipLimits;
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
     InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
@@ -103,6 +104,8 @@ pub struct World {
     csrf_rotated: Arc<AtomicBool>,
     /// Whether the live capabilities route describes every connection as HTTP/2 ([`World::describe_connections_as_h2`]).
     h2_described: Arc<AtomicBool>,
+    /// The clip and recap limits the router's clip routes and the capabilities document use ([`World::with_clip_limits`]).
+    clip_limits: ClipLimits,
 }
 
 impl std::fmt::Debug for World {
@@ -146,6 +149,7 @@ impl World {
             revalidation_fails: Arc::default(),
             csrf_rotated: Arc::default(),
             h2_described: Arc::default(),
+            clip_limits: ClipLimits::default(),
         }
     }
 
@@ -272,6 +276,20 @@ impl World {
             self.recordings.add_run(&id, START_UNIX_MS, *run)?;
         }
         Ok(self)
+    }
+
+    /// Sets the clip and recap limits the server runs with (default: [`ClipLimits::default`], ADR 0008 section 10's values), so
+    /// a test can run the recap window the operator configured (`recap.window_secs`, #724). The clip routes enforce them and
+    /// the live capabilities document reports them. Call it before the fixture starts: the router is built from the world then.
+    #[must_use]
+    pub const fn with_clip_limits(mut self, limits: ClipLimits) -> Self {
+        self.clip_limits = limits;
+        self
+    }
+
+    /// The limits of [`World::with_clip_limits`].
+    pub(crate) const fn clip_limits(&self) -> ClipLimits {
+        self.clip_limits
     }
 
     /// Turns the events routes on: the router serves the events list and the event socket over this world's events (none
