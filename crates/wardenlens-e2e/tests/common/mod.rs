@@ -17,8 +17,11 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use wardenlens_core::user::Role;
 use wardenlens_e2e::error::Error;
-use wardenlens_e2e::{Fixture, Session, World, synthetic_bundle};
+use wardenlens_e2e::{
+    EventSeed, Fixture, Run, START_UNIX_MS, Session, Theme, World, password, synthetic_bundle,
+};
 
 /// Writes `contents` to `path` as an executable (mode 0755) so that a later `execve` of `path` cannot fail with
 /// `ETXTBSY` ("Text file busy", `io::ErrorKind::ExecutableFileBusy`) (#697).
@@ -521,4 +524,155 @@ pub(crate) async fn shoot_playing<T>(
     let taken = shot.await?;
     session.wait_for(&media_moved(selector, min)).await?;
     Ok(taken)
+}
+
+// The live-grid helpers of the keyboard-pin tests (#619, #706, #734): a signed-in live page of the three-camera world, keys
+// through CDP, the focused tile. Shared by `keyboard_pin_706` and `adv_706_r1`.
+
+pub(crate) const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
+
+pub(crate) const PAGE: &str = "document.getElementById('live-page')";
+
+pub(crate) const MIN: i64 = 60_000;
+
+pub(crate) const T0: i64 = START_UNIX_MS;
+
+pub(crate) const ACTIVE: &str = "(() => { const a = document.activeElement; return a?.closest?.('.live-tile')?.dataset.cameraId ?? (a?.id || a?.tagName); })()";
+
+/// Tiles in visual order (by `data-position`).
+pub(crate) const VISUAL: &str = "[...document.querySelectorAll('.live-tile')].sort((a, b) => Number(a.dataset.position) - Number(b.dataset.position)).map((t) => t.dataset.cameraId)";
+
+pub(crate) fn three_world() -> World {
+    let run = Run {
+        ago_ms: 10 * MIN,
+        segments: 30,
+    };
+    World::new()
+        .with_user("viewer-1", Role::Viewer)
+        .unwrap()
+        .with_camera_and_sub("cam-sub", "Front door")
+        .unwrap()
+        .with_camera("cam-main", "Garage")
+        .unwrap()
+        .with_camera("cam-yard", "Back yard")
+        .unwrap()
+        .with_recordings("cam-main", &[run])
+        .unwrap()
+        .with_recordings("cam-yard", &[run])
+        .unwrap()
+        .with_events()
+}
+
+pub(crate) fn open_motion(f: &Fixture, eid: u64, camera: &str) {
+    f.world()
+        .open_event(&EventSeed {
+            id: eid,
+            camera,
+            kind: "motion",
+            started_at_ms: T0 - MIN,
+            ended_at_ms: None,
+        })
+        .unwrap();
+}
+
+pub(crate) async fn sign_in(f: &Fixture) {
+    f.open("/login").await.unwrap();
+    f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
+    let body = json!({ "username": "viewer-1", "password": password() }).to_string();
+    let status = f
+        .page()
+        .evaluate_awaited(&format!(
+            "fetch('/api/v1/session', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: {body:?} }}).then((r) => r.text().then(() => r.status))"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "the login");
+}
+
+pub(crate) async fn open_live(f: &Fixture, width: u32, n: usize) {
+    // Headless Chrome gives the page no system focus, and then `focus()` fires no focus events; emulate a focused window.
+    f.page()
+        .send(
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        )
+        .await
+        .unwrap();
+    f.open("/live").await.unwrap();
+    f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
+    f.set_view(width, Theme::Light).await.unwrap();
+    f.wait_for(&format!("{PAGE}?.dataset.motionFeed === 'synced'"))
+        .await
+        .unwrap();
+    f.wait_for(&format!(
+        "(() => {{ const g = document.getElementById('live-grid'); return !!g && innerWidth === {width} && g.dataset.total === '{n}' && document.querySelectorAll('.live-tile').length === Number(g.dataset.visible); }})()"
+    ))
+    .await
+    .unwrap();
+    f.page()
+        .evaluate(
+            "(() => { const g = document.getElementById('live-grid'); for (const [id, where] of [['before', 'beforebegin'], ['after', 'afterend']]) { const b = document.createElement('button'); b.id = id; b.textContent = id; g.insertAdjacentElement(where, b); } return true; })()",
+        )
+        .await
+        .unwrap();
+}
+
+/// CDP modifiers: Alt 1, Ctrl 2, Meta 4, Shift 8.
+pub(crate) async fn press_mod(page: &Session, key: &str, vk: u32, modifiers: u32) {
+    for kind in ["rawKeyDown", "keyUp"] {
+        page.send(
+            "Input.dispatchKeyEvent",
+            json!({ "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": vk, "modifiers": modifiers }),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+pub(crate) async fn press(page: &Session, key: &str, vk: u32, shift: bool) {
+    press_mod(page, key, vk, if shift { 8 } else { 0 }).await;
+}
+
+pub(crate) async fn active(page: &Session) -> Value {
+    page.evaluate(ACTIVE).await.unwrap()
+}
+
+pub(crate) async fn wait_active(f: &Fixture, expect: &str) {
+    f.wait_for(&format!("{ACTIVE} === {}", json!(expect)))
+        .await
+        .unwrap();
+}
+
+pub(crate) async fn focus(f: &Fixture, selector: &str) {
+    f.page()
+        .evaluate(&format!(
+            "document.querySelector({}).focus()",
+            json!(selector)
+        ))
+        .await
+        .unwrap();
+}
+
+pub(crate) fn link_of(camera: &str) -> String {
+    format!(".live-tile[data-camera-id=\"{camera}\"] .tile-open")
+}
+
+pub(crate) async fn centre(page: &Session, selector: &str) -> (f64, f64) {
+    let at = page
+        .evaluate(&format!(
+            "(() => {{ const b = document.querySelector({}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; }})()",
+            json!(selector)
+        ))
+        .await
+        .unwrap();
+    (
+        at.get(0).and_then(Value::as_f64).unwrap(),
+        at.get(1).and_then(Value::as_f64).unwrap(),
+    )
+}
+
+pub(crate) async fn tiles(page: &Session) -> Value {
+    page.evaluate("[...document.querySelectorAll('.live-tile')].map((t) => t.dataset.cameraId)")
+        .await
+        .unwrap()
 }

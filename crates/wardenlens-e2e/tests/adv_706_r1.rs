@@ -13,136 +13,13 @@ mod common;
 
 use std::time::Duration;
 
-use common::GUARD;
+use common::{
+    GUARD, MIN, PAGE, READY, T0, VISUAL, active, centre, focus, link_of, open_live, open_motion,
+    press, sign_in, three_world, tiles, wait_active,
+};
 use serde_json::{Value, json};
 use wardenlens_core::live::ClientClass;
-use wardenlens_core::user::Role;
-use wardenlens_e2e::{
-    EventSeed, Fixture, LiveHub, Run, START_UNIX_MS, Session, Theme, World, dist, password,
-};
-
-const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
-const PAGE: &str = "document.getElementById('live-page')";
-const MIN: i64 = 60_000;
-const T0: i64 = START_UNIX_MS;
-const ACTIVE: &str = "(() => { const a = document.activeElement; return a?.closest?.('.live-tile')?.dataset.cameraId ?? (a?.id || a?.tagName); })()";
-/// Tiles in visual order (by `data-position`).
-const VISUAL: &str = "[...document.querySelectorAll('.live-tile')].sort((a, b) => Number(a.dataset.position) - Number(b.dataset.position)).map((t) => t.dataset.cameraId)";
-
-fn three_world() -> World {
-    let run = Run {
-        ago_ms: 10 * MIN,
-        segments: 30,
-    };
-    World::new()
-        .with_user("viewer-1", Role::Viewer)
-        .unwrap()
-        .with_camera_and_sub("cam-sub", "Front door")
-        .unwrap()
-        .with_camera("cam-main", "Garage")
-        .unwrap()
-        .with_camera("cam-yard", "Back yard")
-        .unwrap()
-        .with_recordings("cam-main", &[run])
-        .unwrap()
-        .with_recordings("cam-yard", &[run])
-        .unwrap()
-        .with_events()
-}
-
-fn open_motion(f: &Fixture, eid: u64, camera: &str) {
-    f.world()
-        .open_event(&EventSeed {
-            id: eid,
-            camera,
-            kind: "motion",
-            started_at_ms: T0 - MIN,
-            ended_at_ms: None,
-        })
-        .unwrap();
-}
-
-async fn sign_in(f: &Fixture) {
-    f.open("/login").await.unwrap();
-    f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
-    let body = json!({ "username": "viewer-1", "password": password() }).to_string();
-    let status = f
-        .page()
-        .evaluate_awaited(&format!(
-            "fetch('/api/v1/session', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: {body:?} }}).then((r) => r.text().then(() => r.status))"
-        ))
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "the login");
-}
-
-async fn open_live(f: &Fixture, width: u32, n: usize) {
-    // Headless Chrome gives the page no system focus, and then `focus()` fires no focus events; emulate a focused window.
-    f.page()
-        .send(
-            "Emulation.setFocusEmulationEnabled",
-            json!({ "enabled": true }),
-        )
-        .await
-        .unwrap();
-    f.open("/live").await.unwrap();
-    f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
-    f.set_view(width, Theme::Light).await.unwrap();
-    f.wait_for(&format!("{PAGE}?.dataset.motionFeed === 'synced'"))
-        .await
-        .unwrap();
-    f.wait_for(&format!(
-        "(() => {{ const g = document.getElementById('live-grid'); return !!g && innerWidth === {width} && g.dataset.total === '{n}' && document.querySelectorAll('.live-tile').length === Number(g.dataset.visible); }})()"
-    ))
-    .await
-    .unwrap();
-    f.page()
-        .evaluate(
-            "(() => { const g = document.getElementById('live-grid'); for (const [id, where] of [['before', 'beforebegin'], ['after', 'afterend']]) { const b = document.createElement('button'); b.id = id; b.textContent = id; g.insertAdjacentElement(where, b); } return true; })()",
-        )
-        .await
-        .unwrap();
-}
-
-/// CDP modifiers: Alt 1, Ctrl 2, Meta 4, Shift 8.
-async fn press_mod(page: &Session, key: &str, vk: u32, modifiers: u32) {
-    for kind in ["rawKeyDown", "keyUp"] {
-        page.send(
-            "Input.dispatchKeyEvent",
-            json!({ "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": vk, "modifiers": modifiers }),
-        )
-        .await
-        .unwrap();
-    }
-}
-
-async fn press(page: &Session, key: &str, vk: u32, shift: bool) {
-    press_mod(page, key, vk, if shift { 8 } else { 0 }).await;
-}
-
-async fn active(page: &Session) -> Value {
-    page.evaluate(ACTIVE).await.unwrap()
-}
-
-async fn wait_active(f: &Fixture, expect: &str) {
-    f.wait_for(&format!("{ACTIVE} === {}", json!(expect)))
-        .await
-        .unwrap();
-}
-
-async fn focus(f: &Fixture, selector: &str) {
-    f.page()
-        .evaluate(&format!(
-            "document.querySelector({}).focus()",
-            json!(selector)
-        ))
-        .await
-        .unwrap();
-}
-
-fn link_of(camera: &str) -> String {
-    format!(".live-tile[data-camera-id=\"{camera}\"] .tile-open")
-}
+use wardenlens_e2e::{EventSeed, Fixture, LiveHub, Session, World, dist, password};
 
 /// At 360 px (one tile shown) a keyboard user Tabs onto the only tile, then motion on an overflow camera arrives: the pin keeps
 /// the focused tile. Returns (the focused, pinned camera, the mover waiting in the overflow).
@@ -232,20 +109,6 @@ async fn with_live_world(world: World, body: impl AsyncFnOnce(&Fixture)) {
     .expect("the test hung");
 }
 
-async fn centre(page: &Session, selector: &str) -> (f64, f64) {
-    let at = page
-        .evaluate(&format!(
-            "(() => {{ const b = document.querySelector({}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; }})()",
-            json!(selector)
-        ))
-        .await
-        .unwrap();
-    (
-        at.get(0).and_then(Value::as_f64).unwrap(),
-        at.get(1).and_then(Value::as_f64).unwrap(),
-    )
-}
-
 /// A mouse event of `kind` with `button` ("left", "middle", "right") at (x, y).
 async fn mouse_at(page: &Session, kind: &str, x: f64, y: f64, button: &str) {
     let buttons = match (kind, button) {
@@ -260,12 +123,6 @@ async fn mouse_at(page: &Session, kind: &str, x: f64, y: f64, button: &str) {
     )
     .await
     .unwrap();
-}
-
-async fn tiles(page: &Session) -> Value {
-    page.evaluate("[...document.querySelectorAll('.live-tile')].map((t) => t.dataset.cameraId)")
-        .await
-        .unwrap()
 }
 
 /// Records the camera of the tile each event of `kinds` lands on, in `window.__seen`.
@@ -498,8 +355,9 @@ async fn a_press_on_the_pinned_tile_dragged_off_ends_the_pin() {
     .await;
 }
 
-/// The window listeners of the live page (keydown, keyup, pointerdown, pointerup, click, blur, focus, visibilitychange) are
-/// removed when the page goes: two round trips to another section and back leave the same number as one visit.
+/// The window listeners of the live page (keydown, keyup, pointerdown, pointerup, pointermove, pointercancel, click, blur, focus,
+/// visibilitychange: 10 types) are removed when the page goes: two round trips to another section and back leave the same
+/// number as one visit.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn leaving_the_live_page_removes_its_window_listeners() {

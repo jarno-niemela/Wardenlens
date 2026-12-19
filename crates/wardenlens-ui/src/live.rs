@@ -37,8 +37,8 @@ use crate::stream::plan::{Profile, is_swipe_down};
 use crate::stream::{Mode, Role};
 use crate::tiles::{
     FocusKey, GridPrefs, Load, Notice, TileState, click_is_keyboard, dedupe_by_id, dom_slots, flag,
-    focus_step, hooks, keyboard_fresh, may_start_refresh, offline_time_text, order, restore_target,
-    stale_text, tab_stop, tile_profile, tile_state, tile_streams,
+    focus_step, hooks, keyboard_fresh, may_start_refresh, offline_time_text, order, press_is_of,
+    restore_target, stale_text, tab_stop, tile_profile, tile_state, tile_streams,
 };
 use crate::web::{
     SizeObserver, ViewObserver, VisibilityWatch, focus_came_from_after, focus_left_grid,
@@ -561,29 +561,35 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // How the focus got here (#619, #706). `keyboard` is `true` once a navigation key (Tab, an arrow in the grid, Home, End, no
     // Ctrl/Alt/Meta) has been pressed, and `false` before any has been. It ends on: a pointer click (`detail` and `pointerType`
     // say a pointer made it, not Enter or Space on a link or button); a focus move that came with a pointer press (a drag off the
-    // tile, Ctrl+click on macOS, a long press, which make no click); a right or middle press, once it is over (`pointerup`, after
-    // `mouseup` and `auxclick`, so the pinned tile stays under the pointer for the whole gesture); and `KEYBOARD_IDLE_MS` with no
+    // tile, Ctrl+click on macOS, a long press, which make no click); a right or middle press, once it is over (`pointerup`, or
+    // the `pointermove` with no button down of a release the page never saw, both of the pointer that made the press, after
+    // `mouseup` and `auxclick`, so the pinned tile stays under the pointer for the whole gesture); a mouse or pen press the
+    // browser took over (`pointercancel` of that pointer; a cancelled touch changes nothing); and `KEYBOARD_IDLE_MS` with no
     // key down (a wall display nobody is at). Unknown is not keyboard: focus a script placed (a close that restores it, a deep
-    // link) never pins on its own. `last_key` is the clock of the last key down; and whether the window has focus: a blurred
-    // window is not navigating.
+    // link) never pins on its own. A mode that has ended never comes back by itself: only a navigation key turns it on again.
+    // `last_key` is the clock of the last key down; and whether the window has focus: a blurred window is not navigating.
     let keyboard = RwSignal::new(false);
     let last_key = RwSignal::new(now_ms());
-    // A pointer press is down (set by `pointerdown`, cleared by `pointerup`, a key down or a blur): a focus move while it is set
-    // is the pointer's, whatever happens to the click. A plain cell, nothing renders from it.
+    // A pointer press is down (set by `pointerdown`, cleared by `pointerup`, `pointercancel` of its pointer, a key down or a
+    // blur): a focus move while it is set is the pointer's, whatever happens to the click. A plain cell, nothing renders from it.
     let pressing = StoredValue::new(false);
-    // The button of that press (`MouseEvent.button`), kept so that a release the page never sees (a context menu takes it) can be
-    // told from a left press and ended the same way: see `end_press`.
-    let pressed_button = StoredValue::new(None::<i16>);
+    // The pointer (`PointerEvent.pointerId`) and button (`MouseEvent.button`) of that press, kept so that a release the page never
+    // sees (a context menu takes it) can be told from a left press and ended the same way (see `end_press`), and so that only
+    // that pointer's `pointermove`, `pointercancel` and `pointerup` end it: a pen hovering, or a touch cancelled, while a mouse
+    // button is held is another pointer's event.
+    let pressed_button = StoredValue::new(None::<(i32, i16)>);
     let window_focused = RwSignal::new(
         web_sys::window()
             .and_then(|w| w.document())
             .is_none_or(|d| d.has_focus().unwrap_or(true)),
     );
     // Keyboard mode that counts: set, in a focused window, with a key down in the last `KEYBOARD_IDLE_MS` (the page clock ticks
-    // every second, so the pin drops within a second of the limit). The count is paused while a full-screen view is open: see the
-    // clock effect below.
+    // every second, so the pin drops within a second of the limit). The count is paused while a full-screen view is open (the
+    // user is watching, so a gap between ticks cannot end the mode under it): see the effect on `covered` below.
     let pin_on = Memo::new(move |_| {
-        keyboard.get() && window_focused.get() && keyboard_fresh(last_key.get(), clock.get())
+        keyboard.get()
+            && window_focused.get()
+            && (covered.get() || keyboard_fresh(last_key.get(), clock.get()))
     });
     // The tiles shown, in the order the grid shows them (motion first). A tile that holds keyboard focus is pinned (#619): when
     // motion would push it into the "+N more" overflow it keeps the last place instead, so a reorder never unmounts the element
@@ -633,13 +639,16 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let _ = shift_tab_down.try_set(bare_shift_tab);
         let _ = window_focused.try_set(true);
         // A key is the keyboard's: no pointer press is in progress any more. A mode that expired is over for good (a later key
-        // that is no navigation key must not bring it back), and any key down restarts the idle count.
+        // that is no navigation key must not bring it back), and any key down restarts the idle count. Under a full-screen view
+        // the count is paused, so the mode has not expired whatever the clock says (a sleep or a throttled tab can leave a gap
+        // of a minute or more): the effect on `covered` ended a mode that was stale when the view opened.
         let _ = pressing.try_set_value(false);
         let _ = pressed_button.try_set_value(None);
         let now = now_ms();
-        if !last_key
-            .try_get_untracked()
-            .is_some_and(|at| keyboard_fresh(at, now))
+        if !covered.try_get_untracked().unwrap_or(false)
+            && !last_key
+                .try_get_untracked()
+                .is_some_and(|at| keyboard_fresh(at, now))
         {
             let _ = keyboard.try_set(false);
         }
@@ -685,16 +694,20 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let _ = shift_tab_down.try_set(false);
         let _ = window_focused.try_set(true);
         let _ = pressing.try_set_value(true);
-        let _ = pressed_button.try_set_value(Some(ev.button()));
+        let _ = pressed_button.try_set_value(Some((ev.pointer_id(), ev.button())));
     });
     let release_listener = window_event_listener(leptos::ev::pointerup, move |ev| {
-        end_press(ev.button());
+        // Another pointer's release (a pen lifted while a mouse button is held) is not this press's.
+        if press_is_of(pressed_button.try_get_value().flatten(), ev.pointer_id()) {
+            end_press(ev.button());
+        }
     });
     // A press whose release the page never sees (Chrome on Linux and macOS opens the context menu on a right press, and the menu
     // takes the release): a pointer event that reports no button down means the gesture is over.
     let move_listener = window_event_listener(leptos::ev::pointermove, move |ev| {
         if ev.buttons() == 0
-            && let Some(button) = pressed_button.try_get_value().flatten()
+            && let Some((pointer, button)) = pressed_button.try_get_value().flatten()
+            && pointer == ev.pointer_id()
         {
             end_press(button);
         }
@@ -702,6 +715,9 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // The browser took a mouse or pen press over (a link dragged off its tile): no `pointerup` and no `click` come. That is a
     // pointer's gesture, and it ends keyboard mode. A cancelled touch (a scroll, a palm) changes nothing (#619): the pin stays.
     let cancel_listener = window_event_listener(leptos::ev::pointercancel, move |ev| {
+        if !press_is_of(pressed_button.try_get_value().flatten(), ev.pointer_id()) {
+            return;
+        }
         if ev.pointer_type() != "touch" && pressing.try_get_value().unwrap_or(false) {
             let _ = keyboard.try_set(false);
         }
@@ -846,15 +862,30 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             }
         });
     };
-    // The idle count follows the page clock (#706). While a full-screen view is open it is paused: the user is watching, not away,
-    // the grid is covered, and the tile that opened the view must still be shown when it closes (focus goes back to it, #619), so
-    // every tick counts as a key. A wall clock that stepped back (NTP, a user) must not hold the mode past the limit either: the
-    // count restarts from the earlier instant, so the step costs at most the limit.
+    // The idle count follows the page clock (#706). While a full-screen view is open it is paused (`pin_on` holds whatever the
+    // count says): the user is watching, not away, the grid is covered, and the tile that opened the view must still be shown
+    // when it closes (focus goes back to it, #619). Nothing ticks the count while covered, so a gap between ticks cannot end a
+    // live hold, and a mode that had expired before the view opened is ended when it opens (a view opened by the Forward button
+    // must not bring it back). When the view closes the count restarts: the mode lasts the limit from then. A wall clock that
+    // stepped back (NTP, a user) must not hold the mode past the limit either: the count restarts from the earlier instant, so
+    // the step costs at most the limit.
+    Effect::new(move |was_covered: Option<bool>| {
+        let now = covered.get();
+        if now && was_covered != Some(true) {
+            if !last_key
+                .try_get_untracked()
+                .is_some_and(|at| keyboard_fresh(at, now_ms()))
+            {
+                let _ = keyboard.try_set(false);
+            }
+        } else if !now && was_covered == Some(true) {
+            let _ = last_key.try_set(now_ms());
+        }
+        now
+    });
     Effect::new(move |_| {
         let at = clock.get();
-        if covered.get_untracked() {
-            let _ = last_key.try_set(now_ms());
-        } else if last_key.try_get_untracked().is_some_and(|k| k > at) {
+        if !covered.get_untracked() && last_key.try_get_untracked().is_some_and(|k| k > at) {
             let _ = last_key.try_set(at);
         }
     });

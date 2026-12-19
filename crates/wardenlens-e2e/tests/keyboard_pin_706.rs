@@ -12,136 +12,13 @@ mod common;
 
 use std::time::Duration;
 
-use common::GUARD;
-use serde_json::{Value, json};
-use wardenlens_core::live::ClientClass;
-use wardenlens_core::user::Role;
-use wardenlens_e2e::{
-    EventSeed, Fixture, LiveHub, Run, START_UNIX_MS, Session, Theme, World, dist, password,
+use common::{
+    GUARD, MIN, PAGE, T0, VISUAL, active, centre, focus, link_of, open_live, open_motion, press,
+    sign_in, three_world, tiles, wait_active,
 };
-
-const READY: &str = "document.documentElement.getAttribute('data-wl-ready')";
-const PAGE: &str = "document.getElementById('live-page')";
-const MIN: i64 = 60_000;
-const T0: i64 = START_UNIX_MS;
-const ACTIVE: &str = "(() => { const a = document.activeElement; return a?.closest?.('.live-tile')?.dataset.cameraId ?? (a?.id || a?.tagName); })()";
-/// Tiles in visual order (by `data-position`).
-const VISUAL: &str = "[...document.querySelectorAll('.live-tile')].sort((a, b) => Number(a.dataset.position) - Number(b.dataset.position)).map((t) => t.dataset.cameraId)";
-
-fn three_world() -> World {
-    let run = Run {
-        ago_ms: 10 * MIN,
-        segments: 30,
-    };
-    World::new()
-        .with_user("viewer-1", Role::Viewer)
-        .unwrap()
-        .with_camera_and_sub("cam-sub", "Front door")
-        .unwrap()
-        .with_camera("cam-main", "Garage")
-        .unwrap()
-        .with_camera("cam-yard", "Back yard")
-        .unwrap()
-        .with_recordings("cam-main", &[run])
-        .unwrap()
-        .with_recordings("cam-yard", &[run])
-        .unwrap()
-        .with_events()
-}
-
-fn open_motion(f: &Fixture, eid: u64, camera: &str) {
-    f.world()
-        .open_event(&EventSeed {
-            id: eid,
-            camera,
-            kind: "motion",
-            started_at_ms: T0 - MIN,
-            ended_at_ms: None,
-        })
-        .unwrap();
-}
-
-async fn sign_in(f: &Fixture) {
-    f.open("/login").await.unwrap();
-    f.wait_for(&format!("{READY} === 'login'")).await.unwrap();
-    let body = json!({ "username": "viewer-1", "password": password() }).to_string();
-    let status = f
-        .page()
-        .evaluate_awaited(&format!(
-            "fetch('/api/v1/session', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: {body:?} }}).then((r) => r.text().then(() => r.status))"
-        ))
-        .await
-        .unwrap();
-    assert_eq!(status, 200, "the login");
-}
-
-async fn open_live(f: &Fixture, width: u32, n: usize) {
-    // Headless Chrome gives the page no system focus, and then `focus()` fires no focus events; emulate a focused window.
-    f.page()
-        .send(
-            "Emulation.setFocusEmulationEnabled",
-            json!({ "enabled": true }),
-        )
-        .await
-        .unwrap();
-    f.open("/live").await.unwrap();
-    f.wait_for(&format!("{READY} === 'live'")).await.unwrap();
-    f.set_view(width, Theme::Light).await.unwrap();
-    f.wait_for(&format!("{PAGE}?.dataset.motionFeed === 'synced'"))
-        .await
-        .unwrap();
-    f.wait_for(&format!(
-        "(() => {{ const g = document.getElementById('live-grid'); return !!g && innerWidth === {width} && g.dataset.total === '{n}' && document.querySelectorAll('.live-tile').length === Number(g.dataset.visible); }})()"
-    ))
-    .await
-    .unwrap();
-    f.page()
-        .evaluate(
-            "(() => { const g = document.getElementById('live-grid'); for (const [id, where] of [['before', 'beforebegin'], ['after', 'afterend']]) { const b = document.createElement('button'); b.id = id; b.textContent = id; g.insertAdjacentElement(where, b); } return true; })()",
-        )
-        .await
-        .unwrap();
-}
-
-/// CDP modifiers: Alt 1, Ctrl 2, Meta 4, Shift 8.
-async fn press_mod(page: &Session, key: &str, vk: u32, modifiers: u32) {
-    for kind in ["rawKeyDown", "keyUp"] {
-        page.send(
-            "Input.dispatchKeyEvent",
-            json!({ "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": vk, "modifiers": modifiers }),
-        )
-        .await
-        .unwrap();
-    }
-}
-
-async fn press(page: &Session, key: &str, vk: u32, shift: bool) {
-    press_mod(page, key, vk, if shift { 8 } else { 0 }).await;
-}
-
-async fn active(page: &Session) -> Value {
-    page.evaluate(ACTIVE).await.unwrap()
-}
-
-async fn wait_active(f: &Fixture, expect: &str) {
-    f.wait_for(&format!("{ACTIVE} === {}", json!(expect)))
-        .await
-        .unwrap();
-}
-
-async fn focus(f: &Fixture, selector: &str) {
-    f.page()
-        .evaluate(&format!(
-            "document.querySelector({}).focus()",
-            json!(selector)
-        ))
-        .await
-        .unwrap();
-}
-
-fn link_of(camera: &str) -> String {
-    format!(".live-tile[data-camera-id=\"{camera}\"] .tile-open")
-}
+use serde_json::json;
+use wardenlens_core::live::ClientClass;
+use wardenlens_e2e::{EventSeed, Fixture, LiveHub, Session, dist};
 
 /// At 360 px (one tile shown) a keyboard user Tabs onto the only tile, then motion on an overflow camera arrives: the pin keeps
 /// the focused tile. Returns (the focused, pinned camera, the mover waiting in the overflow).
@@ -205,26 +82,6 @@ async fn with_live(body: impl AsyncFnOnce(&Fixture)) {
     })
     .await
     .expect("the test hung");
-}
-
-async fn centre(page: &Session, selector: &str) -> (f64, f64) {
-    let at = page
-        .evaluate(&format!(
-            "(() => {{ const b = document.querySelector({}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; }})()",
-            json!(selector)
-        ))
-        .await
-        .unwrap();
-    (
-        at.get(0).and_then(Value::as_f64).unwrap(),
-        at.get(1).and_then(Value::as_f64).unwrap(),
-    )
-}
-
-async fn tiles(page: &Session) -> Value {
-    page.evaluate("[...document.querySelectorAll('.live-tile')].map((t) => t.dataset.cameraId)")
-        .await
-        .unwrap()
 }
 
 /// A right press and release at (x, y).
@@ -398,6 +255,123 @@ async fn a_right_click_on_the_pinned_tile_ends_the_pin_when_it_is_over() {
         .unwrap_or_else(|e| {
             panic!("a right click on {shown} left it pinned; {mover} never shown: {e}")
         });
+    })
+    .await;
+}
+
+async fn two_frames(page: &Session) {
+    page.evaluate_awaited(
+        "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))",
+    )
+    .await
+    .unwrap();
+}
+
+/// A mouse event of `kind` with the right button at (x, y).
+async fn right_at(page: &Session, kind: &str, x: f64, y: f64) {
+    let buttons = if kind == "mouseReleased" { 0 } else { 2 };
+    page.send(
+        "Input.dispatchMouseEvent",
+        json!({ "type": kind, "x": x, "y": y, "button": "right", "buttons": buttons, "clickCount": 1 }),
+    )
+    .await
+    .unwrap();
+}
+
+/// A right press is held on the pinned tile, and `stray` (a script, standing for another pointer's event: a pointer id that is not
+/// the mouse's) is dispatched on the window meanwhile. The mouse's own release is then lost (a move with no button down, as the
+/// context menu leaves it): the press is still tracked, so that move ends it, the keyboard mode ends and the newest mover takes
+/// the place.
+async fn a_stray_pointer_event_does_not_clear_a_held_mouse_press(stray: &str) {
+    with_live(async |f| {
+        let (shown, mover) = keyboard_pin_one_tile(f).await;
+        let page = f.page();
+        let (x, y) = centre(&page, &link_of(&shown)).await;
+        let (ax, ay) = centre(&page, "#after").await;
+        right_at(&page, "mousePressed", x, y).await;
+        two_frames(&page).await;
+        page.evaluate(&format!("window.dispatchEvent({stray}); true"))
+            .await
+            .unwrap();
+        two_frames(&page).await;
+        for (mx, my) in [(ax, ay), (x, y)] {
+            page.send(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": mx, "y": my, "button": "none", "buttons": 0 }),
+            )
+            .await
+            .unwrap();
+            two_frames(&page).await;
+        }
+        let shown_mover = f
+            .wait_for(&format!(
+                "document.querySelector('.live-tile')?.dataset.cameraId === {}",
+                json!(mover)
+            ))
+            .await;
+        assert!(
+            shown_mover.is_ok(),
+            "{stray} cleared the mouse press on {shown}; {mover} never shown: {shown_mover:?}"
+        );
+    })
+    .await;
+}
+
+/// A touch that the browser cancels while a mouse button is held is another pointer's event: it must not clear the mouse press.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_touch_cancel_does_not_clear_a_held_mouse_press() {
+    a_stray_pointer_event_does_not_clear_a_held_mouse_press(
+        "new PointerEvent('pointercancel', { pointerType: 'touch', pointerId: 4242, isPrimary: true })",
+    )
+    .await;
+}
+
+/// A pen lifted while a mouse button is held is another pointer's event: it must not clear the mouse press.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_pen_release_does_not_clear_a_held_mouse_press() {
+    a_stray_pointer_event_does_not_clear_a_held_mouse_press(
+        "new PointerEvent('pointerup', { pointerType: 'pen', pointerId: 4243, isPrimary: true, button: 0 })",
+    )
+    .await;
+}
+
+/// A full-screen view watched through a gap of five minutes between page-clock ticks (a sleep, a throttled tab), a key pressed
+/// under it, then closed with Escape: the mode was live all along (the count is paused under the view, and the key is no sign of
+/// an expired mode), so the pin still holds the opener, and focus is on it.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_key_pressed_under_a_view_after_a_long_tick_gap_keeps_the_hold() {
+    with_live(async |f| {
+        let (shown, mover) = keyboard_pin_one_tile(f).await;
+        let page = f.page();
+        let down = json!({ "type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r" });
+        let up =
+            json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 });
+        for params in [down, up] {
+            page.send("Input.dispatchKeyEvent", params).await.unwrap();
+        }
+        f.wait_for(&format!(
+            "location.pathname === {} && !!document.getElementById('live-full')",
+            json!(format!("/live/{shown}"))
+        ))
+        .await
+        .unwrap();
+        advance_and_tick(f, Duration::from_millis(5 * MIN.unsigned_abs())).await;
+        // Any key counts as a key down; a letter is no navigation key and no shortcut of the view.
+        press(&page, "x", 88, false).await;
+        two_frames(&page).await;
+        press(&page, "Escape", 27, false).await;
+        f.wait_for("location.pathname === '/live' && !document.getElementById('live-full')")
+            .await
+            .unwrap();
+        two_frames(&page).await;
+        assert_eq!(
+            (tiles(&page).await, active(&page).await),
+            (json!([shown.clone()]), json!(shown.clone())),
+            "a key under the view after a five-minute tick gap ended the hold on {shown} (mover {mover})"
+        );
     })
     .await;
 }
