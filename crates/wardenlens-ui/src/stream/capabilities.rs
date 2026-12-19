@@ -8,8 +8,8 @@
 //! * `recommended`: exactly `http` or `ws`, and it must be one of the document's own `transports` (a `remote` client told
 //!   `http` contradicts itself, and is ignored);
 //! * `limits.live_streams_per_connection`: an integer from 1 to 10, the range of ADR 0008 section 7;
-//! * `limits.recap_window_secs` (#618): a whole number of seconds from 1 to [`MAX_RECAP_WINDOW_SECS`], the server's recap
-//!   window. A value that is not set falls back to the page's default window (`motion::RECAP_WINDOW_FALLBACK_MS`).
+//! * `limits.recap_window_secs` (#618): a whole number of seconds from [`MIN_RECAP_WINDOW_SECS`] to [`MAX_RECAP_WINDOW_SECS`], the
+//!   server's recap window (its own range, so a value the server could not have configured is not believed). A value that is not set falls back to the page's default window (`motion::RECAP_WINDOW_FALLBACK_MS`).
 //!
 //! Nothing else of the document steers anything. No value read here is ever larger than [`MAX_LIVE_STREAMS`] (live tiles) or
 //! [`MAX_RECAP_WINDOW_SECS`] (the recap window).
@@ -22,10 +22,13 @@ use super::plan::Transport;
 pub const MIN_LIVE_STREAMS: u64 = 1;
 /// The most live sub-cap the server accepts as configuration; a larger value in a document is not trusted.
 pub const MAX_LIVE_STREAMS: u64 = 10;
+/// The shortest recap window the page trusts, seconds: the bottom of the server's `recap.window_secs` range (60 to 3600, ADR
+/// 0008 section 10; #724 narrowed it from 1 to match). A smaller value is not trusted (the page then uses its fallback).
+pub const MIN_RECAP_WINDOW_SECS: u32 = 60;
 /// The longest recap window the page trusts, seconds: the top of the server's `recap.window_secs` range (60 to 3600, ADR 0008
 /// section 10). A larger value in a document is not trusted: believing one would ask the server for events it refuses, and it
 /// bounds the page's arithmetic (SEC-2).
-pub const MAX_RECAP_WINDOW_SECS: u64 = 3600;
+pub const MAX_RECAP_WINDOW_SECS: u32 = 3600;
 /// How many entries of `transports` are looked at (the list is open, but a page knows two names).
 pub const MAX_TRANSPORTS: usize = 16;
 
@@ -36,7 +39,7 @@ pub struct Capabilities {
     pub recommended: Option<Transport>,
     /// How many HTTP live tiles one connection may carry (1 to 10).
     pub live_streams_per_connection: Option<usize>,
-    /// The server's recap window, seconds (1 to [`MAX_RECAP_WINDOW_SECS`]); `None`: the page uses its fallback (#618).
+    /// The server's recap window, seconds ([`MIN_RECAP_WINDOW_SECS`] to [`MAX_RECAP_WINDOW_SECS`]); `None`: the page uses its fallback (#618).
     pub recap_window_secs: Option<u32>,
 }
 
@@ -77,8 +80,8 @@ impl Capabilities {
             .get("limits")
             .and_then(|limits| limits.get("recap_window_secs"))
             .and_then(Value::as_u64)
-            .filter(|n| (1..=MAX_RECAP_WINDOW_SECS).contains(n))
-            .and_then(|n| u32::try_from(n).ok());
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (MIN_RECAP_WINDOW_SECS..=MAX_RECAP_WINDOW_SECS).contains(n));
         Self {
             recommended,
             live_streams_per_connection,

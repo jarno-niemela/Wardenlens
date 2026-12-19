@@ -18,7 +18,9 @@ use wardenlens_ui::api::types::EventDto;
 use wardenlens_ui::motion::{
     MAX_RECAP_TILES, MotionStore, RECAP_WINDOW_FALLBACK_MS, RecapLedger, window_ms,
 };
-use wardenlens_ui::stream::capabilities::{Capabilities, MAX_RECAP_WINDOW_SECS};
+use wardenlens_ui::stream::capabilities::{
+    Capabilities, MAX_RECAP_WINDOW_SECS, MIN_RECAP_WINDOW_SECS,
+};
 
 const NOW: i64 = 1_768_478_400_000;
 const SEC: i64 = 1_000;
@@ -45,12 +47,13 @@ fn doc_with(window: &str) -> Value {
 
 // ---- parsing ------------------------------------------------------------------------------------------------------------
 
-/// Every hostile spelling a broken or foreign server could send: only a JSON integer from 1 to 3600 is a window, and a bad
+/// Every hostile spelling a broken or foreign server could send: only a JSON integer from 60 (the server's own floor, #724) to 3600 is a window, and a bad
 /// window never spoils the neighbouring `live_streams_per_connection`.
 #[test]
-fn only_an_integer_from_1_to_3600_is_a_window_whatever_the_spelling() {
+fn only_an_integer_from_60_to_3600_is_a_window_whatever_the_spelling() {
     let table: &[(&str, Option<u32>)] = &[
-        ("1", Some(1)),
+        ("1", None),
+        ("59", None),
         ("60", Some(60)),
         ("600", Some(600)),
         ("3600", Some(3600)),
@@ -130,7 +133,7 @@ fn the_window_is_read_only_from_limits_recap_window_secs() {
     );
 }
 
-/// No value the parser lets through is above the documented cap, or zero.
+/// No value the parser lets through is above the documented cap or below the server's own floor (60, #724).
 #[test]
 fn every_accepted_window_is_inside_the_cap() {
     for n in (0_u64..=4000).chain([u64::from(u32::MAX), u64::MAX]) {
@@ -139,12 +142,15 @@ fn every_accepted_window_is_inside_the_cap() {
         match got {
             Some(s) => {
                 assert!(
-                    s >= 1 && u64::from(s) <= MAX_RECAP_WINDOW_SECS,
+                    (MIN_RECAP_WINDOW_SECS..=MAX_RECAP_WINDOW_SECS).contains(&s),
                     "{n} read as {s}"
                 );
                 assert_eq!(u64::from(s), n);
             }
-            None => assert!(n == 0 || n > MAX_RECAP_WINDOW_SECS, "{n} refused"),
+            None => assert!(
+                n < u64::from(MIN_RECAP_WINDOW_SECS) || n > u64::from(MAX_RECAP_WINDOW_SECS),
+                "{n} refused"
+            ),
         }
     }
 }
@@ -176,7 +182,9 @@ fn document_to_store_gives_the_server_window_or_the_fallback() {
     for (spelling, want_ms) in [
         ("120", 120_000),
         ("3600", 3_600_000),
-        ("1", 1_000),
+        ("60", 60_000),
+        ("59", RECAP_WINDOW_FALLBACK_MS),
+        ("1", RECAP_WINDOW_FALLBACK_MS),
         ("0", RECAP_WINDOW_FALLBACK_MS),
         ("3601", RECAP_WINDOW_FALLBACK_MS),
         ("-5", RECAP_WINDOW_FALLBACK_MS),
