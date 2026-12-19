@@ -324,15 +324,21 @@ mod tests {
         assert!(near(got[2], Some(1.85)), "{got:?}");
     }
 
-    /// The tolerance of "the same end", at -1, exact and +1 around it.
+    /// The tolerance of "the same end", at -1, exact and +1 around it. The ends are exact in binary (`0.0` and a multiple of
+    /// `SAME_EDGE` from it), so the difference is exactly the tolerance.
     #[test]
     fn the_same_end_is_within_one_micro_second_of_the_remembered() {
         let at = |edge: f64| -> Vec<(f64, f64)> { vec![(0.0, edge)] };
-        for (delta, held) in [(0.0, true), (SAME_EDGE, true), (SAME_EDGE * 2.0, false)] {
-            let first = at(10.0);
-            let second = at(10.0 + delta);
-            let (_, memory) = decide_remembering(EdgeMemory::default(), 11.0, &first);
-            let (d, _) = decide_remembering(memory, 11.0, &second);
+        for (delta, held) in [
+            (0.0, true),
+            (SAME_EDGE / 2.0, true),
+            (SAME_EDGE, true),
+            (SAME_EDGE * 2.0, false),
+        ] {
+            let first = at(0.0);
+            let second = at(delta);
+            let (_, memory) = decide_remembering(EdgeMemory::default(), 1.0, &first);
+            let (d, _) = decide_remembering(memory, 1.0, &second);
             assert_eq!(d.seek_to.is_none(), held, "delta {delta}");
         }
     }
