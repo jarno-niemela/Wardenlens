@@ -824,6 +824,82 @@ mod asset_deadline_737 {
         }
     }
 
+    fn ui_of(n: usize) -> UiAssets {
+        use super::{UiFile, entry};
+        let data = vec![b'z'; n];
+        let mut e = entry("index.html", &data);
+        e["name"] = "index.html".into();
+        UiAssets::new(
+            &manifest(&[e]),
+            vec![UiFile {
+                name: "index.html".to_owned(),
+                raw: Bytes::from(data),
+                gzip: None,
+            }],
+        )
+        .unwrap()
+    }
+
+    /// The body is a run of `CHUNK`-sized frames (the last one shorter), its `size_hint` is
+    /// exact at every step and it reports the end of the stream only once the last chunk is
+    /// taken, so the guard it holds lives until hyper has taken the last chunk. Sizes around the
+    /// chunk boundary: -1, exact, +1, a multiple and a multiple +1.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_is_chunked_and_ends_only_after_its_last_chunk() {
+        use crate::ui::serve::CHUNK;
+        use http_body::Body as _;
+        for (n, frames) in [
+            (1, 1),
+            (CHUNK - 1, 1),
+            (CHUNK, 1),
+            (CHUNK + 1, 2),
+            (3 * CHUNK, 3),
+            (3 * CHUNK + 1, 4),
+        ] {
+            let ui = ui_of(n);
+            let (req, mut end) = request(Method::GET, "/");
+            let mut body = serve(Some(&ui), &req).into_body();
+            let mut sizes = Vec::new();
+            let mut left = n;
+            loop {
+                assert_eq!(
+                    body.size_hint().exact(),
+                    Some(u64::try_from(left).unwrap()),
+                    "n {n}"
+                );
+                assert_eq!(body.is_end_stream(), left == 0, "n {n}, left {left}");
+                // Before the last chunk is taken the guard is alive: a deadline would fire.
+                let Some(frame) = body.frame().await else {
+                    break;
+                };
+                let data = frame.unwrap().into_data().unwrap();
+                left -= data.len();
+                sizes.push(data.len());
+            }
+            assert_eq!(sizes.len(), frames, "n {n}: {sizes:?}");
+            assert!(sizes.iter().all(|s| *s <= CHUNK && *s > 0), "n {n}");
+            assert_eq!(sizes.iter().sum::<usize>(), n);
+            assert!(!aborted_within(&mut end, LIMIT / 2).await, "n {n}");
+            drop(body);
+        }
+    }
+
+    /// The guard is alive while chunks are still to be taken: a body held mid-way past the
+    /// deadline aborts the connection; the same body taken to its end in time does not.
+    #[tokio::test(start_paused = true)]
+    async fn the_guard_lives_until_the_last_chunk_is_taken() {
+        use crate::ui::serve::CHUNK;
+        let ui = ui_of(4 * CHUNK);
+        let (req, mut end) = request(Method::GET, "/");
+        let mut body = serve(Some(&ui), &req).into_body();
+        for _ in 0..3 {
+            assert!(body.frame().await.is_some());
+        }
+        // Three of four chunks taken, the fourth not: still guarded.
+        assert!(aborted_within(&mut end, LIMIT + Duration::from_secs(1)).await);
+        drop(body);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_request_without_a_control_handle_is_served_without_a_deadline() {
         let ui = ui();
@@ -834,3 +910,5 @@ mod asset_deadline_737 {
         assert_eq!(got, Bytes::from_static(b"<hi/>"));
     }
 }
+
+mod asset_deadline_adv_737;

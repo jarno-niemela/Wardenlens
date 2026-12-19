@@ -434,18 +434,25 @@ async fn a_hyper_client_waiting_on_a_quiet_stream_is_kept_for_hours() {
     }
 }
 
+/// When the server closed a flow-controlled reader, and how much body it had read by then.
+#[derive(Debug)]
+struct Cut {
+    at: Duration,
+    data: usize,
+}
+
 /// A steady reader of a large body whose client grants stream and connection window 32 KiB at a
 /// time (h2's default 64 KiB windows, a `WINDOW_UPDATE` once half is consumed) reads `rate`
 /// bytes a second through a pipe that holds the whole window. Mid-body, the server is blocked by
 /// flow control, not by the socket, so no write progresses while the reader works through the
-/// buffered window; its `PING` waits behind it. Returns `Err` when the server closed it before
-/// `horizon`.
+/// buffered window; its `PING` waits behind it. Returns `Err` with the close time and the body
+/// bytes read when the server closed it before `horizon`.
 async fn flow_controlled_reader(
     window: u32,
     pipe: usize,
     rate: usize,
     horizon: Duration,
-) -> Result<usize, String> {
+) -> Result<usize, Cut> {
     let svc = Svc::start(
         None,
         HttpLimits {
@@ -503,10 +510,10 @@ async fn flow_controlled_reader(
             ungranted = 0;
         }
         if svc.stats.open() != 1 {
-            verdict = Err(format!(
-                "window {window}, pipe {pipe}, rate {rate} B/s: closed at {:?} with {data} body bytes read",
-                t0.elapsed()
-            ));
+            verdict = Err(Cut {
+                at: t0.elapsed(),
+                data,
+            });
             break;
         }
         verdict = Ok(data);
@@ -526,10 +533,17 @@ async fn flow_controlled_reader(
 async fn a_steady_flow_controlled_reader_is_cut_mid_body_the_documented_residual() {
     for (window, pipe, rate) in [(65_535, 256 * 1024, 1024), (1 << 20, 2 << 20, 16 * 1024)] {
         let verdict = flow_controlled_reader(window, pipe, rate, Duration::from_secs(150)).await;
+        let Err(cut) = verdict else {
+            panic!("window {window}, rate {rate}: the documented residual no longer holds");
+        };
+        // Cut mid-body by the keep-alive (last `DATA` write + 30 s, or `PING` 20 s + 10 s), on
+        // the paused clock: not at once, not at the horizon.
         assert!(
-            verdict.is_err(),
-            "window {window}, rate {rate}: the documented residual no longer holds: {verdict:?}"
+            cut.at >= Duration::from_secs(25) && cut.at <= Duration::from_secs(45),
+            "window {window}, rate {rate}: cut at {:?}, expected about 25-45 s",
+            cut.at
         );
+        assert!(cut.data > 0, "window {window}, rate {rate}: {cut:?}");
     }
 }
 
