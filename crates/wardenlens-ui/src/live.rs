@@ -630,14 +630,26 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
             .and_then(|w| w.document())
             .is_none_or(|d| d.has_focus().unwrap_or(true)),
     );
+    // Whether the mode was live when the view that now covers the grid opened, decided once, in the memo that reads `covered`, so
+    // that no effect's order matters: a view opened over a mode that had already expired must not hold the pin, not even for one
+    // reactive pass before the effect on `covered` ends the mode. `false` while nothing covers the grid.
+    let held_at_open = Memo::new(move |previous: Option<&bool>| {
+        covered.get()
+            && (previous == Some(&true)
+                || keyboard_fresh(last_key.get_untracked(), clock.get_untracked()))
+    });
     // Keyboard mode that counts: set, in a focused window, with a key down in the last `KEYBOARD_IDLE_MS` (the page clock ticks
     // every second, so the pin drops within a second of the limit). The count is paused while a full-screen view is open (the
     // user is watching, so a gap between ticks cannot end the mode under it): see the effect on `covered` below.
     let pin_on = Memo::new(move |_| {
-        keyboard.get()
-            && window_focused.get()
-            && (covered.get() || keyboard_fresh(last_key.get(), clock.get()))
+        // Every input is read on every run (no short-circuit): `held_at_open` keeps its state between runs and must see each
+        // change of `covered`, whether or not keyboard mode is set at that moment.
+        let (keyboard, focused) = (keyboard.get(), window_focused.get());
+        let (covered, held) = (covered.get(), held_at_open.get());
+        let fresh = keyboard_fresh(last_key.get(), clock.get());
+        keyboard && focused && ((covered && held) || fresh)
     });
+
     // The tiles shown, in the order the grid shows them (motion first). A tile that holds keyboard focus is pinned (#619): when
     // motion would push it into the "+N more" overflow it keeps the last place instead, so a reorder never unmounts the element
     // a keyboard user is on (focus would drop to the page). The pin applies only to keyboard focus in a focused window and ends
@@ -917,22 +929,32 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // stepped back (NTP, a user) must not hold the mode past the limit either: the count restarts from the earlier instant, so
     // the step costs at most the limit.
     Effect::new(move |was_covered: Option<bool>| {
-        let now = covered.get();
-        if now && was_covered != Some(true) {
+        let is_covered = covered.get();
+        if is_covered && was_covered != Some(true) {
             if !last_key
                 .try_get_untracked()
                 .is_some_and(|at| keyboard_fresh(at, now_ms()))
             {
                 let _ = keyboard.try_set(false);
             }
-        } else if !now && was_covered == Some(true) {
+        } else if !is_covered && was_covered == Some(true) {
             let _ = last_key.try_set(now_ms());
         }
-        now
+        is_covered
     });
+    // Each tick, with no view open: a mode whose count has run out ends here for good (before the clamp below, which would make
+    // a stale `last_key` look fresh again and bring the mode back), then a wall clock that stepped back restarts the count.
     Effect::new(move |_| {
         let at = clock.get();
-        if !covered.get_untracked() && last_key.try_get_untracked().is_some_and(|k| k > at) {
+        if covered.get_untracked() {
+            return;
+        }
+        let Some(key_at) = last_key.try_get_untracked() else {
+            return;
+        };
+        if !keyboard_fresh(key_at, at) {
+            let _ = keyboard.try_set(false);
+        } else if key_at > at {
             let _ = last_key.try_set(at);
         }
     });

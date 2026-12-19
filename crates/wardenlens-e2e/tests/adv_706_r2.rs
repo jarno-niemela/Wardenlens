@@ -409,8 +409,16 @@ async fn an_expired_keyboard_mode_does_not_come_back_through_a_view_opened_by_hi
         let at = now(&page).await + 2 * MIN;
         set_page_clock(f, at).await;
         wait_first_tile(f, &mover, "precondition: the pin expires").await;
+        watch_tiles(&page).await;
         page.evaluate("history.forward(); true").await.unwrap();
         wait_full(f, &shown).await;
+        two_frames(&page).await;
+        // The view opened over a mode that had expired: no reactive pass may hold the pin, so no tile is mounted or removed.
+        assert_eq!(
+            page.evaluate("window.__tiles").await.unwrap(),
+            json!([]),
+            "opening the view over an expired mode changed the tiles"
+        );
         set_page_clock(f, at + 1_000).await;
         set_page_clock(f, at + 2_000).await;
         press(&page, "Escape", 27, false).await;
