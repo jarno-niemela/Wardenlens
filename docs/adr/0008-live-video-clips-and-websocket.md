@@ -661,6 +661,18 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
   visible** (a background tab must not hold live permits); it opens at most `live_streams_per_connection` (the live sub-cap, 10) HTTP tiles and the rest
   over `wss` (a `503 use_ws` moves that tile to `wss`; a `503 connection_busy` on a clip, recap or download moves one of this page's HTTP tiles (if any) to `wss` and retries, section 4); after **3 `lagged` ends within 5 minutes** a tile falls back to `sub`,
   then to `mode=keyframes`; after 3 `restarted` within 60 s it switches to keyframes mode (section 1).
+  *Amended by #685 (a stalled stream is seeked at most once).* The seek rule above runs on every tick, and on a stream that
+  has stopped delivering it fired about five times a second: the buffer does not grow, the playhead keeps playing a few hundredths of a second past
+  the end of the newest range (measured: up to 0.05 s) before it stalls, "outside the buffered range" holds, and each seek back to `end - 0.15 s`
+  decoded a frame again (`getVideoPlaybackQuality().totalVideoFrames` rose on a frozen picture; CPU on a phone during a camera
+  outage). The policy now remembers the end of the newest range at its last seek and **does not seek again while the end is
+  still that one** (the same within 1 microsecond; an end that moved in either direction, including a trimmed or replaced
+  buffer, is a new one). It seeks again only when new media has moved the end *and* the existing rule (outside the buffered
+  ranges, or more than 1.0 s behind the end) still holds; a playhead at or inside the end, or within 1.0 s of it, is never
+  seeked, as before. The playback rate while a seek is held is 1.0. A stall stays visible by the existing rules and nothing
+  else: the picture freezes at the end of its media, the `<video>` reports `waiting`, and the tile keeps its state (the
+  connection is still open, so `data-stream-state` is `playing` until the server ends the stream or the session loop's own
+  rules reconnect). The pure policy is `stream::edge::decide_remembering`; the browser test is `tests/stall_685.rs`.
 
 ### 9. Measurement: latency of both transports in headless Chrome
 

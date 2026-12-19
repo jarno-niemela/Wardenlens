@@ -36,7 +36,7 @@ use crate::session::{
 use crate::stream::boxes::BoxReader;
 use crate::stream::capabilities::Capabilities;
 use crate::stream::capabilities_cache::{Cache as CapabilitiesCache, Failure, Step, push_bounded};
-use crate::stream::edge::{POLL_MS, TRIM_EVERY_MS, decide, trim_before};
+use crate::stream::edge::{EdgeMemory, POLL_MS, TRIM_EVERY_MS, decide_remembering, trim_before};
 use crate::stream::plan::{
     Answer, Backoff, Class, Escalation, Profile, Protocol, Transport, answer, ends_session,
     pick_transport_with, retry_wait_ms, ws_url,
@@ -1065,6 +1065,8 @@ struct PipeShared {
     opened: Cell<bool>,
     failed: Cell<bool>,
     ticks: Cell<u32>,
+    /// Where the live-edge policy last seeked (#685): it does not seek again until the buffered end moves.
+    edge: Cell<EdgeMemory>,
 }
 
 /// A `MediaSource` attached to a `<video>`, its `SourceBuffer`, the bounded queue in front of it and the live-edge
@@ -1096,6 +1098,7 @@ impl Pipe {
             opened: Cell::new(false),
             failed: Cell::new(false),
             ticks: Cell::new(0),
+            edge: Cell::new(EdgeMemory::default()),
         });
         let on_update = {
             let shared = Rc::clone(&shared);
@@ -1219,7 +1222,8 @@ fn tick(shared: &PipeShared) {
     let buffered: Vec<(f64, f64)> = (0..ranges.length())
         .filter_map(|i| Some((ranges.start(i).ok()?, ranges.end(i).ok()?)))
         .collect();
-    let decision = decide(current, &buffered);
+    let (decision, memory) = decide_remembering(shared.edge.get(), current, &buffered);
+    shared.edge.set(memory);
     if let Some(target) = decision.seek_to {
         video.set_current_time(target);
     }
