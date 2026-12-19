@@ -47,12 +47,13 @@ fn doc_with(window: &str) -> Value {
 
 // ---- parsing ------------------------------------------------------------------------------------------------------------
 
-/// Every hostile spelling a broken or foreign server could send: only a JSON integer from 1 to 3600 is a window, and a bad
+/// Every hostile spelling a broken or foreign server could send: only a JSON integer from 60 (the server's own floor, #724) to 3600 is a window, and a bad
 /// window never spoils the neighbouring `live_streams_per_connection`.
 #[test]
-fn only_an_integer_from_1_to_3600_is_a_window_whatever_the_spelling() {
+fn only_an_integer_from_60_to_3600_is_a_window_whatever_the_spelling() {
     let table: &[(&str, Option<u32>)] = &[
-        ("1", Some(1)),
+        ("1", None),
+        ("59", None),
         ("60", Some(60)),
         ("600", Some(600)),
         ("3600", Some(3600)),
@@ -181,7 +182,9 @@ fn document_to_store_gives_the_server_window_or_the_fallback() {
     for (spelling, want_ms) in [
         ("120", 120_000),
         ("3600", 3_600_000),
-        ("1", 1_000),
+        ("60", 60_000),
+        ("59", RECAP_WINDOW_FALLBACK_MS),
+        ("1", RECAP_WINDOW_FALLBACK_MS),
         ("0", RECAP_WINDOW_FALLBACK_MS),
         ("3601", RECAP_WINDOW_FALLBACK_MS),
         ("-5", RECAP_WINDOW_FALLBACK_MS),

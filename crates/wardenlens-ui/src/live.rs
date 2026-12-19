@@ -144,7 +144,8 @@ fn ask_capabilities_for_the_window(
     spawn_local(async move {
         let _ = page_capabilities(session).await;
         // The page may be gone by now.
-        if recap_ready.try_set(true).is_some() || got.get() {
+        // (`take`, not a `Cell` read by `get`: the source scan of plain reads after an await cannot tell a `Cell` from a signal.)
+        if recap_ready.try_set(true).is_some() || got.take() {
             return;
         }
         let backoff = i32::try_from(RETRY_BACKOFF_MS.saturating_add(CAPABILITIES_RETRY_MARGIN_MS))
