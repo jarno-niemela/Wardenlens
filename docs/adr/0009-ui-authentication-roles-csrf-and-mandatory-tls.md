@@ -9,7 +9,7 @@
   guard and the `aws-lc-rs`/`aws-lc-sys` ban) are superseded: the provider is `aws_lc_rs`, because only it has the hybrid group `X25519MLKEM768`.
 - Amends: ADR 0004 section 9 (API authentication, "no roles in v1", "no cookies", "no TLS in v1", the bind rules). ADR 0002 is not
   amended (it records camera protocols and says nothing about the API's own authentication); the back-reference is in ADR 0004 only.
-- Amended by ADR 0015 (#372): sections 5.3, 8.1, 8.7 and 8.8 and open risks 5 and 9 (the proxy listener `remote.proxy_listen`, its own peer key, HSTS unconditional on it, `trusted_proxies` must not hold loopback, the mode ceiling on the bind; ADR 0015 sections 1 to 4).
+- Amended by ADR 0015 (#372): sections 5.3, 8.1, 8.7 and 8.8 and open risks 5 and 9 (the proxy listener `remote.proxy_listen`, its own peer key, HSTS unconditional on it, `trusted_proxies` must not hold loopback with `remote.access = "tailscale"`, the mode ceiling on the bind; ADR 0015 sections 1 to 4).
 - Owns: cross-ADR rulings R1 (the `Origin` rule and its keys), R6 (`Secure` and HSTS) and the CSRF header of R2. ADR 0007, 0008 and
   0010 cite them. Defers to: ADR 0014 (operating modes, spike #345) and ADR 0015 (Tailscale, spike #372), which are named, not
   decided, here.
@@ -601,7 +601,7 @@ forwarding rules of ADR 0008 section 8 (the TCP peer unless it is in `api.truste
   name)`** (a random key, so the digest cannot be reversed by a dictionary of names, and a name typed as a password stays secret),
   never the name or the password; sampled one in 64 as the token failures are.
 
-> Amended by ADR 0015 (#372): the peer key of the scopes above is the listener a connection arrived on, and the proxy listener has its own key (ADR 0015 sections 1 and 4).
+> Amended by ADR 0015 (#372): a connection on the proxy listener has its own soft peer key, and the full-address key applies only to direct tailnet sources on a tailnet-bound listener (ADR 0015 section 4).
 
 ### 6. One authentication layer and one route table (SEC-10)
 
@@ -967,7 +967,7 @@ https origin.
   handshake signature is still verified against the pinned key; an expired leaf therefore passes the probe, consistent with risk 3), so it works for a
   loopback, wildcard or specific-address bind. No client in the workspace disables certificate verification.
 
-> Amended by ADR 0015 (#372): `api.trusted_proxies` must not hold loopback, and the tailnet deployment is the proxy listener (ADR 0015 sections 1 to 4).
+> Amended by ADR 0015 (#372): with `remote.access = "tailscale"` `api.trusted_proxies` must not hold loopback, and the tailnet deployment is the proxy listener (ADR 0015 sections 1 to 4).
 
 ### 9. What is logged and never logged
 
@@ -1082,6 +1082,7 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    browser logins for everybody with slow, malformed or reset logins (section 5.1); each such login costs its key one failure, but there is no per-host bound. **Docker bridge:** peers behind `docker-proxy` share one hard-limited gateway key (sections 5.1 and 8.8).
 
 > Amended by ADR 0015 (#372): the peer key behind `tailscale serve` is the proxy listener's own key (ADR 0015 section 4).
+
 6. **No common-password list**; length 12 and Argon2id are the only defence against a weak password. A follow-up may embed a
    small denylist.
 7. **Role and session facts live in the snapshot**, so a role change by the CLI applies within the poll bound, not instantly; a
@@ -1108,6 +1109,7 @@ ADR 0003's image already has (not re-verified for the Docker builder stage; #295
    alone, so a prefix address reachable by another path would let a LAN host pick its own buckets.
 
 > Amended by ADR 0015 (#372): the header trust of `tailscale serve` is answered by ADR 0015 (sections 1 and 4).
+
 10. **WebRTC** (spike #341) signals over this listener and so inherits sections 4 and 6; it adds no rule here.
 11. **Request-path index closures outside the authentication path are not yet bounded** (section 7 rule 4). **No index wedge is
     needed**: any holder of one credential (a viewer session or a bearer token) can loop request-then-close on a route that calls the
