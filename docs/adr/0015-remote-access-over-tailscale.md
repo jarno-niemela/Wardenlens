@@ -6,8 +6,9 @@
 - Amends: ADR 0004 section 9 (the bind rules: the mode ceiling, two new bind classes, `api.allow_public_bind`, the fate of `api.allow_cgnat_bind`; the
   health body gains the field `remote`), ADR 0008 section 8 (who is `Local` or `Remote`: the class of a tailnet peer is decided by the listener a
   connection arrived on, not by an address or a header), ADR 0009 sections 5.3, 8.1, 8.7 and 8.8 and open risks 5 and 9 (the proxy listener, the
-  peer key behind `tailscale serve`, HSTS on the proxy listener, the answers ADR 0009 asked this ADR for).
-- Constrains: ADR 0014 (#345, branch `docs/345-adr-0014-operating-modes`, not merged; read at its commit `a53c4d8` (the local worktree of that branch) on 2026-12-13; the commit that merges is cited when it lands). **ADR 0015 section 3 is authoritative for
+  peer key behind `tailscale serve`, HSTS on the proxy listener, the answers ADR 0009 asked this ADR for), ADR 0014 sections 2.1, 2.2, 3, 4.6 and 6 (the one
+  classifier and its two added classes, the tailnet and UPnP rows of the egress inventory, the `doctor_upnp` datagram arm, the inbound peer tables, the `api.allow_public_bind` config row; ADR 0014 carries them, section 12 here).
+- Constrains: ADR 0014 (#345, merged as commit `613c2c0`, PR #689; this ADR was written against its branch commit `a53c4d8`, read on 2026-12-13). **ADR 0015 section 3 is authoritative for
   the tailnet, arrival and bind rows, and ADR 0014 carries them; `LinkLocal` is decided by ADR 0014 section 2.1 (section 12 here).** Also ADR 0013 section 2 (staging is
   not exposed) and ADR 0016 section 5 row 23 (the `tailscale serve` front end: not observed, section 15 M12).
 - Number: **true when checked on 2026-12-13 against the local remote-tracking refs (no fetch that day)**: `origin/main` `docs/adr/` holds 0000 to 0013 and
@@ -369,7 +370,7 @@ itself, the manual external port scan of section 11 is the proof, and no mapping
   `Local`. Two defences: (1) a request carrying any `Tailscale-*` header on a non-proxy listener is `Remote` (presence only, never the value, like the
   forwarding headers); (2) #384's static test asserts that the serve target port equals the proxy port. **Residual R2:** a tagged client through a serve
   mapping pointed at the primary listener is not caught. It is the owner's configuration, and `wardenlens doctor` reports it where the LocalAPI allows (U9).
-- **Throttle key on the proxy listener (ADR 0009 section 5.3, risks 5 and 10; owner ruling Q2).** **Decided: a connection on the proxy listener has its own peer key, separate from the
+- **Throttle key on the proxy listener (ADR 0009 section 5.3, risks 5 and 9; owner ruling Q2).** **Decided: a connection on the proxy listener has its own peer key, separate from the
   loopback key, and that key is soft, exactly like the loopback key** (not hard): a clean (username, key) pair is always verified, and one login is in flight per key. Reasons: a hard key
   would let one tailnet device, or **one local process connecting to the proxy port**, burn 20 failures and make every tailnet login answer `429` for 15 minutes, which is the
   denial the owner accepted in Q2 turned into a lock-out; brute force stays bounded by the per-pair limit of 5 and the per-username hard ceiling of 100 of ADR 0009, which do not depend on the peer key.
@@ -608,7 +609,7 @@ address of the host (`<public-ipv4>` and each global IPv6 address): all TCP port
 Wardenlens port** (the primary port, the proxy port, 443, 8080, 8443) is open or filtered-open. A tailscaled UDP port may appear (U13, R3); it is not
 Wardenlens's and is reported to the owner as such. Also read `tailscale serve status` and `tailscale funnel status` (U23): only the one mapping, no funnel.
 
-### 12. Rows for ADR 0014 (#345, not merged: it must carry these)
+### 12. Rows for ADR 0014 (#345, merged as `613c2c0`: it must carry these)
 
 | purpose | minimum mode | peer classes | owner | enforcement |
 |---|---|---|---|---|
@@ -647,7 +648,7 @@ A comment on #345 carries these rows (posted by the controller with this ADR's m
 | 10 | peer-table rows overlapped (source `Private` with local `Public` matched both an admit and a refuse row) | explicit precedence: tables A, S and L, a refusal wins, every class named (section 3) |
 | 11 | a trusted LAN proxy's forwarded client address: ADR 0014 says "classified by the same tables", this ADR's first rounds said the live class only | rule F: the same tables, as a post-header 403 below `full` (section 3) |
 
-**ADR 0014 row-by-row check (re-read at `a53c4d8`, the local worktree of branch `docs/345-adr-0014-operating-modes`, on 2026-12-13; the merge commit is cited when it lands).** Sections 2.1, 2.2 (E1, E2, E15, E16), 3 and 6 agree with this ADR's sections 2, 3, 4 and 6: the classes and sets, arrival, table A deferred to this ADR, tables S and L, rule F including the undeterminable client, the funnel refusal and abort, the four inputs, every-gateway UPnP and the `LinkLocal` refusal. **The rows ADR 0014 must still carry, and nothing else differs:**
+**ADR 0014 row-by-row check (re-read at `a53c4d8`, the local worktree of branch `docs/345-adr-0014-operating-modes`, on 2026-12-13; merged as commit `613c2c0`, PR #689).** Sections 2.1, 2.2 (E1, E2, E15, E16), 3 and 6 agree with this ADR's sections 2, 3, 4 and 6: the classes and sets, arrival, table A deferred to this ADR, tables S and L, rule F including the undeterminable client, the funnel refusal and abort, the four inputs, every-gateway UPnP and the `LinkLocal` refusal. **The rows ADR 0014 must still carry, and nothing else differs:**
 
 1. **Section 4.6, UDP discovery (its line 249):** the `doctor_upnp` arm of `Connector::datagram`'s pass list (the row above): `send_to` `239.255.255.250:1900` and `[ff02::c]:1900`, `recv_from` from a `Private`, `UniqueLocal` or `LinkLocal` gateway for this arm only, and the outgoing-interface argument. Without it #386 cannot use the connector and the section 4.7 lint forbids bypassing it.
 2. **Line 182 (`WildcardUnjudged`):** it names only an unreadable interface list; the causes are unreadable, over the size cap, empty, and a `host LOCAL` prefix route that spans classes (section 2 here).

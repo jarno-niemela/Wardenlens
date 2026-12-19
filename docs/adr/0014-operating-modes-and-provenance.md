@@ -3,6 +3,7 @@
 - Status: proposed
 - Date: 2026-12-12 (revised on 2026-12-12 and 2026-12-13 after the owner's answers and ADR 0015's rounds; every ruling is recorded below)
 - Ticket: #345 (epic #343). Merged as commit `613c2c0` (PR #689, `docs(adr): ADR 0014 operating modes and code provenance (#345) (#689)`), after five verification rounds on the owner's standing rule (after 5 rounds merge and file a follow-up). **Round-5 follow-ups: #707** (this revision, 2026-12-16): the launcher of 9.6, the metadata deny set of 4.2 step 2a, the clamp of 5, the merge rows of 9.4 and wording fixes. #707 blocks #367, the launcher install, #346, #356 and #352.
+- Amendments: #346 (2026-12-18): 4.1 and 4.7, `ApprovedAddr::new` is a `disallowed-methods` entry allowed only in `crates/wardenlens-egress/src`; the constructor derives the class itself.
 - Amended by #366 (2026-12-18): 9.3 gains the `INSTALLED_SHA256=ABSENT` marker of the SEC-11 staged pin (a staged file waiting for its first install).
 - Number: `docs/adr/0014-*` was free on `origin/main` on 2026-12-12 (0013 and 0016 are merged; 0015, Tailscale, is its companion from spike #372).
   **#341 (WebRTC) has no number yet: it takes the next free one at the time it is written.**
@@ -18,6 +19,7 @@
   roles, CSRF, the reserved bootstrap key `mode` of 6.4 and the health field of 6.5), ADR 0012 section 8 (what it asked of this ADR), ADR 0013
   (the restream row), ADR 0016 (TLS provider).
 - Defers to: **ADR 0015** (#372, epic #371) for everything about Tailscale. This ADR owns only the mode rows for it.
+- Amended by ADR 0015 (#372): sections 2.1, 2.2, 3, 4.6 and 6 (the classifier gains `TailnetV6` and `Public`, the tailnet and UPnP inventory rows, the inbound peer tables A, S and L, and the `api.allow_public_bind` config row; ADR 0015 sections 3, 6, 11 and 12).
 
 Examples use only synthetic values: `192.0.2.x`, `*.invalid`, `nvr.example.ts.net`, `owner@example.invalid`, and placeholder model ids. No camera
 name, address, hostname, tailnet name or key of any real site appears here (ARCH-7, SEC-6).
@@ -93,6 +95,8 @@ govern other processes on the host (operating-system updates, time sync, contain
 
 #### 2.1 Peer classes: one classifier, ADR 0015's vocabulary
 
+> Amended by ADR 0015 (#372): the classes `TailnetV6` and `Public` are added to the classifier by ADR 0015 section 3.
+
 **There is one classifier**, the existing `config::bind::classify(IpAddr) -> BindClass` of ADR 0004 section 9, extended by **ADR 0015 section 3** with two classes (`TailnetV6`, carved out of `UniqueLocal` and tested first, and `Public`, carved out of `Refused`). **ADR 0015 owns those two definitions and the registry list for `Public`; this ADR uses them unchanged.** #346 and #358 call that function; there is no second classifier and no `classify_peer`. The classes, with this ADR's first-draft names in the last column (the draft is gone; the column is only for readers of the first review):
 
 | Class (ADR 0015 / `bind.rs`) | Members | First-draft name here |
@@ -116,6 +120,8 @@ An IPv4-mapped IPv6 address is classified by its IPv4 form. A scope id is ignore
 The test of the classifier is a table over every registry entry plus the boundary addresses on both sides of each range, and it fails if a class is added without a row (TEST-9). The tasks that change `bind.rs` are ADR 0015's; this ADR adds no class.
 
 #### 2.2 The inventory
+
+> Amended by ADR 0015 (#372): rows E15 and E16 (`tailscaled`, `doctor_upnp`) are decided by ADR 0015 sections 11 and 12.
 
 **This is the one table every later task tests against.** `EgressPurpose` has one variant per **purpose** (the names in the second column of rows E1 to E12 (E4b and E12b are the second rows of `local_probe` and `runtime_model_cloud`) and E16; eleven variants), and the test that encodes this table holds a
 literal copy of it (never `min_mode()` itself, TEST-8). A purpose occupies several rows when the peer class changes the mode (`camera` is E1 and E2, `ice_server` is E6 and E7); the connector picks the row by the
@@ -167,6 +173,8 @@ records it, as the owner ruled. Below `full` the camera is not dialled: its heal
 
 ### 3. Inbound peers
 
+> Amended by ADR 0015 (#372): the peers admitted per mode, by arrival, are ADR 0015 section 3 (tables A, S and L).
+
 **ADR 0015 section 3 (tables A, S and L, with the precedence "a refusal wins") is authoritative for every tailnet, arrival, bind and local-address rule, and this ADR does not restate those tables, so that they cannot drift.** #358 and the mode tests implement ADR 0015's three tables over the four modes of section 1 (their columns are this ADR's modes) and the one classifier of section 2.1. What this ADR adds or decides is below; where ADR 0015 and this section differ, ADR 0015 wins, except `LinkLocal`, which section 2.1 decides and ADR 0015 follows.
 
 **Decision.** The accept loop in `wardenlens-cli` (`wiring/http.rs`, ADR 0004 section 9) is the one inbound choke point; every listener, the TLS one included, goes through it. After `accept` and **before any TLS or HTTP byte is read**, it takes four inputs from the socket, none from a header: the **arrival** (`Direct`, or `TailnetProxy` when the connection arrived on `remote.proxy_listen`), the **source class**, the **listener's own class** (**a wildcard listener is `Unspecified`**) and the **local-address class** (the connection's own destination address). It admits the connection only as ADR 0015 section 3 says: **table A first, which also reads one process state, the last funnel reading of the tailscaled probe** (`true`, `false` or `unknown`), then, for `Direct`, **only if table S and table L both admit it; a refusal wins; every class is named in every table, so none falls between rows** (a test enumerates the full product, TEST-9). A refused peer is closed at once, its connection permit returns, and no request counter moves. **A tailnet peer is admitted by arrival, never by source address alone.**
@@ -210,7 +218,7 @@ records it, as the owner ruled. Below `full` the camera is not dialled: its heal
 - the pure `decide(mode, purpose, class) -> Decision` with `Allow`, `DenyMode { needed }` and `DenyClass`;
 - `EgressRequest { purpose, host, port }` (host is the core camera host type: a name or an IP literal) and `EgressError`;
 - the port `Connector`, written per ADR 0004 section 1 (generics, `impl Future + Send`, an associated stream type, never `dyn`): `connect(request) -> stream`,
-  `approve(request) -> ApprovedAddr` (a **lease**, for a library that dials itself, 4.6), and `datagram(request, arm, interface) -> socket` (UDP, 4.6; the arm is `discovery` or `doctor_upnp`). `ApprovedAddr` holds the vetted `SocketAddr`, the (purpose, class) of the row that admitted it and a **revocation handle** into the registry of 4.4; it cannot be built outside `wardenlens-egress`.
+  `approve(request) -> ApprovedAddr` (a **lease**, for a library that dials itself, 4.6), and `datagram(request, arm, interface) -> socket` (UDP, 4.6; the arm is `discovery` or `doctor_upnp`). `ApprovedAddr` holds the vetted `SocketAddr`, the (purpose, class) of the row that admitted it and a **revocation handle** into the registry of 4.4; it is meant to be built only in `wardenlens-egress`. **Amended by #346 (2026-12-18): core cannot restrict a constructor to one crate, so `wardenlens_core::mode::ApprovedAddr::new` is in `disallowed-methods` (4.7), allowed only in `crates/wardenlens-egress/src` under a pinned `#[expect]`; #354 adds it to `clippy.toml`. The constructor takes no class: it derives it with `classify` on the canonical address, so a lease cannot misstate its class.**
 
 **4.2 The order inside one request (each step is a test; section 4.7).**
 
@@ -246,6 +254,8 @@ say the same for a workspace crate was not measured here (UNMEASURED); the metad
 
 **4.6 retina and UDP.**
 
+> Amended by ADR 0015 (#372): the `doctor_upnp` arm of `Connector::datagram` is ADR 0015 sections 11 and 12.
+
 - **retina is dialled by an approved IP literal (chosen), with a small patch: **three edit sites plus one `SessionOptions` field** carrying the approved `SocketAddr` (a #352 task; the sites are the `Host::Domain` error in `Connection::connect`, the same error in `connect_bound`, and the target check in `RtspConnection::connect`, all below).** `wardenlens-ingest` asks `Connector::approve` (purpose `camera`) for an `ApprovedAddr` lease and keeps it for the session (4.4), then gives retina an RTSP URL
   **whose host is that IP literal**, with the **TCP interleaved transport only** (`ingest/src/session.rs` already selects `Transport::Tcp`; retina then binds no UDP socket). In the vendored
   `third_party/retina/src/tokio.rs`, `Connection::connect` with an IP-literal host takes the `Host::Ipv4` or `Host::Ipv6` arm, which dials the address with no lookup (read on 2026-12-12; the
@@ -278,6 +288,7 @@ socket2::Socket::connect              socket2::Socket::connect_timeout   socket2
 socket2::Socket::send_to_with_flags   socket2::Socket::send_to_vectored  socket2::Socket::send_to_vectored_with_flags
 socket2::Socket::sendmsg              (MSG_FASTOPEN opens a TCP connection from sendmsg)
 std::process::Command::new            tokio::process::Command::new       (a child can dial anything)
+wardenlens_core::mode::ApprovedAddr::new   (#346: a lease is built only by the connector; allowed only in wardenlens-egress)
 retina session entry points           (the list is measured by #352; allowed only in the one ingest function of 4.6)
 disallowed-types: hyper_util::client::legacy::connect::HttpConnector   (it dials and resolves by itself; measured)
                   hyper_util::client::legacy::connect::dns::GaiResolver   (resolves by itself; not measured)
@@ -331,6 +342,8 @@ fails on any non-test `#[expect(clippy::disallowed_methods` outside `crates/ward
   The restore is automatic, logged as one line, and the audit table does not record it, because nobody changed the mode (the Q8 ruling covers only the automatic return; the log line and the absence of an audit row are this ADR's design).
 
 ### 6. Config gating
+
+> Amended by ADR 0015 (#372): `api.allow_public_bind` is a mode-gated key at `full` and the `remote.*` keys are no-egress keys (ADR 0015 sections 6 and 12).
 
 **Rule.** Config load validates the configuration against the effective mode (`Config::check_mode(effective)`). Every key the parser accepts is in **exactly one** of two lists in core: `MODE_GATED_KEYS` (key, needed
 mode) or `NO_EGRESS_KEYS` (the key cannot make a connection or widen who may connect). A test enumerates the keys the parser accepts and fails if one is in neither or in both, so **a new key cannot skip the decision** (SEC-10).
