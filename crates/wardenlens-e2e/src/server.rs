@@ -19,7 +19,6 @@ use wardenlens_api::{
     with_live,
 };
 use wardenlens_core::config::{AllowedOrigin, Environment};
-use wardenlens_core::live::ClipLimits;
 use wardenlens_core::session::SessionLimits;
 
 use crate::error::Error;
@@ -303,7 +302,7 @@ fn build_keyed_router(
     // The clip routes (task #309) over the world's recordings, with the world's clock.
     // A world that serves events gives the recap its event listing too (task #326): the same store the events routes read, so
     // `/recap` answers for the closed events a test opens (without events it is `503`, as the router answers without them).
-    let clips = ClipSettings::new(ClipLimits::default(), world.clock());
+    let clips = ClipSettings::new(world.clip_limits(), world.clock());
     let clips = match world.events_port() {
         Some(events) => clips.with_events(events),
         None => clips,

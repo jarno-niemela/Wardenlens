@@ -639,9 +639,19 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
   `min(recap.max_secs, clip.max_span_secs)` (`ClipLimits::recap_cap_secs`, one accessor used by the route and the
   document), not the raw configured value.
   *Amended by #618 (the page reads the recap window).* The live grid reads `limits.recap_window_secs` from the same
-  capabilities document (the first fetch, or a later retry that delivers it, #717): a whole number of seconds from 1 to 3600 (the top of `recap.window_secs`) sets the window inside which an amber
+  capabilities document (the first fetch, or a later retry that delivers it, #717): a whole number of seconds from 1 to 3600 (the top of `recap.window_secs`; from 60 since #724) sets the window inside which an amber
   tile asks for a recap; a value that is missing, null, zero, negative, not an integer or above 3600 is ignored and the
   600 s default is used (`motion::RECAP_WINDOW_FALLBACK_MS`). The user's window still bounds it from above.
+  *Amended by #724 (the window and a late or failed answer).* The page's lower bound is **60** (the bottom of `recap.window_secs`,
+  as the server enforces it), not 1: a value the server could not have configured is not believed (fail-closed, as before: it is
+  ignored and the 600 s default is used). The grid holds every recap fetch until the first capabilities fetch has **settled**
+  (answered or failed; it is bounded by the 5 s timeout), because a window shorter than 600 s would otherwise be asked for an
+  event the server refuses. **A late answer may update the window only**: the timeout aborts the fetch, so nothing arrives
+  after it, but a fetch that failed is asked again by the grid itself once, after the 10 s backoff (within the two fetches per
+  session of #717, so a server that keeps failing is asked a bounded number of times), and a document from that ask sets the
+  window of an amber tile that is already on screen. The grid does nothing else with it: it never moves a stream that is
+  running, and a tile that connects afterwards reads the document as it reads any other (#717). The browser tests are
+  `tests/recap_window_724.rs`.
 - **Client live-edge policy** (also what the measurement used; the player task keeps it): `sourceBuffer.mode = 'segments'`;
   every 100 ms, if `currentTime` is outside the buffered range or more than 1.0 s behind its end, seek to `end - 0.15 s`
   (this also hops loss gaps); `playbackRate = 1.1` while more than 0.4 s behind, else 1.0; `play()`; every 10 s
