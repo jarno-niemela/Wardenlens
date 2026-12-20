@@ -94,3 +94,29 @@ Deleted (the whole `scripts/hooks-staged/` directory): the check passes when the
 staged files are skipped with a note or run against the installed hook, and `scripts/gate` skips the missing staged files.
 Deleting only SOME staged files leaves pins that name absent files, and that fails, so delete the pin lines of a deleted
 file with it. Remove stale pin lines (or the whole directory) in a later PR.
+
+## `provenance-allowlist.json`: the provenance allow-list (ADR 0014 section 9.3, ticket #366)
+
+The allow-list of exact model ids, their tiers and roles, the per-role minimum tiers, the aliases (`opus`, `sonnet`) and the
+owner's GitHub login. It is one strict JSON file (no comments); the gate reads it from main's verified SHA, so a PR cannot
+widen its own authority. Widening it is a privilege change: review the full file, and the owner merges.
+
+Its installed path is `.claude/hooks/provenance/allowlist.json` (locked: agents cannot write it). The owner installs it with
+
+```bash
+mkdir -p .claude/hooks/provenance && cp scripts/hooks-staged/provenance-allowlist.json .claude/hooks/provenance/allowlist.json
+```
+
+and commits it. The owner adds the ids of other vendors' frontier-class models at that point.
+
+In the same commit, delete the `provenance-allowlist.json ... INSTALLED_SHA256=ABSENT ...` line from `REVIEWED_DIFF`: once the file
+is installed the pin is moot (the staged and the installed file are byte-identical, and the check only notes it as stale), and a
+stale ABSENT line left behind could accept a later deletion of the installed file.
+
+How it is checked: the pairing helper maps this name to the installed path above (`hook_installed_map`). Until it is
+installed, its `REVIEWED_DIFF` line is `provenance-allowlist.json INSTALLED_SHA256=ABSENT STAGED_SHA256=<sha256>`: that is
+accepted only while nothing exists at the installed path, and the staged bytes must match the sha256. Once any file is
+installed there, the pin no longer matches: the staged file must then be byte-identical to the installed one (the normal case
+after the owner's `cp`, and the pin is moot, only noted as stale), or pinned afresh with the installed sha256
+(`scripts/tests/lib/hook-pairing.sh --sha`). If the owner edits the list while installing, copy the installed file back over the
+staged one, or delete the staged file and its pin line.

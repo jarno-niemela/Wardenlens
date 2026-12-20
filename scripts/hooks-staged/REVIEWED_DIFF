@@ -8,6 +8,10 @@
 # files is the directory listing, not this file: an unpinned file, a file with no installed counterpart and a pin for a file
 # that is not there all fail, and so does a malformed, duplicate or unknown-key line. One line per file, sorted by name:
 #   NAME INSTALLED_SHA256=<64 lower-case hex> STAGED_SHA256=<64 lower-case hex>
+# One name has a different installed path (hook_installed_map in the helper): provenance-allowlist.json is installed as
+# .claude/hooks/provenance/allowlist.json (ADR 0014 9.3). Until the owner installs it, its line has INSTALLED_SHA256=ABSENT: it
+# matches only while NOTHING exists at the installed path, and stops matching the moment any file does (then the staged
+# file must be byte-identical to it, or pinned afresh with the installed sha256).
 #
 # Changing any value needs a verifier review of the FULL output of
 #   scripts/tests/lib/hook-pairing.sh --show [NAME]   (diff -u, with context, installed vs staged)
@@ -20,3 +24,4 @@
 # exists fails, so delete a file's pin line with the file.
 pre-commit INSTALLED_SHA256=11e3887f9a2e085f441b8c6efbce49263ebc8aef9fac73ab1b1474a3fdd138b5 STAGED_SHA256=e6975c40f37bf7734c1c834b67e5f953b479c60a333903d8db3c7df901a53778
 pre-push INSTALLED_SHA256=fd4bdbdf70b4011010a78c79666190ef44b716972b9479cde8370dad4db4a9a2 STAGED_SHA256=2261b430b4a1b246ee28d23317a55e6bf4fe85d21d28d15c8a931db8bcdaf00c
+provenance-allowlist.json INSTALLED_SHA256=ABSENT STAGED_SHA256=332134bbd08dcfd824e75788b18925c16d5fd3e98d11575cec78461c053bd6db
