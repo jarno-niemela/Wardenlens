@@ -112,7 +112,10 @@ impl ConnectionControl {
 
     /// Starts the total deadline of a public asset response. When the returned guard is still
     /// alive after the deadline, the connection is aborted. Drop the guard when the response
-    /// body has ended (put it inside the body so the connection drops it with the body).
+    /// body has ended (put it inside the body so the connection drops it with the body). A body
+    /// that is one frame is dropped by hyper as soon as hyper has taken it, long before a slow
+    /// reader has the bytes: serve the body in chunks, so the guard lives until the last chunk is
+    /// handed to hyper. What hyper has buffered after that is not covered (ADR 0010 section 5).
     ///
     /// Without a Tokio runtime the connection is aborted at once (fail closed).
     #[must_use = "dropping the guard at once ends the deadline"]

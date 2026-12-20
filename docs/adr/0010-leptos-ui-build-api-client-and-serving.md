@@ -358,7 +358,16 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   expires, ruling R9 applies: hyper 1.12 stops polling a body while a chunk waits for HTTP/2 stream capacity, so no
   per-stream reset from the application can be relied on, and the deadline aborts the **whole connection** through
   #344's per-connection abort handle (`GOAWAY`, then a hard close after 1 s; on HTTP/1 the same handle closes the
-  connection) and the client reconnects; the
+  connection) and the client reconnects. The deadline's guard rides in the response body (#737), and the body is served as
+  16 KiB chunks (`Bytes::split_to`, no copy; `Content-Length` and `size_hint` stay exact) that report the end of the stream
+  only after the last chunk: a single-frame body is dropped by hyper as soon as it has taken its only chunk into its write
+  buffer, so the guard would end long before a slow reader had the bytes. **What the 120 s covers, exactly:** delivery up to
+  the last chunk handed to hyper. The **tail** behind that point sits in hyper's buffers and is not under the 120 s: on
+  HTTP/1 its write buffer (hyper's default maximum, about 408 KiB), on HTTP/2 its send buffer (`max_send_buf_size`, 400 KiB,
+  and in practice what the client's stream window lets through) plus the last 16 KiB chunk. The tail is bounded by the write
+  stall (10 s per pending write) and the h2 keep-alive and idle bounds of ADR 0008 section 4; the window-drip residual
+  stated there (about 30 s times the tail's bytes) applies to it. Largest asset at the time of writing, the UI wasm: 2.38
+  MB raw, 0.70 MB gzip; the 120 s total is met at about 160 kbit/s for the raw file and about 47 kbit/s for the gzip. The
   first-HEADERS deadline of ADR 0008 section 4 is part of the same set. Live,
   upgraded and download responses are exempt from the 120 s total but **not** from the write stall. The api crate holds
   none of these timers. The existing recordings `download_idle` has the same body-level gap; it is tracked in its own bug
@@ -661,7 +670,7 @@ any real Leptos behaviour: the wasm target and `wasm-bindgen-cli` are now instal
   every `/api/` response is `no-store`; the host `cargo test` never compiles Leptos.
 - Harder: Leptos and at least 79 new crates enter `Cargo.lock` and `cargo deny` (two licence exceptions); the toolchain needs two one-time installs on every developer host, in CI and in the image's UI build
   stage; a UI change needs a rebuild of the bundle and a restart of `serve`; component code is not host-testable (only
-  wasm32 clippy and the e2e cover it); public asset responses hold a connection permit for up to 120 s, enforced in the accept loop (#344).
+  wasm32 clippy and the e2e cover it); public asset responses hold a connection permit for up to 120 s of delivery (up to the last body chunk handed to hyper; the tail in hyper's buffers is bounded by the write stall and the h2 bounds, section 5), enforced in the accept loop (#344).
 - Must now be done: the tasks of "Downstream tasks"; #344 adds the connection-level bounds to the accept loop (before
   #288's slow-reader test can pass); ADR 0007 section 9 changes the accept loop for WebSocket upgrades
   (ADR 0008 does not); ADR 0009 defines the cookie and CSRF header names the client uses.
