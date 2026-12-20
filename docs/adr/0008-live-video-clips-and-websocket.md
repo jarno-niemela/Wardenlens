@@ -655,24 +655,36 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
 - **Client live-edge policy** (also what the measurement used; the player task keeps it): `sourceBuffer.mode = 'segments'`;
   every 100 ms, if `currentTime` is outside the buffered range or more than 1.0 s behind its end, seek to `end - 0.15 s`
   (this also hops loss gaps); `playbackRate = 1.1` while more than 0.4 s behind, else 1.0; `play()`; every 10 s
-  `remove(0, currentTime - 10)` (not exercised by the 14 s measurement; the player task tests it). Player rules (the player
+  `remove(0, min(currentTime, newest end) - 10)` (#685, below; not exercised by the 14 s measurement; the player task tests it). Player rules (the player
   task tests each): **it stops a tile by aborting its `fetch`** (`AbortController`), never by pausing the reader, so no body is left
   unread; **it aborts every live fetch when the page is hidden or frozen (`visibilitychange`, `freeze`) and reopens on
   visible** (a background tab must not hold live permits); it opens at most `live_streams_per_connection` (the live sub-cap, 10) HTTP tiles and the rest
   over `wss` (a `503 use_ws` moves that tile to `wss`; a `503 connection_busy` on a clip, recap or download moves one of this page's HTTP tiles (if any) to `wss` and retries, section 4); after **3 `lagged` ends within 5 minutes** a tile falls back to `sub`,
   then to `mode=keyframes`; after 3 `restarted` within 60 s it switches to keyframes mode (section 1).
   *Amended by #685 (a stalled stream is seeked at most once).* The seek rule above runs on every tick, and on a stream that
-  has stopped delivering it fired about five times a second: the buffer does not grow, the playhead keeps playing a few hundredths of a second past
-  the end of the newest range (measured: up to 0.05 s) before it stalls, "outside the buffered range" holds, and each seek back to `end - 0.15 s`
-  decoded a frame again (`getVideoPlaybackQuality().totalVideoFrames` rose on a frozen picture; CPU on a phone during a camera
-  outage). The policy now remembers the end of the newest range at its last seek and **does not seek again while the end is
-  still that one** (the same within 1 microsecond; an end that moved in either direction, including a trimmed or replaced
-  buffer, is a new one). It seeks again only when new media has moved the end *and* the existing rule (outside the buffered
-  ranges, or more than 1.0 s behind the end) still holds; a playhead at or inside the end, or within 1.0 s of it, is never
-  seeked, as before. The playback rate while a seek is held is 1.0. A stall stays visible by the existing rules and nothing
-  else: the picture freezes at the end of its media, the `<video>` reports `waiting`, and the tile keeps its state (the
-  connection is still open, so `data-stream-state` is `playing` until the server ends the stream or the session loop's own
-  rules reconnect). The pure policy is `stream::edge::decide_remembering`; the browser test is `tests/stall_685.rs`.
+  has stopped delivering it fired about five times a second: the buffer does not grow, the playhead keeps running past the
+  end of the newest range, "outside the buffered range" holds, and each seek back to `end - 0.15 s` decoded a frame again
+  (`getVideoPlaybackQuality().totalVideoFrames` rose on a frozen picture; CPU on a phone during a camera outage). Measured
+  in Chrome 158 on the page the player runs in (listeners installed as soon as the tile exists, a sample on every animation
+  frame; the plain hub, 2.0 s of media): after the one startup seek (to 1.85 s, about 40 ms after the tile exists) there is
+  **no `waiting` and no `stalled` event, `readyState` stays 4, the video is not paused, no frame is decoded (the count stays
+  at 6), and `currentTime` runs on at 1 s/s past the end without limit** (2.04 s at 340 ms, 7.71 s at 6.0 s, against an end
+  of 2.0 s). Only a page that watches the video's frames behaves otherwise: with a `requestVideoFrameCallback` pending,
+  Chrome holds the playhead 0.03 s before the end (1.96 to 1.97 s), `readyState` drops to 2 and one `waiting` fires about
+  250 ms in (still no `stalled`). The policy now remembers the end of the newest range at its last seek and **does not seek
+  again while the end is still that one** (the same within 1 microsecond; an end that moved in either direction, including
+  a trimmed or replaced buffer, is a new one). It seeks again only when new media has moved the end *and* the existing rule
+  (outside the buffered ranges, or more than 1.0 s behind the end) still holds; a playhead at or inside the end, or within
+  1.0 s of it, is never seeked, as before. The playback rate while a seek is held is 1.0. A stall stays visible by the
+  existing rules and nothing else: the picture freezes (the last frame stays painted, no new frame is decoded), no event of
+  its own marks it (a page that does not watch the frames sees none), and the tile keeps its state (the connection is still
+  open, so `data-stream-state` is `playing` until the server ends the stream or the session loop's own rules reconnect).
+  **The trim follows the media, not the playhead:** because the playhead now runs on past the end of a stalled stream, the
+  10 s rule above would, after about 20 s of stall, remove everything buffered (measured: 0 ranges after 22 s). The cut is
+  therefore `min(currentTime, end of the newest range) - 10 s` (`stream::edge::trim_before`), so the newest 10 s of media
+  always stay buffered; with the playhead at or behind the end the rule is unchanged. The pure policy is
+  `stream::edge::decide_remembering`; the browser tests are `tests/stall_685.rs` (no seek and no frame once the one seek
+  has landed) and `tests/adv_685_r1.rs` (the old policy is caught by that bound; a 22 s stall keeps the newest range).
 
 ### 9. Measurement: latency of both transports in headless Chrome
 

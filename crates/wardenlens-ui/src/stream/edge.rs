@@ -3,11 +3,15 @@
 //! Every [`POLL_MS`], if `currentTime` is outside the buffered ranges or more than [`MAX_LAG`] seconds behind the end
 //! of the newest one, seek to `end - SEEK_BEHIND` (this also hops a loss gap); play at [`CATCH_UP_RATE`] while more
 //! than [`CATCH_UP_LAG`] behind, else at 1.0. Every [`TRIM_EVERY_MS`] remove what is more than [`KEEP_BEHIND`]
-//! seconds before `currentTime`.
+//! seconds before the playhead or before the newest buffered end, whichever is earlier ([`trim_before`]).
 //!
 //! A seek is made once per buffered end (#685): [`decide_remembering`] suppresses a seek while the end of the newest
-//! range is the one the last seek was made at. A stalled stream does not grow its buffer, and a playhead stuck at its end
-//! (a few hundredths of a second past it, as Chrome lets it run) would otherwise be seeked back every few ticks, decoding a frame each time.
+//! range is the one the last seek was made at. A stalled stream does not grow its buffer. Measured in Chrome 158 on the
+//! production page (nothing watching the video's frames): after the one startup seek the playhead keeps running at 1 s/s
+//! past the end of the media without limit (5.7 s past it after 6 s), `readyState` stays 4, no `waiting` or `stalled`
+//! event fires and no new frame is decoded; the old policy seeked that playhead back about five times a second, and each
+//! seek decoded a frame. With a `requestVideoFrameCallback` pending Chrome instead holds the playhead 0.03 s before the end
+//! and fires one `waiting`. The playhead being past the end is also why the trim is relative to the newest end.
 
 /// How often the policy runs, milliseconds.
 pub const POLL_MS: i32 = 100;
@@ -69,7 +73,7 @@ pub fn decide(current: f64, buffered: &[(f64, f64)]) -> Decision {
 /// What the policy remembers between two ticks: the end of the newest buffered range at the last seek.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct EdgeMemory {
-    sought_at: Option<f64>,
+    end_at_last_seek: Option<f64>,
 }
 
 /// Two buffered ends closer than this (seconds) are the same end: no new media arrived between them.
@@ -91,7 +95,7 @@ pub fn decide_remembering(
         return (decision, memory);
     };
     if memory
-        .sought_at
+        .end_at_last_seek
         .is_some_and(|at| (at - edge).abs() <= SAME_EDGE)
     {
         let held = Decision {
@@ -103,16 +107,22 @@ pub fn decide_remembering(
     (
         decision,
         EdgeMemory {
-            sought_at: Some(edge),
+            end_at_last_seek: Some(edge),
         },
     )
 }
 
 /// The end of the range to remove (`remove(0, end)`), or `None` while there is nothing that old.
+///
+/// The newest [`KEEP_BEHIND`] seconds of media are kept: the cut is [`KEEP_BEHIND`] before the playhead or before
+/// `newest_end` (the end of the newest buffered range, `None` with nothing buffered), whichever is earlier. A stalled
+/// stream's playhead runs on past the end of its media (#685), and a cut relative to the playhead alone would remove all
+/// of it after a stall of 20 s or more.
 #[must_use]
-pub fn trim_before(current: f64) -> Option<f64> {
-    let end = current - KEEP_BEHIND;
-    (current.is_finite() && end > 0.0).then_some(end)
+pub fn trim_before(current: f64, newest_end: Option<f64>) -> Option<f64> {
+    let newest_end = newest_end?;
+    let end = current.min(newest_end) - KEEP_BEHIND;
+    (current.is_finite() && newest_end.is_finite() && end > 0.0).then_some(end)
 }
 
 #[cfg(test)]
@@ -253,8 +263,9 @@ mod tests {
             .collect()
     }
 
-    /// The reported bug: the playhead stuck a little past a buffer that no longer grows. Chrome lets it run to about 2.02 for a
-    /// range ending at 2.0, so `decide` alone seeks on every tick that follows a stall.
+    /// The reported bug: the playhead stuck a little past a buffer that no longer grows. a playhead
+    /// that stays past the end of a range that no longer grows (2.02 against a range ending at 2.0; Chrome's runs on at 1 s/s, so
+    /// every tick is past the end), so `decide` alone seeks on every tick that follows a stall.
     #[test]
     fn a_stalled_stream_is_seeked_at_most_once() {
         let stalled: &[(f64, f64)] = &[(0.0, 2.0)];
@@ -370,17 +381,40 @@ mod tests {
             assert_eq!((got.seek_to, got.rate.to_bits()), (None, 1.0_f64.to_bits()));
             let got = decide(1.0, &[(0.0, bad)]);
             assert_eq!(got.seek_to, None);
-            assert_eq!(trim_before(bad), None);
+            assert_eq!(trim_before(bad, Some(50.0)), None);
+            assert_eq!(trim_before(50.0, Some(bad)), None);
         }
     }
 
+    /// A playhead inside the media (at or behind the newest end): the cut is ten seconds before the playhead, as before.
     #[test]
     fn trimming_keeps_ten_seconds() {
-        assert_eq!(trim_before(0.0), None);
-        assert_eq!(trim_before(10.0), None);
-        assert_eq!(trim_before(10.5), Some(0.5));
-        assert!(near(trim_before(100.0), Some(90.0)));
-        assert_eq!(trim_before(-5.0), None);
+        assert_eq!(trim_before(0.0, Some(0.0)), None);
+        assert_eq!(trim_before(10.0, Some(10.0)), None);
+        assert_eq!(trim_before(10.5, Some(10.5)), Some(0.5));
+        assert!(near(trim_before(100.0, Some(100.0)), Some(90.0)));
+        assert!(near(trim_before(100.0, Some(100.4)), Some(90.0)));
+        assert_eq!(trim_before(-5.0, Some(20.0)), None);
+    }
+
+    /// A stalled stream's playhead runs past the end of its media: the newest ten seconds stay buffered, however far past.
+    #[test]
+    fn a_playhead_past_the_end_keeps_the_last_ten_seconds() {
+        assert!(near(trim_before(100.0, Some(30.0)), Some(20.0)));
+        assert!(near(trim_before(1e6, Some(30.0)), Some(20.0)));
+        assert!(near(trim_before(30.5, Some(30.0)), Some(20.0)));
+        // Nothing older than ten seconds before the end: nothing to remove, however far the playhead ran.
+        assert_eq!(trim_before(100.0, Some(10.0)), None);
+        assert_eq!(trim_before(100.0, Some(5.0)), None);
+    }
+
+    /// Nothing buffered, or an end that is no number: no cut.
+    #[test]
+    fn no_ranges_or_no_end_is_no_trim() {
+        assert_eq!(trim_before(100.0, None), None);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(trim_before(100.0, Some(bad)), None);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! #685: the player's live-edge tick must not re-seek a stalled playhead.
 //!
 //! The plain hub delivers its 2 s of media and then goes silent: the buffer stops growing with the playhead at its end. The
-//! old tick seeked again about five times a second, and each seek presented a frame again (`totalVideoFrames` kept rising on
+//! old tick seeked the playhead (which keeps running past the end) back about five times a second, and each seek presented a frame again (`totalVideoFrames` kept rising on
 //! a frozen picture). Needs Chrome and the built bundle, so it is `#[ignore]`d and run by `scripts/gate-ui`.
 
 #![expect(
@@ -29,10 +29,22 @@ fn world() -> World {
         .unwrap()
 }
 
-/// Counts every `seeking` event of the tile's video from the moment it is called (`window.__seeks`).
+/// Counts every `seeking` event of the tile's video from the moment it is called (`window.__seeks`), and keeps the page-clock
+/// time of the last one (`window.__last_seek`, 0 before any).
 fn count_seeks() -> String {
     format!(
-        "(() => {{ const v = document.querySelector({MAIN:?}); window.__seeks = 0; v.addEventListener('seeking', () => {{ window.__seeks += 1; }}); return true; }})()"
+        "(() => {{ const v = document.querySelector({MAIN:?}); window.__seeks = 0; window.__last_seek = 0; v.addEventListener('seeking', () => {{ window.__seeks += 1; window.__last_seek = performance.now(); }}); return true; }})()"
+    )
+}
+
+/// Holds once the stall has been quiet for 500 ms of the page's clock: `stalled()` first held (recorded on the first poll that
+/// sees it, `window.__stalled_at`) at least 500 ms ago and so did the last `seeking` event. `stalled()` is true from 0.1 s before
+/// the end of the media, i.e. before the one seek the policy still makes at the end, so counting from the moment it holds would
+/// count that seek.
+fn quiet() -> String {
+    let stalled = stalled();
+    format!(
+        "(() => {{ if (!window.__stalled_at && {stalled}) window.__stalled_at = performance.now(); const n = performance.now(); return !!window.__stalled_at && n - window.__stalled_at >= 500 && n - window.__last_seek >= 500; }})()"
     )
 }
 
@@ -78,25 +90,31 @@ async fn a_stalled_live_stream_is_not_re_seeked_and_stays_visibly_stalled() {
             let page = f.page();
             page.wait_for(&format!("!!document.querySelector({MAIN:?})")).await.unwrap();
             page.evaluate(&count_seeks()).await.unwrap();
-            page.wait_for(&stalled()).await.unwrap();
-            // The first seek of a stall is allowed. Let any pending one land, then count from here.
+            // The one seek of a stall is allowed, so count only once it has landed: 500 ms after the stall began and after the
+            // last seek (bounded by the harness's wait cap and the test's guard).
+            page.wait_for(&quiet()).await.unwrap();
             let before = page.evaluate(&shown()).await.unwrap();
             // Twenty ticks of the player (100 ms each) and a margin: a bounded wait on the page's own clock.
             page.evaluate("window.__t0 = performance.now(); true").await.unwrap();
             page.wait_for("performance.now() - window.__t0 >= 2500").await.unwrap();
             let after = page.evaluate(&shown()).await.unwrap();
             let n = |v: &serde_json::Value, k: &str| v[k].as_f64().unwrap();
-            assert!(
-                n(&after, "seeks") - n(&before, "seeks") <= 1.0,
+            // After the quiet period nothing may seek and no frame may be decoded: measured on this page (Chrome 158), the
+            // frame count stays where the stall left it (6) and the playhead runs on without decoding.
+            assert_eq!(
+                n(&after, "seeks") - n(&before, "seeks"),
+                0.0,
                 "the stalled playhead was re-seeked: {before} then {after}"
             );
-            assert!(
-                n(&after, "frames") - n(&before, "frames") <= 1.0,
+            assert_eq!(
+                n(&after, "frames") - n(&before, "frames"),
+                0.0,
                 "a frozen picture was decoded again: {before} then {after}"
             );
             // The stall stays visible by the existing rules, which add nothing of their own: the picture is frozen (no new frame
-            // above), the buffer did not grow, and the tile says what it said before. (The playhead itself runs on past the end
-            // of the media in Chrome, which is why a re-seek was ever needed; it is not asserted.)
+            // above), the buffer did not grow, and the tile says what it said before. (Measured: the playhead itself runs on
+            // past the end of the media at 1 s/s, with `readyState` 4 and no `waiting` event, which is why a re-seek was ever
+            // needed; it is not asserted, as it depends on whether anything watches the video's frames.)
             assert_eq!(after["end"], before["end"], "the stream was not stalled: {before} then {after}");
             assert_eq!(after["tile"], before["tile"], "the tile state changed by itself: {after}");
             assert_eq!(after["stream"], before["stream"], "the stream state changed by itself: {after}");

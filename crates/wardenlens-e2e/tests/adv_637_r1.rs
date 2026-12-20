@@ -393,19 +393,26 @@ mod browser {
             .expect("the test hung");
     }
 
-    /// Waits until both tiles of a plain-hub page have run dry: the hub served its 2 s and the playhead sits at the end of
-    /// what is buffered or past it (#685: the policy no longer seeks a stalled playhead back, so Chrome fires no `waiting`
-    /// there and the playhead is not held under the end).
+    /// Waits until both tiles of a plain-hub page have run dry: the hub served its 2 s and the playhead is within 0.1 s of the
+    /// end of what is buffered (before it, or past it: `end - t < 0.1` also holds for a playhead past the end, so callers that
+    /// need it at the end check `t <= end` themselves). (#685, measured: the policy no longer seeks a stalled playhead back.
+    /// With nothing watching the video's frames Chrome lets the playhead run on past the end at 1 s/s with no `waiting` event;
+    /// the page of `media_mark` watches them, see below.)
     async fn stall(f: &Fixture) {
         let page = f.page();
         page.wait_for("(() => { const v = [...document.querySelectorAll('.tile-video')]; return v.length === 2 && v.every((e) => e.buffered.length > 0 && e.buffered.end(e.buffered.length - 1) >= 1.9 && e.buffered.end(e.buffered.length - 1) - e.currentTime < 0.1); })()").await.unwrap();
     }
 
     /// `live_mask_637` and ADR 0011 risk 12 take **new media and a playhead that moved on through it** (`common::media_moved`) as
-    /// proof that a tile's picture plays; the frame counter was dropped because the player's live-edge tick re-seeks a stalled
-    /// playhead and each seek re-decodes a frame. On a stream that ran dry (no media after 2.0 s, the playhead stuck under it)
-    /// the evidence must not rise: 120 animation frames later the buffer has not grown, the playhead has not passed the old
-    /// end, and the condition does not hold. (Renamed from `the_frame_count_does_not_rise_while_the_stream_is_stalled`, which
+    /// proof that a tile's picture plays; the frame counter was dropped because the player's live-edge tick used to re-seek a
+    /// stalled playhead and each seek re-decoded a frame (before #685). On a stream that ran dry (no media after 2.0 s) the
+    /// evidence must not rise: 120 animation frames later the buffer has not grown, the playhead has not passed the old end,
+    /// and the condition does not hold.
+    ///
+    /// Why `t <= end + 0.001` holds here (measured, Chrome 158): `media_mark` registers a `requestVideoFrameCallback` on each
+    /// video, and with one pending Chrome holds the playhead 0.03 s before the end of the media (`readyState` 2, one `waiting`
+    /// event, no `stalled`). On the production page, where nothing watches the frames, the playhead runs on past the end at
+    /// 1 s/s; the assertion would not hold there, and it says nothing about it. (Renamed from `the_frame_count_does_not_rise_while_the_stream_is_stalled`, which
     /// asserted the frame counter stays flat: it does not, and that is the reason it is no longer the evidence.)
     #[tokio::test]
     #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
@@ -418,6 +425,11 @@ mod browser {
                 let page = f.page();
                 page.evaluate(&media_mark(".tile-video")).await.unwrap();
                 let before = page.evaluate(&media_state(".tile-video")).await.unwrap();
+                // The setup proves "at the end", not just "near it": `end - t < 0.1` is also true of a playhead past the end.
+                for i in 0..2 {
+                    let (t, end) = (before[i]["t"].as_f64().unwrap(), before[i]["end"].as_f64().unwrap());
+                    assert!(t <= end && end - t < 0.1, "tile {i}: the playhead is not at the end of the media: {before}");
+                }
                 page.evaluate_awaited("new Promise((r) => { let n = 120; const f = () => { n -= 1; if (n <= 0) r(true); else requestAnimationFrame(f); }; requestAnimationFrame(f); })").await.unwrap();
                 let after = page.evaluate(&media_state(".tile-video")).await.unwrap();
                 for i in 0..2 {

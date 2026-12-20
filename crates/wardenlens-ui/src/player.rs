@@ -1069,7 +1069,8 @@ struct PipeShared {
     opened: Cell<bool>,
     failed: Cell<bool>,
     ticks: Cell<u32>,
-    /// Where the live-edge policy last seeked (#685): it does not seek again until the buffered end moves.
+    /// The newest buffered end at the live-edge policy's last seek (#685, not a seek target): it does not seek again until
+    /// that end moves.
     edge: Cell<EdgeMemory>,
 }
 
@@ -1247,7 +1248,7 @@ fn tick(shared: &PipeShared) {
     shared.ticks.set(ticks);
     let every = u32::try_from(TRIM_EVERY_MS / POLL_MS).unwrap_or(100).max(1);
     if ticks.is_multiple_of(every)
-        && let Some(end) = trim_before(current)
+        && let Some(end) = trim_before(current, buffered.last().map(|&(_, e)| e))
         && let Some(buffer) = shared.source_buffer.borrow().as_ref()
         && !buffer.updating()
     {
