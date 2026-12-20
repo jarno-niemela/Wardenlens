@@ -9,10 +9,10 @@
 )]
 
 use wardenlens_baichuan::{
-    BodyCipher, CipherError, DEFAULT_REFUSAL_STATUSES, FrameParse, Header, Level03Policy,
-    LoginStatus, LongClass, Nonce, Opened, Protection, Request, ServiceEntry, ServiceKind, Session,
-    SetPortsForm, ShortClass, Stage, Tag, Variant, aes_key, classify_login_status, encode_request,
-    parse_frame, password_digest, user_digest,
+    BodyCipher, CipherError, DEFAULT_REFUSAL_STATUSES, EncodeError, FrameParse, Header,
+    Level03Policy, LoginStatus, LongClass, Nonce, Opened, Protection, Request, ServiceEntry,
+    ServiceKind, Session, SetPortsForm, ShortClass, Stage, Tag, Variant, aes_key,
+    classify_login_status, encode_request, parse_frame, password_digest, user_digest,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -419,4 +419,20 @@ fn header_only_requests_have_no_body_and_class_modern() {
         assert_eq!(&b[18..20], &[0x14, 0x64]);
         assert_eq!(&b[20..24], &[0, 0, 0, 0], "payload_offset 0");
     }
+}
+
+// ERR-6: a request that needs the AES key fails with the cause, not a silent XOR fallback.
+#[test]
+fn a_non_login_request_without_the_aes_key_names_the_missing_key() {
+    let entry = ServiceEntry {
+        service: ServiceKind::Rtsp,
+        port: Some(554),
+        enable: Some(true),
+    };
+    let req = Request::SetPorts {
+        entry,
+        form: SetPortsForm::WholeElement,
+    };
+    let err = encode_request(&req, 0, Tag::default(), &Session::new(Protection::Aes)).unwrap_err();
+    assert_eq!(err, EncodeError::Cipher(CipherError::AesKeyMissing(36)));
 }
