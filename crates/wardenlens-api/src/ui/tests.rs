@@ -749,3 +749,166 @@ fn the_bundle_id_is_the_adr_hash_of_the_non_index_entries_in_manifest_order() {
         "a7ea5c61d7094db2"
     );
 }
+
+mod asset_deadline_737 {
+    //! `serve` starts the total deadline of a public asset response through the connection's
+    //! control handle (ADR 0010 section 5, #344), and the response body carries the guard.
+    use std::time::Duration;
+
+    use axum::body::{Body, Bytes};
+    use axum::extract::Request;
+    use axum::http::Method;
+    use http_body_util::BodyExt as _;
+
+    use super::{UiAssets, index_entry, index_file, manifest};
+    use crate::connection::{ConnectionEnd, connection_control};
+    use crate::ui::serve::serve;
+
+    const LIMIT: Duration = Duration::from_secs(120);
+
+    fn ui() -> UiAssets {
+        UiAssets::new(&manifest(&[index_entry()]), vec![index_file()]).unwrap()
+    }
+
+    fn request(method: Method, path: &str) -> (Request, ConnectionEnd) {
+        let (control, end) = connection_control(LIMIT);
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(control);
+        (req, end)
+    }
+
+    async fn aborted_within(end: &mut ConnectionEnd, wait: Duration) -> bool {
+        tokio::time::timeout(wait, end.aborted()).await.is_ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_response_body_still_alive_after_the_deadline_aborts_the_connection() {
+        let ui = ui();
+        let (req, mut end) = request(Method::GET, "/");
+        let resp = serve(Some(&ui), &req);
+        assert!(!aborted_within(&mut end, Duration::from_secs(119)).await);
+        assert!(aborted_within(&mut end, Duration::from_secs(2)).await);
+        drop(resp);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_dropped_in_time_cancels_the_deadline_and_still_carries_the_bytes() {
+        let ui = ui();
+        let (req, mut end) = request(Method::GET, "/");
+        let resp = serve(Some(&ui), &req);
+        let got = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(got, Bytes::from_static(b"<hi/>"));
+        assert!(!aborted_within(&mut end, LIMIT * 3).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn head_and_non_asset_answers_start_no_deadline() {
+        let ui = ui();
+        for (method, path) in [
+            (Method::HEAD, "/"),
+            (Method::GET, "/nope/x/y"),
+            (Method::POST, "/"),
+            (Method::GET, "/assets/missing-0000000000000000.js"),
+        ] {
+            let (req, mut end) = request(method.clone(), path);
+            let resp = serve(Some(&ui), &req);
+            assert!(
+                !aborted_within(&mut end, LIMIT * 3).await,
+                "{method} {path} started a deadline"
+            );
+            drop(resp);
+        }
+    }
+
+    fn ui_of(n: usize) -> UiAssets {
+        use super::{UiFile, entry};
+        let data = vec![b'z'; n];
+        let mut e = entry("index.html", &data);
+        e["name"] = "index.html".into();
+        UiAssets::new(
+            &manifest(&[e]),
+            vec![UiFile {
+                name: "index.html".to_owned(),
+                raw: Bytes::from(data),
+                gzip: None,
+            }],
+        )
+        .unwrap()
+    }
+
+    /// The body is a run of `CHUNK`-sized frames (the last one shorter), its `size_hint` is
+    /// exact at every step and it reports the end of the stream only once the last chunk is
+    /// taken, so the guard it holds lives until hyper has taken the last chunk. Sizes around the
+    /// chunk boundary: -1, exact, +1, a multiple and a multiple +1.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_is_chunked_and_ends_only_after_its_last_chunk() {
+        use crate::ui::serve::CHUNK;
+        use http_body::Body as _;
+        for (n, frames) in [
+            (1, 1),
+            (CHUNK - 1, 1),
+            (CHUNK, 1),
+            (CHUNK + 1, 2),
+            (3 * CHUNK, 3),
+            (3 * CHUNK + 1, 4),
+        ] {
+            let ui = ui_of(n);
+            let (req, mut end) = request(Method::GET, "/");
+            let mut body = serve(Some(&ui), &req).into_body();
+            let mut sizes = Vec::new();
+            let mut left = n;
+            loop {
+                assert_eq!(
+                    body.size_hint().exact(),
+                    Some(u64::try_from(left).unwrap()),
+                    "n {n}"
+                );
+                assert_eq!(body.is_end_stream(), left == 0, "n {n}, left {left}");
+                // Before the last chunk is taken the guard is alive: a deadline would fire.
+                let Some(frame) = body.frame().await else {
+                    break;
+                };
+                let data = frame.unwrap().into_data().unwrap();
+                left -= data.len();
+                sizes.push(data.len());
+            }
+            assert_eq!(sizes.len(), frames, "n {n}: {sizes:?}");
+            assert!(sizes.iter().all(|s| *s <= CHUNK && *s > 0), "n {n}");
+            assert_eq!(sizes.iter().sum::<usize>(), n);
+            assert!(!aborted_within(&mut end, LIMIT / 2).await, "n {n}");
+            drop(body);
+        }
+    }
+
+    /// The guard is alive while chunks are still to be taken: a body held mid-way past the
+    /// deadline aborts the connection; the same body taken to its end in time does not.
+    #[tokio::test(start_paused = true)]
+    async fn the_guard_lives_until_the_last_chunk_is_taken() {
+        use crate::ui::serve::CHUNK;
+        let ui = ui_of(4 * CHUNK);
+        let (req, mut end) = request(Method::GET, "/");
+        let mut body = serve(Some(&ui), &req).into_body();
+        for _ in 0..3 {
+            assert!(body.frame().await.is_some());
+        }
+        // Three of four chunks taken, the fourth not: still guarded.
+        assert!(aborted_within(&mut end, LIMIT + Duration::from_secs(1)).await);
+        drop(body);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_without_a_control_handle_is_served_without_a_deadline() {
+        let ui = ui();
+        let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let resp = serve(Some(&ui), &req);
+        assert_eq!(resp.status(), 200);
+        let got = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(got, Bytes::from_static(b"<hi/>"));
+    }
+}
+
+mod asset_deadline_adv_737;
