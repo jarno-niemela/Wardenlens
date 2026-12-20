@@ -1,0 +1,549 @@
+//! Acceptance tests for the eventManager stream parser (#282). Streams are synthetic, built here
+//! from the shapes in ADR 0002 section 3; no camera is contacted.
+#![expect(
+    clippy::expect_used,
+    reason = "test code: a failed setup step should abort the test with its message"
+)]
+
+use std::fmt::Write as _;
+
+use wardenlens_dahua::{
+    Action, Boundary, BoundaryError, Code, Error, Event, MAX_BUFFERED_BYTES, MAX_GAP_BYTES,
+    MAX_HEADER_BLOCK_BYTES, MAX_HEADERS, MAX_PART_BODY_BYTES, MAX_PREAMBLE_BYTES, Parser,
+};
+
+const B: &str = "myboundary";
+
+/// The response header the camera echoes into the body (ADR 0002 section 3).
+fn echo() -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\nServer: Webs\r\nContent-Type: multipart/x-mixed-replace; boundary=myboundary\r\nConnection: close\r\n\r\n".to_vec()
+}
+
+fn part(body: &str) -> Vec<u8> {
+    format!(
+        "--{B}\r\nContent-Type: text/plain\r\nContent-Length:{}\r\n\r\n{body}\r\n",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn parser() -> Parser {
+    Parser::new(&Boundary::new(B).expect("boundary"))
+}
+
+fn feed_all(bytes: &[u8]) -> (Result<(), Error>, Vec<Event>, Parser) {
+    let mut p = parser();
+    let mut out = Vec::new();
+    let r = p.push(bytes, &mut out);
+    (r, out, p)
+}
+
+fn ev(code: Code, action: Action, index: Option<u32>) -> Event {
+    Event {
+        code,
+        action,
+        index,
+    }
+}
+
+fn observed_stream() -> (Vec<u8>, Vec<Event>) {
+    let mut s = echo();
+    for body in [
+        "Code=VideoMotion;action=Start;index=0",
+        "Code=VideoMotionInfo;action=State;index=0",
+        "Code=VideoMotion;action=Stop;index=0",
+        "Code=RtspSessionDisconnect;action=Start",
+        "Code=RtspSessionDisconnect;action=Stop",
+        "Code=SomethingNew;action=Pulse;index=3",
+    ] {
+        s.extend(part(body));
+    }
+    let want = vec![
+        ev(Code::VideoMotion, Action::Start, Some(0)),
+        ev(Code::VideoMotionInfo, Action::State, Some(0)),
+        ev(Code::VideoMotion, Action::Stop, Some(0)),
+        ev(Code::RtspSessionDisconnect, Action::Start, None),
+        ev(Code::RtspSessionDisconnect, Action::Stop, None),
+        ev(Code::Other, Action::Pulse, Some(3)),
+    ];
+    (s, want)
+}
+
+#[test]
+fn parses_the_adr_0002_shapes_after_the_echoed_header() {
+    let (stream, want) = observed_stream();
+    let (r, out, p) = feed_all(&stream);
+    assert_eq!(r, Ok(()));
+    assert_eq!(out, want);
+    let s = p.stats();
+    assert_eq!(
+        (
+            s.parts,
+            s.events,
+            s.other_codes,
+            s.other_actions,
+            s.malformed_parts
+        ),
+        (6, 6, 1, 0, 0)
+    );
+}
+
+#[test]
+fn input_split_at_every_byte_boundary_yields_the_same_events() {
+    let (stream, want) = observed_stream();
+    for cut in 0..=stream.len() {
+        let mut p = parser();
+        let mut out = Vec::new();
+        p.push(&stream[..cut], &mut out).expect("first half");
+        p.push(&stream[cut..], &mut out).expect("second half");
+        assert_eq!(out, want, "cut at {cut}");
+    }
+    let mut p = parser();
+    let mut out = Vec::new();
+    for b in &stream {
+        p.push(std::slice::from_ref(b), &mut out).expect("byte");
+        assert!(p.buffered_len() <= MAX_BUFFERED_BYTES);
+    }
+    assert_eq!(out, want);
+}
+
+#[test]
+fn lf_only_line_endings_and_a_content_type_parameter_are_accepted() {
+    let body = "Code=VideoMotion;action=Start;index=1";
+    let s = format!(
+        "--{B}\nContent-Type: Text/Plain; charset=utf-8\nContent-Length: {}\n\n{body}\n",
+        body.len()
+    );
+    let (r, out, _) = feed_all(s.as_bytes());
+    assert_eq!(r, Ok(()));
+    assert_eq!(out, vec![ev(Code::VideoMotion, Action::Start, Some(1))]);
+}
+
+#[test]
+fn a_stream_without_a_preamble_parses() {
+    let (r, out, _) = feed_all(&part("Code=VideoMotion;action=Stop;index=4"));
+    assert_eq!(r, Ok(()));
+    assert_eq!(out, vec![ev(Code::VideoMotion, Action::Stop, Some(4))]);
+}
+
+// ---- the closing delimiter and what follows -------------------------------------------------
+
+#[test]
+fn the_closing_delimiter_ends_the_stream_and_later_bytes_are_not_buffered() {
+    let mut s = part("Code=VideoMotion;action=Start;index=0");
+    s.extend(format!("--{B}--\r\n").into_bytes());
+    s.extend(vec![b'x'; 50_000]);
+    let (r, out, p) = feed_all(&s);
+    assert_eq!(r, Ok(()));
+    assert_eq!(out.len(), 1);
+    assert!(p.is_closed());
+    assert_eq!(p.buffered_len(), 0);
+}
+
+#[test]
+fn a_part_stream_is_not_closed_before_the_closing_delimiter() {
+    let (_, _, p) = feed_all(&part("Code=VideoMotion;action=Start;index=0"));
+    assert!(!p.is_closed());
+}
+
+#[test]
+fn rejects_a_delimiter_followed_by_an_unexpected_byte() {
+    for tail in ["X", "-X", "\rX", "\r\r\n", " \r\n", "-\r\n"] {
+        let s = format!("--{B}{tail}");
+        let (r, _, _) = feed_all(s.as_bytes());
+        assert_eq!(r, Err(Error::MalformedDelimiter), "{tail:?}");
+    }
+}
+
+// ---- caps, each at -1, exact and +1 ---------------------------------------------------------
+
+#[test]
+fn preamble_cap_is_exact() {
+    // The delimiter must start a line, so the filler ends with a newline; it counts in the cap.
+    let with_preamble = |total: usize| {
+        let mut s = vec![b'a'; total - 1];
+        s.push(b'\n');
+        s.extend(part("Code=VideoMotion;action=Start;index=0"));
+        feed_all(&s)
+    };
+    for total in [MAX_PREAMBLE_BYTES - 1, MAX_PREAMBLE_BYTES] {
+        let (r, out, _) = with_preamble(total);
+        assert_eq!((r, out.len()), (Ok(()), 1), "total={total}");
+    }
+    assert_eq!(
+        with_preamble(MAX_PREAMBLE_BYTES + 1).0,
+        Err(Error::PreambleTooLong {
+            max: MAX_PREAMBLE_BYTES
+        })
+    );
+    // A stream that never shows a delimiter is refused without buffering the filler.
+    let (r, _, p) = feed_all(&vec![b'a'; MAX_PREAMBLE_BYTES * 4]);
+    assert_eq!(
+        r,
+        Err(Error::PreambleTooLong {
+            max: MAX_PREAMBLE_BYTES
+        })
+    );
+    assert_eq!(p.buffered_len(), 0);
+}
+
+#[test]
+fn gap_between_parts_is_capped_at_sixteen_bytes() {
+    let build = |gap: usize| {
+        let mut s = part("Code=VideoMotion;action=Start;index=0");
+        // `part` ends with CRLF (2 bytes of gap); add more filler.
+        s.extend(vec![b'z'; gap.saturating_sub(2) - 1]);
+        s.push(b'\n');
+        s.extend(part("Code=VideoMotion;action=Stop;index=0"));
+        s
+    };
+    let (r, out, _) = feed_all(&build(MAX_GAP_BYTES));
+    assert_eq!((r, out.len()), (Ok(()), 2));
+    let (r, out, _) = feed_all(&build(MAX_GAP_BYTES + 1));
+    assert_eq!(r, Err(Error::MissingBoundary { max: MAX_GAP_BYTES }));
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn a_content_length_shorter_than_the_body_is_a_missing_boundary() {
+    let body = "Code=VideoMotion;action=Start;index=0;data={\"a\":\"padding padding padding\"}";
+    let s = format!(
+        "--{B}\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\n{body}\r\n--{B}\r\n"
+    );
+    let (r, _, _) = feed_all(s.as_bytes());
+    assert_eq!(r, Err(Error::MissingBoundary { max: MAX_GAP_BYTES }));
+}
+
+fn with_headers(headers: &str, body: &str) -> Vec<u8> {
+    format!("--{B}\r\n{headers}\r\n{body}").into_bytes()
+}
+
+#[test]
+fn header_block_cap_is_exact() {
+    // "X-Pad: <fill>\r\n" + the two lines below + the blank line add up to exactly the cap.
+    let fixed = "Content-Type: text/plain\r\nContent-Length: 0\r\n";
+    let build = |total: usize| {
+        let overhead = fixed.len() + "X-Pad: ".len() + 2 + 2; // pad line CRLF and the blank line
+        let fill = "p".repeat(total - overhead);
+        with_headers(&format!("{fixed}X-Pad: {fill}\r\n"), "")
+    };
+    assert_eq!(feed_all(&build(MAX_HEADER_BLOCK_BYTES)).0, Ok(()));
+    assert_eq!(
+        feed_all(&build(MAX_HEADER_BLOCK_BYTES + 1)).0,
+        Err(Error::HeaderBlockTooLarge {
+            max: MAX_HEADER_BLOCK_BYTES
+        })
+    );
+    assert_eq!(feed_all(&build(MAX_HEADER_BLOCK_BYTES - 1)).0, Ok(()));
+}
+
+#[test]
+fn an_endless_header_line_is_refused_with_bounded_buffering() {
+    let mut s = format!("--{B}\r\nX: ").into_bytes();
+    s.extend(vec![b'a'; MAX_HEADER_BLOCK_BYTES * 8]);
+    let (r, _, p) = feed_all(&s);
+    assert_eq!(
+        r,
+        Err(Error::HeaderBlockTooLarge {
+            max: MAX_HEADER_BLOCK_BYTES
+        })
+    );
+    assert_eq!(p.buffered_len(), 0);
+    assert_eq!(p.buffer_capacity(), MAX_BUFFERED_BYTES);
+}
+
+#[test]
+fn header_count_cap_is_exact() {
+    let build = |extra: usize| {
+        let mut h = String::from("Content-Type: text/plain\r\nContent-Length: 0\r\n");
+        for i in 0..extra {
+            let _ = write!(h, "X-{i}: v\r\n");
+        }
+        with_headers(&h, "")
+    };
+    assert_eq!(feed_all(&build(MAX_HEADERS - 2)).0, Ok(()));
+    assert_eq!(feed_all(&build(MAX_HEADERS - 3)).0, Ok(()));
+    assert_eq!(
+        feed_all(&build(MAX_HEADERS - 1)).0,
+        Err(Error::TooManyHeaders { max: MAX_HEADERS })
+    );
+}
+
+#[test]
+fn part_body_cap_is_exact_and_over_cap_claims_allocate_nothing() {
+    let body_of = |n: usize| {
+        let mut b = String::from("Code=VideoMotion;action=Start;index=0;data=");
+        b.push_str(&"d".repeat(n - b.len()));
+        b
+    };
+    for n in [MAX_PART_BODY_BYTES - 1, MAX_PART_BODY_BYTES] {
+        let (r, out, p) = feed_all(&part(&body_of(n)));
+        assert_eq!((r, out.len()), (Ok(()), 1), "n={n}");
+        assert_eq!(p.buffer_capacity(), MAX_BUFFERED_BYTES);
+    }
+    let claims = [
+        (MAX_PART_BODY_BYTES + 1).to_string(),
+        "4294967296".into(),
+        "18446744073709551615".into(),
+        "18446744073709551616".into(),
+        "9".repeat(1000),
+    ];
+    for claim in claims {
+        let s = format!("--{B}\r\nContent-Type: text/plain\r\nContent-Length: {claim}\r\n\r\n");
+        let (r, _, p) = feed_all(s.as_bytes());
+        assert!(
+            matches!(r, Err(Error::PartTooLarge { max: MAX_PART_BODY_BYTES, claimed }) if claimed > u64::try_from(MAX_PART_BODY_BYTES).unwrap()),
+            "{claim}: {r:?}"
+        );
+        assert_eq!(p.buffered_len(), 0);
+        assert_eq!(p.buffer_capacity(), MAX_BUFFERED_BYTES);
+    }
+    let s = format!(
+        "--{B}\r\nContent-Type: text/plain\r\nContent-Length: 99999999999999999999999\r\n\r\n"
+    );
+    assert_eq!(
+        feed_all(s.as_bytes()).0,
+        Err(Error::PartTooLarge {
+            claimed: u64::MAX,
+            max: MAX_PART_BODY_BYTES
+        })
+    );
+}
+
+// ---- header content -------------------------------------------------------------------------
+
+#[test]
+fn rejects_a_missing_or_non_numeric_content_length() {
+    let (r, _, _) = feed_all(&with_headers("Content-Type: text/plain\r\n", ""));
+    assert_eq!(r, Err(Error::MissingContentLength));
+    for bad in [
+        "", "abc", "-1", "+5", "0x10", "1 2", "1e3", "\u{ff15}", "5;", "0,5",
+    ] {
+        let h = format!("Content-Type: text/plain\r\nContent-Length: {bad}\r\n");
+        let (r, _, _) = feed_all(&with_headers(&h, ""));
+        assert_eq!(r, Err(Error::InvalidContentLength), "{bad:?}");
+    }
+}
+
+#[test]
+fn rejects_missing_or_non_text_plain_content_type() {
+    let (r, _, _) = feed_all(&with_headers("Content-Length: 0\r\n", ""));
+    assert_eq!(r, Err(Error::MissingContentType));
+    for bad in [
+        "text/html",
+        "application/json",
+        "text/plainx",
+        "",
+        "image/jpeg",
+    ] {
+        let h = format!("Content-Type: {bad}\r\nContent-Length: 0\r\n");
+        let (r, _, _) = feed_all(&with_headers(&h, ""));
+        assert_eq!(r, Err(Error::UnexpectedContentType), "{bad:?}");
+    }
+}
+
+#[test]
+fn rejects_duplicated_and_malformed_header_lines() {
+    let rows: [(&str, Error); 6] = [
+        (
+            "Content-Type: text/plain\r\nContent-Length: 0\r\nContent-Length: 0\r\n",
+            Error::DuplicateHeader,
+        ),
+        (
+            "Content-Type: text/plain\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n",
+            Error::DuplicateHeader,
+        ),
+        (
+            "Content-Type: text/plain\r\nContent-Length: 0\r\nno colon here\r\n",
+            Error::MalformedHeader,
+        ),
+        (
+            "Content-Type: text/plain\r\nContent-Length: 0\r\n folded: x\r\n",
+            Error::MalformedHeader,
+        ),
+        (
+            "Content-Type: text/plain\r\nContent-Length: 0\r\n: empty-name\r\n",
+            Error::MalformedHeader,
+        ),
+        (
+            "Content-Type: text/plain\r\nContent-Length: 0\r\n\tfold\r\n",
+            Error::MalformedHeader,
+        ),
+    ];
+    for (h, want) in rows {
+        assert_eq!(feed_all(&with_headers(h, "")).0, Err(want), "{h:?}");
+    }
+}
+
+#[test]
+fn header_names_are_case_insensitive() {
+    let body = "Code=VideoMotion;action=Start;index=0";
+    let h = format!(
+        "content-type: text/plain\r\nCONTENT-LENGTH:{}\r\n",
+        body.len()
+    );
+    let (r, out, _) = feed_all(&with_headers(&h, body));
+    assert_eq!((r, out.len()), (Ok(()), 1));
+}
+
+// ---- boundary -------------------------------------------------------------------------------
+
+#[test]
+fn a_boundary_longer_than_70_bytes_is_rejected_before_any_parser_exists() {
+    assert!(Boundary::new("b".repeat(70)).is_ok());
+    assert_eq!(
+        Boundary::new("b".repeat(71)),
+        Err(BoundaryError::TooLong { len: 71 })
+    );
+    assert_eq!(
+        Boundary::new("b".repeat(1 << 20)),
+        Err(BoundaryError::TooLong { len: 1 << 20 })
+    );
+}
+
+#[test]
+fn a_70_byte_boundary_works_end_to_end() {
+    let b = "b".repeat(70);
+    let body = "Code=VideoMotion;action=Start;index=0";
+    let s = format!(
+        "--{b}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}\r\n",
+        body.len()
+    );
+    let mut p = Parser::new(&Boundary::new(&b).expect("boundary"));
+    let mut out = Vec::new();
+    p.push(s.as_bytes(), &mut out).expect("parse");
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn only_a_delimiter_at_the_start_of_a_line_counts() {
+    // The echoed Content-Type line names the boundary but is not a delimiter.
+    let (r, out, _) = feed_all(&echo());
+    assert_eq!((r, out.len()), (Ok(()), 0));
+    // A delimiter in the middle of a line is not one.
+    let mut s = format!("x--{B}\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello")
+        .into_bytes();
+    assert_eq!(feed_all(&s).1.len(), 0);
+    // A prefix of the delimiter that fails is skipped, not remembered: the mismatching byte
+    // `-` does not begin a new delimiter because no newline came before it.
+    s = format!("--myb--{B}\r\nContent-Type: text/plain\r\nContent-Length: 37\r\n\r\nCode=VideoMotion;action=Start;index=0").into_bytes();
+    let (r, out, _) = feed_all(&s);
+    assert_eq!((r, out.len()), (Ok(()), 0));
+    // ... but a mismatching newline does start a line.
+    s = format!(
+        "--myb\n{}",
+        String::from_utf8(part("Code=VideoMotion;action=Start;index=0")).unwrap()
+    )
+    .into_bytes();
+    assert_eq!(feed_all(&s).1.len(), 1);
+    // A longer token sharing the delimiter as a prefix is a malformed delimiter, not a part.
+    let s = format!("--{B}X\r\n");
+    assert_eq!(feed_all(s.as_bytes()).0, Err(Error::MalformedDelimiter));
+}
+
+// ---- bodies that are not events -------------------------------------------------------------
+
+#[test]
+fn a_part_with_no_event_line_is_counted_and_the_stream_goes_on() {
+    let mut s = Vec::new();
+    s.extend(part("Heartbeat"));
+    s.extend(part(""));
+    s.extend(part("Code=VideoMotion;index=0"));
+    s.extend(part("Code=VideoMotion;action=Start;index=nope"));
+    s.extend(part("Code=VideoMotion;action=Start;index=0"));
+    let (r, out, p) = feed_all(&s);
+    assert_eq!(r, Ok(()));
+    assert_eq!(out, vec![ev(Code::VideoMotion, Action::Start, Some(0))]);
+    let st = p.stats();
+    assert_eq!((st.parts, st.events, st.malformed_parts), (5, 1, 4));
+}
+
+#[test]
+fn unknown_codes_and_actions_are_counted() {
+    let mut s = Vec::new();
+    s.extend(part("Code=A;action=Start"));
+    s.extend(part("Code=B;action=Start"));
+    s.extend(part("Code=VideoMotion;action=Wobble"));
+    let (_, out, p) = feed_all(&s);
+    assert_eq!(out.len(), 3);
+    let st = p.stats();
+    assert_eq!((st.other_codes, st.other_actions), (2, 1));
+}
+
+// ---- failure is final -----------------------------------------------------------------------
+
+#[test]
+fn after_a_framing_error_the_parser_stays_failed_and_empty() {
+    let mut p = parser();
+    let mut out = Vec::new();
+    let bad = format!("--{B}\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(
+        p.push(bad.as_bytes(), &mut out),
+        Err(Error::UnexpectedContentType)
+    );
+    assert_eq!(
+        p.push(&part("Code=VideoMotion;action=Start;index=0"), &mut out),
+        Err(Error::UnexpectedContentType)
+    );
+    assert_eq!(p.push(b"", &mut out), Err(Error::UnexpectedContentType));
+    assert_eq!(out, Vec::<Event>::new());
+    assert_eq!(p.buffered_len(), 0);
+}
+
+#[test]
+fn every_error_message_is_nonempty_and_carries_no_stream_bytes() {
+    let errors = [
+        Error::PreambleTooLong { max: 1 },
+        Error::MissingBoundary { max: 1 },
+        Error::MalformedDelimiter,
+        Error::HeaderBlockTooLarge { max: 1 },
+        Error::TooManyHeaders { max: 1 },
+        Error::MalformedHeader,
+        Error::DuplicateHeader,
+        Error::MissingContentLength,
+        Error::InvalidContentLength,
+        Error::PartTooLarge { claimed: 2, max: 1 },
+        Error::MissingContentType,
+        Error::UnexpectedContentType,
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for e in errors {
+        let m = e.to_string();
+        assert_ne!(m, "");
+        assert!(seen.insert(m), "{e:?} shares a message");
+    }
+}
+
+#[test]
+fn a_delimiter_prefix_that_keeps_failing_still_counts_against_the_preamble_cap() {
+    // "--myb" then a newline, over and over: every byte is skipped, none may go uncounted.
+    let s = "--myb\n".repeat(MAX_PREAMBLE_BYTES * 2 / 6);
+    let (r, _, p) = feed_all(s.as_bytes());
+    assert_eq!(
+        r,
+        Err(Error::PreambleTooLong {
+            max: MAX_PREAMBLE_BYTES
+        })
+    );
+    assert_eq!(p.buffered_len(), 0);
+}
+
+#[test]
+fn a_zero_length_part_is_counted_as_soon_as_its_header_ends() {
+    let h = "Content-Type: text/plain\r\nContent-Length: 0\r\n";
+    let (r, out, p) = feed_all(&with_headers(h, ""));
+    assert_eq!((r, out.len()), (Ok(()), 0));
+    let st = p.stats();
+    assert_eq!((st.parts, st.malformed_parts), (1, 1));
+}
+
+#[test]
+fn whitespace_around_header_values_is_ignored() {
+    let body = "Code=VideoMotion;action=Start;index=0";
+    let h = format!(
+        "Content-Type:\t text/plain \t;charset=x\r\nContent-Length: \t{} \t\r\n",
+        body.len()
+    );
+    let (r, out, _) = feed_all(&with_headers(&h, body));
+    assert_eq!((r, out.len()), (Ok(()), 1));
+}
