@@ -692,9 +692,9 @@ async fn a_new_selection_clears_the_export_notice_and_an_export_in_flight_keeps_
             open_archive(f).await;
             let page = f.page();
 
-            // A pointer press on the timeline.
+            // A pointer press on the timeline (in a gap between the stretches: a click on a stretch opens the player, #761).
             bring_up_archive_unavailable(f).await;
-            let (x, y) = point_at(&page, A_START).await;
+            let (x, y) = point_at(&page, START_UNIX_MS - 6 * 3_600_000).await;
             mouse(&page, "mouseMoved", x, y, 0).await;
             mouse(&page, "mousePressed", x, y, 1).await;
             mouse(&page, "mouseReleased", x, y, 0).await;

@@ -11,6 +11,8 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos_router::NavigateOptions;
+use leptos_router::hooks::use_navigate;
 use web_sys::AbortController;
 
 use crate::api::ops::LIST_CAMERAS;
@@ -19,6 +21,9 @@ use crate::archive::{
     Listed, PageNotice, TICK_EVERY_HOURS, TierSpan, archive_data_ready, cut_after,
     export_file_name, hooks, listed_spans, may_touch_archive_in, notice_on_new_selection,
     page_notice, selection_text, tier_attribute, tier_badge, tier_spans,
+};
+use crate::archive_open::{
+    Gesture, Press, Return, arrival_day, choose_camera, gesture, play_label, play_time, player_path,
 };
 use crate::day::{
     CivilDate, WEEKDAY_NAMES, day_bounds, day_label, day_offset_label, hour_ticks, local_clock,
@@ -31,12 +36,28 @@ use crate::tiles::{Load, dedupe_by_id, flag};
 use crate::timeline::{
     Axis, DRAW_WIDTH, MAX_WALL_MS, MIN_SPAN_UNITS, MIN_WALL_MS, Notice, clock_text,
 };
-use crate::web::{now_ms, zone_offset_ms};
+use crate::web::{after_frames, now_ms, scroll_to_y, scroll_y, zone_offset_ms};
 
 /// The Archive page's part of the readiness signal (`crate::ready`): the shell provides it and the page says whether its
 /// first data load has rendered (the camera list answered and, when there is a camera, its first day read).
 #[derive(Clone, Copy)]
 pub(crate) struct ArchiveReady(pub(crate) RwSignal<bool>);
+
+/// What the Archive page leaves behind when it opens the player (task #761), for the page to read when it is back: the shell
+/// provides it and keeps it across the page's life. The player (`live.rs`) reads it to know it was opened from here, so
+/// that closing it is a step back in the history.
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveMemory(pub(crate) RwSignal<Option<Return>>);
+
+/// The pointer's press on the timeline, until it is released.
+#[derive(Clone)]
+struct Pressed {
+    press: Press,
+    /// The time under the pointer when it went down.
+    ms: i64,
+    /// `PointerEvent.pointerType`.
+    pointer: String,
+}
 
 /// The height of the timeline's drawing, in the units of [`DRAW_WIDTH`].
 const DRAW_HEIGHT: u32 = 24;
@@ -202,14 +223,19 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     let cameras = RwSignal::new(Vec::<CameraDto>::new());
     let cameras_load = RwSignal::new(Load::Loading);
     let camera = RwSignal::new(None::<String>);
+    let navigate = use_navigate();
+    // Back from the player (task #761): the camera, the day and the scroll the page had when it opened it. Read once.
+    let memory = use_context::<ArchiveMemory>();
+    let restored = memory
+        .and_then(|m| m.0.try_update_untracked(Option::take))
+        .flatten();
+    let remembered_camera = restored.as_ref().map(|r| r.camera.clone());
+    let remembered_scroll = restored.as_ref().map(|r| r.scroll_y);
     let today_now = || local_day_of(now_ms()).or_else(|| CivilDate::new(2026, 1, 1));
     let today = RwSignal::new(today_now());
-    let day = RwSignal::new(today.get_untracked());
-    let month = RwSignal::new(
-        today
-            .get_untracked()
-            .map_or((2026, 1), |d| (d.year(), d.month())),
-    );
+    let first_day = arrival_day(restored.map(|r| r.day), today.get_untracked());
+    let day = RwSignal::new(first_day);
+    let month = RwSignal::new(first_day.map_or((2026, 1), |d| (d.year(), d.month())));
     let feed = Feed {
         load: RwSignal::new(Load::Loading),
         segments: RwSignal::new(Vec::new()),
@@ -272,14 +298,16 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     });
 
     load_cameras(session, cameras, cameras_load);
-    // The first camera, until the user picks another (or the one they picked is gone).
+    // The camera the player was opened for when this is the way back from it, else the first, until the user picks another (or the
+    // one they picked is gone).
     Effect::new(move |_| {
         let chosen = camera.get_untracked();
-        let still_there = chosen
-            .as_ref()
-            .is_some_and(|id| cameras.with(|c| c.iter().any(|cam| &cam.id == id)));
-        if !still_there {
-            camera.set(cameras.with(|c| c.first().map(|cam| cam.id.clone())));
+        let next = cameras.with(|c| {
+            let ids: Vec<&str> = c.iter().map(|cam| cam.id.as_str()).collect();
+            choose_camera(chosen.as_deref(), remembered_camera.as_deref(), &ids)
+        });
+        if next != chosen {
+            camera.set(next);
         }
     });
     // A new camera or day: read its recordings and forget the selection and the last export's notice.
@@ -308,6 +336,31 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
             let _ = flag.try_set(false);
         });
     }
+    // Back from the player, the page is scrolled to where it was once its first data has rendered (a page that is not yet as long
+    // as it was could not be scrolled that far).
+    if let Some(y) = remembered_scroll {
+        let done = Rc::new(Cell::new(false));
+        Effect::new(move |_| {
+            let ready = archive_data_ready(
+                cameras_load.get(),
+                cameras.with(|c| !c.is_empty()),
+                feed.load.get(),
+            );
+            if ready && !done.replace(true) {
+                // The page may still grow a little after its data has rendered (the browser clamps a scroll to the page as it
+                // was), so the scroll is set again a few frames later, unless the user has scrolled meanwhile.
+                after_frames(2, move || {
+                    scroll_to_y(y);
+                    let first = scroll_y();
+                    after_frames(8, move || {
+                        if scroll_y() == first {
+                            scroll_to_y(y);
+                        }
+                    });
+                });
+            }
+        });
+    }
     let notice = Memo::new(move |_| {
         page_notice(
             cameras_load.get(),
@@ -322,6 +375,30 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // ---- the timeline: pointer and keyboard ----
     let timeline_ref = NodeRef::<leptos::html::Div>::new();
     let svg_ref = NodeRef::<leptos::svg::Svg>::new();
+    // Opens the full-screen recorded player at `path`, leaving what the page needs to come back to this camera and day.
+    let open_player: StoredValue<Rc<dyn Fn(String)>, LocalStorage> = StoredValue::new_local({
+        let navigate = navigate.clone();
+        Rc::new(move |path: String| {
+            if let (Some(memory), Some(id), Some(d)) =
+                (memory, camera.get_untracked(), day.get_untracked())
+            {
+                let _ = memory.0.try_set(Some(Return {
+                    camera: id,
+                    day: d,
+                    scroll_y: scroll_y(),
+                    opened: path.clone(),
+                }));
+            }
+            navigate(
+                &path,
+                NavigateOptions {
+                    scroll: false,
+                    ..NavigateOptions::default()
+                },
+            );
+        })
+    });
+    let pressed = RwSignal::new(None::<Pressed>);
     let time_at = move |client_x: i32| -> Option<i64> {
         let (from, to) = day_range.get_untracked()?;
         let svg = svg_ref.get_untracked()?;
@@ -352,6 +429,11 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         }
         ev.prevent_default();
         clear_export_notice();
+        pressed.set(Some(Pressed {
+            press: Press::new(f64::from(ev.client_x()), ms),
+            ms,
+            pointer: ev.pointer_type(),
+        }));
         selection.set(Some(Selection::press(&b, ms)));
         dragging.set(true);
     };
@@ -359,6 +441,13 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         if !dragging.get_untracked() {
             return;
         }
+        pressed.update(|p| {
+            if let Some(p) = p {
+                p.press = p
+                    .press
+                    .moved(f64::from(ev.client_x()), time_at(ev.client_x()));
+            }
+        });
         let (Some(b), Some(ms)) = (bounds.get_untracked(), time_at(ev.client_x())) else {
             return;
         };
@@ -368,22 +457,60 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
             }
         });
     };
-    let on_up = move |ev: leptos::ev::PointerEvent| {
-        if !dragging.get_untracked() {
-            return;
-        }
-        dragging.set(false);
-        // The final position of the pointer counts, too.
-        let (Some(b), moved) = (bounds.get_untracked(), time_at(ev.client_x())) else {
-            return;
-        };
-        selection.update(|s| {
-            if let Some(current) = s {
-                let at = moved.map_or(*current, |ms| current.drag(&b, ms));
-                *current = at.release(&b);
+    // The pointer went up or the browser took it away (`cancelled`). A click on a recorded stretch plays it; a drag selects (and
+    // never plays); a cancelled gesture does neither (the decision is `archive_open::gesture`).
+    let finish = {
+        move |ev: &leptos::ev::PointerEvent, cancelled: bool| {
+            if !dragging.get_untracked() {
+                return;
             }
-        });
+            dragging.set(false);
+            let press = pressed.get_untracked();
+            pressed.set(None);
+            let Some(b) = bounds.get_untracked() else {
+                return;
+            };
+            let outcome = press.as_ref().map_or(Gesture::Cancelled, |p| {
+                gesture(
+                    p.press
+                        .moved(f64::from(ev.client_x()), time_at(ev.client_x())),
+                    &p.pointer,
+                    cancelled,
+                )
+            });
+            match outcome {
+                Gesture::Drag => {
+                    // The final position of the pointer counts, too.
+                    let moved = time_at(ev.client_x());
+                    selection.update(|s| {
+                        if let Some(current) = s {
+                            let at = moved.map_or(*current, |ms| current.drag(&b, ms));
+                            *current = at.release(&b);
+                        }
+                    });
+                }
+                Gesture::Cancelled => selection.set(None),
+                Gesture::Click => {
+                    // A click selects nothing: the cursor stays where it was pressed.
+                    let at = press.map(|p| p.ms);
+                    selection.set(at.map(|ms| Selection::at(&b, ms)));
+                    let target = at
+                        .zip(day_range.get_untracked())
+                        .and_then(|(ms, (from, to))| {
+                            spans.with_untracked(|s| play_time(s, from, to, ms))
+                        })
+                        .zip(camera.get_untracked())
+                        .and_then(|(ms, id)| player_path(&id, ms));
+                    if let Some(path) = target {
+                        let open = open_player.get_value();
+                        open(path);
+                    }
+                }
+            }
+        }
     };
+    let on_up = move |ev: leptos::ev::PointerEvent| finish(&ev, false);
+    let on_cancel = move |ev: leptos::ev::PointerEvent| finish(&ev, true);
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
         refresh_clock();
         let Some(b) = bounds.get_untracked() else {
@@ -587,7 +714,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                         on:pointerdown=on_down
                         on:pointermove=on_move
                         on:pointerup=on_up
-                        on:pointercancel=on_up
+                        on:pointercancel=on_cancel
                         on:keydown=on_key
                     >
                         <svg
@@ -752,10 +879,19 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                         {move || {
                             let all = spans.get();
                             let (shown, more) = listed_spans(all.len());
+                            let id = camera.get();
+                            let name = cameras
+                                .with(|c| {
+                                    c.iter()
+                                        .find(|cam| Some(&cam.id) == id.as_ref())
+                                        .map(|cam| cam.display_name.clone())
+                                })
+                                .or_else(|| id.clone())
+                                .unwrap_or_default();
                             let mut items = all
                                 .into_iter()
                                 .take(shown)
-                                .map(span_item)
+                                .map(|t| span_item(t, id.as_deref(), &name, &open_player.get_value()))
                                 .collect::<Vec<_>>();
                             if more > 0 {
                                 items
@@ -773,8 +909,15 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     }
 }
 
-/// One line of the list of recorded stretches: the local times and, for the archive, the badge.
-fn span_item(t: TierSpan) -> AnyView {
+/// One line of the list of recorded stretches: a link that plays the stretch from its start in the full-screen player (a
+/// focusable `<a>` with the camera and the local start in its name; Enter follows it), the local times and, for the archive,
+/// the badge.
+fn span_item(
+    t: TierSpan,
+    camera: Option<&str>,
+    camera_name: &str,
+    open_player: &Rc<dyn Fn(String)>,
+) -> AnyView {
     let clock = |ms: i64| {
         local_clock(&zone_offset_ms, ms)
             .or_else(|| clock_text(ms.clamp(MIN_WALL_MS, MAX_WALL_MS.saturating_sub(1))))
@@ -788,9 +931,36 @@ fn span_item(t: TierSpan) -> AnyView {
             </span>
         }
     });
+    let href = camera.and_then(|id| player_path(id, t.span.start_ms));
+    let label = play_label(camera_name, &clock(t.span.start_ms));
+    let link = href.map(|href| {
+        let (target, open_player) = (href.clone(), Rc::clone(open_player));
+        let on_click = move |ev: leptos::ev::MouseEvent| {
+            // A modified click or another button is the browser's own (a new tab).
+            if ev.default_prevented()
+                || ev.button() != 0
+                || ev.ctrl_key()
+                || ev.meta_key()
+                || ev.shift_key()
+                || ev.alt_key()
+            {
+                return;
+            }
+            ev.prevent_default();
+            open_player(target.clone());
+        };
+        view! {
+            <a class=hooks::PLAY_CLASS href=href aria-label=label on:click=on_click>
+                {text.clone()}
+            </a>
+        }
+    });
     view! {
         <li data-tier=tier_attribute(t.tier) data-start=t.span.start_ms data-end=t.span.end_ms>
-            <span class="archive-span-time">{text}</span>
+            {match link {
+                Some(link) => link.into_any(),
+                None => view! { <span class="archive-span-time">{text}</span> }.into_any(),
+            }}
             {badge}
         </li>
     }

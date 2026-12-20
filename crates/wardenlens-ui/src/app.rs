@@ -16,7 +16,7 @@ use crate::api::client::Client;
 use crate::api::ops::{LOGIN, LOGOUT};
 use crate::api::resilience::fetch_bootstrap;
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
-use crate::archive_view::{ArchiveReady, archive_page};
+use crate::archive_view::{ArchiveMemory, ArchiveReady, archive_page};
 use crate::live::{LiveReady, live_page};
 use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
@@ -152,6 +152,8 @@ fn Root() -> impl IntoView {
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     let on_login = Memo::new(move |_| route.get() == Route::Login);
     provide_readiness(state, route);
+    // What the Archive page leaves for its way back from the player (task #761); lives as long as the shell.
+    provide_context(ArchiveMemory(RwSignal::new(None)));
     view! {
         <div id="app-root" data-session-state=move || state.get().name()>
             {move || match current.get() {

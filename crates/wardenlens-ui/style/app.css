@@ -478,7 +478,7 @@ body {
 .archive-notice[hidden],
 .archive-export-notice[hidden],
 .archive-capped[hidden] { display: none; }
-.archive-timeline { cursor: crosshair; user-select: none; -webkit-user-select: none; }
+.archive-timeline { touch-action: pan-y; cursor: crosshair; user-select: none; -webkit-user-select: none; }
 .timeline-span-archive { fill: var(--tier-archive); }
 .timeline-tick { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .timeline-selection { fill: var(--text); opacity: 0.3; }
@@ -488,6 +488,16 @@ body {
 .archive-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .archive-spans { display: flex; flex-direction: column; gap: 0.25rem; margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
 .archive-spans li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.archive-play {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  min-width: 2.75rem;
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.archive-play:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .tier-badge {
   padding: 0 0.5rem;
   font-size: 0.8rem;
