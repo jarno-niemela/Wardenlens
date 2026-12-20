@@ -9,8 +9,8 @@
 )]
 
 use wardenlens_baichuan::{
-    BodyCipher, DEFAULT_REFUSAL_STATUSES, FrameParse, Header, Level03Policy, LoginStatus,
-    LongClass, Nonce, Opened, Protection, Request, ServiceEntry, ServiceKind, Session,
+    BodyCipher, CipherError, DEFAULT_REFUSAL_STATUSES, FrameParse, Header, Level03Policy,
+    LoginStatus, LongClass, Nonce, Opened, Protection, Request, ServiceEntry, ServiceKind, Session,
     SetPortsForm, ShortClass, Stage, Tag, Variant, aes_key, classify_login_status, encode_request,
     parse_frame, password_digest, user_digest,
 };
@@ -282,7 +282,10 @@ fn cipher_choice_table_over_message_id_and_protection() {
     // Without a key only the login message works.
     let nokey = Session::new(Protection::Aes);
     assert!(nokey.cipher_for(1, 0).is_ok());
-    assert!(nokey.cipher_for(33, 0).is_err());
+    assert_eq!(
+        nokey.cipher_for(33, 0).unwrap_err(),
+        CipherError::AesKeyMissing(33)
+    );
 }
 
 // Note 5.1.
@@ -301,7 +304,10 @@ fn level_table_maps_every_byte_and_the_level_03_choice() {
             );
         }
     }
-    assert!(Protection::from_level(0x03, Reject).is_err());
+    assert_eq!(
+        Protection::from_level(0x03, Reject),
+        Err(CipherError::UnsupportedLevel(3))
+    );
     assert_eq!(Protection::from_level(0x03, Aes), Ok(Protection::Aes));
     assert_eq!(Protection::from_level(0x03, Xor), Ok(Protection::Xor));
 }

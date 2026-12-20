@@ -178,6 +178,20 @@ fn alarm_event_count_and_token_caps() {
 }
 
 #[test]
+fn alarm_numeric_fields_tolerate_surrounding_whitespace() {
+    let xml = body(&event(
+        "<channelId> 7 </channelId>\n<status>MD</status>\n<recording>\n1\n</recording>\n<timeStamp> 55 </timeStamp>\n",
+    ));
+    let got = parse_alarm_events(&xml).unwrap();
+    let e = &got.events[0];
+    assert_eq!(
+        (e.channel_id, e.recording, e.time_stamp),
+        (7, Some(true), Some(55))
+    );
+    assert_eq!(got.ignored_elements, 0);
+}
+
+#[test]
 fn alarm_other_tokens_are_countable() {
     let xml = body(&event(
         "<channelId>0</channelId><status>MD,visitor</status><AItype>people,x,y</AItype>",
@@ -426,6 +440,11 @@ fn login_reply_extension_and_link_type() {
     };
     assert!(
         parse_extension(&ext("<binaryData>1</binaryData>\n"))
+            .unwrap()
+            .binary_data
+    );
+    assert!(
+        parse_extension(&ext("<binaryData> 1 </binaryData>\n"))
             .unwrap()
             .binary_data
     );
