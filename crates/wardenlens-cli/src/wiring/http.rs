@@ -475,10 +475,13 @@ pub(crate) const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 pub(crate) const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// What hyper itself is told as `keep_alive_timeout`: a backstop, ten minutes. The judgement is
 /// `track::unresponsive`'s (a connection that hears or writes is deferred there for as long as it
-/// goes on), so hyper's must not fire first on a steady reader: its `PING` waits behind at most
-/// the kernel's send buffer (autotuned to 4 MiB at most, 16 KiB of TLS plaintext on top), which a
-/// reader at 7 KiB/s or more drains within ten minutes. What it bounds is a peer that goes on
-/// sending bytes, or accepting writes, and never acknowledges: held ten minutes, not a day.
+/// goes on), so hyper's must not fire first on a steady reader: its `PING` waits behind the bytes
+/// in **both ends' socket buffers** (the server's send buffer, autotuned to 4 MiB at most, 16 KiB
+/// of TLS plaintext on top; the client's receive buffer, `tcp_rmem` up to 6 MiB) and in flight,
+/// about 10 MiB at most. That is no rate bound: a steady reader with more than ten minutes of its
+/// rate buffered ahead of the `PING` (below about 17 KiB/s with full buffers) is cut by the
+/// backstop (ADR 0008 section 4, residuals). What it bounds is a peer that goes on sending bytes,
+/// or accepting writes, and never acknowledges: held ten minutes, not a day.
 const H2_HYPER_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// One served connection, whichever protocol machinery runs it.

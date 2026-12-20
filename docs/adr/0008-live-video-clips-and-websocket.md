@@ -301,15 +301,24 @@ the camera has no sub stream configured** (the response says which in `Wardenlen
     open stream (nothing to write) with a silent peer is cut 10 s after its first unanswered `PING`, 30 s after the last
     byte from the peer (30 s after the last `DATA` write, if that is later); **a peer that goes on sending bytes without the ack defers the verdict for as long as the bytes
     come, 10 s after the last one, and the backstop ends it ten minutes after the `PING`**. The backstop is safe for a
-    steady reader because its `PING` waits behind at most the kernel's send buffer (4 MiB autotuned at most, plus 16 KiB
-    of TLS plaintext), which a reader at 7 KiB/s drains in ten minutes. **Residuals** (each bounded by the ADR 0004
+    steady reader only while its `PING` waits behind less than ten minutes of the reader's rate: the bytes ahead of it sit in
+    **both ends' socket buffers** (the server's send buffer, 4 MiB autotuned at most, plus 16 KiB of TLS plaintext; the client's
+    receive buffer, `tcp_rmem` up to 6 MiB) and in flight, so about 10 MiB at most; that is no fixed rate bound, and a reader
+    slower than that buffered total over 600 s (about 17 KiB/s) can be cut (a residual below). **Residuals** (each bounded by the ADR 0004
     connection cap): a *drip reader* that takes a few bytes every under-10 s keeps its writes progressing and is held for
-    the body size divided by its rate; a server writing a slow trickle into a dead peer's socket buffer keeps the
-    verdict deferred until the buffer fills (then the 10 s write stall) or TCP gives up retransmitting
-    (`tcp_retries2`, about 15 min), whichever is first; a frozen application whose kernel still acks is held for (the
-    peer's receive buffer plus the h2 window) divided by the server's write rate; and a steady reader whose kernel
-    buffer holds more than 30 s of its rate at the end of a body is closed by the h2 idle bound while it reads (the
-    idle bound above, which #704 narrowed but did not remove).
+    the body size divided by its rate; a *steady reader with more than ten minutes of its own rate buffered ahead of the
+    `PING`* (in both ends' socket buffers and in flight) is cut by the backstop, ten minutes after the `PING`, though it is
+    reading; a server writing a slow trickle into a dead peer's socket buffer, and a frozen application whose kernel still
+    acks, are both ended at about 10 min 20 s at most: hyper's `PING` goes out within 20 s (`keep_alive_interval`) and is never
+    acked, so the ten-minute backstop closes the connection (TCP's `tcp_retries2`, about 15 min, and the buffer-fill write
+    stall can only come first); a steady reader whose kernel buffer holds more than 30 s of its rate at the end of a body is
+    closed by the h2 idle bound while it reads (the idle bound above, which #704 narrowed but did not remove); and a steady
+    reader **cut in the middle of a body** (#737): when the socket buffering holds the reader's whole flow-control window, the
+    reader grants window once half of it is consumed, and half the window is more than about 30 s of the reader's rate, no
+    write progresses meanwhile, and the keep-alive (the `PING` plus 10 s, or the last `DATA` write plus 30 s) cuts the reader
+    at about 31 s. Measured with a 64 KiB window at 1 KiB/s and with a 1 MiB window at 16 KiB/s
+    (`tests/adv_704_r3.rs`, which pins the cut); `main` and the earlier rounds of #704 behave the same. A related fact: Linux reports a TCP socket
+    writable only after about a third of its send buffer has drained, so a blocked writer is not woken by the first bytes read.
   - *Pre-authentication bound (an ADR 0004 section 9 amendment).* Before authentication a peer can open
     `max_concurrent_streams` streams on each connection, each with up to 16 KiB of headers: at most **256 connections x 16
     streams x 16 KiB** of headers plus the **256 KiB connection receive window** (request bodies) per connection, that is
