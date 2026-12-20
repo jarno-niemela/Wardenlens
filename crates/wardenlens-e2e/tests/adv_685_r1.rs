@@ -30,8 +30,9 @@ fn world() -> World {
 }
 
 /// The hang guard of the long-stall test. Its idle runtime is about 24 s (22 s of stall on the page's clock, measured
-/// 23.6 s with the fixture start), so 300 s is more than 10x it; the 60 s of [`GUARD`] is under 3x.
-const LONG_GUARD: Duration = Duration::from_secs(300);
+/// 23.6 s with the fixture start) and 27.0-27.5 s under a load of 20-25; 360 s is over 13x the loaded figure. The 60 s of
+/// [`GUARD`] is under 3x.
+const LONG_GUARD: Duration = Duration::from_secs(360);
 
 fn listen() -> String {
     format!(
@@ -79,7 +80,8 @@ async fn start() -> Fixture {
 }
 
 /// The old policy (seek to `end - 0.15` whenever the playhead is outside the buffered ranges or more than 1 s behind),
-/// re-created as a page interval on top of the new player: `stall_685`'s bound (no seek in the 2.5 s after the quiet period) catches it.
+/// re-created as a page interval on top of the new player. It counts seeks over 2.5 s after the stall (it does not use
+/// `quiet()`), and `stall_685`'s bound (no seek in that window) catches it.
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn the_old_policy_re_created_in_the_page_breaks_stall_685s_bound() {
@@ -119,7 +121,7 @@ fn picture() -> String {
 /// watching its frames, as in production) runs on past the end at 1 s/s: 20 s into a stall it is more than 10 s past the
 /// media, and a trim relative to the playhead alone removes **all** of it (measured: 0 ranges after 22 s). The trim is now
 /// relative to `min(currentTime, newest buffered end)`: after a stall of more than two trim periods the tile still has a
-/// buffered range, and its end is unchanged. Idle runtime about 24 s, so the guard is [`LONG_GUARD`] (300 s, over 10x).
+/// buffered range, and its end is unchanged. Idle runtime about 24 s, so the guard is [`LONG_GUARD`] (360 s, over 10x the loaded runtime).
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_long_stall_keeps_the_frozen_picture_buffered() {

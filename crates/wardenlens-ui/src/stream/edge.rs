@@ -25,7 +25,7 @@ pub const SEEK_BEHIND: f64 = 0.15;
 pub const CATCH_UP_LAG: f64 = 0.4;
 /// The playback rate while catching up.
 pub const CATCH_UP_RATE: f64 = 1.1;
-/// Media older than this many seconds before `currentTime` is removed.
+/// Media older than this many seconds before the earlier of `currentTime` and the newest buffered end is removed (see `trim_before`).
 pub const KEEP_BEHIND: f64 = 10.0;
 
 /// What to do now.
@@ -263,9 +263,8 @@ mod tests {
             .collect()
     }
 
-    /// The reported bug: the playhead stuck a little past a buffer that no longer grows. a playhead
-    /// that stays past the end of a range that no longer grows (2.02 against a range ending at 2.0; Chrome's runs on at 1 s/s, so
-    /// every tick is past the end), so `decide` alone seeks on every tick that follows a stall.
+    /// The reported bug: on a stalled stream the playhead stays past the end of a range that no longer grows (2.02 against a
+    /// range ending at 2.0; Chrome's runs on at 1 s/s), so `decide` alone seeks on every tick that follows the stall.
     #[test]
     fn a_stalled_stream_is_seeked_at_most_once() {
         let stalled: &[(f64, f64)] = &[(0.0, 2.0)];

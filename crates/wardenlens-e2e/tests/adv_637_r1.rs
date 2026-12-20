@@ -400,6 +400,13 @@ mod browser {
     /// the page of `media_mark` watches them, see below.)
     async fn stall(f: &Fixture) {
         let page = f.page();
+        // The frame callback goes in first, once both tiles exist: without it the playhead runs on past the end at 1 s/s and
+        // the callers' `t <= end` would depend on how soon they look (the tracker installs once per element; a later
+        // `media_mark` only resets the mark).
+        page.wait_for("document.querySelectorAll('.tile-video').length === 2")
+            .await
+            .unwrap();
+        page.evaluate(&media_mark(".tile-video")).await.unwrap();
         page.wait_for("(() => { const v = [...document.querySelectorAll('.tile-video')]; return v.length === 2 && v.every((e) => e.buffered.length > 0 && e.buffered.end(e.buffered.length - 1) >= 1.9 && e.buffered.end(e.buffered.length - 1) - e.currentTime < 0.1); })()").await.unwrap();
     }
 

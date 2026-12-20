@@ -1,6 +1,6 @@
 //! #685: the player's live-edge tick must not re-seek a stalled playhead.
 //!
-//! The plain hub delivers its 2 s of media and then goes silent: the buffer stops growing with the playhead at its end. The
+//! The plain hub delivers its 2 s of media and then goes silent: the buffer stops growing with the playhead running on past its end. The
 //! old tick seeked the playhead (which keeps running past the end) back about five times a second, and each seek presented a frame again (`totalVideoFrames` kept rising on
 //! a frozen picture). Needs Chrome and the built bundle, so it is `#[ignore]`d and run by `scripts/gate-ui`.
 
