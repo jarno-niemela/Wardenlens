@@ -570,6 +570,14 @@ pub fn keyboard_fresh(last_key_ms: i64, now_ms: i64) -> bool {
     now_ms.saturating_sub(last_key_ms) < KEYBOARD_IDLE_MS
 }
 
+/// Whether a pointer event of `pointer_id` is of the press that `pressed` records, as `(pointer id, button)` (#734). A press is
+/// ended only by its own pointer: a pen hovering, or a touch cancelled, while a mouse button is held says nothing about it. With no
+/// press recorded (a key down cleared it, or the press was never seen) every pointer's event counts, as before.
+#[must_use]
+pub fn press_is_of(pressed: Option<(i32, i16)>, pointer_id: i32) -> bool {
+    pressed.is_none_or(|(id, _)| id == pointer_id)
+}
+
 /// Whether a `click` is the keyboard's or a script's, not a pointer's (#706): `detail` 0 (Chromium: Enter on a link, Enter or
 /// Space on a button, `click()`), or a `pointerType` of `""` (the standard's mark of a click with no pointer behind it, which
 /// engines that give a keyboard click a `detail` of 1 still set). `pointer_type` is `None` where the event is no `PointerEvent`.
@@ -1114,6 +1122,19 @@ mod tests {
         // A clock that went back, or that saturates, never expires the mode.
         assert!(keyboard_fresh(5_000, 1_000));
         assert!(keyboard_fresh(i64::MAX, i64::MIN));
+    }
+
+    #[test]
+    fn a_press_is_ended_only_by_its_own_pointer() {
+        // A mouse (id 1) holds the right button.
+        let held = Some((1, 2));
+        assert!(press_is_of(held, 1));
+        assert!(!press_is_of(held, 2), "a pen's event is not the mouse's");
+        assert!(!press_is_of(held, 0));
+        assert!(!press_is_of(held, i32::MAX));
+        // With no press recorded every pointer's event counts, as before.
+        assert!(press_is_of(None, 1));
+        assert!(press_is_of(None, i32::MIN));
     }
 
     #[test]
