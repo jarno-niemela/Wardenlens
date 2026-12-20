@@ -105,7 +105,9 @@ impl FrameCounter {
             if payload {
                 if self.ping.is_some() {
                     let at = self.len.saturating_sub(self.left);
-                    for (i, byte) in used.iter().enumerate() {
+                    // Only eight bytes are kept: stop at the eighth (h2 rejects a longer PING).
+                    let room = self.payload.len().saturating_sub(at);
+                    for (i, byte) in used.iter().take(room).enumerate() {
                         if let Some(slot) = self.payload.get_mut(at.saturating_add(i)) {
                             *slot = *byte;
                         }
@@ -150,9 +152,43 @@ struct Frames {
     /// The peer's input.
     inbound: FrameCounter,
     tx: ActivityTx,
-    /// Payload of the `PING` request whose ack is awaited: only an ack carrying it answers the
-    /// keep-alive (h2 itself ignores any other ack).
-    awaiting: Option<[u8; 8]>,
+    /// Payloads of the `PING` requests whose ack is awaited: only an ack carrying one of them
+    /// counts (h2 itself ignores any other ack).
+    awaiting: Awaiting,
+}
+
+/// The `PING` requests written and not yet acked. hyper's keep-alive and h2's graceful-shutdown
+/// `PING` (`Ping::SHUTDOWN`, another payload) can be outstanding together, so two are tracked;
+/// the keep-alive is answered only when both are acked (#737).
+#[derive(Debug, Default)]
+struct Awaiting([Option<[u8; 8]>; 2]);
+
+impl Awaiting {
+    /// A `PING` request with `payload` was written. A repeat of one already awaited, or a third
+    /// payload while both slots are taken (h2 sends no more than two kinds), is not kept.
+    fn sent(&mut self, payload: [u8; 8]) {
+        if self.0.contains(&Some(payload)) {
+            return;
+        }
+        if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(payload);
+        }
+    }
+
+    /// An ack carrying `payload` arrived; returns whether it matched an awaited `PING`.
+    fn acked(&mut self, payload: [u8; 8]) -> bool {
+        match self.0.iter_mut().find(|slot| **slot == Some(payload)) {
+            Some(slot) => {
+                *slot = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
 }
 
 /// The stream hyper's HTTP/2 connection writes to, reporting `DATA` writes (see the module).
@@ -175,7 +211,7 @@ impl<T> Watched<T> {
                 out: FrameCounter::default(),
                 inbound: FrameCounter::inbound(),
                 tx,
-                awaiting: None,
+                awaiting: Awaiting::default(),
             }),
         }
     }
@@ -189,7 +225,8 @@ impl<T> Watched<T> {
             return;
         }
         let mut data = 0usize;
-        let mut pinged = None;
+        let mut pinged = false;
+        let awaiting = &mut frames.awaiting;
         for b in bufs {
             if n == 0 {
                 break;
@@ -199,7 +236,8 @@ impl<T> Watched<T> {
                 b.get(..take).unwrap_or_default(),
                 &mut |ack, payload| {
                     if !ack {
-                        pinged = Some(payload);
+                        awaiting.sent(payload);
+                        pinged = true;
                     }
                 },
             ));
@@ -208,9 +246,7 @@ impl<T> Watched<T> {
         if data > 0 {
             super::track::data_sent(&frames.tx);
         }
-        if let Some(payload) = pinged {
-            // One `PING` is awaited at a time, like the clock of `track::ping_sent`.
-            frames.awaiting.get_or_insert(payload);
+        if pinged {
             super::track::ping_sent(&frames.tx);
         }
         super::track::written(&frames.tx, data > 0);
@@ -230,16 +266,17 @@ impl<T: AsyncRead + Unpin> AsyncRead for Watched<T> {
             && buf.filled().len() > before
             && let (Some(frames), Some(new)) = (this.frames.as_mut(), buf.filled().get(before..))
         {
-            // Any byte from the peer defers the keep-alive verdict; only the ack of the `PING`
-            // answers it (hyper sends no second `PING` while one is unanswered).
+            // Any byte from the peer defers the keep-alive verdict; only the acks of the awaited
+            // `PING`s answer it (hyper's keep-alive `PING` and the shutdown `PING` can both be
+            // outstanding; the verdict stays open until every one of them is acked).
             super::track::peer_heard(&frames.tx);
-            let awaiting = frames.awaiting;
+            let awaiting = &mut frames.awaiting;
             let mut acked = false;
             frames.inbound.feed_with(new, &mut |ack, payload| {
-                acked |= ack && Some(payload) == awaiting;
+                acked |= ack && awaiting.acked(payload);
             });
-            if acked {
-                frames.awaiting = None;
+            // Answered only when no `PING` of ours is left unacked.
+            if acked && frames.awaiting.is_empty() {
                 super::track::ping_acked(&frames.tx);
             }
         }
@@ -436,6 +473,88 @@ mod tests {
             .unwrap();
         assert_eq!(w.read(&mut b).await.unwrap(), ack.len() - 4);
         assert!(tx.borrow().ping.is_none());
+    }
+
+    /// h2's graceful-shutdown `PING` (its own payload) written after the keep-alive's: the
+    /// shutdown ack alone does not answer the keep-alive (#737); the keep-alive's ack does.
+    #[tokio::test]
+    async fn a_shutdown_ack_before_the_keep_alive_ack_does_not_answer_it() {
+        use tokio::io::AsyncReadExt;
+        for order in [[[5u8; 8], [3; 8]], [[3; 8], [5; 8]]] {
+            let (tx, _rx) = super::super::track::tracker();
+            tx.send_modify(|a| a.h2 = true);
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            let mut w = Watched::new(near, Some(tx.clone()));
+            // The keep-alive PING [3; 8] first, then the shutdown one [5; 8], in one write.
+            let mut both = ping(false, [3; 8]);
+            both.extend(ping(false, [5; 8]));
+            w.write_all(&both).await.unwrap();
+            assert!(tx.borrow().ping.is_some());
+            let mut b = [0u8; 64];
+            let first = client_bytes(&[ping(true, order[0])]);
+            tokio::io::AsyncWriteExt::write_all(&mut far, &first)
+                .await
+                .unwrap();
+            let mut got = 0;
+            while got < first.len() {
+                got += w.read(&mut b).await.unwrap();
+            }
+            assert!(
+                tx.borrow().ping.is_some(),
+                "one ack of two answered {order:?}"
+            );
+            // A repeat of the same ack answers nothing more.
+            let again = ping(true, order[0]);
+            tokio::io::AsyncWriteExt::write_all(&mut far, &again)
+                .await
+                .unwrap();
+            assert_eq!(w.read(&mut b).await.unwrap(), again.len());
+            assert!(
+                tx.borrow().ping.is_some(),
+                "a repeated ack answered {order:?}"
+            );
+            let second = ping(true, order[1]);
+            tokio::io::AsyncWriteExt::write_all(&mut far, &second)
+                .await
+                .unwrap();
+            assert_eq!(w.read(&mut b).await.unwrap(), second.len());
+            assert!(tx.borrow().ping.is_none(), "both acked {order:?}");
+        }
+    }
+
+    #[test]
+    fn awaiting_keeps_two_payloads_and_ignores_a_third_and_repeats() {
+        let mut a = Awaiting::default();
+        assert!(a.is_empty());
+        a.sent([1; 8]);
+        a.sent([1; 8]);
+        a.sent([2; 8]);
+        a.sent([3; 8]);
+        assert!(!a.acked([3; 8]), "a third payload is not kept");
+        assert!(a.acked([1; 8]));
+        assert!(
+            !a.acked([1; 8]),
+            "a repeat of the same payload took two slots"
+        );
+        assert!(!a.is_empty());
+        assert!(a.acked([2; 8]));
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_ping_longer_than_eight_bytes_is_no_ping_and_keeps_the_stream_in_step() {
+        let mut long = frame(PING, &vec![9; 20_000]);
+        long[4] = ACK;
+        let mut s = long;
+        s.extend(ping(true, [6; 8]));
+        for step in [1, 7, 4096, s.len()] {
+            let mut c = FrameCounter::default();
+            let mut got = Vec::new();
+            for ch in s.chunks(step) {
+                c.feed_with(ch, &mut |ack, p| got.push((ack, p)));
+            }
+            assert_eq!(got, vec![(true, [6u8; 8])], "step {step}");
+        }
     }
 
     #[tokio::test]
@@ -653,5 +772,143 @@ mod adv_704 {
         w.accepted(&[IoSlice::new(&f)], usize::MAX);
         let c = &w.frames.as_ref().unwrap().out;
         assert_eq!((c.head_len, c.left), (0, 0));
+    }
+
+    /// Adversary #737: forged, early, interleaved and byte-split acks against the two-slot
+    /// tracking. Each step asserts whether the keep-alive question is still open.
+    mod adv_737 {
+        use super::*;
+
+        fn ping(ack: bool, payload: [u8; 8]) -> Vec<u8> {
+            let mut f = vec![0, 0, 8, PING, u8::from(ack) * ACK, 0, 0, 0, 0];
+            f.extend_from_slice(&payload);
+            f
+        }
+
+        fn client_bytes(frames: &[Vec<u8>]) -> Vec<u8> {
+            let mut v = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            for f in frames {
+                v.extend_from_slice(f);
+            }
+            v
+        }
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+
+        const USER: [u8; 8] = [0x3b, 0x7c, 0xdb, 0x7a, 0x0b, 0x87, 0x16, 0xb4];
+        const SHUTDOWN: [u8; 8] = [0x0b, 0x7b, 0xa2, 0xf0, 0x8b, 0x9b, 0xfe, 0x54];
+
+        struct Rig {
+            tx: super::super::super::track::ActivityTx,
+            w: Watched<DuplexStream>,
+            far: DuplexStream,
+            preface_sent: bool,
+        }
+
+        impl Rig {
+            fn new() -> Self {
+                let (tx, _rx) = super::super::super::track::tracker();
+                tx.send_modify(|a| a.h2 = true);
+                let (near, far) = tokio::io::duplex(1 << 16);
+                let w = Watched::new(near, Some(tx.clone()));
+                Self {
+                    tx,
+                    w,
+                    far,
+                    preface_sent: false,
+                }
+            }
+            async fn server_writes(&mut self, bytes: &[u8]) {
+                self.w.write_all(bytes).await.unwrap();
+                let mut sink = vec![0u8; bytes.len()];
+                self.far.read_exact(&mut sink).await.unwrap();
+            }
+            async fn peer_sends(&mut self, frames: &[Vec<u8>], step: usize) {
+                let bytes = if self.preface_sent {
+                    frames.concat()
+                } else {
+                    self.preface_sent = true;
+                    client_bytes(frames)
+                };
+                let mut b = [0u8; 64];
+                for ch in bytes.chunks(step) {
+                    self.far.write_all(ch).await.unwrap();
+                    let mut got = 0;
+                    while got < ch.len() {
+                        got += self.w.read(&mut b).await.unwrap();
+                    }
+                }
+            }
+            fn open(&self) -> bool {
+                self.tx.borrow().ping.is_some()
+            }
+        }
+
+        #[tokio::test]
+        async fn an_ack_sent_before_the_ping_does_not_answer_it() {
+            let mut r = Rig::new();
+            r.peer_sends(&[ping(true, USER), ping(true, SHUTDOWN)], 64)
+                .await;
+            r.server_writes(&ping(false, USER)).await;
+            assert!(r.open(), "a pre-sent ack answered a later PING");
+            r.peer_sends(&[ping(true, USER)], 64).await;
+            assert!(!r.open());
+        }
+
+        #[tokio::test]
+        async fn both_acks_in_one_read_answer_and_byte_split_frames_still_match() {
+            for step in [1usize, 3, 64] {
+                let mut r = Rig::new();
+                let mut both = ping(false, USER);
+                both.extend(ping(false, SHUTDOWN));
+                // One byte per write: the PING frames are split across many writes.
+                for b in &both {
+                    r.server_writes(std::slice::from_ref(b)).await;
+                }
+                assert!(r.open());
+                r.peer_sends(&[ping(true, SHUTDOWN), ping(true, USER)], step)
+                    .await;
+                assert!(!r.open(), "step {step}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_new_keep_alive_after_a_lone_shutdown_ping_needs_both_acks() {
+            let mut r = Rig::new();
+            r.server_writes(&ping(false, USER)).await;
+            r.peer_sends(&[ping(true, USER)], 64).await;
+            assert!(!r.open());
+            r.server_writes(&ping(false, SHUTDOWN)).await;
+            assert!(r.open());
+            r.server_writes(&ping(false, USER)).await;
+            // A flood of repeated and foreign acks answers nothing.
+            let mut junk = Vec::new();
+            for i in 0..50u8 {
+                junk.push(ping(true, [i; 8]));
+            }
+            r.peer_sends(&junk, 7).await;
+            assert!(r.open());
+            r.peer_sends(&[ping(true, SHUTDOWN), ping(true, SHUTDOWN)], 64)
+                .await;
+            assert!(r.open(), "the keep-alive is unanswered");
+            r.peer_sends(&[ping(true, USER)], 64).await;
+            assert!(!r.open());
+            // State is empty again: a later lone keep-alive is answered by its own ack.
+            r.server_writes(&ping(false, USER)).await;
+            assert!(r.open());
+            r.peer_sends(&[ping(true, USER)], 64).await;
+            assert!(!r.open());
+        }
+
+        #[tokio::test]
+        async fn a_peer_ping_request_with_our_payload_is_not_an_ack() {
+            let mut r = Rig::new();
+            r.server_writes(&ping(false, USER)).await;
+            r.peer_sends(&[ping(false, USER)], 64).await;
+            assert!(r.open());
+            // The server's own ack of the peer's PING is no request of ours either.
+            r.server_writes(&ping(true, USER)).await;
+            r.peer_sends(&[ping(true, USER)], 64).await;
+            assert!(!r.open());
+        }
     }
 }
