@@ -994,9 +994,13 @@ fn tokens_before(c: &[char], at: usize, n: usize) -> Vec<String> {
             while q > 0 && is_ident(c[q - 1]) {
                 q -= 1;
             }
-            if q == end {
-                // A leading `::`.
-                p = q;
+            let segment: String = c[q..end].iter().collect();
+            if q == end
+                || KEYWORDS_BEFORE_A_PATH.contains(&segment.as_str())
+                || ["for", "dyn", "as", "impl", "struct"].contains(&segment.as_str())
+            {
+                // A leading `::` (after a keyword such as `for`, not a path segment).
+                p = end;
                 break;
             }
             p = raw_identifier_start(c, q);
@@ -4077,6 +4081,7 @@ fn t744_the_contexts_read_tokens_in_every_spelling() {
         "impl Transport for crate::web::AbortableFetchTransport { }",
         "impl crate::api::client::Transport for r#AbortableFetchTransport { }",
         "impl Transport for ::crate::web::AbortableFetchTransport { }",
+        "impl Transport for ::AbortableFetchTransport { }",
     ] {
         assert_eq!(ok("web.rs", fine), Vec::<String>::new(), "reported: {fine}");
     }
