@@ -54,12 +54,16 @@
 
 pub mod bind;
 mod error;
+mod gate;
+mod keys;
 mod limits;
 mod origin;
 mod paths;
 mod warning;
 mod web;
 
+#[cfg(test)]
+mod gate_tests;
 #[cfg(test)]
 mod limits_tests;
 #[cfg(test)]
@@ -81,8 +85,10 @@ use crate::storage::{MinFreePercent, Policy};
 use crate::time::DurationMs;
 
 use crate::live::{ClipLimits, IpNet, LiveLimits};
+use crate::mode::Mode;
 pub use bind::{BindClass, BindError};
 pub use error::{ConfigError, ConflictKind, ListenProblem, OriginProblem, PathProblem};
+pub use gate::{MODE_GATED_KEYS, NO_EGRESS_KEYS};
 pub use origin::AllowedOrigin;
 pub use warning::ConfigWarning;
 pub use web::{
@@ -129,6 +135,7 @@ pub struct Config {
     key_file: PathBuf,
     web: web::Web,
     limits: limits::Limits,
+    mode_max: Mode,
 }
 
 impl Config {
@@ -218,7 +225,33 @@ impl Config {
             key_file,
             web,
             limits,
+            mode_max: gate::parse_ceiling(&root)?,
         })
+    }
+
+    /// `mode.max`: the most the deployment may ever run in; `privacy` when absent (ADR 0014
+    /// section 5).
+    #[must_use]
+    pub const fn mode_ceiling(&self) -> Mode {
+        self.mode_max
+    }
+
+    /// Validates the config against the effective mode (ADR 0014 section 6): a key in
+    /// [`MODE_GATED_KEYS`] set to anything but its off value is refused below its mode. The
+    /// first offending row, in table order, is reported; the error names the key and the modes,
+    /// never the value.
+    ///
+    /// # Errors
+    /// [`ConfigError::NeedsMode`].
+    pub fn check_mode(&self, effective: Mode) -> Result<(), ConfigError> {
+        gate::first_refusal(MODE_GATED_KEYS, Self::gated_value_set, effective)
+    }
+
+    /// Whether a [`MODE_GATED_KEYS`] key holds a non-off value. No gated key is accepted by the
+    /// parser yet, so none can be set; the `gate_tests` tripwire fails when one becomes
+    /// acceptable, and its author wires it here.
+    const fn gated_value_set(_key: &str) -> bool {
+        false
     }
 
     /// The address the API listens on; already checked by [`bind::check_bind`].
@@ -392,11 +425,13 @@ impl Config {
     }
 }
 
-fn reject_unknown(table: &Table, known: &[&str], section: &'static str) -> Result<(), ConfigError> {
-    if table.keys().all(|k| known.contains(&k.as_str())) {
+fn reject_unknown(table: &Table, known: &keys::SectionKeys) -> Result<(), ConfigError> {
+    if table.keys().all(|k| known.keys.contains(&k.as_str())) {
         Ok(())
     } else {
-        Err(ConfigError::UnknownKey { section })
+        Err(ConfigError::UnknownKey {
+            section: known.name,
+        })
     }
 }
 
@@ -415,78 +450,19 @@ fn parse_table(text: &str) -> Result<Table, ConfigError> {
 
 /// The five sections, after refusing unknown keys at the top level and inside each section.
 fn sections(root: &Table) -> Result<[&Table; 5], ConfigError> {
-    reject_unknown(
-        root,
-        &[
-            "api",
-            "storage",
-            "recording",
-            "database",
-            "secrets",
-            "auth",
-            "ui",
-            "service",
-            "live",
-            "clip",
-            "recap",
-        ],
-        "<root>",
-    )?;
+    reject_unknown(root, &keys::ROOT)?;
     let api = section(root, "api")?;
     let storage = section(root, "storage")?;
     let recording = section(root, "recording")?;
     let database = section(root, "database")?;
     let secrets = section(root, "secrets")?;
-    reject_unknown(
-        api,
-        &[
-            "listen",
-            "allow_unspecified_bind",
-            "allow_cgnat_bind",
-            "tls_cert_file",
-            "tls_key_file",
-            "allowed_origins",
-            "hsts_max_age_secs",
-            "trusted_proxies",
-            "event_ws_max_connections",
-            "event_ws_per_principal",
-            "max_downloads",
-            "max_downloads_per_principal",
-            "max_transfer_secs",
-        ],
-        "api",
-    )?;
-    reject_unknown(
-        storage,
-        &[
-            "hot_root",
-            "archive_root",
-            "hot_min_free_percent",
-            "archive_min_free_percent",
-            "hot_max_age",
-            "max_actions_per_tick",
-        ],
-        "storage",
-    )?;
-    reject_unknown(recording, &["segment_target_secs"], "recording")?;
-    reject_unknown(
-        section(root, "clip")?,
-        &[
-            "max_concurrent",
-            "max_concurrent_per_principal",
-            "max_span_secs",
-            "max_bytes",
-            "max_fragments",
-        ],
-        "clip",
-    )?;
-    reject_unknown(
-        section(root, "recap")?,
-        &["max_secs", "window_secs"],
-        "recap",
-    )?;
-    reject_unknown(database, &["path"], "database")?;
-    reject_unknown(secrets, &["key_file"], "secrets")?;
+    reject_unknown(api, &keys::API)?;
+    reject_unknown(storage, &keys::STORAGE)?;
+    reject_unknown(recording, &keys::RECORDING)?;
+    reject_unknown(section(root, "clip")?, &keys::CLIP)?;
+    reject_unknown(section(root, "recap")?, &keys::RECAP)?;
+    reject_unknown(database, &keys::DATABASE)?;
+    reject_unknown(secrets, &keys::SECRETS)?;
     Ok([api, storage, recording, database, secrets])
 }
 
