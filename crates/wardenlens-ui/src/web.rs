@@ -552,6 +552,25 @@ pub fn history_back() {
     }
 }
 
+/// How far the page is scrolled down, whole CSS pixels (0 with no window or a position the browser reports as not a number).
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "a float scroll offset to whole pixels: the `as` saturates and a NaN is 0, which is what is wanted"
+)]
+pub fn scroll_y() -> i32 {
+    web_sys::window()
+        .and_then(|w| w.scroll_y().ok())
+        .map_or(0, |y| y.round() as i32)
+}
+
+/// Scrolls the page to `y` CSS pixels from the top (the browser clamps it to the page).
+pub fn scroll_to_y(y: i32) {
+    if let Some(window) = web_sys::window() {
+        window.scroll_to_with_x_and_y(0.0, f64::from(y));
+    }
+}
+
 /// `location.protocol` and `location.host` of the page, for a URL to the page's own origin.
 pub fn page_origin() -> Option<(String, String)> {
     let location = web_sys::window()?.location();
