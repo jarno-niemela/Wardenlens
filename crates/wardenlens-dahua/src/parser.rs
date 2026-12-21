@@ -1,9 +1,26 @@
-//! The incremental `multipart/x-mixed-replace` parser (ADR 0002 section 3, ADR 0012 section 5.2).
+//! The incremental `multipart/x-mixed-replace` parser (ADR 0002 section 3, ADR 0012 section 5.2
+//! as amended by #282; framing facts are cited as `note N.N` = `docs/protocols/dahua-cgi.md`).
 //!
 //! The stream the camera sends after its HTTP header is: an optional preamble (the camera echoes
-//! its own response header into the body, about 190 bytes), then for each part
-//! `--boundary CRLF`, a header block (`Content-Type: text/plain`, `Content-Length: n`), a blank
-//! line and exactly `n` body bytes holding `Code=..;action=..;index=..`.
+//! its own response header into the body, about 190 bytes, note 3.3), then for each part a
+//! delimiter line (`--boundary`, or the `-- boundary` variant, note 4.1), a header block
+//! (`Content-Type: text/plain` and usually `Content-Length: n`, note 4.2), a blank line and the
+//! body holding `Code=..;action=..;index=..` (note 5).
+//!
+//! **The delimiter is authoritative** for where a part ends (the #282 tolerance ruling on note
+//! Q4). `Content-Length` is optional and only an early-emit hint:
+//!
+//! * the camera writes the delimiter of the next part only when that part is ready (note 4.1), so
+//!   a part is emitted as soon as `Content-Length` body bytes have arrived (no wait for the next
+//!   delimiter), and the bytes that then follow must be a line end and the delimiter; anything
+//!   else is counted in [`Stats::length_mismatches`], not fatal;
+//! * without `Content-Length`, or when the delimiter shows up before `Content-Length` bytes, the
+//!   part ends at the delimiter and the delimiter-delimited body is used (note 4.3);
+//! * the blank line after the headers is optional: the header block ends at the first line that
+//!   is not a `Name: value` line, and the search for its end never crosses a delimiter line
+//!   (note 4.3, the truncation of an event to a heartbeat's length);
+//! * the part, headers and body together, is bounded by [`MAX_PART_BODY_BYTES`] whatever
+//!   `Content-Length` says.
 //!
 //! Bytes are fed in any split with [`Parser::push`]. The parser never holds more than
 //! [`MAX_BUFFERED_BYTES`]: one buffer of that size is allocated when the parser is built and is
@@ -12,24 +29,26 @@
 
 use crate::boundary::Boundary;
 use crate::error::Error;
-use crate::event::{Event, Malformed, parse_body};
+use crate::event::{Action, Code, Event, Malformed, parse_body};
 
 /// Bytes the preamble (the echoed response header) may take before the first delimiter.
 pub const MAX_PREAMBLE_BYTES: usize = 8192;
-/// Bytes other than a delimiter allowed between a part body and the next delimiter (the CRLF
-/// that ends a body is 2).
-pub const MAX_GAP_BYTES: usize = 16;
 /// Largest header block of one part, in bytes, including its blank line.
 pub const MAX_HEADER_BLOCK_BYTES: usize = 8192;
 /// Most header lines of one part.
 pub const MAX_HEADERS: usize = 32;
-/// Largest part body, in bytes.
+/// Largest part body, in bytes: the bytes from the end of the headers to the line end before the
+/// next delimiter, whatever the part's `Content-Length` says.
 pub const MAX_PART_BODY_BYTES: usize = 8192;
-/// The parser never buffers more than this: the larger of the header block and the body caps.
-pub const MAX_BUFFERED_BYTES: usize = if MAX_HEADER_BLOCK_BYTES > MAX_PART_BODY_BYTES {
+/// A body is followed by its line end (CRLF) before the delimiter; the buffer holds it too.
+const LINE_END_SLACK: usize = 2;
+const BODY_WITH_LINE_END: usize = MAX_PART_BODY_BYTES.saturating_add(LINE_END_SLACK);
+/// The parser never buffers more than this: the larger of the header block cap and the body cap
+/// plus its line end.
+pub const MAX_BUFFERED_BYTES: usize = if MAX_HEADER_BLOCK_BYTES > BODY_WITH_LINE_END {
     MAX_HEADER_BLOCK_BYTES
 } else {
-    MAX_PART_BODY_BYTES
+    BODY_WITH_LINE_END
 };
 
 /// Counters a caller can export. Every part that gave no event is counted here, none is dropped
@@ -48,12 +67,34 @@ pub struct Stats {
     /// Parts whose body held no usable `Code=..;action=..` line. The framing was sound, so the
     /// stream goes on.
     pub malformed_parts: u64,
+    /// Parts whose `Content-Length` disagreed with the delimiter-delimited body (note 4.3):
+    /// shorter, longer, or counting the line end that precedes the delimiter. Not fatal.
+    pub length_mismatches: u64,
 }
 
+/// A delimiter candidate: how many bytes of `--boundary` (or `-- boundary`) matched at a line
+/// start. Only counters are kept; the matched bytes are re-derived if the candidate fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gap {
-    Preamble,
-    BetweenParts,
+struct Cand {
+    matched: usize,
+    spaced: bool,
+}
+
+impl Cand {
+    const NONE: Self = Self {
+        matched: 0,
+        spaced: false,
+    };
+    const FIRST_DASH: Self = Self {
+        matched: 1,
+        spaced: false,
+    };
+}
+
+enum CandStep {
+    Complete,
+    Pending(Cand),
+    Fail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,28 +111,60 @@ struct Head {
     content_length: Option<usize>,
     /// `Some(is_text_plain)` once a `Content-Type` was seen.
     content_type: Option<bool>,
+    /// The current line has a colon after a token name so far.
+    colon_seen: bool,
+    /// The current line began like a delimiter line and has held a byte no header name may hold.
+    bad_name: bool,
+}
+
+impl Head {
+    const NEW: Self = Self {
+        block_len: 0,
+        headers: 0,
+        content_length: None,
+        content_type: None,
+        colon_seen: false,
+        bad_name: false,
+    };
+}
+
+/// A part body being read (or, after the early emit, being skipped to its delimiter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Body {
+    /// The declared `Content-Length`, if any.
+    want: Option<usize>,
+    cand: Cand,
+    line_start: bool,
+    /// Body bytes consumed so far, line ends included, a pending delimiter candidate excluded.
+    consumed: usize,
+    /// Length of the line end (0, 1 or 2) the consumed bytes end with.
+    nl: usize,
+    /// The consumed bytes end with a lone CR.
+    cr: bool,
+    /// `Some(len)` once the part was emitted before its delimiter: `len` is the body length
+    /// emitted. Later bytes are counted, not buffered.
+    emitted: Option<usize>,
+    /// A length mismatch is already counted for this part.
+    mismatch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
+    /// The preamble: looking for the first delimiter at a line start.
     Seek {
-        gap: Gap,
-        matched: usize,
+        cand: Cand,
         skipped: usize,
         line_start: bool,
     },
     AfterDelimiter(Tail),
     Headers(Head),
-    Body {
-        want: usize,
-    },
+    Body(Body),
     Closed,
     Failed(Error),
 }
 
 const SEEK_START: State = State::Seek {
-    gap: Gap::Preamble,
-    matched: 0,
+    cand: Cand::NONE,
     skipped: 0,
     line_start: true,
 };
@@ -99,22 +172,52 @@ const SEEK_START: State = State::Seek {
 /// The incremental parser. One per connection; build a new one on reconnect.
 #[derive(Debug)]
 pub struct Parser {
-    /// `--` followed by the boundary.
-    delimiter: Vec<u8>,
+    /// The boundary, without the leading `--`.
+    boundary: Vec<u8>,
     buf: Vec<u8>,
     state: State,
     stats: Stats,
+}
+
+/// RFC 9110 `tchar`: the bytes a header name may hold.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// The line end the bytes finish with: (length 0..=2, ends with a lone CR).
+fn line_end_of(bytes: &[u8]) -> (usize, bool) {
+    if bytes.ends_with(b"\r\n") {
+        (2, false)
+    } else if bytes.ends_with(b"\n") {
+        (1, false)
+    } else {
+        (0, bytes.ends_with(b"\r"))
+    }
 }
 
 impl Parser {
     /// A parser for a stream that uses `boundary`.
     #[must_use]
     pub fn new(boundary: &Boundary) -> Self {
-        let mut delimiter = Vec::with_capacity(boundary.as_bytes().len().saturating_add(2));
-        delimiter.extend_from_slice(b"--");
-        delimiter.extend_from_slice(boundary.as_bytes());
         Self {
-            delimiter,
+            boundary: boundary.as_bytes().to_vec(),
             buf: Vec::with_capacity(MAX_BUFFERED_BYTES),
             state: SEEK_START,
             stats: Stats::default(),
@@ -166,171 +269,383 @@ impl Parser {
         self.state == State::Closed
     }
 
-    /// Consume some of `input` in the current state.
+    /// Consume one byte of `input` in the current state.
     fn step(&mut self, input: &mut &[u8], out: &mut Vec<Event>) -> Result<(), Error> {
         let state = self.state;
+        if let State::Closed = state {
+            *input = &[];
+            return Ok(());
+        }
+        if let State::Failed(e) = state {
+            return Err(e);
+        }
+        let Some((&b, rest)) = input.split_first() else {
+            return Ok(());
+        };
+        *input = rest;
         self.state = match state {
-            State::Closed => {
-                *input = &[];
-                State::Closed
-            }
-            State::Failed(e) => return Err(e),
-            State::Body { want } => {
-                let need = want.saturating_sub(self.buf.len());
-                let take = need.min(input.len());
-                let (now, rest) = input.split_at_checked(take).unwrap_or((&[], &[]));
-                self.buf.extend_from_slice(now);
-                *input = rest;
-                if self.buf.len() >= want {
-                    self.finish_part(out);
-                    State::Seek {
-                        gap: Gap::BetweenParts,
-                        matched: 0,
-                        skipped: 0,
-                        line_start: true,
-                    }
-                } else {
-                    state
-                }
-            }
+            State::Closed | State::Failed(_) => state,
             State::Seek {
-                gap,
-                matched,
+                cand,
                 skipped,
                 line_start,
-            } => {
-                let Some((&b, rest)) = input.split_first() else {
-                    return Ok(());
-                };
-                *input = rest;
-                self.seek(gap, matched, skipped, line_start, b)?
-            }
-            State::AfterDelimiter(tail) => {
-                let Some((&b, rest)) = input.split_first() else {
-                    return Ok(());
-                };
-                *input = rest;
-                match (tail, b) {
-                    (Tail::Start | Tail::Cr, b'\n') => State::Headers(Head {
-                        block_len: 0,
-                        headers: 0,
-                        content_length: None,
-                        content_type: None,
-                    }),
-                    (Tail::Start, b'\r') => State::AfterDelimiter(Tail::Cr),
-                    (Tail::Start, b'-') => State::AfterDelimiter(Tail::Dash),
-                    (Tail::Dash, b'-') => State::Closed,
-                    _ => return Err(Error::MalformedDelimiter),
-                }
-            }
-            State::Headers(head) => {
-                let Some((&b, rest)) = input.split_first() else {
-                    return Ok(());
-                };
-                *input = rest;
-                self.header_byte(head, b)?
-            }
+            } => self.seek_byte(cand, skipped, line_start, b)?,
+            State::AfterDelimiter(tail) => match (tail, b) {
+                (Tail::Start | Tail::Cr, b'\n') => State::Headers(Head::NEW),
+                (Tail::Start, b'\r') => State::AfterDelimiter(Tail::Cr),
+                (Tail::Start, b'-') => State::AfterDelimiter(Tail::Dash),
+                (Tail::Dash, b'-') => State::Closed,
+                _ => return Err(Error::MalformedDelimiter),
+            },
+            State::Headers(head) => self.header_byte(head, b, out)?,
+            State::Body(body) => self.body_byte(body, b, out)?,
         };
         Ok(())
     }
 
-    /// One byte of the delimiter search. Only counters are kept, nothing is buffered.
-    fn seek(
+    /// Advance a delimiter candidate by `b`. Accepts `--` then the boundary, or `--`, one space,
+    /// then the boundary (note 4.1).
+    fn cand_step(&self, cand: Cand, b: u8) -> CandStep {
+        let m = cand.matched;
+        let mut next = cand;
+        if m < 2 {
+            if b != b'-' {
+                return CandStep::Fail;
+            }
+        } else if m == 2 && !cand.spaced && b == b' ' && self.boundary.first() != Some(&b' ') {
+            next.spaced = true;
+        } else {
+            let j = m.saturating_sub(2).saturating_sub(usize::from(cand.spaced));
+            if self.boundary.get(j) != Some(&b) {
+                return CandStep::Fail;
+            }
+        }
+        next.matched = m.saturating_add(1);
+        let total = self
+            .boundary
+            .len()
+            .saturating_add(2)
+            .saturating_add(usize::from(next.spaced));
+        if next.matched >= total {
+            CandStep::Complete
+        } else {
+            CandStep::Pending(next)
+        }
+    }
+
+    /// The `i`th byte of a failed candidate (the candidate holds no newline).
+    fn prefix_byte(&self, cand: Cand, i: usize) -> u8 {
+        if i < 2 {
+            b'-'
+        } else if cand.spaced && i == 2 {
+            b' '
+        } else {
+            let j = i.saturating_sub(2).saturating_sub(usize::from(cand.spaced));
+            self.boundary.get(j).copied().unwrap_or(b'-')
+        }
+    }
+
+    /// Is `line` (no line end) a delimiter line? `Some(true)` for the closing one.
+    fn delimiter_line(&self, line: &[u8]) -> Option<bool> {
+        let rest = line.strip_prefix(b"--")?;
+        let after = |r: &[u8]| -> Option<bool> {
+            let tail = r.strip_prefix(self.boundary.as_slice())?;
+            if tail.is_empty() {
+                Some(false)
+            } else if tail == b"--" {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        after(rest).or_else(|| rest.strip_prefix(b" ").and_then(after))
+    }
+
+    /// One byte of the delimiter search in the preamble. Only counters are kept.
+    fn seek_byte(
         &self,
-        gap: Gap,
-        mut matched: usize,
+        mut cand: Cand,
         mut skipped: usize,
         mut line_start: bool,
         b: u8,
     ) -> Result<State, Error> {
-        if matched > 0 {
-            if self.delimiter.get(matched) == Some(&b) {
-                matched = matched.saturating_add(1);
-                if matched == self.delimiter.len() {
-                    return Ok(State::AfterDelimiter(Tail::Start));
+        if cand.matched > 0 {
+            match self.cand_step(cand, b) {
+                CandStep::Complete => return Ok(State::AfterDelimiter(Tail::Start)),
+                CandStep::Pending(next) => {
+                    return Ok(State::Seek {
+                        cand: next,
+                        skipped,
+                        line_start,
+                    });
                 }
-                return Ok(State::Seek {
-                    gap,
-                    matched,
-                    skipped,
-                    line_start,
-                });
+                CandStep::Fail => {
+                    // The prefix was not a delimiter after all. A delimiter must start a line
+                    // and the prefix holds no newline, so the next candidate start is `b` itself.
+                    skipped = skipped.saturating_add(cand.matched);
+                    cand = Cand::NONE;
+                    line_start = false;
+                }
             }
-            // The prefix was not a delimiter after all. A delimiter must start a line and the
-            // prefix holds no newline, so the next candidate start is `b` itself.
-            skipped = skipped.saturating_add(matched);
-            matched = 0;
-            line_start = false;
         }
         if line_start && b == b'-' {
-            matched = 1;
+            cand = Cand::FIRST_DASH;
         } else {
             skipped = skipped.saturating_add(1);
             line_start = b == b'\n';
         }
-        let max = match gap {
-            Gap::Preamble => MAX_PREAMBLE_BYTES,
-            Gap::BetweenParts => MAX_GAP_BYTES,
-        };
-        if skipped > max {
-            return Err(match gap {
-                Gap::Preamble => Error::PreambleTooLong { max },
-                Gap::BetweenParts => Error::MissingBoundary { max },
+        if skipped > MAX_PREAMBLE_BYTES {
+            return Err(Error::PreambleTooLong {
+                max: MAX_PREAMBLE_BYTES,
             });
         }
         Ok(State::Seek {
-            gap,
-            matched,
+            cand,
             skipped,
             line_start,
         })
     }
 
-    /// One byte of a part's header block. Only the current line is buffered.
-    fn header_byte(&mut self, mut head: Head, b: u8) -> Result<State, Error> {
+    /// One byte of a part's header block. Only the current line is buffered. A line that cannot
+    /// be a `Name: value` header ends the block and starts the body (note 4.3).
+    fn header_byte(&mut self, mut head: Head, b: u8, out: &mut Vec<Event>) -> Result<State, Error> {
         head.block_len = head.block_len.saturating_add(1);
         if head.block_len > MAX_HEADER_BLOCK_BYTES {
             return Err(Error::HeaderBlockTooLarge {
                 max: MAX_HEADER_BLOCK_BYTES,
             });
         }
-        if b != b'\n' {
-            // `block_len` bounds the line, and the buffer holds `MAX_BUFFERED_BYTES` >= that.
-            self.buf.push(b);
-            return Ok(State::Headers(head));
+        if b == b'\n' {
+            return self.header_line_end(head, out);
         }
-        let line = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
-        if line.is_empty() {
-            let length = head.content_length.ok_or(Error::MissingContentLength)?;
-            match head.content_type {
-                None => return Err(Error::MissingContentType),
-                Some(false) => return Err(Error::UnexpectedContentType),
-                Some(true) => {}
+        if !head.colon_seen {
+            // A line that starts with `-` may be the next delimiter (`-- boundary` holds a
+            // space), so it is judged at its line end, never early.
+            let maybe_delimiter = self.buf.first() == Some(&b'-');
+            if b == b':' {
+                if self.buf.is_empty() {
+                    return self.line_becomes_body(&head, b, out);
+                }
+                head.colon_seen = true;
+            } else if !is_tchar(b) && b != b'\r' {
+                if !maybe_delimiter {
+                    return self.line_becomes_body(&head, b, out);
+                }
+                head.bad_name = true;
             }
-            self.buf.clear();
-            if length == 0 {
-                self.finish_part_empty();
-                return Ok(State::Seek {
-                    gap: Gap::BetweenParts,
-                    matched: 0,
-                    skipped: 0,
-                    line_start: true,
-                });
-            }
-            return Ok(State::Body { want: length });
         }
-        head.headers = head.headers.saturating_add(1);
-        if head.headers > MAX_HEADERS {
-            return Err(Error::TooManyHeaders { max: MAX_HEADERS });
-        }
-        apply_header(&mut head, line)?;
-        self.buf.clear();
+        // `block_len` bounds the line, and the buffer holds `MAX_BUFFERED_BYTES` >= that.
+        self.buf.push(b);
         Ok(State::Headers(head))
     }
 
-    fn finish_part_empty(&mut self) {
+    /// The current header line is complete (its `\n` was just read).
+    fn header_line_end(&mut self, mut head: Head, out: &mut Vec<Event>) -> Result<State, Error> {
+        enum Line {
+            Blank,
+            Delimiter { close: bool },
+            Header,
+            Other,
+        }
+        let line = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
+        let kind = if line.is_empty() {
+            Line::Blank
+        } else if let Some(close) = self.delimiter_line(line) {
+            Line::Delimiter { close }
+        } else if head.colon_seen && !head.bad_name {
+            Line::Header
+        } else {
+            Line::Other
+        };
+        match kind {
+            Line::Blank => {
+                Self::finish_headers(&head)?;
+                self.buf.clear();
+                Ok(self.start_body(&head))
+            }
+            Line::Delimiter { close } => {
+                // The headers ran into the next delimiter: the part has no body. The search for
+                // the end of the headers never crosses it (note 4.3).
+                Self::finish_headers(&head)?;
+                self.buf.clear();
+                self.count(&parse_body(&[]));
+                if head.content_length.is_some_and(|n| n > 0) {
+                    self.stats.length_mismatches = self.stats.length_mismatches.saturating_add(1);
+                }
+                Ok(if close {
+                    State::Closed
+                } else {
+                    State::Headers(Head::NEW)
+                })
+            }
+            Line::Header => {
+                head.headers = head.headers.saturating_add(1);
+                if head.headers > MAX_HEADERS {
+                    return Err(Error::TooManyHeaders { max: MAX_HEADERS });
+                }
+                let line = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
+                apply_header(&mut head, line)?;
+                self.buf.clear();
+                head.colon_seen = false;
+                head.bad_name = false;
+                Ok(State::Headers(head))
+            }
+            Line::Other => self.line_becomes_body(&head, b'\n', out),
+        }
+    }
+
+    /// The current line is not a header: it is the first line of the body (the blank line was
+    /// missing, note 4.3). `b` is the byte just read and is not yet in the buffer.
+    fn line_becomes_body(
+        &mut self,
+        head: &Head,
+        b: u8,
+        out: &mut Vec<Event>,
+    ) -> Result<State, Error> {
+        Self::finish_headers(head)?;
+        // `block_len` bounds the line, and the buffer holds `MAX_BUFFERED_BYTES` >= that.
+        self.buf.push(b);
+        let (nl, cr) = line_end_of(&self.buf);
+        let mut body = Body {
+            want: head.content_length,
+            cand: Cand::NONE,
+            line_start: nl > 0,
+            consumed: self.buf.len(),
+            nl,
+            cr,
+            emitted: None,
+            mismatch: false,
+        };
+        self.maybe_emit(&mut body, out);
+        Ok(State::Body(body))
+    }
+
+    /// The header block is over: `Content-Type: text/plain` is required.
+    fn finish_headers(head: &Head) -> Result<(), Error> {
+        match head.content_type {
+            None => Err(Error::MissingContentType),
+            Some(false) => Err(Error::UnexpectedContentType),
+            Some(true) => Ok(()),
+        }
+    }
+
+    /// The blank line after the headers was read: the body starts.
+    fn start_body(&mut self, head: &Head) -> State {
+        let mut body = Body {
+            want: head.content_length,
+            cand: Cand::NONE,
+            line_start: true,
+            consumed: 0,
+            nl: 0,
+            cr: false,
+            emitted: None,
+            mismatch: false,
+        };
+        if head.content_length == Some(0) {
+            // Nothing to wait for: the part is counted at once.
+            self.count(&parse_body(&[]));
+            body.emitted = Some(0);
+        }
+        State::Body(body)
+    }
+
+    /// Emit the part now when exactly `Content-Length` body bytes have arrived and no delimiter
+    /// candidate is pending: the camera sends nothing after a body until the next part is ready
+    /// (note 4.1), so waiting for the delimiter would hold the event back. What follows is then
+    /// checked against a line end and the delimiter, and counted when it differs.
+    ///
+    /// Called only right after a body byte was consumed with no candidate pending, and the byte
+    /// count only grows, so the length is met at most once per part.
+    fn maybe_emit(&mut self, body: &mut Body, out: &mut Vec<Event>) {
+        if body.want != Some(body.consumed) {
+            return;
+        }
+        // `Content-Length` excludes the line end before the delimiter (note 4.3); a length that
+        // counts it is a mismatch, and the line end is not part of the body.
+        let strip = body.nl.saturating_add(usize::from(body.cr));
+        let len = body.consumed.saturating_sub(strip);
+        self.buf.truncate(len);
+        self.finish_part(out);
+        body.emitted = Some(len);
+        if strip > 0 {
+            self.stats.length_mismatches = self.stats.length_mismatches.saturating_add(1);
+            body.mismatch = true;
+        }
+    }
+
+    /// Account one body byte. Refuses a body past the cap before anything is buffered.
+    fn body_literal(&mut self, body: &mut Body, b: u8) -> Result<(), Error> {
+        let consumed = body.consumed.saturating_add(1);
+        let (nl, cr) = if b == b'\n' {
+            (if body.cr { 2 } else { 1 }, false)
+        } else {
+            (0, b == b'\r')
+        };
+        let len = consumed.saturating_sub(nl).saturating_sub(usize::from(cr));
+        if len > MAX_PART_BODY_BYTES {
+            return Err(Error::MissingBoundary {
+                max: MAX_PART_BODY_BYTES,
+            });
+        }
+        body.consumed = consumed;
+        body.nl = nl;
+        body.cr = cr;
+        body.line_start = b == b'\n';
+        if body.emitted.is_none() {
+            // `len` <= the cap and a line end is at most 2 bytes: within `MAX_BUFFERED_BYTES`.
+            self.buf.push(b);
+        }
+        Ok(())
+    }
+
+    /// One byte of a part body: a delimiter at a line start ends the part.
+    fn body_byte(&mut self, mut body: Body, b: u8, out: &mut Vec<Event>) -> Result<State, Error> {
+        if body.cand.matched > 0 {
+            match self.cand_step(body.cand, b) {
+                CandStep::Complete => return Ok(self.end_part(&body, out)),
+                CandStep::Pending(next) => {
+                    body.cand = next;
+                    return Ok(State::Body(body));
+                }
+                CandStep::Fail => {
+                    let cand = body.cand;
+                    body.cand = Cand::NONE;
+                    for i in 0..cand.matched {
+                        let p = self.prefix_byte(cand, i);
+                        self.body_literal(&mut body, p)?;
+                    }
+                    // The failed candidate may have been the last of the `Content-Length` bytes
+                    // (a body that ends in `-`): `b` rules out the delimiter, so emit now.
+                    self.maybe_emit(&mut body, out);
+                }
+            }
+        }
+        if body.line_start && b == b'-' {
+            body.cand = Cand::FIRST_DASH;
+            return Ok(State::Body(body));
+        }
+        self.body_literal(&mut body, b)?;
+        self.maybe_emit(&mut body, out);
+        Ok(State::Body(body))
+    }
+
+    /// The delimiter that ends the part was read.
+    fn end_part(&mut self, body: &Body, out: &mut Vec<Event>) -> State {
+        // A delimiter starts a line, so the consumed bytes end with a line end or are empty.
+        let len = body.consumed.saturating_sub(body.nl);
+        if let Some(emitted) = body.emitted {
+            if !body.mismatch && len != emitted {
+                self.stats.length_mismatches = self.stats.length_mismatches.saturating_add(1);
+            }
+        } else {
+            self.buf.truncate(len);
+            if body.want.is_some_and(|w| w != len) {
+                self.stats.length_mismatches = self.stats.length_mismatches.saturating_add(1);
+            }
+            self.finish_part(out);
+        }
         self.buf.clear();
-        self.count(&parse_body(&[]));
+        State::AfterDelimiter(Tail::Start)
     }
 
     fn finish_part(&mut self, out: &mut Vec<Event>) {
@@ -343,7 +658,6 @@ impl Parser {
     }
 
     fn count(&mut self, result: &Result<Event, Malformed>) {
-        use crate::event::{Action, Code};
         self.stats.parts = self.stats.parts.saturating_add(1);
         match result {
             Ok(e) => {
@@ -408,22 +722,16 @@ fn parse_content_length(v: &[u8]) -> Result<usize, Error> {
     }
 }
 
+/// Apply a header line that has a token name and a colon.
 fn apply_header(head: &mut Head, line: &[u8]) -> Result<(), Error> {
-    if matches!(line.first(), Some(b' ' | b'\t')) {
-        return Err(Error::MalformedHeader);
-    }
-    let colon = line
-        .iter()
-        .position(|b| *b == b':')
-        .ok_or(Error::MalformedHeader)?;
+    let Some(colon) = line.iter().position(|b| *b == b':') else {
+        return Ok(());
+    };
     let name = line.get(..colon).unwrap_or_default();
     let value = colon
         .checked_add(1)
         .and_then(|i| line.get(i..))
         .unwrap_or_default();
-    if name.is_empty() {
-        return Err(Error::MalformedHeader);
-    }
     if name.eq_ignore_ascii_case(b"content-length") {
         if head.content_length.is_some() {
             return Err(Error::DuplicateHeader);

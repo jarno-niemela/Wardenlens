@@ -73,8 +73,26 @@ fn parse_index(v: &[u8]) -> Option<u32> {
     Some(n)
 }
 
+/// The action word, compared case-insensitively (note 6: the set is open and the case varies).
+fn action_of(v: &[u8]) -> Action {
+    if v.eq_ignore_ascii_case(b"start") {
+        Action::Start
+    } else if v.eq_ignore_ascii_case(b"stop") {
+        Action::Stop
+    } else if v.eq_ignore_ascii_case(b"state") {
+        Action::State
+    } else if v.eq_ignore_ascii_case(b"pulse") {
+        Action::Pulse
+    } else {
+        Action::Other
+    }
+}
+
 /// Parse one part body. Only the first non-empty line is read (later lines carry `data=` blocks
 /// the driver does not use); unknown keys are ignored and the first `action` or `index` wins.
+/// The scan stops at the first `data=` field: the JSON after it is the last field (note 5.1),
+/// is never split on `;` (note 5.2) and is not read, so a `;action=` inside a JSON string
+/// cannot change the event.
 pub(crate) fn parse_body(body: &[u8]) -> Result<Event, Malformed> {
     let line = body
         .split(|b| *b == b'\n')
@@ -95,15 +113,12 @@ pub(crate) fn parse_body(body: &[u8]) -> Result<Event, Malformed> {
     let mut index: Option<u32> = None;
     let mut index_seen = false;
     for field in fields {
+        if field.starts_with(b"data=") {
+            break;
+        }
         match key_value(field) {
             Some((b"action", v)) if action.is_none() => {
-                action = Some(match v {
-                    b"Start" => Action::Start,
-                    b"Stop" => Action::Stop,
-                    b"State" => Action::State,
-                    b"Pulse" => Action::Pulse,
-                    _ => Action::Other,
-                });
+                action = Some(action_of(v));
             }
             Some((b"index", v)) if !index_seen => {
                 index_seen = true;
@@ -165,6 +180,43 @@ mod tests {
     fn unknown_action_is_other_and_extra_fields_are_ignored() {
         let e = parse_body(b"Code=VideoMotion;action=Wobble;index=1;data={\"a\":1}").unwrap();
         assert_eq!(e, ev(Code::VideoMotion, Action::Other, Some(1)));
+    }
+
+    #[test]
+    fn action_words_are_case_insensitive_note_6() {
+        for (word, want) in [
+            ("start", Action::Start),
+            ("STOP", Action::Stop),
+            ("sTaTe", Action::State),
+            ("pulse", Action::Pulse),
+            ("Pulsee", Action::Other),
+            ("", Action::Other),
+        ] {
+            let body = format!("Code=VideoMotion;action={word};index=0");
+            assert_eq!(parse_body(body.as_bytes()).map(|e| e.action), Ok(want));
+        }
+    }
+
+    #[test]
+    fn the_scan_stops_at_data_so_json_text_cannot_change_the_event_note_5_2() {
+        // A rule name holding `;action=Stop;index=9` sits inside the JSON string.
+        let one_line = b"Code=CrossLineDetection;action=Pulse;data={\"Name\":\"Gate; north;action=Stop;index=9\"}";
+        assert_eq!(
+            parse_body(one_line),
+            Ok(ev(Code::Other, Action::Pulse, None))
+        );
+        // Without `index=` before the data, an `index=` inside it must not be adopted.
+        let multi =
+            b"Code=VideoMotion;action=Start;data={\r\n   \"RegionName\" : [ \"a;index=5\" ]\r\n}";
+        assert_eq!(
+            parse_body(multi),
+            Ok(ev(Code::VideoMotion, Action::Start, None))
+        );
+        // `data=` before `action=` leaves no action: the part is malformed, never guessed.
+        assert_eq!(
+            parse_body(b"Code=VideoMotion;data={};action=Start"),
+            Err(Malformed::MissingAction)
+        );
     }
 
     #[test]

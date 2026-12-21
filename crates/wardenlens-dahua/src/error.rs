@@ -45,9 +45,9 @@ pub enum Error {
         /// The cap.
         max: usize,
     },
-    /// More than `MAX_GAP_BYTES` between a part's body and the next delimiter.
+    /// A part's body (everything up to the next delimiter) is longer than `MAX_PART_BODY_BYTES`.
     #[error(
-        "no boundary delimiter within {max} bytes after a part body (Content-Length disagrees with the body, or the boundary is missing)"
+        "no boundary delimiter within the {max}-byte limit of a part body (the part is larger than the limit, or the boundary is missing)"
     )]
     MissingBoundary {
         /// The cap.
@@ -68,15 +68,9 @@ pub enum Error {
         /// The cap.
         max: usize,
     },
-    /// A header line has no colon, an empty name, or starts with whitespace (obsolete folding).
-    #[error("a part header line is malformed")]
-    MalformedHeader,
     /// `Content-Length` or `Content-Type` appears twice in one part.
     #[error("a part repeats a Content-Length or Content-Type header")]
     DuplicateHeader,
-    /// The part has no `Content-Length`.
-    #[error("a part has no Content-Length header")]
-    MissingContentLength,
     /// The `Content-Length` is not a plain decimal number.
     #[error("a part Content-Length is not a decimal number")]
     InvalidContentLength,

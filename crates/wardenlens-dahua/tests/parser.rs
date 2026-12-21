@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use wardenlens_dahua::{
-    Action, Boundary, BoundaryError, Code, Error, Event, MAX_BUFFERED_BYTES, MAX_GAP_BYTES,
+    Action, Boundary, BoundaryError, Code, Error, Event, MAX_BUFFERED_BYTES,
     MAX_HEADER_BLOCK_BYTES, MAX_HEADERS, MAX_PART_BODY_BYTES, MAX_PREAMBLE_BYTES, Parser,
 };
 
@@ -188,30 +188,36 @@ fn preamble_cap_is_exact() {
 }
 
 #[test]
-fn gap_between_parts_is_capped_at_sixteen_bytes() {
-    let build = |gap: usize| {
+fn bytes_between_a_body_and_the_next_delimiter_belong_to_the_part_up_to_the_cap() {
+    // Note 4.3 and the #282 tolerance ruling: the delimiter is authoritative, so filler after a
+    // body (an echoed header between parts, note 3.3) is absorbed and counted, bounded by the
+    // part cap. The old 16-byte gap rule is gone; the cap is the bound.
+    let build = |filler: usize| {
         let mut s = part("Code=VideoMotion;action=Start;index=0");
-        // `part` ends with CRLF (2 bytes of gap); add more filler.
-        s.extend(vec![b'z'; gap.saturating_sub(2) - 1]);
+        // `part` ends with CRLF; the filler follows it and ends with a newline.
+        s.extend(vec![b'z'; filler.saturating_sub(1)]);
         s.push(b'\n');
         s.extend(part("Code=VideoMotion;action=Stop;index=0"));
         s
     };
-    let (r, out, _) = feed_all(&build(MAX_GAP_BYTES));
-    assert_eq!((r, out.len()), (Ok(()), 2));
-    let (r, out, _) = feed_all(&build(MAX_GAP_BYTES + 1));
-    assert_eq!(r, Err(Error::MissingBoundary { max: MAX_GAP_BYTES }));
-    assert_eq!(out.len(), 1);
-}
-
-#[test]
-fn a_content_length_shorter_than_the_body_is_a_missing_boundary() {
-    let body = "Code=VideoMotion;action=Start;index=0;data={\"a\":\"padding padding padding\"}";
-    let s = format!(
-        "--{B}\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\n{body}\r\n--{B}\r\n"
+    // The part is 37 body bytes + CRLF + filler, minus the last line end (1 byte).
+    let room = MAX_PART_BODY_BYTES - 37 - 2 + 1; // filler bytes (incl. its newline) that fit
+    for filler in [1, 17, room - 1, room] {
+        let (r, out, p) = feed_all(&build(filler));
+        assert_eq!((r, out.len()), (Ok(()), 2), "filler={filler}");
+        assert_eq!(p.stats().length_mismatches, 1, "filler={filler}");
+        assert_eq!(p.buffered_len(), 0);
+    }
+    // One byte more and the part is larger than the cap: the stream closes, nothing buffered.
+    let (r, out, p) = feed_all(&build(room + 1));
+    assert_eq!(
+        r,
+        Err(Error::MissingBoundary {
+            max: MAX_PART_BODY_BYTES
+        })
     );
-    let (r, _, _) = feed_all(s.as_bytes());
-    assert_eq!(r, Err(Error::MissingBoundary { max: MAX_GAP_BYTES }));
+    assert_eq!(out.len(), 1, "the early-emitted part stays emitted");
+    assert_eq!(p.buffered_len(), 0);
 }
 
 fn with_headers(headers: &str, body: &str) -> Vec<u8> {
@@ -313,9 +319,9 @@ fn part_body_cap_is_exact_and_over_cap_claims_allocate_nothing() {
 // ---- header content -------------------------------------------------------------------------
 
 #[test]
-fn rejects_a_missing_or_non_numeric_content_length() {
-    let (r, _, _) = feed_all(&with_headers("Content-Type: text/plain\r\n", ""));
-    assert_eq!(r, Err(Error::MissingContentLength));
+fn rejects_a_non_numeric_content_length() {
+    // A missing Content-Length is accepted since #282 (note 4.3, Q4 ruling): see
+    // `a_part_without_content_length_ends_at_the_next_delimiter`.
     for bad in [
         "", "abc", "-1", "+5", "0x10", "1 2", "1e3", "\u{ff15}", "5;", "0,5",
     ] {
@@ -343,8 +349,8 @@ fn rejects_missing_or_non_text_plain_content_type() {
 }
 
 #[test]
-fn rejects_duplicated_and_malformed_header_lines() {
-    let rows: [(&str, Error); 6] = [
+fn rejects_duplicated_content_headers() {
+    let rows: [(&str, Error); 2] = [
         (
             "Content-Type: text/plain\r\nContent-Length: 0\r\nContent-Length: 0\r\n",
             Error::DuplicateHeader,
@@ -353,25 +359,52 @@ fn rejects_duplicated_and_malformed_header_lines() {
             "Content-Type: text/plain\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n",
             Error::DuplicateHeader,
         ),
-        (
-            "Content-Type: text/plain\r\nContent-Length: 0\r\nno colon here\r\n",
-            Error::MalformedHeader,
-        ),
-        (
-            "Content-Type: text/plain\r\nContent-Length: 0\r\n folded: x\r\n",
-            Error::MalformedHeader,
-        ),
-        (
-            "Content-Type: text/plain\r\nContent-Length: 0\r\n: empty-name\r\n",
-            Error::MalformedHeader,
-        ),
-        (
-            "Content-Type: text/plain\r\nContent-Length: 0\r\n\tfold\r\n",
-            Error::MalformedHeader,
-        ),
     ];
     for (h, want) in rows {
         assert_eq!(feed_all(&with_headers(h, "")).0, Err(want), "{h:?}");
+    }
+}
+
+#[test]
+fn a_line_that_is_not_a_header_ends_the_header_block_and_starts_the_body() {
+    // #282 Q4 ruling (a), note 4.3: the block ends at the first line that is not `Name: value`.
+    // These lines were MalformedHeader errors before; now they are body text, so the part is
+    // counted malformed (no `Code=`), the stream goes on and the next part still parses.
+    let junk = [
+        "no colon here",
+        " folded: x",
+        ": empty-name",
+        "\tfold",
+        "a b: c",
+        "-- not: a header",
+        "--x y: z",
+    ];
+    // The first non-header line starts the body, so an event line after it is body text, not an
+    // event: the block did not end later. (This separates "not a header" from "ignored".)
+    for line in junk {
+        let mut s = format!(
+            "--{B}\r\nContent-Type: text/plain\r\n{line}\r\nCode=VideoMotion;action=Start;index=0\r\n"
+        )
+        .into_bytes();
+        s.extend(part("Code=VideoMotion;action=Stop;index=0"));
+        let (r, out, p) = feed_all(&s);
+        assert_eq!(r, Ok(()), "{line:?}");
+        assert_eq!(
+            out,
+            vec![ev(Code::VideoMotion, Action::Stop, Some(0))],
+            "{line:?}"
+        );
+        assert_eq!(p.stats().malformed_parts, 1, "{line:?}");
+    }
+    for line in junk {
+        let mut s = format!("--{B}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n{line}\r\n")
+            .into_bytes();
+        s.extend(part("Code=VideoMotion;action=Start;index=0"));
+        let (r, out, p) = feed_all(&s);
+        assert_eq!(r, Ok(()), "{line:?}");
+        assert_eq!(out, vec![ev(Code::VideoMotion, Action::Start, Some(0))]);
+        let st = p.stats();
+        assert_eq!((st.parts, st.malformed_parts), (2, 1), "{line:?}");
     }
 }
 
@@ -498,9 +531,7 @@ fn every_error_message_is_nonempty_and_carries_no_stream_bytes() {
         Error::MalformedDelimiter,
         Error::HeaderBlockTooLarge { max: 1 },
         Error::TooManyHeaders { max: 1 },
-        Error::MalformedHeader,
         Error::DuplicateHeader,
-        Error::MissingContentLength,
         Error::InvalidContentLength,
         Error::PartTooLarge { claimed: 2, max: 1 },
         Error::MissingContentType,
