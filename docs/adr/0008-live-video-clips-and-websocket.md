@@ -664,12 +664,36 @@ HTTP live (`403 transport_not_allowed`); a `Local` client may use both. Both use
 - **Client live-edge policy** (also what the measurement used; the player task keeps it): `sourceBuffer.mode = 'segments'`;
   every 100 ms, if `currentTime` is outside the buffered range or more than 1.0 s behind its end, seek to `end - 0.15 s`
   (this also hops loss gaps); `playbackRate = 1.1` while more than 0.4 s behind, else 1.0; `play()`; every 10 s
-  `remove(0, currentTime - 10)` (not exercised by the 14 s measurement; the player task tests it). Player rules (the player
+  `remove(0, min(currentTime, newest end) - 10)` (#685, below; not exercised by the 14 s measurement; the player task tests it). Player rules (the player
   task tests each): **it stops a tile by aborting its `fetch`** (`AbortController`), never by pausing the reader, so no body is left
   unread; **it aborts every live fetch when the page is hidden or frozen (`visibilitychange`, `freeze`) and reopens on
   visible** (a background tab must not hold live permits); it opens at most `live_streams_per_connection` (the live sub-cap, 10) HTTP tiles and the rest
   over `wss` (a `503 use_ws` moves that tile to `wss`; a `503 connection_busy` on a clip, recap or download moves one of this page's HTTP tiles (if any) to `wss` and retries, section 4); after **3 `lagged` ends within 5 minutes** a tile falls back to `sub`,
   then to `mode=keyframes`; after 3 `restarted` within 60 s it switches to keyframes mode (section 1).
+  *Amended by #685 (a stalled stream is seeked at most once).* The seek rule above runs on every tick, and on a stream that
+  has stopped delivering it fired about five times a second: the buffer does not grow, the playhead keeps running past the
+  end of the newest range, "outside the buffered range" holds, and each seek back to `end - 0.15 s` decoded a frame again
+  (`getVideoPlaybackQuality().totalVideoFrames` rose on a frozen picture; CPU on a phone during a camera outage). Measured
+  in Chrome 158 on the page the player runs in (listeners installed as soon as the tile exists, a sample on every animation
+  frame; the plain hub, 2.0 s of media): after the one startup seek (to 1.85 s, about 40 ms after the tile exists) there is
+  **no `waiting` and no `stalled` event, `readyState` stays 4, the video is not paused, no frame is decoded (the count stays
+  at 6), and `currentTime` runs on at 1 s/s past the end without limit** (2.04 s at 340 ms, 7.71 s at 6.0 s, against an end
+  of 2.0 s). Only a page that watches the video's frames behaves otherwise: with a `requestVideoFrameCallback` pending,
+  Chrome holds the playhead 0.03 s before the end (1.96 to 1.97 s), `readyState` drops to 2 and one `waiting` fires about
+  250 ms in (still no `stalled`). The policy now remembers the end of the newest range at its last seek and **does not seek
+  again while the end is still that one** (the same within 1 microsecond; an end that moved in either direction, including
+  a trimmed or replaced buffer, is a new one). It seeks again only when new media has moved the end *and* the existing rule
+  (outside the buffered ranges, or more than 1.0 s behind the end) still holds; a playhead at or inside the end, or within
+  1.0 s of it, is never seeked, as before. The playback rate while a seek is held is 1.0. A stall stays visible by the
+  existing rules and nothing else: the picture freezes (the last frame stays painted, no new frame is decoded), no event of
+  its own marks it (a page that does not watch the frames sees none), and the tile keeps its state (the connection is still
+  open, so `data-stream-state` is `playing` until the server ends the stream or the session loop's own rules reconnect).
+  **The trim follows the media, not the playhead:** because the playhead now runs on past the end of a stalled stream, the
+  10 s rule above would, after about 20 s of stall, remove everything buffered (measured: 0 ranges after 22 s). The cut is
+  therefore `min(currentTime, end of the newest range) - 10 s` (`stream::edge::trim_before`), so the newest 10 s of media
+  always stay buffered; with the playhead at or behind the end the rule is unchanged. The pure policy is
+  `stream::edge::decide_remembering`; the browser tests are `tests/stall_685.rs` (no seek and no frame once the one seek
+  has landed) and `tests/adv_685_r1.rs` (the old policy is caught by that bound; a 22 s stall keeps the newest range).
 
 ### 9. Measurement: latency of both transports in headless Chrome
 
@@ -844,6 +868,32 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   (today is set only when the day changed). A new selection clears the export notice unless an export is in flight. The archive `503`
   is still told apart only by the missing `Retry-After`: this ADR defines no error `code` for it, so a proxy's bare `503` to a range
   that touches the archive is labelled the same (follow-up once the server names one).
+- **Amended by #761 (the Archive page plays):** nothing on the Archive page played video; it now opens the **one** full-screen recorded
+  player of the Live page (#309, `/live/<camera>?t=<UTC ms>`, `routes::playback_path`), not a second player. *Where.* A **click**
+  (or tap) on the timeline at a recorded stretch of either tier plays from the time under the pointer (`archive_open::play_time`:
+  within three drawing units of the day, `timeline::play_on`, so a minute drawn two units wide is hit; a click in a gap opens nothing and
+  selects nothing). Each stretch of the list is a link (`a.archive-play`, `href` the player's address, `aria-label` `Play <camera> from
+  <local time>`, at least 44 px high) that plays from the stretch's start; Tab reaches it and Enter follows it. The archive badge stays.
+  *Click or drag.* `archive_open::gesture` judges the pointer by the pixels it moved between press and release. A **mouse** is a click
+  while its widest movement, along the timeline or across it (the larger of the two), is **at most 2 px**; 3 px or more, however far, is
+  a drag, which selects and never plays (one that went off the day or off the timeline's rows is a drag: the time under the pointer is
+  clamped to the day, the pixels are not). A day is 700 to 2000 px wide, so a pixel is 40 to 125 s: a trackpad's one or two pixels of jitter
+  on a click is still a click, and a drag of three pixels is a range of 2 to 6 minutes, held at the 300 s cap when longer (a range
+  shorter than three pixels is picked with the keyboard). The coordinates are the whole-pixel `clientX`/`clientY` of the browser binding (the fractional form is behind an unstable
+  web-sys flag), so a 2 px tolerance is exact to whole pixels. A press whose time under the pointer could not be read on a move is a
+  drag. A **finger or pen** is a tap while it stays strictly inside **10 px** along the timeline (it cannot be steady to the pixel; a
+  range longer than the cap is still held at the cap). The drag still selects by the selection's own rules (the 1 s minimum applies)
+  and never plays; `pointercancel` (a touch the browser turned into a scroll) is neither and drops the half selection. The timeline sets `touch-action: pan-y` so a horizontal touch drag reaches the page's pointer events. *Coming back.*
+  Opening leaves `archive_open::Return` (camera, day, scroll, the address opened) in the shell's `ArchiveMemory` (`app.rs`); the player, when it is at
+  exactly that address, closes with a step back in the history (as for a tile) and the page, read once on its next mount, shows the same
+  camera and day and scrolls to where it was after its first data has rendered. This is in-memory, not the address: a reload of the
+  player's address, or a forward step to it after coming back, closes to the Live grid as any deep link does. A choice in the
+  navigation (leaving the player by Recent, Archive or any section) forgets the memory, so a later visit starts at today; the browser's
+  Back button is a step back like Close and restores it. *Stale stretches.* When the camera or the day changes the page draws, links
+  and plays none of the old stretches until the new listing arrives (they are cleared at once), so a link or a click never pairs a
+  camera with the stretches of another. The URL form of the page's
+  state (`/archive/<camera>/<YYYY-MM-DD>`, #593) is still to do and compatible with this: the camera and day are read from the memory
+  where #593 will read them from the address.
 
 ### 11. Tests the implementing tasks must write
 

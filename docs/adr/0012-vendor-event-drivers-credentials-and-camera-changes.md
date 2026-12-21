@@ -5,6 +5,7 @@
 - Ticket: #278 (epic #17)
 - Number: `docs/adr/0012-*` did not exist on `origin/main` at `855b8ee` (0013 is #279, 0014 is #345 and 0015 is #372, all not yet
   merged; 0016 is merged), so the ticket's number is used.
+- Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources (section 5.1 here).
 - Amends:
   - **ADR 0002 section 4** ("Do not use the cloud-password API"; "do not store the cloud password"): owner ruling 2026-11-28 and
     decision D3 override it. A vendor cloud account the user opts into is allowed (section 7 here). Section 2 of ADR 0002 ("Enable the
@@ -17,7 +18,7 @@
   - **ADR 0004 section 8** (crate map): the adapter crates `baichuan`, `dahua` and `tapo` (ADR 0007 section 2 already names the first
     two) and their dependency edges (section 1 here).
   - **ADR 0002 section 2, Decision ("Do not link neolink (AGPL); use it as protocol reference") and risk 8**: the "protocol reference"
-    wording is **withdrawn**. The Baichuan code is **clean-room** (section 5.1 here, amended by #316): the implementer works from a note of public-source facts and never reads neolink's source. Done in ADR 0002's
+    wording is **withdrawn**. The Baichuan code is **clean-room** (section 5.1 here): neolink's source is not read **by the implementer** (the researcher's sources are widened: section 5.1, amendment by #762); the implementer works from the public-source note `docs/protocols/baichuan.md` (#316). Done in ADR 0002's
     back-reference and in its Decision line.
   - **ADR 0016 section 4** (outbound clients): for **one** connector only, the camera **enrolment** connector (section 6), which accepts any
     end-entity certificate but still verifies the handshake signature against the leaf it shows. ADR 0016 section 4a (the pinned probe) is
@@ -243,26 +244,36 @@ these rows to it in their PRs):
 
 **5.1 Baichuan (`wardenlens-baichuan`).**
 
-- **Clean-room (owner rulings; amended by #316, 2026-12-20).** The first form of this rule (wire observations, Reolink material and owner
-  captures only; neolink not read by anyone) is **superseded by the owner ruling of 2026-12-20 on #316**, recorded on the ticket: protocol
-  **facts** may be learnt from any public material, neolink's source and the Wireshark dissectors included; **no code is copied** and none is
-  adapted. The roles are separate: a **researcher** writes the prose protocol note `docs/protocols/baichuan.md` with a citation and a
-  confidence per fact, and the **implementer writes the codec from the note only** and never opens neolink, `reolink_aio`,
-  `@hertzg/reolink-api` or any other source, the note's URLs or `spikes/s1-cameras/**`. A layout the note does not establish is an open
-  question of the note (`NEEDS_CLARIFICATION` or `BLOCKED` to the controller), not a reason to go to a source and not a guess from memory.
-  The same rule and the two documents every driver needs (a note in `docs/protocols/` and a driver doc in `docs/drivers/`) are the
-  `camera-driver-docs` skill (#762). Captures of the owner's cameras still need an owner ruling on the ticket and are never pasted
-  (ARCH-7). ADR 0002's Baichuan statements remain **hypotheses** unless the note confirms them; ADR 0002's own back-reference ("neolink's
-  source is not read") is read as the rule for the implementer, not for the researcher.
-- **Message subset** (ids as the note, sections 6 and 7, establishes them): 1 login, 31 motion subscribe, 33 motion push (read-only to us),
-  37 get service ports, 36 set service ports. **Nothing else is sent, except (amended by #316, note 7.6 and 7.7) message 93, the keep-alive
-  (a header-only request), and message 2, a logout in the form without any user name or password** (`<LoginUser><userVer>1</userVer></LoginUser>`;
-  the form that carries the credentials is never built). The numbers and the layout are now the note's (a public-source note, with
-  confidences), no longer hypotheses. A message id outside the set in a camera reply is ignored and counted; it never reaches a parser (the
-  codec frames it and skips its body without decrypting it).
-- **Events:** `SignalSource` on the `Baichuan` channel: MSG 33 (element names `AlarmEventList/AlarmEvent`, `status` values `MD`/`none` and
-  others kept as counted `Other` tokens, `AItype`, `timeStamp` as the note, 7.3, records them with their confidences; the meaning and epoch of
-  `timeStamp` are open, note Q6, so `Arrival` is stamped by the driver): a `status` of motion/none mapped to `Motion` active/inactive by ADR 0007
+- **Clean-room (owner ruling).** The implementer **must not open or copy the neolink source, its tests or its patches**
+  (`spikes/s1-cameras/baichuan-probe/neolink-debug.patch` is neolink code: do not read it either). The first deliverable of the crate's
+  task is a protocol note `docs/protocols/baichuan.md` (no site data, synthetic values) written from (a) **only facts observed on the wire**: this ADR's text is
+  *not* an input, and **ADR 0002's Baichuan statements are not inputs either where they were produced with `neolink_core` or attributed to neolink
+  (its section 2: the tool paragraph, `MSG_ID_*` names, the `set_http` remark, the `AItype` remark; original rule, see the #762 amendment below)**; (b) Reolink's own published material, and (c) **byte captures of the owner's cameras taken on the LAN with the owner's
+  approval**; a layout that cannot be established that way is **a question to the owner (`BLOCKED`)**, not a reason to read neolink (original rule: under the #762 amendment below the researcher's sources are widened and ADR 0002 section 2 is a citable source, not an excluded one). This
+  ADR fixes **no byte layout**: none is measured in this repository, and writing one from memory would be an unchecked claim.
+- **Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources.** The ruling covers **all camera driver
+  protocols**, not only Baichuan. It widens (a) to (c) above **for the researcher** ((a) wire observations and (c) owner captures still apply): a researcher may take protocol facts from any
+  public material, AGPL projects included, facts only and never code, each fact with a citation and a confidence. The rule for the
+  **implementer** is unchanged: it opens no source, follows no URL from the note and copies no code. Closed to the
+  implementer: neolink's source (and any AGPL/GPL source) and the in-repo `spikes/s1-cameras/baichuan-probe/neolink-debug.patch`. ADR 0002's
+  message ids and element names are wire identifiers, i.e. facts, and are not closed; the implementer may read all ADRs. Rules, roles and checklist: `.claude/skills/camera-driver-docs/SKILL.md`.
+- **Amended by #316: the Baichuan note.** The researcher's note is `docs/protocols/baichuan.md`, each fact with a citation and a
+  confidence. The implementer writes the codec from the note only and never opens neolink, `reolink_aio`, `@hertzg/reolink-api` or any
+  other source, the note's URLs or `spikes/s1-cameras/**`. A layout the note does not establish is an open question of the note
+  (`BLOCKED` to the controller, which re-dispatches the researcher), not a reason to go to a source and not a guess from memory. ADR
+  0002's Baichuan statements remain hypotheses unless the note confirms them.
+- **Message subset** (ids as ADR 0002 section 2 reports them; that tool was `neolink_core`, so the numbers are **hypotheses the captures must
+  confirm**, not clean-room inputs (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them)): 1 login, 31 motion subscribe, 33 motion push (read-only to us),
+  37 get service ports, 36 set service ports. **Nothing else is sent.** A message id outside the set in a camera reply is ignored and
+  counted; it never reaches a parser. **Amended by #316 (note 6, 7.6, 7.7):** the ids are now the note's (public-source
+  facts with confidences). Also sent: message 93, the keep-alive (a header-only request), and message 2, a logout in the form without
+  any user name or password (`<LoginUser><userVer>1</userVer></LoginUser>`; the form that carries the credentials is never built). An
+  id outside the set is framed and its body skipped without decrypting it.
+- **Events:** `SignalSource` on the `Baichuan` channel: MSG 33, **hypothesis to confirm from captures** (element names such as
+  `AlarmEventList/AlarmEvent`, `status` values `MD`/`none`, `AItype` and `timeStamp` come from ADR 0002 section 2, which was produced with
+  `neolink_core`, so they are **not facts and not clean-room inputs** (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them); **amended by #316**: the note, 7.3, records these names with their confidences,
+  `status` values other than `MD`/`none` are kept as counted `Other` tokens, and the meaning and epoch of `timeStamp` are open, note Q6,
+  so `Arrival` is stamped by the driver): a `status` of motion/none mapped to `Motion` active/inactive by ADR 0007
   section 7; an AI-type field, if the captures show one, is **parsed and ignored for events** until #78 answers (ADR 0002 risk 1); if the
   captures show the camera sends no time, `Arrival` is stamped by the driver (ADR 0007 section 3); the first push after `Connected` re-emits the current level (change detection reset on reconnect). The channel width, the fixed-table XOR and the IV are **protocol facts the note establishes**, not asserted by this ADR.
 - **Limits (SEC-2; checked before any allocation):** header read exactly, **`body_len` over 256 KiB closes the session**
@@ -281,7 +292,7 @@ these rows to it in their PRs):
   a long-lived session with a different cap). Reconnect never stops except on a permanent error (credentials refused: no retry until the camera credential changes **as 5.4 detects it**
   or an admin asks; the retry would otherwise lock the account).
 - **Configurator** (message numbers and XML element names here are **hypotheses from ADR 0002 section 2, to be confirmed or replaced by the
-  protocol note**): `read(ServicePorts)` is MSG 37; `write` is MSG 36 carrying the port-settings XML for the services in `Service` (ADR 0002
+  protocol note** (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them)): `read(ServicePorts)` is MSG 37; `write` is MSG 36 carrying the port-settings XML for the services in `Service` (ADR 0002
   section 2 reports an http port and an `enable` flag; whether `https`, `rtsp`, `rtmp`, `onvif` are read by the same message is for the note). `raw` is the
   XML body the camera returned for the setting, **re-parsed through the same bounded parser** before it is ever written back.
   **Amended by #316 (note 7.4, Q7):** the typed `ServicePorts` value models the six service elements of the note; **an unmodelled element is
@@ -981,16 +992,18 @@ has `cipher` 0.5.2 and `inout` 0.2.6, and no `aes`, `cfb-mode`, `cbc`, `hmac` or
 - Easier: a new vendor driver is a crate plus a descriptor row; accounts, grants, the consent text, the "last used" column and the mode and
   egress checks are shared; every camera write has a before snapshot, an approval, a read-back and a revert; no new crate enters `Cargo.lock`.
 - Harder: three crates and the `wardenlens-tls` additions (sections 1 and 6); the service now writes the vault (section 7); a clean-room
-  Baichuan implementation needs a protocol note from public sources first (5.1, amended by #316); the camera pin needs an explicit enrolment step.
+  Baichuan implementation needs captures from a real camera and the owner's approval (5.1; original rule, under the #762 amendment public sources also feed the researcher's note and captures confirm it; the note is from public sources, #316); the camera pin needs an explicit enrolment step.
 - Must now be done: the back-references in ADR 0002, 0004, 0006, 0009 and 0016 (done here), and the Downstream tasks below.
 
 ## Open risks and follow-ups
 
-1. **The Baichuan wire layout and key derivation are from public sources, not measured against the owner's cameras** (5.1, amended by #316):
-   the note (`docs/protocols/baichuan.md`) records a confidence per fact and eleven open questions (Q1 to Q11: bytes 13 to 15, level `03`,
-   the channel byte, the failed-login status, the first push, `timeStamp`, extra message 37 elements, idle timeout, message 36 replies, status
-   token lists, session limit). The codec keeps the disputed values raw and takes the choice as a parameter; the session task (#317) settles each
-   on an owner-lent camera and updates the note and the driver doc in the same PR.
+1. **The Baichuan wire layout and key derivation are unverified in this repository** (5.1): the crate's first task writes the protocol
+   note from captures; if it cannot without reading neolink, it asks the owner (original rule; under the #762 amendment the researcher may read any public source for facts, and asks the owner only for what no source or capture settles).
+   **Amended by #316:** the note (`docs/protocols/baichuan.md`) now exists, from public sources, not measured against the owner's
+   cameras. It records a confidence per fact and eleven open questions (Q1 to Q11: bytes 13 to 15, level `03`, the channel byte, the
+   failed-login status, the first push, `timeStamp`, extra message 37 elements, idle timeout, message 36 replies, status token lists,
+   session limit). The codec keeps the disputed values raw and takes the choice as a parameter; the session task (#317) settles each on
+   an owner-lent camera, the researcher updating the note and the implementer the driver doc in the same PR.
 2. **Connection budget on a cheap camera** (3.4): two vendor sessions plus RTSP main, sub and live are not measured; the first driver task
    measures and, if a camera refuses, lowers the budget to **one** (the configurator waits for the event session to be idle) and records it.
 3. **Tapo TLS version and handshake variants are community-sourced** (5.3, 6.2): the default is **TLS 1.3 only**; 1.2 enters only after a

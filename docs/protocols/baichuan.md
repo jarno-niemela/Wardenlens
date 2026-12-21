@@ -1,6 +1,6 @@
 # Baichuan protocol note (Reolink "media port", TCP 9000)
 
-Status: research note for ticket #316 (epic #17), written 2026-12-20 from public material only.
+Status: draft   Ticket: #316 (epic #17)   Written: 2026-12-20, from public material only.
 Audience: the implementer of `wardenlens-baichuan`, who writes the codec from this note alone.
 
 ## 0. Provenance and clean-room rules
@@ -9,8 +9,8 @@ Audience: the implementer of `wardenlens-baichuan`, who writes the codec from th
   docs included. You may not copy code. This note describes the facts in prose and in byte tables written for this note.
   It contains no code from any source and no pseudocode lifted from one. The only verbatim protocol constants are the
   8-byte XOR key and the 16-byte AES IV. Both are fixed protocol constants and are cited.
-- **This ruling supersedes ADR 0012 section 5.1, (a) to (c),** which allowed only wire observations, Reolink material
-  and owner captures, and forbade reading neolink. ADR 0012 should be amended to match. That is for the controller, not this note.
+- **This ruling widens ADR 0012 section 5.1, (a) to (c), for the researcher** (which allowed only wire observations, Reolink
+  material and owner captures, and forbade reading neolink). ADR 0012 records it as the #762 amendment.
 - **No site data.** No byte, nonce, serial or capture from any camera appears here. Every example value in section 9
   is synthetic: it was computed for this note from made-up inputs.
 - **Implementer rule (unchanged from ADR 0012):** build from this note. Do not open neolink, reolink_aio or

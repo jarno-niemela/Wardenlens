@@ -820,6 +820,41 @@ fn notices_have_distinct_attributes_and_the_text_is_there_exactly_when_something
 const UNIT_MS: i64 = WINDOW_MS / 1000;
 
 #[test]
+fn play_on_takes_the_slack_of_the_window_and_never_falls_back_to_the_next_span() {
+    let spans = [span(10_000_000, 10_001_000), span(10_600_000, 10_700_000)];
+    // The slack is the caller's: exact is on it, one more is a miss; and a gap click plays nothing (`play_from` plays the next).
+    for slack in [0, 1_000, 259_200] {
+        assert_eq!(
+            play_on(&spans, 10_000_500, slack),
+            Some(10_000_500),
+            "inside, slack {slack}"
+        );
+        assert_eq!(
+            play_on(&spans, 10_000_000 - slack, slack),
+            Some(10_000_000),
+            "exact {slack}"
+        );
+        assert_eq!(
+            play_on(&spans, 10_000_000 - slack - 1, slack),
+            None,
+            "one past {slack}"
+        );
+        assert_eq!(
+            play_on(&spans, 10_700_000 + slack + 1, slack),
+            None,
+            "past the last {slack}"
+        );
+    }
+    assert_eq!(play_on(&spans, 10_300_000, 1_000), None, "a gap");
+    assert_eq!(
+        play_from(&spans, 10_300_000),
+        Some(10_600_000),
+        "play_from still falls forward"
+    );
+    assert_eq!(play_on(&[], 5, 1_000_000), None);
+}
+
+#[test]
 fn a_click_within_the_slack_of_a_span_plays_that_span_from_a_time_inside_it() {
     let spans = [span(10_000_000, 10_001_000), span(10_600_000, 10_700_000)];
     let s0 = spans[0];
