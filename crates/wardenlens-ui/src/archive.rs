@@ -39,6 +39,9 @@ pub mod hooks {
     pub const SPANS: &str = "archive-spans";
     /// The class of the badge of an archive-tier stretch. Carries `data-tier="archive"`.
     pub const BADGE_CLASS: &str = "tier-badge";
+    /// The class of the link of a stretch in the list: it opens the full-screen recorded player at the stretch's start (task
+    /// #761). Its `href` is the player's address and its `aria-label` is `Play <camera> from <local time>`.
+    pub const PLAY_CLASS: &str = "archive-play";
     /// The text that says what is selected.
     pub const SELECTION: &str = "archive-selection";
     /// The export button.

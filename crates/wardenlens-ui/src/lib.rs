@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod archive;
+pub mod archive_open;
 pub mod day;
 pub mod event_share;
 pub mod event_stream;

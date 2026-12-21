@@ -16,6 +16,7 @@ use crate::api::client::Client;
 use crate::api::ops::{LOGIN, LOGOUT};
 use crate::api::resilience::fetch_bootstrap;
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
+use crate::archive_open::Return;
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::live::{LiveReady, live_page};
 use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
@@ -152,6 +153,8 @@ fn Root() -> impl IntoView {
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     let on_login = Memo::new(move |_| route.get() == Route::Login);
     provide_readiness(state, route);
+    // What the Archive page leaves for its way back from the player (task #761); lives as long as the shell.
+    provide_context(ArchiveMemory(RwSignal::new(None)));
     view! {
         <div id="app-root" data-session-state=move || state.get().name()>
             {move || match current.get() {
@@ -342,6 +345,13 @@ const fn icon(section: Section) -> &'static str {
     }
 }
 
+/// What the Archive page leaves behind when it opens the player (task #761), for the page to read when it is back: the shell
+/// provides it and keeps it across the page's life. The player (`live.rs`) reads it to know it was opened from here, so that
+/// closing it is a step back in the history. It is cleared when the player is closed without that step back and when a section
+/// is chosen in the navigation, so a later visit to Archive starts at today.
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveMemory(pub(crate) RwSignal<Option<Return>>);
+
 #[component]
 fn Shell(
     state: RwSignal<SessionState>,
@@ -351,6 +361,7 @@ fn Shell(
 ) -> impl IntoView {
     let location = use_location();
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
+    let memory = use_context::<ArchiveMemory>();
     view! {
         <a class="skip-link" href="#main">"Skip to content"</a>
         <div class="shell">
@@ -361,6 +372,10 @@ fn Shell(
                 class="nav"
                 aria-label="Sections"
                 on:click=move |ev| {
+                    // Leaving by the navigation is not the way back from the player (task #761).
+                    if let Some(memory) = memory {
+                        let _ = memory.0.try_set(None);
+                    }
                     if router_full_path(&location)
                         .is_some_and(|router| is_plain_click_on_shown_link(&ev, &router))
                     {
