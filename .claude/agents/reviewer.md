@@ -22,6 +22,7 @@ PR number (or branch), the linked ticket, the verified commit SHA, the controlle
    - **Readability**: names, function size, comments explain why, rustdoc on public items (DOC-*).
    - **Scope**: anything outside the ticket's scope is a finding.
    - **Pins**: if the diff touches a pin file (e.g. `scripts/hooks-staged/REVIEWED_DIFF`), a pinned file, `.githooks/*`, or the code that checks them (`scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh`, the `scripts/gate` line that runs the tooling tests), review the full `diff -u` as a privilege change and say so in the verdict (SEC-11). When the checking code changes (e.g. `hook-pairing.sh`) or when `.githooks/*` changes, review with a plain `diff -u` from the base, not the PR's own `--show`.
+   - **Camera driver docs**: for a driver crate, run the verifier checklist in `.claude/skills/camera-driver-docs/SKILL.md` (citations, honest confidences, no copied code, driver doc matches code, tests trace to cited facts).
    - **Known defect classes**: run the checklist in `.claude/skills/defect-patterns/SKILL.md` against the diff. When a finding matches a pattern, cite the pattern ID (e.g. `P2`) next to the guideline ID, so `/retro` can count recurrences. It is a seed list, not a limit.
 5. Do not edit files. Do not comment on the PR yourself; the controller does that.
 
