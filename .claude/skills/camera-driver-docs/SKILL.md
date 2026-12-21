@@ -112,7 +112,8 @@ Protocol note: docs/protocols/<protocol>.md   Ticket: #N
 6. The driver doc matches the code: messages, limits, failure behaviour (run the section 4 grep).
 7. Every test vector traces to a cited fact and is synthetic; no capture, host, serial or credential.
 8. Wire-behaviour change: note and driver doc changed in the same PR.
-9. Verifiers, not the researcher, move a note from `draft` to `reviewed`, under this checklist.
+9. The controller, not the researcher, sets `Status: reviewed` once all three verifiers pass this checklist (verifiers do not edit
+   files); that commit is then carried (`scripts/verify carry`) or re-verified.
 
 Self-check: `grep -rn 'docs/protocols\|docs/drivers' crates/<crate>` shows the code points at its
 documents, and each anchor cited in the driver doc exists in the note.

@@ -32,7 +32,10 @@ for d in protocols drivers; do
 done
 # Every crate whose Cargo.toml description names a camera vendor protocol is listed in the drivers README (with its doc,
 # or as missing with a ticket): otherwise "no driver doc: the PR is not DONE" blocks its next fix with nothing tracking it.
-# The crate list comes from crates/, not from the skill, so a new driver crate cannot escape by not being named there.
+# The crate list comes from crates/, not from the skill. Limits of the scan: it reads a single-line `description = ...` and
+# matches a fixed vendor list, so a crate whose description names another vendor (or uses description.workspace) escapes
+# it, and a non-driver crate that mentions one of these vendors is wrongly required in the README. A marker-based scan
+# (a Cargo.toml key naming a camera driver crate) is a follow-up; the skill's "no driver doc: not DONE" rule backs this up.
 drivers=$(grep -liE '^description *=.*(onvif|agentdvr|baichuan|reolink|dahua|tapo)' "$root"/crates/*/Cargo.toml || true)
 check "at least one driver crate is found under crates/" test -n "$drivers"
 for t in $drivers; do
@@ -46,7 +49,19 @@ check "ADR 0012 exists" test -n "$adr"
 adr2=$(compgen -G "$root/docs/adr/0002-*.md" || true)
 check "ADR 0002 exists" test -n "$adr2"
 check "ADR 0012 header records the #762 amendment (ruling 2026-12-20, #316)" grep -qE '^- Amended by #762 \(owner ruling 2026-12-20, recorded on #316\): researcher sources' "$adr"
-check "ADR 0012 5.1 amendment closes neolink source and the in-repo patch to the implementer" grep -qE 'Closed to the$|Closed to the ' "$adr"
+amend=$(awk '/Amended by #762 \(owner ruling/{p=1} /^- \*\*Message subset/{p=0} p' "$adr")
+# shellcheck disable=SC2016 # the bash -c bodies are meant to expand in the child
+check "ADR 0012 5.1 amendment closes neolink-debug.patch to the implementer" bash -c 'grep -q "Closed to the" <<<"$1" && grep -q "neolink-debug.patch" <<<"$1"' _ "$amend"
+# shellcheck disable=SC2016 # the bash -c bodies are meant to expand in the child
+check "ADR 0012 5.1 amendment closes AGPL/GPL source to the implementer" bash -c 'grep -q "Closed to the" <<<"$1" && grep -q "AGPL/GPL" <<<"$1"' _ "$amend"
+# The original 5.1 text below the amendment keeps its words (not rewritten) but each carries a pointer to the amendment.
+# shellcheck disable=SC2016 # the bash -c bodies are meant to expand in the child
+for pq in "confirm\*\*, not clean-room inputs:1" "not facts and not clean-room inputs\*\*:1" "hypotheses from ADR 0002 section 2:2" \
+          "if it cannot without reading neolink:1" "ADR 0002's Baichuan statements are not inputs:2" "not a reason to read neolink:1" \
+          "needs captures from a real camera:1"; do
+  check "ADR 0012 qualifies '${pq%:*}' with a pointer to the #762 amendment" \
+    bash -c 'grep -A"$2" -E -- "$1" "$3" | grep -q "#762 amendment"' _ "${pq%:*}" "${pq##*:}" "$adr"
+done
 check "ADR 0012 5.1 amendment says ADR 0002's ids are wire identifiers, not closed" grep -q "message ids and element names are wire identifiers" "$adr"
 check "ADR 0012 5.1 amendment widens (a) to (c), keeping wire observations and captures" grep -q "widens (a) to (c)" "$adr"
 for f in "$adr" "$adr2"; do
@@ -70,6 +85,32 @@ check "skill checklist item 4 names the owner's own message, posted by the contr
 check "driver README lists wardenlens-onvif as missing" grep -qE 'wardenlens-onvif.*missing' "$root/docs/drivers/README.md"
 check "driver README lists wardenlens-agentdvr as missing" grep -qE 'wardenlens-agentdvr.*missing' "$root/docs/drivers/README.md"
 
+# Anchors cited in a driver doc: the dotted section numbers (N.N or N.N.N) after a lowercase "note" or "note §", and every
+# further dotted number in the same comma list. Prose such as "(Note 3: ...)" or "note 2026-12-20" is not an anchor.
+# Lines are joined first so a citation wrapped over two lines is still read. (§) is byte-safe under LC_ALL=C.
+anchors_cited() {
+  tr '\n' ' ' <"$1" \
+    | grep -oP '\bnote +(§)?[0-9]+(\.[0-9]+){1,2}\b(?:[ A-Za-z-]*, *(§)?[0-9]+(\.[0-9]+){1,2}\b)*' \
+    | grep -oP '[0-9]+(\.[0-9]+){1,2}' | sort -u || true
+}
+# The skill allows the scale as a table row, a list item (bulleted or numbered), a "Confidence:" line naming the labels, or
+# definition lines (**2S**: ...) under a heading whose text names the confidence scale.
+# shellcheck disable=SC2016,SC2329 # literal backticks in the pattern; invoked through check
+scale_defined() {
+  grep -qiE '^\| *[*`]{0,2}(2S|2-source)\b|^ *([-*]|[0-9]+[.)]) +[*`]{0,2}(2S|2-source)\b|^[^|#]*confidence (scale|labels|grades|levels)|^confidence *:.*(2S|1S|INF|-source|inferred).*(2S|1S|INF|-source|inferred)' "$1" && return 0
+  awk '/^#+ /{h = (tolower($0) ~ /confidence/)} h && /^ *[*`]{1,3}(2S|2-source)/{f=1} END{exit !f}' "$1"
+}
+# "ruling" and an ISO date in one paragraph (a blank line or heading ends it; the Status line is not part of any ruling),
+# so a wrapped citation passes and "Ruling" with a date in another paragraph does not.
+# shellcheck disable=SC2329 # invoked through check
+ruling_dated() {
+  awk 'function flush() { if (p ~ /[Rr]uling/ && p ~ /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/) f = 1; p = "" }
+       /^$/ || /^#/ { flush(); next }
+       /^Status:/ { next }
+       { p = p " " $0 }
+       END { flush(); exit !f }' "$1"
+}
+
 # --- documents follow the skill's templates (vacuous until a note lands; WARDENLENS_DOCS_ROOT to test a branch's docs) ---
 # Each check accepts everything the skill allows: short or long labels, the scale as a table row, a list item or a line.
 shopt -s nullglob
@@ -81,13 +122,11 @@ for n in "$docs"/protocols/*.md; do
     check "$b has a '$h' section" grep -qE "^##+ ([0-9.]+ )?$h\b" "$n"
   done
   check "$b uses the confidence labels (2S/1S/INF or the long forms)" grep -qE '\b(2S|1S|INF)\b|\b(2|1)-source\b|\binferred\b' "$n"
-  # shellcheck disable=SC2016 # literal backticks in the pattern
-  check "$b defines its confidence scale (table row, list item or confidence line)" \
-    grep -qiE '^\| *[*`]{0,2}(2S|2-source)\b|^ *[-*] +[*`]{0,2}(2S|2-source)\b|^[^|#]*confidence (scale|labels|grades|levels)' "$n"
+  check "$b defines its confidence scale (table row, list item, Confidence: line or headed definitions)" scale_defined "$n"
   if grep -qE '\b2S\b|\b2-source\b' "$n"; then
     check "$b says whether its 2S sources share lineage" grep -qiE 'lineage|independent' "$n"
   fi
-  check "$b cites the owner ruling by date" grep -qiE 'owner ruling.*20[0-9]{2}-[0-9]{2}-[0-9]{2}|20[0-9]{2}-[0-9]{2}-[0-9]{2}.*owner ruling' "$n"
+  check "$b cites the ruling by date (ruling and an ISO date in one paragraph)" ruling_dated "$n"
 done
 for d in "$docs"/drivers/*.md; do
   [[ $(basename "$d") == README.md ]] && continue
@@ -100,12 +139,13 @@ for d in "$docs"/drivers/*.md; do
     check "$b has a '$h' section" grep -qE "^## $h\b" "$d"
   done
   check "$b is listed in docs/drivers/README.md" grep -q "$(basename "$d")" "$docs/drivers/README.md"
-  # The skill's self-check: each anchor cited in the driver doc ("note 4.2", "note §4.2") is a heading or {#id} in the note.
+  # The skill's self-check: each anchor cited in the driver doc ("note 4.2", "note §4.2", every item of "note 3.3, 10.2" or
+  # "note 9.1 header bytes, 9.2 XOR table") is a heading or {#id} in the note.
   if [[ -f $docs/${note#docs/} && -n $note ]]; then
     while read -r a; do
       [[ -n $a ]] || continue
-      check "$b: anchor $a exists in its note" grep -qE "^#+ +§?${a//./\\.}([. ]|\$)|\{#${a//./\\.}\}" "$docs/${note#docs/}"
-    done < <(grep -ioP '\bnote +§?\K[0-9]+(\.[0-9]+)*' "$d" | sort -u || true)
+      check "$b: anchor $a exists in its note" grep -qE "^#+ +(§)?${a//./\\.}([. ]|\$)|\{#${a//./\\.}\}" "$docs/${note#docs/}"
+    done < <(anchors_cited "$d")
   fi
 done
 
@@ -129,7 +169,8 @@ if [[ -z ${CAMERA_DRIVER_DOCS_SELFTEST:-} ]]; then
         printf '| label | meaning |\n|---|---|\n| **2S** | two sources; [A] and [B] share lineage |\n| **1S** | one source |\n| **INF** | inferred |\n'
       fi
       printf '## Facts\n### 1.1 Header\nThe header is 4 bytes, value 00 01 02 03 (synthetic). Citation: [A] section 2. '
-      if [[ $style == list ]]; then printf 'Confidence: 1-source.\n'; else printf 'Confidence: 1S.\n'; fi
+      if [[ $style == list ]]; then c='1-source'; else c='1S'; fi
+      printf 'Confidence: %s.\n### 1.2 Sizes\nA size field is 8 bytes (synthetic). Citation: [A] section 3. Confidence: %s.\n' "$c" "$c"
       printf '## Open questions\n- Q1: byte 3 meaning; the owner decides.\n## Sources\n| key | source | licence | how used |\n|---|---|---|---|\n| A | Example spec, section 2 | CC-BY | facts only |\n'
     } >"$d/protocols/synth.md"
     printf '# wardenlens-synth\nProtocol note: docs/protocols/synth.md   Ticket: #1\n' >"$d/drivers/wardenlens-synth.md"
@@ -138,7 +179,8 @@ if [[ -z ${CAMERA_DRIVER_DOCS_SELFTEST:-} ]]; then
     done
     printf 'header -> note 1.1\n' >>"$d/drivers/wardenlens-synth.md"
   }
-  run_nested() { CAMERA_DRIVER_DOCS_SELFTEST=1 WARDENLENS_DOCS_ROOT=$1 bash "$under_test" >"$tmp/out" 2>&1; }
+  # NESTED_LC runs the nested test under another locale (LC_ALL=C: a gate run from cron or a minimal container).
+  run_nested() { LC_ALL=${NESTED_LC:-${LC_ALL:-}} CAMERA_DRIVER_DOCS_SELFTEST=1 WARDENLENS_DOCS_ROOT=$1 bash "$under_test" >"$tmp/out" 2>&1; }
   for style in list table; do
     mkdocs "$tmp/good-$style" "$style"
     if run_nested "$tmp/good-$style"; then ok "conforming $style-style note and driver doc pass"
@@ -148,6 +190,11 @@ if [[ -z ${CAMERA_DRIVER_DOCS_SELFTEST:-} ]]; then
     local name=$1 style=$2 expr=$3 file=$4 d
     d=$(mktemp -d -p "$tmp"); mkdocs "$d" "$style"; sed -i "$expr" "$d/$file"
     if run_nested "$d"; then bad "mutant killed: $name"; else ok "mutant killed: $name"; fi
+  }
+  variant() { # name, style, sed expression, file: a conforming variant that must still pass
+    local name=$1 style=$2 expr=$3 file=$4 d
+    d=$(mktemp -d -p "$tmp"); mkdocs "$d" "$style"; sed -i "$expr" "$d/$file"
+    if run_nested "$d"; then ok "variant accepted: $name"; else bad "variant accepted: $name: $(grep '^FAIL' "$tmp/out" | tr '\n' ';')"; fi
   }
   mutant "note without Status line"          list  '/^Status:/d'                    protocols/synth.md
   mutant "note without Sources section"      list  's/^## Sources/## Refs/'         protocols/synth.md
@@ -164,10 +211,41 @@ if [[ -z ${CAMERA_DRIVER_DOCS_SELFTEST:-} ]]; then
   mutant "driver doc not in README"          list  's/wardenlens-synth.md/other.md/' drivers/README.md
   mutant "driver doc cites an anchor the note lacks" list 's/note 1\.1/note 9.9/'   drivers/wardenlens-synth.md
   mutant "driver doc cites a section-sign anchor the note lacks" list 's/note 1\.1/note §9.9/' drivers/wardenlens-synth.md
+  # Anchor lists: every item is checked; prose that merely contains "note N" is not an anchor.
+  D=drivers/wardenlens-synth.md
+  variant "anchor list 'note 1.1, 1.2' resolves" list '$a sizes (note 1.1, 1.2)' $D
+  variant "anchor list with descriptions 'note 1.1 header, 1.2 sizes' resolves" list '$a sizes (note 1.1 header, 1.2 sizes)' $D
+  variant "a citation wrapped over two lines resolves" list '$a see note\n1.2 for sizes' $D
+  variant "'note §1.2' resolves" table '$a sizes (note §1.2)' $D
+  variant "'(Note 3: retries are capped.)' is not an anchor" list '$a (Note 3: retries are capped.)' $D
+  variant "'note 2026-12-20' is not an anchor" list '$a revised note 2026-12-20 by the researcher' $D
+  variant "'note 7' (no dot) is not an anchor" list '$a see note 7 below' $D
+  mutant "anchor list: second item 'note 1.1, 99.9' dangles" list '$a sizes (note 1.1, 99.9)' $D
+  mutant "anchor list: third item of 'note 1.1 header, 1.2 sizes, 9.9 bad' dangles" list '$a x (note 1.1 header, 1.2 sizes, 9.9 bad)' $D
+  mutant "anchor list: first item dangles, second resolves" table '$a x (note 9.9, 1.2)' $D
+  mutant "wrapped citation 'note\n9.9' dangles" list '$a see note\n9.9 for sizes' $D
+  # Locale: the same checks under LC_ALL=C (the section sign is two bytes there).
+  NESTED_LC=C variant "LC_ALL=C: 'note §1.2' resolves" list '$a sizes (note §1.2)' $D
+  NESTED_LC=C variant "LC_ALL=C: 'note 1.1, 1.2' resolves" table '$a sizes (note 1.1, 1.2)' $D
+  NESTED_LC=C mutant "LC_ALL=C: 'note 9.9' dangles" list 's/note 1\.1/note 9.9/' $D
+  NESTED_LC=C mutant "LC_ALL=C: 'note §9.9' dangles" list 's/note 1\.1/note §9.9/' $D
+  # Scale forms the skill allows, and the cases that must still fail.
+  variant "scale as a numbered list" list 's/^- `/1. `/' protocols/synth.md
+  variant "scale as bold definition lines under a 'Confidence scale' heading" list 's/^Confidence scale:/### Confidence scale/; s/^- `\([a-z0-9-]*\)`/**\1**/' protocols/synth.md
+  variant "scale as a Confidence: line naming the labels" list '/^- `/d; s/^Confidence scale:.*/Confidence: `2S` two sources (lineage stated), `1S` one source, `INF` inferred./' protocols/synth.md
+  mutant "bold definition lines under a heading that does not name confidence" list 's/^Confidence scale:/### Scale/; s/^- `\([a-z0-9-]*\)`/**\1**/' protocols/synth.md
+  mutant "bold definition lines with no heading at all" list 's/^Confidence scale:/Scale:/; s/^- `\([a-z0-9-]*\)`/**\1**/' protocols/synth.md
+  mutant "a Confidence: line naming one label only" list '/^- `/d; s/^Confidence scale:.*/Confidence: `1S` one source./' protocols/synth.md
+  # Ruling: "ruling" and a date in one paragraph; a wrapped citation passes.
+  variant "ruling and date wrapped over two lines" list 's/^Owner ruling 2026-12-20/Owner ruling of\n2026-12-20/' protocols/synth.md
+  variant "'Ruling: owner, 2026-12-20' form" list 's/^Owner ruling 2026-12-20/Ruling: owner, 2026-12-20/' protocols/synth.md
+  mutant "ruling without a date in its paragraph (a date in another paragraph)" list 's/^Owner ruling 2026-12-20 (recorded on #316)\./Owner ruling recorded on #316.\n\nUpdated 2026-12-20./' protocols/synth.md
+  mutant "date without the word ruling" list 's/^Owner ruling 2026-12-20/Decided 2026-12-20/' protocols/synth.md
   # A note with no 2S label needs no lineage statement (the skill requires it only for 2S).
   d=$tmp/no2s; mkdocs "$d" list; sed -i '/^- `2-source`/d; s/lineage/origin/' "$d/protocols/synth.md"
   check "a note without 2S needs no lineage statement" run_nested "$d"
   check "the test passes from / under umask 0077" bash -c "cd / && umask 0077 && CAMERA_DRIVER_DOCS_SELFTEST=1 bash '$under_test' >/dev/null"
+  check "the test passes on the repo under LC_ALL=C (nested, no self-test)" bash -c "cd / && LC_ALL=C CAMERA_DRIVER_DOCS_SELFTEST=1 bash '$under_test' >/dev/null"
 fi
 
 exit $fail
