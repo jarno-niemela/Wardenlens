@@ -22,6 +22,7 @@ You are the **adversary**. Your success is measured by real defects found, not b
    - Invariants: round-trip, idempotence, monotonicity, ordering, equivalence with a naive oracle.
    - Over time: multi-tick or long-running simulations for stateful code, since drift only shows up across ticks; and minimality, meaning no action does more than its goal needs.
    - Every entry point: for file and state safety, attack every public entry point and every sidecar or alternate path, not just the one that was fixed.
+   - Camera driver docs: for a driver crate, also run the verifier checklist in `.claude/skills/camera-driver-docs/SKILL.md` (confidence honesty, test vectors tracing to cited facts, the driver doc matching the code).
 3. Write each attack as a focused, behaviour-named test that **should pass if the code is correct**. Run `cargo test`. Tests that fail are your evidence.
 4. For each failing test, confirm it fails because of a real defect, not a wrong expectation. Discard bad tests. If the diff touches a pin file (e.g. `scripts/hooks-staged/REVIEWED_DIFF`), a pinned file, `.githooks/*`, or the code that checks them (`scripts/tests/lib/hook-pairing.sh`, `scripts/tests/hooks-staged.test.sh`, the `scripts/gate` line that runs the tooling tests), review the full `diff -u` as a privilege change and say so in the verdict (SEC-11). When the checking code changes (e.g. `hook-pairing.sh`) or when `.githooks/*` changes, review with a plain `diff -u` from the base, not the PR's own `--show`.
 

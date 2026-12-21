@@ -10,6 +10,7 @@ visible state.
 |---|---|---|---|---|
 | **Controller** | Main Claude Code session running `/work` | Opus | Picks tickets, dispatches subagents, moves labels, opens and merges PRs | Writes production code itself |
 | **Planner** | `planner` subagent | Opus | Splits an epic into small, ordered, testable tasks | Implements |
+| **Researcher** | a separate agent run in a fresh context (no agent file) | Opus | Writes the protocol note for a camera driver from public sources: facts only, a citation and a confidence per fact (`.claude/skills/camera-driver-docs/SKILL.md`) | Writes or edits crate code; is the implementer on the same ticket |
 | **Implementer** | `implementer` subagent | **Sonnet** | Writes tests + code for one task on its branch, runs the gate, commits | Merges, edits other tickets, reviews its own work |
 | **Reviewer** | `reviewer` subagent | **Opus** | Code-quality review against `CODING_GUIDELINES.md` | Edits code |
 | **Security auditor** | `security-auditor` subagent | **Opus** | Threat-models the diff, checks deps and trust boundaries | Edits code |

@@ -7,3 +7,5 @@ note in `docs/protocols/`.
 | Driver doc | Protocol note |
 |---|---|
 | `wardenlens-baichuan.md` (lands with #316) | `docs/protocols/baichuan.md` |
+| `wardenlens-onvif`: **missing** (required on the first change to wire behaviour) | none yet |
+| `wardenlens-agentdvr`: **missing** (required on the first change to wire behaviour) | none yet |

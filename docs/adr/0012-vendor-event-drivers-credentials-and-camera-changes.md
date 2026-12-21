@@ -5,6 +5,7 @@
 - Ticket: #278 (epic #17)
 - Number: `docs/adr/0012-*` did not exist on `origin/main` at `855b8ee` (0013 is #279, 0014 is #345 and 0015 is #372, all not yet
   merged; 0016 is merged), so the ticket's number is used.
+- Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources (section 5.1 here).
 - Amends:
   - **ADR 0002 section 4** ("Do not use the cloud-password API"; "do not store the cloud password"): owner ruling 2026-11-28 and
     decision D3 override it. A vendor cloud account the user opts into is allowed (section 7 here). Section 2 of ADR 0002 ("Enable the
@@ -247,6 +248,12 @@ these rows to it in their PRs):
   (its section 2: the tool paragraph, `MSG_ID_*` names, the `set_http` remark, the `AItype` remark)**; (b) Reolink's own published material, and (c) **byte captures of the owner's cameras taken on the LAN with the owner's
   approval**; a layout that cannot be established that way is **a question to the owner (`BLOCKED`)**, not a reason to read neolink. This
   ADR fixes **no byte layout**: none is measured in this repository, and writing one from memory would be an unchecked claim.
+- **Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources.** The ruling covers **all camera driver
+  protocols**, not only Baichuan. It supersedes (a) to (c) above **for the researcher**: a researcher may take protocol facts from any
+  public material, AGPL projects included, facts only and never code, each fact with a citation and a confidence. The rule for the
+  **implementer** is unchanged: it opens no source, follows no URL from the note and copies no code. Two in-repo inputs stay closed to
+  the implementer: `spikes/s1-cameras/baichuan-probe/neolink-debug.patch` and ADR 0002's Baichuan numbers (from `neolink_core`); they
+  are research inputs only. Rules, roles and checklist: `.claude/skills/camera-driver-docs/SKILL.md`.
 - **Message subset** (ids as ADR 0002 section 2 reports them; that tool was `neolink_core`, so the numbers are **hypotheses the captures must
   confirm**, not clean-room inputs): 1 login, 31 motion subscribe, 33 motion push (read-only to us),
   37 get service ports, 36 set service ports. **Nothing else is sent.** A message id outside the set in a camera reply is ignored and
