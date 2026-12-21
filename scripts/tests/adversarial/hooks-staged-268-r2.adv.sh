@@ -14,6 +14,8 @@ inst=.githooks
 mkcopy() {
   rm -rf "$1"; mkdir -p "$1/$inst"
   cp -a "$root/scripts" "$1/"; cp -a "$root/$inst/." "$1/$inst/"
+  # Other installed files the pin file covers (#366: the provenance allow-list is pinned by its installed hash).
+  if [[ -d "$root/.claude/hooks/provenance" ]]; then mkdir -p "$1/.claude/hooks"; cp -a "$root/.claude/hooks/provenance" "$1/.claude/hooks/"; fi
 }
 # install_into DIR NAME...: the owner installs the named staged hooks (byte copies), and changes nothing else.
 install_into() { local d=$1 n; shift; for n in "$@"; do cp "$d/scripts/hooks-staged/$n" "$d/$inst/$n"; done; }
