@@ -2,14 +2,19 @@
 //! the status of the login reply.
 //!
 //! Secrets: the password, the digests, the nonce and the AES key never appear in `Debug`
-//! (SEC-6). The buffers this module owns (the hex strings) are wiped on drop. The MD5 state of
-//! `md-5` 0.10 holds up to 64 bytes of its input, the password included, and cannot be wiped
-//! (that crate has no `zeroize` support): a residual of ADR 0012 crypto item 24.
+//! (SEC-6). Wiped on drop or on return: the raw and hex digest arrays, the [`LoginDigest`] and
+//! [`Nonce`] strings, the [`AesKey`] and the plaintext login body ([`login_body`] returns it in
+//! [`Zeroizing`], and `encode_request` seals it from there). Not wiped: the `&str` password and
+//! user name the caller owns; the `Vec` that [`crate::Frame::open`] and `unseal` return (the
+//! caller's decrypted reply); the finished request frame `encode_request` returns, which carries
+//! the digests under the public XOR key; and the MD5 state of `md-5` 0.10, which holds up to 64
+//! bytes of its input, the password included, and has no `zeroize` support (a residual of ADR
+//! 0012 crypto item 24).
 
 use std::fmt;
 
 use md5::{Digest, Md5};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::body::{BodyError, DECL, parse_root};
 use crate::cipher::AesKey;
@@ -105,7 +110,8 @@ fn md5_hex(parts: &[&[u8]]) -> [u8; 32] {
 fn digest31(secret: &str, nonce: &Nonce) -> LoginDigest {
     let mut hex = md5_hex(&[secret.as_bytes(), nonce.0.as_bytes()]);
     // The 32nd digit is dropped on purpose: the camera compares 31 characters (note 6.2).
-    let text: String = hex.iter().take(31).map(|b| char::from(*b)).collect();
+    let mut text = String::with_capacity(31);
+    text.extend(hex.iter().take(31).map(|b| char::from(*b)));
     hex.zeroize();
     LoginDigest(text)
 }
@@ -138,19 +144,27 @@ pub fn aes_key(nonce: &Nonce, password: &str) -> AesKey {
 }
 
 /// Builds the modern login body (note 6.1 step 3) from the two digests. Only hex digests and
-/// fixed text go into it, so nothing needs escaping.
+/// fixed text go into it, so nothing needs escaping. The body is built in one allocation that
+/// is large enough for it (a growth would leave an unwiped copy) and is wiped on drop (SEC-6).
 #[must_use]
-pub fn login_body(user: &LoginDigest, password: &LoginDigest) -> Vec<u8> {
-    let mut s = String::with_capacity(320);
-    s.push_str(DECL);
-    s.push_str("<body>\n<LoginUser version=\"1.1\">\n<userName>");
-    s.push_str(user.as_str());
-    s.push_str("</userName>\n<password>");
-    s.push_str(password.as_str());
-    s.push_str("</password>\n<userVer>1</userVer>\n</LoginUser>\n");
-    s.push_str("<LoginNet version=\"1.1\">\n<type>LAN</type>\n<udpPort>0</udpPort>\n</LoginNet>\n</body>\n");
-    s.into_bytes()
+pub fn login_body(user: &LoginDigest, password: &LoginDigest) -> Zeroizing<Vec<u8>> {
+    let mut s = Zeroizing::new(Vec::with_capacity(LOGIN_BODY_CAPACITY));
+    for part in [
+        DECL,
+        "<body>\n<LoginUser version=\"1.1\">\n<userName>",
+        user.as_str(),
+        "</userName>\n<password>",
+        password.as_str(),
+        "</password>\n<userVer>1</userVer>\n</LoginUser>\n",
+        "<LoginNet version=\"1.1\">\n<type>LAN</type>\n<udpPort>0</udpPort>\n</LoginNet>\n</body>\n",
+    ] {
+        s.extend_from_slice(part.as_bytes());
+    }
+    s
 }
+
+/// More than the longest login body (two 31-character digests), so the buffer never grows.
+const LOGIN_BODY_CAPACITY: usize = 512;
 
 /// Reads the nonce out of a decrypted nonce reply (note 6.1 step 2). Unknown elements are
 /// ignored; the `type` element is not checked (only `md5` has been seen).
@@ -217,8 +231,11 @@ pub enum LoginStatus {
     Accepted,
     /// A status in the caller's refusal set: the credential was refused.
     Refused(u16),
-    /// Any other status. Not a refusal: a codec or firmware problem (note 3.4 lists 201 and 300
-    /// as accepted by `reolink_aio`; this codec does not accept them).
+    /// Any other status. Not known to be a refusal (a codec or firmware problem, note 3.4 lists
+    /// 201 and 300 as accepted by `reolink_aio`; this codec does not accept them), but until
+    /// note Q4 is settled a firmware may answer a wrong password with a status outside the
+    /// refusal set. The session layer must therefore not retry a login after **any** non-200
+    /// reply: a retry loop on a wrong password locks the account (ADR 0012 5.4).
     Unexpected(u16),
 }
 

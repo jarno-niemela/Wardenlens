@@ -179,7 +179,7 @@ fn every_truncation_asks_for_more_and_never_over_reads() {
             match parse_frame(&full[..n], Stage::PostLogin).unwrap() {
                 FrameParse::NeedMore { total: t } => {
                     assert!(t > n, "asks for more than it has: {t} <= {n}");
-                    let header_len = h.len();
+                    let header_len = h.header_len();
                     // Until the class is known the header length is 20.
                     assert!(
                         t == SHORT_HEADER_LEN.min(total) || t == header_len || t == total,

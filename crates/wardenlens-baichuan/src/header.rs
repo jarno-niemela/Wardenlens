@@ -162,17 +162,11 @@ pub struct Header {
 impl Header {
     /// The header length in bytes: 20 or 24.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub fn header_len(&self) -> usize {
         match self.variant {
             Variant::Short { .. } => SHORT_HEADER_LEN,
             Variant::Long { .. } => LONG_HEADER_LEN,
         }
-    }
-
-    /// Always false: a header is never empty. Present for the `len` convention.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        false
     }
 
     /// The header bytes exactly as stored, no field recomputed. [`parse_header`] of the result

@@ -5,7 +5,7 @@
 //! [`AiToken::Other`] for the session layer to count. A `<body>` of 240 bytes per channel is
 //! typical (note 10.2), so [`MAX_EVENTS`] events fit the post-login body cap.
 
-use crate::body::{BodyError, parse_root};
+use crate::body::{BodyError, parse_digits, parse_root};
 use crate::xml::Doc;
 
 /// Most `AlarmEvent` elements read from one push. A recorder has at most 100 channels
@@ -138,7 +138,7 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Option<AlarmEven
         }
         let text = doc.text(c).trim();
         match slot {
-            0 => channel_id = text.parse::<u16>().ok(),
+            0 => channel_id = parse_digits::<u16>(text),
             1 => status = Some(tokens(text, &mut acc.dropped_tokens)),
             2 => ai = Some(tokens(text, &mut acc.dropped_tokens)),
             3 => match text {
@@ -146,9 +146,9 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Option<AlarmEven
                 "1" => recording = Some(true),
                 _ => acc.ignored_elements = acc.ignored_elements.saturating_add(1),
             },
-            _ => match text.parse::<u64>() {
-                Ok(n) => time_stamp = Some(n),
-                Err(_) => acc.ignored_elements = acc.ignored_elements.saturating_add(1),
+            _ => match parse_digits::<u64>(text) {
+                Some(n) => time_stamp = Some(n),
+                None => acc.ignored_elements = acc.ignored_elements.saturating_add(1),
             },
         }
     }

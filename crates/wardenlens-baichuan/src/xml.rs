@@ -5,6 +5,12 @@
 //! numeric character references, which need no declaration. A text over [`MAX_TEXT_BYTES`] or an
 //! attribute value over [`MAX_ATTR_BYTES`] is refused. The caller bounds the byte length first
 //! (the frame cap), so every allocation here is bounded by it.
+//!
+//! Each element keeps the list of its children, built while reading, so a lookup costs the number
+//! of children and the total work is linear in the document (SEC-3). Whitespace-only text beside
+//! child elements is indentation (note 8): it is neither stored nor counted toward
+//! [`MAX_TEXT_BYTES`]. A leaf's whitespace is its text and counts. A character XML does not allow
+//! is malformed in text, in CDATA and in attribute values alike.
 
 use std::borrow::Cow;
 
@@ -61,8 +67,12 @@ pub enum XmlError {
 #[derive(Debug)]
 pub(crate) struct Elem {
     pub(crate) name: String,
-    pub(crate) parent: Option<usize>,
     pub(crate) text: String,
+    /// Direct children, in document order, built once while parsing so a lookup costs the
+    /// number of children and not the number of elements (SEC-3).
+    pub(crate) kids: Vec<usize>,
+    /// Whether `text` holds nothing but XML whitespace so far.
+    text_is_ws: bool,
 }
 
 /// A parsed document: the elements in document order, the root first.
@@ -99,10 +109,10 @@ impl Doc {
     /// The direct children of `i`, in document order.
     pub(crate) fn children(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
         self.elems
+            .get(i)
+            .map_or(&[][..], |e| e.kids.as_slice())
             .iter()
-            .enumerate()
-            .filter(move |(_, e)| e.parent == Some(i))
-            .map(|(j, _)| j)
+            .copied()
     }
 }
 
@@ -134,29 +144,58 @@ impl Builder {
             }
         }
         let name = e.name();
+        let parent = self.open.last().copied();
+        let index = self.elems.len();
+        if let Some(p) = parent.and_then(|p| self.elems.get_mut(p)) {
+            p.kids.push(index);
+            // Whitespace before the first child is indentation, not content (note 8).
+            if p.text_is_ws {
+                p.text.clear();
+            }
+        }
         self.elems.push(Elem {
             name: name.as_ref().to_owned(),
-            parent: self.open.last().copied(),
             text: String::new(),
+            kids: Vec::new(),
+            text_is_ws: true,
         });
-        self.open.push(self.elems.len().saturating_sub(1));
+        self.open.push(index);
         Ok(())
     }
 
-    fn end(&mut self) {
-        self.open.pop();
+    fn end(&mut self) -> Result<(), XmlError> {
+        if let Some(e) = self.open.pop().and_then(|i| self.elems.get(i))
+            && e.kids.is_empty()
+            && e.text.len() > MAX_TEXT_BYTES
+        {
+            // Whitespace-only text is exempt while it is read (it may turn out to be
+            // indentation before a child); a leaf is judged here.
+            return Err(XmlError::TextTooLong);
+        }
         if self.open.is_empty() {
             self.root_done = true;
         }
+        Ok(())
     }
 
     fn push_text(&mut self, piece: &str) -> Result<(), XmlError> {
         let Some(e) = self.open.last().and_then(|i| self.elems.get_mut(*i)) else {
             return Ok(());
         };
+        let blank = piece.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if blank && !e.kids.is_empty() {
+            // Whitespace between or after child elements is not significant (note 8): it is
+            // neither stored nor counted.
+            return Ok(());
+        }
+        if blank && e.text_is_ws {
+            e.text.push_str(piece);
+            return Ok(());
+        }
         if e.text.len().saturating_add(piece.len()) > MAX_TEXT_BYTES {
             return Err(XmlError::TextTooLong);
         }
+        e.text_is_ws = e.text_is_ws && blank;
         e.text.push_str(piece);
         Ok(())
     }
@@ -197,7 +236,7 @@ fn read(text: &str) -> Result<Doc, XmlError> {
                 Err(StartError::Limit(err)) => return Err(err),
                 Err(StartError::Malformed) => return Err(malformed(&reader)),
             },
-            Event::End(_) => b.end(),
+            Event::End(_) => b.end()?,
             Event::Text(t) => {
                 let s = t.xml10_content();
                 if b.open.is_empty() && !s.trim().is_empty() {
@@ -209,10 +248,11 @@ fn read(text: &str) -> Result<Doc, XmlError> {
                 b.push_text(&s)?;
             }
             Event::CData(c) => {
-                if b.open.is_empty() {
+                let s = c.xml10_content();
+                if b.open.is_empty() || !s.chars().all(is_xml_char) {
                     return Err(malformed(&reader));
                 }
-                b.push_text(&c.xml10_content())?;
+                b.push_text(&s)?;
             }
             Event::GeneralRef(r) => {
                 if b.open.is_empty() {
@@ -250,5 +290,25 @@ fn read(text: &str) -> Result<Doc, XmlError> {
                 return Ok(Doc { elems: b.elems });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Indentation around children is not stored (note 8): not even a byte of it is kept, so a
+    // heavily indented body costs no memory beyond the frame itself.
+    #[test]
+    fn whitespace_around_children_is_not_stored() {
+        let doc = Doc::parse(b"<a>\n  <b> x </b>\n  <c/>\n</a>").unwrap();
+        assert_eq!(doc.text(Doc::ROOT), "");
+        let kids: Vec<usize> = doc.children(Doc::ROOT).collect();
+        assert_eq!(kids.len(), 2);
+        // A leaf keeps its text exactly, whitespace included.
+        assert_eq!(doc.text(kids[0]), " x ");
+        // Text beside children is kept.
+        let doc = Doc::parse(b"<a> t <b/> u </a>").unwrap();
+        assert_eq!(doc.text(Doc::ROOT), " t  u ");
     }
 }

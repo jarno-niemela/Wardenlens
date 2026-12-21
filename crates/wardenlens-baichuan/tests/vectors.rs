@@ -226,7 +226,7 @@ fn every_class_round_trips_with_status_and_offset_cases() {
             Variant::Long { .. } => 24,
         };
         assert_eq!(bytes.len(), want_len);
-        assert_eq!(h.len(), want_len);
+        assert_eq!(h.header_len(), want_len);
         let mut buf = bytes.clone();
         buf.extend(std::iter::repeat_n(0_u8, body_len as usize));
         let FrameParse::Frame { frame, consumed } = parse_frame(&buf, Stage::PostLogin).unwrap()

@@ -1,6 +1,8 @@
 //! Whole frames: the split into extension and payload (note 3.5), the message ids (note 10.1)
 //! and opening a body with the session cipher.
 
+use std::fmt;
+
 use crate::cipher::{CipherError, Session};
 use crate::header::{Header, HeaderError, HeaderParse, Stage, Variant, parse_header};
 
@@ -60,7 +62,7 @@ impl MsgId {
 
 /// A complete frame borrowed from the input: the header and the two body segments, still
 /// encrypted.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Frame<'a> {
     /// The validated header.
     pub header: Header,
@@ -68,6 +70,18 @@ pub struct Frame<'a> {
     pub extension: &'a [u8],
     /// Body bytes `[payload_offset, body_len)`; the whole body for a 20-byte header.
     pub payload: &'a [u8],
+}
+
+/// `Debug` shows the header and the segment lengths, never a byte of the body: under XOR or no
+/// cipher a login body holds the digests and a nonce reply holds the nonce (SEC-6).
+impl fmt::Debug for Frame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Frame")
+            .field("header", &self.header)
+            .field("extension_len", &self.extension.len())
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 /// The result of reading a frame from a prefix of the stream.
@@ -103,10 +117,10 @@ pub fn parse_frame(buf: &[u8], stage: Stage) -> Result<FrameParse<'_>, HeaderErr
         HeaderParse::Complete(h) => h,
     };
     let body_len = usize::try_from(header.body_len).unwrap_or(usize::MAX);
-    let Some(total) = header.len().checked_add(body_len) else {
+    let Some(total) = header.header_len().checked_add(body_len) else {
         return Ok(FrameParse::NeedMore { total: usize::MAX });
     };
-    let Some(body) = buf.get(header.len()..total) else {
+    let Some(body) = buf.get(header.header_len()..total) else {
         return Ok(FrameParse::NeedMore { total });
     };
     let split = match header.variant {
@@ -132,7 +146,10 @@ pub fn parse_frame(buf: &[u8], stage: Stage) -> Result<FrameParse<'_>, HeaderErr
 ///
 /// # Errors
 ///
-/// The [`HeaderError`]s of [`parse_header`], and [`HeaderError::Truncated`].
+/// The [`HeaderError`]s of [`parse_header`], and [`HeaderError::Truncated`]. An **empty** `buf`
+/// is also `Truncated { have: 0, .. }`: it is the clean end of a stream with no frame in
+/// progress only if the caller has buffered nothing, so the caller checks `buf.is_empty()`
+/// first and treats that as a normal close, not a truncation.
 pub fn parse_frame_final(buf: &[u8], stage: Stage) -> Result<(Frame<'_>, usize), HeaderError> {
     match parse_frame(buf, stage)? {
         FrameParse::Frame { frame, consumed } => Ok((frame, consumed)),
@@ -144,12 +161,23 @@ pub fn parse_frame_final(buf: &[u8], stage: Stage) -> Result<(Frame<'_>, usize),
 }
 
 /// An opened body: both segments decrypted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpenBody {
     /// The decrypted extension; empty when there is none.
     pub extension: Vec<u8>,
     /// The decrypted payload; empty for a header-only message.
     pub payload: Vec<u8>,
+}
+
+/// `Debug` shows the segment lengths only: a decrypted nonce reply holds the nonce and a login
+/// body the digests (SEC-6).
+impl fmt::Debug for OpenBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenBody")
+            .field("extension_len", &self.extension.len())
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 /// What [`Frame::open`] returns.

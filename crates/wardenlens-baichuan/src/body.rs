@@ -53,3 +53,13 @@ pub(crate) fn parse_root(payload: &[u8], root: &'static str) -> Result<Doc, Body
         Err(BodyError::WrongRoot { expected: root })
     }
 }
+
+/// Reads an unsigned number written as ASCII digits and nothing else: no sign, no whitespace,
+/// no separator. `str::parse` would accept a leading `+`, and a write-back of such a value would
+/// not be the value as read (ADR 0012 section 9).
+pub(crate) fn parse_digits<T: std::str::FromStr>(text: &str) -> Option<T> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}

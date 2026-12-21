@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::body::{BodyError, DECL, parse_root};
+use crate::body::{BodyError, DECL, parse_digits, parse_root};
 use crate::xml::Doc;
 
 /// A service listed in a message 37 reply (note 7.4).
@@ -79,9 +79,7 @@ pub struct ServicePorts {
 }
 
 fn parse_port(text: &str, element: &'static str) -> Result<u16, BodyError> {
-    text.trim()
-        .parse::<u16>()
-        .map_err(|_| BodyError::InvalidValue(element))
+    parse_digits::<u16>(text.trim()).ok_or(BodyError::InvalidValue(element))
 }
 
 fn parse_enable(text: &str) -> Result<bool, BodyError> {

@@ -2,6 +2,7 @@
 //! the header class, the status, the payload offset and the cipher of an outgoing frame.
 
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::body::{BodyError, DECL};
 use crate::cipher::{CipherError, Session};
@@ -92,7 +93,7 @@ pub fn encode_request(
     tag: Tag,
     session: &Session,
 ) -> Result<Vec<u8>, EncodeError> {
-    let (msg_id, body) = match request {
+    let (msg_id, body): (u32, Zeroizing<Vec<u8>>) = match request {
         Request::NonceRequest { level } => {
             let header = Header {
                 msg_id: 1,
@@ -108,16 +109,18 @@ pub fn encode_request(
             return Ok(header.to_bytes());
         }
         Request::Login { user, password } => (1, login_body(user, password)),
-        Request::Subscribe => (31, Vec::new()),
-        Request::GetPorts => (37, Vec::new()),
-        Request::SetPorts { entry, form } => (36, set_ports_body(entry, *form)?),
-        Request::KeepAlive => (93, Vec::new()),
-        Request::Logout => (2, logout_body()),
+        Request::Subscribe => (31, Zeroizing::new(Vec::new())),
+        Request::GetPorts => (37, Zeroizing::new(Vec::new())),
+        Request::SetPorts { entry, form } => (36, Zeroizing::new(set_ports_body(entry, *form)?)),
+        Request::KeepAlive => (93, Zeroizing::new(Vec::new())),
+        Request::Logout => (2, Zeroizing::new(logout_body())),
     };
+    // The sealed login body still carries the digests (XOR with a public key), so it is wiped
+    // too. The returned frame is the caller's: it is wire bytes, not wiped.
     let sealed = if body.is_empty() {
-        body
+        Zeroizing::new(Vec::new())
     } else {
-        session.cipher_for(msg_id, channel)?.seal(&body)?
+        Zeroizing::new(session.cipher_for(msg_id, channel)?.seal(&body)?)
     };
     long_frame(msg_id, channel, tag, &sealed)
 }

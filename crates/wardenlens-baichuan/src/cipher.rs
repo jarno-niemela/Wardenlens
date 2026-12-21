@@ -8,7 +8,7 @@ use aws_lc_rs::cipher::{
 };
 use aws_lc_rs::iv::FixedLength;
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::MsgId;
 
@@ -67,6 +67,12 @@ pub enum Level03Policy {
 
 impl Protection {
     /// Maps the level byte `LL` of a nonce reply to a protection (note 5.1).
+    ///
+    /// The camera picks the level, not Wardenlens: it may answer with a level below the one
+    /// requested, including `00` (no encryption), and an attacker on the LAN can forge such a
+    /// reply. This function accepts every level it knows and sets no minimum. The session layer
+    /// (#317) must record the level it asked for and the level it got, and count a lower one as
+    /// a downgrade.
     ///
     /// # Errors
     ///
@@ -132,7 +138,8 @@ impl BodyCipher<'_> {
     ///
     /// [`CipherError::Aes`] if the AES library fails.
     pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, CipherError> {
-        let mut out = plain.to_vec();
+        // The copy is wiped if sealing fails part-way; on success the sealed bytes move out.
+        let mut out = Zeroizing::new(plain.to_vec());
         match self {
             Self::None => {}
             Self::Xor { offset } => xor_in_place(&mut out, *offset),
@@ -147,7 +154,7 @@ impl BodyCipher<'_> {
                 }
             }
         }
-        Ok(out)
+        Ok(std::mem::take(&mut *out))
     }
 
     /// Decrypts one segment from a fresh cipher state. The output has the input's length. The

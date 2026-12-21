@@ -68,13 +68,21 @@ unknown class, `body_len` over the cap, `payload_offset` beyond the body, trunca
 (unsupported level, AES key missing, AES library failure), `XmlError` and `BodyError` (typed per cause, no payload in the
 text), and `EncodeError`. The session layer (#317) maps them: a header error or an over-cap body ends the session and
 reconnects with the ADR 0012 5.1 backoff; a refused login (`LoginStatus::Refused`) stops retrying until the credential
-changes (ADR 0012 5.4). A message id outside the subset is `Opened::Skipped(id)`: counted, body never decrypted or parsed
+changes (ADR 0012 5.4). Until note Q4 is settled the session layer also stops after **any** non-200 login reply
+status, `LoginStatus::Unexpected` included: a firmware may answer a wrong password with a status outside the refusal set,
+and a retry loop would lock the account. The camera picks the encryption level (`Protection::from_level`); #317 records
+the level it asked for and the level it got and counts a lower one as a downgrade (the codec sets no minimum). Numeric elements (ports, `channelId`, `timeStamp`) accept ASCII digits only. A message id outside the subset is `Opened::Skipped(id)`: counted, body never decrypted or parsed
 (note 10.1). Unknown XML elements, unknown tokens and a binary-data extension are ignored and counted, never fatal.
 
 ## Security
 
 - **Secrets.** `Nonce`, `LoginDigest`, `AesKey` and `Request` print no value in `Debug`; no error text carries a password,
-  digest, nonce or key; the hex buffers and the key are wiped on drop. The password is only fed to MD5 (`user_digest`,
+  digest, nonce or key; `Frame` and `OpenBody` print ids and lengths, never body bytes. **Wiped** on drop or return: the
+  raw and hex digest arrays, `Nonce`, `LoginDigest`, `AesKey`, the plaintext login body (`login_body` returns
+  `Zeroizing<Vec<u8>>`, built in one allocation so it never grows, and `encode_request` seals it from there into a wiped
+  buffer), and the copy `seal` makes. **Not wiped:** the caller's `&str` password and user name; the `Vec` that `unseal`
+  and `Frame::open` return (the caller's decrypted reply); the finished request frame `encode_request` returns (the
+  digests under the public XOR key). The password is only fed to MD5 (`user_digest`,
   `password_digest`, `aes_key` take `&str`). **Residual:** the `md-5` crate has no `zeroize` support, so its 64-byte block
   buffer, which can hold password bytes, is not wiped (ADR 0012 crypto item 24).
 - **Crypto.** MD5 from `md-5`; AES-128-CFB128 from `aws-lc-rs` (`cfb128`, `less_safe_encrypt` with the fixed IV); the XOR is
@@ -105,7 +113,7 @@ the crate.
 ## Unsupported
 
 Refused or ignored, and how it is counted: the reversed magic and any class other than the four of note 3.2 (the
-`HeaderError`); the legacy login (never built); UDP transport and message 234 (out of scope, note 3.6 and 7.6); video, audio
+`HeaderError`); the legacy login (never built); UDP transport and message 234 (out of scope, note 1 and 7.6); video, audio
 and binary payloads (`parse_extension` reports `binary_data`, the session counts it); every message id outside the subset
 (`Opened::Skipped`); elements not modelled in messages 33, 37 and the login reply (`ignored_elements`,
 `unmodelled_elements`, `ignored_children`); a reply level `03` unless the session layer chooses a `Level03Policy`; status

@@ -113,7 +113,7 @@ proptest! {
     #[test]
     fn header_write_then_parse_is_the_identity(h in header()) {
         let bytes = h.to_bytes();
-        prop_assert_eq!(bytes.len(), h.len());
+        prop_assert_eq!(bytes.len(), h.header_len());
         prop_assert!(bytes.len() == SHORT_HEADER_LEN || bytes.len() == LONG_HEADER_LEN);
         prop_assert_eq!(parse_header(&bytes, Stage::PostLogin), Ok(HeaderParse::Complete(h)));
     }
