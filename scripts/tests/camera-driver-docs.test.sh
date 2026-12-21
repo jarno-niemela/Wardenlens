@@ -218,6 +218,7 @@ if [[ -z ${CAMERA_DRIVER_DOCS_SELFTEST:-} ]]; then
   variant "a citation wrapped over two lines resolves" list '$a see note\n1.2 for sizes' $D
   variant "'note §1.2' resolves" table '$a sizes (note §1.2)' $D
   variant "'(Note 3: retries are capped.)' is not an anchor" list '$a (Note 3: retries are capped.)' $D
+  variant "capitalised 'Note 9.9 of the vendor manual' is not an anchor (case-sensitive)" list '$a (Note 9.9 of the vendor manual says so.)' $D
   variant "'note 2026-12-20' is not an anchor" list '$a revised note 2026-12-20 by the researcher' $D
   variant "'note 7' (no dot) is not an anchor" list '$a see note 7 below' $D
   mutant "anchor list: second item 'note 1.1, 99.9' dangles" list '$a sizes (note 1.1, 99.9)' $D
@@ -230,7 +231,7 @@ if [[ -z ${CAMERA_DRIVER_DOCS_SELFTEST:-} ]]; then
   NESTED_LC=C mutant "LC_ALL=C: 'note 9.9' dangles" list 's/note 1\.1/note 9.9/' $D
   NESTED_LC=C mutant "LC_ALL=C: 'note §9.9' dangles" list 's/note 1\.1/note §9.9/' $D
   # Scale forms the skill allows, and the cases that must still fail.
-  variant "scale as a numbered list" list 's/^- `/1. `/' protocols/synth.md
+  variant "scale as a numbered list" list 's/^Confidence scale:/Scale:/; s/^- `/1. `/' protocols/synth.md
   variant "scale as bold definition lines under a 'Confidence scale' heading" list 's/^Confidence scale:/### Confidence scale/; s/^- `\([a-z0-9-]*\)`/**\1**/' protocols/synth.md
   variant "scale as a Confidence: line naming the labels" list '/^- `/d; s/^Confidence scale:.*/Confidence: `2S` two sources (lineage stated), `1S` one source, `INF` inferred./' protocols/synth.md
   mutant "bold definition lines under a heading that does not name confidence" list 's/^Confidence scale:/### Scale/; s/^- `\([a-z0-9-]*\)`/**\1**/' protocols/synth.md
@@ -240,6 +241,7 @@ if [[ -z ${CAMERA_DRIVER_DOCS_SELFTEST:-} ]]; then
   variant "ruling and date wrapped over two lines" list 's/^Owner ruling 2026-12-20/Owner ruling of\n2026-12-20/' protocols/synth.md
   variant "'Ruling: owner, 2026-12-20' form" list 's/^Owner ruling 2026-12-20/Ruling: owner, 2026-12-20/' protocols/synth.md
   mutant "ruling without a date in its paragraph (a date in another paragraph)" list 's/^Owner ruling 2026-12-20 (recorded on #316)\./Owner ruling recorded on #316.\n\nUpdated 2026-12-20./' protocols/synth.md
+  mutant "ruling without a date in its section (a date under the next heading)" list 's/^Owner ruling 2026-12-20 (recorded on #316)\./Owner ruling recorded on #316.\n## Update\nUpdated 2026-12-20./' protocols/synth.md
   mutant "date without the word ruling" list 's/^Owner ruling 2026-12-20/Decided 2026-12-20/' protocols/synth.md
   # A note with no 2S label needs no lineage statement (the skill requires it only for 2S).
   d=$tmp/no2s; mkdocs "$d" list; sed -i '/^- `2-source`/d; s/lineage/origin/' "$d/protocols/synth.md"
