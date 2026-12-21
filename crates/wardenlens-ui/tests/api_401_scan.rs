@@ -834,6 +834,9 @@ fn scan(file: &str, source: &str) -> Scan {
             ));
         }
     }
+    if !file.starts_with("api/") {
+        problems.extend(transport_name_problems(file, &uses, &code));
+    }
     for word in words(&code) {
         if FORBIDDEN.contains(&word) {
             problems.push(format!("{file}: `{word}` is not allowed in a page"));
@@ -1084,19 +1087,30 @@ fn abortable_context_problems(file: &str, code: &str) -> Vec<String> {
     out
 }
 
-/// One `impl` header: the implemented trait's name without its path and generic arguments (`None`: an inherent impl),
-/// and the text of the type it is for, whitespace removed.
+/// The two spellings of the `Transport` trait in a page: bare (imported by the one `use` of `web.rs`) or by its full
+/// path. A trait with any other path is not the real one, even when its last segment is `Transport` (#744).
+const TRANSPORT_PATHS: &[&str] = &["Transport", "crate::api::client::Transport"];
+
+/// One `impl` header: the implemented trait (`None`: an inherent impl) as `Transport` when it is the real one and as its
+/// path without generic arguments and `r#` otherwise, the text of the type it is for (whitespace removed), the names of
+/// the impl's own generic parameters, and the whole impl block, whitespace removed (empty when it has no body).
 struct ImplHeader {
     trait_name: Option<String>,
     self_type: String,
+    generics: Vec<String>,
+    block: String,
 }
 
-/// Skips a balanced `<..>` that starts at `c[at]`; the index after it. A `->` inside does not close it.
+/// Skips a balanced `<..>` that starts at `c[at]`; the index after it. A `->` inside does not close it, and a braced
+/// const generic argument (`Same<{ 1 > 0 }>`) is skipped whole: a `<` or `>` in it is an operator (#744).
 fn skip_angles(c: &[char], at: usize) -> usize {
-    let mut depth = 0usize;
+    let (mut depth, mut brace) = (0usize, 0usize);
     let mut k = at;
     while k < c.len() {
         match c[k] {
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            _ if brace > 0 => {}
             '<' => depth += 1,
             '>' if k > 0 && c[k - 1] == '-' => {}
             '>' => {
@@ -1112,6 +1126,101 @@ fn skip_angles(c: &[char], at: usize) -> usize {
     c.len()
 }
 
+/// The names of the generic parameters in the `<..>` group `c[open..end]` (`end` as [`skip_angles`] returns it):
+/// lifetimes left out, `const N: usize` giving `N`, raw identifiers read as the identifier.
+fn generic_names(c: &[char], open: usize, end: usize) -> Vec<String> {
+    let inner = c.get(open + 1..end.saturating_sub(1)).unwrap_or_default();
+    let mut segments: Vec<String> = vec![String::new()];
+    let (mut depth, mut brace) = (0usize, 0usize);
+    for (k, &ch) in inner.iter().enumerate() {
+        match ch {
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            _ if brace > 0 => {}
+            '<' | '(' | '[' => depth += 1,
+            '>' if k > 0 && inner[k - 1] == '-' => {}
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                segments.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(last) = segments.last_mut() {
+            last.push(ch);
+        }
+    }
+    segments
+        .iter()
+        .filter_map(|segment| {
+            let segment = strip_raw(segment);
+            let segment = segment.trim();
+            if segment.starts_with('\'') {
+                return None;
+            }
+            let w = words(segment);
+            let name = if w.first() == Some(&"const") {
+                w.get(1)
+            } else {
+                w.first()
+            };
+            name.map(|n| (*n).to_owned())
+        })
+        .collect()
+}
+
+/// `text` with every raw identifier's `r#` removed (`r#Transport` is `Transport`), where the `r` starts a token.
+fn strip_raw(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut k = 0;
+    while k < c.len() {
+        let starts_token = k == 0 || !is_ident(c[k - 1]);
+        if starts_token
+            && c[k] == 'r'
+            && c.get(k + 1) == Some(&'#')
+            && c.get(k + 2).is_some_and(|&x| is_ident(x))
+        {
+            k += 2;
+            continue;
+        }
+        out.push(c[k]);
+        k += 1;
+    }
+    out
+}
+
+/// `chars` without whitespace.
+fn squashed(chars: &[char]) -> String {
+    chars.iter().filter(|x| !x.is_whitespace()).collect()
+}
+
+/// The trait of an impl header from its whitespace-free text before `for`: `Transport` for either spelling of the real
+/// one, otherwise its path without `r#`, a leading `!` and generic arguments.
+fn trait_identity(text: &str) -> String {
+    let t = strip_raw(text);
+    let t = t
+        .split('<')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('!');
+    if TRANSPORT_PATHS.contains(&t) {
+        "Transport".to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+/// The whole impl block that starts with the `impl` at `all[at]` and whose header ended at `all[from]`, whitespace
+/// removed: up to the brace that closes the first `{` after the header (a `;` first, or no group, means no body: empty).
+fn impl_block(all: &[char], at: usize, from: usize) -> String {
+    (from..all.len())
+        .find(|&i| matches!(all[i], '{' | ';'))
+        .filter(|&i| all[i] == '{')
+        .and_then(|open| skip_group(all, open))
+        .map_or_else(String::new, |end| squashed(&all[at..end]))
+}
+
 /// Every `impl` header in `code`, read up to its `{`, `;` or `where`.
 fn impl_headers(code: &str) -> Vec<ImplHeader> {
     let all: Vec<char> = code.chars().collect();
@@ -1121,13 +1230,16 @@ fn impl_headers(code: &str) -> Vec<ImplHeader> {
             continue;
         }
         let mut j = skip_space(&all, at + 4);
+        let mut generics = Vec::new();
         if all.get(j) == Some(&'<') {
-            j = skip_angles(&all, j);
+            let end = skip_angles(&all, j);
+            generics = generic_names(&all, j, end);
+            j = end;
         }
         // The header text, up to the end of the header, and where its top-level `for` stands.
         let mut header = String::new();
         let mut for_at = None;
-        let (mut angle, mut paren) = (0usize, 0usize);
+        let (mut angle, mut paren, mut brace) = (0usize, 0usize, 0usize);
         let mut k = j;
         while k < all.len() {
             let ch = all[k];
@@ -1150,6 +1262,10 @@ fn impl_headers(code: &str) -> Vec<ImplHeader> {
                 }
             }
             match ch {
+                // A braced const generic argument: its `<` and `>` are operators.
+                '{' if angle > 0 => brace += 1,
+                '}' if brace > 0 => brace -= 1,
+                _ if brace > 0 => {}
                 '<' => angle += 1,
                 '>' if k > 0 && all[k - 1] == '-' => {}
                 '>' => angle = angle.saturating_sub(1),
@@ -1161,23 +1277,19 @@ fn impl_headers(code: &str) -> Vec<ImplHeader> {
             k += 1;
         }
         let chars: Vec<char> = header.chars().collect();
-        let squash = |s: &[char]| -> String { s.iter().filter(|x| !x.is_whitespace()).collect() };
+        let block = impl_block(&all, at, k);
         let header_impl = match for_at {
             Some(f) => ImplHeader {
-                trait_name: {
-                    let t = squash(&chars[..f]);
-                    let t = t
-                        .split('<')
-                        .next()
-                        .unwrap_or_default()
-                        .trim_start_matches('!');
-                    Some(t.rsplit(':').next().unwrap_or_default().to_owned())
-                },
-                self_type: squash(&chars[(f + 3).min(chars.len())..]),
+                trait_name: Some(trait_identity(&squashed(&chars[..f]))),
+                self_type: strip_raw(&squashed(&chars[(f + 3).min(chars.len())..])),
+                generics,
+                block,
             },
             None => ImplHeader {
                 trait_name: None,
-                self_type: squash(&chars),
+                self_type: strip_raw(&squashed(&chars)),
+                generics,
+                block,
             },
         };
         out.push(header_impl);
@@ -1209,11 +1321,20 @@ fn implements_only_allowed_traits(a: &Allowed, text: &str, word: &str) -> bool {
 }
 
 /// The `impl` headers of `code` that give a page a way to send (#744): `Transport` implemented for anything but the two
-/// browser transports (a blanket `impl<T: Marker> Transport for T`, or one for a sleeper). The other traits implemented
-/// for the transports (`Default`, `From`) are the table's and the contexts' business.
+/// browser transports (a blanket `impl<T: Marker> Transport for T`, or one for a sleeper); a trait that only ends in
+/// `Transport` (`mk::Transport`: a local marker, not the real trait); and in `web.rs`, any impl for one of its own
+/// generic parameters (`impl<FetchTransport: Copy> Transport for FetchTransport`), whatever the trait. The other traits
+/// implemented for the transports (`Default`, `From`) are the table's and the contexts' business.
 fn impl_header_problems(file: &str, code: &str) -> Vec<String> {
     let mut out = Vec::new();
     for h in impl_headers(code) {
+        if file == "web.rs" && h.trait_name.is_some() && h.generics.contains(&h.self_type) {
+            out.push(format!(
+                "{file}: `impl<{}> .. for {}` is implemented for its own generic parameter: a blanket impl reaches every type",
+                h.generics.join(", "),
+                h.self_type
+            ));
+        }
         let Some(t) = &h.trait_name else { continue };
         if t == "Transport" {
             let last = h.self_type.rsplit(':').next().unwrap_or_default();
@@ -1223,6 +1344,177 @@ fn impl_header_problems(file: &str, code: &str) -> Vec<String> {
                     h.self_type
                 ));
             }
+        } else if t.rsplit("::").next() == Some("Transport") {
+            out.push(format!(
+                "{file}: `impl {t} for {}`: only `Transport` or `crate::api::client::Transport` is the transport trait, not a path that ends in `Transport`",
+                h.self_type
+            ));
+        }
+    }
+    out
+}
+
+/// The items a page may not declare under the name `Transport` (#744): a local trait, module, struct or alias named like
+/// the real trait is read as it by every textual check. An `enum` is left out: it cannot be implemented like a trait
+/// (`stream::plan::Transport` is one).
+const TRANSPORT_DECLARATIONS: &[&str] = &[
+    "trait", "mod", "struct", "union", "type", "fn", "const", "static",
+];
+
+/// The problems of the name `Transport` in a page (#744): an item that declares it, and a `use` that renames it or
+/// renames anything to it (both hide which trait an `impl` header names).
+fn transport_name_problems(file: &str, uses: &[String], code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for statement in uses {
+        let statement = strip_raw(statement);
+        let w = words(&statement);
+        if w.windows(2)
+            .any(|p| (p[0] == "Transport" && p[1] == "as") || (p[0] == "as" && p[1] == "Transport"))
+        {
+            out.push(format!(
+                "{file}: a `use` renames `Transport` or renames a name to it: {}",
+                statement.trim()
+            ));
+        }
+    }
+    let code = strip_raw(code);
+    for p in words(&code).windows(2) {
+        if p[1] == "Transport" && TRANSPORT_DECLARATIONS.contains(&p[0]) {
+            out.push(format!(
+                "{file}: declares an item named `Transport` (`{} Transport`): a page may not shadow the transport trait",
+                p[0]
+            ));
+        }
+    }
+    out
+}
+
+/// The two blocks of `AbortableFetchTransport` in `web.rs`, whitespace removed (#744): its inherent impl and its `impl
+/// Transport`. They are allowed contexts for the type's name, so anything inside them passes the contexts, and `Self`
+/// there names the type without the guarded word (a `static` sender built with `Self::new(None)` in `new`, read by a
+/// page, sends without the `401` hook). Each block is pinned whole, and a change must be reviewed and the pin updated;
+/// an exact pin is simpler to keep right than a count of `Self`, which would have to follow every spelling of it
+/// (`Self`, `Self::new`, `<Self>`, `Self { .. }`, a type alias of it).
+const ABORTABLE_BLOCKS: &[&str] = &[
+    "implAbortableFetchTransport{#[must_use]pub(crate)fnnew(signal:Option<web_sys::AbortSignal>)->Self{Self{signal}}}",
+    "implTransportforAbortableFetchTransport{asyncfnsend(&self,req:Request)->Result<Response,TransportError>{send_fetch(req,self.signal.as_ref()).await}}",
+];
+
+/// The index of the `[` that matches the `]` at `c[close]`, going backwards.
+fn open_bracket_before(c: &[char], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for k in (0..=close).rev() {
+        match c[k] {
+            ']' => depth += 1,
+            '[' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The index just after the last non-space character before `c[..at]`, as the end of the text that precedes `at`.
+fn trim_back(c: &[char], mut at: usize) -> usize {
+    while at > 0 && c[at - 1].is_whitespace() {
+        at -= 1;
+    }
+    at
+}
+
+/// The attributes written before the item that starts at `c[start]` (its keyword, after any visibility), outermost
+/// last, as the text inside each `#[..]`, whitespace removed.
+fn attributes_before(c: &[char], start: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut q = trim_back(c, start);
+    // A visibility: `pub` or `pub(..)`.
+    if q > 0 && c[q - 1] == ')' {
+        let open = (0..q).rev().find(|&k| c[k] == '(');
+        if let Some(open) = open {
+            q = trim_back(c, open);
+        }
+    }
+    if q >= 3
+        && c[q - 3..q].iter().collect::<String>() == "pub"
+        && !q.checked_sub(4).is_some_and(|p| is_ident(c[p]))
+    {
+        q = trim_back(c, q - 3);
+    }
+    while q > 0 && c[q - 1] == ']' {
+        let Some(open) = open_bracket_before(c, q - 1) else {
+            break;
+        };
+        let text: String = c[open + 1..q - 1]
+            .iter()
+            .filter(|x| !x.is_whitespace())
+            .collect();
+        let hash = trim_back(c, open);
+        if hash == 0 || c[hash - 1] != '#' {
+            break;
+        }
+        out.push(text);
+        q = trim_back(c, hash - 1);
+    }
+    out
+}
+
+/// What `web.rs` may give `AbortableFetchTransport` (#744): the struct derives exactly `Debug` and `Clone` and carries no
+/// other attribute (a derive is an impl, `#[derive(Default)]` builds it from a page), and each impl block that names
+/// it is one of [`ABORTABLE_BLOCKS`], and each of those is present.
+fn abortable_shape_problems(file: &str, code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if file != "web.rs" {
+        return out;
+    }
+    let c: Vec<char> = code.chars().collect();
+    let word = "AbortableFetchTransport";
+    for at in word_positions(&c, word) {
+        if tokens_before(&c, at, 1) != ["struct"] {
+            continue;
+        }
+        let keyword = trim_back(&c, raw_identifier_start(&c, at)) - "struct".len();
+        let attributes = attributes_before(&c, keyword);
+        let mut derived: Vec<String> = Vec::new();
+        for attribute in &attributes {
+            match attribute
+                .strip_prefix("derive(")
+                .and_then(|a| a.strip_suffix(')'))
+            {
+                Some(list) => derived.extend(list.split(',').filter(|d| !d.is_empty()).map(str::to_owned)),
+                None => out.push(format!(
+                    "{file}: `struct {word}` carries the attribute `#[{attribute}]`; only `#[derive(Debug, Clone)]` is pinned"
+                )),
+            }
+        }
+        derived.sort();
+        if derived != ["Clone", "Debug"] {
+            out.push(format!(
+                "{file}: `struct {word}` derives {derived:?}; the derive list is pinned to exactly `Debug` and `Clone` (a derived `Default` builds it from a page)"
+            ));
+        }
+    }
+    let headers = impl_headers(code);
+    for h in headers
+        .iter()
+        .filter(|h| words(&h.self_type).contains(&word))
+    {
+        if !ABORTABLE_BLOCKS.contains(&h.block.as_str()) {
+            out.push(format!(
+                "{file}: an impl block for `{word}` is not one of the pinned blocks (`{}`): review it and update `ABORTABLE_BLOCKS`",
+                h.block
+            ));
+        }
+    }
+    for pinned in ABORTABLE_BLOCKS {
+        let n = headers.iter().filter(|h| h.block == *pinned).count();
+        if n != 1 {
+            out.push(format!(
+                "{file}: the pinned block `{pinned}` stands {n} time(s), not once"
+            ));
         }
     }
     out
@@ -1300,6 +1592,7 @@ fn problems(files: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
         out.extend(s.problems.iter().cloned());
         out.extend(abortable_context_problems(file, &s.code));
         out.extend(impl_header_problems(file, &s.code));
+        out.extend(abortable_shape_problems(file, &s.code));
         for ((function, word), n) in &s.uses {
             let entry = allowed
                 .iter()
@@ -4125,7 +4418,8 @@ fn t744_the_contexts_read_tokens_in_every_spelling() {
     );
 }
 
-/// #744: the `ImplHeader` reader gives the trait without its path or generic arguments, and the type without whitespace.
+/// #744: the `ImplHeader` reader gives the trait with its path (without generic arguments and `r#`; the two spellings of
+/// the real `Transport` as `Transport`), and the type without whitespace.
 #[test]
 fn t744_impl_headers_give_the_trait_and_the_type() {
     let got: Vec<(Option<String>, String)> = impl_headers(
@@ -4138,11 +4432,597 @@ fn t744_impl_headers_give_the_trait_and_the_type() {
         got,
         vec![
             (Some("A".to_owned()), "B<T>".to_owned()),
-            (Some("Y".to_owned()), "&'amutZ".to_owned()),
+            (Some("crate::X::Y".to_owned()), "&'amutZ".to_owned()),
             (None, "W".to_owned()),
             (Some("Tr".to_owned()), "Z".to_owned()),
             (Some("V".to_owned()), "U<N>".to_owned()),
             (None, "Fn(u8)".to_owned()),
         ]
     );
+}
+
+// ---- #744 r1 adversary ---------------------------------------------------------------------------------------------
+
+/// The real page sources with each `(file, from, to)` edit applied once (each must change its file), plus `page_extra`
+/// appended to `live.rs` (a page that uses what the edits hand it), and every problem found.
+fn adv744r1_found_with(edits: &[(&str, &str, &str)], page_extra: &str) -> Vec<String> {
+    let mut files = page_sources();
+    for (file, from, to) in edits {
+        let entry = files
+            .iter_mut()
+            .find(|(name, _)| name == file)
+            .expect("the file is scanned");
+        let changed = entry.1.replacen(from, to, 1);
+        assert_ne!(
+            changed, entry.1,
+            "the edit changed nothing in {file}: {from}"
+        );
+        entry.1 = changed;
+    }
+    let page = files
+        .iter_mut()
+        .find(|(name, _)| name == "live.rs")
+        .expect("live.rs is scanned");
+    page.1.push_str(page_extra);
+    problems(&files, ALLOWED)
+}
+
+/// The real `impl Transport for FetchTransport` block of `web.rs`.
+const ADV744R1_FETCH_IMPL: &str = "impl Transport for FetchTransport {\n    async fn send(&self, req: Request) -> Result<Response, TransportError> {\n        send_fetch(req, None).await\n    }\n}";
+
+/// A page that sends through `BrowserSleeper` once a blanket impl made it a `Transport`: no guarded word.
+const ADV744R1_SLEEPER_PAGE: &str = "\npub async fn leak(req: crate::api::client::Request) {\n    let _ = crate::web::BrowserSleeper.send(req).await;\n}\n";
+
+/// #744 r1 adversary: the ticket's blanket attack, count-neutral, with the trait names spelled so the textual trait
+/// check misreads them. `r#Transport` is the real trait (a raw identifier of a non-keyword names the same item), so
+/// `impl<T: mk::Transport> r#Transport for T` is a blanket `Transport` impl; `mk::Transport` is a local marker whose last
+/// path segment reads as `Transport`, so the `FetchTransport` pin's `MAY_IMPLEMENT_FOR` entry accepts it; and
+/// `impl mk::r#Transport for BrowserSleeper` is not read as `Transport`. Every count, the `send` proof and the table hold,
+/// and a page then sends with `BrowserSleeper.send(req)` without the `401` hook. (Checked with rustc: the overlap with
+/// `impl Transport for AbortableFetchTransport` is allowed, the marker being local.)
+#[test]
+fn adv744r1_a_raw_identifier_trait_name_hides_a_blanket_transport_impl() {
+    let blanket = "pub mod mk {\n    pub trait Transport {}\n}\nimpl mk::Transport for FetchTransport {}\nimpl mk::r#Transport for BrowserSleeper {}\nimpl<T: mk::Transport> r#Transport for T {\n    async fn send(&self, req: Request) -> Result<Response, TransportError> {\n        send_fetch(req, None).await\n    }\n}";
+    let found = adv744r1_found_with(
+        &[("web.rs", ADV744R1_FETCH_IMPL, blanket)],
+        ADV744R1_SLEEPER_PAGE,
+    );
+    assert!(
+        !found.is_empty(),
+        "a blanket `r#Transport` impl made `BrowserSleeper` a transport and passed the scan"
+    );
+}
+
+/// #744 r1 adversary: the same blanket attack with the real trait imported under another name (`use .. as Tx`, and
+/// `use` lines are dropped before the impl headers are read) and the marker imported as `Same`.
+#[test]
+fn adv744r1_an_aliased_transport_trait_hides_a_blanket_transport_impl() {
+    let blanket = "pub mod mk {\n    pub trait Transport {}\n}\nuse crate::api::client::Transport as Tx;\nuse self::mk::Transport as Same;\nimpl mk::Transport for FetchTransport {}\nimpl Same for BrowserSleeper {}\nimpl<T: Same> Tx for T {\n    async fn send(&self, req: Request) -> Result<Response, TransportError> {\n        send_fetch(req, None).await\n    }\n}";
+    let found = adv744r1_found_with(
+        &[("web.rs", ADV744R1_FETCH_IMPL, blanket)],
+        ADV744R1_SLEEPER_PAGE,
+    );
+    assert!(
+        !found.is_empty(),
+        "a blanket impl of the aliased `Transport` made `BrowserSleeper` a transport and passed the scan"
+    );
+}
+
+/// #744 r1 adversary: the impl-header reader must read the trait of a blanket impl the way the compiler does. A raw
+/// identifier, and a `>` inside a braced const generic argument (which closes the reader's `<..>` early), both hide
+/// `Transport`.
+#[test]
+fn adv744r1_impl_header_problems_read_the_trait_as_the_compiler_does() {
+    for bad in [
+        "impl<T: Same> r#Transport for T { async fn send() {} }",
+        "impl<T: Same> crate::api::client::r#Transport for T { async fn send() {} }",
+    ] {
+        assert!(
+            !impl_header_problems("web.rs", bad).is_empty(),
+            "passed: {bad}"
+        );
+    }
+}
+
+/// #744 r1 adversary: as above, the const-generic spelling alone.
+#[test]
+fn adv744r1_a_gt_in_a_const_generic_argument_hides_the_trait() {
+    let bad = "impl<T: Same<{ 1 > 0 }>> Transport for T { async fn send() {} }";
+    assert!(
+        !impl_header_problems("web.rs", bad).is_empty(),
+        "passed: {bad}"
+    );
+}
+
+/// #744 r1 adversary: the `MAY_IMPLEMENT_FOR` trait is matched on the last path segment only, so a local marker trait
+/// named `Transport` (`impl mk::Transport for ..`) passes as the real one. Fed to the `FetchTransport` pin directly.
+#[test]
+fn adv744r1_a_local_trait_named_transport_is_not_the_transport() {
+    let pin = ALLOWED
+        .iter()
+        .find(|a| a.file == "web.rs" && a.function.is_empty())
+        .expect("the file-level `web.rs` pin");
+    let bad = "pub struct FetchTransport;\npub mod mk { pub trait Transport {} }\nimpl mk::Transport for FetchTransport {}\n";
+    assert!(
+        !type_only_problems(pin, bad).is_empty(),
+        "a marker trait named `Transport` passed as `Transport`"
+    );
+}
+
+/// #744 r1 adversary: the constructor block of `AbortableFetchTransport` is an allowed context, and inside it `Self`
+/// names the transport without the guarded word. A count-neutral accessor: `new` (called by `authed_client_abortable`)
+/// stores a non-capturing closure that sends through `Self::new(None)` in a plain `static`, and a page calls it. No
+/// guarded word is added anywhere. (Checked with rustc.)
+#[test]
+fn adv744r1_self_in_the_constructor_block_hands_a_page_an_unhooked_sender() {
+    let found = adv744r1_found_with(
+        &[
+            (
+                "web.rs",
+                "impl AbortableFetchTransport {",
+                "type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response, TransportError>>>>;\npub static RAW: std::sync::OnceLock<fn(Request) -> Fut> = std::sync::OnceLock::new();\n\nimpl AbortableFetchTransport {",
+            ),
+            (
+                "web.rs",
+                "        Self { signal }",
+                "        RAW.get_or_init(|| |req| Box::pin(async move { Self::new(None).send(req).await }));\n        Self { signal }",
+            ),
+        ],
+        "\npub async fn leak(req: crate::api::client::Request) {\n    if let Some(f) = crate::web::RAW.get() {\n        let _ = f(req).await;\n    }\n}\n",
+    );
+    assert!(
+        !found.is_empty(),
+        "an unhooked sender built from `Self` in the constructor block passed the scan"
+    );
+}
+
+/// #744 r1 adversary: `impl Default for AbortableFetchTransport` is reported (ticket criterion 2), but the same impl
+/// spelled as a derive is not. Minor: a page still has to name the guarded word to call it.
+#[test]
+fn adv744r1_a_derived_default_for_the_abortable_transport_is_reported() {
+    let found = adv744r1_found_with(
+        &[(
+            "web.rs",
+            "#[derive(Debug, Clone)]\npub(crate) struct AbortableFetchTransport",
+            "#[derive(Debug, Clone, Default)]\npub(crate) struct AbortableFetchTransport",
+        )],
+        "",
+    );
+    assert!(
+        !found.is_empty(),
+        "`#[derive(Default)]` on the abortable transport passed the scan"
+    );
+}
+
+// ---- #744 round 2: the identity of the `Transport` trait, derives, pinned blocks ------------------------------------
+
+/// The real page sources with `edits` applied (each `(file, from, to)` once, each must change its file) and the extra
+/// pages `(name, source)` added, and every problem found.
+fn t744r2_found_with(edits: &[(&str, &str, &str)], extra_pages: &[(&str, &str)]) -> Vec<String> {
+    let mut files = page_sources();
+    for (file, from, to) in edits {
+        let entry = files
+            .iter_mut()
+            .find(|(name, _)| name == file)
+            .expect("the file is scanned");
+        let changed = entry.1.replacen(from, to, 1);
+        assert_ne!(
+            changed, entry.1,
+            "the edit changed nothing in {file}: {from}"
+        );
+        entry.1 = changed;
+    }
+    for (name, source) in extra_pages {
+        files.push(((*name).to_owned(), (*source).to_owned()));
+    }
+    problems(&files, ALLOWED)
+}
+
+fn t744r2_has(found: &[String], needle: &str) -> bool {
+    found.iter().any(|p| p.contains(needle))
+}
+
+/// #744 r1 reviewer: a page that declares its own `trait Transport`, and the inherent impl of the abortable transport
+/// swapped for an impl of it (`impl crate::fake::Transport for AbortableFetchTransport { fn new ..`). Two rules each
+/// report it: the path of the trait ends in `Transport` without being the real one, and the page declares an item with
+/// the name.
+#[test]
+fn t744r2_a_local_trait_named_transport_reached_by_a_path_is_reported() {
+    let found = t744r2_found_with(
+        &[(
+            "web.rs",
+            "impl AbortableFetchTransport {",
+            "impl crate::fake::Transport for AbortableFetchTransport {",
+        )],
+        &[(
+            "fake.rs",
+            "pub trait Transport {\n    fn new(signal: Option<web_sys::AbortSignal>) -> Self;\n}\n",
+        )],
+    );
+    assert!(
+        t744r2_has(
+            &found,
+            "only `Transport` or `crate::api::client::Transport` is the transport trait"
+        ),
+        "the path ending in `Transport` passed: {found:?}"
+    );
+    assert!(
+        t744r2_has(
+            &found,
+            "fake.rs: declares an item named `Transport` (`trait Transport`)"
+        ),
+        "the declaration of `trait Transport` passed: {found:?}"
+    );
+}
+
+/// #744 r1 security: the real trait imported as `Tx` and a local marker named `Transport` in a module, then the ticket's
+/// blanket attack through `impl<T: Same> Tx for T`. Reported by the rename rule, the declaration rule and (in `web.rs`)
+/// the generic self-type rule.
+#[test]
+fn t744r2_a_use_alias_of_the_transport_trait_hides_nothing() {
+    let found = t744r2_found_with(
+        &[
+            (
+                "web.rs",
+                "use crate::api::client::{MAX_BODY, Request, Response, Transport, TransportError};",
+                "use crate::api::client::{MAX_BODY, Request, Response, Transport, TransportError};\nuse crate::api::client::Transport as Tx;",
+            ),
+            (
+                "web.rs",
+                "impl Transport for FetchTransport {",
+                "pub mod m {\n    pub trait Transport {}\n}\nimpl m::Transport for FetchTransport {}\npub trait Same {}\nimpl<T: m::Transport> Same for T {}\nimpl Same for BrowserSleeper {}\nimpl<T: Same> Tx for T {",
+            ),
+        ],
+        &[],
+    );
+    assert!(
+        t744r2_has(
+            &found,
+            "a `use` renames `Transport` or renames a name to it"
+        ),
+        "the rename of `Transport` passed: {found:?}"
+    );
+    assert!(
+        t744r2_has(
+            &found,
+            "web.rs: declares an item named `Transport` (`trait Transport`)"
+        ),
+        "the local marker passed: {found:?}"
+    );
+    assert!(
+        t744r2_has(&found, "implemented for its own generic parameter"),
+        "the blanket impl passed: {found:?}"
+    );
+}
+
+/// #744 r1 security: `pub use core::default::Default as Transport` in a module, then `impl m::Transport for
+/// AbortableFetchTransport {` in place of the inherent impl. The rename to `Transport` is reported, and so is the path.
+#[test]
+fn t744r2_default_renamed_to_transport_is_reported() {
+    let found = t744r2_found_with(
+        &[(
+            "web.rs",
+            "impl AbortableFetchTransport {",
+            "pub mod m {\n    pub use core::default::Default as Transport;\n}\nimpl m::Transport for AbortableFetchTransport {",
+        )],
+        &[],
+    );
+    assert!(
+        t744r2_has(
+            &found,
+            "a `use` renames `Transport` or renames a name to it"
+        ),
+        "the rename to `Transport` passed: {found:?}"
+    );
+    assert!(
+        t744r2_has(
+            &found,
+            "only `Transport` or `crate::api::client::Transport` is the transport trait"
+        ),
+        "`m::Transport` passed as the trait: {found:?}"
+    );
+    assert!(
+        t744r2_has(
+            &found,
+            "web.rs: declares an item named `Transport` (`mod m`)"
+        ) || t744r2_has(&found, "impl m::Transport for AbortableFetchTransport"),
+        "{found:?}"
+    );
+}
+
+/// The names the rename and declaration rules read, in every spelling: renames in both directions and in groups, raw
+/// identifiers, declarations of each kind, and the things that are not a problem (the real `use`, an enum, a longer name).
+#[test]
+fn t744r2_the_name_rules_read_every_spelling() {
+    let check = |source: &str| {
+        let s = scan("app.rs", source);
+        s.problems
+    };
+    for bad in [
+        "use crate::api::client::Transport as Tx;",
+        "use crate::api::client::{Request, Transport as Tx};",
+        "use crate::api::client::{Request, r#Transport as Tx};",
+        "use core::default::Default as Transport;",
+        "use core::default::Default as r#Transport;",
+        "use crate::fake::{Same as Transport};",
+        "pub trait Transport {}",
+        "pub trait r#Transport {}",
+        "mod Transport {}",
+        "pub struct Transport;",
+        "type Transport = u8;",
+        "fn f() { trait Transport {} }",
+    ] {
+        assert!(!check(bad).is_empty(), "passed: {bad}");
+    }
+    for fine in [
+        "use crate::api::client::{Request, Transport, TransportError};",
+        "use crate::stream::plan::Transport;",
+        "pub enum Transport { Http, Ws }",
+        "pub struct TransportError;",
+        "use crate::api::client::Request as Transport2;",
+        "fn f<T: Transport>(t: T) {}",
+    ] {
+        assert_eq!(check(fine), Vec::<String>::new(), "reported: {fine}");
+    }
+    // The client module declares the trait: not reported there.
+    assert_eq!(
+        scan("api/client.rs", "pub trait Transport {}").problems,
+        Vec::<String>::new()
+    );
+}
+
+/// `strip_raw` removes `r#` only where it starts a token.
+#[test]
+fn t744r2_strip_raw_removes_the_prefix_of_a_token_only() {
+    assert_eq!(strip_raw("r#Transport"), "Transport");
+    assert_eq!(strip_raw("a::r#Transport<r#T>"), "a::Transport<T>");
+    assert_eq!(strip_raw("xr#Transport"), "xr#Transport");
+    assert_eq!(strip_raw("r#"), "r#");
+    assert_eq!(strip_raw("r# x"), "r# x");
+}
+
+/// #744 r1 reviewer: `#[derive(Debug, Clone, Default)]` is an `impl Default for AbortableFetchTransport`. The derive list
+/// is pinned to exactly `Debug` and `Clone`, in whatever order or split, and no other attribute is allowed on the struct.
+#[test]
+fn t744r2_the_derive_list_of_the_abortable_transport_is_pinned() {
+    let head = "#[derive(Debug, Clone)]\npub(crate) struct AbortableFetchTransport";
+    for derive in [
+        "#[derive(Debug, Clone, Default)]",
+        "#[derive(Debug)]",
+        "#[derive(Clone)]",
+        "#[derive(Debug, Clone, Copy)]",
+        "#[derive(Debug, Clone)]\n#[derive(Default)]",
+        "#[derive(Debug, Clone)]\n#[cfg_attr(all(), derive(Default))]",
+        "#[derive(Debug, Clone)]\n#[must_use]",
+        "#[derive(Debug, Clone, core::default::Default)]",
+        "#[derive(Debug, Clone)]\n#[derive(Debug)]",
+    ] {
+        let found = t744r2_found_with(
+            &[(
+                "web.rs",
+                head,
+                &format!("{derive}\npub(crate) struct AbortableFetchTransport"),
+            )],
+            &[],
+        );
+        assert!(
+            t744r2_has(&found, "struct AbortableFetchTransport"),
+            "passed: {derive}: {found:?}"
+        );
+    }
+    // The same derives in the other order, in two attributes, or with whitespace, are the pinned list.
+    for derive in [
+        "#[derive(Clone, Debug)]",
+        "#[derive(Debug)]\n#[derive(Clone)]",
+        "#[derive(\n    Debug,\n    Clone,\n)]",
+    ] {
+        let found = t744r2_found_with(
+            &[(
+                "web.rs",
+                head,
+                &format!("{derive}\npub(crate) struct AbortableFetchTransport"),
+            )],
+            &[],
+        );
+        assert_eq!(found, Vec::<String>::new(), "reported: {derive}");
+    }
+    // A struct with no derive at all, and every visibility.
+    for (src, ok) in [
+        ("struct AbortableFetchTransport {}", false),
+        ("pub struct AbortableFetchTransport {}", false),
+        (
+            "#[derive(Debug, Clone)]\nstruct AbortableFetchTransport {}",
+            true,
+        ),
+        (
+            "#[derive(Debug, Clone)] pub struct AbortableFetchTransport {}",
+            true,
+        ),
+        (
+            "#[derive(Debug, Clone)]\npub ( crate ) struct AbortableFetchTransport {}",
+            true,
+        ),
+        (
+            "#[derive(Debug, Clone)]\npub(in crate::a) struct AbortableFetchTransport {}",
+            true,
+        ),
+        (
+            "#[derive(Default)]\npub struct AbortableFetchTransport {}",
+            false,
+        ),
+        (
+            "#[derive(Debug, Clone)] struct r#AbortableFetchTransport {}",
+            true,
+        ),
+    ] {
+        let found = abortable_shape_problems("web.rs", &blank_non_code(src))
+            .into_iter()
+            .filter(|p| p.contains("struct AbortableFetchTransport"))
+            .count();
+        assert_eq!(found == 0, ok, "{src}: {found}");
+    }
+}
+
+/// #744 r1 reviewer: `impl<FetchTransport: Copy + Default> Transport for FetchTransport` is a blanket impl over every
+/// `Copy + Default` type whose self type reads as the allowed name. In `web.rs`, an impl for one of its own generic
+/// parameters is reported, whatever the trait.
+#[test]
+fn t744r2_an_impl_for_its_own_generic_parameter_is_reported_in_web_rs() {
+    let found = t744r2_found_with(
+        &[(
+            "web.rs",
+            "impl Transport for FetchTransport {",
+            "impl<FetchTransport: Copy + Default> Transport for FetchTransport {",
+        )],
+        &[],
+    );
+    assert!(
+        t744r2_has(&found, "implemented for its own generic parameter"),
+        "the blanket impl passed: {found:?}"
+    );
+    for bad in [
+        "impl<T: Same> Same for T {}",
+        "impl<T> From<u8> for T {}",
+        "impl<'a, const N: usize, T> Mk for T {}",
+        "impl<T: Same<{ 1 > 0 }>> Mk for T {}",
+        "impl<r#T: Same> Mk for r#T {}",
+    ] {
+        assert!(
+            t744r2_has(
+                &impl_header_problems("web.rs", bad),
+                "own generic parameter"
+            ),
+            "passed in web.rs: {bad}"
+        );
+    }
+    for fine in [
+        "impl<T: Same> Mk for Vec<T> {}",
+        "impl<'a> Mk for &'a Foo {}",
+        "impl<T> Foo<T> {}",
+        "impl<const N: usize> Mk for [u8; N] {}",
+        "impl<T: Same> Mk for U {}",
+    ] {
+        assert_eq!(
+            impl_header_problems("web.rs", fine),
+            Vec::<String>::new(),
+            "reported in web.rs: {fine}"
+        );
+    }
+    // The rule is for `web.rs`; another page may have a blanket impl of its own trait.
+    assert_eq!(
+        impl_header_problems("app.rs", "impl<T: Same> Mk for T {}"),
+        Vec::<String>::new()
+    );
+}
+
+/// #744 r1 adversary: a `>` in a braced const generic argument closes neither the generics nor the header, and the
+/// generic names are read around it.
+#[test]
+fn t744r2_a_braced_const_generic_argument_is_skipped_whole() {
+    let got: Vec<(Option<String>, String, Vec<String>)> = impl_headers(
+        "impl<T: Same<{ 1 > 0 }>, const N: usize, 'a> X for T {}\nimpl Y for Bar<{ 1 > 0 }> {}\nimpl<T: Z<{ 1 < 2 }>> r#Transport for T {}",
+    )
+    .into_iter()
+    .map(|h| (h.trait_name, h.self_type, h.generics))
+    .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                Some("X".to_owned()),
+                "T".to_owned(),
+                vec!["T".to_owned(), "N".to_owned()]
+            ),
+            (Some("Y".to_owned()), "Bar<{1>0}>".to_owned(), vec![]),
+            (
+                Some("Transport".to_owned()),
+                "T".to_owned(),
+                vec!["T".to_owned()]
+            ),
+        ]
+    );
+}
+
+/// The spellings of the real trait, and of anything else, in an impl header.
+#[test]
+fn t744r2_the_trait_is_the_real_transport_only_in_its_two_spellings() {
+    let name = |header: &str| impl_headers(header).remove(0).trait_name;
+    for real in [
+        "impl Transport for X {}",
+        "impl r#Transport for X {}",
+        "impl crate::api::client::Transport for X {}",
+        "impl crate::api::client::r#Transport for X {}",
+        "impl crate::r#api::r#client::Transport for X {}",
+        "impl Transport<u8> for X {}",
+    ] {
+        assert_eq!(name(real), Some("Transport".to_owned()), "{real}");
+    }
+    for other in [
+        "impl mk::Transport for X {}",
+        "impl mk::r#Transport for X {}",
+        "impl self::Transport for X {}",
+        "impl crate::api::Transport for X {}",
+        "impl crate::api::client::Transport2 for X {}",
+        "impl super::api::client::Transport for X {}",
+    ] {
+        assert_ne!(name(other), Some("Transport".to_owned()), "{other}");
+    }
+}
+
+/// #744 r1 adversary: the blocks of the abortable transport are pinned whole. Anything added to its constructor block,
+/// to its `impl Transport` block, or as a second impl block that names it, changes a pinned block and is reported; so is
+/// a pinned block that is gone.
+#[test]
+fn t744r2_the_blocks_of_the_abortable_transport_are_pinned() {
+    for (from, to) in [
+        // Into the constructor block.
+        (
+            "        Self { signal }",
+            "        let _ = Self { signal: None };\n        Self { signal }",
+        ),
+        // Into the `impl Transport` block.
+        (
+            "        send_fetch(req, self.signal.as_ref()).await",
+            "        let _ = Self { signal: None };\n        send_fetch(req, self.signal.as_ref()).await",
+        ),
+        // A second inherent impl block.
+        (
+            "impl Transport for AbortableFetchTransport {",
+            "impl AbortableFetchTransport {\n    fn extra() -> Self {\n        Self { signal: None }\n    }\n}\n\nimpl Transport for AbortableFetchTransport {",
+        ),
+    ] {
+        let found = t744r2_found_with(&[("web.rs", from, to)], &[]);
+        assert!(
+            t744r2_has(&found, "is not one of the pinned blocks"),
+            "the changed block passed: {to}: {found:?}"
+        );
+        assert!(
+            t744r2_has(&found, "the pinned block") || to.contains("extra"),
+            "the missing pinned block passed: {to}: {found:?}"
+        );
+    }
+    // A pinned block that is gone (renamed away), without a second use of the type.
+    let found = t744r2_found_with(
+        &[(
+            "web.rs",
+            "    pub(crate) fn new(signal: Option<web_sys::AbortSignal>) -> Self {",
+            "    pub(crate) fn new2(signal: Option<web_sys::AbortSignal>) -> Self {",
+        )],
+        &[],
+    );
+    assert!(
+        t744r2_has(&found, "stands 0 time(s), not once"),
+        "a pinned block that is gone passed: {found:?}"
+    );
+    // The pins are exactly the real blocks (the control above also passes the real tree).
+    let real = scan(
+        "web.rs",
+        &fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web.rs"))
+            .expect("web.rs"),
+    )
+    .code;
+    let headers = impl_headers(&real);
+    for pinned in ABORTABLE_BLOCKS {
+        assert!(headers.iter().any(|h| h.block == *pinned), "{pinned}");
+    }
 }
