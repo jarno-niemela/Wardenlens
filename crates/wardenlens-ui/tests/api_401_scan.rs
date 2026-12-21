@@ -1389,14 +1389,15 @@ fn transport_name_problems(file: &str, uses: &[String], code: &str) -> Vec<Strin
     out
 }
 
-/// The two blocks of `AbortableFetchTransport` in `web.rs`, whitespace removed (#744): its inherent impl and its `impl
-/// Transport`. They are allowed contexts for the type's name, so anything inside them passes the contexts, and `Self`
+/// The three impl blocks of the two browser transports in `web.rs`, whitespace removed (#744): `impl Transport for
+/// FetchTransport`, and the abortable transport's inherent impl and its `impl Transport`. They are allowed contexts for the type's name, so anything inside them passes the contexts, and `Self`
 /// there names the type without the guarded word (a `static` sender built with `Self::new(None)` in `new`, read by a
 /// page, sends without the `401` hook). Each block is pinned whole, and a change must be reviewed and the pin updated;
 /// an exact pin is simpler to keep right than a count of `Self`, which would have to follow every spelling of it
 /// (`Self`, `Self::new`, `<Self>`, `Self { .. }`, a type alias of it).
-const ABORTABLE_BLOCKS: &[&str] = &[
+const TRANSPORT_BLOCKS: &[&str] = &[
     "implAbortableFetchTransport{#[must_use]pub(crate)fnnew(signal:Option<web_sys::AbortSignal>)->Self{Self{signal}}}",
+    "implTransportforFetchTransport{asyncfnsend(&self,req:Request)->Result<Response,TransportError>{send_fetch(req,None).await}}",
     "implTransportforAbortableFetchTransport{asyncfnsend(&self,req:Request)->Result<Response,TransportError>{send_fetch(req,self.signal.as_ref()).await}}",
 ];
 
@@ -1464,7 +1465,7 @@ fn attributes_before(c: &[char], start: usize) -> Vec<String> {
 
 /// What `web.rs` may give `AbortableFetchTransport` (#744): the struct derives exactly `Debug` and `Clone` and carries no
 /// other attribute (a derive is an impl, `#[derive(Default)]` builds it from a page), and each impl block that names
-/// it is one of [`ABORTABLE_BLOCKS`], and each of those is present.
+/// it is one of [`TRANSPORT_BLOCKS`], and each of those is present.
 fn abortable_shape_problems(file: &str, code: &str) -> Vec<String> {
     let mut out = Vec::new();
     if file != "web.rs" {
@@ -1498,18 +1499,19 @@ fn abortable_shape_problems(file: &str, code: &str) -> Vec<String> {
         }
     }
     let headers = impl_headers(code);
-    for h in headers
-        .iter()
-        .filter(|h| words(&h.self_type).contains(&word))
-    {
-        if !ABORTABLE_BLOCKS.contains(&h.block.as_str()) {
+    for h in headers.iter().filter(|h| {
+        let w = words(&h.self_type);
+        w.contains(&word) || w.contains(&"FetchTransport")
+    }) {
+        if !TRANSPORT_BLOCKS.contains(&h.block.as_str()) {
             out.push(format!(
-                "{file}: an impl block for `{word}` is not one of the pinned blocks (`{}`): review it and update `ABORTABLE_BLOCKS`",
+                "{file}: an impl block for `{}` is not one of the pinned blocks (`{}`): review it and update `TRANSPORT_BLOCKS`",
+                h.self_type,
                 h.block
             ));
         }
     }
-    for pinned in ABORTABLE_BLOCKS {
+    for pinned in TRANSPORT_BLOCKS {
         let n = headers.iter().filter(|h| h.block == *pinned).count();
         if n != 1 {
             out.push(format!(
@@ -5001,6 +5003,26 @@ fn t744r2_the_blocks_of_the_abortable_transport_are_pinned() {
             "the missing pinned block passed: {to}: {found:?}"
         );
     }
+    // `FetchTransport`'s own `send`: the trick of a static sender built from `Self`, and a second impl for it.
+    for (from, to) in [
+        (
+            "        send_fetch(req, None).await",
+            "        static RAW: std::sync::OnceLock<fn(Request) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response, TransportError>>>>> = std::sync::OnceLock::new();\n        RAW.get_or_init(|| |req| Box::pin(async move { Self.send(req).await }));\n        send_fetch(req, None).await",
+        ),
+        (
+            "impl Transport for FetchTransport {",
+            "impl Default2 for FetchTransport {\n    fn d() -> Self {\n        Self\n    }\n}\n\nimpl Transport for FetchTransport {",
+        ),
+    ] {
+        let found = t744r2_found_with(&[("web.rs", from, to)], &[]);
+        assert!(
+            t744r2_has(
+                &found,
+                "impl block for `FetchTransport` is not one of the pinned blocks"
+            ),
+            "the changed FetchTransport block passed: {to}: {found:?}"
+        );
+    }
     // A pinned block that is gone (renamed away), without a second use of the type.
     let found = t744r2_found_with(
         &[(
@@ -5022,7 +5044,7 @@ fn t744r2_the_blocks_of_the_abortable_transport_are_pinned() {
     )
     .code;
     let headers = impl_headers(&real);
-    for pinned in ABORTABLE_BLOCKS {
+    for pinned in TRANSPORT_BLOCKS {
         assert!(headers.iter().any(|h| h.block == *pinned), "{pinned}");
     }
 }
