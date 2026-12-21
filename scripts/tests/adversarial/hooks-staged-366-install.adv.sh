@@ -53,8 +53,11 @@ if grep -q "^$al INSTALLED_SHA256=ABSENT " "$root/scripts/hooks-staged/REVIEWED_
   bad "the allow-list is installed, so REVIEWED_DIFF holds no ABSENT line for it (ADR 0014 9.3)"
 else ok "the allow-list is installed, so REVIEWED_DIFF holds no ABSENT line for it (ADR 0014 9.3)"; fi
 
-mode=$(git -C "$root" ls-files -s -- "$rel" | cut -d' ' -f1)
-if [[ "$mode" == 100644 ]]; then ok "the installed allow-list is committed as a regular non-executable file (100644)"; else bad "the installed allow-list is committed as a regular non-executable file (got '$mode')"; fi
+# Other suites run this file on a copy of scripts/ outside any checkout (hooks-staged-268-r2.adv.sh): no index to read there.
+if [[ "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" != "$root" ]]; then mode=skip; else
+mode=$(git -C "$root" ls-files -s -- "$rel" | cut -d' ' -f1); fi
+if [[ "$mode" == skip ]]; then ok "skipped: the committed mode check needs a git checkout"
+elif [[ "$mode" == 100644 ]]; then ok "the installed allow-list is committed as a regular non-executable file (100644)"; else bad "the installed allow-list is committed as a regular non-executable file (got '$mode')"; fi
 if cmp -s "$real_inst" "$real_staged"; then ok "the installed allow-list is byte-identical to the staged one"; else bad "the installed allow-list is byte-identical to the staged one"; fi
 o=$("$root/scripts/tests/lib/hook-pairing.sh" --sha 2>/dev/null)
 if grep -q "^$al " <<<"$o"; then bad "--sha prints no line for the installed, identical allow-list"; else ok "--sha prints no line for the installed, identical allow-list"; fi
