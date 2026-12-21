@@ -415,7 +415,8 @@ fn header_names_are_case_insensitive() {
         "content-type: text/plain\r\nCONTENT-LENGTH:{}\r\n",
         body.len()
     );
-    let (r, out, _) = feed_all(&with_headers(&h, body));
+    // The body's line end follows it (note 4.3), which is what emits the part at its length.
+    let (r, out, _) = feed_all(&with_headers(&h, &format!("{body}\r\n")));
     assert_eq!((r, out.len()), (Ok(()), 1));
 }
 
@@ -560,9 +561,12 @@ fn a_delimiter_prefix_that_keeps_failing_still_counts_against_the_preamble_cap()
 }
 
 #[test]
-fn a_zero_length_part_is_counted_as_soon_as_its_header_ends() {
+fn a_zero_length_part_is_counted_as_soon_as_its_line_end_arrives() {
     let h = "Content-Type: text/plain\r\nContent-Length: 0\r\n";
-    let (r, out, p) = feed_all(&with_headers(h, ""));
+    // Before the line end the length is not confirmed (the next byte may be a body byte).
+    let (r, _, p) = feed_all(&with_headers(h, ""));
+    assert_eq!((r, p.stats().parts), (Ok(()), 0));
+    let (r, out, p) = feed_all(&with_headers(h, "\r\n"));
     assert_eq!((r, out.len()), (Ok(()), 0));
     let st = p.stats();
     assert_eq!((st.parts, st.malformed_parts), (1, 1));
@@ -575,6 +579,7 @@ fn whitespace_around_header_values_is_ignored() {
         "Content-Type:\t text/plain \t;charset=x\r\nContent-Length: \t{} \t\r\n",
         body.len()
     );
-    let (r, out, _) = feed_all(&with_headers(&h, body));
+    // The body's line end follows it (note 4.3), which is what emits the part at its length.
+    let (r, out, _) = feed_all(&with_headers(&h, &format!("{body}\r\n")));
     assert_eq!((r, out.len()), (Ok(()), 1));
 }

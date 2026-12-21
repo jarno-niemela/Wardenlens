@@ -252,7 +252,8 @@ fn a_content_length_longer_than_the_body_is_counted_and_the_delimiter_wins() {
 #[test]
 fn a_content_length_that_counts_the_line_end_is_a_mismatch_but_not_an_error() {
     // note 4.3: Content-Length excludes the CRLF before the next delimiter; a value that counts
-    // it (39 for 37 bytes) is emitted at the length and the line end is not body.
+    // it (39 for 37 bytes) is wrong: the byte after those bytes is not a line end, so no early
+    // emit; the part ends at the delimiter and its delimiter-delimited body is used.
     let mut s = build(&format!("--{B}"), "\r\n", Some("39"), true, START0);
     s.extend(close());
     let (r, out, p) = run_all_splits(&s);
@@ -270,9 +271,9 @@ fn a_content_length_that_counts_the_line_end_is_a_mismatch_but_not_an_error() {
 fn a_content_length_shorter_than_the_body_is_counted_and_the_stream_goes_on() {
     // note 4.3 and 4.1. The camera sends nothing after a body until the next part is ready, so
     // the part is emitted when `Content-Length` bytes have arrived; a length that cuts the body
-    // short therefore emits what was cut. Residual, documented in the driver doc: a length
-    // shorter than the event line itself truncates the event. The bytes that then differ from
-    // line end plus delimiter are counted and skipped, and the next part is intact.
+    // short and followed by a line end emits early. A length that cuts the line short is
+    // followed by a body byte, not a line end (controller ruling, round 3): no early emit, the
+    // delimiter-delimited body is used, the mismatch is counted.
     let body = format!("{START0}\r\ndata={{\r\n   \"Id\" : [ 0 ]\r\n}}");
     // Long enough to hold the whole first line (the only line the parser reads).
     let mut s = build(&format!("--{B}"), "\r\n", Some("37"), true, &body);
@@ -285,17 +286,17 @@ fn a_content_length_shorter_than_the_body_is_counted_and_the_stream_goes_on() {
         (st.parts, st.length_mismatches, st.malformed_parts),
         (2, 1, 0)
     );
-    // Shorter than the first line: the cut event is counted (malformed here: no action), the
-    // mismatch is counted, nothing is fatal and the next part is whole.
+    // Shorter than the first line: the byte after the cut is not a line end, so the whole line
+    // is the body (not the cut event), the mismatch is counted, nothing is fatal.
     let mut s = build(&format!("--{B}"), "\r\n", Some("20"), true, START0);
     s.extend(exact(STOP0));
     let (r, out, p) = run_all_splits(&s);
     assert_eq!(r, Ok(()));
-    assert_eq!(out, vec![stop0()]);
+    assert_eq!(out, vec![start0(), stop0()]);
     let st = p.stats();
     assert_eq!(
         (st.parts, st.length_mismatches, st.malformed_parts),
-        (2, 1, 1)
+        (2, 1, 0)
     );
 }
 
@@ -303,10 +304,13 @@ fn a_content_length_shorter_than_the_body_is_counted_and_the_stream_goes_on() {
 fn a_correct_content_length_is_not_a_mismatch_and_the_part_is_emitted_at_once() {
     // note 4.1 / 12.7: one complete part and no following delimiter: the event is out already.
     let one = build(&format!("--{B}"), "\r\n", Some("37"), true, START0);
-    let body_only = one.get(..one.len() - 2).expect("strip the trailing CRLF");
-    let (r, out, p) = run_all_splits(body_only);
+    let (r, out, p) = run_all_splits(&one);
     assert_eq!((r, out), (Ok(()), vec![start0()]));
     assert_eq!(p.stats().length_mismatches, 0);
+    // The body alone is not enough: the byte after it must be a line end (ruling, round 3).
+    let body_only = one.get(..one.len() - 2).expect("strip the trailing CRLF");
+    let (r, out, p) = feed_all(body_only);
+    assert_eq!((r, out.len(), p.stats().parts), (Ok(()), 0, 0));
     // And with the CRLF and the next delimiter after it: still exactly one event, no mismatch.
     let mut s = one;
     s.extend(close());
@@ -588,10 +592,9 @@ fn a_failed_delimiter_candidate_inside_a_body_counts_against_the_cap() {
 
 #[test]
 fn junk_after_an_early_emitted_part_is_bounded_by_the_cap_too() {
-    // Exact length, then endless text and no delimiter: the part is out, the junk is counted,
-    // not buffered, and it closes the stream at the cap.
+    // Exact length and its line end, then endless text and no delimiter: the part is out, the
+    // junk is counted, not buffered, and it closes the stream at the cap.
     let mut s = build(&format!("--{B}"), "\r\n", Some("37"), true, START0);
-    s.truncate(s.len() - 2);
     s.extend(vec![b'j'; MAX_PART_BODY_BYTES * 3]);
     let (r, out, p) = feed_all(&s);
     assert_eq!(
@@ -732,8 +735,9 @@ fn a_spaced_delimiter_after_headers_ends_them_and_starts_the_next_part() {
 }
 
 #[test]
-fn the_early_emit_counts_a_content_length_that_includes_the_line_end_at_once() {
-    // note 4.3: the mismatch is counted when the part is emitted, before any delimiter arrives.
+fn a_content_length_that_includes_the_line_end_is_no_early_emit() {
+    // note 4.3: the byte after the counted bytes is not a line end (the length counted the line
+    // end itself), so the part waits for its delimiter and is counted once it arrives.
     let head = |n: usize| {
         format!("--{B}\r\nContent-Type: text/plain\r\nContent-Length: {n}\r\n\r\n{START0}")
     };
@@ -743,6 +747,18 @@ fn the_early_emit_counts_a_content_length_that_includes_the_line_end_at_once() {
         ("LF", format!("{}\n", head(38))),
     ] {
         let (r, out, p) = run_all_splits(s.as_bytes());
+        assert_eq!(
+            (r, out.len(), p.stats().length_mismatches),
+            (Ok(()), 0, 0),
+            "{name}"
+        );
+        let mut with_delimiter = s.into_bytes();
+        if name == "CR" {
+            // The CR alone is body text; complete the CRLF so the delimiter starts a line.
+            with_delimiter.push(b'\n');
+        }
+        with_delimiter.extend(close());
+        let (r, out, p) = run_all_splits(&with_delimiter);
         assert_eq!((r, out), (Ok(()), vec![start0()]), "{name}");
         assert_eq!(p.stats().length_mismatches, 1, "{name}");
     }
@@ -768,5 +784,204 @@ fn a_body_ending_in_a_delimiter_lookalike_is_emitted_once_the_next_byte_rules_it
         // Without the next byte the part is not out yet: it waits, as the Q4 ruling says.
         let (r, out, _) = feed_all(&s[..s.len() - 2]);
         assert_eq!((r, out.len()), (Ok(()), 0), "{tail}");
+    }
+}
+
+// ---- round 3 controller ruling: early emit needs a line end after the length; one delimiter
+// rule in every state --------------------------------------------------------------------------
+
+fn event_with(code: Code, action: Action, index: Option<u32>) -> Event {
+    Event {
+        code,
+        action,
+        index,
+    }
+}
+
+#[test]
+fn a_short_content_length_never_cuts_the_event_it_emits() {
+    // note 4.3 ("lengths wrong"): the byte after the counted bytes is a body byte, not a line
+    // end, so there is no early emit; the delimiter-delimited body decides, and the mismatch is
+    // counted. Never `index: Some(1)` for `index=12`, never a valid event for `index=0x`, never
+    // `index: None` for `index=3`.
+    let cases: [(&str, usize, Option<Event>); 4] = [
+        (
+            "Code=VideoMotion;action=Start;index=12",
+            37,
+            Some(event_with(Code::VideoMotion, Action::Start, Some(12))),
+        ),
+        ("Code=VideoMotion;action=Start;index=0x", 37, None),
+        (
+            "Code=VideoMotion;action=Start;index=3",
+            29,
+            Some(event_with(Code::VideoMotion, Action::Start, Some(3))),
+        ),
+        // `Stop` cut to `Sto`: the whole word is read, not `Action::Other`.
+        ("Code=VideoMotion;action=Stop;index=0", 31, Some(stop0())),
+    ];
+    for (body, cl, want) in cases {
+        for eol in ["\r\n", "\n"] {
+            let mut s = build(&format!("--{B}"), eol, Some(&cl.to_string()), true, body);
+            s.extend(exact(STOP0));
+            let (r, out, p) = run_all_splits(&s);
+            assert_eq!(r, Ok(()), "{body} {eol:?}");
+            let mut expected: Vec<Event> = want.into_iter().collect();
+            expected.push(stop0());
+            assert_eq!(out, expected, "{body} {eol:?}");
+            let st = p.stats();
+            assert_eq!(st.length_mismatches, 1, "{body} {eol:?}");
+            assert_eq!(st.malformed_parts, u64::from(want.is_none()), "{body}");
+        }
+    }
+}
+
+#[test]
+fn the_event_is_emitted_only_once_the_byte_after_the_length_is_a_line_end() {
+    // note 4.1 / 12.7 with the ruling: after the Content-Length bytes nothing is emitted until a
+    // line end is seen; a lone CR waits for one more byte; CRLF and LF both confirm.
+    let head = format!("--{B}\r\nContent-Type: text/plain\r\nContent-Length: 37\r\n\r\n{START0}");
+    let parts_after = |tail: &str| {
+        let mut p = parser();
+        let mut out = Vec::new();
+        p.push(format!("{head}{tail}").as_bytes(), &mut out)
+            .expect("push");
+        (out.len(), p.stats().parts)
+    };
+    assert_eq!(parts_after(""), (0, 0), "no byte after the length");
+    assert_eq!(parts_after("\r"), (0, 0), "a lone CR waits");
+    assert_eq!(parts_after("\r\n"), (1, 1), "CRLF confirms");
+    assert_eq!(parts_after("\n"), (1, 1), "LF confirms");
+    assert_eq!(
+        parts_after("x"),
+        (0, 0),
+        "another byte: the length is wrong"
+    );
+    assert_eq!(
+        parts_after("\rx"),
+        (0, 0),
+        "CR then a byte: the length is wrong"
+    );
+}
+
+#[test]
+fn a_heartbeat_without_a_blank_line_is_counted_when_its_line_end_arrives() {
+    // note 4.3, 7.1, 12.7: no delimiter is needed to count it.
+    for eol in ["\r\n", "\n"] {
+        let head = format!("--{B}{eol}Content-Type: text/plain{eol}Content-Length:9{eol}Heartbeat");
+        let mut p = parser();
+        let mut out = Vec::new();
+        p.push(head.as_bytes(), &mut out).expect("push");
+        assert_eq!(p.stats().parts, 0, "{eol:?}: before the line end");
+        p.push(eol.as_bytes(), &mut out).expect("push");
+        let st = p.stats();
+        assert_eq!(
+            (st.parts, st.malformed_parts, st.length_mismatches),
+            (1, 1, 0)
+        );
+        assert_eq!(out.len(), 0);
+        // The delimiter that follows does not count it again.
+        p.push(&exact(START0), &mut out).expect("push");
+        p.push(&close(), &mut out).expect("push");
+        assert_eq!((p.stats().parts, out.len()), (2, 1), "{eol:?}");
+    }
+}
+
+#[test]
+fn a_length_that_ends_in_a_cr_before_a_bare_lf_is_a_counted_mismatch() {
+    // The body's last byte is a CR and the line end is a bare LF: the pair reads as a CRLF
+    // (note 4.4), so the length (which counted the CR) is wrong by one: counted, event intact.
+    let body = format!("{START0}\r");
+    let s = format!(
+        "--{B}\n{ct}\nContent-Length: {n}\n\n{body}\n--{B}--\n",
+        ct = "Content-Type: text/plain",
+        n = body.len()
+    );
+    let (r, out, p) = run_all_splits(s.as_bytes());
+    assert_eq!((r, out), (Ok(()), vec![start0()]));
+    assert_eq!(p.stats().length_mismatches, 1);
+}
+
+/// What one line does as the delimiter rule sees it, observed through a stream.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Class {
+    /// The next part starts (the stream goes on, is not closed).
+    Delimiter,
+    Close,
+    Malformed,
+    /// Ordinary text.
+    Text,
+}
+
+/// The continuation after the line under test: the headers and the event (`index=5`) of a part
+/// that exists only if the line was a delimiter, then a whole part.
+fn continuation(eol: &str) -> Vec<u8> {
+    let mut s =
+        format!("Content-Type: text/plain{eol}{eol}Code=VideoMotion;action=Stop;index=5{eol}")
+            .into_bytes();
+    s.extend(exact(START0));
+    s
+}
+
+/// (result, closed, the `index=5` event came out: the line started a part).
+fn observe(stream: &[u8]) -> (Result<(), Error>, bool, bool) {
+    let (r, out, p) = run_all_splits(stream);
+    let five = out
+        .iter()
+        .any(|e| e.index == Some(5) && e.action == Action::Stop);
+    (r, p.is_closed(), five)
+}
+
+#[test]
+fn one_delimiter_rule_decides_every_line_in_every_state() {
+    // note 4.1 forms and their lookalikes; the same line, in the preamble, where a header is
+    // expected, and in a body, with CRLF and with LF line ends, must give the same outcome.
+    // The trailing-space form of note 4.1 (`-- myboundary `, [D140], "may be a typing error",
+    // 1S weak) is not accepted as a delimiter: it is `MalformedDelimiter` everywhere.
+    let table: [(&str, Class); 19] = [
+        ("--myboundary", Class::Delimiter),
+        ("-- myboundary", Class::Delimiter),
+        ("--myboundary--", Class::Close),
+        ("-- myboundary--", Class::Close),
+        ("--myboundaryX", Class::Malformed),
+        ("-- myboundaryX", Class::Malformed),
+        ("--myboundary--X", Class::Malformed),
+        ("--myboundary---", Class::Malformed),
+        ("--myboundary ", Class::Malformed),
+        ("-- myboundary ", Class::Malformed),
+        ("--myboundary-", Class::Malformed),
+        ("--myboundary\rX", Class::Malformed),
+        ("--myboundary--\rX", Class::Malformed),
+        ("--  myboundary", Class::Text),
+        ("--myboundar", Class::Text),
+        ("---myboundary", Class::Text),
+        ("- -myboundary", Class::Text),
+        ("--myboundar-", Class::Text),
+        ("-myboundary", Class::Text),
+    ];
+    for (line, class) in table {
+        for eol in ["\r\n", "\n"] {
+            let tail = continuation(eol);
+            let mut preamble = format!("{line}{eol}").into_bytes();
+            preamble.extend(&tail);
+            let mut header =
+                format!("--{B}{eol}Content-Type: text/plain{eol}{line}{eol}").into_bytes();
+            header.extend(&tail);
+            let mut body = build(&format!("--{B}"), eol, None, true, STOP0);
+            body.extend(format!("{line}{eol}").into_bytes());
+            body.extend(&tail);
+            let want = match class {
+                Class::Malformed => (Err(Error::MalformedDelimiter), false, false),
+                Class::Close => (Ok(()), true, false),
+                Class::Delimiter => (Ok(()), false, true),
+                Class::Text => (Ok(()), false, false),
+            };
+            for (state, stream) in [("preamble", preamble), ("header", header), ("body", body)] {
+                assert_eq!(
+                    observe(&stream),
+                    want,
+                    "{line:?} {eol:?} in {state}: {class:?}"
+                );
+            }
+        }
     }
 }

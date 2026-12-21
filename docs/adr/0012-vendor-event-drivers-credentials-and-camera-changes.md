@@ -302,9 +302,15 @@ these rows to it in their PRs):
   **Amended by #282 (controller ruling on note Q4; the words above are kept):** the **delimiter is authoritative** for where a part ends and
   `Content-Length` is optional. A part whose headers lack the blank line is accepted (the header block ends at the first line that is not a
   `Name: value` line, and that search never crosses the next delimiter). A `Content-Length` that disagrees with the delimiter-delimited body
-  is **counted** (`Stats::length_mismatches`), no longer fatal, and the delimiter-delimited body is used; a part is emitted before its
-  delimiter only when its `Content-Length` bytes have arrived (the camera sends nothing after a body until the next part, so the event
-  would otherwise wait for it). The cap is unchanged: a part body larger than **8 KiB**, found by the delimiter or claimed by
+  is **counted** (`Stats::length_mismatches`), no longer fatal, and the delimiter-delimited body is used. The one exception is the
+  early emit: a part is emitted before its delimiter only when its `Content-Length` bytes have arrived **and the byte right after them
+  is a line end** (CRLF or LF; a lone CR waits for one more byte), because the camera sends nothing after a body until the next part
+  and the event would otherwise wait for it. If the byte after the counted bytes is anything else the length is wrong: no early emit,
+  the part ends at the delimiter, its delimiter-delimited body is used and the mismatch is counted. A length that happens to end at a
+  line end inside a longer body still cuts that body there (the part is emitted at that line end, the rest is skipped and counted):
+  firmware that sends such a length is not told apart from a correct one. One delimiter rule applies in every parser state: a line that
+  is exactly `--b` or `-- b` (optionally closed by `--`) is a delimiter, a line that starts with those bytes and goes on
+  (`--bX`, `--b--X`, `--b `) is a `MalformedDelimiter` error, anything else is text. The cap is unchanged: a part body larger than **8 KiB**, found by the delimiter or claimed by
   `Content-Length`, a missing boundary, a non-numeric or duplicate `Content-Length` and a non-`text/plain` part still close the stream and reconnect.
   Accepted forms: `--b`, `-- b`, LF-only line ends. Driver doc: `docs/drivers/wardenlens-dahua.md`.
 - **Liveness:** `heartbeat=` is not honoured (ADR 0002 risk 3), a quiet scene held 330 s with no event, so read-idle is not a signal.

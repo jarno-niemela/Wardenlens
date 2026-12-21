@@ -221,6 +221,24 @@ fn tolerated_part(
     )
 }
 
+/// The `length_mismatches` one tolerated part must add, by its form: an exact length counts
+/// nothing, a missing one nothing, a longer or a shorter one exactly one (the delimiter-delimited
+/// body differs from the claim). The exact length counts one in a single corner: the body ends
+/// in a CR and the line end is a bare LF, so the CR is read as the first half of a CRLF (note 4.4).
+fn expected_mismatches(form: &Form, part: &[u8]) -> u64 {
+    match form.cl {
+        0 => {
+            let eol = if form.lf { 1 } else { 2 };
+            let body = part
+                .get(..part.len().saturating_sub(eol))
+                .unwrap_or_default();
+            u64::from(form.lf && body.ends_with(b"\r"))
+        }
+        1 => 0,
+        _ => 1,
+    }
+}
+
 fn arb_tolerated_part() -> impl Strategy<Value = (Vec<u8>, Event, Form)> {
     (
         arb_form(),
@@ -288,9 +306,11 @@ proptest! {
             stream.extend(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=myboundary\r\n\r\n");
         }
         let mut want = Vec::new();
-        for (bytes, event, _) in &parts {
+        let mut want_mismatches = 0u64;
+        for (bytes, event, form) in &parts {
             stream.extend(bytes);
             want.push(*event);
+            want_mismatches += expected_mismatches(form, bytes);
         }
         stream.extend(closing());
         let (r, out, p) = feed_chunked(&stream, &sizes);
@@ -298,6 +318,7 @@ proptest! {
         prop_assert_eq!(&out, &want);
         prop_assert_eq!(p.stats().events, u64::try_from(want.len()).unwrap());
         prop_assert_eq!(p.stats().malformed_parts, 0);
+        prop_assert_eq!(p.stats().length_mismatches, want_mismatches);
         prop_assert!(p.is_closed());
     }
 

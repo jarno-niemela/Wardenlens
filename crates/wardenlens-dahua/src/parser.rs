@@ -11,16 +11,21 @@
 //! Q4). `Content-Length` is optional and only an early-emit hint:
 //!
 //! * the camera writes the delimiter of the next part only when that part is ready (note 4.1), so
-//!   a part is emitted as soon as `Content-Length` body bytes have arrived (no wait for the next
-//!   delimiter), and the bytes that then follow must be a line end and the delimiter; anything
-//!   else is counted in [`Stats::length_mismatches`], not fatal;
+//!   a part is emitted before its delimiter, but only when `Content-Length` body bytes have
+//!   arrived **and the byte right after them is a line end** (CRLF or LF; a lone CR waits for one
+//!   more byte). If that byte is anything else the length is wrong: no early emit, the part ends
+//!   at the delimiter, its delimiter-delimited body is used and the mismatch is counted in
+//!   [`Stats::length_mismatches`], not fatal;
 //! * without `Content-Length`, or when the delimiter shows up before `Content-Length` bytes, the
 //!   part ends at the delimiter and the delimiter-delimited body is used (note 4.3);
+//! * one rule decides what a line is in every state (preamble, header block, body): a line that
+//!   is the boundary exactly (`--b` or `-- b`, optionally closed by `--`) is a delimiter, a line
+//!   that starts with those bytes and goes on is `MalformedDelimiter`, anything else is text;
 //! * the blank line after the headers is optional: the header block ends at the first line that
 //!   is not a `Name: value` line, and the search for its end never crosses a delimiter line
 //!   (note 4.3, the truncation of an event to a heartbeat's length);
-//! * the part, headers and body together, is bounded by [`MAX_PART_BODY_BYTES`] whatever
-//!   `Content-Length` says.
+//! * the header block is bounded by [`MAX_HEADER_BLOCK_BYTES`] and the body by
+//!   [`MAX_PART_BODY_BYTES`], whatever `Content-Length` says.
 //!
 //! Bytes are fed in any split with [`Parser::push`]. The parser never holds more than
 //! [`MAX_BUFFERED_BYTES`]: one buffer of that size is allocated when the parser is built and is
@@ -91,17 +96,40 @@ impl Cand {
     };
 }
 
-enum CandStep {
-    Complete,
-    Pending(Cand),
-    Fail,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tail {
+    /// The boundary was read; a line end or `--` must follow.
     Start,
+    /// A CR of the line end was read.
     Cr,
+    /// The first dash of `--` was read.
     Dash,
+    /// `--` was read: the closing delimiter's line end must follow.
+    CloseStart,
+    /// The closing delimiter's CR was read.
+    CloseCr,
+}
+
+/// Where a delimiter candidate is: matching `--boundary`, or reading what follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DState {
+    Prefix(Cand),
+    Tail(Tail),
+}
+
+/// The outcome of one byte of the delimiter rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delim {
+    Prefix(Cand),
+    Tail(Tail),
+    /// A delimiter line, line end read.
+    Delimiter,
+    /// A closing delimiter line (`--b--`), line end read.
+    Close,
+    /// The line starts with the boundary and goes on: an error in every state.
+    Malformed,
+    /// Not a delimiter: the bytes read so far are text.
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,8 +172,6 @@ struct Body {
     /// `Some(len)` once the part was emitted before its delimiter: `len` is the body length
     /// emitted. Later bytes are counted, not buffered.
     emitted: Option<usize>,
-    /// A length mismatch is already counted for this part.
-    mismatch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,12 +316,14 @@ impl Parser {
                 skipped,
                 line_start,
             } => self.seek_byte(cand, skipped, line_start, b)?,
-            State::AfterDelimiter(tail) => match (tail, b) {
-                (Tail::Start | Tail::Cr, b'\n') => State::Headers(Head::NEW),
-                (Tail::Start, b'\r') => State::AfterDelimiter(Tail::Cr),
-                (Tail::Start, b'-') => State::AfterDelimiter(Tail::Dash),
-                (Tail::Dash, b'-') => State::Closed,
-                _ => return Err(Error::MalformedDelimiter),
+            State::AfterDelimiter(tail) => match self.delim_step(DState::Tail(tail), b) {
+                Delim::Tail(next) => State::AfterDelimiter(next),
+                Delim::Delimiter => State::Headers(Head::NEW),
+                Delim::Close => State::Closed,
+                // A tail step never ends in a prefix or in text; both are refused all the same.
+                Delim::Prefix(_) | Delim::Malformed | Delim::Text => {
+                    return Err(Error::MalformedDelimiter);
+                }
             },
             State::Headers(head) => self.header_byte(head, b, out)?,
             State::Body(body) => self.body_byte(body, b, out)?,
@@ -303,21 +331,41 @@ impl Parser {
         Ok(())
     }
 
-    /// Advance a delimiter candidate by `b`. Accepts `--` then the boundary, or `--`, one space,
-    /// then the boundary (note 4.1).
-    fn cand_step(&self, cand: Cand, b: u8) -> CandStep {
+    /// The one delimiter rule, one byte at a time; every state uses it (the preamble, the
+    /// header block through [`Self::classify_line`], the body). A delimiter is `--` then the
+    /// boundary, or `--`, one space, then the boundary (note 4.1), then a line end (CRLF or LF,
+    /// note 4.4), or `--` and a line end for the closing form (the close is not documented, 4.1).
+    /// A line that goes on after the boundary (`--bX`, `--b--X`, `--b `) is `Malformed`; a line
+    /// that stops matching before the boundary is complete is `Text`.
+    fn delim_step(&self, state: DState, b: u8) -> Delim {
+        match state {
+            DState::Prefix(cand) => self.prefix_step(cand, b),
+            DState::Tail(tail) => match (tail, b) {
+                (Tail::Start | Tail::Cr, b'\n') => Delim::Delimiter,
+                (Tail::Start, b'\r') => Delim::Tail(Tail::Cr),
+                (Tail::Start, b'-') => Delim::Tail(Tail::Dash),
+                (Tail::Dash, b'-') => Delim::Tail(Tail::CloseStart),
+                (Tail::CloseStart | Tail::CloseCr, b'\n') => Delim::Close,
+                (Tail::CloseStart, b'\r') => Delim::Tail(Tail::CloseCr),
+                _ => Delim::Malformed,
+            },
+        }
+    }
+
+    /// Advance the match of `--boundary` (or `-- boundary`) by `b`.
+    fn prefix_step(&self, cand: Cand, b: u8) -> Delim {
         let m = cand.matched;
         let mut next = cand;
         if m < 2 {
             if b != b'-' {
-                return CandStep::Fail;
+                return Delim::Text;
             }
         } else if m == 2 && !cand.spaced && b == b' ' && self.boundary.first() != Some(&b' ') {
             next.spaced = true;
         } else {
             let j = m.saturating_sub(2).saturating_sub(usize::from(cand.spaced));
             if self.boundary.get(j) != Some(&b) {
-                return CandStep::Fail;
+                return Delim::Text;
             }
         }
         next.matched = m.saturating_add(1);
@@ -327,10 +375,24 @@ impl Parser {
             .saturating_add(2)
             .saturating_add(usize::from(next.spaced));
         if next.matched >= total {
-            CandStep::Complete
+            Delim::Tail(Tail::Start)
         } else {
-            CandStep::Pending(next)
+            Delim::Prefix(next)
         }
+    }
+
+    /// What a whole line (no `\n`, an optional trailing CR) is, by the same rule: the line is run
+    /// through [`Self::delim_step`] followed by its line end.
+    fn classify_line(&self, line: &[u8]) -> Delim {
+        let mut state = DState::Prefix(Cand::NONE);
+        for &b in line.iter().chain(std::iter::once(&b'\n')) {
+            match self.delim_step(state, b) {
+                Delim::Prefix(c) => state = DState::Prefix(c),
+                Delim::Tail(t) => state = DState::Tail(t),
+                done => return done,
+            }
+        }
+        Delim::Text
     }
 
     /// The `i`th byte of a failed candidate (the candidate holds no newline).
@@ -345,22 +407,6 @@ impl Parser {
         }
     }
 
-    /// Is `line` (no line end) a delimiter line? `Some(true)` for the closing one.
-    fn delimiter_line(&self, line: &[u8]) -> Option<bool> {
-        let rest = line.strip_prefix(b"--")?;
-        let after = |r: &[u8]| -> Option<bool> {
-            let tail = r.strip_prefix(self.boundary.as_slice())?;
-            if tail.is_empty() {
-                Some(false)
-            } else if tail == b"--" {
-                Some(true)
-            } else {
-                None
-            }
-        };
-        after(rest).or_else(|| rest.strip_prefix(b" ").and_then(after))
-    }
-
     /// One byte of the delimiter search in the preamble. Only counters are kept.
     fn seek_byte(
         &self,
@@ -370,16 +416,20 @@ impl Parser {
         b: u8,
     ) -> Result<State, Error> {
         if cand.matched > 0 {
-            match self.cand_step(cand, b) {
-                CandStep::Complete => return Ok(State::AfterDelimiter(Tail::Start)),
-                CandStep::Pending(next) => {
+            match self.delim_step(DState::Prefix(cand), b) {
+                Delim::Tail(tail) => return Ok(State::AfterDelimiter(tail)),
+                Delim::Prefix(next) => {
                     return Ok(State::Seek {
                         cand: next,
                         skipped,
                         line_start,
                     });
                 }
-                CandStep::Fail => {
+                // A prefix step ends in a tail, a longer prefix or text; the rest is refused.
+                Delim::Delimiter | Delim::Close | Delim::Malformed => {
+                    return Err(Error::MalformedDelimiter);
+                }
+                Delim::Text => {
                     // The prefix was not a delimiter after all. A delimiter must start a line
                     // and the prefix holds no newline, so the next candidate start is `b` itself.
                     skipped = skipped.saturating_add(cand.matched);
@@ -450,18 +500,25 @@ impl Parser {
         let line = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
         let kind = if line.is_empty() {
             Line::Blank
-        } else if let Some(close) = self.delimiter_line(line) {
-            Line::Delimiter { close }
-        } else if head.colon_seen && !head.bad_name {
-            Line::Header
         } else {
-            Line::Other
+            match self.classify_line(&self.buf) {
+                Delim::Delimiter => Line::Delimiter { close: false },
+                Delim::Close => Line::Delimiter { close: true },
+                Delim::Malformed => return Err(Error::MalformedDelimiter),
+                Delim::Text | Delim::Prefix(_) | Delim::Tail(_) => {
+                    if head.colon_seen && !head.bad_name {
+                        Line::Header
+                    } else {
+                        Line::Other
+                    }
+                }
+            }
         };
         match kind {
             Line::Blank => {
                 Self::finish_headers(&head)?;
                 self.buf.clear();
-                Ok(self.start_body(&head))
+                Ok(Self::start_body(&head))
             }
             Line::Delimiter { close } => {
                 // The headers ran into the next delimiter: the part has no body. The search for
@@ -514,7 +571,6 @@ impl Parser {
             nl,
             cr,
             emitted: None,
-            mismatch: false,
         };
         self.maybe_emit(&mut body, out);
         Ok(State::Body(body))
@@ -530,8 +586,8 @@ impl Parser {
     }
 
     /// The blank line after the headers was read: the body starts.
-    fn start_body(&mut self, head: &Head) -> State {
-        let mut body = Body {
+    fn start_body(head: &Head) -> State {
+        let body = Body {
             want: head.content_length,
             cand: Cand::NONE,
             line_start: true,
@@ -539,38 +595,28 @@ impl Parser {
             nl: 0,
             cr: false,
             emitted: None,
-            mismatch: false,
         };
-        if head.content_length == Some(0) {
-            // Nothing to wait for: the part is counted at once.
-            self.count(&parse_body(&[]));
-            body.emitted = Some(0);
-        }
         State::Body(body)
     }
 
-    /// Emit the part now when exactly `Content-Length` body bytes have arrived and no delimiter
-    /// candidate is pending: the camera sends nothing after a body until the next part is ready
-    /// (note 4.1), so waiting for the delimiter would hold the event back. What follows is then
-    /// checked against a line end and the delimiter, and counted when it differs.
+    /// Emit the part now when `Content-Length` body bytes have arrived **and a line end follows
+    /// them**: the camera sends nothing after a body until the next part is ready (note 4.1), so
+    /// waiting for the delimiter would hold the event back. A lone CR at the end waits for one
+    /// more byte. If the byte after the `Content-Length` bytes is anything else, the length is
+    /// wrong: nothing is emitted here and the delimiter-delimited body is used (note 4.3).
     ///
-    /// Called only right after a body byte was consumed with no candidate pending, and the byte
-    /// count only grows, so the length is met at most once per part.
+    /// Called right after a body byte was consumed; a part is emitted at most once.
     fn maybe_emit(&mut self, body: &mut Body, out: &mut Vec<Event>) {
-        if body.want != Some(body.consumed) {
+        if body.emitted.is_some() || body.nl == 0 {
             return;
         }
-        // `Content-Length` excludes the line end before the delimiter (note 4.3); a length that
-        // counts it is a mismatch, and the line end is not part of the body.
-        let strip = body.nl.saturating_add(usize::from(body.cr));
-        let len = body.consumed.saturating_sub(strip);
+        let len = body.consumed.saturating_sub(body.nl);
+        if body.want != Some(len) {
+            return;
+        }
         self.buf.truncate(len);
         self.finish_part(out);
         body.emitted = Some(len);
-        if strip > 0 {
-            self.stats.length_mismatches = self.stats.length_mismatches.saturating_add(1);
-            body.mismatch = true;
-        }
     }
 
     /// Account one body byte. Refuses a body past the cap before anything is buffered.
@@ -601,22 +647,23 @@ impl Parser {
     /// One byte of a part body: a delimiter at a line start ends the part.
     fn body_byte(&mut self, mut body: Body, b: u8, out: &mut Vec<Event>) -> Result<State, Error> {
         if body.cand.matched > 0 {
-            match self.cand_step(body.cand, b) {
-                CandStep::Complete => return Ok(self.end_part(&body, out)),
-                CandStep::Pending(next) => {
+            match self.delim_step(DState::Prefix(body.cand), b) {
+                Delim::Tail(tail) => return Ok(self.end_part(&body, tail, out)),
+                Delim::Prefix(next) => {
                     body.cand = next;
                     return Ok(State::Body(body));
                 }
-                CandStep::Fail => {
+                // A prefix step ends in a tail, a longer prefix or text; the rest is refused.
+                Delim::Delimiter | Delim::Close | Delim::Malformed => {
+                    return Err(Error::MalformedDelimiter);
+                }
+                Delim::Text => {
                     let cand = body.cand;
                     body.cand = Cand::NONE;
                     for i in 0..cand.matched {
                         let p = self.prefix_byte(cand, i);
                         self.body_literal(&mut body, p)?;
                     }
-                    // The failed candidate may have been the last of the `Content-Length` bytes
-                    // (a body that ends in `-`): `b` rules out the delimiter, so emit now.
-                    self.maybe_emit(&mut body, out);
                 }
             }
         }
@@ -630,11 +677,11 @@ impl Parser {
     }
 
     /// The delimiter that ends the part was read.
-    fn end_part(&mut self, body: &Body, out: &mut Vec<Event>) -> State {
+    fn end_part(&mut self, body: &Body, tail: Tail, out: &mut Vec<Event>) -> State {
         // A delimiter starts a line, so the consumed bytes end with a line end or are empty.
         let len = body.consumed.saturating_sub(body.nl);
         if let Some(emitted) = body.emitted {
-            if !body.mismatch && len != emitted {
+            if len != emitted {
                 self.stats.length_mismatches = self.stats.length_mismatches.saturating_add(1);
             }
         } else {
@@ -645,7 +692,7 @@ impl Parser {
             self.finish_part(out);
         }
         self.buf.clear();
-        State::AfterDelimiter(Tail::Start)
+        State::AfterDelimiter(tail)
     }
 
     fn finish_part(&mut self, out: &mut Vec<Event>) {
