@@ -4920,7 +4920,7 @@ fn t744r2_an_impl_for_its_own_generic_parameter_is_reported_in_web_rs() {
 #[test]
 fn t744r2_a_braced_const_generic_argument_is_skipped_whole() {
     let got: Vec<(Option<String>, String, Vec<String>)> = impl_headers(
-        "impl<T: Same<{ 1 > 0 }>, const N: usize, 'a> X for T {}\nimpl Y for Bar<{ 1 > 0 }> {}\nimpl<T: Z<{ 1 < 2 }>> r#Transport for T {}",
+        "impl<T: Same<{ 1 > 0 }>, const N: usize, 'a> X for T {}\nimpl Y for Bar<{ 1 > 0 }, u8> {}\nimpl<T: Z<{ 1 < 2 }>> r#Transport for T {}",
     )
     .into_iter()
     .map(|h| (h.trait_name, h.self_type, h.generics))
@@ -4933,7 +4933,7 @@ fn t744r2_a_braced_const_generic_argument_is_skipped_whole() {
                 "T".to_owned(),
                 vec!["T".to_owned(), "N".to_owned()]
             ),
-            (Some("Y".to_owned()), "Bar<{1>0}>".to_owned(), vec![]),
+            (Some("Y".to_owned()), "Bar<{1>0},u8>".to_owned(), vec![]),
             (
                 Some("Transport".to_owned()),
                 "T".to_owned(),
