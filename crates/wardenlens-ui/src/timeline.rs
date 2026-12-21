@@ -267,15 +267,21 @@ fn distance_to(span: &Span, ms: i64) -> i64 {
 /// is in time order, as [`merge_spans`] returns it.
 #[must_use]
 pub fn play_from(spans: &[Span], ms: i64) -> Option<i64> {
-    let near = spans
+    play_on(spans, ms, CLICK_SLACK_MS).or_else(|| play_at_or_after(spans, ms))
+}
+
+/// [`play_from`] without the fallback: where a click at `ms` plays from when it is on a span or within `slack_ms` of one
+/// (the nearer span, the earlier on a tie), `None` anywhere else. The slack is what the drawing shows beyond a span's true
+/// ends, so it depends on the window drawn: [`CLICK_SLACK_MS`] for the full-screen view's hour, three drawing units for any
+/// other (the Archive page's day).
+#[must_use]
+pub fn play_on(spans: &[Span], ms: i64, slack_ms: i64) -> Option<i64> {
+    spans
         .iter()
         .map(|s| (distance_to(s, ms), s))
-        .filter(|&(d, _)| d <= CLICK_SLACK_MS)
-        .min_by_key(|&(d, s)| (d, s.start_ms));
-    match near {
-        Some((_, s)) => Some(play_in(s, ms)),
-        None => play_at_or_after(spans, ms),
-    }
+        .filter(|&(d, _)| d <= slack_ms)
+        .min_by_key(|&(d, s)| (d, s.start_ms))
+        .map(|(_, s)| play_in(s, ms))
 }
 
 /// Where playback goes on from `ms`, exactly: `ms` itself inside a span, otherwise the start of the next span, and
