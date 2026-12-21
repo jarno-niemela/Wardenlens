@@ -18,7 +18,7 @@
   - **ADR 0004 section 8** (crate map): the adapter crates `baichuan`, `dahua` and `tapo` (ADR 0007 section 2 already names the first
     two) and their dependency edges (section 1 here).
   - **ADR 0002 section 2, Decision ("Do not link neolink (AGPL); use it as protocol reference") and risk 8**: the "protocol reference"
-    wording is **withdrawn**. The Baichuan code is **clean-room** (section 5.1 here): neolink's source is not read. Done in ADR 0002's
+    wording is **withdrawn**. The Baichuan code is **clean-room** (section 5.1 here): neolink's source is not read **by the implementer** (the researcher's sources are widened: section 5.1, amendment by #762). Done in ADR 0002's
     back-reference and in its Decision line.
   - **ADR 0016 section 4** (outbound clients): for **one** connector only, the camera **enrolment** connector (section 6), which accepts any
     end-entity certificate but still verifies the handshake signature against the leaf it shows. ADR 0016 section 4a (the pinned probe) is
@@ -249,11 +249,11 @@ these rows to it in their PRs):
   approval**; a layout that cannot be established that way is **a question to the owner (`BLOCKED`)**, not a reason to read neolink. This
   ADR fixes **no byte layout**: none is measured in this repository, and writing one from memory would be an unchecked claim.
 - **Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources.** The ruling covers **all camera driver
-  protocols**, not only Baichuan. It supersedes (a) to (c) above **for the researcher**: a researcher may take protocol facts from any
+  protocols**, not only Baichuan. It widens (a) to (c) above **for the researcher** ((a) wire observations and (c) owner captures still apply): a researcher may take protocol facts from any
   public material, AGPL projects included, facts only and never code, each fact with a citation and a confidence. The rule for the
-  **implementer** is unchanged: it opens no source, follows no URL from the note and copies no code. Two in-repo inputs stay closed to
-  the implementer: `spikes/s1-cameras/baichuan-probe/neolink-debug.patch` and ADR 0002's Baichuan numbers (from `neolink_core`); they
-  are research inputs only. Rules, roles and checklist: `.claude/skills/camera-driver-docs/SKILL.md`.
+  **implementer** is unchanged: it opens no source, follows no URL from the note and copies no code. Closed to the
+  implementer: neolink's source (and any AGPL/GPL source) and the in-repo `spikes/s1-cameras/baichuan-probe/neolink-debug.patch`. ADR 0002's
+  message ids and element names are wire identifiers, i.e. facts, and are not closed; the implementer may read all ADRs. Rules, roles and checklist: `.claude/skills/camera-driver-docs/SKILL.md`.
 - **Message subset** (ids as ADR 0002 section 2 reports them; that tool was `neolink_core`, so the numbers are **hypotheses the captures must
   confirm**, not clean-room inputs): 1 login, 31 motion subscribe, 33 motion push (read-only to us),
   37 get service ports, 36 set service ports. **Nothing else is sent.** A message id outside the set in a camera reply is ignored and
