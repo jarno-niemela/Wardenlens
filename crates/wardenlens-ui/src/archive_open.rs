@@ -8,52 +8,58 @@
 
 use crate::archive::TierSpan;
 use crate::day::CivilDate;
-use crate::routes::{playback_path, same_address};
-use crate::selection::MIN_RANGE_MS;
+use crate::routes::same_address;
 use crate::timeline::{DRAW_WIDTH, Span, play_on};
 
-/// How far a finger or a pen may move between press and release and still be a tap, CSS pixels. A touch is less steady than a
-/// mouse, and a tap that drifts a few pixels is still a tap. (A mouse is judged by time, below.)
+/// How far a finger or a pen may move between press and release and still be a tap, CSS pixels, measured along the timeline.
+/// A touch is less steady than a mouse, and a tap that drifts a few pixels is still a tap.
 pub const TOUCH_SLOP_PX: f64 = 10.0;
 
-/// A pointer press on the timeline: the farthest it has been from where it went down, in the page's `clientX` pixels and in
-/// time under the pointer.
+/// How far a mouse may move between press and release and still be a click, CSS pixels, in either direction (the widest of the
+/// two). A day is 700 to 2000 px wide, so 1 px is 40 to 125 s: a click that jitters by a pixel or two (a trackpad does) is still
+/// a click, and a drag of more than [`MOUSE_SLOP_PX`] is a drag, which selects (a range over the export's 300 s cap is held at it;
+/// a shorter one is picked with the keyboard).
+pub const MOUSE_SLOP_PX: f64 = 2.0;
+
+/// A pointer press on the timeline: the farthest it has been from where it went down, along the timeline and across it, in the
+/// page's `clientX` and `clientY` pixels (whole pixels: the browser binding gives no fraction), and whether the time under
+/// the pointer could be read at every move.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Press {
     down_x: f64,
-    down_ms: i64,
-    widest_px: f64,
-    widest_ms: i64,
+    down_y: f64,
+    widest_x: f64,
+    widest_y: f64,
+    blind: bool,
+}
+
+/// `d` as a distance that only a number can be: a NaN is as far as it gets.
+fn far(d: f64) -> f64 {
+    if d.is_nan() { f64::INFINITY } else { d }
 }
 
 impl Press {
-    /// The pointer went down at `x`, over the time `ms`. A coordinate that is not a number is as good as a drag: such a press
-    /// never opens anything.
+    /// The pointer went down at `x`, `y`. A coordinate that is not a number is as good as a drag: such a press never opens
+    /// anything.
     #[must_use]
-    pub fn new(x: f64, ms: i64) -> Self {
+    pub fn new(x: f64, y: f64) -> Self {
         Self {
             down_x: x,
-            down_ms: ms,
-            widest_px: if x.is_nan() { f64::INFINITY } else { 0.0 },
-            widest_ms: 0,
+            down_y: y,
+            widest_x: if x.is_nan() { f64::INFINITY } else { 0.0 },
+            widest_y: if y.is_nan() { f64::INFINITY } else { 0.0 },
+            blind: false,
         }
     }
 
-    /// The pointer is at `x`, over the time `ms` (`None` when the page cannot say: the timeline has no axis). Both distances
-    /// only grow: moving away and back is still a drag.
+    /// The pointer is at `x`, `y`; `time_readable` is whether the page can say what time is under it (`false`: the timeline has
+    /// no axis). Everything only grows: moving away and back is still a drag.
     #[must_use]
-    pub fn moved(self, x: f64, ms: Option<i64>) -> Self {
-        let away = (x - self.down_x).abs();
-        let away_ms = ms.map_or(i64::MAX, |m| {
-            m.saturating_sub(self.down_ms).saturating_abs()
-        });
+    pub fn moved(self, x: f64, y: f64, time_readable: bool) -> Self {
         Self {
-            widest_px: if away.is_nan() {
-                f64::INFINITY
-            } else {
-                self.widest_px.max(away)
-            },
-            widest_ms: self.widest_ms.max(away_ms),
+            widest_x: self.widest_x.max(far((x - self.down_x).abs())),
+            widest_y: self.widest_y.max(far((y - self.down_y).abs())),
+            blind: self.blind || !time_readable,
             ..self
         }
     }
@@ -62,10 +68,9 @@ impl Press {
 /// What a finished pointer gesture on the timeline was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
-    /// Pressed and released without leaving the threshold: it plays.
+    /// Pressed and released without leaving the slop: it plays.
     Click,
-    /// Moved past the threshold: it selects a range (the selection's own rules still decide whether that is one) and never
-    /// plays.
+    /// Moved past the slop: it selects a range (the selection's own rules still decide whether that is one) and never plays.
     Drag,
     /// The browser took the pointer away (`pointercancel`: a touch that turned into a scroll): it neither plays nor selects.
     Cancelled,
@@ -73,19 +78,18 @@ pub enum Gesture {
 
 /// What a gesture was.
 ///
-/// A **mouse** uses the Archive timeline's own threshold, the one a selection has: a pointer that stays within
-/// `selection::MIN_RANGE_MS` of the time it went down is a click (it would select nothing), anything further is a drag. A
-/// pixel slop is no option for a mouse here: a day is about 900 px wide, so the longest range an export takes (300 s) is
-/// three pixels, and a slop of a few pixels would make it impossible to pick. A **finger or pen** (`pointer_type` anything but
-/// `mouse`) is a tap while it stays strictly inside [`TOUCH_SLOP_PX`]: it cannot be steady to the pixel, and it cannot pick a
-/// range shorter than the slop either (a range longer than the cap is held at the cap). A cancelled gesture is never a click,
-/// however still the pointer was.
+/// A **mouse** is a click while its widest movement, along the timeline or across it, is at most [`MOUSE_SLOP_PX`] (2 px): a
+/// pointer further away, however far, is a drag, including one that went off the day (the time under it is clamped to the day,
+/// the pixels are not). A press that never had a readable time under the pointer on a move is a drag. A **finger or pen**
+/// (`pointer_type` anything but `mouse`) is a tap while it stays strictly inside [`TOUCH_SLOP_PX`] along the timeline: it
+/// cannot be steady to the pixel, and it cannot pick a range shorter than the slop either (a range longer than the cap is held
+/// at the cap). A cancelled gesture is never a click, however still the pointer was.
 #[must_use]
 pub fn gesture(press: Press, pointer_type: &str, cancelled: bool) -> Gesture {
     let still = if pointer_type == "mouse" {
-        press.widest_ms < MIN_RANGE_MS && press.widest_px.is_finite()
+        press.widest_x.max(press.widest_y) <= MOUSE_SLOP_PX && !press.blind
     } else {
-        press.widest_px < TOUCH_SLOP_PX
+        press.widest_x < TOUCH_SLOP_PX
     };
     if cancelled {
         Gesture::Cancelled
@@ -109,13 +113,6 @@ pub fn play_time(spans: &[TierSpan], day_from: i64, day_to: i64, ms: i64) -> Opt
     let slack = unit.saturating_mul(3);
     let plain: Vec<Span> = spans.iter().map(|t| t.span).collect();
     play_on(&plain, ms, slack)
-}
-
-/// The address of the player for `camera` from `ms`: `None` for a camera id that is not a path segment or a time the route
-/// cannot read.
-#[must_use]
-pub fn player_path(camera: &str, ms: i64) -> Option<String> {
-    playback_path(camera, ms)
 }
 
 /// The accessible name of a stretch's link: `Play <camera> from <local time>`.

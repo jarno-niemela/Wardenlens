@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::api::types::StorageTier;
-use crate::routes::playback_time;
+use crate::routes::{playback_path, playback_time};
 
 /// 2026-01-15T00:00:00Z, the start of a day.
 const DAY_FROM: i64 = 1_768_435_200_000;
@@ -22,50 +22,94 @@ fn span(start: i64, end: i64, tier: StorageTier) -> TierSpan {
 
 // ---- click or drag ------------------------------------------------------------------------------------------------
 
-/// The time under the pointer at pixel `x` of a day drawn 900 px wide (96 s a pixel).
-fn ms_at(x: i32) -> i64 {
-    DAY_FROM.saturating_add(i64::from(x).saturating_mul(96_000))
-}
-
 fn press_at(x: i32) -> Press {
-    Press::new(f64::from(x), ms_at(x))
+    Press::new(f64::from(x), 50.0)
 }
 
+/// The pointer moved to column `x`, row 50 (where it went down), with a readable time.
 fn move_to(p: Press, x: i32) -> Press {
-    p.moved(f64::from(x), Some(ms_at(x)))
+    p.moved(f64::from(x), 50.0, true)
 }
 
-/// A move to a fractional pixel, for a finger (whose tap is judged by pixels; the time is not read).
-fn slide(p: Press, x: f64) -> Press {
-    p.moved(x, Some(DAY_FROM))
+/// The pointer moved to row `y`, column `x`.
+fn move_xy(p: Press, x: f64, y: f64) -> Press {
+    p.moved(x, y, true)
 }
 
 #[test]
-fn a_mouse_is_a_click_inside_the_selections_own_threshold_and_a_drag_at_it() {
-    let down = Press::new(100.0, DAY_FROM);
-    let at = |ms_off: i64| down.moved(100.0, Some(DAY_FROM.saturating_add(ms_off)));
+fn a_mouse_is_a_click_up_to_two_pixels_either_way_and_a_drag_from_three() {
+    let down = press_at(100);
     assert_eq!(gesture(down, "mouse", false), Gesture::Click, "still");
-    // -1, exact and +1 around `MIN_RANGE_MS`, both directions: the threshold itself is a drag, as it is a selection.
+    // Along the timeline, both directions: 1 and 2 px are a click, 3 px (and past) a drag.
+    for (dx, want) in [
+        (1, Gesture::Click),
+        (-1, Gesture::Click),
+        (2, Gesture::Click),
+        (-2, Gesture::Click),
+        (3, Gesture::Drag),
+        (-3, Gesture::Drag),
+        (4, Gesture::Drag),
+    ] {
+        assert_eq!(
+            gesture(move_to(down, 100 + dx), "mouse", false),
+            want,
+            "dx {dx}"
+        );
+    }
+    // Across the timeline: the same rule.
+    for (dy, want) in [
+        (1.0, Gesture::Click),
+        (2.0, Gesture::Click),
+        (-2.0, Gesture::Click),
+        (3.0, Gesture::Drag),
+        (-3.0, Gesture::Drag),
+        (400.0, Gesture::Drag),
+    ] {
+        assert_eq!(
+            gesture(move_xy(down, 100.0, 50.0 + dy), "mouse", false),
+            want,
+            "dy {dy}"
+        );
+    }
+    // The widest of the two axes decides, not their sum or the last move: 2 px and 2 px is a click, 3 px on one a drag.
     assert_eq!(
-        gesture(at(MIN_RANGE_MS - 1), "mouse", false),
+        gesture(move_xy(down, 102.0, 52.0), "mouse", false),
         Gesture::Click
     );
     assert_eq!(
-        gesture(at(-(MIN_RANGE_MS - 1)), "mouse", false),
-        Gesture::Click
+        gesture(move_xy(down, 102.0, 53.0), "mouse", false),
+        Gesture::Drag
     );
-    assert_eq!(gesture(at(MIN_RANGE_MS), "mouse", false), Gesture::Drag);
-    assert_eq!(gesture(at(-MIN_RANGE_MS), "mouse", false), Gesture::Drag);
-    assert_eq!(gesture(at(MIN_RANGE_MS + 1), "mouse", false), Gesture::Drag);
 }
 
 #[test]
-fn a_mouse_drag_of_the_shortest_export_is_a_drag_not_a_click() {
-    // 300 s is the longest range an export takes: three pixels of a 900 px day. It must select, never play.
+fn a_one_pixel_mouse_twitch_is_a_click_on_every_width() {
+    // 1 px is 262 s on a 330 px phone, 96 s at 900 px and 36 s at 2400 px: the pixel rule does not depend on the width.
+    for width in [330.0_f64, 900.0, 2400.0] {
+        let per_px = 86_400.0 / width;
+        assert!(per_px > 1.0, "a pixel is more than the selection's 1 s");
+        let p = Press::new(10.0, 10.0).moved(11.0, 10.0, true);
+        assert_eq!(gesture(p, "mouse", false), Gesture::Click, "{width}");
+    }
+}
+
+#[test]
+fn a_mouse_dragged_far_off_the_day_is_a_drag_whatever_time_is_read_under_it() {
+    // At the edge of the day the time under the pointer is clamped (it does not change), the pixels are not.
+    for (down, to) in [(0.0, -200.0), (900.0, 1100.0)] {
+        let p = Press::new(down, 20.0).moved(to, 20.0, true);
+        assert_eq!(gesture(p, "mouse", false), Gesture::Drag, "{down}->{to}");
+    }
+    // And far off the timeline's rows.
+    let p = Press::new(500.0, 20.0).moved(500.0, 900.0, true);
+    assert_eq!(gesture(p, "mouse", false), Gesture::Drag);
+}
+
+#[test]
+fn a_mouse_drag_of_three_pixels_selects_and_never_plays() {
+    // 3 px is 288 s of a 900 px day: a range an export takes. It must select, never play.
     let down = press_at(100);
     assert_eq!(gesture(move_to(down, 103), "mouse", false), Gesture::Drag);
-    assert_eq!(gesture(move_to(down, 101), "mouse", false), Gesture::Drag);
-    assert!(ms_at(103).saturating_sub(ms_at(100)) <= crate::selection::MAX_RANGE_MS);
 }
 
 #[test]
@@ -77,31 +121,25 @@ fn a_finger_or_pen_is_a_tap_strictly_inside_its_slop() {
             Gesture::Click,
             "{pointer} still"
         );
-        // -1, exact and +1 around the slop, both directions; the time moved is no part of a tap's judgement.
+        // -1, exact and +1 around the slop, both directions.
+        for (x, want) in [
+            (100.0 + TOUCH_SLOP_PX - 0.5, Gesture::Click),
+            (100.0 - TOUCH_SLOP_PX + 0.5, Gesture::Click),
+            (100.0 + TOUCH_SLOP_PX, Gesture::Drag),
+            (100.0 - TOUCH_SLOP_PX, Gesture::Drag),
+            (100.0 + TOUCH_SLOP_PX + 0.5, Gesture::Drag),
+        ] {
+            assert_eq!(
+                gesture(move_xy(p, x, 50.0), pointer, false),
+                want,
+                "{pointer} {x}"
+            );
+        }
+        // A finger's tap is judged along the timeline: a sideways drift is the browser's scroll (it cancels).
         assert_eq!(
-            gesture(slide(p, 100.0 + TOUCH_SLOP_PX - 0.5), pointer, false),
+            gesture(move_xy(p, 100.0, 80.0), pointer, false),
             Gesture::Click,
-            "{pointer} -"
-        );
-        assert_eq!(
-            gesture(slide(p, 100.0 - TOUCH_SLOP_PX + 0.5), pointer, false),
-            Gesture::Click,
-            "{pointer} - left"
-        );
-        assert_eq!(
-            gesture(slide(p, 100.0 + TOUCH_SLOP_PX), pointer, false),
-            Gesture::Drag,
-            "{pointer} exact"
-        );
-        assert_eq!(
-            gesture(slide(p, 100.0 - TOUCH_SLOP_PX), pointer, false),
-            Gesture::Drag,
-            "{pointer} exact left"
-        );
-        assert_eq!(
-            gesture(slide(p, 100.0 + TOUCH_SLOP_PX + 0.5), pointer, false),
-            Gesture::Drag,
-            "{pointer} +"
+            "{pointer} vertical"
         );
     }
 }
@@ -118,6 +156,8 @@ fn moving_away_and_back_is_still_a_drag() {
     let p = move_to(move_to(press_at(50), 90), 50);
     assert_eq!(gesture(p, "mouse", false), Gesture::Drag);
     assert_eq!(gesture(p, "touch", false), Gesture::Drag);
+    let p = move_xy(move_xy(press_at(50), 50.0, 90.0), 50.0, 50.0);
+    assert_eq!(gesture(p, "mouse", false), Gesture::Drag, "across and back");
 }
 
 #[test]
@@ -141,38 +181,48 @@ fn a_cancelled_gesture_is_never_a_click_or_a_drag() {
 fn a_position_that_cannot_be_read_never_opens_anything() {
     for pointer in ["mouse", "touch"] {
         assert_eq!(
-            gesture(Press::new(f64::NAN, DAY_FROM), pointer, false),
+            gesture(Press::new(f64::NAN, 5.0), pointer, false),
             Gesture::Drag,
             "{pointer} NaN press"
         );
         assert_eq!(
-            gesture(press_at(1).moved(f64::NAN, Some(ms_at(1))), pointer, false),
+            gesture(press_at(1).moved(f64::NAN, 50.0, true), pointer, false),
             Gesture::Drag,
             "{pointer} NaN move"
         );
         assert_eq!(
-            gesture(
-                press_at(1).moved(f64::INFINITY, Some(DAY_FROM)),
-                pointer,
-                false
-            ),
+            gesture(press_at(1).moved(f64::INFINITY, 50.0, true), pointer, false),
             Gesture::Drag,
             "{pointer} infinity"
         );
         // A later number does not make a NaN press steady again.
         let p = press_at(1)
-            .moved(f64::NAN, Some(ms_at(1)))
-            .moved(1.0, Some(ms_at(1)));
+            .moved(f64::NAN, 50.0, true)
+            .moved(1.0, 50.0, true);
         assert_eq!(
             gesture(p, pointer, false),
             Gesture::Drag,
             "{pointer} NaN then still"
         );
     }
+    // A NaN row is as bad for a mouse (a finger is judged along the timeline only).
+    assert_eq!(
+        gesture(Press::new(1.0, f64::NAN), "mouse", false),
+        Gesture::Drag
+    );
+    assert_eq!(
+        gesture(press_at(1).moved(1.0, f64::NAN, true), "mouse", false),
+        Gesture::Drag
+    );
     // The page cannot say what time the pointer is over (no axis): a mouse is not still, and a finger is judged by pixels.
-    let lost = press_at(1).moved(1.0, None);
+    let lost = press_at(1).moved(1.0, 50.0, false);
     assert_eq!(gesture(lost, "mouse", false), Gesture::Drag);
     assert_eq!(gesture(lost, "touch", false), Gesture::Click);
+    // Once blind, always blind.
+    assert_eq!(
+        gesture(lost.moved(1.0, 50.0, true), "mouse", false),
+        Gesture::Drag
+    );
 }
 
 // ---- the time under the pointer -----------------------------------------------------------------------------------
@@ -305,15 +355,15 @@ fn of_two_stretches_in_reach_the_nearer_plays() {
 #[test]
 fn the_player_address_is_the_live_route_with_the_time_and_reads_back() {
     let ms = DAY_FROM + 1_234_000;
-    let path = player_path("cam-sub", ms).unwrap();
+    let path = playback_path("cam-sub", ms).unwrap();
     assert_eq!(path, format!("/live/cam-sub?t={ms}"));
     let (_, query) = path.split_once('?').unwrap();
     assert_eq!(playback_time(query), Some(ms));
     // The route refuses what it could not read back.
-    assert_eq!(player_path("a/b", ms), None);
-    assert_eq!(player_path("", ms), None);
-    assert_eq!(player_path("cam", 5), None);
-    assert_eq!(player_path("cam", i64::MAX), None);
+    assert_eq!(playback_path("a/b", ms), None);
+    assert_eq!(playback_path("", ms), None);
+    assert_eq!(playback_path("cam", 5), None);
+    assert_eq!(playback_path("cam", i64::MAX), None);
 }
 
 #[test]

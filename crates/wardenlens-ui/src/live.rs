@@ -21,8 +21,8 @@ use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS, LIST_EVENTS};
 use crate::api::types::{CameraDto, CameraList, EventDto, EventList, Preferences};
+use crate::app::ArchiveMemory;
 use crate::archive_open::opened_from_archive;
-use crate::archive_view::ArchiveMemory;
 use crate::event_link::EventLink;
 use crate::event_stream::LinkState;
 use crate::layout::{Layout, Viewport, layout, more_count};
@@ -1355,6 +1355,7 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
     // that event (plan, "Full-screen camera view"). Decided once per opening, when the listing has answered: a "Go live" afterwards
     // is the user's and is not undone.
     let decided = Rc::new(Cell::new(false));
+    let memory = use_context::<ArchiveMemory>();
     // Opened by a click on the Archive page (task #761): the address is the one it left in its memory, so closing is a step back
     // to it (with its camera, day and scroll), as for a tile.
     {
@@ -1366,7 +1367,7 @@ fn FullScreen(id: String, cameras: RwSignal<Vec<CameraDto>>, playback: Playback)
         } else {
             format!("{}?{query}", location.pathname.get_untracked())
         };
-        let from_archive = use_context::<ArchiveMemory>().is_some_and(|m| {
+        let from_archive = memory.is_some_and(|m| {
             m.0.with_untracked(|r| opened_from_archive(r.as_ref(), &here))
         });
         if from_archive {

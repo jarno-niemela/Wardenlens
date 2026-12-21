@@ -285,8 +285,8 @@ async fn a_click_on_an_archive_stretch_of_the_list_opens_the_player_at_its_start
     .expect("the test hung");
 }
 
-/// Criterion 3: a drag selects and never opens the player, a twitch inside the slop is a click and opens it, and Export still
-/// downloads.
+/// Criterion 3: a drag (a mouse that moves three pixels or more, along the timeline or across it) selects and never opens the
+/// player, and Export still downloads. (A twitch of one or two pixels is a click: `a_one_pixel_mouse_twitch_on_a_stretch_opens_the_player`.)
 #[tokio::test]
 #[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
 async fn a_drag_selects_and_never_opens_the_player_and_export_still_downloads() {
@@ -296,9 +296,9 @@ async fn a_drag_selects_and_never_opens_the_player_and_export_still_downloads() 
             sign_in(f).await;
             open_archive(f, 1280).await;
             let page = f.page();
-            // A drag that starts on the stretch and ends on it: a selection, and no player. (Four minutes is under three pixels of a day:
-            // the drag threshold is the selection's own, not a pixel slop.)
-            drag(&page, A_START - 60_000, A_START + 3 * 60_000).await;
+            // A drag that starts on the stretch and ends on it: a selection, and no player. (Eleven minutes is about seven pixels of a
+            // day: well past the mouse's two-pixel click tolerance.)
+            drag(&page, A_START - 60_000, A_START + 10 * 60_000).await;
             page.wait_for("!!document.querySelector('#archive-timeline')?.dataset.selectionFrom")
                 .await
                 .unwrap();
@@ -322,16 +322,136 @@ async fn a_drag_selects_and_never_opens_the_player_and_export_still_downloads() 
                 json!(["/archive", false]),
                 "the export did not open the player"
             );
-            // A press that leaves the slop and comes back is a drag, too: nothing opens.
+            // A press that goes 40 px along the timeline and comes back is a drag, too: nothing opens.
             let (x, y) = point_at(&page, A_START + 30_000).await;
             mouse(&page, "mouseMoved", x, y, 0).await;
             mouse(&page, "mousePressed", x, y, 1).await;
             mouse(&page, "mouseMoved", x + 40.0, y, 1).await;
             mouse(&page, "mouseMoved", x, y, 1).await;
             mouse(&page, "mouseReleased", x, y, 0).await;
+            // A press that goes 60 px down off the timeline's rows and is released back on the stretch is a drag as well.
+            mouse(&page, "mouseMoved", x, y, 0).await;
+            mouse(&page, "mousePressed", x, y, 1).await;
+            mouse(&page, "mouseMoved", x, y + 60.0, 1).await;
+            mouse(&page, "mouseMoved", x, y, 1).await;
+            mouse(&page, "mouseReleased", x, y, 0).await;
+            assert_eq!(
+                page.evaluate("[location.pathname, !!document.querySelector('#live-full')]")
+                    .await
+                    .unwrap(),
+                json!(["/archive", false]),
+                "a press that left the rows and came back is a drag"
+            );
             // One more, a plain click on the stretch, is the proof that the page was still listening and is a click.
             click_timeline_at(&page, A_START + 30_000).await;
             page.wait_for(&player_is_up("cam-sub")).await.unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// A click that jitters by one pixel, or two, is still a click and opens the player; three pixels is a drag and does not (the
+/// controller's ruling on #761 r2). The pointer moves with the button down, by whole pixels.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn a_one_pixel_mouse_twitch_on_a_stretch_opens_the_player() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_archive(f, 1280).await;
+            let page = f.page();
+            let (x, y) = point_at(&page, A_START + 30_000).await;
+            let px = ms_per_px(&page).await;
+            // Three pixels is a drag: nothing opens (a selection is made instead).
+            mouse(&page, "mouseMoved", x, y, 0).await;
+            mouse(&page, "mousePressed", x, y, 1).await;
+            mouse(&page, "mouseMoved", x + 3.0, y, 1).await;
+            mouse(&page, "mouseReleased", x + 3.0, y, 0).await;
+            page.wait_for("!!document.querySelector('#archive-timeline')?.dataset.selectionFrom")
+                .await
+                .unwrap();
+            assert_eq!(
+                page.evaluate("[location.pathname, !!document.querySelector('#live-full')]")
+                    .await
+                    .unwrap(),
+                json!(["/archive", false]),
+                "three pixels is a drag"
+            );
+            // Two pixels across, then one pixel along: both are clicks and the second opens the player.
+            mouse(&page, "mouseMoved", x, y, 0).await;
+            mouse(&page, "mousePressed", x, y, 1).await;
+            mouse(&page, "mouseMoved", x, y + 2.0, 1).await;
+            mouse(&page, "mouseMoved", x + 1.0, y + 1.0, 1).await;
+            mouse(&page, "mouseReleased", x + 1.0, y + 1.0, 0).await;
+            page.wait_for(&player_is_up("cam-sub")).await.unwrap();
+            let t = address_time(&page).await;
+            let off = f64::from(i32::try_from(t - (A_START + 30_000)).unwrap());
+            assert!(
+                off.abs() <= 2.0 * px + 1_000.0,
+                "the player opened at {t}, the press was at {} ({px} ms per pixel)",
+                A_START + 30_000
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the test hung");
+}
+
+/// Leaving the player by the navigation (not by closing it) forgets the way back: the next visit to Archive starts at the
+/// first camera and today, not at the camera and day the player was opened from.
+#[tokio::test]
+#[ignore = "needs Chrome and the built bundle; run by scripts/gate-ui"]
+async fn leaving_the_player_by_the_navigation_forgets_the_way_back() {
+    tokio::time::timeout(GUARD, async {
+        let f = start().await;
+        f.run(async |f| {
+            sign_in(f).await;
+            open_archive(f, 1280).await;
+            let page = f.page();
+            page.evaluate(
+                "(() => { const s = document.querySelector('#archive-camera'); s.value = 'cam-main'; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()",
+            )
+            .await
+            .unwrap();
+            page.wait_for("document.querySelector('#archive-page').dataset.cameraId === 'cam-main'")
+                .await
+                .unwrap();
+            page.evaluate(
+                "(() => { document.querySelector('.archive-day[data-date=\"2026-01-14\"]').click(); return true; })()",
+            )
+            .await
+            .unwrap();
+            page.wait_for(
+                "document.querySelector('#archive-page').dataset.day === '2026-01-14' && document.querySelector('#archive-timeline').dataset.recordings === 'ready' && document.querySelector('#archive-timeline').dataset.spans === '1'",
+            )
+            .await
+            .unwrap();
+            click(&page, f.browser().layers(), "#archive-spans li a.archive-play").await;
+            page.wait_for(&player_is_up("cam-main")).await.unwrap();
+            // Away by the navigation: Recent, then Archive.
+            page.evaluate("(() => { document.querySelector('.nav a[href=\"/recent\"]').click(); return true; })()")
+                .await
+                .unwrap();
+            page.wait_for("location.pathname === '/recent'").await.unwrap();
+            page.evaluate("(() => { document.querySelector('.nav a[href=\"/archive\"]').click(); return true; })()")
+                .await
+                .unwrap();
+            page.wait_for(&format!("{READY} === 'archive'")).await.unwrap();
+            page.wait_for("document.querySelector('#archive-timeline')?.dataset.recordings === 'ready'")
+                .await
+                .unwrap();
+            assert_eq!(attr(&page, "#archive-page", "cameraId").await, "cam-sub");
+            assert_eq!(
+                attr(&page, "#archive-page", "day").await,
+                "2026-01-15",
+                "today, not the day the player was opened from"
+            );
         })
         .await
         .unwrap();

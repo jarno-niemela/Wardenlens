@@ -850,17 +850,24 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   within three drawing units of the day, `timeline::play_on`, so a minute drawn two units wide is hit; a click in a gap opens nothing and
   selects nothing). Each stretch of the list is a link (`a.archive-play`, `href` the player's address, `aria-label` `Play <camera> from
   <local time>`, at least 44 px high) that plays from the stretch's start; Tab reaches it and Enter follows it. The archive badge stays.
-  *Click or drag.* `archive_open::gesture` reuses the timeline's own threshold: a **mouse** that stays within `selection::MIN_RANGE_MS`
-  (1 s) of the time it went down is a click (it would select nothing), anything further is a drag, which selects and never plays. No pixel
-  slop for a mouse: a day is about 900 px wide, so the longest range an export takes (300 s) is three pixels, and a slop of a few pixels
-  would make it unpickable (so one pixel of jitter on a click is a drag, one pixel being about 96 s). A **finger or pen** is a tap while
-  it stays strictly inside **10 px** (it cannot be steady to the pixel; a range longer than the cap is still held at the cap). The drag
-  still selects by the selection's own rules (the 1 s minimum applies) and never plays; `pointercancel` (a touch the browser turned into
-  a scroll) is neither and drops the half selection. The timeline sets `touch-action: pan-y` so a horizontal touch drag reaches the page's pointer events. *Coming back.*
-  Opening leaves `archive_open::Return` (camera, day, scroll, the address opened) in the shell's `ArchiveMemory`; the player, when it is at
+  *Click or drag.* `archive_open::gesture` judges the pointer by the pixels it moved between press and release. A **mouse** is a click
+  while its widest movement, along the timeline or across it (the larger of the two), is **at most 2 px**; 3 px or more, however far, is
+  a drag, which selects and never plays (one that went off the day or off the timeline's rows is a drag: the time under the pointer is
+  clamped to the day, the pixels are not). A day is 700 to 2000 px wide, so a pixel is 40 to 125 s: a trackpad's one or two pixels of jitter
+  on a click is still a click, and a drag of three pixels is a range of 2 to 6 minutes, held at the 300 s cap when longer (a range
+  shorter than three pixels is picked with the keyboard). The coordinates are the whole-pixel `clientX`/`clientY` of the browser binding (the fractional form is behind an unstable
+  web-sys flag), so a 2 px tolerance is exact to whole pixels. A press whose time under the pointer could not be read on a move is a
+  drag. A **finger or pen** is a tap while it stays strictly inside **10 px** along the timeline (it cannot be steady to the pixel; a
+  range longer than the cap is still held at the cap). The drag still selects by the selection's own rules (the 1 s minimum applies)
+  and never plays; `pointercancel` (a touch the browser turned into a scroll) is neither and drops the half selection. The timeline sets `touch-action: pan-y` so a horizontal touch drag reaches the page's pointer events. *Coming back.*
+  Opening leaves `archive_open::Return` (camera, day, scroll, the address opened) in the shell's `ArchiveMemory` (`app.rs`); the player, when it is at
   exactly that address, closes with a step back in the history (as for a tile) and the page, read once on its next mount, shows the same
   camera and day and scrolls to where it was after its first data has rendered. This is in-memory, not the address: a reload of the
-  player's address, or a forward step to it after coming back, closes to the Live grid as any deep link does. The URL form of the page's
+  player's address, or a forward step to it after coming back, closes to the Live grid as any deep link does. A choice in the
+  navigation (leaving the player by Recent, Archive or any section) forgets the memory, so a later visit starts at today; the browser's
+  Back button is a step back like Close and restores it. *Stale stretches.* When the camera or the day changes the page draws, links
+  and plays none of the old stretches until the new listing arrives (they are cleared at once), so a link or a click never pairs a
+  camera with the stretches of another. The URL form of the page's
   state (`/archive/<camera>/<YYYY-MM-DD>`, #593) is still to do and compatible with this: the camera and day are read from the memory
   where #593 will read them from the address.
 

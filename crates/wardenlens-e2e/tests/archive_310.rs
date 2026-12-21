@@ -142,13 +142,16 @@ async fn mouse(page: &Session, kind: &str, x: f64, y: f64, buttons: u32) {
     .unwrap();
 }
 
-/// Drags the pointer on the timeline from the time `from_ms` to `to_ms`, with a move between.
+/// Drags the pointer on the timeline from the time `from_ms` to `to_ms`, with a move between. The move between goes 40 px away
+/// first: a mouse that stays within two pixels of where it went down is a click (#761), and the ranges these tests pick are two
+/// pixels wide or less at 1280 px (123 s a pixel). The selection is the one the pointer's final position makes, whatever way it
+/// took, so each range is the one a plain drag from `from_ms` to `to_ms` picked.
 async fn drag(page: &Session, from_ms: i64, to_ms: i64) {
     let (x1, y) = point_at(page, from_ms).await;
     let (x2, _) = point_at(page, to_ms).await;
     mouse(page, "mouseMoved", x1, y, 0).await;
     mouse(page, "mousePressed", x1, y, 1).await;
-    mouse(page, "mouseMoved", f64::midpoint(x1, x2), y, 1).await;
+    mouse(page, "mouseMoved", x1 + 40.0, y, 1).await;
     mouse(page, "mouseMoved", x2, y, 1).await;
     mouse(page, "mouseReleased", x2, y, 0).await;
 }

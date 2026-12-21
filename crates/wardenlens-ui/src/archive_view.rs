@@ -17,19 +17,21 @@ use web_sys::AbortController;
 
 use crate::api::ops::LIST_CAMERAS;
 use crate::api::types::{CameraDto, CameraList};
+use crate::app::ArchiveMemory;
 use crate::archive::{
     Listed, PageNotice, TICK_EVERY_HOURS, TierSpan, archive_data_ready, cut_after,
     export_file_name, hooks, listed_spans, may_touch_archive_in, notice_on_new_selection,
     page_notice, selection_text, tier_attribute, tier_badge, tier_spans,
 };
 use crate::archive_open::{
-    Gesture, Press, Return, arrival_day, choose_camera, gesture, play_label, play_time, player_path,
+    Gesture, Press, Return, arrival_day, choose_camera, gesture, play_label, play_time,
 };
 use crate::day::{
     CivilDate, WEEKDAY_NAMES, day_bounds, day_label, day_offset_label, hour_ticks, local_clock,
     local_date, month_cells, month_label, offset_label, shift_month,
 };
 use crate::recorded::{ClipSource, ClipUse, DownloadSlot, fetch_clip, fetch_listing, whole_width};
+use crate::routes::playback_path;
 use crate::selection::{Bounds, Picked, Selection};
 use crate::session::{SessionState, authed_client};
 use crate::tiles::{Load, dedupe_by_id, flag};
@@ -42,12 +44,6 @@ use crate::web::{after_frames, now_ms, scroll_to_y, scroll_y, zone_offset_ms};
 /// first data load has rendered (the camera list answered and, when there is a camera, its first day read).
 #[derive(Clone, Copy)]
 pub(crate) struct ArchiveReady(pub(crate) RwSignal<bool>);
-
-/// What the Archive page leaves behind when it opens the player (task #761), for the page to read when it is back: the shell
-/// provides it and keeps it across the page's life. The player (`live.rs`) reads it to know it was opened from here, so
-/// that closing it is a step back in the history.
-#[derive(Clone, Copy)]
-pub(crate) struct ArchiveMemory(pub(crate) RwSignal<Option<Return>>);
 
 /// The pointer's press on the timeline, until it is released.
 #[derive(Clone)]
@@ -315,11 +311,13 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         let (id, range) = (camera.get(), day_range.get());
         selection.set(None);
         export_state.notice.set(Notice::None);
+        // The stretches of the camera and day that were shown are not this camera's or day's: none is drawn, linked or clickable
+        // until the new listing arrives (a link or a click pairs the camera shown with the stretches shown).
+        feed.segments.set(Vec::new());
+        feed.partial.set(false);
         if let (Some(id), Some((from, to))) = (id, range) {
             reload(feed, &id, from, to);
         } else {
-            feed.segments.set(Vec::new());
-            feed.partial.set(false);
             feed.load.set(Load::Ready);
         }
     });
@@ -430,7 +428,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         ev.prevent_default();
         clear_export_notice();
         pressed.set(Some(Pressed {
-            press: Press::new(f64::from(ev.client_x()), ms),
+            press: Press::new(f64::from(ev.client_x()), f64::from(ev.client_y())),
             ms,
             pointer: ev.pointer_type(),
         }));
@@ -443,9 +441,11 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
         }
         pressed.update(|p| {
             if let Some(p) = p {
-                p.press = p
-                    .press
-                    .moved(f64::from(ev.client_x()), time_at(ev.client_x()));
+                p.press = p.press.moved(
+                    f64::from(ev.client_x()),
+                    f64::from(ev.client_y()),
+                    time_at(ev.client_x()).is_some(),
+                );
             }
         });
         let (Some(b), Some(ms)) = (bounds.get_untracked(), time_at(ev.client_x())) else {
@@ -472,8 +472,11 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
             };
             let outcome = press.as_ref().map_or(Gesture::Cancelled, |p| {
                 gesture(
-                    p.press
-                        .moved(f64::from(ev.client_x()), time_at(ev.client_x())),
+                    p.press.moved(
+                        f64::from(ev.client_x()),
+                        f64::from(ev.client_y()),
+                        time_at(ev.client_x()).is_some(),
+                    ),
                     &p.pointer,
                     cancelled,
                 )
@@ -500,7 +503,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                             spans.with_untracked(|s| play_time(s, from, to, ms))
                         })
                         .zip(camera.get_untracked())
-                        .and_then(|(ms, id)| player_path(&id, ms));
+                        .and_then(|(ms, id)| playback_path(&id, ms));
                     if let Some(path) = target {
                         let open = open_player.get_value();
                         open(path);
@@ -931,7 +934,7 @@ fn span_item(
             </span>
         }
     });
-    let href = camera.and_then(|id| player_path(id, t.span.start_ms));
+    let href = camera.and_then(|id| playback_path(id, t.span.start_ms));
     let label = play_label(camera_name, &clock(t.span.start_ms));
     let link = href.map(|href| {
         let (target, open_player) = (href.clone(), Rc::clone(open_player));
