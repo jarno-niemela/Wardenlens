@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "role_min_tier": {
+    "adversary": "large",
+    "controller": "large",
+    "implementer": "medium",
+    "planner": "large",
+    "reviewer": "large",
+    "security-auditor": "large"
+  },
+  "models": [
+    {
+      "vendor": "anthropic",
+      "id": "claude-opus-5-5",
+      "tier": "large",
+      "roles": ["controller", "planner", "reviewer", "security-auditor", "adversary"]
+    },
+    {
+      "vendor": "anthropic",
+      "id": "claude-fable-5-2",
+      "tier": "huge",
+      "roles": ["controller", "planner", "reviewer", "security-auditor", "adversary", "implementer"]
+    },
+    {
+      "vendor": "anthropic",
+      "id": "claude-sonnet-5-5",
+      "tier": "medium",
+      "roles": ["implementer"]
+    }
+  ],
+  "aliases": {
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5"
+  },
+  "owner": {
+    "github_login": "jarno-niemela"
+  }
+}
