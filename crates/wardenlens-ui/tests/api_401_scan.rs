@@ -352,20 +352,59 @@ const MAY_IMPLEMENT_FOR: &[(&str, &str, &str, &str)] = &[
 /// blanket `impl<T: Marker> Transport for T`, hands a page a way to send that the scan's guarded words do not name.
 const TRANSPORT_IMPLEMENTORS: &[&str] = &["FetchTransport", "AbortableFetchTransport"];
 
-/// Where the word `AbortableFetchTransport` may stand, as `(file, tokens before, tokens after)` (#744). The pins book a
-/// use under the function above it and count it, so a newtype `struct Plain(AbortableFetchTransport)` that replaces
-/// another use keeps every count. Naming the surroundings pins each use by the item that holds it: the struct, its
-/// constructor block, `impl Transport`, and the two spots in `session::authed_client_abortable`. A path prefix
-/// (`crate::web::`) is not part of the tokens.
-const ABORTABLE_CONTEXTS: &[(&str, &[&str], &[&str])] = &[
-    ("web.rs", &["struct"], &["{"]),
-    ("web.rs", &["impl"], &["{"]),
-    ("web.rs", &["Transport", "for"], &["{"]),
-    ("session.rs", &["SessionClient", "<"], &[","]),
+/// Where the two transport names may stand, as `(word, file, tokens before, tokens after)` (#744). The pins book a use
+/// under the function above it and count it, so a newtype `struct Plain(AbortableFetchTransport)` (or
+/// `struct Plain(FetchTransport)`) that replaces another use keeps every count, and a use freed by `Default::default()`
+/// has somewhere to go. Naming the surroundings pins each use by the item that holds it: for the abortable transport,
+/// the struct, its constructor block, `impl Transport`, and the two spots in `session::authed_client_abortable`; for
+/// `FetchTransport`, the struct, `impl Transport`, the two spots in `session::authed_client`, and its one use in each of
+/// `app.rs`'s `fetch_bootstrap(&..` and `Client::new(..)`. A path prefix (`crate::web::`) is not part of the tokens.
+const TRANSPORT_CONTEXTS: &[(&str, &str, &[&str], &[&str])] = &[
+    ("AbortableFetchTransport", "web.rs", &["struct"], &["{"]),
+    ("AbortableFetchTransport", "web.rs", &["impl"], &["{"]),
     (
+        "AbortableFetchTransport",
+        "web.rs",
+        &["Transport", "for"],
+        &["{"],
+    ),
+    (
+        "AbortableFetchTransport",
+        "session.rs",
+        &["SessionClient", "<"],
+        &[","],
+    ),
+    (
+        "AbortableFetchTransport",
         "session.rs",
         &["SessionClient", ":", ":", "new", "("],
         &[":", ":", "new", "("],
+    ),
+    ("FetchTransport", "web.rs", &["struct"], &[";"]),
+    ("FetchTransport", "web.rs", &["Transport", "for"], &["{"]),
+    (
+        "FetchTransport",
+        "session.rs",
+        &["SessionClient", "<"],
+        &[","],
+    ),
+    (
+        "FetchTransport",
+        "session.rs",
+        &["SessionClient", ":", ":", "new", "("],
+        &[","],
+    ),
+    (
+        "FetchTransport",
+        "app.rs",
+        &["fetch_bootstrap", "(", "&"],
+        &[","],
+    ),
+    (
+        "FetchTransport",
+        "app.rs",
+        &["Client", ":", ":", "new", "("],
+        &[")"],
     ),
 ];
 
@@ -758,7 +797,10 @@ fn find_use(code: &str) -> Option<usize> {
     while let Some(p) = code[from..].find("use") {
         let at = from + p;
         let before_ok = at == 0 || !(is_ident(char::from(b[at - 1])) || b[at - 1] == b'#');
-        let after_ok = b.get(at + 3).is_some_and(u8::is_ascii_whitespace);
+        // `use{..}` and `use::a` are statements too; `use<..>` is precise capturing (`impl Trait + use<'a>`).
+        let after_ok = b
+            .get(at + 3)
+            .is_some_and(|&n| !(is_ident(char::from(n)) || n == b'<'));
         let after_plus = code[..at].trim_end().ends_with('+');
         if before_ok && after_ok && !after_plus {
             return Some(at);
@@ -821,6 +863,12 @@ struct Scan {
     code: String,
 }
 
+/// Whether `code` (comments and strings blanked) holds the path `rustfmt::skip` (whitespace allowed around `::`).
+fn has_rustfmt_skip(code: &str) -> bool {
+    let squashed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    squashed.contains("rustfmt::skip")
+}
+
 fn scan(file: &str, source: &str) -> Scan {
     let code = drop_test_items(&blank_non_code(source));
     let (uses, code) = split_uses(&code);
@@ -834,6 +882,13 @@ fn scan(file: &str, source: &str) -> Scan {
             ));
         }
     }
+    // `#[rustfmt::skip]` keeps a form (`use{..}`, an odd spacing) that `cargo fmt --check` would rewrite into one the
+    // scan reads, so a page may not carry it (the real tree has none).
+    if has_rustfmt_skip(&code) {
+        problems.push(format!(
+            "{file}: `rustfmt::skip` keeps a hand-formatted form that the scan reads as formatted text"
+        ));
+    }
     if !file.starts_with("api/") {
         problems.extend(transport_name_problems(file, &uses, &code));
     }
@@ -843,9 +898,24 @@ fn scan(file: &str, source: &str) -> Scan {
         }
     }
     for (target, test_only) in module_inclusions(file, source) {
-        if !test_only && (target.starts_with("../") || target.starts_with('/')) {
+        if test_only {
+            continue;
+        }
+        if target.starts_with("../") || target.starts_with('/') {
             problems.push(format!(
                 "{file}: a `mod` reads `{target}`, outside `src/`, which the scan never reads"
+            ));
+        } else if Path::new(&target).extension().is_none_or(|e| e != "rs") {
+            // The walk reads `*.rs` files only: a module read from `net.txt`, `net` or `net.inc` is never scanned.
+            problems.push(format!(
+                "{file}: a `mod` reads `{target}`, which is not a `.rs` file, so the scan never reads it"
+            ));
+        } else if !file.starts_with("api/") && target.starts_with("api/") && target != "api/mod.rs"
+        {
+            // A page's `#[path = "api/net.rs"]` puts a file in the client module's name space, where the page scan
+            // does not look. Only `lib.rs`'s own `mod api;` (-> `api/mod.rs`) reaches it.
+            problems.push(format!(
+                "{file}: a `mod` reads `{target}`, a file of the client module, which the page scan leaves out"
             ));
         }
     }
@@ -1061,27 +1131,29 @@ fn word_positions(c: &[char], word: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The uses of `AbortableFetchTransport` in `code` that are not in one of [`ABORTABLE_CONTEXTS`] for `file`.
-fn abortable_context_problems(file: &str, code: &str) -> Vec<String> {
-    let word = "AbortableFetchTransport";
+/// The uses of either transport name in `code` that are not in one of [`TRANSPORT_CONTEXTS`] for `file`.
+fn transport_context_problems(file: &str, code: &str) -> Vec<String> {
     let c: Vec<char> = code.chars().collect();
     let mut out = Vec::new();
-    for at in word_positions(&c, word) {
-        let before = tokens_before(&c, at, 5);
-        let after = tokens_after(&c, at + word.len(), 4);
-        let ok = ABORTABLE_CONTEXTS.iter().any(|(f, b, a)| {
-            *f == file
-                && before.len() >= b.len()
-                && before[before.len() - b.len()..].iter().eq(b.iter())
-                && after.len() >= a.len()
-                && after[..a.len()].iter().eq(a.iter())
-        });
-        if !ok {
-            out.push(format!(
-                "{file}: `{word}` is used outside its own items (before `{}`, after `{}`)",
-                before.join(" "),
-                after.join(" ")
-            ));
+    for word in ["AbortableFetchTransport", "FetchTransport"] {
+        for at in word_positions(&c, word) {
+            let before = tokens_before(&c, at, 5);
+            let after = tokens_after(&c, at + word.len(), 4);
+            let ok = TRANSPORT_CONTEXTS.iter().any(|(w, f, b, a)| {
+                *w == word
+                    && *f == file
+                    && before.len() >= b.len()
+                    && before[before.len() - b.len()..].iter().eq(b.iter())
+                    && after.len() >= a.len()
+                    && after[..a.len()].iter().eq(a.iter())
+            });
+            if !ok {
+                out.push(format!(
+                    "{file}: `{word}` is used outside its own items (before `{}`, after `{}`)",
+                    before.join(" "),
+                    after.join(" ")
+                ));
+            }
         }
     }
     out
@@ -1320,6 +1392,31 @@ fn implements_only_allowed_traits(a: &Allowed, text: &str, word: &str) -> bool {
             .all(|t| MAY_IMPLEMENT_FOR.contains(&(a.file, a.function, word, t.as_str())))
 }
 
+/// `text` without balanced outer parentheses: `(T)` is the type `T`, `(T,)` (a tuple) and `(A)(B)` are not.
+fn unparenthesised(text: &str) -> &str {
+    let mut t = text;
+    while let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        let mut depth = 0usize;
+        let mut balanced = !inner.is_empty();
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => balanced = false,
+                },
+                ',' if depth == 0 => balanced = false,
+                _ => {}
+            }
+        }
+        if !balanced || depth != 0 {
+            break;
+        }
+        t = inner;
+    }
+    t
+}
+
 /// The `impl` headers of `code` that give a page a way to send (#744): `Transport` implemented for anything but the two
 /// browser transports (a blanket `impl<T: Marker> Transport for T`, or one for a sleeper); a trait that only ends in
 /// `Transport` (`mk::Transport`: a local marker, not the real trait); and in `web.rs`, any impl for one of its own
@@ -1328,7 +1425,12 @@ fn implements_only_allowed_traits(a: &Allowed, text: &str, word: &str) -> bool {
 fn impl_header_problems(file: &str, code: &str) -> Vec<String> {
     let mut out = Vec::new();
     for h in impl_headers(code) {
-        if file == "web.rs" && h.trait_name.is_some() && h.generics.contains(&h.self_type) {
+        if file == "web.rs"
+            && h.trait_name.is_some()
+            && h.generics
+                .iter()
+                .any(|g| g == unparenthesised(&h.self_type))
+        {
             out.push(format!(
                 "{file}: `impl<{}> .. for {}` is implemented for its own generic parameter: a blanket impl reaches every type",
                 h.generics.join(", "),
@@ -1364,6 +1466,21 @@ const TRANSPORT_DECLARATIONS: &[&str] = &[
 /// The problems of the name `Transport` in a page (#744): an item that declares it, and a `use` that renames it or
 /// renames anything to it (both hide which trait an `impl` header names).
 fn transport_name_problems(file: &str, uses: &[String], code: &str) -> Vec<String> {
+    let mut out = transport_rename_problems(file, uses);
+    let code = strip_raw(code);
+    for p in words(&code).windows(2) {
+        if p[1] == "Transport" && TRANSPORT_DECLARATIONS.contains(&p[0]) {
+            out.push(format!(
+                "{file}: declares an item named `Transport` (`{} Transport`): a page may not shadow the transport trait",
+                p[0]
+            ));
+        }
+    }
+    out
+}
+
+/// The `use` statements that rename `Transport` or rename anything to it.
+fn transport_rename_problems(file: &str, uses: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for statement in uses {
         let statement = strip_raw(statement);
@@ -1374,15 +1491,6 @@ fn transport_name_problems(file: &str, uses: &[String], code: &str) -> Vec<Strin
             out.push(format!(
                 "{file}: a `use` renames `Transport` or renames a name to it: {}",
                 statement.trim()
-            ));
-        }
-    }
-    let code = strip_raw(code);
-    for p in words(&code).windows(2) {
-        if p[1] == "Transport" && TRANSPORT_DECLARATIONS.contains(&p[0]) {
-            out.push(format!(
-                "{file}: declares an item named `Transport` (`{} Transport`): a page may not shadow the transport trait",
-                p[0]
             ));
         }
     }
@@ -1592,7 +1700,7 @@ fn problems(files: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
     for (file, source) in files {
         let s = scan(file, source);
         out.extend(s.problems.iter().cloned());
-        out.extend(abortable_context_problems(file, &s.code));
+        out.extend(transport_context_problems(file, &s.code));
         out.extend(impl_header_problems(file, &s.code));
         out.extend(abortable_shape_problems(file, &s.code));
         for ((function, word), n) in &s.uses {
@@ -1681,15 +1789,30 @@ const API_FORBIDDEN: &[&str] = &[
     "web_sys",
     "js_sys",
     "wasm_bindgen",
+    // A browser window by name (`leptos::prelude::window()` re-exports it without `web_sys`): `fetch_with_*` on it is a
+    // raw fetch the hooked client never sees. The prefix `fetch_with` is matched below.
+    "window",
 ];
+
+/// Prefixes of the words the client module may not use: `fetch_with_str`, `fetch_with_request`, ... (a raw browser fetch).
+const API_FORBIDDEN_PREFIXES: &[&str] = &["fetch_with"];
 
 /// The words of [`API_FORBIDDEN`] that `source` uses as code.
 fn api_problems(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (file, source) in files {
         let code = drop_test_items(&blank_non_code(source));
+        let (uses, _) = split_uses(&code);
+        // The client module may not give the real trait another name either (`pub use self::client::Transport as
+        // Carrier`): an `impl` header in a page would then not read as an impl of `Transport`.
+        out.extend(transport_rename_problems(file, &uses));
+        if has_rustfmt_skip(&code) {
+            out.push(format!("{file}: the client module carries `rustfmt::skip`"));
+        }
         for word in words(&code) {
-            if API_FORBIDDEN.contains(&word) {
+            if API_FORBIDDEN.contains(&word)
+                || API_FORBIDDEN_PREFIXES.iter().any(|p| word.starts_with(p))
+            {
                 out.push(format!("{file}: the client module uses `{word}`"));
             }
         }
@@ -2115,7 +2238,11 @@ fn a_page_building_the_client_directly_is_caught_in_every_spelling() {
         let src = format!("pub(super) const fn load() {{\n    {body}\n}}\n");
         let found = one("a.rs", &src);
         assert!(!found.is_empty(), "spelling {n} passed: {body}");
-        assert!(found[0].starts_with("a.rs::load uses"), "{found:?}");
+        // The count problem is there; a `FetchTransport` outside its contexts is reported too, and sorts before it.
+        assert!(
+            found.iter().any(|f| f.starts_with("a.rs::load uses")),
+            "{found:?}"
+        );
     }
 }
 
@@ -4368,7 +4495,7 @@ fn found_context(found: &[String]) -> bool {
 /// constructor, a function parameter, a use in another file).
 #[test]
 fn t744_the_contexts_read_tokens_in_every_spelling() {
-    let ok = |file: &str, src: &str| abortable_context_problems(file, src);
+    let ok = |file: &str, src: &str| transport_context_problems(file, src);
     for fine in [
         "pub(crate) struct AbortableFetchTransport { signal: u8 }",
         "pub(crate) struct\n    AbortableFetchTransport\n{ signal: u8 }",
@@ -5046,5 +5173,422 @@ fn t744r2_the_blocks_of_the_abortable_transport_are_pinned() {
     let headers = impl_headers(&real);
     for pinned in TRANSPORT_BLOCKS {
         assert!(headers.iter().any(|h| h.block == *pinned), "{pinned}");
+    }
+}
+
+// ---- #744 r2 adversary ---------------------------------------------------------------------------------------------
+
+/// #744 r2 adversary (predates #744): the walker reads only `*.rs` files, and a `#[path]` may name any file below `src/`.
+/// `#[path = "net.txt"] mod net;` in a page compiles the text of `src/net.txt` as the module `net`, which no rule of the
+/// scan ever reads, so a raw fetch, a `FetchTransport` or anything else in it is invisible. Expected: a `mod` whose file
+/// the scan does not read is reported, as one outside `src/` is.
+#[test]
+fn adv744r2_a_module_file_without_the_rs_extension_is_reported() {
+    for decl in [
+        "\n#[path = \"net.txt\"]\nmod net;\n",
+        "\n#[path = \"net\"]\npub mod net;\n",
+        "\n#[path = \"stream/net.inc\"]\nmod net;\n",
+    ] {
+        let found = adv744r1_found_with(&[], decl);
+        assert!(
+            !found.is_empty(),
+            "a module read from a file the scan never reads passed: {decl}"
+        );
+    }
+}
+
+/// #744 r2 adversary (predates #744): the client module is checked only for the words of `API_FORBIDDEN`, and Leptos
+/// re-exports the browser window as `leptos::prelude::window()`. A file under `src/api/` (written there, or a page's
+/// `#[path = "api/net.rs"] mod net;`, which the page scan leaves out by its name) runs a raw fetch with none of those
+/// words, and a page calls it without the `401` hook. Expected: the raw fetch in the client module is reported.
+#[test]
+fn adv744r2_the_client_module_cannot_fetch_through_the_leptos_window() {
+    let mut files = client_sources();
+    files.push((
+        "api/net.rs".to_owned(),
+        "pub async fn raw(url: &str) -> Option<()> {\n    let promise = leptos::prelude::window().fetch_with_str(url);\n    let _ = promise;\n    Some(())\n}\n".to_owned(),
+    ));
+    assert!(
+        !api_problems(&files).is_empty(),
+        "a raw fetch through `leptos::prelude::window()` in the client module passed"
+    );
+}
+
+/// #744 r2 adversary: the rename rule (`use .. Transport as ..`) reads only the `use` statements `find_use` finds, and it
+/// wants whitespace after the keyword. `use{crate::api::client::Transport as Tx};` is the same declaration to rustc,
+/// stays in the code, and the rename is not reported. `cargo fmt` would add the space, but `#[rustfmt::skip]` on the
+/// statement keeps it.
+#[test]
+fn adv744r2_a_use_with_no_space_after_the_keyword_still_renames_transport() {
+    for statement in [
+        "use{crate::api::client::Transport as Tx};",
+        "pub use{crate::api::client::Transport as Tx};",
+        "use{core::default::Default as Transport};",
+        "#[rustfmt::skip]\nuse{crate::api::client::Transport as Tx};",
+        "#[rustfmt::skip]\nuse{crate::web::FetchTransport as Plain};",
+    ] {
+        let s = scan("app.rs", statement);
+        assert!(!s.problems.is_empty(), "the rename passed: {statement}");
+    }
+}
+
+/// #744 r2 adversary: the trait identity rule assumes the real trait can be renamed only in a page, but the client
+/// module (`src/api/`) is not read by the rename rule. `pub use self::client::Transport as Carrier;` in `api/mod.rs`
+/// gives the real trait a name that does not end in `Transport`, and `impl crate::api::Carrier for BrowserSleeper` in a
+/// page is then not read as a `Transport` impl. Minor: a body that sends still needs a guarded word, which the counts
+/// report.
+#[test]
+fn adv744r2_the_client_module_may_not_rename_the_transport_trait() {
+    let mut api = client_sources();
+    let module = api
+        .iter_mut()
+        .find(|(n, _)| n == "api/mod.rs")
+        .expect("api/mod.rs");
+    module
+        .1
+        .push_str("\npub use self::client::Transport as Carrier;\n");
+    let page = "impl crate::api::Carrier for crate::web::BrowserSleeper {\n    async fn send(\n        &self,\n        _req: crate::api::client::Request,\n    ) -> Result<crate::api::client::Response, crate::api::client::TransportError> {\n        Err(crate::api::client::TransportError::Network)\n    }\n}\n";
+    let mut found = api_problems(&api);
+    found.extend(adv744r1_found_with(&[], &format!("\n{page}")));
+    assert!(
+        !found.is_empty(),
+        "the real trait renamed in the client module and implemented for the sleeper passed: {found:?}"
+    );
+}
+
+/// #744 r2 adversary: the whole-block pins are robust to formatting. A comment, a doc comment and rustfmt-style line
+/// breaks inside each pinned block leave the real tree passing (control for the pins' strictness tests).
+#[test]
+fn adv744r2_comments_and_line_breaks_in_a_pinned_block_are_not_a_change() {
+    let plain = adv744r1_found_with(
+        &[
+            (
+                "web.rs",
+                "        send_fetch(req, None).await",
+                "        // the browser's own fetch\n        send_fetch(\n            req, /* no signal */ None\n        )\n        .await",
+            ),
+            (
+                "web.rs",
+                "        Self { signal }",
+                "        /* the signal, if any */\n        Self {\n            signal\n        }",
+            ),
+        ],
+        "",
+    );
+    assert_eq!(plain, Vec::<String>::new());
+}
+
+/// #744 r2 adversary: the pinned `FetchTransport` block cannot be kept while the name `FetchTransport` is pointed at
+/// another type by a type alias in its place (the struct declaration replaced by `pub type FetchTransport =
+/// BrowserSleeper;`, count-neutral): the pinned `impl Transport for FetchTransport` would then implement the trait for
+/// the sleeper, and a page sends with `BrowserSleeper.send(req)`.
+#[test]
+fn adv744r2_a_type_alias_in_place_of_the_fetch_transport_struct_is_reported() {
+    let found = adv744r1_found_with(
+        &[(
+            "web.rs",
+            "#[derive(Debug, Clone, Copy, Default)]\npub struct FetchTransport;",
+            "pub type FetchTransport = BrowserSleeper;",
+        )],
+        ADV744R1_SLEEPER_PAGE,
+    );
+    assert!(!found.is_empty(), "the alias passed");
+}
+
+/// #744 r2 adversary: the struct `FetchTransport` replaced, count-neutrally, by a re-export of the sleeper under its
+/// name, spelled as a `use` the scan does not read as one (no whitespace after the keyword: `find_use` skips it, so it
+/// is neither dropped nor read for a rename). `#[rustfmt::skip]` keeps `cargo fmt --check` from adding the space. The
+/// file-level pin still counts two `FetchTransport`, the pinned block `impl Transport for FetchTransport` is unchanged
+/// but now implements `Transport` for `BrowserSleeper`, `session.rs` and `app.rs` still build (the sleeper is a `Copy +
+/// Default` unit struct too), and a page sends with `crate::web::BrowserSleeper.send(req)` without the `401` hook.
+/// Checked with rustc 1.100 (edition 2024), rustfmt --check and clippy pedantic on a model of the two modules.
+#[test]
+fn adv744r2_an_unspaced_use_alias_in_place_of_the_fetch_transport_struct_is_reported() {
+    let found = adv744r1_found_with(
+        &[(
+            "web.rs",
+            "#[derive(Debug, Clone, Copy, Default)]\npub struct FetchTransport;",
+            "#[rustfmt::skip]\npub use{self::BrowserSleeper as FetchTransport};",
+        )],
+        ADV744R1_SLEEPER_PAGE,
+    );
+    assert!(!found.is_empty(), "the alias passed");
+}
+
+// ---- #744 round 3 --------------------------------------------------------------------------------------------------
+
+/// #744 r3: a `use` statement is `use` followed by any non-identifier character, so `use{..}` and `use::a` are read as
+/// statements (the rename rules then see them); `use<..>` (precise capturing) and a longer word are not.
+#[test]
+fn t744r3_a_use_without_a_space_is_a_statement_and_use_angle_is_not() {
+    for (src, at) in [
+        ("use{a::B as C};", Some(0)),
+        ("pub use{a::B as C};", Some(4)),
+        ("use::a::B;", Some(0)),
+        ("use\ta::B;", Some(0)),
+        ("fn f() -> impl Fn() + use<'a> {}", None),
+        ("x: Foo use<'a>", None),
+        ("let used = 1; let user = 2;", None),
+        ("let x = r#use;", None),
+    ] {
+        assert_eq!(find_use(src), at, "{src}");
+    }
+    // Both the struct-for-alias swap and the rename of the real trait, spelled without the space.
+    let found = adv744r1_found_with(
+        &[(
+            "web.rs",
+            "#[derive(Debug, Clone, Copy, Default)]\npub struct FetchTransport;",
+            "pub use{BrowserSleeper as FetchTransport};",
+        )],
+        ADV744R1_SLEEPER_PAGE,
+    );
+    assert!(
+        found.iter().any(|f| f.contains("renames a guarded name")),
+        "{found:?}"
+    );
+}
+
+/// #744 r3: `#[rustfmt::skip]` in a page keeps a form that `cargo fmt --check` would normalise, so it is reported (the
+/// real tree uses it nowhere).
+#[test]
+fn t744r3_rustfmt_skip_in_a_page_is_reported() {
+    for attribute in [
+        "#[rustfmt::skip]",
+        "#[rustfmt :: skip]",
+        "#[ rustfmt::skip ]",
+        "#![rustfmt::skip]",
+        "#[cfg_attr(all(), rustfmt::skip)]",
+    ] {
+        let s = scan("app.rs", &format!("{attribute}\nfn f() {{}}\n"));
+        assert!(
+            s.problems.iter().any(|p| p.contains("rustfmt::skip")),
+            "passed: {attribute}"
+        );
+    }
+    let fine = scan(
+        "app.rs",
+        "// rustfmt::skip\nfn f() { let s = \"rustfmt::skip\"; }\n",
+    );
+    assert_eq!(fine.problems, Vec::<String>::new());
+}
+
+/// #744 r3 (reviewer's probe): `FetchTransport` held by a newtype in `session.rs`, with the argument of
+/// `SessionClient::new` turned into `Default::default()` so that every count stays, and the use the newtype holds in
+/// `app.rs` and `web.rs` as well.
+#[test]
+fn t744r3_a_newtype_around_fetch_transport_is_reported() {
+    let in_session = t744_found_with("session.rs", |s| {
+        s.replacen(
+            "SessionClient::new(crate::web::FetchTransport, session)\n}",
+            "SessionClient::new(Default::default(), session)\n}\n\npub(crate) struct Plain(pub(crate) crate::web::FetchTransport);\nimpl Plain {\n    pub(crate) fn get(&self) -> &crate::web::FetchTransport {\n        &self.0\n    }\n}",
+            1,
+        )
+    });
+    assert!(
+        in_session
+            .iter()
+            .any(|f| f.contains("`FetchTransport` is used outside its own items")),
+        "{in_session:?}"
+    );
+    let in_app = t744_found_with("app.rs", |s| {
+        s.replacen(
+            "fetch_bootstrap(&FetchTransport, &BrowserSleeper)",
+            "fetch_bootstrap(&Plain::<FetchTransport>::default().0, &BrowserSleeper)",
+            1,
+        )
+    });
+    assert!(
+        in_app
+            .iter()
+            .any(|f| f.contains("`FetchTransport` is used outside")),
+        "{in_app:?}"
+    );
+    let in_web = t744_found_with("web.rs", |s| {
+        s.replacen(
+            "#[derive(Debug, Clone, Copy, Default)]\npub struct FetchTransport;",
+            "#[derive(Debug, Clone, Copy, Default)]\npub struct FetchTransport;\npub struct Plain(pub FetchTransport);",
+            1,
+        )
+    });
+    assert!(
+        in_web
+            .iter()
+            .any(|f| f.contains("`FetchTransport` is used outside")),
+        "{in_web:?}"
+    );
+    // Each real use stands in a context, in every spelling the file may take.
+    let ok = |file: &str, src: &str| transport_context_problems(file, src);
+    for (file, fine) in [
+        ("web.rs", "pub struct FetchTransport;"),
+        (
+            "web.rs",
+            "impl crate::api::client::Transport for FetchTransport {",
+        ),
+        (
+            "session.rs",
+            "fn a() -> SessionClient<\n    crate::web::FetchTransport,\n    S,\n> { SessionClient::new(crate::web::FetchTransport, s) }",
+        ),
+        (
+            "app.rs",
+            "fetch_bootstrap(&FetchTransport, &BrowserSleeper)",
+        ),
+        ("app.rs", "Client::new(FetchTransport).x()"),
+    ] {
+        assert_eq!(ok(file, fine), Vec::<String>::new(), "reported: {fine}");
+    }
+    for (file, bad) in [
+        ("app.rs", "let c = Plain(FetchTransport);"),
+        ("app.rs", "SessionClient::new(FetchTransport, s)"),
+        ("app.rs", "Client::new(FetchTransport, 1)"),
+        ("session.rs", "fetch_bootstrap(&FetchTransport, &s)"),
+        ("web.rs", "pub struct FetchTransport(u8);"),
+        ("live.rs", "pub struct FetchTransport;"),
+    ] {
+        assert!(!ok(file, bad).is_empty(), "passed in {file}: {bad}");
+    }
+}
+
+/// #744 r3: a `#[path]` module whose file the scan never reads (not `*.rs`), or a page's module in the client module's
+/// directory, is reported; `lib.rs`'s own `mod api;` and a test-only module are not.
+#[test]
+fn t744r3_a_module_the_scan_never_reads_is_reported() {
+    for decl in [
+        "#[path = \"net.txt\"]\nmod net;\n",
+        "#[path = \"net\"]\nmod net;\n",
+        "#[path = \"net.rs.bak\"]\nmod net;\n",
+        "#[path = \"api/net.rs\"]\nmod net;\n",
+        "#[path = \"./api/../api/net.rs\"]\nmod net;\n",
+        "#[cfg_attr(all(), path = \"net.txt\")]\nmod net;\n",
+    ] {
+        let s = scan("live.rs", decl);
+        assert!(!s.problems.is_empty(), "passed: {decl}");
+    }
+    for fine in [
+        "mod net;\n",
+        "#[path = \"net_tests.rs\"]\nmod net;\n",
+        "#[cfg(test)]\n#[path = \"net.txt\"]\nmod net;\n",
+    ] {
+        assert_eq!(
+            scan("live.rs", fine).problems,
+            Vec::<String>::new(),
+            "{fine}"
+        );
+    }
+    assert_eq!(
+        scan("lib.rs", "pub mod api;\n").problems,
+        Vec::<String>::new()
+    );
+    // A client-module file may include its own siblings.
+    assert_eq!(
+        scan("api/mod.rs", "mod client;\n").problems,
+        Vec::<String>::new()
+    );
+    assert_ne!(
+        scan("api/mod.rs", "#[path = \"x.txt\"]\nmod client;\n").problems,
+        Vec::<String>::new()
+    );
+}
+
+/// #744 r3: the client module reaches no browser window or raw fetch: `window()` (also `leptos::prelude::window`,
+/// `web_sys::window`) and any `fetch_with_*`.
+#[test]
+fn t744r3_the_client_module_may_not_reach_a_raw_fetch() {
+    for body in [
+        "leptos::prelude::window().fetch_with_str(u)",
+        "let w = window(); w",
+        "use leptos::prelude::window;",
+        "x.fetch_with_request(&r)",
+        "x.fetch_with_str_and_init(u, &i)",
+        "x.fetch_with_anything_new(u)",
+        "#[rustfmt::skip] fn g() {}",
+    ] {
+        let files = vec![("api/net.rs".to_owned(), format!("fn f() {{ {body} }}\n"))];
+        assert!(!api_problems(&files).is_empty(), "passed: {body}");
+    }
+    for fine in [
+        "// window().fetch_with_str(u)\nfn f() {}",
+        "fn retained_window() {}",
+        "fn f() { let s = \"window\"; }",
+    ] {
+        let files = vec![("api/net.rs".to_owned(), fine.to_owned())];
+        assert_eq!(api_problems(&files), Vec::<String>::new(), "{fine}");
+    }
+}
+
+/// #744 r3: the client module may not rename `Transport` either way.
+#[test]
+fn t744r3_the_client_module_may_not_rename_transport() {
+    for statement in [
+        "pub use self::client::Transport as Carrier;",
+        "pub use self::client::{Request, Transport as Carrier};",
+        "pub use{self::client::Transport as Carrier};",
+        "use x::Other as Transport;",
+        "pub use self::client::r#Transport as Carrier;",
+    ] {
+        let files = vec![("api/mod.rs".to_owned(), format!("{statement}\n"))];
+        assert!(!api_problems(&files).is_empty(), "passed: {statement}");
+    }
+    let files = vec![(
+        "api/mod.rs".to_owned(),
+        "pub use self::client::{Request, Transport};\n".to_owned(),
+    )];
+    assert_eq!(api_problems(&files), Vec::<String>::new());
+}
+
+/// #744 r3: `(T)` is the type `T`, so the own-generic-parameter rule reads through balanced outer parentheses; a tuple,
+/// a call-like pair and an unbalanced text stay as they are.
+#[test]
+fn t744r3_a_parenthesised_self_type_is_the_generic_parameter() {
+    assert_eq!(unparenthesised("(T)"), "T");
+    assert_eq!(unparenthesised("((T))"), "T");
+    assert_eq!(unparenthesised("(T,)"), "(T,)");
+    assert_eq!(unparenthesised("(A,B)"), "(A,B)");
+    assert_eq!(unparenthesised("(A)(B)"), "(A)(B)");
+    assert_eq!(unparenthesised("()"), "()");
+    assert_eq!(unparenthesised("(T"), "(T");
+    assert_eq!(unparenthesised("T"), "T");
+    for bad in [
+        "impl<T: Same> Other for (T) {}",
+        "impl<T: Same> Other for ((T)) {}",
+        "impl<T: Same> Other for T {}",
+        "impl<T: Same> Other for (r#T) {}",
+    ] {
+        assert!(
+            !impl_header_problems("web.rs", bad).is_empty(),
+            "passed: {bad}"
+        );
+    }
+    for fine in [
+        "impl<T: Same> Other for (T,) {}",
+        "impl<T: Same> Other for Wrapper<T> {}",
+    ] {
+        assert_eq!(
+            impl_header_problems("web.rs", fine),
+            Vec::<String>::new(),
+            "{fine}"
+        );
+    }
+}
+
+/// #744 r3: every word of `TRANSPORT_DECLARATIONS` is reported. `fn`, `const` and `static` live in the value namespace
+/// and cannot shadow a trait, but the cost of reporting them is nothing and the list stays one rule.
+#[test]
+fn t744r3_every_declaration_word_named_transport_is_reported() {
+    for word in TRANSPORT_DECLARATIONS {
+        let found = scan("app.rs", &format!("{word} Transport {{}}\n")).problems;
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("declares an item named `Transport`")),
+            "`{word} Transport` passed: {found:?}"
+        );
+    }
+    for word in [
+        "trait", "mod", "struct", "union", "type", "fn", "const", "static",
+    ] {
+        assert!(
+            TRANSPORT_DECLARATIONS.contains(&word),
+            "{word} left the list"
+        );
     }
 }
