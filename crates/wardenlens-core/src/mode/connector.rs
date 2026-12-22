@@ -136,8 +136,16 @@ impl EgressError {
     #[must_use]
     pub const fn is_denial(&self) -> bool {
         match self {
-            Self::Denied { .. } | Self::DeniedAddress { .. } => true,
-            Self::Unreachable { .. } => false,
+            Self::Denied { .. }
+            | Self::DeniedAddress { .. }
+            | Self::DeniedMetadata { .. }
+            | Self::DatagramOnly { .. }
+            | Self::TooManyAnswers { .. } => true,
+            // A DNS outage passes: it must not end a camera's source for good.
+            Self::NoAnswers { .. }
+            | Self::ResolveFailed { .. }
+            | Self::ResolveTimedOut { .. }
+            | Self::Unreachable { .. } => false,
         }
     }
 }
