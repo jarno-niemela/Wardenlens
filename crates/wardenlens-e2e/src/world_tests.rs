@@ -538,6 +538,20 @@ async fn an_event_source_is_recorded_for_the_named_camera_only() {
     assert!(e.contains("cam-z is not seeded"), "{e}");
 }
 
+#[tokio::test]
+async fn the_storage_and_remote_state_are_the_initial_ones_until_seeded() {
+    use wardenlens_core::remote::{RemoteState, RemoteStatus as _};
+    use wardenlens_core::storage::{StorageSnapshot, StorageStatus as _};
+    let w = World::new();
+    assert_eq!(w.snapshot().await.unwrap(), StorageSnapshot::initial());
+    assert_eq!(w.remote_status().current(), RemoteState::Unknown);
+    let mut seeded = StorageSnapshot::initial();
+    seeded.quarantined_total = 7;
+    let w = w.with_storage(seeded).with_remote(RemoteState::Up);
+    assert_eq!(w.clone().snapshot().await.unwrap(), seeded);
+    assert_eq!(w.remote_status().current(), RemoteState::Up);
+}
+
 #[test]
 fn a_link_for_a_camera_that_is_not_seeded_or_not_an_id_is_refused() {
     use wardenlens_core::connection::FailureKind;

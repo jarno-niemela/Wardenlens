@@ -70,13 +70,16 @@ pub struct PageReady {
     pub recent: bool,
     /// The Cameras page's camera list: ready once it has answered, well or not (the page then shows its notice).
     pub cameras: Load,
+    /// `settings::page_load` of the Settings page.
+    pub settings: Load,
 }
 
 /// The value of the attribute for what the shell shows now, or `None` for "not ready: the attribute is absent".
 ///
 /// - `session` is the session state, `route` what the path resolves to, `live_ready` is [`live_data_ready`] of the
 ///   Live page, `archive_ready` is [`crate::archive::archive_data_ready`] of the Archive page and `recent_ready` is
-///   `recent::recent_data_ready` of the Recent page, `cameras` is how far the Cameras page's list has come (each is
+///   `recent::recent_data_ready` of the Recent page, `cameras` is how far the Cameras page's list has come, `settings` is
+///   [`crate::settings::page_load`] of the Settings page (each is
 ///   ignored for every other route), and `settling` is true from a change of layout or colour scheme until [`SETTLE_FRAMES`] frames have passed.
 /// - The bootstrap (`Loading`) is never ready. The two status pages and the login page are ready at once. A
 ///   signed-in user on `/login` and an anonymous one anywhere else are being redirected: not ready, the guard's
@@ -92,6 +95,7 @@ pub fn ready_value(
         archive: archive_ready,
         recent: recent_ready,
         cameras,
+        settings,
     } = pages;
     if settling {
         return None;
@@ -110,7 +114,9 @@ pub fn ready_value(
             Route::Section(Section::Cameras) => {
                 (cameras != Load::Loading).then_some(Section::Cameras.root())
             }
-            Route::Section(section) => Some(section.root()),
+            Route::Section(Section::Settings) => {
+                (settings != Load::Loading).then_some(Section::Settings.root())
+            }
         },
     }
 }
@@ -170,20 +176,23 @@ mod tests {
             Route::Section(Section::Settings),
         ];
         for settling in [false, true] {
-            for (live_ready, archive_ready, recent_ready, cameras) in [
-                (false, false, false, Load::Loading),
-                (true, false, false, Load::Loading),
-                (false, true, false, Load::Loading),
-                (false, false, true, Load::Loading),
-                (false, false, false, Load::Ready),
-                (false, false, false, Load::Failed),
-                (true, true, true, Load::Ready),
+            for (live_ready, archive_ready, recent_ready, cameras, settings) in [
+                (false, false, false, Load::Loading, Load::Loading),
+                (true, false, false, Load::Loading, Load::Loading),
+                (false, true, false, Load::Loading, Load::Loading),
+                (false, false, true, Load::Loading, Load::Loading),
+                (false, false, false, Load::Ready, Load::Loading),
+                (false, false, false, Load::Failed, Load::Loading),
+                (false, false, false, Load::Loading, Load::Ready),
+                (true, true, true, Load::Ready, Load::Loading),
+                (true, true, true, Load::Ready, Load::Ready),
             ] {
                 let pages = PageReady {
                     live: live_ready,
                     archive: archive_ready,
                     recent: recent_ready,
                     cameras,
+                    settings,
                 };
                 for route in routes {
                     let expect = |value: Option<&'static str>| if settling { None } else { value };
@@ -212,12 +221,14 @@ mod tests {
                         Route::Section(Section::Cameras) => {
                             (cameras != Load::Loading).then_some("cameras")
                         }
-                        Route::Section(s) => Some(s.root()),
+                        Route::Section(Section::Settings) => {
+                            (settings != Load::Loading).then_some("settings")
+                        }
                     };
                     assert_eq!(
                         ready_value(&active(), route, pages, settling),
                         expect(signed_in),
-                        "{route:?} live {live_ready} archive {archive_ready} recent {recent_ready} cameras {cameras:?} settling {settling}"
+                        "{route:?} live {live_ready} archive {archive_ready} recent {recent_ready} cameras {cameras:?} settings {settings:?} settling {settling}"
                     );
                 }
             }
@@ -227,18 +238,13 @@ mod tests {
     #[test]
     fn a_section_value_is_its_root_and_a_page_flag_gates_only_its_own_section() {
         for section in Section::ALL {
-            let want = Some(section.root());
             let got = ready_value(
                 &active(),
                 Route::Section(section),
                 PageReady::default(),
                 false,
             );
-            if section == Section::Settings {
-                assert_eq!(got, want, "{section:?} loads nothing");
-            } else {
-                assert_eq!(got, None, "{section:?} waits for its data");
-            }
+            assert_eq!(got, None, "{section:?} waits for its data");
         }
         // The Live flag does not ready the Archive page, nor the Archive flag the Live page.
         let archive = Route::Section(Section::Archive);
@@ -251,7 +257,8 @@ mod tests {
                     live: true,
                     archive: false,
                     recent: false,
-                    cameras: Load::Loading
+                    cameras: Load::Loading,
+                    settings: Load::Loading,
                 },
                 false
             ),
@@ -265,7 +272,8 @@ mod tests {
                     live: false,
                     archive: true,
                     recent: false,
-                    cameras: Load::Loading
+                    cameras: Load::Loading,
+                    settings: Load::Loading,
                 },
                 false
             ),
@@ -279,7 +287,8 @@ mod tests {
                     live: false,
                     archive: true,
                     recent: false,
-                    cameras: Load::Loading
+                    cameras: Load::Loading,
+                    settings: Load::Loading,
                 },
                 false
             ),
@@ -293,7 +302,8 @@ mod tests {
                     live: true,
                     archive: false,
                     recent: false,
-                    cameras: Load::Loading
+                    cameras: Load::Loading,
+                    settings: Load::Loading,
                 },
                 false
             ),
@@ -312,7 +322,8 @@ mod tests {
                     live: true,
                     archive: true,
                     recent: false,
-                    cameras: Load::Loading
+                    cameras: Load::Loading,
+                    settings: Load::Loading,
                 },
                 false
             ),
@@ -326,7 +337,8 @@ mod tests {
                     live: false,
                     archive: false,
                     recent: true,
-                    cameras: Load::Loading
+                    cameras: Load::Loading,
+                    settings: Load::Loading,
                 },
                 false
             ),
@@ -355,12 +367,34 @@ mod tests {
             archive: true,
             recent: true,
             cameras: Load::Loading,
+            settings: Load::Ready,
         };
         let value = |section, pages| ready_value(&active(), Route::Section(section), pages, false);
         assert_eq!(value(Section::Cameras, only_cameras), Some("cameras"));
         assert_eq!(value(Section::Cameras, all_others), None);
         for other in [Section::Live, Section::Archive, Section::Recent] {
             assert_eq!(value(other, only_cameras), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_flag_readies_only_the_settings_page() {
+        let only_settings = PageReady {
+            settings: Load::Ready,
+            ..PageReady::default()
+        };
+        let all_others = PageReady {
+            live: true,
+            archive: true,
+            recent: true,
+            cameras: Load::Ready,
+            settings: Load::Loading,
+        };
+        for section in Section::ALL {
+            let value = |pages| ready_value(&active(), Route::Section(section), pages, false);
+            let own = section == Section::Settings;
+            assert_eq!(value(only_settings).is_some(), own, "{section:?}");
+            assert_eq!(value(all_others).is_some(), !own, "{section:?}");
         }
     }
 

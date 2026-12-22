@@ -1,7 +1,7 @@
 //! The Live page (wasm only, task #303): the adaptive grid of camera tiles.
 //!
 //! Everything that is a decision lives in the pure `layout` and `tiles` modules and is tested natively; this file
-//! fetches the cameras (and the user's grid preferences), measures the grid area with a `ResizeObserver` and renders
+//! fetches the cameras (and has the user's grid preferences read), measures the grid area with a `ResizeObserver` and renders
 //! what the pure functions return. Video in tiles is task #305.
 
 use std::cell::Cell;
@@ -19,8 +19,8 @@ use leptos::wasm_bindgen::JsCast;
 use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
 
-use crate::api::ops::{GET_PREFERENCES, LIST_CAMERAS, LIST_EVENTS};
-use crate::api::types::{CameraDto, CameraList, EventDto, EventList, Preferences};
+use crate::api::ops::{LIST_CAMERAS, LIST_EVENTS};
+use crate::api::types::{CameraDto, CameraList, EventDto, EventList};
 use crate::app::ArchiveMemory;
 use crate::archive_open::opened_from_archive;
 use crate::event_link::EventLink;
@@ -28,6 +28,7 @@ use crate::event_stream::LinkState;
 use crate::layout::{Layout, Viewport, layout, more_count};
 use crate::motion::{ListingRead, Motion, MotionStore, RecapLedger, RecapStatus, recap_attribute};
 use crate::player::{Status, TileStream, page_capabilities, when_capabilities_known};
+use crate::preferences_owner::PreferencesOwner;
 use crate::ready::live_data_ready;
 use crate::recap::{RecapPlayer, RecapSignals};
 use crate::recorded::{EventSpans, playback_bar};
@@ -87,7 +88,9 @@ struct Motions {
     store: RwSignal<MotionStore>,
     /// The page's clock, UTC Unix milliseconds; moves every [`MOTION_TICK_SECONDS`].
     clock: RwSignal<i64>,
-    prefs: RwSignal<GridPrefs>,
+    /// Follows the application's one copy of the preferences (`preferences_owner`), so a change made on the Settings page shows
+    /// without a reload.
+    prefs: Memo<GridPrefs>,
     /// The tiles that hold a recap slot and the event each plays, worked out once per tick (`MotionStore::recap_holders`), so a
     /// tile looks itself up instead of walking the list.
     holders: Memo<BTreeMap<String, u64>>,
@@ -322,24 +325,6 @@ fn refresh_cameras(feed: Feed, force: bool) {
     });
 }
 
-fn fetch_preferences(
-    session: RwSignal<SessionState>,
-    prefs: RwSignal<GridPrefs>,
-    answered: RwSignal<bool>,
-) {
-    spawn_local(async move {
-        let result = authed_client(session)
-            .get::<Preferences>(&GET_PREFERENCES, &[], &[])
-            .await;
-        // A `401` ended the session inside the client (#640). Any other failure keeps the defaults.
-        if let Ok(p) = result {
-            prefs.set(GridPrefs::from_preferences(&p));
-        }
-        // The page may be gone by now.
-        let _ = answered.try_set(true);
-    });
-}
-
 /// Tile size and column count reach the stylesheet through the CSSOM, never a `style` attribute.
 fn publish_layout(grid_ref: NodeRef<leptos::html::Div>, layout_now: Memo<Layout>) {
     Effect::new(move |_| {
@@ -405,15 +390,18 @@ fn Notices(feed: Feed) -> impl IntoView {
 }
 
 /// The Live page, for the router.
-pub(crate) fn live_page(session: RwSignal<SessionState>) -> impl IntoView {
-    view! { <LivePage session /> }
+pub(crate) fn live_page(
+    session: RwSignal<SessionState>,
+    preferences: PreferencesOwner,
+) -> impl IntoView {
+    view! { <LivePage session preferences /> }
 }
 
 #[component]
-fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
+fn LivePage(session: RwSignal<SessionState>, preferences: PreferencesOwner) -> impl IntoView {
     let cameras = RwSignal::new(Vec::<CameraDto>::new());
     let load = RwSignal::new(Load::Loading);
-    let prefs = RwSignal::new(GridPrefs::default());
+    let prefs = preferences.grid();
     let size = RwSignal::new(None::<Viewport>);
     let now = RwSignal::new(now_ms());
     let grid_ref = NodeRef::<leptos::html::Div>::new();
@@ -446,7 +434,10 @@ fn LivePage(session: RwSignal<SessionState>) -> impl IntoView {
     };
     refresh_cameras(feed, false);
     let prefs_answered = RwSignal::new(false);
-    fetch_preferences(session, prefs, prefs_answered);
+    // A failed read keeps what the application knows, or the defaults. The page may be gone by the time it answers.
+    preferences.read(move |_| {
+        let _ = prefs_answered.try_set(true);
+    });
 
     // Motion (task #326): the events of the last two hours seed a store, which the event socket then keeps current; the page's
     // clock moves every second, so a window that has passed turns its tile idle.
