@@ -6,6 +6,6 @@ note in `docs/protocols/`.
 
 | Driver doc | Protocol note |
 |---|---|
-| `wardenlens-baichuan.md` (lands with #316) | `docs/protocols/baichuan.md` |
+| `wardenlens-baichuan.md` | `docs/protocols/baichuan.md` |
 | `wardenlens-onvif`: **missing** (#771; required on the first change to wire behaviour) | none yet |
 | `wardenlens-agentdvr`: **missing** (#771; required on the first change to wire behaviour) | none yet |
