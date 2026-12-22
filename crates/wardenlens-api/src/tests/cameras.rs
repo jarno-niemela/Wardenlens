@@ -106,6 +106,28 @@ async fn list_returns_cameras_with_state() {
     assert!(b["connection"].is_null());
 }
 
+/// #780: a camera with an event source says so on both routes and one without says `none`; the channel
+/// itself is not served.
+#[tokio::test]
+async fn event_source_says_whether_one_is_configured() {
+    use wardenlens_core::catalogue::EventSource;
+    let mut cases: Vec<(Option<EventSource>, &str)> = vec![(None, "none")];
+    cases.extend(EventSource::ALL.map(|s| (Some(s), "configured")));
+    for (source, wire) in cases {
+        let dir = FakeDirectory {
+            cameras: vec![camera("cam-a", "192.0.2.10", None).with_event_source(source)],
+            ..FakeDirectory::default()
+        };
+        let (app, auth) = app_of(dir, FakeStatus::default());
+        let (_, one) = fetch(&app, "/api/v1/cameras/cam-a", Some(&auth)).await;
+        let (_, list) = fetch(&app, "/api/v1/cameras", Some(&auth)).await;
+        let one: serde_json::Value = serde_json::from_str(&one).unwrap();
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        assert_eq!(one["event_source"], wire, "{source:?}");
+        assert_eq!(list["cameras"][0]["event_source"], wire, "{source:?}");
+    }
+}
+
 #[tokio::test]
 async fn empty_list_is_ok() {
     let (app, auth) = app_of(FakeDirectory::default(), FakeStatus::default());

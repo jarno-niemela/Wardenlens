@@ -1204,6 +1204,10 @@ committed JSON Schema `crates/wardenlens-api/events-ws.schema.json` of section 9
 describe WebSocket frames. This is what lets **ADR 0010 section 7 check 1** pass for the `Ws` op (`paths[path][method]` exists,
 `GET`, path under `/api/v1/`); the frames are validated against the schema file (check 7, ruling R4), never against OpenAPI. The WebSocket upgrade route is **not** part of any other socket's contract.
 
+The camera resource (`GET /api/v1/cameras` and `/{id}`) says in `event_source` (`configured` or `none`, #780) whether `serve`
+built a `SignalSource` for the camera at start-up, so a client can explain a camera that never has events. It is the outcome of
+that decision, carried on the `Camera`, not a second look at the catalogue, and it says nothing about the source's health.
+
 ## Measurements
 
 All on this host, synthetic data only, in directories made with `mktemp -d` (under the session scratchpad, except M5, which needs a real disk and used `/var/tmp`
