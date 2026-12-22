@@ -6,6 +6,7 @@
 - Number: `docs/adr/0012-*` did not exist on `origin/main` at `855b8ee` (0013 is #279, 0014 is #345 and 0015 is #372, all not yet
   merged; 0016 is merged), so the ticket's number is used.
 - Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources (section 5.1 here).
+- Amended by #282 (controller ruling on `docs/protocols/dahua-cgi.md` note Q4, 2026-12-21): the Dahua multipart parser tolerates a missing blank line and a missing or wrong `Content-Length`; the delimiter decides where a part ends (section 5.2 here).
 - Amends:
   - **ADR 0002 section 4** ("Do not use the cloud-password API"; "do not store the cloud password"): owner ruling 2026-11-28 and
     decision D3 override it. A vendor cloud account the user opts into is allowed (section 7 here). Section 2 of ADR 0002 ("Enable the
@@ -318,6 +319,20 @@ these rows to it in their PRs):
 - **Parser limits:** boundary at most **70** bytes (RFC 2046); a part's header block at most **8 KiB** and **32** headers; a part's body
   at most **8 KiB** (a real part is about 190 bytes, ADR 0002); at most **256** parts per second processed; a `Content-Length` that
   disagrees with the body, a missing boundary or a non-`text/plain` part closes the stream and reconnects.
+  **Amended by #282 (controller ruling on note Q4; the words above are kept):** the **delimiter is authoritative** for where a part ends and
+  `Content-Length` is optional. A part whose headers lack the blank line is accepted (the header block ends at the first line that is not a
+  `Name: value` line, and that search never crosses the next delimiter). A `Content-Length` that disagrees with the delimiter-delimited body
+  is **counted** (`Stats::length_mismatches`), no longer fatal, and the delimiter-delimited body is used. The one exception is the
+  early emit: a part is emitted before its delimiter only when its `Content-Length` bytes have arrived **and the byte right after them
+  is a line end** (CRLF or LF; a lone CR waits for one more byte), because the camera sends nothing after a body until the next part
+  and the event would otherwise wait for it. If the byte after the counted bytes is anything else the length is wrong: no early emit,
+  the part ends at the delimiter, its delimiter-delimited body is used and the mismatch is counted. A length that happens to end at a
+  line end inside a longer body still cuts that body there (the part is emitted at that line end, the rest is skipped and counted):
+  firmware that sends such a length is not told apart from a correct one. One delimiter rule applies in every parser state: a line that
+  is exactly `--b` or `-- b` (optionally closed by `--`) is a delimiter, a line that starts with those bytes and goes on
+  (`--bX`, `--b--X`, `--b `) is a `MalformedDelimiter` error, anything else is text. The cap is unchanged: a part body larger than **8 KiB**, found by the delimiter or claimed by
+  `Content-Length`, a missing boundary, a non-numeric or duplicate `Content-Length` and a non-`text/plain` part still close the stream and reconnect.
+  Accepted forms: `--b`, `-- b`, LF-only line ends. Driver doc: `docs/drivers/wardenlens-dahua.md`.
 - **Liveness:** `heartbeat=` is not honoured (ADR 0002 risk 3), a quiet scene held 330 s with no event, so read-idle is not a signal.
   TCP keepalive **30/10/3** plus **one** short request `GET /cgi-bin/magicBox.cgi?action=getSystemInfo` every **60 s** (5 s timeout,
   one connection, the second budget slot of 3.4): **two consecutive failures** emit `Lost` and reconnect. A refusal (above) ends the
