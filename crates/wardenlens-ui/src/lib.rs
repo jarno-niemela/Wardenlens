@@ -6,6 +6,7 @@
 pub mod api;
 pub mod archive;
 pub mod archive_open;
+pub mod cameras;
 pub mod day;
 pub mod event_share;
 pub mod event_stream;
@@ -25,6 +26,8 @@ pub mod timeline;
 mod app;
 #[cfg(target_arch = "wasm32")]
 mod archive_view;
+#[cfg(target_arch = "wasm32")]
+mod cameras_page;
 #[cfg(target_arch = "wasm32")]
 mod event_link;
 #[cfg(target_arch = "wasm32")]

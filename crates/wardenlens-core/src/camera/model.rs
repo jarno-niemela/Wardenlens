@@ -3,6 +3,8 @@
 use std::fmt;
 use std::num::NonZeroU16;
 
+use crate::catalogue::EventSource;
+
 use super::{CameraError, CameraId, DisplayName, Host, ModelRef, RtspPath, StreamRole};
 
 /// The standard RTSP port.
@@ -74,6 +76,7 @@ pub struct Camera {
     port: NonZeroU16,
     streams: StreamSet,
     allow_basic_auth: bool,
+    event_source: Option<EventSource>,
 }
 
 impl Camera {
@@ -95,7 +98,23 @@ impl Camera {
             port,
             streams,
             allow_basic_auth: false,
+            event_source: None,
         }
+    }
+
+    /// Records the event channel the service listens to for this camera. Whoever builds the event
+    /// sources sets it from what was built; nothing else decides it. `None` by default.
+    #[must_use]
+    pub fn with_event_source(mut self, source: Option<EventSource>) -> Self {
+        self.event_source = source;
+        self
+    }
+
+    /// The channel of the event source configured for this camera, or `None` when it has none, so
+    /// that no event of it can arrive. It says nothing about whether the source works.
+    #[must_use]
+    pub fn event_source(&self) -> Option<EventSource> {
+        self.event_source
     }
 
     /// Sets the per-camera opt-in to Basic authentication (ADR 0002 item 15). Off by default.
@@ -196,6 +215,17 @@ mod tests {
         assert!(on.allow_basic_auth());
         assert_ne!(c, on);
         assert!(!on.with_allow_basic_auth(false).allow_basic_auth());
+    }
+
+    #[test]
+    fn a_camera_has_no_event_source_until_one_is_recorded() {
+        let c = cam("192.0.2.1", 554, "/a", None);
+        assert_eq!(c.event_source(), None);
+        for source in EventSource::ALL {
+            let with = c.clone().with_event_source(Some(source));
+            assert_eq!(with.event_source(), Some(source));
+            assert_eq!(with.with_event_source(None), c);
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@ fn cam(id: &str) -> CameraDto {
             sub: None,
         },
         allow_basic_auth: false,
+        event_source: wardenlens_ui::api::types::EventSourceState::None,
         connection: None,
     }
 }
