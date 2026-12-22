@@ -174,6 +174,8 @@ enum PanicsAfterOne {
     Quiet,
 }
 
+impl EventDriver for PanicsAfterOne {}
+
 impl SignalSource for PanicsAfterOne {
     async fn next(&mut self) -> Result<SourceItem, SourceError> {
         let Self::Panics(done) = self else {

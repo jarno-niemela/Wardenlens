@@ -59,6 +59,8 @@ use wardenlens_core::events::SignalState;
 /// A source that yields one `Active` and then panics.
 struct PanicsAfterOne(bool);
 
+impl EventDriver for PanicsAfterOne {}
+
 impl SignalSource for PanicsAfterOne {
     fn next(
         &mut self,

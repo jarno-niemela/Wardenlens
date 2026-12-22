@@ -54,6 +54,7 @@ mod adversary_344_r3;
 mod adversary_344_r4;
 mod adversary_r2;
 mod adversary_r3;
+mod baichuan_783;
 mod bounds;
 mod bounds_paused;
 mod close_601;
@@ -307,7 +308,7 @@ impl Site {
         S: StreamSource,
         L: Accept,
         U: VolumeUsage + Send + 'static,
-        E: wardenlens_core::events::SignalSource + Send + 'static,
+        E: EventDriver + Send + 'static,
     {
         let index = Index::open(self.config.database_path()).unwrap();
         let (stop, rx) = oneshot::channel::<()>();

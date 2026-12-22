@@ -27,6 +27,7 @@
   and 30 of 4.4, and the message subset, limits, liveness and configurator rules of 5.1. Each amended place says "Amended by #316". The
   protocol facts are in `docs/protocols/baichuan.md` (the note) and what is implemented is in `docs/drivers/wardenlens-baichuan.md`.
 - **Amended by #317:** section 1 (`secrecy`) and section 5.1 (which login answers are refusals, and how often a login is sent).
+- **Amended by #783:** section 3.2 (one event session per camera) and section 5.4 (the refusal is kept in memory for now).
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
@@ -170,6 +171,10 @@ pub trait ChangeJournal { /* async: insert_proposed, transition(id, from, to, ac
 | a required protocol missing, or a driver not built | the plan omits it and reports `driver_missing` in health; **never** a guess from the vendor name |
 | a model not in the catalogue | no vendor driver; ingest only |
 | a camera that is **restreamed, not driven** (ADR 0013, #279: not merged) | `plan_drivers` takes a `restreamed: bool` input and returns **no drivers** for such a camera; ADR 0013 decides what makes a camera restreamed, this ADR only fixes that the input exists and wins over the table above |
+
+**Amended by #783: one event session per camera.** An entry that lists more than one event channel gets one source: the vendor's
+own channel first, ONVIF as the fallback (ADR 0002, Decision), also when the vendor channel's protocol has no port in the entry.
+The decision is `event_channel` in `cli` until `plan_drivers` exists.
 
 **3.3 Catalogue tests (TEST-9, in core; they fail the gate):** (a) every `EventSource` of every entry has its protocol in the entry;
 (b) an entry has **at most one** vendor-native protocol; (c) every `configurable` feature is implemented by that protocol's driver
@@ -390,6 +395,9 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   bytes**; a changed credential gives exactly one new attempt; the retry route resets the budget and a second retry within 60 s is `429`; the
   refusal survives a restart (it is a row); deleting the camera removes its rows (cascade); a mutation that forces the comparison "equal" or
   "different" fails one of these; the index and every log are scanned for the seeded password and user name.
+- **Amended by #783 (Baichuan in `serve`).** The rule at each attempt is in force with this fingerprint, but the table, the vault key
+  and the admin route do not exist yet (#324): the refused fingerprint and a random key live in memory. So a refusal does **not**
+  survive a restart of the service: each start may send the refused credential **once**. The table and the key replace that.
 - **Residual:** if the vault (and with it the key) is lost, every fingerprint differs and each refused camera gets **one** extra authentication
   once (open risk 16).
 

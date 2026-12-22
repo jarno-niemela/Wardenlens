@@ -277,6 +277,8 @@ pub(super) fn scripted() -> (tokio::sync::mpsc::UnboundedSender<ScriptItem>, Scr
     (tx, Scripted(rx))
 }
 
+impl EventDriver for Scripted {}
+
 impl SignalSource for Scripted {
     async fn next(&mut self) -> Result<SourceItem, SourceError> {
         match self.0.recv().await {

@@ -26,7 +26,8 @@
 //! panicked is treated like one that failed for good (its events close as `source_lost`).
 //!
 //! **Shutdown order** ([`Service::stop`]), stated here because the tests pin it:
-//! 1. the sources stop (their tasks are cancelled and joined), so nothing new reaches the engine;
+//! 1. the sources stop (their tasks are cancelled, close their sessions, at most 2 s for Baichuan and
+//!    all at the same time, and are joined), so nothing new reaches the engine;
 //! 2. the engine drains what the sources already sent and feeds `Shutdown`: every open event closes
 //!    as `restart` (a truncated event), published to the feed and queued for the store. The engine
 //!    runs until this step, however many sources have ended before it: the orchestrator holds an
@@ -39,6 +40,8 @@
 //!    caller (`stop_all`) awaits it before the service returns, so the index, held by the same
 //!    service, is closed after the last event is persisted.
 
+mod baichuan;
+mod driver;
 mod engine_task;
 mod hub;
 mod maintenance;
@@ -52,14 +55,20 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use wardenlens_core::camera::CameraId;
+#[cfg(test)]
+use wardenlens_core::events::SignalSource;
 use wardenlens_core::events::{
     Engine, EnginePolicy, EventCursor, EventFilter, EventLimit, EventListError, EventLister,
-    EventPage, EventSource, EventStore, EventSubscribe, SignalSource, Subscription,
+    EventPage, EventSource, EventStore, EventSubscribe, Subscription,
 };
 use wardenlens_core::storage::StorageSnapshot;
 use wardenlens_core::time::{Clock, UnixMs};
 use wardenlens_ingest::{CancelToken, InstantClock};
 
+pub(crate) use self::baichuan::{
+    BaichuanEvents, FingerprintKey, FingerprintKeyUnavailable, Parts as BaichuanParts,
+};
+pub(crate) use self::driver::{CameraEvents, EventDriver};
 pub(crate) use self::hub::{BroadcastFeed, Hub};
 pub(crate) use self::maintenance::Cadence;
 pub(crate) use self::writer::Fault;
@@ -144,6 +153,9 @@ impl SignalSource for NoSource {
         match *self {}
     }
 }
+
+#[cfg(test)]
+impl EventDriver for NoSource {}
 
 /// Knobs with production defaults; tests shrink them.
 #[derive(Clone, Copy)]
@@ -231,7 +243,7 @@ pub(crate) fn start<E>(
     tuning: Tuning,
 ) -> (Service, Ports)
 where
-    E: SignalSource + Send + 'static,
+    E: EventDriver + Send + 'static,
 {
     let hub = Arc::new(Hub::new());
     let ports = Ports::new(index.clone(), Arc::clone(&hub));
@@ -265,7 +277,7 @@ impl Service {
     where
         S: EventStore + Send + Sync + 'static,
         S::Error: Send + Fault + 'static,
-        E: SignalSource + Send + 'static,
+        E: EventDriver + Send + 'static,
     {
         let cancel = CancelToken::new();
         let task = tokio::spawn(orchestrate(
@@ -380,7 +392,7 @@ fn log_ended(task: &'static str, camera: Option<&CameraId>, e: &JoinError) {
 /// Runs one source's pump as a child task and **supervises** it: a pump that panics is reported at
 /// once and treated like a source that failed for good, so its events close as `source_lost` and
 /// do not stay open until `max_open`.
-async fn supervise<E: SignalSource + Send + 'static>(
+async fn supervise<E: EventDriver + Send + 'static>(
     input: EventInput<E>,
     intake: mpsc::Sender<engine_task::Item>,
     stop: CancelToken,
@@ -424,7 +436,7 @@ async fn orchestrate<S, E>(
 ) where
     S: EventStore + Send + Sync + 'static,
     S::Error: Send + Fault + 'static,
-    E: SignalSource + Send + 'static,
+    E: EventDriver + Send + 'static,
 {
     let (wall, mono) = (inputs.wall.clone(), inputs.mono);
     let Some(first_id) = startup(&*store, &wall, &tuning, &cancel).await else {
