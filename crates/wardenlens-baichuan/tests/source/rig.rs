@@ -319,6 +319,10 @@ pub(crate) fn alarm(events: &[(u16, &str, &str)]) -> String {
 }
 
 impl Camera {
+    pub(crate) fn over(wire: DuplexStream, level: u8) -> Self {
+        Self::new(wire, level)
+    }
+
     fn new(wire: DuplexStream, level: u8) -> Self {
         let nonce = Nonce::new(NONCE).expect("nonce");
         let session = match level {
@@ -509,6 +513,10 @@ pub(crate) fn rig() -> Rig {
 }
 
 impl Rig {
+    pub(crate) fn parts(&mut self) -> (&mut Source, &mut mpsc::UnboundedReceiver<DuplexStream>) {
+        (&mut self.src, &mut self.cameras)
+    }
+
     /// Runs `next` beside a script for the next connection the source opens.
     pub(crate) async fn with_camera<T, F>(
         &mut self,
