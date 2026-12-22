@@ -1,0 +1,23 @@
+[package]
+name = "wardenlens-baichuan"
+description = "Baichuan (Reolink media port) codec: frame header, body ciphers, login digest and typed XML bodies. Pure, no I/O (ADR 0012)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+# ADR 0012 section 4.1: MD5 from `md-5`, AES-128-CFB128 from `aws-lc-rs`, XML from `quick-xml`, all already in
+# Cargo.lock. `zeroize` (also locked, a dependency of `secrecy`) wipes the digest and key buffers this crate owns.
+[dependencies]
+thiserror.workspace = true
+quick-xml = { version = "0.42", default-features = false }
+md-5 = { version = "0.10.6", default-features = false }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
