@@ -723,6 +723,12 @@ fn a_refused_request_is_a_denial_and_a_failed_connection_is_not() {
             },
             true,
         ),
+        (EgressError::DeniedMetadata { mode, purpose }, true),
+        (EgressError::DatagramOnly { mode, purpose }, true),
+        (EgressError::TooManyAnswers { mode, purpose }, true),
+        (EgressError::NoAnswers { mode, purpose }, false),
+        (EgressError::ResolveFailed { mode, purpose }, false),
+        (EgressError::ResolveTimedOut { mode, purpose }, false),
         (EgressError::Unreachable { mode, purpose }, false),
     ];
     for (e, denial) in table {
