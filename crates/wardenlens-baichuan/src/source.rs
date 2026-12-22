@@ -18,19 +18,27 @@
 //!
 //! # Permanent failures
 //!
-//! * Any login reply status other than 200: [`SourceError::CredentialsRefused`]. A retry could
-//!   lock the camera account, so the source never tries again (ADR 0012 5.1, 5.4).
+//! * Any reply to the login other than a 24-byte header with status 200:
+//!   [`SourceError::CredentialsRefused`]. A retry could lock the camera account, so the source
+//!   never tries again (ADR 0012 5.1, 5.4).
 //! * The connector denies the request: [`SourceError::EgressDenied`].
 //! * After [`BaichuanSource::close`], [`SourceError::Closed`].
 //!
 //! Every later call returns the same error and opens no connection. Restarting is the owner's
-//! decision (#324): it builds a new source.
+//! decision (#783): it builds a new source.
+//!
+//! # Logins without an answer
+//!
+//! A login that got neither a 200 nor a refusal does not end the source, but it slows it down:
+//! see [`BaichuanSource::login_hold`].
 //!
 //! # Cancellation
 //!
 //! Dropping a `next` future that waits for a retry or for the camera loses nothing. Dropped during
-//! a connection attempt it abandons that login, and during a write it leaves half a request, so
-//! the owner drops the source after cancelling and does not race `next` in a loop.
+//! a connection attempt it abandons the attempt: the next call records it as failed
+//! ([`SessionError::Abandoned`]) and waits like after any other failure, and a login that was
+//! being sent counts as one without an answer. Dropped while a keep-alive is written it leaves
+//! half a request, which costs the connection.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -50,10 +58,12 @@ use wardenlens_core::mode::{Connector, EgressPurpose, EgressRequest};
 use wardenlens_core::time::{Clock, DurationMs, MonoMs, MonotonicClock};
 
 use crate::cipher::Session;
-use crate::frame::{Frame, MsgId};
+use crate::counters::{BaichuanCounters, add};
+use crate::frame::MsgId;
 use crate::handshake::{Encryption, Login, Record, Subscribed, accepted, run};
 use crate::header::Tag;
-use crate::link::{Clocks, Link, Stamp, Taken, WRITE_TIMEOUT, duration};
+use crate::link::{Clocks, Link, Stamp, Taken, WRITE_TIMEOUT, duration, reply_id};
+use crate::logins::{Ended, Logins};
 use crate::motion::motion_level;
 use crate::request::Request;
 use crate::session_error::{SessionError, Step};
@@ -96,48 +106,6 @@ impl fmt::Debug for Target {
     }
 }
 
-/// What the source ignored, dropped or found weakened, since it was built. All saturate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub struct BaichuanCounters {
-    /// Frames with a message id outside the subset, skipped undecrypted (note 10.1).
-    pub unknown_messages: u64,
-    /// Frames with a known id that answer no pending request, or came out of turn.
-    pub unexpected_messages: u64,
-    /// Frames over [`MAX_FRAMES_PER_SECOND`](crate::MAX_FRAMES_PER_SECOND), dropped unread.
-    pub dropped_frames: u64,
-    /// Nonce replies that chose less than AES ([`Encryption::is_downgrade`]).
-    pub downgraded_logins: u64,
-    /// Pushes that announced a binary payload, not read (note 4).
-    pub binary_messages: u64,
-    /// Alarm events of other channels.
-    pub other_channel_events: u64,
-    /// Alarm events without a usable channel or status, or over the limit.
-    pub skipped_events: u64,
-    /// Elements of a push that are not modelled.
-    pub ignored_elements: u64,
-    /// `status` and `AItype` tokens of an unknown kind.
-    pub other_tokens: u64,
-    /// Tokens over the length or count limit.
-    pub dropped_tokens: u64,
-    /// Signals dropped because the wall clock was outside 2000 to 2099.
-    pub unstamped_signals: u64,
-}
-
-impl BaichuanCounters {
-    /// Counts a frame nobody asked for.
-    pub(crate) fn skip(&mut self, frame: &Frame<'_>) {
-        match frame.msg_id() {
-            MsgId::Unknown(_) => add(&mut self.unknown_messages, 1),
-            _ => add(&mut self.unexpected_messages, 1),
-        }
-    }
-}
-
-pub(crate) fn add(counter: &mut u64, n: usize) {
-    *counter = counter.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-}
-
 struct Live<S> {
     link: Link<S>,
     session: Session,
@@ -157,12 +125,13 @@ pub struct BaichuanSource<C: Connector, K, W, M, J> {
     policy: ConnectionPolicy,
     state: ConnectionState,
     live: Option<Live<C::Stream>>,
-    /// At most `Connected` plus one early signal: filled only when empty.
+    /// At most `Connected` plus two early signals: filled only when empty.
     pending: VecDeque<SourceItem>,
     fatal: Option<SourceError>,
     last_error: Option<SessionError>,
     encryption: Option<Encryption>,
     counters: BaichuanCounters,
+    logins: Logins,
 }
 
 impl<C: Connector, K, W, M, J> fmt::Debug for BaichuanSource<C, K, W, M, J> {
@@ -193,11 +162,13 @@ impl<C: Connector, K, W, M, J> BaichuanSource<C, K, W, M, J> {
             last_error: None,
             encryption: None,
             counters: BaichuanCounters::default(),
+            logins: Logins::default(),
         }
     }
 
     /// Where the connection is. After a permanent failure it is `Degraded` with the failure's
-    /// kind and a retry that is never due. Not meaningful after [`Self::close`].
+    /// kind and a retry that is never due. The retry time is the backoff's: [`Self::login_hold`]
+    /// may be later. Not meaningful after [`Self::close`].
     #[must_use]
     pub fn state(&self) -> ConnectionState {
         self.state
@@ -207,6 +178,26 @@ impl<C: Connector, K, W, M, J> BaichuanSource<C, K, W, M, J> {
     #[must_use]
     pub fn last_error(&self) -> Option<&SessionError> {
         self.last_error.as_ref()
+    }
+
+    /// Logins in a row that were sent and not answered with 200, one in flight included. Only a
+    /// 200 resets it.
+    #[must_use]
+    pub fn unconfirmed_logins(&self) -> u32 {
+        self.logins.unconfirmed()
+    }
+
+    /// The time before which no attempt begins, whatever the backoff says; `None` when only the
+    /// backoff counts. It is the later of:
+    ///
+    /// * [`UNCONFIRMED_LOGIN_WAIT`](crate::UNCONFIRMED_LOGIN_WAIT) after the latest login, when
+    ///   [`MAX_QUICK_UNCONFIRMED_LOGINS`](crate::MAX_QUICK_UNCONFIRMED_LOGINS) or more in a row
+    ///   were unconfirmed;
+    /// * [`LOGIN_WINDOW`](crate::LOGIN_WINDOW) after the oldest of the latest
+    ///   [`MAX_LOGINS_PER_WINDOW`](crate::MAX_LOGINS_PER_WINDOW) logins (it may be in the past).
+    #[must_use]
+    pub fn login_hold(&self) -> Option<MonoMs> {
+        self.logins.hold()
     }
 
     /// The encryption level of the latest nonce reply.
@@ -252,12 +243,16 @@ where
         self.state = transition(self.state, event, now, &self.policy, &mut self.jitter);
     }
 
-    /// Waits out the delay core chose, then moves to `Connecting`.
+    /// Waits out the delay core chose and the login limits, then moves to `Connecting`. Every
+    /// attempt passes here.
     async fn wait_for_retry(&mut self) {
-        let deadline = match self.state {
-            ConnectionState::Backoff { until, .. } => until,
-            ConnectionState::Degraded { next_retry, .. } => next_retry,
-            _ => return,
+        let backoff = match self.state {
+            ConnectionState::Backoff { until, .. } => Some(until),
+            ConnectionState::Degraded { next_retry, .. } => Some(next_retry),
+            _ => None,
+        };
+        let Some(deadline) = backoff.max(self.logins.hold()) else {
+            return;
         };
         let wait = deadline.saturating_duration_since(self.clocks.now());
         sleep(duration(wait)).await;
@@ -267,6 +262,17 @@ where
 
     /// Ends the connection with `e`: `Lost` once, then a retry or the end of the source.
     fn fail(&mut self, e: SessionError) {
+        let e = match self.logins.end() {
+            // The error is how the attempt ended after the camera had refused.
+            Ended::Refused(status) if e.failure_kind() != FailureKind::Auth => {
+                SessionError::LoginRefused(status)
+            }
+            Ended::Unconfirmed if e.failure_kind() != FailureKind::Auth && self.logins.slowed() => {
+                add(&mut self.counters.slowed_logins, 1);
+                e
+            }
+            _ => e,
+        };
         let kind = e.failure_kind();
         let at = self.clocks.clamped();
         if self.live.take().is_some() {
@@ -321,13 +327,18 @@ where
             Record {
                 counters: &mut self.counters,
                 encryption: &mut self.encryption,
+                logins: &mut self.logins,
             },
         )
         .await
     }
 
     async fn step_down(&mut self) {
+        if self.logins.in_attempt() {
+            return self.fail(SessionError::Abandoned);
+        }
         self.wait_for_retry().await;
+        self.logins.begin();
         let Subscribed {
             link,
             session,
@@ -350,7 +361,10 @@ where
             source: EventSource::Baichuan,
             at,
         });
-        if let Some((level, at)) = early {
+        if let Some(at) = early.first_active {
+            self.report(true, at);
+        }
+        if let Some((level, at)) = early.last {
             self.report(level, at);
         }
     }
@@ -363,8 +377,10 @@ where
         if live.level == Some(level) {
             return;
         }
-        // A signal that cannot be stamped was not yielded, so the level is not remembered.
+        // A signal that cannot be stamped is not yielded, so what was yielded before is no longer
+        // the level: forget it, and the next push is reported whatever it says.
         let Some(wall) = at.wall else {
+            live.level = None;
             add(&mut self.counters.unstamped_signals, 1);
             return;
         };
@@ -395,7 +411,7 @@ where
         let taken = live
             .link
             .take(&mut self.counters, |frame, at, counters| match waiting {
-                Some((tag, _)) if Link::<C::Stream>::answers(frame, MsgId::KeepAlive, tag) => {
+                Some((tag, _)) if frame.header.reply_id() == reply_id(MsgId::KeepAlive, tag) => {
                     accepted(frame).map(|()| None)
                 }
                 _ if frame.msg_id() == MsgId::Push => {

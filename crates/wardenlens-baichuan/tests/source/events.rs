@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use wardenlens_baichuan::{BodyError, Encryption, LongClass, SessionError, Tag, Variant};
 use wardenlens_core::connection::ConnectionState;
 use wardenlens_core::events::{EventSource, SignalSource as _, SourceItem};
+use wardenlens_core::time::{MonoMs, UnixMs};
 
 use crate::rig::{Rig, WALL0, advance, cam, long, lost, motion, paused, rig};
 
@@ -101,6 +102,163 @@ fn a_level_pushed_before_the_subscribe_reply_follows_connected() {
             .await;
         assert!(matches!(item, Ok(SourceItem::Connected { .. })));
         assert_eq!(r.item().await, motion(true, r.now()));
+    });
+}
+
+/// Orders of levels before the reply: the first motion and the last level are kept.
+#[test]
+fn a_short_motion_before_the_subscribe_reply_does_not_vanish() {
+    paused(async {
+        for (levels, want) in [
+            (vec![true, false], vec![(true, 0), (false, 1)]),
+            (vec![false, true, false], vec![(true, 1), (false, 2)]),
+            (vec![true, false, true], vec![(true, 0)]),
+            (vec![true, true], vec![(true, 0)]),
+            (vec![false, false], vec![(false, 1)]),
+            (vec![true, false, true, false], vec![(true, 0), (false, 3)]),
+        ] {
+            let mut r = rig();
+            let mut pushed_at = vec![];
+            for n in 0..levels.len() {
+                let mut at = r.now();
+                let ms = 100 * u64::try_from(n).unwrap();
+                at.mono = MonoMs::from_millis(ms);
+                at.wall = UnixMs::new(WALL0 + i64::try_from(ms).unwrap()).unwrap();
+                pushed_at.push(at);
+            }
+            let pushes = levels.clone();
+            let (item, _camera) = r
+                .with_camera(|mut c| async move {
+                    let subscribe = c.until_subscribe().await;
+                    for on in pushes {
+                        c.motion(on).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    c.reply(subscribe, 200).await;
+                    c
+                })
+                .await;
+            assert!(matches!(item, Ok(SourceItem::Connected { .. })));
+            for (on, n) in want {
+                let at = pushed_at[n];
+                assert_eq!(r.item().await, motion(on, at), "{levels:?}");
+            }
+            idle(&mut r).await;
+        }
+    });
+}
+
+enum Want {
+    Ends,
+    Nothing,
+    Level(bool),
+}
+
+fn event(channel: &str, status: &str) -> String {
+    format!("<AlarmEvent>{channel}{status}</AlarmEvent>")
+}
+
+/// A `status` of `n` distinct tokens and then `last`.
+fn status(n: usize, last: &str) -> String {
+    let mut tokens: Vec<String> = (0..n).map(|k| format!("k{k}")).collect();
+    tokens.push(last.to_owned());
+    format!("<status>{}</status>", tokens.join(","))
+}
+
+/// Unreadable parts of a push, by whether they may hide a stop of channel 0.
+fn unreadable() -> Vec<(&'static str, String, Want)> {
+    use Want::{Ends, Level, Nothing};
+    const OURS: &str = "<channelId>0</channelId>";
+    const OTHER: &str = "<channelId>1</channelId>";
+    let (stop, md) = (status(0, "none"), status(0, "MD"));
+    let too_long = "x".repeat(65);
+    let no_status = event(OURS, "");
+    let ai = format!(
+        "{stop}<AItype>{}z</AItype>",
+        "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,"
+    );
+    let full = event(OTHER, &stop).repeat(128);
+    vec![
+        ("ours, no status", no_status.clone(), Ends),
+        ("no channel", event("", &stop), Ends),
+        (
+            "bad channel",
+            event("<channelId>+0</channelId>", &stop),
+            Ends,
+        ),
+        ("then a stop", no_status.clone() + &event(OURS, &stop), Ends),
+        ("after a stop", event(OURS, &stop) + &no_status, Ends),
+        ("beside MD", no_status + &event(OURS, &md), Level(true)),
+        ("other, no status", event(OTHER, ""), Nothing),
+        (
+            "other, then a stop",
+            event(OTHER, "") + &event(OURS, &stop),
+            Level(false),
+        ),
+        ("truncated", event(OURS, &status(16, "z")), Ends),
+        ("full", event(OURS, &status(15, "z")), Level(false)),
+        (
+            "MD past the limit",
+            event(OURS, &status(40, "MD")),
+            Level(true),
+        ),
+        ("too long", event(OURS, &status(0, &too_long)), Ends),
+        (
+            "too long, then MD",
+            event(OURS, &status(0, &format!("{too_long},MD"))),
+            Level(true),
+        ),
+        ("other truncated", event(OTHER, &status(16, "z")), Nothing),
+        ("AItype truncated", event(OURS, &ai), Level(false)),
+        ("128 events", full.clone(), Nothing),
+        ("ours is event 129", full + &event(OURS, &stop), Ends),
+    ]
+}
+
+#[test]
+fn a_push_that_may_hide_a_stop_ends_the_session_and_no_other_does() {
+    paused(async move {
+        for (name, events, want) in unreadable() {
+            for open in [false, true] {
+                let mut r = rig();
+                let mut camera = r.connect().await;
+                camera.motion(open).await;
+                assert_eq!(r.item().await, motion(open, r.now()));
+                let body = crate::rig::xml(&format!("<AlarmEventList>{events}</AlarmEventList>"));
+                let push = camera.frame(long(33, 200, 0, Tag::default(), body.len()), &body);
+                camera.send(&push).await;
+                match want {
+                    Want::Ends => {
+                        assert_eq!(r.item().await, lost(r.now()), "{name}");
+                        assert_eq!(r.src.last_error(), Some(&SessionError::UnreadableEvent));
+                    }
+                    Want::Level(on) if on != open => {
+                        assert_eq!(r.item().await, motion(on, r.now()), "{name}");
+                    }
+                    Want::Level(_) | Want::Nothing => idle(&mut r).await,
+                }
+            }
+        }
+    });
+}
+
+/// The level told before the dropped signal is forgotten, whichever push comes next.
+#[test]
+fn after_an_unstamped_signal_the_next_push_is_reported_whatever_it_says() {
+    paused(async {
+        for (before, next) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut r = rig();
+            let mut camera = r.connect().await;
+            camera.motion(before).await;
+            assert_eq!(r.item().await, motion(before, r.now()));
+            r.time.wall_base.store(0, Ordering::SeqCst);
+            camera.motion(!before).await;
+            idle(&mut r).await;
+            assert_eq!(r.src.counters().unstamped_signals, 1);
+            r.time.wall_base.store(WALL0, Ordering::SeqCst);
+            camera.motion(next).await;
+            assert_eq!(r.item().await, motion(next, r.now()));
+        }
     });
 }
 
@@ -205,7 +363,6 @@ fn a_signal_without_a_valid_wall_time_is_dropped_counted_and_not_remembered() {
 
 #[test]
 fn a_wrong_wall_clock_clamps_connected_and_lost_instead_of_dropping_them() {
-    use wardenlens_core::time::UnixMs;
     paused(async {
         for (base, want) in [(0, UnixMs::MIN), (5_000_000_000_000, UnixMs::MAX)] {
             let mut r = rig();

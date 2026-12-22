@@ -75,6 +75,19 @@ pub enum EgressError {
     },
 }
 
+impl EgressError {
+    /// Whether Wardenlens refused the request, as opposed to a request it allowed that failed.
+    /// A caller must not retry a denial. The match has no wildcard, so a new variant does not
+    /// compile until someone decides which of the two it is.
+    #[must_use]
+    pub const fn is_denial(&self) -> bool {
+        match self {
+            Self::Denied { .. } | Self::DeniedAddress { .. } => true,
+            Self::Unreachable { .. } => false,
+        }
+    }
+}
+
 /// A vetted address a library may dial itself (a lease, ADR 0014 4.1). `Debug` omits the address.
 ///
 /// The revocation handle of ADR 0014 4.4 belongs to the adapter crate, which wraps this value.

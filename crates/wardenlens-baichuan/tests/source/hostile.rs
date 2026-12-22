@@ -97,7 +97,8 @@ fn a_bad_magic_ends_the_session() {
     });
 }
 
-/// 64 frames a second are handled: the 65th is dropped, and the next second starts over.
+/// 64 frames a second are handled and the 65th is dropped. A push among the dropped ones ends
+/// the session: it may have been a stop.
 #[test]
 fn frames_over_the_rate_are_dropped_and_counted() {
     paused(async {
@@ -112,26 +113,87 @@ fn frames_over_the_rate_are_dropped_and_counted() {
             burst.extend(camera.push(&[(0, "MD", "none")]));
             let time = r.time.clone();
             camera.send(&burst).await;
-            let (item, ()) = tokio::join!(r.src.next(), async {
-                tokio::time::sleep(Duration::from_millis(1_000)).await;
-                camera.motion(false).await;
-            });
             // The push was frame 64 (handled) or a later one (dropped).
-            let on = dropped == 0;
-            let SourceItem::Signal(signal) = item.unwrap() else {
-                panic!("not a signal")
-            };
-            assert_eq!(
-                signal.state == wardenlens_core::events::SignalState::Active,
-                on
-            );
-            assert!(time.ms() >= 2_000);
+            let item = r.item().await;
+            if dropped == 0 {
+                assert_eq!(item, motion(true, r.now()));
+            } else {
+                assert_eq!(item, lost(r.now()));
+                assert_eq!(r.src.last_error(), Some(&SessionError::PushDropped));
+            }
+            assert_eq!(time.ms(), 1_000);
             assert_eq!(r.src.counters().dropped_frames, dropped, "{noise}");
             assert_eq!(
                 r.src.counters().unknown_messages,
                 u64::try_from(noise.min(64)).unwrap()
             );
         }
+    });
+}
+
+/// Frames that are no push are only counted, and the next second starts over.
+#[test]
+fn the_rate_window_starts_over_after_a_second() {
+    paused(async {
+        let mut r = rig();
+        let mut camera = r.connect().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let noise = long(145, 200, 0, Tag::default(), 0).to_bytes();
+        // (frames, dropped so far, ms until the next burst)
+        for (frames, dropped, wait) in [(100, 36, 999), (1, 37, 1), (65, 38, 1_000)] {
+            camera.send(&noise.repeat(frames)).await;
+            let quiet = tokio::time::timeout(Duration::from_millis(wait), r.src.next()).await;
+            assert!(quiet.is_err());
+            assert_eq!(r.src.counters().dropped_frames, dropped);
+        }
+        // A message 1 is exempt only until the login is accepted.
+        let late = long(1, 401, 0, Tag::default(), 0).to_bytes();
+        camera.send(&late.repeat(66)).await;
+        let quiet = tokio::time::timeout(Duration::from_secs(1), r.src.next()).await;
+        assert!(quiet.is_err());
+        assert_eq!(r.src.counters().dropped_frames, 40);
+        camera.motion(true).await;
+        assert_eq!(r.item().await, motion(true, r.now()));
+    });
+}
+
+/// A push dropped while the subscription is awaited fails the attempt: what was read before it is
+/// not the level. Before the login is accepted pushes are skipped anyway, dropped or not.
+#[test]
+fn a_push_over_the_rate_fails_the_subscription_but_not_the_login() {
+    fn burst(c: &crate::rig::Camera) -> Vec<u8> {
+        let mut burst = long(145, 200, 0, Tag::default(), 0).to_bytes().repeat(64);
+        burst.extend(c.push(&[(0, "MD", "none")]));
+        burst
+    }
+    paused(async {
+        let mut r = rig();
+        let failing = r.with_camera(|mut c| async move {
+            let subscribe = c.until_subscribe().await;
+            let bytes = burst(&c);
+            c.send(&bytes).await;
+            c.reply(subscribe, 200).await;
+            c.closed().await;
+        });
+        let early = tokio::time::timeout(Duration::from_secs(1), failing).await;
+        assert!(early.is_err());
+        assert_eq!(r.src.last_error(), Some(&SessionError::PushDropped));
+
+        let mut r = rig();
+        let (item, ()) = r
+            .with_camera(|mut c| async move {
+                let (login, _) = c.until_login().await;
+                let bytes = burst(&c);
+                c.send(&bytes).await;
+                c.reply(login, 200).await;
+                // The window of the burst is over before the camera answers again.
+                let subscribe = c.read(31).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                c.reply(subscribe, 200).await;
+            })
+            .await;
+        assert!(matches!(item, Ok(SourceItem::Connected { .. })), "{item:?}");
+        assert!(r.src.counters().dropped_frames >= 1);
     });
 }
 

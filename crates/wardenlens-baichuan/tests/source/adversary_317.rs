@@ -131,10 +131,8 @@ fn logins_per_hour_when_the_camera_never_confirms_one() {
         })
         .await;
         assert_eq!(ended, None);
-        assert!(
-            closing <= 12 && silent <= 12,
-            "logins in one hour: closing {closing}, silent {silent}"
-        );
+        // Three quick ones, then one every 15 minutes (`lockout` checks the times over a day).
+        assert_eq!((closing, silent), (6, 6));
     });
 }
 

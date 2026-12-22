@@ -26,6 +26,7 @@
 - **Amended by #316 (2026-12-20, owner ruling on #316):** section 5.1's input rule (below), the Baichuan row of 1 and 4.1, crypto items 25
   and 30 of 4.4, and the message subset, limits, liveness and configurator rules of 5.1. Each amended place says "Amended by #316". The
   protocol facts are in `docs/protocols/baichuan.md` (the note) and what is implemented is in `docs/drivers/wardenlens-baichuan.md`.
+- **Amended by #317:** section 1 (`secrecy`) and section 5.1 (which login answers are refusals, and how often a login is sent).
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
@@ -291,6 +292,12 @@ these rows to it in their PRs):
   with `Backoff::new(2 s, 30 s)` (core's `DEFAULT` is 2 s growing to 5 s, the ONVIF single-request contract for one-shot calls; this is
   a long-lived session with a different cap). Reconnect never stops except on a permanent error (credentials refused: no retry until the camera credential changes **as 5.4 detects it**
   or an admin asks; the retry would otherwise lock the account).
+- **Amended by #317: refusals and unconfirmed logins.** Any answer to the login other than a 24-byte header with status 200 is
+  "credentials refused", judged from the header alone; so is a status other than 200 on a message 1 that does not echo the request,
+  if no 200 follows. A login whose write started and that got neither is **unconfirmed**. It does not end the source, but it slows it
+  down: from the third in a row on, at least **15 minutes** pass before the next login. The count goes up before the first byte is written
+  and only a 200 resets it. In addition at most **4 logins in any 60 s** are sent, accepted ones included (the budget of 5.3). The 3 and
+  the 15 minutes are our choice: no source gives the camera's lock-out threshold.
 - **Configurator** (message numbers and XML element names here are **hypotheses from ADR 0002 section 2, to be confirmed or replaced by the
   protocol note** (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them)): `read(ServicePorts)` is MSG 37; `write` is MSG 36 carrying the port-settings XML for the services in `Service` (ADR 0002
   section 2 reports an http port and an `enable` flag; whether `https`, `rtsp`, `rtmp`, `onvif` are read by the same message is for the note). `raw` is the

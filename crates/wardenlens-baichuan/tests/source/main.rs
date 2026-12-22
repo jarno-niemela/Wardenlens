@@ -5,5 +5,6 @@ mod adversary_317;
 mod events;
 mod hostile;
 mod liveness;
+mod lockout;
 mod login;
 mod rig;

@@ -30,12 +30,14 @@
 mod alarm;
 mod body;
 mod cipher;
+mod counters;
 mod extension;
 mod frame;
 mod handshake;
 mod header;
 mod link;
 mod login;
+mod logins;
 mod motion;
 mod ports;
 mod request;
@@ -49,6 +51,7 @@ pub use alarm::{
 };
 pub use body::BodyError;
 pub use cipher::{AesKey, BodyCipher, CipherError, Level03Policy, Protection, Session};
+pub use counters::BaichuanCounters;
 pub use extension::{Extension, LinkType, parse_extension, parse_link_type};
 pub use frame::{Frame, FrameParse, MsgId, OpenBody, Opened, parse_frame, parse_frame_final};
 pub use handshake::{Encryption, REPLY_TIMEOUT, REQUESTED_LEVEL};
@@ -62,12 +65,15 @@ pub use login::{
     classify_login_status, login_body, parse_login_reply, parse_nonce_reply, password_digest,
     user_digest,
 };
+pub use logins::{
+    LOGIN_WINDOW, MAX_LOGINS_PER_WINDOW, MAX_QUICK_UNCONFIRMED_LOGINS, UNCONFIRMED_LOGIN_WAIT,
+};
 pub use ports::{
     ServiceEntry, ServiceKind, ServicePorts, SetPortsForm, parse_service_ports, set_ports_body,
 };
 pub use request::{EncodeError, MAX_OUTGOING_MESSAGE, Request, encode_request};
 pub use session_error::{SessionError, Step};
 pub use source::{
-    BaichuanCounters, BaichuanSource, CLOSE_TIMEOUT, CONNECT_TIMEOUT, IDLE_BEFORE_KEEP_ALIVE,
+    BaichuanSource, CLOSE_TIMEOUT, CONNECT_TIMEOUT, IDLE_BEFORE_KEEP_ALIVE,
     KEEP_ALIVE_REPLY_TIMEOUT, Target,
 };

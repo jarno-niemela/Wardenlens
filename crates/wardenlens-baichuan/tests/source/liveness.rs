@@ -47,7 +47,8 @@ fn answered_keep_alives_hold_a_quiet_connection_for_hours() {
         let mut camera = r.connect().await;
         let time = r.time.clone();
         let (item, ()) = tokio::join!(r.src.next(), async {
-            for n in 1..=240_u64 {
+            // Past 256, so the message number uses its second byte.
+            for n in 1..=300_u64 {
                 let ping = camera.read(93).await;
                 assert_eq!(time.ms(), n * 30_000);
                 camera.reply(ping, 200).await;

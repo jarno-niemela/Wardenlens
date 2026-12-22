@@ -2,10 +2,10 @@
 
 use crate::alarm::parse_alarm_events;
 use crate::cipher::Session;
+use crate::counters::{BaichuanCounters, add};
 use crate::extension::parse_extension;
 use crate::frame::{Frame, Opened};
 use crate::session_error::SessionError;
-use crate::source::{BaichuanCounters, add};
 
 /// The motion level a push reports for `channel`: `Some(true)` when `MD` is among the `status`
 /// tokens of any of its events, `Some(false)` when it has events without it, `None` when it says
@@ -13,8 +13,10 @@ use crate::source::{BaichuanCounters, add};
 /// changes nothing here.
 ///
 /// # Errors
-/// A body that is not a bounded XML document: the push may have been a stop, so the session
-/// cannot go on as if nothing was missed.
+/// A body that is not a bounded XML document, and [`SessionError::UnreadableEvent`] when no event
+/// of the channel says `MD` and one that is or may be of the channel was skipped or has a
+/// truncated `status`: the push may have been a stop, so the session cannot go on as if nothing
+/// was missed.
 pub(crate) fn motion_level(
     frame: &Frame<'_>,
     session: &Session,
@@ -34,13 +36,18 @@ pub(crate) fn motion_level(
     add(&mut counters.skipped_events, alarms.skipped_events);
     add(&mut counters.dropped_tokens, alarms.dropped_tokens);
     let mut level = None;
+    let mut unreadable = alarms.skipped_event_of(channel);
     for event in &alarms.events {
         add(&mut counters.other_tokens, event.other_tokens());
         if event.channel_id == channel {
             level = Some(level.unwrap_or(false) || event.is_motion());
+            unreadable = unreadable || event.status_truncated;
         } else {
             add(&mut counters.other_channel_events, 1);
         }
+    }
+    if unreadable && level != Some(true) {
+        return Err(SessionError::UnreadableEvent);
     }
     Ok(level)
 }

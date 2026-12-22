@@ -81,6 +81,10 @@ pub enum SessionError {
     /// The login reply carried a status other than 200. Final: a retry could lock the account.
     #[error("login refused with status {0}")]
     LoginRefused(u16),
+    /// The login was answered, but not by a 24-byte header, so there is no status to report
+    /// (note 3.2, 6.1 step 4). Final like a refusal: the reply is not a 200.
+    #[error("login answered in a form that carries no status")]
+    LoginNotAccepted,
     /// Another request was answered with a status other than 200.
     #[error("message {message} answered with status {status}")]
     Rejected {
@@ -93,29 +97,40 @@ pub enum SessionError {
     /// nonce request with a device description (note 6.1 step 2).
     #[error("message {0} answered in an unexpected form")]
     UnexpectedReply(u32),
+    /// An alarm push came over the frame rate. The session cannot go on as if no stop was missed.
+    #[error("an alarm push over the frame rate was dropped, and it may have been a stop")]
+    PushDropped,
+    /// A push held an event of the source's channel, or of an unknown one, that says neither
+    /// motion nor no motion.
+    #[error("an alarm event could not be read, and it may have been a stop")]
+    UnreadableEvent,
+    /// `next` was dropped during the attempt, and called again.
+    #[error("the connection attempt was abandoned before it finished")]
+    Abandoned,
 }
 
 impl SessionError {
-    /// The kind core's connection state records. Only a refused login is
-    /// [`FailureKind::Auth`]; an egress denial is [`FailureKind::Denied`].
+    /// The kind core's connection state records. Only a login the camera
+    /// answered with something else than a 200 is [`FailureKind::Auth`]; an egress denial is [`FailureKind::Denied`].
     #[must_use]
     pub fn failure_kind(&self) -> FailureKind {
         match self {
-            Self::Egress(EgressError::Denied { .. } | EgressError::DeniedAddress { .. }) => {
-                FailureKind::Denied
-            }
+            Self::Egress(e) if e.is_denial() => FailureKind::Denied,
             Self::Timeout(_) | Self::Io(io::ErrorKind::TimedOut) => FailureKind::Timeout,
             // The policy allowed the request (or the connector failed for a cause of its own).
             Self::Egress(_) | Self::Io(_) | Self::PeerClosed => FailureKind::Refused,
-            Self::LoginRefused(_) => FailureKind::Auth,
+            Self::LoginRefused(_) | Self::LoginNotAccepted => FailureKind::Auth,
             Self::Header(_)
             | Self::Cipher(_)
             | Self::Body(_)
             | Self::Rejected { .. }
-            | Self::UnexpectedReply(_) => FailureKind::Protocol,
-            Self::CredentialUnavailable | Self::NoCredential | Self::Encode(_) => {
-                FailureKind::Other
-            }
+            | Self::UnexpectedReply(_)
+            | Self::PushDropped
+            | Self::UnreadableEvent => FailureKind::Protocol,
+            Self::CredentialUnavailable
+            | Self::NoCredential
+            | Self::Encode(_)
+            | Self::Abandoned => FailureKind::Other,
         }
     }
 }
@@ -220,6 +235,26 @@ mod tests {
                 SessionError::LoginRefused(401),
                 FailureKind::Auth,
                 "status 401",
+            ),
+            (
+                SessionError::LoginNotAccepted,
+                FailureKind::Auth,
+                "carries no status",
+            ),
+            (
+                SessionError::PushDropped,
+                FailureKind::Protocol,
+                "over the frame rate",
+            ),
+            (
+                SessionError::UnreadableEvent,
+                FailureKind::Protocol,
+                "event could not be read",
+            ),
+            (
+                SessionError::Abandoned,
+                FailureKind::Other,
+                "abandoned before it finished",
             ),
             (
                 SessionError::Rejected {

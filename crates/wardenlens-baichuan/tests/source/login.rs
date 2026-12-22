@@ -346,14 +346,20 @@ fn a_nonce_reply_of_the_request_class_is_refused() {
 fn a_login_answered_with_a_short_header_is_not_accepted() {
     paused(async {
         let mut r = rig();
-        r.refused(|mut c| async move {
-            let (login, _) = c.until_login().await;
-            let reply = c.nonce_frame(login, NONCE);
-            c.send(&reply).await;
-            c.closed().await;
-        })
-        .await;
-        assert_eq!(r.src.last_error(), Some(&SessionError::UnexpectedReply(1)));
+        let (item, ()) = r
+            .with_camera(|mut c| async move {
+                let (login, _) = c.until_login().await;
+                let reply = c.nonce_frame(login, NONCE);
+                c.send(&reply).await;
+                c.closed().await;
+            })
+            .await;
+        // It is an answer and no 200, so it is final: the error names no invented status.
+        assert_eq!(item, Err(SourceError::CredentialsRefused));
+        assert_eq!(r.src.last_error(), Some(&SessionError::LoginNotAccepted));
+        ended_with(&r, FailureKind::Auth);
+        assert_eq!(r.dials(), 1);
+        stays_ended(&mut r, SourceError::CredentialsRefused).await;
     });
 }
 
@@ -378,9 +384,24 @@ fn a_refused_subscription_is_retried_because_the_login_was_accepted() {
     });
 }
 
+/// They are skipped as long as a 200 follows; without one the refusals among them are final.
 #[test]
 fn replies_that_do_not_echo_the_request_are_skipped_and_counted() {
     paused(async {
+        let mut r = rig();
+        let (item, ()) = r
+            .with_camera(|mut c| async move {
+                let (login, _) = c.until_login().await;
+                c.send(&long(37, 402, login.channel, login.tag, 0).to_bytes())
+                    .await;
+                c.send(&long(1, 401, 7, login.tag, 0).to_bytes()).await;
+            })
+            .await;
+        assert_eq!(item, Err(SourceError::CredentialsRefused));
+        assert_eq!(r.src.last_error(), Some(&SessionError::LoginRefused(401)));
+        assert_eq!(r.src.counters().unexpected_messages, 2);
+        stays_ended(&mut r, SourceError::CredentialsRefused).await;
+
         let mut r = rig();
         let (item, _camera) = r
             .with_camera(|mut c| async move {
