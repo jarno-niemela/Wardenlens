@@ -6,7 +6,7 @@
 //! typical (note 10.2), so [`MAX_EVENTS`] events fit the post-login body cap.
 
 use crate::body::{BodyError, parse_digits, parse_root};
-use crate::xml::Doc;
+use crate::xml::{Doc, trim_xml};
 
 /// Most `AlarmEvent` elements read from one push. A recorder has at most 100 channels
 /// (note 3.3); the rest are counted in [`AlarmEvents::skipped_events`].
@@ -97,7 +97,7 @@ pub struct AlarmEvents {
 fn tokens(text: &str, dropped: &mut usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in text.split(',') {
-        let t = raw.trim();
+        let t = trim_xml(raw);
         if t.is_empty() || t == "none" || out.iter().any(|o| o == t) {
             continue;
         }
@@ -136,7 +136,7 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Option<AlarmEven
             }
             *s = true;
         }
-        let text = doc.text(c).trim();
+        let text = trim_xml(doc.text(c));
         match slot {
             0 => channel_id = parse_digits::<u16>(text),
             1 => status = Some(tokens(text, &mut acc.dropped_tokens)),

@@ -52,7 +52,8 @@ sources the note cites.
 | `body_len` before login | 16 KiB (`MAX_BODY_PRE_LOGIN`) | largest pre-login message is the login reply, 1,582 and 2,949 bytes seen (note 10.2); more than five times |
 | `body_len` after login | 256 KiB (`MAX_BODY_POST_LOGIN`) | a 100-channel message 33 push is about 24 KB (note 3.3, 10.2); ten times; unknown pushes are skipped inside it; a longer body ends the session |
 | outgoing message | 38,000 bytes with the header (`MAX_OUTGOING_MESSAGE`) | the camera closes the connection above 40,000 (note 10.2) |
-| XML depth, elements, text, attribute | 64, 4,096, 4,096 bytes, 256 bytes | ADR 0012 5.1 (the `onvif` limits); DOCTYPE refused; only the five predefined entities and numeric references resolve |
+| XML depth, elements, text, attribute | 64, 4,096, 4,096 bytes, 256 bytes | ADR 0012 5.1 (the `onvif` limits); DOCTYPE refused; only the five predefined entities and numeric references resolve; the declaration only at byte 0 |
+| XML whitespace (note 8) | free beside children | indentation before, between and after child elements is neither stored nor counted; a leaf's whitespace is its text, counts, and is checked against the 4,096-byte cap when the element closes; CDATA is checked like text (characters and cap); whitespace means space, tab, CR, LF only |
 | message 33 | 128 events, 16 tokens per field, 64 bytes per token | ADR 0012 5.1 bounds; the rest is counted (`skipped_events`, `dropped_tokens`) |
 | nonce | 1 to 64 bytes of printable ASCII except `<`, `>`, `&` | note 6.1; checked before the hash |
 | frame rate | **not in the codec** (no clock); ADR 0012 5.1 says 64 frames per second, enforced by #317 | |
@@ -71,16 +72,26 @@ reconnects with the ADR 0012 5.1 backoff; a refused login (`LoginStatus::Refused
 changes (ADR 0012 5.4). Until note Q4 is settled the session layer also stops after **any** non-200 login reply
 status, `LoginStatus::Unexpected` included: a firmware may answer a wrong password with a status outside the refusal set,
 and a retry loop would lock the account. The camera picks the encryption level (`Protection::from_level`); #317 records
-the level it asked for and the level it got and counts a lower one as a downgrade (the codec sets no minimum). Numeric elements (ports, `channelId`, `timeStamp`) accept ASCII digits only. A message id outside the subset is `Opened::Skipped(id)`: counted, body never decrypted or parsed
-(note 10.1). Unknown XML elements, unknown tokens and a binary-data extension are ignored and counted, never fatal.
+the level it asked for and the level it got and counts a lower one as a downgrade (the codec sets no minimum).
+
+Numeric elements (ports, `channelId`, `timeStamp`) accept ASCII digits only: no sign, no separator, and **no leading
+zero** (`080` is refused, so a write-back is always the value as read; the note does not say cameras send leading
+zeros). XML whitespace (space, tab, CR, LF) around the digits is indentation and is accepted; no other character counts
+as whitespace in the crate (U+00A0, U+0085, U+3000 and the rest are refused).
+
+A message id outside the subset is `Opened::Skipped(id)`: counted, body never decrypted or parsed (note 10.1).
+Unknown XML elements, unknown tokens and a binary-data extension are ignored and counted, never fatal.
 
 ## Security
 
 - **Secrets.** `Nonce`, `LoginDigest`, `AesKey` and `Request` print no value in `Debug`; no error text carries a password,
   digest, nonce or key; `Frame` and `OpenBody` print ids and lengths, never body bytes. **Wiped** on drop or return: the
-  raw and hex digest arrays, `Nonce`, `LoginDigest`, `AesKey`, the plaintext login body (`login_body` returns
+  raw and hex digest arrays inside `md5_hex` and `digest31`, the local AES key array in
+  `aes_key`, `Nonce`, `LoginDigest`, `AesKey`, the plaintext login body (`login_body` returns
   `Zeroizing<Vec<u8>>`, built in one allocation so it never grows, and `encode_request` seals it from there into a wiped
-  buffer), and the copy `seal` makes. **Not wiped:** the caller's `&str` password and user name; the `Vec` that `unseal`
+  buffer), and the copy `seal` makes. **Not wiped:** the caller's `&str` password and user name; the nonce's copy in the text of the
+  parsed nonce reply (`parse_nonce_reply`); the stack copies of the arrays `hex_upper` and `md5_hex` return by value;
+  the `Vec` that `unseal`
   and `Frame::open` return (the caller's decrypted reply); the finished request frame `encode_request` returns (the
   digests under the public XOR key). The password is only fed to MD5 (`user_digest`,
   `password_digest`, `aes_key` take `&str`). **Residual:** the `md-5` crate has no `zeroize` support, so its 64-byte block
@@ -106,6 +117,9 @@ credential. Each test names its note section in a comment.
 | `crates/wardenlens-baichuan/tests/limits.rs` | 3.2 all 65,536 class pairs, 3.6 bad magic, caps per stage, 3.5 offsets, every truncation, 10.1 unknown ids |
 | `crates/wardenlens-baichuan/tests/proptests.rs` | 9.5 arbitrary and truncated input, a header oracle, round trips for every request and protection, cipher inverses, hostile multibyte text in well-formed XML |
 | `crates/wardenlens-baichuan/tests/redaction.rs` | SEC-6 over every type and error |
+| `crates/wardenlens-baichuan/tests/round2.rs` | 7.3 and 7.4 numbers (ASCII digits, no leading zero, XML whitespace only), 8 indentation and leaf cap, 8 declaration at byte 0, SEC-6 `Debug` of frames and opened bodies, 6.1 login body buffer, 3.6 empty final buffer |
+| `crates/wardenlens-baichuan/tests/adversary.rs` | verifier tests: status case, idle events, second root, `+80`, `Debug` of a login frame |
+| `crates/wardenlens-baichuan/tests/adversary_r2.rs` | verifier tests: non-XML spaces in numbers and outside the root, declaration after whitespace, whitespace cap boundary, CDATA beside children, child-lookup cost ratios (TEST-5(c): alternating samples, minimum of seven, 1 ms floor, bound 10x) |
 
 The empty-password key vector was computed with `openssl enc -aes-128-cfb` from the key string of note 9.3, independent of
 the crate.

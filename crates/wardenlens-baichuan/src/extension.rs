@@ -2,7 +2,7 @@
 //! (note 7.6): the only two small documents that are read for what they say, not for fields.
 
 use crate::body::{BodyError, parse_root};
-use crate::xml::Doc;
+use crate::xml::{Doc, trim_xml};
 
 /// What the codec reads of an `<Extension>` segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub fn parse_extension(segment: &[u8]) -> Result<Extension, BodyError> {
     let mut ignored_elements = 0_usize;
     for c in doc.children(Doc::ROOT) {
         if doc.name(c) == "binaryData" {
-            binary_data = binary_data || doc.text(c).trim() == "1";
+            binary_data = binary_data || trim_xml(doc.text(c)) == "1";
         } else {
             ignored_elements = ignored_elements.saturating_add(1);
         }
@@ -56,6 +56,6 @@ pub fn parse_link_type(payload: &[u8]) -> Result<LinkType, BodyError> {
         .children(Doc::ROOT)
         .find(|i| doc.name(*i) == "LinkType")
         .and_then(|lt| doc.children(lt).find(|i| doc.name(*i) == "type"))
-        .map(|t| doc.text(t).trim().to_owned());
+        .map(|t| trim_xml(doc.text(t)).to_owned());
     Ok(LinkType { link_type })
 }

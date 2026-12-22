@@ -4,8 +4,7 @@
 #![expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
-    clippy::print_stderr,
-    reason = "test code: deliberate wrapping byte patterns, small counters, a reported measurement"
+    reason = "test code: deliberate wrapping byte patterns, small counters"
 )]
 
 use wardenlens_baichuan::xml::XmlError;
@@ -248,32 +247,4 @@ fn port_with_plus_sign_is_refused() {
     assert_eq!(v, Err(BodyError::InvalidValue("httpPort")), "{v:?}");
 }
 
-// Worst-case CPU of one post-login push. The cap bounds memory; this measures the parse time of
-// a body built to maximise the children() scans (4,095 sibling lists), against a flat body of
-// the same element count read by the same parser. Reported, with a generous bound.
-#[test]
-fn many_sibling_lists_do_not_cost_quadratic_time() {
-    let n = 4000;
-    let lists: String = (0..n).map(|_| "<AlarmEventList/>").collect();
-    let hostile = body(&lists);
-    // Same element count and the same byte length: one list holding 4,000 unknown children of
-    // a 15-byte name, read once each.
-    let flat: String = (0..n).map(|_| "<Abcdefghijklmn/>").collect();
-    let flat_body = body(&format!("<AlarmEventList>{flat}</AlarmEventList>"));
-    assert!(flat_body.len() >= hostile.len());
-    let t0 = std::time::Instant::now();
-    for _ in 0..5 {
-        let _ = parse_alarm_events(&hostile).unwrap();
-    }
-    let hostile_t = t0.elapsed();
-    let t1 = std::time::Instant::now();
-    for _ in 0..5 {
-        let _ = parse_alarm_events(&flat_body).unwrap();
-    }
-    let flat_t = t1.elapsed();
-    eprintln!("hostile {hostile_t:?} flat {flat_t:?}");
-    assert!(
-        hostile_t < flat_t * 10,
-        "hostile {hostile_t:?} vs flat {flat_t:?}"
-    );
-}
+// The child-lookup cost ratios are in `adversary_r2.rs` (TEST-5(c) form).

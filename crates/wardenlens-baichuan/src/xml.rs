@@ -81,6 +81,17 @@ pub(crate) struct Doc {
     elems: Vec<Elem>,
 }
 
+/// XML whitespace (XML 1.0 production 3): space, tab, CR and LF, and nothing else. Not
+/// `char::is_whitespace`, which also takes U+00A0, U+0085, U+3000 and more.
+pub(crate) fn is_xml_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+/// `text` without leading and trailing XML whitespace.
+pub(crate) fn trim_xml(text: &str) -> &str {
+    text.trim_matches(is_xml_space)
+}
+
 fn is_xml_char(c: char) -> bool {
     matches!(u32::from(c), 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x1_0000..=0x10_FFFF)
 }
@@ -88,7 +99,7 @@ fn is_xml_char(c: char) -> bool {
 impl Doc {
     /// Reads `bytes`, applying every limit.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, XmlError> {
-        if bytes.iter().all(u8::is_ascii_whitespace) {
+        if bytes.iter().all(|b| is_xml_space(char::from(*b))) {
             return Err(XmlError::Empty);
         }
         let text = std::str::from_utf8(bytes).map_err(|_| XmlError::NotUtf8)?;
@@ -182,7 +193,7 @@ impl Builder {
         let Some(e) = self.open.last().and_then(|i| self.elems.get_mut(*i)) else {
             return Ok(());
         };
-        let blank = piece.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        let blank = piece.chars().all(is_xml_space);
         if blank && !e.kids.is_empty() {
             // Whitespace between or after child elements is not significant (note 8): it is
             // neither stored nor counted.
@@ -229,7 +240,9 @@ fn read(text: &str) -> Result<Doc, XmlError> {
             return Err(malformed(&reader));
         };
         let was_at_start = at_start;
-        at_start = at_start && matches!(event, Event::Text(_));
+        // The declaration is only accepted at byte 0 (XML 1.0 section 2.8): any event before it,
+        // a whitespace text included, rules it out.
+        at_start = false;
         match event {
             Event::Start(e) => match b.start(&e) {
                 Ok(()) => {}
@@ -239,7 +252,7 @@ fn read(text: &str) -> Result<Doc, XmlError> {
             Event::End(_) => b.end()?,
             Event::Text(t) => {
                 let s = t.xml10_content();
-                if b.open.is_empty() && !s.trim().is_empty() {
+                if b.open.is_empty() && !trim_xml(&s).is_empty() {
                     return Err(malformed(&reader));
                 }
                 if !s.chars().all(is_xml_char) {
@@ -310,5 +323,16 @@ mod tests {
         // Text beside children is kept.
         let doc = Doc::parse(b"<a> t <b/> u </a>").unwrap();
         assert_eq!(doc.text(Doc::ROOT), " t  u ");
+    }
+
+    #[test]
+    fn xml_space_is_only_the_four_characters() {
+        for c in [' ', '\t', '\r', '\n'] {
+            assert!(is_xml_space(c));
+        }
+        for c in ['\u{a0}', '\u{85}', '\u{2028}', '\u{3000}', '\u{b}', '\u{c}'] {
+            assert!(!is_xml_space(c), "{c:?}");
+        }
+        assert_eq!(trim_xml(" \t\u{a0}8 \r\n"), "\u{a0}8");
     }
 }

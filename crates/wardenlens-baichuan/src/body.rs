@@ -58,7 +58,11 @@ pub(crate) fn parse_root(payload: &[u8], root: &'static str) -> Result<Doc, Body
 /// no separator. `str::parse` would accept a leading `+`, and a write-back of such a value would
 /// not be the value as read (ADR 0012 section 9).
 pub(crate) fn parse_digits<T: std::str::FromStr>(text: &str) -> Option<T> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+    // A leading zero is refused too: a write-back would send the number, not the text as read.
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
         return None;
     }
     text.parse().ok()

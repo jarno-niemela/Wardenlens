@@ -9,7 +9,10 @@
 //! caller's decrypted reply); the finished request frame `encode_request` returns, which carries
 //! the digests under the public XOR key; and the MD5 state of `md-5` 0.10, which holds up to 64
 //! bytes of its input, the password included, and has no `zeroize` support (a residual of ADR
-//! 0012 crypto item 24).
+//! 0012 crypto item 24). Also not wiped: the nonce's own copy in the text of the `Nonce` element
+//! of the parsed reply (`parse_nonce_reply` drops the document unwiped), and the stack copies of
+//! the arrays that `hex_upper` and `md5_hex` return by value. `zeroize` does not promise to wipe
+//! stack copies.
 
 use std::fmt;
 
@@ -140,7 +143,10 @@ pub fn aes_key(nonce: &Nonce, password: &str) -> AesKey {
         *k = *h;
     }
     hex.zeroize();
-    AesKey::from_bytes(key)
+    let out = AesKey::from_bytes(key);
+    // `[u8; 16]` is `Copy`: the move left this local behind.
+    key.zeroize();
+    out
 }
 
 /// Builds the modern login body (note 6.1 step 3) from the two digests. Only hex digests and

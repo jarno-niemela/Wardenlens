@@ -1,8 +1,6 @@
 //! Round 2 of #316: strict numbers, whitespace between elements, linear child lookup, redaction
 //! of whole frames and the plaintext login body buffer.
 
-#![expect(clippy::print_stderr, reason = "test code: a reported measurement")]
-
 use wardenlens_baichuan::xml::{MAX_TEXT_BYTES, XmlError};
 use wardenlens_baichuan::{
     BodyError, FrameParse, Header, HeaderError, LongClass, Nonce, Opened, Protection, Request,
@@ -18,10 +16,29 @@ fn event_list(inner: &str) -> String {
     format!("<AlarmEventList><AlarmEvent>{inner}</AlarmEvent></AlarmEventList>")
 }
 
-// Item 4: every numeric element is ASCII digits only.
+// Notes 7.3 and 7.4: every numeric element is ASCII digits only, with no leading zero.
 #[test]
 fn numbers_are_ascii_digits_only() {
-    for bad in ["+80", "-1", "8 0", "0x50", "８０", "", "+0", "1e2", "8_0"] {
+    for bad in [
+        "+80",
+        "-1",
+        "8 0",
+        "0x50",
+        "８０",
+        "",
+        "+0",
+        "1e2",
+        "8_0",
+        "\u{a0}80",
+        "80\u{a0}",
+        "\u{85}80",
+        "\u{3000}80",
+        "80\u{3000}",
+        "\u{2028}80",
+        "080",
+        "00",
+        "0080",
+    ] {
         let xml = body(&format!(
             "<HttpPort version=\"1.1\">\n<httpPort>{bad}</httpPort>\n</HttpPort>\n"
         ));
@@ -31,10 +48,28 @@ fn numbers_are_ascii_digits_only() {
             "port {bad:?}"
         );
     }
-    let ok = body("<HttpPort version=\"1.1\">\n<httpPort>080</httpPort>\n</HttpPort>\n");
-    assert_eq!(parse_service_ports(&ok).unwrap().entries.len(), 1);
+    // XML whitespace around the digits is indentation and is accepted; "0" alone is a number.
+    for good in [" 80\t", "\r\n80\n", "0"] {
+        let ok = body(&format!(
+            "<HttpPort version=\"1.1\">\n<httpPort>{good}</httpPort>\n</HttpPort>\n"
+        ));
+        assert_eq!(
+            parse_service_ports(&ok).unwrap().entries.len(),
+            1,
+            "{good:?}"
+        );
+    }
 
-    for bad in ["+1", "-1", "1 2", "٣"] {
+    for bad in [
+        "+1",
+        "-1",
+        "1 2",
+        "٣",
+        "01",
+        "\u{a0}1",
+        "1\u{3000}",
+        "\u{85}1",
+    ] {
         let xml = body(&event_list(&format!(
             "<channelId>{bad}</channelId><status>MD</status>"
         )));
@@ -42,7 +77,17 @@ fn numbers_are_ascii_digits_only() {
         assert!(got.events.is_empty(), "channelId {bad:?}");
         assert_eq!(got.skipped_events, 1, "channelId {bad:?}");
     }
-    for bad in ["+5", "-5", "5 5", "0x5", "5.0"] {
+    for bad in [
+        "+5",
+        "-5",
+        "5 5",
+        "0x5",
+        "5.0",
+        "05",
+        "\u{a0}5",
+        "5\u{85}",
+        "\u{3000}5",
+    ] {
         let xml = body(&event_list(&format!(
             "<channelId>0</channelId><status>MD</status><timeStamp>{bad}</timeStamp>"
         )));
@@ -58,7 +103,7 @@ fn numbers_are_ascii_digits_only() {
     assert_eq!(got.events[0].time_stamp, Some(1_700_000_000));
 }
 
-// Item 6: indentation between children is neither stored nor counted.
+// Note 8: indentation between children is neither stored nor counted.
 #[test]
 fn heavily_indented_valid_bodies_are_read() {
     let indent = " ".repeat(MAX_TEXT_BYTES + 100);
@@ -120,32 +165,12 @@ fn a_leaf_of_only_whitespace_over_the_text_cap_is_still_refused() {
     );
 }
 
-// Item 1, TEST-5(c): equal-work ratios against the same parser on a body of the same size
-// whose lookups are not repeated. Quadratic code is 40x to 55x slower here; the bound is 10x.
-fn timed(xml: &[u8]) -> std::time::Duration {
-    let t = std::time::Instant::now();
-    for _ in 0..5 {
-        assert!(parse_alarm_events(xml).is_ok());
-    }
-    t.elapsed()
-}
+// The child-index cost ratios (TEST-5(c)) are in `adversary_r2.rs`. The round-2 shape that sat
+// here (one list of 4,000 events) was weak: `MAX_EVENTS` = 128 stops `read_event` after 128
+// events, so the round-1 code paid only about 128 full scans and ran about 2x slower, under the
+// 10x bound. Only shapes with no event cap (thousands of sibling lists) are quadratic there.
 
-#[test]
-fn one_list_with_thousands_of_events_does_not_cost_quadratic_time() {
-    let n = 4000;
-    let events: String = (0..n).map(|_| "<AlarmEvent/>").collect();
-    let hostile = body(&format!("<AlarmEventList>{events}</AlarmEventList>"));
-    let flat: String = (0..n).map(|_| "<Abcdefghijk/>").collect();
-    let flat_body = body(&format!("<AlarmEventList>{flat}</AlarmEventList>"));
-    let (h, f) = (timed(&hostile), timed(&flat_body));
-    eprintln!("one list: events {h:?} unknown {f:?}");
-    assert!(
-        h < f * 10 + std::time::Duration::from_millis(5),
-        "{h:?} vs {f:?}"
-    );
-}
-
-// Items 3: Debug of frames and opened bodies shows no body byte, in any rendering.
+// Note 10.3 and SEC-6: Debug of frames and opened bodies shows no body byte, in any rendering.
 fn rendered_bytes(s: &str) -> String {
     let r = format!("{:?}", s.as_bytes());
     r.trim_start_matches('[').trim_end_matches(']').to_owned()
@@ -215,7 +240,7 @@ fn debug_of_frames_and_opened_bodies_never_shows_body_bytes() {
     }
 }
 
-// Item 5: the login body is one allocation (a growth would leave an unwiped copy) and its
+// Note 6.1 step 3 and SEC-6: the login body is one allocation (a growth would leave an unwiped copy) and its
 // capacity is never exceeded by the longest body.
 #[test]
 fn login_body_never_reallocates() {
@@ -225,12 +250,53 @@ fn login_body_never_reallocates() {
     assert_eq!(body.capacity(), 512);
 }
 
-// Item 9: an empty buffer at the end of a stream.
+// Note 3.6: an empty buffer at the end of a stream.
 #[test]
 fn final_parse_of_an_empty_buffer_is_truncated_with_nothing_held() {
     let r = parse_frame_final(&[], Stage::PostLogin);
     assert!(
         matches!(r, Err(HeaderError::Truncated { have: 0, .. })),
         "{r:?}"
+    );
+}
+
+// Note 8, XML 1.0 section 2.8: the declaration is accepted at byte 0 only; after any text
+// (whitespace included) it is malformed. Kills "at_start stays true across Text".
+#[test]
+fn xml_declaration_is_only_accepted_at_byte_zero() {
+    let decl = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>";
+    let at_zero = format!("{decl}\n<body><DeviceInfo/></body>");
+    assert!(wardenlens_baichuan::parse_login_reply(at_zero.as_bytes()).is_ok());
+    for lead in [" ", "\n", "\r\n\t", "x"] {
+        let xml = format!("{lead}{decl}<body><DeviceInfo/></body>");
+        let v = wardenlens_baichuan::parse_login_reply(xml.as_bytes());
+        assert!(
+            matches!(v, Err(BodyError::Xml(XmlError::Malformed { .. }))),
+            "{lead:?}: {v:?}"
+        );
+    }
+}
+
+// Note 8: tokens and the extension flag trim XML whitespace only.
+#[test]
+fn tokens_and_flags_trim_xml_whitespace_only() {
+    let xml = body(&event_list(
+        "<channelId>1</channelId><status>md</status><AItype> people ,\u{a0}vehicle\u{a0}</AItype>",
+    ));
+    let got = parse_alarm_events(&xml).unwrap();
+    let dbg = format!("{:?}", got.events[0].ai_types);
+    assert!(dbg.contains("People"), "{dbg}");
+    assert!(dbg.contains("Other"), "{dbg}");
+    assert!(!dbg.contains("Vehicle"), "{dbg}");
+    let ext = |v: &str| format!("<Extension><binaryData>{v}</binaryData></Extension>");
+    assert!(
+        wardenlens_baichuan::parse_extension(ext(" 1\n").as_bytes())
+            .unwrap()
+            .binary_data
+    );
+    assert!(
+        !wardenlens_baichuan::parse_extension(ext("\u{a0}1").as_bytes())
+            .unwrap()
+            .binary_data
     );
 }
