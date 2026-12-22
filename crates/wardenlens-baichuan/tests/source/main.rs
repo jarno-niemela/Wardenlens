@@ -1,0 +1,8 @@
+//! `BaichuanSource` against a scripted in-memory camera (task #317). No network, no real clock,
+//! no sleep (TEST-5): see `rig`.
+
+mod events;
+mod hostile;
+mod liveness;
+mod login;
+mod rig;

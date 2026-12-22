@@ -2,9 +2,11 @@
 
 Protocol note: `docs/protocols/baichuan.md`   Ticket: #316 (epic #17)   ADR: 0012 section 5.1 (amended by #316)
 
-This is the **codec** only: pure functions on bytes, no socket, no clock, no randomness. The TCP session, the login
-sequence, keep-alive timing, backoff, the frame-rate cap, the `SignalSource` and the configurator are task #317 and
-task #323. Section numbers below ("note 3.2") are the sections of the protocol note; the note has no separate fact ids.
+Two layers: the **codec** (#316: pure functions on bytes, no socket, no clock, no randomness) and the **session** (#317:
+`BaichuanSource`, a core `SignalSource` for motion on the `Baichuan` channel). The session opens no socket: it asks the
+injected `Connector` (ADR 0014) for a stream, and takes both clocks, the jitter and the `CredentialSource` as parameters.
+The configurator is task #323 and the wiring into `serve` task #324. Section numbers below ("note 3.2") are the sections
+of the protocol note; the note has no separate fact ids.
 
 ## Supported
 
@@ -13,12 +15,14 @@ task #323. Section numbers below ("note 3.2") are the sections of the protocol n
 - Models and firmware: **none observed by Wardenlens.** No camera was contacted for this crate and no capture was used.
   Reolink states the port is on by default for all its cameras except battery-powered ones and those in NVR kits (note 2,
   Reolink support page, confidence 2S plus Reolink). Whether a given model or firmware answers as the note describes is
-  settled by #317 on a camera the owner lends, and recorded here.
+  settled on a camera the owner lends, and recorded here; #317 contacted none, so its choices ("Session choices" below) are **unmeasured**.
 - Header classes: `14 65`, `14 66` (20-byte header) and `14 64`, `00 00` (24-byte header) (note 3.2).
 - Body encryption: none, the fixed-key XOR and AES-128-CFB128 (note 5). Reply level `03` is a **parameter**
   (`Level03Policy`, note 5.1, question Q2): the codec does not choose.
 
 ## Messages used
+
+Every row but 36 and 37 is used by the session; those two are for the configurator (#323).
 
 | message | direction | codec item | note |
 |---|---|---|---|
@@ -38,12 +42,22 @@ task #323. Section numbers below ("note 3.2") are the sections of the protocol n
 Nothing else is built. Every request has `payload_offset` 0 and no extension (note 3.5). The login request is always
 XOR (or plain at level 0), never AES, whatever was negotiated (note 5.3; `Session::cipher_for`).
 
-**Choices left to the session layer** (the codec keeps the raw value and takes a parameter; each is an open question of
-the note): bytes 13 to 15 as `(stream, u16)` or a 24-bit counter (`Tag`, Q1); the channel byte, also the XOR offset
-(`channel` argument of `encode_request`, Q3); level `03` (`Level03Policy`, Q2); the statuses that mean a refused login
-(`classify_login_status`, default `DEFAULT_REFUSAL_STATUSES` = 400, 401, 406, Q4); the form of message 36
-(`SetPortsForm::WholeElement` is the note's recommendation, Q9 is about replies). A choice is never made by reading the
-sources the note cites.
+**Choices the codec leaves to the session layer** (it keeps the raw value and takes a parameter; each is an open question
+of the note). A choice is never made by reading the sources the note cites.
+
+**Session choices** (all unmeasured on a real camera):
+
+| question | choice | reason |
+|---|---|---|
+| Q1, bytes 13 to 15 | byte 13 is 0, bytes 14 and 15 a u16 counter from 0 per connection (`Tag::from_parts`) | one of the two layouts in use (note 3.3) |
+| Q2, level `03` | refused (`Level03Policy::Reject`), before any digest is sent | the note's recommendation (note 5.1) |
+| Q3, channel byte | 0 in every request, message 31 included | as Q1 (note 3.3, 7.2) |
+| Q4, refused login | **every** status but 200 | ADR 0012 5.1 and 5.4: a retry could lock the account |
+| Q5, first push | nothing is assumed: the first push after `Connected` is reported whatever it says; one that comes before the reply to message 31 is reported right after `Connected` | ADR 0007 section 7, note 7.2 |
+| Q8, idle session | message 93 after 30 s | ADR 0012 5.1, note 7.6 |
+
+A reply is matched to its request by message id, channel byte and number (note 3.3); one that does not match is skipped
+and counted.
 
 ## Limits
 
@@ -56,7 +70,9 @@ sources the note cites.
 | XML whitespace (note 8) | free beside children | indentation before, between and after child elements is neither stored nor counted; a leaf's whitespace is its text, counts, and is checked against the 4,096-byte cap when the element closes; CDATA is checked like text (characters and cap); whitespace means space, tab, CR, LF only |
 | message 33 | 128 events, 16 tokens per field, 64 bytes per token | ADR 0012 5.1 bounds; the rest is counted (`skipped_events`, `dropped_tokens`) |
 | nonce | 1 to 64 bytes of printable ASCII except `<`, `>`, `&` | note 6.1; checked before the hash |
-| frame rate | **not in the codec** (no clock); ADR 0012 5.1 says 64 frames per second, enforced by #317 | |
+| frame rate | 64 whole frames per one-second window (`MAX_FRAMES_PER_SECOND`) | ADR 0012 5.1; the rest is dropped unread and counted (`dropped_frames`). A dropped push loses its level until the next one |
+| receive buffer | one incomplete frame (header plus the cap of the stage) plus one 4 KiB read | our choice; a frame is taken out before more is read |
+| queued items | 2 (`Connected` and an early level) | the source reads only when it has nothing to yield, so a slow caller slows the camera, not the memory |
 
 The header is validated alone (magic, class, `body_len` against the cap, `payload_offset` against `body_len`) before any
 body byte is awaited, so `parse_frame` never asks a caller to buffer more than header plus cap (note 9.5). All integer
@@ -64,15 +80,61 @@ arithmetic on wire values is checked or saturating; there are no `as` casts and 
 
 ## Failure and reconnect
 
-The codec has no timers and no state between calls. It reports: `HeaderError` (bad magic including the reversed magic,
+**The codec** has no timers and no state between calls. It reports `HeaderError` (bad magic including the reversed magic,
 unknown class, `body_len` over the cap, `payload_offset` beyond the body, truncation at end of stream), `CipherError`
 (unsupported level, AES key missing, AES library failure), `XmlError` and `BodyError` (typed per cause, no payload in the
-text), and `EncodeError`. The session layer (#317) maps them: a header error or an over-cap body ends the session and
-reconnects with the ADR 0012 5.1 backoff; a refused login (`LoginStatus::Refused`) stops retrying until the credential
-changes (ADR 0012 5.4). Until note Q4 is settled the session layer also stops after **any** non-200 login reply
-status, `LoginStatus::Unexpected` included: a firmware may answer a wrong password with a status outside the refusal set,
-and a retry loop would lock the account. The camera picks the encryption level (`Protection::from_level`); #317 records
-the level it asked for and the level it got and counts a lower one as a downgrade (the codec sets no minimum).
+text), and `EncodeError`.
+
+**The session** (`BaichuanSource::next` drives it; nothing runs between calls):
+
+| state | does | leaves by |
+|---|---|---|
+| waiting | sleeps until the retry core's connection state chose | connecting |
+| connecting | reads the credential, asks the connector (purpose `camera`, a new request every time) | nonce; a failure |
+| nonce | sends message 1 asking for level `12`, records the level the camera chose | login; a failure |
+| login | wipes the credential after the digests, sends the login **once** | subscribing on 200; **ended** on any other status |
+| subscribing | sends message 31 | live on 200 (yields `Connected`); a failure |
+| live | reads pushes, sends message 93 when idle | a failure (yields `Lost`) |
+| ended | returns the same error for ever and never asks the connector again | never |
+
+| timeout | value | source |
+|---|---|---|
+| connect | 3 s (`CONNECT_TIMEOUT`) | ADR 0012 5.1 |
+| nonce reply, login reply, reply to 31, each | 10 s (`REPLY_TIMEOUT`), one absolute deadline | ADR 0012 5.1 (login reply, operation reply) |
+| idle before message 93 | 30 s after the last whole frame (`IDLE_BEFORE_KEEP_ALIVE`) | ADR 0012 5.1, note 7.6 |
+| answer to message 93 | 10 s (`KEEP_ALIVE_REPLY_TIMEOUT`); any whole frame will do | ADR 0012 5.1; "any frame" is our choice |
+| one write | 10 s (`WRITE_TIMEOUT`) | our choice |
+| logout and end of stream in `close`, each | 1 s (`CLOSE_TIMEOUT`) | our choice |
+| retry delay | 2 s doubling to 30 s with core's jitter; the count starts over after 30 s up | ADR 0012 5.1; core `ConnectionPolicy` |
+
+All deadlines are monotonic. A silent or dripping camera is therefore dropped 40 s after its last whole frame: bytes that do
+not complete a frame move no deadline. TCP keepalive (30/10/3, ADR 0012 5.1) is **not set**: the source sees a stream, not
+a socket, so that belongs to the egress adapter (proposed follow-up).
+
+| failure | kind | then |
+|---|---|---|
+| login reply status other than 200 | `Auth` | ends: `SourceError::CredentialsRefused` |
+| the connector denies the request (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; no connection was made |
+| any other connector error, reset, close between frames | `Refused` | retry |
+| a timeout above | `Timeout` | retry |
+| a refused header (over the cap, bad magic, end of stream inside a frame), level, nonce or body; a non-200 reply to 31 or 93; a reply in the wrong form | `Protocol` | retry |
+| no stored credential, or the vault failed | `Other` | retry, nothing dialled |
+
+- After an end the state reads `Degraded` with the kind and a retry that is never due. Only the owner of the source
+  restarts it (#324, ADR 0012 5.4), by building a new one.
+- A status on the reply to the **nonce** request is a protocol failure, not a refusal: no credential has been sent yet.
+- **Limit:** a camera that answers a wrong password by closing the connection or by silence, not with a status, is retried
+  with the backoff. The note says a failure has a status (note 6.1 step 4).
+- A push whose body is not a bounded XML document ends the session: it may have been the stop.
+- `Lost` is yielded once per connection that had yielded `Connected`. No `Inactive` is made up: the engine closes an open
+  event as `source_lost` (ADR 0007 section 4).
+- `close` sends message 2 in the credential-free form and ends the source with `SourceError::Closed`. Dropping the source
+  closes the connection without a logout.
+
+**Motion** (note 7.3): `MD` among the `status` tokens of any event of the configured `channelId` (0 unless the owner says
+otherwise) is `Active`; events of that channel without it, `visitor` alone included, are `Inactive`. `AItype` is never used
+(#78). A signal is yielded only when the level changes on this connection, stamped with the time of the read that completed
+the push. A wall clock outside 2000 to 2099 drops the signal (`unstamped_signals`) and the level is not remembered.
 
 Numeric elements (ports, `channelId`, `timeStamp`) accept ASCII digits only: no sign, no separator, and **no leading
 zero** (`080` is refused, so a write-back is always the value as read; the note does not say cameras send leading
@@ -84,6 +146,17 @@ Unknown XML elements, unknown tokens and a binary-data extension are ignored and
 
 ## Security
 
+- **Downgrade.** The camera picks the level, and its reply is not authenticated, so anyone on the path can turn the answer
+  into `00` or `01`. The session accepts both (older firmware has nothing else, note 5.1), exposes the level asked for and the
+  level received (`encryption()`) and counts it (`downgraded_logins`). What the attacker gains: with `00` or `01` they
+  **read** every later message and can **forge or alter** pushes, inventing motion or hiding it, without knowing the
+  password. What they do not gain: the login message is sent under the public XOR key at **every** level (note 5.3), so the
+  digests are exposed to them with or without a downgrade, and an offline dictionary attack is equally possible (ADR 0012
+  crypto item 24). AES here has no integrity either (CFB, fixed IV), so it is not a defence against an active attacker.
+- **Credential in the session.** Read from the `CredentialSource` for one attempt, before the connector is asked; the user
+  name and password are wiped as soon as the digests and the key are made, and on every earlier failure. The request bytes
+  that hold the digests and the decrypted nonce reply are wiped too. `Debug` of the source and of `Target` shows the camera
+  id only; no `SessionError` holds an address, a camera name or the vault's own error text.
 - **Secrets.** `Nonce`, `LoginDigest`, `AesKey` and `Request` print no value in `Debug`; no error text carries a password,
   digest, nonce or key; `Frame` and `OpenBody` print ids and lengths, never body bytes. **Wiped** on drop or return: the
   raw and hex digest arrays inside `md5_hex` and `digest31`, the local AES key array in
@@ -120,6 +193,7 @@ credential. Each test names its note section in a comment.
 | `crates/wardenlens-baichuan/tests/round2.rs` | 7.3 and 7.4 numbers (ASCII digits, no leading zero, XML whitespace only), 8 indentation and leaf cap, 8 declaration at byte 0, SEC-6 `Debug` of frames and opened bodies, 6.1 login body buffer, 3.6 empty final buffer |
 | `crates/wardenlens-baichuan/tests/adversary.rs` | verifier tests: status case, idle events, second root, `+80`, `Debug` of a login frame |
 | `crates/wardenlens-baichuan/tests/adversary_r2.rs` | verifier tests: non-XML spaces in numbers and outside the root, declaration after whitespace, whitespace cap boundary, CDATA beside children, child-lookup cost ratios (TEST-5(c): alternating samples, minimum of seven, 1 ms floor, bound 10x) |
+| `crates/wardenlens-baichuan/tests/source/` | the session against a scripted in-memory camera built from the codec, on a paused clock: `events.rs` (7.3, 7.2, 4, 10.1), `login.rs` (6.1, 6.2, 5.1, 9.1, 9.3, 3.3, 3.4, every ending of the source), `liveness.rs` (7.6, 7.7, timeouts, backoff, a dripping peer), `hostile.rs` (3.6, 10.2, truncation at every byte, the frame rate, a flood, arbitrary input) |
 
 The empty-password key vector was computed with `openssl enc -aes-128-cfb` from the key string of note 9.3, independent of
 the crate.
@@ -130,5 +204,5 @@ Refused or ignored, and how it is counted: the reversed magic and any class othe
 `HeaderError`); the legacy login (never built); UDP transport and message 234 (out of scope, note 1 and 7.6); video, audio
 and binary payloads (`parse_extension` reports `binary_data`, the session counts it); every message id outside the subset
 (`Opened::Skipped`); elements not modelled in messages 33, 37 and the login reply (`ignored_elements`,
-`unmodelled_elements`, `ignored_children`); a reply level `03` unless the session layer chooses a `Level03Policy`; status
+`unmodelled_elements`, `ignored_children`); a reply level `03` (the session refuses it); person, vehicle and animal events from `AItype` (#78); status
 codes 201 and 300 on a login reply (`LoginStatus::Unexpected`, note 3.4).
