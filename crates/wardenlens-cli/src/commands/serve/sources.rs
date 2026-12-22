@@ -2,8 +2,7 @@
 //! start-up from the catalogue entry of its model, never from its id (ARCH-7).
 
 use tokio::sync::watch;
-use wardenlens_baichuan::Target;
-use wardenlens_core::camera::{Credential, Host};
+use wardenlens_core::camera::{CameraId, Credential, Host};
 use wardenlens_core::catalogue::CatalogueEntry;
 use wardenlens_core::config::Config;
 use wardenlens_core::events::EventSource;
@@ -16,8 +15,8 @@ use wardenlens_onvif::{OnvifClient, PullPointSource};
 use super::credentials::VaultCredentials;
 use crate::commands::camera::{EventChannel, event_channel};
 use crate::wiring::{
-    BaichuanEvents, BaichuanParts, CameraEvents, EventInput, FingerprintKey,
-    FingerprintKeyUnavailable, SystemClock,
+    BaichuanEvents, CameraEvents, DahuaEvents, EventInput, FingerprintKey,
+    FingerprintKeyUnavailable, SystemClock, VendorParts,
 };
 
 /// The ONVIF driver of ADR 0007 section 7 on the camera's host and the ONVIF port of its catalogue
@@ -29,16 +28,20 @@ type OnvifSource = PullPointSource<SystemClock, InstantClock, SplitMixJitter>;
 type BaichuanSource =
     BaichuanEvents<TokioConnector<SystemResolver>, VaultCredentials, SystemClock, InstantClock>;
 
-/// The event source of one camera.
-pub(crate) type ServeSource = CameraEvents<OnvifSource, BaichuanSource>;
+/// The Dahua CGI driver of ADR 0012 5.2, with the login read like Baichuan's.
+type DahuaSource =
+    DahuaEvents<TokioConnector<SystemResolver>, VaultCredentials, SystemClock, InstantClock>;
 
-/// The channel number of a single camera's own events (`docs/protocols/baichuan.md` 7.3).
+/// The event source of one camera.
+pub(crate) type ServeSource = CameraEvents<OnvifSource, BaichuanSource, DahuaSource>;
+
+/// The Baichuan channel number of a single camera's own events (`docs/protocols/baichuan.md` 7.3).
 const OWN_CHANNEL: u16 = 0;
 
 /// What every event source of a run is built from.
 pub(super) struct Sources<'a> {
     catalogue: &'a [CatalogueEntry],
-    /// The connector of the Baichuan sources. The ONVIF client, ingest and the commands move
+    /// The connector of the Baichuan and Dahua sources. The ONVIF client, ingest and the commands move
     /// onto it with #351 to #353.
     connector: TokioConnector<SystemResolver>,
     credentials: VaultCredentials,
@@ -79,7 +82,11 @@ impl<'a> Sources<'a> {
         let camera = record.id();
         let seed = u64::try_from(position).unwrap_or(0)
             ^ u64::try_from(crate::wiring::wall_now().as_unix_millis()).unwrap_or(0);
-        let (channel, source) = match event_channel(self.catalogue, record.model()) {
+        let (channel, source) = match event_channel(
+            self.catalogue,
+            record.model(),
+            &record.streams().main,
+        ) {
             EventChannel::Onvif(port) => {
                 let client = OnvifClient::new(host.clone(), port, credential.cloned());
                 let source = PullPointSource::new(
@@ -92,31 +99,39 @@ impl<'a> Sources<'a> {
                 (EventSource::Onvif, CameraEvents::Onvif(source))
             }
             EventChannel::Baichuan(port) => {
-                let source = BaichuanEvents::new(BaichuanParts {
-                    target: Target {
-                        camera: camera.clone(),
-                        host: host.clone(),
-                        port,
-                        channel: OWN_CHANNEL,
-                    },
-                    connector: self.connector.for_camera(camera.clone()),
-                    credentials: self.credentials.clone(),
-                    key: self.key.clone(),
-                    wall: SystemClock,
-                    mono: self.mono,
-                    seed,
-                });
+                let target = wardenlens_baichuan::Target {
+                    camera: camera.clone(),
+                    host: host.clone(),
+                    port,
+                    channel: OWN_CHANNEL,
+                };
+                let source = BaichuanEvents::new(self.parts(camera, target, seed));
                 (
                     EventSource::Baichuan,
                     CameraEvents::Baichuan(Box::new(source)),
                 )
             }
+            EventChannel::Cgi { port, index } => {
+                let target = wardenlens_dahua::Target::new(
+                    camera.clone(),
+                    host.clone(),
+                    port,
+                    u32::from(index),
+                )
+                .with_allow_basic_auth(record.allow_basic_auth());
+                let source = DahuaEvents::new(self.parts(camera, target, seed));
+                (EventSource::Cgi, CameraEvents::Dahua(Box::new(source)))
+            }
             EventChannel::NotListed => {
-                tracing::info!(camera = %camera, "no event source: the catalogue entry of the camera's model lists no events of a kind that is supported (ONVIF, Baichuan)");
+                tracing::info!(camera = %camera, "no event source: the catalogue entry of the camera's model lists no events of a kind that is supported (ONVIF, Baichuan, Dahua CGI)");
                 return None;
             }
             EventChannel::NoPort => {
-                tracing::warn!(camera = %camera, "no event source: the catalogue entry of the camera's model lists Baichuan events but no Baichuan port");
+                tracing::warn!(camera = %camera, "no event source: the catalogue entry of the camera's model lists events of the vendor's own channel but no port for it");
+                return None;
+            }
+            EventChannel::NoChannel => {
+                tracing::warn!(camera = %camera, "no event source: neither the main stream path of the camera nor the catalogue entry of its model has a usable channel= parameter");
                 return None;
             }
             EventChannel::Unlisted => {
@@ -129,6 +144,26 @@ impl<'a> Sources<'a> {
             channel,
             source,
         })
+    }
+
+    /// What the source of a vendor protocol gets besides its target.
+    fn parts<T>(
+        &self,
+        camera: &CameraId,
+        target: T,
+        seed: u64,
+    ) -> VendorParts<T, TokioConnector<SystemResolver>, VaultCredentials, SystemClock, InstantClock>
+    {
+        VendorParts {
+            camera: camera.clone(),
+            target,
+            connector: self.connector.for_camera(camera.clone()),
+            credentials: self.credentials.clone(),
+            key: self.key.clone(),
+            wall: SystemClock,
+            mono: self.mono,
+            seed,
+        }
     }
 }
 

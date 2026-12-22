@@ -7,7 +7,7 @@
 
 use std::num::NonZeroU16;
 
-use wardenlens_core::camera::{CameraError, DEFAULT_RTSP_PORT, ModelRef};
+use wardenlens_core::camera::{CameraError, DEFAULT_RTSP_PORT, ModelRef, RtspPath};
 use wardenlens_core::catalogue::{
     CatalogueEntry, CatalogueError, EventSource, ProtocolKind, validate,
 };
@@ -125,28 +125,76 @@ pub(crate) enum EventChannel {
     Unlisted,
     /// The entry lists no `[[events]]` of a channel this build has a driver for.
     NotListed,
-    /// The entry lists Baichuan events and no other usable ones, but names no Baichuan port.
+    /// The entry lists events of the vendor's own channel and no other usable ones, but names no
+    /// port for that channel.
     NoPort,
+    /// Dahua CGI events, but neither the camera's main stream path nor the entry's says which
+    /// channel the camera is.
+    NoChannel,
     /// ONVIF events; the ONVIF HTTP port (the entry's, else 80).
     Onvif(NonZeroU16),
     /// Baichuan events; the entry's Baichuan port.
     Baichuan(NonZeroU16),
+    /// Dahua CGI events.
+    Cgi {
+        /// The entry's `dahua_cgi` port.
+        port: NonZeroU16,
+        /// The `index` of this camera's events.
+        index: u16,
+    },
 }
 
-/// The one event channel of `model`. When an entry lists more than one, the vendor's own channel
-/// comes first and ONVIF is the fallback (ADR 0002, Decision).
-pub(crate) fn event_channel(entries: &[CatalogueEntry], model: &ModelRef) -> EventChannel {
+/// The one event channel of a camera of `model` whose main stream is `main`. When an entry lists
+/// more than one, the vendor's own channel comes first and ONVIF is the fallback (ADR 0002,
+/// Decision).
+pub(crate) fn event_channel(
+    entries: &[CatalogueEntry],
+    model: &ModelRef,
+    main: &RtspPath,
+) -> EventChannel {
     let Some(entry) = find(entries, model) else {
         return EventChannel::Unlisted;
     };
     let lists = |source| entry.events.iter().any(|e| e.source == source);
-    let baichuan = lists(EventSource::Baichuan);
-    match listed_port(entry, ProtocolKind::Baichuan) {
-        Some(port) if baichuan => EventChannel::Baichuan(port),
-        _ if lists(EventSource::Onvif) => EventChannel::Onvif(onvif_port(entry)),
-        _ if baichuan => EventChannel::NoPort,
-        _ => EventChannel::NotListed,
+    let usable = |source, kind| listed_port(entry, kind).filter(|_| lists(source));
+    if let Some(port) = usable(EventSource::Baichuan, ProtocolKind::Baichuan) {
+        EventChannel::Baichuan(port)
+    } else if let Some(port) = usable(EventSource::Cgi, ProtocolKind::DahuaCgi) {
+        cgi_index(main, entry).map_or(EventChannel::NoChannel, |index| EventChannel::Cgi {
+            port,
+            index,
+        })
+    } else if lists(EventSource::Onvif) {
+        EventChannel::Onvif(onvif_port(entry))
+    } else if lists(EventSource::Baichuan) || lists(EventSource::Cgi) {
+        EventChannel::NoPort
+    } else {
+        EventChannel::NotListed
     }
+}
+
+/// The `index` of a Dahua camera's events: `channel=` of its main stream path, else of the entry's
+/// first RTSP path, minus 1. That the RTSP path counts channels from 1 like the CGI requests do is
+/// an inference (`docs/drivers/wardenlens-dahua.md`, "In `serve`").
+fn cgi_index(main: &RtspPath, entry: &CatalogueEntry) -> Option<u16> {
+    let listed = || {
+        let path = RtspPath::new(rtsp_paths(entry).0?).ok()?;
+        channel_param(path.query()?)
+    };
+    main.query()
+        .and_then(channel_param)
+        .or_else(listed)
+        .map(|channel| channel.get().saturating_sub(1))
+}
+
+/// The value of the one `channel` parameter of a query. A repeated one, and anything but ASCII
+/// digits of 1 to 65535, is no answer.
+fn channel_param(query: &str) -> Option<NonZeroU16> {
+    let mut values = query.split('&').filter_map(|p| p.strip_prefix("channel="));
+    let value = values.next().filter(|_| values.next().is_none())?;
+    // `parse` alone would take a sign.
+    let digits = value.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| value.parse().ok()).flatten()
 }
 
 #[cfg(test)]
@@ -213,70 +261,164 @@ mod tests {
         NonZeroU16::new(p).unwrap()
     }
 
+    fn main_path(path: &str) -> RtspPath {
+        RtspPath::new(path).unwrap()
+    }
+
     /// TEST-9: every embedded entry, against what its own `[[events]]` and `[[protocols]]` say;
     /// plus an unlisted model.
     #[test]
     fn the_event_channel_follows_the_catalogue_entry_for_every_model() {
         let entries = load().unwrap();
+        let main = main_path("/s1");
         for e in &entries {
             let model = ModelRef::from_entry(e).unwrap();
             let sources: Vec<&str> = e.events.iter().map(|ev| ev.source.as_str()).collect();
+            let own = |kind| {
+                let own = e.protocols.iter().find(|p| p.kind == kind).unwrap();
+                port(own.port.unwrap())
+            };
             let want = if sources.contains(&"baichuan") {
-                let own = e
-                    .protocols
-                    .iter()
-                    .find(|p| p.kind == ProtocolKind::Baichuan)
-                    .unwrap();
-                EventChannel::Baichuan(port(own.port.unwrap()))
+                EventChannel::Baichuan(own(ProtocolKind::Baichuan))
+            } else if sources.contains(&"cgi") {
+                EventChannel::Cgi {
+                    port: own(ProtocolKind::DahuaCgi),
+                    index: 0,
+                }
             } else if sources.contains(&"onvif") {
                 EventChannel::Onvif(onvif_port(e))
             } else {
                 EventChannel::NotListed
             };
-            assert_eq!(event_channel(&entries, &model), want, "{model:?}");
+            assert_eq!(event_channel(&entries, &model, &main), want, "{model:?}");
         }
         // The fixed points the table above rests on: one entry per answer.
-        let of = |m: &str| event_channel(&entries, &parse_model(m).unwrap());
+        let of = |m: &str| event_channel(&entries, &parse_model(m).unwrap(), &main);
         assert_eq!(of("tp-link/tapo-c110"), EventChannel::Onvif(port(2020)));
         assert_eq!(of("reolink/rlc-520a"), EventChannel::Baichuan(port(9000)));
-        assert_eq!(of("dahua/ipc-hfw4431r-z"), EventChannel::NotListed);
+        assert_eq!(
+            of("dahua/ipc-hfw4431r-z"),
+            EventChannel::Cgi {
+                port: port(80),
+                index: 0
+            }
+        );
         assert_eq!(of("rtt/rtt-8700"), EventChannel::NotListed);
         assert_eq!(of("acme/none"), EventChannel::Unlisted);
     }
 
-    /// TEST-9: every set of channels an entry can list, with and without a Baichuan port. The
-    /// ports are not the usual ones, so a constant in the code would show.
+    /// TEST-9: every set of channels an entry can list, with and without a port for each vendor
+    /// channel. The ports are not the usual ones, so a constant in the code would show.
     #[test]
     fn the_vendor_channel_comes_before_onvif_and_needs_a_port() {
-        let onvif = EventChannel::Onvif(port(2121));
-        let baichuan = EventChannel::Baichuan(port(9123));
-        let none = EventChannel::NotListed;
-        let table: [(&[&str], EventChannel, EventChannel); 8] = [
-            // events, with a Baichuan port, without one
-            (&[], none, none),
-            (&["cgi"], none, none),
-            (&["onvif"], onvif, onvif),
-            (&["onvif", "cgi"], onvif, onvif),
-            (&["baichuan"], baichuan, EventChannel::NoPort),
-            (&["baichuan", "cgi"], baichuan, EventChannel::NoPort),
-            (&["onvif", "baichuan"], baichuan, onvif),
-            (&["cgi", "onvif", "baichuan"], baichuan, onvif),
+        let o = EventChannel::Onvif(port(2121));
+        let b = EventChannel::Baichuan(port(9123));
+        let c = EventChannel::Cgi {
+            port: port(8123),
+            index: 4,
+        };
+        let (none, no_port) = (EventChannel::NotListed, EventChannel::NoPort);
+        let table: [(&[&str], [EventChannel; 4]); 8] = [
+            // events; ports for: both vendor channels, only Baichuan, only CGI, neither
+            (&[], [none; 4]),
+            (&["onvif"], [o; 4]),
+            (&["cgi"], [c, no_port, c, no_port]),
+            (&["onvif", "cgi"], [c, o, c, o]),
+            (&["baichuan"], [b, b, no_port, no_port]),
+            (&["onvif", "baichuan"], [b, b, o, o]),
+            (&["baichuan", "cgi"], [b, b, c, no_port]),
+            (&["cgi", "onvif", "baichuan"], [b, b, c, o]),
         ];
-        for (sources, with_port, without) in table {
-            for (baichuan_port, want) in [("port = 9123\n", with_port), ("", without)] {
+        let ports = [(true, true), (true, false), (false, true), (false, false)];
+        for (sources, wants) in table {
+            for ((baichuan, cgi), want) in ports.into_iter().zip(wants) {
+                let line = |has: bool, port: u16| {
+                    if has {
+                        format!("port = {port}\n")
+                    } else {
+                        String::new()
+                    }
+                };
+                let (baichuan, cgi) = (line(baichuan, 9123), line(cgi, 8123));
                 let mut text = format!(
                     "vendor = \"Acme\"\nmodel = \"M1\"\nsupport = \"partial\"\n\
                      [[protocols]]\nkind = \"onvif\"\nport = 2121\n\
-                     [[protocols]]\nkind = \"baichuan\"\n{baichuan_port}\
+                     [[protocols]]\nkind = \"baichuan\"\n{baichuan}\
+                     [[protocols]]\nkind = \"dahua_cgi\"\n{cgi}\
                      [[evidence]]\nreference = \"synthetic\"\n"
                 );
                 for source in sources {
                     write!(text, "[[events]]\nkind = \"motion\"\nsource = \"{source}\"\nstatus = \"observed\"\n").unwrap();
                 }
                 let entry = CatalogueEntry::from_toml_str(&text).unwrap();
-                let got = event_channel(&[entry], &parse_model("acme/m1").unwrap());
-                assert_eq!(got, want, "{sources:?} {baichuan_port:?}");
+                let model = parse_model("acme/m1").unwrap();
+                let got = event_channel(&[entry], &model, &main_path("/live?channel=5"));
+                assert_eq!(got, want, "{sources:?} {baichuan:?} {cgi:?}");
             }
+        }
+    }
+
+    /// An entry with CGI events, a port, an ONVIF channel to fall back to, and one RTSP path.
+    fn cgi_entry(rtsp_path: &str) -> CatalogueEntry {
+        CatalogueEntry::from_toml_str(&format!(
+            "vendor = \"Acme\"\nmodel = \"M1\"\nsupport = \"partial\"\n\
+             [[protocols]]\nkind = \"rtsp\"\npaths = [\"{rtsp_path}\", \"/x?channel=9\"]\n\
+             [[protocols]]\nkind = \"dahua_cgi\"\nport = 8123\n\
+             [[protocols]]\nkind = \"onvif\"\nport = 2121\n\
+             [[events]]\nkind = \"motion\"\nsource = \"cgi\"\nstatus = \"observed\"\n\
+             [[events]]\nkind = \"motion\"\nsource = \"onvif\"\nstatus = \"observed\"\n\
+             [[evidence]]\nreference = \"synthetic\"\n"
+        ))
+        .unwrap()
+    }
+
+    /// TEST-9: the forms `channel=` can take in a path. An unusable one is as good as none: the
+    /// other path is asked, and without a usable one in either there is no source, not channel 0
+    /// and not ONVIF. (A path holds no `%`: [`RtspPath`] refuses it.)
+    #[test]
+    fn the_cgi_index_is_the_channel_of_the_main_path_else_of_the_entry_minus_one() {
+        let table = [
+            ("/s1", None),
+            ("/s1?", None),
+            ("/channel=3", None),
+            ("/channel=3?subtype=0", None),
+            ("/cam?channel=1&subtype=0", Some(0)),
+            ("/cam?subtype=0&channel=2", Some(1)),
+            ("/cam?channel=007", Some(6)),
+            ("/cam?channel=65535", Some(65534)),
+            ("/cam?channel=65536", None),
+            ("/cam?channel=99999999999999999999999999", None),
+            ("/cam?channel=0", None),
+            ("/cam?channel=", None),
+            ("/cam?channel", None),
+            ("/cam?channel=-1", None),
+            ("/cam?channel=+1", None),
+            ("/cam?channel=1x", None),
+            ("/cam?channel=1?", None),
+            ("/cam?subchannel=2", None),
+            ("/cam?subchannel=2&channel=3", Some(2)),
+            ("/cam?CHANNEL=2", None),
+            ("/cam?channel=2&channel=2", None),
+            ("/cam?channel=2&channel=3", None),
+            ("/cam?channel=2&channel=", None),
+        ];
+        let model = parse_model("acme/m1").unwrap();
+        let of = |main: &str, listed: &str| {
+            event_channel(&[cgi_entry(listed)], &model, &main_path(main))
+        };
+        let cgi = |index: u16| EventChannel::Cgi {
+            port: port(8123),
+            index,
+        };
+        for (path, index) in table {
+            let alone = index.map_or(EventChannel::NoChannel, cgi);
+            assert_eq!(of(path, "/none"), alone, "main {path}");
+            assert_eq!(of("/none", path), alone, "listed {path}");
+            assert_eq!(
+                of(path, "/cam?channel=8"),
+                cgi(index.unwrap_or(7)),
+                "main {path} comes first"
+            );
         }
     }
 }

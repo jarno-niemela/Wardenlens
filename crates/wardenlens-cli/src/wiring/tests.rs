@@ -57,6 +57,7 @@ mod adversary_r3;
 mod baichuan_783;
 mod bounds;
 mod bounds_paused;
+mod cgi_784;
 mod close_601;
 mod events_315;
 mod events_ws_300;

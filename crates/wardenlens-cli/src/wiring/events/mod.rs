@@ -40,13 +40,13 @@
 //!    caller (`stop_all`) awaits it before the service returns, so the index, held by the same
 //!    service, is closed after the last event is persisted.
 
-mod baichuan;
 mod driver;
 mod engine_task;
 mod hub;
 mod maintenance;
 mod pump;
 mod queue;
+mod vendor;
 mod writer;
 
 use std::sync::Arc;
@@ -65,12 +65,12 @@ use wardenlens_core::storage::StorageSnapshot;
 use wardenlens_core::time::{Clock, UnixMs};
 use wardenlens_ingest::{CancelToken, InstantClock};
 
-pub(crate) use self::baichuan::{
-    BaichuanEvents, FingerprintKey, FingerprintKeyUnavailable, Parts as BaichuanParts,
-};
 pub(crate) use self::driver::{CameraEvents, EventDriver};
 pub(crate) use self::hub::{BroadcastFeed, Hub};
 pub(crate) use self::maintenance::Cadence;
+pub(crate) use self::vendor::{
+    BaichuanEvents, DahuaEvents, FingerprintKey, FingerprintKeyUnavailable, Parts as VendorParts,
+};
 pub(crate) use self::writer::Fault;
 use super::index::SharedIndex;
 

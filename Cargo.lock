@@ -3564,6 +3564,7 @@ dependencies = [
  "wardenlens-api",
  "wardenlens-baichuan",
  "wardenlens-core",
+ "wardenlens-dahua",
  "wardenlens-egress",
  "wardenlens-fsutil",
  "wardenlens-index",

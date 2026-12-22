@@ -16,6 +16,8 @@ use crate::test_support::baichuan_peer::{AES, Peer};
 use crate::test_support::{ThreadLog, guarded};
 use crate::wiring::EventDriver;
 
+mod dahua;
+
 const USER: &str = "user-7Qx";
 const PASSWORD: &str = "pass-7Qx";
 
@@ -29,7 +31,8 @@ fn record(id: &str, model: ModelRef) -> CameraRecord {
 }
 
 /// Acceptance (TEST-9): for every entry of the catalogue the source that is built, its channel
-/// and its port are those of the entry's own events and protocols tables.
+/// and its port are those of the entry's own events and protocols tables. (The Dahua target shows
+/// neither port nor channel: the tests of `event_channel` and of [`dahua`] cover them.)
 #[test]
 fn every_catalogue_entry_gets_the_source_its_events_table_names() {
     let site = Site::new();
@@ -58,16 +61,17 @@ fn every_catalogue_entry_gets_the_source_its_events_table_names() {
                 assert_eq!(ports, [Some(target.port.get())]);
                 "baichuan"
             }
+            Some((EventSource::Cgi, ServeSource::Dahua(_))) => "cgi",
             Some((channel, _)) => panic!("the channel {channel:?} is not the source's"),
         };
-        let want = ["baichuan", "onvif"]
+        let want = ["baichuan", "cgi", "onvif"]
             .into_iter()
             .find(|c| listed.contains(c))
             .unwrap_or("none");
         assert_eq!(got, want, "{} {}", entry.vendor, entry.model);
         built.push(got);
     }
-    for answer in ["none", "onvif", "baichuan"] {
+    for answer in ["none", "onvif", "baichuan", "cgi"] {
         assert!(built.contains(&answer), "no entry gives {answer}");
     }
 }
@@ -102,11 +106,19 @@ fn listeners() -> (TcpListener, std::net::TcpListener) {
 /// Runs the source `serve` would build for a camera on loopback until it has yielded two items,
 /// then closes it.
 fn run_source(site: &Site, port: u16) -> (UnboundedReceiver<SourceItem>, JoinHandle<()>) {
-    let catalogue = [synthetic_entry(port)];
+    let record = record("cam-a", ModelRef::new("acme", "m1").unwrap());
+    run_record(site, synthetic_entry(port), &record)
+}
+
+fn run_record(
+    site: &Site,
+    entry: CatalogueEntry,
+    record: &CameraRecord,
+) -> (UnboundedReceiver<SourceItem>, JoinHandle<()>) {
+    let catalogue = [entry];
     let sources = Sources::new(&site.config, &catalogue, InstantClock::new()).unwrap();
     let host = Host::new("127.0.0.1").unwrap();
-    let record = record("cam-a", ModelRef::new("acme", "m1").unwrap());
-    let mut source = sources.build(&record, (&host, None), 0).unwrap().source;
+    let mut source = sources.build(record, (&host, None), 0).unwrap().source;
     let (items, received) = unbounded_channel();
     let task = tokio::spawn(async move {
         for _ in 0..2 {

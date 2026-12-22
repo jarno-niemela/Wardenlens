@@ -1,4 +1,4 @@
-//! The supervised Baichuan source against an in-memory camera, on tokio's paused clock: no test
+//! The supervised vendor sources (Baichuan here, Dahua in [`dahua`]) against an in-memory camera, on tokio's paused clock: no test
 //! waits for real time, and `advance` is the only thing that moves it.
 
 use std::future::Future;
@@ -11,17 +11,21 @@ use secrecy::SecretString;
 use tokio::io::{DuplexStream, duplex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use wardenlens_core::camera::{Credential, Host};
+use wardenlens_core::camera::{Credential, CredentialSource, Host};
 use wardenlens_core::config::bind::BindClass;
 use wardenlens_core::events::SignalState;
-use wardenlens_core::mode::{ApprovedAddr, EgressError, EgressRequest, Mode};
-use wardenlens_core::time::Timestamp;
+use wardenlens_core::mode::{ApprovedAddr, Connector, EgressError, EgressRequest, Mode};
+use wardenlens_core::time::{Clock, Timestamp};
 use wardenlens_ingest::InstantClock;
+
+use wardenlens_baichuan::Target;
 
 use super::super::tests::settle;
 use super::*;
 use crate::test_support::baichuan_peer::{AES, Peer, XOR};
 use crate::test_support::{ThreadLog, guarded};
+
+mod dahua;
 
 const HOST: &str = "192.0.2.77";
 const USER: &str = "user-7Qx";
@@ -105,19 +109,34 @@ struct Rig {
 }
 
 fn rig(denies: bool) -> Rig {
+    rig_of(
+        denies,
+        Target {
+            camera: CameraId::new("cam-a").unwrap(),
+            host: Host::new(HOST).unwrap(),
+            port: NonZeroU16::new(9000).unwrap(),
+            channel: 0,
+        },
+    )
+}
+
+type RigRecipe<T> = Recipe<T, Net, Stored, Wall, InstantClock>;
+
+fn rig_of<T>(denies: bool, target: T) -> Rig
+where
+    T: Send + Sync + 'static,
+    RigRecipe<T>: Build,
+    <RigRecipe<T> as Build>::Driver: Sync + 'static,
+{
     let (tx, cameras) = mpsc::unbounded_channel();
     let dials = Arc::new(AtomicUsize::new(0));
     let stored = Stored {
         login: Arc::new(Mutex::new(Some((USER.to_owned(), PASSWORD.to_owned())))),
         reads: Arc::default(),
     };
-    let mut source = BaichuanEvents::new(Parts {
-        target: Target {
-            camera: CameraId::new("cam-a").unwrap(),
-            host: Host::new(HOST).unwrap(),
-            port: NonZeroU16::new(9000).unwrap(),
-            channel: 0,
-        },
+    let mut source = VendorEvents::new(Parts {
+        camera: CameraId::new("cam-a").unwrap(),
+        target,
         connector: Net {
             dials: Arc::clone(&dials),
             denies,
