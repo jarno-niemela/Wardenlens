@@ -117,3 +117,11 @@ path = "/srv/wardenlens/state/index.db"
 [secrets]
 # Must not lie inside either storage root.
 key_file = "/srv/wardenlens/state/secrets.key"
+
+[mode]
+# The most this deployment may ever run in (ADR 0014): "privacy", "agents", "backup" or "full".
+# This is a ceiling, not the running mode: `wardenlens mode set` (command added by a later
+# ticket) changes the running mode, never above this value. Absent: "privacy". A key that can
+# reach beyond the LAN is refused while the running mode is below the mode that key needs; raise
+# this ceiling, then the mode, then the key.
+max = "privacy"
