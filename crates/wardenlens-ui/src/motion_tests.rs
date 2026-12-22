@@ -42,6 +42,7 @@ fn cam(id: &str) -> CameraDto {
             sub: None,
         },
         allow_basic_auth: false,
+        event_source: crate::api::types::EventSourceState::None,
         connection: None,
     }
 }
