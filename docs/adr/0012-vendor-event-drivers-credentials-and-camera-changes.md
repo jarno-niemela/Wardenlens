@@ -18,11 +18,14 @@
   - **ADR 0004 section 8** (crate map): the adapter crates `baichuan`, `dahua` and `tapo` (ADR 0007 section 2 already names the first
     two) and their dependency edges (section 1 here).
   - **ADR 0002 section 2, Decision ("Do not link neolink (AGPL); use it as protocol reference") and risk 8**: the "protocol reference"
-    wording is **withdrawn**. The Baichuan code is **clean-room** (section 5.1 here): neolink's source is not read **by the implementer** (the researcher's sources are widened: section 5.1, amendment by #762). Done in ADR 0002's
+    wording is **withdrawn**. The Baichuan code is **clean-room** (section 5.1 here): neolink's source is not read **by the implementer** (the researcher's sources are widened: section 5.1, amendment by #762); the implementer works from the public-source note `docs/protocols/baichuan.md` (#316). Done in ADR 0002's
     back-reference and in its Decision line.
   - **ADR 0016 section 4** (outbound clients): for **one** connector only, the camera **enrolment** connector (section 6), which accepts any
     end-entity certificate but still verifies the handshake signature against the leaf it shows. ADR 0016 section 4a (the pinned probe) is
     unchanged, and the pinned connector keeps its TLS 1.3 only rule unless a recorded measurement says otherwise (section 6.2).
+- **Amended by #316 (2026-12-20, owner ruling on #316):** section 5.1's input rule (below), the Baichuan row of 1 and 4.1, crypto items 25
+  and 30 of 4.4, and the message subset, limits, liveness and configurator rules of 5.1. Each amended place says "Amended by #316". The
+  protocol facts are in `docs/protocols/baichuan.md` (the note) and what is implemented is in `docs/drivers/wardenlens-baichuan.md`.
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
@@ -47,7 +50,7 @@ the code selects behaviour by **protocol kind**, never by a vendor or model stri
 | Plan rules: production applies camera changes only after approval in the UI; staging never changes cameras unless one is explicitly lent; each change is logged with before/after and can be reverted. | sections 9.1 and 11 (`cameras.allow_changes`, `cameras.lent`) |
 | 2026-11-29 (epic #343, ticket comment): vendor cloud accounts are available **only in mode `full`**, and **every vendor-cloud connection goes through the egress connector port** (ADR 0014, #345). | section 8 |
 | ADR 0016 (accepted 2026-12-04) governs crypto and TLS: provider `aws_lc_rs`, `wardenlens-tls` the only crate that names rustls, a pinned camera certificate is a verifier mode **inside `wardenlens-tls`**, `rustls` >= 0.23.46, no verification ever disabled. | sections 4 and 6 |
-| neolink is AGPL-3.0: clean-room only. | section 5.1 |
+| neolink is AGPL-3.0: clean-room only. **Amended by #316 (owner ruling 2026-12-20 on #316):** facts from any public source, no code copied, the implementer works from the researcher's note only. | section 5.1 |
 
 ## Context
 
@@ -109,7 +112,7 @@ camera; and the owner wants any future vendor cloud-backed driver to be a driver
 
 | crate | responsibility | depends on (workspace) | other dependencies (crates already in `Cargo.lock`) |
 |---|---|---|---|
-| `baichuan` | Baichuan client: login, subscribe, push parse (`SignalSource`), service-port read and write (`CameraConfigurator`); written clean-room (5.1) | core | `aws-lc-rs`, `md-5`, `quick-xml`, `tokio`, `bytes`, `getrandom` |
+| `baichuan` | Baichuan client: login, subscribe, push parse (`SignalSource`), service-port read and write (`CameraConfigurator`); written clean-room (5.1) | core | `aws-lc-rs`, `md-5`, `quick-xml`, `zeroize`, `thiserror`, `tokio`, `bytes` (**no `getrandom`**: the protocol has no client nonce, 4.4 item 30). **Amended by #316:** the codec crate built by #316 is pure and holds the first four and `thiserror`; the `core`, `tokio` and `bytes` edges arrive with the session layer (#317) |
 | `dahua` | CGI `eventManager` long-poll with HTTP Digest (`SignalSource`); `configManager` reads (no writes in this ADR) | core | `aws-lc-rs`, `md-5`, `hyper`, `hyper-util`, `http-body-util`, `tokio`, `getrandom` |
 | `tapo` | Tapo local API client over HTTPS (`CameraConfigurator`, device-state read); **no event source** (events stay ONVIF PullPoint, ADR 0002 section 4) | core, **`tls`** | `aws-lc-rs`, `md-5`, `hyper`, `hyper-util`, `http-body-util`, `serde_json`, `tokio`, `getrandom` |
 | `cli` | composition: the driver registry (3.2), the `VendorAccountStore`, `VendorCredentials` and `ChangeJournal` implementations over vault and index, the mode check (8) | all | |
@@ -188,7 +191,7 @@ the owner lends and record it.
 
 | driver | primitives | provider |
 |---|---|---|
-| baichuan | MD5 (login digest), AES-128 in CFB (body encryption; the feedback width, the IV and the key derivation are **for the protocol note to establish**, 5.1: the prototype shows the library can do CFB128 with an IV the caller supplies), a table XOR for legacy bodies (no library) | `md-5`; `aws-lc-rs` `cipher` (`EncryptingKey::cfb128`, `DecryptingKey::cfb128`, `less_safe_encrypt` with an explicit IV) |
+| baichuan | MD5 (login digest), AES-128 in CFB128 (body encryption), a fixed-key XOR (no library). **Amended by #316:** the note establishes the facts (note 5.2, 5.3, 6.2): the IV is the fixed 16 ASCII bytes `0123456789abcdef`, restarted for every segment; the key is the first 16 upper-case hex characters of `MD5(nonce "-" password)` as ASCII; the login digests are `MD5(name + nonce)` and `MD5(password + nonce)`, upper-case hex cut to 31 characters; the XOR key is 8 fixed bytes offset by the header's channel byte; login messages are always XOR | `md-5`; `aws-lc-rs` `cipher` (`EncryptingKey::cfb128`, `DecryptingKey::cfb128`, `less_safe_encrypt` with an explicit IV); `zeroize` wipes the key and digest buffers |
 | dahua | MD5 and SHA-256 (RFC 7616 Digest), a client nonce | `md-5`; `aws-lc-rs` `digest::SHA256`; `getrandom` |
 | tapo | MD5, SHA-256, SHA-1 (the camera's hashed-password steps), AES-128-CBC with PKCS#7 (the encrypted channel) | `md-5`; `aws-lc-rs` `digest` and `cipher::PaddedBlockEncryptingKey::cbc_pkcs7`; `getrandom` |
 
@@ -211,7 +214,7 @@ edge). `getrandom` is the **same version the `onvif` crate uses (`0.4.3`)**, `de
 | `quick-xml` | 0.42.0 | MIT | yes (`onvif`) | Baichuan XML | use, under the `onvif` limits (5.1) |
 | `hyper` / `hyper-util` / `http-body-util` | 1.12.0 / 0.1.21 / 0.1.5 | MIT | yes | Dahua and Tapo HTTP | use |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | yes | Tapo JSON, journal values | use |
-| `getrandom` | 0.4.3 (the version `onvif` uses; `Cargo.lock` also holds 0.2.17 and 0.3.4, not used here) | MIT OR Apache-2.0 (`cargo info --offline getrandom@0.4.3`) | yes | client nonces (rows 29, 30) in the vendor crates only (the 32-byte fingerprint key of 9.5 uses `aws_lc_rs::rand::fill` from `cli`, no `getrandom` edge there) | use (a new direct edge, `default-features = false`) |
+| `getrandom` | 0.4.3 (the version `onvif` uses; `Cargo.lock` also holds 0.2.17 and 0.3.4, not used here) | MIT OR Apache-2.0 (`cargo info --offline getrandom@0.4.3`) | yes | client nonces (row 29; row 30 is withdrawn by #316) in the vendor crates only (the 32-byte fingerprint key of 9.5 uses `aws_lc_rs::rand::fill` from `cli`, no `getrandom` edge there) | use (a new direct edge, `default-features = false`) |
 
 A cached advisory-database copy holds entries for `aws-lc-sys` (ADR 0016 section 7 lists them) and not for `md-5`, `aes`, `cfb-mode`,
 `aws-lc-rs`, `sha1`, `cipher`; the implementing tasks run `cargo deny check` as ADR 0016 Decision 8.4 already requires. The licences
@@ -230,12 +233,12 @@ these rows to it in their PRs):
 | # | call site | primitive | key / output | PQ status | action |
 |---|---|---|---|---|---|
 | 24 | `baichuan` login | MD5 digest of the camera's credentials and a camera nonce | 128-bit | **classical and weak**, a protocol fixed by the camera, over plaintext TCP on the LAN; **a LAN impersonator who chooses the nonce can mount an offline dictionary attack on the camera password** from one captured response (as for item 15) | residual (like item 15); a strong camera password is the only mitigation |
-| 25 | `baichuan` body | AES-128-CFB or a table XOR, **as the protocol note establishes** (width, IV and key derivation are not asserted here) | 128-bit key | classical; any IV the protocol fixes is a protocol fact, **not our choice** | residual |
+| 25 | `baichuan` body | AES-128-CFB128 with the fixed IV `0123456789abcdef` restarted per segment, key = first 16 upper-hex characters of `MD5(nonce "-" password)` as ASCII; or the 8-byte fixed-key XOR (note 5.2, 5.3). **Amended by #316** | 128-bit key | classical; the IV is a protocol constant, **not our choice**, so equal plaintext prefixes give equal ciphertext prefixes and every body starts with a known declaration; the key depends only on the password and a nonce sent in the clear (XOR is a scrambler, no confidentiality) | residual |
 | 26 | `dahua` | HTTP Digest, MD5 and SHA-256 (RFC 7616), `qop=auth` only | 128 / 256-bit | classical; on plaintext HTTP the responses are replayable per nonce, **and a LAN impersonator that issues the challenge can mount an offline dictionary attack on the camera password** (a chosen nonce) | residual; SHA-256 preferred when offered (5.2); a strong camera password |
 | 27 | `tapo` | SHA-256, SHA-1, MD5, AES-128-CBC over TLS | 128 / 256-bit | classical; **inside** the pinned TLS of section 6 | residual |
 | 28 | `tapo` TLS | pinned-leaf client, ADR 0016 provider and groups | | hybrid offered, classical accepted (ADR 0016 section 2) | none |
 | 29 | `dahua`, `tapo` | `getrandom::fill` client nonce, 16 bytes | | n/a | none |
-| 30 | `baichuan` | `getrandom::fill` client nonce, 16 bytes | | n/a | none |
+| 30 | `baichuan` | **withdrawn by #316**: the protocol has no client nonce (note 5.3); the camera alone supplies the nonce. The number is kept so the references to it stay valid | | n/a | none |
 
 ### 5. Protocol subsets and limits
 
@@ -254,23 +257,37 @@ these rows to it in their PRs):
   **implementer** is unchanged: it opens no source, follows no URL from the note and copies no code. Closed to the
   implementer: neolink's source (and any AGPL/GPL source) and the in-repo `spikes/s1-cameras/baichuan-probe/neolink-debug.patch`. ADR 0002's
   message ids and element names are wire identifiers, i.e. facts, and are not closed; the implementer may read all ADRs. Rules, roles and checklist: `.claude/skills/camera-driver-docs/SKILL.md`.
+- **Amended by #316: the Baichuan note.** The researcher's note is `docs/protocols/baichuan.md`, each fact with a citation and a
+  confidence. The implementer writes the codec from the note only and never opens neolink, `reolink_aio`, `@hertzg/reolink-api` or any
+  other source, the note's URLs or `spikes/s1-cameras/**`. A layout the note does not establish is an open question of the note
+  (`BLOCKED` to the controller, which re-dispatches the researcher), not a reason to go to a source and not a guess from memory. ADR
+  0002's Baichuan statements remain hypotheses unless the note confirms them.
 - **Message subset** (ids as ADR 0002 section 2 reports them; that tool was `neolink_core`, so the numbers are **hypotheses the captures must
   confirm**, not clean-room inputs (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them)): 1 login, 31 motion subscribe, 33 motion push (read-only to us),
   37 get service ports, 36 set service ports. **Nothing else is sent.** A message id outside the set in a camera reply is ignored and
-  counted; it never reaches a parser.
+  counted; it never reaches a parser. **Amended by #316 (note 6, 7.6, 7.7):** the ids are now the note's (public-source
+  facts with confidences). Also sent: message 93, the keep-alive (a header-only request), and message 2, a logout in the form without
+  any user name or password (`<LoginUser><userVer>1</userVer></LoginUser>`; the form that carries the credentials is never built). An
+  id outside the set is framed and its body skipped without decrypting it.
 - **Events:** `SignalSource` on the `Baichuan` channel: MSG 33, **hypothesis to confirm from captures** (element names such as
   `AlarmEventList/AlarmEvent`, `status` values `MD`/`none`, `AItype` and `timeStamp` come from ADR 0002 section 2, which was produced with
-  `neolink_core`, so they are **not facts and not clean-room inputs** (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them)): a `status` of motion/none mapped to `Motion` active/inactive by ADR 0007
+  `neolink_core`, so they are **not facts and not clean-room inputs** (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them); **amended by #316**: the note, 7.3, records these names with their confidences,
+  `status` values other than `MD`/`none` are kept as counted `Other` tokens, and the meaning and epoch of `timeStamp` are open, note Q6,
+  so `Arrival` is stamped by the driver): a `status` of motion/none mapped to `Motion` active/inactive by ADR 0007
   section 7; an AI-type field, if the captures show one, is **parsed and ignored for events** until #78 answers (ADR 0002 risk 1); if the
   captures show the camera sends no time, `Arrival` is stamped by the driver (ADR 0007 section 3); the first push after `Connected` re-emits the current level (change detection reset on reconnect). The channel width, the fixed-table XOR and the IV are **protocol facts the note establishes**, not asserted by this ADR.
-- **Limits (SEC-2; checked before any allocation):** header read exactly, **`body_len` over 1 MiB closes the session** (the `onvif`
-  crate's `MAX_BODY_BYTES`); before login completes, a body over **64 KiB** closes it; XML parsed with `quick-xml` with DOCTYPE and
+- **Limits (SEC-2; checked before any allocation):** header read exactly, **`body_len` over 256 KiB closes the session**
+  (amended by #316 from 1 MiB: the largest message of the subset is a 100-channel message 33 push of about 24 KB, note 10.2, so 256 KiB is
+  ten times that); before login completes, a body over **16 KiB** closes it (amended by #316 from 64 KiB: the largest pre-login message is the
+  login reply, 1.6 to 3 KB, note 10.2, and 16 KiB is more than five times that); XML parsed with `quick-xml` with DOCTYPE and
   entities refused, depth **64**, **4,096** elements, text **4,096** bytes, attribute **256** bytes (the `onvif` `MAX_DEPTH`,
   `MAX_ELEMENTS`, `soap.rs` limits; one shared limits module is a follow-up, not a prerequisite); at most **64** frames per second are
   processed (the rest dropped and counted: a flooding camera cannot starve the executor).
 - **Timeouts and liveness:** connect **3 s** (ADR 0002 section 5, tracked in #28), login reply **10 s**, an operation reply **10 s**.
   Pushes occur only on transitions (ADR 0002), so read-idle cannot tell quiet from dead: TCP keepalive **30 s idle, 10 s interval,
-  3 probes**, plus a liveness read of MSG 37 **every 60 s** with a 10 s reply deadline; a failure emits `Lost` at once and reconnects
+  3 probes**, plus a liveness exchange of **MSG 93** (the keep-alive; a header-only request answered with status 200, note 7.6) **about every 30 s**, the
+  cadence the public clients use, with a 10 s reply deadline (amended by #316: it was MSG 37 every 60 s; how long a camera keeps an idle session
+  is open, note Q8, and the session task #317 measures it on a camera the owner lends and may lengthen the interval); a failure emits `Lost` at once and reconnects
   with `Backoff::new(2 s, 30 s)` (core's `DEFAULT` is 2 s growing to 5 s, the ONVIF single-request contract for one-shot calls; this is
   a long-lived session with a different cap). Reconnect never stops except on a permanent error (credentials refused: no retry until the camera credential changes **as 5.4 detects it**
   or an admin asks; the retry would otherwise lock the account).
@@ -278,9 +295,12 @@ these rows to it in their PRs):
   protocol note** (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them)): `read(ServicePorts)` is MSG 37; `write` is MSG 36 carrying the port-settings XML for the services in `Service` (ADR 0002
   section 2 reports an http port and an `enable` flag; whether `https`, `rtsp`, `rtmp`, `onvif` are read by the same message is for the note). `raw` is the
   XML body the camera returned for the setting, **re-parsed through the same bounded parser** before it is ever written back.
-  **The typed `ServicePorts` value covers every element of the raw body** (a parser that meets an element it does not model fails the
-  read with `UnsupportedFirmware` instead of dropping it), so the stale and drift comparisons of 9.3 over the typed value are comparisons of
-  the whole body; a task that cannot meet that rule compares the raw bodies instead.
+  **Amended by #316 (note 7.4, Q7):** the typed `ServicePorts` value models the six service elements of the note; **an unmodelled element is
+  ignored and counted (`unmodelled_elements`), it does not fail the read with `UnsupportedFirmware`** (no source shows that real replies are
+  limited to the six, so failing would make a model with a seventh element unusable). The typed value therefore does not cover the whole body,
+  and the stale and drift comparisons of 9.3 **compare the raw decrypted bodies** (the digest of the bytes the camera returned), not the typed
+  value. A write sends only the one element it changes (the whole element as read, note 7.5), so an ignored element is never written back. A
+  port outside 0 to 65535, an `enable` that is not 0 or 1 and a repeated element are still typed errors.
 - **Credentials:** the camera credential comes from `CredentialSource` (ADR 0006 section 10); the password is used only inside the
   digest computation and its buffer is wiped on return; nothing is logged (`Debug` redacts).
 
@@ -972,13 +992,18 @@ has `cipher` 0.5.2 and `inout` 0.2.6, and no `aes`, `cfb-mode`, `cbc`, `hmac` or
 - Easier: a new vendor driver is a crate plus a descriptor row; accounts, grants, the consent text, the "last used" column and the mode and
   egress checks are shared; every camera write has a before snapshot, an approval, a read-back and a revert; no new crate enters `Cargo.lock`.
 - Harder: three crates and the `wardenlens-tls` additions (sections 1 and 6); the service now writes the vault (section 7); a clean-room
-  Baichuan implementation needs captures from a real camera and the owner's approval (5.1; original rule, under the #762 amendment public sources also feed the researcher's note and captures confirm it); the camera pin needs an explicit enrolment step.
+  Baichuan implementation needs captures from a real camera and the owner's approval (5.1; original rule, under the #762 amendment public sources also feed the researcher's note and captures confirm it; the note is from public sources, **Amended by #316**); the camera pin needs an explicit enrolment step.
 - Must now be done: the back-references in ADR 0002, 0004, 0006, 0009 and 0016 (done here), and the Downstream tasks below.
 
 ## Open risks and follow-ups
 
 1. **The Baichuan wire layout and key derivation are unverified in this repository** (5.1): the crate's first task writes the protocol
    note from captures; if it cannot without reading neolink, it asks the owner (original rule; under the #762 amendment the researcher may read any public source for facts, and asks the owner only for what no source or capture settles).
+   **Amended by #316:** the note (`docs/protocols/baichuan.md`) now exists, from public sources, not measured against the owner's
+   cameras. It records a confidence per fact and eleven open questions (Q1 to Q11: bytes 13 to 15, level `03`, the channel byte, the
+   failed-login status, the first push, `timeStamp`, extra message 37 elements, idle timeout, message 36 replies, status token lists,
+   session limit). The codec keeps the disputed values raw and takes the choice as a parameter; the session task (#317) settles each on
+   an owner-lent camera, the researcher updating the note and the implementer the driver doc in the same PR.
 2. **Connection budget on a cheap camera** (3.4): two vendor sessions plus RTSP main, sub and live are not measured; the first driver task
    measures and, if a camera refuses, lowers the budget to **one** (the configurator waits for the event session to be idle) and records it.
 3. **Tapo TLS version and handshake variants are community-sourced** (5.3, 6.2): the default is **TLS 1.3 only**; 1.2 enters only after a
@@ -1049,7 +1074,7 @@ criteria below**. Every task also carries ADR 0016 Decision 8's gate steps where
 | core: `camera::change` and `vendor` | the types, ports and state table of 2 and 9.2 (eight states, `superseded` included with its one exit back to `applied` when its superseder is reverted; expiry at `now >= expires_at_ms`); `plan_drivers` and its catalogue tests 3.3 (a) to (e); `ConfigFeature::code`; the policy 9.1 as a pure function with one test per refusal and a mutation check for each (a removed `?`, a forced-true `allow_changes`), **and one test per (rule, operation) cell including (rule 1, revert) and (rule 4, revert)**; `VendorDescriptor` and its drift test (7.1: the 12-cell `Network` x `tls` x `Transport` enumeration); `mode_permits_vendor_accounts` as an exhaustive `match` with a table test; **the state-table test of 9.3a** (every state, failure code and action triple); `plan_drivers` with the `restreamed` input |
 | index: migrations | the DDL of 7.2 and 9.5 (one migration each, append-only), the partial unique index test (two `applying` rows for one camera refused), the structural triggers T0 to T8 of 9.5 with their obligations table (log update aborts; delete of a closed change's log row alone aborts; delete of a non-closed change or its log aborts; a reverted or expired row cannot be updated and a superseded one only back to `applied`; `failed` leaves only into `reverting` with `wrote = 1`; `updated_at_ms` monotonic with the writer storing `max(OLD, now)` and a backward-clock-step test; `wrote` only 0 to 1; `before_json`, `before_raw`, `camera_gen` and `host_fp` frozen once `wrote = 1`; the orphaned-camera rows), the `superseded` transition and its un-supersede in the revert transaction, the cap-remedy test (1-day and 30-day floors), and the prune (`prune(now, scope)`, 365 d with `wrote = 1`, 7 d with `wrote = 0`, log first) with the +/-1 ms test obligations of 9.5 **and the `serve` expiry sweep and automatic `wrote = 0` prune at start-up and every 24 h (multi-tick test)**, the `wrote`-based cap and `camera-changes prune`, the proposal rates of 9.6, `host_fp` and `wrote` columns, `vendor_pending`, `camera_generations` and its bump at every registry writer entry point, the `vendor_uses` cascade test (7.2), `camera_tls_pins`, `camera_driver_refusals` (5.4); **the SQL probes of the 9.5 obligations table (terminal log delete, `failed -> failed`, `wrote` 1 to 0, and the rest) as Rust tests, and the prune-gate tests**; a read-only open of an older index reports `NeedsMigration` |
 | `wardenlens-tls`: camera modes | section 6 in full (1 to 6) |
-| `wardenlens-baichuan` | 5.1: the protocol note first; the message subset, limits and timeouts as numbers; `SignalSource` with reset-on-reconnect; `CameraConfigurator` for `ServicePorts`; tests with a fake camera: a truncated frame, `body_len` 1 MiB + 1, an unknown message id, an XML bomb (depth 65, 4,097 elements), a flooding peer (65 frames/s), a refused login (no retry), a quiet connection then a dead one (liveness) |
+| `wardenlens-baichuan` | 5.1: the protocol note first; the message subset, limits and timeouts as numbers; `SignalSource` with reset-on-reconnect; `CameraConfigurator` for `ServicePorts`; tests with a fake camera: a truncated frame, `body_len` over the cap + 1 (**Amended by #316**: the cap of the stage, not a fixed 1 MiB), an unknown message id, an XML bomb (depth 65, 4,097 elements), a flooding peer (65 frames/s), a refused login (no retry), a quiet connection then a dead one (liveness) |
 | `wardenlens-dahua` | 5.2: Digest (MD5 and SHA-256 vectors from RFC 7616; `auth-int`, `-sess`, `userhash`, Basic refused; `stale=true` answered once), parser limits, liveness, the auxiliary-session lock (3.4), `CredentialsRefused` ends the session and the failed-authentication budget of 5.2 with the camera-credential fingerprint of 5.4 (no byte after a refusal while the fingerprint is unchanged, one attempt after a change or an admin retry) |
 | `wardenlens-tapo` | 5.3 and 6: the login budget (4 per 60 s counting every login, read-back reconnects and device-state reads included; propose plus apply fits, `vendor_rate_limited` before the CAS), handshake variants without RSA and **proof-first only** (`UnsupportedHandshake` for RSA and for hash-first, one test each), the lockout rule, limits, pinned transport; first features `privacy_mode`, `person_detection` |
 | cli: wiring | the driver registry from `plan_drivers`; **the camera-credential fingerprint and refusal rows of 5.4 and the admin retry route**; **`service:camera-fp-key` created only when absent under the 7.3 lock, with the unreadable-vault and malformed-value tests (`FingerprintKeyUnavailable`, never overwritten)**; `VendorAccountStore`, `VendorCredentials` (the order of 7.3 with one test per error variant, **a mutation that swaps (1) and (3) fails**) and `ChangeJournal` over vault and index; the **host fingerprint** (9.5) with the re-point test, the per-service vendor-account lock, `vendor_pending` and the start-up sweep (7.3, kill-point tests); start-up resolution of `applying`/`reverting` (9.3, it never writes, **never contacts a camera that rule 1 does not allow (a staging copy of a production index: zero connections)**, and a Tapo change outside `full` becomes `failed(vendor_unavailable)`); the mode check at the driver registry |

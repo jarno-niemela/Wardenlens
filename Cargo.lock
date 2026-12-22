@@ -3524,6 +3524,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardenlens-baichuan"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "md-5",
+ "proptest",
+ "quick-xml",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "wardenlens-cli"
 version = "0.1.0"
 dependencies = [
