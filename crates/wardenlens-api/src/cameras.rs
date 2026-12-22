@@ -77,6 +77,8 @@ pub(crate) enum FailureKindDto {
     Auth,
     /// The peer spoke something unexpected.
     Protocol,
+    /// Wardenlens refused to make the connection.
+    Denied,
     /// Anything else.
     Other,
 }
@@ -142,6 +144,7 @@ pub(crate) fn failure_kind_dto(kind: FailureKind) -> FailureKindDto {
         FailureKind::Refused => FailureKindDto::Refused,
         FailureKind::Auth => FailureKindDto::Auth,
         FailureKind::Protocol => FailureKindDto::Protocol,
+        FailureKind::Denied => FailureKindDto::Denied,
         // `FailureKind` is non-exhaustive: a kind added later is reported as `other`.
         _ => FailureKindDto::Other,
     }

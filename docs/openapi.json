@@ -345,6 +345,7 @@
           "refused",
           "auth",
           "protocol",
+          "denied",
           "other"
         ],
         "type": "string"

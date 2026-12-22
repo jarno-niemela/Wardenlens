@@ -91,7 +91,7 @@
         "camera": { "description": "The camera id: a lowercase slug of at most 32 characters.", "type": "string", "minLength": 1, "maxLength": 32 },
         "state": { "enum": ["streaming", "connecting", "backoff", "degraded", "unsupervised", "removed"] },
         "since": { "description": "When the camera entered state, in UTC Unix milliseconds.", "type": "integer" },
-        "error_kind": { "enum": ["timeout", "refused", "auth", "protocol", "other"] },
+        "error_kind": { "enum": ["timeout", "refused", "auth", "protocol", "denied", "other"] },
         "attempts": { "description": "Failures since the connection was last stable.", "type": "integer", "minimum": 0 }
       }
     },
