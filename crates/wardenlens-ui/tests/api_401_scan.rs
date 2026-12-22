@@ -12,7 +12,7 @@
 //! occurrence outside [`ALLOWED`] is a failure, and an allowed function must have exactly the counted occurrences, so
 //! a second call added to an exempt function fails too. Each allowed entry names its file and function, why it is
 //! exempt, and a token that proves it handles a `401` itself. Comments, strings and `#[cfg(test)]` items are removed
-//! first (properly tokenised, not cut at the first marker), `use` lines are read for aliases and then dropped, and
+//! first (properly tokenised, not cut at the first marker), `use` statements are read for aliases and then dropped, and
 //! the scanner is tested on fabricated sources so it cannot silently pass.
 //!
 //! Every function of a pinned name must hold the proof (the counts are summed over same-named functions). A pin
@@ -29,8 +29,11 @@
 //! (outside comments and literals) is reported; the only `#[path]` accepted is `#[cfg(test)]` (or `cfg(all(test, ..))`)
 //! directly followed by `#[path = "<stem>_tests.rs"]` and `mod tests;`, and any other attribute that names `path` (a
 //! `cfg_attr` too, in any file the scan reads, `api/` included) is reported; a `mod` whose name or form cannot be read is
-//! reported; `rustfmt::skip` is reported in every spelling. The client module's `.transport` field is read only in the
-//! pinned functions ([`API_TRANSPORT_READS`]), so no accessor hands the raw transport out.
+//! reported; `rustfmt::skip` is reported in every spelling. Text is dropped as a `use` statement only when it is one up
+//! to its `;` ([`is_use_tree`]); any other `use` (a Leptos `use:` directive, an SVG `<use>`, the word in a view's text)
+//! stays in the code that every rule reads (#744 r5). The client module's `transport` field is private and read only in
+//! the pinned functions ([`API_TRANSPORT_READS`]), and no page reads a `.transport` but the player's own field
+//! ([`PAGE_TRANSPORT_READS`]), so no accessor hands the raw transport out.
 //!
 //! Residual risk of that last rule (named, not scanned): a client-module function that gets the transport without the
 //! text `.transport` (a destructuring `let Self { transport, .. } = self;`) is not reported; `api/` is the choke point
@@ -52,6 +55,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// Words a page may not use outside [`ALLOWED`]. `fetch_with*` (any web-sys raw fetch) is matched by prefix.
 const GUARDED: &[&str] = &[
@@ -793,6 +797,7 @@ fn split_uses(code: &str) -> (Vec<String>, String) {
     while let Some(at) = find_use(rest) {
         kept.push_str(&rest[..at]);
         let tail = &rest[at..];
+        // `find_use` found the `;` that ends the statement.
         let end = tail.find(';').map_or(tail.len(), |e| e + 1);
         uses.push(tail[..end].to_owned());
         rest = &tail[end..];
@@ -801,8 +806,24 @@ fn split_uses(code: &str) -> (Vec<String>, String) {
     (uses, kept)
 }
 
-/// The index of the next `use` keyword that starts a statement (not part of a longer word, not the raw identifier
-/// `r#use`).
+/// Whether `after`, the text behind a `use` keyword, is the rest of a `use` statement: up to its `;` it holds only what a
+/// use tree can hold (identifier characters, whitespace, `{ } : , * #`, and the `$` of a macro's `$crate`), and it does
+/// not start with a single `:` (`use:focus` is a Leptos directive, `use::a` a statement). View markup and expressions
+/// hold a `<`, `=`, `(`, `.`, `/` or `|` first.
+fn is_use_tree(after: &str) -> bool {
+    let start = after.trim_start();
+    let directive = start.starts_with(':') && !start.starts_with("::");
+    !directive
+        && after.split_once(';').is_some_and(|(tree, _)| {
+            tree.chars()
+                .all(|x| is_ident(x) || x.is_whitespace() || "{}:,*#$".contains(x))
+        })
+}
+
+/// The index of the next `use` keyword that starts a statement: not part of a longer word, not the raw identifier
+/// `r#use`, not an element name (`<use ..>`, `</use>`), and followed by a use tree ([`is_use_tree`]). Any other `use`
+/// (a directive, an element, the English word in a view's text, precise capturing) is left in the code, where every
+/// rule reads it: what is cut here is seen by the rename rules only (#744 r5).
 fn find_use(code: &str) -> Option<usize> {
     let mut from = 0;
     while let Some(p) = code[from..].find("use") {
@@ -812,13 +833,11 @@ fn find_use(code: &str) -> Option<usize> {
             .chars()
             .next_back()
             .is_none_or(|x| !(is_ident(x) || x == '#'));
-        // `use{..}` and `use::a` are statements too; `use<..>` is precise capturing (`impl Trait + use<'a>`).
-        let after_ok = code[at + 3..]
-            .chars()
-            .next()
-            .is_some_and(|n| !(is_ident(n) || n == '<'));
-        let after_plus = code[..at].trim_end().ends_with('+');
-        if before_ok && after_ok && !after_plus {
+        let after = &code[at + 3..];
+        // `use{..}` and `use::a` are statements too.
+        let whole_word = !after.starts_with(is_ident);
+        let element = code[..at].trim_end().ends_with(['<', '/']);
+        if before_ok && whole_word && !element && is_use_tree(after) {
             return Some(at);
         }
         from = at + 3;
@@ -975,7 +994,7 @@ fn path_attribute_problems(file: &str, source: &str) -> Vec<String> {
             && enclosing_inline_modules(&blanked, start).is_empty();
         if !test_form {
             out.push(format!(
-                "{file}: a `#[path]` other than `#[cfg(test)] #[path = \"{allowed_path}\"] mod tests;`: {}",
+                "{file}: a `#[path]` other than `#[cfg(test)] #[path = \"{allowed_path}\"] mod tests;` (any other attribute that names `path` is refused, as an argument too): {}",
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
             ));
         }
@@ -1846,19 +1865,61 @@ fn type_only_problems(a: &Allowed, text: &str) -> Vec<String> {
     out
 }
 
+/// One value per file of the real tree, keyed by its name and its exact source.
+type PerRealFile<T> = BTreeMap<(String, String), OnceLock<T>>;
+
+/// The files below `src/` as they are on disk, read once.
+static REAL_FILES: LazyLock<Vec<(String, String)>> = LazyLock::new(read_all_files);
+/// The scan of each unchanged real page ([`page_scan`]).
+static REAL_PAGE_SCANS: LazyLock<PerRealFile<Arc<Scan>>> = LazyLock::new(per_real_file);
+/// The problems of each unchanged real file of the client module ([`api_file_problems`]).
+static REAL_API_PROBLEMS: LazyLock<PerRealFile<Vec<String>>> = LazyLock::new(per_real_file);
+
+fn per_real_file<T>() -> PerRealFile<T> {
+    REAL_FILES
+        .iter()
+        .map(|file| (file.clone(), OnceLock::new()))
+        .collect()
+}
+
+/// `compute`, run once per file of the real tree: most tests change one real file and scan all of them, and the scan of
+/// the others is the same each time. A file whose name or source differs in any byte is computed afresh.
+fn once_per_real_file<T: Clone>(
+    results: &PerRealFile<T>,
+    file: &str,
+    source: &str,
+    compute: impl FnOnce() -> T,
+) -> T {
+    match results.get(&(file.to_owned(), source.to_owned())) {
+        Some(result) => result.get_or_init(compute).clone(),
+        None => compute(),
+    }
+}
+
+/// The scan of a page with every problem that the file has by itself, whatever the table of allowed uses says.
+fn page_scan(file: &str, source: &str) -> Scan {
+    let mut s = scan(file, source);
+    // Here and not in `scan`: `scan` still reads non-ASCII text without cutting it, the pipeline refuses it.
+    s.problems
+        .extend(non_ascii_problems(file, &blank_non_code(source)));
+    s.problems.extend(transport_context_problems(file, &s.code));
+    s.problems.extend(impl_header_problems(file, &s.code));
+    s.problems.extend(abortable_shape_problems(file, &s.code));
+    s.problems
+        .extend(page_transport_read_problems(file, &s.code));
+    s
+}
+
 /// Every problem of `files` against `allowed`: a guarded word outside the table, a count that is not the pinned one,
 /// a pinned function that is gone or lost its proof.
 fn problems(files: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen: BTreeMap<(&str, &str), bool> = BTreeMap::new();
     for (file, source) in files {
-        let s = scan(file, source);
+        let s = once_per_real_file(&REAL_PAGE_SCANS, file, source, || {
+            Arc::new(page_scan(file, source))
+        });
         out.extend(s.problems.iter().cloned());
-        // Here and not in `scan`: `scan` still reads non-ASCII text without cutting it, the pipeline refuses it.
-        out.extend(non_ascii_problems(file, &blank_non_code(source)));
-        out.extend(transport_context_problems(file, &s.code));
-        out.extend(impl_header_problems(file, &s.code));
-        out.extend(abortable_shape_problems(file, &s.code));
         for ((function, word), n) in &s.uses {
             let entry = allowed
                 .iter()
@@ -1937,7 +1998,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Words the client module (`src/api/`) may not use outside comments, so it can never hand out an unhooked browser
-/// client: the browser transport, the `web` module that holds it, and the raw browser bindings.
+/// client: the browser transport, the `web` module that holds it, the raw browser bindings, and `include!`.
 const API_FORBIDDEN: &[&str] = &[
     "FetchTransport",
     "AbortableFetchTransport",
@@ -1948,6 +2009,9 @@ const API_FORBIDDEN: &[&str] = &[
     // A browser window by name (`leptos::prelude::window()` re-exports it without `web_sys`): `fetch_with_*` on it is a
     // raw fetch the hooked client never sees. The prefix `fetch_with` is matched below.
     "window",
+    // `include!` reads a file the walk never scans, as in a page ([`FORBIDDEN`]). `macro_rules` stays allowed here:
+    // `api/types.rs` defines its types with two macros.
+    "include",
 ];
 
 /// Prefixes of the words the client module may not use: `fetch_with_str`, `fetch_with_request`, ... (a raw browser fetch).
@@ -1962,9 +2026,59 @@ const API_TRANSPORT_READS: &[(&str, &str, usize)] = &[
     ("api/resilience.rs", "recover_csrf", 1),
 ];
 
-/// The number of `.transport` field reads in `text` (whitespace allowed after the dot).
+/// The one `.transport` read a page may hold, `(file, function, exact text)`: the live player's own field of that name,
+/// a `Cell` with the kind of stream (`ws` or `http`), not a client's transport.
+const PAGE_TRANSPORT_READS: &[(&str, &str, &str)] = &[(
+    "player.rs",
+    "set_transport",
+    "self.transport.set(transport);",
+)];
+
+/// Every `.transport` read in a page outside [`PAGE_TRANSPORT_READS`]: a client's transport read there sends without the
+/// `401` hook (#744 r5).
+fn page_transport_read_problems(file: &str, code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in functions(code) {
+        let pinned = PAGE_TRANSPORT_READS
+            .iter()
+            .find(|(page, func, _)| *page == file && *func == f.name)
+            .map(|(_, _, text)| *text);
+        let rest = pinned.map_or_else(|| f.text.clone(), |text| f.text.replacen(text, "", 1));
+        if transport_field_reads(&rest) > 0 {
+            out.push(format!(
+                "{file}::{} reads `.transport`: a page may not reach a client's transport",
+                f.name
+            ));
+        }
+    }
+    out
+}
+
+/// Every `transport` field that `code` declares with a visibility (`pub`, `pub(crate)`, `pub(in ..)`): the client module
+/// keeps it private, or a page could read the transport off the authed client (#744 r5).
+fn visible_transport_field_problems(file: &str, code: &str) -> Vec<String> {
+    let c: Vec<char> = strip_raw(code).chars().collect();
+    word_positions(&c, "pub")
+        .into_iter()
+        .filter_map(|at| {
+            let mut j = skip_space(&c, at + "pub".len());
+            if c.get(j) == Some(&'(') {
+                j = skip_space(&c, skip_group(&c, j)?);
+            }
+            (word_at(&c, j) == "transport" && colon_follows(&c, j + "transport".len())).then(|| {
+                let field: String = c[at..j].iter().collect();
+                format!(
+                    "{file}: a `transport` field is declared `{}`: the client module keeps its transport private",
+                    field.trim_end()
+                )
+            })
+        })
+        .collect()
+}
+
+/// The number of `.transport` field reads in `text` (whitespace allowed after the dot, `.r#transport` counted too).
 fn transport_field_reads(text: &str) -> usize {
-    let c: Vec<char> = text.chars().collect();
+    let c: Vec<char> = strip_raw(text).chars().collect();
     (0..c.len())
         .filter(|&at| {
             c[at] == '.'
@@ -2002,29 +2116,39 @@ fn api_transport_read_problems(file: &str, code: &str) -> Vec<String> {
     out
 }
 
-/// The words of [`API_FORBIDDEN`] that `source` uses as code.
+/// Every problem of one client-module file: a word of [`API_FORBIDDEN`] used as code, a transport handed out, a renamed
+/// trait, a module the scan cannot read, and code it cannot read exactly.
+fn api_file_problems(file: &str, source: &str) -> Vec<String> {
+    let blanked = blank_non_code(source);
+    let code = drop_test_items(&blanked);
+    let (uses, _) = split_uses(&code);
+    let mut out = non_ascii_problems(file, &blanked);
+    out.extend(module_problems(file, source));
+    out.extend(api_transport_read_problems(file, &code));
+    out.extend(visible_transport_field_problems(file, &code));
+    // The client module may not give the real trait another name either (`pub use self::client::Transport as
+    // Carrier`): an `impl` header in a page would then not read as an impl of `Transport`.
+    out.extend(transport_rename_problems(file, &uses));
+    if has_rustfmt_skip(&code) {
+        out.push(format!("{file}: the client module carries `rustfmt::skip`"));
+    }
+    for word in words(&code) {
+        if API_FORBIDDEN.contains(&word)
+            || API_FORBIDDEN_PREFIXES.iter().any(|p| word.starts_with(p))
+        {
+            out.push(format!("{file}: the client module uses `{word}`"));
+        }
+    }
+    out
+}
+
+/// Every problem of the client module's `files` ([`api_file_problems`]).
 fn api_problems(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (file, source) in files {
-        let blanked = blank_non_code(source);
-        let code = drop_test_items(&blanked);
-        let (uses, _) = split_uses(&code);
-        out.extend(non_ascii_problems(file, &blanked));
-        out.extend(module_problems(file, source));
-        out.extend(api_transport_read_problems(file, &code));
-        // The client module may not give the real trait another name either (`pub use self::client::Transport as
-        // Carrier`): an `impl` header in a page would then not read as an impl of `Transport`.
-        out.extend(transport_rename_problems(file, &uses));
-        if has_rustfmt_skip(&code) {
-            out.push(format!("{file}: the client module carries `rustfmt::skip`"));
-        }
-        for word in words(&code) {
-            if API_FORBIDDEN.contains(&word)
-                || API_FORBIDDEN_PREFIXES.iter().any(|p| word.starts_with(p))
-            {
-                out.push(format!("{file}: the client module uses `{word}`"));
-            }
-        }
+        out.extend(once_per_real_file(&REAL_API_PROBLEMS, file, source, || {
+            api_file_problems(file, source)
+        }));
     }
     out.sort();
     out.dedup();
@@ -2299,25 +2423,15 @@ fn test_only_files(files: &[(String, String)]) -> Vec<String> {
 
 /// Every source of the crate, named by its path below `src/`, without the files only a test build includes.
 fn all_sources() -> Vec<(String, String)> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths = Vec::new();
-    walk(&src, &mut paths);
-    let files: Vec<(String, String)> = paths
-        .into_iter()
-        .map(|p| {
-            let name = p
-                .strip_prefix(&src)
-                .expect("below src")
-                .to_string_lossy()
-                .into_owned();
-            (name, fs::read_to_string(&p).expect("UTF-8 source"))
-        })
-        .collect();
-    let test_only = test_only_files(&files);
-    files
-        .into_iter()
-        .filter(|(name, _)| !test_only.contains(name))
-        .collect()
+    static SHIPPED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+        let test_only = test_only_files(&REAL_FILES);
+        REAL_FILES
+            .iter()
+            .filter(|(name, _)| !test_only.contains(name))
+            .cloned()
+            .collect()
+    });
+    SHIPPED.clone()
 }
 
 /// The page sources: everything below `src/` except the client module.
@@ -2360,7 +2474,7 @@ fn the_client_module_never_names_the_browser_transport() {
 
 #[test]
 fn only_files_a_test_build_includes_are_left_out_of_the_scan() {
-    let test_only = test_only_files(&all_files_for_test());
+    let test_only = test_only_files(&REAL_FILES);
     assert!(
         test_only.contains(&"motion_tests.rs".to_owned())
             && test_only.contains(&"stream/plan_tests.rs".to_owned()),
@@ -2368,7 +2482,8 @@ fn only_files_a_test_build_includes_are_left_out_of_the_scan() {
     );
 }
 
-fn all_files_for_test() -> Vec<(String, String)> {
+/// Every `*.rs` file below `src/`, named by its path there.
+fn read_all_files() -> Vec<(String, String)> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut paths = Vec::new();
     walk(&src, &mut paths);
@@ -6424,4 +6539,236 @@ fn adv744r4_an_include_in_the_client_module_is_reported() {
         let found = client_with_extra("api/ops.rs", extra);
         assert!(!found.is_empty(), "the client module passed with {extra}");
     }
+}
+
+// ---- #744 round 5 --------------------------------------------------------------------------------------------------
+
+/// #744 r5 (reviewer, security, adversary of r4): only a real `use` statement is cut from the code. Every other `use`, a
+/// Leptos directive, an SVG element or the English word in a view's text, stays there, so the handler behind it is
+/// reported. The last rows hold nothing but use-tree characters up to a `;`, or no `;` at all.
+#[test]
+fn t744r5_a_use_that_is_not_a_statement_hides_nothing() {
+    let handler = "on:click=move |_| spawn_local(async move { let _ = crate::api::client::Client::new(crate::web::FetchTransport).get(&op).await; })";
+    let go = format!("<button {handler}>\"Reload\"</button>");
+    let raw = "on:click=move |_| { let _ = window().fetch_with_str(\"/api/x\"); }";
+    let rows = [
+        // The security report's table: its control first.
+        (go.clone(), "FetchTransport"),
+        (
+            format!("<svg><use href=\"#i\"/></svg>{go}"),
+            "FetchTransport",
+        ),
+        (format!("<svg><use></use></svg>{go}"), "FetchTransport"),
+        (
+            format!("<button use:focus><svg></svg></button>{go}"),
+            "FetchTransport",
+        ),
+        (
+            format!("<button use:tip=\"x\"><svg></svg></button>{go}"),
+            "FetchTransport",
+        ),
+        (
+            format!("<button use:focus {handler}>\"R\"</button>"),
+            "FetchTransport",
+        ),
+        (
+            format!("<button use:focus {raw}>\"R\"</button>"),
+            "fetch_with_str",
+        ),
+        (
+            format!("<svg><use_ href=\"#i\"/></svg>{go}"),
+            "FetchTransport",
+        ),
+        // The reviewer's row and its control.
+        (format!("<p>Please use the list</p> {go}"), "FetchTransport"),
+        (format!("<p>Please see the list</p> {go}"), "FetchTransport"),
+        // Each part of the rule alone.
+        (
+            "<b use:focus {crate::web::FetchTransport};".to_owned(),
+            "FetchTransport",
+        ),
+        (
+            "<b use :focus {crate::web::FetchTransport};".to_owned(),
+            "FetchTransport",
+        ),
+        (
+            "<use {crate::web::FetchTransport};".to_owned(),
+            "FetchTransport",
+        ),
+        (
+            "</ use {crate::web::FetchTransport};".to_owned(),
+            "FetchTransport",
+        ),
+        (
+            "use the {crate::web::FetchTransport}".to_owned(),
+            "FetchTransport",
+        ),
+    ];
+    let mut hidden = Vec::new();
+    for (markup, word) in &rows {
+        let page = format!("fn Bar() -> impl IntoView {{ view! {{ {markup} }} }}\n");
+        if !one("live.rs", &page).iter().any(|p| p.contains(word)) {
+            hidden.push(markup);
+        }
+    }
+    assert_eq!(hidden, Vec::<&String>::new(), "these hid the send");
+}
+
+/// #744 r5: the controls. Every form of a real `use` statement is still read as one: an import of a guarded name is not a
+/// use of it (left in the code, it would be reported), and a rename is seen by the rename rules, in a macro of the
+/// client module (`$crate`) too.
+#[test]
+fn t744r5_every_form_of_a_use_statement_is_still_one() {
+    for statement in [
+        "use crate::web::FetchTransport;",
+        "use{crate::web::FetchTransport};",
+        "use::ui::web::FetchTransport;",
+        "use ::ui::web::FetchTransport;",
+        "pub(crate) use crate::web::FetchTransport;",
+        "use crate::web::{FetchTransport, send};",
+        "use crate::{\n    web::{FetchTransport, r#mod},\n    api::*,\n};",
+        "fn f() { g(); use crate::web::FetchTransport; }",
+    ] {
+        assert_eq!(
+            one("live.rs", &format!("{statement}\n")),
+            Vec::<String>::new(),
+            "{statement}"
+        );
+    }
+    let found = one("live.rs", "use a::{b, FetchTransport as d};\n");
+    assert!(
+        found.iter().any(|p| p.contains("renames a guarded name")),
+        "{found:?}"
+    );
+    let found = client_with_extra(
+        "api/types.rs",
+        "\nmacro_rules! m {\n    () => {\n        pub use $crate::api::client::Transport as Carrier;\n    };\n}\n",
+    );
+    assert!(
+        found.iter().any(|p| p.contains("renames `Transport`")),
+        "{found:?}"
+    );
+}
+
+/// #744 r5: a `transport` field with any visibility is reported on both clients, through the real client module; a
+/// private one, a parameter and a longer name are not.
+#[test]
+fn t744r5_a_transport_field_with_any_visibility_is_reported() {
+    let mut passed = Vec::new();
+    for file in ["api/resilience.rs", "api/client.rs"] {
+        for field in [
+            "pub transport: T,",
+            "pub(crate) transport: T,",
+            "pub(super) transport: T,",
+            "pub(in crate::api) transport: T,",
+            "pub (crate)\n    transport : T,",
+            "pub r#transport: T,",
+        ] {
+            let mut files = client_sources();
+            let source = &mut files
+                .iter_mut()
+                .find(|(name, _)| name == file)
+                .expect("scanned")
+                .1;
+            assert!(source.contains("{\n    transport: T,"), "{file}");
+            *source = source.replacen("{\n    transport: T,", &format!("{{\n    {field}"), 1);
+            if !api_problems(&files)
+                .iter()
+                .any(|p| p.starts_with(file) && p.contains("a `transport` field is declared `pub"))
+            {
+                passed.push(format!("{file}: {field}"));
+            }
+        }
+    }
+    assert_eq!(passed, Vec::<String>::new());
+    let fine = "pub struct C<T> { transport: T, pub transport_kind: u8 }\npub struct K(pub transport::Kind);\npub fn new<T>(transport: T) -> C<T> { C { transport, transport_kind: 0 } }\n";
+    assert_eq!(
+        api_problems(&[pair("api/x.rs", fine)]),
+        Vec::<String>::new()
+    );
+}
+
+/// #744 r5: a page reads no `.transport`; the one exception is the player's own field, in its function and exact text.
+#[test]
+fn t744r5_a_page_that_reads_a_transport_field_is_reported() {
+    let own = "self.transport.set(transport);";
+    for (file, function, body) in [
+        ("live.rs", "leak", "authed_client(s).transport.send(r);"),
+        (
+            "live.rs",
+            "leak",
+            "authed_client(s)\n        .transport\n        .send(r);",
+        ),
+        ("live.rs", "leak", "authed_client(s). transport.send(r);"),
+        ("live.rs", "leak", "authed_client(s).r#transport.send(r);"),
+        ("live.rs", "leak", "let t = &c.transport;"),
+        // The player's exception covers its file, its function, its text and one read.
+        ("live.rs", "set_transport", own),
+        ("player.rs", "leak", own),
+        ("player.rs", "set_transport", "c.transport.send(r);"),
+        (
+            "player.rs",
+            "set_transport",
+            "self.transport.set(transport); self.transport.set(transport);",
+        ),
+    ] {
+        let found = one(file, &format!("fn {function}() {{\n    {body}\n}}\n"));
+        assert!(
+            found.iter().any(|p| p.contains("reads `.transport`")),
+            "{file}::{function} passed: {body}"
+        );
+    }
+    for (file, function, body) in [
+        ("player.rs", "set_transport", own),
+        (
+            "live.rs",
+            "f",
+            "let transport = 1; g(0..transport); c.transport_kind();",
+        ),
+    ] {
+        assert_eq!(
+            one(file, &format!("fn {function}() {{\n    {body}\n}}\n")),
+            Vec::<String>::new(),
+            "{file}::{function}: {body}"
+        );
+    }
+}
+
+/// #744 r5: `include!` is refused in every file of the client module, by the word; `macro_rules` is not, and
+/// `include_str!` reads no code.
+#[test]
+fn t744r5_the_client_module_may_not_include_a_file() {
+    for file in ["api/client.rs", "api/ops.rs", "api/mod.rs"] {
+        for extra in [
+            "\ninclude!(\"net.txt\");\n",
+            "\nstd::include!(concat!(env!(\"OUT_DIR\"), \"/ops.rs\"));\n",
+        ] {
+            let found = client_with_extra(file, extra);
+            assert_eq!(
+                found,
+                vec![format!("{file}: the client module uses `include`")],
+                "{extra}"
+            );
+        }
+    }
+    let fine = "macro_rules! m { () => {}; }\nconst S: &str = include_str!(\"a.txt\");\n";
+    assert_eq!(
+        api_problems(&[pair("api/x.rs", fine)]),
+        Vec::<String>::new()
+    );
+}
+
+/// #744 r5: the `#[path]` refusal says that it covers any attribute that names `path`, so `skip(path)` is explained.
+#[test]
+fn t744r5_the_path_message_names_every_attribute_with_the_word() {
+    let found = one(
+        "live.rs",
+        "#[instrument(skip(path))]\nfn f(path: &str) {}\n",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("any other attribute that names `path` is refused")
+            && found[0].contains("#[instrument(skip(path))]"),
+        "{found:?}"
+    );
 }
