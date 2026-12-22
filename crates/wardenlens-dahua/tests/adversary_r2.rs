@@ -137,7 +137,7 @@ fn a_short_content_length_never_emits_an_event_the_delimited_body_does_not_hold(
 }
 
 // ---- latency of the documented quirk (note 4.3, 7.1, 11.1: 2.640 firmware heartbeats have no
-// blank line; note 4.1 INF and 12.7: emit at Content-Length, no wait for the next delimiter) ---
+// blank line; note 4.1 INF and 12 item 7: emit at Content-Length, no wait for the next delimiter) ---
 
 #[test]
 fn a_heartbeat_without_a_blank_line_is_counted_without_waiting_for_the_next_delimiter() {
@@ -167,7 +167,7 @@ fn a_heartbeat_with_a_blank_line_is_counted_at_once_control() {
 
 #[test]
 fn an_event_without_a_blank_line_is_emitted_at_its_content_length() {
-    // note 4.3 + 12.7: no blank line, exact length, no following delimiter.
+    // note 4.3 + 12 item 7: no blank line, exact length, no following delimiter.
     let body = "Code=VideoMotion;action=Stop;index=0";
     let s = format!("--{B}\r\nContent-Type: text/plain\r\nContent-Length: 36\r\n{body}\r\n");
     let (r, out, _) = run_all_splits(s.as_bytes());

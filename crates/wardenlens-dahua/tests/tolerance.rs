@@ -302,7 +302,7 @@ fn a_content_length_shorter_than_the_body_is_counted_and_the_stream_goes_on() {
 
 #[test]
 fn a_correct_content_length_is_not_a_mismatch_and_the_part_is_emitted_at_once() {
-    // note 4.1 / 12.7: one complete part and no following delimiter: the event is out already.
+    // note 4.1 / 12 item 7: one complete part and no following delimiter: the event is out already.
     let one = build(&format!("--{B}"), "\r\n", Some("37"), true, START0);
     let (r, out, p) = run_all_splits(&one);
     assert_eq!((r, out), (Ok(()), vec![start0()]));
@@ -837,7 +837,7 @@ fn a_short_content_length_never_cuts_the_event_it_emits() {
 
 #[test]
 fn the_event_is_emitted_only_once_the_byte_after_the_length_is_a_line_end() {
-    // note 4.1 / 12.7 with the ruling: after the Content-Length bytes nothing is emitted until a
+    // note 4.1 / 12 item 7 with the ruling: after the Content-Length bytes nothing is emitted until a
     // line end is seen; a lone CR waits for one more byte; CRLF and LF both confirm.
     let head = format!("--{B}\r\nContent-Type: text/plain\r\nContent-Length: 37\r\n\r\n{START0}");
     let parts_after = |tail: &str| {
@@ -865,7 +865,7 @@ fn the_event_is_emitted_only_once_the_byte_after_the_length_is_a_line_end() {
 
 #[test]
 fn a_heartbeat_without_a_blank_line_is_counted_when_its_line_end_arrives() {
-    // note 4.3, 7.1, 12.7: no delimiter is needed to count it.
+    // note 4.3, 7.1, 12 item 7: no delimiter is needed to count it.
     for eol in ["\r\n", "\n"] {
         let head = format!("--{B}{eol}Content-Type: text/plain{eol}Content-Length:9{eol}Heartbeat");
         let mut p = parser();
