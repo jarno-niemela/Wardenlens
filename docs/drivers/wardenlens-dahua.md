@@ -1,9 +1,10 @@
 # wardenlens-dahua
-Protocol note: docs/protocols/dahua-cgi.md   Tickets: #282 (parser), #318 (session)
+Protocol note: docs/protocols/dahua-cgi.md   Tickets: #282 (parser), #318 (session), #784 (`serve`)
 
 What this crate implements: the pure, incremental parser of the `eventManager.cgi?action=attach` response body
 (`Boundary`, `Parser`, `Event`), and `DahuaSource`, the motion event source of one camera channel over an injected connector,
-credential source and clocks (core's `SignalSource`). It opens no socket itself. `serve` does not run it yet (#784).
+credential source and clocks (core's `SignalSource`). It opens no socket itself. `wardenlens serve`
+runs one session per camera whose catalogue entry lists CGI events (#784, "In `serve`" below).
 Every wire fact below cites the note (`note N.N` = a section of `docs/protocols/dahua-cgi.md`); a fact the note lacks is
 not used. ADR 0012 5.2 is the contract, as amended by #282 (tolerance) and #318 (session).
 
@@ -148,6 +149,25 @@ stamped with the time of the read that completed the part. Other codes and actio
 is reported whatever it says. Residual: a `Stop` whose line cannot be read is a counted malformed part, like a heartbeat, and does not
 end the connection.
 
+### In `serve`
+`crates/wardenlens-cli/src/wiring/events/vendor.rs` (`DahuaEvents`) runs the session, on a task of its own, with the same code as for
+Baichuan (`docs/drivers/wardenlens-baichuan.md`, "In `serve`"): the connector at the default mode, the login read from the vault at every
+attempt, the gate after a refused login (in memory only, so a restart of the service sends the refused credential once more), and the log
+lines, by camera id only. What is particular to Dahua:
+
+- **Which cameras.** Those whose catalogue entry has `[[events]]` with `source = "cgi"` and a port in its `dahua_cgi` protocol. The port is the
+  entry's; an entry without one gets ONVIF if it lists that, else no source and a warning. An entry that also lists Baichuan events with a
+  port gets Baichuan (one event session per camera).
+- **Which channel.** The `index` of the camera's events is `channel=N` of its stored main stream path, minus 1; when that path has no usable
+  one, the same of the first RTSP path of the catalogue entry. Usable is one `channel=` parameter with ASCII digits of 1 to 65535. With none
+  in either there is no source and one warning. **This is an inference, not a fact of the note:** note 5.1 has request channel 1 as response
+  channel 0 for the CGI, and that the RTSP path counts in the same way is assumed, not confirmed on a camera.
+- **A wrong channel shows.** When motion events have arrived for other indexes and none for the camera's own, one warning per source says so:
+  within a minute while the connection is up, or when it ends. The driver counts these events but does not keep their index, so the warning
+  does not name it.
+- **Basic** only with the camera's own opt-in (`allow_basic_auth` of the registry, default off), the one its stream uses.
+- **Stop.** The connection is closed; the protocol has no farewell.
+
 ## Security
 - Credentials: read from the `CredentialSource` for one attempt and sent only over a connection to the configured host, as a Digest
   answer or, with the opt-in, in clear text as Basic (ADR 0012 5.2, note 10). The host is never taken from a response. A camera (or
@@ -191,6 +211,8 @@ Not covered by a vector, because the note holds no fact for it: an `HTTP/1.0` ec
 ## Open questions for the researcher (the note is not edited here)
 - Does any firmware write user-entered rule or region names (note 4.4, 5.2) into the `data=` JSON without escaping control
   characters (CR, LF)? The injection residual under Security depends on it.
+- Does `channel=N` of the RTSP path (`/cam/realmonitor?channel=N`) count like the channel of a CGI request, so that its events have
+  `index` N - 1 (note 5.1)? `serve` assumes so ("In `serve`").
 - Is the body's line end (CRLF, note 4.3) sent in the same write as the body, or only with the next part? Early emit waits for
   that line end.
 

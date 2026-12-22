@@ -165,11 +165,12 @@ Unknown XML elements, unknown tokens and a binary-data extension are ignored and
 
 ### In `serve`
 
-`crates/wardenlens-cli/src/wiring/events/baichuan.rs` (`BaichuanEvents`) runs the session, on a task of its own (#783):
+`crates/wardenlens-cli/src/wiring/events/vendor.rs` (`BaichuanEvents`) runs the session, on a task of its own (#783):
 
 - **Which cameras.** Those whose catalogue entry has `[[events]]` with `source = "baichuan"` and a port in its `baichuan`
-  protocol. The port is the entry's; an entry without one gets ONVIF if it lists that, else no source and a warning. An
-  entry that lists both channels gets Baichuan only (one event session per camera). `channelId` is 0.
+  protocol. The port is the entry's; an entry without one gets the next channel it lists that is usable (Dahua CGI
+  with a port, then ONVIF), else no source and a warning. An entry that lists more than one gets Baichuan only (one event
+  session per camera). `channelId` is 0.
 - **Connector.** The egress adapter at the default mode, `privacy`, until #357 passes the effective mode. A camera at a
   public address is therefore denied, and its source ends until the service restarts.
 - **Credential.** `cam:<id>:credential`, read from the vault at every attempt, so a changed one needs no restart. The key
