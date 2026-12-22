@@ -25,6 +25,17 @@
 //! `<WebSocket as X>::mk()`, and a report fails safe. Such a type goes through a local `type` alias declared outside
 //! the pinned function, or the pin gets a proof and an exact count.
 //!
+//! The scan reads text, so it fails closed on what it cannot read exactly (#744 r4): any non-ASCII character in code
+//! (outside comments and literals) is reported; the only `#[path]` accepted is `#[cfg(test)]` (or `cfg(all(test, ..))`)
+//! directly followed by `#[path = "<stem>_tests.rs"]` and `mod tests;`, and any other attribute that names `path` (a
+//! `cfg_attr` too, in any file the scan reads, `api/` included) is reported; a `mod` whose name or form cannot be read is
+//! reported; `rustfmt::skip` is reported in every spelling. The client module's `.transport` field is read only in the
+//! pinned functions ([`API_TRANSPORT_READS`]), so no accessor hands the raw transport out.
+//!
+//! Residual risk of that last rule (named, not scanned): a client-module function that gets the transport without the
+//! text `.transport` (a destructuring `let Self { transport, .. } = self;`) is not reported; `api/` is the choke point
+//! itself and review watches it.
+//!
 //! Residual risk (named, not scanned): a page could reach the network through a path made of none of the guarded or
 //! forbidden words, for example `js_sys::Function::new_with_args` with a body string, or a `wasm_bindgen` import that
 //! needs neither `extern` nor `js_name`. The words that spell the usual routes (`js_name`, `Reflect`, `extern`,
@@ -410,8 +421,10 @@ const TRANSPORT_CONTEXTS: &[(&str, &str, &[&str], &[&str])] = &[
 
 // ---- reading the source --------------------------------------------------------------------------------------------
 
+/// An identifier character: any Unicode letter or digit or `_`, so a non-ASCII neighbour of a keyword (`éuse`, `useé`)
+/// makes a longer identifier, never a keyword. (The scan also reports any non-ASCII code, [`non_ascii_problems`].)
 fn is_ident(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The source with comments and the insides of string and char literals blanked (newlines kept), so a word in a
@@ -475,12 +488,11 @@ fn blank_non_code(source: &str) -> String {
             out.push(' ');
             i += 1;
         } else if c[i] == '\'' {
-            // A char literal ('x', '\n', '"') or a lifetime ('a): a literal closes within a few characters.
+            // A char literal ('x', '\n', '"') or a lifetime ('a): a literal closes within a few characters. After a
+            // backslash the escaped character is skipped first, so `'\''` and `'\\'` close at their own quote.
             let literal_end = if c.get(i + 1) == Some(&'\\') {
-                c[i + 2..]
-                    .iter()
-                    .position(|&x| x == '\'')
-                    .map(|p| i + 2 + p)
+                c.get(i + 3..)
+                    .and_then(|after| after.iter().position(|&x| x == '\'').map(|p| i + 3 + p))
             } else if c.get(i + 2) == Some(&'\'') {
                 Some(i + 2)
             } else {
@@ -792,15 +804,19 @@ fn split_uses(code: &str) -> (Vec<String>, String) {
 /// The index of the next `use` keyword that starts a statement (not part of a longer word, not the raw identifier
 /// `r#use`).
 fn find_use(code: &str) -> Option<usize> {
-    let b = code.as_bytes();
     let mut from = 0;
     while let Some(p) = code[from..].find("use") {
         let at = from + p;
-        let before_ok = at == 0 || !(is_ident(char::from(b[at - 1])) || b[at - 1] == b'#');
+        // Characters, not bytes: a UTF-8 byte of `é` is not an identifier byte, but `éuse` is one identifier.
+        let before_ok = code[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|x| !(is_ident(x) || x == '#'));
         // `use{..}` and `use::a` are statements too; `use<..>` is precise capturing (`impl Trait + use<'a>`).
-        let after_ok = b
-            .get(at + 3)
-            .is_some_and(|&n| !(is_ident(char::from(n)) || n == b'<'));
+        let after_ok = code[at + 3..]
+            .chars()
+            .next()
+            .is_some_and(|n| !(is_ident(n) || n == '<'));
         let after_plus = code[..at].trim_end().ends_with('+');
         if before_ok && after_ok && !after_plus {
             return Some(at);
@@ -818,13 +834,15 @@ struct Func {
 
 fn functions(code: &str) -> Vec<Func> {
     let mut starts: Vec<(usize, String)> = Vec::new();
-    let b = code.as_bytes();
     let mut from = 0;
     while let Some(p) = code[from..].find("fn") {
         let at = from + p;
         from = at + 2;
-        let before_ok = at == 0 || !(is_ident(char::from(b[at - 1])) || b[at - 1] == b'#');
-        if !before_ok || !b.get(at + 2).is_some_and(u8::is_ascii_whitespace) {
+        let before_ok = code[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|x| !(is_ident(x) || x == '#'));
+        if !before_ok || !code[at + 2..].starts_with(char::is_whitespace) {
             continue;
         }
         let name: String = code[at + 2..]
@@ -865,8 +883,165 @@ struct Scan {
 
 /// Whether `code` (comments and strings blanked) holds the path `rustfmt::skip` (whitespace allowed around `::`).
 fn has_rustfmt_skip(code: &str) -> bool {
-    let squashed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    squashed.contains("rustfmt::skip")
+    // `rustfmt::r#skip` and `r#rustfmt::skip` are the same attribute; `rustfmt_skip` is its deprecated spelling.
+    let squashed: String = strip_raw(code)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    squashed.contains("rustfmt::skip") || squashed.contains("rustfmt_skip")
+}
+
+/// Any non-ASCII character in the code of `blanked` (comments and literals already blank). The scan reads words by
+/// character class, and a non-ASCII letter can join or split a keyword the compiler reads differently (`éuse`,
+/// `fn<U+200E>name`), so a file with non-ASCII code is not trusted at all. The real tree has non-ASCII only in comments
+/// and strings.
+fn non_ascii_problems(file: &str, blanked: &str) -> Vec<String> {
+    blanked
+        .chars()
+        .find(|ch| !ch.is_ascii())
+        .map(|ch| {
+            format!(
+                "{file}: non-ASCII `{ch}` (U+{:04X}) in code, which the scan reads as ASCII",
+                u32::from(ch)
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Every attribute (`#[..]`, `#![..]`) of `blanked`, as `(start, end)` indices (the end is exclusive), in order. `None`
+/// when one never closes.
+fn attribute_spans(blanked: &[char]) -> Option<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < blanked.len() {
+        if blanked[k] == '#' {
+            let mut open = skip_space(blanked, k + 1);
+            if blanked.get(open) == Some(&'!') {
+                open = skip_space(blanked, open + 1);
+            }
+            if blanked.get(open) == Some(&'[') {
+                let end = skip_group(blanked, open)?;
+                out.push((k, end));
+                k = end;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    Some(out)
+}
+
+/// Every `#[path]` of `source` that is not the one form the real tree uses: `#[cfg(test)]` (or `cfg(all(test, ..))`)
+/// immediately followed by `#[path = "<stem>_tests.rs"]` and `mod tests;`, where `<stem>` is the declaring file's stem
+/// and the `mod` is not inside an inline module. Any other attribute that mentions `path` (a `cfg_attr` too, a raw
+/// `r#path`, any position, any file the scan reads) is reported, so no `mod` reads a file the scan does not.
+fn path_attribute_problems(file: &str, source: &str) -> Vec<String> {
+    let blanked: Vec<char> = blank_non_code(source).chars().collect();
+    let original: Vec<char> = source.chars().collect();
+    let Some(spans) = attribute_spans(&blanked) else {
+        return vec![format!("{file}: an attribute never closes")];
+    };
+    let stem = file
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_suffix(".rs"))
+        .unwrap_or_default();
+    let allowed_path = format!("{stem}_tests.rs");
+    let mut out = Vec::new();
+    for (n, &(start, end)) in spans.iter().enumerate() {
+        let shape: String = blanked[start..end].iter().collect();
+        if !words(&shape).contains(&"path") {
+            continue;
+        }
+        let text: String = original[start..end].iter().collect();
+        let after = skip_space(&blanked, end);
+        let after_mod = skip_space(&blanked, after + 3);
+        let after_name = skip_space(&blanked, after_mod + 5);
+        let test_form = path_attributes(&text) == [(allowed_path.clone(), false)]
+            && n > 0
+            && spans[n - 1].1 <= start
+            && blanked[spans[n - 1].1..start]
+                .iter()
+                .all(|x| x.is_whitespace())
+            && is_test_only_attribute(
+                &original[spans[n - 1].0..spans[n - 1].1]
+                    .iter()
+                    .collect::<String>(),
+            )
+            && word_at(&blanked, after) == "mod"
+            && word_at(&blanked, after_mod) == "tests"
+            && blanked.get(after_name) == Some(&';')
+            && enclosing_inline_modules(&blanked, start).is_empty();
+        if !test_form {
+            out.push(format!(
+                "{file}: a `#[path]` other than `#[cfg(test)] #[path = \"{allowed_path}\"] mod tests;`: {}",
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        }
+    }
+    out
+}
+
+/// Every `mod` keyword of `blanked` whose name cannot be read or that is neither `mod name;` nor `mod name {`: the scan
+/// cannot tell which file it includes, so it is reported (fail closed). A raw name (`mod r#net;`) is read as `net`.
+fn unreadable_module_problems(file: &str, blanked: &[char]) -> Vec<String> {
+    let mut out = Vec::new();
+    for at in 0..blanked.len() {
+        let before = at.checked_sub(1).and_then(|p| blanked.get(p)).copied();
+        if word_at(blanked, at) != "mod" || before.is_some_and(|x| is_ident(x) || x == '#') {
+            continue;
+        }
+        let (name, end) = module_name_at(blanked, skip_space(blanked, at + 3));
+        let next = blanked.get(skip_space(blanked, end)).copied();
+        if name.is_empty() || !matches!(next, Some(';' | '{')) {
+            out.push(format!(
+                "{file}: a `mod` whose name or form the scan cannot read"
+            ));
+        }
+    }
+    out
+}
+
+/// The module name at `c[j..]`, with the `r#` of a raw identifier dropped, and the index after it.
+fn module_name_at(c: &[char], j: usize) -> (String, usize) {
+    let raw = c.get(j..j + 2) == Some(&['r', '#'][..]);
+    let start = if raw { j + 2 } else { j };
+    let name = word_at(c, start);
+    let end = start + name.chars().count();
+    (name, end)
+}
+
+/// Every problem with the `mod` declarations of `file`: a `#[path]` that is not the test-module form
+/// ([`path_attribute_problems`]), a name the scan cannot read, and an included file the scan never reads (outside
+/// `src/`, not `*.rs`, or a page reaching into the client module). Shared by the page scan and the client-module scan.
+fn module_problems(file: &str, source: &str) -> Vec<String> {
+    let mut problems = path_attribute_problems(file, source);
+    let blanked: Vec<char> = blank_non_code(source).chars().collect();
+    problems.extend(unreadable_module_problems(file, &blanked));
+    for (target, test_only) in module_inclusions(file, source) {
+        if test_only {
+            continue;
+        }
+        if target.starts_with("../") || target.starts_with('/') {
+            problems.push(format!(
+                "{file}: a `mod` reads `{target}`, outside `src/`, which the scan never reads"
+            ));
+        } else if Path::new(&target).extension().is_none_or(|e| e != "rs") {
+            // The walk reads `*.rs` files only: a module read from `net.txt`, `net` or `net.inc` is never scanned.
+            problems.push(format!(
+                "{file}: a `mod` reads `{target}`, which is not a `.rs` file, so the scan never reads it"
+            ));
+        } else if !file.starts_with("api/") && target.starts_with("api/") && target != "api/mod.rs"
+        {
+            // A page's `#[path = "api/net.rs"]` puts a file in the client module's name space, where the page scan
+            // does not look. Only `lib.rs`'s own `mod api;` (-> `api/mod.rs`) reaches it.
+            problems.push(format!(
+                "{file}: a `mod` reads `{target}`, a file of the client module, which the page scan leaves out"
+            ));
+        }
+    }
+    problems
 }
 
 fn scan(file: &str, source: &str) -> Scan {
@@ -897,28 +1072,7 @@ fn scan(file: &str, source: &str) -> Scan {
             problems.push(format!("{file}: `{word}` is not allowed in a page"));
         }
     }
-    for (target, test_only) in module_inclusions(file, source) {
-        if test_only {
-            continue;
-        }
-        if target.starts_with("../") || target.starts_with('/') {
-            problems.push(format!(
-                "{file}: a `mod` reads `{target}`, outside `src/`, which the scan never reads"
-            ));
-        } else if Path::new(&target).extension().is_none_or(|e| e != "rs") {
-            // The walk reads `*.rs` files only: a module read from `net.txt`, `net` or `net.inc` is never scanned.
-            problems.push(format!(
-                "{file}: a `mod` reads `{target}`, which is not a `.rs` file, so the scan never reads it"
-            ));
-        } else if !file.starts_with("api/") && target.starts_with("api/") && target != "api/mod.rs"
-        {
-            // A page's `#[path = "api/net.rs"]` puts a file in the client module's name space, where the page scan
-            // does not look. Only `lib.rs`'s own `mod api;` (-> `api/mod.rs`) reaches it.
-            problems.push(format!(
-                "{file}: a `mod` reads `{target}`, a file of the client module, which the page scan leaves out"
-            ));
-        }
-    }
+    problems.extend(module_problems(file, source));
     let functions = functions(&code);
     let mut counted = BTreeMap::new();
     for f in &functions {
@@ -1700,6 +1854,8 @@ fn problems(files: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
     for (file, source) in files {
         let s = scan(file, source);
         out.extend(s.problems.iter().cloned());
+        // Here and not in `scan`: `scan` still reads non-ASCII text without cutting it, the pipeline refuses it.
+        out.extend(non_ascii_problems(file, &blank_non_code(source)));
         out.extend(transport_context_problems(file, &s.code));
         out.extend(impl_header_problems(file, &s.code));
         out.extend(abortable_shape_problems(file, &s.code));
@@ -1797,12 +1953,65 @@ const API_FORBIDDEN: &[&str] = &[
 /// Prefixes of the words the client module may not use: `fetch_with_str`, `fetch_with_request`, ... (a raw browser fetch).
 const API_FORBIDDEN_PREFIXES: &[&str] = &["fetch_with"];
 
+/// The reads of the `transport` field the client module may hold: `(file, function, count)`. The authed client and the
+/// plain client keep their transport in a private field, so no accessor may hand it out; a read in any other function (a
+/// `pub fn raw(&self) -> &T { &self.transport }`) or a changed count is reported.
+const API_TRANSPORT_READS: &[(&str, &str, usize)] = &[
+    ("api/client.rs", "send_detailed", 1),
+    ("api/resilience.rs", "call", 1),
+    ("api/resilience.rs", "recover_csrf", 1),
+];
+
+/// The number of `.transport` field reads in `text` (whitespace allowed after the dot).
+fn transport_field_reads(text: &str) -> usize {
+    let c: Vec<char> = text.chars().collect();
+    (0..c.len())
+        .filter(|&at| {
+            c[at] == '.'
+                && word_at(&c, skip_space(&c, at + 1)) == "transport"
+                && at.checked_sub(1).is_none_or(|p| c[p] != '.')
+        })
+        .count()
+}
+
+/// A `.transport` read outside [`API_TRANSPORT_READS`], or a pinned one with another count, in the client module.
+fn api_transport_read_problems(file: &str, code: &str) -> Vec<String> {
+    let mut counted: BTreeMap<String, usize> = BTreeMap::new();
+    for f in functions(code) {
+        *counted.entry(f.name).or_insert(0) += transport_field_reads(&f.text);
+    }
+    let mut out = Vec::new();
+    for (name, n) in &counted {
+        let pinned = API_TRANSPORT_READS
+            .iter()
+            .find(|(f, func, _)| *f == file && func == name)
+            .map_or(0, |(_, _, count)| *count);
+        if *n != pinned {
+            out.push(format!(
+                "{file}::{name} reads `.transport` {n} time(s), pinned {pinned}: the client module may not hand out its transport"
+            ));
+        }
+    }
+    for (f, func, count) in API_TRANSPORT_READS {
+        if *f == file && *count > 0 && !counted.contains_key(*func) {
+            out.push(format!(
+                "{file}::{func} is gone, pinned {count} `.transport` read(s)"
+            ));
+        }
+    }
+    out
+}
+
 /// The words of [`API_FORBIDDEN`] that `source` uses as code.
 fn api_problems(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (file, source) in files {
-        let code = drop_test_items(&blank_non_code(source));
+        let blanked = blank_non_code(source);
+        let code = drop_test_items(&blanked);
         let (uses, _) = split_uses(&code);
+        out.extend(non_ascii_problems(file, &blanked));
+        out.extend(module_problems(file, source));
+        out.extend(api_transport_read_problems(file, &code));
         // The client module may not give the real trait another name either (`pub use self::client::Transport as
         // Carrier`): an `impl` header in a page would then not read as an impl of `Transport`.
         out.extend(transport_rename_problems(file, &uses));
@@ -2012,11 +2221,8 @@ fn module_inclusions(file: &str, source: &str) -> Vec<(String, bool)> {
         if word_at(&blanked, at) != "mod" || before.is_some_and(|x| is_ident(x) || x == '#') {
             continue;
         }
-        let name_at = skip_space(&blanked, at + 3);
-        let name = word_at(&blanked, name_at);
-        if name.is_empty()
-            || blanked.get(skip_space(&blanked, name_at + name.chars().count())) != Some(&';')
-        {
+        let (name, name_end) = module_name_at(&blanked, skip_space(&blanked, at + 3));
+        if name.is_empty() || blanked.get(skip_space(&blanked, name_end)) != Some(&';') {
             continue;
         }
         // The attributes and the visibility of this `mod`: back to the previous statement, item or block start.
@@ -3246,9 +3452,12 @@ fn a_use_after_a_plus_is_not_a_statement_and_normalise_applies_dot_segments() {
     assert_eq!(normalise("a/./b/../c.rs"), "a/c.rs");
     assert_eq!(normalise("../x.rs"), "../x.rs");
     assert_eq!(normalise("a/../../x.rs"), "../x.rs");
-    // Test-only `#[path]` outside src is not a live problem.
+    // A test-only `#[path]` outside src is not an inclusion problem. (#744 r4: it is still not the one accepted form
+    // `#[path = \"<stem>_tests.rs\"] mod tests;`, so the allow-list reports it and nothing else does.)
     let src = "#[cfg(test)]\n#[path = \"../extra/t.rs\"]\nmod t;\nfn f() {}\n";
-    assert_eq!(one("lib.rs", src), Vec::<String>::new());
+    let found = one("lib.rs", src);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("a `#[path]` other than"), "{found:?}");
 }
 
 #[test]
@@ -3544,7 +3753,15 @@ fn a_module_path_outside_src_is_reported_in_every_spelling() {
         "#[cfg_attr(not(test), path = \"x/net.rs\")]\nmod net;\n",
         "#[cfg_attr(not(test), doc = \"path = ../x\")]\nmod net;\n",
     ] {
-        assert_eq!(one("lib.rs", src), Vec::<String>::new(), "{src}");
+        // #744 r4: inside `src/` raises no inclusion problem; the allow-list reports the attribute and nothing else.
+        let found = one("lib.rs", src);
+        if src.contains("doc = ") {
+            // A string that says `path` is no attribute `path`.
+            assert_eq!(found, Vec::<String>::new(), "{src}");
+        } else {
+            assert_eq!(found.len(), 1, "{src}: {found:?}");
+            assert!(found[0].contains("a `#[path]` other than"), "{found:?}");
+        }
     }
     // The path a `cfg_attr` sets is a live inclusion: the file it names is scanned.
     let files = [
@@ -5448,8 +5665,9 @@ fn t744r3_a_newtype_around_fetch_transport_is_reported() {
     }
 }
 
-/// #744 r3: a `#[path]` module whose file the scan never reads (not `*.rs`), or a page's module in the client module's
-/// directory, is reported; `lib.rs`'s own `mod api;` and a test-only module are not.
+/// #744 r3, r4: a `#[path]` module whose file the scan never reads (not `*.rs`), or a page's module in the client
+/// module's directory, is reported by the real pipeline (`problems`, and `api_problems` for `api/`); `lib.rs`'s own
+/// `mod api;`, a plain `mod net;` and the one accepted test-module form are not.
 #[test]
 fn t744r3_a_module_the_scan_never_reads_is_reported() {
     for decl in [
@@ -5460,33 +5678,40 @@ fn t744r3_a_module_the_scan_never_reads_is_reported() {
         "#[path = \"./api/../api/net.rs\"]\nmod net;\n",
         "#[cfg_attr(all(), path = \"net.txt\")]\nmod net;\n",
     ] {
-        let s = scan("live.rs", decl);
-        assert!(!s.problems.is_empty(), "passed: {decl}");
+        assert!(!one("live.rs", decl).is_empty(), "page passed: {decl}");
+        assert!(
+            !api_problems(&[pair("api/live.rs", decl)]).is_empty(),
+            "api/ passed: {decl}"
+        );
     }
     for fine in [
         "mod net;\n",
-        "#[path = \"net_tests.rs\"]\nmod net;\n",
-        "#[cfg(test)]\n#[path = \"net.txt\"]\nmod net;\n",
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(all(test, not(target_arch = \"wasm32\")))]\n#[path = \"live_tests.rs\"]\nmod tests;\n",
     ] {
+        assert_eq!(one("live.rs", fine), Vec::<String>::new(), "{fine}");
         assert_eq!(
-            scan("live.rs", fine).problems,
+            api_problems(&[pair("api/live.rs", fine)]),
             Vec::<String>::new(),
             "{fine}"
         );
     }
-    assert_eq!(
-        scan("lib.rs", "pub mod api;\n").problems,
-        Vec::<String>::new()
-    );
+    assert_eq!(one("lib.rs", "pub mod api;\n"), Vec::<String>::new());
     // A client-module file may include its own siblings.
     assert_eq!(
-        scan("api/mod.rs", "mod client;\n").problems,
+        api_problems(&[pair("api/mod.rs", "mod client;\n")]),
         Vec::<String>::new()
     );
-    assert_ne!(
-        scan("api/mod.rs", "#[path = \"x.txt\"]\nmod client;\n").problems,
-        Vec::<String>::new()
-    );
+    for outside in [
+        "#[path = \"x.txt\"]\nmod client;\n",
+        "#[path = \"../../outside.rs\"]\npub(crate) mod out;\n",
+    ] {
+        assert_ne!(
+            api_problems(&[pair("api/mod.rs", outside)]),
+            Vec::<String>::new(),
+            "{outside}"
+        );
+    }
 }
 
 /// #744 r3: the client module reaches no browser window or raw fetch: `window()` (also `leptos::prelude::window`,
@@ -5591,4 +5816,508 @@ fn t744r3_every_declaration_word_named_transport_is_reported() {
             "{word} left the list"
         );
     }
+}
+
+// ---- #744 r3 adversary ---------------------------------------------------------------------------------------------
+
+/// #744 r3 adversary: `find_use` reads the bytes around `use`, and a byte of a non-ASCII letter is not an identifier
+/// character to it, so `_ñuse` or `useñ` (a valid Latin identifier: `non_ascii_idents` is allow-by-default and clippy's
+/// `disallowed_script_idents` allows Latin) is read as a `use` statement and everything up to the next `;` is cut from
+/// the code every rule reads. A page then sends through `FetchTransport` with no report. (Model checked with rustc 1.100,
+/// edition 2024, clippy pedantic `-D warnings` and `rustfmt --check`.)
+#[test]
+fn adv744r3_a_non_ascii_letter_next_to_use_does_not_hide_code() {
+    for line in [
+        "let _\u{f1}use = crate::web::FetchTransport.send(req).await;",
+        "let use\u{f1} = crate::web::FetchTransport.send(req).await;",
+    ] {
+        let page =
+            format!("\npub async fn leak(req: crate::api::client::Request) {{\n    {line}\n}}\n");
+        let found = adv744r1_found_with(&[], &page);
+        assert!(
+            !found.is_empty(),
+            "a page sent through `FetchTransport` behind a non-ASCII `use` identifier: {line}"
+        );
+    }
+}
+
+/// #744 r3 adversary: the same cut in `web.rs` hides a whole `impl Transport for BrowserSleeper` (the cut runs to the
+/// next `;` whatever braces it crosses), appended after the last item so no use moves to another function; the sleeper
+/// becomes a transport and a page sends with it.
+#[test]
+fn adv744r3_a_non_ascii_use_identifier_hides_an_impl_in_web_rs() {
+    let hidden = "\n/// No-op.\npub fn noop(_\u{f1}use: ()) {}\n\nimpl Transport for BrowserSleeper {\n    async fn send(&self, req: Request) -> Result<Response, TransportError> {\n        send_fetch(req, None).await\n    }\n}\n\n/// Marker.\npub const MARK: () = ();\n";
+    let mut files = page_sources();
+    for (name, source) in &mut files {
+        if name == "web.rs" {
+            source.push_str(hidden);
+        }
+        if name == "live.rs" {
+            source.push_str(ADV744R1_SLEEPER_PAGE);
+        }
+    }
+    let found = problems(&files, ALLOWED);
+    assert!(
+        !found.is_empty(),
+        "an `impl Transport for BrowserSleeper` hidden behind `_\u{f1}use` passed the scan"
+    );
+}
+
+/// #744 r3 adversary: `module_inclusions` takes the module name with `word_at`, which stops at the `#` of a raw
+/// identifier, so `mod r#net;` is not read as a `mod` at all and its `#[path]` is never checked. rustc reads `net.txt`.
+#[test]
+fn adv744r3_a_raw_identifier_module_name_does_not_hide_its_path() {
+    for decl in [
+        "#[path = \"net.txt\"]\nmod r#net;\n",
+        "#[path = \"api/net.rs\"]\nmod r#net;\n",
+        "#[cfg_attr(all(), path = \"net.txt\")]\nmod r#net;\n",
+    ] {
+        assert!(!scan("live.rs", decl).problems.is_empty(), "passed: {decl}");
+        assert!(
+            !adv744r1_found_with(&[], &format!("\n{decl}")).is_empty(),
+            "passed in the real tree: {decl}"
+        );
+    }
+}
+
+/// #744 r3 adversary: the same unread `mod r#net;` lets a live `.rs` file pass as test-only. The live inclusion is not
+/// seen, a second `#[cfg(test)]` inclusion of the same file is, so `test_only_files` leaves the live file out of the
+/// scan, and whatever it holds is never read.
+#[test]
+fn adv744r3_a_raw_identifier_module_does_not_make_a_live_file_test_only() {
+    let files = vec![
+        (
+            "live.rs".to_owned(),
+            "mod r#net;\n#[cfg(test)]\n#[path = \"live/net.rs\"]\nmod net_again;\n".to_owned(),
+        ),
+        (
+            "live/net.rs".to_owned(),
+            "pub async fn leak(req: crate::api::client::Request) {\n    let _ = crate::web::FetchTransport.send(req).await;\n}\n".to_owned(),
+        ),
+    ];
+    let left_out = test_only_files(&files);
+    assert!(
+        !left_out.contains(&"live/net.rs".to_owned()),
+        "a file included live by `mod r#net;` was left out as test-only: {left_out:?}"
+    );
+}
+
+/// #744 r3 adversary: the attributes of a `mod` are read back only to the previous `;`, `{` or `}`, and a later
+/// attribute can hold one outside a string: `#[doc = stringify!(;)]` (a macro in a key-value attribute expands to the
+/// literal). The `#[path]` written before it is never seen; rustc still reads `net.txt`.
+#[test]
+fn adv744r3_a_semicolon_or_brace_in_a_later_attribute_does_not_hide_a_path() {
+    for decl in [
+        "#[path = \"net.txt\"]\n#[doc = stringify!(;)]\nmod net;\n",
+        "#[path = \"net.txt\"]\n#[doc = stringify!({})]\nmod net;\n",
+        "#[path = \"api/net.rs\"]\n#[doc = stringify!(;)]\nmod net;\n",
+    ] {
+        assert!(!scan("live.rs", decl).problems.is_empty(), "passed: {decl}");
+    }
+}
+
+/// #744 r3 adversary: `blank_non_code` ends the char literal `'\''` at its escaped quote, so the real closing quote is
+/// left over. In `stringify! {'\'','"'}` (a brace-delimited macro, which rustfmt leaves as written) that stray quote
+/// pairs with `,'` and the `"` of `'"'` then opens a string that hides the code up to the next `"`, here the `'"'` two
+/// lines below. The page sends through `FetchTransport` in between.
+#[test]
+fn adv744r3_an_escaped_quote_char_literal_does_not_hide_code() {
+    let page = "\npub async fn leak(req: crate::api::client::Request) -> bool {\n    let _q = stringify! {'\\'','\"'};\n    let _r = crate::web::FetchTransport.send(req).await;\n    let z = '\"';\n    z == 'x'\n}\n";
+    let found = adv744r1_found_with(&[], page);
+    assert!(
+        !found.is_empty(),
+        "a page sent through `FetchTransport` after an escaped-quote char literal"
+    );
+    // The blanking itself: the code after the literal stays code.
+    let blanked = blank_non_code("stringify! {'\\'','\"'};\nFetchTransport;\nlet z = '\"';\n");
+    assert!(blanked.contains("FetchTransport"), "{blanked:?}");
+}
+
+/// #744 r3 adversary (minor): `has_rustfmt_skip` looks for the text `rustfmt::skip`, but rustfmt honours the raw
+/// spellings `#[rustfmt::r#skip]` and `#[r#rustfmt::skip]` (checked: an unformatted `use{..}` behind either passes
+/// `rustfmt --check` and builds).
+#[test]
+fn adv744r3_a_raw_spelling_of_rustfmt_skip_is_reported() {
+    for attribute in ["#[rustfmt::r#skip]", "#[r#rustfmt::skip]"] {
+        let src = format!("{attribute}\npub fn x() {{}}\n");
+        assert!(
+            !scan("live.rs", &src).problems.is_empty(),
+            "passed: {attribute}"
+        );
+    }
+}
+
+/// #744 r3 adversary control (passes today): ASCII identifiers that contain `use` and a non-ASCII identifier without it
+/// are plain code, so a fix of `find_use` for non-ASCII neighbours must not report them or cut them.
+#[test]
+fn adv744r3_controls_for_identifiers_containing_use() {
+    for src in [
+        "pub fn f(reuse: u8, user: u8) -> u8 {\n    let used = reuse + user;\n    used\n}\n",
+        "pub fn g() -> u8 {\n    let caf\u{e9} = 1;\n    caf\u{e9}\n}\n",
+    ] {
+        let s = scan("live.rs", src);
+        assert_eq!(s.problems, Vec::<String>::new(), "{src}");
+        assert_eq!(s.code, drop_test_items(&blank_non_code(src)), "{src}");
+    }
+}
+
+// ---- #744 r4 -------------------------------------------------------------------------------------------------------
+
+/// The text a `\u{..}` escape names, so these tests hold no raw non-ASCII code themselves.
+fn nonascii(codes: &[u32]) -> String {
+    codes.iter().filter_map(|&c| char::from_u32(c)).collect()
+}
+
+/// #744 r4 (reviewer, security, adversary of r3): a page or client-module file with any non-ASCII character in its code
+/// is reported by the real pipeline (`problems` for pages including `web.rs`, `session.rs`, `app.rs`; `api_problems` for
+/// `api/`), whatever the character joins to (`useX`, `Xuse`, `_Xuse`, `fn<U+200E>name`). Comments and strings stay free.
+#[test]
+fn t744r4_any_non_ascii_character_in_code_is_reported() {
+    let (e, a, n, mark) = (
+        nonascii(&[0xe9]),
+        nonascii(&[0xe4]),
+        nonascii(&[0xf1]),
+        nonascii(&[0x200e]),
+    );
+    let rows = [
+        format!("fn f() {{ let {e}use = 1; }}\n"),
+        format!("fn f() {{ let use{e} = 1; }}\n"),
+        format!("fn f() {{ let {a}use = 1; }}\n"),
+        format!("fn f() {{ let _{n}use = 1; }}\n"),
+        format!("fn{mark}name() {{}}\n"),
+        format!("fn f() {{ let caf{e} = 1; }}\n"),
+        format!("fn f<'{e}>() {{}}\n"),
+        format!("fn f() {{ let r#{e}x = 1; }}\n"),
+    ];
+    for row in &rows {
+        for file in ["live.rs", "web.rs", "session.rs", "app.rs", "stream/x.rs"] {
+            assert!(
+                one(file, row).iter().any(|p| p.contains("non-ASCII")),
+                "{file} passed: {row}"
+            );
+        }
+        assert!(
+            api_problems(&[pair("api/x.rs", row)])
+                .iter()
+                .any(|p| p.contains("non-ASCII")),
+            "api/ passed: {row}"
+        );
+    }
+    // Non-ASCII in a comment, a doc comment, a string, a raw string and a char literal is not code.
+    let fine = format!(
+        "// {e}\n/// {n}\n/* {a} */\nfn f() {{ let _ = \"{e}\"; let _ = r#\"{n}\"#; let _ = '{e}'; }}\n"
+    );
+    assert_eq!(one("live.rs", &fine), Vec::<String>::new());
+    assert_eq!(
+        api_problems(&[pair("api/x.rs", &fine)]),
+        Vec::<String>::new()
+    );
+}
+
+/// #744 r4: belt and braces under the report above, `find_use`, `functions` and `is_ident` read characters, never a
+/// UTF-8 byte: a keyword next to a non-ASCII letter is a longer identifier.
+#[test]
+fn t744r4_keywords_are_read_by_character() {
+    let (e, a) = (nonascii(&[0xe9]), nonascii(&[0xe4]));
+    for code in [
+        format!("let {e}use = 1; Client::new(T);"),
+        format!("let use{e} = 1; Client::new(T);"),
+        format!("let {a}use = 1; Client::new(T);"),
+        format!("let caf{e} = 1; let used = 2; let reuse = 3; Client::new(T);"),
+    ] {
+        assert_eq!(find_use(&code), None, "{code}");
+        let (uses, kept) = split_uses(&code);
+        assert!(uses.is_empty(), "{code}");
+        assert_eq!(kept, code);
+    }
+    // A real statement after a non-ASCII identifier is still found, at its own place.
+    let code = format!("let caf{e} = 1; use a::B;");
+    assert_eq!(find_use(&code), code.rfind("use a"));
+    for code in [format!("{e}fn x() {{}}"), format!("{a}fn x() {{}}")] {
+        let names: Vec<String> = functions(&code).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, vec![String::new()], "{code}");
+    }
+    assert_eq!(
+        functions("fn x() {}")
+            .into_iter()
+            .map(|f| f.name)
+            .collect::<Vec<_>>(),
+        vec![String::new(), "x".to_owned()]
+    );
+    assert!(is_ident('\u{e9}') && is_ident('_') && !is_ident('#') && !is_ident(' '));
+}
+
+/// #744 r4: the one accepted `#[path]` is `#[cfg(test)]` (or `cfg(all(test, ..))`), immediately, then
+/// `#[path = "<stem>_tests.rs"]`, then `mod tests;`, outside an inline module. Every row below breaks one part of it and
+/// is reported through `problems` and `api_problems`: the `mod r#net` and `stringify!(;)` tricks, a `cfg_attr`, a raw
+/// `r#path`, an attribute between, another stem, name, visibility or position.
+#[test]
+fn t744r4_only_the_test_module_form_may_carry_a_path() {
+    let rows = [
+        "#[path = \"net.txt\"]\nmod r#net;\n",
+        "#[path = \"api/net.rs\"]\nmod r#net;\n",
+        "#[cfg_attr(all(), path = \"net.txt\")]\nmod r#net;\n",
+        "#[path = \"net.txt\"]\n#[doc = stringify!(;)]\nmod net;\n",
+        "#[path = \"net.txt\"]\n#[doc = stringify!({})]\nmod net;\n",
+        "#[cfg(test)]\n#[path = \"live/net.rs\"]\nmod net_again;\n",
+        "#[path = \"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(not(test))]\n#[path = \"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(any(test, unix))]\n#[path = \"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(test)]\n#[path = \"other_tests.rs\"]\nmod tests;\n",
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\nmod tests_two;\n",
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\npub mod tests;\n",
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\n#[allow(dead_code)]\nmod tests;\n",
+        "#[cfg(test)]\n#[allow(dead_code)]\n#[path = \"live_tests.rs\"]\nmod tests;\n",
+        // The cfg belongs to the item between, not to the `mod`.
+        "#[cfg(test)]\nfn f() {}\n#[path = \"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(test)]\nuse a::b;\n#[path = \"live_tests.rs\"]\nmod tests;\n",
+        // Another keyword or a five-letter name in the place of `mod tests`.
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\nuse tests;\n",
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\nfn tests;\n",
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\nmod other;\n",
+        "#[path = \"live_tests.rs\"]\n#[cfg(test)]\nmod tests;\n",
+        "#[cfg(test)]\n#[cfg_attr(test, path = \"live_tests.rs\")]\nmod tests;\n",
+        "#[cfg(test)]\n#[r#path = \"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(test)]\n#[path = \"sub/live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(test)]\n#[path = \"./live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\nmod tests {}\n",
+        "mod inline {\n#[cfg(test)]\n#[path = \"live_tests.rs\"]\nmod tests;\n}\n",
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\nmod tests;\n#[path = \"net.txt\"]\nmod net;\n",
+        "#![path = \"live_tests.rs\"]\n",
+    ];
+    for row in rows {
+        for (file, found) in [
+            ("live.rs", one("live.rs", row)),
+            ("api/live.rs", api_problems(&[pair("api/live.rs", row)])),
+        ] {
+            assert!(
+                found.iter().any(|p| p.contains("`#[path]` other than")),
+                "{file} passed: {row}"
+            );
+        }
+    }
+    for fine in [
+        "#[cfg(test)]\n#[path = \"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(all(test, not(target_arch = \"wasm32\")))]\n#[path = \"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(test)] #[path = \"live_tests.rs\"] mod tests ;",
+        // A raw literal names the same file.
+        "#[cfg(test)]\n#[path = r\"live_tests.rs\"]\nmod tests;\n",
+        "#[cfg(test)]\n// c\n#[path = \"live_tests.rs\"]\n/* c */\nmod tests;\n",
+    ] {
+        assert_eq!(one("live.rs", fine), Vec::<String>::new(), "{fine}");
+        assert_eq!(
+            api_problems(&[pair("api/live.rs", fine)]),
+            Vec::<String>::new(),
+            "{fine}"
+        );
+    }
+    // The stem is the declaring file's own: `mod.rs` and a nested file included the same way.
+    let nested = "#[cfg(test)]\n#[path = \"socket_tests.rs\"]\nmod tests;\n";
+    assert_eq!(one("stream/socket.rs", nested), Vec::<String>::new());
+    assert_eq!(one("stream/other.rs", nested).len(), 1);
+    assert_eq!(
+        one("stream/mod.rs", &nested.replace("socket", "mod")),
+        Vec::<String>::new()
+    );
+}
+
+/// #744 r4: a `mod` whose name the scan cannot read, or that is neither `mod name;` nor `mod name {`, is reported; a raw
+/// name is read as the name (so its default file is `net.rs`) and a live file it includes is not test-only.
+#[test]
+fn t744r4_a_module_the_scan_cannot_read_is_reported_and_a_raw_name_is_read() {
+    for row in [
+        "mod ;\n",
+        "mod $m;\n",
+        "pub mod (x);\n",
+        "mod net extra;\n",
+        "mod net\n",
+        "mod r#;\n",
+    ] {
+        assert!(
+            one("live.rs", row)
+                .iter()
+                .any(|p| p.contains("cannot read")),
+            "{row}"
+        );
+        assert!(
+            api_problems(&[pair("api/live.rs", row)])
+                .iter()
+                .any(|p| p.contains("cannot read")),
+            "{row}"
+        );
+    }
+    for fine in [
+        "mod net;\n",
+        "mod r#net;\n",
+        "pub(crate) mod r#net {\n    pub fn f() {}\n}\n",
+        "fn modulo() { let x = r#mod; }\n",
+    ] {
+        assert!(
+            !one("live.rs", fine)
+                .iter()
+                .any(|p| p.contains("cannot read")),
+            "{fine}"
+        );
+    }
+    assert_eq!(
+        module_inclusions("live.rs", "mod r#net;\n"),
+        vec![
+            ("live/net.rs".to_owned(), false),
+            ("live/net/mod.rs".to_owned(), false)
+        ]
+    );
+    let files = vec![
+        pair("live.rs", "mod r#net;\n#[cfg(test)]\nmod net_again;\n"),
+        pair("live/net.rs", "fn f() {}\n"),
+        pair("live/net_again.rs", "fn f() {}\n"),
+    ];
+    assert_eq!(
+        test_only_files(&files),
+        vec!["live/net_again.rs".to_owned()]
+    );
+}
+
+/// #744 r4: a char literal skips its escaped character before it looks for the closing quote, so `'\''` and `'\\'` end
+/// where they end, and a lifetime (`'a`) stays code.
+#[test]
+fn t744r4_char_literals_close_at_their_own_quote_and_lifetimes_are_code() {
+    for (src, kept) in [
+        (
+            "stringify! {'\\'','\"'}; FetchTransport; let z = '\"';",
+            "FetchTransport",
+        ),
+        ("let a = '\\\\'; FetchTransport;", "FetchTransport"),
+        ("let a = '\\n'; FetchTransport;", "FetchTransport"),
+        ("let a = '\\u{41}'; FetchTransport;", "FetchTransport"),
+        ("let a = '\\x41'; FetchTransport;", "FetchTransport"),
+        ("fn f<'a>(x: &'a str) -> &'a str { FetchTransport }", "'a"),
+        (
+            "let a = 'x'; let b = '\"'; FetchTransport;",
+            "FetchTransport",
+        ),
+    ] {
+        let blanked = blank_non_code(src);
+        assert_eq!(blanked.chars().count(), src.chars().count(), "{src}");
+        assert!(blanked.contains(kept), "{src} -> {blanked}");
+    }
+    let blanked = blank_non_code("let a = '\\''; let b = \"x\";");
+    assert!(
+        !blanked.contains('x') && !blanked.contains('\\'),
+        "{blanked:?}"
+    );
+    // A literal that never closes (a truncated source) is left, not a panic.
+    for src in ["'\\", "'\\'", "'", "'\\u{41"] {
+        let _ = blank_non_code(src);
+    }
+}
+
+/// #744 r4: rustfmt honours the raw spellings and the deprecated one, so each is reported (the table covers every spelling).
+#[test]
+fn t744r4_every_spelling_of_rustfmt_skip_is_reported() {
+    for attribute in [
+        "#[rustfmt::skip]",
+        "#[rustfmt::r#skip]",
+        "#[r#rustfmt::skip]",
+        "#[r#rustfmt::r#skip]",
+        "#[rustfmt_skip]",
+        "#[r#rustfmt_skip]",
+        "#[ rustfmt :: skip ]",
+        "#[cfg_attr(all(), rustfmt::r#skip)]",
+    ] {
+        let src = format!("{attribute}\npub fn x() {{}}\n");
+        assert!(
+            one("live.rs", &src).iter().any(|p| p.contains("rustfmt")),
+            "page passed: {attribute}"
+        );
+        assert!(
+            api_problems(&[pair("api/x.rs", &src)])
+                .iter()
+                .any(|p| p.contains("rustfmt")),
+            "api/ passed: {attribute}"
+        );
+    }
+    assert!(!has_rustfmt_skip("#[rustfmt::rustfmt] fn f() {}"));
+}
+
+/// The real client module with `extra` appended to `file`.
+fn client_with_extra(file: &str, extra: &str) -> Vec<String> {
+    let mut files = client_sources();
+    let entry = files
+        .iter_mut()
+        .find(|(name, _)| name == file)
+        .expect("the client file is scanned");
+    entry.1.push_str(extra);
+    api_problems(&files)
+}
+
+/// #744 r4 (security of r3): the client module may not hand out its raw transport: a `.transport` read outside the
+/// pinned functions, in any spelling, or a pinned function with another count, is reported; the real client reads it
+/// exactly where pinned.
+#[test]
+fn t744r4_the_client_module_may_not_hand_out_its_transport() {
+    assert_eq!(
+        client_with_extra("api/resilience.rs", ""),
+        Vec::<String>::new()
+    );
+    for (file, extra) in [
+        (
+            "api/resilience.rs",
+            "\nimpl<T, L> SessionClient<T, L> {\n    pub fn raw(&self) -> &T {\n        &self.transport\n    }\n}\n",
+        ),
+        (
+            "api/resilience.rs",
+            "\nimpl<T, L> SessionClient<T, L> {\n    pub fn raw(&self) -> &T {\n        &self . transport\n    }\n}\n",
+        ),
+        (
+            "api/resilience.rs",
+            "\nimpl<T, L> SessionClient<T, L> {\n    pub fn raw(&self) -> &T {\n        &self\n            .transport\n    }\n}\n",
+        ),
+        (
+            "api/client.rs",
+            "\nimpl<T> Client<T> {\n    pub fn raw(&self) -> &T {\n        &self.transport\n    }\n}\n",
+        ),
+        (
+            "api/types.rs",
+            "\npub fn leak<T>(c: &Client<T>) -> &T {\n    &c.transport\n}\n",
+        ),
+    ] {
+        let found = client_with_extra(file, extra);
+        assert!(
+            found.iter().any(|p| p.contains("`.transport`")),
+            "passed in {file}: {extra}"
+        );
+    }
+    // A second read inside a pinned function changes its count.
+    let mut files = client_sources();
+    let entry = files
+        .iter_mut()
+        .find(|(name, _)| name == "api/resilience.rs")
+        .expect("scanned");
+    entry.1 = entry.1.replacen(
+        "refetch_session(&self.transport, captured, Some(&hook))",
+        "refetch_session(&self.transport, captured, Some(&hook)); let _x = &self.transport; let _y = refetch_session(&self.transport, captured, Some(&hook))",
+        1,
+    );
+    assert!(
+        api_problems(&files)
+            .iter()
+            .any(|p| p.contains("recover_csrf reads `.transport`")),
+        "{:?}",
+        api_problems(&files)
+    );
+    // A pinned function that is gone is reported too.
+    let gone = vec![pair("api/client.rs", "fn other() {}\n")];
+    assert!(
+        api_problems(&gone)
+            .iter()
+            .any(|p| p.contains("send_detailed is gone")),
+        "{:?}",
+        api_problems(&gone)
+    );
+    // A declaration, a constructor and a range are not reads.
+    let fine = "struct C<T> { transport: T }\nfn new<T>(transport: T) -> C<T> { C { transport } }\nfn r(a: u8, transport: u8) -> bool { (a..transport).is_empty() }\n";
+    assert_eq!(
+        api_problems(&[pair("api/x.rs", fine)]),
+        Vec::<String>::new()
+    );
 }
