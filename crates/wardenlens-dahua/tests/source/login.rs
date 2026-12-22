@@ -114,6 +114,30 @@ fn a_connection_closed_under_the_answer_is_not_reused_again() {
     });
 }
 
+/// Only a close under a second request says that: a login lost on a connection of its own does
+/// not.
+#[test]
+fn a_login_lost_on_its_own_connection_does_not_stop_the_reuse() {
+    paused(async {
+        let mut r = rig();
+        let (src, cameras) = r.parts();
+        let (item, ()) = tokio::join!(src.next(), async {
+            let mut first = Camera::new(cameras.recv().await.expect("a connection"));
+            first.read_plain().await;
+            let closing = unauthorized(&[&challenge(NONCE)])
+                .replace("Content-Length", "Connection: close\r\nContent-Length");
+            first.send(&closing).await;
+            let mut second = Camera::new(cameras.recv().await.expect("a second"));
+            second.read_digest(NONCE).await;
+            drop(second);
+            let mut third = Camera::new(cameras.recv().await.expect("a retry"));
+            third.accept().await;
+        });
+        assert!(matches!(item, Ok(SourceItem::Connected { .. })), "{item:?}");
+        assert_eq!(r.dials(), 3);
+    });
+}
+
 /// Some cameras issue the same nonce again and refuse a repeated count (note 10.3).
 #[test]
 fn a_nonce_seen_again_is_answered_with_the_next_count() {

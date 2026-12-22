@@ -220,7 +220,9 @@ fn only_a_200_to_the_credential_ends_the_slow_phase() {
             c.read_plain().await;
         })
         .await;
+        assert_eq!(r.src.last_error(), Some(&SessionError::PeerClosed));
         assert_eq!(r.src.unconfirmed_logins(), 3);
+        assert_eq!(r.src.counters().slowed_logins, 1);
         let (src, cameras) = r.parts();
         let (item, ()) = tokio::join!(src.next(), async {
             loop {

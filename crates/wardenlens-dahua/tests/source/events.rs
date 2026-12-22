@@ -144,6 +144,9 @@ fn a_wrong_wall_clock_does_not_lose_the_next_stop() {
         assert!(tokio::time::timeout(wait, r.src.next()).await.is_err());
         assert_eq!(r.src.counters().unstamped_signals, 1);
         r.time.wall_base.store(WALL0, Ordering::SeqCst);
+        // The dropped stop is forgotten with the start before it, so a start is news too.
+        camera.send(&event("Start", 0)).await;
+        assert_eq!(r.item().await, motion(true, r.now()));
         camera.send(&event("Stop", 0)).await;
         assert_eq!(r.item().await, motion(false, r.now()));
         // `Lost` is stamped with the nearest valid time instead.
@@ -184,7 +187,10 @@ fn close_ends_the_source_and_the_connection() {
     paused(async {
         let mut r = rig();
         let mut camera = r.connect().await;
-        camera.send(&event("Start", 0)).await;
+        let bytes = event("Start", 0) + &event("Stop", 0);
+        camera.send(&bytes).await;
+        assert_eq!(r.item().await, motion(true, r.now()));
+        // The stop is queued; a closed source yields nothing more.
         r.src.close();
         camera.closed().await;
         for _ in 0..2 {

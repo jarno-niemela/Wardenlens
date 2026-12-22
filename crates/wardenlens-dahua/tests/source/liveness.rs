@@ -60,18 +60,27 @@ fn every_byte_restarts_the_idle_time() {
 fn a_cancelled_wait_keeps_the_deadline() {
     paused(async {
         let mut r = rig();
-        let mut camera = r.connect().await;
+        let _camera = r.connect().await;
         for _ in 0..5 {
             let wait = Duration::from_secs(100);
             assert!(tokio::time::timeout(wait, r.src.next()).await.is_err());
         }
+        assert_eq!(r.item().await, lost(r.now()));
+        assert_eq!(r.time.ms(), 600_000);
+    });
+}
+
+/// A part that arrives across a cancelled wait is whole afterwards.
+#[test]
+fn a_cancelled_read_loses_no_bytes() {
+    paused(async {
+        let mut r = rig();
+        let mut camera = r.connect().await;
         camera.send(&event("Start", 0)[..40]).await;
         let wait = Duration::from_millis(1);
         assert!(tokio::time::timeout(wait, r.src.next()).await.is_err());
         camera.send(&event("Start", 0)[40..]).await;
         assert_eq!(r.item().await, motion(true, r.now()));
-        assert_eq!(r.item().await, lost(r.now()));
-        assert_eq!(r.time.ms(), 500_001 + 600_000);
     });
 }
 
