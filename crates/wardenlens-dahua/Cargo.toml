@@ -1,19 +1,33 @@
 [package]
 name = "wardenlens-dahua"
-description = "Dahua CGI eventManager: a pure, incremental parser for the multipart event stream (ADR 0012 section 5.2)."
+description = "Dahua CGI eventManager client: the multipart stream parser (pure) and the motion event source over an injected connector (ADR 0012)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
-# Pure parser: no I/O and no dependency on the other crates. The connection, Digest and the
-# SignalSource arrive with later tasks (ADR 0012 section 1).
+# ADR 0012 sections 1 and 4.1; every crate here was in Cargo.lock before. `tokio` gives timers and the stream traits only
+# (no `net`: the socket comes from the injected connector). `secrecy` reads core's `Credential`, `zeroize` wipes what is
+# derived from it.
 [dependencies]
+wardenlens-core.workspace = true
 thiserror.workspace = true
+secrecy.workspace = true
+# `client` and `http1` only: one connection, driven by hand (no pool, no redirects, no connector).
+hyper = { version = "1.12.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+http-body-util = { version = "0.1.5", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["time", "io-util"] }
+md-5 = { version = "0.10.6", default-features = false }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+getrandom = { version = "0.4.3", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "io-util", "sync", "test-util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [lints]
 workspace = true

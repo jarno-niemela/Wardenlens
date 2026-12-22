@@ -3591,8 +3591,19 @@ dependencies = [
 name = "wardenlens-dahua"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "md-5",
  "proptest",
+ "secrecy",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing-subscriber",
+ "wardenlens-core",
+ "zeroize",
 ]
 
 [[package]]
