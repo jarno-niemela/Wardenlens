@@ -46,6 +46,9 @@ fn the_handshake_sends_the_notes_bytes_and_only_digests() {
                     c.reply(login, 200).await;
                     let subscribe = c.read(31).await;
                     c.reply(subscribe, 200).await;
+                    // One number per request (note 3.3): the nonce request had 0.
+                    assert_eq!((login.channel, login.tag.as_parts()), (0, (0, 1)));
+                    assert_eq!((subscribe.channel, subscribe.tag.as_parts()), (0, (0, 2)));
                     (c, String::from_utf8(body).unwrap())
                 })
                 .await;
@@ -319,6 +322,23 @@ fn a_legacy_reply_to_the_nonce_request_is_a_protocol_failure_not_a_refusal() {
                 "{status}"
             );
         }
+    });
+}
+
+#[test]
+fn a_nonce_reply_of_the_request_class_is_refused() {
+    paused(async {
+        let mut r = rig();
+        r.refused(|mut c| async move {
+            let request = c.read(1).await;
+            let mut reply = c.nonce_frame(request, NONCE);
+            // Class 14 65, the client's own (note 3.2).
+            reply[19] = 0x65;
+            c.send(&reply).await;
+            c.closed().await;
+        })
+        .await;
+        assert_eq!(r.src.last_error(), Some(&SessionError::UnexpectedReply(1)));
     });
 }
 

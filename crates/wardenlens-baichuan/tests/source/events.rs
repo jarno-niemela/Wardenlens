@@ -278,6 +278,13 @@ fn a_binary_announcement_is_counted_and_its_payload_never_read() {
         camera.motion(false).await;
         assert_eq!(r.item().await, motion(false, r.now()));
         assert_eq!(r.src.counters().binary_messages, 1);
+        // An extension that announces no binary payload hides nothing.
+        let plain = ext.replace(">1<", ">0<");
+        let mut bytes = header.to_bytes();
+        bytes.extend(plain.bytes().chain(payload.bytes()));
+        camera.send(&bytes).await;
+        assert_eq!(r.item().await, motion(true, r.now()));
+        assert_eq!(r.src.counters().binary_messages, 1);
     });
 }
 

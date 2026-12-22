@@ -135,23 +135,17 @@ fn a_dripping_peer_cannot_hold_the_connection() {
 }
 
 #[test]
-fn a_slow_caller_does_not_kill_a_connection_whose_reply_has_arrived() {
+fn a_slow_caller_reads_what_has_arrived_before_it_asks_for_life() {
     paused(async {
         let mut r = rig();
         let mut camera = r.connect().await;
-        // The keep-alive goes out inside a `next` that a push then ends.
-        let (item, ()) = tokio::join!(r.src.next(), async {
-            let ping = camera.read(93).await;
-            camera.motion(true).await;
-            camera.reply(ping, 200).await;
-            camera.motion(false).await;
-        });
-        assert_eq!(item, Ok(motion(true, r.now())));
-        // The caller stays away far longer than any deadline.
+        // The push arrives while the caller is away far longer than any deadline.
+        camera.motion(true).await;
+        let arrived = r.time.ms();
         advance(600_000).await;
         assert!(matches!(r.item().await, SourceItem::Signal(_)));
-        assert_eq!(r.dials(), 1);
-        // What had arrived was read before anything was asked again: one keep-alive in all.
+        assert_eq!((r.time.ms(), r.dials()), (arrived + 600_000, 1));
+        // It was read before the camera was asked whether it is there: no keep-alive went out.
         drop(r);
         camera.closed().await;
     });
@@ -270,6 +264,24 @@ fn close_does_not_wait_for_a_camera_that_stops_reading() {
         r.src.close().await;
         // The logout does not fit: its second runs out.
         assert_eq!(r.time.ms() - before, 1_000);
+        assert_eq!(r.src.next().await, Err(SourceError::Closed));
+    });
+}
+
+#[test]
+fn close_drops_a_signal_that_was_queued_and_not_yet_taken() {
+    paused(async {
+        let mut r = rig();
+        let (item, _camera) = r
+            .with_camera(|mut c| async move {
+                let subscribe = c.until_subscribe().await;
+                c.motion(true).await;
+                c.reply(subscribe, 200).await;
+                c
+            })
+            .await;
+        assert!(matches!(item, Ok(SourceItem::Connected { .. })));
+        r.src.close().await;
         assert_eq!(r.src.next().await, Err(SourceError::Closed));
     });
 }
