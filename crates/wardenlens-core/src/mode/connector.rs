@@ -32,10 +32,12 @@ impl fmt::Debug for EgressRequest {
 /// Why a request was refused or failed. No variant carries a host, an address or a port (SEC-6);
 /// each names the mode and the purpose.
 ///
-/// Mapping to the `egress_denied` reasons of ADR 0014 4.3: [`Denied`](Self::Denied) is
-/// `deny_mode` and [`DeniedAddress`](Self::DeniedAddress) is `deny_class` (the `Decision` variants
-/// `DenyMode` and `DenyClass` map the same way). A log field is built from this mapping, never
-/// from a `Debug` name.
+/// Mapping to the `decision` field of the `egress` event (ADR 0014 4.3): [`Denied`](Self::Denied)
+/// is `deny_mode`; [`DeniedAddress`](Self::DeniedAddress), [`DeniedMetadata`](Self::DeniedMetadata)
+/// and [`DatagramOnly`](Self::DatagramOnly) are `deny_class`; [`TooManyAnswers`](Self::TooManyAnswers),
+/// [`NoAnswers`](Self::NoAnswers), [`ResolveFailed`](Self::ResolveFailed) and
+/// [`ResolveTimedOut`](Self::ResolveTimedOut) are `deny_answers`; [`Unreachable`](Self::Unreachable)
+/// follows an `allow`. A log field is built from this mapping, never from a `Debug` name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum EgressError {
@@ -61,11 +63,63 @@ pub enum EgressError {
         /// The class of the first refused answer.
         class: BindClass,
     },
-    /// The request was allowed but the connection could not be made.
-    ///
-    /// The adapter adds the specific causes (the metadata deny set, `deny_answers`, too many or
-    /// zero answers, a resolver timeout) as new variants of this `#[non_exhaustive]` enum; this
-    /// one carries no cause.
+    /// The host is, or resolved to, a cloud metadata address: refused for every purpose in every
+    /// mode (ADR 0014 4.2 step 2a).
+    #[error(
+        "egress for purpose {purpose} in mode {mode} is denied: the host is a cloud metadata address"
+    )]
+    DeniedMetadata {
+        /// The mode in force.
+        mode: Mode,
+        /// The refused purpose.
+        purpose: EgressPurpose,
+    },
+    /// The purpose sends datagrams only, so it gets no connection and no lease (ADR 0014 4.6).
+    #[error(
+        "egress for purpose {purpose} in mode {mode} is denied: the purpose is for datagrams only"
+    )]
+    DatagramOnly {
+        /// The mode in force.
+        mode: Mode,
+        /// The refused purpose.
+        purpose: EgressPurpose,
+    },
+    /// The name resolved to more addresses than the connector accepts (ADR 0014 4.2 step 2).
+    #[error(
+        "egress for purpose {purpose} in mode {mode} is denied: the name resolved to too many addresses"
+    )]
+    TooManyAnswers {
+        /// The mode in force.
+        mode: Mode,
+        /// The refused purpose.
+        purpose: EgressPurpose,
+    },
+    /// The name resolved to no address.
+    #[error("egress for purpose {purpose} in mode {mode} failed: the name resolved to no address")]
+    NoAnswers {
+        /// The mode in force.
+        mode: Mode,
+        /// The purpose of the failed request.
+        purpose: EgressPurpose,
+    },
+    /// The resolver reported an error, an unknown name included.
+    #[error("egress for purpose {purpose} in mode {mode} failed: the name could not be resolved")]
+    ResolveFailed {
+        /// The mode in force.
+        mode: Mode,
+        /// The purpose of the failed request.
+        purpose: EgressPurpose,
+    },
+    /// The resolver did not answer in time.
+    #[error("egress for purpose {purpose} in mode {mode} failed: resolving the name timed out")]
+    ResolveTimedOut {
+        /// The mode in force.
+        mode: Mode,
+        /// The purpose of the failed request.
+        purpose: EgressPurpose,
+    },
+    /// The request was allowed but no connection was made: every vetted address refused it, or the
+    /// time for the request ran out.
     #[error("egress for purpose {purpose} in mode {mode} was allowed but the connection failed")]
     Unreachable {
         /// The mode in force.
