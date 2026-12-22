@@ -244,13 +244,17 @@ impl Config {
     /// # Errors
     /// [`ConfigError::NeedsMode`].
     pub fn check_mode(&self, effective: Mode) -> Result<(), ConfigError> {
-        gate::first_refusal(MODE_GATED_KEYS, Self::gated_value_set, effective)
+        gate::first_refusal(MODE_GATED_KEYS, |k| self.gated_value_set(k), effective)
     }
 
     /// Whether a [`MODE_GATED_KEYS`] key holds a non-off value. No gated key is accepted by the
     /// parser yet, so none can be set; the `gate_tests` tripwire fails when one becomes
     /// acceptable, and its author wires it here.
-    const fn gated_value_set(_key: &str) -> bool {
+    #[expect(
+        clippy::unused_self,
+        reason = "reads values once a gated key is parsed; signature fixed now"
+    )]
+    const fn gated_value_set(&self, _key: &str) -> bool {
         false
     }
 

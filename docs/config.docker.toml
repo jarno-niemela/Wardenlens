@@ -33,5 +33,5 @@ environment = "production"
 
 [mode]
 # The ceiling of the operating mode; absent means "privacy" (ADR 0014). Raising it is a deliberate
-# edit of this host-owned file, followed by `wardenlens mode set`.
+# edit of this host-owned file, followed by `wardenlens mode set` (command added by a later ticket).
 max = "privacy"

@@ -180,13 +180,36 @@ fn the_walker_accepts_exactly_the_enumerated_keys() {
     root.sort_unstable();
     assert_eq!(names, root);
 
+    // MINIMAL already sets some keys; replace that line, so the text never carries a duplicate
+    // TOML key (which would fail to parse before the walker sees it and pass vacuously).
     let with_key = |section: &str, key: &str| {
         let header = format!("[{section}]\n");
-        if MINIMAL.contains(&header) {
-            MINIMAL.replacen(&header, &format!("{header}{key} = []\n"), 1)
-        } else {
-            format!("{MINIMAL}\n{header}{key} = []\n")
+        let set = format!("{key} = []\n");
+        let mut out = String::new();
+        let mut in_section = false;
+        let mut done = false;
+        for line in MINIMAL.lines() {
+            if line.starts_with('[') {
+                in_section = line == header.trim_end();
+                if in_section && !done {
+                    out.push_str(line);
+                    out.push('\n');
+                    out.push_str(&set);
+                    done = true;
+                    continue;
+                }
+            } else if in_section && line.starts_with(&format!("{key} = ")) {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
         }
+        if !done {
+            out.push('\n');
+            out.push_str(&header);
+            out.push_str(&set);
+        }
+        out
     };
     for s in SECTIONS {
         for key in s.keys {
@@ -216,9 +239,41 @@ fn no_gated_key_is_accepted_by_the_parser_yet() {
     for (key, _) in MODE_GATED_KEYS {
         assert!(
             !keys.contains(&(*key).to_owned()),
-            "{key} is now parsed: wire it into Config::gated_value_set and replace this test"
+            "{key} is now parsed: add the behavioural row and wire gated_value_set"
         );
     }
+}
+
+/// Behavioural form of the tripwire: a parsed gated key set to a non-off value is refused below
+/// its row. Today no gated key is parsed, so this loop runs over zero keys (it asserts that, so
+/// the day it starts running the tripwire above has already told the author to wire the key).
+#[test]
+fn every_parsed_gated_key_set_non_off_is_refused_below_its_row() {
+    let keys = accepted_keys();
+    let mut checked = 0;
+    for &(key, needed) in MODE_GATED_KEYS {
+        if !keys.contains(&key.to_owned()) {
+            continue;
+        }
+        let Some((section, name)) = key.split_once('.') else {
+            panic!("{key} is not section.key");
+        };
+        let text = format!("{MINIMAL}\n[{section}]\n{name} = true\n");
+        let config = parse(&text).expect("a boolean non-off value parses");
+        for mode in Mode::ALL.into_iter().filter(|m| *m < needed) {
+            assert_eq!(
+                config.check_mode(mode),
+                Err(ConfigError::NeedsMode {
+                    key,
+                    needed,
+                    current: mode
+                }),
+                "{key} in {mode}: wire gated_value_set"
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 0, "no gated key is parsed yet");
 }
 
 #[test]
@@ -232,12 +287,16 @@ fn the_four_remote_keys_are_no_egress() {
         assert!(NO_EGRESS_KEYS.contains(&key), "{key}");
     }
     assert!(NO_EGRESS_KEYS.contains(&"mode.max"));
+    // ADR 0015 section 6 table: the existing ADR 0008 key keeps its role and is no-egress.
+    assert!(NO_EGRESS_KEYS.contains(&"live.tailnet_networks"));
 }
 
 #[test]
 fn gated_rows_are_the_adr_rows() {
     assert!(MODE_GATED_KEYS.contains(&("api.allow_public_bind", Mode::Full)));
     assert!(MODE_GATED_KEYS.contains(&("update.check", Mode::Full)));
+    assert!(MODE_GATED_KEYS.contains(&("restream.upstream", Mode::Privacy)));
+    assert!(MODE_GATED_KEYS.contains(&("restream.direct", Mode::Privacy)));
     assert!(
         MODE_GATED_KEYS
             .iter()

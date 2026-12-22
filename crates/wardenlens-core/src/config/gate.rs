@@ -20,18 +20,25 @@ use crate::mode::Mode;
 /// that builds the feature adds its concrete rows here, with the code that reads the key (the
 /// tripwire test below fails when the parser starts accepting a gated key without that code).
 ///
-/// ADR 0014 section 6 gates `restream.upstream` and `restream.direct` at `privacy`, enforced at
-/// load by their class check in every mode, so a row here would never refuse and is not listed.
+/// The `restream.upstream` and `restream.direct` rows (ADR 0014 section 6, `privacy`) never refuse
+/// in `check_mode`: no mode is below `privacy`, and their class check at load enforces them in
+/// every mode. They are listed so the keys can never be classed as no-egress: they make
+/// connections (egress row E5).
 pub const MODE_GATED_KEYS: &[(&str, Mode)] = &[
     // ADR 0015 amendment: a public bind; any value other than `false`.
     ("api.allow_public_bind", Mode::Full),
     // ADR 0014 section 6: `notify.*`, `update.check`; any non-off value.
     ("update.check", Mode::Full),
+    // ADR 0014 section 6 / egress row E5: connections, enforced by the class check at load.
+    ("restream.upstream", Mode::Privacy),
+    ("restream.direct", Mode::Privacy),
 ];
 
 /// Keys that cannot make a connection or widen who may connect (ADR 0014 section 6): the keys
-/// the parser accepts today, `mode.max` (the ceiling itself) and the four `remote.*` keys of ADR
-/// 0015 section 6 (`tailscaled` is a separate process, the socket is local IPC).
+/// the parser accepts today, `mode.max` (the ceiling itself), the four `remote.*` keys and
+/// `live.tailnet_networks` of ADR 0015 section 6 (`tailscaled` is a separate process, the socket
+/// is local IPC). Rows are the contract (ADR 0014 section 6), so the not-yet-parsed ADR 0015 keys
+/// are listed now.
 pub const NO_EGRESS_KEYS: &[&str] = &[
     "mode.max",
     "api.listen",
@@ -52,6 +59,7 @@ pub const NO_EGRESS_KEYS: &[&str] = &[
     "ui.assets_dir",
     "service.environment",
     "live.local_networks",
+    "live.tailnet_networks",
     "live.max_media_streams_per_connection",
     "clip.max_concurrent",
     "clip.max_concurrent_per_principal",
