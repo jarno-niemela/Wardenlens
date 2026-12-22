@@ -137,9 +137,10 @@ pub fn tile_streams(in_view: bool, page_visible: bool, covered: bool, state: &Ti
 }
 
 /// How far the first read of the camera list has come.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Load {
     /// Nothing read yet.
+    #[default]
     Loading,
     /// The list has been read at least once (it may be stale, see [`hooks::STALE`]).
     Ready,
@@ -677,6 +678,7 @@ mod tests {
                 sub: None,
             },
             allow_basic_auth: false,
+            event_source: crate::api::types::EventSourceState::None,
             connection: None,
         }
     }

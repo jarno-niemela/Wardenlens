@@ -81,6 +81,17 @@ pub(crate) enum FailureKindDto {
     Other,
 }
 
+/// Whether the service has an event source for a camera. It says what is configured, not whether the
+/// source works or has delivered anything.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum EventSourceDto {
+    /// The service listens for the camera's events.
+    Configured,
+    /// The service has no event source for the camera's model, so no event of it arrives.
+    None,
+}
+
 /// Catalogue model of a camera.
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct ModelDto {
@@ -110,6 +121,8 @@ pub(crate) struct CameraDto {
     /// Whether a Basic-only authentication challenge from the camera is answered (the login then
     /// crosses the network in base64, which is cleartext). Off unless the operator opted in.
     allow_basic_auth: bool,
+    /// Whether the service has an event source for the camera, as decided when it started.
+    event_source: EventSourceDto,
     /// `null` when no connection is supervised for the camera yet.
     connection: Option<ConnectionDto>,
 }
@@ -184,6 +197,10 @@ pub(crate) fn camera_dto(camera: &Camera, status: Option<LinkStatus>) -> CameraD
                 .map(RtspPath::redacted_for_display),
         },
         allow_basic_auth: camera.allow_basic_auth(),
+        event_source: match camera.event_source() {
+            Some(_) => EventSourceDto::Configured,
+            None => EventSourceDto::None,
+        },
         connection: status.map(connection_dto),
     }
 }

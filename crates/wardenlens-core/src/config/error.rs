@@ -4,6 +4,7 @@
 
 use super::bind::BindError;
 use crate::live::NetParseError;
+use crate::mode::Mode;
 
 /// Why a listen address was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +245,23 @@ pub enum ConfigError {
     CapSumTooLarge {
         /// The largest legal sum.
         max: u32,
+    },
+    /// `mode.max` is not one of the four mode names. The value is not echoed (SEC-6).
+    #[error("key {key} must be exactly one of: privacy, agents, backup, full")]
+    UnknownMode {
+        /// Dotted key.
+        key: &'static str,
+    },
+    /// A key is set to a non-off value that needs a higher mode than the effective one (ADR 0014
+    /// section 6). Names the key and the modes only; the value could be a host.
+    #[error("{key} needs mode {needed} (current: {current})")]
+    NeedsMode {
+        /// Dotted key.
+        key: &'static str,
+        /// The lowest mode that allows the key.
+        needed: Mode,
+        /// The effective mode it was checked against.
+        current: Mode,
     },
     /// The live, clip or transfer limits are refused for a cause this loader does not name.
     #[error("the live, clip and transfer limits are refused")]

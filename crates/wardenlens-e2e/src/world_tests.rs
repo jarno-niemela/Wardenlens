@@ -517,6 +517,27 @@ async fn a_seeded_link_is_served_for_its_camera_only_and_a_second_one_replaces_i
     assert_eq!(lock(&w.db).links.len(), 1, "replaced, not appended");
 }
 
+#[tokio::test]
+async fn an_event_source_is_recorded_for_the_named_camera_only() {
+    use wardenlens_core::events::EventSource;
+    let w = World::new()
+        .with_camera("cam-a", "A")
+        .unwrap()
+        .with_camera("cam-b", "B")
+        .unwrap()
+        .with_event_source("cam-b")
+        .unwrap();
+    let sources: Vec<_> = CameraDirectory::list(&w)
+        .await
+        .unwrap()
+        .iter()
+        .map(wardenlens_core::camera::Camera::event_source)
+        .collect();
+    assert_eq!(sources, [None, Some(EventSource::Onvif)]);
+    let e = w.with_event_source("cam-z").unwrap_err().to_string();
+    assert!(e.contains("cam-z is not seeded"), "{e}");
+}
+
 #[test]
 fn a_link_for_a_camera_that_is_not_seeded_or_not_an_id_is_refused() {
     use wardenlens_core::connection::FailureKind;
