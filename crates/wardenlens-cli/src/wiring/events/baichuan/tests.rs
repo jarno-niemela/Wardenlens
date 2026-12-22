@@ -313,6 +313,44 @@ fn each_unconfirmed_login_is_warned_about_once() {
     });
 }
 
+/// A failure before the login was sent changes no count, so it adds no line.
+#[test]
+fn a_failure_without_a_login_is_not_another_unconfirmed_one() {
+    guarded(true, || async {
+        let log = ThreadLog::start();
+        let mut rig = rig(false);
+        let mut camera = rig.camera(AES, PASSWORD).await;
+        camera.login_of(USER, PASSWORD).await;
+        drop(camera);
+        for _ in 0..3 {
+            drop(rig.cameras.recv().await.unwrap());
+        }
+        settle().await;
+        assert_eq!(rig.dials(), 4);
+        assert_eq!(log.matching(&["WARN"]).len(), 1, "{}", log.text());
+    });
+}
+
+/// The counts of the driver that replaces a refused one start at zero, and so does the log: its
+/// first downgraded login is logged although the old driver had logged one too.
+#[test]
+fn the_log_starts_over_with_the_next_driver() {
+    guarded(true, || async {
+        let log = ThreadLog::start();
+        let mut rig = rig(false);
+        let mut camera = rig.camera(XOR, PASSWORD).await;
+        let login = camera.login_of(USER, PASSWORD).await;
+        // Changed before the refusal arrives, so the very next attempt logs in.
+        rig.store(USER, "pass-2");
+        camera.refuse(login).await;
+        let mut camera = rig.camera(XOR, "pass-2").await;
+        let login = camera.login_of(USER, "pass-2").await;
+        camera.accept(login).await;
+        rig.items.recv().await.unwrap().unwrap();
+        assert_eq!(log.matching(&["DEBUG", "below AES"]).len(), 2);
+    });
+}
+
 /// Each login below AES is one debug line, and never a warning.
 #[test]
 fn a_downgraded_login_is_a_debug_line() {

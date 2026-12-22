@@ -163,6 +163,12 @@ fn a_refused_login_waits_for_the_vault_to_change() {
         }
         assert_eq!(connections_waiting(&probe), 0);
         assert_eq!(log.matching(&["egress", "allow"]).len(), 1, "one request");
+        assert_eq!(
+            log.matching(&["egress", "allow", "camera=\"cam-a\""]).len(),
+            1,
+            "the egress event names the camera: {}",
+            log.text()
+        );
         store("pass-new");
         tokio::time::advance(Duration::from_secs(30)).await;
         tokio::time::resume();
