@@ -120,6 +120,10 @@
           "display_name": {
             "type": "string"
           },
+          "event_source": {
+            "$ref": "#/components/schemas/EventSourceDto",
+            "description": "Whether the service has an event source for the camera, as decided when it started."
+          },
           "host": {
             "type": "string"
           },
@@ -139,7 +143,8 @@
           "model",
           "host",
           "streams",
-          "allow_basic_auth"
+          "allow_basic_auth",
+          "event_source"
         ],
         "type": "object"
       },
@@ -337,6 +342,14 @@
           "next_cursor"
         ],
         "type": "object"
+      },
+      "EventSourceDto": {
+        "description": "Whether the service has an event source for a camera. It says what is configured, not whether the\nsource works or has delivered anything.",
+        "enum": [
+          "configured",
+          "none"
+        ],
+        "type": "string"
       },
       "FailureKindDto": {
         "description": "Why the last connection attempt failed.",

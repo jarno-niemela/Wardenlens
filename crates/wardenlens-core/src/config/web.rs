@@ -11,7 +11,7 @@ use super::bind::{BindClass, classify};
 use super::error::{ConfigError, ConflictKind};
 use super::origin::{self, AllowedOrigin};
 use super::warning::ConfigWarning;
-use super::{path, ranged, reject_unknown, required_str, section};
+use super::{keys, path, ranged, reject_unknown, required_str, section};
 use crate::live::{ClassifierConfig, IpNet};
 
 /// Most entries of `api.allowed_origins`.
@@ -98,18 +98,10 @@ pub(super) fn parse(root: &Table, api: &Table, ctx: &Context<'_>) -> Result<Web,
     let ui = section(root, "ui")?;
     let service = section(root, "service")?;
     let live = section(root, "live")?;
-    reject_unknown(
-        auth,
-        &["session_idle_secs", "session_absolute_secs"],
-        "auth",
-    )?;
-    reject_unknown(ui, &["assets_dir"], "ui")?;
-    reject_unknown(service, &["environment"], "service")?;
-    reject_unknown(
-        live,
-        &["local_networks", "max_media_streams_per_connection"],
-        "live",
-    )?;
+    reject_unknown(auth, &keys::AUTH)?;
+    reject_unknown(ui, &keys::UI)?;
+    reject_unknown(service, &keys::SERVICE)?;
+    reject_unknown(live, &keys::LIVE)?;
 
     let tls = tls_files(api)?;
     let allowed_origins = origins(api)?;

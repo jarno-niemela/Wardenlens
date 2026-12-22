@@ -15,6 +15,7 @@ use wardenlens_core::camera::{
     Camera, CameraDirectory, CameraId, CameraStatus, DirectoryError, DisplayName, Host, LinkStatus,
     ModelRef, RtspPath, StreamSet,
 };
+use wardenlens_core::events::EventSource;
 use wardenlens_core::live::ClipLimits;
 use wardenlens_core::preferences::UiPreferences;
 use wardenlens_core::session::{
@@ -253,6 +254,27 @@ impl World {
             }
             db.links.retain(|(c, _)| *c != id);
             db.links.push((id, status));
+        }
+        Ok(self)
+    }
+
+    /// Records an ONVIF event source for the seeded camera `camera`, as `serve` does for a model whose event driver it has
+    /// (a camera without one reports `event_source: "none"`). It changes what the camera routes say and delivers no event.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::World`] when `camera` is not a seeded camera.
+    pub fn with_event_source(self, camera: &str) -> Result<Self, Error> {
+        {
+            let mut db = lock(&self.db);
+            let seeded = db
+                .cameras
+                .iter_mut()
+                .find(|c| c.id().as_str() == camera)
+                .ok_or_else(|| {
+                    invalid("an event source", format!("camera {camera} is not seeded"))
+                })?;
+            *seeded = seeded.clone().with_event_source(Some(EventSource::Onvif));
         }
         Ok(self)
     }

@@ -263,6 +263,16 @@ api_enum! {
     }
 }
 
+api_enum! {
+    /// Whether the service has an event source for a camera: what is configured, not whether it works.
+    EventSourceState {
+        /// The service listens for the camera's events.
+        Configured = "configured",
+        /// The service has no event source for the camera's model.
+        None = "none",
+    }
+}
+
 api_type! {
     /// The vendor and model of a camera.
     ModelDto = "ModelDto" {
@@ -324,6 +334,8 @@ api_type! {
         streams: StreamsDto,
         /// Whether Basic authentication is answered.
         allow_basic_auth: bool,
+        /// Whether the service has an event source for it.
+        event_source: EventSourceState,
         /// Connection state, when supervised.
         connection: Option<ConnectionDto>,
     }
@@ -596,6 +608,10 @@ pub const ENUMS: &[EnumInfo] = &[
     EnumInfo {
         schema: "ConnectionStateDto",
         values: ConnectionState::VALUES,
+    },
+    EnumInfo {
+        schema: "EventSourceDto",
+        values: EventSourceState::VALUES,
     },
     EnumInfo {
         schema: "FailureKindDto",

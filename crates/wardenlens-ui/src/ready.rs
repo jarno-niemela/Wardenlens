@@ -68,13 +68,16 @@ pub struct PageReady {
     pub archive: bool,
     /// `recent::recent_data_ready` of the Recent page.
     pub recent: bool,
+    /// The Cameras page's camera list: ready once it has answered, well or not (the page then shows its notice).
+    pub cameras: Load,
 }
 
 /// The value of the attribute for what the shell shows now, or `None` for "not ready: the attribute is absent".
 ///
 /// - `session` is the session state, `route` what the path resolves to, `live_ready` is [`live_data_ready`] of the
 ///   Live page, `archive_ready` is [`crate::archive::archive_data_ready`] of the Archive page and `recent_ready` is
-///   `recent::recent_data_ready` of the Recent page (each is ignored for every other route), and `settling` is true from a change of layout or colour scheme until [`SETTLE_FRAMES`] frames have passed.
+///   `recent::recent_data_ready` of the Recent page, `cameras` is how far the Cameras page's list has come (each is
+///   ignored for every other route), and `settling` is true from a change of layout or colour scheme until [`SETTLE_FRAMES`] frames have passed.
 /// - The bootstrap (`Loading`) is never ready. The two status pages and the login page are ready at once. A
 ///   signed-in user on `/login` and an anonymous one anywhere else are being redirected: not ready, the guard's
 ///   navigation will lead to a page that is.
@@ -88,6 +91,7 @@ pub fn ready_value(
         live: live_ready,
         archive: archive_ready,
         recent: recent_ready,
+        cameras,
     } = pages;
     if settling {
         return None;
@@ -103,6 +107,9 @@ pub fn ready_value(
             Route::Section(Section::Live) => live_ready.then_some(Section::Live.root()),
             Route::Section(Section::Archive) => archive_ready.then_some(Section::Archive.root()),
             Route::Section(Section::Recent) => recent_ready.then_some(Section::Recent.root()),
+            Route::Section(Section::Cameras) => {
+                (cameras != Load::Loading).then_some(Section::Cameras.root())
+            }
             Route::Section(section) => Some(section.root()),
         },
     }
@@ -163,17 +170,20 @@ mod tests {
             Route::Section(Section::Settings),
         ];
         for settling in [false, true] {
-            for (live_ready, archive_ready, recent_ready) in [
-                (false, false, false),
-                (true, false, false),
-                (false, true, false),
-                (false, false, true),
-                (true, true, true),
+            for (live_ready, archive_ready, recent_ready, cameras) in [
+                (false, false, false, Load::Loading),
+                (true, false, false, Load::Loading),
+                (false, true, false, Load::Loading),
+                (false, false, true, Load::Loading),
+                (false, false, false, Load::Ready),
+                (false, false, false, Load::Failed),
+                (true, true, true, Load::Ready),
             ] {
                 let pages = PageReady {
                     live: live_ready,
                     archive: archive_ready,
                     recent: recent_ready,
+                    cameras,
                 };
                 for route in routes {
                     let expect = |value: Option<&'static str>| if settling { None } else { value };
@@ -199,12 +209,15 @@ mod tests {
                         Route::Section(Section::Live) => live_ready.then_some("live"),
                         Route::Section(Section::Archive) => archive_ready.then_some("archive"),
                         Route::Section(Section::Recent) => recent_ready.then_some("recent"),
+                        Route::Section(Section::Cameras) => {
+                            (cameras != Load::Loading).then_some("cameras")
+                        }
                         Route::Section(s) => Some(s.root()),
                     };
                     assert_eq!(
                         ready_value(&active(), route, pages, settling),
                         expect(signed_in),
-                        "{route:?} live {live_ready} archive {archive_ready} recent {recent_ready} settling {settling}"
+                        "{route:?} live {live_ready} archive {archive_ready} recent {recent_ready} cameras {cameras:?} settling {settling}"
                     );
                 }
             }
@@ -221,10 +234,10 @@ mod tests {
                 PageReady::default(),
                 false,
             );
-            if matches!(section, Section::Live | Section::Archive | Section::Recent) {
-                assert_eq!(got, None, "{section:?} waits for its data");
-            } else {
+            if section == Section::Settings {
                 assert_eq!(got, want, "{section:?} loads nothing");
+            } else {
+                assert_eq!(got, None, "{section:?} waits for its data");
             }
         }
         // The Live flag does not ready the Archive page, nor the Archive flag the Live page.
@@ -237,7 +250,8 @@ mod tests {
                 PageReady {
                     live: true,
                     archive: false,
-                    recent: false
+                    recent: false,
+                    cameras: Load::Loading
                 },
                 false
             ),
@@ -250,7 +264,8 @@ mod tests {
                 PageReady {
                     live: false,
                     archive: true,
-                    recent: false
+                    recent: false,
+                    cameras: Load::Loading
                 },
                 false
             ),
@@ -263,7 +278,8 @@ mod tests {
                 PageReady {
                     live: false,
                     archive: true,
-                    recent: false
+                    recent: false,
+                    cameras: Load::Loading
                 },
                 false
             ),
@@ -276,7 +292,8 @@ mod tests {
                 PageReady {
                     live: true,
                     archive: false,
-                    recent: false
+                    recent: false,
+                    cameras: Load::Loading
                 },
                 false
             ),
@@ -294,7 +311,8 @@ mod tests {
                 PageReady {
                     live: true,
                     archive: true,
-                    recent: false
+                    recent: false,
+                    cameras: Load::Loading
                 },
                 false
             ),
@@ -307,7 +325,8 @@ mod tests {
                 PageReady {
                     live: false,
                     archive: false,
-                    recent: true
+                    recent: true,
+                    cameras: Load::Loading
                 },
                 false
             ),
@@ -322,6 +341,26 @@ mod tests {
                 ready_value(&active(), Route::Section(other), only_recent, false),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn the_cameras_list_readies_only_the_cameras_page() {
+        let only_cameras = PageReady {
+            cameras: Load::Failed,
+            ..PageReady::default()
+        };
+        let all_others = PageReady {
+            live: true,
+            archive: true,
+            recent: true,
+            cameras: Load::Loading,
+        };
+        let value = |section, pages| ready_value(&active(), Route::Section(section), pages, false);
+        assert_eq!(value(Section::Cameras, only_cameras), Some("cameras"));
+        assert_eq!(value(Section::Cameras, all_others), None);
+        for other in [Section::Live, Section::Archive, Section::Recent] {
+            assert_eq!(value(other, only_cameras), None, "{other:?}");
         }
     }
 
