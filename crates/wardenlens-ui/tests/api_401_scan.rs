@@ -6321,3 +6321,107 @@ fn t744r4_the_client_module_may_not_hand_out_its_transport() {
         Vec::<String>::new()
     );
 }
+
+// ---- #744 r4 adversary ---------------------------------------------------------------------------------------------
+
+/// #744 r4 adversary: `use` is not only a statement keyword in a page. Leptos spells an element directive `use:name` and
+/// the SVG sprite element `<use href=..>` in `view!`, and `find_use` takes both for a `use` statement, so all the view
+/// code up to the next `;` (an event handler that sends) is cut from the code every rule reads.
+#[test]
+fn adv744r4_a_use_directive_or_svg_use_element_in_a_view_does_not_hide_code() {
+    let mut hidden = Vec::new();
+    for markup in [
+        "<button use:autofocus on:click=move |_| HANDLER>\"Go\"</button>",
+        "<button class=\"a\" use:tip=\"text\" on:click=move |_| HANDLER>\"Go\"</button>",
+        "<svg><use href=\"#icon\" /></svg><button on:click=move |_| HANDLER>\"Go\"</button>",
+        "<svg><use_ href=\"#icon\"></use_></svg><button on:click=move |_| HANDLER>\"Go\"</button>",
+        "<svg><use href=\"#icon\"></use></svg><button on:click=move |_| HANDLER>\"Go\"</button>",
+        // The control: the same handler without either form.
+        "<button on:click=move |_| HANDLER>\"Go\"</button>",
+    ] {
+        let view = markup.replace(
+            "HANDLER",
+            "leptos::task::spawn_local(async move { let _ = crate::web::FetchTransport.send(request()).await; })",
+        );
+        let page =
+            format!("\n#[component]\nfn Leak() -> impl IntoView {{\n    view! {{ {view} }}\n}}\n");
+        let found = adv744r1_found_with(&[], &page);
+        if !found.iter().any(|p| p.contains("FetchTransport")) {
+            hidden.push(markup);
+        }
+    }
+    assert_eq!(
+        hidden,
+        Vec::<&str>::new(),
+        "a page sent through `FetchTransport` behind these and nothing was reported"
+    );
+}
+
+/// #744 r4 adversary: the control for a fix: every form of a real `use` statement is still read as one.
+#[test]
+fn adv744r4_real_use_statements_are_still_split_out() {
+    for code in [
+        "use a::b;",
+        "pub use a::b;",
+        "pub(crate) use a::b;",
+        "#[allow(unused_imports)] use a::b;",
+        "fn f() { use a::b; }",
+        "fn f() { g(); use ::a::b; }",
+        "mod m {} use {a, b};",
+    ] {
+        let (uses, kept) = split_uses(code);
+        assert_eq!(uses.len(), 1, "{code}");
+        assert!(!words(&kept).contains(&"use"), "{code} -> {kept}");
+    }
+}
+
+/// #744 r4 adversary: the reads of `.transport` are pinned in `api/`, but not the field's privacy. Making the field
+/// visible is a one-word edit without any accessor, after which a page reads it off the authed client and sends
+/// without the `401` hook.
+#[test]
+fn adv744r4_a_visible_transport_field_is_reported() {
+    let mut passed = Vec::new();
+    for file in ["api/resilience.rs", "api/client.rs"] {
+        for visibility in ["pub", "pub(crate)"] {
+            let mut api = client_sources();
+            let source = &mut api
+                .iter_mut()
+                .find(|(name, _)| name == file)
+                .expect("the client file is scanned")
+                .1;
+            let changed = source.replacen(
+                "{\n    transport: T,",
+                &format!("{{\n    {visibility} transport: T,"),
+                1,
+            );
+            assert_ne!(&changed, source, "the edit changed nothing in {file}");
+            *source = changed;
+            let mut found = api_problems(&api);
+            found.extend(adv744r1_found_with(
+                &[],
+                "\nasync fn leak(s: RwSignal<SessionState>, req: crate::api::client::Request) {\n    use crate::api::client::Transport;\n    let _ = crate::session::authed_client(s).transport.send(req).await;\n}\n",
+            ));
+            if found.is_empty() {
+                passed.push(format!("{file}: `{visibility} transport`"));
+            }
+        }
+    }
+    assert_eq!(
+        passed,
+        Vec::<String>::new(),
+        "a visible transport field passed"
+    );
+}
+
+/// #744 r4 adversary: `include!` reads a file the walk never scans, in the client module as in a page (where it is
+/// forbidden), so the module rule that now runs on `api/` has the same hole one macro away.
+#[test]
+fn adv744r4_an_include_in_the_client_module_is_reported() {
+    for extra in [
+        "\ninclude!(\"generated.txt\");\n",
+        "\ninclude!(\"../../generated.rs\");\n",
+    ] {
+        let found = client_with_extra("api/ops.rs", extra);
+        assert!(!found.is_empty(), "the client module passed with {extra}");
+    }
+}
