@@ -85,6 +85,10 @@ fn source_error_messages_name_the_cause_and_carry_no_detail() {
             SourceError::NotSupported,
             "source channel is not supported by the camera",
         ),
+        (
+            SourceError::EgressDenied,
+            "source connection is denied by the egress policy",
+        ),
         (SourceError::Closed, "source was closed"),
     ] {
         assert_eq!(e.to_string(), text);

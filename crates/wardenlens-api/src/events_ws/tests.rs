@@ -1972,6 +1972,7 @@ fn samples() -> Vec<Outbound> {
         FailureKindDto::Refused,
         FailureKindDto::Auth,
         FailureKindDto::Protocol,
+        FailureKindDto::Denied,
         FailureKindDto::Other,
     ] {
         out.push(Outbound::CameraHealth(CameraHealth {

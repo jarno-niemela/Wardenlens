@@ -228,6 +228,8 @@ api_enum! {
         Auth = "auth",
         /// Protocol error.
         Protocol = "protocol",
+        /// Wardenlens refused to make the connection.
+        Denied = "denied",
         /// Anything else.
         Other = "other",
     }
