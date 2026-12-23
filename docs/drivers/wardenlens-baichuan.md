@@ -59,8 +59,9 @@ of the note). A choice is never made by reading the sources the note cites.
 
 A reply is matched to its request by message id, channel byte and number (note 3.3); one that does not match is skipped
 and counted. One exception: while the login is unanswered, a message 1 with a 24-byte header and a status other than 200 that
-does not match is also remembered, and is the refusal if the attempt ends without a 200 (Q1 and Q3 are unmeasured, so a camera
-may echo less than we expect).
+does not match is also remembered, and is the refusal if the attempt ends without a 200 that does match (Q1 and Q3 are
+unmeasured, so a camera may echo less than we expect). The header of that 200 is enough to clear it; if the body is cut off, the
+login stays unconfirmed.
 
 ## Limits
 
@@ -109,6 +110,7 @@ text), and `EncodeError`.
 | idle before message 93 | 30 s after the last whole frame (`IDLE_BEFORE_KEEP_ALIVE`) | ADR 0012 5.1, note 7.6 |
 | answer to message 93 | 10 s (`KEEP_ALIVE_REPLY_TIMEOUT`); any whole frame will do | ADR 0012 5.1; "any frame" is our choice |
 | one write | 10 s (`WRITE_TIMEOUT`) | our choice |
+| the one read after a login write that failed or timed out | 100 ms | our choice: only for an answer that has already arrived |
 | logout and end of stream in `close`, each | 1 s (`CLOSE_TIMEOUT`) | our choice |
 | retry delay | 2 s doubling to 30 s with core's jitter; the count starts over after 30 s up | ADR 0012 5.1; core `ConnectionPolicy` |
 
@@ -120,13 +122,14 @@ a socket, so that belongs to the egress adapter (#787).
 |---|---|---|
 | login answered with a status other than 200 (`LoginRefused`), judged from the first 20 header bytes: the body may be missing or over the cap | `Auth` | ends: `SourceError::CredentialsRefused` |
 | login answered without a status: a 20-byte header or an unknown class (`LoginNotAccepted`) | `Auth` | ends: `SourceError::CredentialsRefused` |
-| a status other than 200 on a message 1 that does not match the login, and then no 200 (`LoginRefused`) | `Auth` | ends: `SourceError::CredentialsRefused` |
+| a status other than 200 on a message 1 that does not match the login, and then no matching 200 (`LoginRefused`) | `Auth` | ends: `SourceError::CredentialsRefused` |
 | the connector denies the request (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; no connection was made |
 | any other connector error, reset, close between frames | `Refused` | retry |
 | a timeout above | `Timeout` | retry |
 | a refused header (over the cap, bad magic, end of stream inside a frame), level, nonce or body; a non-200 reply to 31 or 93; a reply to the nonce request in the wrong form; a push that may have hidden a stop (`PushDropped`, `UnreadableEvent`) | `Protocol` | retry |
 | no stored credential, or the vault failed | `Other` | retry, nothing dialled |
 | `next` was dropped during an attempt and called again (`Abandoned`) | `Other` | retry, after the same waits |
+| `next` was dropped while message 93 was written and called again (`KeepAliveAbandoned`) | `Other` | retry |
 
 - After an end the state reads `Degraded` with the kind and a retry that is never due. Only the owner of the source
   restarts it (#783, ADR 0012 5.4), by building a new one.
@@ -139,9 +142,15 @@ a socket, so that belongs to the egress adapter (#787).
   failures before the login is written neither count nor reset. `unconfirmed_logins()` is the count, `login_hold()` the time
   before which nothing is sent, and `slowed_logins` counts the long waits. A camera that accepts and then drops is held by the
   limit of 4 logins in 60 s.
+- **A refusal during the login write** is final too: when the write fails or times out, what has already arrived is judged.
+- **The login limits live in one source** and start at zero in a new one. An owner must not rebuild a source freely, and never by
+  itself after `CredentialsRefused`: each new source may send a few logins at once again.
+- **A refusal in flight can be lost** when `next` is dropped after the camera sent it and before the source read it. The login then
+  counts as unconfirmed, so the limits above bound how often it is sent again. A refusal that was read is kept, also through `close`.
 - **A push that may have been a stop is never lost silently.** The session ends, so `Lost` closes the event, when a message 33 is
-  over the frame rate, when its body is not a bounded XML document, and when no event of the channel says `MD` and an event that is
-  or may be of the channel has no usable `channelId` or `status`, has a truncated `status` list, or is past the 128th. `MD` is
+  over the frame rate, when it announces a binary payload (which is counted and never read), when its body is not a bounded XML
+  document, and when no readable event of the channel says `MD` and an event that is or may be of the channel has no usable
+  `channelId` or `status`, has more than one of either, has a truncated `status` list, or is past the 128th. `MD` is
   kept wherever it stands in the list. An unusable event of another channel is only counted.
 - `Lost` is yielded once per connection that had yielded `Connected`. No `Inactive` is made up: the engine closes an open
   event as `source_lost` (ADR 0007 section 4).
@@ -160,7 +169,8 @@ zeros). XML whitespace (space, tab, CR, LF) around the digits is indentation and
 as whitespace in the crate (U+00A0, U+0085, U+3000 and the rest are refused).
 
 A message id outside the subset is `Opened::Skipped(id)`: counted, body never decrypted or parsed (note 10.1).
-Unknown XML elements, unknown tokens and a binary-data extension are ignored and counted, never fatal.
+Unknown XML elements and unknown tokens are ignored and counted, never fatal. A binary-data extension is counted, never switches the
+session to binary mode (note 4), and on a message 33 ends the session, which is our choice (above).
 
 ## Security
 
@@ -216,7 +226,7 @@ the crate.
 
 Refused or ignored, and how it is counted: the reversed magic and any class other than the four of note 3.2 (the
 `HeaderError`); the legacy login (never built); UDP transport and message 234 (out of scope, note 1 and 7.6); video, audio
-and binary payloads (`parse_extension` reports `binary_data`, the session counts it); every message id outside the subset
+and binary payloads (`parse_extension` reports `binary_data`; on a message 33 the session counts it and ends); every message id outside the subset
 (`Opened::Skipped`); elements not modelled in messages 33, 37 and the login reply (`ignored_elements`,
 `unmodelled_elements`, `ignored_children`); a reply level `03` (the session refuses it); person, vehicle and animal events from `AItype` (#78); status
 codes 201 and 300 on a login reply (`LoginStatus::Unexpected`, note 3.4).

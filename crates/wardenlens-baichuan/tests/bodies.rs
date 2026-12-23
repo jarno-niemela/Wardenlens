@@ -124,6 +124,25 @@ fn alarm_unusable_optional_and_repeated_fields_are_counted_not_fatal() {
     assert_eq!(got.ignored_elements, 3);
 }
 
+// A repeated `status` or `channelId` is flagged, each by its own flag, and the first is kept.
+#[test]
+fn alarm_repeated_status_and_channel_are_flagged() {
+    const CHANNEL: &str = "<channelId>0</channelId>";
+    const STATUS: &str = "<status>MD</status>";
+    const NONE: &str = "<status>none</status>";
+    for (inner, channel, status) in [
+        ([CHANNEL, STATUS, "<AItype>a</AItype>"], false, false),
+        ([CHANNEL, STATUS, NONE], false, true),
+        ([CHANNEL, CHANNEL, STATUS], true, false),
+    ] {
+        let got = parse_alarm_events(&body(&event(&inner.concat()))).unwrap();
+        let e = &got.events[0];
+        assert_eq!((e.channel_repeated, e.status_repeated), (channel, status));
+        assert_eq!((e.channel_id, e.is_motion()), (0, true));
+        assert_eq!(got.ignored_elements, usize::from(channel || status));
+    }
+}
+
 // Caps at -1, exact and +1.
 #[test]
 fn alarm_event_count_and_token_caps() {
