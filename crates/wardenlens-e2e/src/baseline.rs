@@ -42,6 +42,7 @@ pub const BASELINE_PAGES: &[&str] = &[
     "recent",
     "cameras",
     "settings",
+    "settings-storage",
     "settings-end",
     "live-motion-active",
     "live-motion-recent",

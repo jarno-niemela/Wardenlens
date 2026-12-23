@@ -8,6 +8,10 @@
 use crate::api::client::ApiError;
 use crate::api::types::Preferences;
 
+mod form;
+
+pub use form::{Form, SaveStatus};
+
 /// One preference: exactly the fields of the preferences route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -102,30 +106,53 @@ impl Field {
     /// The value `text` stands for: decimal digits only (spaces around them are ignored), in range.
     #[must_use]
     pub fn parse(self, text: &str) -> Option<u32> {
-        let digits = text.trim();
-        // `u32::from_str` also takes a leading `+`.
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
         let (low, high) = self.range();
-        digits
-            .parse()
-            .ok()
-            .filter(|value| (low..=high).contains(value))
+        number(text).filter(|value| (low..=high).contains(value))
     }
 }
 
-/// Which saves a read of the preferences had seen when it started ([`Shared::read_started`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadTicket(u64);
+/// The number `text` stands for, whatever its range: decimal digits only, spaces around them ignored.
+fn number(text: &str) -> Option<u32> {
+    let digits = text.trim();
+    // `u32::from_str` also takes a leading `+`.
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
 
-/// The saved preferences as far as the application knows them, for every page.
+/// A read of the preferences: its place among the reads, and which saves it had seen when it started
+/// ([`Shared::read_started`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadTicket {
+    saves: u64,
+    read: u64,
+}
+
+/// The latest save, once it has ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EndedSave {
+    /// The values that were sent.
+    sent: Preferences,
+    /// The saved values when they were sent: where the two differ is what the user changed.
+    before: Option<Preferences>,
+    result: Result<(), SaveFailure>,
+}
+
+/// The saved preferences as far as the application knows them, and how the latest save ended, for every page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shared {
     saved: Option<Preferences>,
     saving: bool,
-    /// Moves when a save starts and when one succeeds.
+    /// Moves when a save starts and when the server has, or may have, stored one.
     saves: u64,
+    /// The reads started so far, and the newest one that was accepted.
+    reads: u64,
+    accepted: u64,
+    /// The latest save, from its end until the next one starts. The page that sent it may be gone by then.
+    ended: Option<EndedSave>,
+    /// Moves when `ended` gets something new to say, so that a form takes each result once.
+    results: u64,
 }
 
 impl Shared {
@@ -143,37 +170,81 @@ impl Shared {
 
     /// A read starts.
     #[must_use]
-    pub const fn read_started(&self) -> ReadTicket {
-        ReadTicket(self.saves)
+    pub const fn read_started(&mut self) -> ReadTicket {
+        self.reads = self.reads.wrapping_add(1);
+        ReadTicket {
+            saves: self.saves,
+            read: self.reads,
+        }
     }
 
-    /// A read answered. It is dropped when a save has started or succeeded since the read started: the answer may be older
-    /// than what was saved.
+    /// A read answered. It is dropped when a save has started or was stored since the read started (the answer may be older
+    /// than what was saved), and when a read that started later has answered already.
+    ///
+    /// After a save whose answer never arrived, the read tells whether the server has its values.
     pub fn read_answered(&mut self, ticket: ReadTicket, answer: Preferences) {
-        if ticket == self.read_started() {
-            self.saved = Some(answer);
+        if ticket.saves != self.saves || ticket.read <= self.accepted {
+            return;
         }
+        self.accepted = ticket.read;
+        if let Some(ended) = &mut self.ended
+            && let Err(SaveFailure::Unconfirmed | SaveFailure::NotStored) = ended.result
+        {
+            let result = if ended.sent == answer {
+                Ok(())
+            } else {
+                Err(SaveFailure::NotStored)
+            };
+            if ended.result != result {
+                ended.result = result;
+                self.results = self.results.wrapping_add(1);
+            }
+        }
+        self.saved = Some(answer);
     }
 
     /// A save starts. `false`, and nothing starts, while another one is on its way: the server could finish them in either
     /// order.
     #[must_use]
-    pub const fn save_started(&mut self) -> bool {
+    pub fn save_started(&mut self) -> bool {
         if self.saving {
             return false;
         }
         self.saving = true;
         self.saves = self.saves.wrapping_add(1);
+        self.ended = None;
         true
     }
 
-    /// The save ended: `stored` is what the server says it stored, `None` when the save failed.
+    /// The save ended: `stored` is what the server says it stored, `None` when the save failed ([`Self::save_failed`] also
+    /// keeps why).
     pub fn save_ended(&mut self, stored: Option<Preferences>) {
         self.saving = false;
         if let Some(stored) = stored {
             self.saves = self.saves.wrapping_add(1);
+            self.end(stored.clone(), Ok(()));
             self.saved = Some(stored);
         }
+    }
+
+    /// The save of `sent` failed. The values and the reason are kept until the next save starts, so that a form made later can
+    /// report them.
+    pub fn save_failed(&mut self, sent: Preferences, failure: SaveFailure) {
+        self.save_ended(None);
+        if failure == SaveFailure::Unconfirmed {
+            // The server may have stored it: a read that started before now may not have seen that.
+            self.saves = self.saves.wrapping_add(1);
+        }
+        self.end(sent, Err(failure));
+    }
+
+    fn end(&mut self, sent: Preferences, result: Result<(), SaveFailure>) {
+        self.ended = Some(EndedSave {
+            sent,
+            before: self.saved.clone(),
+            result,
+        });
+        self.results = self.results.wrapping_add(1);
     }
 }
 
@@ -186,8 +257,10 @@ pub enum SaveFailure {
     Refused,
     /// The server cannot save now (`503`).
     Unavailable,
-    /// No usable answer: the values may or may not have been saved.
+    /// No usable answer, or none in time: the values may or may not have been saved.
     Unconfirmed,
+    /// No usable answer, and a read since then shows that the server has other values.
+    NotStored,
     /// Anything else.
     Other,
 }
@@ -215,124 +288,11 @@ impl SaveFailure {
             Self::Unconfirmed => {
                 "The server's answer did not arrive, so this may not be saved. Save again."
             }
+            Self::NotStored => {
+                "The server's answer did not arrive, and it has other values stored. Save again."
+            }
             Self::Other => "Not saved: the server reported an error. Try again.",
         }
-    }
-}
-
-/// How the form's latest save ended.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Outcome {
-    /// Nothing to say: no save yet, or the form was changed after it.
-    #[default]
-    None,
-    Saved,
-    /// Saved, but the form was changed while the save was on its way.
-    SavedBeforeChange,
-    Failed(SaveFailure),
-}
-
-/// What the form says about saving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SaveStatus {
-    /// The value of `data-save`: `none`, `saving`, `saved` or `failed`.
-    pub attribute: &'static str,
-    /// The text.
-    pub text: &'static str,
-}
-
-/// The preferences form: what is typed in each field, over the saved values it started from.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Form {
-    base: Option<Preferences>,
-    texts: [String; Field::ALL.len()],
-    outcome: Outcome,
-}
-
-impl Form {
-    fn slot(&mut self, field: Field) -> Option<&mut String> {
-        let at = Field::ALL.iter().position(|f| *f == field)?;
-        self.texts.get_mut(at)
-    }
-
-    /// The text in `field`.
-    #[must_use]
-    pub fn text(&self, field: Field) -> &str {
-        Field::ALL
-            .iter()
-            .zip(&self.texts)
-            .find(|(f, _)| **f == field)
-            .map_or("", |(_, text)| text)
-    }
-
-    /// The saved values are `saved` now. A field the user has not changed follows them; a changed one keeps its text.
-    pub fn rebase(&mut self, saved: &Preferences) {
-        for field in Field::ALL {
-            let untouched = self
-                .base
-                .as_ref()
-                .is_none_or(|base| self.text(field) == field.of(base).to_string());
-            if untouched && let Some(slot) = self.slot(field) {
-                *slot = field.of(saved).to_string();
-            }
-        }
-        self.base = Some(saved.clone());
-    }
-
-    /// The user typed `text` in `field`.
-    pub fn edit(&mut self, field: Field, text: String) {
-        if let Some(slot) = self.slot(field) {
-            *slot = text;
-        }
-        self.outcome = Outcome::None;
-    }
-
-    /// What is wrong with `field`, if anything.
-    #[must_use]
-    pub fn error(&self, field: Field) -> Option<String> {
-        let (low, high) = field.range();
-        field
-            .parse(self.text(field))
-            .is_none()
-            .then(|| format!("Enter a whole number from {low} to {high}."))
-    }
-
-    /// The values to save; `None` while a field is wrong.
-    #[must_use]
-    pub fn values(&self) -> Option<Preferences> {
-        let value = |field: Field| field.parse(self.text(field));
-        Some(Preferences {
-            grid_max: value(Field::GridMax)?,
-            recap_speed: value(Field::RecapSpeed)?,
-            recent_motion_minutes: value(Field::RecentMotionMinutes)?,
-            tile_min_height: value(Field::TileMinHeight)?,
-            tile_min_width: value(Field::TileMinWidth)?,
-        })
-    }
-
-    /// The save of `sent` ended. The texts stay as they are.
-    pub fn save_ended(&mut self, sent: &Preferences, result: Result<(), SaveFailure>) {
-        self.outcome = match result {
-            Err(failure) => Outcome::Failed(failure),
-            Ok(()) if self.values().as_ref() == Some(sent) => Outcome::Saved,
-            Ok(()) => Outcome::SavedBeforeChange,
-        };
-    }
-
-    /// What to say about saving; `saving` is [`Shared::saving`].
-    #[must_use]
-    pub const fn status(&self, saving: bool) -> SaveStatus {
-        let (attribute, text) = match self.outcome {
-            _ if saving => ("saving", "Saving\u{2026}"),
-            Outcome::None => ("none", ""),
-            Outcome::Saved => ("saved", "Saved."),
-            Outcome::SavedBeforeChange => (
-                "saved",
-                "Saved, without the changes you made since. Save again to keep them.",
-            ),
-            Outcome::Failed(failure) => ("failed", failure.text()),
-        };
-        SaveStatus { attribute, text }
     }
 }
 

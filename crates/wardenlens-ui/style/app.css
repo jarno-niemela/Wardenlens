@@ -698,7 +698,7 @@ a.event-link:hover { background: var(--bg); }
   border-radius: 0.25rem;
   cursor: pointer;
 }
-.settings button:disabled { opacity: 0.6; cursor: not-allowed; }
+.settings button:disabled, .settings button[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
 @media (max-width: 767px) {
   .settings { grid-template-columns: minmax(0, 1fr); }
 }

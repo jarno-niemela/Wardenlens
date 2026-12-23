@@ -12,6 +12,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{GUARD, click};
 use serde_json::{Value, json};
 use wardenlens_core::remote::RemoteState;
@@ -28,6 +30,8 @@ const PREFERENCES: &str = "/api/v1/me/preferences";
 const STORAGE: &str = "/api/v1/storage";
 const HEALTH: &str = "/api/v1/health";
 const MIN: i64 = 60_000;
+/// The hang guard of a test that takes ten or twenty shots: thirty took 40 s on the shared host (TEST-5).
+const MATRIX_GUARD: Duration = Duration::from_secs(600);
 /// The sections in the page's order.
 const PARTS: [&str; 5] = [
     "settings-live-view",
@@ -168,6 +172,23 @@ async fn save(f: &Fixture, outcome: &str) -> Value {
         "document.getElementById('settings-save-status').textContent",
     )
     .await
+}
+
+/// Follows the link of the navigation to the section `name`.
+async fn go(f: &Fixture, name: &str) {
+    eval(f, "(() => { scrollTo(0, 0); return true; })()").await;
+    click(
+        &f.page(),
+        f.browser().layers(),
+        &format!("nav.nav a[href='/{name}']"),
+    )
+    .await;
+    ready(f, name).await;
+}
+
+/// The bundle id changes with every build of the UI, so a fixed text stands in for it in a shot.
+async fn fix_bundle_id(f: &Fixture) {
+    eval(f, "(() => { const id = document.querySelector('#settings-system dl:last-child dd'); id.textContent = '0123456789abcdef'; return true; })()").await;
 }
 
 fn asked(f: &Fixture, path: &str) -> usize {
@@ -448,6 +469,104 @@ async fn a_failed_save_keeps_what_was_typed_and_can_be_saved_again() {
     .unwrap();
 }
 
+/// A failed save is still told, with the values it did not save, to a user who left the page and came back; the next save clears
+/// it.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn a_failed_save_is_told_again_on_the_way_back_until_the_next_save() {
+    let status = "(() => { const s = document.getElementById('settings-save-status'); return [s.dataset.save, s.textContent]; })()";
+    tokio::time::timeout(GUARD, async {
+        let f = start(world()).await;
+        f.run(async |f| {
+            open_settings(f).await;
+            f.set_view(1280, Theme::Light).await.unwrap();
+            type_in(f, "grid_max", "5").await;
+            f.world().answer_503_on(PREFERENCES);
+            save(f, "failed").await;
+            f.world().stop_answering_503_on(PREFERENCES);
+            for (shown, grid_max) in [
+                (
+                    json!([
+                        "failed",
+                        "Not saved: the server cannot save now. Try again later."
+                    ]),
+                    "5",
+                ),
+                (json!(["none", ""]), "5"),
+            ] {
+                go(f, "live").await;
+                go(f, "settings").await;
+                assert_eq!(eval(f, status).await, shown);
+                assert_eq!(typed(f).await[0], grid_max);
+                assert_eq!(save(f, "saved").await, "Saved.");
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A save whose answer never comes is given up after the page's own deadline, and the page then reads what the server has. The
+/// test holds the page's timer of that length and lets it run out itself, so nothing waits for a clock.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn a_save_without_an_answer_is_given_up_and_the_page_says_what_is_stored() {
+    let button = "(() => { const b = document.getElementById('settings-save'); return [b.getAttribute('aria-disabled'), b.disabled, document.getElementById('settings-save-status').textContent]; })()";
+    tokio::time::timeout(GUARD, async {
+        for (reaches_the_server, read_works, text) in [
+            (true, true, "Saved."),
+            (
+                false,
+                true,
+                "The server's answer did not arrive, and it has other values stored. Save again. Stored now: Most cameras in the \
+                 grid 8.",
+            ),
+            (
+                false,
+                false,
+                "The server's answer did not arrive, so this may not be saved. Save again.",
+            ),
+        ] {
+            let f = start(world()).await;
+            f.run(async |f| {
+                open_settings(f).await;
+                eval(f, &format!("(() => {{ const w = window; const fetch = w.fetch; const timer = w.setTimeout; w.__puts = 0; w.__aborted = 0; w.fetch = async (url, init) => {{ if (init?.method !== 'PUT') {{ return fetch.call(w, url, init); }} if ({reaches_the_server}) {{ await fetch.call(w, url, init); }} w.__puts += 1; return new Promise((_, reject) => init.signal.addEventListener('abort', () => {{ w.__aborted += 1; reject(new DOMException('aborted', 'AbortError')); }})); }}; w.setTimeout = (run, ms, ...rest) => {{ if (ms === 15000) {{ w.__expire = run; return 0; }} return timer.call(w, run, ms, ...rest); }}; w.__restore = () => {{ w.fetch = fetch; w.setTimeout = timer; }}; return true; }})()")).await;
+                type_in(f, "grid_max", "6").await;
+                save(f, "saving").await;
+                f.wait_for("window.__puts === 1 && !!window.__expire").await.unwrap();
+                assert_eq!(eval(f, button).await, json!(["true", false, "Saving\u{2026}"]));
+                click(&f.page(), f.browser().layers(), "#settings-save").await;
+                if !read_works {
+                    f.world().answer_503_on(PREFERENCES);
+                }
+                let before = asked(f, PREFERENCES);
+                eval(f, "(() => { window.__expire(); return true; })()").await;
+                f.wait_for(&format!("document.getElementById('settings-save-status').textContent === {text:?}"))
+                    .await
+                    .unwrap();
+                // A read that fails changes nothing on the page, so its arrival is what there is to wait for.
+                f.world().wait_for_requests(PREFERENCES, before + 1).await;
+                assert_eq!(asked(f, PREFERENCES), before + 1, "read again, once");
+                assert_eq!(eval(f, "[window.__puts, window.__aborted]").await, json!([1, 1]), "one save, ended");
+                assert_eq!(typed(f).await[0], "6");
+                f.world().stop_answering_503_on(PREFERENCES);
+                eval(f, "(() => { window.__restore(); return true; })()").await;
+                type_in(f, "grid_max", "7").await;
+                assert_eq!(save(f, "saved").await, "Saved.", "a later save works");
+                f.open("/settings").await.unwrap();
+                ready(f, "settings").await;
+                assert_eq!(typed(f).await[0], "7");
+            })
+            .await
+            .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn a_link_of_the_index_brings_its_section_into_the_window() {
@@ -487,7 +606,7 @@ async fn a_link_of_the_index_brings_its_section_into_the_window() {
 #[tokio::test]
 #[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
 async fn the_settings_page_matches_its_baselines_at_its_start_and_its_end() {
-    tokio::time::timeout(GUARD, async {
+    tokio::time::timeout(MATRIX_GUARD, async {
         let f = start(world()).await;
         f.run(async |f| {
             open_settings(f).await;
@@ -508,15 +627,42 @@ async fn the_settings_page_matches_its_baselines_at_its_start_and_its_end() {
             })
             .await
             .unwrap();
-            // A shot is one window high, so the read-only sections need their own: the end of the page. The bundle id changes with
-            // every build of the UI, so a fixed text stands in for it.
-            eval(f, "(() => { const id = document.querySelector('#settings-system dl:last-child dd'); id.textContent = '0123456789abcdef'; return true; })()").await;
+            // A shot is one window high, so the read-only sections need their own: here the end of the page, below the storage.
+            fix_bundle_id(f).await;
             f.matrix("settings-end", &baselines, async |f, width, _theme| {
                 let at_end = f
                     .page()
                     .evaluate("(() => { const root = document.scrollingElement; scrollTo(0, root.scrollHeight); return document.getElementById('settings-accounts').getBoundingClientRect().bottom <= innerHeight; })()")
                     .await?;
                 assert_eq!(at_end, true, "the end of the page at {width} px");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The storage groups, which on a phone are in neither the start nor the end of the page.
+#[tokio::test]
+#[ignore = "needs Chrome and the UI bundle; run by scripts/gate-ui"]
+async fn the_storage_groups_match_their_baselines() {
+    tokio::time::timeout(MATRIX_GUARD, async {
+        let f = start(world()).await;
+        f.run(async |f| {
+            open_settings(f).await;
+            let baselines = f.baselines().unwrap();
+            fix_bundle_id(f).await;
+            f.matrix("settings-storage", &baselines, async |f, width, _theme| {
+                let shown = f
+                    .page()
+                    .evaluate("(() => { const storage = document.getElementById('settings-storage'); storage.scrollIntoView({ block: 'start' }); return [...storage.querySelectorAll('h3')].slice(0, 2).map((h) => { const b = h.getBoundingClientRect(); return b.top >= 0 && b.bottom <= innerHeight; }); })()")
+                    .await?;
+                assert_eq!(shown, json!([true, true]), "main and archive storage at {width} px");
                 Ok(())
             })
             .await

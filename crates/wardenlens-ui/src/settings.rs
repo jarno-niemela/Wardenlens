@@ -178,7 +178,8 @@ pub fn size_text(bytes: u64) -> String {
         (20, "MiB"),
         (10, "KiB"),
     ];
-    let exact = format!("{} bytes", grouped(bytes));
+    let unit = if bytes == 1 { "byte" } else { "bytes" };
+    let exact = format!("{} {unit}", grouped(bytes));
     let Some((shift, unit)) = UNITS.into_iter().find(|(shift, _)| bytes >> shift > 0) else {
         return exact;
     };

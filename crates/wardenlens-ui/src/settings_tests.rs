@@ -254,6 +254,8 @@ fn every_check_failure_has_its_own_text() {
 fn sizes_are_cut_not_rounded_and_carry_the_exact_bytes() {
     for (bytes, text) in [
         (0, "0 bytes"),
+        (1, "1 byte"),
+        (2, "2 bytes"),
         (999, "999 bytes"),
         (1_023, "1,023 bytes"),
         (1_024, "1.0 KiB (1,024 bytes)"),

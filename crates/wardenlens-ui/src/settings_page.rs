@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 
 use crate::api::ops::{GET_STORAGE, HEALTH, Op};
 use crate::api::types::{Health, StorageDto};
-use crate::preferences::{Field, Form, SaveFailure};
+use crate::preferences::{Field, Form};
 use crate::preferences_owner::PreferencesOwner;
 use crate::session::{SessionState, authed_client};
 use crate::settings::{
@@ -219,25 +219,17 @@ fn line(fact: Fact) -> impl IntoView {
     }
 }
 
-/// The preferences form. The saved values come from the application's one copy, so a save that ends after the user came back
-/// to this page reaches the form too.
+/// The preferences form. The saved values and the outcome of a save come from the application's one copy, so a save that ends
+/// after the user came back to this page reaches the form too.
 #[component]
 fn PreferencesForm(preferences: PreferencesOwner) -> impl IntoView {
     let form = RwSignal::new(Form::default());
-    Effect::new(move |_| {
-        if let Some(saved) = preferences.saved() {
-            form.update(|f| f.rebase(&saved));
-        }
-    });
+    preferences.follow(form);
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        let Some(values) = form.with_untracked(Form::values) else {
-            return;
-        };
-        preferences.save(values, move |sent, result| {
-            let result = result.map_err(|e| SaveFailure::from_error(&e));
-            let _ = form.try_update(|f| f.save_ended(sent, result));
-        });
+        if let Some(values) = form.with_untracked(Form::values) {
+            preferences.save(values);
+        }
     };
     let status = Memo::new(move |_| form.with(|f| f.status(preferences.saving())));
     view! {
@@ -249,6 +241,9 @@ fn PreferencesForm(preferences: PreferencesOwner) -> impl IntoView {
                     id=hooks::SAVE
                     type="submit"
                     prop:disabled=move || form.with(|f| f.values().is_none())
+                    // Not `disabled`, which would take the keyboard's focus away in the middle of a save; the status beside it
+                    // says why.
+                    aria-disabled=move || flag(preferences.saving())
                 >
                     "Save"
                 </button>
