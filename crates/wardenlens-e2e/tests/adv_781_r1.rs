@@ -305,6 +305,11 @@ async fn the_next_user_never_gets_the_first_users_preferences() {
             f.world().answer_503_on(PREFERENCES);
             sign_in(f, "viewer-2").await;
             ready(f, "live").await;
+            // Just after the sign-in the grid can still be measured too low for one tile of the minimum size, and then one tile
+            // is shown whatever the preferences say. The first user's one tile would fill the grid and not be below the minimum.
+            f.wait_for("document.getElementById('live-grid').dataset.belowMinimum === 'false'")
+                .await
+                .unwrap();
             assert_eq!(
                 eval(f, "document.getElementById('live-grid').dataset.visible").await,
                 "2",
