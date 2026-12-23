@@ -1,0 +1,21 @@
+[package]
+name = "wardenlens-egress"
+description = "The one place that opens outbound connections and resolves names: TokioConnector for core's Connector port (ADR 0014)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+wardenlens-core.workspace = true
+# `net` for the connection and the system resolver, `time` for the deadline, `sync` for the mode watch.
+tokio = { version = "1.54.1", default-features = false, features = ["net", "time", "sync"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "io-util", "test-util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+
+[lints]
+workspace = true
