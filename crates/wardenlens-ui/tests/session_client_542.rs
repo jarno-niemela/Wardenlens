@@ -533,6 +533,7 @@ fn every_operation_a_page_names_is_in_the_table() {
         "recent_page.rs",
         "recorded.rs",
         "archive_view.rs",
+        "cameras_page.rs",
         "session.rs",
         "app.rs",
     ] {

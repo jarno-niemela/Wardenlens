@@ -1,5 +1,5 @@
 //! The application shell (wasm only): left rail on desktop, icon rail on tablets, bottom tab bar on phones, a top
-//! bar with slots for camera health and disk fill, a theme toggle and one empty page per section.
+//! bar with slots for camera health and disk fill, a theme toggle and one page per section.
 //!
 //! Which view shows is decided by the pure [`resolve`], and every session decision (the bootstrap, the redirect to
 //! login and back, the login errors, the logout outcome) by the pure `session` module, which the native tests
@@ -18,6 +18,7 @@ use crate::api::resilience::fetch_bootstrap;
 use crate::api::types::{Bootstrap, LoginRequest, Secret};
 use crate::archive_open::Return;
 use crate::archive_view::{ArchiveReady, archive_page};
+use crate::cameras_page::{CamerasReady, cameras_page};
 use crate::live::{LiveReady, live_page};
 use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
@@ -26,6 +27,7 @@ use crate::session::{
     Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, authed_client, guard, hooks,
 };
 use crate::theme::Theme;
+use crate::tiles::Load;
 use crate::web::{
     BrowserSleeper, FetchTransport, LayoutWatch, after_frames, apply_theme,
     is_plain_click_on_shown_link, push_path_if_absent, set_ready,
@@ -218,6 +220,8 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
     provide_context(RecentReady(recent_ready));
     let archive_ready = RwSignal::new(false);
     provide_context(ArchiveReady(archive_ready));
+    let cameras_ready = RwSignal::new(Load::Loading);
+    provide_context(CamerasReady(cameras_ready));
     // The newest change owns the settling period: an older one that ends later must not end it early.
     let changes = RwSignal::new(SettleOwner::default());
     let settling = RwSignal::new(false);
@@ -250,6 +254,7 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
                     live: live_ready.get(),
                     archive: archive_ready.get(),
                     recent: recent_ready.get(),
+                    cameras: cameras_ready.get(),
                 },
                 settling.get(),
             )
@@ -400,6 +405,7 @@ fn Shell(
                     Route::Section(Section::Live) => live_page(state).into_any(),
                     Route::Section(Section::Recent) => recent_page(state).into_any(),
                     Route::Section(Section::Archive) => archive_page(state).into_any(),
+                    Route::Section(Section::Cameras) => cameras_page(state).into_any(),
                     Route::Section(section) => view! { <EmptyPage section /> }.into_any(),
                     Route::NotFound => view! { <NotFound /> }.into_any(),
                     // The guard leaves the login page for the return route; nothing to show meanwhile.

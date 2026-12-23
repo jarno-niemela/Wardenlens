@@ -40,6 +40,7 @@ pub const BASELINE_PAGES: &[&str] = &[
     "playback",
     "archive",
     "recent",
+    "cameras",
     "live-motion-active",
     "live-motion-recent",
     "live-motion-idle",

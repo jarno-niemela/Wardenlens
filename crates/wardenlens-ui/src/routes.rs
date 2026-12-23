@@ -143,6 +143,18 @@ pub fn fullscreen_path(id: &str) -> Option<String> {
     is_valid_segment(id).then(|| format!("{}/{id}", Section::Live.path()))
 }
 
+/// The camera id of an Archive path that names one, `/archive/<id>` (task #780), or `None` for any other path. The same
+/// rules as [`fullscreen_camera`]; the page decides what to show for an id that is no camera.
+pub fn archive_camera(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/archive/")?;
+    is_valid_segment(id).then_some(id)
+}
+
+/// The path of the Archive page opened on camera `id`, or `None` when `id` is not a valid path segment.
+pub fn archive_path(id: &str) -> Option<String> {
+    is_valid_segment(id).then(|| format!("{}/{id}", Section::Archive.path()))
+}
+
 /// The query key that carries the recorded playback time of the full-screen view (task #309).
 pub const PLAYBACK_KEY: &str = "t";
 
@@ -448,6 +460,46 @@ mod tests {
             fullscreen_camera(&format!("/live/{}", "a".repeat(65))),
             None
         );
+    }
+
+    #[test]
+    fn the_archive_path_names_one_valid_camera() {
+        assert_eq!(archive_camera("/archive/cam-a"), Some("cam-a"));
+        let longest = "a".repeat(64);
+        assert_eq!(
+            archive_camera(&format!("/archive/{longest}")),
+            Some(longest.as_str())
+        );
+        for path in [
+            "",
+            "/archive",
+            "/archive/",
+            "/archive/a/b",
+            "/archive/..",
+            "/archive/%2e",
+            "/archive/a b",
+            "/archive/cam-a/",
+            "/archive/cam?x=1",
+            "/live/cam-a",
+            "archive/cam-a",
+            "/Archive/cam-a",
+            &format!("/archive/{}", "a".repeat(65)),
+        ] {
+            assert_eq!(archive_camera(path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn the_archive_path_round_trips_and_resolves_to_the_archive_section() {
+        assert_eq!(archive_path("cam-a").as_deref(), Some("/archive/cam-a"));
+        for id in ["cam-a", "a.b", "x~y"] {
+            let path = archive_path(id).expect("valid");
+            assert_eq!(archive_camera(&path), Some(id));
+            assert_eq!(resolve(&path), Route::Section(Section::Archive));
+        }
+        for id in ["", "..", "a/b", "a b", "%2e", "a?t=1"] {
+            assert_eq!(archive_path(id), None, "{id:?}");
+        }
     }
 
     #[test]

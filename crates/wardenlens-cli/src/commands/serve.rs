@@ -326,6 +326,13 @@ pub(super) fn camera_set(
                 } else {
                     streams.clone()
                 };
+                let events_input = event_source(
+                    &catalogue,
+                    record,
+                    (&secrets.host, secrets.credential.as_ref()),
+                    mono,
+                    events.len(),
+                );
                 let camera = Camera::new(
                     record.id().clone(),
                     secrets.name,
@@ -334,7 +341,9 @@ pub(super) fn camera_set(
                     record.port(),
                     streams.clone(),
                 )
-                .with_allow_basic_auth(record.allow_basic_auth());
+                .with_allow_basic_auth(record.allow_basic_auth())
+                // What the API reports is the source that was built, not a second look at the catalogue.
+                .with_event_source(events_input.as_ref().map(|input| input.channel));
                 if record.allow_basic_auth() {
                     tracing::warn!(camera = %record.id(), "Basic authentication is allowed for this camera: its password may cross the network in base64 cleartext");
                 }
@@ -358,15 +367,7 @@ pub(super) fn camera_set(
                     .sub
                     .as_ref()
                     .map(|path| source_for(path, StreamRole::Sub));
-                if let Some(input) = event_source(
-                    &catalogue,
-                    record,
-                    (&secrets.host, secrets.credential.as_ref()),
-                    mono,
-                    events.len(),
-                ) {
-                    events.push(input);
-                }
+                events.extend(events_input);
                 inputs.push(CameraInput {
                     camera,
                     source,
@@ -673,6 +674,22 @@ mod tests {
             .map(|e| e.camera.as_str())
             .collect();
         assert_eq!(sourced, ["tapo-1", "tapo-2"]);
+        // The camera the API shows carries the same decision (#780).
+        let reported: Vec<(&str, Option<EventSource>)> = set
+            .cameras
+            .iter()
+            .map(|c| (c.camera.id().as_str(), c.camera.event_source()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                ("dahua-1", None),
+                ("reolink-1", None),
+                ("tapo-1", Some(EventSource::Onvif)),
+                ("tapo-2", Some(EventSource::Onvif)),
+                ("tapo-like", None),
+            ]
+        );
         assert!(
             set.events
                 .sources

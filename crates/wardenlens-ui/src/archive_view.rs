@@ -12,7 +12,7 @@ use std::rc::Rc;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::NavigateOptions;
-use leptos_router::hooks::use_navigate;
+use leptos_router::hooks::{use_location, use_navigate};
 use web_sys::AbortController;
 
 use crate::api::ops::LIST_CAMERAS;
@@ -31,7 +31,7 @@ use crate::day::{
     local_date, month_cells, month_label, offset_label, shift_month,
 };
 use crate::recorded::{ClipSource, ClipUse, DownloadSlot, fetch_clip, fetch_listing, whole_width};
-use crate::routes::playback_path;
+use crate::routes::{archive_camera, playback_path};
 use crate::selection::{Bounds, Picked, Selection};
 use crate::session::{SessionState, authed_client};
 use crate::tiles::{Load, dedupe_by_id, flag};
@@ -225,7 +225,12 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     let restored = memory
         .and_then(|m| m.0.try_update_untracked(Option::take))
         .flatten();
-    let remembered_camera = restored.as_ref().map(|r| r.camera.clone());
+    // Else the camera the address names (`/archive/<id>`, a link of the Cameras page, task #780).
+    let remembered_camera = restored.as_ref().map(|r| r.camera.clone()).or_else(|| {
+        use_location()
+            .pathname
+            .with_untracked(|path| archive_camera(path).map(str::to_owned))
+    });
     let remembered_scroll = restored.as_ref().map(|r| r.scroll_y);
     let today_now = || local_day_of(now_ms()).or_else(|| CivilDate::new(2026, 1, 1));
     let today = RwSignal::new(today_now());
@@ -294,7 +299,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     });
 
     load_cameras(session, cameras, cameras_load);
-    // The camera the player was opened for when this is the way back from it, else the first, until the user picks another (or the
+    // The camera the player was opened for when this is the way back from it, else the one the address names, else the first, until the user picks another (or the
     // one they picked is gone).
     Effect::new(move |_| {
         let chosen = camera.get_untracked();
