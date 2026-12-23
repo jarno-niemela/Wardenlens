@@ -8,7 +8,7 @@
 
 use crate::archive::TierSpan;
 use crate::day::CivilDate;
-use crate::routes::same_address;
+use crate::routes::{Section, archive_camera, same_address};
 use crate::timeline::{DRAW_WIDTH, Span, play_on};
 
 /// How far a finger or a pen may move between press and release and still be a tap, CSS pixels, measured along the timeline.
@@ -124,6 +124,8 @@ pub fn play_label(camera_name: &str, clock: &str) -> String {
 /// What the page remembers when it opens the player, so that closing the player puts the page back as it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Return {
+    /// The path of the Archive page it was left from. All of this applies only when the page is back at it (task #789).
+    pub address: String,
     /// The camera id shown.
     pub camera: String,
     /// The local day shown.
@@ -155,6 +157,35 @@ pub fn choose_camera(
         .find(|c| ids.contains(c))
         .or_else(|| ids.first().copied())
         .map(str::to_owned)
+}
+
+/// The camera to show at the Archive page's `address` (its path), first match in `ids` wins (task #789, ADR 0010 section 5): the
+/// camera `left` at this very address, else the one the address names, else the first of `ids`; `None` for no camera. Only a
+/// camera of `ids` is ever returned, so an unknown id of the address goes no further.
+#[must_use]
+pub fn camera_at(address: &str, left: Option<&Return>, ids: &[&str]) -> Option<String> {
+    let left = left
+        .filter(|r| r.address == address)
+        .map(|r| r.camera.as_str());
+    choose_camera(left, archive_camera(address), ids)
+}
+
+/// What to say when the Archive page's `address` has more than the section's own path and names no camera of `ids`; `shown_name`
+/// is the camera shown instead. `None` when the address names a camera or none at all, and when there is no camera to show. Of
+/// the address only a well-formed id is repeated (at most 64 characters of the path-segment pattern).
+#[must_use]
+pub fn camera_not_found(address: &str, ids: &[&str], shown_name: &str) -> Option<String> {
+    let named = archive_camera(address);
+    if ids.is_empty()
+        || address == Section::Archive.path()
+        || named.is_some_and(|id| ids.contains(&id))
+    {
+        return None;
+    }
+    let what = named.unwrap_or("the address does not name one");
+    Some(format!(
+        "Camera not found: {what}. Showing {shown_name} instead."
+    ))
 }
 
 /// The day to show on arrival: the remembered one unless it is after `today` (the clock moved back, or the zone changed),

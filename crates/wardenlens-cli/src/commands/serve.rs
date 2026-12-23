@@ -54,9 +54,9 @@ use super::import::vault_path;
 use super::{Context, report_error};
 use crate::config_file::{ConfigFileError, load, resolve_path};
 use crate::wiring::{
-    Accept, CameraInput, EventInputs, FingerprintKeyUnavailable, RELOAD_POLL, ServeError, Stopped,
-    SystemClock, TlsFileError, TlsFiles, TlsListener, Tuning, clean_budget, load_tls,
-    raise_nofile_limit, release_runtime_within, run,
+    Accept, CameraInput, EventInputs, FingerprintKey, FingerprintKeyUnavailable, RELOAD_POLL,
+    ServeError, Stopped, SystemClock, TlsFileError, TlsFiles, TlsListener, Tuning, clean_budget,
+    load_tls, raise_nofile_limit, release_runtime_within, run,
 };
 
 /// Why `serve` failed.
@@ -89,9 +89,6 @@ pub(super) enum CommandError {
     /// The registry has cameras and the vault cannot be opened with the key.
     #[error("the vault cannot be used")]
     Vault(#[source] VaultError),
-    /// The key of the camera-credential fingerprints (ADR 0012 5.4) could not be made.
-    #[error("the event sources cannot be set up")]
-    FingerprintKey(#[from] FingerprintKeyUnavailable),
     /// The async runtime or a signal handler could not be set up.
     #[error("the runtime cannot be started")]
     Runtime(#[source] io::Error),
@@ -149,7 +146,8 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
     let _process_lock = take_process_lock(&config)?;
     let index = Index::open(config.database_path()).map_err(CommandError::Index)?;
     let mono = InstantClock::new();
-    let CameraSet { cameras, events } = camera_set(&config, &index, key, mono)?;
+    let CameraSet { cameras, events } =
+        camera_set(&config, &index, key, mono, FingerprintKey::random())?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -291,16 +289,25 @@ pub(super) fn camera_inputs(
     index: &Index,
     key: KeyFile,
 ) -> Result<Vec<CameraInput<RetinaSource<SystemClock>>>, CommandError> {
-    camera_set(config, index, key, InstantClock::new()).map(|s| s.cameras)
+    camera_set(
+        config,
+        index,
+        key,
+        InstantClock::new(),
+        FingerprintKey::random(),
+    )
+    .map(|s| s.cameras)
 }
 
 /// The camera inputs and the event sources. `mono` is the origin of the event clock: the engine's
 /// deadlines compare the arrivals of every source, so the sources and the engine share it.
+/// Without a `fingerprint_key` the Baichuan and Dahua cameras have no event source, and nothing else changes.
 pub(super) fn camera_set(
     config: &Config,
     index: &Index,
     key: KeyFile,
     mono: InstantClock,
+    fingerprint_key: Result<FingerprintKey, FingerprintKeyUnavailable>,
 ) -> Result<CameraSet, CommandError> {
     // The catalogue lists the query strings that a stored path may carry (`camera add` stores
     // such paths); with none loaded one row of such a camera would fail the whole listing.
@@ -316,7 +323,7 @@ pub(super) fn camera_set(
         });
     }
     let vault = Vault::open(&vault_path(config), key).map_err(CommandError::Vault)?;
-    let sources = Sources::new(config, &catalogue, mono)?;
+    let sources = Sources::new(config, &catalogue, mono, fingerprint_key);
     let mut events = Vec::new();
     let mut inputs = Vec::new();
     for s in &stored {
@@ -485,6 +492,16 @@ mod tests {
             KeyFile::load(self.config.key_file()).unwrap()
         }
 
+        /// What `serve` runs for the cameras of this site.
+        fn camera_set(
+            &self,
+            fingerprint_key: Result<FingerprintKey, FingerprintKeyUnavailable>,
+        ) -> CameraSet {
+            let index = Index::open(self.config.database_path()).unwrap();
+            let mono = InstantClock::new();
+            camera_set(&self.config, &index, self.key(), mono, fingerprint_key).unwrap()
+        }
+
         /// Registers `id` in the index and, per `parts`, writes its vault entries.
         fn add(&self, id: &str, host: bool, name: bool, login: Option<(&str, &str)>) {
             self.add_with_sub(id, host, name, login, None);
@@ -610,8 +627,7 @@ mod tests {
         ] {
             site.add_model(id, model, true, true, login, None);
         }
-        let index = Index::open(site.config.database_path()).unwrap();
-        let set = camera_set(&site.config, &index, site.key(), InstantClock::new()).unwrap();
+        let set = site.camera_set(FingerprintKey::random());
         assert_eq!(set.cameras.len(), 6, "every camera records");
         let sourced: Vec<&str> = set
             .events
@@ -662,6 +678,45 @@ mod tests {
                 lines, 0,
                 "{some} has a source and is not logged as having none: {text}"
             );
+        }
+    }
+
+    /// Without the key of the fingerprints the service still starts and every camera records; only
+    /// the Baichuan and Dahua cameras have no event source, and the API says so.
+    #[test]
+    fn a_missing_fingerprint_key_costs_the_vendor_sources_only() {
+        let log = crate::test_support::ThreadLog::start();
+        let site = Site::new();
+        let login = Some(("u", "p"));
+        site.add_model("cam-a", ("reolink", "rlc-520a"), true, true, login, None);
+        site.add_model("cam-b", ("tp-link", "tapo-c110"), true, true, login, None);
+        let dahua = ("dahua", "ipc-hfw4431r-z");
+        site.add_model("cam-c", dahua, true, true, login, None);
+        let set = site.camera_set(Err(FingerprintKeyUnavailable));
+        let reported: Vec<(&str, Option<EventSource>)> = set
+            .cameras
+            .iter()
+            .map(|c| (c.camera.id().as_str(), c.camera.event_source()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                ("cam-a", None),
+                ("cam-b", Some(EventSource::Onvif)),
+                ("cam-c", None)
+            ]
+        );
+        let sourced: Vec<&str> = set
+            .events
+            .sources
+            .iter()
+            .map(|e| e.camera.as_str())
+            .collect();
+        assert_eq!(sourced, ["cam-b"]);
+        assert_eq!(log.matching(&["ERROR", "no random key"]).len(), 1);
+        for camera in ["camera=cam-a", "camera=cam-c"] {
+            let none = log.matching(&["WARN", "no event source", camera]);
+            assert_eq!(none.len(), 1, "{camera}: {}", log.text());
         }
     }
 

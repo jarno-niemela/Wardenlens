@@ -6,6 +6,9 @@
 //! **unconfirmed** when its write started and neither a 200 nor a refusal came: a camera with a
 //! changed password may behave like that, and so may a flaky link, so the source slows down
 //! instead of ending. [`Logins::hold`] is the one place that knows both limits.
+//!
+//! The limits hold for one source and start at zero in a new one, so an owner must not rebuild a
+//! source freely: each new one may send [`MAX_QUICK_UNCONFIRMED_LOGINS`] quick logins again.
 
 use std::collections::VecDeque;
 
@@ -29,7 +32,7 @@ enum Attempt {
     /// No login byte was written.
     BeforeLogin,
     /// The login write started. `stray_refusal` is the first status other than 200 of a message
-    /// 1 that does not echo the request: a refusal unless a 200 follows.
+    /// 1 that does not echo the request: a refusal unless the header of an echoed 200 follows.
     Sent { stray_refusal: Option<u16> },
     /// The camera answered 200.
     Accepted,
@@ -40,7 +43,7 @@ enum Attempt {
 pub(crate) enum Ended {
     /// No attempt, no login written, or an accepted one.
     Settled,
-    /// A stray refusal was seen and no 200.
+    /// A stray refusal was seen and no echoed 200 after it.
     Refused(u16),
     /// Neither a 200 nor a refusal.
     Unconfirmed,
@@ -79,6 +82,14 @@ impl Logins {
     pub(crate) fn stray_refusal(&mut self, status: u16) {
         if let Some(Attempt::Sent { stray_refusal }) = &mut self.attempt {
             stray_refusal.get_or_insert(status);
+        }
+    }
+
+    /// The header of a 200 that echoes the login is there, so an earlier stray status was not
+    /// about it. The login stays unconfirmed until the whole frame is there.
+    pub(crate) fn forget_stray_refusal(&mut self) {
+        if let Some(Attempt::Sent { stray_refusal }) = &mut self.attempt {
+            *stray_refusal = None;
         }
     }
 

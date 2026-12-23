@@ -30,7 +30,8 @@
 - **Amended by #318** (controller rulings of 2026-12-23): section 1 (`secrecy`, `zeroize` and `thiserror` for `dahua`, **requested**, not yet approved) and
   section 5.2 (read-idle instead of the liveness request, Basic behind the camera's opt-in, 403 as a refusal, unconfirmed logins).
 - **Amended by #317:** section 1 (`secrecy`) and section 5.1 (which login answers are refusals, and how often a login is sent).
-- **Amended by #783:** section 3.2 (one event session per camera) and section 5.4 (the refusal is kept in memory for now).
+- **Amended by #783:** section 3.2 (one event session per camera) and section 5.4 (the refusals are kept in memory for now, and until another
+  credential is accepted).
 - **Amended by #784:** sections 3.2 and 5.4 (the same for Dahua, and where its port and channel come from) and section 5.1 (a denied
   connection is tried again every 15 minutes, for both).
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
@@ -296,7 +297,8 @@ these rows to it in their PRs):
   login reply, 1.6 to 3 KB, note 10.2, and 16 KiB is more than five times that); XML parsed with `quick-xml` with DOCTYPE and
   entities refused, depth **64**, **4,096** elements, text **4,096** bytes, attribute **256** bytes (the `onvif` `MAX_DEPTH`,
   `MAX_ELEMENTS`, `soap.rs` limits; one shared limits module is a follow-up, not a prerequisite); at most **64** frames per second are
-  processed (the rest dropped and counted: a flooding camera cannot starve the executor).
+  processed (the rest dropped and counted: a flooding camera cannot starve the executor). **Amended by #317:** once the login is accepted a
+  dropped message 33 ends the session, because it may have been a stop.
 - **Timeouts and liveness:** connect **3 s** (ADR 0002 section 5, tracked in #28), login reply **10 s**, an operation reply **10 s**.
   Pushes occur only on transitions (ADR 0002), so read-idle cannot tell quiet from dead: TCP keepalive **30 s idle, 10 s interval,
   3 probes**, plus a liveness exchange of **MSG 93** (the keep-alive; a header-only request answered with status 200, note 7.6) **about every 30 s**, the
@@ -309,8 +311,8 @@ these rows to it in their PRs):
   The unconfirmed logins of the replaced sessions count on, so denials do not shorten the 15 minutes between such logins.
 - **Amended by #317: refusals and unconfirmed logins.** Any answer to the login other than a 24-byte header with status 200 is
   "credentials refused", judged from the header alone; so is a status other than 200 on a message 1 that does not echo the request,
-  if no 200 follows. A login whose write started and that got neither is **unconfirmed**. It does not end the source, but it slows it
-  down: from the third in a row on, at least **15 minutes** pass before the next login. The count goes up before the first byte is written
+  if no echoed 200 follows (its header is enough). A login whose write started and that got neither is **unconfirmed**. It does not
+  end the source, but it slows it down: from the third in a row on, at least **15 minutes** pass before the next login. The count goes up before the first byte is written
   and only a 200 resets it. In addition at most **4 logins in any 60 s** are sent, accepted ones included (the budget of 5.3). The 3 and
   the 15 minutes are our choice: no source gives the camera's lock-out threshold.
 - **Configurator** (message numbers and XML element names here are **hypotheses from ADR 0002 section 2, to be confirmed or replaced by the
@@ -364,18 +366,22 @@ these rows to it in their PRs):
   lock-out protection; a change of the fingerprint or an admin retry resets it). `credential_rev` belongs to vendor accounts (7.1) and is **not** used here.
 - **Amended by #318 (controller rulings of 2026-12-23; the words above are kept):**
   - **Liveness.** The connection is dead **10 minutes after the last received byte**: the first expiry emits `Lost` and reconnects. The
-    quiet scene of 330 s is below that. The `getSystemInfo` request and the auxiliary lock of 3.4 are **not built by #318**; a follow-up
-    ticket decides about them. TCP keepalive belongs to the egress adapter (#787). Cost: a motion in progress at the expiry closes as
+    quiet scene of 330 s is below that. The `getSystemInfo` request and the auxiliary lock of 3.4 are **not built by #318**; #794
+    decides about them. TCP keepalive belongs to the egress adapter (#787). Cost: a motion in progress at the expiry closes as
     `source_lost`, and until #787 a dead host can take 10 minutes to notice.
   - **Basic.** "Never answered" means: not without the camera's opt-in (ADR 0002 item 15, default off). A challenge that offers a Digest,
-    even one this driver cannot answer, is never answered with Basic. With the opt-in off, a Basic-only camera gives a typed error, no
+    even one this driver cannot answer, is never answered with Basic, and neither is a header that is malformed or cannot be read to
+    its end (it may hide a Digest). With the opt-in off, a Basic-only camera gives a typed error, no
     credential is sent, it is no refusal, and the retries keep the backoff.
   - **Refusal.** A **403** to a request that carried the credential is a refusal like a 401 (note 10.2, Q8: a document says 403 for a wrong
     digest). A 403 before any credential was sent is not. A `stale=true` with the nonce that was just answered is a refusal too.
   - **Unconfirmed logins.** A request with the credential that got neither a 200 nor a refusal (closed, timed out, another status) does not
-    end the source. From the third in a row on, at least **15 minutes** pass before the next one, as in 5.1. The count goes up before the
-    first byte is written, once per attempt, and only a 200 to the credential resets it. Accepted logins are not limited, but the
-    backoff (2 s to 30 s) starts over only after a stream that stayed up for **30 s**, not on the 200.
+    end the source. At most **2** in a row go out quickly: from the second on, at least **15 minutes** pass before the next one. That stays
+    below a camera policy of 3 failed attempts in 30 s (note 10.5); 5.1 keeps its own number. Every request with the credential counts,
+    before its first byte is written, the answer to a `stale=true` too: if that answer would be a third one, it is not sent and the
+    attempt fails without being a refusal. Only a 200 to the credential resets the count. Accepted logins are not limited, but the
+    backoff (2 s to 30 s) starts over only after a stream that stayed up for **30 s**, not on the 200. The credential is looked up before
+    the attempt begins, so a lookup that is dropped with `next` counts as neither a login nor a failure.
   - **Parts.** More than 256 parts in a second end the connection: a part that is not processed might be a stop.
   - **Same connection.** The answer to a challenge goes out on the connection the challenge came on if the camera keeps it open, else on a
     new connection (a new request to the connector).
@@ -426,7 +432,7 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   CHECK (driver BETWEEN 1 AND 255), cred_fp BLOB NOT NULL CHECK (length(cred_fp) = 32), refused_at_ms INTEGER NOT NULL, PRIMARY KEY (camera_id,
   driver)) STRICT` (at most cameras x drivers rows). A session that ends as `CredentialsRefused` writes the fingerprint of the refused credential.
 - **Rule at each attempt.** No row: proceed. A row whose `cred_fp` **equals** the current one: **no connection, no byte** (health
-  `credentials_refused`). A row whose `cred_fp` **differs** (the credential changed): delete the row (the lock-out budget of 5.2 and 5.1 is
+  `credentials_refused`). A row whose `cred_fp` **differs** (the credential changed; amended by #783 below): delete the row (the lock-out budget of 5.2 and 5.1 is
   reset) and proceed with **one** authentication. An **absent** key is created once by `serve` (9.5, under the 7.3 lock); an **unreadable vault or a malformed value** (not 64 lowercase hex) is the
   typed error `FingerprintKeyUnavailable`: the driver does not start (fail closed) and the entry is never overwritten (tests in 9.5).
 - **Admin retry.** `POST /api/v1/cameras/{id}/driver-retry` (`Admin`, CSRF `Always`, empty body; section 10) deletes the camera's refusal
@@ -437,8 +443,13 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   refusal survives a restart (it is a row); deleting the camera removes its rows (cascade); a mutation that forces the comparison "equal" or
   "different" fails one of these; the index and every log are scanned for the seeded password and user name.
 - **Amended by #783 (Baichuan in `serve`) and #784 (Dahua, the same).** The rule at each attempt is in force with this fingerprint, but the table, the vault key
-  and the admin route do not exist yet (#324): the refused fingerprint and a random key live in memory. So a refusal does **not**
-  survive a restart of the service: each start may send the refused credential **once**. The table and the key replace that.
+  and the admin route do not exist yet (#324): the refused fingerprints and a random key live in memory. So a refusal does **not**
+  survive a restart of the service: each start may send a refused credential **once**. The table and the key replace that (#792).
+  **A row that differs is not deleted at the attempt** (this replaces that part of the rule above): a refused credential is not sent
+  again until the camera has **accepted** another one, that is, answered its login and its subscription with 200. A credential that
+  was stored but never reached the camera, or was refused too, frees no earlier one. At most **8** refused fingerprints are kept per
+  camera, and the oldest goes first, so the table needs a row per refused fingerprint, not one per camera and driver. Without a key
+  (no random bytes) no Baichuan or Dahua source is built; `serve` logs it and runs everything else.
 - **Residual:** if the vault (and with it the key) is lost, every fingerprint differs and each refused camera gets **one** extra authentication
   once (open risk 16).
 

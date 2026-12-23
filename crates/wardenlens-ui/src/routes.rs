@@ -477,6 +477,8 @@ mod tests {
             "/archive/a/b",
             "/archive/..",
             "/archive/%2e",
+            "/archive/cam%2Da",
+            "/archive/cam%252Da",
             "/archive/a b",
             "/archive/cam-a/",
             "/archive/cam?x=1",

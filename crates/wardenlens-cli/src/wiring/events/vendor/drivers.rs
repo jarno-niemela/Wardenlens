@@ -44,6 +44,10 @@ where
     fn refuse(&self) {
         self.gate.refuse();
     }
+
+    fn accept(&self) {
+        self.gate.accept();
+    }
 }
 
 impl<C, K, W, M, J> VendorDriver for BaichuanSource<C, K, W, M, J>
@@ -96,6 +100,10 @@ where
 
     fn refuse(&self) {
         self.gate.refuse();
+    }
+
+    fn accept(&self) {
+        self.gate.accept();
     }
 }
 

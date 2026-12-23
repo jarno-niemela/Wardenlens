@@ -33,12 +33,15 @@ pub(super) enum Stored {
 impl CredentialSource for Stored {
     type Error = std::convert::Infallible;
 
-    fn credential(&self, _: &CameraId) -> Result<Option<Credential>, Self::Error> {
+    fn credential(
+        &self,
+        _: &CameraId,
+    ) -> impl Future<Output = Result<Option<Credential>, Self::Error>> + Send {
         match self {
-            Self::Has => Ok(Some(Credential::new(
+            Self::Has => std::future::ready(Ok(Some(Credential::new(
                 USER,
                 SecretString::from(PASSWORD.to_owned()),
-            ))),
+            )))),
             Self::Panics => panic!("a source that panics (synthetic)"),
         }
     }
@@ -324,3 +327,5 @@ pub(super) async fn isolated(protocol: Protocol, failure: Failure) {
     let (_, result) = svc.shutdown().await;
     assert_eq!(result.unwrap(), Stopped::Clean, "{failure:?}");
 }
+
+mod adv_783;

@@ -8,88 +8,13 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use wardenlens_egress::{Resolver, TokioConnector};
 
+use super::both::{VENDORS, Vendor};
 use super::*;
 use crate::test_support::cgi_peer;
 
 const PERIOD: Duration = Duration::from_mins(15);
 /// One second less.
 const ALMOST: Duration = Duration::from_secs(15 * 60 - 1);
-
-#[derive(Debug, Clone, Copy)]
-enum Vendor {
-    Baichuan,
-    Dahua,
-}
-
-const VENDORS: [Vendor; 2] = [Vendor::Baichuan, Vendor::Dahua];
-
-/// A camera that has read a login and not answered it.
-enum Asked<S> {
-    Baichuan(Peer<S>, crate::test_support::baichuan_peer::Request),
-    Dahua(cgi_peer::Peer<S>),
-}
-
-impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Asked<S> {
-    async fn accept(&mut self) {
-        match self {
-            Self::Baichuan(peer, login) => peer.accept(*login).await,
-            Self::Dahua(peer) => peer.accept().await,
-        }
-    }
-
-    async fn refuse(mut self) {
-        match &mut self {
-            Self::Baichuan(peer, login) => {
-                peer.refuse(*login).await;
-                assert!(peer.read().await.is_none(), "the source hangs up");
-            }
-            Self::Dahua(peer) => {
-                peer.refuse().await;
-                assert!(peer.read().await.is_none(), "the source hangs up");
-            }
-        }
-    }
-}
-
-impl Vendor {
-    fn rig(self, denies: bool) -> Rig {
-        match self {
-            Self::Baichuan => rig(denies),
-            Self::Dahua => dahua::rig(denies),
-        }
-    }
-
-    async fn first_login<S>(self, wire: S, password: &str) -> Option<Asked<S>>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    {
-        match self {
-            Self::Baichuan => {
-                let mut peer = Peer::new(wire, AES, password);
-                let login = peer.login_of(USER, password).await;
-                Some(Asked::Baichuan(peer, login))
-            }
-            Self::Dahua => {
-                let mut peer = cgi_peer::Peer::new(wire);
-                peer.ask_for_digest().await;
-                let logs_in = peer.login_or_close(USER, password).await;
-                logs_in.then_some(Asked::Dahua(peer))
-            }
-        }
-    }
-
-    /// The next login of the source. The Dahua driver sends it on a second connection once one
-    /// got no answer.
-    async fn login(self, rig: &mut Rig, password: &str) -> Asked<DuplexStream> {
-        let wire = rig.cameras.recv().await.unwrap();
-        if let Some(asked) = self.first_login(wire, password).await {
-            return asked;
-        }
-        let mut peer = cgi_peer::Peer::new(rig.cameras.recv().await.unwrap());
-        peer.read_login_of(USER, password).await;
-        Asked::Dahua(peer)
-    }
-}
 
 impl Rig {
     /// Stops the source, so that it logs nothing into the next round of a test.
@@ -220,7 +145,8 @@ fn a_refused_credential_is_not_tried_again_by_the_retry_of_denials() {
 }
 
 /// Denials between logins that get no answer do not make the source forget them: wherever the
-/// denials fall, from the third such login in a row on the next one comes 15 minutes later. A
+/// denials fall, from the driver's own limit of
+/// such logins in a row on the next one comes 15 minutes later. A
 /// login that is accepted starts the count again.
 #[test]
 fn denials_do_not_reset_the_count_of_unconfirmed_logins() {
@@ -242,7 +168,7 @@ fn denials_do_not_reset_the_count_of_unconfirmed_logins() {
                 drop(vendor.login(&mut rig, PASSWORD).await);
                 logins.push(Instant::now());
             }
-            for (n, pair) in logins.windows(2).enumerate().skip(2) {
+            for (n, pair) in logins.windows(2).enumerate().skip(vendor.quick() - 1) {
                 let gap = pair[1] - pair[0];
                 assert!(gap >= PERIOD, "{vendor:?} {pattern:?}: {gap:?} after {n}");
             }
@@ -257,7 +183,7 @@ fn denials_do_not_reset_the_count_of_unconfirmed_logins() {
             );
             assert_eq!(
                 log.matching(&["waits 15 minutes"]).len(),
-                logins.len() - 2,
+                logins.len() - (vendor.quick() - 1),
                 "{vendor:?} {pattern:?}: {}",
                 log.text()
             );

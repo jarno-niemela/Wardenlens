@@ -39,12 +39,17 @@ Where the parser accepts each framing quirk (the tolerance, below) is the main b
   only, `-sess`, another `algorithm`, `userhash=true`, a repeated or unreadable parameter, another scheme.
 - **Answer:** `username`, `realm`, `nonce`, `uri`, `algorithm` if given, `qop=auth`, `nc`, `cnonce` (16 random bytes in hex), `response`,
   `opaque` if given (note 10.1). `nc` counts how often this source answered the same nonce in a row, because some cameras issue a nonce
-  again and refuse a repeated count (note 10.3).
-- **Connection:** the answer goes out on the connection of the challenge when the camera keeps it open, else on a new one. If the camera
-  closes such a connection without an answer, the source uses a new connection for every later answer.
-- **`stale=true`** (note 10.3, Q9) with a new nonce is answered once per attempt.
+  again and refuse a repeated count (note 10.3). An answer that was never sent (no second connection) is not counted. Residual: a new
+  source starts at `nc=1`, so a camera that both issues its nonces again and refuses a repeated count would answer it with 401, which
+  ends the source although the password is right (#784).
+- **Connection:** the answer goes out on the connection of the challenge when the camera keeps it open, else on a new one. If the second
+  request of a connection gets no response that can be read (a close, a broken connection, a timeout, a malformed head), the source uses a
+  new connection for every later answer.
+- **`stale=true`** (note 10.3, Q9) with a new nonce is answered once per attempt, if the login limit has room for it (see "Unconfirmed
+  logins"); if not, the attempt fails as `StaleNonce`, which is no refusal.
 - **Basic** (note 10.4) only for a camera whose opt-in is on (`Target::with_allow_basic_auth`, default off, ADR 0002 item 15) and that offers no
-  Digest at all. Without the opt-in the error is `ChallengeError::BasicNotAllowed` and no credential is sent.
+  Digest at all. A header that is malformed or cannot be read to its end may hide a Digest, so it is never answered with Basic
+  (`ChallengeError::Unsupported`). Without the opt-in the error is `ChallengeError::BasicNotAllowed` and no credential is sent.
 
 ### Tolerance (controller ruling #282 on note Q4, amends ADR 0012 5.2)
 | form | accepted how | note |
@@ -116,7 +121,7 @@ A clean end of the body is a failure too (note 3.2).
 | stream up before the delay starts over | 30 s (`MIN_STABLE`) | our choice, core's default |
 
 All deadlines are monotonic. Not built here: TCP keepalive, which the egress adapter sets (#787), and the `getSystemInfo` request of ADR
-0012 5.2 (a follow-up).
+0012 5.2 (#794).
 
 **What the idle timeout costs.** A camera with a quiet scene that sends nothing for 10 minutes is dropped and attached again. A motion
 in progress at that moment closes as `source_lost`, and because the camera sends no state after a reconnect the rest of it is not
@@ -128,15 +133,23 @@ seen until its next edge (ADR 0007 open risk 5). A dead host or a stream that st
 | the connector denies a connection (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; nothing was dialled. `serve` tries a new source 15 minutes later ("In `serve`") |
 | any other connector error, a reset, a close, the closing delimiter | `Refused` | retry |
 | a timeout above | `Timeout` | retry |
-| another status, a 403 before the login included (`Rejected`); a challenge that is not answered (`Challenge`); a bad head, content type or framing; too many parts | `Protocol` | retry |
+| another status, a 403 before the login included (`Rejected`); a challenge that is not answered (`Challenge`); a stale nonce over the login limit (`StaleNonce`); a bad head, content type or framing; too many parts | `Protocol` | retry |
 | no stored credential, or the vault failed (nothing dialled); a user name the header cannot carry (a control character; a colon for Basic); no random bytes; `next` dropped during an attempt (`Abandoned`) | `Other` | retry |
 
+- The credential is looked up before each attempt. A `next` dropped during the lookup is no failure and no login: nothing was dialled,
+  and the next call looks it up again at once.
 - After an end every `next` returns the same error and the connector is not asked again. Only the owner of the source restarts it
-  (#784, ADR 0012 5.4), by building a new one.
-- **Unconfirmed logins.** A request with the credential that got neither a 200 nor a refusal may have been a wrong password. It is
-  counted before its first byte is written, once per attempt. The first two in a row are retried with the backoff; from the third on the
-  next one comes at least 15 minutes later (`UNCONFIRMED_LOGIN_WAIT`): at most 98 in the first 24 hours. Only a 200 to the credential
-  resets the count. `unconfirmed_logins()`, `login_hold()` and `slowed_logins` show it.
+  (#784, ADR 0012 5.4), by building a new one, which tries once.
+- **Unconfirmed logins.** A request with the credential that got neither a 200 nor a refusal may have been a wrong password. Every such
+  request is counted before its first byte is written, the answer to a stale nonce too, because the camera may count both. At most 2
+  go out quickly (`MAX_QUICK_UNCONFIRMED_LOGINS`), which stays below a camera policy of 3 failed attempts in 30 s (note 10.5): from the
+  second in a row on, the next one comes at least 15 minutes later (`UNCONFIRMED_LOGIN_WAIT`), at most 97 in the first 24 hours. Only a
+  200 to the credential resets the count. `unconfirmed_logins()`, `login_hold()` and `slowed_logins` show it. Both numbers are our choice.
+- **Residual: stale nonces after a lost login.** Over the limit a stale nonce is not answered, so a camera that calls the first nonce of
+  every attempt stale comes back only once it accepts a first one. No source shows a Dahua camera that sends `stale=true` (note 10.3, Q9).
+- **Residual: the login limits belong to one source.** They start at zero in a new source, while the camera locks per source address
+  (note 10.5), whatever the channel. Several channels on one host with one wrong password send one refused login each, so the owner of
+  the sources must share or serialise the first logins per host, and stop the others after a refusal (#784).
 - **A camera that accepts and then closes** is not logged in to in a loop: a stream shorter than 30 s, with or without events, does
   not start the delay over. That is at most 163 accepted logins in the first hour (one per 22.5 s, the shortest capped delay).
 - `Lost` is yielded once per connection that had yielded `Connected`, after the signals that arrived before the failure. No `Inactive`
@@ -147,12 +160,15 @@ single camera); an event without an index counts as the target's. A signal is yi
 stamped with the time of the read that completed the part. Other codes and actions are counted (`ignored_events`), other channels too
 (`other_channel_events`). A wall clock outside 2000 to 2099 drops the signal (`unstamped_signals`) and forgets the level, so the next event
 is reported whatever it says. Residual: a `Stop` whose line cannot be read is a counted malformed part, like a heartbeat, and does not
-end the connection.
+end the connection. The level then stays `Active`, so the next `Start` is no change and is not yielded either, until a readable `Stop` or
+the end of the connection; the engine closes the open event at its longest duration (#795).
 
 ### In `serve`
 `crates/wardenlens-cli/src/wiring/events/vendor.rs` (`DahuaEvents`) runs the session, on a task of its own, with the same code as for
 Baichuan (`docs/drivers/wardenlens-baichuan.md`, "In `serve`"): the connector at the default mode, the login read from the vault at every
-attempt, the gate after a refused login (in memory only, so a restart of the service sends the refused credential once more), the new try
+attempt on the blocking pool, one read at a time for both protocols, the gate after a refused login (the latest 8 refused credentials, until
+the camera accepts one; in memory only, so a restart of the service sends a refused credential once more), no source without a fingerprint
+key, the new try
 15 minutes after a denied connection, with the unconfirmed logins carried over, and the log lines, by camera id only. What is particular to Dahua:
 
 - **Which cameras.** Those whose catalogue entry has `[[events]]` with `source = "cgi"` and a port in its `dahua_cgi` protocol. The port is the
@@ -175,9 +191,11 @@ attempt, the gate after a refused login (in memory only, so a restart of the ser
   answer or, with the opt-in, in clear text as Basic (ADR 0012 5.2, note 10). The host is never taken from a response. A camera (or
   something in its place) that chooses the nonce can test passwords offline against the answer (ADR 0012 item 26).
 - Secrets: no `Debug`, error or log line holds the host, port, user name, password, realm, nonce or answer; the crate logs nothing and
-  hyper's own error text is not passed on. The `authorization` value is marked sensitive. **Wiped:** the hash of the password, the answer
-  text, the Basic plain text and base64, and core's `SecretString`. **Not wiped:** the user name, the header value hyper owns and its write
-  buffer, and the hash states of `md-5` and `aws-lc-rs`, which can hold password bytes.
+  hyper's own error text is not passed on. The `authorization` value is marked sensitive. **Wiped:** the MD5 output, the hex
+  text of every hash (the hash of the password too), the answer text and the Basic plain text and base64 (all three reserved in full before
+  they are written, so no copy is left by growing), and core's `SecretString`. **Not wiped:** the user name, the raw SHA-256 output (the
+  type of `aws-lc-rs` cannot be wiped), the hash states of `md-5` and `aws-lc-rs`, which can hold password bytes, and the header value
+  and hyper's write buffer, which hold the answer or, with Basic, the password.
 - Crypto: MD5 from `md-5`, SHA-256 from `aws-lc-rs`, the client nonce from `getrandom`. Base64 is an encoding, written here
   because no base64 crate is among the crate's dependencies in ADR 0012 section 1.
 - Hostile input: everything the camera sends is untrusted. No panic path (no indexing, no `unwrap`; `get`, saturating and
@@ -206,7 +224,7 @@ All synthetic, built from the note's section 12 guidance (lengths computed there
 | `tests/properties.rs` | arbitrary bytes never panic and never exceed the buffer cap; well-formed streams with hostile text agree with an independent model, in the baseline and in every tolerated form (spaced delimiter, LF, no blank line, each `Content-Length` form, action case); splits never change events or counters |
 | `src/challenge/tests.rs` | every challenge form of note 10.1, every refused one, the choice between several, the 1 KiB limit, arbitrary bytes |
 | `src/digest/tests.rs` | the MD5 and SHA-256 example of RFC 7616 3.9.1, escaping, the count (note 10.3), Basic (note 10.4) |
-| `tests/source/` | `DahuaSource` against an in-memory CGI server with a paused clock: `login.rs` (note 2, 3.1, 10), `lockout.rs` (note 10.2, 10.5), `events.rs` (note 3.3, 5, 6, 8.1), `liveness.rs` (note 3.2), `hostile.rs` (limits) |
+| `tests/source/` | `DahuaSource` against an in-memory CGI server with a paused clock: `login.rs` (note 2, 3.1, 10), `lookup.rs` (a held credential lookup), `lockout.rs` (note 10.2, 10.5), `events.rs` (note 3.3, 5, 6, 8.1), `liveness.rs` (note 3.2), `hostile.rs` (limits) |
 | `src/event.rs` unit tests | action words, `data=` stop, malformed bodies (note 5.2, 6) |
 Not covered by a vector, because the note holds no fact for it: an `HTTP/1.0` echo (Q12; the echo is skipped without being read), a reboot (Q10).
 

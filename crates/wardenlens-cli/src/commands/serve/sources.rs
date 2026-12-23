@@ -12,7 +12,7 @@ use wardenlens_index::CameraRecord;
 use wardenlens_ingest::{InstantClock, SplitMixJitter};
 use wardenlens_onvif::{OnvifClient, PullPointSource};
 
-use super::credentials::VaultCredentials;
+use super::credentials::{VaultCredentials, VaultFile};
 use crate::commands::camera::{EventChannel, event_channel};
 use crate::wiring::{
     BaichuanEvents, CameraEvents, DahuaEvents, EventInput, FingerprintKey,
@@ -45,30 +45,34 @@ pub(super) struct Sources<'a> {
     /// onto it with #351 to #353.
     connector: TokioConnector<SystemResolver>,
     credentials: VaultCredentials,
-    key: FingerprintKey,
+    /// `None` when it could not be made: then no vendor source is built (ADR 0012 5.4: without
+    /// it a refusal could not be remembered, so no login is sent).
+    key: Option<FingerprintKey>,
     mono: InstantClock,
 }
 
 impl<'a> Sources<'a> {
-    /// `mono` is the origin of the event clock, shared with the engine.
-    ///
-    /// # Errors
-    /// [`FingerprintKeyUnavailable`].
+    /// `mono` is the origin of the event clock, shared with the engine. A `key` that could not be
+    /// made is logged and costs the Baichuan and Dahua sources only.
     pub(super) fn new(
         config: &Config,
         catalogue: &'a [CatalogueEntry],
         mono: InstantClock,
-    ) -> Result<Self, FingerprintKeyUnavailable> {
+        key: Result<FingerprintKey, FingerprintKeyUnavailable>,
+    ) -> Self {
+        let key = key
+            .inspect_err(|e| tracing::error!(error = %e, "no Baichuan or Dahua event source can be built until the service restarts"))
+            .ok();
         // The default mode of ADR 0014, until #357 passes the receiver of the effective mode
         // here. The sender is dropped: a connector then keeps the last mode.
         let (_, mode) = watch::channel(Mode::Privacy);
-        Ok(Self {
+        Self {
             catalogue,
             connector: TokioConnector::new(mode, SystemResolver),
-            credentials: VaultCredentials::new(config),
-            key: FingerprintKey::random()?,
+            credentials: VaultCredentials::new(VaultFile::new(config)),
+            key,
             mono,
-        })
+        }
     }
 
     /// The camera's event source, or none and the one log line that says so. `position` seeds
@@ -105,7 +109,7 @@ impl<'a> Sources<'a> {
                     port,
                     channel: OWN_CHANNEL,
                 };
-                let source = BaichuanEvents::new(self.parts(camera, target, seed));
+                let source = BaichuanEvents::new(self.parts(camera, target, seed)?);
                 (
                     EventSource::Baichuan,
                     CameraEvents::Baichuan(Box::new(source)),
@@ -119,7 +123,7 @@ impl<'a> Sources<'a> {
                     u32::from(index),
                 )
                 .with_allow_basic_auth(record.allow_basic_auth());
-                let source = DahuaEvents::new(self.parts(camera, target, seed));
+                let source = DahuaEvents::new(self.parts(camera, target, seed)?);
                 (EventSource::Cgi, CameraEvents::Dahua(Box::new(source)))
             }
             EventChannel::NotListed => {
@@ -146,24 +150,29 @@ impl<'a> Sources<'a> {
         })
     }
 
-    /// What the source of a vendor protocol gets besides its target.
+    /// What the source of a vendor protocol gets besides its target, or none and one log line.
     fn parts<T>(
         &self,
         camera: &CameraId,
         target: T,
         seed: u64,
-    ) -> VendorParts<T, TokioConnector<SystemResolver>, VaultCredentials, SystemClock, InstantClock>
-    {
-        VendorParts {
+    ) -> Option<
+        VendorParts<T, TokioConnector<SystemResolver>, VaultCredentials, SystemClock, InstantClock>,
+    > {
+        let Some(key) = &self.key else {
+            tracing::warn!(camera = %camera, "no event source: the key of the camera-credential fingerprints could not be made");
+            return None;
+        };
+        Some(VendorParts {
             camera: camera.clone(),
             target,
             connector: self.connector.for_camera(camera.clone()),
             credentials: self.credentials.clone(),
-            key: self.key.clone(),
+            key: key.clone(),
             wall: SystemClock,
             mono: self.mono,
             seed,
-        }
+        })
     }
 }
 

@@ -69,7 +69,8 @@ pub(crate) use self::driver::{CameraEvents, EventDriver};
 pub(crate) use self::hub::{BroadcastFeed, Hub};
 pub(crate) use self::maintenance::Cadence;
 pub(crate) use self::vendor::{
-    BaichuanEvents, DahuaEvents, FingerprintKey, FingerprintKeyUnavailable, Parts as VendorParts,
+    BaichuanEvents, BlockingLookup, DahuaEvents, FingerprintKey, FingerprintKeyUnavailable,
+    OneAtATime, Parts as VendorParts,
 };
 pub(crate) use self::writer::Fault;
 use super::index::SharedIndex;

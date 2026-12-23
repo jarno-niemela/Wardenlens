@@ -210,6 +210,37 @@ fn unreadable() -> Vec<(&'static str, String, Want)> {
         ),
         ("other truncated", event(OTHER, &status(16, "z")), Nothing),
         ("AItype truncated", event(OURS, &ai), Level(false)),
+        ("none, then MD", event(OURS, &format!("{stop}{md}")), Ends),
+        ("MD, then none", event(OURS, &format!("{md}{stop}")), Ends),
+        ("none twice", event(OURS, &stop.repeat(2)), Ends),
+        ("MD three times", event(OURS, &md.repeat(3)), Ends),
+        (
+            "two statuses beside MD",
+            event(OURS, &stop.repeat(2)) + &event(OURS, &md),
+            Level(true),
+        ),
+        (
+            "other, two statuses",
+            event(OTHER, &stop.repeat(2)),
+            Nothing,
+        ),
+        (
+            "ours, then other",
+            event(&[OURS, OTHER].concat(), &stop),
+            Ends,
+        ),
+        (
+            "other, then ours",
+            event(&[OTHER, OURS].concat(), &stop),
+            Ends,
+        ),
+        ("ours twice", event(&OURS.repeat(2), &md), Ends),
+        ("other twice", event(&OTHER.repeat(2), &md), Ends),
+        (
+            "two channels beside MD",
+            event(&[OTHER, OURS].concat(), &stop) + &event(OURS, &md),
+            Level(true),
+        ),
         ("128 events", full.clone(), Nothing),
         ("ours is event 129", full + &event(OURS, &stop), Ends),
     ]
@@ -432,10 +463,13 @@ fn a_binary_announcement_is_counted_and_its_payload_never_read() {
         let mut bytes = header.to_bytes();
         bytes.extend(ext.bytes().chain(payload.bytes()));
         camera.send(&bytes).await;
-        camera.motion(false).await;
-        assert_eq!(r.item().await, motion(false, r.now()));
+        // The payload says motion and is not believed: it may be anything, a stop included.
+        assert_eq!(r.item().await, lost(r.now()));
+        assert_eq!(r.src.last_error(), Some(&SessionError::UnreadableEvent));
         assert_eq!(r.src.counters().binary_messages, 1);
+        camera.closed().await;
         // An extension that announces no binary payload hides nothing.
+        let mut camera = r.connect().await;
         let plain = ext.replace(">1<", ">0<");
         let mut bytes = header.to_bytes();
         bytes.extend(plain.bytes().chain(payload.bytes()));

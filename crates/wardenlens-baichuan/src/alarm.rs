@@ -52,6 +52,10 @@ pub struct AlarmEvent {
     pub status: Vec<StatusToken>,
     /// Whether `status` tokens were dropped, so the list is not complete. `MD` is never dropped.
     pub status_truncated: bool,
+    /// Whether the event has more than one `status`; `status` holds the first.
+    pub status_repeated: bool,
+    /// Whether the event has more than one `channelId`; `channel_id` holds the first.
+    pub channel_repeated: bool,
     /// `AItype` tokens.
     pub ai_types: Vec<AiToken>,
     /// `recording`, when present and 0 or 1.
@@ -148,6 +152,7 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Result<AlarmEven
     let mut recording = None;
     let mut time_stamp = None;
     let mut seen = [false; 5];
+    let mut repeated = [false; 5];
     for c in doc.children(node) {
         let slot = match doc.name(c) {
             "channelId" => 0,
@@ -162,6 +167,9 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Result<AlarmEven
         };
         if let Some(s) = seen.get_mut(slot) {
             if *s {
+                if let Some(r) = repeated.get_mut(slot) {
+                    *r = true;
+                }
                 acc.ignored_elements = acc.ignored_elements.saturating_add(1);
                 continue;
             }
@@ -186,9 +194,12 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Result<AlarmEven
     acc.dropped_tokens = acc.dropped_tokens.saturating_add(status_dropped);
     let channel_id = channel_id.ok_or(None)?;
     let status = status.ok_or(Some(channel_id))?;
+    let [channel_repeated, status_repeated, ..] = repeated;
     Ok(AlarmEvent {
         channel_id,
         status_truncated: status_dropped > 0,
+        status_repeated,
+        channel_repeated,
         status: status
             .into_iter()
             .map(|t| {

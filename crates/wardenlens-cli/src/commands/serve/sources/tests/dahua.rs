@@ -51,7 +51,7 @@ fn a_refused_dahua_login_waits_for_the_vault_to_change() {
         stored(&site, PASSWORD);
         let (listener, probe) = listeners();
         let record = camera_record("/cam/realmonitor?channel=3&subtype=0", false);
-        let (mut received, task) = run_record(&site, entry(port(&listener)), &record);
+        let (mut received, task, credentials) = run_record(&site, entry(port(&listener)), &record);
 
         let mut peer = camera(&listener).await;
         peer.login_of(USER, PASSWORD).await;
@@ -65,11 +65,10 @@ fn a_refused_dahua_login_waits_for_the_vault_to_change() {
         }
 
         tokio::time::pause();
+        settled(&credentials).await;
         for _ in 0..10 {
             tokio::time::advance(Duration::from_secs(30)).await;
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
+            settled(&credentials).await;
         }
         assert_eq!(connections_waiting(&probe), 0);
         assert_eq!(
@@ -124,7 +123,7 @@ fn basic_is_sent_only_with_the_opt_in_of_the_camera() {
             let (listener, _probe) = listeners();
             let record = camera_record("/cam?channel=1", basic);
             assert_eq!(record.allow_basic_auth(), basic);
-            let (_received, task) = run_record(&site, entry(port(&listener)), &record);
+            let (_received, task, _) = run_record(&site, entry(port(&listener)), &record);
             let mut peer = camera(&listener).await;
             assert_eq!(peer.basic_login().await, want, "opt-in {basic}");
             task.abort();
@@ -139,7 +138,7 @@ fn a_camera_without_a_channel_gets_no_source_and_one_line() {
         let log = ThreadLog::start();
         let site = Site::new();
         let catalogue = [entry(8123)];
-        let sources = Sources::new(&site.config, &catalogue, InstantClock::new()).unwrap();
+        let sources = sources_of(&site, &catalogue);
         let host = Host::new("192.0.2.10").unwrap();
         let input = sources.build(&camera_record("/s1?channel=0", false), (&host, None), 0);
         assert!(input.is_none());
@@ -157,7 +156,7 @@ fn the_connector_of_a_dahua_source_runs_at_the_default_mode() {
         let site = Site::new();
         stored(&site, PASSWORD);
         let catalogue = [entry(9)];
-        let sources = Sources::new(&site.config, &catalogue, InstantClock::new()).unwrap();
+        let sources = sources_of(&site, &catalogue);
         let host = Host::new("11.0.0.1").unwrap();
         let mut input = sources
             .build(&camera_record("/s1?channel=1", false), (&host, None), 0)
@@ -174,7 +173,7 @@ fn close_ends_the_session_of_a_source_that_is_still_held() {
         stored(&site, PASSWORD);
         let (listener, _probe) = listeners();
         let catalogue = [entry(port(&listener))];
-        let sources = Sources::new(&site.config, &catalogue, InstantClock::new()).unwrap();
+        let sources = sources_of(&site, &catalogue);
         let host = Host::new("127.0.0.1").unwrap();
         let record = camera_record("/s1?channel=1", false);
         let mut source = sources.build(&record, (&host, None), 0).unwrap().source;

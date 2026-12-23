@@ -83,6 +83,36 @@ fn quotes_and_backslashes_are_escaped_in_the_header_and_not_in_the_hash() {
     assert!(got.ends_with(&format!("response=\"{response}\"")), "{got}");
 }
 
+/// The text never grows past what was reserved: growing would leave a copy behind that is not
+/// wiped.
+#[test]
+fn the_answer_text_is_never_reallocated() {
+    for algorithm in [None, Some(Algorithm::Md5), Some(Algorithm::Sha256)] {
+        for text in ["", "a", "\"", &"\"\\".repeat(500), &"\"".repeat(1_000)] {
+            for opaque in [None, Some(text.into())] {
+                let c = DigestChallenge {
+                    realm: text.into(),
+                    nonce: text.into(),
+                    opaque,
+                    algorithm,
+                    stale: false,
+                };
+                let out = digest_text(
+                    &c,
+                    &login(text, "p"),
+                    "GET",
+                    text,
+                    u32::MAX,
+                    text.as_bytes(),
+                );
+                let reserved = answer_bound(&c, text.as_bytes(), text, text.as_bytes());
+                assert_eq!(out.capacity(), reserved);
+                assert!(out.len() <= reserved);
+            }
+        }
+    }
+}
+
 #[test]
 fn the_nonce_count_is_eight_hex_digits() {
     let Ok(Offer::Digest(c)) = select([rfc_challenge("MD5").as_bytes()].into_iter(), false) else {

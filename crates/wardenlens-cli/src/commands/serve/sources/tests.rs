@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
-use wardenlens_core::camera::{CameraId, ModelRef, RtspPath, StreamSet};
+use wardenlens_core::camera::{CameraId, CredentialSource, ModelRef, RtspPath, StreamSet};
 use wardenlens_core::events::{EventKind, SignalSource, SignalState, SourceItem};
 
 use super::super::tests::Site;
@@ -20,6 +20,28 @@ mod dahua;
 
 const USER: &str = "user-7Qx";
 const PASSWORD: &str = "pass-7Qx";
+
+/// The sources as `serve` makes them.
+fn sources_of<'a>(site: &Site, catalogue: &'a [CatalogueEntry]) -> Sources<'a> {
+    Sources::new(
+        &site.config,
+        catalogue,
+        InstantClock::new(),
+        FingerprintKey::random(),
+    )
+}
+
+/// Returns when the source has done all it can before the clock moves: the reads take turns, so the
+/// reads that were asked for before this one have ended, and no vault handle is open.
+async fn settled(credentials: &VaultCredentials) {
+    let camera = CameraId::new("cam-a").unwrap();
+    for _ in 0..2 {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        credentials.credential(&camera).await.unwrap();
+    }
+}
 
 fn record(id: &str, model: ModelRef) -> CameraRecord {
     CameraRecord::new(
@@ -37,7 +59,7 @@ fn record(id: &str, model: ModelRef) -> CameraRecord {
 fn every_catalogue_entry_gets_the_source_its_events_table_names() {
     let site = Site::new();
     let catalogue = crate::commands::camera::catalogue().unwrap();
-    let sources = Sources::new(&site.config, &catalogue, InstantClock::new()).unwrap();
+    let sources = sources_of(&site, &catalogue);
     let host = Host::new("192.0.2.10").unwrap();
     let mut built = Vec::new();
     for entry in &catalogue {
@@ -104,19 +126,22 @@ fn listeners() -> (TcpListener, std::net::TcpListener) {
 }
 
 /// Runs the source `serve` would build for a camera on loopback until it has yielded two items,
-/// then closes it.
-fn run_source(site: &Site, port: u16) -> (UnboundedReceiver<SourceItem>, JoinHandle<()>) {
+/// then closes it. The credentials are the source's own, on the same queue.
+fn run_source(site: &Site, port: u16) -> Running {
     let record = record("cam-a", ModelRef::new("acme", "m1").unwrap());
     run_record(site, synthetic_entry(port), &record)
 }
 
-fn run_record(
-    site: &Site,
-    entry: CatalogueEntry,
-    record: &CameraRecord,
-) -> (UnboundedReceiver<SourceItem>, JoinHandle<()>) {
+type Running = (
+    UnboundedReceiver<SourceItem>,
+    JoinHandle<()>,
+    VaultCredentials,
+);
+
+fn run_record(site: &Site, entry: CatalogueEntry, record: &CameraRecord) -> Running {
     let catalogue = [entry];
-    let sources = Sources::new(&site.config, &catalogue, InstantClock::new()).unwrap();
+    let sources = sources_of(site, &catalogue);
+    let credentials = sources.credentials.clone();
     let host = Host::new("127.0.0.1").unwrap();
     let mut source = sources.build(record, (&host, None), 0).unwrap().source;
     let (items, received) = unbounded_channel();
@@ -126,7 +151,7 @@ fn run_record(
         }
         source.close().await;
     });
-    (received, task)
+    (received, task, credentials)
 }
 
 /// Acceptance, with everything as in production but the camera and its port: a refused login is
@@ -153,7 +178,8 @@ fn a_refused_login_waits_for_the_vault_to_change() {
         };
         store(PASSWORD);
         let (listener, probe) = listeners();
-        let (mut received, task) = run_source(&site, listener.local_addr().unwrap().port());
+        let (mut received, task, credentials) =
+            run_source(&site, listener.local_addr().unwrap().port());
 
         let mut peer = camera(&listener, PASSWORD).await;
         let login = peer.login_of(USER, PASSWORD).await;
@@ -167,11 +193,10 @@ fn a_refused_login_waits_for_the_vault_to_change() {
         }
 
         tokio::time::pause();
+        settled(&credentials).await;
         for _ in 0..10 {
             tokio::time::advance(Duration::from_secs(30)).await;
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
+            settled(&credentials).await;
         }
         assert_eq!(connections_waiting(&probe), 0);
         assert_eq!(log.matching(&["egress", "allow"]).len(), 1, "one request");
@@ -245,7 +270,7 @@ fn the_connector_runs_at_the_default_mode() {
             None,
         );
         let catalogue = [synthetic_entry(9)];
-        let sources = Sources::new(&site.config, &catalogue, InstantClock::new()).unwrap();
+        let sources = sources_of(&site, &catalogue);
         let mut input = sources
             .build(
                 &record("cam-a", ModelRef::new("acme", "m1").unwrap()),

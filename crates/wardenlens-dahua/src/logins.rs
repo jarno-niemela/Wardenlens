@@ -1,17 +1,19 @@
 //! How often this source may send a credential without a clear answer (ADR 0012 5.2, amended by
-//! #318; the rule of 5.1 for Baichuan).
+//! #318).
 //!
-//! A camera locks out after some number of failed logins (note 10.5, Q11). A refusal the camera
-//! spells out ends the source; this module bounds the rest. A login is **unconfirmed** when its
-//! request started and neither a 200 nor a refusal came: that may be a wrong password or a flaky
-//! link, so the source slows down instead of ending. Accepted logins are not limited here: the
-//! backoff, which only a stable stream resets, spaces them.
+//! A camera locks out after some number of failed logins; the example policy of note 10.5 is 3 in
+//! 30 s. A refusal the camera spells out ends the source; this module bounds the rest. A login is
+//! one request with the credential. It is **unconfirmed** when it started and neither a 200 nor a
+//! refusal came: that may be a wrong password or a flaky link, so the source slows down instead of
+//! ending. A login whose nonce the camera called stale is unconfirmed too, because the camera may
+//! count it. Accepted logins are not limited here: the backoff, which only a stable stream resets,
+//! spaces them.
 
 use wardenlens_core::time::{DurationMs, MonoMs};
 
 /// Unconfirmed logins in a row after which the source waits [`UNCONFIRMED_LOGIN_WAIT`] (our
-/// choice, the same as for Baichuan).
-pub const MAX_QUICK_UNCONFIRMED_LOGINS: u32 = 3;
+/// choice: one below the 3 attempts of note 10.5's example policy).
+pub const MAX_QUICK_UNCONFIRMED_LOGINS: u32 = 2;
 /// Shortest time from an unconfirmed login to the next one, from the
 /// [`MAX_QUICK_UNCONFIRMED_LOGINS`]th in a row on (our choice).
 pub const UNCONFIRMED_LOGIN_WAIT: DurationMs = DurationMs::from_secs(15 * 60);
@@ -31,7 +33,7 @@ enum Attempt {
 #[derive(Debug, Default)]
 pub(crate) struct Logins {
     attempt: Option<Attempt>,
-    /// Attempts in a row that sent a login and got no 200, the one in flight included.
+    /// Logins in a row that got no 200, the one in flight included.
     unconfirmed: u32,
     last: Option<MonoMs>,
 }
@@ -42,13 +44,10 @@ impl Logins {
         self.attempt = Some(Attempt::BeforeLogin);
     }
 
-    /// Call right before the request with the credential is written: an attempt that is cancelled
-    /// during the write has sent it for all we know. The second answer of one attempt (after
-    /// `stale=true`) is not counted again.
+    /// Call right before each request with the credential is written: an attempt that is cancelled
+    /// during the write has sent it for all we know.
     pub(crate) fn sending(&mut self, now: MonoMs) {
-        if self.attempt != Some(Attempt::Sent) {
-            self.unconfirmed = self.unconfirmed.saturating_add(1);
-        }
+        self.unconfirmed = self.unconfirmed.saturating_add(1);
         self.attempt = Some(Attempt::Sent);
         self.last = Some(now);
     }

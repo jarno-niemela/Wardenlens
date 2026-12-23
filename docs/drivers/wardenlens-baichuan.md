@@ -60,8 +60,9 @@ of the note). A choice is never made by reading the sources the note cites.
 
 A reply is matched to its request by message id, channel byte and number (note 3.3); one that does not match is skipped
 and counted. One exception: while the login is unanswered, a message 1 with a 24-byte header and a status other than 200 that
-does not match is also remembered, and is the refusal if the attempt ends without a 200 (Q1 and Q3 are unmeasured, so a camera
-may echo less than we expect).
+does not match is also remembered, and is the refusal if the attempt ends without a 200 that does match (Q1 and Q3 are
+unmeasured, so a camera may echo less than we expect). The header of that 200 is enough to clear it; if the body is cut off, the
+login stays unconfirmed.
 
 ## Limits
 
@@ -96,7 +97,7 @@ text), and `EncodeError`.
 | state | does | leaves by |
 |---|---|---|
 | waiting | sleeps until the retry core's connection state chose, or until the login limits allow the next login (`login_hold()`) if that is later | connecting |
-| connecting | reads the credential, asks the connector (purpose `camera`, a new request every time) | nonce; a failure |
+| connecting | waits for the credential, asks the connector (purpose `camera`, a new request every time) | nonce; a failure |
 | nonce | sends message 1 asking for level `12`, records the level the camera chose | login; a failure |
 | login | wipes the credential after the digests, sends the login **once** | subscribing on 200; **ended** on any other answer; a failure (unconfirmed login) |
 | subscribing | sends message 31 | live on 200 (yields `Connected`); a failure |
@@ -110,6 +111,7 @@ text), and `EncodeError`.
 | idle before message 93 | 30 s after the last whole frame (`IDLE_BEFORE_KEEP_ALIVE`) | ADR 0012 5.1, note 7.6 |
 | answer to message 93 | 10 s (`KEEP_ALIVE_REPLY_TIMEOUT`); any whole frame will do | ADR 0012 5.1; "any frame" is our choice |
 | one write | 10 s (`WRITE_TIMEOUT`) | our choice |
+| the one read after a login write that failed or timed out | 100 ms | our choice: only for an answer that has already arrived |
 | logout and end of stream in `close`, each | 1 s (`CLOSE_TIMEOUT`) | our choice |
 | retry delay | 2 s doubling to 30 s with core's jitter; the count starts over after 30 s up | ADR 0012 5.1; core `ConnectionPolicy` |
 
@@ -121,13 +123,14 @@ a socket, so that belongs to the egress adapter (#787).
 |---|---|---|
 | login answered with a status other than 200 (`LoginRefused`), judged from the first 20 header bytes: the body may be missing or over the cap | `Auth` | ends: `SourceError::CredentialsRefused` |
 | login answered without a status: a 20-byte header or an unknown class (`LoginNotAccepted`) | `Auth` | ends: `SourceError::CredentialsRefused` |
-| a status other than 200 on a message 1 that does not match the login, and then no 200 (`LoginRefused`) | `Auth` | ends: `SourceError::CredentialsRefused` |
+| a status other than 200 on a message 1 that does not match the login, and then no matching 200 (`LoginRefused`) | `Auth` | ends: `SourceError::CredentialsRefused` |
 | the connector denies the request (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; no connection was made. `serve` tries a new session 15 minutes later ("In `serve`") |
 | any other connector error, reset, close between frames | `Refused` | retry |
 | a timeout above | `Timeout` | retry |
 | a refused header (over the cap, bad magic, end of stream inside a frame), level, nonce or body; a non-200 reply to 31 or 93; a reply to the nonce request in the wrong form; a push that may have hidden a stop (`PushDropped`, `UnreadableEvent`) | `Protocol` | retry |
 | no stored credential, or the vault failed | `Other` | retry, nothing dialled |
 | `next` was dropped during an attempt and called again (`Abandoned`) | `Other` | retry, after the same waits |
+| `next` was dropped while message 93 was written and called again (`KeepAliveAbandoned`) | `Other` | retry |
 
 - After an end the state reads `Degraded` with the kind and a retry that is never due. Only the owner of the source
   restarts it (ADR 0012 5.4), by building a new one; "In `serve`" says when.
@@ -140,9 +143,15 @@ a socket, so that belongs to the egress adapter (#787).
   failures before the login is written neither count nor reset. `unconfirmed_logins()` is the count, `login_hold()` the time
   before which nothing is sent, and `slowed_logins` counts the long waits. A camera that accepts and then drops is held by the
   limit of 4 logins in 60 s.
+- **A refusal during the login write** is final too: when the write fails or times out, what has already arrived is judged.
+- **The login limits live in one source** and start at zero in a new one. An owner must not rebuild a source freely, and never by
+  itself after `CredentialsRefused`: each new source may send a few logins at once again.
+- **A refusal in flight can be lost** when `next` is dropped after the camera sent it and before the source read it. The login then
+  counts as unconfirmed, so the limits above bound how often it is sent again. A refusal that was read is kept, also through `close`.
 - **A push that may have been a stop is never lost silently.** The session ends, so `Lost` closes the event, when a message 33 is
-  over the frame rate, when its body is not a bounded XML document, and when no event of the channel says `MD` and an event that is
-  or may be of the channel has no usable `channelId` or `status`, has a truncated `status` list, or is past the 128th. `MD` is
+  over the frame rate, when it announces a binary payload (which is counted and never read), when its body is not a bounded XML
+  document, and when no readable event of the channel says `MD` and an event that is or may be of the channel has no usable
+  `channelId` or `status`, has more than one of either, has a truncated `status` list, or is past the 128th. `MD` is
   kept wherever it stands in the list. An unusable event of another channel is only counted.
 - `Lost` is yielded once per connection that had yielded `Connected`. No `Inactive` is made up: the engine closes an open
   event as `source_lost` (ADR 0007 section 4).
@@ -161,7 +170,8 @@ zeros). XML whitespace (space, tab, CR, LF) around the digits is indentation and
 as whitespace in the crate (U+00A0, U+0085, U+3000 and the rest are refused).
 
 A message id outside the subset is `Opened::Skipped(id)`: counted, body never decrypted or parsed (note 10.1).
-Unknown XML elements, unknown tokens and a binary-data extension are ignored and counted, never fatal.
+Unknown XML elements and unknown tokens are ignored and counted, never fatal. A binary-data extension is counted, never switches the
+session to binary mode (note 4), and on a message 33 ends the session, which is our choice (above).
 
 ### In `serve`
 
@@ -179,12 +189,19 @@ Unknown XML elements, unknown tokens and a binary-data extension are ignored and
   The unconfirmed logins of the replaced sessions still count: when they and those of the new one are 3 or more in a row, `serve` holds
   the next login back for 15 minutes where the new session alone would not. A refused login stays refused.
 - **Credential.** `cam:<id>:credential`, read from the vault at every attempt, so a changed one needs no restart. The key
-  file and the vault are opened for each read.
+  file and the vault are opened for each read. Reads run on the blocking pool, **one at a time** in the process, and a read
+  waits at most 4 s, its turn included (`LOOKUP_WAIT`). Then the vault counts as busy: a failure of kind `Other`, so the
+  backoff, nothing dialled. A stop does not wait for a read; an abandoned one ends in the pool, and the next waits for that.
 - **Refused login.** The session is replaced by a new one behind a gate that compares the stored credential, as the keyed
-  fingerprint of ADR 0012 5.4, with the refused one at every reconnect tick. While they are equal nothing is dialled; a
-  different one is tried. The fingerprint is in memory only: **after a restart of the service the refused credential is sent
-  once more.** There is no admin retry yet (#324). A credential that is changed while the session waits out unconfirmed
-  logins is used when that wait is over, up to 15 minutes later.
+  fingerprint of ADR 0012 5.4, with the refused ones at every reconnect tick. While it is one of them nothing is dialled; a
+  different one is tried. The latest 8 refused ones are kept until the camera **accepts** a login and its subscription: a
+  credential that was stored but never tried, or was refused too, does not free an earlier one. They are in memory only:
+  **after a restart of the service a refused credential is sent once more.** There is no admin retry yet (#324). A credential
+  that is changed while the session waits out unconfirmed logins is used when that wait is over, up to 15 minutes later. **The login limits start over** in the session built after a
+  refusal, so a credential changed right then can add its own quick logins to those of the old one, more than 4 in 60 s
+  together (#793).
+- **No fingerprint key.** If the system gives no random bytes for it at start-up, an error is logged, these cameras get no
+  event source (a warning each), and everything else runs.
 - **Log**, by camera id: an error for a refused login; a warning for each unconfirmed login, which says so when the next one
   waits 15 minutes; one warning when the credential is missing or unreadable; a debug line for each downgraded login.
 - **Stop.** `close` runs on a clean stop, for all cameras at once, inside the shutdown deadline.
@@ -235,7 +252,6 @@ credential. Each test names its note section in a comment.
 | `crates/wardenlens-baichuan/tests/adversary.rs` | verifier tests: status case, idle events, second root, `+80`, `Debug` of a login frame |
 | `crates/wardenlens-baichuan/tests/adversary_r2.rs` | verifier tests: non-XML spaces in numbers and outside the root, declaration after whitespace, whitespace cap boundary, CDATA beside children, child-lookup cost ratios (TEST-5(c): alternating samples, minimum of seven, 1 ms floor, bound 10x) |
 | `crates/wardenlens-baichuan/tests/source/` | the session against a scripted in-memory camera built from the codec, on a paused clock: `events.rs` (7.3, 7.2, 4, 10.1), `login.rs` (6.1, 6.2, 5.1, 9.1, 9.3, 3.3, 3.4, every ending of the source), `liveness.rs` (7.6, 7.7, timeouts, backoff, a dripping peer), `lockout.rs` (6.1 step 4, 3.2, 3.3: every reply that ends the source, and exact login times over a simulated day), `adversary_317.rs` (verifier tests), `hostile.rs` (3.6, 10.2, truncation at every byte, the frame rate, a flood, arbitrary input) |
-
 | `crates/wardenlens-cli/src/wiring/events/baichuan/tests.rs`, `crates/wardenlens-cli/src/commands/serve/sources/tests.rs`, `crates/wardenlens-cli/src/wiring/tests/baichuan_783.rs` | the session as `serve` runs it, against a fake camera built from the codec (6.1, 7.2, 7.3, 7.7), in memory and on loopback |
 
 The empty-password key vector was computed with `openssl enc -aes-128-cfb` from the key string of note 9.3, independent of
@@ -245,7 +261,7 @@ the crate.
 
 Refused or ignored, and how it is counted: the reversed magic and any class other than the four of note 3.2 (the
 `HeaderError`); the legacy login (never built); UDP transport and message 234 (out of scope, note 1 and 7.6); video, audio
-and binary payloads (`parse_extension` reports `binary_data`, the session counts it); every message id outside the subset
+and binary payloads (`parse_extension` reports `binary_data`; on a message 33 the session counts it and ends); every message id outside the subset
 (`Opened::Skipped`); elements not modelled in messages 33, 37 and the login reply (`ignored_elements`,
 `unmodelled_elements`, `ignored_children`); a reply level `03` (the session refuses it); person, vehicle and animal events from `AItype` (#78); status
 codes 201 and 300 on a login reply (`LoginStatus::Unexpected`, note 3.4).

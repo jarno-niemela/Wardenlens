@@ -1,8 +1,8 @@
 //! From nothing to an open event stream: connect, ask, answer the challenge (note 2, 3, 10).
 //!
 //! A credential is sent at most once per attempt, twice when the camera calls the first nonce
-//! stale. A 401 or 403 to it is final (ADR 0012 5.2, amended by #318). How often it is sent
-//! across attempts is bounded by [`crate::logins`].
+//! stale and the login limit has room for it. A 401 or 403 to it is final (ADR 0012 5.2, amended
+//! by #318). How often it is sent across attempts is bounded by [`crate::logins`].
 
 use http_body_util::Empty;
 use hyper::body::{Bytes, Incoming};
@@ -10,7 +10,7 @@ use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue, WWW_AUTHENTI
 use hyper::{Request, Response};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
-use wardenlens_core::camera::{Credential, CredentialSource};
+use wardenlens_core::camera::Credential;
 use wardenlens_core::mode::{Connector, EgressPurpose, EgressRequest};
 use wardenlens_core::time::{Clock, DurationMs, MonotonicClock};
 
@@ -42,22 +42,32 @@ pub(crate) struct Memory {
     pub(crate) logins: Logins,
     /// The nonce answered last and how often. Some cameras issue the same nonce again and refuse
     /// a repeated count (note 10.3).
-    answered: Option<(Vec<u8>, u32)>,
-    /// The camera closed a connection instead of answering its second request: from then on the
-    /// answer to a challenge goes out on a new connection.
+    answered: Option<NonceCount>,
+    /// The second request of a connection got no response that could be read (a close, a broken
+    /// connection, a timeout or a malformed head): from then on the answer to a challenge goes
+    /// out on a new connection.
     never_reuse: bool,
 }
 
+/// A nonce and how often it was answered.
+type NonceCount = (Vec<u8>, u32);
+
 impl Memory {
-    /// The nonce count of the next answer to `nonce`.
-    fn count(&mut self, nonce: &[u8]) -> u32 {
-        let count = match &self.answered {
+    /// The nonce count of the next answer to `nonce`. It is used up only when that answer is
+    /// sent.
+    fn next_count(&self, nonce: &[u8]) -> u32 {
+        match &self.answered {
             Some((last, count)) if last == nonce => count.saturating_add(1),
             _ => 1,
-        };
-        self.answered = Some((nonce.to_vec(), count));
-        count
+        }
     }
+}
+
+/// The answer to a challenge, ready to be sent.
+struct Answer {
+    authorization: HeaderValue,
+    /// What it uses up when it is sent; `None` for Basic.
+    count: Option<NonceCount>,
 }
 
 /// An open event stream. Its response head was a 200.
@@ -84,15 +94,10 @@ where
     W: Clock,
     M: MonotonicClock,
 {
-    pub(crate) async fn run<K: CredentialSource>(
+    pub(crate) async fn run(
         mut self,
-        credentials: &K,
+        credential: Credential,
     ) -> Result<EventStream<C::Stream>, SessionError> {
-        let credential = match credentials.credential(&self.target.camera) {
-            Ok(Some(credential)) => credential,
-            Ok(None) => return Err(SessionError::NoCredential),
-            Err(_) => return Err(SessionError::CredentialUnavailable),
-        };
         let mut http = self.dial().await?;
         let asked = ask(&mut http, self.request(None)?).await?;
         match asked.status().as_u16() {
@@ -101,12 +106,15 @@ where
             status => return Err(SessionError::Rejected(status)),
         }
         let offer = self.offer(&asked)?;
-        let authorization = match &offer {
+        let answer = match &offer {
             Offer::Digest(challenge) => self.digest(challenge, &credential)?,
-            Offer::Basic => basic_authorization(&credential)?,
+            Offer::Basic => Answer {
+                authorization: basic_authorization(&credential)?,
+                count: None,
+            },
         };
         let reusable = self.reusable(http, asked).await;
-        let (http, answered) = self.log_in(reusable, authorization).await?;
+        let (http, answered) = self.log_in(reusable, answer).await?;
         let Offer::Digest(first) = offer else {
             return accepted(http, answered);
         };
@@ -120,9 +128,13 @@ where
             }
             _ => return accepted(http, answered),
         };
-        let authorization = self.digest(&second, &credential)?;
+        // The camera may still count the first answer as a failed login.
+        if self.memory.logins.slowed() {
+            return Err(SessionError::StaleNonce);
+        }
+        let answer = self.digest(&second, &credential)?;
         let reusable = self.reusable(http, answered).await;
-        let (http, answered) = self.log_in(reusable, authorization).await?;
+        let (http, answered) = self.log_in(reusable, answer).await?;
         accepted(http, answered)
     }
 
@@ -165,13 +177,18 @@ where
     }
 
     fn digest(
-        &mut self,
+        &self,
         challenge: &DigestChallenge,
         credential: &Credential,
-    ) -> Result<HeaderValue, SessionError> {
-        let count = self.memory.count(&challenge.nonce);
+    ) -> Result<Answer, SessionError> {
+        let count = self.memory.next_count(&challenge.nonce);
         let nonce = client_nonce()?;
-        digest_authorization(challenge, credential, METHOD, TARGET, count, &nonce)
+        Ok(Answer {
+            authorization: digest_authorization(
+                challenge, credential, METHOD, TARGET, count, &nonce,
+            )?,
+            count: Some((challenge.nonce.clone(), count)),
+        })
     }
 
     /// Finishes a 401, so that the answer can go out on the same connection if the camera keeps
@@ -192,15 +209,18 @@ where
     async fn log_in(
         &mut self,
         reusable: Reusable<C::Stream>,
-        authorization: HeaderValue,
+        answer: Answer,
     ) -> Result<(Http<C::Stream>, Response<Incoming>), SessionError> {
-        let request = self.request(Some(authorization))?;
+        let request = self.request(Some(answer.authorization))?;
         let reused = reusable.is_some();
         let mut http = match reusable {
             Some(http) => http,
             None => self.dial().await?,
         };
         self.memory.logins.sending(self.clocks.now());
+        if answer.count.is_some() {
+            self.memory.answered = answer.count;
+        }
         let response = ask(&mut http, request).await;
         if reused && response.is_err() {
             self.memory.never_reuse = true;

@@ -132,8 +132,8 @@ proptest! {
         });
     }
 
-    /// Whatever answers the first request, the source survives and sends no credential twice in
-    /// one attempt.
+    /// Whatever answers the first request, the source survives. What a login is answered with, and
+    /// how many there are, is `adversary`'s subject.
     #[test]
     fn arbitrary_responses_never_panic_or_stop_the_source(
         code in 100_u16..600, header in "[ -~]{0,80}", body in "[ -~]{0,40}"

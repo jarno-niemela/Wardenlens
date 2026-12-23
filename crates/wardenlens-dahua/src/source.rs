@@ -3,9 +3,9 @@
 //!
 //! [`SignalSource::next`] drives everything; nothing runs between calls:
 //!
-//! 1. **Attach** (`attach`): read the credential for this attempt, connect through the injected
-//!    [`Connector`] with purpose `camera` (a new request every time, ADR 0014), send the event
-//!    request, answer the challenge, and yield `Connected` on a 200.
+//! 1. **Attach** (`attach`): wait for the credential, which is read for this attempt only, connect
+//!    through the injected [`Connector`] with purpose `camera` (a new request every time, ADR
+//!    0014), send the event request, answer the challenge, and yield `Connected` on a 200.
 //! 2. **Read events** and yield `Motion` `Active` or `Inactive` for `VideoMotion` `Start` and
 //!    `Stop` of the channel when the level changes. The last level is forgotten with the
 //!    connection (ADR 0007 section 7).
@@ -33,8 +33,9 @@
 //!
 //! # Cancellation
 //!
-//! Dropping a `next` future that waits for a retry or for the camera loses nothing. Dropped during
-//! an attempt it abandons the attempt: the next call records it as failed
+//! Dropping a `next` future that waits for a retry, for the credential or for an event loses
+//! nothing: the attempt begins once the credential is there, so the next call looks it up again at
+//! once. Dropped during an attempt it abandons the attempt: the next call records it as failed
 //! ([`SessionError::Abandoned`]) and waits like after any other failure, and a login that was
 //! being sent counts as one without an answer.
 
@@ -223,8 +224,9 @@ where
         self.last_error.as_ref()
     }
 
-    /// Attempts in a row that sent the credential and were not answered with 200, one in flight
-    /// included. Only a 200 to the credential resets it.
+    /// Requests in a row that carried the credential and were not answered with 200, one in flight
+    /// included; an attempt sends two when the first nonce was stale. Only a 200 to the credential
+    /// resets it.
     #[must_use]
     pub fn unconfirmed_logins(&self) -> u32 {
         self.memory.logins.unconfirmed()
@@ -271,13 +273,13 @@ where
     /// attempt passes here.
     async fn wait_for_retry(&mut self) {
         let backoff = match self.state {
-            ConnectionState::Backoff { until, .. } => Some(until),
-            ConnectionState::Degraded { next_retry, .. } => Some(next_retry),
-            _ => None,
+            ConnectionState::Backoff { until, .. } => until,
+            ConnectionState::Degraded { next_retry, .. } => next_retry,
+            // No failure yet, or this wait is over and `next` was dropped during the lookup: a
+            // tick would take the time since then for an attempt that timed out.
+            _ => return,
         };
-        let Some(deadline) = backoff.max(self.login_hold()) else {
-            return;
-        };
+        let deadline = self.login_hold().map_or(backoff, |hold| hold.max(backoff));
         let wait = deadline.saturating_duration_since(self.clocks.now());
         sleep(duration(wait)).await;
         // The sleep is over, so the deadline has passed even if the injected clock lags.
@@ -322,6 +324,12 @@ where
             return self.fail(SessionError::Abandoned);
         }
         self.wait_for_retry().await;
+        let credential = match self.credentials.credential(&self.target.camera).await {
+            Ok(Some(credential)) => credential,
+            Ok(None) => return self.fail(SessionError::NoCredential),
+            Err(_) => return self.fail(SessionError::CredentialUnavailable),
+        };
+        // Not before the lookup: a lookup that is dropped is no attempt.
         self.memory.logins.begin();
         let attach = Attach {
             target: &self.target,
@@ -329,7 +337,7 @@ where
             clocks: &self.clocks,
             memory: &mut self.memory,
         };
-        let stream = match attach.run(&self.credentials).await {
+        let stream = match attach.run(credential).await {
             Ok(stream) => stream,
             Err(e) => return self.fail(e),
         };

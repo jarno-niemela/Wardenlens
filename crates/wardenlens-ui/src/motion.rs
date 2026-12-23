@@ -39,16 +39,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::types::{CameraDto, EventDto, EventList};
 use crate::event_stream::Step;
+use crate::preferences::Field;
 use crate::timeline::{Notice, rfc3339};
 
 /// The recent-motion window when no preference says otherwise, minutes (the server's default, 10).
 pub const DEFAULT_RECENT_MINUTES: u32 = 10;
 /// The recap speed when no preference says otherwise (the server's default, 2).
 pub const DEFAULT_RECAP_SPEED: u32 = 2;
-/// The preference ranges (`Preferences`: minutes 1 to 120, speed 1 to 8); a value outside is clamped.
-pub const MINUTES_RANGE: (u32, u32) = (1, 120);
-/// The recap speed range.
-pub const SPEED_RANGE: (u32, u32) = (1, 8);
+/// The range of the recent-motion preference; a value outside is clamped.
+pub const MINUTES_RANGE: (u32, u32) = Field::RecentMotionMinutes.range();
+/// The range of the recap speed preference; a value outside is clamped.
+pub const SPEED_RANGE: (u32, u32) = Field::RecapSpeed.range();
 /// The most events held for one camera.
 pub const MAX_EVENTS_PER_CAMERA: usize = 32;
 /// The most cameras held.

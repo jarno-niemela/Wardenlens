@@ -3,8 +3,10 @@
 //!
 //! * **A refused login** (ADR 0012 5.4). The driver ends for good; this builds a new one behind the
 //!   [`Gate`], which gives it no credential, and so no connection, until the camera's credential is
-//!   another one. An admin retry (`POST /api/v1/cameras/{id}/driver-retry`) does not exist yet
-//!   (#324); it would clear the gate.
+//!   one that was not refused. The refusals are forgotten when the camera accepts a login. An
+//!   admin retry (`POST /api/v1/cameras/{id}/driver-retry`) does not exist yet (#324); it would
+//!   clear the gate.
+//! * **The lookup of the login** ([`OneAtATime`]) runs off this task, so a stop can abandon it.
 //! * **The log.** Logins the camera did not answer may lock its account, so each one is a warning;
 //!   a login below AES is a debug line (owner ruling of 2026-12-22: the home network is trusted).
 //!   Events that arrive for other channels only are one warning per source ([`ChannelWatch`]).
@@ -19,6 +21,7 @@
 mod drivers;
 mod gate;
 mod logins;
+mod lookup;
 
 use std::future::{Future, pending, poll_fn};
 use std::pin::pin;
@@ -37,6 +40,7 @@ pub(crate) use self::drivers::{BaichuanEvents, DahuaEvents};
 use self::gate::Gate;
 pub(crate) use self::gate::{FingerprintKey, FingerprintKeyUnavailable};
 use self::logins::Logins;
+pub(crate) use self::lookup::{BlockingLookup, OneAtATime};
 use super::after;
 use super::driver::EventDriver;
 
@@ -94,6 +98,8 @@ pub(crate) trait Build {
     fn build(&self, jitter: FailureJitter) -> Self::Driver;
     /// The camera refused the credential of the latest attempt.
     fn refuse(&self);
+    /// The camera accepted it.
+    fn accept(&self);
 }
 
 /// What the supervision needs of a driver besides its items.
@@ -269,6 +275,7 @@ where
                 self.channel.item(item);
                 if matches!(item, SourceItem::Connected { .. }) {
                     self.logins.connected(seen);
+                    self.recipe.accept();
                 }
             }
             self.channel.report(&self.camera, seen.other_channels);

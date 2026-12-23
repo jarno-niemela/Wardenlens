@@ -14,18 +14,13 @@
 )]
 
 use std::future::Future;
-use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use secrecy::SecretString;
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
-};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use wardenlens_core::camera::{CameraId, Credential, CredentialSource, Host};
 use wardenlens_core::config::bind::BindClass;
@@ -43,6 +38,8 @@ pub(crate) const USER: &str = "wl-user";
 pub(crate) const PASSWORD: &str = "correct horse";
 pub(crate) const NONCE: &str = "1234567890";
 pub(crate) const HOST: &str = "192.0.2.10";
+/// Bytes a connection holds in each direction.
+const PIPE_BYTES: usize = 1024 * 1024;
 pub(crate) const WALL0: i64 = 1_700_000_000_000;
 
 /// Runs `test` on a paused current-thread runtime on its own thread, with a 30 s hang guard.
@@ -120,14 +117,23 @@ pub(crate) enum Vault {
     Broken,
 }
 
-#[derive(Clone)]
-pub(crate) struct Creds(pub(crate) Arc<Mutex<Vault>>);
+/// Taken by the next lookup, which then waits for the message.
+type Hold = Arc<Mutex<Option<oneshot::Receiver<()>>>>;
+
+pub(crate) struct Creds {
+    vault: Arc<Mutex<Vault>>,
+    hold: Hold,
+}
 
 impl CredentialSource for Creds {
     type Error = VaultError;
-    fn credential(&self, camera: &CameraId) -> Result<Option<Credential>, VaultError> {
+    async fn credential(&self, camera: &CameraId) -> Result<Option<Credential>, VaultError> {
         assert_eq!(camera.as_str(), "cam-a");
-        match *self.0.lock().expect("vault") {
+        let hold = self.hold.lock().expect("hold").take();
+        if let Some(released) = hold {
+            released.await.expect("the test releases the lookup");
+        }
+        match *self.vault.lock().expect("vault") {
             Vault::Has => Ok(Some(Credential::new(
                 USER,
                 SecretString::from(PASSWORD.to_owned()),
@@ -149,56 +155,12 @@ pub(crate) enum Policy {
     Hang,
 }
 
-/// The source's end of the pipe. `tick` advances the injected clock on every read that returns
-/// data, which is how a flooding peer makes time pass without the source ever waiting.
-pub(crate) struct Pipe {
-    inner: DuplexStream,
-    time: Time,
-    tick: Arc<AtomicU64>,
-}
-
-impl AsyncRead for Pipe {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if polled.is_ready() {
-            self.time
-                .skew
-                .fetch_add(self.tick.load(Ordering::SeqCst), Ordering::SeqCst);
-        }
-        polled
-    }
-}
-
-impl AsyncWrite for Pipe {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, data)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 pub(crate) struct Net {
     pub(crate) policy: Mutex<Policy>,
     /// Requests put to the connector, whatever it answered.
     pub(crate) requests: AtomicUsize,
     /// Connections opened.
     pub(crate) dials: AtomicUsize,
-    /// Bytes the pipe holds in each direction.
-    pub(crate) pipe: AtomicUsize,
-    pub(crate) tick: Arc<AtomicU64>,
-    time: Time,
     cameras: mpsc::UnboundedSender<DuplexStream>,
 }
 
@@ -206,9 +168,9 @@ pub(crate) struct Net {
 pub(crate) struct Dialer(Arc<Net>);
 
 impl Connector for Dialer {
-    type Stream = Pipe;
+    type Stream = DuplexStream;
 
-    async fn connect(&self, request: EgressRequest) -> Result<Pipe, EgressError> {
+    async fn connect(&self, request: EgressRequest) -> Result<DuplexStream, EgressError> {
         assert_eq!(request.purpose, EgressPurpose::Camera);
         assert_eq!((request.host.expose().as_str(), request.port), (HOST, 8080));
         self.0.requests.fetch_add(1, Ordering::SeqCst);
@@ -234,13 +196,9 @@ impl Connector for Dialer {
             Policy::Hang => std::future::pending().await,
         }
         self.0.dials.fetch_add(1, Ordering::SeqCst);
-        let (ours, theirs) = duplex(self.0.pipe.load(Ordering::SeqCst));
+        let (ours, theirs) = duplex(PIPE_BYTES);
         self.0.cameras.send(theirs).expect("the test is listening");
-        Ok(Pipe {
-            inner: ours,
-            time: self.0.time.clone(),
-            tick: self.0.tick.clone(),
-        })
+        Ok(ours)
     }
 
     /// Never used: a source that called it would get no connection.
@@ -440,6 +398,7 @@ pub(crate) struct Rig {
     pub(crate) net: Arc<Net>,
     pub(crate) time: Time,
     pub(crate) vault: Arc<Mutex<Vault>>,
+    hold: Hold,
     cameras: mpsc::UnboundedReceiver<DuplexStream>,
 }
 
@@ -471,17 +430,18 @@ pub(crate) fn rig_for(target: Target) -> Rig {
         policy: Mutex::new(Policy::Dial),
         requests: AtomicUsize::new(0),
         dials: AtomicUsize::new(0),
-        pipe: AtomicUsize::new(1024 * 1024),
-        tick: Arc::new(AtomicU64::new(0)),
-        time: time.clone(),
         cameras: tx,
     });
     let vault = Arc::new(Mutex::new(Vault::Has));
+    let hold = Hold::default();
     Rig {
         src: DahuaSource::new(
             target,
             Dialer(net.clone()),
-            Creds(vault.clone()),
+            Creds {
+                vault: vault.clone(),
+                hold: hold.clone(),
+            },
             WallTime(time.clone()),
             time.clone(),
             Zero,
@@ -489,6 +449,7 @@ pub(crate) fn rig_for(target: Target) -> Rig {
         net,
         time,
         vault,
+        hold,
         cameras,
     }
 }
@@ -550,6 +511,23 @@ impl Rig {
 
     pub(crate) fn requests(&self) -> usize {
         self.net.requests.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next lookup wait until the test sends. The sender reads as closed once that
+    /// lookup was dropped.
+    pub(crate) fn hold_lookup(&self) -> oneshot::Sender<()> {
+        let (release, released) = oneshot::channel();
+        *self.hold.lock().expect("hold") = Some(released);
+        release
+    }
+
+    /// Drops a `next` that has waited for `secs`, the last of them for a held lookup.
+    pub(crate) async fn drop_during_lookup(&mut self, secs: u64) {
+        let release = self.hold_lookup();
+        let waited = tokio::time::timeout(Duration::from_secs(secs), self.src.next()).await;
+        assert!(waited.is_err(), "{waited:?}");
+        assert!(self.hold.lock().expect("hold").is_none(), "no lookup began");
+        assert!(release.is_closed(), "the lookup outlived `next`");
     }
 
     pub(crate) fn set_policy(&self, policy: Policy) {

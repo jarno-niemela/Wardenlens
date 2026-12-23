@@ -1,22 +1,24 @@
 //! The supervision around the Dahua driver (#784): what is the same as for Baichuan, on this
 //! driver, and the watch over the inferred channel.
 
+use super::both::Vendor;
 use super::*;
 use crate::test_support::cgi_peer::Peer;
 
 /// The channel the source listens to.
 const INDEX: u32 = 1;
 
-pub(super) fn rig(denies: bool) -> Rig {
-    rig_of(
-        denies,
-        wardenlens_dahua::Target::new(
-            CameraId::new("cam-a").unwrap(),
-            Host::new(HOST).unwrap(),
-            NonZeroU16::new(8080).unwrap(),
-            INDEX,
-        ),
+pub(super) fn target(camera: &str) -> wardenlens_dahua::Target {
+    wardenlens_dahua::Target::new(
+        CameraId::new(camera).unwrap(),
+        Host::new(HOST).unwrap(),
+        NonZeroU16::new(8080).unwrap(),
+        INDEX,
     )
+}
+
+pub(super) fn rig(denies: bool) -> Rig {
+    rig_of(denies, target("cam-a"))
 }
 
 async fn camera(rig: &mut Rig) -> Peer<DuplexStream> {
@@ -75,7 +77,7 @@ fn a_refused_credential_opens_no_connection_until_it_changes_and_then_one() {
     });
 }
 
-/// One warning per login that was sent and got no answer, when it fails; from the third on it
+/// One warning per login that was sent and got no answer, when it fails; from the second on it
 /// says that the next one waits, and that one does.
 #[test]
 fn each_unconfirmed_login_is_warned_about_once() {
@@ -98,8 +100,8 @@ fn each_unconfirmed_login_is_warned_about_once() {
             let warned = log.matching(&["WARN", "camera=cam-a", &count, "did not answer"]);
             assert_eq!(warned.len(), 1, "{n}: {}", log.text());
             let slowed = log.matching(&["WARN", "camera=cam-a", "waits 15 minutes"]);
-            assert_eq!(slowed.len(), n.saturating_sub(2), "{n}: {}", log.text());
-            if n == 3 {
+            assert_eq!(slowed.len(), n.saturating_sub(1), "{n}: {}", log.text());
+            if n == 2 {
                 let reads = rig.reads();
                 tokio::time::advance(Duration::from_mins(14)).await;
                 settle().await;
@@ -107,6 +109,29 @@ fn each_unconfirmed_login_is_warned_about_once() {
             }
         }
         assert_eq!(log.matching(&["WARN"]).len(), 4, "{}", log.text());
+    });
+}
+
+/// As `adv_783`: a credential changed in the vault does not cut the wait after unconfirmed logins
+/// short, and its refusal is final too.
+#[test]
+fn a_changed_credential_does_not_cut_the_unconfirmed_wait_short() {
+    guarded(true, || async {
+        let mut rig = rig(false);
+        for _ in 1..=Vendor::Dahua.quick() {
+            drop(Vendor::Dahua.login(&mut rig, PASSWORD).await);
+        }
+        settle().await;
+        let dials = rig.dials();
+        rig.store(USER, "pass-2");
+        tokio::time::sleep(Duration::from_mins(14)).await;
+        assert_eq!(rig.dials(), dials);
+        let login = Vendor::Dahua.login(&mut rig, "pass-2").await;
+        login.refuse().await;
+        settle().await;
+        let dials = rig.dials();
+        rig.ten_ticks().await;
+        assert_eq!(rig.dials(), dials);
     });
 }
 
