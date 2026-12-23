@@ -17,6 +17,8 @@ pub mod hooks {
     pub const PAGE: &str = "archive-page";
     /// The camera `<select>`.
     pub const CAMERA: &str = "archive-camera";
+    /// The notice that the address names no camera of the list: always present, `hidden` while there is nothing to say.
+    pub const CAMERA_NOTICE: &str = "archive-camera-notice";
     /// The calendar, a group of day buttons. Carries `data-month` (`YYYY-MM`).
     pub const CALENDAR: &str = "archive-calendar";
     /// The previous-month button.

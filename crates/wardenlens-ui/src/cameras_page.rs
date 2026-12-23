@@ -12,7 +12,7 @@ use leptos_router::components::A;
 use crate::api::ops::LIST_CAMERAS;
 use crate::api::types::CameraList;
 use crate::app::ArchiveMemory;
-use crate::cameras::{ADD_COMMAND, Row, hooks, notice_text, rows};
+use crate::cameras::{ADD_COMMAND, AFTER_ADD, EMPTY_WHY, Row, hooks, notice_text, rows};
 use crate::recent::start_text;
 use crate::session::{SessionState, authed_client};
 use crate::tiles::{Load, Notice};
@@ -68,8 +68,8 @@ fn CamerasPage(session: RwSignal<SessionState>) -> impl IntoView {
         load: RwSignal::new(Load::Loading),
         read_at: RwSignal::new(0),
     };
-    // This page is not the way back from the player: what the Archive page left for that must not override the camera of the
-    // Archive link followed from here.
+    // This page is not the way back from the player: an Archive link followed from here starts at today, also when it is the
+    // address the player was opened from.
     if let Some(ArchiveMemory(memory)) = use_context::<ArchiveMemory>() {
         memory.set(None);
     }
@@ -105,8 +105,10 @@ fn CamerasPage(session: RwSignal<SessionState>) -> impl IntoView {
                 }
                 Notice::Empty => {
                     view! {
+                        <p class="cameras-add">{EMPTY_WHY}</p>
                         <p class="cameras-add">
                             "Add one on the server with " <code id=hooks::ADD_COMMAND>{ADD_COMMAND}</code>
+                            {AFTER_ADD}
                         </p>
                     }
                         .into_any()

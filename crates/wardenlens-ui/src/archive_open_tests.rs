@@ -386,6 +386,7 @@ fn date(y: i32, m: u8, d: u8) -> CivilDate {
 
 fn memory(opened: &str) -> Return {
     Return {
+        address: "/archive/cam-sub".to_owned(),
         camera: "cam-sub".to_owned(),
         day: date(2026, 1, 14),
         scroll_y: 320,
@@ -453,4 +454,85 @@ fn the_day_is_the_remembered_one_unless_it_is_after_today() {
     assert_eq!(arrival_day(None, Some(today)), Some(today));
     assert_eq!(arrival_day(None, None), None);
     assert_eq!(arrival_day(Some(today), None), Some(today));
+}
+
+// ---- which camera an address shows --------------------------------------------------------------------------------
+
+/// What was left at `address` with `camera` shown.
+fn left_at(address: &str, camera: &str) -> Return {
+    Return {
+        address: address.to_owned(),
+        camera: camera.to_owned(),
+        ..memory("/live/cam-sub?t=1768478400000")
+    }
+}
+
+#[test]
+fn the_memory_of_this_very_address_wins_then_the_address_then_the_first_camera() {
+    let ids = ["cam-a", "cam-b", "cam-c"];
+    // (address, the memory's address and camera, the camera shown)
+    let table = [
+        // No memory: the address, else the first.
+        ("/archive", None, "cam-a"),
+        ("/archive/cam-b", None, "cam-b"),
+        ("/archive/cam-c", None, "cam-c"),
+        ("/archive/gone", None, "cam-a"),
+        ("/archive/CAM-B", None, "cam-a"),
+        ("/archive/cam-b/2026-01-15", None, "cam-a"),
+        // Left at this address: it wins over the address and over the first.
+        ("/archive", Some(("/archive", "cam-c")), "cam-c"),
+        ("/archive/cam-b", Some(("/archive/cam-b", "cam-c")), "cam-c"),
+        ("/archive/gone", Some(("/archive/gone", "cam-c")), "cam-c"),
+        // Left at another address: as if there were none.
+        ("/archive", Some(("/archive/cam-c", "cam-c")), "cam-a"),
+        ("/archive/cam-b", Some(("/archive/cam-c", "cam-c")), "cam-b"),
+        ("/archive/cam-b", Some(("/archive", "cam-c")), "cam-b"),
+        ("/archive/gone", Some(("/archive", "cam-c")), "cam-a"),
+        // Left at this address, but its camera is gone: the address, else the first.
+        ("/archive/cam-b", Some(("/archive/cam-b", "gone")), "cam-b"),
+        ("/archive", Some(("/archive", "gone")), "cam-a"),
+    ];
+    for (address, left, want) in table {
+        let left = left.map(|(at, camera)| left_at(at, camera));
+        assert_eq!(
+            camera_at(address, left.as_ref(), &ids).as_deref(),
+            Some(want),
+            "{address} with {left:?}"
+        );
+        assert_eq!(camera_at(address, left.as_ref(), &[]), None, "{address}");
+    }
+}
+
+#[test]
+fn an_address_that_names_no_listed_camera_is_said_with_the_camera_shown_instead() {
+    let ids = ["cam-a", "cam-b"];
+    let said = |address: &str| camera_not_found(address, &ids, "Front door");
+    for address in ["/archive", "/archive/cam-a", "/archive/cam-b"] {
+        assert_eq!(said(address), None, "{address}");
+    }
+    let longest = "x".repeat(64);
+    for id in ["gone", "CAM-A", "cam-a~", longest.as_str()] {
+        assert_eq!(
+            said(&format!("/archive/{id}")),
+            Some(format!(
+                "Camera not found: {id}. Showing Front door instead."
+            ))
+        );
+    }
+    // What is no camera id is not repeated: a second segment, an escape, an over-long one.
+    let too_long = format!("/archive/{longest}x");
+    for address in [
+        "/archive/cam-a/2026-01-15",
+        "/archive/cam%2Da",
+        "/archive/<b>",
+        too_long.as_str(),
+    ] {
+        assert_eq!(
+            said(address).as_deref(),
+            Some("Camera not found: the address does not name one. Showing Front door instead."),
+            "{address}"
+        );
+    }
+    // With no camera at all there is none to show instead: the page's own notice says that.
+    assert_eq!(camera_not_found("/archive/gone", &[], ""), None);
 }

@@ -537,7 +537,7 @@ async fn closing_the_player_returns_to_the_same_camera_day_and_scroll() {
             click(&page, f.browser().layers(), "#live-full-close").await;
             page.wait_for(&format!("{READY} === 'archive'")).await.unwrap();
             page.wait_for(
-                "location.pathname === '/archive' && document.querySelector('#archive-timeline')?.dataset.recordings === 'ready' && document.querySelector('#archive-timeline').dataset.spans === '1'",
+                "location.pathname === '/archive/cam-main' && document.querySelector('#archive-timeline')?.dataset.recordings === 'ready' && document.querySelector('#archive-timeline').dataset.spans === '1'",
             )
             .await
             .unwrap();
@@ -556,7 +556,7 @@ async fn closing_the_player_returns_to_the_same_camera_day_and_scroll() {
             page.wait_for(&player_is_up("cam-main")).await.unwrap();
             press(&page, "Escape", "Escape", 27).await;
             page.wait_for(
-                "location.pathname === '/archive' && document.querySelector('#archive-timeline')?.dataset.recordings === 'ready' && document.querySelector('#archive-timeline').dataset.spans === '1'",
+                "location.pathname === '/archive/cam-main' && document.querySelector('#archive-timeline')?.dataset.recordings === 'ready' && document.querySelector('#archive-timeline').dataset.spans === '1'",
             )
             .await
             .unwrap();
