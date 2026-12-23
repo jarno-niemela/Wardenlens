@@ -230,6 +230,12 @@ async fn the_shell_matches_its_ten_baselines() {
         let f = real_fixture().await;
         f.run(async |f| {
             sign_in_and_open(f, "/settings", "settings").await;
+            // The shots are of the shell alone, so the page in it is swapped for the heading and one line they were taken with
+            // (the Settings page has its own baselines, `settings_781.rs`).
+            f.page()
+                .evaluate("(() => { document.getElementById('main').innerHTML = '<h1>Settings</h1><p class=\"empty\">Nothing to show yet.</p>'; return true; })()")
+                .await
+                .unwrap();
             let baselines = f.baselines().unwrap();
             let outcomes = f
                 .matrix(BASELINE_PAGES[0], &baselines, async |f, width, theme| {

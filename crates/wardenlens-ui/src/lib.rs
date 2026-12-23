@@ -12,11 +12,13 @@ pub mod event_share;
 pub mod event_stream;
 pub mod layout;
 pub mod motion;
+pub mod preferences;
 pub mod ready;
 pub mod recent;
 pub mod routes;
 pub mod selection;
 pub mod session;
+pub mod settings;
 pub mod stream;
 pub mod theme;
 pub mod tiles;
@@ -35,11 +37,15 @@ mod live;
 #[cfg(target_arch = "wasm32")]
 mod player;
 #[cfg(target_arch = "wasm32")]
+mod preferences_owner;
+#[cfg(target_arch = "wasm32")]
 mod recap;
 #[cfg(target_arch = "wasm32")]
 mod recent_page;
 #[cfg(target_arch = "wasm32")]
 mod recorded;
+#[cfg(target_arch = "wasm32")]
+mod settings_page;
 #[cfg(target_arch = "wasm32")]
 mod shared_socket;
 #[cfg(target_arch = "wasm32")]

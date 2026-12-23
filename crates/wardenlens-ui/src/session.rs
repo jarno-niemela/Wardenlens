@@ -107,6 +107,9 @@ pub struct SessionInfo {
     pub role: String,
     /// The deployment.
     pub environment: Environment,
+    /// The id of the UI bundle the server serves, when it says one. After an update of the server it can be newer than the
+    /// bundle this page runs, until the page is reloaded.
+    pub ui_bundle: Option<String>,
     /// The CSRF token; redacted from `Debug`.
     csrf: Secret,
 }
@@ -118,6 +121,7 @@ impl SessionInfo {
             environment: Environment::parse(&body.environment),
             user: body.user.name,
             role: body.user.role,
+            ui_bundle: body.ui_bundle,
             csrf: body.csrf_token,
         }
     }

@@ -359,17 +359,65 @@ api_type! {
     }
 }
 
+api_enum! {
+    /// State of the archive.
+    ArchiveState {
+        /// Available and taking moves.
+        Available = "available",
+        /// Available, but it cannot take what has to move even after evicting everything.
+        Full = "full",
+        /// Not available; the cause says why.
+        Unavailable = "unavailable",
+    }
+}
+
+api_enum! {
+    /// Class of the cause of an unavailable archive. Never a path.
+    UnavailableCause {
+        /// The root is missing, not a directory, a symlink, or cannot be opened.
+        Missing = "missing",
+        /// On the filesystem of the hot tier (an unmounted disk).
+        SameFilesystem = "same_filesystem",
+        /// Mounted read-only.
+        ReadOnly = "read_only",
+        /// The marker file is missing.
+        NoMarker = "no_marker",
+        /// Several moves to it failed in a row.
+        MoveFailures = "move_failures",
+        /// Zero capacity or overflowing arithmetic.
+        Unusable = "unusable",
+        /// The probe's own calls failed.
+        ProbeFailed = "probe_failed",
+        /// Anything else, also before the first check.
+        Other = "other",
+    }
+}
+
+api_enum! {
+    /// Why the latest storage check failed.
+    TickError {
+        /// The hot volume could not be probed or is unusable.
+        HotVolume = "hot_volume",
+        /// The index could not be read.
+        Index = "index",
+        /// The planner refused its input.
+        Plan = "plan",
+        /// Anything else.
+        Other = "other",
+    }
+}
+
 api_type! {
     /// One storage tier.
     TierDto = "TierDto" {
         /// Segment rows on the tier.
-        segments: i64,
+        segments: u64,
         /// Free bytes, when measured.
-        free_bytes: Option<i64>,
+        free_bytes: Option<u64>,
         /// Free space in percent, when measured.
         free_percent: Option<u32>,
         /// Capacity in bytes, when measured.
-        total_bytes: Option<i64>,
+        total_bytes: Option<u64>,
         /// The configured floor in percent.
         min_free_percent: Option<u32>,
         /// Whether free space is under the floor.
@@ -378,6 +426,70 @@ api_type! {
         newest_segment: Option<i64>,
         /// End of the oldest segment, UTC Unix milliseconds.
         oldest_segment: Option<i64>,
+    }
+}
+
+api_type! {
+    /// The archive tier and its state. The server flattens the tier into it, so its fields are those of [`TierDto`] and two
+    /// more; [`ArchiveDto::tier`] gives them back as one.
+    ArchiveDto = "ArchiveDto" {
+        /// Segment rows on the tier.
+        segments: u64,
+        /// Free bytes, when measured.
+        free_bytes: Option<u64>,
+        /// Free space in percent, when measured.
+        free_percent: Option<u32>,
+        /// Capacity in bytes, when measured.
+        total_bytes: Option<u64>,
+        /// The configured floor in percent.
+        min_free_percent: Option<u32>,
+        /// Whether free space is under the floor.
+        below_floor: Option<bool>,
+        /// End of the newest segment, UTC Unix milliseconds.
+        newest_segment: Option<i64>,
+        /// End of the oldest segment, UTC Unix milliseconds.
+        oldest_segment: Option<i64>,
+        /// The state.
+        state: ArchiveState,
+        /// Present exactly when the state is unavailable.
+        unavailable_cause: Option<UnavailableCause>,
+    }
+}
+
+impl ArchiveDto {
+    /// The figures of the tier.
+    #[must_use]
+    pub const fn tier(&self) -> TierDto {
+        TierDto {
+            segments: self.segments,
+            free_bytes: self.free_bytes,
+            free_percent: self.free_percent,
+            total_bytes: self.total_bytes,
+            min_free_percent: self.min_free_percent,
+            below_floor: self.below_floor,
+            newest_segment: self.newest_segment,
+            oldest_segment: self.oldest_segment,
+        }
+    }
+}
+
+api_type! {
+    /// Storage status.
+    StorageDto = "StorageDto" {
+        /// The hot tier.
+        hot: TierDto,
+        /// The archive tier.
+        archive: ArchiveDto,
+        /// Times, since start, a segment was left alone because nothing could be concluded about it.
+        unverified_total: u64,
+        /// Files moved into a quarantine since start.
+        quarantined_total: u64,
+        /// Checks since start, per volume, that found it under its floor.
+        floor_breaches_total: u64,
+        /// When storage was last checked, UTC Unix milliseconds; absent before the first check.
+        last_tick: Option<i64>,
+        /// Why the latest check failed; absent when it succeeded.
+        last_error: Option<TickError>,
     }
 }
 
@@ -483,17 +595,18 @@ api_type! {
 }
 
 api_type! {
-    /// A user's UI preferences (the `get_preferences` operation).
+    /// A user's UI preferences (the `get_preferences` and `put_preferences` operations). The ranges are in
+    /// `preferences::Field::range`.
     Preferences = "Preferences" {
-        /// Most tiles in the live grid, 1 to 16.
+        /// Most tiles in the live grid.
         grid_max: u32,
-        /// Recap playback speed, 1 to 8.
+        /// Recap playback speed.
         recap_speed: u32,
-        /// How far "recent motion" looks back, minutes, 1 to 120.
+        /// How far "recent motion" looks back, minutes.
         recent_motion_minutes: u32,
-        /// Smallest tile height, CSS pixels, 90 to 720.
+        /// Smallest tile height, CSS pixels.
         tile_min_height: u32,
-        /// Smallest tile width, CSS pixels, 160 to 1280.
+        /// Smallest tile width, CSS pixels.
         tile_min_width: u32,
     }
 }
@@ -581,6 +694,8 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo::of::<CameraList>(),
     TypeInfo::of::<Health>(),
     TypeInfo::of::<TierDto>(),
+    TypeInfo::of::<ArchiveDto>(),
+    TypeInfo::of::<StorageDto>(),
     TypeInfo::of::<SegmentDto>(),
     TypeInfo::of::<SegmentList>(),
     TypeInfo::of::<EventDto>(),
@@ -605,6 +720,18 @@ pub struct EnumInfo {
 /// Every declared enum, checked against the specification by name (a response enum must accept every value the
 /// specification lists).
 pub const ENUMS: &[EnumInfo] = &[
+    EnumInfo {
+        schema: "ArchiveStateDto",
+        values: ArchiveState::VALUES,
+    },
+    EnumInfo {
+        schema: "UnavailableCauseDto",
+        values: UnavailableCause::VALUES,
+    },
+    EnumInfo {
+        schema: "TickErrorDto",
+        values: TickError::VALUES,
+    },
     EnumInfo {
         schema: "ConnectionStateDto",
         values: ConnectionState::VALUES,
