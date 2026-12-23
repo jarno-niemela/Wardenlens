@@ -3528,10 +3528,14 @@ name = "wardenlens-baichuan"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
  "md-5",
  "proptest",
  "quick-xml",
+ "secrecy",
  "thiserror 2.0.21",
+ "tokio",
+ "wardenlens-core",
  "zeroize",
 ]
 

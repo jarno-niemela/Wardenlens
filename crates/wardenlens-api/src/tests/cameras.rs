@@ -161,6 +161,7 @@ async fn every_state_maps_to_its_wire_name() {
             "degraded",
             Some("protocol"),
         ),
+        (degraded(FailureKind::Denied), "degraded", Some("denied")),
         (degraded(FailureKind::Other), "degraded", Some("other")),
     ];
     for (state, name, kind_name) in cases {
@@ -189,6 +190,7 @@ async fn connection_carries_attempts_always_and_last_failure_once_one_failed() {
         (FailureKind::Timeout, "timeout"),
         (FailureKind::Refused, "refused"),
         (FailureKind::Protocol, "protocol"),
+        (FailureKind::Denied, "denied"),
         (FailureKind::Other, "other"),
     ];
     for (kind, name) in kinds {

@@ -342,7 +342,7 @@ healthy**: with a stalled refresher a revocation can take up to 300 s to reach a
 **3.6 Failures, reasons and retry.** One `RestreamError` variant per observed cause (ERR-6); the **reason code** groups causes the
 operator treats alike (two variants may share a code); the code is the only cause text that the connection state, the notices, the camera JSON, the events socket and the log
 carry (no URL, no token, no address, SEC-6); the camera id may appear. **Where the code goes (stated against the tree):** today a
-camera's connection state carries only `error_kind` (five values, `core::connection::state`), which the supervisor derives from
+camera's connection state carries only `error_kind` (six values since #317 added `denied`, `core::connection::state`), which the supervisor derives from
 `FailureKind` and which the camera JSON and the events socket repeat, so `PinMismatch`, `Auth`, `Class` and `Forbidden` would all show
 as `auth`. A **reason code field** is therefore added by a Downstream task (see its row): a bounded string on the connection state,
 carried to notices, the camera JSON (OpenAPI regenerated) and the events socket. **What exists today** is `error_kind` (coarse); **what

@@ -191,6 +191,7 @@ async fn every_failure_kind_is_served_as_its_code() {
         (FailureKind::Refused, "refused"),
         (FailureKind::Auth, "auth"),
         (FailureKind::Protocol, "protocol"),
+        (FailureKind::Denied, "denied"),
     ] {
         let st = St(HashMap::from([(
             "cam-a".to_owned(),
@@ -226,6 +227,9 @@ async fn openapi_lists_failure_kinds_and_has_no_examples() {
         .filter_map(|k| k.as_str())
         .collect();
     got.sort_unstable();
-    assert_eq!(got, ["auth", "other", "protocol", "refused", "timeout"]);
+    assert_eq!(
+        got,
+        ["auth", "denied", "other", "protocol", "refused", "timeout"]
+    );
     assert!(!body.contains("\"example\""), "{body}");
 }

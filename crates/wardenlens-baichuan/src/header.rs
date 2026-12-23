@@ -169,6 +169,10 @@ impl Header {
         }
     }
 
+    pub(crate) fn reply_id(&self) -> ReplyId {
+        (self.msg_id, self.channel, self.tag)
+    }
+
     /// The header bytes exactly as stored, no field recomputed. [`parse_header`] of the result
     /// gives the header back when it passes the checks.
     #[must_use]
@@ -256,6 +260,47 @@ enum AnyClass {
     Long(LongClass),
 }
 
+impl AnyClass {
+    fn from_wire(bytes: [u8; 2]) -> Option<Self> {
+        match bytes {
+            [0x14, 0x65] => Some(Self::Short(ShortClass::Legacy)),
+            [0x14, 0x66] => Some(Self::Short(ShortClass::NonceReply)),
+            [0x14, 0x64] => Some(Self::Long(LongClass::Modern)),
+            [0x00, 0x00] => Some(Self::Long(LongClass::Camera)),
+            _ => None,
+        }
+    }
+}
+
+/// What a reply echoes of its request: message id, channel byte and number (note 3.3).
+pub(crate) type ReplyId = (u32, u8, Tag);
+
+/// The first 20 bytes of a frame, read without judging the rest of it: a login refusal must be
+/// seen even when its lengths are wrong or its body never comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Front {
+    pub(crate) id: ReplyId,
+    /// The status when the class is one of the 24-byte ones (note 3.2).
+    pub(crate) status: Option<u16>,
+}
+
+/// The [`Front`] of the frame at the start of `buf`; `None` until its 20 bytes are there, and
+/// for a wrong magic.
+pub(crate) fn peek_front(buf: &[u8]) -> Option<Front> {
+    let class = *buf.get(18..)?.first_chunk::<2>()?;
+    if !buf.starts_with(&MAGIC) {
+        return None;
+    }
+    let tag = Tag(*buf.get(13..)?.first_chunk::<3>()?);
+    Some(Front {
+        id: (le32(buf, 4)?, *buf.get(12)?, tag),
+        status: match AnyClass::from_wire(class) {
+            Some(AnyClass::Long(_)) => le16(buf, 16),
+            Some(AnyClass::Short(_)) | None => None,
+        },
+    })
+}
+
 fn le32(buf: &[u8], off: usize) -> Option<u32> {
     buf.get(off..)?
         .first_chunk::<4>()
@@ -289,12 +334,8 @@ pub fn parse_header(buf: &[u8], stage: Stage) -> Result<HeaderParse, HeaderError
         });
     };
     let class_bytes = *class_bytes;
-    let class = match class_bytes {
-        [0x14, 0x65] => AnyClass::Short(ShortClass::Legacy),
-        [0x14, 0x66] => AnyClass::Short(ShortClass::NonceReply),
-        [0x14, 0x64] => AnyClass::Long(LongClass::Modern),
-        [0x00, 0x00] => AnyClass::Long(LongClass::Camera),
-        _ => return Err(HeaderError::UnknownClass(class_bytes)),
+    let Some(class) = AnyClass::from_wire(class_bytes) else {
+        return Err(HeaderError::UnknownClass(class_bytes));
     };
     let need = match class {
         AnyClass::Short(_) => SHORT_HEADER_LEN,

@@ -35,6 +35,9 @@ pub enum FailureKind {
     Auth,
     /// The peer spoke something unexpected.
     Protocol,
+    /// Wardenlens refused to make the connection (operating mode or address class, ADR 0014):
+    /// nothing was sent.
+    Denied,
     /// Anything else.
     Other,
 }

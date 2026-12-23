@@ -189,3 +189,17 @@ async fn a_failing_session_logs_one_line_without_host_or_credential_and_feeds_th
     let shown = format!("{status:?}");
     assert!(!shown.contains(host) && !shown.contains(password));
 }
+
+#[test]
+fn every_failure_kind_is_logged_under_its_own_name() {
+    for (kind, name) in [
+        (FailureKind::Timeout, "timeout"),
+        (FailureKind::Refused, "refused"),
+        (FailureKind::Auth, "auth"),
+        (FailureKind::Protocol, "protocol"),
+        (FailureKind::Denied, "denied"),
+        (FailureKind::Other, "other"),
+    ] {
+        assert_eq!(super::kind_name(kind), name);
+    }
+}
