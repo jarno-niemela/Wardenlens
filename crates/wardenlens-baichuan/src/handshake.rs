@@ -2,12 +2,14 @@
 //!
 //! The login request is sent at most once per connection, and never after a refusal: any reply
 //! to it but a 24-byte header with status 200 ends the source (ADR 0012 5.1 and 5.4; see
-//! `judge`). How often it is sent across connections is bounded by [`crate::logins`]. Every wait has one absolute deadline, so a peer that sends bytes, or whole frames
-//! that are not the reply, does not extend it.
+//! `judge`). How often it is sent across connections is bounded by [`crate::logins`]. Every wait
+//! has one absolute deadline, so a peer that sends bytes, or whole frames that are not the reply,
+//! does not extend it.
 
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use wardenlens_core::camera::Credential;
+use wardenlens_core::connection::FailureKind;
 use wardenlens_core::time::{Clock, DurationMs, MonotonicClock};
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -28,6 +30,9 @@ use crate::session_error::{SessionError, Step};
 /// How long the camera has to answer the nonce request, the login and the subscription, each
 /// (ADR 0012 5.1: login reply 10 s, operation reply 10 s).
 pub const REPLY_TIMEOUT: DurationMs = DurationMs::from_secs(10);
+/// Longest the one read after a failed login write waits (our choice): it is for an answer that
+/// has already arrived, and a socket may need a moment to say so.
+const LATE_ANSWER_TIMEOUT: DurationMs = DurationMs::from_millis(100);
 /// The encryption level asked for: AES (note 5.1).
 pub const REQUESTED_LEVEL: u8 = 0x12;
 
@@ -242,7 +247,8 @@ fn login_request(login: &Login, protection: Protection, nonce: &Nonce) -> (Sessi
 /// * A message 1 that echoes the login must be a 24-byte header with status 200. Which statuses
 ///   mean "wrong password" is open (note Q4), so everything else is final.
 /// * A message 1 with another status that does not echo it is noted: which bytes a camera echoes
-///   on a refusal is not measured, so it is a refusal unless a 200 follows.
+///   on a refusal is not measured, so it is a refusal unless an echoed 200 follows. The header of
+///   that 200 is enough, as it is for a refusal.
 fn judge(front: Front, tag: Tag, logins: &mut Logins) -> Result<(), SessionError> {
     let refusal = match front.status {
         None => Some(SessionError::LoginNotAccepted),
@@ -254,7 +260,11 @@ fn judge(front: Front, tag: Tag, logins: &mut Logins) -> Result<(), SessionError
         },
     };
     if front.id == reply_id(MsgId::Login, tag) {
-        return refusal.map_or(Ok(()), Err);
+        if let Some(refusal) = refusal {
+            return Err(refusal);
+        }
+        logins.forget_stray_refusal();
+        return Ok(());
     }
     if front.id.0 == MsgId::Login.as_u32()
         && let Some(SessionError::LoginRefused(status)) = refusal
@@ -262,6 +272,37 @@ fn judge(front: Front, tag: Tag, logins: &mut Logins) -> Result<(), SessionError
         logins.stray_refusal(status);
     }
     Ok(())
+}
+
+/// Judges and takes the frames in the buffer; `true` when one is the whole 200 of the login sent
+/// under `tag`.
+fn answered<S: AsyncRead + AsyncWrite + Unpin>(
+    link: &mut Link<S>,
+    tag: Tag,
+    counters: &mut BaichuanCounters,
+    logins: &mut Logins,
+) -> Result<bool, SessionError> {
+    loop {
+        if let Some(front) = link.front() {
+            judge(front, tag, logins)?;
+        }
+        let taken = link.take(counters, |frame, _, counters| {
+            // `judge` has refused every echoed reply but a 200.
+            let accepted = frame.header.reply_id() == reply_id(MsgId::Login, tag);
+            if !accepted {
+                counters.skip(frame);
+            }
+            accepted
+        })?;
+        match taken {
+            Taken::Frame(true) => {
+                logins.accepted();
+                return Ok(true);
+            }
+            Taken::Frame(false) | Taken::Dropped => {}
+            Taken::NeedMore => return Ok(false),
+        }
+    }
 }
 
 /// Sends the login once and waits for its 200.
@@ -281,30 +322,23 @@ where
     let (tag, bytes) = link.encode(&request, session)?;
     drop(request);
     logins.sending(clocks.now());
-    link.write(&bytes, WRITE_TIMEOUT).await?;
+    let written = link.write(&bytes, WRITE_TIMEOUT).await;
     drop(bytes);
-    let deadline = clocks.now().saturating_add(REPLY_TIMEOUT);
-    loop {
-        if let Some(front) = link.front() {
-            judge(front, tag, logins)?;
-        }
-        let taken = link.take(counters, |frame, _, counters| {
-            // `judge` has refused every echoed reply but a 200.
-            let accepted = frame.header.reply_id() == reply_id(MsgId::Login, tag);
-            if !accepted {
-                counters.skip(frame);
-            }
-            accepted
-        })?;
-        match taken {
-            Taken::Frame(true) => {
-                logins.accepted();
-                return Ok(());
-            }
-            Taken::Frame(false) | Taken::Dropped => {}
-            Taken::NeedMore => link.fill_until(clocks, deadline, Step::LoginReply).await?,
-        }
+    if let Err(e) = written {
+        // The camera may have refused before it had read the whole login. One read keeps the
+        // buffer bounded, and if it fails the write's error stays the cause.
+        let deadline = clocks.now().saturating_add(LATE_ANSWER_TIMEOUT);
+        let _ = link.fill_until(clocks, deadline, Step::LoginReply).await;
+        return Err(match answered(link, tag, counters, logins) {
+            Err(refusal) if refusal.failure_kind() == FailureKind::Auth => refusal,
+            _ => e,
+        });
     }
+    let deadline = clocks.now().saturating_add(REPLY_TIMEOUT);
+    while !answered(link, tag, counters, logins)? {
+        link.fill_until(clocks, deadline, Step::LoginReply).await?;
+    }
+    Ok(())
 }
 
 async fn subscribe<S, W, M>(

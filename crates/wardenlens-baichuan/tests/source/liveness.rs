@@ -209,6 +209,32 @@ fn a_camera_that_stops_reading_fails_the_write_after_ten_seconds() {
     });
 }
 
+/// A dropped `next` left half a keep-alive behind, so the next call ends the connection.
+/// One dropped while the answer is awaited costs nothing.
+#[test]
+fn a_cancelled_keep_alive_write_ends_the_session_on_the_next_call() {
+    paused(async {
+        let mut r = rig();
+        // Room for the first 20 bytes of a keep-alive.
+        r.net.pipe.store(20, Ordering::SeqCst);
+        let _camera = r.connect().await;
+        let call = tokio::time::timeout(Duration::from_secs(31), r.src.next());
+        assert!(call.await.is_err());
+        assert_eq!(r.item().await, lost(r.now()));
+        assert_eq!(r.time.ms(), 31_000);
+        assert_eq!(r.src.last_error(), Some(&SessionError::KeepAliveAbandoned));
+
+        let mut r = rig();
+        let mut camera = r.connect().await;
+        let call = tokio::time::timeout(Duration::from_secs(31), r.src.next());
+        assert!(call.await.is_err());
+        camera.read(93).await;
+        camera.motion(true).await;
+        assert_eq!(r.item().await, motion(true, r.now()));
+        assert_eq!((r.dials(), r.src.last_error()), (1, None));
+    });
+}
+
 #[test]
 fn close_logs_out_without_credentials_and_ends_the_source() {
     paused(async {

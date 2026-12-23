@@ -20,7 +20,8 @@
 //!
 //! * Any reply to the login other than a 24-byte header with status 200:
 //!   [`SourceError::CredentialsRefused`]. A retry could lock the camera account, so the source
-//!   never tries again (ADR 0012 5.1, 5.4).
+//!   never tries again (ADR 0012 5.1, 5.4). A reply that arrives while the login is still being
+//!   written counts too.
 //! * The connector denies the request: [`SourceError::EgressDenied`].
 //! * After [`BaichuanSource::close`], [`SourceError::Closed`].
 //!
@@ -30,15 +31,20 @@
 //! # Logins without an answer
 //!
 //! A login that got neither a 200 nor a refusal does not end the source, but it slows it down:
-//! see [`BaichuanSource::login_hold`].
+//! see [`BaichuanSource::login_hold`]. The count and the times live in this one source and start
+//! at zero in a new one, so an owner must not rebuild a source freely, and never by itself after
+//! [`SourceError::CredentialsRefused`]: each new source may send a few logins at once again.
 //!
 //! # Cancellation
 //!
 //! Dropping a `next` future that waits for a retry or for the camera loses nothing. Dropped during
 //! a connection attempt it abandons the attempt: the next call records it as failed
 //! ([`SessionError::Abandoned`]) and waits like after any other failure, and a login that was
-//! being sent counts as one without an answer. Dropped while a keep-alive is written it leaves
-//! half a request, which costs the connection.
+//! being sent counts as one without an answer. A refusal that was in flight, sent by the camera
+//! and not yet read, can be lost that way: the login then counts as unconfirmed, and the login
+//! limits bound how often it is sent again. Dropped while a keep-alive is written it leaves half
+//! a request, which costs the connection: the next call fails it
+//! ([`SessionError::KeepAliveAbandoned`]) and yields `Lost`.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -106,13 +112,24 @@ impl fmt::Debug for Target {
     }
 }
 
+/// Where the keep-alive exchange of a connection is.
+#[derive(Debug, Clone, Copy)]
+enum KeepAlive {
+    /// None is under way.
+    Idle,
+    /// The write has started. Still so when `next` is called: the call that wrote was dropped.
+    Writing,
+    /// Sent under this tag; a whole frame must have arrived by this time.
+    Sent(Tag, MonoMs),
+}
+
 struct Live<S> {
     link: Link<S>,
     session: Session,
     /// The last level yielded on this connection.
     level: Option<bool>,
     last_frame: MonoMs,
-    keep_alive: Option<(Tag, MonoMs)>,
+    keep_alive: KeepAlive,
 }
 
 /// The Baichuan source of one camera. See the module documentation.
@@ -224,9 +241,12 @@ where
 {
     /// Stops the source: sends the logout that carries no credential (note 7.7), closes the
     /// connection and makes every later `next` return [`SourceError::Closed`] (or the permanent
-    /// failure it already had). Takes at most twice [`CLOSE_TIMEOUT`]. Dropping the source
-    /// instead closes the connection without a logout.
+    /// failure it already had, a refusal read by a dropped `next` included). Takes at most twice
+    /// [`CLOSE_TIMEOUT`]. Dropping the source instead closes the connection without a logout.
     pub async fn close(&mut self) {
+        if self.fatal.is_none() {
+            self.settle();
+        }
         self.pending.clear();
         self.fatal.get_or_insert(SourceError::Closed);
         if let Some(mut live) = self.live.take() {
@@ -333,9 +353,18 @@ where
         .await
     }
 
+    /// Records an attempt that a dropped `next` left open as failed; `false` when there is none.
+    fn settle(&mut self) -> bool {
+        let open = self.live.is_none() && self.logins.in_attempt();
+        if open {
+            self.fail(SessionError::Abandoned);
+        }
+        open
+    }
+
     async fn step_down(&mut self) {
-        if self.logins.in_attempt() {
-            return self.fail(SessionError::Abandoned);
+        if self.settle() {
+            return;
         }
         self.wait_for_retry().await;
         self.logins.begin();
@@ -352,7 +381,7 @@ where
             link,
             session,
             level: None,
-            keep_alive: None,
+            keep_alive: KeepAlive::Idle,
         });
         let at = self.clocks.clamped();
         self.apply(Event::Connected, at.mono);
@@ -407,7 +436,11 @@ where
             return Ok(());
         };
         let (session, channel) = (&live.session, self.target.channel);
-        let waiting = live.keep_alive;
+        let waiting = match live.keep_alive {
+            KeepAlive::Idle => None,
+            KeepAlive::Writing => return Err(SessionError::KeepAliveAbandoned),
+            KeepAlive::Sent(tag, deadline) => Some((tag, deadline)),
+        };
         let taken = live
             .link
             .take(&mut self.counters, |frame, at, counters| match waiting {
@@ -426,7 +459,7 @@ where
         if !matches!(taken, Taken::NeedMore) {
             // Any whole frame shows that the camera is there, one over the rate limit included.
             live.last_frame = live.link.read_at.mono;
-            live.keep_alive = None;
+            live.keep_alive = KeepAlive::Idle;
             if let Taken::Frame(found) = taken
                 && let Some((level, at)) = found?
             {
@@ -434,7 +467,7 @@ where
             }
             return Ok(());
         }
-        let due = match live.keep_alive {
+        let due = match waiting {
             Some((_, deadline)) => deadline,
             None => live.last_frame.saturating_add(IDLE_BEFORE_KEEP_ALIVE),
         };
@@ -444,15 +477,16 @@ where
         if let Ok(read) = timeout(duration(left), live.link.fill(&self.clocks)).await {
             return read;
         }
-        if live.keep_alive.is_some() {
+        if waiting.is_some() {
             return Err(SessionError::Timeout(Step::KeepAliveReply));
         }
+        live.keep_alive = KeepAlive::Writing;
         let tag = live
             .link
             .send(&Request::KeepAlive, &live.session, WRITE_TIMEOUT)
             .await?;
         let deadline = self.clocks.now().saturating_add(KEEP_ALIVE_REPLY_TIMEOUT);
-        live.keep_alive = Some((tag, deadline));
+        live.keep_alive = KeepAlive::Sent(tag, deadline);
         Ok(())
     }
 }

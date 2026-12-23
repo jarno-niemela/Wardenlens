@@ -286,7 +286,8 @@ these rows to it in their PRs):
   login reply, 1.6 to 3 KB, note 10.2, and 16 KiB is more than five times that); XML parsed with `quick-xml` with DOCTYPE and
   entities refused, depth **64**, **4,096** elements, text **4,096** bytes, attribute **256** bytes (the `onvif` `MAX_DEPTH`,
   `MAX_ELEMENTS`, `soap.rs` limits; one shared limits module is a follow-up, not a prerequisite); at most **64** frames per second are
-  processed (the rest dropped and counted: a flooding camera cannot starve the executor).
+  processed (the rest dropped and counted: a flooding camera cannot starve the executor). **Amended by #317:** once the login is accepted a
+  dropped message 33 ends the session, because it may have been a stop.
 - **Timeouts and liveness:** connect **3 s** (ADR 0002 section 5, tracked in #28), login reply **10 s**, an operation reply **10 s**.
   Pushes occur only on transitions (ADR 0002), so read-idle cannot tell quiet from dead: TCP keepalive **30 s idle, 10 s interval,
   3 probes**, plus a liveness exchange of **MSG 93** (the keep-alive; a header-only request answered with status 200, note 7.6) **about every 30 s**, the
@@ -297,8 +298,8 @@ these rows to it in their PRs):
   or an admin asks; the retry would otherwise lock the account).
 - **Amended by #317: refusals and unconfirmed logins.** Any answer to the login other than a 24-byte header with status 200 is
   "credentials refused", judged from the header alone; so is a status other than 200 on a message 1 that does not echo the request,
-  if no 200 follows. A login whose write started and that got neither is **unconfirmed**. It does not end the source, but it slows it
-  down: from the third in a row on, at least **15 minutes** pass before the next login. The count goes up before the first byte is written
+  if no echoed 200 follows (its header is enough). A login whose write started and that got neither is **unconfirmed**. It does not
+  end the source, but it slows it down: from the third in a row on, at least **15 minutes** pass before the next login. The count goes up before the first byte is written
   and only a 200 resets it. In addition at most **4 logins in any 60 s** are sent, accepted ones included (the budget of 5.3). The 3 and
   the 15 minutes are our choice: no source gives the camera's lock-out threshold.
 - **Configurator** (message numbers and XML element names here are **hypotheses from ADR 0002 section 2, to be confirmed or replaced by the
