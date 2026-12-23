@@ -47,6 +47,13 @@ impl Vendor {
         }
     }
 
+    pub(super) fn rig_at(self, guard: &Arc<Guard>, camera: &str, denies: bool) -> Rig {
+        match self {
+            Self::Baichuan => super::rig_at(guard, camera, denies, baichuan(camera)),
+            Self::Dahua => super::rig_at(guard, camera, denies, dahua::target(camera)),
+        }
+    }
+
     /// Unconfirmed logins in a row after which the next one waits (the drivers' own limits, written
     /// out).
     pub(super) fn quick(self) -> usize {
@@ -85,5 +92,43 @@ impl Vendor {
         let mut peer = cgi_peer::Peer::new(rig.cameras.recv().await.unwrap());
         peer.read_login_of(USER, password).await;
         Asked::Dahua(peer)
+    }
+}
+
+impl Rig {
+    /// Stops the source, so that it logs nothing into the next round of a test.
+    pub(super) async fn end(self) {
+        self.stop.cancel();
+        self.task.await.unwrap();
+    }
+
+    pub(super) fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn deny(&self, denies: bool) {
+        self.denies.store(denies, Ordering::SeqCst);
+    }
+
+    /// The next attempt is denied, and the ones after it are not.
+    pub(super) async fn one_denial(&self) {
+        self.deny(true);
+        let before = self.requests();
+        for _ in 0..30 * 60 {
+            if self.requests() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(self.requests() > before, "an attempt was due");
+        self.deny(false);
+    }
+
+    pub(super) async fn connected(&mut self) {
+        let item = self.items.recv().await;
+        assert!(
+            matches!(item, Some(Ok(SourceItem::Connected { .. }))),
+            "{item:?}"
+        );
     }
 }

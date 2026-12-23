@@ -154,6 +154,41 @@ fn run_record(site: &Site, entry: CatalogueEntry, record: &CameraRecord) -> Runn
     (received, task, credentials)
 }
 
+/// Two cameras that are stored at one host and port share their logins: what the host refused for
+/// one is not sent for the other.
+#[test]
+fn cameras_on_one_host_do_not_send_the_same_wrong_login_twice() {
+    guarded(false, || async {
+        let log = ThreadLog::start();
+        let site = Site::new();
+        let ids = ["cam-a", "cam-b"];
+        for id in ids {
+            let login = Some((USER, PASSWORD));
+            site.add_model(id, ("acme", "m1"), true, true, login, None);
+        }
+        let (listener, probe) = listeners();
+        let catalogue = [synthetic_entry(listener.local_addr().unwrap().port())];
+        let sources = sources_of(&site, &catalogue);
+        let tasks = ids.map(|id| {
+            let record = record(id, ModelRef::new("acme", "m1").unwrap());
+            let host = Host::new("127.0.0.1").unwrap();
+            let mut source = sources.build(&record, (&host, None), 0).unwrap().source;
+            tokio::spawn(async move { source.next().await })
+        });
+        let mut peer = camera(&listener, PASSWORD).await;
+        let login = peer.login_of(USER, PASSWORD).await;
+        peer.refuse(login).await;
+        while log.matching(&["WARN", "refused_for=cam-"]).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(connections_waiting(&probe), 0);
+        assert_eq!(log.matching(&["egress", "allow"]).len(), 1, "one request");
+        for task in tasks {
+            task.abort();
+        }
+    });
+}
+
 /// Acceptance, with everything as in production but the camera and its port: a refused login is
 /// followed by ten reconnect ticks without a connection; the login changed in the vault is tried
 /// once, without a restart, and its motion arrives; no line of the log has the host, the login or

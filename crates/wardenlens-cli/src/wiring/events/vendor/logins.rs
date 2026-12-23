@@ -1,42 +1,36 @@
-//! The logins of a source over all its drivers: what the log says of them, and the limit that a
-//! new driver would forget.
-//!
-//! A driver spaces its logins once some in a row got no answer, because each may be a wrong
-//! password that locks the account. It counts from zero, so a driver that replaces a denied one
-//! would be quick again: denials between unclear logins would switch the limit off. [`Logins`]
-//! therefore adds what the drivers before it had counted, and says when the source has to wait.
+//! What the log says of the logins of a source, over all its drivers ([`LoginLog`]).
 
 use wardenlens_core::camera::CameraId;
 
 use super::Seen;
+use super::hosts::Outcome;
 
+/// The current driver's counts when they were last looked at, so that each change is logged once.
 #[derive(Debug, Default)]
-pub(super) struct Logins {
-    /// Unconfirmed logins in a row that replaced drivers had counted.
-    carried: u32,
-    /// The current driver's counts when they were last looked at.
+pub(super) struct LoginLog {
     downgraded: u64,
     unconfirmed: u32,
     /// Unconfirmed logins after which the next one waited, of all drivers.
     waits: u64,
 }
 
-impl Logins {
+impl LoginLog {
     /// A denied driver was replaced: the new one counts from zero.
     pub(super) fn driver_replaced(&mut self) {
         *self = Self {
-            carried: self.carried.saturating_add(self.unconfirmed),
             waits: self.waits,
             ..Self::default()
         };
     }
 
-    /// The source connected. A driver whose own count is zero then had its login accepted (or the
-    /// camera asked for none), which settles the earlier ones.
-    pub(super) fn connected(&mut self, seen: Seen) {
-        if seen.unconfirmed == 0 {
-            self.carried = 0;
+    /// What the driver's count of unconfirmed logins says of the attempt that did not connect.
+    pub(super) fn outcome(&mut self, seen: Seen) -> Outcome {
+        let before = std::mem::replace(&mut self.unconfirmed, seen.unconfirmed);
+        // Only an accepted login lowers it.
+        if seen.unconfirmed < before {
+            return Outcome::LoggedIn;
         }
+        Outcome::Unconfirmed(seen.unconfirmed.saturating_sub(before))
     }
 
     pub(super) fn downgraded(&mut self, camera: &CameraId, count: u64) {
@@ -46,23 +40,13 @@ impl Logins {
         self.downgraded = count;
     }
 
-    /// One warning per login without an answer. `true` when the next login has to wait: from the
-    /// `quick`th in a row on. That holds for the driver's own count too, which makes the driver
-    /// wait anyway, for the same time.
-    pub(super) fn unconfirmed(&mut self, camera: &CameraId, seen: Seen, quick: u32) -> bool {
-        let new = seen.unconfirmed > self.unconfirmed;
-        self.unconfirmed = seen.unconfirmed;
-        if !new {
-            return false;
-        }
-        let count = self.carried.saturating_add(seen.unconfirmed);
-        let waits = count >= quick;
+    /// One warning per attempt whose login got no answer. `count` is that of the host.
+    pub(super) fn unconfirmed(&mut self, camera: &CameraId, count: u32, waits: bool) {
         if waits {
             self.waits = self.waits.saturating_add(1);
             tracing::warn!(camera = %camera, unconfirmed_logins = count, slowed_logins = self.waits, "the camera did not answer the login of its event source again; the next login waits 15 minutes, so that the account is not locked");
         } else {
             tracing::warn!(camera = %camera, unconfirmed_logins = count, "the camera did not answer the login of its event source");
         }
-        waits
     }
 }

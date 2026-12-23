@@ -10,49 +10,10 @@ use wardenlens_egress::{Resolver, TokioConnector};
 
 use super::both::{VENDORS, Vendor};
 use super::*;
-use crate::test_support::cgi_peer;
 
 const PERIOD: Duration = Duration::from_mins(15);
 /// One second less.
 const ALMOST: Duration = Duration::from_secs(15 * 60 - 1);
-
-impl Rig {
-    /// Stops the source, so that it logs nothing into the next round of a test.
-    async fn end(self) {
-        self.stop.cancel();
-        self.task.await.unwrap();
-    }
-
-    fn requests(&self) -> usize {
-        self.requests.load(Ordering::SeqCst)
-    }
-
-    fn deny(&self, denies: bool) {
-        self.denies.store(denies, Ordering::SeqCst);
-    }
-
-    /// The next attempt is denied, and the ones after it are not.
-    async fn one_denial(&self) {
-        self.deny(true);
-        let before = self.requests();
-        for _ in 0..PERIOD.as_secs().saturating_mul(2) {
-            if self.requests() > before {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        assert!(self.requests() > before, "an attempt was due");
-        self.deny(false);
-    }
-
-    async fn connected(&mut self) {
-        let item = self.items.recv().await;
-        assert!(
-            matches!(item, Some(Ok(SourceItem::Connected { .. }))),
-            "{item:?}"
-        );
-    }
-}
 
 fn denials(log: &ThreadLog) -> usize {
     log.matching(&["WARN", "camera=cam-a", "event source is denied"])
@@ -173,7 +134,8 @@ fn denials_do_not_reset_the_count_of_unconfirmed_logins() {
                 assert!(gap >= PERIOD, "{vendor:?} {pattern:?}: {gap:?} after {n}");
             }
             settle().await;
-            let total = format!("unconfirmed_logins={} ", logins.len());
+            let waits = logins.len() - (vendor.quick() - 1);
+            let total = format!("unconfirmed_logins={} slowed_logins={waits}", logins.len());
             assert_eq!(log.matching(&[&total, "waits 15 minutes"]).len(), 1);
             assert_eq!(
                 log.matching(&["did not answer"]).len(),
@@ -199,30 +161,6 @@ fn denials_do_not_reset_the_count_of_unconfirmed_logins() {
             assert!(at.elapsed() < Duration::from_mins(1), "quick again");
             rig.end().await;
         }
-    });
-}
-
-/// A connection for which the camera asked no login (the Dahua driver starts without one) says
-/// nothing about the earlier logins: they still count.
-#[test]
-fn a_connection_without_a_login_does_not_reset_the_count() {
-    guarded(true, || async {
-        let vendor = Vendor::Dahua;
-        let mut rig = vendor.rig(false);
-        drop(vendor.login(&mut rig, PASSWORD).await);
-        rig.one_denial().await;
-        drop(vendor.login(&mut rig, PASSWORD).await);
-        let mut camera = cgi_peer::Peer::new(rig.cameras.recv().await.unwrap());
-        camera.read().await.unwrap();
-        camera.accept().await;
-        rig.connected().await;
-        drop(camera);
-        rig.items.recv().await.unwrap().unwrap();
-        drop(vendor.login(&mut rig, PASSWORD).await);
-        let third = Instant::now();
-        drop(vendor.login(&mut rig, PASSWORD).await);
-        assert!(third.elapsed() >= PERIOD, "{:?}", third.elapsed());
-        rig.end().await;
     });
 }
 
@@ -336,7 +274,7 @@ where
             login: Arc::new(Mutex::new(Some((USER.to_owned(), PASSWORD.to_owned())))),
             reads: Arc::default(),
         },
-        key: FingerprintKey::random().unwrap(),
+        guard: own_guard(),
         wall: Wall,
         mono: InstantClock::new(),
         seed: 1,

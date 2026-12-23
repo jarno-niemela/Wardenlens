@@ -9,11 +9,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const URI: &str = "/cgi-bin/eventManager.cgi?action=attach&codes=[All]";
 const REALM: &str = "Login to device";
 const NONCE: &str = "1234567890";
+const NEXT_NONCE: &str = "1234567891";
 
 /// The camera's end of one connection.
 pub(crate) struct Peer<S> {
     wire: S,
     buf: Vec<u8>,
+    /// The nonce of the latest challenge.
+    nonce: &'static str,
 }
 
 fn sha256(text: &str) -> String {
@@ -29,6 +32,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         Self {
             wire,
             buf: Vec::new(),
+            nonce: NONCE,
         }
     }
 
@@ -99,7 +103,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         let secret = sha256(&format!("{user}:{REALM}:{password}"));
         let request = sha256(&format!("GET:{URI}"));
         let (nc, cnonce) = (param("nc"), param("cnonce"));
-        let want = sha256(&format!("{secret}:{NONCE}:{nc}:{cnonce}:auth:{request}"));
+        let want = sha256(&format!(
+            "{secret}:{}:{nc}:{cnonce}:auth:{request}",
+            self.nonce
+        ));
         assert_eq!(param("response"), want, "password");
         true
     }
@@ -108,6 +115,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
     pub(crate) async fn basic_login(&mut self) -> Option<String> {
         self.challenge("Basic realm=\"Device_CGI\"").await;
         self.read().await.as_deref().and_then(authorization)
+    }
+
+    /// Answers a login with another nonce, because the first one is too old.
+    pub(crate) async fn call_stale(&mut self) {
+        self.nonce = NEXT_NONCE;
+        self.send(&format!(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"{REALM}\", qop=\"auth\", \
+             algorithm=SHA-256, stale=true, nonce=\"{NEXT_NONCE}\"\r\nContent-Length: 0\r\n\r\n"
+        ))
+        .await;
     }
 
     pub(crate) async fn refuse(&mut self) {

@@ -32,7 +32,7 @@
 - **Amended by #317:** section 1 (`secrecy`) and section 5.1 (which login answers are refusals, and how often a login is sent).
 - **Amended by #783:** section 3.2 (one event session per camera) and section 5.4 (the refusals are kept in memory for now, and until another
   credential is accepted).
-- **Amended by #784:** sections 3.2 and 5.4 (the same for Dahua, and where its port and channel come from) and section 5.1 (a denied
+- **Amended by #784:** sections 3.2 and 5.4 (the same for Dahua, where its port and channel come from, and one login guard per host) and section 5.1 (a denied
   connection is tried again every 15 minutes, for both).
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
@@ -450,6 +450,21 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   was stored but never reached the camera, or was refused too, frees no earlier one. At most **8** refused fingerprints are kept per
   camera, and the oldest goes first, so the table needs a row per refused fingerprint, not one per camera and driver. Without a key
   (no random bytes) no Baichuan or Dahua source is built; `serve` logs it and runs everything else.
+- **Amended by #784: one login guard per host.** A camera or recorder locks a source address, whatever the channel, so the vendor sources of
+  one stored host (equal as core's `Host`) and port share their logins, in `serve`'s supervision and not in the driver crates:
+  - **One attempt at a time.** An attempt has the turn from before the credential is read until the source is connected or the attempt has
+    failed, so no source sends a credential while another one's is unanswered. Turns go in the order of asking. A source that is stopped,
+    dropped or panics gives its turn up at once.
+  - **A refused credential** is sent by no source of the host. For each camera that ends when the host has accepted another login of
+    **that** camera after the refusal, or for all when it has accepted the refused credential after all. A source with another credential
+    may try it, once, in its turn. The 8 fingerprints are kept per refused camera.
+  - **Credentials sent without a clear answer** are counted for the host, with the limit and the wait of the driver (Baichuan 3, Dahua 2,
+    15 minutes). The count outlives a driver that a denial replaced. An accepted login ends it, and the others go on without a wait; a refusal
+    ends the part of its own camera only. An attempt that was cut off counts as if it had sent its credential.
+  - **Residuals.** A source holds the others up for as long as its attempt lasts: one that hangs for the driver's reply timeout (10 s), one that
+    answers each step just in time for the sum of the steps. Different wrong credentials at one host are refused once each, one right
+    after the other. The Digest nonce count stays one per source (#318). Two names of one host are two hosts. The ONVIF and RTSP logins do
+    not pass here.
 - **Residual:** if the vault (and with it the key) is lost, every fingerprint differs and each refused camera gets **one** extra authentication
   once (open risk 16).
 

@@ -97,7 +97,7 @@ use wardenlens_storage::{
 pub(crate) use self::events::NoSource;
 pub(crate) use self::events::{
     BaichuanEvents, BlockingLookup, CameraEvents, DahuaEvents, EventDriver, EventInput,
-    EventInputs, FingerprintKey, FingerprintKeyUnavailable, OneAtATime, VendorParts,
+    EventInputs, FingerprintKey, FingerprintKeyUnavailable, Hosts, OneAtATime, VendorParts,
 };
 pub(crate) use self::http::{Accept, ConnectionStats, HttpLimits};
 use self::index::{BackgroundIndex, SharedIndex};

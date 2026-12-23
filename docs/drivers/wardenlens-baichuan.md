@@ -186,8 +186,13 @@ session to binary mode (note 4), and on a message 33 ends the session, which is 
 - **Denied connection.** One wrong answer of the resolver (`0.0.0.0`, a public address) is enough for a denial, so a new session is tried
   15 minutes later, and again for as long as it is denied. A name is looked up once per try, an address in the configuration never; what is
   denied is not dialled. The log has one warning per change, not per try (the connector's own `egress` line is written for every request).
-  The unconfirmed logins of the replaced sessions still count: when they and those of the new one are 3 or more in a row, `serve` holds
-  the next login back for 15 minutes where the new session alone would not. A refused login stays refused.
+  The unconfirmed logins of the replaced sessions still count ("Several cameras on one host"). A refused login stays refused.
+- **Several cameras on one host** (the channels of a recorder) and port share their logins, because a host may lock a source address: one
+  attempt at a time, from before the credential is read until the source is connected or has failed; a credential that was refused for one is
+  not sent for another (a warning says so); and logins without an answer are counted for the host, so from the third in a row on
+  (`MAX_QUICK_UNCONFIRMED_LOGINS`) the next one, of whichever camera, comes 15 minutes later (`UNCONFIRMED_LOGIN_WAIT`). An accepted login ends
+  the count. One that hangs holds the others up for `REPLY_TIMEOUT` (10 s); steps that are each answered late add up. The limit of 4 logins in
+  60 s stays one per session, so more cameras than that can log in at once when their logins are accepted (ADR 0012 5.4, amended by #784).
 - **Credential.** `cam:<id>:credential`, read from the vault at every attempt, so a changed one needs no restart. The key
   file and the vault are opened for each read. Reads run on the blocking pool, **one at a time** in the process, and a read
   waits at most 4 s, its turn included (`LOOKUP_WAIT`). Then the vault counts as busy: a failure of kind `Other`, so the
@@ -202,8 +207,8 @@ session to binary mode (note 4), and on a message 33 ends the session, which is 
   together (#793).
 - **No fingerprint key.** If the system gives no random bytes for it at start-up, an error is logged, these cameras get no
   event source (a warning each), and everything else runs.
-- **Log**, by camera id: an error for a refused login; a warning for each unconfirmed login, which says so when the next one
-  waits 15 minutes; one warning when the credential is missing or unreadable; a debug line for each downgraded login.
+- **Log**, by camera id: an error for a refused login; a warning for each unconfirmed login, with the count of the host, which says so when the next
+  one waits 15 minutes; one warning when the credential is missing or unreadable; a debug line for each downgraded login.
 - **Stop.** `close` runs on a clean stop, for all cameras at once, inside the shutdown deadline.
 
 ## Security

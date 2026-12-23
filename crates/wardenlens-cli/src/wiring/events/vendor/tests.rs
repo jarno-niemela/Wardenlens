@@ -31,6 +31,7 @@ mod both;
 mod dahua;
 mod denial;
 mod held;
+mod siblings;
 
 const HOST: &str = "192.0.2.77";
 const USER: &str = "user-7Qx";
@@ -45,6 +46,8 @@ struct Net {
     denies: Arc<AtomicBool>,
     /// While set, no connection can be made.
     down: Arc<AtomicBool>,
+    /// While set, asking for a connection panics.
+    panics: Arc<AtomicBool>,
     cameras: mpsc::UnboundedSender<DuplexStream>,
 }
 
@@ -56,6 +59,7 @@ impl Connector for Net {
         request: EgressRequest,
     ) -> impl Future<Output = Result<DuplexStream, EgressError>> + Send {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panics.load(Ordering::SeqCst), "synthetic panic");
         if self.denies.load(Ordering::SeqCst) {
             return std::future::ready(Err(EgressError::DeniedAddress {
                 mode: Mode::Privacy,
@@ -125,6 +129,7 @@ struct Rig {
     requests: Arc<AtomicUsize>,
     denies: Arc<AtomicBool>,
     down: Arc<AtomicBool>,
+    panics: Arc<AtomicBool>,
     stored: Stored,
     cameras: mpsc::UnboundedReceiver<DuplexStream>,
     items: mpsc::UnboundedReceiver<Yielded>,
@@ -143,8 +148,27 @@ fn baichuan(camera: &str) -> Target {
 
 type RigRecipe<T, K = Stored> = Recipe<T, Net, K, Wall, InstantClock>;
 
-/// The source of `camera`, its connector and its login chosen by the test.
+/// The source of `camera`, its connector and its login chosen by the test, alone on its host.
 fn source<T, K>(camera: &str, target: T, net: Net, credentials: K) -> VendorEvents<RigRecipe<T, K>>
+where
+    RigRecipe<T, K>: Build,
+{
+    source_at(&own_guard(), camera, target, net, credentials)
+}
+
+/// The guard of a host with one source.
+fn own_guard() -> Arc<Guard> {
+    Hosts::new(FingerprintKey::random().unwrap()).guard(&Host::new(HOST).unwrap(), NonZeroU16::MIN)
+}
+
+/// As [`source`], sharing the host of `guard`.
+fn source_at<T, K>(
+    guard: &Arc<Guard>,
+    camera: &str,
+    target: T,
+    net: Net,
+    credentials: K,
+) -> VendorEvents<RigRecipe<T, K>>
 where
     RigRecipe<T, K>: Build,
 {
@@ -153,7 +177,7 @@ where
         target,
         connector: net,
         credentials,
-        key: FingerprintKey::random().unwrap(),
+        guard: Arc::clone(guard),
         wall: Wall,
         mono: InstantClock::new(),
         seed: 1,
@@ -168,6 +192,7 @@ fn net(denies: bool) -> (Net, mpsc::UnboundedReceiver<DuplexStream>) {
         requests: Arc::default(),
         denies: Arc::new(AtomicBool::new(denies)),
         down: Arc::default(),
+        panics: Arc::default(),
         cameras,
     };
     (net, theirs)
@@ -183,14 +208,24 @@ where
     RigRecipe<T>: Build,
     <RigRecipe<T> as Build>::Driver: Sync + 'static,
 {
+    rig_at(&own_guard(), "cam-a", denies, target)
+}
+
+fn rig_at<T>(guard: &Arc<Guard>, camera: &str, denies: bool, target: T) -> Rig
+where
+    T: Send + Sync + 'static,
+    RigRecipe<T>: Build,
+    <RigRecipe<T> as Build>::Driver: Sync + 'static,
+{
     let (net, cameras) = net(denies);
     let (dials, requests) = (Arc::clone(&net.dials), Arc::clone(&net.requests));
     let (denies, down) = (Arc::clone(&net.denies), Arc::clone(&net.down));
+    let panics = Arc::clone(&net.panics);
     let stored = Stored {
         login: Arc::new(Mutex::new(Some((USER.to_owned(), PASSWORD.to_owned())))),
         reads: Arc::default(),
     };
-    let mut source = source("cam-a", target, net, stored.clone());
+    let mut source = source_at(guard, camera, target, net, stored.clone());
     let (sent, items) = mpsc::unbounded_channel();
     let stop = wardenlens_ingest::CancelToken::new();
     let stopped = stop.clone();
@@ -214,6 +249,7 @@ where
         requests,
         denies,
         down,
+        panics,
         stored,
         cameras,
         items,

@@ -120,12 +120,13 @@ impl Site783 {
         target: T,
         credentials: Stored,
     ) -> VendorParts<T, TokioConnector<SystemResolver>, Stored, Wall, InstantClock> {
+        let hosts = Hosts::new(FingerprintKey::random().unwrap());
         VendorParts {
             camera: camera.clone(),
             target,
             connector: self.connector.for_camera(camera.clone()),
             credentials,
-            key: FingerprintKey::random().unwrap(),
+            guard: hosts.guard(&Host::new(HOST).unwrap(), NonZeroU16::MIN),
             wall: Wall(Arc::clone(&self.wall)),
             mono: self.mono,
             seed: 1,

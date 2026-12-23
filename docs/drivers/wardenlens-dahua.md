@@ -147,9 +147,8 @@ seen until its next edge (ADR 0007 open risk 5). A dead host or a stream that st
   200 to the credential resets the count. `unconfirmed_logins()`, `login_hold()` and `slowed_logins` show it. Both numbers are our choice.
 - **Residual: stale nonces after a lost login.** Over the limit a stale nonce is not answered, so a camera that calls the first nonce of
   every attempt stale comes back only once it accepts a first one. No source shows a Dahua camera that sends `stale=true` (note 10.3, Q9).
-- **Residual: the login limits belong to one source.** They start at zero in a new source, while the camera locks per source address
-  (note 10.5), whatever the channel. Several channels on one host with one wrong password send one refused login each, so the owner of
-  the sources must share or serialise the first logins per host, and stop the others after a refusal (#784).
+- **The login limits belong to one source.** They start at zero in a new source, while the camera locks per source address (note 10.5),
+  whatever the channel. `serve` therefore shares them per host ("In `serve`").
 - **A camera that accepts and then closes** is not logged in to in a loop: a stream shorter than 30 s, with or without events, does
   not start the delay over. That is at most 163 accepted logins in the first hour (one per 22.5 s, the shortest capped delay).
 - `Lost` is yielded once per connection that had yielded `Connected`, after the signals that arrived before the failure. No `Inactive`
@@ -169,7 +168,8 @@ Baichuan (`docs/drivers/wardenlens-baichuan.md`, "In `serve`"): the connector at
 attempt on the blocking pool, one read at a time for both protocols, the gate after a refused login (the latest 8 refused credentials, until
 the camera accepts one; in memory only, so a restart of the service sends a refused credential once more), no source without a fingerprint
 key, the new try
-15 minutes after a denied connection, with the unconfirmed logins carried over, and the log lines, by camera id only. What is particular to Dahua:
+15 minutes after a denied connection, the logins that all cameras on one host and port share ("Several cameras on one host" there; the limit
+here is 2, and one that hangs holds the others up for `RESPONSE_TIMEOUT`, 10 s), and the log lines, by camera id only. What is particular to Dahua:
 
 - **Which cameras.** Those whose catalogue entry has `[[events]]` with `source = "cgi"` and a port in its `dahua_cgi` protocol. The port is the
   entry's; an entry without one gets ONVIF if it lists that, else no source and a warning. An entry that also lists Baichuan events with a
@@ -183,6 +183,11 @@ key, the new try
   does not name it.
 - **A new source forgets the nonce count.** After a denial (or a refusal) the count of answers to one nonce starts at 1 again, so a camera that
   still issues the same nonce and refuses a repeated count (note 10.3) could refuse a right login, which then waits for a changed credential.
+- **A stale nonce** can take a second credential in one attempt. Where the host has room for one only, because a sibling or a replaced source
+  had a login without an answer, `serve` stops that request on its connection: the attempt fails, and the next one waits 15 minutes.
+- **A 200 without a login** ends neither the count of the host nor a refusal.
+- **Residual: the nonce count is one per source**, not per host. A camera that issues one nonce to several channels and refuses a repeated
+  count could refuse a right login.
 - **Basic** only with the camera's own opt-in (`allow_basic_auth` of the registry, default off), the one its stream uses.
 - **Stop.** The connection is closed; the protocol has no farewell.
 

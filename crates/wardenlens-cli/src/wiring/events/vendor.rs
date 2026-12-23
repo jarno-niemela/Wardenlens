@@ -6,6 +6,8 @@
 //!   one that was not refused. The refusals are forgotten when the camera accepts a login. An
 //!   admin retry (`POST /api/v1/cameras/{id}/driver-retry`) does not exist yet (#324); it would
 //!   clear the gate.
+//! * **The host.** The sources of one host and port take turns, do not send what the host refused to
+//!   another one, and count their logins without a clear answer together ([`hosts`]).
 //! * **The lookup of the login** ([`OneAtATime`]) runs off this task, so a stop can abandon it.
 //! * **The log.** Logins the camera did not answer may lock its account, so each one is a warning;
 //!   a login below AES is a debug line (owner ruling of 2026-12-22: the home network is trusted).
@@ -13,15 +15,17 @@
 //!   Lines name the camera by its id only.
 //! * **A denied connection.** The driver ends for good here too, but one wrong answer of a resolver is
 //!   enough for a denial, so a new driver tries again after [`DENIED_WAIT`], for as long as it is
-//!   denied. The unconfirmed logins of the old one still count ([`Logins`]).
+//!   denied. The unconfirmed logins of the old one still count ([`hosts`]).
 //! * **The end of the session** on a clean stop ([`EventDriver::close`]).
 //!
 //! What differs per protocol is in [`drivers`].
 
 mod drivers;
 mod gate;
+mod hosts;
 mod logins;
 mod lookup;
+mod meter;
 
 use std::future::{Future, pending, poll_fn};
 use std::pin::pin;
@@ -39,7 +43,9 @@ use wardenlens_ingest::SplitMixJitter;
 pub(crate) use self::drivers::{BaichuanEvents, DahuaEvents};
 use self::gate::Gate;
 pub(crate) use self::gate::{FingerprintKey, FingerprintKeyUnavailable};
-use self::logins::Logins;
+use self::hosts::{AbandonOnDrop, Limits, Outcome, Seat};
+pub(crate) use self::hosts::{Guard, Hosts};
+use self::logins::LoginLog;
 pub(crate) use self::lookup::{BlockingLookup, OneAtATime};
 use super::after;
 use super::driver::EventDriver;
@@ -75,7 +81,8 @@ pub(crate) struct Parts<T, C, K, W, M> {
     pub(crate) target: T,
     pub(crate) connector: C,
     pub(crate) credentials: K,
-    pub(crate) key: FingerprintKey,
+    /// Shared with the other sources of the same host and port ([`Hosts::guard`]).
+    pub(crate) guard: Arc<Guard>,
     pub(crate) wall: W,
     pub(crate) mono: M,
     /// Seeds the retry jitter.
@@ -86,20 +93,19 @@ pub(crate) struct Parts<T, C, K, W, M> {
 pub(crate) struct Recipe<T, C, K, W, M> {
     target: T,
     connector: C,
+    seat: Arc<Seat>,
     gate: Gate<K>,
     wall: W,
     mono: M,
 }
+
+type DriverOf<T, C, K, W, M> = <Recipe<T, C, K, W, M> as Build>::Driver;
 
 /// Builds the driver of one protocol.
 pub(crate) trait Build {
     type Driver: VendorDriver + Send;
 
     fn build(&self, jitter: FailureJitter) -> Self::Driver;
-    /// The camera refused the credential of the latest attempt.
-    fn refuse(&self);
-    /// The camera accepted it.
-    fn accept(&self);
 }
 
 /// What the supervision needs of a driver besides its items.
@@ -107,6 +113,8 @@ pub(crate) trait VendorDriver: SignalSource {
     /// Unconfirmed logins in a row from which on the driver spaces them by [`Self::LOGIN_WAIT`].
     const QUICK_LOGINS: u32;
     const LOGIN_WAIT: DurationMs;
+    /// Its connector is a [`meter::Metered`], because it may send a second login in one attempt.
+    const METERED: bool;
 
     fn seen(&self) -> Seen;
     /// Ends the session, within a bound the driver sets.
@@ -128,10 +136,11 @@ pub(crate) struct Seen {
 pub(crate) struct VendorEvents<B: Build> {
     camera: CameraId,
     recipe: B,
+    seat: Arc<Seat>,
     jitter: SplitMixJitter,
     failed: Arc<AtomicBool>,
     driver: B::Driver,
-    logins: Logins,
+    logins: LoginLog,
     channel: ChannelWatch,
     /// The latest attempt was denied; the log says so.
     denied: bool,
@@ -153,10 +162,17 @@ where
     Recipe<T, C, K, W, M>: Build,
 {
     pub(crate) fn new(parts: Parts<T, C, K, W, M>) -> Self {
+        let limits = Limits {
+            quick: DriverOf::<T, C, K, W, M>::QUICK_LOGINS,
+            wait: Duration::from_millis(DriverOf::<T, C, K, W, M>::LOGIN_WAIT.as_millis()),
+            metered: DriverOf::<T, C, K, W, M>::METERED,
+        };
+        let seat = Arc::new(Seat::new(parts.camera.clone(), parts.guard, limits));
         let recipe = Recipe {
             target: parts.target,
             connector: parts.connector,
-            gate: Gate::new(parts.credentials, parts.key),
+            seat: Arc::clone(&seat),
+            gate: Gate::new(parts.credentials, Arc::clone(&seat)),
             wall: parts.wall,
             mono: parts.mono,
         };
@@ -168,10 +184,11 @@ where
         Self {
             camera: parts.camera,
             recipe,
+            seat,
             jitter,
             failed,
             driver,
-            logins: Logins::default(),
+            logins: LoginLog::default(),
             channel: ChannelWatch::default(),
             denied: false,
             not_before: None,
@@ -188,10 +205,9 @@ where
 impl<B: Build> VendorEvents<B> {
     /// The camera refused the login: a new driver, which the gate holds back.
     fn restart_behind_gate(&mut self) {
-        self.recipe.refuse();
         tracing::error!(camera = %self.camera, "the camera refused the login of its event source; no other login is sent until the stored credential of the camera changes");
         self.rebuild();
-        self.logins = Logins::default();
+        self.logins = LoginLog::default();
     }
 
     /// The connector denied the connection: a new driver, which is run after [`DENIED_WAIT`].
@@ -202,6 +218,22 @@ impl<B: Build> VendorEvents<B> {
         self.rebuild();
         self.logins.driver_replaced();
         self.not_before = Some(after(DENIED_WAIT));
+    }
+
+    /// Tells the host how the attempt ended, if there was one, so that the next source may go on.
+    fn settle(&mut self, step: &Step, seen: Seen) {
+        let attempt = self.logins.outcome(seen);
+        let outcome = match step {
+            Step::Yielded(Ok(SourceItem::Connected { .. })) => Outcome::Connected,
+            // It was answered, so it is not one of the unconfirmed ones.
+            Step::Yielded(Err(SourceError::CredentialsRefused)) => Outcome::Refused,
+            _ => attempt,
+        };
+        let count = self.seat.settle(outcome);
+        if matches!(outcome, Outcome::Unconfirmed(1..)) {
+            let waits = count >= B::Driver::QUICK_LOGINS;
+            self.logins.unconfirmed(&self.camera, count, waits);
+        }
     }
 
     fn rebuild(&mut self) {
@@ -250,22 +282,16 @@ where
     async fn next(&mut self) -> Result<SourceItem, SourceError> {
         loop {
             self.rest().await;
+            let _turn = AbandonOnDrop(Arc::clone(&self.seat));
             let step = self.step().await;
             let seen = self.driver.seen();
             self.logins.downgraded(&self.camera, seen.downgraded);
+            self.settle(&step, seen);
             let denied = matches!(step, Step::Yielded(Err(SourceError::EgressDenied)));
             self.denied &= denied;
-            // A refused login was answered, so it is not one of the unconfirmed ones.
             if matches!(step, Step::Yielded(Err(SourceError::CredentialsRefused))) {
                 self.restart_behind_gate();
                 continue;
-            }
-            if self
-                .logins
-                .unconfirmed(&self.camera, seen, B::Driver::QUICK_LOGINS)
-            {
-                let wait = Duration::from_millis(B::Driver::LOGIN_WAIT.as_millis());
-                self.not_before = Some(after(wait));
             }
             if denied {
                 self.restart_after_denial();
@@ -273,10 +299,6 @@ where
             }
             if let Step::Yielded(Ok(item)) = &step {
                 self.channel.item(item);
-                if matches!(item, SourceItem::Connected { .. }) {
-                    self.logins.connected(seen);
-                    self.recipe.accept();
-                }
             }
             self.channel.report(&self.camera, seen.other_channels);
             if let Step::Yielded(yielded) = step {
