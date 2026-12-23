@@ -171,6 +171,7 @@ fn the_label_is_plain_text() {
 #[test]
 fn the_memory_matches_only_the_same_address() {
     let r = wardenlens_ui::archive_open::Return {
+        address: "/archive/cam-1".to_owned(),
         camera: "cam-1".to_owned(),
         day: wardenlens_ui::day::CivilDate::new(2026, 1, 14).unwrap(),
         scroll_y: 150,
