@@ -320,16 +320,12 @@ where
         self.last_error = Some(e);
     }
 
-    fn login(&self) -> Result<Login, SessionError> {
-        match self.credentials.credential(&self.target.camera) {
-            Ok(Some(credential)) => Ok(Login(credential)),
-            Ok(None) => Err(SessionError::NoCredential),
-            Err(_) => Err(SessionError::CredentialUnavailable),
-        }
-    }
-
     async fn open(&mut self) -> Result<Subscribed<C::Stream>, SessionError> {
-        let login = self.login()?;
+        let login = match self.credentials.credential(&self.target.camera).await {
+            Ok(Some(credential)) => Login(credential),
+            Ok(None) => return Err(SessionError::NoCredential),
+            Err(_) => return Err(SessionError::CredentialUnavailable),
+        };
         let request = EgressRequest {
             purpose: EgressPurpose::Camera,
             host: self.target.host.clone(),

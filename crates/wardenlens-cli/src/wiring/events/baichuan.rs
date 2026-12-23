@@ -3,8 +3,10 @@
 //!
 //! * **A refused login** (ADR 0012 5.4). The driver ends for good; this builds a new one behind the
 //!   [`Gate`], which gives it no credential, and so no connection, until the camera's credential is
-//!   another one. An admin retry (`POST /api/v1/cameras/{id}/driver-retry`) does not exist yet
-//!   (#324); it would clear the gate.
+//!   one that was not refused. The refusals are forgotten when the camera accepts a login. An
+//!   admin retry (`POST /api/v1/cameras/{id}/driver-retry`) does not exist yet (#324); it would
+//!   clear the gate.
+//! * **The lookup of the login** ([`OneAtATime`]) runs off this task, so a stop can abandon it.
 //! * **The log.** Logins the camera did not answer may lock its account, so each one is a warning;
 //!   a login below AES is a debug line (owner ruling of 2026-12-22: the home network is trusted).
 //!   Lines name the camera by its id only.
@@ -14,6 +16,7 @@
 //! could help, and restarting on that belongs to #357.
 
 mod gate;
+mod lookup;
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
@@ -32,6 +35,7 @@ use wardenlens_ingest::SplitMixJitter;
 
 use self::gate::Gate;
 pub(crate) use self::gate::{FingerprintKey, FingerprintKeyUnavailable};
+pub(crate) use self::lookup::{BlockingLookup, OneAtATime};
 use super::driver::EventDriver;
 
 /// The jitter of the retries, which also tells that an attempt or a connection has just failed:
@@ -190,6 +194,10 @@ where
                 self.driver.unconfirmed_logins(),
                 counters.slowed_logins,
             );
+            // Yielded once the camera has accepted the login and the subscription.
+            if matches!(step, Step::Yielded(Ok(SourceItem::Connected { .. }))) {
+                self.gate.accept();
+            }
             if let Step::Yielded(yielded) = step {
                 return yielded;
             }

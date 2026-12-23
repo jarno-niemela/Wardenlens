@@ -97,7 +97,7 @@ text), and `EncodeError`.
 | state | does | leaves by |
 |---|---|---|
 | waiting | sleeps until the retry core's connection state chose, or until the login limits allow the next login (`login_hold()`) if that is later | connecting |
-| connecting | reads the credential, asks the connector (purpose `camera`, a new request every time) | nonce; a failure |
+| connecting | waits for the credential, asks the connector (purpose `camera`, a new request every time) | nonce; a failure |
 | nonce | sends message 1 asking for level `12`, records the level the camera chose | login; a failure |
 | login | wipes the credential after the digests, sends the login **once** | subscribing on 200; **ended** on any other answer; a failure (unconfirmed login) |
 | subscribing | sends message 31 | live on 200 (yields `Connected`); a failure |
@@ -183,12 +183,19 @@ session to binary mode (note 4), and on a message 33 ends the session, which is 
 - **Connector.** The egress adapter at the default mode, `privacy`, until #357 passes the effective mode. A camera at a
   public address is therefore denied, and its source ends until the service restarts.
 - **Credential.** `cam:<id>:credential`, read from the vault at every attempt, so a changed one needs no restart. The key
-  file and the vault are opened for each read.
+  file and the vault are opened for each read. Reads run on the blocking pool, **one at a time** in the process, and a read
+  waits at most 4 s, its turn included (`LOOKUP_WAIT`). Then the vault counts as busy: a failure of kind `Other`, so the
+  backoff, nothing dialled. A stop does not wait for a read; an abandoned one ends in the pool, and the next waits for that.
 - **Refused login.** The session is replaced by a new one behind a gate that compares the stored credential, as the keyed
-  fingerprint of ADR 0012 5.4, with the refused one at every reconnect tick. While they are equal nothing is dialled; a
-  different one is tried. The fingerprint is in memory only: **after a restart of the service the refused credential is sent
-  once more.** There is no admin retry yet (#324). A credential that is changed while the session waits out unconfirmed
-  logins is used when that wait is over, up to 15 minutes later.
+  fingerprint of ADR 0012 5.4, with the refused ones at every reconnect tick. While it is one of them nothing is dialled; a
+  different one is tried. The latest 8 refused ones are kept until the camera **accepts** a login and its subscription: a
+  credential that was stored but never tried, or was refused too, does not free an earlier one. They are in memory only:
+  **after a restart of the service a refused credential is sent once more.** There is no admin retry yet (#324). A credential
+  that is changed while the session waits out unconfirmed logins is used when that wait is over, up to 15 minutes later. **The login limits start over** in the session built after a
+  refusal, so a credential changed right then can add its own quick logins to those of the old one, more than 4 in 60 s
+  together (#793).
+- **No fingerprint key.** If the system gives no random bytes for it at start-up, an error is logged, these cameras get no
+  event source (a warning each), and everything else runs.
 - **Log**, by camera id: an error for a refused login; a warning for each unconfirmed login, which says so when the next one
   waits 15 minutes; one warning when the credential is missing or unreadable; a debug line for each downgraded login.
 - **Stop.** `close` runs on a clean stop, for all cameras at once, inside the shutdown deadline.
@@ -239,7 +246,6 @@ credential. Each test names its note section in a comment.
 | `crates/wardenlens-baichuan/tests/adversary.rs` | verifier tests: status case, idle events, second root, `+80`, `Debug` of a login frame |
 | `crates/wardenlens-baichuan/tests/adversary_r2.rs` | verifier tests: non-XML spaces in numbers and outside the root, declaration after whitespace, whitespace cap boundary, CDATA beside children, child-lookup cost ratios (TEST-5(c): alternating samples, minimum of seven, 1 ms floor, bound 10x) |
 | `crates/wardenlens-baichuan/tests/source/` | the session against a scripted in-memory camera built from the codec, on a paused clock: `events.rs` (7.3, 7.2, 4, 10.1), `login.rs` (6.1, 6.2, 5.1, 9.1, 9.3, 3.3, 3.4, every ending of the source), `liveness.rs` (7.6, 7.7, timeouts, backoff, a dripping peer), `lockout.rs` (6.1 step 4, 3.2, 3.3: every reply that ends the source, and exact login times over a simulated day), `adversary_317.rs` (verifier tests), `hostile.rs` (3.6, 10.2, truncation at every byte, the frame rate, a flood, arbitrary input) |
-
 | `crates/wardenlens-cli/src/wiring/events/baichuan/tests.rs`, `crates/wardenlens-cli/src/commands/serve/sources/tests.rs`, `crates/wardenlens-cli/src/wiring/tests/baichuan_783.rs` | the session as `serve` runs it, against a fake camera built from the codec (6.1, 7.2, 7.3, 7.7), in memory and on loopback |
 
 The empty-password key vector was computed with `openssl enc -aes-128-cfb` from the key string of note 9.3, independent of

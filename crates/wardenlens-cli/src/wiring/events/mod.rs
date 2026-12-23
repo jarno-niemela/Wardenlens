@@ -66,7 +66,8 @@ use wardenlens_core::time::{Clock, UnixMs};
 use wardenlens_ingest::{CancelToken, InstantClock};
 
 pub(crate) use self::baichuan::{
-    BaichuanEvents, FingerprintKey, FingerprintKeyUnavailable, Parts as BaichuanParts,
+    BaichuanEvents, BlockingLookup, FingerprintKey, FingerprintKeyUnavailable, OneAtATime,
+    Parts as BaichuanParts,
 };
 pub(crate) use self::driver::{CameraEvents, EventDriver};
 pub(crate) use self::hub::{BroadcastFeed, Hub};

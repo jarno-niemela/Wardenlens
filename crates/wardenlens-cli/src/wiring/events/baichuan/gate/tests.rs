@@ -1,4 +1,6 @@
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use secrecy::SecretString;
 
@@ -81,59 +83,105 @@ impl Source {
 
 impl CredentialSource for Source {
     type Error = Broken;
-    fn credential(&self, _: &CameraId) -> Result<Option<Credential>, Broken> {
+    fn credential(
+        &self,
+        _: &CameraId,
+    ) -> impl Future<Output = Result<Option<Credential>, Broken>> + Send {
         self.1.fetch_add(1, Ordering::SeqCst);
-        match *self.0.lock().unwrap() {
+        std::future::ready(match *self.0.lock().unwrap() {
             Ok(c) => Ok(c.map(|(u, p)| cred(u, p))),
             Err(()) => Err(Broken),
-        }
+        })
     }
 }
 
+/// The gate's answer; the source behind it never waits.
+fn ask(gate: &Gate<Source>) -> Result<Option<Credential>, GateError> {
+    let camera = cam();
+    let answer = pin!(gate.credential(&camera)).poll(&mut Context::from_waker(Waker::noop()));
+    let Poll::Ready(answer) = answer else {
+        panic!("the source answers at once");
+    };
+    answer
+}
+
 /// TEST-9: what the gate answers after ("u", "p") was refused, for each credential the vault can
-/// then hold; and what it answers when ("u", "p") is back.
+/// then hold; that ("u", "p") is still refused when it is back, although the other one was given
+/// to the driver; and that it passes once the camera has accepted the other one.
 #[test]
 fn after_a_refusal_only_another_credential_passes() {
     let refused = Some(GateError::Refused);
     let unreadable = Some(GateError::Unreadable);
     #[rustfmt::skip]
-    let table: [(Answer, Option<GateError>, Option<GateError>); 6] = [
-        (Ok(Some(("u", "p"))), refused,    refused),
-        (Ok(None),             None,       refused),
-        (Err(()),              unreadable, refused),
-        // Tried, so the refusal of the old one is forgotten (ADR 0012 5.4: the row is deleted).
-        (Ok(Some(("u", "q"))), None,       None),
-        (Ok(Some(("v", "p"))), None,       None),
-        (Ok(Some(("up", ""))), None,       None),
+    let table: [(Answer, Option<GateError>); 6] = [
+        (Ok(Some(("u", "p"))), refused),
+        (Ok(None),             None),
+        (Err(()),              unreadable),
+        (Ok(Some(("u", "q"))), None),
+        (Ok(Some(("v", "p"))), None),
+        (Ok(Some(("up", ""))), None),
     ];
-    for (answer, then, back) in table {
+    for (answer, then) in table {
         let source = Source::new(Ok(Some(("u", "p"))));
         let gate = Gate::new(source.clone(), FingerprintKey::random().unwrap());
-        assert!(gate.credential(&cam()).unwrap().is_some());
+        assert!(ask(&gate).unwrap().is_some());
         // Not refused yet: the same credential passes again.
-        assert!(gate.credential(&cam()).unwrap().is_some());
+        assert!(ask(&gate).unwrap().is_some());
         gate.refuse();
         source.set(answer);
-        let got = gate.credential(&cam());
+        let got = ask(&gate);
         assert_eq!(got.as_ref().err().copied(), then, "{answer:?}");
+        let given = matches!(got, Ok(Some(_)));
         if let (Ok(got), Ok(want)) = (got, answer) {
             assert_eq!(got.map(|c| c.user), want.map(|(u, _)| u.to_owned()));
         }
         source.set(Ok(Some(("u", "p"))));
-        assert_eq!(gate.credential(&cam()).err(), back, "{answer:?}, then back");
+        assert_eq!(ask(&gate).err(), refused, "{answer:?}, then back");
+        if given {
+            source.set(answer);
+            assert!(ask(&gate).unwrap().is_some());
+            gate.accept();
+            source.set(Ok(Some(("u", "p"))));
+            assert_eq!(ask(&gate).err(), None, "{answer:?} accepted, then back");
+        }
     }
 }
 
+/// The latest eight refused credentials are held back; the ninth pushes out the oldest.
 #[test]
-fn a_second_refusal_holds_the_second_credential_back() {
+fn eight_refused_credentials_are_remembered() {
+    const PASSWORDS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    for count in 1..=PASSWORDS.len() {
+        let source = Source::new(Ok(None));
+        let gate = Gate::new(source.clone(), FingerprintKey::random().unwrap());
+        for password in &PASSWORDS[..count] {
+            source.set(Ok(Some(("u", password))));
+            assert!(ask(&gate).unwrap().is_some());
+            gate.refuse();
+            // Without another attempt a second call adds nothing.
+            gate.refuse();
+        }
+        for (i, password) in PASSWORDS[..count].iter().enumerate() {
+            source.set(Ok(Some(("u", password))));
+            let want = (count < 9 || i > 0).then_some(GateError::Refused);
+            assert_eq!(ask(&gate).err(), want, "{password} of {count}");
+        }
+    }
+}
+
+/// A changed credential is announced once, not at every attempt with it.
+#[test]
+fn a_changed_credential_is_logged_once() {
+    let log = ThreadLog::start();
     let source = Source::new(Ok(Some(("u", "p"))));
     let gate = Gate::new(source.clone(), FingerprintKey::random().unwrap());
-    for password in ["p", "q", "r"] {
-        source.set(Ok(Some(("u", password))));
-        assert!(gate.credential(&cam()).unwrap().is_some());
-        gate.refuse();
-        assert_eq!(gate.credential(&cam()).err(), Some(GateError::Refused));
+    ask(&gate).unwrap();
+    gate.refuse();
+    source.set(Ok(Some(("u", "q"))));
+    for _ in 0..3 {
+        ask(&gate).unwrap();
     }
+    assert_eq!(log.matching(&["INFO", "cam-a", "changed"]).len(), 1);
 }
 
 #[test]
@@ -141,15 +189,15 @@ fn a_credential_that_cannot_be_used_is_logged_once_until_one_is_read() {
     let log = ThreadLog::start();
     let source = Source::new(Err(()));
     let gate = Gate::new(source.clone(), FingerprintKey::random().unwrap());
-    let ask = |answer: Answer| {
+    let twice = |answer: Answer| {
         source.set(answer);
-        drop(gate.credential(&cam()));
-        drop(gate.credential(&cam()));
+        drop(ask(&gate));
+        drop(ask(&gate));
     };
-    ask(Err(()));
+    twice(Err(()));
     assert_eq!(log.matching(&["WARN", "cam-a", "synthetic cause"]).len(), 1);
-    ask(Ok(Some(("u-secret", "p-secret"))));
-    ask(Ok(None));
+    twice(Ok(Some(("u-secret", "p-secret"))));
+    twice(Ok(None));
     assert_eq!(
         log.matching(&["WARN", "cam-a", "no stored credential"])
             .len(),

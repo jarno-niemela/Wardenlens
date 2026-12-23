@@ -28,7 +28,8 @@
   and 30 of 4.4, and the message subset, limits, liveness and configurator rules of 5.1. Each amended place says "Amended by #316". The
   protocol facts are in `docs/protocols/baichuan.md` (the note) and what is implemented is in `docs/drivers/wardenlens-baichuan.md`.
 - **Amended by #317:** section 1 (`secrecy`) and section 5.1 (which login answers are refusals, and how often a login is sent).
-- **Amended by #783:** section 3.2 (one event session per camera) and section 5.4 (the refusal is kept in memory for now).
+- **Amended by #783:** section 3.2 (one event session per camera) and section 5.4 (the refusals are kept in memory for now, and until another
+  credential is accepted).
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
@@ -401,7 +402,7 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   CHECK (driver BETWEEN 1 AND 255), cred_fp BLOB NOT NULL CHECK (length(cred_fp) = 32), refused_at_ms INTEGER NOT NULL, PRIMARY KEY (camera_id,
   driver)) STRICT` (at most cameras x drivers rows). A session that ends as `CredentialsRefused` writes the fingerprint of the refused credential.
 - **Rule at each attempt.** No row: proceed. A row whose `cred_fp` **equals** the current one: **no connection, no byte** (health
-  `credentials_refused`). A row whose `cred_fp` **differs** (the credential changed): delete the row (the lock-out budget of 5.2 and 5.1 is
+  `credentials_refused`). A row whose `cred_fp` **differs** (the credential changed; amended by #783 below): delete the row (the lock-out budget of 5.2 and 5.1 is
   reset) and proceed with **one** authentication. An **absent** key is created once by `serve` (9.5, under the 7.3 lock); an **unreadable vault or a malformed value** (not 64 lowercase hex) is the
   typed error `FingerprintKeyUnavailable`: the driver does not start (fail closed) and the entry is never overwritten (tests in 9.5).
 - **Admin retry.** `POST /api/v1/cameras/{id}/driver-retry` (`Admin`, CSRF `Always`, empty body; section 10) deletes the camera's refusal
@@ -412,8 +413,13 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   refusal survives a restart (it is a row); deleting the camera removes its rows (cascade); a mutation that forces the comparison "equal" or
   "different" fails one of these; the index and every log are scanned for the seeded password and user name.
 - **Amended by #783 (Baichuan in `serve`).** The rule at each attempt is in force with this fingerprint, but the table, the vault key
-  and the admin route do not exist yet (#324): the refused fingerprint and a random key live in memory. So a refusal does **not**
-  survive a restart of the service: each start may send the refused credential **once**. The table and the key replace that.
+  and the admin route do not exist yet (#324): the refused fingerprints and a random key live in memory. So a refusal does **not**
+  survive a restart of the service: each start may send a refused credential **once**. The table and the key replace that (#792).
+  **A row that differs is not deleted at the attempt** (this replaces that part of the rule above): a refused credential is not sent
+  again until the camera has **accepted** another one, that is, answered its login and its subscription with 200. A credential that
+  was stored but never reached the camera, or was refused too, frees no earlier one. At most **8** refused fingerprints are kept per
+  camera, and the oldest goes first, so the table needs a row per refused fingerprint, not one per camera and driver. Without a key
+  (no random bytes) no Baichuan source is built; `serve` logs it and runs everything else.
 - **Residual:** if the vault (and with it the key) is lost, every fingerprint differs and each refused camera gets **one** extra authentication
   once (open risk 16).
 
