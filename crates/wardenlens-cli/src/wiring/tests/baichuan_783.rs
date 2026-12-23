@@ -261,3 +261,5 @@ async fn isolated(failure: Failure) {
     let (_, result) = svc.shutdown().await;
     assert_eq!(result.unwrap(), Stopped::Clean, "{failure:?}");
 }
+
+mod adv_783;
