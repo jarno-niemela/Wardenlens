@@ -3609,6 +3609,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardenlens-egress"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wardenlens-core",
+]
+
+[[package]]
 name = "wardenlens-fsutil"
 version = "0.1.0"
 dependencies = [
