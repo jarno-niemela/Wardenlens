@@ -163,6 +163,34 @@ fn a_nonce_seen_again_is_answered_with_the_next_count() {
     });
 }
 
+/// A Basic login in between answers no nonce and does not start the count over.
+#[test]
+fn a_basic_login_does_not_reset_the_nonce_count() {
+    paused(async {
+        let mut r = rig_for(target().with_allow_basic_auth(true));
+        let logins = Arc::new(Mutex::new(Vec::new()));
+        run(&mut r, 8, |mut c| {
+            let logins = logins.clone();
+            async move {
+                c.read_plain().await;
+                let digest = challenge(NONCE);
+                let basic = logins.lock().unwrap().len() == 1;
+                c.send(&unauthorized(&[if basic { BASIC } else { &digest }]))
+                    .await;
+                let request = c.try_read().await.expect("a login");
+                logins
+                    .lock()
+                    .unwrap()
+                    .push(request.param("nc").map(str::to_owned));
+                c.send(OK).await;
+            }
+        })
+        .await;
+        let want = [Some("00000001".to_owned()), None, Some("00000002".into())];
+        assert_eq!(logins.lock().unwrap()[..], want);
+    });
+}
+
 /// A camera that asks for no login is accepted, and no credential is sent.
 #[test]
 fn a_200_without_a_challenge_is_accepted() {

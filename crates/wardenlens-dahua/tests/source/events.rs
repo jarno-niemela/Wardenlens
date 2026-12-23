@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use wardenlens_core::events::{SignalSource as _, SourceError, SourceItem};
 use wardenlens_dahua::{SessionError, Target};
 
-use crate::rig::{Camera, WALL0, cam, event, lost, motion, part, paused, rig, rig_for, target};
+use crate::rig::{Camera, WALL0, cam, event, lost, motion, part, paused, rig, rig_for};
 
 async fn send_all(camera: &mut Camera, parts: &[String]) {
     camera.send(&parts.concat()).await;
@@ -79,7 +79,6 @@ fn the_channel_of_the_target_is_the_index_that_counts() {
         let item = r.item().await;
         assert_eq!(item, motion(true, r.now()));
         assert_eq!(r.src.counters().other_channel_events, 1);
-        assert_ne!(format!("{:?}", target()), "");
     });
 }
 

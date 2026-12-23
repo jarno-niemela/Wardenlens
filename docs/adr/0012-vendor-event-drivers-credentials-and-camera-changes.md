@@ -353,17 +353,20 @@ these rows to it in their PRs):
   lock-out protection; a change of the fingerprint or an admin retry resets it). `credential_rev` belongs to vendor accounts (7.1) and is **not** used here.
 - **Amended by #318 (controller rulings of 2026-12-23; the words above are kept):**
   - **Liveness.** The connection is dead **10 minutes after the last received byte**: the first expiry emits `Lost` and reconnects. The
-    quiet scene of 330 s is below that. The `getSystemInfo` request and the auxiliary lock of 3.4 are **not built by #318**; a follow-up
-    ticket decides about them. TCP keepalive belongs to the egress adapter (#787). Cost: a motion in progress at the expiry closes as
+    quiet scene of 330 s is below that. The `getSystemInfo` request and the auxiliary lock of 3.4 are **not built by #318**; #794
+    decides about them. TCP keepalive belongs to the egress adapter (#787). Cost: a motion in progress at the expiry closes as
     `source_lost`, and until #787 a dead host can take 10 minutes to notice.
   - **Basic.** "Never answered" means: not without the camera's opt-in (ADR 0002 item 15, default off). A challenge that offers a Digest,
-    even one this driver cannot answer, is never answered with Basic. With the opt-in off, a Basic-only camera gives a typed error, no
+    even one this driver cannot answer, is never answered with Basic, and neither is a header that is malformed or cannot be read to
+    its end (it may hide a Digest). With the opt-in off, a Basic-only camera gives a typed error, no
     credential is sent, it is no refusal, and the retries keep the backoff.
   - **Refusal.** A **403** to a request that carried the credential is a refusal like a 401 (note 10.2, Q8: a document says 403 for a wrong
     digest). A 403 before any credential was sent is not. A `stale=true` with the nonce that was just answered is a refusal too.
   - **Unconfirmed logins.** A request with the credential that got neither a 200 nor a refusal (closed, timed out, another status) does not
-    end the source. From the third in a row on, at least **15 minutes** pass before the next one, as in 5.1. The count goes up before the
-    first byte is written, once per attempt, and only a 200 to the credential resets it. Accepted logins are not limited, but the
+    end the source. At most **2** in a row go out quickly: from the second on, at least **15 minutes** pass before the next one. That stays
+    below a camera policy of 3 failed attempts in 30 s (note 10.5); 5.1 keeps its own number. Every request with the credential counts,
+    before its first byte is written, the answer to a `stale=true` too: if that answer would be a third one, it is not sent and the
+    attempt fails without being a refusal. Only a 200 to the credential resets the count. Accepted logins are not limited, but the
     backoff (2 s to 30 s) starts over only after a stream that stayed up for **30 s**, not on the 200.
   - **Parts.** More than 256 parts in a second end the connection: a part that is not processed might be a stop.
   - **Same connection.** The answer to a challenge goes out on the connection the challenge came on if the camera keeps it open, else on a

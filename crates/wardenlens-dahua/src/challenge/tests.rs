@@ -118,6 +118,50 @@ fn basic_is_taken_only_alone_and_with_the_opt_in() {
     }
 }
 
+/// A field that cannot be read to its end may hide a Digest, so it never leads to Basic
+/// (ADR 0012 5.2), and neither does a Basic that is malformed itself.
+#[test]
+fn an_unreadable_field_never_leads_to_basic() {
+    let digest = r#"Digest realm="r", nonce="n1", qop="auth""#;
+    let basic = r#"Basic realm="x""#;
+    let table = [
+        vec![format!("Basic realm=, {digest}")],
+        vec![format!(r#"Basic realm="x" =, {digest}"#)],
+        vec![format!(r#"Basic realm="x, {digest}"#)],
+        // The quotes pair up again, so that no value is left open.
+        vec![r#"Basic realm="x, Digest realm="r, nonce="n1""#.to_owned()],
+        vec![r#"Basic realm="x"#.to_owned()],
+        vec![r#"Basic realm="x", realm="y""#.to_owned()],
+        vec![basic.to_owned(), r#"Bearer realm="open"#.to_owned()],
+        vec![r#"Bearer realm="open"#.to_owned(), basic.to_owned()],
+        // Nothing before the unreadable text that could be called malformed.
+        vec![format!("=, {digest}"), basic.to_owned()],
+        vec![basic.to_owned(), format!(r#""x", {digest}"#)],
+        // A parameter does not belong to the challenge of the field before.
+        vec![basic.to_owned(), "x=y".to_owned()],
+        vec!["=".to_owned()],
+    ];
+    for fields in table {
+        let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+        for allow_basic in [false, true] {
+            let got = choose(&fields, allow_basic);
+            assert_eq!(got, Err(ChallengeError::Unsupported), "{fields:?}");
+        }
+    }
+    // A Digest that can be read is still answered beside such a field.
+    let got = choose(&[r#"Basic realm="x"#, digest], true);
+    assert_eq!(got, Ok(self::digest(None, "r", false)));
+    // What is well-formed stays Basic: other parameters, blanks, an empty list element.
+    for good in [
+        "Basic",
+        "Basic realm=x",
+        r#"Basic realm="x" , charset="UTF-8" ,"#,
+        r#"Basic realm="x",Bearer"#,
+    ] {
+        assert_eq!(choose(&[good], true), Ok(Chosen::Basic), "{good}");
+    }
+}
+
 #[test]
 fn sha_256_wins_and_the_first_of_equals_is_kept() {
     let with = |a: &str, realm: &str| {

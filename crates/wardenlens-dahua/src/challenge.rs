@@ -9,7 +9,7 @@ pub const MAX_CHALLENGE_BYTES: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ChallengeError {
-    /// The response has no `WWW-Authenticate` header.
+    /// The response has no `WWW-Authenticate` header, or only empty ones.
     #[error("the camera asks for authentication without a challenge")]
     Missing,
     /// A `WWW-Authenticate` header is over [`MAX_CHALLENGE_BYTES`].
@@ -19,8 +19,9 @@ pub enum ChallengeError {
     /// password in clear text (ADR 0002 item 15).
     #[error("the camera offers only basic authentication, which is not allowed for this camera")]
     BasicNotAllowed,
-    /// No challenge this driver can answer: another scheme, or a Digest that is malformed or
-    /// needs an algorithm, `qop` or option outside ADR 0012 5.2.
+    /// No challenge this driver can answer: another scheme, a Digest that is malformed or needs
+    /// an algorithm, `qop` or option outside ADR 0012 5.2, or no Digest and a header that is
+    /// malformed or cannot be read to its end.
     #[error("the camera offers no authentication method this driver supports")]
     Unsupported,
 }
@@ -51,19 +52,21 @@ pub(crate) enum Offer {
 
 /// Picks the challenge to answer from the `WWW-Authenticate` fields of one response: Digest with
 /// SHA-256, else Digest with MD5, else Basic if `allow_basic` and no Digest is on offer at all
-/// (a Digest this driver cannot answer does not open the way to Basic).
+/// (a Digest this driver cannot answer does not open the way to Basic, and neither does a field
+/// that cannot be read to its end: a Digest may be hidden in it).
 pub(crate) fn select<'a>(
     fields: impl Iterator<Item = &'a [u8]>,
     allow_basic: bool,
 ) -> Result<Offer, ChallengeError> {
     let mut all = Vec::new();
+    let mut readable = true;
     for field in fields {
         if field.len() > MAX_CHALLENGE_BYTES {
             return Err(ChallengeError::TooLong);
         }
-        all.extend(parse(field));
+        readable &= parse(field, &mut all);
     }
-    if all.is_empty() {
+    if all.is_empty() && readable {
         return Err(ChallengeError::Missing);
     }
     let mut best: Option<DigestChallenge> = None;
@@ -76,7 +79,7 @@ pub(crate) fn select<'a>(
         return Ok(Offer::Digest(digest));
     }
     let offers = |scheme: &[u8]| all.iter().any(|c| c.scheme.eq_ignore_ascii_case(scheme));
-    if offers(b"digest") || !offers(b"basic") {
+    if !readable || offers(b"digest") || !offers(b"basic") {
         Err(ChallengeError::Unsupported)
     } else if allow_basic {
         Ok(Offer::Basic)
@@ -137,20 +140,22 @@ impl Challenge<'_> {
     }
 }
 
-/// The challenges of one field. A name followed by `=` is a parameter of the challenge before
-/// it, any other name starts a challenge. What cannot be read makes its challenge malformed and
-/// ends the field.
-fn parse(field: &[u8]) -> Vec<Challenge<'_>> {
-    let mut all: Vec<Challenge<'_>> = Vec::new();
+/// Adds the challenges of one field to `all`. A name followed by `=` is a parameter of the
+/// challenge before it, any other name starts a challenge. What cannot be read makes its challenge
+/// malformed and ends the field. Returns `false` if that happened, if a parameter is repeated or
+/// if a quoted value runs into other text: then a challenge may have been missed.
+fn parse<'a>(field: &'a [u8], all: &mut Vec<Challenge<'a>>) -> bool {
+    let first = all.len();
+    let mut readable = true;
     let mut rest = field;
     loop {
         rest = skip(rest, |b| is_blank(b) || b == b',');
         if rest.is_empty() {
-            return all;
+            return readable;
         }
         let (name, after) = split(rest, |b| is_blank(b) || matches!(b, b',' | b'=' | b'"'));
         let value = skip(after, is_blank).strip_prefix(b"=");
-        match (all.last_mut(), value) {
+        match (all.get_mut(first..).and_then(<[_]>::last_mut), value) {
             (_, None) if !name.is_empty() => {
                 all.push(Challenge {
                     scheme: name,
@@ -162,9 +167,11 @@ fn parse(field: &[u8]) -> Vec<Challenge<'_>> {
             (Some(challenge), Some(value)) if !name.is_empty() => {
                 let Some((value, after)) = read_value(skip(value, is_blank)) else {
                     challenge.malformed = true;
-                    return all;
+                    return false;
                 };
-                challenge.malformed |= challenge.param(name).is_some();
+                let repeated = challenge.param(name).is_some();
+                challenge.malformed |= repeated;
+                readable &= !repeated && after.first().is_none_or(|b| is_blank(*b) || *b == b',');
                 challenge.params.push((name, value));
                 rest = after;
             }
@@ -172,7 +179,7 @@ fn parse(field: &[u8]) -> Vec<Challenge<'_>> {
                 if let Some(challenge) = last {
                     challenge.malformed = true;
                 }
-                return all;
+                return false;
             }
         }
     }

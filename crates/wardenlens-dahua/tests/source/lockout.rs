@@ -145,8 +145,8 @@ async fn no_verdict(how: How, mut c: Camera, sent: Arc<Mutex<Vec<u64>>>, time: T
     }
 }
 
-/// A login that got no answer
-/// is retried twice; from the third in a row on they are 15 minutes apart, for ever.
+/// A login that got no answer is retried once; from the second in a row on they are 15 minutes
+/// apart, for ever.
 #[test]
 fn logins_without_a_clear_answer_are_slowed_down() {
     paused(async {
@@ -160,49 +160,98 @@ fn logins_without_a_clear_answer_are_slowed_down() {
             .await;
             assert_eq!(ended, None, "{how:?}");
             let sent = sent.lock().unwrap().clone();
-            assert!(sent[2] < 60_000, "{how:?} {sent:?}");
-            let gaps: Vec<u64> = sent.windows(2).skip(2).map(|w| w[1] - w[0]).collect();
+            assert!(sent[1] < 60_000, "{how:?} {sent:?}");
+            let gaps: Vec<u64> = sent.windows(2).skip(1).map(|w| w[1] - w[0]).collect();
             assert!(gaps.iter().all(|g| *g == 900_000), "{how:?} {gaps:?}");
-            assert_eq!(sent.len(), 98, "{how:?}");
-            assert_eq!(r.src.unconfirmed_logins(), 98);
+            assert_eq!(sent.len(), 97, "{how:?}");
+            assert_eq!(r.src.unconfirmed_logins(), 97);
             assert_eq!(r.src.counters().slowed_logins, 96);
             let last = r.src.login_hold().unwrap().as_millis();
-            assert_eq!(last, sent[97] + 900_000);
+            assert_eq!(last, sent[96] + 900_000);
         }
     });
 }
 
-/// The second answer of an attempt belongs to the same login: the attempts are what is counted
-/// and spaced, and a stale nonce resets nothing.
+/// Runs the source against a camera that calls the nonce of its `n`th login stale (with a new
+/// nonce) where `stales(n)`, and closes otherwise. Returns when each login came.
+async fn logins_when_stale(r: &mut Rig, secs: u64, stales: impl Fn(usize) -> bool) -> Vec<u64> {
+    let sent = Mutex::new(Vec::new());
+    let time = r.time.clone();
+    run(r, secs, |mut c| {
+        let (sent, time, stales) = (&sent, &time, &stales);
+        async move {
+            while let Some(request) = c.try_read().await {
+                let answer = if request.header("authorization").is_none() {
+                    unauthorized(&[&challenge(NONCE)])
+                } else {
+                    let n = sent.lock().unwrap().len();
+                    sent.lock().unwrap().push(time.ms());
+                    if !stales(n) {
+                        return;
+                    }
+                    unauthorized(&[&stale(&format!("s{n}"))])
+                };
+                c.send(&answer).await;
+            }
+        }
+    })
+    .await;
+    sent.into_inner().unwrap()
+}
+
+/// The camera may count each answer to a stale nonce as a login, so the source does too: the
+/// second one of the first attempt is the last quick one, and later attempts send one each.
 #[test]
-fn an_attempt_with_a_stale_nonce_counts_once() {
+fn every_credential_of_an_attempt_counts() {
     paused(async {
         let mut r = rig();
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let time = r.time.clone();
-        run(&mut r, 3_600, |mut c| {
-            let (sent, time) = (sent.clone(), time.clone());
-            async move {
-                while let Some(request) = c.try_read().await {
-                    let answer = if request.header("authorization").is_none() {
-                        unauthorized(&[&challenge(NONCE)])
-                    } else {
-                        sent.lock().unwrap().push(time.ms());
-                        if request.param("nonce") != Some(NONCE) {
-                            return;
-                        }
-                        unauthorized(&[&stale("n2")])
-                    };
-                    c.send(&answer).await;
-                }
-            }
-        })
-        .await;
-        let sent = sent.lock().unwrap().clone();
-        let mut want = vec![0, 2_000, 5_000, 905_000, 1_805_000, 2_705_000];
-        want = want.into_iter().flat_map(|t| [t, t]).collect();
-        assert_eq!(sent, want);
-        assert_eq!(r.src.unconfirmed_logins(), 6);
+        let sent = logins_when_stale(&mut r, 3_000, |n| n != 1).await;
+        assert_eq!(sent, [0, 0, 900_000, 1_800_000, 2_700_000]);
+        assert_eq!(r.src.unconfirmed_logins(), 5);
+        assert_eq!(r.src.counters().slowed_logins, 4);
+        // Not a refusal: the camera called the nonce old, not the password wrong.
+        assert_eq!(r.src.last_error(), Some(&SessionError::StaleNonce));
+        assert_eq!(r.src.login_hold(), Some(MonoMs::from_millis(3_600_000)));
+    });
+}
+
+/// Every order of lost logins and stale nonces: never a third credential within 15 minutes, the
+/// lock-out threshold of note 10.5.
+#[test]
+fn no_order_of_lost_and_stale_logins_sends_a_third_credential_early() {
+    paused(async {
+        for order in 0_u32..32 {
+            let mut r = rig();
+            let sent = logins_when_stale(&mut r, 7_200, |n| order >> (n % 5) & 1 == 1).await;
+            assert!(sent.len() >= 2, "{order:05b} {sent:?}");
+            let slow = sent.windows(2).skip(1).all(|w| w[1] - w[0] >= 900_000);
+            assert!(slow, "{order:05b} {sent:?}");
+            // Two stale answers in one attempt are a refusal; nothing else ends the source.
+            let refused = order & 3 == 3;
+            assert_eq!(sent.len() == 2, refused, "{order:05b} {sent:?}");
+        }
+    });
+}
+
+/// After the wait a login that is accepted starts the count over, a stale nonce included.
+#[test]
+fn a_held_back_answer_is_followed_by_a_normal_attempt() {
+    paused(async {
+        let mut r = rig();
+        let sent = logins_when_stale(&mut r, 60, |n| n == 1).await;
+        assert_eq!(sent, [0, 2_000]);
+        assert_eq!(r.src.last_error(), Some(&SessionError::StaleNonce));
+        // Its first login broke the connection, so the answer comes on a new one.
+        let (src, cameras) = r.parts();
+        let (item, ()) = tokio::join!(src.next(), async {
+            let mut c = Camera::new(cameras.recv().await.expect("a retry"));
+            assert!(!c.login_or_close().await);
+            let mut c = Camera::new(cameras.recv().await.expect("a new connection"));
+            assert!(c.login_or_close().await);
+            c.send(OK).await;
+        });
+        assert!(matches!(item, Ok(SourceItem::Connected { .. })), "{item:?}");
+        assert_eq!((r.time.ms(), r.src.unconfirmed_logins()), (902_000, 0));
     });
 }
 
@@ -214,14 +263,14 @@ fn only_a_200_to_the_credential_ends_the_slow_phase() {
             c.login_or_close().await;
         })
         .await;
-        assert_eq!(r.src.unconfirmed_logins(), 3);
+        assert_eq!(r.src.unconfirmed_logins(), 2);
         // The next attempt fails before the login: neither counted nor forgotten.
         run(&mut r, 900, |mut c| async move {
             c.read_plain().await;
         })
         .await;
         assert_eq!(r.src.last_error(), Some(&SessionError::PeerClosed));
-        assert_eq!(r.src.unconfirmed_logins(), 3);
+        assert_eq!(r.src.unconfirmed_logins(), 2);
         assert_eq!(r.src.counters().slowed_logins, 1);
         let (src, cameras) = r.parts();
         let (item, ()) = tokio::join!(src.next(), async {
@@ -243,7 +292,7 @@ fn only_a_200_to_the_credential_ends_the_slow_phase() {
 fn a_cancelled_login_counts() {
     paused(async {
         let mut r = rig();
-        for n in 1..=3_u32 {
+        for n in 1..=2_u32 {
             let both = r.with_camera(|mut c| async move {
                 c.until_login().await;
                 std::future::pending::<()>().await;
@@ -320,5 +369,22 @@ fn a_login_that_times_out_is_reported_as_such() {
         assert_eq!(at, [0, 12_000, 12_000]);
         let want = SessionError::Timeout(Step::ResponseHead);
         assert_eq!(r.src.last_error(), Some(&want));
+    });
+}
+
+/// Junk in answer to the second request of a connection may be a camera that cannot take one:
+/// the next login gets a connection of its own, as after a close or a timeout.
+#[test]
+fn a_malformed_answer_to_a_second_request_stops_the_reuse() {
+    paused(async {
+        let mut r = rig();
+        let (at, _) = run(&mut r, 3, |mut c| async move {
+            if c.login_or_close().await {
+                c.send("no HTTP at all\r\n\r\n").await;
+            }
+        })
+        .await;
+        assert_eq!(at, [0, 2_000, 2_000]);
+        assert_eq!(r.src.last_error(), Some(&SessionError::BadResponse));
     });
 }

@@ -14,17 +14,12 @@
 )]
 
 use std::future::Future;
-use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use secrecy::SecretString;
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use wardenlens_core::camera::{CameraId, Credential, CredentialSource, Host};
@@ -43,6 +38,8 @@ pub(crate) const USER: &str = "wl-user";
 pub(crate) const PASSWORD: &str = "correct horse";
 pub(crate) const NONCE: &str = "1234567890";
 pub(crate) const HOST: &str = "192.0.2.10";
+/// Bytes a connection holds in each direction.
+const PIPE_BYTES: usize = 1024 * 1024;
 pub(crate) const WALL0: i64 = 1_700_000_000_000;
 
 /// Runs `test` on a paused current-thread runtime on its own thread, with a 30 s hang guard.
@@ -149,56 +146,12 @@ pub(crate) enum Policy {
     Hang,
 }
 
-/// The source's end of the pipe. `tick` advances the injected clock on every read that returns
-/// data, which is how a flooding peer makes time pass without the source ever waiting.
-pub(crate) struct Pipe {
-    inner: DuplexStream,
-    time: Time,
-    tick: Arc<AtomicU64>,
-}
-
-impl AsyncRead for Pipe {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if polled.is_ready() {
-            self.time
-                .skew
-                .fetch_add(self.tick.load(Ordering::SeqCst), Ordering::SeqCst);
-        }
-        polled
-    }
-}
-
-impl AsyncWrite for Pipe {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, data)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 pub(crate) struct Net {
     pub(crate) policy: Mutex<Policy>,
     /// Requests put to the connector, whatever it answered.
     pub(crate) requests: AtomicUsize,
     /// Connections opened.
     pub(crate) dials: AtomicUsize,
-    /// Bytes the pipe holds in each direction.
-    pub(crate) pipe: AtomicUsize,
-    pub(crate) tick: Arc<AtomicU64>,
-    time: Time,
     cameras: mpsc::UnboundedSender<DuplexStream>,
 }
 
@@ -206,9 +159,9 @@ pub(crate) struct Net {
 pub(crate) struct Dialer(Arc<Net>);
 
 impl Connector for Dialer {
-    type Stream = Pipe;
+    type Stream = DuplexStream;
 
-    async fn connect(&self, request: EgressRequest) -> Result<Pipe, EgressError> {
+    async fn connect(&self, request: EgressRequest) -> Result<DuplexStream, EgressError> {
         assert_eq!(request.purpose, EgressPurpose::Camera);
         assert_eq!((request.host.expose().as_str(), request.port), (HOST, 8080));
         self.0.requests.fetch_add(1, Ordering::SeqCst);
@@ -234,13 +187,9 @@ impl Connector for Dialer {
             Policy::Hang => std::future::pending().await,
         }
         self.0.dials.fetch_add(1, Ordering::SeqCst);
-        let (ours, theirs) = duplex(self.0.pipe.load(Ordering::SeqCst));
+        let (ours, theirs) = duplex(PIPE_BYTES);
         self.0.cameras.send(theirs).expect("the test is listening");
-        Ok(Pipe {
-            inner: ours,
-            time: self.0.time.clone(),
-            tick: self.0.tick.clone(),
-        })
+        Ok(ours)
     }
 
     /// Never used: a source that called it would get no connection.
@@ -471,9 +420,6 @@ pub(crate) fn rig_for(target: Target) -> Rig {
         policy: Mutex::new(Policy::Dial),
         requests: AtomicUsize::new(0),
         dials: AtomicUsize::new(0),
-        pipe: AtomicUsize::new(1024 * 1024),
-        tick: Arc::new(AtomicU64::new(0)),
-        time: time.clone(),
         cameras: tx,
     });
     let vault = Arc::new(Mutex::new(Vault::Has));

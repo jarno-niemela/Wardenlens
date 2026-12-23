@@ -20,8 +20,8 @@ pub struct DahuaCounters {
     pub other_channel_events: u64,
     /// Signals dropped because the wall clock was outside 2000 to 2099.
     pub unstamped_signals: u64,
-    /// Attempts whose login got no answer and after which the next one waits
-    /// [`UNCONFIRMED_LOGIN_WAIT`](crate::UNCONFIRMED_LOGIN_WAIT). Each may be a wrong password.
+    /// Attempts whose latest login got neither a 200 nor a refusal and after which the next one
+    /// waits [`UNCONFIRMED_LOGIN_WAIT`](crate::UNCONFIRMED_LOGIN_WAIT). Each may be a wrong password.
     pub slowed_logins: u64,
 }
 

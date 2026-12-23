@@ -223,8 +223,9 @@ where
         self.last_error.as_ref()
     }
 
-    /// Attempts in a row that sent the credential and were not answered with 200, one in flight
-    /// included. Only a 200 to the credential resets it.
+    /// Requests in a row that carried the credential and were not answered with 200, one in flight
+    /// included; an attempt sends two when the first nonce was stale. Only a 200 to the credential
+    /// resets it.
     #[must_use]
     pub fn unconfirmed_logins(&self) -> u32 {
         self.memory.logins.unconfirmed()

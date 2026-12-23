@@ -33,11 +33,14 @@ fn hash(algorithm: Algorithm, parts: &[&[u8]]) -> Text {
         Algorithm::Md5 => {
             let mut md5 = Md5::new();
             pieces.for_each(|p| md5.update(p));
-            hex(&Zeroizing::new(<[u8; 16]>::from(md5.finalize()))[..])
+            let mut out = Zeroizing::new([0_u8; 16]);
+            md5.finalize_into((&mut *out).into());
+            hex(&out[..])
         }
         Algorithm::Sha256 => {
             let mut sha256 = Context::new(&SHA256);
             pieces.for_each(|p| sha256.update(p));
+            // The library keeps its output in a type that cannot be wiped.
             hex(sha256.finish().as_ref())
         }
     }
@@ -81,6 +84,44 @@ pub(crate) fn digest_authorization(
     count: u32,
     client_nonce: &[u8],
 ) -> Result<HeaderValue, SessionError> {
+    header(&digest_text(
+        challenge,
+        credential,
+        method,
+        uri,
+        count,
+        client_nonce,
+    ))
+}
+
+/// Room for everything in an answer that does not depend on its inputs, the response included.
+const FIXED_TEXT: usize = 256;
+
+/// No answer is longer than this: every byte of a value may need a backslash.
+fn answer_bound(challenge: &DigestChallenge, user: &[u8], uri: &str, client_nonce: &[u8]) -> usize {
+    let opaque = challenge.opaque.as_deref().unwrap_or_default();
+    [
+        user,
+        &challenge.realm,
+        &challenge.nonce,
+        uri.as_bytes(),
+        client_nonce,
+        opaque,
+    ]
+    .iter()
+    .fold(FIXED_TEXT, |sum, value| {
+        sum.saturating_add(value.len().saturating_mul(2))
+    })
+}
+
+fn digest_text(
+    challenge: &DigestChallenge,
+    credential: &Credential,
+    method: &str,
+    uri: &str,
+    count: u32,
+    client_nonce: &[u8],
+) -> Text {
     let user = credential.user.as_bytes();
     let password = credential.password.expose_secret().as_bytes();
     let algorithm = challenge.hash();
@@ -98,7 +139,9 @@ pub(crate) fn digest_authorization(
             &a2,
         ],
     );
-    let mut out = Zeroizing::new(b"Digest ".to_vec());
+    let bound = answer_bound(challenge, user, uri, client_nonce);
+    let mut out = Zeroizing::new(Vec::with_capacity(bound));
+    out.extend_from_slice(b"Digest ");
     quoted(&mut out, "username", user);
     quoted(&mut out, ", realm", &challenge.realm);
     quoted(&mut out, ", nonce", &challenge.nonce);
@@ -115,7 +158,7 @@ pub(crate) fn digest_authorization(
     if let Some(opaque) = &challenge.opaque {
         quoted(&mut out, ", opaque", opaque);
     }
-    header(&out)
+    out
 }
 
 /// The Basic answer. The password crosses the network in clear text, so the caller checks the

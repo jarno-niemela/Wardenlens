@@ -59,6 +59,11 @@ pub enum SessionError {
     /// The camera answered the credential with 401 or 403. Final: a retry could lock the camera.
     #[error("login refused with status {0}")]
     LoginRefused(u16),
+    /// The camera called the nonce of the latest login stale, and the login limit allows no second
+    /// answer before [`DahuaSource::login_hold`](crate::DahuaSource::login_hold). Not a refusal:
+    /// the source tries again then.
+    #[error("the camera called the nonce stale and the login limit allows no second answer yet")]
+    StaleNonce,
     /// The camera answered with another status than 200, 401 (or 403 to a credential).
     #[error("the event request was answered with status {0}")]
     Rejected(u16),
@@ -106,6 +111,7 @@ impl SessionError {
                 FailureKind::Refused
             }
             Self::Challenge(_)
+            | Self::StaleNonce
             | Self::Rejected(_)
             | Self::BadResponse
             | Self::ContentType(_)
@@ -168,6 +174,7 @@ mod tests {
                 "no authentication method this driver supports",
             ),
             (E::LoginRefused(403), Auth, "refused with status 403"),
+            (E::StaleNonce, Protocol, "limit allows no second answer yet"),
             (E::Rejected(500), Protocol, "answered with status 500"),
             (E::Timeout(Step::Connect), Timeout, "connect timed out"),
             (
