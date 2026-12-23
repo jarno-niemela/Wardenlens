@@ -18,6 +18,7 @@ use wardenlens_core::camera::{
 use wardenlens_core::events::EventSource;
 use wardenlens_core::live::ClipLimits;
 use wardenlens_core::preferences::UiPreferences;
+use wardenlens_core::remote::{MemoryRemoteStatus, RemoteState};
 use wardenlens_core::session::{
     InsertOutcome, LoginInsert, SessionDigest, SessionLimits, SessionRecord,
 };
@@ -80,6 +81,9 @@ struct Db {
     cameras: Vec<Camera>,
     /// The connection status of a camera, where a test seeded one ([`World::with_link`]); none means "not supervised".
     links: Vec<(CameraId, LinkStatus)>,
+    /// What the storage route answers, where a test seeded it ([`World::with_storage`]); none is the state before the first
+    /// check.
+    storage: Option<StorageSnapshot>,
 }
 
 /// One test's backend state: the users, sessions and cameras (in memory), the fake clock and the
@@ -107,6 +111,8 @@ pub struct World {
     h2_described: Arc<AtomicBool>,
     /// The clip and recap limits the router's clip routes and the capabilities document use ([`World::with_clip_limits`]).
     clip_limits: ClipLimits,
+    /// The remote-access state of the health route ([`World::with_remote`]).
+    remote: MemoryRemoteStatus,
 }
 
 impl std::fmt::Debug for World {
@@ -151,6 +157,7 @@ impl World {
             csrf_rotated: Arc::default(),
             h2_described: Arc::default(),
             clip_limits: ClipLimits::default(),
+            remote: MemoryRemoteStatus::default(),
         }
     }
 
@@ -277,6 +284,25 @@ impl World {
             *seeded = seeded.clone().with_event_source(Some(EventSource::Onvif));
         }
         Ok(self)
+    }
+
+    /// Makes the storage route answer `snapshot` (without this: the state before the first check, nothing measured).
+    #[must_use]
+    pub fn with_storage(self, snapshot: StorageSnapshot) -> Self {
+        lock(&self.db).storage = Some(snapshot);
+        self
+    }
+
+    /// Makes the health route report the remote-access state `state` (without this: unknown).
+    #[must_use]
+    pub fn with_remote(self, state: RemoteState) -> Self {
+        self.remote.set(state);
+        self
+    }
+
+    /// The remote-access state, for the router.
+    pub(crate) fn remote_status(&self) -> MemoryRemoteStatus {
+        self.remote.clone()
     }
 
     /// Seeds recordings of the camera `camera` (which must be seeded too): each [`Run`] is a stretch of back-to-back
@@ -640,7 +666,9 @@ impl CameraStatus for World {
 
 impl StorageStatus for World {
     fn snapshot(&self) -> impl Future<Output = Result<StorageSnapshot, StorageStatusError>> + Send {
-        std::future::ready(Ok(StorageSnapshot::initial()))
+        std::future::ready(Ok(lock(&self.db)
+            .storage
+            .unwrap_or_else(StorageSnapshot::initial)))
     }
 }
 

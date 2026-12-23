@@ -24,7 +24,8 @@ use wardenlens_ui::api::client::{
     ApiError, CSRF_HEADER, Request, Response, Transport, TransportError,
 };
 use wardenlens_ui::api::ops::{
-    GET_PREFERENCES, GET_SESSION, LIST_CAMERAS, LIST_EVENTS, LIST_RECORDINGS, LOGOUT, OPS, Op,
+    GET_PREFERENCES, GET_SESSION, GET_STORAGE, HEALTH, LIST_CAMERAS, LIST_EVENTS, LIST_RECORDINGS,
+    LOGOUT, Method, OPS, Op, OpKind, PUT_PREFERENCES,
 };
 use wardenlens_ui::api::resilience::{SessionClient, SessionLink};
 use wardenlens_ui::api::types::Bootstrap;
@@ -160,7 +161,10 @@ fn page_operations() -> Vec<Row> {
     vec![
         ("live: cameras", &LIST_CAMERAS, vec![]),
         ("live: events", &LIST_EVENTS, vec![("limit", "20")]),
-        ("live: preferences", &GET_PREFERENCES, vec![]),
+        ("live, settings: preferences", &GET_PREFERENCES, vec![]),
+        ("settings: save preferences", &PUT_PREFERENCES, vec![]),
+        ("settings: storage", &GET_STORAGE, vec![]),
+        ("settings: health", &HEALTH, vec![]),
         ("recent: events", &LIST_EVENTS, vec![("kind", "motion")]),
         ("recent: cameras", &LIST_CAMERAS, vec![]),
         ("archive: cameras", &LIST_CAMERAS, vec![]),
@@ -216,7 +220,7 @@ fn without_a_session_no_header_is_sent() {
 fn a_get_that_fails_csrf_recovers_with_one_refetch_and_one_repeat() {
     for (page, op, query) in page_operations()
         .into_iter()
-        .filter(|(_, op, _)| *op != &LOGOUT)
+        .filter(|(_, op, _)| op.kind == OpKind::Http(Method::Get))
     {
         let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(200, CAMERAS)]);
         let session = cell("OLD");
@@ -273,6 +277,21 @@ fn an_unsafe_call_is_refetched_but_never_replayed() {
     let result = block_on(client.call::<(), ()>(&LOGOUT, &[], &[], None));
     assert_eq!(result, Err(ApiError::Status(403)));
     assert_eq!(script.count(), 2);
+    assert_eq!(token_of(&session).as_deref(), Some("NEW"));
+}
+
+/// The same for a save of the preferences: the values are not sent a second time behind the user's back.
+#[test]
+fn a_save_of_the_preferences_is_refetched_but_never_replayed() {
+    let script = Script::new(vec![reply(403, CSRF), boot("NEW"), reply(200, "{}")]);
+    let session = cell("OLD");
+    let client = SessionClient::new(&script, session.clone());
+    let body = serde_json::json!({ "grid_max": 4 });
+    let result =
+        block_on(client.call::<serde_json::Value, _>(&PUT_PREFERENCES, &[], &[], Some(&body)));
+    assert_eq!(result, Err(ApiError::Status(403)));
+    assert_eq!(script.count(), 2);
+    assert!(script.url_of(1).ends_with("/api/v1/session"));
     assert_eq!(token_of(&session).as_deref(), Some("NEW"));
 }
 
@@ -523,10 +542,10 @@ fn every_operation_a_page_names_is_in_the_table() {
         "get_recap",
         "events_ws",
     ];
-    // Operations no page of the scanned sources calls through the client at all: the health probe is for the operator,
-    // `get_camera` has no page yet, and the login form builds its own client (`LoginPage`, pinned by `api_401_scan.rs`,
-    // because a 401 there means wrong credentials). Listed so the scan skips the word, not because they are URLs.
-    let not_client_calls = ["health", "get_camera", "login"];
+    // Operations no page of the scanned sources calls through the client at all: `get_camera` has no page yet, and the login
+    // form builds its own client (`LoginPage`, pinned by `api_401_scan.rs`, because a 401 there means wrong
+    // credentials). Listed so the scan skips the word, not because they are URLs.
+    let not_client_calls = ["get_camera", "login"];
     let mut named = 0;
     for file in [
         "live.rs",
@@ -534,6 +553,8 @@ fn every_operation_a_page_names_is_in_the_table() {
         "recorded.rs",
         "archive_view.rs",
         "cameras_page.rs",
+        "preferences_owner.rs",
+        "settings_page.rs",
         "session.rs",
         "app.rs",
     ] {
