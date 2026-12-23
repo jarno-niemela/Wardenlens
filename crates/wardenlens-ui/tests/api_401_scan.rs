@@ -2513,6 +2513,8 @@ fn every_page_call_goes_through_authed_client() {
         ("recorded.rs", 1),
         ("archive_view.rs", 1),
         ("cameras_page.rs", 1),
+        ("preferences_owner.rs", 1),
+        ("settings_page.rs", 1),
     ] {
         let source = &files
             .iter()

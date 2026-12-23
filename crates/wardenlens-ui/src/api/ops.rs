@@ -213,7 +213,7 @@ pub const LOGOUT: Op = Op {
     response: None,
 };
 
-/// `GET /api/v1/me/preferences`: the caller's UI preferences (the live grid reads its maximum and minimum tile).
+/// `GET /api/v1/me/preferences`: the caller's UI preferences, read only through `preferences_owner`.
 pub const GET_PREFERENCES: Op = Op {
     id: "get_preferences",
     kind: OpKind::Http(Method::Get),
@@ -222,6 +222,28 @@ pub const GET_PREFERENCES: Op = Op {
     query: &[],
     request: None,
     response: Some("Preferences"),
+};
+
+/// `PUT /api/v1/me/preferences`: replaces the caller's UI preferences and answers what was stored.
+pub const PUT_PREFERENCES: Op = Op {
+    id: "put_preferences",
+    kind: OpKind::Http(Method::Put),
+    path: OpPath::new("/api/v1/me/preferences"),
+    path_params: &[],
+    query: &[],
+    request: Some("Preferences"),
+    response: Some("Preferences"),
+};
+
+/// `GET /api/v1/storage`: the storage tiers, their use and the latest check. It names no path.
+pub const GET_STORAGE: Op = Op {
+    id: "get_storage",
+    kind: OpKind::Http(Method::Get),
+    path: OpPath::new("/api/v1/storage"),
+    path_params: &[],
+    query: &[],
+    request: None,
+    response: Some("StorageDto"),
 };
 
 /// `GET /api/v1/live/capabilities`: what this connection may use for live video and what the server recommends (ADR 0008
@@ -402,6 +424,8 @@ pub const OPS: &[Op] = &[
     LOGIN,
     LOGOUT,
     GET_PREFERENCES,
+    PUT_PREFERENCES,
+    GET_STORAGE,
     GET_LIVE_CAPABILITIES,
     LIVE_STREAM,
     LIVE_STREAM_WS,

@@ -20,12 +20,14 @@ use crate::archive_open::Return;
 use crate::archive_view::{ArchiveReady, archive_page};
 use crate::cameras_page::{CamerasReady, cameras_page};
 use crate::live::{LiveReady, live_page};
+use crate::preferences_owner::PreferencesOwner;
 use crate::ready::{PageReady, SETTLE_FRAMES, SettleOwner, ready_value};
 use crate::recent_page::{RecentReady, recent_page};
 use crate::routes::{Route, Section, resolve};
 use crate::session::{
     Environment, LoginFailure, LogoutOutcome, SessionState, ViewKey, authed_client, guard, hooks,
 };
+use crate::settings_page::{SettingsReady, settings_page};
 use crate::theme::Theme;
 use crate::tiles::Load;
 use crate::web::{
@@ -222,6 +224,8 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
     provide_context(ArchiveReady(archive_ready));
     let cameras_ready = RwSignal::new(Load::Loading);
     provide_context(CamerasReady(cameras_ready));
+    let settings_ready = RwSignal::new(Load::Loading);
+    provide_context(SettingsReady(settings_ready));
     // The newest change owns the settling period: an older one that ends later must not end it early.
     let changes = RwSignal::new(SettleOwner::default());
     let settling = RwSignal::new(false);
@@ -255,6 +259,7 @@ fn provide_readiness(state: RwSignal<SessionState>, route: Memo<Route>) {
                     archive: archive_ready.get(),
                     recent: recent_ready.get(),
                     cameras: cameras_ready.get(),
+                    settings: settings_ready.get(),
                 },
                 settling.get(),
             )
@@ -367,6 +372,8 @@ fn Shell(
     let location = use_location();
     let route = Memo::new(move |_| resolve(&location.pathname.get()));
     let memory = use_context::<ArchiveMemory>();
+    // Made here, so that it outlives the pages and ends with the signed-in user (another identity rebuilds the shell).
+    let preferences = PreferencesOwner::new(state);
     view! {
         <a class="skip-link" href="#main">"Skip to content"</a>
         <div class="shell">
@@ -402,11 +409,13 @@ fn Shell(
             </nav>
             <main id="main" class="main" tabindex="-1">
                 {move || match route.get() {
-                    Route::Section(Section::Live) => live_page(state).into_any(),
+                    Route::Section(Section::Live) => live_page(state, preferences).into_any(),
                     Route::Section(Section::Recent) => recent_page(state).into_any(),
                     Route::Section(Section::Archive) => archive_page(state).into_any(),
                     Route::Section(Section::Cameras) => cameras_page(state).into_any(),
-                    Route::Section(section) => view! { <EmptyPage section /> }.into_any(),
+                    Route::Section(Section::Settings) => {
+                        settings_page(state, preferences).into_any()
+                    }
                     Route::NotFound => view! { <NotFound /> }.into_any(),
                     // The guard leaves the login page for the return route; nothing to show meanwhile.
                     Route::Login => ().into_any(),
@@ -491,14 +500,6 @@ fn TopBar(
                     })
             }}
         </header>
-    }
-}
-
-#[component]
-fn EmptyPage(section: Section) -> impl IntoView {
-    view! {
-        <h1>{section.label()}</h1>
-        <p class="empty">"Nothing to show yet."</p>
     }
 }
 
