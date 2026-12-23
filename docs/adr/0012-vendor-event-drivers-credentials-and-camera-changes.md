@@ -31,7 +31,8 @@
   section 5.2 (read-idle instead of the liveness request, Basic behind the camera's opt-in, 403 as a refusal, unconfirmed logins).
 - **Amended by #317:** section 1 (`secrecy`) and section 5.1 (which login answers are refusals, and how often a login is sent).
 - **Amended by #783:** section 3.2 (one event session per camera) and section 5.4 (the refusal is kept in memory for now).
-- **Amended by #784:** sections 3.2 and 5.4 (the same for Dahua, and where its port and channel come from).
+- **Amended by #784:** sections 3.2 and 5.4 (the same for Dahua, and where its port and channel come from) and section 5.1 (a denied
+  connection is tried again every 15 minutes, for both).
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
@@ -303,7 +304,9 @@ these rows to it in their PRs):
   is open, note Q8, and the session task #317 measures it on a camera the owner lends and may lengthen the interval); a failure emits `Lost` at once and reconnects
   with `Backoff::new(2 s, 30 s)` (core's `DEFAULT` is 2 s growing to 5 s, the ONVIF single-request contract for one-shot calls; this is
   a long-lived session with a different cap). Reconnect never stops except on a permanent error (credentials refused: no retry until the camera credential changes **as 5.4 detects it**
-  or an admin asks; the retry would otherwise lock the account).
+  or an admin asks; the retry would otherwise lock the account). **Amended by #784:** a denial of the connector ends the session but not the
+  source: `serve` tries a new session every 15 minutes, for Baichuan and Dahua, because one wrong answer of a resolver is enough for a denial.
+  The unconfirmed logins of the replaced sessions count on, so denials do not shorten the 15 minutes between such logins.
 - **Amended by #317: refusals and unconfirmed logins.** Any answer to the login other than a 24-byte header with status 200 is
   "credentials refused", judged from the header alone; so is a status other than 200 on a message 1 that does not echo the request,
   if no 200 follows. A login whose write started and that got neither is **unconfirmed**. It does not end the source, but it slows it

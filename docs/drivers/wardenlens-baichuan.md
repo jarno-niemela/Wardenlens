@@ -122,7 +122,7 @@ a socket, so that belongs to the egress adapter (#787).
 | login answered with a status other than 200 (`LoginRefused`), judged from the first 20 header bytes: the body may be missing or over the cap | `Auth` | ends: `SourceError::CredentialsRefused` |
 | login answered without a status: a 20-byte header or an unknown class (`LoginNotAccepted`) | `Auth` | ends: `SourceError::CredentialsRefused` |
 | a status other than 200 on a message 1 that does not match the login, and then no 200 (`LoginRefused`) | `Auth` | ends: `SourceError::CredentialsRefused` |
-| the connector denies the request (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; no connection was made |
+| the connector denies the request (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; no connection was made. `serve` tries a new session 15 minutes later ("In `serve`") |
 | any other connector error, reset, close between frames | `Refused` | retry |
 | a timeout above | `Timeout` | retry |
 | a refused header (over the cap, bad magic, end of stream inside a frame), level, nonce or body; a non-200 reply to 31 or 93; a reply to the nonce request in the wrong form; a push that may have hidden a stop (`PushDropped`, `UnreadableEvent`) | `Protocol` | retry |
@@ -172,7 +172,12 @@ Unknown XML elements, unknown tokens and a binary-data extension are ignored and
   with a port, then ONVIF), else no source and a warning. An entry that lists more than one gets Baichuan only (one event
   session per camera). `channelId` is 0.
 - **Connector.** The egress adapter at the default mode, `privacy`, until #357 passes the effective mode. A camera at a
-  public address is therefore denied, and its source ends until the service restarts.
+  public address is therefore denied.
+- **Denied connection.** One wrong answer of the resolver (`0.0.0.0`, a public address) is enough for a denial, so a new session is tried
+  15 minutes later, and again for as long as it is denied. A name is looked up once per try, an address in the configuration never; what is
+  denied is not dialled. The log has one warning per change, not per try (the connector's own `egress` line is written for every request).
+  The unconfirmed logins of the replaced sessions still count: when they and those of the new one are 3 or more in a row, `serve` holds
+  the next login back for 15 minutes where the new session alone would not. A refused login stays refused.
 - **Credential.** `cam:<id>:credential`, read from the vault at every attempt, so a changed one needs no restart. The key
   file and the vault are opened for each read.
 - **Refused login.** The session is replaced by a new one behind a gate that compares the stored credential, as the keyed

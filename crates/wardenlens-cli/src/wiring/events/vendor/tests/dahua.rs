@@ -7,7 +7,7 @@ use crate::test_support::cgi_peer::Peer;
 /// The channel the source listens to.
 const INDEX: u32 = 1;
 
-fn rig(denies: bool) -> Rig {
+pub(super) fn rig(denies: bool) -> Rig {
     rig_of(
         denies,
         wardenlens_dahua::Target::new(
@@ -107,17 +107,6 @@ fn each_unconfirmed_login_is_warned_about_once() {
             }
         }
         assert_eq!(log.matching(&["WARN"]).len(), 4, "{}", log.text());
-    });
-}
-
-#[test]
-fn a_denied_connection_ends_the_source() {
-    guarded(true, || async {
-        let mut rig = rig(true);
-        assert_eq!(rig.items.recv().await, Some(Err(SourceError::EgressDenied)));
-        rig.task.await.unwrap();
-        assert_eq!(rig.stored.reads.load(Ordering::SeqCst), 1);
-        assert_eq!(rig.dials.load(Ordering::SeqCst), 0);
     });
 }
 

@@ -215,6 +215,22 @@ fn a_refused_login_waits_for_the_vault_to_change() {
     });
 }
 
+/// The connector denies the source by the mode, and the source waits instead of ending.
+async fn is_denied(source: &mut ServeSource) {
+    let log = ThreadLog::start();
+    let denied = async {
+        while log.matching(&["WARN", "event source is denied"]).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        ended = source.next() => panic!("{ended:?}"),
+        () = denied => {}
+    }
+    assert_eq!(log.matching(&["egress", "deny_mode"]).len(), 1);
+    assert!(log.matching(&["allow"]).is_empty(), "{}", log.text());
+}
+
 /// A Baichuan camera at a public address is denied at the default mode, and nothing is sent.
 #[test]
 fn the_connector_runs_at_the_default_mode() {
@@ -237,9 +253,6 @@ fn the_connector_runs_at_the_default_mode() {
                 0,
             )
             .unwrap();
-        assert_eq!(
-            input.source.next().await,
-            Err(wardenlens_core::events::SourceError::EgressDenied)
-        );
+        is_denied(&mut input.source).await;
     });
 }

@@ -79,7 +79,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
     /// Reads the login, which comes on a connection of its own once the camera has left one
     /// unanswered.
     pub(crate) async fn read_login_of(&mut self, user: &str, password: &str) {
-        let login = self.read().await.expect("a login, not a close");
+        assert!(self.login_or_close(user, password).await, "a login");
+    }
+
+    /// As [`Self::read_login_of`]; `false` when the other side closed the connection instead.
+    pub(crate) async fn login_or_close(&mut self, user: &str, password: &str) -> bool {
+        let Some(login) = self.read().await else {
+            return false;
+        };
         let answer = authorization(&login).expect("a credential");
         let param = |name: &str| {
             let rest = answer.strip_prefix("Digest ").unwrap();
@@ -94,6 +101,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         let (nc, cnonce) = (param("nc"), param("cnonce"));
         let want = sha256(&format!("{secret}:{NONCE}:{nc}:{cnonce}:auth:{request}"));
         assert_eq!(param("response"), want, "password");
+        true
     }
 
     /// Asks for Basic, like old firmware; the credential that is sent then, if any.

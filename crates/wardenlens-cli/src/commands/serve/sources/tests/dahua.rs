@@ -162,10 +162,7 @@ fn the_connector_of_a_dahua_source_runs_at_the_default_mode() {
         let mut input = sources
             .build(&camera_record("/s1?channel=1", false), (&host, None), 0)
             .unwrap();
-        assert_eq!(
-            input.source.next().await,
-            Err(wardenlens_core::events::SourceError::EgressDenied)
-        );
+        is_denied(&mut input.source).await;
     });
 }
 

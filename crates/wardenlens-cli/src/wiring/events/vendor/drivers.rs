@@ -6,7 +6,7 @@ use wardenlens_baichuan::BaichuanSource;
 use wardenlens_core::camera::CredentialSource;
 use wardenlens_core::connection::JitterSource;
 use wardenlens_core::mode::Connector;
-use wardenlens_core::time::{Clock, MonotonicClock};
+use wardenlens_core::time::{Clock, DurationMs, MonotonicClock};
 use wardenlens_dahua::DahuaSource;
 
 use super::gate::Gate;
@@ -55,12 +55,14 @@ where
     M: MonotonicClock + Send + Sync,
     J: JitterSource + Send,
 {
+    const QUICK_LOGINS: u32 = wardenlens_baichuan::MAX_QUICK_UNCONFIRMED_LOGINS;
+    const LOGIN_WAIT: DurationMs = wardenlens_baichuan::UNCONFIRMED_LOGIN_WAIT;
+
     fn seen(&self) -> Seen {
         let counters = self.counters();
         Seen {
             downgraded: counters.downgraded_logins,
             unconfirmed: self.unconfirmed_logins(),
-            slowed: counters.slowed_logins,
             other_channels: None,
         }
     }
@@ -106,13 +108,15 @@ where
     M: MonotonicClock + Send + Sync,
     J: JitterSource + Send,
 {
+    const QUICK_LOGINS: u32 = wardenlens_dahua::MAX_QUICK_UNCONFIRMED_LOGINS;
+    const LOGIN_WAIT: DurationMs = wardenlens_dahua::UNCONFIRMED_LOGIN_WAIT;
+
     fn seen(&self) -> Seen {
         let counters = self.counters();
         Seen {
             // The protocol has no such choice.
             downgraded: 0,
             unconfirmed: self.unconfirmed_logins(),
-            slowed: counters.slowed_logins,
             other_channels: Some(counters.other_channel_events),
         }
     }

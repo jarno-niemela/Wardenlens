@@ -125,14 +125,14 @@ seen until its next edge (ADR 0007 open risk 5). A dead host or a stream that st
 | failure | kind | then |
 |---|---|---|
 | 401 or 403 to a request with the credential (`LoginRefused`), except the one stale nonce | `Auth` | ends: `SourceError::CredentialsRefused` |
-| the connector denies a connection (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; nothing was dialled |
+| the connector denies a connection (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; nothing was dialled. `serve` tries a new source 15 minutes later ("In `serve`") |
 | any other connector error, a reset, a close, the closing delimiter | `Refused` | retry |
 | a timeout above | `Timeout` | retry |
 | another status, a 403 before the login included (`Rejected`); a challenge that is not answered (`Challenge`); a bad head, content type or framing; too many parts | `Protocol` | retry |
 | no stored credential, or the vault failed (nothing dialled); a user name the header cannot carry (a control character; a colon for Basic); no random bytes; `next` dropped during an attempt (`Abandoned`) | `Other` | retry |
 
 - After an end every `next` returns the same error and the connector is not asked again. Only the owner of the source restarts it
-  (#784, ADR 0012 5.4), by building a new one, which tries once.
+  (#784, ADR 0012 5.4), by building a new one.
 - **Unconfirmed logins.** A request with the credential that got neither a 200 nor a refusal may have been a wrong password. It is
   counted before its first byte is written, once per attempt. The first two in a row are retried with the backoff; from the third on the
   next one comes at least 15 minutes later (`UNCONFIRMED_LOGIN_WAIT`): at most 98 in the first 24 hours. Only a 200 to the credential
@@ -152,8 +152,8 @@ end the connection.
 ### In `serve`
 `crates/wardenlens-cli/src/wiring/events/vendor.rs` (`DahuaEvents`) runs the session, on a task of its own, with the same code as for
 Baichuan (`docs/drivers/wardenlens-baichuan.md`, "In `serve`"): the connector at the default mode, the login read from the vault at every
-attempt, the gate after a refused login (in memory only, so a restart of the service sends the refused credential once more), and the log
-lines, by camera id only. What is particular to Dahua:
+attempt, the gate after a refused login (in memory only, so a restart of the service sends the refused credential once more), the new try
+15 minutes after a denied connection, with the unconfirmed logins carried over, and the log lines, by camera id only. What is particular to Dahua:
 
 - **Which cameras.** Those whose catalogue entry has `[[events]]` with `source = "cgi"` and a port in its `dahua_cgi` protocol. The port is the
   entry's; an entry without one gets ONVIF if it lists that, else no source and a warning. An entry that also lists Baichuan events with a
@@ -165,6 +165,8 @@ lines, by camera id only. What is particular to Dahua:
 - **A wrong channel shows.** When motion events have arrived for other indexes and none for the camera's own, one warning per source says so:
   within a minute while the connection is up, or when it ends. The driver counts these events but does not keep their index, so the warning
   does not name it.
+- **A new source forgets the nonce count.** After a denial (or a refusal) the count of answers to one nonce starts at 1 again, so a camera that
+  still issues the same nonce and refuses a repeated count (note 10.3) could refuse a right login, which then waits for a changed credential.
 - **Basic** only with the camera's own opt-in (`allow_basic_auth` of the registry, default off), the one its stream uses.
 - **Stop.** The connection is closed; the protocol has no farewell.
 

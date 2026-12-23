@@ -26,6 +26,7 @@ use crate::test_support::baichuan_peer::{AES, Peer, XOR};
 use crate::test_support::{ThreadLog, guarded};
 
 mod dahua;
+mod denial;
 
 const HOST: &str = "192.0.2.77";
 const USER: &str = "user-7Qx";
@@ -35,7 +36,9 @@ const PASSWORD: &str = "pass-7Qx";
 struct Net {
     /// Connections opened.
     dials: Arc<AtomicUsize>,
-    denies: bool,
+    /// Connections asked for, the denied ones included.
+    requests: Arc<AtomicUsize>,
+    denies: Arc<AtomicBool>,
     cameras: mpsc::UnboundedSender<DuplexStream>,
 }
 
@@ -46,7 +49,8 @@ impl Connector for Net {
         &self,
         request: EgressRequest,
     ) -> impl Future<Output = Result<DuplexStream, EgressError>> + Send {
-        if self.denies {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.denies.load(Ordering::SeqCst) {
             return std::future::ready(Err(EgressError::DeniedAddress {
                 mode: Mode::Privacy,
                 purpose: request.purpose,
@@ -101,6 +105,8 @@ type Yielded = Result<SourceItem, SourceError>;
 /// The source in a task of its own, as the pump runs it.
 struct Rig {
     dials: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    denies: Arc<AtomicBool>,
     stored: Stored,
     cameras: mpsc::UnboundedReceiver<DuplexStream>,
     items: mpsc::UnboundedReceiver<Yielded>,
@@ -130,6 +136,7 @@ where
 {
     let (tx, cameras) = mpsc::unbounded_channel();
     let dials = Arc::new(AtomicUsize::new(0));
+    let (requests, denies) = (Arc::default(), Arc::new(AtomicBool::new(denies)));
     let stored = Stored {
         login: Arc::new(Mutex::new(Some((USER.to_owned(), PASSWORD.to_owned())))),
         reads: Arc::default(),
@@ -139,7 +146,8 @@ where
         target,
         connector: Net {
             dials: Arc::clone(&dials),
-            denies,
+            requests: Arc::clone(&requests),
+            denies: Arc::clone(&denies),
             cameras: tx,
         },
         credentials: stored.clone(),
@@ -168,6 +176,8 @@ where
     });
     Rig {
         dials,
+        requests,
+        denies,
         stored,
         cameras,
         items,
@@ -396,18 +406,6 @@ fn a_downgraded_login_is_a_debug_line() {
         rig.items.recv().await.unwrap().unwrap();
         assert_eq!(log.matching(&["below AES"]).len(), 2);
         assert!(log.matching(&["WARN"]).is_empty(), "{}", log.text());
-    });
-}
-
-/// A denial of the connector ends the source: no retry, and no refusal of the credential.
-#[test]
-fn a_denied_connection_ends_the_source() {
-    guarded(true, || async {
-        let mut rig = rig(true);
-        assert_eq!(rig.items.recv().await, Some(Err(SourceError::EgressDenied)));
-        rig.task.await.unwrap();
-        assert_eq!(rig.stored.reads.load(Ordering::SeqCst), 1);
-        assert_eq!(rig.dials.load(Ordering::SeqCst), 0);
     });
 }
 

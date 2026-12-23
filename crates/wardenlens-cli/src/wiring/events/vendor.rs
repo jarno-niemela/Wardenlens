@@ -9,15 +9,16 @@
 //!   a login below AES is a debug line (owner ruling of 2026-12-22: the home network is trusted).
 //!   Events that arrive for other channels only are one warning per source ([`ChannelWatch`]).
 //!   Lines name the camera by its id only.
+//! * **A denied connection.** The driver ends for good here too, but one wrong answer of a resolver is
+//!   enough for a denial, so a new driver tries again after [`DENIED_WAIT`], for as long as it is
+//!   denied. The unconfirmed logins of the old one still count ([`Logins`]).
 //! * **The end of the session** on a clean stop ([`EventDriver::close`]).
-//!
-//! A denial of the connector ends the source as [`SourceError::EgressDenied`]: only a changed mode
-//! could help, and restarting on that belongs to #357.
 //!
 //! What differs per protocol is in [`drivers`].
 
 mod drivers;
 mod gate;
+mod logins;
 
 use std::future::{Future, pending, poll_fn};
 use std::pin::pin;
@@ -29,16 +30,23 @@ use std::time::Duration;
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::connection::JitterSource;
 use wardenlens_core::events::{SignalSource, SourceError, SourceItem};
+use wardenlens_core::time::DurationMs;
 use wardenlens_ingest::SplitMixJitter;
 
 pub(crate) use self::drivers::{BaichuanEvents, DahuaEvents};
 use self::gate::Gate;
 pub(crate) use self::gate::{FingerprintKey, FingerprintKeyUnavailable};
+use self::logins::Logins;
+use super::after;
 use super::driver::EventDriver;
 
 /// How long a connection may bring nothing of its own channel before the driver's count of other
 /// channels' events is looked at.
 const LOOK_EVERY: Duration = Duration::from_mins(1);
+
+/// How long after a denied connection the next one is tried. Not shorter than the drivers' wait
+/// after unconfirmed logins ([`VendorDriver::LOGIN_WAIT`]), which it stands in for.
+const DENIED_WAIT: Duration = Duration::from_mins(15);
 
 /// The jitter of the retries, which also tells that an attempt or a connection has just failed:
 /// the driver draws once per failure, right before it waits for the retry. Its counters can only
@@ -90,6 +98,10 @@ pub(crate) trait Build {
 
 /// What the supervision needs of a driver besides its items.
 pub(crate) trait VendorDriver: SignalSource {
+    /// Unconfirmed logins in a row from which on the driver spaces them by [`Self::LOGIN_WAIT`].
+    const QUICK_LOGINS: u32;
+    const LOGIN_WAIT: DurationMs;
+
     fn seen(&self) -> Seen;
     /// Ends the session, within a bound the driver sets.
     fn hang_up(&mut self) -> impl Future<Output = ()> + Send;
@@ -102,8 +114,6 @@ pub(crate) struct Seen {
     downgraded: u64,
     /// Logins in a row without an answer.
     unconfirmed: u32,
-    /// Unconfirmed logins after which the next one waits.
-    slowed: u64,
     /// Events of other channels; `None` when the driver's channel is not a guess.
     other_channels: Option<u64>,
 }
@@ -115,8 +125,12 @@ pub(crate) struct VendorEvents<B: Build> {
     jitter: SplitMixJitter,
     failed: Arc<AtomicBool>,
     driver: B::Driver,
-    log: LoginLog,
+    logins: Logins,
     channel: ChannelWatch,
+    /// The latest attempt was denied; the log says so.
+    denied: bool,
+    /// The driver is not run before this time.
+    not_before: Option<tokio::time::Instant>,
 }
 
 /// What one call of the driver came to.
@@ -151,8 +165,10 @@ where
             jitter,
             failed,
             driver,
-            log: LoginLog::default(),
+            logins: Logins::default(),
             channel: ChannelWatch::default(),
+            denied: false,
+            not_before: None,
         }
     }
 
@@ -168,11 +184,33 @@ impl<B: Build> VendorEvents<B> {
     fn restart_behind_gate(&mut self) {
         self.recipe.refuse();
         tracing::error!(camera = %self.camera, "the camera refused the login of its event source; no other login is sent until the stored credential of the camera changes");
+        self.rebuild();
+        self.logins = Logins::default();
+    }
+
+    /// The connector denied the connection: a new driver, which is run after [`DENIED_WAIT`].
+    fn restart_after_denial(&mut self) {
+        if !std::mem::replace(&mut self.denied, true) {
+            tracing::warn!(camera = %self.camera, "the connection of the event source is denied (the egress lines of the log say why); it is tried again every 15 minutes");
+        }
+        self.rebuild();
+        self.logins.driver_replaced();
+        self.not_before = Some(after(DENIED_WAIT));
+    }
+
+    fn rebuild(&mut self) {
         self.driver = self.recipe.build(FailureJitter {
             inner: self.jitter,
             failed: Arc::clone(&self.failed),
         });
-        self.log = LoginLog::default();
+    }
+
+    /// Waits until the driver may run, at once when that time has passed. Dropped, it waits for the
+    /// same time when called again.
+    async fn rest(&mut self) {
+        if let Some(until) = self.not_before {
+            tokio::time::sleep_until(until).await;
+        }
     }
 
     /// Runs the driver until it yields, or until it has failed and waits, or until its count of
@@ -205,18 +243,33 @@ where
 {
     async fn next(&mut self) -> Result<SourceItem, SourceError> {
         loop {
+            self.rest().await;
             let step = self.step().await;
             let seen = self.driver.seen();
-            self.log.downgraded(&self.camera, seen.downgraded);
+            self.logins.downgraded(&self.camera, seen.downgraded);
+            let denied = matches!(step, Step::Yielded(Err(SourceError::EgressDenied)));
+            self.denied &= denied;
             // A refused login was answered, so it is not one of the unconfirmed ones.
             if matches!(step, Step::Yielded(Err(SourceError::CredentialsRefused))) {
                 self.restart_behind_gate();
                 continue;
             }
-            self.log
-                .unconfirmed(&self.camera, seen.unconfirmed, seen.slowed);
+            if self
+                .logins
+                .unconfirmed(&self.camera, seen, B::Driver::QUICK_LOGINS)
+            {
+                let wait = Duration::from_millis(B::Driver::LOGIN_WAIT.as_millis());
+                self.not_before = Some(after(wait));
+            }
+            if denied {
+                self.restart_after_denial();
+                continue;
+            }
             if let Step::Yielded(Ok(item)) = &step {
                 self.channel.item(item);
+                if matches!(item, SourceItem::Connected { .. }) {
+                    self.logins.connected(seen);
+                }
             }
             self.channel.report(&self.camera, seen.other_channels);
             if let Step::Yielded(yielded) = step {
@@ -268,34 +321,6 @@ impl ChannelWatch {
             self.reported = true;
             tracing::warn!(camera = %camera, other_channel_events = count, "the camera sends motion events, but so far only for other channels than the one of this camera (taken from channel= in its main stream path)");
         }
-    }
-}
-
-/// What was logged of one driver's counts, so that each change is logged once.
-#[derive(Debug, Default)]
-struct LoginLog {
-    downgraded: u64,
-    unconfirmed: u32,
-    slowed: u64,
-}
-
-impl LoginLog {
-    fn downgraded(&mut self, camera: &CameraId, count: u64) {
-        if count > self.downgraded {
-            tracing::debug!(camera = %camera, downgraded_logins = count, "the camera chose a login encryption below AES");
-        }
-        self.downgraded = count;
-    }
-
-    /// `slowed` only grows with a login that was not confirmed, so one line tells both.
-    fn unconfirmed(&mut self, camera: &CameraId, count: u32, slowed: u64) {
-        if slowed > self.slowed {
-            tracing::warn!(camera = %camera, unconfirmed_logins = count, slowed_logins = slowed, "the camera did not answer the login of its event source again; the next login waits 15 minutes, so that the account is not locked");
-        } else if count > self.unconfirmed {
-            tracing::warn!(camera = %camera, unconfirmed_logins = count, "the camera did not answer the login of its event source");
-        }
-        self.unconfirmed = count;
-        self.slowed = slowed;
     }
 }
 
