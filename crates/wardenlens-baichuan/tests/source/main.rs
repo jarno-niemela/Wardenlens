@@ -2,9 +2,11 @@
 //! no sleep (TEST-5): see `rig`.
 
 mod adversary_317;
+mod adversary_317_r2;
 mod events;
 mod hostile;
 mod liveness;
 mod lockout;
 mod login;
+mod random_317;
 mod rig;
