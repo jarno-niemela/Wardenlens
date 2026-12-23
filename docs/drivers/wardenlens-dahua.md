@@ -135,6 +135,8 @@ seen until its next edge (ADR 0007 open risk 5). A dead host or a stream that st
 | another status, a 403 before the login included (`Rejected`); a challenge that is not answered (`Challenge`); a stale nonce over the login limit (`StaleNonce`); a bad head, content type or framing; too many parts | `Protocol` | retry |
 | no stored credential, or the vault failed (nothing dialled); a user name the header cannot carry (a control character; a colon for Basic); no random bytes; `next` dropped during an attempt (`Abandoned`) | `Other` | retry |
 
+- The credential is looked up before each attempt. A `next` dropped during the lookup is no failure and no login: nothing was dialled,
+  and the next call looks it up again at once.
 - After an end every `next` returns the same error and the connector is not asked again. Only the owner of the source restarts it
   (#784, ADR 0012 5.4), by building a new one, which tries once.
 - **Unconfirmed logins.** A request with the credential that got neither a 200 nor a refusal may have been a wrong password. Every such
@@ -198,7 +200,7 @@ All synthetic, built from the note's section 12 guidance (lengths computed there
 | `tests/properties.rs` | arbitrary bytes never panic and never exceed the buffer cap; well-formed streams with hostile text agree with an independent model, in the baseline and in every tolerated form (spaced delimiter, LF, no blank line, each `Content-Length` form, action case); splits never change events or counters |
 | `src/challenge/tests.rs` | every challenge form of note 10.1, every refused one, the choice between several, the 1 KiB limit, arbitrary bytes |
 | `src/digest/tests.rs` | the MD5 and SHA-256 example of RFC 7616 3.9.1, escaping, the count (note 10.3), Basic (note 10.4) |
-| `tests/source/` | `DahuaSource` against an in-memory CGI server with a paused clock: `login.rs` (note 2, 3.1, 10), `lockout.rs` (note 10.2, 10.5), `events.rs` (note 3.3, 5, 6, 8.1), `liveness.rs` (note 3.2), `hostile.rs` (limits) |
+| `tests/source/` | `DahuaSource` against an in-memory CGI server with a paused clock: `login.rs` (note 2, 3.1, 10), `lookup.rs` (a held credential lookup), `lockout.rs` (note 10.2, 10.5), `events.rs` (note 3.3, 5, 6, 8.1), `liveness.rs` (note 3.2), `hostile.rs` (limits) |
 | `src/event.rs` unit tests | action words, `data=` stop, malformed bodies (note 5.2, 6) |
 Not covered by a vector, because the note holds no fact for it: an `HTTP/1.0` echo (Q12; the echo is skipped without being read), a reboot (Q10).
 

@@ -8,4 +8,5 @@ mod hostile;
 mod liveness;
 mod lockout;
 mod login;
+mod lookup;
 mod rig;

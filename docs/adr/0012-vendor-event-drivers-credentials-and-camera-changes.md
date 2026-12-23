@@ -373,7 +373,8 @@ these rows to it in their PRs):
     below a camera policy of 3 failed attempts in 30 s (note 10.5); 5.1 keeps its own number. Every request with the credential counts,
     before its first byte is written, the answer to a `stale=true` too: if that answer would be a third one, it is not sent and the
     attempt fails without being a refusal. Only a 200 to the credential resets the count. Accepted logins are not limited, but the
-    backoff (2 s to 30 s) starts over only after a stream that stayed up for **30 s**, not on the 200.
+    backoff (2 s to 30 s) starts over only after a stream that stayed up for **30 s**, not on the 200. The credential is looked up before
+    the attempt begins, so a lookup that is dropped with `next` counts as neither a login nor a failure.
   - **Parts.** More than 256 parts in a second end the connection: a part that is not processed might be a stop.
   - **Same connection.** The answer to a challenge goes out on the connection the challenge came on if the camera keeps it open, else on a
     new connection (a new request to the connector).

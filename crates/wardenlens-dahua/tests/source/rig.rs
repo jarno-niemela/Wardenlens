@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use wardenlens_core::camera::{CameraId, Credential, CredentialSource, Host};
 use wardenlens_core::config::bind::BindClass;
@@ -117,14 +117,23 @@ pub(crate) enum Vault {
     Broken,
 }
 
-#[derive(Clone)]
-pub(crate) struct Creds(pub(crate) Arc<Mutex<Vault>>);
+/// Taken by the next lookup, which then waits for the message.
+type Hold = Arc<Mutex<Option<oneshot::Receiver<()>>>>;
+
+pub(crate) struct Creds {
+    vault: Arc<Mutex<Vault>>,
+    hold: Hold,
+}
 
 impl CredentialSource for Creds {
     type Error = VaultError;
-    fn credential(&self, camera: &CameraId) -> Result<Option<Credential>, VaultError> {
+    async fn credential(&self, camera: &CameraId) -> Result<Option<Credential>, VaultError> {
         assert_eq!(camera.as_str(), "cam-a");
-        match *self.0.lock().expect("vault") {
+        let hold = self.hold.lock().expect("hold").take();
+        if let Some(released) = hold {
+            released.await.expect("the test releases the lookup");
+        }
+        match *self.vault.lock().expect("vault") {
             Vault::Has => Ok(Some(Credential::new(
                 USER,
                 SecretString::from(PASSWORD.to_owned()),
@@ -389,6 +398,7 @@ pub(crate) struct Rig {
     pub(crate) net: Arc<Net>,
     pub(crate) time: Time,
     pub(crate) vault: Arc<Mutex<Vault>>,
+    hold: Hold,
     cameras: mpsc::UnboundedReceiver<DuplexStream>,
 }
 
@@ -423,11 +433,15 @@ pub(crate) fn rig_for(target: Target) -> Rig {
         cameras: tx,
     });
     let vault = Arc::new(Mutex::new(Vault::Has));
+    let hold = Hold::default();
     Rig {
         src: DahuaSource::new(
             target,
             Dialer(net.clone()),
-            Creds(vault.clone()),
+            Creds {
+                vault: vault.clone(),
+                hold: hold.clone(),
+            },
             WallTime(time.clone()),
             time.clone(),
             Zero,
@@ -435,6 +449,7 @@ pub(crate) fn rig_for(target: Target) -> Rig {
         net,
         time,
         vault,
+        hold,
         cameras,
     }
 }
@@ -496,6 +511,23 @@ impl Rig {
 
     pub(crate) fn requests(&self) -> usize {
         self.net.requests.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next lookup wait until the test sends. The sender reads as closed once that
+    /// lookup was dropped.
+    pub(crate) fn hold_lookup(&self) -> oneshot::Sender<()> {
+        let (release, released) = oneshot::channel();
+        *self.hold.lock().expect("hold") = Some(released);
+        release
+    }
+
+    /// Drops a `next` that has waited for `secs`, the last of them for a held lookup.
+    pub(crate) async fn drop_during_lookup(&mut self, secs: u64) {
+        let release = self.hold_lookup();
+        let waited = tokio::time::timeout(Duration::from_secs(secs), self.src.next()).await;
+        assert!(waited.is_err(), "{waited:?}");
+        assert!(self.hold.lock().expect("hold").is_none(), "no lookup began");
+        assert!(release.is_closed(), "the lookup outlived `next`");
     }
 
     pub(crate) fn set_policy(&self, policy: Policy) {

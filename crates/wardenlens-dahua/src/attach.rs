@@ -10,7 +10,7 @@ use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue, WWW_AUTHENTI
 use hyper::{Request, Response};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
-use wardenlens_core::camera::{Credential, CredentialSource};
+use wardenlens_core::camera::Credential;
 use wardenlens_core::mode::{Connector, EgressPurpose, EgressRequest};
 use wardenlens_core::time::{Clock, DurationMs, MonotonicClock};
 
@@ -94,15 +94,10 @@ where
     W: Clock,
     M: MonotonicClock,
 {
-    pub(crate) async fn run<K: CredentialSource>(
+    pub(crate) async fn run(
         mut self,
-        credentials: &K,
+        credential: Credential,
     ) -> Result<EventStream<C::Stream>, SessionError> {
-        let credential = match credentials.credential(&self.target.camera) {
-            Ok(Some(credential)) => credential,
-            Ok(None) => return Err(SessionError::NoCredential),
-            Err(_) => return Err(SessionError::CredentialUnavailable),
-        };
         let mut http = self.dial().await?;
         let asked = ask(&mut http, self.request(None)?).await?;
         match asked.status().as_u16() {
