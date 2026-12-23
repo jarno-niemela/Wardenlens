@@ -204,6 +204,8 @@ pub enum OfflineReason {
     Auth,
     /// The camera spoke an unexpected protocol.
     Protocol,
+    /// Wardenlens refused to make the connection (operating mode or address class).
+    Denied,
     /// Another failure.
     Other,
     /// The server reports no failure kind.
@@ -218,6 +220,7 @@ impl OfflineReason {
             Self::Refused => "Connection refused",
             Self::Auth => "Authentication failed",
             Self::Protocol => "Protocol error",
+            Self::Denied => "Blocked by Wardenlens",
             Self::Other => "Connection failed",
             Self::Unknown => "Not responding",
         }
@@ -230,6 +233,7 @@ impl OfflineReason {
             Self::Refused => "refused",
             Self::Auth => "auth",
             Self::Protocol => "protocol",
+            Self::Denied => "denied",
             Self::Other => "other",
             Self::Unknown => "unknown",
         }
@@ -243,6 +247,7 @@ impl From<FailureKind> for OfflineReason {
             FailureKind::Refused => Self::Refused,
             FailureKind::Auth => Self::Auth,
             FailureKind::Protocol => Self::Protocol,
+            FailureKind::Denied => Self::Denied,
             FailureKind::Other => Self::Other,
         }
     }
@@ -900,6 +905,7 @@ mod tests {
             FailureKind::Refused,
             FailureKind::Auth,
             FailureKind::Protocol,
+            FailureKind::Denied,
             FailureKind::Other,
         ];
         let mut texts: Vec<&str> = all.iter().map(|k| OfflineReason::from(*k).text()).collect();
@@ -912,7 +918,7 @@ mod tests {
         for list in [&mut texts, &mut attrs] {
             list.sort_unstable();
             list.dedup();
-            assert_eq!(list.len(), 6);
+            assert_eq!(list.len(), 7);
         }
         assert_eq!(TileState::Idle.attribute(), "idle");
         let off = TileState::Offline {

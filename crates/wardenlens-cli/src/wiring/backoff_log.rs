@@ -55,6 +55,7 @@ pub(super) fn kind_name(kind: FailureKind) -> &'static str {
         FailureKind::Refused => "refused",
         FailureKind::Auth => "auth",
         FailureKind::Protocol => "protocol",
+        FailureKind::Denied => "denied",
         // `FailureKind` is non-exhaustive: a kind added later is named `other`.
         _ => "other",
     }

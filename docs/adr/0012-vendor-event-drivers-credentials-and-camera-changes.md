@@ -27,6 +27,7 @@
 - **Amended by #316 (2026-12-20, owner ruling on #316):** section 5.1's input rule (below), the Baichuan row of 1 and 4.1, crypto items 25
   and 30 of 4.4, and the message subset, limits, liveness and configurator rules of 5.1. Each amended place says "Amended by #316". The
   protocol facts are in `docs/protocols/baichuan.md` (the note) and what is implemented is in `docs/drivers/wardenlens-baichuan.md`.
+- **Amended by #317:** section 1 (`secrecy`) and section 5.1 (which login answers are refusals, and how often a login is sent).
 - Fills in ADR 0009 section 6.2 (the row "camera-change and vendor-account routes (ADR 0012)": section 10 here lists
   them; the row's single CSRF `Always` is read as `Always` on unsafe methods and `Never` on `GET`, as ADR 0009's own rows for `GET` do) **and
   amends one line of ADR 0009**: the `tls12` remark of its Owner action 1 (the Tapo client needs `tls12`) is superseded by section 6.2 here
@@ -113,7 +114,7 @@ camera; and the owner wants any future vendor cloud-backed driver to be a driver
 
 | crate | responsibility | depends on (workspace) | other dependencies (crates already in `Cargo.lock`) |
 |---|---|---|---|
-| `baichuan` | Baichuan client: login, subscribe, push parse (`SignalSource`), service-port read and write (`CameraConfigurator`); written clean-room (5.1) | core | `aws-lc-rs`, `md-5`, `quick-xml`, `zeroize`, `thiserror`, `tokio`, `bytes` (**no `getrandom`**: the protocol has no client nonce, 4.4 item 30). **Amended by #316:** the codec crate built by #316 is pure and holds the first four and `thiserror`; the `core`, `tokio` and `bytes` edges arrive with the session layer (#317) |
+| `baichuan` | Baichuan client: login, subscribe, push parse (`SignalSource`), service-port read and write (`CameraConfigurator`); written clean-room (5.1) | core | `aws-lc-rs`, `md-5`, `quick-xml`, `zeroize`, `thiserror`, `tokio`, `bytes` (**no `getrandom`**: the protocol has no client nonce, 4.4 item 30). **Amended by #316:** the codec crate built by #316 is pure and holds the first four and `thiserror`; the `core`, `tokio` and `bytes` edges arrive with the session layer (#317). **Amended by #317:** `secrecy` too, already a workspace dependency: core's `Credential` holds the password as a `SecretString` |
 | `dahua` | CGI `eventManager` long-poll with HTTP Digest (`SignalSource`); `configManager` reads (no writes in this ADR) | core | `aws-lc-rs`, `md-5`, `hyper`, `hyper-util`, `http-body-util`, `tokio`, `getrandom` |
 | `tapo` | Tapo local API client over HTTPS (`CameraConfigurator`, device-state read); **no event source** (events stay ONVIF PullPoint, ADR 0002 section 4) | core, **`tls`** | `aws-lc-rs`, `md-5`, `hyper`, `hyper-util`, `http-body-util`, `serde_json`, `tokio`, `getrandom` |
 | `cli` | composition: the driver registry (3.2), the `VendorAccountStore`, `VendorCredentials` and `ChangeJournal` implementations over vault and index, the mode check (8) | all | |
@@ -283,7 +284,8 @@ these rows to it in their PRs):
   login reply, 1.6 to 3 KB, note 10.2, and 16 KiB is more than five times that); XML parsed with `quick-xml` with DOCTYPE and
   entities refused, depth **64**, **4,096** elements, text **4,096** bytes, attribute **256** bytes (the `onvif` `MAX_DEPTH`,
   `MAX_ELEMENTS`, `soap.rs` limits; one shared limits module is a follow-up, not a prerequisite); at most **64** frames per second are
-  processed (the rest dropped and counted: a flooding camera cannot starve the executor).
+  processed (the rest dropped and counted: a flooding camera cannot starve the executor). **Amended by #317:** once the login is accepted a
+  dropped message 33 ends the session, because it may have been a stop.
 - **Timeouts and liveness:** connect **3 s** (ADR 0002 section 5, tracked in #28), login reply **10 s**, an operation reply **10 s**.
   Pushes occur only on transitions (ADR 0002), so read-idle cannot tell quiet from dead: TCP keepalive **30 s idle, 10 s interval,
   3 probes**, plus a liveness exchange of **MSG 93** (the keep-alive; a header-only request answered with status 200, note 7.6) **about every 30 s**, the
@@ -292,6 +294,12 @@ these rows to it in their PRs):
   with `Backoff::new(2 s, 30 s)` (core's `DEFAULT` is 2 s growing to 5 s, the ONVIF single-request contract for one-shot calls; this is
   a long-lived session with a different cap). Reconnect never stops except on a permanent error (credentials refused: no retry until the camera credential changes **as 5.4 detects it**
   or an admin asks; the retry would otherwise lock the account).
+- **Amended by #317: refusals and unconfirmed logins.** Any answer to the login other than a 24-byte header with status 200 is
+  "credentials refused", judged from the header alone; so is a status other than 200 on a message 1 that does not echo the request,
+  if no echoed 200 follows (its header is enough). A login whose write started and that got neither is **unconfirmed**. It does not
+  end the source, but it slows it down: from the third in a row on, at least **15 minutes** pass before the next login. The count goes up before the first byte is written
+  and only a 200 resets it. In addition at most **4 logins in any 60 s** are sent, accepted ones included (the budget of 5.3). The 3 and
+  the 15 minutes are our choice: no source gives the camera's lock-out threshold.
 - **Configurator** (message numbers and XML element names here are **hypotheses from ADR 0002 section 2, to be confirmed or replaced by the
   protocol note** (original rule; under the #762 amendment ADR 0002's ids are facts the researcher may cite, hypotheses until the note cites them)): `read(ServicePorts)` is MSG 37; `write` is MSG 36 carrying the port-settings XML for the services in `Service` (ADR 0002
   section 2 reports an http port and an `enable` flag; whether `https`, `rtsp`, `rtmp`, `onvif` are read by the same message is for the note). `raw` is the

@@ -1,6 +1,6 @@
 [package]
 name = "wardenlens-baichuan"
-description = "Baichuan (Reolink media port) codec: frame header, body ciphers, login digest and typed XML bodies. Pure, no I/O (ADR 0012)."
+description = "Baichuan (Reolink media port) client: the codec (pure) and the motion event source over an injected connector (ADR 0012)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,14 @@ repository.workspace = true
 
 # ADR 0012 section 4.1: MD5 from `md-5`, AES-128-CFB128 from `aws-lc-rs`, XML from `quick-xml`, all already in
 # Cargo.lock. `zeroize` (also locked, a dependency of `secrecy`) wipes the digest and key buffers this crate owns.
+# The session layer (#317) adds `wardenlens-core`, `tokio` (timers and stream traits only: no `net`, the socket comes from
+# the injected connector), `bytes` (the receive buffer) and `secrecy` (to read core's `Credential`).
 [dependencies]
+wardenlens-core.workspace = true
 thiserror.workspace = true
+secrecy.workspace = true
+bytes.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["time", "io-util"] }
 quick-xml = { version = "0.42", default-features = false }
 md-5 = { version = "0.10.6", default-features = false }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
@@ -18,6 +24,7 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "io-util", "sync", "test-util"] }
 
 [lints]
 workspace = true

@@ -702,3 +702,36 @@ fn inventory_rows_without_a_variant_map_to_no_purpose() {
         );
     }
 }
+
+#[test]
+fn a_refused_request_is_a_denial_and_a_failed_connection_is_not() {
+    let (mode, purpose) = (Mode::Privacy, EgressPurpose::Camera);
+    let table = [
+        (
+            EgressError::Denied {
+                mode,
+                purpose,
+                needed: Mode::Full,
+            },
+            true,
+        ),
+        (
+            EgressError::DeniedAddress {
+                mode,
+                purpose,
+                class: BindClass::Public,
+            },
+            true,
+        ),
+        (EgressError::DeniedMetadata { mode, purpose }, true),
+        (EgressError::DatagramOnly { mode, purpose }, true),
+        (EgressError::TooManyAnswers { mode, purpose }, true),
+        (EgressError::NoAnswers { mode, purpose }, false),
+        (EgressError::ResolveFailed { mode, purpose }, false),
+        (EgressError::ResolveTimedOut { mode, purpose }, false),
+        (EgressError::Unreachable { mode, purpose }, false),
+    ];
+    for (e, denial) in table {
+        assert_eq!(e.is_denial(), denial, "{e}");
+    }
+}

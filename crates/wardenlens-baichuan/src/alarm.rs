@@ -16,6 +16,8 @@ pub const MAX_EVENTS: usize = 128;
 pub const MAX_TOKENS: usize = 16;
 /// Longest token kept; a longer one is counted in [`AlarmEvents::dropped_tokens`].
 pub const MAX_TOKEN_BYTES: usize = 64;
+/// The `status` token that means motion.
+const MOTION: &str = "MD";
 
 /// One token of the comma-separated `status` field (note 7.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +50,12 @@ pub struct AlarmEvent {
     pub channel_id: u16,
     /// `status` tokens.
     pub status: Vec<StatusToken>,
+    /// Whether `status` tokens were dropped, so the list is not complete. `MD` is never dropped.
+    pub status_truncated: bool,
+    /// Whether the event has more than one `status`; `status` holds the first.
+    pub status_repeated: bool,
+    /// Whether the event has more than one `channelId`; `channel_id` holds the first.
+    pub channel_repeated: bool,
     /// `AItype` tokens.
     pub ai_types: Vec<AiToken>,
     /// `recording`, when present and 0 or 1.
@@ -90,18 +98,43 @@ pub struct AlarmEvents {
     pub ignored_elements: usize,
     /// `AlarmEvent` elements dropped: no usable `channelId` or `status`, or past [`MAX_EVENTS`].
     pub skipped_events: usize,
+    /// The channel of each skipped event, `None` when it is not known: one entry per
+    /// [`Self::skipped_events`], so the element limit of the parser bounds it.
+    pub skipped_channels: Vec<Option<u16>>,
     /// Tokens dropped for length or count (see [`MAX_TOKENS`], [`MAX_TOKEN_BYTES`]).
     pub dropped_tokens: usize,
 }
 
-fn tokens(text: &str, dropped: &mut usize) -> Vec<String> {
+impl AlarmEvents {
+    fn skip(&mut self, channel: Option<u16>) {
+        self.skipped_events = self.skipped_events.saturating_add(1);
+        self.skipped_channels.push(channel);
+    }
+
+    /// Whether an event was skipped that is, or may be, one of `channel`.
+    #[must_use]
+    pub fn skipped_event_of(&self, channel: u16) -> bool {
+        self.skipped_channels
+            .iter()
+            .any(|c| c.is_none_or(|c| c == channel))
+    }
+}
+
+/// The distinct tokens of a comma-separated field, `none` left out. A place is kept for `keep`
+/// wherever it stands in the list, so the count limit never drops it.
+fn tokens(text: &str, keep: Option<&str>, dropped: &mut usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut awaited = keep.filter(|k| text.split(',').any(|raw| trim_xml(raw) == *k));
     for raw in text.split(',') {
         let t = trim_xml(raw);
         if t.is_empty() || t == "none" || out.iter().any(|o| o == t) {
             continue;
         }
-        if t.len() > MAX_TOKEN_BYTES || out.len() >= MAX_TOKENS {
+        if awaited == Some(t) {
+            awaited = None;
+        }
+        let kept = out.len().saturating_add(usize::from(awaited.is_some()));
+        if t.len() > MAX_TOKEN_BYTES || kept >= MAX_TOKENS {
             *dropped = dropped.saturating_add(1);
         } else {
             out.push(t.to_owned());
@@ -110,13 +143,16 @@ fn tokens(text: &str, dropped: &mut usize) -> Vec<String> {
     out
 }
 
-fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Option<AlarmEvent> {
+/// Reads one `AlarmEvent`; `Err` holds its channel, if that is known, when it is unusable.
+fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Result<AlarmEvent, Option<u16>> {
     let mut channel_id = None;
     let mut status: Option<Vec<String>> = None;
+    let mut status_dropped = 0;
     let mut ai: Option<Vec<String>> = None;
     let mut recording = None;
     let mut time_stamp = None;
     let mut seen = [false; 5];
+    let mut repeated = [false; 5];
     for c in doc.children(node) {
         let slot = match doc.name(c) {
             "channelId" => 0,
@@ -131,6 +167,9 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Option<AlarmEven
         };
         if let Some(s) = seen.get_mut(slot) {
             if *s {
+                if let Some(r) = repeated.get_mut(slot) {
+                    *r = true;
+                }
                 acc.ignored_elements = acc.ignored_elements.saturating_add(1);
                 continue;
             }
@@ -139,8 +178,8 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Option<AlarmEven
         let text = trim_xml(doc.text(c));
         match slot {
             0 => channel_id = parse_digits::<u16>(text),
-            1 => status = Some(tokens(text, &mut acc.dropped_tokens)),
-            2 => ai = Some(tokens(text, &mut acc.dropped_tokens)),
+            1 => status = Some(tokens(text, Some(MOTION), &mut status_dropped)),
+            2 => ai = Some(tokens(text, None, &mut acc.dropped_tokens)),
             3 => match text {
                 "0" => recording = Some(false),
                 "1" => recording = Some(true),
@@ -152,14 +191,19 @@ fn read_event(doc: &Doc, node: usize, acc: &mut AlarmEvents) -> Option<AlarmEven
             },
         }
     }
-    let channel_id = channel_id?;
-    let status = status?;
-    Some(AlarmEvent {
+    acc.dropped_tokens = acc.dropped_tokens.saturating_add(status_dropped);
+    let channel_id = channel_id.ok_or(None)?;
+    let status = status.ok_or(Some(channel_id))?;
+    let [channel_repeated, status_repeated, ..] = repeated;
+    Ok(AlarmEvent {
         channel_id,
+        status_truncated: status_dropped > 0,
+        status_repeated,
+        channel_repeated,
         status: status
             .into_iter()
             .map(|t| {
-                if t == "MD" {
+                if t == MOTION {
                     StatusToken::Motion
                 } else {
                     StatusToken::Other(t)
@@ -202,12 +246,12 @@ pub fn parse_alarm_events(payload: &[u8]) -> Result<AlarmEvents, BodyError> {
                 continue;
             }
             if acc.events.len() >= MAX_EVENTS {
-                acc.skipped_events = acc.skipped_events.saturating_add(1);
+                acc.skip(None);
                 continue;
             }
             match read_event(&doc, node, &mut acc) {
-                Some(e) => acc.events.push(e),
-                None => acc.skipped_events = acc.skipped_events.saturating_add(1),
+                Ok(e) => acc.events.push(e),
+                Err(channel) => acc.skip(channel),
             }
         }
     }

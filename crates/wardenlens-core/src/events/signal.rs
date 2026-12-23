@@ -110,6 +110,10 @@ pub enum SourceError {
     /// The camera refused the credentials.
     #[error("source credentials were refused")]
     CredentialsRefused,
+    /// The egress policy denies the connection (operating mode or address class, ADR 0014). The
+    /// camera was not contacted; the owner of the source restarts it when the policy changes.
+    #[error("source connection is denied by the egress policy")]
+    EgressDenied,
     /// The camera does not offer this channel.
     #[error("source channel is not supported by the camera")]
     NotSupported,
