@@ -159,12 +159,12 @@ async fn adv761_timeline_click_while_the_new_camera_loads_never_plays_it_at_the_
                 .unwrap();
             }
             // Either the click opened something or the page drew the cursor where it was pressed.
-            page.wait_for("location.pathname !== '/archive' || document.querySelectorAll('.timeline-cursor').length === 1")
+            page.wait_for("location.pathname !== '/archive/cam-main' || document.querySelectorAll('.timeline-cursor').length === 1")
                 .await
                 .unwrap();
             assert_eq!(
                 page.evaluate("location.pathname + location.search").await.unwrap(),
-                "/archive",
+                "/archive/cam-main",
                 "a click on cam-sub's drawn stretch opened cam-main's player"
             );
         })

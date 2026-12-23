@@ -24,14 +24,15 @@ use crate::archive::{
     page_notice, selection_text, tier_attribute, tier_badge, tier_spans,
 };
 use crate::archive_open::{
-    Gesture, Press, Return, arrival_day, choose_camera, gesture, play_label, play_time,
+    Gesture, Press, Return, arrival_day, camera_at, camera_not_found, gesture, play_label,
+    play_time,
 };
 use crate::day::{
     CivilDate, WEEKDAY_NAMES, day_bounds, day_label, day_offset_label, hour_ticks, local_clock,
     local_date, month_cells, month_label, offset_label, shift_month,
 };
 use crate::recorded::{ClipSource, ClipUse, DownloadSlot, fetch_clip, fetch_listing, whole_width};
-use crate::routes::{archive_camera, playback_path};
+use crate::routes::{archive_path, playback_path};
 use crate::selection::{Bounds, Picked, Selection};
 use crate::session::{SessionState, authed_client};
 use crate::tiles::{Load, dedupe_by_id, flag};
@@ -218,23 +219,21 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     // ---- what the page knows ----
     let cameras = RwSignal::new(Vec::<CameraDto>::new());
     let cameras_load = RwSignal::new(Load::Loading);
-    let camera = RwSignal::new(None::<String>);
     let navigate = use_navigate();
-    // Back from the player (task #761): the camera, the day and the scroll the page had when it opened it. Read once.
+    // The page follows its address (task #789). When the router moves on to another section, the shell drops this page before
+    // its effects see the new address, so no other camera is asked for on the way out.
+    let address = use_location().pathname;
+    // Back from the player (task #761): the camera, the day and the scroll the page had when it opened it. Read once, and
+    // dropped at any other address than the one it was left from.
     let memory = use_context::<ArchiveMemory>();
     let restored = memory
         .and_then(|m| m.0.try_update_untracked(Option::take))
-        .flatten();
-    // Else the camera the address names (`/archive/<id>`, a link of the Cameras page, task #780).
-    let remembered_camera = restored.as_ref().map(|r| r.camera.clone()).or_else(|| {
-        use_location()
-            .pathname
-            .with_untracked(|path| archive_camera(path).map(str::to_owned))
-    });
+        .flatten()
+        .filter(|r| address.with_untracked(|a| *a == r.address));
     let remembered_scroll = restored.as_ref().map(|r| r.scroll_y);
     let today_now = || local_day_of(now_ms()).or_else(|| CivilDate::new(2026, 1, 1));
     let today = RwSignal::new(today_now());
-    let first_day = arrival_day(restored.map(|r| r.day), today.get_untracked());
+    let first_day = arrival_day(restored.as_ref().map(|r| r.day), today.get_untracked());
     let day = RwSignal::new(first_day);
     let month = RwSignal::new(first_day.map_or((2026, 1), |d| (d.year(), d.month())));
     let feed = Feed {
@@ -299,18 +298,50 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
     });
 
     load_cameras(session, cameras, cameras_load);
-    // The camera the player was opened for when this is the way back from it, else the one the address names, else the first, until the user picks another (or the
-    // one they picked is gone).
-    Effect::new(move |_| {
-        let chosen = camera.get_untracked();
-        let next = cameras.with(|c| {
+    // Derived, never set: the camera shown cannot disagree with the address.
+    let camera = Memo::new(move |_| {
+        let address = address.get();
+        cameras.with(|c| {
             let ids: Vec<&str> = c.iter().map(|cam| cam.id.as_str()).collect();
-            choose_camera(chosen.as_deref(), remembered_camera.as_deref(), &ids)
-        });
-        if next != chosen {
-            camera.set(next);
-        }
+            camera_at(&address, restored.as_ref(), &ids)
+        })
     });
+    let camera_name = Memo::new(move |_| {
+        let id = camera.get();
+        cameras
+            .with(|c| {
+                c.iter()
+                    .find(|cam| Some(&cam.id) == id.as_ref())
+                    .map(|cam| cam.display_name.clone())
+            })
+            .or(id)
+            .unwrap_or_default()
+    });
+    let camera_notice = Memo::new(move |_| {
+        let (address, shown) = (address.get(), camera_name.get());
+        cameras.with(|c| {
+            let ids: Vec<&str> = c.iter().map(|cam| cam.id.as_str()).collect();
+            camera_not_found(&address, &ids, &shown)
+        })
+    });
+    // Picking a camera replaces the address, which the page then follows. No history step: a menu driven with the arrow keys
+    // changes at every key, and Back would have to undo each one. An id of the list is always a path segment (the server's ids
+    // are a subset of them), so there is always an address.
+    let pick = {
+        let navigate = navigate.clone();
+        move |id: String| {
+            if let Some(path) = archive_path(&id) {
+                navigate(
+                    &path,
+                    NavigateOptions {
+                        replace: true,
+                        scroll: false,
+                        ..NavigateOptions::default()
+                    },
+                );
+            }
+        }
+    };
     // A new camera or day: read its recordings and forget the selection and the last export's notice.
     Effect::new(move |_| {
         let (id, range) = (camera.get(), day_range.get());
@@ -386,6 +417,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                 (memory, camera.get_untracked(), day.get_untracked())
             {
                 let _ = memory.0.try_set(Some(Return {
+                    address: address.get_untracked(),
                     camera: id,
                     day: d,
                     scroll_y: scroll_y(),
@@ -588,10 +620,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                 <select
                     id=hooks::CAMERA
                     prop:value=move || camera.get().unwrap_or_default()
-                    on:change=move |ev| {
-                        let id = event_target_value(&ev);
-                        camera.set(Some(id));
-                    }
+                    on:change=move |ev| pick(event_target_value(&ev))
                 >
                     <For
                         each=move || cameras.get()
@@ -608,6 +637,14 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                 </select>
                 <span class="archive-zone">{move || format!("Times in {}", zone_text.get())}</span>
             </div>
+            <p
+                class="archive-notice"
+                id=hooks::CAMERA_NOTICE
+                role="status"
+                hidden=move || camera_notice.with(Option::is_none)
+            >
+                {move || camera_notice.get()}
+            </p>
             <div class="archive-body">
                 <div class="archive-calendar" id=hooks::CALENDAR data-month=move || {
                     let (y, m) = month.get();
@@ -888,14 +925,7 @@ fn ArchivePage(session: RwSignal<SessionState>) -> impl IntoView {
                             let all = spans.get();
                             let (shown, more) = listed_spans(all.len());
                             let id = camera.get();
-                            let name = cameras
-                                .with(|c| {
-                                    c.iter()
-                                        .find(|cam| Some(&cam.id) == id.as_ref())
-                                        .map(|cam| cam.display_name.clone())
-                                })
-                                .or_else(|| id.clone())
-                                .unwrap_or_default();
+                            let name = camera_name.get();
                             let mut items = all
                                 .into_iter()
                                 .take(shown)

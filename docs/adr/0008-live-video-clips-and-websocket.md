@@ -884,7 +884,8 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   drag. A **finger or pen** is a tap while it stays strictly inside **10 px** along the timeline (it cannot be steady to the pixel; a
   range longer than the cap is still held at the cap). The drag still selects by the selection's own rules (the 1 s minimum applies)
   and never plays; `pointercancel` (a touch the browser turned into a scroll) is neither and drops the half selection. The timeline sets `touch-action: pan-y` so a horizontal touch drag reaches the page's pointer events. *Coming back.*
-  Opening leaves `archive_open::Return` (camera, day, scroll, the address opened) in the shell's `ArchiveMemory` (`app.rs`); the player, when it is at
+  Opening leaves `archive_open::Return` (camera, day, scroll, the address opened and, since #789, the Archive address it was left from:
+  it applies only there, ADR 0010 section 5) in the shell's `ArchiveMemory` (`app.rs`); the player, when it is at
   exactly that address, closes with a step back in the history (as for a tile) and the page, read once on its next mount, shows the same
   camera and day and scrolls to where it was after its first data has rendered. This is in-memory, not the address: a reload of the
   player's address, or a forward step to it after coming back, closes to the Live grid as any deep link does. A choice in the
@@ -892,8 +893,8 @@ A **clip** is a range of whole recorded fragments, concatenated, with `mfhd` and
   Back button is a step back like Close and restores it. *Stale stretches.* When the camera or the day changes the page draws, links
   and plays none of the old stretches until the new listing arrives (they are cleared at once), so a link or a click never pairs a
   camera with the stretches of another. The URL form of the page's
-  state (`/archive/<camera>/<YYYY-MM-DD>`, #593) is still to do and compatible with this: the camera and day are read from the memory
-  where #593 will read them from the address.
+  state (`/archive/<camera>/<YYYY-MM-DD>`, #593) is still to do for the day and compatible with this: the day is read from the memory
+  where #593 will read it from the address. The camera is in the address since #780 and #789 (ADR 0010 section 5).
 
 ### 11. Tests the implementing tasks must write
 
