@@ -165,6 +165,7 @@ other except `recorder -> mp4`.
 | api | axum routes, OpenAPI, token authentication; talks to core traits only | core |
 | cli | Binary `wardenlens`: config loading, wiring, runtime, logging, `token create`, `list`, `revoke` (#65) | every crate in this table except `e2e` |
 | restream | HTTPS client of the staging restream: implements core's `Upstream` port over hyper and the pinned `tls` connector; reads two secret files through `fsutil` (*added by ADR 0013, #279*) | core, tls, fsutil |
+| egress | The only crate that creates an outbound inet socket or resolves a name: `TokioConnector` for core's `Connector` port and the production `Resolver`; only `cli` depends on it (*added by ADR 0014, #349*; the revocation registry is #350) | core |
 | e2e | Dev-only browser and screenshot test harness (ADR 0011, #285): drives the host's headless Chrome against the real `api` router over in-memory fakes; nothing depends on it, it is not linked into the binary (*added by ADR 0011*) | core, api |
 | tls | rustls provider (`aws_lc_rs`) and the TLS 1.3 server and client configs; the only crate that may depend on rustls or tokio-rustls (`deny.toml` `wrappers` bans and a source scan), exposing opaque types only; no sockets, no files (*added by ADR 0016, accepted 2026-12-04*) | none; `cli`, the ADR 0012 vendor adapter crate(s) and `restream` (ADR 0013, owner ruling 2026-12-06) depend on it and use only its opaque types |
 
