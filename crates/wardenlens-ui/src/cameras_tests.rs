@@ -187,9 +187,9 @@ fn a_row_holds_neither_the_host_nor_a_stream_path() {
 }
 
 #[test]
-fn the_notice_says_what_happened_and_the_empty_one_that_no_camera_is_configured() {
+fn the_notice_says_what_happened_and_the_empty_one_claims_no_cause() {
     let text = |load, empty| notice_text(Notice::of(load, empty));
-    assert_eq!(text(Load::Ready, true), "No cameras configured");
+    assert_eq!(text(Load::Ready, true), "No cameras to show");
     assert_eq!(text(Load::Ready, false), "");
     assert_eq!(text(Load::Failed, true), "Could not read the cameras.");
     assert_eq!(text(Load::Loading, true), "Loading cameras\u{2026}");
@@ -200,4 +200,14 @@ fn the_add_command_names_every_required_option() {
     for option in ["camera add", "--id", "--host", "--model", "--username"] {
         assert!(ADD_COMMAND.contains(option), "{option}");
     }
+}
+
+#[test]
+fn the_empty_state_names_the_restart_and_the_cameras_left_out_at_start_up() {
+    assert!(AFTER_ADD.contains("restart the service"), "{AFTER_ADD}");
+    assert!(
+        EMPTY_WHY.contains("reads its cameras when it starts")
+            && EMPTY_WHY.contains("could not be set up"),
+        "{EMPTY_WHY}"
+    );
 }

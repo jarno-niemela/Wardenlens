@@ -146,7 +146,19 @@ async fn no_camera_shows_the_empty_state_and_the_command_that_adds_one() {
             open_cameras(f).await;
             assert_eq!(
                 eval(f, "(() => { const n = document.getElementById('cameras-notice'); return [n.hidden, n.dataset.notice, n.textContent, document.getElementById('cameras-add-command').textContent, document.getElementById('cameras-list') === null]; })()").await,
-                json!([false, "empty", "No cameras configured", "wardenlens camera add --id <id> --host <address> --model <vendor>/<model> --username <user>", true])
+                json!([false, "empty", "No cameras to show", "wardenlens camera add --id <id> --host <address> --model <vendor>/<model> --username <user>", true])
+            );
+            // The list is what the service set up when it started: the page says so, names the restart and claims no more.
+            assert_eq!(
+                eval(f, "[...document.querySelectorAll('#cameras-page .cameras-add')].map((p) => p.textContent)").await,
+                json!([
+                    "The service reads its cameras when it starts. A camera added since then, or one that could not be set up at the start, is not in this list; the service log names the ones left out.",
+                    "Add one on the server with wardenlens camera add --id <id> --host <address> --model <vendor>/<model> --username <user>, then restart the service and reload this page."
+                ])
+            );
+            assert_eq!(
+                eval(f, "/configured/i.test(document.getElementById('cameras-page').textContent)").await,
+                false
             );
         })
         .await
