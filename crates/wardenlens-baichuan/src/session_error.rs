@@ -101,12 +101,16 @@ pub enum SessionError {
     #[error("an alarm push over the frame rate was dropped, and it may have been a stop")]
     PushDropped,
     /// A push held an event of the source's channel, or of an unknown one, that says neither
-    /// motion nor no motion.
+    /// motion nor no motion, or it announced a binary payload, which is never read.
     #[error("an alarm event could not be read, and it may have been a stop")]
     UnreadableEvent,
     /// `next` was dropped during the attempt, and called again.
     #[error("the connection attempt was abandoned before it finished")]
     Abandoned,
+    /// `next` was dropped while a keep-alive was written, and called again. The camera may have
+    /// half a request, so nothing more can be sent on this connection.
+    #[error("the keep-alive was abandoned before it was written")]
+    KeepAliveAbandoned,
 }
 
 impl SessionError {
@@ -130,7 +134,8 @@ impl SessionError {
             Self::CredentialUnavailable
             | Self::NoCredential
             | Self::Encode(_)
-            | Self::Abandoned => FailureKind::Other,
+            | Self::Abandoned
+            | Self::KeepAliveAbandoned => FailureKind::Other,
         }
     }
 }
@@ -255,6 +260,11 @@ mod tests {
                 SessionError::Abandoned,
                 FailureKind::Other,
                 "abandoned before it finished",
+            ),
+            (
+                SessionError::KeepAliveAbandoned,
+                FailureKind::Other,
+                "keep-alive was abandoned",
             ),
             (
                 SessionError::Rejected {

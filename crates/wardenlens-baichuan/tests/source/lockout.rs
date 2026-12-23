@@ -276,6 +276,127 @@ fn an_echoed_refusal_is_reported_rather_than_a_stray_one() {
     });
 }
 
+/// Reads the first 20 bytes of the login, answers, and hangs up or stops reading.
+async fn answer_early(mut c: Camera, reply: Reply, hangs_up: bool) {
+    let nonce = c.read(1).await;
+    let bytes = c.nonce_frame(nonce, NONCE);
+    c.send(&bytes).await;
+    let mut head = [0_u8; 20];
+    tokio::io::AsyncReadExt::read_exact(&mut c.wire, &mut head)
+        .await
+        .expect("the start of the login");
+    let login = Request {
+        id: 1,
+        channel: head[12],
+        tag: Tag([head[13], head[14], head[15]]),
+    };
+    let bytes = reply(&c, login);
+    c.send(&bytes).await;
+    if !hangs_up {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The camera reads only the start of the login and answers. The write fails, at once when the
+/// camera hangs up and after 10 s when it does not, and what has arrived by then is judged.
+#[test]
+fn an_answer_to_a_half_written_login_is_judged() {
+    const REFUSED: Option<SessionError> = Some(SessionError::LoginRefused(401));
+    // The answer, the refusal it is (else the write's own error stays), and the logins that are
+    // unconfirmed afterwards.
+    let table: [(&str, Reply, Option<SessionError>, u32); 7] = [
+        (
+            "refused",
+            |_, l| long(1, 401, l.channel, l.tag, 0).to_bytes(),
+            REFUSED,
+            1,
+        ),
+        (
+            "refused behind another frame",
+            |_, l| {
+                let noise = long(145, 200, 0, Tag::default(), 0).to_bytes();
+                [noise, long(1, 401, l.channel, l.tag, 0).to_bytes()].concat()
+            },
+            REFUSED,
+            1,
+        ),
+        (
+            "refused without an echo",
+            |_, l| long(1, 401, 250, l.tag, 0).to_bytes(),
+            REFUSED,
+            1,
+        ),
+        (
+            "no status",
+            |c, l| short_echo(c, l, [0x14, 0x66])[..20].to_vec(),
+            Some(SessionError::LoginNotAccepted),
+            1,
+        ),
+        (
+            "accepted",
+            |_, l| long(1, 200, l.channel, l.tag, 0).to_bytes(),
+            None,
+            0,
+        ),
+        ("bad magic", |_, _| vec![0xff; 24], None, 1),
+        ("nothing", |_, _| Vec::new(), None, 1),
+    ];
+    paused(async move {
+        for (name, reply, refusal, unconfirmed) in table {
+            for hangs_up in [true, false] {
+                let mut r = rig();
+                r.net.pipe.store(100, Ordering::SeqCst);
+                let (logins, ended) = run(&mut r, 11, |c| answer_early(c, reply, hangs_up)).await;
+                let case = format!("{name}, hangs up: {hangs_up}");
+                let error = r.src.last_error().unwrap();
+                if let Some(refusal) = &refusal {
+                    assert_eq!(ended, Some(SourceError::CredentialsRefused), "{case}");
+                    assert_eq!((logins, error), (vec![0], refusal), "{case}");
+                    assert_eq!(r.time.ms(), if hangs_up { 0 } else { 10_000 }, "{case}");
+                    assert_eq!(r.src.unconfirmed_logins(), unconfirmed, "{case}");
+                    continue;
+                }
+                assert_eq!(ended, None, "{case}");
+                if hangs_up {
+                    assert!(matches!(error, SessionError::Io(_)), "{case}: {error}");
+                    continue;
+                }
+                assert_eq!(error, &SessionError::Timeout(Step::Write), "{case}");
+                assert_eq!(r.src.unconfirmed_logins(), unconfirmed, "{case}");
+                // The one read after the failed write waits a moment and no longer.
+                let failed_at = if name == "nothing" { 10_100 } else { 10_000 };
+                assert!(
+                    matches!(r.src.state(), ConnectionState::Backoff { until, .. }
+                        if until.as_millis() == failed_at + 2_000),
+                    "{case}: {:?}",
+                    r.src.state()
+                );
+            }
+        }
+    });
+}
+
+/// The header of the camera's own 200 clears a stray status, but only the whole 200 confirms.
+#[test]
+fn an_echoed_200_without_its_body_clears_a_stray_refusal_and_stays_unconfirmed() {
+    paused(async {
+        for len in [90, over_the_cap()] {
+            let mut r = rig();
+            let (logins, ended) = run(&mut r, 3, |mut c| async move {
+                let (login, _) = c.until_login().await;
+                c.send(&long(1, 401, 250, login.tag, 0).to_bytes()).await;
+                c.send(&long(1, 200, login.channel, login.tag, len).to_bytes())
+                    .await;
+            })
+            .await;
+            assert_eq!((logins, ended), (vec![0, 2_000], None), "{len}");
+            assert_eq!(r.src.unconfirmed_logins(), 2, "{len}");
+            let error = r.src.last_error();
+            assert!(matches!(error, Some(SessionError::Header(_))), "{error:?}");
+        }
+    });
+}
+
 /// Without the magic it is no frame, whatever the other bytes say: the login is unconfirmed.
 #[test]
 fn a_refusal_with_a_bad_magic_is_no_refusal() {
@@ -591,6 +712,28 @@ fn a_held_refusal_survives_a_cancelled_next() {
         assert_eq!(r.src.next().await, Err(SourceError::CredentialsRefused));
         assert_eq!(r.src.last_error(), Some(&SessionError::LoginRefused(401)));
         assert_eq!((r.dials(), r.src.counters().slowed_logins), (1, 0));
+    });
+}
+
+/// Without a refusal the source is just closed, and the attempt is on record as abandoned.
+#[test]
+fn close_settles_an_attempt_that_a_cancelled_next_left_open() {
+    paused(async {
+        let mut r = rig();
+        assert!(cancel_after_login(&mut r, 1, None).await);
+        r.src.close().await;
+        assert_eq!(r.src.next().await, Err(SourceError::Closed));
+        assert_eq!(r.src.last_error(), Some(&SessionError::Abandoned));
+        assert_eq!((r.dials(), r.src.unconfirmed_logins()), (1, 1));
+
+        // A connection that was up is no open attempt, however often it is closed.
+        let mut r = rig();
+        let _camera = r.connect().await;
+        for _ in 0..2 {
+            r.src.close().await;
+            assert_eq!(r.src.last_error(), None);
+        }
+        assert_eq!(r.src.next().await, Err(SourceError::Closed));
     });
 }
 

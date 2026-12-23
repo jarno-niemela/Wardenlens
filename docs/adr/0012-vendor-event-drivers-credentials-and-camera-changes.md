@@ -6,6 +6,7 @@
 - Number: `docs/adr/0012-*` did not exist on `origin/main` at `855b8ee` (0013 is #279, 0014 is #345 and 0015 is #372, all not yet
   merged; 0016 is merged), so the ticket's number is used.
 - Amended by #762 (owner ruling 2026-12-20, recorded on #316): researcher sources (section 5.1 here).
+- Amended by #282 (controller ruling on `docs/protocols/dahua-cgi.md` note Q4, 2026-12-21): the Dahua multipart parser tolerates a missing blank line and a missing or wrong `Content-Length`; the delimiter decides where a part ends (section 5.2 here).
 - Amends:
   - **ADR 0002 section 4** ("Do not use the cloud-password API"; "do not store the cloud password"): owner ruling 2026-11-28 and
     decision D3 override it. A vendor cloud account the user opts into is allowed (section 7 here). Section 2 of ADR 0002 ("Enable the
@@ -288,7 +289,8 @@ these rows to it in their PRs):
   login reply, 1.6 to 3 KB, note 10.2, and 16 KiB is more than five times that); XML parsed with `quick-xml` with DOCTYPE and
   entities refused, depth **64**, **4,096** elements, text **4,096** bytes, attribute **256** bytes (the `onvif` `MAX_DEPTH`,
   `MAX_ELEMENTS`, `soap.rs` limits; one shared limits module is a follow-up, not a prerequisite); at most **64** frames per second are
-  processed (the rest dropped and counted: a flooding camera cannot starve the executor).
+  processed (the rest dropped and counted: a flooding camera cannot starve the executor). **Amended by #317:** once the login is accepted a
+  dropped message 33 ends the session, because it may have been a stop.
 - **Timeouts and liveness:** connect **3 s** (ADR 0002 section 5, tracked in #28), login reply **10 s**, an operation reply **10 s**.
   Pushes occur only on transitions (ADR 0002), so read-idle cannot tell quiet from dead: TCP keepalive **30 s idle, 10 s interval,
   3 probes**, plus a liveness exchange of **MSG 93** (the keep-alive; a header-only request answered with status 200, note 7.6) **about every 30 s**, the
@@ -299,8 +301,8 @@ these rows to it in their PRs):
   or an admin asks; the retry would otherwise lock the account).
 - **Amended by #317: refusals and unconfirmed logins.** Any answer to the login other than a 24-byte header with status 200 is
   "credentials refused", judged from the header alone; so is a status other than 200 on a message 1 that does not echo the request,
-  if no 200 follows. A login whose write started and that got neither is **unconfirmed**. It does not end the source, but it slows it
-  down: from the third in a row on, at least **15 minutes** pass before the next login. The count goes up before the first byte is written
+  if no echoed 200 follows (its header is enough). A login whose write started and that got neither is **unconfirmed**. It does not
+  end the source, but it slows it down: from the third in a row on, at least **15 minutes** pass before the next login. The count goes up before the first byte is written
   and only a 200 resets it. In addition at most **4 logins in any 60 s** are sent, accepted ones included (the budget of 5.3). The 3 and
   the 15 minutes are our choice: no source gives the camera's lock-out threshold.
 - **Configurator** (message numbers and XML element names here are **hypotheses from ADR 0002 section 2, to be confirmed or replaced by the
@@ -330,6 +332,20 @@ these rows to it in their PRs):
 - **Parser limits:** boundary at most **70** bytes (RFC 2046); a part's header block at most **8 KiB** and **32** headers; a part's body
   at most **8 KiB** (a real part is about 190 bytes, ADR 0002); at most **256** parts per second processed; a `Content-Length` that
   disagrees with the body, a missing boundary or a non-`text/plain` part closes the stream and reconnects.
+  **Amended by #282 (controller ruling on note Q4; the words above are kept):** the **delimiter is authoritative** for where a part ends and
+  `Content-Length` is optional. A part whose headers lack the blank line is accepted (the header block ends at the first line that is not a
+  `Name: value` line, and that search never crosses the next delimiter). A `Content-Length` that disagrees with the delimiter-delimited body
+  is **counted** (`Stats::length_mismatches`), no longer fatal, and the delimiter-delimited body is used. The one exception is the
+  early emit: a part is emitted before its delimiter only when its `Content-Length` bytes have arrived **and the byte right after them
+  is a line end** (CRLF or LF; a lone CR waits for one more byte), because the camera sends nothing after a body until the next part
+  and the event would otherwise wait for it. If the byte after the counted bytes is anything else the length is wrong: no early emit,
+  the part ends at the delimiter, its delimiter-delimited body is used and the mismatch is counted. A length that happens to end at a
+  line end inside a longer body still cuts that body there (the part is emitted at that line end, the rest is skipped and counted):
+  firmware that sends such a length is not told apart from a correct one. One delimiter rule applies in every parser state: a line that
+  is exactly `--b` or `-- b` (optionally closed by `--`) is a delimiter, a line that starts with those bytes and goes on
+  (`--bX`, `--b--X`, `--b `) is a `MalformedDelimiter` error, anything else is text. The cap is unchanged: a part body larger than **8 KiB**, found by the delimiter or claimed by
+  `Content-Length`, a missing boundary, a non-numeric or duplicate `Content-Length` and a non-`text/plain` part still close the stream and reconnect.
+  Accepted forms: `--b`, `-- b`, LF-only line ends. Driver doc: `docs/drivers/wardenlens-dahua.md`.
 - **Liveness:** `heartbeat=` is not honoured (ADR 0002 risk 3), a quiet scene held 330 s with no event, so read-idle is not a signal.
   TCP keepalive **30/10/3** plus **one** short request `GET /cgi-bin/magicBox.cgi?action=getSystemInfo` every **60 s** (5 s timeout,
   one connection, the second budget slot of 3.4): **two consecutive failures** emit `Lost` and reconnect. A refusal (above) ends the
