@@ -296,6 +296,27 @@ cached 404 cannot outlive the UI being installed; `/api/` is unchanged, and `GET
   because the api crate embeds it and the Docker build context admits only `crates/`, `cameras/` and `third_party/` as source
   directories (ruling R5; a file under `docs/` would break the image build). The same
   segment pattern is the only accepted shape of an API path parameter in the client (section 7).
+- **The camera in the Archive address (tasks #780, #789).** `/archive/<id>` is the Archive page on camera `<id>`; `/archive`
+  names no camera. The page follows its address: a history step or a link between two of these addresses changes the camera
+  without a remount. **Which camera is shown, first match wins, and only a camera of the camera list can win:**
+  1. the camera left **at this very address**: opening the recorded player leaves the camera, the day, the scroll and the
+     address it was opened from (`archive_open::Return` in `ArchiveMemory`), and all of it applies only when the page is next
+     mounted at exactly that address; left at any other address it is dropped;
+  2. the camera the address names;
+  3. the first camera of the list.
+
+  The rule is one pure function, `archive_open::camera_at`. An address that names no camera of the list (an unknown id, or a second
+  segment, which has no meaning yet) shows the first camera **and** the notice "Camera not found", with the name of the camera
+  shown instead; the address stays as it is, so a reload says the same.
+  *An id in the address is untrusted.* It must be one segment of the pattern above (at most 64 bytes). A `%` is never part of
+  one, so there is nothing to decode: an escaped form is a `404` from the server and "Page not found" in the client, and is
+  never decoded into an id. It is compared with the camera list before anything is asked for, so an unknown one never reaches
+  an API request, and a well-formed one is repeated in the notice as a text node only.
+  *Picking a camera* in the menu **replaces** the address with `/archive/<id>` (`replaceState`); it does not push. A menu
+  driven with the arrow keys changes at every key, and a push would make each one a step that Back has to undo; so Back leaves the
+  page at once, and a reload keeps the camera. The cost: Back does not return to the camera looked at before. The day, the selection
+  and the scroll are not in the address (the day is #593): a change of address keeps the day, as a pick does, and a reload starts
+  at today. The answer to a listing asked for the previous camera is dropped (`Feed::seq`).
 - The UI paths and assets are **public** (no token, no cookie): they contain no data. This narrows the statement in
   ADR 0004 section 9 "Unauthenticated endpoints" (only health) and "unknown paths require a token": non-`/api/` paths
   never require authentication and unknown ones are `404`. Back-reference added there. The exact ADR 0004 sentences

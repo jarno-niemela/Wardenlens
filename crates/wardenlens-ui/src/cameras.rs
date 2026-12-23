@@ -38,6 +38,13 @@ pub mod hooks {
 pub const ADD_COMMAND: &str =
     "wardenlens camera add --id <id> --host <address> --model <vendor>/<model> --username <user>";
 
+/// Why the list may be empty. The API lists the cameras the service set up when it started and does not say whether others are
+/// registered or were left out, so this names every case and claims none.
+pub const EMPTY_WHY: &str = "The service reads its cameras when it starts. A camera added since then, or one that could not be set up at the start, is not in this list; the service log names the ones left out.";
+
+/// What follows [`ADD_COMMAND`]: the service reads its cameras only when it starts.
+pub const AFTER_ADD: &str = ", then restart the service and reload this page.";
+
 /// The label of a camera without an event source. It names no cause beyond the missing driver, so it is true both for a model
 /// whose events use a channel Wardenlens does not read yet and for a model with no catalogue entry.
 pub const NO_EVENTS: &str = "No motion events yet: Wardenlens has no event driver for this model.";
@@ -46,7 +53,7 @@ pub const NO_EVENTS: &str = "No motion events yet: Wardenlens has no event drive
 #[must_use]
 pub const fn notice_text(notice: Notice) -> &'static str {
     match notice {
-        Notice::Empty => "No cameras configured",
+        Notice::Empty => "No cameras to show",
         other => other.text(),
     }
 }
