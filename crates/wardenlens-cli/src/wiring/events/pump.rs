@@ -6,13 +6,17 @@
 //!
 //! The drivers reconnect themselves, so `next` returns `Err` only for a permanent failure; the
 //! task then reports the source as ended so the engine closes what it had open from it.
+//!
+//! However the task ends (short of a panic or an abort), the source is closed last, so a camera
+//! that has a logout gets it on a clean stop.
 
 use tokio::sync::mpsc;
 use wardenlens_core::camera::CameraId;
-use wardenlens_core::events::{EventSource, SignalSource, SourceItem};
+use wardenlens_core::events::{EventSource, SourceItem};
 use wardenlens_core::time::{DurationMs, MonoMs, MonotonicClock};
 use wardenlens_ingest::CancelToken;
 
+use super::driver::EventDriver;
 use super::engine_task::Item;
 
 /// The least time between two log lines about one source's outage.
@@ -42,9 +46,21 @@ impl OutageLog {
     }
 }
 
-/// Reads `source` until `cancel` fires, the intake closes or the source fails for good.
-pub(crate) async fn run<E: SignalSource, M: MonotonicClock>(
+/// Reads `source` until `cancel` fires, the intake closes or the source fails for good, then
+/// closes it.
+pub(crate) async fn run<E: EventDriver, M: MonotonicClock>(
     mut source: E,
+    of: (CameraId, EventSource),
+    intake: mpsc::Sender<Item>,
+    cancel: CancelToken,
+    mono: M,
+) {
+    forward(&mut source, of, intake, cancel, mono).await;
+    source.close().await;
+}
+
+async fn forward<E: EventDriver, M: MonotonicClock>(
+    source: &mut E,
     (camera, channel): (CameraId, EventSource),
     intake: mpsc::Sender<Item>,
     cancel: CancelToken,

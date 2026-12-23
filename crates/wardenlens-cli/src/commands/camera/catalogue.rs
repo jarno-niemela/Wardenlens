@@ -98,50 +98,61 @@ pub(super) fn listed_like<'a>(entry: &'a CatalogueEntry, path: &str) -> Option<&
     best.map(|(l, _)| l)
 }
 
-fn port_of(entry: &CatalogueEntry, kind: ProtocolKind, default: NonZeroU16) -> NonZeroU16 {
+/// The first port the entry gives for `kind`.
+fn listed_port(entry: &CatalogueEntry, kind: ProtocolKind) -> Option<NonZeroU16> {
     entry
         .protocols
         .iter()
         .filter(|p| p.kind == kind)
         .find_map(|p| p.port.and_then(NonZeroU16::new))
-        .unwrap_or(default)
 }
 
 /// The entry's RTSP port, else 554.
 pub(super) fn rtsp_port(entry: &CatalogueEntry) -> NonZeroU16 {
-    port_of(entry, ProtocolKind::Rtsp, DEFAULT_RTSP_PORT)
+    listed_port(entry, ProtocolKind::Rtsp).unwrap_or(DEFAULT_RTSP_PORT)
 }
 
 /// The entry's ONVIF port, else 80.
 pub(super) fn onvif_port(entry: &CatalogueEntry) -> NonZeroU16 {
-    port_of(entry, ProtocolKind::Onvif, DEFAULT_ONVIF_PORT)
+    listed_port(entry, ProtocolKind::Onvif).unwrap_or(DEFAULT_ONVIF_PORT)
 }
 
-/// What the catalogue says about a model's ONVIF events (ARCH-7: the catalogue chooses, never the
-/// camera id).
+/// Which event channel a model's catalogue entry gives a camera (ARCH-7: the catalogue chooses,
+/// never the camera id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OnvifEvents {
+pub(crate) enum EventChannel {
     /// The model has no catalogue entry.
     Unlisted,
-    /// The entry lists no `[[events]]` with `source = "onvif"`.
+    /// The entry lists no `[[events]]` of a channel this build has a driver for.
     NotListed,
-    /// The entry lists ONVIF events; the ONVIF HTTP port (the entry's, else 80).
-    Port(NonZeroU16),
+    /// The entry lists Baichuan events and no other usable ones, but names no Baichuan port.
+    NoPort,
+    /// ONVIF events; the ONVIF HTTP port (the entry's, else 80).
+    Onvif(NonZeroU16),
+    /// Baichuan events; the entry's Baichuan port.
+    Baichuan(NonZeroU16),
 }
 
-/// Whether `model` gets an ONVIF event source, and on which port.
-pub(crate) fn onvif_events(entries: &[CatalogueEntry], model: &ModelRef) -> OnvifEvents {
-    match find(entries, model) {
-        None => OnvifEvents::Unlisted,
-        Some(e) if e.events.iter().any(|ev| ev.source == EventSource::Onvif) => {
-            OnvifEvents::Port(onvif_port(e))
-        }
-        Some(_) => OnvifEvents::NotListed,
+/// The one event channel of `model`. When an entry lists more than one, the vendor's own channel
+/// comes first and ONVIF is the fallback (ADR 0002, Decision).
+pub(crate) fn event_channel(entries: &[CatalogueEntry], model: &ModelRef) -> EventChannel {
+    let Some(entry) = find(entries, model) else {
+        return EventChannel::Unlisted;
+    };
+    let lists = |source| entry.events.iter().any(|e| e.source == source);
+    let baichuan = lists(EventSource::Baichuan);
+    match listed_port(entry, ProtocolKind::Baichuan) {
+        Some(port) if baichuan => EventChannel::Baichuan(port),
+        _ if lists(EventSource::Onvif) => EventChannel::Onvif(onvif_port(entry)),
+        _ if baichuan => EventChannel::NoPort,
+        _ => EventChannel::NotListed,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+
     use super::*;
 
     #[test]
@@ -198,28 +209,74 @@ mod tests {
         assert!(find(&entries, &parse_model("acme/none").unwrap()).is_none());
     }
 
-    /// TEST-9: every embedded entry, against what its own `[[events]]` says; plus an unlisted model.
+    fn port(p: u16) -> NonZeroU16 {
+        NonZeroU16::new(p).unwrap()
+    }
+
+    /// TEST-9: every embedded entry, against what its own `[[events]]` and `[[protocols]]` say;
+    /// plus an unlisted model.
     #[test]
-    fn onvif_events_follow_the_catalogue_entry_for_every_model() {
+    fn the_event_channel_follows_the_catalogue_entry_for_every_model() {
         let entries = load().unwrap();
         for e in &entries {
             let model = ModelRef::from_entry(e).unwrap();
-            let lists_onvif = e.events.iter().any(|ev| ev.source == EventSource::Onvif);
-            let got = onvif_events(&entries, &model);
-            match (lists_onvif, got) {
-                (true, OnvifEvents::Port(p)) => assert_eq!(p, onvif_port(e), "{model:?}"),
-                (false, OnvifEvents::NotListed) => {}
-                other => panic!("{model:?}: {other:?}"),
-            }
+            let sources: Vec<&str> = e.events.iter().map(|ev| ev.source.as_str()).collect();
+            let want = if sources.contains(&"baichuan") {
+                let own = e
+                    .protocols
+                    .iter()
+                    .find(|p| p.kind == ProtocolKind::Baichuan)
+                    .unwrap();
+                EventChannel::Baichuan(port(own.port.unwrap()))
+            } else if sources.contains(&"onvif") {
+                EventChannel::Onvif(onvif_port(e))
+            } else {
+                EventChannel::NotListed
+            };
+            assert_eq!(event_channel(&entries, &model), want, "{model:?}");
         }
         // The fixed points the table above rests on: one entry per answer.
-        let of = |m: &str| onvif_events(&entries, &parse_model(m).unwrap());
-        assert_eq!(
-            of("tp-link/tapo-c110"),
-            OnvifEvents::Port(NonZeroU16::new(2020).unwrap())
-        );
-        assert_eq!(of("reolink/rlc-520a"), OnvifEvents::NotListed);
-        assert_eq!(of("dahua/ipc-hfw4431r-z"), OnvifEvents::NotListed);
-        assert_eq!(of("acme/none"), OnvifEvents::Unlisted);
+        let of = |m: &str| event_channel(&entries, &parse_model(m).unwrap());
+        assert_eq!(of("tp-link/tapo-c110"), EventChannel::Onvif(port(2020)));
+        assert_eq!(of("reolink/rlc-520a"), EventChannel::Baichuan(port(9000)));
+        assert_eq!(of("dahua/ipc-hfw4431r-z"), EventChannel::NotListed);
+        assert_eq!(of("rtt/rtt-8700"), EventChannel::NotListed);
+        assert_eq!(of("acme/none"), EventChannel::Unlisted);
+    }
+
+    /// TEST-9: every set of channels an entry can list, with and without a Baichuan port. The
+    /// ports are not the usual ones, so a constant in the code would show.
+    #[test]
+    fn the_vendor_channel_comes_before_onvif_and_needs_a_port() {
+        let onvif = EventChannel::Onvif(port(2121));
+        let baichuan = EventChannel::Baichuan(port(9123));
+        let none = EventChannel::NotListed;
+        let table: [(&[&str], EventChannel, EventChannel); 8] = [
+            // events, with a Baichuan port, without one
+            (&[], none, none),
+            (&["cgi"], none, none),
+            (&["onvif"], onvif, onvif),
+            (&["onvif", "cgi"], onvif, onvif),
+            (&["baichuan"], baichuan, EventChannel::NoPort),
+            (&["baichuan", "cgi"], baichuan, EventChannel::NoPort),
+            (&["onvif", "baichuan"], baichuan, onvif),
+            (&["cgi", "onvif", "baichuan"], baichuan, onvif),
+        ];
+        for (sources, with_port, without) in table {
+            for (baichuan_port, want) in [("port = 9123\n", with_port), ("", without)] {
+                let mut text = format!(
+                    "vendor = \"Acme\"\nmodel = \"M1\"\nsupport = \"partial\"\n\
+                     [[protocols]]\nkind = \"onvif\"\nport = 2121\n\
+                     [[protocols]]\nkind = \"baichuan\"\n{baichuan_port}\
+                     [[evidence]]\nreference = \"synthetic\"\n"
+                );
+                for source in sources {
+                    write!(text, "[[events]]\nkind = \"motion\"\nsource = \"{source}\"\nstatus = \"observed\"\n").unwrap();
+                }
+                let entry = CatalogueEntry::from_toml_str(&text).unwrap();
+                let got = event_channel(&[entry], &parse_model("acme/m1").unwrap());
+                assert_eq!(got, want, "{sources:?} {baichuan_port:?}");
+            }
+        }
     }
 }

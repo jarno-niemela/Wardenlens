@@ -12,14 +12,20 @@
 //!   lock) serialise with the service only through that open. There is one `Index` per process.
 //! * A camera with a registered sub path also gets a sub-stream source (same host, login and Basic
 //!   opt-in as its main stream) for live view; it is never recorded (see `wiring`).
+//! * A camera whose catalogue model lists events of a supported kind gets one event source ([`sources`]). A
+//!   Baichuan source reads its login from the vault again at every connection attempt ([`credentials`]), so the
+//!   key file and the vault must stay readable while the service runs.
 //! * A camera whose host is missing from the vault, or whose vault entries cannot be read, is
 //!   logged **by id** and skipped; the others run. Its login is decrypted here into the stream
-//!   source and goes nowhere else.
+//!   source and the ONVIF event source and goes nowhere else.
 //! * SIGTERM or SIGINT stops the service: ingest is cancelled, open segments are flushed and
 //!   indexed, and the process exits 0 within 10 s (exit 1 if that deadline is missed, or if the index is
 //!   still in use at the end of the stop).
 //! * Exit codes: 0 stopped on a signal; 1 an invalid config or a shutdown that overran its
 //!   deadline; 2 everything else that prevented start-up.
+
+mod credentials;
+mod sources;
 
 use std::io;
 use std::path::Path;
@@ -35,23 +41,22 @@ use wardenlens_core::camera::{
 };
 use wardenlens_core::config::Config;
 use wardenlens_core::entry::EntryKind;
-use wardenlens_core::events::EventSource;
 use wardenlens_fsutil::{FileLock, FsError, PrivateFile, check_parent, open_private_file};
 use wardenlens_index::{Index, IndexError};
-use wardenlens_ingest::{InstantClock, OpenOptions, RetinaSource, SplitMixJitter};
-use wardenlens_onvif::{OnvifClient, PullPointSource};
+use wardenlens_ingest::{InstantClock, OpenOptions, RetinaSource};
 use wardenlens_secrets::{KeyFile, SecretsError};
 use wardenlens_storage::StatvfsUsage;
 use wardenlens_vault::{Value, Vault, VaultError};
 
-use super::camera::{OnvifEvents, onvif_events};
+use self::credentials::read_credential;
+use self::sources::{ServeSource, Sources};
 use super::import::vault_path;
 use super::{Context, report_error};
 use crate::config_file::{ConfigFileError, load, resolve_path};
 use crate::wiring::{
-    Accept, CameraInput, EventInput, EventInputs, RELOAD_POLL, ServeError, Stopped, SystemClock,
-    TlsFileError, TlsFiles, TlsListener, Tuning, clean_budget, load_tls, raise_nofile_limit,
-    release_runtime_within, run,
+    Accept, CameraInput, EventInputs, FingerprintKey, FingerprintKeyUnavailable, RELOAD_POLL,
+    ServeError, Stopped, SystemClock, TlsFileError, TlsFiles, TlsListener, Tuning, clean_budget,
+    load_tls, raise_nofile_limit, release_runtime_within, run,
 };
 
 /// Why `serve` failed.
@@ -141,7 +146,8 @@ fn start(ctx: &Context<'_>) -> Result<(), CommandError> {
     let _process_lock = take_process_lock(&config)?;
     let index = Index::open(config.database_path()).map_err(CommandError::Index)?;
     let mono = InstantClock::new();
-    let CameraSet { cameras, events } = camera_set(&config, &index, key, mono)?;
+    let CameraSet { cameras, events } =
+        camera_set(&config, &index, key, mono, FingerprintKey::random())?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -197,7 +203,7 @@ struct Parts<'a, F> {
     index: Index,
     inputs: (
         Vec<CameraInput<RetinaSource<SystemClock>>>,
-        EventInputs<OnvifSource>,
+        EventInputs<ServeSource>,
     ),
     shutdown: F,
     tuning: Tuning,
@@ -267,36 +273,41 @@ fn load_key(path: &Path) -> Result<KeyFile, CommandError> {
     KeyFile::load(path).map_err(CommandError::Key)
 }
 
-/// The ONVIF event source of one camera: the driver of ADR 0007 section 7 on the camera's host and
-/// the ONVIF port of its catalogue entry, with the camera's login (the same Camera Account the
-/// stream uses, ADR 0002). Its credential copy stays in-process like the stream's.
-type OnvifSource = PullPointSource<SystemClock, InstantClock, SplitMixJitter>;
-
 /// What `serve` runs: one stream source per camera, and the event sources of those whose catalogue
-/// model lists ONVIF events.
+/// model lists events of a supported kind.
 pub(super) struct CameraSet {
     pub(super) cameras: Vec<CameraInput<RetinaSource<SystemClock>>>,
-    pub(super) events: EventInputs<OnvifSource>,
+    pub(super) events: EventInputs<ServeSource>,
 }
 
 /// One stream source per registered camera that the vault can complete. The vault is opened only
-/// when there is a camera to read it for, and is dropped (with the key) before the service runs.
+/// when there is a camera to read it for, and is dropped (with the key) before the service runs;
+/// a Baichuan source opens it again for each read.
 #[cfg(test)]
 pub(super) fn camera_inputs(
     config: &Config,
     index: &Index,
     key: KeyFile,
 ) -> Result<Vec<CameraInput<RetinaSource<SystemClock>>>, CommandError> {
-    camera_set(config, index, key, InstantClock::new()).map(|s| s.cameras)
+    camera_set(
+        config,
+        index,
+        key,
+        InstantClock::new(),
+        FingerprintKey::random(),
+    )
+    .map(|s| s.cameras)
 }
 
 /// The camera inputs and the event sources. `mono` is the origin of the event clock: the engine's
 /// deadlines compare the arrivals of every source, so the sources and the engine share it.
+/// Without a `fingerprint_key` the Baichuan cameras have no event source, and nothing else changes.
 pub(super) fn camera_set(
     config: &Config,
     index: &Index,
     key: KeyFile,
     mono: InstantClock,
+    fingerprint_key: Result<FingerprintKey, FingerprintKeyUnavailable>,
 ) -> Result<CameraSet, CommandError> {
     // The catalogue lists the query strings that a stored path may carry (`camera add` stores
     // such paths); with none loaded one row of such a camera would fail the whole listing.
@@ -312,6 +323,7 @@ pub(super) fn camera_set(
         });
     }
     let vault = Vault::open(&vault_path(config), key).map_err(CommandError::Vault)?;
+    let sources = Sources::new(config, &catalogue, mono, fingerprint_key);
     let mut events = Vec::new();
     let mut inputs = Vec::new();
     for s in &stored {
@@ -326,11 +338,9 @@ pub(super) fn camera_set(
                 } else {
                     streams.clone()
                 };
-                let events_input = event_source(
-                    &catalogue,
+                let events_input = sources.build(
                     record,
                     (&secrets.host, secrets.credential.as_ref()),
-                    mono,
                     events.len(),
                 );
                 let camera = Camera::new(
@@ -387,44 +397,6 @@ pub(super) fn camera_set(
     })
 }
 
-/// The camera's ONVIF event source when its catalogue model lists ONVIF events; otherwise none, and
-/// the one log line that says so (it is built once per camera, at start-up). `position` seeds the
-/// retry jitter.
-fn event_source(
-    catalogue: &[wardenlens_core::catalogue::CatalogueEntry],
-    record: &wardenlens_index::CameraRecord,
-    (host, credential): (&Host, Option<&Credential>),
-    mono: InstantClock,
-    position: usize,
-) -> Option<EventInput<OnvifSource>> {
-    match onvif_events(catalogue, record.model()) {
-        OnvifEvents::Port(port) => {
-            let client = OnvifClient::new(host.clone(), port, credential.cloned());
-            let seed = u64::try_from(position).unwrap_or(0)
-                ^ u64::try_from(crate::wiring::wall_now().as_unix_millis()).unwrap_or(0);
-            Some(EventInput {
-                camera: record.id().clone(),
-                channel: EventSource::Onvif,
-                source: PullPointSource::new(
-                    client,
-                    record.id().clone(),
-                    SystemClock,
-                    mono,
-                    SplitMixJitter::new(seed),
-                ),
-            })
-        }
-        OnvifEvents::NotListed => {
-            tracing::info!(camera = %record.id(), "no event source: the catalogue entry of the camera's model lists no ONVIF events");
-            None
-        }
-        OnvifEvents::Unlisted => {
-            tracing::info!(camera = %record.id(), "no event source: the camera's model has no catalogue entry");
-            None
-        }
-    }
-}
-
 /// What the vault holds of one camera.
 struct CameraSecrets {
     host: Host,
@@ -448,17 +420,7 @@ fn read_camera(vault: &Vault, id: &CameraId) -> Result<CameraSecrets, &'static s
     let host = Host::new(text(EntryKind::Host)?.expose_secret()).map_err(|_| "host invalid")?;
     let name = DisplayName::new(text(EntryKind::DisplayName)?.expose_secret())
         .map_err(|_| "name invalid")?;
-    let credential_id = id
-        .entry_id(EntryKind::Credential)
-        .map_err(|_: CameraError| "bad entry id")?;
-    let credential = match vault.get(&credential_id) {
-        Ok(None) => None,
-        Ok(Some(entry)) => match entry.value {
-            Value::Credential(c) => Some(Credential::new(c.username, c.password)),
-            _ => return Err("entry has the wrong shape"),
-        },
-        Err(_) => return Err("entry unreadable"),
-    };
+    let credential = read_credential(vault, id)?;
     Ok(CameraSecrets {
         host,
         name,
@@ -473,6 +435,7 @@ mod tests {
     use std::time::Duration;
 
     use wardenlens_core::camera::{ModelRef, RtspPath, StreamSet};
+    use wardenlens_core::events::EventSource;
     use wardenlens_core::time::UnixMs;
     use wardenlens_index::CameraRecord;
     use wardenlens_secrets::Credentials;
@@ -501,13 +464,13 @@ mod tests {
         }
     }
 
-    struct Site {
+    pub(super) struct Site {
         _dir: tempfile::TempDir,
-        config: Config,
+        pub(super) config: Config,
     }
 
     impl Site {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let t = dir.path().display().to_string();
             for d in ["state", "keys"] {
@@ -527,6 +490,16 @@ mod tests {
 
         fn key(&self) -> KeyFile {
             KeyFile::load(self.config.key_file()).unwrap()
+        }
+
+        /// What `serve` runs for the cameras of this site.
+        fn camera_set(
+            &self,
+            fingerprint_key: Result<FingerprintKey, FingerprintKeyUnavailable>,
+        ) -> CameraSet {
+            let index = Index::open(self.config.database_path()).unwrap();
+            let mono = InstantClock::new();
+            camera_set(&self.config, &index, self.key(), mono, fingerprint_key).unwrap()
         }
 
         /// Registers `id` in the index and, per `parts`, writes its vault entries.
@@ -564,7 +537,7 @@ mod tests {
         }
 
         /// As `add_with_sub`, of the catalogue model `(vendor, model)`.
-        fn add_model(
+        pub(super) fn add_model(
             &self,
             id: &str,
             model: (&str, &str),
@@ -628,12 +601,11 @@ mod tests {
         }
     }
 
-    /// Acceptance (#315): one event source per camera whose catalogue model lists ONVIF events (ARCH-7:
-    /// by the catalogue entry, never by camera id), on the camera's host and the entry's ONVIF port; a
-    /// camera whose model lists none, or has no entry, gets none and is logged exactly once.
+    /// Acceptance (#315, #783): one event source per camera whose catalogue model lists ONVIF or
+    /// Baichuan events (ARCH-7: by the catalogue entry, never by camera id); a camera whose model
+    /// lists neither, or has no entry, gets none and is logged exactly once.
     #[test]
-    fn a_camera_gets_an_event_source_only_when_its_model_lists_onvif_events_and_the_rest_log_once()
-    {
+    fn a_camera_gets_the_event_source_its_model_lists_and_the_rest_log_once() {
         crate::test_support::consult_every_subscriber();
         let capture = Capture::default();
         let _guard = tracing::subscriber::set_default(
@@ -664,8 +636,7 @@ mod tests {
             None,
         );
         site.add_model("tapo-like", ("acme", "c1"), true, true, login, None);
-        let index = Index::open(site.config.database_path()).unwrap();
-        let set = camera_set(&site.config, &index, site.key(), InstantClock::new()).unwrap();
+        let set = site.camera_set(FingerprintKey::random());
         assert_eq!(set.cameras.len(), 5, "every camera records");
         let sourced: Vec<&str> = set
             .events
@@ -673,7 +644,7 @@ mod tests {
             .iter()
             .map(|e| e.camera.as_str())
             .collect();
-        assert_eq!(sourced, ["tapo-1", "tapo-2"]);
+        assert_eq!(sourced, ["reolink-1", "tapo-1", "tapo-2"]);
         // The camera the API shows carries the same decision (#780).
         let reported: Vec<(&str, Option<EventSource>)> = set
             .cameras
@@ -684,27 +655,28 @@ mod tests {
             reported,
             [
                 ("dahua-1", None),
-                ("reolink-1", None),
+                ("reolink-1", Some(EventSource::Baichuan)),
                 ("tapo-1", Some(EventSource::Onvif)),
                 ("tapo-2", Some(EventSource::Onvif)),
                 ("tapo-like", None),
             ]
         );
-        assert!(
-            set.events
-                .sources
-                .iter()
-                .all(|e| e.channel == EventSource::Onvif)
-        );
+        for e in &set.events.sources {
+            let built = match &e.source {
+                ServeSource::Onvif(_) => EventSource::Onvif,
+                ServeSource::Baichuan(_) => EventSource::Baichuan,
+            };
+            assert_eq!(e.channel, built, "{}", e.camera);
+        }
         let text = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
-        for none in ["dahua-1", "reolink-1", "tapo-like"] {
+        for none in ["dahua-1", "tapo-like"] {
             let lines = text
                 .lines()
                 .filter(|l| l.contains("no event source") && l.contains(&format!("camera={none}")))
                 .count();
             assert_eq!(lines, 1, "{none}: {text}");
         }
-        for some in ["tapo-1", "tapo-2"] {
+        for some in ["reolink-1", "tapo-1", "tapo-2"] {
             let lines = text
                 .lines()
                 .filter(|l| l.contains("no event source") && l.contains(&format!("camera={some}")))
@@ -714,6 +686,37 @@ mod tests {
                 "{some} has a source and is not logged as having none: {text}"
             );
         }
+    }
+
+    /// Without the key of the fingerprints the service still starts and every camera records; only
+    /// the Baichuan camera has no event source, and the API says so.
+    #[test]
+    fn a_missing_fingerprint_key_costs_the_baichuan_sources_only() {
+        let log = crate::test_support::ThreadLog::start();
+        let site = Site::new();
+        let login = Some(("u", "p"));
+        site.add_model("cam-a", ("reolink", "rlc-520a"), true, true, login, None);
+        site.add_model("cam-b", ("tp-link", "tapo-c110"), true, true, login, None);
+        let set = site.camera_set(Err(FingerprintKeyUnavailable));
+        let reported: Vec<(&str, Option<EventSource>)> = set
+            .cameras
+            .iter()
+            .map(|c| (c.camera.id().as_str(), c.camera.event_source()))
+            .collect();
+        assert_eq!(
+            reported,
+            [("cam-a", None), ("cam-b", Some(EventSource::Onvif))]
+        );
+        let sourced: Vec<&str> = set
+            .events
+            .sources
+            .iter()
+            .map(|e| e.camera.as_str())
+            .collect();
+        assert_eq!(sourced, ["cam-b"]);
+        assert_eq!(log.matching(&["ERROR", "no random key"]).len(), 1);
+        let none = log.matching(&["WARN", "no event source", "camera=cam-a"]);
+        assert_eq!(none.len(), 1, "{}", log.text());
     }
 
     #[test]

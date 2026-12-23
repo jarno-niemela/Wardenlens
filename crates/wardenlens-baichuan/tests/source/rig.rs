@@ -129,16 +129,19 @@ pub(crate) struct Creds(pub(crate) Arc<Mutex<Vault>>);
 
 impl CredentialSource for Creds {
     type Error = VaultError;
-    fn credential(&self, camera: &CameraId) -> Result<Option<Credential>, VaultError> {
+    fn credential(
+        &self,
+        camera: &CameraId,
+    ) -> impl Future<Output = Result<Option<Credential>, VaultError>> + Send {
         assert_eq!(camera.as_str(), "cam-a");
-        match *self.0.lock().expect("vault") {
+        std::future::ready(match *self.0.lock().expect("vault") {
             Vault::Has => Ok(Some(Credential::new(
                 USER,
                 SecretString::from(PASSWORD.to_owned()),
             ))),
             Vault::Empty => Ok(None),
             Vault::Broken => Err(VaultError),
-        }
+        })
     }
 }
 

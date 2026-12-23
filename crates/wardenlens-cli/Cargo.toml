@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 aho-corasick = { workspace = true }
+# HMAC-SHA256 for the camera-credential fingerprint (ADR 0012 5.4 names this edge; already locked through wardenlens-baichuan).
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4", features = ["derive"] }
 rustix = { workspace = true, features = ["termios", "process"] }
@@ -28,7 +30,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 wardenlens-agentdvr = { path = "../wardenlens-agentdvr" }
 wardenlens-api = { path = "../wardenlens-api" }
+wardenlens-baichuan = { path = "../wardenlens-baichuan" }
 wardenlens-core.workspace = true
+# ADR 0014 4.5: only this crate may depend on the egress crate.
+wardenlens-egress = { path = "../wardenlens-egress" }
 wardenlens-fsutil = { path = "../wardenlens-fsutil" }
 wardenlens-ingest = { path = "../wardenlens-ingest" }
 wardenlens-recorder = { path = "../wardenlens-recorder" }
