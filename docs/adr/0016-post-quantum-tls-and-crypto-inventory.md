@@ -308,6 +308,8 @@ Not found by the pattern but part of the inventory (the ticket's list; each a **
 | 21 | **Plaintext camera RTSP and ONVIF** on the LAN | not encrypted at all (a classical and a PQ problem alike); camera protocols are not ours to change | **residual**; mitigated only by the operator's network design (not decided here) |
 | 22 | **Tailscale WireGuard** (classical X25519) | not ours to change | **residual**; owner awareness only |
 | 23 | **`tailscale serve` TLS front end** (ADR 0015, #372) | whether it offers `X25519MLKEM768`: **not observed** (no front end was run; not touched by this spike) | #329 states the check and #372 records the answer. The check, once a front end exists: `openssl s_client -groups X25519MLKEM768 -connect <host>:<port>` (OpenSSL 3.5 or newer) and read "Negotiated TLS1.3 group". Until then the in-process listener is the only path that is PQ by our own test |
+| 26 | `wardenlens-dahua` HTTP Digest (ADR 0012 4.4, #318) | MD5 (`md-5`) and SHA-256 (`aws-lc-rs`) answer to the camera's challenge, `qop=auth`; Basic only with the camera's opt-in | classical, over plaintext HTTP on the LAN; a protocol fixed by the camera | **residual**: SHA-256 is preferred when offered; a strong camera password |
+| 29 | `wardenlens-dahua` client nonce (ADR 0012 4.4, #318) | `getrandom::fill`, 16 bytes | n/a | none |
 
 ### 6. Residuals
 

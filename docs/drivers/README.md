@@ -7,6 +7,6 @@ note in `docs/protocols/`.
 | Driver doc | Protocol note |
 |---|---|
 | `wardenlens-baichuan.md` | `docs/protocols/baichuan.md` |
-| `wardenlens-dahua.md` (parser; #282) | `docs/protocols/dahua-cgi.md` |
+| `wardenlens-dahua.md` | `docs/protocols/dahua-cgi.md` |
 | `wardenlens-onvif`: **missing** (#771; required on the first change to wire behaviour) | none yet |
 | `wardenlens-agentdvr`: **missing** (#771; required on the first change to wire behaviour) | none yet |
