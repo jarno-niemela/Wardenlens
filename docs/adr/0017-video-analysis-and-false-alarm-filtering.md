@@ -259,7 +259,8 @@ upsert also writes the verdict while the row is open and never replaces a 2. For
 2, and from 3 to 2 or 0**. The end time and end reason never change.
 
 **Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. `Shutdown` treats the events the engine
-holds, open or kept, like a lost lease. After a crash the kept ones are found by time: rows that closed as `filtered` less than 30 s before the **newest stored time** (the latest
+holds, open or kept, like a lost lease. After a crash the kept ones are found by time: closed `filtered` rows whose `ended_at` (when the motion
+stopped; the close comes `hold` later) lies less than 30 s plus `hold` before the **newest stored time** (the latest
 end of any segment or filtered event, read once before the first statement) become `none` too. Unless the clock was set back, that time is never later than the crash, so none is
 missed; some that closed up to a segment length earlier are shown again as well. All these events may have turned real in the part nobody saw.
 
@@ -403,8 +404,8 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 3. **A place where people move without passing can be learned**: somebody working on one spot, or **a stretch between two hidden places on which the centre moves less than 4
    cells**. That can be a gap, a row of such gaps behind posts, or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with
    persons of up to about 20 cells. It takes 4 windows in each of 3 slots of 6 hours within 14 days, over at least 17 hours. For the way at 5 to 9 m that was at least 3 passes
-   per slot, so 54 passes: of 24 later persons 0 to 6 were filtered at 3 per slot, 14 to 22 at 4, none at 2. Then the same movement there is filtered until 30 days without it.
-   Whoever is seen outside it is still real. **No cheap rule was found:** passing from 3 cells of movement (47 of 60, as now) filtered as many persons; from 2.5 cells, only 21 of
+   per slot, so 54 passes. Measured with 4 slots per hour, of 24 later persons 0 to 6 were filtered at 3 per slot, 14 to 22 at 4, none at 2. Then the same movement there is filtered until 30 days without it.
+   Whoever is seen outside it is still real. **No cheap rule was found:** passing from 2.5 or 3 cells of movement (47 of 60, as now) filtered as many persons; from 2 cells, only 21 of
    60 false alarms are filtered; with a size change of 1.7 and 1 cell of movement, 43. The notice of section 7 tells the user, and locking the area prevents it.
 4. The camera's clock text changes all the time. It is learned like a plant. If it covers 2 active cells or more, it can be the evidence of R4 for an event in which nothing else
    is visible.

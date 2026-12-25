@@ -34,8 +34,9 @@ CRASH = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE ended_at_ms
 RECOVER = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE id IN (SELECT id FROM events WHERE verdict = 1 LIMIT 250)"""
 NEWEST = """SELECT MAX(COALESCE((SELECT MAX(ended_at_ms) FROM segments WHERE tier = 0), 0), COALESCE((SELECT MAX(ended_at_ms) FROM segments WHERE tier = 1), 0),
   COALESCE((SELECT MAX(ended_at_ms) FROM events WHERE verdict = 3), 0))"""  # read once, before the first RECENT
-RECENT = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE id IN (SELECT id FROM events WHERE verdict = 3 AND ended_at_ms > ?1 - 30000 LIMIT 250)"""
-for name, sql, args in (("prune", PRUNE, ("cam-a",)), ("late verdict", LATE, (5, 3, 1)), ("list filtered", LIST, ("cam-a", 10**6)), ("recover pending", RECOVER, ()), ("newest stored time", NEWEST, ()), ("recover just closed", RECENT, (0,))):
+# ?2 is hold: ended_at_ms is when the motion stopped, the event closes hold later
+RECENT = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE id IN (SELECT id FROM events WHERE verdict = 3 AND ended_at_ms > ?1 - 30000 - ?2 LIMIT 250)"""
+for name, sql, args in (("prune", PRUNE, ("cam-a",)), ("late verdict", LATE, (5, 3, 1)), ("list filtered", LIST, ("cam-a", 10**6)), ("recover pending", RECOVER, ()), ("newest stored time", NEWEST, ()), ("recover just closed", RECENT, (0, 5000))):
     print(name, "|", "; ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, args)))
 others = db.execute("SELECT COUNT(*) FROM events WHERE verdict <> 3 OR ended_at_ms IS NULL").fetchone()
 while db.execute(PRUNE, ("cam-a",)).rowcount:
@@ -57,6 +58,6 @@ db.execute("DELETE FROM events")
 db.executemany("INSERT INTO events VALUES (?1, 'cam-a', 1, 1, ?2 - 1000, ?2, 1, ?2, 3, 1)", [(n, 1_000_000 - n * 10_000) for n in range(1, 8)])  # closed 10 to 70 s before the crash
 db.execute("INSERT INTO segments VALUES (1, 1, 990000, 1)")  # the newest segment row is a little older than the crash
 newest = db.execute(NEWEST).fetchone()[0]
-while db.execute(RECENT, (newest,)).rowcount:
+while db.execute(RECENT, (newest, 5000)).rowcount:
     pass
 print("closed 10 to 70 s before the crash, still filtered:", [(1_000_000 - r[0]) // 1000 for r in db.execute("SELECT ended_at_ms FROM events WHERE verdict = 3 ORDER BY id")])

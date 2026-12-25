@@ -16,7 +16,7 @@ import collections, datetime, glob, json, os, sys
 
 K = dict(CELL=20, STEP=384, WIDE=115, GAP=2, BACK=15, MIN=3, SEED=15, LOOK=40, GIVEUP=75, LAG=2, WARM=25,
          STREAK_MAX=2, STREAK_CELLS=3, STREAK_BACK=5, STREAK_WAIT=3, BIG_MUL=2, BIG_ADD=6, DOUBT_CELLS=3, DOUBT_WIN=25, DOUBT_ALL=5, STREAK_WIN=5, HOLD=25,
-         SLOT=300, WINDOW=50, TIMES=4, TRAVEL=4, SWELL=3, SWELL_MIN=6, SWELL_WAY=2, SWELL_MOVE=1.7, CAP=24, EDGE=0, HOURSLOTS=3, HOURS=6,
+         SLOT=300, WINDOW=50, TIMES=4, TRAVEL=4.0, SWELL=3, SWELL_MIN=6, SWELL_WAY=2.0, SWELL_MOVE=1.7, CAP=24, EDGE=0, HOURSLOTS=3, HOURS=6,
          BLOCK=8, APART=3, BLOCKS=42, IDLE=90, CHAIN=15, NEAR=3, CHAIN_LEN=2, GROW=1)
 NEAR = [frozenset(y * 32 + x for y in range(max(0, i // 32 - 1), min(24, i // 32 + 2))
                   for x in range(max(0, i % 32 - 1), min(32, i % 32 + 2))) for i in range(768)]
