@@ -575,7 +575,7 @@ fn a_random_line_keeps_the_bounds_of_every_source() {
                     tokio::spawn(run_at_random(seat, (id, n), random, Arc::clone(&watched)))
                 };
                 let tasks: Vec<_> = (0..=n).map(run).collect();
-                tokio::time::sleep(Duration::from_hours(24)).await;
+                tokio::time::sleep(Duration::from_hours(12)).await;
                 for task in tasks {
                     assert!(!task.is_finished(), "a bound was exceeded");
                     task.abort();

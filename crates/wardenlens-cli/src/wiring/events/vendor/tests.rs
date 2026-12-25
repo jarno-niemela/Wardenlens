@@ -99,7 +99,11 @@ struct Stored {
     reads: Arc<AtomicUsize>,
     /// How long it takes to answer.
     takes: Arc<Mutex<Duration>>,
+    /// Called each time it is asked.
+    asked: Arc<Mutex<Option<Hook>>>,
 }
+
+type Hook = Box<dyn Fn() + Send>;
 
 impl CredentialSource for Stored {
     type Error = std::convert::Infallible;
@@ -109,6 +113,9 @@ impl CredentialSource for Stored {
         _: &CameraId,
     ) -> impl Future<Output = Result<Option<Credential>, Self::Error>> + Send {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(asked) = &*self.asked.lock().unwrap() {
+            asked();
+        }
         let login = self.login.lock().unwrap().clone();
         let takes = *self.takes.lock().unwrap();
         async move {
@@ -233,6 +240,7 @@ where
         login: Arc::new(Mutex::new(Some((USER.to_owned(), PASSWORD.to_owned())))),
         reads: Arc::default(),
         takes: Arc::default(),
+        asked: Arc::default(),
     };
     let mut source = source_at(guard, camera, target, net, stored.clone());
     let (sent, items) = mpsc::unbounded_channel();

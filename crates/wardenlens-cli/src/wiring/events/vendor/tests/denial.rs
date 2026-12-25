@@ -274,6 +274,7 @@ where
             login: Arc::new(Mutex::new(Some((USER.to_owned(), PASSWORD.to_owned())))),
             reads: Arc::default(),
             takes: Arc::default(),
+            asked: Arc::default(),
         },
         guard: own_guard(),
         wall: Wall,

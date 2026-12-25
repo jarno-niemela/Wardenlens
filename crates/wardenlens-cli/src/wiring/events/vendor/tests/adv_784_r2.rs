@@ -5,7 +5,9 @@
     reason = "test arithmetic on small counts and on times of the paused clock"
 )]
 
-use tokio::time::{Instant, sleep, timeout};
+use std::collections::HashMap;
+
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::super::lookup::LOOKUP_WAIT;
 use super::adv_784::{dead, up};
@@ -397,7 +399,7 @@ fn siblings_without_a_credential_do_not_starve_a_camera_that_has_one() {
 }
 
 /// What a camera of the random test does with its next connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Does {
     /// No connection can be made. Always, for its camera.
     IsDown,
@@ -421,13 +423,26 @@ const IN_BAND: [Does; 6] = [
     Does::StaysUp,
 ];
 
-/// `always` or, without it, each time something else. `up` tells whether it is connected.
+/// What the watcher of the random test hears of a camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    /// An attempt began.
+    Attempt,
+    /// It is connected.
+    Up,
+    /// It is not any more.
+    Lost,
+    /// It has just done this.
+    Did(Does),
+}
+
+/// `always` or, without it, each time something else.
 async fn behave(
     vendor: Vendor,
     mut rig: Rig,
     always: Option<Does>,
     mut random: SplitMixJitter,
-    up_now: Arc<AtomicBool>,
+    tell: impl Fn(Heard),
 ) {
     let mut open = Vec::new();
     let mut silent = Vec::new();
@@ -439,6 +454,7 @@ async fn behave(
         }
         if does == Does::SaysNothing {
             silent.push(rig.cameras.recv().await.unwrap());
+            tell(Heard::Did(does));
             continue;
         }
         let mut asked = vendor.login(&mut rig, PASSWORD).await;
@@ -453,17 +469,18 @@ async fn behave(
                 asked = peer;
                 asked.accept().await;
                 rig.connected().await;
-                up_now.store(true, Ordering::SeqCst);
+                tell(Heard::Up);
                 if does == Does::StaysUp {
-                    let time = Duration::from_secs(random.next_u64() % 3_600);
+                    let time = Duration::from_secs(random.next_u64() % 900);
                     up(&mut rig, &mut asked, time).await;
                 }
                 drop(asked);
                 rig.lost().await;
-                up_now.store(false, Ordering::SeqCst);
+                tell(Heard::Lost);
             }
             (_, peer) => drop(peer),
         }
+        tell(Heard::Did(does));
     }
 }
 
@@ -474,94 +491,135 @@ const IN_LINE: Duration = Duration::from_mins(16);
 
 /// What the watcher knows of one camera.
 struct Camera {
-    reads: Arc<AtomicUsize>,
-    up: Arc<AtomicBool>,
     attempts: bool,
-    seen: usize,
-    /// When its latest attempt began or its connection was last seen up.
-    since: Instant,
+    /// When its latest attempt began or its connection ended; `None` while it is connected.
+    since: Option<Instant>,
     /// Attempts of the others while it surely waited.
     passed: usize,
 }
 
-/// Half a day of cameras that fail in every way there is. From [`IN_LINE`] after its latest attempt
-/// or connection on a camera surely stands in line. From then on it sees no more attempts of N
-/// others than the 3N + 2 of ADR 0012 5.4 and the one under way, and in no more time than those take
-/// with a wait before each.
+/// Hours of cameras that fail in every way there is. From [`IN_LINE`] after its latest attempt or
+/// connection on a camera surely stands in line. From then on it sees no more attempts of N others
+/// than the 3N + 2 of ADR 0012 5.4 and the one under way, and in no more time than those take with a
+/// wait before each.
 #[test]
 fn whatever_the_siblings_do_every_camera_has_its_turn_within_the_bound() {
     guarded(true, || async {
         let mut most = 0;
-        for (vendor, seed) in VENDORS
-            .into_iter()
-            .flat_map(|v| (0..6).map(move |s| (v, s)))
-        {
-            let mut random = SplitMixJitter::new(seed);
-            let n = [2, 5, 9][usize::try_from(seed % 3).unwrap()];
-            let guard = guard_of_host();
-            let mut cameras = Vec::new();
-            let mut tasks = Vec::new();
-            for id in 0..=n {
-                let kind = usize::try_from(random.next_u64() % 12).unwrap();
-                let always = match kind {
-                    0..6 => Some(IN_BAND[kind]),
-                    6 => Some(Does::IsDown),
-                    7 => Some(Does::HasNoCredential),
-                    _ => None,
-                };
-                let rig = vendor.rig_at(&guard, &format!("cam-{id}"), false);
-                rig.down
-                    .store(always == Some(Does::IsDown), Ordering::SeqCst);
-                if always == Some(Does::HasNoCredential) {
-                    *rig.stored.login.lock().unwrap() = None;
-                }
-                let up = Arc::new(AtomicBool::new(false));
-                cameras.push(Camera {
-                    reads: Arc::clone(&rig.stored.reads),
-                    up: Arc::clone(&up),
-                    attempts: always != Some(Does::HasNoCredential),
-                    seen: 0,
-                    since: Instant::now(),
-                    passed: 0,
-                });
-                let random = SplitMixJitter::new(random.next_u64());
-                tasks.push(tokio::spawn(behave(vendor, rig, always, random, up)));
+        for vendor in VENDORS {
+            let mut did: HashMap<Does, usize> = HashMap::new();
+            for seed in 0..6 {
+                most = most.max(watch(vendor, seed, &mut did).await);
             }
-            let bound = 3 * n + 3;
-            let longest = (PERIOD + Duration::from_secs(20)) * u32::try_from(bound).unwrap();
-            for _ in 0..12 * 60 * 60 {
-                sleep(Duration::from_secs(1)).await;
-                let now = Instant::now();
-                let new: Vec<_> = cameras
-                    .iter_mut()
-                    .map(|c| {
-                        let reads = c.reads.load(Ordering::SeqCst);
-                        let new = reads - std::mem::replace(&mut c.seen, reads);
-                        if c.attempts { new } else { 0 }
-                    })
-                    .collect();
-                let all: usize = new.iter().sum();
-                for (camera, new) in cameras.iter_mut().zip(new) {
-                    if new > 0 || camera.up.load(Ordering::SeqCst) || !camera.attempts {
-                        (camera.since, camera.passed) = (now, 0);
-                    } else if now - camera.since > IN_LINE {
-                        camera.passed += all;
-                    }
-                    most = most.max(camera.passed);
-                    assert!(
-                        camera.passed <= bound,
-                        "{vendor:?} {seed}: {}",
-                        camera.passed
-                    );
-                    let waits = now - camera.since;
-                    assert!(waits <= longest + IN_LINE, "{waits:?}");
-                }
+            for does in IN_BAND.into_iter().chain([Does::IsDown]) {
+                let times = did.get(&does).copied().unwrap_or_default();
+                assert!(times >= 20, "{vendor:?}, {does:?}: {did:?}");
             }
-            for task in tasks {
-                assert!(!task.is_finished(), "{vendor:?} {seed}");
-                task.abort();
-            }
+            assert!(did.contains_key(&Does::HasNoCredential), "{did:?}");
         }
         assert!(most >= 5, "{most}: nobody had to wait");
     });
+}
+
+/// When, which camera and what.
+type News = (Instant, usize, Heard);
+
+/// Starts camera `id` of the random test, which does always the same or each time something else.
+/// Returns whether it makes attempts, and how to end it.
+fn start(
+    (vendor, guard, id): (Vendor, &Arc<Guard>, usize),
+    random: &mut SplitMixJitter,
+    news: mpsc::UnboundedSender<News>,
+) -> (bool, wardenlens_ingest::CancelToken, JoinHandle<()>) {
+    let kind = usize::try_from(random.next_u64() % 12).unwrap();
+    let always = match kind {
+        0..6 => Some(IN_BAND[kind]),
+        6 => Some(Does::IsDown),
+        7 => Some(Does::HasNoCredential),
+        _ => None,
+    };
+    let rig = vendor.rig_at(guard, &format!("cam-{id}"), false);
+    let tell = move |what| {
+        // The watcher is gone at the end.
+        let _ = news.send((Instant::now(), id, what));
+    };
+    let asked = tell.clone();
+    *rig.stored.asked.lock().unwrap() = Some(Box::new(move || match always {
+        Some(does @ Does::HasNoCredential) => asked(Heard::Did(does)),
+        Some(does @ Does::IsDown) => {
+            asked(Heard::Attempt);
+            asked(Heard::Did(does));
+        }
+        _ => asked(Heard::Attempt),
+    }));
+    rig.down
+        .store(always == Some(Does::IsDown), Ordering::SeqCst);
+    let attempts = always != Some(Does::HasNoCredential);
+    if !attempts {
+        *rig.stored.login.lock().unwrap() = None;
+    }
+    let random = SplitMixJitter::new(random.next_u64());
+    let stop = rig.stop.clone();
+    let task = tokio::spawn(behave(vendor, rig, always, random, tell));
+    (attempts, stop, task)
+}
+
+/// One host of the random test. Returns the most attempts that a camera saw go before it, and adds
+/// to `did` what the cameras did.
+async fn watch(vendor: Vendor, seed: u64, did: &mut HashMap<Does, usize>) -> usize {
+    let mut random = SplitMixJitter::new(seed);
+    let n = [2, 5, 9][usize::try_from(seed % 3).unwrap()];
+    let guard = guard_of_host();
+    let mut cameras = Vec::new();
+    let mut tasks = Vec::new();
+    let (tell, mut news) = mpsc::unbounded_channel();
+    for id in 0..=n {
+        let (attempts, stop, task) = start((vendor, &guard, id), &mut random, tell.clone());
+        cameras.push(Camera {
+            attempts,
+            since: Some(Instant::now()),
+            passed: 0,
+        });
+        tasks.push((stop, task));
+    }
+    let bound = 3 * n + 3;
+    let longest = (PERIOD + Duration::from_secs(20)) * u32::try_from(bound).unwrap() + IN_LINE;
+    let on_time = |now: Instant, camera: &Camera| {
+        let waits = camera.since.map_or(Duration::ZERO, |since| now - since);
+        assert!(!camera.attempts || waits <= longest, "{seed}: {waits:?}");
+        waits
+    };
+    let mut most = 0;
+    // Long enough that a camera could wait for too long: 3 to 9 hours.
+    let end = Instant::now() + longest + Duration::from_hours(1);
+    while let Ok(Some((now, id, what))) = timeout_at(end, news.recv()).await {
+        match what {
+            Heard::Did(does) => *did.entry(does).or_default() += 1,
+            Heard::Up => cameras[id].since = None,
+            Heard::Lost => cameras[id].since = Some(now),
+            Heard::Attempt => {
+                for (other, camera) in cameras.iter_mut().enumerate() {
+                    let waits = on_time(now, camera);
+                    if other == id {
+                        (camera.since, camera.passed) = (Some(now), 0);
+                    } else if camera.attempts && waits > IN_LINE {
+                        camera.passed += 1;
+                        most = most.max(camera.passed);
+                        let passed = camera.passed;
+                        assert!(passed <= bound, "{vendor:?} {seed}: {passed}");
+                    }
+                }
+            }
+        }
+    }
+    for camera in &cameras {
+        on_time(end, camera);
+    }
+    for (stop, task) in tasks {
+        assert!(!task.is_finished(), "{vendor:?} {seed}");
+        task.abort();
+        stop.cancel();
+    }
+    settle().await;
+    most
 }

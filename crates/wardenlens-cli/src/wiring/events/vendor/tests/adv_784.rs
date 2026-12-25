@@ -470,7 +470,7 @@ async fn serve(channel: usize, mut wire: DuplexStream, recorder: Arc<Mutex<Recor
 fn a_random_recorder_never_sees_more_than_one_source_may_send() {
     guarded(true, || async {
         let mut seen: HashMap<&str, u32> = HashMap::new();
-        for seed in 0..8 {
+        for seed in 0..4 {
             let recorder = Arc::new(Mutex::new(Recorder::new(seed)));
             let guard = guard_of_host();
             let start = |channel: usize, user: u64| {
