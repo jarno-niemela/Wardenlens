@@ -1,6 +1,6 @@
 //! The Baichuan source through `run` (#783): a fake camera on loopback, built from the crate's own
 //! codec, behind the real egress connector; the real driver, engine, index and router. Synthetic
-//! data only. As in `events_315`, these tests wait on conditions with a hang guard.
+//! data only. The parts that do not depend on the protocol also serve `cgi_784`. As in `events_315`, these tests wait on conditions with a hang guard.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -15,17 +15,17 @@ use wardenlens_ingest::InstantClock;
 use super::events_315::{Wall, Ws, start_events};
 use super::*;
 use crate::test_support::baichuan_peer::{AES, Peer};
-use crate::test_support::{ThreadLog, guarded};
+use crate::test_support::{ThreadLog, cgi_peer, guarded};
 
-const USER: &str = "user-7Qx";
-const PASSWORD: &str = "pass-7Qx";
+pub(super) const USER: &str = "user-7Qx";
+pub(super) const PASSWORD: &str = "pass-7Qx";
 /// A loopback address no other part of the test uses, so the log can be searched for it.
-const HOST: &str = "127.0.0.77";
-const GUARD: Duration = Duration::from_secs(120);
+pub(super) const HOST: &str = "127.0.0.77";
+pub(super) const GUARD: Duration = Duration::from_secs(120);
 
 /// Has the login, or is broken.
 #[derive(Clone, Copy)]
-enum Stored {
+pub(super) enum Stored {
     Has,
     Panics,
 }
@@ -51,16 +51,24 @@ impl CredentialSource for Stored {
 type Source = CameraEvents<
     NoSource,
     BaichuanEvents<TokioConnector<SystemResolver>, Stored, Wall, InstantClock>,
+    DahuaEvents<TokioConnector<SystemResolver>, Stored, Wall, InstantClock>,
 >;
 
-struct Site783 {
+/// Which vendor's source and camera a test uses.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Protocol {
+    Baichuan,
+    Cgi,
+}
+
+pub(super) struct Site783 {
     connector: TokioConnector<SystemResolver>,
     mono: InstantClock,
-    wall: Arc<AtomicI64>,
+    pub(super) wall: Arc<AtomicI64>,
 }
 
 impl Site783 {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (_, mode) = watch::channel(Mode::Privacy);
         Self {
             connector: TokioConnector::new(mode, SystemResolver),
@@ -69,41 +77,70 @@ impl Site783 {
         }
     }
 
-    fn input(
+    pub(super) fn input(
         &self,
+        protocol: Protocol,
         camera: &str,
         (host, port): (&str, u16),
         credentials: Stored,
     ) -> EventInput<Source> {
         let camera = CameraId::new(camera).unwrap();
-        EventInput {
-            camera: camera.clone(),
-            channel: EventSource::Baichuan,
-            source: CameraEvents::Baichuan(Box::new(BaichuanEvents::new(BaichuanParts {
-                target: Target {
+        let host = Host::new(host).unwrap();
+        let port = NonZeroU16::new(port).unwrap();
+        let (channel, source) = match protocol {
+            Protocol::Baichuan => {
+                let target = Target {
                     camera: camera.clone(),
-                    host: Host::new(host).unwrap(),
-                    port: NonZeroU16::new(port).unwrap(),
+                    host,
+                    port,
                     channel: 0,
-                },
-                connector: self.connector.for_camera(camera),
-                credentials,
-                key: FingerprintKey::random().unwrap(),
-                wall: Wall(Arc::clone(&self.wall)),
-                mono: self.mono,
-                seed: 1,
-            }))),
+                };
+                let source = BaichuanEvents::new(self.parts(&camera, target, credentials));
+                (
+                    EventSource::Baichuan,
+                    CameraEvents::Baichuan(Box::new(source)),
+                )
+            }
+            Protocol::Cgi => {
+                let target = wardenlens_dahua::Target::new(camera.clone(), host, port, 0);
+                let source = DahuaEvents::new(self.parts(&camera, target, credentials));
+                (EventSource::Cgi, CameraEvents::Dahua(Box::new(source)))
+            }
+        };
+        EventInput {
+            camera,
+            channel,
+            source,
         }
     }
 
-    fn inputs(&self, sources: Vec<EventInput<Source>>) -> EventInputs<Source> {
+    fn parts<T>(
+        &self,
+        camera: &CameraId,
+        target: T,
+        credentials: Stored,
+    ) -> VendorParts<T, TokioConnector<SystemResolver>, Stored, Wall, InstantClock> {
+        let hosts = Hosts::new(FingerprintKey::random().unwrap());
+        VendorParts {
+            camera: camera.clone(),
+            target,
+            connector: self.connector.for_camera(camera.clone()),
+            credentials,
+            guard: hosts.guard(&Host::new(HOST).unwrap(), NonZeroU16::MIN),
+            wall: Wall(Arc::clone(&self.wall)),
+            mono: self.mono,
+            seed: 1,
+        }
+    }
+
+    pub(super) fn inputs(&self, sources: Vec<EventInput<Source>>) -> EventInputs<Source> {
         let wall = Arc::clone(&self.wall);
         EventInputs::new(self.mono, sources)
             .with_wall(move || Timestamp::from_unix_millis(wall.load(Ordering::SeqCst)))
     }
 }
 
-async fn listen() -> (TcpListener, u16) {
+pub(super) async fn listen() -> (TcpListener, u16) {
     let listener = TcpListener::bind((HOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     (listener, port)
@@ -126,7 +163,7 @@ fn a_motion_push_is_an_event_on_the_socket_and_in_the_list() {
         let site = Site::new();
         let (listener, port) = listen().await;
         let parts = Site783::new();
-        let source = parts.input("cam-bc", (HOST, port), Stored::Has);
+        let source = parts.input(Protocol::Baichuan, "cam-bc", (HOST, port), Stored::Has);
         let svc = start_events(&site, Vec::new(), parts.inputs(vec![source])).await;
         let mut ws = Ws::connect(svc.addr, &svc.token).await;
         ws.until("snapshot").await;
@@ -171,7 +208,7 @@ fn a_motion_push_is_an_event_on_the_socket_and_in_the_list() {
 
 /// How the source of `cam-ok` fails.
 #[derive(Debug, Clone, Copy)]
-enum Failure {
+pub(super) enum Failure {
     Refused,
     /// The camera hangs up on the login.
     Dropped,
@@ -181,23 +218,44 @@ enum Failure {
     Panics,
 }
 
+impl Failure {
+    pub(super) const ALL: [Self; 4] = [Self::Refused, Self::Dropped, Self::Denied, Self::Panics];
+}
+
 /// Acceptance: whatever happens to the Baichuan source of a camera, that camera records and its
 /// live view runs, and the events of another camera keep coming.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_source_touches_neither_recording_nor_live_view_nor_other_events() {
-    for failure in [
-        Failure::Refused,
-        Failure::Dropped,
-        Failure::Denied,
-        Failure::Panics,
-    ] {
-        tokio::time::timeout(GUARD, isolated(failure))
+    for failure in Failure::ALL {
+        tokio::time::timeout(GUARD, isolated(Protocol::Baichuan, failure))
             .await
             .unwrap_or_else(|_| panic!("{failure:?} did not finish"));
     }
 }
 
-async fn isolated(failure: Failure) {
+/// The camera reads the login, and refuses it or hangs up on it.
+async fn fail_login(protocol: Protocol, wire: TcpStream, refuses: bool) {
+    match protocol {
+        Protocol::Baichuan => {
+            let mut peer = Peer::new(wire, AES, PASSWORD);
+            let login = peer.login_of(USER, PASSWORD).await;
+            if refuses {
+                peer.refuse(login).await;
+                assert!(peer.read().await.is_none());
+            }
+        }
+        Protocol::Cgi => {
+            let mut peer = cgi_peer::Peer::new(wire);
+            peer.login_of(USER, PASSWORD).await;
+            if refuses {
+                peer.refuse().await;
+                assert!(peer.read().await.is_none());
+            }
+        }
+    }
+}
+
+pub(super) async fn isolated(protocol: Protocol, failure: Failure) {
     let site = Site::new();
     let parts = Site783::new();
     let (bad, bad_port) = listen().await;
@@ -208,8 +266,8 @@ async fn isolated(failure: Failure) {
         Failure::Panics => (HOST, Stored::Panics),
     };
     let events = parts.inputs(vec![
-        parts.input("cam-ok", (host, bad_port), stored),
-        parts.input("cam-other", (HOST, good_port), Stored::Has),
+        parts.input(protocol, "cam-ok", (host, bad_port), stored),
+        parts.input(protocol, "cam-other", (HOST, good_port), Stored::Has),
     ]);
     let (tx, rx) = mpsc::unbounded_channel();
     let probe: LiveProbe = Arc::default();
@@ -230,15 +288,24 @@ async fn isolated(failure: Failure) {
 
     // The source has failed before anything is judged (a denial or a panic needs no camera).
     if matches!(failure, Failure::Refused | Failure::Dropped) {
-        let mut peer = Peer::new(bad.accept().await.unwrap().0, AES, PASSWORD);
-        let login = peer.login_of(USER, PASSWORD).await;
-        if matches!(failure, Failure::Refused) {
-            peer.refuse(login).await;
-            assert!(peer.read().await.is_none());
-        }
+        let wire = bad.accept().await.unwrap().0;
+        fail_login(protocol, wire, matches!(failure, Failure::Refused)).await;
     }
-    let mut other = connected(&good).await;
-    other.motion(true).await;
+    // Kept, so that the other camera stays connected.
+    let _other = match protocol {
+        Protocol::Baichuan => {
+            let mut peer = connected(&good).await;
+            peer.motion(true).await;
+            (Some(peer), None)
+        }
+        Protocol::Cgi => {
+            let mut peer = cgi_peer::Peer::new(good.accept().await.unwrap().0);
+            peer.login_of(USER, PASSWORD).await;
+            peer.accept().await;
+            peer.motion(true, 0).await;
+            (None, Some(peer))
+        }
+    };
     let message = ws.until("event").await;
     assert_eq!(message["event"]["camera"], "cam-other", "{failure:?}");
 
