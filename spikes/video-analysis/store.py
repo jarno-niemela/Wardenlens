@@ -26,8 +26,9 @@ rows = [(random.choice(("cam-a", "cam-b")), 100 + n, None if n % 400 == 0 else 2
 db.executemany("INSERT INTO events (camera_id, kind, sources, started_at_ms, ended_at_ms, updated_at_ms, verdict, filter_reason) VALUES (?1, 1, 1, ?2, ?3, 9999999, ?4, ?5)", rows)
 PRUNE = """DELETE FROM events WHERE id IN (SELECT id FROM events WHERE camera_id = ?1 AND verdict = 3 AND ended_at_ms IS NOT NULL
   ORDER BY started_at_ms DESC, id DESC LIMIT 250 OFFSET 20)"""
-LATE = """UPDATE events SET verdict = ?2, filter_reason = ?3 WHERE id = ?1 AND ended_at_ms IS NOT NULL AND verdict = 1"""
+LATE = """UPDATE events SET verdict = ?2, filter_reason = ?3 WHERE id = ?1 AND ended_at_ms IS NOT NULL AND (verdict = 1 OR (verdict IN (0, 3) AND ?2 = 2))"""
 LIST = """SELECT id FROM events WHERE camera_id = ?1 AND verdict = 3 AND started_at_ms < ?2 ORDER BY started_at_ms DESC, id DESC LIMIT 50"""
+CRASH = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE ended_at_ms IS NULL AND verdict = 3"""  # in recover_open
 RECOVER = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE id IN (SELECT id FROM events WHERE verdict = 1 LIMIT 250)"""
 for name, sql, args in (("prune", PRUNE, ("cam-a",)), ("late verdict", LATE, (5, 3, 1)), ("list filtered", LIST, ("cam-a", 10**6)), ("recover pending", RECOVER, ())):
     print(name, "|", "; ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, args)))
@@ -36,3 +37,14 @@ while db.execute(PRUNE, ("cam-a",)).rowcount:
     pass
 print("closed filtered rows left:", db.execute("SELECT camera_id, COUNT(*) FROM events WHERE verdict = 3 AND ended_at_ms IS NOT NULL GROUP BY 1").fetchall())
 print("other rows untouched:", others == db.execute("SELECT COUNT(*) FROM events WHERE verdict <> 3 OR ended_at_ms IS NULL").fetchone())
+print("late verdicts on a closed row, from to stored:", end="")
+for old in range(4):
+    for new in range(4):
+        db.execute("UPDATE events SET ended_at_ms = 7000, verdict = ?1, filter_reason = ?2 WHERE id = 1", (old, 1 if old == 3 else None))
+        db.execute(LATE, (1, new, 1 if new == 3 else None))
+        print(f" {old}>{new}:{db.execute('SELECT verdict FROM events WHERE id = 1').fetchone()[0]}", end="")
+print("\nafter the start-up:", end=" ")
+db.execute(CRASH)
+while db.execute(RECOVER).rowcount:
+    pass
+print(db.execute("SELECT COUNT(*) FROM events WHERE verdict = 1 OR (verdict = 3 AND ended_at_ms IS NULL)").fetchone()[0], "pending or open filtered")

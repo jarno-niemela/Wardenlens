@@ -32,8 +32,8 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
 | Decoder | a small static ffmpeg as a child process, on the CPU, no GPU | 2 |
 | Isolation | same container; the child locks itself in (Landlock, seccomp, limits) before it starts ffmpeg | 2 |
 | Picture model | 320x240 at 5 fps, running background, 32x24 cells | 3 |
-| Mask | share of 5-minute slots in which a cell kept moving; forgotten only by other motion, never by quiet time | 4 |
-| Verdict | `real` needs one good reason and is final; `filtered` needs evidence for one named reason | 5 |
+| Mask | places that kept moving in 6 different hours, spread over more than a day; people passing, coming near or large never train it | 4 |
+| Verdict | `real` needs one good reason and is final; `filtered` needs evidence for one named reason and no doubt, also later | 5 |
 | Timing | the event is stored and sent at once as `pending`; the verdict follows as an update | 6 |
 | Recent | holds a pending motion card back for at most 1.5 s | 7 |
 
@@ -60,7 +60,7 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
 | decoder | five sub streams | memory | delay, frame in to picture out | verdict |
 |---|---|---|---|---|
 | **ffmpeg 8.1.4, minimal static build, child** | 10.7 % of a core | at most 35 MiB per child, 156 MiB in all | median 121 ms, p95 137 ms | **chosen** |
-| the same inside the sandbox below | 10.4 % | at most 33 MiB, 164 MiB in all | median 122 ms, p95 140 ms | **chosen** |
+| the same inside the sandbox below | 10.7 % | at most 35 MiB, 162 MiB in all | median 121 ms, p95 138 ms | **chosen** |
 | distribution ffmpeg 8.0.1 (this host), child | 11.4 % | at most 58 MiB, 284 MiB in all | median 121 ms, p95 145 ms | larger, see below |
 | OpenH264 crate 0.9.10, in process | 3.6 % and 7.1 % for two of the streams, without scaling (static ffmpeg with scaling: 1.6 % and 2.7 %) | 15 to 17 MiB | not measured | C++ in the process that holds the key; its README promises the Constrained Baseline profile only, our cameras send High (ADR 0002) |
 | NVDEC through ffmpeg, child | 9.4 % | at most 132 MiB, 654 MiB in all, plus GPU memory (about 70 MiB per stream, ADR 0003) | median 201 ms | saves no CPU at this size, needs the GPU |
@@ -79,19 +79,24 @@ is built with GPL parts, and had no entry in `noble-updates` or `noble-security`
 | second container (no network, secrets or volumes) | yes | a second service, a shared socket volume, start order, and both again in staging, promote and rollback (ADR 0013) |
 | **child that locks itself in** | **yes, measured** | **nothing** |
 
-`wardenlens decode-child` is an internal subcommand of the same binary. It limits **itself**, then replaces itself with ffmpeg through
-`CommandExt::exec`. Every call is a safe function, so the crate stays under `forbid(unsafe_code)` and needs no `pre_exec`:
+`wardenlens decode-child` is an internal subcommand of the same binary. It runs before any configuration or key is read, limits **itself**, then replaces
+itself with ffmpeg through `CommandExt::exec`. Every call is a safe function, so the crate stays under `forbid(unsafe_code)` and needs no `pre_exec`:
 
-1. limits: address space 512 MiB, core 0, file size 0, 16 open files; priority nice 15;
-2. Landlock ABI 6 as a hard requirement (it also sets `no_new_privs`): the only file that can be opened is the ffmpeg executable; no TCP; no signal
-   to a process outside;
-3. seccomp: `socket`, `socketpair`, `ptrace` and `io_uring_setup` fail with `EPERM`;
-4. empty environment, stdin and stdout are pipes, stderr is a pipe of which at most 4 KiB are kept for the log.
+1. refuse to start if a descriptor above 2 is open (Landlock does not cover open files);
+2. limits: address space 512 MiB, core 0, file size 0, 16 open files; priority nice 15;
+3. Landlock ABI 6 as a hard requirement (it also sets `no_new_privs`): the only file is the ffmpeg executable; no TCP; no signal to a process outside;
+4. seccomp as a **pass-list** of the 27 calls the pinned ffmpeg makes or may need (`PASS` in `sandbox.rs`), and four with a condition: `prlimit64` only for
+   itself (pid 0), `clone` only with `CLONE_THREAD`, `prctl` only for the thread name, `clone3` answers `ENOSYS` so that the C library uses `clone`.
+   Everything else is `EPERM`: opening files, sockets, new processes, shared memory, and the limits, priority or scheduling of another process;
+5. empty environment; stdin, stdout and stderr are pipes. Of stderr at most 4 KiB are kept, control characters escaped, one log line per child end.
 
-With a probe program in place of ffmpeg, reading a file, creating a file, reading the parent's `/proc`, signalling and tracing the parent, a UDP
-socket, a Unix socket and 600 MiB of memory were all refused. Landlock ABI 6 needs Linux 6.12; Docker's default seccomp profile allows the Landlock
-calls (moby `profiles`, `seccomp/default.json`, read 2026-12-25). **If a step fails, ffmpeg is not started**, the state is `sandbox_unavailable`, and every
-event is shown. The strace test of ADR 0014 section 4.8 must see no inet socket from this child.
+The numbers are x86_64 only; any other target reports `sandbox_unavailable`. `probe.c` in place of ffmpeg tried 29 ways out (files, `/proc`, memory, signals,
+limits, scheduling, sockets, shared memory, `fork`, 600 MiB): all refused, and a thread still starts. ffmpeg decoded five clips to the same bytes inside and
+outside. Landlock ABI 6 needs Linux 6.12; Docker's default seccomp profile allows the Landlock calls (moby `profiles`, `seccomp/default.json`, read
+2026-12-25); the sandbox was not yet run in a container. **If a step fails, ffmpeg is not started**, the state is `sandbox_unavailable`, and every event is shown.
+
+**On an ffmpeg update** the list is traced again (`strace -f`), and `scripts/docker-selftest` decodes a clip and runs the probe inside the sandbox of the new
+image, so a missing call or a hole fails the build check. The strace test of ADR 0014 section 4.8 must see no inet socket from this child.
 
 **Contract of the crate `wardenlens-decode`** (depends on `core`; only `cli` depends on it):
 
@@ -120,53 +125,63 @@ change); a pixel has changed if `|d - median| > 10`; then `g += r * d`.
 | frame rate, size | 5 fps, 320x240 |
 | cell | 10x10 pixels, 32x24 = 768 cells; **active** when at least 20 of its 100 pixels changed |
 | `r` | 0.2 during warm-up, then 0.03 |
-| warm-up | 25 frames (5 s) at a start, gap or size change; 15 frames (3 s) after a light step |
-| **light step** | more than 384 cells active (half the picture) in one frame. The background becomes the current frame and a warm-up of 15 frames starts |
+| warm-up | 25 frames (5 s) at a start, gap or size change; 15 frames (3 s) after a light step or mode change |
+| **light step** | more than 384 cells active (half the picture) in one frame. The background becomes the current frame |
 | **wide change** | more than 115 cells active (15 %) but no light step |
-| **infrared** | mean of `|U-128|` and `|V-128|` at most 1.0; **day** from 2.0; between them the last mode stays. A change starts a new warm-up |
+| **infrared** | mean of `|U-128|` and `|V-128|` at most 1.0; **day** from 2.0; between them the last mode stays. A **mode change** is treated as a light step |
+| **plain picture** | the 768 cell means have a standard deviation below 5 or a mean below 20 (covered or blinded lens) |
 
-Frames in warm-up are not valid: they neither judge nor train. The grid code uses 1.2 % of a core per camera (prototype), about 6 % for five.
-With decoding that is about 17 % of one core. The two chroma limits come from synthetic video only (0.00 for grey, 3.00 for a slight tint): the
-replay task checks them on real pictures. A wrong mode only uses the other mask version or leaves a streak visible.
+Frames of the 25-frame warm-up are not valid: they neither judge nor train. The 15 frames after a light step do not train either, but they are valid: they keep the
+lease of section 6 and are watched (R3). The grid code uses 1.2 % of a core per camera (prototype), about 6 % for five; with decoding about 17 % of one core.
+The limits for chroma and for a plain picture come from synthetic video only: the replay task checks them on real pictures. A wrong mode only uses the other mask
+version or leaves a streak visible.
 
 **Track.** Blobs are groups of active cells that touch, diagonals included. Blobs that lie at most one cell apart in frames at most 3 apart belong to one track.
-Frames with a wide change or light step add no blobs. A track is **ended** when it had no blob for more than 2 frames.
+Frames with a wide change or light step add no blobs, and a light step ends all tracks. A track is **ended** when it had no blob for more than 2 frames.
 
 ## 4. The learned mask
 
-One mask per camera and mode (day, infrared). Time is cut into **slots** of 300 s of valid frames. At the end of a slot:
+One mask per camera and mode (day, infrared). All times here count **analysed time** (valid frames), not the clock: a **slot** is 300 s, an **hour** is 12 slots. A
+clock jump or a camera that is switched off therefore changes nothing.
 
-- **Travelling track:** its centre moved at least 4 cells, and at least its own largest width or height. All its cells, grown by one, are
-  *crossed* in this slot.
-- **Hit:** a cell that was active in at least 4 different 10 s windows of the slot, in tracks of at least 3 frames that did not travel.
-- If no uncrossed cell was hit, the slot changes nothing. Otherwise, for every cell that was not crossed, with `h` = 1 for a hit and 0 otherwise:
-  `w += 0.05 (1 - w)`, `s += 0.05 (h - s)`, share `p = s / w`; for a hit also `n += 1` and `z = max(peak, 0.9 z + 0.1 peak)`, where `peak` is the largest
-  blob that covered the cell in this slot (`z` starts at 0).
-- A cell **enters** when `n >= 3` and `p >= 0.20`. It **leaves** when `p < 0.10`; then `n` becomes 0.
+- **Passing track:** one of: its centre moved at least 4 cells; its largest blob has more than 24 cells; it has at least 9 frames and its median size in the first and
+  the last third differs by a factor of 3 or more (the larger at least 6 cells). It never trains. All its cells, grown by one, are *crossed* in this slot.
+  A track over a slot end is cut there, but what it did before still counts.
+- **Hit:** a cell that is not crossed and was active in at least 4 different 10 s windows of the slot, in tracks of at least 3 frames that do not pass.
+  `z = max(peak, 0.9 z + 0.1 peak)` is its usual size; `peak` is the largest blob that covered it in this slot, `z` starts at 0.
+- **Hour with motion:** at least 3 of its slots hit the cell.
+- A cell **enters** when its last 6 hours with motion lie within 336 hours (14 days) and the first and last of them at least 24 hours apart.
+- A cell **leaves** after 720 hours (30 days) without an hour with motion. Nothing else removes it: quiet hours, calm days and motion elsewhere do not.
 
-| property | how | check (`learn_check.py`) |
-|---|---|---|
-| fast enough | 3 slots with motion, 15 minutes at best | in the mask after 3 slots |
-| quiet time forgets nothing | a slot without hits changes nothing | same cells after 1,000 quiet slots |
-| adapts | an unused cell leaves after about 45 slots with usual motion elsewhere (`0.95^45 < 0.1`), about 14 from a share of 0.20 | gone after 43 |
-| a path is not learned | who walks through travels; who walks towards the camera does not come back in 4 windows; who walks in and stays is one travelling track | 0 cells after 50 slots of each |
-| cloth beside a path is learned | only the slots with a crossing are left out for the crossed cells | learned with a crossing in every second slot |
+**How long it takes.** At best the first cloth disappears from Recent on the second day. In the data the two learned places moved in 3 of 41 and 8 of 34 sampled hours of
+the week before, about 1.8 and 5.6 hours a day: **about 3 to 4 days and about 1 to 2 days**. Day and infrared are learned apart. A place that moves less than
+6 hours in 14 days is never learned. Who does not want to wait adds the area by hand: that works at once.
+
+| traffic, repeated in 3 slots of 7 hours over 30 hours (`learn_check.py`) | learned |
+|---|---|
+| crossing; 1 to 4 approaches per slot; approach and walk away; one 45 s approach | no |
+| a visitor who stands at the door for 10 to 40 s; who walks in and stays 14 minutes | no |
+| a near person (5x14, 4x12 cells) on a visible path of 10 to 12 cells; a 5-cell doorway | no |
+| cloth beside a path that is crossed in every slot | yes, without the crossed cells |
+| **a gap of 3 cells used 4 times per slot; somebody working in one place** | **yes**, residual risk 3. Not after one hour or one day of it |
+
+Tracks that touch the edge of the picture may train: leaving them out costs 28 of 48 filtered events, because the cloth hangs at the edge.
 
 **Effective mask.** `E = grow(learned + added) - removed - locked`; `grow` adds the 8 neighbours inside the picture. The mask of the current mode is used.
 
 | user area | effect |
 |---|---|
 | **locked** | never in `E`, whatever is learned or added; learning goes on unseen |
-| **removed** | what was learned there is reset at once. It is learned again only with `n >= 30` and `p >= 0.50`; then the mark disappears |
-| **added** | in `E` at once. Until its cells have `n >= 3`, their usual size `z` is half the cells of the connected added area, at least 3 |
+| **removed** | what was learned there is reset at once, and nothing is learned there for 336 hours. Then the mark disappears and learning starts from zero |
+| **added** | in `E` at once. Until its cells have been hit, their usual size `z` is half the cells of the connected added area, at least 3 |
 
 A cell has one mark at most. Locking is the way to say "never again".
 
-**Storage.** Per version and cell `s`, `w`, `z` as 16-bit fixed point and `n` as a saturating byte: 7 bytes, so 5,376 per version and 10,752 for both, plus a
-16-byte header with format version and slot count. The limit is 16 KiB; user areas (three bitmaps of 96 bytes, the switch of section 8, a revision) have a limit of
-1 KiB and their own column. Saved after a slot that changed something, so at most every 5 minutes, and at a clean stop. After a restart the mask
-works as soon as the 5 s warm-up is over; a crash loses at most one slot. Damaged, oversized or unknown bytes are logged once and learned again. Removing a
-camera deletes its mask, because a camera added later may look elsewhere.
+**Storage.** Per version and cell: the ages of 6 hours and `z` as 16-bit numbers and the count of the running hour as a byte, 15 bytes, so 23,040 for both versions, plus a
+16-byte header with format version, hour and slot. The limit is 32 KiB. User areas (two bitmaps, the hour of removal per cell, the switch of section 8, a revision)
+have a limit of 4 KiB and their own column. Saved at most once per slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as
+soon as the 5 s warm-up is over; a crash loses at most one slot. Damaged, oversized or unknown bytes are logged once and learned again. Removing a camera
+deletes its mask, because a camera added later may look elsewhere.
 
 ## 5. The rules
 
@@ -176,56 +191,67 @@ look is over. It runs at every frame, in this order. `E` is the effective mask; 
 | # | rule | result |
 |---|---|---|
 | R1 | one track has at least 2 outside cells in at least 3 frames | **real** |
-| R2 | in at least 3 frames of a track, a blob that touches `E` has more than `max(2z, z + 6)` cells, `z` = largest usual size of the learned cells it covers | **real** (much larger) |
-| R3 | a light step happened: R4 and R5 wait. Second look: from 15 to 55 frames (3 to 11 s) after the step, with the new background. Nothing met R1 or R2 by its end | **filtered**, `light_change` |
-| R4 | a track has at least 2 cells inside `E` in at least 3 frames, and nothing blocks (below) | **filtered**, `usual_motion` |
-| R5 | infrared; an ended track of at most 2 frames, at least 3 outside cells at its largest, not earlier than 1 s before the event; 3 frames have passed since; nothing blocks | **filtered**, `streak` |
+| R2 | in at least 3 frames of a track, a blob that touches `E` has more than `max(2z, z + 6)` cells, `z` = largest usual size of the learned or added cells it covers or touches | **real** (much larger) |
+| R0 | **doubt**, see below | **none** for good, only R1 and R2 can still change it |
+| R3 | a light step happened: R4 and R5 wait. Second look: until 55 frames (11 s) after the step. At its end nothing met R0 to R2 and the picture was never plain since the step | **filtered**, `light_change` |
+| R4 | a track has at least 2 cells inside `E` in at least 3 frames | **filtered**, `usual_motion` |
+| R5 | infrared; an ended streak with at least 3 outside cells at its largest, not earlier than 1 s before the event; 3 frames have passed since | **filtered**, `streak` |
 
-- **Blocked:** an outside track that has not ended, an outside cell in 3 frames or more of one track, or a wide change in the window. The event stays pending.
+A **streak** is an infrared track of at most 2 frames with outside cells. While one has not ended, R3 to R5 wait.
+
+**R0, doubt**, holds from the look-back to the end, so it also turns a `filtered` event into `none`:
+
+- an outside track that is no streak has at least 3 outside cells in one frame;
+- outside cells in at least 3 frames of any 25 (5 s), over all tracks but streaks of at least 3 cells;
+- a wide change, unless a light step follows within 2 frames (a lamp that comes on slowly). This is how somebody close to the camera ends a filtered event;
+- any outside cell in the 15 frames after a light step. The lamp itself and a person in its light cannot be told apart there;
+- a plain picture in the second look, or light that still changes 20 s after the first step (each new step starts the second look again);
+- missing or invalid frames between the open and the verdict.
+
+R1 and R2 do not count the 15 frames after a step.
+
 - **Entering and leaving** are R1: a track that enters or leaves has frames outside. The look-back covers what came in before the camera reported.
-- A new light step during a second look starts it again. 20 s after the first step it is given up and the verdict is `none`.
-- A person crossing the learned area with every cell inside it is found by R2 or not at all: residual risk 2.
 - **A lamp is often switched on by a person.** Two of the three real events in the data began with a light step. With the warm-up frames of
-  their clips admitted (`--set WARM=0`), both were found in the second look, 3.4 s and 9.0 s after the open. That is why it lasts until 11 s.
-- A slow light change (cloud) is taken up by the median and the background. If it is wide it blocks; it never trains.
-- Missing or invalid frames between the open and the verdict: no `filtered`.
+  their clips admitted (`--set WARM=0`), one is `real` 4 s after the open and the other `none` at once, so both are shown. This is why R3 is so strict.
+- A slow light change (cloud) is taken up by the median and the background. If it is wide it is doubt; it never trains.
 
 ## 6. The verdict on an event
 
 | code | `verdict` | meaning | shown |
 |---|---|---|---|
-| 0 | `none` | not judged: other kind, old row, no analysis, no evidence in time | yes |
+| 0 | `none` | no judgement: other kind, old row, no analysis, no evidence in time, doubt | yes |
 | 1 | `pending` | being judged | yes (section 7) |
 | 2 | `real` | a rule said real, or a user did | yes |
 | 3 | `filtered` | false alarm, with `filter_reason` 1 `usual_motion`, 2 `streak`, 3 `light_change` (append-only) | on request |
 
-**Allowed changes:** `pending` to any; `filtered` to `real`, or to `none` when the analysis is lost while the event is open; `none` to `real`. `real` is final.
+**Allowed changes:** `pending` to any; `none` to `real`; `filtered` to `real`, and while the event is open also to `none` (doubt, or the analysis is lost). `real` is final.
 Everything else is ignored and counted.
 
 **The engine stays the only writer.** Two new inputs; without them its output is what it is today:
 
-- `Analysis { camera, at }` is a lease of 5 s, renewed every second while the frames are valid. A `motion` event opens as `pending` while the lease runs, else as
+- `Analysis { camera, at }` is a lease of 5 s, renewed every second while the frames are valid; `at` is the arrival of the newest one. A `motion` event opens as `pending` while the lease runs, else as
   `none`. When the lease ends, by failure or because the analysis hangs, every `pending` event and every open `filtered` event of the camera becomes `none`.
 - `Judged { id, camera, verdict, at }` changes the event and emits one `Updated` with the whole event. An unchanged verdict emits nothing.
 
 **Deadlines** (engine timers on the monotonic clock): `pending` becomes `none` 10 s after the open, or at 30 s if a second look is running
 (the judge says so by `Judged` with `pending`). So no event stays pending because something hangs.
 
-**After the close.** A 2 s motion closes 5 s after it stops (`hold`), a light verdict takes 11 s. The engine therefore keeps the last closed `motion`
-event of each camera for 30 s. A verdict for it emits `Updated` with the end unchanged. Any other id is counted and dropped. A `filtered` event that has closed
-stays filtered when the lease ends: it was judged over its whole length.
+**After the close.** A 2 s motion closes 5 s after it stops (`hold`), a light verdict takes 11 s. The engine therefore keeps **every** closed `motion` event for 30 s after its
+close, with its `pending` deadline; at most 14 per camera (the open limit gives 10 + 3 in 30 s, and one was open before). A verdict for a kept event emits `Updated` with the
+end unchanged. Any other id is counted and dropped. An event closes as `filtered` only if the newest valid frame is at most 2 s old at the close, else as `none`.
 
 **Store.** Next free migration: `verdict INTEGER NOT NULL DEFAULT 0` and `filter_reason INTEGER`, with CHECKs (a verdict other than 0 only for kind 1, a reason exactly
 for code 3), and the partial indexes `events_filtered (camera_id, started_at_ms, id) WHERE verdict = 3` and `events_pending (id) WHERE verdict = 1`. Old rows get 0 and stay
 visible. The upsert also writes the verdict while the row is open and never replaces a 2. For a closed row a second statement changes only the
-two new columns, and only from 1. The end time and end reason never change.
+two new columns: **from 1 to any code, and from 0 or 3 to 2**. The end time and end reason never change.
 
 **Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. `Shutdown` does the same in
 the engine. An open filtered event may have turned real in the part nobody saw.
 
 **Retention, rule 0 of ADR 0007 section 8.** Per camera, closed filtered events beyond the 20 newest by `(started_at_ms, id)` are deleted: same writer, same
-300 s timer, at most 250 rows per statement, before rules 1 to 3. **Overshoot between two runs:** the open limit allows 10 + 30 motion events in 300 s, so at
-most 60 closed filtered rows per camera. Open events and segments are never touched. `event_counts` counts filtered rows like others.
+300 s timer, at most 250 rows per statement, before rules 1 to 3. **Overshoot between two runs:** 20 kept, plus what was filtered since: events opened in the last 330 s
+(a pending one can be 30 s old at the earlier run), at most 10 + 33 by the open limit, plus one that was open before. So at most **64** closed filtered rows per
+camera. Open events and segments are never touched. `event_counts` counts filtered rows like others.
 
 **R7.** The event is stored and broadcast in the step that opens it, as today. The engine never waits for the analysis.
 
@@ -242,12 +268,13 @@ most 60 closed filtered rows per camera. Open events and segments are never touc
 
 | kind | judged with a warm look-back | verdict after the open | in Recent |
 |---|---|---|---|
-| usual motion | 33 | 30 at once, the latest after 0.6 s | never drawn |
-| streak | 6 | median 1.2 s, latest 1.4 s | never drawn |
-| light change | 2 | 11.4 s | drawn at 1.5 s, leaves at the verdict |
+| usual motion | 32 | 30 at once, the latest after 0.6 s | never drawn |
+| streak | 5 | median 1.0 s, latest 1.2 s | never drawn |
+| light change | 0 filtered in the data; synthetic | 11.4 s | drawn at 1.5 s, leaves at the verdict |
+| doubt | 7 | 5 of them within 0.6 s | drawn at the verdict, at the latest after 1.5 s |
 | real | 3, none with a full look-back | when R1 or R2 is met | drawn at the verdict, at the latest after 1.5 s |
 
-So only a light change shows up and goes away, 8 of the 63 events of that evening. The alternative, hiding it for 11 s, would delay the person who
+So only a filtered light change shows up and goes away. The alternative, hiding it for 11 s, would delay the person who
 switched the lamp on. A verdict that arrives after the wait acts at once: filtered removes the card, real adds it. A page that loads later shows a pending event without waiting.
 
 **A client that ignores the new fields** shows every event the socket sends and gets the default list without filtered ones.
@@ -266,7 +293,7 @@ change future decisions, the card links to the mask, where the area can be remov
 | `PUT /api/v1/cameras/{id}/motion-mask` | admin | replaces the user areas and the switch `filter` (on or off); body at most 16 KiB; a cell outside the grid, listed twice or with two marks is 400; an old revision is 409. Works on the next frame, without a restart |
 
 - Writes follow ADR 0009 (CSRF, `Origin`). A mask write is logged with user id, camera id and the numbers of cells, since a large added area can blind a camera.
-- The UI warns when `E` covers more than 25 % of the picture. In the data it covered 3 to 5 %.
+- The UI warns when `E` covers more than 25 % of the picture. In the data it covered about 3 %.
 - The mask is drawn over the live player that exists; the server makes no picture. Kinds of cells differ by pattern as well as colour, with a legend and a text
   summary. Every edit works by keyboard, and the switches have a name and a state for screen readers.
 
@@ -289,43 +316,45 @@ cause once per change, never an address.
 
 **Protocol, fixed here before the product code is tuned.** Input: labelled events and the recorded video, with at least 10 s before each event.
 
-1. Split the slots of each camera in time order into two halves. Learn on one, judge the other, then swap. No event is judged with a mask that saw its slot.
+1. Learn from all video of a camera except the half of the evening that is judged (halves in time order), then swap. The learning video must be continuous and cover the days
+   before, since section 4 needs 6 hours over more than a day. No event is judged with a mask that saw its slot.
 2. **Filtered** means the verdict at the end of judging is `filtered`, whatever the reason. `pending`, `none`, missing video and decode errors count as **not filtered**.
 3. Goal: at least 85 % of the events labelled false are filtered **and** no event labelled real is. Events without usable video are reported apart.
 4. Report by label and reason, as counts. A constant changed after looking at the result needs new video for the next claim.
 
 The replay command is `wardenlens analysis replay` in `cli`: it uses the product's own crates and opens its input read-only.
 
-**Result of the prototype** on the stored grids of the labelled evening (63 events: 3 real, 60 not real, of which 2 have no usable frames, so 58 false alarms):
+**Result of the prototype: the goal is missed.** 63 events of one evening: 3 real, 60 not real, of which 2 have no usable frames, so 58 false alarms; the goal is 50.
 
-| learned on | not real: filtered | real: filtered |
+| mask | not real: filtered | real: filtered |
 |---|---|---|
-| **other half (the protocol)** | **53 of 60** | **0 of 3** |
-| everything before the event | 50 of 60 | 0 of 3 |
-| short clips of the days before only | 27 of 60 | 0 of 3 |
+| **places taken as learned**: the other half of the evening, all rules, but one hour with motion is enough | **48 of 60** | **0 of 3** |
+| all rules, 6 hours over a day, from the other half and 22 to 40 s of every few hours of the week before | 8 of 60 | 0 of 3 |
 
-Even if both events without usable frames are among the 53, 51 of 58 (88 %) remain, so the goal is met. By label in the file: 42 of 44 wind (the event with nothing visible and the 2 without frames carry this label), 8 of 8 streak, 3 of 8 light. By rule: 43 R4, 7 R5, 3 R3. Not
-filtered: 2 light changes whose stored frames end before the second look does, 3 light changes with other outside motion, a ramp or the start of the clip before the step, 1 event with nothing
-visible, 1 with an outside change. All stay visible.
+The first row says what the filter does once the cloth is learned. The second cannot be better: 75 short samples of a week do not contain the hours the rule asks for, and
+no continuous video exists. Depending on where the 2 events without frames fall, the first row is 46 to 48 of 58, **79 to 83 %, 2 to 4 events short of 85 %**.
 
-**What this does not show.** The constants were chosen on the same evening. Three real events are few, and all three clips start less than 3 s of valid frames before the event. R2 decided no event. The stored grids have an older
-background, so the second look counted newly active cells instead, and a stored clip covers one minute of its slot, so 2 windows of 10 s were asked for instead of 4. The mode was unknown, so
-R5 ran without its infrared condition. The product must be measured again with new real events.
+By label in the file: 41 of 44 wind (the event with nothing visible and the 2 without frames carry this label), 7 of 8 streak, **0 of 8 light**. By rule: 42 R4, 6 R5, 0 R3. The 12 that stay
+visible: 8 light changes (4 moved in the 15 frames after the step, 1 other doubt, 3 R1) and 4 others (3 doubt, 1 R1). The light changes alone cost the goal; showing them is the safe side.
 
-**Sensitivity** (each constant changed alone; false alarms filtered of 60 with the other half / with everything before; no real event was ever filtered):
+**What this does not show.** The constants were chosen on the same evening. Three real events are few, and their clips have less than 3 s of valid frames before the event. R2 decided no event. Three
+things differ from the rules because the stored grids cannot give them: the background was not seeded again after a light step, so cells active in the 5 frames before are left out; a clip
+covers one minute of its slot, so 2 windows of 10 s are asked for instead of 4; the mode and the plain picture are unknown, so every clip counts as infrared and as not plain.
 
-| changed constant | result | reading |
+**Sensitivity** (each constant changed alone, first row of the table; no real event was ever filtered):
+
+| changed constant | filtered of 60 | reading |
 |---|---|---|
-| unchanged | 53 / 50 | |
-| no growing | 41 / 35 | growing by one cell is needed |
-| grow by two | 53 / 52 | not worth twice the blind border |
-| enter at share 0.10, 0.30, 0.40 | 53 / 50, 53 / 44, 53 / 35 | 0.20 is the largest value without loss |
-| 2 or 5 slots to enter | 53 / 50, 53 / 45 | 3 costs nothing here |
-| cell active from 15 or 30 pixels | 53 / 48, 51 / 48 | 20 is best |
-| 1 or 3 windows of 10 s in the stored minute | 53 / 51, 41 / 45 | **sensitive**; the product's 4 in 5 minutes could not be tested on these clips |
-| slot of 600 s | 53 / 49 | |
-| streak from 5 cells, or a wait of 10 frames | 52 / 49 each | |
-| rate 0.025 or 0.1; travel 3 or 6 cells; 2 or 5 frames for R1; look-back 1 or 5 s; streak from 2 cells; wide from 60 or 200; second look from 2 s or until 8 s | 53 / 50 each | no influence in this data |
+| unchanged | 48 | |
+| no growing; grow by two | 25; 47 | growing by one cell is needed |
+| cell active from 15 or 30 pixels | 48; 40 | |
+| 1 or 3 windows of 10 s in the stored minute | 48; 28 | **sensitive**; the product's 4 in 5 minutes could not be tested on these clips |
+| 2, 4 or 5 slots per hour with motion | 48; 41; 16 | the clips cover at most 8 of 12 slots and a half less, so this is stricter here than in the product |
+| size change of a passing track 2 or 4 | 44; 48 | 2 takes flapping cloth for a person |
+| no training at the picture edge | 20 | rejected |
+| R1 from 2 or 5 frames | 46; 49 | |
+| streak from 2 or 5 cells, or a wait of 10 frames | 49; 47; 47 | |
+| largest blob 12 to 40 cells; travel 3 or 6 cells; doubt from 2 or 5 cells, over 3 s, 10 s or the whole event; look-back 1 or 5 s; wide from 60 or 200; R2 with 3 or 12 more cells; second look until 8 s | 48 each | no influence in this data |
 
 ## 11. Hook for step 2
 
@@ -342,11 +371,14 @@ or `filtered` event. A recognised person, vehicle or animal gives `real`. No ans
 
 1. **A second session held for days** is not measured on any camera. If a camera drops it, that camera is not analysed. If it disturbs recording, `analysis.enabled = false` ends it; the wiring task checks this on the live system.
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the whole event and not larger than R2 allows. Locking the area prevents it.
-3. A place where people linger for minutes on many days, without walking in as one track, can be learned. Whoever enters or leaves it is still real.
+3. **A place where people move without passing can be learned**: a gap of less than 4 cells between two hidden places, or somebody working on one spot, in at least 3 slots (4 windows
+   each) of 6 hours within 14 days and over more than a day. Then the same movement there is filtered until 30 days without it. Whoever is seen outside it is still real. Locking the area prevents it.
 4. The camera's clock text changes all the time. It is learned like a plant. If it covers 2 active cells or more, it can be the evidence of R4 for an event in which nothing else is visible.
-5. A real thing that is visible for at most 2 frames (0.4 s) in infrared is filtered as a streak.
-6. After a camera is turned, the old mask fades only with new usual motion. The user can remove it all.
-7. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera.
+5. A real thing that is visible for at most 2 frames (0.4 s) in infrared is filtered as a streak, or does not disturb a filtered event, whatever its size.
+6. **The lamp shows a person who then stands still** for the whole second look: he is part of the new background, and the event is filtered as a light change. When he moves, the camera reports
+   again. A lens covered by something with a pattern is not a plain picture and can be filtered the same way.
+7. After a camera is turned, the old mask stays for 30 days. The user can remove it all.
+8. A new native decoder reads camera data. Section 2 limits what a hole in it is worth: false pictures, so wrong verdicts for that camera, and its share of CPU and memory.
 
 ## Owner actions
 
@@ -356,7 +388,7 @@ Approvals needed before the decoder tasks start. Sizes and versions as of 2026-1
 |---|---|---|---|---|
 | 1 | program **ffmpeg 8.1.4**, own minimal build in the image; build stage only: `make`, `nasm`, `xz-utils` from Debian | LGPL-2.1-or-later; the image carries the licence text and the source address | 6.1 MiB in the image, 11.2 MiB source download | no filtering at all |
 | 2 | crate **landlock 0.4.8**, with `enumflags2` and `enumflags2_derive` 0.7.12, used by `decode` | MIT or Apache-2.0 | 72 KiB, 17 KiB (source) | the decoder could read the vault key, or a second container is needed |
-| 3 | crate **seccompiler 0.5.0**, used by `decode` | Apache-2.0 or BSD-3-Clause | 127 KiB (source) | a taken-over decoder could send UDP into the network |
+| 3 | crate **seccompiler 0.5.0**, used by `decode` | Apache-2.0 or BSD-3-Clause | 127 KiB (source) | a taken-over decoder could send UDP into the network and, through the limits of the service process, stop the recording |
 | 4 | new direct uses of crates already in the tree: `decode` uses `tokio` (`process`, `io-util`, `time`, `sync`), `rustix` (`process`), `thiserror` and `core`; `cli` uses `decode` | as today | none | 1 cannot be connected |
 
 GPU access: nothing now. Step 2 will need the reservation that `compose.yaml` already has; ADR 0018 asks for the rest.
@@ -371,7 +403,7 @@ GPU access: nothing now. Step 2 will need the reservation that `compose.yaml` al
 | docker: decoder in the image | 2, Owner action 1 |
 | core: learned mask; core: user areas | 4 |
 | index: verdict and the 20 latest; index: mask storage | 6; 4 |
-| core: judge against the mask; core: streaks and light changes | 5 (R1, R2, R4; R3, R5) |
+| core: judge against the mask; core: streaks and light changes | 5 (R0, R1, R2, R4; R3, R5) |
 | api: verdict in list and socket; api: mask routes | 8 |
 | cli: analysis of the sub stream; cli: learn and judge; cli: keep the mask | 1, 9; 5, 6; 4 |
 | ui: Recent; ui: live grid, recaps, timeline; ui: show and edit the mask | 7; 7; 8 |
@@ -386,13 +418,14 @@ live run includes the moment before `exec`, so it is an upper bound; from a file
 
 ```bash
 cd spikes/video-analysis && W=<scratch directory>
-rustc -O grid.rs -o $W/grid && gcc -static -O probe.c -o $W/probe     # sandbox.rs, openh264.rs: scratch crates, see their first lines
+rustc -O grid.rs -o $W/grid && gcc -static -O -pthread probe.c -o $W/probe # sandbox.rs, openh264.rs: scratch crates, see their first lines
 python3 -I bench.py /usr/bin/ffmpeg $W clips cpu main live cuvid grid # sections 1 to 3; again with the static build and with the sandbox
-sandbox $W/probe <file> $$ | cat                                      # section 2, what the child can reach (stdout must be a pipe)
+sleep 60 & sandbox $W/probe <file> $! | cat                           # section 2, what the child can reach (stdout must be a pipe)
 ./scenes.sh $W                                                        # section 3: quiet, lamp, lamp then person, crossing, cloth
-python3 -I learn_check.py                                             # section 4
+python3 -I learn_check.py $W/grid                                     # sections 4 and 5: traffic, doubt, light; exit 1 on a failure
 python3 -I store.py                                                   # section 6: CHECKs, query plans, the cap of 20
-python3 -I rules.py <data directory> [--set NAME=VALUE]               # sections 7 and 10; data of real cameras, never in the repository
+python3 -I rules.py <data directory> [--set NAME=VALUE]               # section 10, second row; data of real cameras, never in the repository
+python3 -I rules.py <data directory> --plan half --set HOURS=1 --set SPAN=0   # sections 7 and 10, first row and sensitivity
 ```
 
 The minimal build, in the unpacked source (here with nasm; linked with `LDEXEFLAGS=-static`; 3 min 8 s of CPU):
