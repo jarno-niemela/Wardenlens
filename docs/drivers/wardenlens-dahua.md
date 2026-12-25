@@ -1,9 +1,10 @@
 # wardenlens-dahua
-Protocol note: docs/protocols/dahua-cgi.md   Tickets: #282 (parser), #318 (session)
+Protocol note: docs/protocols/dahua-cgi.md   Tickets: #282 (parser), #318 (session), #784 (`serve`)
 
 What this crate implements: the pure, incremental parser of the `eventManager.cgi?action=attach` response body
 (`Boundary`, `Parser`, `Event`), and `DahuaSource`, the motion event source of one camera channel over an injected connector,
-credential source and clocks (core's `SignalSource`). It opens no socket itself. `serve` does not run it yet (#784).
+credential source and clocks (core's `SignalSource`). It opens no socket itself. `wardenlens serve`
+runs one session per camera whose catalogue entry lists CGI events (#784, "In `serve`" below).
 Every wire fact below cites the note (`note N.N` = a section of `docs/protocols/dahua-cgi.md`); a fact the note lacks is
 not used. ADR 0012 5.2 is the contract, as amended by #282 (tolerance) and #318 (session).
 
@@ -129,7 +130,7 @@ seen until its next edge (ADR 0007 open risk 5). A dead host or a stream that st
 | failure | kind | then |
 |---|---|---|
 | 401 or 403 to a request with the credential (`LoginRefused`), except the one stale nonce | `Auth` | ends: `SourceError::CredentialsRefused` |
-| the connector denies a connection (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; nothing was dialled |
+| the connector denies a connection (mode or address class) | `Denied` | ends: `SourceError::EgressDenied`; nothing was dialled. `serve` tries a new source 15 minutes later ("In `serve`") |
 | any other connector error, a reset, a close, the closing delimiter | `Refused` | retry |
 | a timeout above | `Timeout` | retry |
 | another status, a 403 before the login included (`Rejected`); a challenge that is not answered (`Challenge`); a stale nonce over the login limit (`StaleNonce`); a bad head, content type or framing; too many parts | `Protocol` | retry |
@@ -146,9 +147,8 @@ seen until its next edge (ADR 0007 open risk 5). A dead host or a stream that st
   200 to the credential resets the count. `unconfirmed_logins()`, `login_hold()` and `slowed_logins` show it. Both numbers are our choice.
 - **Residual: stale nonces after a lost login.** Over the limit a stale nonce is not answered, so a camera that calls the first nonce of
   every attempt stale comes back only once it accepts a first one. No source shows a Dahua camera that sends `stale=true` (note 10.3, Q9).
-- **Residual: the login limits belong to one source.** They start at zero in a new source, while the camera locks per source address
-  (note 10.5), whatever the channel. Several channels on one host with one wrong password send one refused login each, so the owner of
-  the sources must share or serialise the first logins per host, and stop the others after a refusal (#784).
+- **The login limits belong to one source.** They start at zero in a new source, while the camera locks per source address (note 10.5),
+  whatever the channel. `serve` therefore shares them per host ("In `serve`").
 - **A camera that accepts and then closes** is not logged in to in a loop: a stream shorter than 30 s, with or without events, does
   not start the delay over. That is at most 163 accepted logins in the first hour (one per 22.5 s, the shortest capped delay).
 - `Lost` is yielded once per connection that had yielded `Connected`, after the signals that arrived before the failure. No `Inactive`
@@ -161,6 +161,36 @@ stamped with the time of the read that completed the part. Other codes and actio
 is reported whatever it says. Residual: a `Stop` whose line cannot be read is a counted malformed part, like a heartbeat, and does not
 end the connection. The level then stays `Active`, so the next `Start` is no change and is not yielded either, until a readable `Stop` or
 the end of the connection; the engine closes the open event at its longest duration (#795).
+
+### In `serve`
+`crates/wardenlens-cli/src/wiring/events/vendor.rs` (`DahuaEvents`) runs the session, on a task of its own, with the same code as for
+Baichuan (`docs/drivers/wardenlens-baichuan.md`, "In `serve`"): the connector at the default mode, the login read from the vault at every
+attempt on the blocking pool, one read at a time for both protocols, the gate after a refused login (the latest 8 refused credentials, until
+the camera accepts one; in memory only, so a restart of the service sends a refused credential once more), no source without a fingerprint
+key, the new try
+15 minutes after a denied connection, the logins that all cameras on one host and port share ("Several cameras on one host" there; the limit
+here is 2; what the siblings cost a camera, with the exceptions, is in ADR 0012 5.4, "What the siblings cost"), and the log lines, by camera id only. What is particular to Dahua:
+
+- **Which cameras.** Those whose catalogue entry has `[[events]]` with `source = "cgi"` and a port in its `dahua_cgi` protocol. The port is the
+  entry's; an entry without one gets ONVIF if it lists that, else no source and a warning. An entry that also lists Baichuan events with a
+  port gets Baichuan (one event session per camera).
+- **Which channel.** The `index` of the camera's events is `channel=N` of its stored main stream path, minus 1; when that path has no usable
+  one, the same of the first RTSP path of the catalogue entry. Usable is one `channel=` parameter with ASCII digits of 1 to 65535. With none
+  in either there is no source and one warning. **This is an inference, not a fact of the note:** note 5.1 has request channel 1 as response
+  channel 0 for the CGI, and that the RTSP path counts in the same way is assumed, not confirmed on a camera.
+- **A wrong channel shows.** When motion events have arrived for other indexes and none for the camera's own, one warning per source says so:
+  within a minute while the connection is up, or when it ends. The driver counts these events but does not keep their index, so the warning
+  does not name it.
+- **A new source forgets the nonce count.** After a denial (or a refusal) the count of answers to one nonce starts at 1 again, so a camera that
+  still issues the same nonce and refuses a repeated count (note 10.3) could refuse a right login, which then waits for a changed credential.
+- **A stale nonce** can take a second credential in one attempt. Where the host has room for one only, because a sibling or a replaced source
+  had a login that failed, or because it is the one re-check of a credential that was refused for a sibling, `serve` stops that request on its connection: the attempt fails, and the next one waits 15 minutes.
+- **A 200 without a login** ends neither the count of the host nor a refusal.
+- **Residual: the nonce count is one per source**, not per host. A camera that issues one nonce to several channels and refuses a repeated
+  count could refuse a right login. A sibling whose login had been accepted then sends it once more after 15 minutes; when that is accepted
+  only the refused camera stays without events, until its credential changes.
+- **Basic** only with the camera's own opt-in (`allow_basic_auth` of the registry, default off), the one its stream uses.
+- **Stop.** The connection is closed; the protocol has no farewell.
 
 ## Security
 - Credentials: read from the `CredentialSource` for one attempt and sent only over a connection to the configured host, as a Digest
@@ -207,6 +237,8 @@ Not covered by a vector, because the note holds no fact for it: an `HTTP/1.0` ec
 ## Open questions for the researcher (the note is not edited here)
 - Does any firmware write user-entered rule or region names (note 4.4, 5.2) into the `data=` JSON without escaping control
   characters (CR, LF)? The injection residual under Security depends on it.
+- Does `channel=N` of the RTSP path (`/cam/realmonitor?channel=N`) count like the channel of a CGI request, so that its events have
+  `index` N - 1 (note 5.1)? `serve` assumes so ("In `serve`").
 - Is the body's line end (CRLF, note 4.3) sent in the same write as the body, or only with the next part? Early emit waits for
   that line end.
 

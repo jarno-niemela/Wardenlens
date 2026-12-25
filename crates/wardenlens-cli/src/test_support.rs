@@ -29,6 +29,7 @@ where
 }
 
 pub(crate) mod baichuan_peer;
+pub(crate) mod cgi_peer;
 
 /// How long [`guarded`] waits: a hang guard (TEST-5 (a)), far above any run.
 const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);

@@ -15,37 +15,43 @@ pub(crate) trait EventDriver: SignalSource {
 }
 
 /// The event source of one camera: which driver was chosen for it. A driver that is added later
-/// (Dahua, #784) is a variant here.
-pub(crate) enum CameraEvents<O, B> {
+/// is a variant here.
+pub(crate) enum CameraEvents<O, B, D> {
     /// ONVIF `PullPoint`.
     Onvif(O),
-    /// Reolink Baichuan push; boxed because it is the larger one.
+    /// Reolink Baichuan push; boxed because it is larger than the first.
     Baichuan(Box<B>),
+    /// Dahua CGI `eventManager`; boxed like Baichuan.
+    Dahua(Box<D>),
 }
 
-impl<O, B> SignalSource for CameraEvents<O, B>
+impl<O, B, D> SignalSource for CameraEvents<O, B, D>
 where
     O: SignalSource + Send,
     B: SignalSource + Send,
+    D: SignalSource + Send,
 {
     async fn next(&mut self) -> Result<SourceItem, SourceError> {
         match self {
             Self::Onvif(s) => s.next().await,
             Self::Baichuan(s) => s.next().await,
+            Self::Dahua(s) => s.next().await,
         }
     }
 }
 
-impl<O, B> EventDriver for CameraEvents<O, B>
+impl<O, B, D> EventDriver for CameraEvents<O, B, D>
 where
     O: SignalSource + Send,
     B: EventDriver + Send,
+    D: EventDriver + Send,
 {
     async fn close(&mut self) {
         match self {
             // The PullPoint driver has no farewell: its subscription expires on the camera.
             Self::Onvif(_) => {}
             Self::Baichuan(s) => s.close().await,
+            Self::Dahua(s) => s.close().await,
         }
     }
 }

@@ -16,6 +16,8 @@ use crate::test_support::baichuan_peer::{AES, Peer};
 use crate::test_support::{ThreadLog, guarded};
 use crate::wiring::EventDriver;
 
+mod dahua;
+
 const USER: &str = "user-7Qx";
 const PASSWORD: &str = "pass-7Qx";
 
@@ -29,8 +31,16 @@ fn sources_of<'a>(site: &Site, catalogue: &'a [CatalogueEntry]) -> Sources<'a> {
     )
 }
 
-fn record_id() -> CameraId {
-    CameraId::new("cam-a").unwrap()
+/// Returns when the source has done all it can before the clock moves: the reads take turns, so the
+/// reads that were asked for before this one have ended, and no vault handle is open.
+async fn settled(credentials: &VaultCredentials) {
+    let camera = CameraId::new("cam-a").unwrap();
+    for _ in 0..2 {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        credentials.credential(&camera).await.unwrap();
+    }
 }
 
 fn record(id: &str, model: ModelRef) -> CameraRecord {
@@ -43,7 +53,8 @@ fn record(id: &str, model: ModelRef) -> CameraRecord {
 }
 
 /// Acceptance (TEST-9): for every entry of the catalogue the source that is built, its channel
-/// and its port are those of the entry's own events and protocols tables.
+/// and its port are those of the entry's own events and protocols tables. (The Dahua target shows
+/// neither port nor channel: the tests of `event_channel` and of [`dahua`] cover them.)
 #[test]
 fn every_catalogue_entry_gets_the_source_its_events_table_names() {
     let site = Site::new();
@@ -72,16 +83,17 @@ fn every_catalogue_entry_gets_the_source_its_events_table_names() {
                 assert_eq!(ports, [Some(target.port.get())]);
                 "baichuan"
             }
+            Some((EventSource::Cgi, ServeSource::Dahua(_))) => "cgi",
             Some((channel, _)) => panic!("the channel {channel:?} is not the source's"),
         };
-        let want = ["baichuan", "onvif"]
+        let want = ["baichuan", "cgi", "onvif"]
             .into_iter()
             .find(|c| listed.contains(c))
             .unwrap_or("none");
         assert_eq!(got, want, "{} {}", entry.vendor, entry.model);
         built.push(got);
     }
-    for answer in ["none", "onvif", "baichuan"] {
+    for answer in ["none", "onvif", "baichuan", "cgi"] {
         assert!(built.contains(&answer), "no entry gives {answer}");
     }
 }
@@ -115,20 +127,23 @@ fn listeners() -> (TcpListener, std::net::TcpListener) {
 
 /// Runs the source `serve` would build for a camera on loopback until it has yielded two items,
 /// then closes it. The credentials are the source's own, on the same queue.
-fn run_source(
-    site: &Site,
-    port: u16,
-) -> (
+fn run_source(site: &Site, port: u16) -> Running {
+    let record = record("cam-a", ModelRef::new("acme", "m1").unwrap());
+    run_record(site, synthetic_entry(port), &record)
+}
+
+type Running = (
     UnboundedReceiver<SourceItem>,
     JoinHandle<()>,
     VaultCredentials,
-) {
-    let catalogue = [synthetic_entry(port)];
+);
+
+fn run_record(site: &Site, entry: CatalogueEntry, record: &CameraRecord) -> Running {
+    let catalogue = [entry];
     let sources = sources_of(site, &catalogue);
     let credentials = sources.credentials.clone();
     let host = Host::new("127.0.0.1").unwrap();
-    let record = record("cam-a", ModelRef::new("acme", "m1").unwrap());
-    let mut source = sources.build(&record, (&host, None), 0).unwrap().source;
+    let mut source = sources.build(record, (&host, None), 0).unwrap().source;
     let (items, received) = unbounded_channel();
     let task = tokio::spawn(async move {
         for _ in 0..2 {
@@ -137,6 +152,41 @@ fn run_source(
         source.close().await;
     });
     (received, task, credentials)
+}
+
+/// Two cameras that are stored at one host and port share their logins: what the host refused for
+/// one is not sent for the other.
+#[test]
+fn cameras_on_one_host_do_not_send_the_same_wrong_login_twice() {
+    guarded(false, || async {
+        let log = ThreadLog::start();
+        let site = Site::new();
+        let ids = ["cam-a", "cam-b"];
+        for id in ids {
+            let login = Some((USER, PASSWORD));
+            site.add_model(id, ("acme", "m1"), true, true, login, None);
+        }
+        let (listener, probe) = listeners();
+        let catalogue = [synthetic_entry(listener.local_addr().unwrap().port())];
+        let sources = sources_of(&site, &catalogue);
+        let tasks = ids.map(|id| {
+            let record = record(id, ModelRef::new("acme", "m1").unwrap());
+            let host = Host::new("127.0.0.1").unwrap();
+            let mut source = sources.build(&record, (&host, None), 0).unwrap().source;
+            tokio::spawn(async move { source.next().await })
+        });
+        let mut peer = camera(&listener, PASSWORD).await;
+        let login = peer.login_of(USER, PASSWORD).await;
+        peer.refuse(login).await;
+        while log.matching(&["WARN", "refused_for=cam-"]).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(connections_waiting(&probe), 0);
+        assert_eq!(log.matching(&["egress", "allow"]).len(), 1, "one request");
+        for task in tasks {
+            task.abort();
+        }
+    });
 }
 
 /// Acceptance, with everything as in production but the camera and its port: a refused login is
@@ -177,21 +227,11 @@ fn a_refused_login_waits_for_the_vault_to_change() {
             tokio::task::yield_now().await;
         }
 
-        // Returns when the source has done all it can before the clock moves: the reads take turns,
-        // so the reads that were asked for before this one have ended, and no vault handle is open.
-        let settled = || async {
-            for _ in 0..2 {
-                for _ in 0..16 {
-                    tokio::task::yield_now().await;
-                }
-                credentials.credential(&record_id()).await.unwrap();
-            }
-        };
         tokio::time::pause();
-        settled().await;
+        settled(&credentials).await;
         for _ in 0..10 {
             tokio::time::advance(Duration::from_secs(30)).await;
-            settled().await;
+            settled(&credentials).await;
         }
         assert_eq!(connections_waiting(&probe), 0);
         assert_eq!(log.matching(&["egress", "allow"]).len(), 1, "one request");
@@ -235,6 +275,22 @@ fn a_refused_login_waits_for_the_vault_to_change() {
     });
 }
 
+/// The connector denies the source by the mode, and the source waits instead of ending.
+async fn is_denied(source: &mut ServeSource) {
+    let log = ThreadLog::start();
+    let denied = async {
+        while log.matching(&["WARN", "event source is denied"]).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        ended = source.next() => panic!("{ended:?}"),
+        () = denied => {}
+    }
+    assert_eq!(log.matching(&["egress", "deny_mode"]).len(), 1);
+    assert!(log.matching(&["allow"]).is_empty(), "{}", log.text());
+}
+
 /// A Baichuan camera at a public address is denied at the default mode, and nothing is sent.
 #[test]
 fn the_connector_runs_at_the_default_mode() {
@@ -257,9 +313,6 @@ fn the_connector_runs_at_the_default_mode() {
                 0,
             )
             .unwrap();
-        assert_eq!(
-            input.source.next().await,
-            Err(wardenlens_core::events::SourceError::EgressDenied)
-        );
+        is_denied(&mut input.source).await;
     });
 }

@@ -15,9 +15,19 @@ async fn a_stop_push_ends_the_event_of_its_own_camera_beside_a_hanging_one() {
         let (first, first_port) = listen().await;
         let (second, second_port) = listen().await;
         let events = parts.inputs(vec![
-            parts.input("cam-hung", (HOST, hung_port), Stored::Has),
-            parts.input("cam-1", (HOST, first_port), Stored::Has),
-            parts.input("cam-2", (HOST, second_port), Stored::Has),
+            parts.input(
+                Protocol::Baichuan,
+                "cam-hung",
+                (HOST, hung_port),
+                Stored::Has,
+            ),
+            parts.input(Protocol::Baichuan, "cam-1", (HOST, first_port), Stored::Has),
+            parts.input(
+                Protocol::Baichuan,
+                "cam-2",
+                (HOST, second_port),
+                Stored::Has,
+            ),
         ]);
         let svc = start_events(&site, Vec::new(), events).await;
         let mut ws = Ws::connect(svc.addr, &svc.token).await;
