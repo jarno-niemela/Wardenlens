@@ -494,7 +494,7 @@ the prototype's scenarios kill).
 
 ### 5. Crash and restart
 
-> Amended by ADR 0017 (#813): recovery also sets pending rows and open filtered rows to `none` (ADR 0017 section 6).
+> Amended by ADR 0017 (#813): recovery also sets pending rows, open filtered rows and filtered rows that closed just before a crash to `none` (ADR 0017 section 6).
 
 The row exists from `Opened` (option 4 rejected). The writer (section 6) refreshes `updated_at` of the open events every
 **30 s** (`touch`, at most `cameras x 8` ids; it publishes nothing). At start-up, **before** any driver starts,

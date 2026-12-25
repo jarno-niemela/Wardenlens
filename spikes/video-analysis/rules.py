@@ -17,7 +17,7 @@ import collections, datetime, glob, json, os, sys
 K = dict(CELL=20, STEP=384, WIDE=115, GAP=2, BACK=15, MIN=3, SEED=15, LOOK=40, GIVEUP=75, LAG=2, WARM=25,
          STREAK_MAX=2, STREAK_CELLS=3, STREAK_BACK=5, STREAK_WAIT=3, BIG_MUL=2, BIG_ADD=6, DOUBT_CELLS=3, DOUBT_WIN=25, DOUBT_ALL=5, STREAK_WIN=5, HOLD=25,
          SLOT=300, WINDOW=50, TIMES=4, TRAVEL=4, SWELL=3, SWELL_MIN=6, SWELL_WAY=2, SWELL_MOVE=1.7, CAP=24, EDGE=0, HOURSLOTS=3, HOURS=6,
-         BLOCK=8, APART=3, BLOCKS=42, IDLE=90, CHAIN=15, NEAR=3, GROW=1)
+         BLOCK=8, APART=3, BLOCKS=42, IDLE=90, CHAIN=15, NEAR=3, CHAIN_LEN=2, GROW=1)
 NEAR = [frozenset(y * 32 + x for y in range(max(0, i // 32 - 1), min(24, i // 32 + 2))
                   for x in range(max(0, i % 32 - 1), min(32, i % 32 + 2))) for i in range(768)]
 
@@ -76,13 +76,14 @@ def passes(tr):
 
 
 def marked(trs):
-    """[(track, never trains)]. A chain: tracks that begin near the end of another one, at most CHAIN frames later. It is judged as one way."""
+    """[(track, never trains)]. A chain: tracks that begin near the end of another one, at most CHAIN frames later, both seen in at least
+    CHAIN_LEN frames (insects and rain are not). It is judged as one way."""
     flags = [passes(tr) for tr in trs]
     centre = [{t: (sum(i % 32 for i in c) / len(c), sum(i // 32 for i in c) / len(c)) for t, c in tr.items()} for tr in trs]
     group = list(range(len(trs)))
     for x, a in enumerate(trs):
         for y, b in enumerate(trs):
-            if x != y and 0 < min(b) - max(a) <= K["CHAIN"] and max(abs(p - q) for p, q in zip(centre[x][max(a)], centre[y][min(b)])) <= K["NEAR"]:
+            if x != y and min(len(a), len(b)) >= K["CHAIN_LEN"] and 0 < min(b) - max(a) <= K["CHAIN"] and max(abs(p - q) for p, q in zip(centre[x][max(a)], centre[y][min(b)])) <= K["NEAR"]:
                 old, new = group[y], group[x]
                 group = [new if g == old else g for g in group]
     for g in set(group):

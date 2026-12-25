@@ -8,6 +8,8 @@ CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, camera_id TEXT NOT NU
   started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER, end_reason INTEGER, updated_at_ms INTEGER NOT NULL) STRICT;
 CREATE INDEX events_camera_start ON events (camera_id, started_at_ms, id);
 CREATE INDEX events_start ON events (started_at_ms, id);
+CREATE TABLE segments (id INTEGER PRIMARY KEY, tier INTEGER NOT NULL, ended_at_ms INTEGER NOT NULL, bytes INTEGER NOT NULL) STRICT;
+CREATE INDEX segments_tier_end ON segments (tier, ended_at_ms, id, bytes);
 INSERT INTO events VALUES (1, 'cam-a', 1, 1, 5, 9, 1, 9);
 ALTER TABLE events ADD COLUMN verdict INTEGER NOT NULL DEFAULT 0 CHECK (verdict BETWEEN 0 AND 3 AND (verdict = 0 OR kind = 1));
 ALTER TABLE events ADD COLUMN filter_reason INTEGER CHECK ((filter_reason IS NOT NULL) = (verdict = 3) AND (filter_reason IS NULL OR filter_reason BETWEEN 1 AND 15));
@@ -30,7 +32,10 @@ LATE = """UPDATE events SET verdict = ?2, filter_reason = ?3 WHERE id = ?1 AND e
 LIST = """SELECT id FROM events WHERE camera_id = ?1 AND verdict = 3 AND started_at_ms < ?2 ORDER BY started_at_ms DESC, id DESC LIMIT 50"""
 CRASH = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE ended_at_ms IS NULL AND verdict = 3"""  # in recover_open
 RECOVER = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE id IN (SELECT id FROM events WHERE verdict = 1 LIMIT 250)"""
-for name, sql, args in (("prune", PRUNE, ("cam-a",)), ("late verdict", LATE, (5, 3, 1)), ("list filtered", LIST, ("cam-a", 10**6)), ("recover pending", RECOVER, ())):
+NEWEST = """SELECT MAX(COALESCE((SELECT MAX(ended_at_ms) FROM segments WHERE tier = 0), 0), COALESCE((SELECT MAX(ended_at_ms) FROM segments WHERE tier = 1), 0),
+  COALESCE((SELECT MAX(ended_at_ms) FROM events WHERE verdict = 3), 0))"""  # read once, before the first RECENT
+RECENT = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE id IN (SELECT id FROM events WHERE verdict = 3 AND ended_at_ms > ?1 - 30000 LIMIT 250)"""
+for name, sql, args in (("prune", PRUNE, ("cam-a",)), ("late verdict", LATE, (5, 3, 1)), ("list filtered", LIST, ("cam-a", 10**6)), ("recover pending", RECOVER, ()), ("newest stored time", NEWEST, ()), ("recover just closed", RECENT, (0,))):
     print(name, "|", "; ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, args)))
 others = db.execute("SELECT COUNT(*) FROM events WHERE verdict <> 3 OR ended_at_ms IS NULL").fetchone()
 while db.execute(PRUNE, ("cam-a",)).rowcount:
@@ -48,3 +53,10 @@ db.execute(CRASH)
 while db.execute(RECOVER).rowcount:
     pass
 print(db.execute("SELECT COUNT(*) FROM events WHERE verdict = 1 OR (verdict = 3 AND ended_at_ms IS NULL)").fetchone()[0], "pending or open filtered")
+db.execute("DELETE FROM events")
+db.executemany("INSERT INTO events VALUES (?1, 'cam-a', 1, 1, ?2 - 1000, ?2, 1, ?2, 3, 1)", [(n, 1_000_000 - n * 10_000) for n in range(1, 8)])  # closed 10 to 70 s before the crash
+db.execute("INSERT INTO segments VALUES (1, 1, 990000, 1)")  # the newest segment row is a little older than the crash
+newest = db.execute(NEWEST).fetchone()[0]
+while db.execute(RECENT, (newest,)).rowcount:
+    pass
+print("closed 10 to 70 s before the crash, still filtered:", [(1_000_000 - r[0]) // 1000 for r in db.execute("SELECT ended_at_ms FROM events WHERE verdict = 3 ORDER BY id")])

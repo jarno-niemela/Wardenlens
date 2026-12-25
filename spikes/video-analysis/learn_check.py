@@ -2,7 +2,7 @@
 """ADR 0017 sections 4 and 5 on synthetic cells: what trains the mask and what is judged how. Exit 1 when a line says FAIL.
 Run: python3 -I learn_check.py GRID    (GRID: the program of grid.rs, for the light scenes)
 Lines with `residual` are the known gaps of the ADR; they must stay as described there."""
-import importlib.util, os, random, subprocess, sys
+import importlib.util, math, os, random, subprocess, sys
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("rules", os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules.py"))
@@ -56,6 +56,32 @@ check("in the 91st block without motion the place is forgotten", not m.on & box(
 both = learned([a + b for a, b in zip(windy(5), slot((200, [box(k / 2, 12, 2, 4) for k in range(64)])))])
 check("cloth beside a path with a crossing in every slot: learned outside the path only", not both.on & R.grow(box(0, 12, 32, 4)) and both.on, f"{len(both.on)} cells")
 
+rnd = random.Random(3)
+insects = lambda clip: [c | (box(rnd.randrange(30), rnd.randrange(20), 1, 4) if rnd.random() < 0.1 else Q) for c in clip]
+always = lambda x: [c for _ in range(25) for c in cloth(x, 40) + [Q] * 20]
+drops = [slot((0, insects(always(5)))) for _ in range(12)]
+trains = 0
+for drop in drops:
+    one = R.Mask()
+    one.slot(drop[0], 0, need=1)
+    trains += any(one.hours[i] for i in range(768))
+check("cloth with an insect or a drop every 2 s: at least 9 of 12 slots train it", trains >= 9, trains)
+
+
+def hedge(every):  # 8 cells wide, a branch of 2x2 cells moves for 1 to 2 s, on average every `every` seconds
+    out = [Q] * 1520
+    for t in range(1500):
+        if rnd.random() < 0.2 / every:
+            b = box(5 + rnd.randrange(7), 10 + rnd.randrange(3), 2, 2)
+            for k in range(4 + rnd.randrange(7)):
+                out[t + k] |= b
+    return out[:1500]
+
+
+for every, want in ((7, True), (2, False)):
+    m = learned(sum((slot((0, hedge(every))) for _ in range(12)), []), [d * 24 + h for d in range(3) for h in range(12)], 12)
+    check(f"{'' if want else '  residual: '}a hedge with a moving branch every {every} s, 12 hours a day for 3 days: {'learned' if want else 'not learned, stays visible'}", bool(m.on) == want, f"{len(m.on)} cells")
+
 # --- learning: people. Each kind of traffic comes again in 3 slots of 7 hours over 30 hours
 near = [box(15 - k // 20, 6, 1 + k // 10, 2 + k // 8) for k in range(75)]
 slow = [box(16 - (1 + k // 45) / 2, 8, 1 + k // 45, 2 + k // 25) for k in range(225)]
@@ -100,6 +126,41 @@ for name, clip in gap.items():
     once, m = learned(parts, (0,), 12), learned(parts)
     check(f"{name}, 4 times per slot for one hour: nothing learned, the next one is real", not once.on and judged(once, clip)[0] == "real", judged(once, clip))
     check(f"  residual: the same in 3 slots of 6 hours on two days is learned", bool(m.on), f"{len(m.on)} cells, {judged(m, clip)}")
+for hidden in (2, 3):
+    posts = [frozenset(i for i in box(-2 + 0.3 * k, 10, 2, 4) if i % 32 % (3 + hidden) < 3) for k in range(113)]
+    m = learned(spread(posts, 5))
+    v = judged(m, posts, infrared=False)
+    check(f"{'  residual: ' if hidden == 3 else ''}a row of posts, 3 cells visible and {hidden} hidden, 5 equal passes per slot: {'learned' if hidden == 3 else 'not learned'}", bool(m.on) == (hidden == 3) == (v[0] == "filtered"), f"{len(m.on)} cells, {v}")
+
+wall = [[110 + (x * 7 + y * 3) % 23 + 12 * ((x // 40 + y // 30) % 2) for x in range(320)] for y in range(240)]
+rnd = random.Random(7)
+still = [[bytes(v + rnd.randrange(-3, 4) for v in line) for _ in range(6)] for line in wall]
+
+
+def towards(near, far):
+    """Somebody between `far` and `near` metres, towards or away from a camera 2.5 m high, 15 degrees down, 98 degrees wide, as cells of grid.rs."""
+    tall, speed, lane, back = rnd.uniform(1.6, 1.85), rnd.uniform(1.1, 1.6), rnd.uniform(-0.4, 0.4), rnd.random() < 0.5
+    c, s, n, out = math.cos(math.radians(15)), math.sin(math.radians(15)), int((far - near) / speed * 5), bytearray()
+    for t in range(-40, n + 10):
+        rows = [bytearray(rnd.choice(line)) for line in still]
+        if 0 <= t < n:
+            d = near + speed * t / 5 if back else far - speed * t / 5
+            y = lambda z: round(120 + 140 * ((2.5 - z) * c - d * s) / (d * c + (2.5 - z) * s))
+            deep = d * c + (2.5 - tall / 2) * s
+            x, w = 160 + 140 * (lane + 0.05 * math.sin(1.9 * t)) / deep, 70 / deep
+            a, b = max(0, round(x - w / 2)), min(320, round(x + w / 2))
+            for j in range(max(0, y(tall)), min(240, y(0))):
+                rows[j][a:b] = b"\x2d" * (b - a)
+        out += b"".join(rows) + b"\x80" * 38400
+    return R.active(subprocess.run([sys.argv[1], "--raw"], input=bytes(out), stdout=subprocess.PIPE, check=True).stdout)[40:]
+
+
+for near_m, far_m, per, want in ((4, 18, 4, False), (5, 9, 2, False), (5, 9, 6, True)):
+    many = [towards(near_m, far_m) for _ in range(12)]
+    m = learned(sum((slot(*[(110 + k * (1300 // per), rnd.choice(many[4:])) for k in range(per)]) for _ in range(4)), []), per_hour=4)
+    got = [judged(m, clip, infrared=False)[0] for clip in many[:4]]
+    check(f"{'  residual: ' if want else ''}a stretch from {far_m} to {near_m} m, {per} persons per slot, up to {max(len(c) for clip in many for c in clip)} cells: {'some of the next 4 are filtered' if want else 'the next 4 are shown'}",
+          ("filtered" in got) == want, f"{len(m.on)} cells, {got}")
 
 # --- judging with a learned cloth
 m = learned(windy(5))
