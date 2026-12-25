@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""ADR 0017 section 6: the new columns, indexes and statements on synthetic rows. Run: python3 -I store.py"""
+import random, sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, camera_id TEXT NOT NULL, kind INTEGER NOT NULL, sources INTEGER NOT NULL,
+  started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER, end_reason INTEGER, updated_at_ms INTEGER NOT NULL) STRICT;
+CREATE INDEX events_camera_start ON events (camera_id, started_at_ms, id);
+CREATE INDEX events_start ON events (started_at_ms, id);
+INSERT INTO events VALUES (1, 'cam-a', 1, 1, 5, 9, 1, 9);
+ALTER TABLE events ADD COLUMN verdict INTEGER NOT NULL DEFAULT 0 CHECK (verdict BETWEEN 0 AND 3 AND (verdict = 0 OR kind = 1));
+ALTER TABLE events ADD COLUMN filter_reason INTEGER CHECK ((filter_reason IS NOT NULL) = (verdict = 3) AND (filter_reason IS NULL OR filter_reason BETWEEN 1 AND 15));
+CREATE INDEX events_filtered ON events (camera_id, started_at_ms, id) WHERE verdict = 3;
+CREATE INDEX events_pending ON events (id) WHERE verdict = 1;""")
+print("old row:", db.execute("SELECT verdict, filter_reason FROM events WHERE id = 1").fetchone())
+for bad in ("verdict = 3", "filter_reason = 1", "verdict = 4", "verdict = 2, kind = 2"):
+    try:
+        db.execute(f"UPDATE events SET {bad} WHERE id = 1")
+        print("ACCEPTED", bad)
+    except sqlite3.IntegrityError:
+        print("refused:", bad)
+random.seed(1)
+rows = [(random.choice(("cam-a", "cam-b")), 100 + n, None if n % 400 == 0 else 200 + n, v, 1 if v == 3 else None)
+        for n in range(20000) for v in (random.choice((0, 2, 3)),)]
+db.executemany("INSERT INTO events (camera_id, kind, sources, started_at_ms, ended_at_ms, updated_at_ms, verdict, filter_reason) VALUES (?1, 1, 1, ?2, ?3, 9999999, ?4, ?5)", rows)
+PRUNE = """DELETE FROM events WHERE id IN (SELECT id FROM events WHERE camera_id = ?1 AND verdict = 3 AND ended_at_ms IS NOT NULL
+  ORDER BY started_at_ms DESC, id DESC LIMIT 250 OFFSET 20)"""
+LATE = """UPDATE events SET verdict = ?2, filter_reason = ?3 WHERE id = ?1 AND ended_at_ms IS NOT NULL AND verdict = 1"""
+LIST = """SELECT id FROM events WHERE camera_id = ?1 AND verdict = 3 AND started_at_ms < ?2 ORDER BY started_at_ms DESC, id DESC LIMIT 50"""
+RECOVER = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE id IN (SELECT id FROM events WHERE verdict = 1 LIMIT 250)"""
+for name, sql, args in (("prune", PRUNE, ("cam-a",)), ("late verdict", LATE, (5, 3, 1)), ("list filtered", LIST, ("cam-a", 10**6)), ("recover pending", RECOVER, ())):
+    print(name, "|", "; ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, args)))
+others = db.execute("SELECT COUNT(*) FROM events WHERE verdict <> 3 OR ended_at_ms IS NULL").fetchone()
+while db.execute(PRUNE, ("cam-a",)).rowcount:
+    pass
+print("closed filtered rows left:", db.execute("SELECT camera_id, COUNT(*) FROM events WHERE verdict = 3 AND ended_at_ms IS NOT NULL GROUP BY 1").fetchall())
+print("other rows untouched:", others == db.execute("SELECT COUNT(*) FROM events WHERE verdict <> 3 OR ended_at_ms IS NULL").fetchone())
