@@ -10,8 +10,10 @@
 //!   connected, for its next two attempts, but after two such attempts in a row one without that
 //!   priority; of each kind the one whose latest attempt was the longest ago, or that had none. So
 //!   with N siblings a source waits for at most 3N + 2 attempts, and for N when they never
-//!   connect. A turn without a credential is no attempt and changes no place, but that source
-//!   goes behind the others until there was one.
+//!   connect. Not counted are the attempts of a refused source whose stored credential was changed:
+//!   its own refusals do not slow it, so it may ask while the others are held by the wait of the
+//!   host. A turn without a credential is no attempt and changes no place, but that source goes
+//!   behind the others until there was one. ADR 0012 5.4 has all exceptions.
 //! * **A refused credential** is not given to that camera again until the host has accepted another
 //!   login of it. The other cameras do not send it either, with one exception: one whose latest
 //!   login was accepted with it may send it again after the wait of the driver. Accepted, it is
