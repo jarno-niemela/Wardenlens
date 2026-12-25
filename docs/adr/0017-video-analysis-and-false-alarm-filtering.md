@@ -160,7 +160,7 @@ the week before, about 1.8 and 5.6 hours a day: **about 3 to 4 days and about 1 
 | traffic, repeated in 3 slots of 7 hours over 30 hours (`learn_check.py`) | learned |
 |---|---|
 | crossing; 1 to 4 approaches per slot; approach and walk away; one 45 s approach | no |
-| a visitor who stands at the door for 10 to 40 s; who walks in and stays 14 minutes | no |
+| a visitor who stands at the door for 10 to 40 s; who walks in and stays 23 minutes, moving all the time | no |
 | a near person (5x14, 4x12 cells) on a visible path of 10 to 12 cells; a 5-cell doorway | no |
 | cloth beside a path that is crossed in every slot | yes, without the crossed cells |
 | **a gap of 3 cells used 4 times per slot; somebody working in one place** | **yes**, residual risk 3. Not after one hour or one day of it |

@@ -77,10 +77,10 @@ people = {
     **{f"near person 4x12 on 10 cells, {n} times": (spread(path(4, 12, 10, 3, 6), n), path(4, 12, 10, 3, 6)) for n in (4, 6)},
     "somebody far away comes nearer, 2 to 20 cells, 4 times": (spread(far, 4), far), "somebody close sways in one place, 78 cells": (slot((100, sway)), sway),
     "crossing": (spread([box(k / 2, 12, 2, 4) for k in range(64)], 4), [box(k / 2, 12, 2, 4) for k in range(64)]),
-    "walks in and stays 14 minutes": (slot((200, [box(k / 2, 10, 2, 4) for k in range(20)] + [box(10 + (k // 3) % 2, 10, 2, 4) for k in range(4200)]), n=3), [box(k / 2, 10, 2, 4) for k in range(20)] + [box(10 + (k // 3) % 2, 10, 2, 4) for k in range(60)]),
+    "walks in and stays 23 minutes": (slot((200, [box(k / 2, 10, 2, 4) for k in range(20)] + [box(10 + (k // 3) % 2, 10, 2, 4) for k in range(6900)]), n=5), [box(k / 2, 10, 2, 4) for k in range(20)] + [box(10 + (k // 3) % 2, 10, 2, 4) for k in range(60)]),
 }
 for name, (parts, again) in people.items():
-    m = learned(parts)
+    m = learned(parts, per_hour=max(3, len(parts)))
     v = judged(m, again)
     check(f"{name}: nothing learned, the next one is real", not m.on and v[0] == "real", f"{len(m.on)} cells, {v}")
 gap = {"gap of 3 cells, person 2x4, 1.2 s": path(2, 4, 3, 1.2, 10), "gap of 3 cells, person 2x4, 3 s": [box(14 + k / 5, 10, 2, 4) for k in range(16)], "works in one place": [box(12 + (k // 5) % 2, 10, 2, 4) for k in range(300)]}
