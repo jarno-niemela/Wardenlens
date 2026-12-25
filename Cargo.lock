@@ -3544,6 +3544,7 @@ name = "wardenlens-cli"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "aws-lc-rs",
  "axum",
  "clap",
  "hyper",
@@ -3561,7 +3562,9 @@ dependencies = [
  "tracing-subscriber",
  "wardenlens-agentdvr",
  "wardenlens-api",
+ "wardenlens-baichuan",
  "wardenlens-core",
+ "wardenlens-egress",
  "wardenlens-fsutil",
  "wardenlens-index",
  "wardenlens-ingest",

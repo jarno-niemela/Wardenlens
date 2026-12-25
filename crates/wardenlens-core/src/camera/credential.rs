@@ -4,6 +4,7 @@
 //! neither, and `Credential` has no `Display`. Credentials are never part of a camera URL.
 
 use std::fmt;
+use std::future::Future;
 
 use secrecy::SecretString;
 
@@ -86,9 +87,15 @@ pub trait CredentialSource {
 
     /// The credential for `camera`, or `None` when the camera has none (anonymous stream).
     ///
+    /// A future, because the store is a file that another process may hold: a caller that stops
+    /// drops it, which abandons the lookup. An implementation never blocks the task that polls it.
+    ///
     /// # Errors
     /// The source's error when the lookup itself fails.
-    fn credential(&self, camera: &CameraId) -> Result<Option<Credential>, Self::Error>;
+    fn credential(
+        &self,
+        camera: &CameraId,
+    ) -> impl Future<Output = Result<Option<Credential>, Self::Error>> + Send;
 }
 
 #[cfg(test)]
@@ -96,6 +103,8 @@ mod tests {
     use super::*;
     use secrecy::ExposeSecret;
     use std::collections::HashMap;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
 
     fn cred() -> Credential {
         Credential::new("svc-reader", SecretString::from("Tr0ub4dor-x9".to_owned()))
@@ -153,16 +162,25 @@ mod tests {
 
     impl CredentialSource for Fake {
         type Error = Fail;
-        fn credential(&self, camera: &CameraId) -> Result<Option<Credential>, Fail> {
-            if self.1 {
-                return Err(Fail);
-            }
-            Ok(self.0.get(camera.as_str()).cloned())
+        fn credential(
+            &self,
+            camera: &CameraId,
+        ) -> impl Future<Output = Result<Option<Credential>, Fail>> + Send {
+            std::future::ready(if self.1 {
+                Err(Fail)
+            } else {
+                Ok(self.0.get(camera.as_str()).cloned())
+            })
         }
     }
 
+    /// The answer of a source that has it at once.
     fn user_of<S: CredentialSource>(src: &S, id: &CameraId) -> Result<Option<String>, S::Error> {
-        Ok(src.credential(id)?.map(|c| c.user))
+        let answer = pin!(src.credential(id)).poll(&mut Context::from_waker(Waker::noop()));
+        let Poll::Ready(answer) = answer else {
+            panic!("the fake never waits");
+        };
+        Ok(answer?.map(|c| c.user))
     }
 
     #[test]
@@ -172,11 +190,8 @@ mod tests {
         let src = Fake(m, false);
         let id = CameraId::new("cam1").unwrap();
         assert_eq!(user_of(&src, &id).unwrap().as_deref(), Some("svc-reader"));
-        assert!(
-            src.credential(&CameraId::new("cam2").unwrap())
-                .unwrap()
-                .is_none()
-        );
-        assert!(Fake(HashMap::new(), true).credential(&id).is_err());
+        let other = CameraId::new("cam2").unwrap();
+        assert_eq!(user_of(&src, &other).unwrap(), None);
+        assert!(user_of(&Fake(HashMap::new(), true), &id).is_err());
     }
 }

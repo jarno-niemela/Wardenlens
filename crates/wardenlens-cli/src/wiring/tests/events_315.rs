@@ -26,7 +26,7 @@ const GUARD: Duration = Duration::from_secs(30);
 // ---- the injected wall clock ----------------------------------------------------------------
 
 #[derive(Clone)]
-struct Wall(Arc<AtomicI64>);
+pub(super) struct Wall(pub(super) Arc<AtomicI64>);
 
 impl Clock for Wall {
     fn now(&self) -> Timestamp {
@@ -140,13 +140,13 @@ async fn read_request(stream: &mut TcpStream) -> String {
 
 // ---- a hand-written WebSocket client on a loopback socket -------------------------------------
 
-struct Ws {
+pub(super) struct Ws {
     io: TcpStream,
     buf: Vec<u8>,
 }
 
 impl Ws {
-    async fn connect(addr: SocketAddr, token: &str) -> Self {
+    pub(super) async fn connect(addr: SocketAddr, token: &str) -> Self {
         let mut io = TcpStream::connect(addr).await.unwrap();
         let req = format!(
             "GET /api/v1/events/ws HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
@@ -208,7 +208,7 @@ impl Ws {
     }
 
     /// Reads until a message of `kind`; returns it.
-    async fn until(&mut self, kind: &str) -> Value {
+    pub(super) async fn until(&mut self, kind: &str) -> Value {
         loop {
             let m = self.json().await;
             if m["type"] == kind {
@@ -222,6 +222,10 @@ impl Ws {
 
 /// A source the test drives by hand.
 struct Scripted(mpsc::UnboundedReceiver<Result<SourceItem, SourceError>>);
+
+impl EventDriver for Scripted {}
+impl EventDriver for Failing {}
+impl<W, M, J> EventDriver for PullPointSource<W, M, J> where Self: SignalSource {}
 
 impl SignalSource for Scripted {
     async fn next(&mut self) -> Result<SourceItem, SourceError> {
@@ -249,7 +253,7 @@ impl SignalSource for Failing {
     }
 }
 
-fn events_of<E>(
+pub(super) fn events_of<E>(
     mono: InstantClock,
     wall: &Arc<AtomicI64>,
     sources: Vec<(&str, E)>,
@@ -269,7 +273,7 @@ fn events_of<E>(
     .with_wall(move || Timestamp::from_unix_millis(wall.load(Ordering::SeqCst)))
 }
 
-async fn start_events<E: SignalSource + Send + 'static>(
+pub(super) async fn start_events<E: EventDriver + Send + 'static>(
     site: &Site,
     cameras: Vec<CameraInput<Fake>>,
     events: EventInputs<E>,
