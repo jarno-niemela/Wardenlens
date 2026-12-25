@@ -22,7 +22,12 @@ fn guard_of_host() -> Arc<Guard> {
 }
 
 /// A channel whose logins never get an answer, until `stop`.
-fn dead(vendor: Vendor, guard: &Arc<Guard>, n: usize, stop: &wardenlens_ingest::CancelToken) {
+pub(super) fn dead(
+    vendor: Vendor,
+    guard: &Arc<Guard>,
+    n: usize,
+    stop: &wardenlens_ingest::CancelToken,
+) {
     let mut rig = vendor.rig_at(guard, &format!("dead-{n}"), false);
     let stop = stop.clone();
     tokio::spawn(async move {
@@ -37,7 +42,7 @@ fn dead(vendor: Vendor, guard: &Arc<Guard>, n: usize, stop: &wardenlens_ingest::
 }
 
 /// A live connection for `time`, with a motion every 25 seconds so that it is never idle.
-async fn up(good: &mut Rig, camera: &mut Asked<DuplexStream>, time: Duration) {
+pub(super) async fn up(good: &mut Rig, camera: &mut Asked<DuplexStream>, time: Duration) {
     let end = Instant::now() + time;
     let mut on = true;
     while Instant::now() < end {

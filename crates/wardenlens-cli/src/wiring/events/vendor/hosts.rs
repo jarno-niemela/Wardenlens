@@ -6,10 +6,12 @@
 //!
 //! * **One attempt at a time.** An attempt has the turn from before its credential is read until it
 //!   has ended, so no credential is sent while another is unanswered.
-//! * **Who is next** is decided when the turn is free and nobody has to wait: first a source whose
-//!   latest login was accepted, then one that has sent none, then the one whose latest login
-//!   failed the longest ago; of equal ones the first that asked. So sources that never get an
-//!   answer hold one that was connected up for one attempt and one wait, not for one each.
+//! * **Who is next** is decided when the turn is free and nobody has to wait: first a source that
+//!   connected, for its next two attempts, but after two such attempts in a row one without that
+//!   priority; of each kind the one whose latest attempt was the longest ago, or that had none. So
+//!   with N siblings a source waits for at most 3N + 2 attempts, and for N when they never
+//!   connect. A turn without a credential is no attempt and changes no place, but that source
+//!   goes behind the others until there was one.
 //! * **A refused credential** is not given to that camera again until the host has accepted another
 //!   login of it. The other cameras do not send it either, with one exception: one whose latest
 //!   login was accepted with it may send it again after the wait of the driver. Accepted, it is
@@ -256,7 +258,7 @@ impl Seat {
                 record.no_answer(&self.camera, sent.min(attempt.allowed), now);
             }
         }
-        self.end(&mut record, &mut attempt, offered, now);
+        self.end(&mut record, &mut attempt, (offered, outcome), now);
         Standing {
             unanswered: record.unanswered(),
             waits: record.hold(&self.camera, self.limits).is_some(),
@@ -273,15 +275,17 @@ impl Seat {
             record.no_answer(&self.camera, attempt.logins_asked().max(1), now);
         }
         let offered = attempt.offered;
-        self.end(&mut record, &mut attempt, offered, now);
+        let cut_off = Outcome::Unconfirmed(0);
+        self.end(&mut record, &mut attempt, (offered, cut_off), now);
     }
 
-    /// Gives the turn up. `offered` is the credential the attempt had, if it was given one.
+    /// Gives the turn up. `offered` is the credential the attempt had, if it was given one, and
+    /// `outcome` what came of it then.
     fn end(
         &self,
         record: &mut Record,
         attempt: &mut Attempt,
-        offered: Option<Fingerprint>,
+        (offered, outcome): (Option<Fingerprint>, Outcome),
         now: Instant,
     ) {
         let given = std::mem::take(&mut attempt.given);
@@ -289,7 +293,7 @@ impl Seat {
             record.put_off(&offered, now.checked_add(self.limits.wait));
         }
         if std::mem::take(&mut attempt.has_turn) {
-            record.release();
+            record.release(&self.camera, given.then_some(outcome));
             self.guard.changed.notify_waiters();
         }
     }

@@ -1,23 +1,27 @@
 //! What the sources of one host share ([`Record`]): the logins that failed, the refused
 //! credentials, and who is next. Nothing here waits or reads a clock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tokio::time::Instant;
 use wardenlens_core::camera::CameraId;
 
 use super::super::gate::Fingerprint;
-use super::Limits;
+use super::{Limits, Outcome};
 
 /// How many refused credentials are remembered per camera; the oldest goes first.
 pub(super) const MAX_REFUSED: usize = 8;
+
+/// How many attempts of a source that connected go first, and how many such attempts there are in a
+/// row while another source waits.
+const PRIORITY: u32 = 2;
 
 #[derive(Default)]
 pub(super) struct Record {
     /// The logins that failed since the host last accepted one, by the camera they were sent for.
     failed: HashMap<CameraId, Failed>,
-    /// What came of the latest login of each camera that has sent one.
-    latest: HashMap<CameraId, Latest>,
+    /// The credential of the latest login of each camera, if that one was accepted.
+    accepted: HashMap<CameraId, Fingerprint>,
     /// Newest first; at most [`MAX_REFUSED`] per camera.
     refused: Vec<Refusal>,
     /// How many refusals there were.
@@ -31,6 +35,23 @@ pub(super) struct Record {
     waiting: Vec<Waiting>,
     /// How many ever waited.
     arrivals: u64,
+    /// How many attempts there were. A turn without a credential is none.
+    attempts: u64,
+    /// How many of the latest ones in a row went first.
+    in_a_row: u32,
+    /// The cameras that had one.
+    places: HashMap<CameraId, Place>,
+    /// The cameras that had a turn without a credential since the latest attempt.
+    empty_handed: HashSet<CameraId>,
+}
+
+/// What decides when a camera is next.
+#[derive(Default, Clone, Copy)]
+struct Place {
+    /// The number of its latest attempt, 0 for none.
+    last: u64,
+    /// So many of its attempts go first.
+    priority: u32,
 }
 
 #[derive(Default)]
@@ -57,12 +78,6 @@ impl Tries {
     }
 }
 
-enum Latest {
-    Accepted(Fingerprint),
-    /// Refused, or without a clear answer; known at this time.
-    Failed(Instant),
-}
-
 struct Refusal {
     /// The camera the credential was sent for. It is held back by every state of `siblings`.
     camera: CameraId,
@@ -87,17 +102,6 @@ struct Waiting {
     number: u64,
     camera: CameraId,
     limits: Limits,
-}
-
-/// Who goes first: the least one, and of equal ones the one that came first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Rank {
-    /// Its latest login was accepted.
-    Accepted,
-    /// It has sent none.
-    New,
-    /// Its latest login failed at this time: the oldest goes first.
-    Failed(Instant),
 }
 
 /// Whether a source that waits may go on.
@@ -177,25 +181,49 @@ impl Record {
             return Turn::NotBefore(until);
         }
         let ready = self.waiting.iter().filter(|w| held(w).is_none());
-        let next = first(ready.map(|w| (w.number, self.rank(&w.camera))));
-        if self.taken || next != Some(number) {
+        // Of equal ones the first, which is the one that came first.
+        let next = ready.min_by_key(|w| self.rank(&w.camera));
+        if self.taken || next.is_none_or(|w| w.number != number) {
             return Turn::Later;
         }
         self.taken = true;
         Turn::Yours
     }
 
-    /// The turn is free again.
-    pub(super) fn release(&mut self) {
-        self.taken = false;
+    /// Who goes first: the least one.
+    fn rank(&self, camera: &CameraId) -> (bool, bool, u64) {
+        let place = self.places.get(camera).copied().unwrap_or_default();
+        let others_first = self.in_a_row >= PRIORITY;
+        (
+            // Without this, sources that never have a credential would stay the oldest ones.
+            self.empty_handed.contains(camera),
+            (place.priority > 0) == others_first,
+            place.last,
+        )
     }
 
-    fn rank(&self, camera: &CameraId) -> Rank {
-        match self.latest.get(camera) {
-            Some(Latest::Accepted(_)) => Rank::Accepted,
-            None => Rank::New,
-            Some(Latest::Failed(at)) => Rank::Failed(*at),
-        }
+    /// The turn of `camera` is over: with an attempt that ended like this, or without one, because no
+    /// credential was given.
+    pub(super) fn release(&mut self, camera: &CameraId, attempt: Option<Outcome>) {
+        self.taken = false;
+        let Some(outcome) = attempt else {
+            self.empty_handed.insert(camera.clone());
+            return;
+        };
+        self.empty_handed.clear();
+        self.attempts = self.attempts.saturating_add(1);
+        let place = self.places.entry(camera.clone()).or_default();
+        place.last = self.attempts;
+        self.in_a_row = if place.priority > 0 {
+            self.in_a_row.saturating_add(1)
+        } else {
+            0
+        };
+        place.priority = match outcome {
+            Outcome::Connected => PRIORITY,
+            Outcome::Refused => 0,
+            Outcome::LoggedIn | Outcome::Unconfirmed(_) => place.priority.saturating_sub(1),
+        };
     }
 
     /// The refusals that are not over for `camera`.
@@ -215,9 +243,10 @@ impl Record {
         credential: &Fingerprint,
         now: Instant,
     ) -> Verdict {
-        let had_it_accepted = matches!(
-            self.latest.get(camera), Some(Latest::Accepted(c)) if c.same(credential)
-        );
+        let had_it_accepted = self
+            .accepted
+            .get(camera)
+            .is_some_and(|c| c.same(credential));
         let mut verdict = Verdict::Send;
         for r in self.refused_for(camera) {
             if !r.credential.same(credential) {
@@ -257,7 +286,7 @@ impl Record {
             .refused
             .and(std::mem::take(&mut failed.unanswered))
             .and(this);
-        self.latest.insert(camera.clone(), Latest::Failed(now));
+        self.accepted.remove(camera);
         let mut siblings = next.map_or(Siblings::HeldBack, Siblings::Recheck);
         // Each entry of a credential that is refused again says so: any one of them may be dropped.
         for r in &mut self.refused {
@@ -304,8 +333,7 @@ impl Record {
     pub(super) fn log_in(&mut self, camera: &CameraId, credential: Option<Fingerprint>) {
         self.failed.clear();
         if let Some(credential) = credential {
-            self.latest
-                .insert(camera.clone(), Latest::Accepted(credential));
+            self.accepted.insert(camera.clone(), credential);
         }
     }
 
@@ -319,7 +347,7 @@ impl Record {
             count: sent,
             last: Some(now),
         });
-        self.latest.insert(camera.clone(), Latest::Failed(now));
+        self.accepted.remove(camera);
     }
 
     /// An attempt with `credential` has ended. If it is still open whether the host refuses it,
@@ -341,11 +369,6 @@ impl Record {
     pub(super) fn waiting(&self) -> usize {
         self.waiting.len()
     }
-}
-
-/// The number of the one that is next; `line` is in the order of arrival.
-fn first(line: impl Iterator<Item = (u64, Rank)>) -> Option<u64> {
-    line.min_by_key(|(_, rank)| *rank).map(|(number, _)| number)
 }
 
 #[cfg(test)]

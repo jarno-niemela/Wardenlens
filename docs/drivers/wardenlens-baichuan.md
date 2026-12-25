@@ -193,9 +193,9 @@ session to binary mode (note 4), and on a message 33 ends the session, which is 
   logins (without an answer, or refused for another camera) are counted for the host, so from the third in a row on
   (`MAX_QUICK_UNCONFIRMED_LOGINS`) the next one, of whichever camera, comes 15 minutes later (`UNCONFIRMED_LOGIN_WAIT`). An accepted login whose
   source connects ends the count.
-  **What a sibling that never answers costs:** a camera that was connected before is next when the wait is over, so it waits for the attempt
-  under way (`REPLY_TIMEOUT`, 10 s; steps that are each answered late add up) and one wait of 15 minutes, however many such siblings there are.
-  One that never connected yet goes after those that were not tried either: 10 s with one, 31 minutes with 4, 3.3 hours with 15. The limit of
+  **What the siblings cost:** a camera that was connected goes first with its next two attempts, so next to siblings that never answer it waits
+  for the attempt under way (`REPLY_TIMEOUT`, 10 s) and one wait of 15 minutes, and for one more wait when its own login gets no answer. The
+  order, the bounds for every camera and the exceptions are in ADR 0012 5.4 ("Who is next", "What the siblings cost"). The limit of
   4 logins in 60 s stays one per session, so more cameras than that can log in at once when their logins are accepted (ADR 0012 5.4, amended by #784).
 - **Credential.** `cam:<id>:credential`, read from the vault at every attempt, so a changed one needs no restart. The key
   file and the vault are opened for each read. Reads run on the blocking pool, **one at a time** in the process, and a read

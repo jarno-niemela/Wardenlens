@@ -1,4 +1,13 @@
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "test arithmetic on small counts"
+)]
+
+use std::collections::HashMap;
+
 use secrecy::SecretString;
+use wardenlens_core::connection::JitterSource;
+use wardenlens_ingest::SplitMixJitter;
 
 use super::*;
 use crate::test_support::guarded;
@@ -240,8 +249,9 @@ impl Line {
     }
 }
 
-/// When the turn is free: first who was accepted, then who is new, then who failed the longest ago,
-/// whatever the order they asked in; and nobody before the wait is over.
+/// When the turn is free: first who had connected, then who is new, then who failed, each time the one
+/// whose attempt was the longest ago, whatever the order they asked in; and nobody before the wait
+/// is over.
 #[test]
 fn the_next_source_is_chosen_when_the_wait_is_over() {
     guarded(true, || async {
@@ -259,10 +269,10 @@ fn the_next_source_is_chosen_when_the_wait_is_over() {
         )
         .await;
         let (name, at) = line.got.recv().await.unwrap();
-        assert_eq!((name.as_str(), at - start), ("good-2", LIMITS.wait));
+        assert_eq!((name.as_str(), at - start), ("good-1", LIMITS.wait));
         assert_eq!(
             line.order().await,
-            ["good-1", "new-1", "new-2", "old", "late"]
+            ["good-2", "new-1", "new-2", "old", "late"]
         );
         assert_eq!(lock(&guard.record).waiting(), 0);
     });
@@ -488,5 +498,193 @@ fn a_freed_login_is_not_logged_as_a_changed_one() {
         assert_eq!(log.matching(&["INFO", "cam-b", "once more"]).len(), 1);
         attempt(&c, "p", Outcome::Connected).await;
         assert!(log.matching(&["changed;"]).is_empty(), "{}", log.text());
+    });
+}
+
+/// A camera whose credential is held back keeps its place and its priority while it looks for a
+/// change: with the wait over it sends the login once more before a sibling that never connected.
+#[test]
+fn a_turn_without_a_credential_costs_neither_place_nor_priority() {
+    guarded(true, || async {
+        let guard = guard();
+        let (a, b) = (seat("cam-a", &guard), seat("cam-b", &guard));
+        attempt(&b, "p", Outcome::Connected).await;
+        attempt(&seat("other", &guard), "q", Outcome::Unconfirmed(0)).await;
+        attempt(&a, "p", Outcome::Refused).await;
+        for _ in 0..5 {
+            b.take_turn().await;
+            assert_eq!(b.offer(&password("p")), Err(Refused));
+            b.settle(Outcome::Unconfirmed(0));
+        }
+        attempt(&seat("dead", &guard), "q", Outcome::Unconfirmed(1)).await;
+        let line = Line::of(&guard, &["other", "cam-b", "dead"]).await;
+        assert_eq!(line.order().await, ["cam-b", "other", "dead"]);
+    });
+}
+
+/// What the random test knows of a host, written from the rule and not from the code.
+#[derive(Default)]
+struct Watched {
+    /// Attempts begun.
+    begun: u64,
+    /// Per source, its attempts that still go first and the number of its latest one.
+    places: HashMap<u64, (u32, u64)>,
+    /// The most attempts a source without priority saw go before it.
+    worst: u64,
+    /// How often one with priority waited, and for how many others with priority at most.
+    first: (u64, u64),
+}
+
+impl Watched {
+    fn place(&self, id: u64) -> (u32, u64) {
+        self.places.get(&id).copied().unwrap_or_default()
+    }
+
+    /// How many attempts may go before the one that `id` asks for now, next to `n` others.
+    fn bound(&mut self, id: u64, n: u64) -> u64 {
+        let (priority, last) = self.place(id);
+        if priority == 0 {
+            return 3 * n + 2;
+        }
+        let ahead = self.places.values().filter(|p| p.0 > 0 && p.1 < last);
+        let ahead = u64::try_from(ahead.count()).unwrap();
+        self.first = (self.first.0 + 1, self.first.1.max(ahead));
+        ahead + ahead / 2 + 1
+    }
+}
+
+/// Sources that connect, fail or come without a credential at random, with the limits of either
+/// vendor: none waits for more attempts than ADR 0012 5.4 says, besides the one under way, and one
+/// more after a turn without a credential.
+#[test]
+fn a_random_line_keeps_the_bounds_of_every_source() {
+    guarded(true, || async {
+        for (quick, n) in [2, 3]
+            .into_iter()
+            .flat_map(|q| [1, 2, 4, 8].map(|n| (q, n)))
+        {
+            let (mut worst, mut firsts, mut ahead) = (0, 0, 0);
+            for seed in 0..4_u64 {
+                let guard = guard();
+                let watched = Arc::new(Mutex::new(Watched::default()));
+                let run = |id: u64| {
+                    let limits = Limits { quick, ..LIMITS };
+                    let camera = CameraId::new(&format!("s-{id}")).unwrap();
+                    let seat = Seat::new(camera, Arc::clone(&guard), limits);
+                    let random = SplitMixJitter::new(seed * 100 + id);
+                    tokio::spawn(run_at_random(seat, (id, n), random, Arc::clone(&watched)))
+                };
+                let tasks: Vec<_> = (0..=n).map(run).collect();
+                tokio::time::sleep(Duration::from_hours(24)).await;
+                for task in tasks {
+                    assert!(!task.is_finished(), "a bound was exceeded");
+                    task.abort();
+                }
+                let watched = lock(&watched);
+                worst = worst.max(watched.worst);
+                firsts += watched.first.0;
+                ahead = ahead.max(watched.first.1);
+            }
+            assert!(worst >= n, "{quick} {n}: {worst}");
+            assert!(
+                firsts > 50 && ahead >= n / 2,
+                "{quick} {n}: {firsts} {ahead}"
+            );
+        }
+    });
+}
+
+async fn run_at_random(
+    seat: Seat,
+    (id, n): (u64, u64),
+    mut random: SplitMixJitter,
+    watched: Arc<Mutex<Watched>>,
+) {
+    let connects = random.next_u64() % 100;
+    let empty = [0, 0, 30][usize::try_from(random.next_u64() % 3).unwrap()];
+    loop {
+        // Behind the others until there was an attempt.
+        let mut more = 0;
+        loop {
+            let (bound, begun) = {
+                let mut watched = lock(&watched);
+                (watched.bound(id, n) + more, watched.begun)
+            };
+            seat.take_turn().await;
+            let before = lock(&watched).begun - begun;
+            assert!(before <= bound, "{id} of {n}: {before} > {bound}");
+            if random.next_u64() % 100 >= empty {
+                let mut watched = lock(&watched);
+                if watched.place(id).0 == 0 {
+                    watched.worst = watched.worst.max(before);
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(random.next_u64() % 4_000)).await;
+            seat.settle(Outcome::Unconfirmed(0));
+            more = 1;
+            tokio::time::sleep(Duration::from_millis(random.next_u64() % 30_000)).await;
+        }
+        lock(&watched).begun += 1;
+        seat.offer(&password("p")).unwrap();
+        assert!(seat.may_ask() && seat.may_ask());
+        tokio::time::sleep(Duration::from_millis(random.next_u64() % 10_000)).await;
+        let connected = random.next_u64() % 100 < connects;
+        {
+            let mut watched = lock(&watched);
+            let priority = if connected {
+                2
+            } else {
+                watched.place(id).0.saturating_sub(1)
+            };
+            let number = watched.begun;
+            watched.places.insert(id, (priority, number));
+        }
+        seat.settle(if connected {
+            Outcome::Connected
+        } else {
+            Outcome::Unconfirmed(u32::try_from(random.next_u64() % 2).unwrap())
+        });
+        tokio::time::sleep(Duration::from_millis(random.next_u64() % 30_000)).await;
+    }
+}
+
+/// A refused login ends the priority of its camera, which goes to the end of the line.
+#[test]
+fn a_refused_camera_has_no_priority() {
+    guarded(true, || async {
+        let guard = guard();
+        attempt(&seat("other", &guard), "p", Outcome::Unconfirmed(0)).await;
+        let changed = seat("changed", &guard);
+        attempt(&changed, "p", Outcome::Connected).await;
+        attempt(&changed, "q", Outcome::Refused).await;
+        // Held until both wait.
+        let holder = seat("holder", &guard);
+        holder.take_turn().await;
+        let line = Line::of(&guard, &["changed", "other"]).await;
+        holder.settle(Outcome::Unconfirmed(0));
+        assert_eq!(line.order().await, ["other", "changed"]);
+    });
+}
+
+/// An attempt that was cut off after its credential was given is one: its camera goes behind those
+/// that were tried before it.
+#[test]
+fn an_abandoned_attempt_is_an_attempt() {
+    guarded(true, || async {
+        let guard = guard();
+        let stopped = seat("stopped", &guard);
+        attempt(&stopped, "p", Outcome::Unconfirmed(0)).await;
+        attempt(&seat("other", &guard), "p", Outcome::Unconfirmed(0)).await;
+        stopped.take_turn().await;
+        stopped.offer(&password("p")).unwrap();
+        stopped.abandon();
+        attempt(&seat("third", &guard), "p", Outcome::Unconfirmed(0)).await;
+        // Held until both wait.
+        let holder = seat("holder", &guard);
+        holder.take_turn().await;
+        let line = Line::of(&guard, &["stopped", "other"]).await;
+        holder.settle(Outcome::Unconfirmed(0));
+        assert_eq!(line.order().await, ["other", "stopped"]);
     });
 }

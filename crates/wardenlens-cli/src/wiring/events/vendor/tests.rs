@@ -97,6 +97,8 @@ struct Stored {
     login: Arc<Mutex<Option<(String, String)>>>,
     /// How often it was asked: once per connection attempt.
     reads: Arc<AtomicUsize>,
+    /// How long it takes to answer.
+    takes: Arc<Mutex<Duration>>,
 }
 
 impl CredentialSource for Stored {
@@ -108,9 +110,13 @@ impl CredentialSource for Stored {
     ) -> impl Future<Output = Result<Option<Credential>, Self::Error>> + Send {
         self.reads.fetch_add(1, Ordering::SeqCst);
         let login = self.login.lock().unwrap().clone();
-        std::future::ready(Ok(
-            login.map(|(u, p)| Credential::new(u, SecretString::from(p)))
-        ))
+        let takes = *self.takes.lock().unwrap();
+        async move {
+            if !takes.is_zero() {
+                tokio::time::sleep(takes).await;
+            }
+            Ok(login.map(|(u, p)| Credential::new(u, SecretString::from(p))))
+        }
     }
 }
 
@@ -226,6 +232,7 @@ where
     let stored = Stored {
         login: Arc::new(Mutex::new(Some((USER.to_owned(), PASSWORD.to_owned())))),
         reads: Arc::default(),
+        takes: Arc::default(),
     };
     let mut source = source_at(guard, camera, target, net, stored.clone());
     let (sent, items) = mpsc::unbounded_channel();

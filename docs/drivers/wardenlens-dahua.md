@@ -169,9 +169,7 @@ attempt on the blocking pool, one read at a time for both protocols, the gate af
 the camera accepts one; in memory only, so a restart of the service sends a refused credential once more), no source without a fingerprint
 key, the new try
 15 minutes after a denied connection, the logins that all cameras on one host and port share ("Several cameras on one host" there; the limit
-here is 2; a camera that was connected before waits for the attempt under way, `RESPONSE_TIMEOUT` (10 s) when it hangs, and one wait of 15
-minutes at most, whatever its siblings do; one that never connected yet goes after those that were not tried either: 10 s with one that never
-answers, 46 minutes with 4, 3.5 hours with 15), and the log lines, by camera id only. What is particular to Dahua:
+here is 2; what the siblings cost a camera, with the exceptions, is in ADR 0012 5.4, "What the siblings cost"), and the log lines, by camera id only. What is particular to Dahua:
 
 - **Which cameras.** Those whose catalogue entry has `[[events]]` with `source = "cgi"` and a port in its `dahua_cgi` protocol. The port is the
   entry's; an entry without one gets ONVIF if it lists that, else no source and a warning. An entry that also lists Baichuan events with a

@@ -455,9 +455,16 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
   - **One attempt at a time.** An attempt has the turn from before the credential is read until the source is connected or the attempt has
     failed, so no source sends a credential while another one's is unanswered. A source that is stopped, dropped or panics gives its turn up
     at once.
-  - **Who is next** is decided when the turn is free and the wait below is over, not by the order of asking alone: first a source whose
-    latest login the host accepted, then one that has sent none, then the one whose latest login failed the longest ago; of equal ones the
-    first that asked. A source that waits does not hold the turn.
+  - **Who is next** is decided when the turn is free and the wait below is over, not by the order of asking alone. A source has **priority**
+    for its next 2 attempts after each connection; an attempt that does not connect uses one, a refused login ends it. A source with priority
+    goes first, but after 2 such attempts in a row one without it does, if one waits. Of each kind the one whose latest attempt was the longest
+    ago goes first, one that had none before all others, and of equal ones the first that asked. A source that waits does not hold the turn.
+    An attempt is a turn in which a credential was given to the driver, whatever became of it.
+  - **A turn without a credential** (none stored, unreadable, or held back as below) is no attempt: the source keeps its place and its
+    priority, so a camera that waits for its re-check does not lose them by looking for a change. But it goes behind all others that
+    wait until there was an attempt, because it would stay the oldest for good. Such a turn holds the host for as long as the lookup takes, at
+    most 4 s (`LOOKUP_WAIT`). While the vault is busy each source takes such turns, nothing is sent, and nobody loses a place; sources
+    without a credential delay a camera that has one by at most one lookup each before each attempt, 1 minute with 15 of them.
   - **A refused credential** is sent by no source of the host, with one exception, the **re-check**: a camera whose own latest login was
     accepted with that same credential may send it once more, 15 minutes (the wait of the driver) after the refusal at the earliest. It is one
     for the whole host, and one login, also where an attempt could send two. Accepted, the credential is free for the siblings, while the
@@ -472,13 +479,28 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
     connected, and the others go on without a wait. The refusals of a camera, and what it had sent without an answer before them, do not
     count for that camera itself: its changed credential does not wait for them. An attempt that was cut off counts as if it had sent its
     credential.
-  - **What a sibling costs.** A camera that was connected before and lost its connection waits for the attempt under way (10 s when it hangs, the
-    driver's reply timeout; the sum of the steps when each is answered just in time) and for one wait of 15 minutes, however many siblings
-    never answer. It is more only when other cameras that were connected before asked first and get no answer either, when a refused
-    camera's stored credential is changed during the wait and fails again, or when the credential itself was refused for a sibling (above).
-  - **Residuals.** A camera that never connected goes after the siblings that asked before it and were not tried either: one attempt for each,
-    and one wait for each from the limit on. With 4 such siblings that never answer it connects after 31 minutes (Baichuan) or 46 minutes
-    (Dahua), with 15 after 3.3 or 3.5 hours. A login that is accepted while its source does not connect (no subscription) does not end the
+  - **What the siblings cost.** With N siblings on the host, besides the attempt under way:
+    - A camera **without priority** waits for at most **3N + 2** attempts, whatever the siblings do: each goes before it at most once
+      without priority, and at most 2 attempts with priority fit before, between and after those. Siblings that never connect have no
+      priority: **N** attempts. An attempt that hangs takes 10 s (the driver's reply timeout; the sum of the steps when each is answered just
+      in time), and from the limit on there is a wait of 15 minutes before each:
+
+      | siblings | all dead, no wait | all dead, a wait before each | upper bound, no wait | upper bound, a wait before each |
+      |---|---|---|---|---|
+      | 4 | 40 s | 61 minutes | 2.3 minutes | 3.5 hours |
+      | 15 | 2.5 minutes | 3.8 hours | 7.8 minutes | 11.9 hours |
+
+      The last column is not reached: every login that connects ends the wait. After a start the first logins do not wait, so a camera
+      that is new with 4 dead siblings connects after 31 minutes (Baichuan) or 46 minutes (Dahua), with 15 after 3.3 or 3.5 hours.
+    - A camera **with priority** waits for at most **K + K/2 + 1** attempts (K/2 rounded down), K being the siblings with priority whose latest
+      attempt was before its own. So a camera that was connected, next to any number of siblings that never connect, waits for the attempt under
+      way and one wait of 15 minutes; and when its own first login gets no answer either, for one more wait.
+    - It is more only: by one attempt and its wait when 2 attempts with priority have just gone before a sibling without; by those of
+      the K siblings; when 2 attempts of the camera itself did not connect, which leaves it without priority; when a refused camera's stored
+      credential is changed during the wait and fails again; by one attempt after a turn of its own without a credential; and
+      when its credential was refused for a sibling (above). The driver's own wait after unanswered logins of the camera itself comes
+      first: until it is over the camera does not stand in line.
+  - **Residuals.** A login that is accepted while its source does not connect (no subscription) does not end the
     count of the siblings in every case. When every connected camera has used up its re-check without an answer, a credential that was refused
     wrongly stays held back until it changes or the service restarts. The Digest nonce count stays one per source (#318). Two names of
     one host are two hosts. The ONVIF and RTSP logins do not pass here.
