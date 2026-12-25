@@ -5,30 +5,36 @@
 //! each holds a [`Seat`] at it:
 //!
 //! * **One attempt at a time.** An attempt has the turn from before its credential is read until it
-//!   has ended, so no credential is sent while another is unanswered. The turns are handed out in
-//!   the order they were asked for.
-//! * **A refused credential** is given to no source of the host any more: to each one not until the
-//!   host has accepted another login of that very source, or the refused one after all.
-//! * **Unconfirmed logins** are counted for the host, with the limit and the wait of the driver. The
-//!   wait is spent in the turn: nobody else may send either. An accepted login ends the count, a
-//!   refusal that of its own camera.
+//!   has ended, so no credential is sent while another is unanswered.
+//! * **Who is next** is decided when the turn is free and nobody has to wait: first a source whose
+//!   latest login was accepted, then one that has sent none, then the one whose latest login
+//!   failed the longest ago; of equal ones the first that asked. So sources that never get an
+//!   answer hold one that was connected up for one attempt and one wait, not for one each.
+//! * **A refused credential** is not given to that camera again until the host has accepted another
+//!   login of it. The other cameras do not send it either, with one exception: one whose latest
+//!   login was accepted with it may send it again after the wait of the driver. Accepted, it is
+//!   free for the others; refused, it is held back for all; without an answer, the next such
+//!   camera may try after another wait.
+//! * **Failed logins**, those without a clear answer and the refused ones, are counted for the host,
+//!   with the limit and the wait of the driver. An accepted login ends the count. A refusal does not
+//!   slow its own camera, which sends another credential next.
 //!
 //! A source alone on its host gets every turn at once, and its count here is its driver's, except
 //! that this one outlives the driver: a new one after a denial does not start at zero.
+
+mod record;
 
 use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use wardenlens_core::camera::{CameraId, Credential, Host};
 
+use self::record::{Record, Turn, Verdict};
 use super::gate::{Fingerprint, FingerprintKey};
-
-/// How many refused credentials are remembered per camera; the oldest goes first.
-const MAX_REFUSED: usize = 8;
 
 /// The guards of a run of the service, one per host and port.
 pub(crate) struct Hosts {
@@ -51,8 +57,8 @@ impl Hosts {
         let guard = guards.entry((host.clone(), port)).or_insert_with(|| {
             Arc::new(Guard {
                 key: self.key.clone(),
-                turn: Arc::default(),
                 record: Mutex::default(),
+                changed: Notify::new(),
             })
         });
         Arc::clone(guard)
@@ -62,75 +68,9 @@ impl Hosts {
 /// What the sources of one host share. See the module documentation.
 pub(crate) struct Guard {
     key: FingerprintKey,
-    turn: Arc<tokio::sync::Mutex<()>>,
     record: Mutex<Record>,
-}
-
-#[derive(Default)]
-struct Record {
-    /// Credentials sent without a clear answer since the host last accepted one, by the camera
-    /// they were sent for.
-    unconfirmed: HashMap<CameraId, u32>,
-    /// When the latest of them was known to have no answer.
-    last: Option<Instant>,
-    /// Newest first; at most [`MAX_REFUSED`] per camera.
-    refused: Vec<Refusal>,
-    /// How many refusals there were.
-    refusals: u64,
-    /// What `refusals` was when the camera last had a login accepted: the ones up to there are over
-    /// for it.
-    over: HashMap<CameraId, u64>,
-}
-
-struct Refusal {
-    /// The camera the credential was sent for.
-    camera: CameraId,
-    credential: Fingerprint,
-    number: u64,
-}
-
-impl Record {
-    fn unconfirmed(&self) -> u32 {
-        self.unconfirmed
-            .values()
-            .fold(0, |sum, n| sum.saturating_add(*n))
-    }
-
-    /// The refusals that hold `camera` back.
-    fn refused_for<'a>(&'a self, camera: &CameraId) -> impl Iterator<Item = &'a Refusal> {
-        let over = self.over.get(camera).copied().unwrap_or(0);
-        self.refused.iter().filter(move |r| r.number > over)
-    }
-
-    fn refuse(&mut self, camera: &CameraId, credential: Fingerprint) {
-        self.refusals = self.refusals.saturating_add(1);
-        let refusal = Refusal {
-            camera: camera.clone(),
-            credential,
-            number: self.refusals,
-        };
-        self.refused.insert(0, refusal);
-        let mut kept = 0_usize;
-        self.refused.retain(|r| {
-            kept = kept.saturating_add(usize::from(r.camera == *camera));
-            r.camera != *camera || kept <= MAX_REFUSED
-        });
-    }
-
-    fn accept(&mut self, camera: &CameraId, credential: Option<Fingerprint>) {
-        self.unconfirmed.clear();
-        self.over.insert(camera.clone(), self.refusals);
-        self.refused
-            .retain(|r| !credential.is_some_and(|c| c.same(&r.credential)));
-    }
-
-    fn add_unconfirmed(&mut self, camera: &CameraId, sent: u32) {
-        if sent > 0 {
-            let count = self.unconfirmed.entry(camera.clone()).or_default();
-            *count = count.saturating_add(sent);
-            self.last = Some(Instant::now());
-        }
-    }
+    /// Wakes the waiting sources when the turn is free or one of them is gone.
+    changed: Notify,
 }
 
 /// How often a driver sends a credential without a clear answer; see
@@ -154,9 +94,9 @@ pub(super) struct Seat {
 /// The current attempt of a source, and what outlives it.
 #[derive(Default)]
 struct Attempt {
-    /// Held from before the credential is read until the attempt has ended.
-    turn: Option<OwnedMutexGuard<()>>,
-    /// The credential was given to the driver in this turn.
+    /// It has the turn of the host, from before the credential is read until it has ended.
+    has_turn: bool,
+    /// The credential was given to the driver in this attempt.
     given: bool,
     /// How many credentials the attempt may send.
     allowed: u32,
@@ -164,8 +104,8 @@ struct Attempt {
     asked: u32,
     /// The latest credential that was given, until it is refused.
     offered: Option<Fingerprint>,
-    /// The log says that another camera of the host was refused with the stored credential.
-    held_back: bool,
+    /// The stored credential, if the log says that another camera of the host was refused with it.
+    held_back: Option<Fingerprint>,
 }
 
 impl Attempt {
@@ -187,9 +127,32 @@ pub(super) enum Outcome {
     Unconfirmed(u32),
 }
 
+/// Where a host stands after an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Standing {
+    /// The logins of all its cameras without a clear answer.
+    pub(super) unanswered: u32,
+    /// The next login of this camera waits.
+    pub(super) waits: bool,
+}
+
 /// The stored credential was refused, for this camera or for another one of the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Refused;
+
+/// A source in the line of its host. Dropped, it leaves the line.
+struct Place<'a> {
+    guard: &'a Guard,
+    number: u64,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        lock(&self.guard.record).leave(self.number);
+        // It may have been the next one.
+        self.guard.changed.notify_waiters();
+    }
+}
 
 impl Seat {
     pub(super) fn new(camera: CameraId, guard: Arc<Guard>, limits: Limits) -> Self {
@@ -204,18 +167,27 @@ impl Seat {
     /// Waits until this source may send a credential, and keeps the others from it until
     /// [`Self::settle`] or [`Self::abandon`]. Dropped, it gives up its place.
     pub(super) async fn take_turn(&self) {
-        let turn = Arc::clone(&self.guard.turn).lock_owned().await;
-        let until = {
-            let record = lock(&self.guard.record);
-            let slowed = record.unconfirmed() >= self.limits.quick;
-            record.last.filter(|_| slowed)
-        }
-        .and_then(|last| last.checked_add(self.limits.wait));
-        if let Some(until) = until {
-            tokio::time::sleep_until(until).await;
+        let place = Place {
+            guard: &self.guard,
+            number: lock(&self.guard.record).arrive(&self.camera, self.limits),
+        };
+        loop {
+            // Made before the question, so that no change after the answer is missed.
+            let changed = self.guard.changed.notified();
+            let turn = lock(&self.guard.record).ask(place.number, Instant::now());
+            match turn {
+                Turn::Yours => break,
+                Turn::NotBefore(time) => {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(time) => {}
+                        () = changed => {}
+                    }
+                }
+                Turn::Later => changed.await,
+            }
         }
         let mut attempt = lock(&self.attempt);
-        attempt.turn = Some(turn);
+        attempt.has_turn = true;
         attempt.given = false;
         attempt.asked = 0;
     }
@@ -223,29 +195,31 @@ impl Seat {
     /// Whether `credential` may be given to the driver, and then how often it may be sent.
     pub(super) fn offer(&self, credential: &Credential) -> Result<(), Refused> {
         let fingerprint = self.guard.key.fingerprint(credential);
+        let is_it = |other: Option<Fingerprint>| other.is_some_and(|o| o.same(&fingerprint));
         let record = lock(&self.guard.record);
         let mut attempt = lock(&self.attempt);
-        let mut refused = record.refused_for(&self.camera);
-        if let Some(refusal) = refused.find(|r| r.credential.same(&fingerprint)) {
-            if refusal.camera != self.camera && !std::mem::replace(&mut attempt.held_back, true) {
-                tracing::warn!(camera = %self.camera, refused_for = %refusal.camera, "the host of the camera refused the same login for another camera; the event source does not send it until the stored credential of the camera changes");
+        let verdict = record.verdict(&self.camera, &fingerprint, Instant::now());
+        attempt.allowed = match &verdict {
+            Verdict::Send => record.allowed(&self.camera, self.limits),
+            Verdict::Recheck => 1,
+            Verdict::RefusedHere => return Err(Refused),
+            Verdict::RefusedFor(other) => {
+                if !is_it(attempt.held_back.replace(fingerprint)) {
+                    tracing::warn!(camera = %self.camera, refused_for = %other, "the host of the camera refused the same login for another camera; the event source does not send it until the stored credential of the camera changes or the host accepts that login again");
+                }
+                return Err(Refused);
             }
-            return Err(Refused);
-        }
-        let again = attempt.offered.is_some_and(|o| o.same(&fingerprint));
-        let mut refused = record.refused_for(&self.camera);
-        let was_refused = attempt.held_back || refused.any(|r| r.camera == self.camera);
-        if was_refused && !again {
+        };
+        let was_held_back = attempt.held_back.take();
+        if verdict == Verdict::Recheck {
+            tracing::info!(camera = %self.camera, "the event source sends the login that the host refused for another camera once more, because the host had accepted it for this one");
+        } else if was_held_back.is_some_and(|h| !h.same(&fingerprint))
+            || (record.was_refused(&self.camera) && !is_it(attempt.offered))
+        {
             tracing::info!(camera = %self.camera, "the stored credential of the camera changed; its event source tries it");
         }
-        attempt.held_back = false;
         attempt.offered = Some(fingerprint);
         attempt.given = true;
-        attempt.allowed = self
-            .limits
-            .quick
-            .saturating_sub(record.unconfirmed())
-            .max(1);
         Ok(())
     }
 
@@ -260,37 +234,63 @@ impl Seat {
     }
 
     /// The attempt has ended: the next source may go on. Without an attempt it changes nothing.
-    /// Returns the unconfirmed logins of the host.
-    pub(super) fn settle(&self, outcome: Outcome) -> u32 {
+    pub(super) fn settle(&self, outcome: Outcome) -> Standing {
+        let now = Instant::now();
         let mut record = lock(&self.guard.record);
         let mut attempt = lock(&self.attempt);
+        let offered = attempt.offered;
         match outcome {
             // A metered camera that asked for no login says nothing about the earlier ones.
             Outcome::Connected if self.limits.metered && attempt.logins_asked() == 0 => {}
-            Outcome::Connected => record.accept(&self.camera, attempt.offered),
-            Outcome::LoggedIn => record.unconfirmed.clear(),
+            Outcome::Connected => record.accept(&self.camera, offered),
+            Outcome::LoggedIn => record.log_in(&self.camera, offered),
             Outcome::Refused => {
-                record.unconfirmed.remove(&self.camera);
                 if let Some(refused) = attempt.offered.take() {
-                    record.refuse(&self.camera, refused);
+                    let sent = attempt.logins_asked().max(1);
+                    let next = now.checked_add(self.limits.wait);
+                    record.refuse(&self.camera, refused, sent, next, now);
                 }
             }
             // The driver counts a request that the meter then stopped.
             Outcome::Unconfirmed(sent) => {
-                record.add_unconfirmed(&self.camera, sent.min(attempt.allowed));
+                record.no_answer(&self.camera, sent.min(attempt.allowed), now);
             }
         }
-        attempt.turn = None;
-        record.unconfirmed()
+        self.end(&mut record, &mut attempt, offered, now);
+        Standing {
+            unanswered: record.unanswered(),
+            waits: record.hold(&self.camera, self.limits).is_some(),
+        }
     }
 
     /// The source was stopped, dropped or has panicked. An attempt that was under way may have sent
     /// its credential, so it counts.
     pub(super) fn abandon(&self) {
+        let now = Instant::now();
         let mut record = lock(&self.guard.record);
         let mut attempt = lock(&self.attempt);
-        if attempt.turn.take().is_some() && attempt.given {
-            record.add_unconfirmed(&self.camera, attempt.logins_asked().max(1));
+        if attempt.given {
+            record.no_answer(&self.camera, attempt.logins_asked().max(1), now);
+        }
+        let offered = attempt.offered;
+        self.end(&mut record, &mut attempt, offered, now);
+    }
+
+    /// Gives the turn up. `offered` is the credential the attempt had, if it was given one.
+    fn end(
+        &self,
+        record: &mut Record,
+        attempt: &mut Attempt,
+        offered: Option<Fingerprint>,
+        now: Instant,
+    ) {
+        let given = std::mem::take(&mut attempt.given);
+        if let Some(offered) = offered.filter(|_| given) {
+            record.put_off(&offered, now.checked_add(self.limits.wait));
+        }
+        if std::mem::take(&mut attempt.has_turn) {
+            record.release();
+            self.guard.changed.notify_waiters();
         }
     }
 }

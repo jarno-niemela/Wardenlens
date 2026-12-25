@@ -68,6 +68,7 @@ fn an_attempt_may_send_what_the_host_has_left() {
             b.take_turn().await;
             b.offer(&password("p")).unwrap();
             let count = b.settle(Outcome::Unconfirmed(2));
+            let count = count.unanswered;
             assert_eq!(count, unconfirmed + u32::try_from(logins).unwrap());
         }
     });
@@ -93,7 +94,8 @@ fn an_abandoned_attempt_counts_what_it_may_have_sent() {
             }
             a.abandon();
             a.abandon();
-            assert_eq!(a.settle(Outcome::Unconfirmed(0)), count, "{given} {asked}");
+            let host = a.settle(Outcome::Unconfirmed(0));
+            assert_eq!(host.unanswered, count, "{given} {asked}");
         }
     });
 }
@@ -107,10 +109,11 @@ fn a_refusal_ends_the_count_of_its_own_camera() {
     a.offer(&password("p")).unwrap();
     a.settle(Outcome::Unconfirmed(1));
     b.offer(&password("q")).unwrap();
-    assert_eq!(b.settle(Outcome::Unconfirmed(1)), 2);
-    assert_eq!(b.settle(Outcome::Refused), 1);
-    assert_eq!(a.settle(Outcome::Connected), 1, "no login was asked for");
-    assert_eq!(a.settle(Outcome::LoggedIn), 0);
+    let unanswered = |seat: &Seat, outcome| seat.settle(outcome).unanswered;
+    assert_eq!(unanswered(&b, Outcome::Unconfirmed(1)), 2);
+    assert_eq!(unanswered(&b, Outcome::Refused), 1);
+    assert_eq!(unanswered(&a, Outcome::Connected), 1, "no login was asked");
+    assert_eq!(unanswered(&a, Outcome::LoggedIn), 0);
 }
 
 /// Who may send what after "p" was refused for camera a: nobody, until the host has accepted another
@@ -149,7 +152,25 @@ fn the_refusals_of_one_camera_do_not_push_out_those_of_another() {
         b.settle(Outcome::Refused);
     }
     assert_eq!(b.offer(&password("a")), Err(Refused));
-    assert_eq!(lock(&guard.record).refused.len(), 1 + MAX_REFUSED);
+    assert_eq!(lock(&guard.record).refusals_kept(), 1 + 8);
+}
+
+/// The same credential refused again, after another one was accepted in between, takes no second
+/// place: it does not push out the refusals that hold the others back.
+#[test]
+fn a_credential_refused_again_and_again_takes_one_place() {
+    guarded(true, || async {
+        let guard = guard();
+        let (a, b) = (seat("cam-a", &guard), seat("cam-b", &guard));
+        attempt(&a, "first", Outcome::Refused).await;
+        for _ in 0..10 {
+            attempt(&a, "good", Outcome::Connected).await;
+            attempt(&a, "bad", Outcome::Refused).await;
+        }
+        assert_eq!(b.offer(&password("first")), Err(Refused));
+        assert_eq!(b.offer(&password("bad")), Err(Refused));
+        assert_eq!(lock(&guard.record).refusals_kept(), 2);
+    });
 }
 
 /// A camera whose login another one was refused with says so once, that the login changed once, and
@@ -177,4 +198,295 @@ fn a_held_back_camera_logs_each_change_once() {
         assert_eq!(b.offer(&password(stored)).is_ok(), given, "{stored}");
         assert_eq!(lines(), want, "{stored}: {}", log.text());
     }
+}
+
+/// Takes a turn, with a credential, and settles it.
+async fn attempt(seat: &Seat, credential: &str, outcome: Outcome) -> Standing {
+    seat.take_turn().await;
+    seat.offer(&password(credential)).unwrap();
+    assert!(seat.may_ask() && seat.may_ask());
+    seat.settle(outcome)
+}
+
+/// The sources that wait, one per name in the order given, and the names in the order they get the
+/// turn. Each ends its attempt without a login.
+struct Line {
+    waiting: Vec<tokio::task::JoinHandle<()>>,
+    got: tokio::sync::mpsc::UnboundedReceiver<(String, Instant)>,
+}
+
+impl Line {
+    async fn of(guard: &Arc<Guard>, names: &[&str]) -> Self {
+        let (turns, got) = tokio::sync::mpsc::unbounded_channel();
+        let mut waiting = Vec::new();
+        for name in names {
+            let (seat, turns, name) = (seat(name, guard), turns.clone(), (*name).to_owned());
+            waiting.push(tokio::spawn(async move {
+                seat.take_turn().await;
+                turns.send((name, Instant::now())).unwrap();
+                seat.settle(Outcome::Unconfirmed(0));
+            }));
+            tokio::task::yield_now().await;
+        }
+        Self { waiting, got }
+    }
+
+    async fn order(mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        while let Some((name, _)) = self.got.recv().await {
+            names.push(name);
+        }
+        names
+    }
+}
+
+/// When the turn is free: first who was accepted, then who is new, then who failed the longest ago,
+/// whatever the order they asked in; and nobody before the wait is over.
+#[test]
+fn the_next_source_is_chosen_when_the_wait_is_over() {
+    guarded(true, || async {
+        let guard = guard();
+        let step = Duration::from_secs(1);
+        attempt(&seat("good-1", &guard), "p", Outcome::Connected).await;
+        attempt(&seat("good-2", &guard), "p", Outcome::Connected).await;
+        attempt(&seat("old", &guard), "p", Outcome::Unconfirmed(1)).await;
+        tokio::time::advance(step).await;
+        attempt(&seat("late", &guard), "p", Outcome::Unconfirmed(1)).await;
+        let start = Instant::now();
+        let mut line = Line::of(
+            &guard,
+            &["late", "new-1", "good-2", "old", "new-2", "good-1"],
+        )
+        .await;
+        let (name, at) = line.got.recv().await.unwrap();
+        assert_eq!((name.as_str(), at - start), ("good-2", LIMITS.wait));
+        assert_eq!(
+            line.order().await,
+            ["good-1", "new-1", "new-2", "old", "late"]
+        );
+        assert_eq!(lock(&guard.record).waiting(), 0);
+    });
+}
+
+/// The next source is dropped while it waits, for the turn or for the time: the one after it goes on,
+/// and nothing of the dropped one is left.
+#[test]
+fn a_dropped_waiter_leaves_no_trace() {
+    guarded(true, || async {
+        for slowed in [false, true] {
+            let guard = guard();
+            let holder = seat("holder", &guard);
+            if slowed {
+                attempt(&holder, "p", Outcome::Unconfirmed(2)).await;
+            } else {
+                holder.take_turn().await;
+            }
+            let line = Line::of(&guard, &["a", "b", "c"]).await;
+            assert_eq!(lock(&guard.record).waiting(), 3);
+            line.waiting[0].abort();
+            tokio::task::yield_now().await;
+            assert_eq!(lock(&guard.record).waiting(), 2);
+            holder.settle(Outcome::Unconfirmed(0));
+            assert_eq!(line.order().await, ["b", "c"], "{slowed}");
+        }
+    });
+}
+
+/// The next source is woken for its turn and dropped before it takes it: the one after it is not
+/// forgotten.
+#[test]
+fn a_waiter_dropped_after_its_wake_up_passes_the_turn_on() {
+    guarded(true, || async {
+        let guard = guard();
+        let holder = seat("holder", &guard);
+        holder.take_turn().await;
+        let (a, b) = (seat("a", &guard), seat("b", &guard));
+        let mut first = Box::pin(a.take_turn());
+        let mut second = Box::pin(b.take_turn());
+        assert!(poll_once(first.as_mut()).is_pending());
+        assert!(poll_once(second.as_mut()).is_pending());
+        holder.settle(Outcome::Unconfirmed(0));
+        // Not its turn while the other one is there.
+        assert!(poll_once(second.as_mut()).is_pending());
+        drop(first);
+        second.await;
+    });
+}
+
+fn poll_once(future: std::pin::Pin<&mut impl Future<Output = ()>>) -> std::task::Poll<()> {
+    future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
+/// A source that waits for the time goes on at once when a login is accepted meanwhile. Only a
+/// camera that its own refusals do not slow can send one then.
+#[test]
+fn an_accepted_login_ends_the_wait_of_a_source_that_sleeps() {
+    guarded(true, || async {
+        let guard = guard();
+        let fixed = seat("fixed", &guard);
+        attempt(&fixed, "p", Outcome::Refused).await;
+        attempt(&fixed, "q", Outcome::Refused).await;
+        let mut line = Line::of(&guard, &["new"]).await;
+        assert!(line.got.try_recv().is_err());
+        let start = Instant::now();
+        attempt(&fixed, "r", Outcome::Connected).await;
+        line.got.recv().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    });
+}
+
+/// The login that finds out whether the host still refuses is one credential, also where an attempt
+/// may send two, and any end of its attempt but an answer puts the next one off by the wait.
+#[test]
+fn a_recheck_is_one_login_and_is_used_up_by_its_attempt() {
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Settled(Outcome),
+        Abandoned,
+    }
+    guarded(true, || async {
+        let ends = [
+            End::Settled(Outcome::Unconfirmed(0)),
+            End::Settled(Outcome::Unconfirmed(1)),
+            End::Settled(Outcome::LoggedIn),
+            End::Abandoned,
+        ];
+        for end in ends {
+            let (guard, p) = (guard(), password("p"));
+            let (a, b, c) = (
+                seat("cam-a", &guard),
+                seat("cam-b", &guard),
+                seat("cam-c", &guard),
+            );
+            attempt(&b, "p", Outcome::Connected).await;
+            attempt(&c, "p", Outcome::Connected).await;
+            attempt(&a, "p", Outcome::Refused).await;
+            let almost = LIMITS.wait.checked_sub(Duration::from_millis(1)).unwrap();
+            tokio::time::advance(almost).await;
+            assert_eq!(b.offer(&p), Err(Refused), "too early");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            // An accepted login of another credential, so that the host has two left.
+            attempt(&seat("cam-d", &guard), "q", Outcome::Connected).await;
+            b.take_turn().await;
+            assert_eq!(b.offer(&p), Ok(()), "{end:?}");
+            assert_eq!((0..5).filter(|_| b.may_ask()).count(), 2, "{end:?}");
+            match end {
+                End::Settled(outcome) => {
+                    b.settle(outcome);
+                }
+                End::Abandoned => b.abandon(),
+            }
+            assert_eq!(c.offer(&p), Err(Refused), "{end:?}");
+            tokio::time::advance(almost).await;
+            assert_eq!(c.offer(&p), Err(Refused), "{end:?}");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(a.offer(&p), Err(Refused), "{end:?}");
+            assert_eq!(c.offer(&p), Ok(()), "{end:?}");
+        }
+    });
+}
+
+/// A login that was accepted after all is free for the siblings and stays refused for the camera it
+/// was refused for, until that one has another login accepted.
+#[test]
+fn a_recheck_that_is_accepted_does_not_free_the_refused_camera() {
+    guarded(true, || async {
+        let (guard, p) = (guard(), password("p"));
+        let (a, b, c) = (
+            seat("cam-a", &guard),
+            seat("cam-b", &guard),
+            seat("cam-c", &guard),
+        );
+        attempt(&b, "p", Outcome::Connected).await;
+        attempt(&a, "p", Outcome::Refused).await;
+        tokio::time::advance(LIMITS.wait).await;
+        attempt(&b, "p", Outcome::Connected).await;
+        assert_eq!((a.offer(&p), c.offer(&p)), (Err(Refused), Ok(())));
+        // A refusal after that is a new one: it may be found out again.
+        attempt(&c, "p", Outcome::Refused).await;
+        assert_eq!(b.offer(&p), Err(Refused));
+        tokio::time::advance(LIMITS.wait).await;
+        assert_eq!(b.offer(&p), Ok(()));
+        attempt(&a, "q", Outcome::Connected).await;
+        assert_eq!(a.offer(&p), Ok(()), "it had another one accepted");
+    });
+}
+
+/// Two refusals of a login are final for all, whichever cameras they were for.
+#[test]
+fn a_second_refusal_is_final_for_every_camera() {
+    guarded(true, || async {
+        for same_camera in [true, false] {
+            let (guard, p) = (guard(), password("p"));
+            let (a, b, c) = (
+                seat("cam-a", &guard),
+                seat("cam-b", &guard),
+                seat("cam-c", &guard),
+            );
+            attempt(&b, "p", Outcome::Connected).await;
+            attempt(&c, "p", Outcome::Connected).await;
+            attempt(&a, "p", Outcome::Refused).await;
+            if same_camera {
+                // That frees the login for this camera only.
+                attempt(&a, "q", Outcome::Connected).await;
+                attempt(&a, "p", Outcome::Refused).await;
+            } else {
+                tokio::time::advance(LIMITS.wait).await;
+                attempt(&b, "p", Outcome::Refused).await;
+            }
+            tokio::time::advance(LIMITS.wait * 100).await;
+            for seat in [&a, &b, &c] {
+                assert_eq!(seat.offer(&p), Err(Refused), "{same_camera}");
+            }
+        }
+    });
+}
+
+/// Every login of the refused attempt counts for the siblings, and those before it that got no
+/// answer still do; the camera itself starts at zero.
+#[test]
+fn a_refusal_counts_for_the_siblings_with_what_came_before_it() {
+    guarded(true, || async {
+        for (before, asked, failed) in [(0, 1, 1), (1, 1, 2), (0, 2, 2)] {
+            let guard = guard();
+            let (a, b) = (seat("cam-a", &guard), seat("cam-b", &guard));
+            if before > 0 {
+                attempt(&a, "p", Outcome::Unconfirmed(before)).await;
+            }
+            a.take_turn().await;
+            a.offer(&password("p")).unwrap();
+            assert_eq!((0..=asked).filter(|_| a.may_ask()).count(), 1 + asked);
+            assert!(!a.settle(Outcome::Refused).waits, "{before} {asked}");
+            let start = Instant::now();
+            a.take_turn().await;
+            a.settle(Outcome::Unconfirmed(0));
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            b.take_turn().await;
+            let waited = start.elapsed();
+            assert_eq!(waited == LIMITS.wait, failed >= 2, "{before} {asked}");
+        }
+    });
+}
+
+/// A camera that was held back sends the login once the host accepts it again. Its log does not call
+/// that a change of the stored credential.
+#[test]
+fn a_freed_login_is_not_logged_as_a_changed_one() {
+    guarded(true, || async {
+        let log = crate::test_support::ThreadLog::start();
+        let guard = guard();
+        let (a, b, c) = (
+            seat("cam-a", &guard),
+            seat("cam-b", &guard),
+            seat("cam-c", &guard),
+        );
+        attempt(&b, "p", Outcome::Connected).await;
+        attempt(&a, "p", Outcome::Refused).await;
+        assert_eq!(c.offer(&password("p")), Err(Refused));
+        tokio::time::advance(LIMITS.wait).await;
+        attempt(&b, "p", Outcome::Connected).await;
+        assert_eq!(log.matching(&["INFO", "cam-b", "once more"]).len(), 1);
+        attempt(&c, "p", Outcome::Connected).await;
+        assert!(log.matching(&["changed;"]).is_empty(), "{}", log.text());
+    });
 }

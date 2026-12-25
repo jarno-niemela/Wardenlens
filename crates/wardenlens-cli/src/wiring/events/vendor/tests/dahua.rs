@@ -6,7 +6,7 @@ use super::*;
 use crate::test_support::cgi_peer::Peer;
 
 /// The channel the source listens to.
-const INDEX: u32 = 1;
+pub(super) const INDEX: u32 = 1;
 
 pub(super) fn target(camera: &str) -> wardenlens_dahua::Target {
     wardenlens_dahua::Target::new(

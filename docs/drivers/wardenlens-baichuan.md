@@ -189,10 +189,14 @@ session to binary mode (note 4), and on a message 33 ends the session, which is 
   The unconfirmed logins of the replaced sessions still count ("Several cameras on one host"). A refused login stays refused.
 - **Several cameras on one host** (the channels of a recorder) and port share their logins, because a host may lock a source address: one
   attempt at a time, from before the credential is read until the source is connected or has failed; a credential that was refused for one is
-  not sent for another (a warning says so); and logins without an answer are counted for the host, so from the third in a row on
-  (`MAX_QUICK_UNCONFIRMED_LOGINS`) the next one, of whichever camera, comes 15 minutes later (`UNCONFIRMED_LOGIN_WAIT`). An accepted login ends
-  the count. One that hangs holds the others up for `REPLY_TIMEOUT` (10 s); steps that are each answered late add up. The limit of 4 logins in
-  60 s stays one per session, so more cameras than that can log in at once when their logins are accepted (ADR 0012 5.4, amended by #784).
+  not sent for another (a warning says so), except once, 15 minutes later, by a camera whose latest login was accepted with it; and failed
+  logins (without an answer, or refused for another camera) are counted for the host, so from the third in a row on
+  (`MAX_QUICK_UNCONFIRMED_LOGINS`) the next one, of whichever camera, comes 15 minutes later (`UNCONFIRMED_LOGIN_WAIT`). An accepted login whose
+  source connects ends the count.
+  **What a sibling that never answers costs:** a camera that was connected before is next when the wait is over, so it waits for the attempt
+  under way (`REPLY_TIMEOUT`, 10 s; steps that are each answered late add up) and one wait of 15 minutes, however many such siblings there are.
+  One that never connected yet goes after those that were not tried either: 10 s with one, 31 minutes with 4, 3.3 hours with 15. The limit of
+  4 logins in 60 s stays one per session, so more cameras than that can log in at once when their logins are accepted (ADR 0012 5.4, amended by #784).
 - **Credential.** `cam:<id>:credential`, read from the vault at every attempt, so a changed one needs no restart. The key
   file and the vault are opened for each read. Reads run on the blocking pool, **one at a time** in the process, and a read
   waits at most 4 s, its turn included (`LOOKUP_WAIT`). Then the vault counts as busy: a failure of kind `Other`, so the
@@ -257,7 +261,7 @@ credential. Each test names its note section in a comment.
 | `crates/wardenlens-baichuan/tests/adversary.rs` | verifier tests: status case, idle events, second root, `+80`, `Debug` of a login frame |
 | `crates/wardenlens-baichuan/tests/adversary_r2.rs` | verifier tests: non-XML spaces in numbers and outside the root, declaration after whitespace, whitespace cap boundary, CDATA beside children, child-lookup cost ratios (TEST-5(c): alternating samples, minimum of seven, 1 ms floor, bound 10x) |
 | `crates/wardenlens-baichuan/tests/source/` | the session against a scripted in-memory camera built from the codec, on a paused clock: `events.rs` (7.3, 7.2, 4, 10.1), `login.rs` (6.1, 6.2, 5.1, 9.1, 9.3, 3.3, 3.4, every ending of the source), `liveness.rs` (7.6, 7.7, timeouts, backoff, a dripping peer), `lockout.rs` (6.1 step 4, 3.2, 3.3: every reply that ends the source, and exact login times over a simulated day), `adversary_317.rs` (verifier tests), `hostile.rs` (3.6, 10.2, truncation at every byte, the frame rate, a flood, arbitrary input) |
-| `crates/wardenlens-cli/src/wiring/events/baichuan/tests.rs`, `crates/wardenlens-cli/src/commands/serve/sources/tests.rs`, `crates/wardenlens-cli/src/wiring/tests/baichuan_783.rs` | the session as `serve` runs it, against a fake camera built from the codec (6.1, 7.2, 7.3, 7.7), in memory and on loopback |
+| `crates/wardenlens-cli/src/wiring/events/vendor/tests.rs`, `crates/wardenlens-cli/src/commands/serve/sources/tests.rs`, `crates/wardenlens-cli/src/wiring/tests/baichuan_783.rs` | the session as `serve` runs it, against a fake camera built from the codec (6.1, 7.2, 7.3, 7.7), in memory and on loopback |
 
 The empty-password key vector was computed with `openssl enc -aes-128-cfb` from the key string of note 9.3, independent of
 the crate.

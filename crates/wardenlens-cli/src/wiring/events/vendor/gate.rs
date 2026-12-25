@@ -3,7 +3,8 @@
 //! [`Gate`] sits between the driver and the real [`CredentialSource`]. The driver reads the
 //! credential at every connect attempt before it asks for a connection, so this is the one place
 //! every attempt passes: here it waits for its turn at the host ([`Seat`]), and a refused credential
-//! gives an error, so nothing is dialled.
+//! gives an error, so nothing is dialled. What the host refused for another camera, and when it may
+//! be sent once more, is in [`super::hosts`].
 //!
 //! A refusal is forgotten only when the camera has accepted another credential: one that was stored
 //! and never tried, or was refused as well, does not free an older one.

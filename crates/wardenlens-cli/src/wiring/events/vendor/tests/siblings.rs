@@ -158,12 +158,13 @@ fn a_wrong_credential_of_five_channels_is_sent_once() {
     });
 }
 
-/// A sibling with another credential may try it: each once, one at a time.
+/// A sibling with another credential may try it: each once, one at a time. The refusals of the others
+/// count for it, so from the driver's limit on it waits.
 #[test]
-fn different_wrong_credentials_are_each_sent_once_and_one_at_a_time() {
+fn different_wrong_credentials_are_each_sent_once_and_within_the_limit() {
     guarded(true, || async {
         for vendor in VENDORS {
-            let password = |channel| ["pass-0", "pass-1", "pass-0", "pass-2", "pass-1"][channel];
+            let password = |channel| ["pass-0", "pass-1", "pass-0", "pass-2", "pass-3"][channel];
             let site = Site::start(
                 vendor,
                 &guard_at(&hosts(), HOST),
@@ -171,9 +172,153 @@ fn different_wrong_credentials_are_each_sent_once_and_one_at_a_time() {
                 password,
             );
             sleep(Duration::from_hours(2)).await;
-            assert_eq!(site.logins().len(), 3, "{vendor:?}");
+            let logins = site.logins();
+            assert_eq!(logins.len(), 4, "{vendor:?}");
             assert_eq!(site.seen.lock().unwrap().most_unanswered, 1);
+            for (n, pair) in logins.windows(2).enumerate() {
+                let waits = pair[1].1 - pair[0].1 >= PERIOD;
+                assert_eq!(waits, n + 1 >= vendor.quick(), "{vendor:?} {n}");
+            }
             site.end();
+        }
+    });
+}
+
+/// The refusals of a camera do not slow the camera itself, whose next credential is another one,
+/// but they slow a sibling with a credential of its own; an accepted login ends that.
+#[test]
+fn a_changed_credential_is_tried_at_once_and_its_refusals_slow_the_siblings() {
+    guarded(true, || async {
+        for (vendor, accepted) in VENDORS.into_iter().flat_map(|v| [(v, false), (v, true)]) {
+            let guard = guard_at(&hosts(), HOST);
+            let mut first = vendor.rig_at(&guard, "cam-0", false);
+            for password in ["pass-1", "pass-2", "pass-3", "pass-4"] {
+                first.store(USER, password);
+                let start = Instant::now();
+                vendor.login(&mut first, password).await.refuse().await;
+                assert!(start.elapsed() <= Duration::from_secs(31), "{vendor:?}");
+            }
+            let mut second = vendor.rig_at(&guard, "cam-1", false);
+            settle().await;
+            let start = Instant::now();
+            assert!(second.cameras.try_recv().is_err(), "it waits");
+            if accepted {
+                first.store(USER, "pass-5");
+                let mut camera = vendor.login(&mut first, "pass-5").await;
+                camera.accept().await;
+                first.connected().await;
+                drop(vendor.login(&mut second, PASSWORD).await);
+                assert!(start.elapsed() <= Duration::from_secs(31), "{vendor:?}");
+            } else {
+                drop(vendor.login(&mut second, PASSWORD).await);
+                assert_eq!(start.elapsed().as_secs(), PERIOD.as_secs());
+            }
+            first.end().await;
+            second.end().await;
+        }
+    });
+}
+
+/// Five connected channels of one login.
+async fn five_connected(vendor: Vendor, guard: &Arc<Guard>) -> (Vec<Rig>, Vec<Peers>) {
+    let (mut rigs, mut open) = (Vec::new(), Vec::new());
+    for channel in 0..CHANNELS {
+        let mut rig = vendor.rig_at(guard, &format!("cam-{channel}"), false);
+        let mut camera = vendor.login(&mut rig, PASSWORD).await;
+        camera.accept().await;
+        rig.connected().await;
+        rigs.push(rig);
+        open.push(camera);
+    }
+    (rigs, open)
+}
+
+type Peers = Asked<DuplexStream>;
+
+/// The next login that any of the sources sends within six hours.
+async fn next_login(
+    vendor: Vendor,
+    rigs: &mut [Rig],
+    password: &str,
+) -> Option<(usize, Instant, Peers)> {
+    for _ in 0..6 * 60 * 60 {
+        for (channel, rig) in rigs.iter_mut().enumerate() {
+            if let Ok(wire) = rig.cameras.try_recv() {
+                let asked = vendor.login_on(wire, rig, password).await;
+                return Some((channel, Instant::now(), asked));
+            }
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    None
+}
+
+/// The gap between two logins that wait for each other: 15 minutes, and at most the longest retry
+/// delay more.
+fn one_period(from: Instant, to: Instant) -> bool {
+    let gap = to.duration_since(from);
+    gap >= PERIOD && gap.saturating_sub(PERIOD) <= Duration::from_secs(32)
+}
+
+/// Acceptance: the password of a recorder with five connected channels is changed. That costs two
+/// refused logins, 15 minutes apart, whether the channels lose their connections together or one
+/// by one, and nothing more until the stored credential changes.
+#[test]
+fn a_changed_password_of_five_connected_channels_costs_two_refused_logins() {
+    guarded(true, || async {
+        for (vendor, together) in VENDORS.into_iter().flat_map(|v| [(v, true), (v, false)]) {
+            let (mut rigs, mut open) = five_connected(vendor, &guard_at(&hosts(), HOST)).await;
+            open.truncate(if together { 0 } else { CHANNELS - 1 });
+            let (first, at, asked) = next_login(vendor, &mut rigs, PASSWORD).await.unwrap();
+            asked.refuse().await;
+            open.truncate(1);
+            let (second, again, asked) = next_login(vendor, &mut rigs, PASSWORD).await.unwrap();
+            asked.refuse().await;
+            open.clear();
+            assert_ne!(first, second);
+            assert!(one_period(at, again), "{vendor:?}: {:?}", again - at);
+            let third = next_login(vendor, &mut rigs, PASSWORD).await;
+            assert!(third.is_none(), "{vendor:?} {together}");
+            for rig in &mut rigs {
+                rig.store(USER, "pass-2");
+                rig.lost().await;
+            }
+            for _ in 0..CHANNELS {
+                let next = next_login(vendor, &mut rigs, "pass-2").await;
+                let (channel, _, mut camera) = next.unwrap();
+                camera.accept().await;
+                rigs[channel].connected().await;
+                open.push(camera);
+            }
+            for rig in rigs {
+                rig.end().await;
+            }
+        }
+    });
+}
+
+/// When the login that finds out whether the host still refuses gets no answer, the next camera
+/// that had it accepted tries, after another 15 minutes; each of them once.
+#[test]
+fn a_recheck_without_an_answer_leaves_one_to_each_other_connected_channel() {
+    guarded(true, || async {
+        for vendor in VENDORS {
+            let (mut rigs, open) = five_connected(vendor, &guard_at(&hosts(), HOST)).await;
+            drop(open);
+            let (channel, mut last, asked) = next_login(vendor, &mut rigs, PASSWORD).await.unwrap();
+            asked.refuse().await;
+            let mut tried = vec![channel];
+            while let Some((channel, at, asked)) = next_login(vendor, &mut rigs, PASSWORD).await {
+                assert!(one_period(last, at), "{vendor:?}: {:?}", at - last);
+                drop(asked);
+                last = at;
+                tried.push(channel);
+            }
+            tried.sort_unstable();
+            assert_eq!(tried, [0, 1, 2, 3, 4], "{vendor:?}");
+            for rig in rigs {
+                rig.end().await;
+            }
         }
     });
 }
@@ -227,7 +372,7 @@ fn five_channels_with_the_right_credential_connect_one_after_the_other() {
 }
 
 /// Acceptance: one channel that never gets an answer holds the others up for the driver's reply
-/// timeout, and its later attempts do not take them down.
+/// timeout when they connect for the first time, and its later attempts do not take them down.
 #[test]
 fn a_hanging_channel_holds_the_others_up_for_one_reply_timeout() {
     guarded(true, || async {
@@ -269,7 +414,7 @@ fn an_accepted_login_lets_the_others_go_on_without_a_wait() {
                 drop(vendor.login(rig, PASSWORD).await);
             }
             let start = Instant::now();
-            // The turns are handed out in the order the sources asked for them.
+            // The sources that were not tried yet go first, in the order they asked.
             let next = vendor.quick();
             let mut camera = vendor.login(&mut rigs[next], PASSWORD).await;
             assert!(start.elapsed() >= PERIOD, "{vendor:?}");

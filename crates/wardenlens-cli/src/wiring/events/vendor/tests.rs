@@ -27,6 +27,7 @@ use crate::test_support::baichuan_peer::{AES, Peer, XOR};
 use crate::test_support::{ThreadLog, guarded};
 
 mod adv_783;
+mod adv_784;
 mod both;
 mod dahua;
 mod denial;

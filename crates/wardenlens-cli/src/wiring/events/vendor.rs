@@ -7,7 +7,7 @@
 //!   admin retry (`POST /api/v1/cameras/{id}/driver-retry`) does not exist yet (#324); it would
 //!   clear the gate.
 //! * **The host.** The sources of one host and port take turns, do not send what the host refused to
-//!   another one, and count their logins without a clear answer together ([`hosts`]).
+//!   another one (but for one check later), and count their failed logins together ([`hosts`]).
 //! * **The lookup of the login** ([`OneAtATime`]) runs off this task, so a stop can abandon it.
 //! * **The log.** Logins the camera did not answer may lock its account, so each one is a warning;
 //!   a login below AES is a debug line (owner ruling of 2026-12-22: the home network is trusted).
@@ -229,10 +229,10 @@ impl<B: Build> VendorEvents<B> {
             Step::Yielded(Err(SourceError::CredentialsRefused)) => Outcome::Refused,
             _ => attempt,
         };
-        let count = self.seat.settle(outcome);
+        let host = self.seat.settle(outcome);
         if matches!(outcome, Outcome::Unconfirmed(1..)) {
-            let waits = count >= B::Driver::QUICK_LOGINS;
-            self.logins.unconfirmed(&self.camera, count, waits);
+            self.logins
+                .unconfirmed(&self.camera, host.unanswered, host.waits);
         }
     }
 

@@ -453,18 +453,35 @@ which has no revision; `vendor_accounts.credential_rev` is for vendor accounts o
 - **Amended by #784: one login guard per host.** A camera or recorder locks a source address, whatever the channel, so the vendor sources of
   one stored host (equal as core's `Host`) and port share their logins, in `serve`'s supervision and not in the driver crates:
   - **One attempt at a time.** An attempt has the turn from before the credential is read until the source is connected or the attempt has
-    failed, so no source sends a credential while another one's is unanswered. Turns go in the order of asking. A source that is stopped,
-    dropped or panics gives its turn up at once.
-  - **A refused credential** is sent by no source of the host. For each camera that ends when the host has accepted another login of
-    **that** camera after the refusal, or for all when it has accepted the refused credential after all. A source with another credential
-    may try it, once, in its turn. The 8 fingerprints are kept per refused camera.
-  - **Credentials sent without a clear answer** are counted for the host, with the limit and the wait of the driver (Baichuan 3, Dahua 2,
-    15 minutes). The count outlives a driver that a denial replaced. An accepted login ends it, and the others go on without a wait; a refusal
-    ends the part of its own camera only. An attempt that was cut off counts as if it had sent its credential.
-  - **Residuals.** A source holds the others up for as long as its attempt lasts: one that hangs for the driver's reply timeout (10 s), one that
-    answers each step just in time for the sum of the steps. Different wrong credentials at one host are refused once each, one right
-    after the other. The Digest nonce count stays one per source (#318). Two names of one host are two hosts. The ONVIF and RTSP logins do
-    not pass here.
+    failed, so no source sends a credential while another one's is unanswered. A source that is stopped, dropped or panics gives its turn up
+    at once.
+  - **Who is next** is decided when the turn is free and the wait below is over, not by the order of asking alone: first a source whose
+    latest login the host accepted, then one that has sent none, then the one whose latest login failed the longest ago; of equal ones the
+    first that asked. A source that waits does not hold the turn.
+  - **A refused credential** is sent by no source of the host, with one exception, the **re-check**: a camera whose own latest login was
+    accepted with that same credential may send it once more, 15 minutes (the wait of the driver) after the refusal at the earliest. It is one
+    for the whole host, and one login, also where an attempt could send two. Accepted, the credential is free for the siblings, while the
+    camera that was refused still does not send it. Refused, it is final for every source. An attempt without either answer uses the re-check
+    up, also when it made no connection: the next one comes 15 minutes later at the earliest, and a camera whose login had no clear answer is
+    not one that may do it any more, so each connected camera has at most one such login. So a changed password of a recorder with any number
+    of connected channels costs at most **two** refused logins, 15 minutes apart. For each camera a refusal is over, as before, when the host has
+    accepted another login of **that** camera after it. A source with another credential may try it, once, in its turn. The 8 fingerprints
+    are kept per refused camera.
+  - **Failed logins** are counted for the host, with the limit and the wait of the driver (Baichuan 3, Dahua 2, 15 minutes): those without a
+    clear answer and the refused ones. The count outlives a driver that a denial replaced. An accepted login ends it once its source is
+    connected, and the others go on without a wait. The refusals of a camera, and what it had sent without an answer before them, do not
+    count for that camera itself: its changed credential does not wait for them. An attempt that was cut off counts as if it had sent its
+    credential.
+  - **What a sibling costs.** A camera that was connected before and lost its connection waits for the attempt under way (10 s when it hangs, the
+    driver's reply timeout; the sum of the steps when each is answered just in time) and for one wait of 15 minutes, however many siblings
+    never answer. It is more only when other cameras that were connected before asked first and get no answer either, when a refused
+    camera's stored credential is changed during the wait and fails again, or when the credential itself was refused for a sibling (above).
+  - **Residuals.** A camera that never connected goes after the siblings that asked before it and were not tried either: one attempt for each,
+    and one wait for each from the limit on. With 4 such siblings that never answer it connects after 31 minutes (Baichuan) or 46 minutes
+    (Dahua), with 15 after 3.3 or 3.5 hours. A login that is accepted while its source does not connect (no subscription) does not end the
+    count of the siblings in every case. When every connected camera has used up its re-check without an answer, a credential that was refused
+    wrongly stays held back until it changes or the service restarts. The Digest nonce count stays one per source (#318). Two names of
+    one host are two hosts. The ONVIF and RTSP logins do not pass here.
 - **Residual:** if the vault (and with it the key) is lost, every fingerprint differs and each refused camera gets **one** extra authentication
   once (open risk 16).
 

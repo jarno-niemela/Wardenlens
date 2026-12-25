@@ -25,6 +25,14 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Asked<S> {
         }
     }
 
+    /// Motion on the channel of the source.
+    pub(super) async fn motion(&mut self, on: bool) {
+        match self {
+            Self::Baichuan(peer, _) => peer.motion(on).await,
+            Self::Dahua(peer) => peer.motion(on, dahua::INDEX).await,
+        }
+    }
+
     pub(super) async fn refuse(mut self) {
         match &mut self {
             Self::Baichuan(peer, login) => {
@@ -86,6 +94,16 @@ impl Vendor {
     /// got no answer.
     pub(super) async fn login(self, rig: &mut Rig, password: &str) -> Asked<DuplexStream> {
         let wire = rig.cameras.recv().await.unwrap();
+        self.login_on(wire, rig, password).await
+    }
+
+    /// As [`Self::login`], the source having connected.
+    pub(super) async fn login_on(
+        self,
+        wire: DuplexStream,
+        rig: &mut Rig,
+        password: &str,
+    ) -> Asked<DuplexStream> {
         if let Some(asked) = self.first_login(wire, password).await {
             return asked;
         }
@@ -122,6 +140,15 @@ impl Rig {
         }
         assert!(self.requests() > before, "an attempt was due");
         self.deny(false);
+    }
+
+    /// The next item is that the connection was lost.
+    pub(super) async fn lost(&mut self) {
+        let item = self.items.recv().await;
+        assert!(
+            matches!(item, Some(Ok(SourceItem::Lost { .. }))),
+            "{item:?}"
+        );
     }
 
     pub(super) async fn connected(&mut self) {
