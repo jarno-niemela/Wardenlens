@@ -26,7 +26,7 @@ rows = [(random.choice(("cam-a", "cam-b")), 100 + n, None if n % 400 == 0 else 2
 db.executemany("INSERT INTO events (camera_id, kind, sources, started_at_ms, ended_at_ms, updated_at_ms, verdict, filter_reason) VALUES (?1, 1, 1, ?2, ?3, 9999999, ?4, ?5)", rows)
 PRUNE = """DELETE FROM events WHERE id IN (SELECT id FROM events WHERE camera_id = ?1 AND verdict = 3 AND ended_at_ms IS NOT NULL
   ORDER BY started_at_ms DESC, id DESC LIMIT 250 OFFSET 20)"""
-LATE = """UPDATE events SET verdict = ?2, filter_reason = ?3 WHERE id = ?1 AND ended_at_ms IS NOT NULL AND (verdict = 1 OR (verdict IN (0, 3) AND ?2 = 2))"""
+LATE = """UPDATE events SET verdict = ?2, filter_reason = ?3 WHERE id = ?1 AND ended_at_ms IS NOT NULL AND (verdict = 1 OR (verdict = 0 AND ?2 = 2) OR (verdict = 3 AND ?2 IN (0, 2)))"""
 LIST = """SELECT id FROM events WHERE camera_id = ?1 AND verdict = 3 AND started_at_ms < ?2 ORDER BY started_at_ms DESC, id DESC LIMIT 50"""
 CRASH = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE ended_at_ms IS NULL AND verdict = 3"""  # in recover_open
 RECOVER = """UPDATE events SET verdict = 0, filter_reason = NULL WHERE id IN (SELECT id FROM events WHERE verdict = 1 LIMIT 250)"""

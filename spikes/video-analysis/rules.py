@@ -9,13 +9,15 @@ The data comes from real cameras and stays outside the repository.
 The rules are the ones of the ADR. What the stored grids cannot give is replaced in main() and prepare(), and only there:
 - the clips are short: one clip stands for its slot (2 windows of 10 s instead of 4) and for its hour (1 slot instead of 3);
 - the background was not seeded again after a light step: prepare() keeps only cells that were not active in the 5 frames before;
-- the mode is unknown (all clips count as infrared) and there is no picture, so the covered-lens test of R3 is not applied.
+- hours are clock hours here, because the clips are samples: analysed time cannot be counted;
+- the mode is unknown (all clips count as infrared) and there is no picture, so a plain picture (R0) is not looked for.
 """
 import collections, datetime, glob, json, os, sys
 
-K = dict(CELL=20, STEP=384, WIDE=115, GAP=2, BACK=15, MIN=3, SEED=15, LOOK=40, GIVEUP=100, LAG=2, WARM=25,
-         STREAK_MAX=2, STREAK_CELLS=3, STREAK_BACK=5, STREAK_WAIT=3, BIG_MUL=2, BIG_ADD=6, DOUBT_CELLS=3, DOUBT_WIN=25, HOLD=25,
-         SLOT=300, WINDOW=50, TIMES=4, TRAVEL=4, SWELL=3, SWELL_MIN=6, CAP=24, EDGE=0, HOURSLOTS=3, HOURS=6, SPAN=24, WITHIN=336, IDLE=720, GROW=1)
+K = dict(CELL=20, STEP=384, WIDE=115, GAP=2, BACK=15, MIN=3, SEED=15, LOOK=40, GIVEUP=75, LAG=2, WARM=25,
+         STREAK_MAX=2, STREAK_CELLS=3, STREAK_BACK=5, STREAK_WAIT=3, BIG_MUL=2, BIG_ADD=6, DOUBT_CELLS=3, DOUBT_WIN=25, DOUBT_ALL=5, STREAK_WIN=5, HOLD=25,
+         SLOT=300, WINDOW=50, TIMES=4, TRAVEL=4, SWELL=3, SWELL_MIN=6, SWELL_WAY=2, SWELL_MOVE=1.7, CAP=24, EDGE=0, HOURSLOTS=3, HOURS=6,
+         BLOCK=8, APART=3, BLOCKS=42, IDLE=90, CHAIN=15, NEAR=3, GROW=1)
 NEAR = [frozenset(y * 32 + x for y in range(max(0, i // 32 - 1), min(24, i // 32 + 2))
                   for x in range(max(0, i % 32 - 1), min(32, i % 32 + 2))) for i in range(768)]
 
@@ -63,44 +65,60 @@ def passes(tr):
     """Section 4: this track is somebody or something going through or coming near, or too large. It never trains."""
     at = sorted(tr)
     mid = [(sum(i % 32 for i in tr[t]) / len(tr[t]), sum(i // 32 for i in tr[t]) / len(tr[t])) for t in at]
-    if any(max(m[k] for m in mid) - min(m[k] for m in mid) >= K["TRAVEL"] for k in (0, 1)):
-        return True
-    if any(len(b) > K["CAP"] for c in tr.values() for b in blobs(c)):
+    way = max(max(m[k] for m in mid) - min(m[k] for m in mid) for k in (0, 1))
+    if way >= K["TRAVEL"] or any(len(b) > K["CAP"] for c in tr.values() for b in blobs(c)):
         return True
     if K["EDGE"] and any(i % 32 in (0, 31) or i // 32 in (0, 23) for t in (at[0], at[-1]) for i in tr[t]):
         return True
     third = max(1, len(at) // 3)
     a, b = (sorted(len(tr[t]) for t in part)[third // 2] for part in (at[:third], at[-third:]))
-    return len(at) >= 9 and max(a, b) >= K["SWELL_MIN"] and max(a, b) >= K["SWELL"] * min(a, b)
+    return len(at) >= 9 and max(a, b) >= K["SWELL_MIN"] and max(a, b) >= (K["SWELL_MOVE"] if way >= K["SWELL_WAY"] else K["SWELL"]) * min(a, b)
+
+
+def marked(trs):
+    """[(track, never trains)]. A chain: tracks that begin near the end of another one, at most CHAIN frames later. It is judged as one way."""
+    flags = [passes(tr) for tr in trs]
+    centre = [{t: (sum(i % 32 for i in c) / len(c), sum(i // 32 for i in c) / len(c)) for t, c in tr.items()} for tr in trs]
+    group = list(range(len(trs)))
+    for x, a in enumerate(trs):
+        for y, b in enumerate(trs):
+            if x != y and 0 < min(b) - max(a) <= K["CHAIN"] and max(abs(p - q) for p, q in zip(centre[x][max(a)], centre[y][min(b)])) <= K["NEAR"]:
+                old, new = group[y], group[x]
+                group = [new if g == old else g for g in group]
+    for g in set(group):
+        mine = [x for x in range(len(trs)) if group[x] == g]
+        mid = [m for x in mine for m in centre[x].values()]
+        if any(max(m[k] for m in mid) - min(m[k] for m in mid) >= K["TRAVEL"] for k in (0, 1)):
+            for x in mine:
+                flags[x] = True
+    return list(zip(trs, flags))
 
 
 def slots(frames):
     """Tracks of a longer piece, cut at the slot ends: [[(part, passes)]]. What a track did before the cut still counts."""
     n = K["SLOT"] * 5
-    out = [[] for _ in range(-(-len(frames) // n))]
-    for tr in tracks(frames):
-        last = max(tr) // n
-        for s in range(min(tr) // n, last + 1):
-            part = {t: c for t, c in tr.items() if t // n == s}
-            if part:
-                out[s].append((part, passes({t: c for t, c in tr.items() if t // n <= s})))
+    out, trs = [], tracks(frames)
+    for s in range(-(-len(frames) // n)):
+        seen = [{t: c for t, c in tr.items() if t // n <= s} for tr in trs]
+        parts = [({t: c for t, c in tr.items() if t // n == s}, bad) for tr, bad in marked([tr for tr in seen if tr])]
+        out.append([(tr, bad) for tr, bad in parts if tr])
     return out
 
 
 class Mask:
-    """Section 4. `last[i]`: the newest HOURS different hours in which cell i kept moving; `size[i]`: its usual size."""
+    """Section 4. `hours[i]`: hours with motion of cell i, counted per block of 8 hours; `size[i]`: its usual size."""
 
     def __init__(self):
-        self.last, self.size, self.on = [()] * 768, [0.0] * 768, set()
+        self.hours, self.size, self.on = [{} for _ in range(768)], [0.0] * 768, set()
         self.now, self.count = None, collections.Counter()  # the running hour and its slots with a hit, per cell
 
     def slot(self, parts, hour, need=None):
         """One slot of 5 minutes. `hour` counts analysed hours, not clock hours. need: slots with a hit that make the hour count."""
         if hour != self.now:
             self.now, self.count = hour, collections.Counter()
-            for i in [i for i in self.on if hour - self.last[i][-1] >= K["IDLE"]]:
+            for i in [i for i in self.on if hour // K["BLOCK"] - max(self.hours[i]) > K["IDLE"]]:
                 self.on.discard(i)
-                self.last[i], self.size[i] = (), 0.0
+                self.hours[i], self.size[i] = {}, 0.0
         times, crossed, peak = collections.defaultdict(set), set(), collections.Counter()
         for tr, passing in parts:
             if passing:
@@ -116,8 +134,10 @@ class Mask:
             self.size[i] = max(peak[i], self.size[i] * 0.9 + peak[i] * 0.1)
             self.count[i] += 1
             if self.count[i] == (need or K["HOURSLOTS"]):
-                self.last[i] = (*self.last[i], hour)[-K["HOURS"]:]
-                if len(self.last[i]) == K["HOURS"] and K["SPAN"] <= hour - self.last[i][0] <= K["WITHIN"]:
+                block = hour // K["BLOCK"]
+                self.hours[i] = h = {b: n for b, n in self.hours[i].items() if block - b < K["BLOCKS"]}
+                h[block] = h.get(block, 0) + 1
+                if sum(h.values()) >= K["HOURS"] and block - min(h) >= K["APART"]:
                     self.on.add(i)
 
 
@@ -137,13 +157,17 @@ def judge(A, a, b, mask, infrared=True, warm=None, plain=lambda t: False, switch
         u += 1  # the newest frame; frames of the look-back are read first, verdicts are given from `ready` on
         if isstep(u):
             step, first = u, u if first is None else first
+            if u - first > K["GIVEUP"]:
+                doubt = doubt or "light goes on changing"
+        if step is not None and plain(u):
+            doubt = doubt or "covered or dark"
         wide = [v for v in range(lo, u + 1) if len(A[v]) > K["WIDE"] and not isstep(v)]
         waiting = False
         if any(u - v >= K["LAG"] and not any(isstep(w) for w in range(v, min(len(A), v + K["LAG"] + 1))) for v in wide):
             doubt = doubt or "wide change"
         waiting |= bool(wide) and u - wide[-1] < K["LAG"]
-        real, usual, streak, outside, warmup = None, False, False, collections.Counter(), False
-        fresh = lambda v: first is not None and any(s < v <= s + K["SEED"] for s in steps)
+        real, usual, streak, outside, streaks, lit = None, False, False, collections.Counter(), collections.Counter(), False
+        fresh = lambda v: any(s < v <= s + K["SEED"] for s in steps)
         steps = [v for v in range(lo, u + 1) if isstep(v)]
         # every step cuts the tracks: before and after it the background is another one
         cuts = [lo] + [s + 1 for s in steps] + [u + 1]
@@ -160,25 +184,22 @@ def judge(A, a, b, mask, infrared=True, warm=None, plain=lambda t: False, switch
                         large += s is not None and len(bl) > max(K["BIG_MUL"] * s, s + K["BIG_ADD"])
                 if large >= K["MIN"]:
                     real = real or "much larger"
-                if any(fresh(v) for v in out):
-                    warmup = True
+                if any(s < v <= s + K["SEED"] + K["LOOK"] for v in out for s in steps):
+                    lit = True
                 ended = u - max(tr) > K["GAP"]
                 if out and infrared and len(tr) <= K["STREAK_MAX"]:
                     waiting |= not ended
                     if ended and max(out.values()) >= K["STREAK_CELLS"] and min(tr) >= a - K["STREAK_BACK"]:
                         streak |= u - max(tr) >= K["STREAK_WAIT"]
-                    if ended and max(out.values()) < K["STREAK_CELLS"]:
-                        outside.update(out)
-                elif out:
-                    if max(out.values()) >= K["DOUBT_CELLS"]:
-                        doubt = doubt or "outside cells"
-                    outside.update(out)
+                elif out and max(out.values()) >= K["DOUBT_CELLS"]:
+                    doubt = doubt or "outside cells"
+                (streaks if infrared and out and len(tr) <= K["STREAK_MAX"] and max(out.values()) >= K["STREAK_CELLS"] else outside).update(out)
                 usual |= sum(len(c & E) >= 2 for v, c in tr.items() if not fresh(v)) >= K["MIN"]
-        seen = sorted(outside)
-        if any(y - x < K["DOUBT_WIN"] for x, y in zip(seen, seen[K["MIN"] - 1:])):
+        many = lambda seen, window: any(y - x < window for x, y in zip(sorted(seen), sorted(seen)[K["MIN"] - 1:]))
+        if many(outside, K["DOUBT_WIN"]) or many(outside | streaks, K["STREAK_WIN"]) or len(outside | streaks) >= K["DOUBT_ALL"]:
             doubt = doubt or "outside frames"
-        if warmup:
-            doubt = doubt or "moved in the warm-up"
+        if lit:
+            doubt = doubt or "moved after a light step"
         if u < ready:
             continue
         at = u - a
@@ -187,19 +208,13 @@ def judge(A, a, b, mask, infrared=True, warm=None, plain=lambda t: False, switch
         if doubt:
             if verdict[0] in ("pending", "filtered"):
                 verdict = ("none", doubt, at)
-        elif step is not None and u - first > K["GIVEUP"]:
-            verdict, step = ("none", "light goes on changing", at) if verdict[0] == "pending" else verdict, None
         elif step is not None and u == step + K["SEED"] + K["LOOK"]:
-            if any(plain(v) for v in range(step, u + 1)):
-                verdict = ("none", "covered or dark", at)
-            elif verdict[0] == "pending" and not waiting:
+            if verdict[0] == "pending":
                 verdict = ("filtered", "light change", at)
-            elif verdict[0] == "pending":
-                verdict = ("none", "unclear end of the second look", at)
         elif step is None and verdict[0] == "pending" and not waiting and (usual or streak):
             verdict = ("filtered", "usual motion" if usual else "streak", at)
-        if step is not None and u >= step + K["SEED"] + K["LOOK"] and u + 1 >= end:
-            break
+        if step is not None and u >= step + K["SEED"] + K["LOOK"]:
+            step = first = None
     if verdict[0] == "pending":
         return ("none", "no evidence" if u + 1 >= b + K["HOLD"] and step is None else "frames end", None)
     return verdict
@@ -229,7 +244,7 @@ def train(A):
     for c in A:
         wait = 100 if len(c) > K["WIDE"] else wait - 1  # the stored background needs 20 s after a wide change
         calm.append(frozenset() if wait > 0 else c)
-    return [(tr, passes(tr)) for tr in tracks(calm)]
+    return marked(tracks(calm))
 
 
 def main():

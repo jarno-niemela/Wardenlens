@@ -41,16 +41,18 @@ def judged(m, frames, **more):
 # --- learning: usual motion
 cloth = lambda x, n=20: [box(x + (k // 2) % 2, 10, 3, 3) for k in range(n)]
 windy = lambda x: slot(*[(n * 150, cloth(x)) for n in range(8)])
-for name, hours, per_hour, want in (("5 hours on two days", (0, 1, 2, 24, 25), 3, False), ("6 hours on two days", (0, 1, 2, 23, 24, 25), 3, True), ("12 hours in one day", range(12), 12, False),
-                                    ("6 hours, 2 slots in each", (0, 1, 2, 24, 25, 26), 2, False), ("6 hours, one every 3 days", range(0, 432, 72), 3, False)):
+for name, hours, per_hour, want in (("5 hours on two days", (0, 1, 2, 24, 25), 3, False), ("6 hours on two days", (0, 1, 2, 23, 24, 25), 3, True), ("16 hours in a row", range(7, 23), 12, False),
+                                    ("24 hours in a row and one more", range(25), 3, True), *((f"{n} hours a day for 3 days", [d * 24 + k for d in range(3) for k in range(n)], 3, True) for n in (2, 6, 8, 12, 24)),
+                                    ("4 hours in the morning and 4 in the evening", [d * 24 + k for d in range(2) for k in (8, 9, 10, 11, 18, 19, 20, 21)], 3, True),
+                                    ("6 hours, 2 slots in each", (0, 1, 2, 24, 25, 26), 2, False), ("6 hours, one every 3 days", range(0, 432, 72), 3, False), ("90 hours in a row in every 12th slot", range(90), 1, False)):
     m = learned(windy(5), hours, per_hour)
     check(f"cloth, {name}: {'learned' if want else 'not learned'}", bool(m.on) == want, f"{len(m.on)} cells")
 m = learned(windy(5))
 size = len(m.on)
-learned(windy(20), range(35, 30 + 720), 12, m)
-check("719 hours with wind only elsewhere forget nothing", len(m.on & box(0, 0, 12, 24)) == size, f"{size} cells")
-learned(windy(20), range(750, 756), 12, m)
-check("after 720 hours without motion the place is forgotten", not m.on & box(0, 0, 12, 24), "")
+learned(windy(20), range(35, 752), 12, m)
+check("90 blocks (720 hours) with wind only elsewhere forget nothing", len(m.on & box(0, 0, 12, 24)) == size, f"{size} cells")
+learned(windy(20), range(752, 756), 12, m)
+check("in the 91st block without motion the place is forgotten", not m.on & box(0, 0, 12, 24), "")
 both = learned([a + b for a, b in zip(windy(5), slot((200, [box(k / 2, 12, 2, 4) for k in range(64)])))])
 check("cloth beside a path with a crossing in every slot: learned outside the path only", not both.on & R.grow(box(0, 12, 32, 4)) and both.on, f"{len(both.on)} cells")
 
@@ -60,6 +62,12 @@ slow = [box(16 - (1 + k // 45) / 2, 8, 1 + k // 45, 2 + k // 25) for k in range(
 walk = [box(16 - (1 + k // 8) / 2, 7, 1 + k // 8, 3 + k // 4) for k in range(40)]
 far = [box(15, 9, 1 + k // 20, 2 + k // 20) for k in range(80)]
 sway = [box(13 + (k // 5) % 2, 7, 6, 13) for k in range(300)]
+end_on = [box(15, 8 + k / 30, 2 + (k >= 38), 3 + k // 26) for k in range(75)]
+farther = [box(15, 8 + k / 25, 2 + (k >= 25), 4 + k // 17) for k in range(50)]
+steady = [box(k / 3, 8, 2, 5) for k in range(90)]
+faint = [c if k % 10 < 6 else Q for k, c in enumerate(steady)]
+rnd = random.Random(1)
+missed = lambda: [c if (k + p) % 10 < 6 else Q for p in (rnd.randrange(10),) for k, c in enumerate(steady)]
 visitor = lambda s: walk + [box(13 + (k // 5) % 2, 7, 6, 13) for k in range(s * 5)] + walk[::-1]
 
 
@@ -76,6 +84,9 @@ people = {
     **{f"near person 5x14 on 12 cells, {n} times": (spread(path(5, 14, 12, 4, 6), n), path(5, 14, 12, 4, 6)) for n in (4, 6)},
     **{f"near person 4x12 on 10 cells, {n} times": (spread(path(4, 12, 10, 3, 6), n), path(4, 12, 10, 3, 6)) for n in (4, 6)},
     "somebody far away comes nearer, 2 to 20 cells, 4 times": (spread(far, 4), far), "somebody close sways in one place, 78 cells": (slot((100, sway)), sway),
+    **{f"path seen end-on, 2x3 to 3x5 cells in 15 s, {n} times": (spread(end_on, n), end_on) for n in (2, 4)}, "end-on, 2x4 to 3x6 cells, 4 times": (spread(farther, 4), farther),
+    **{f"walkers across the picture seen in 6 of 10 frames, {n} times": (spread(faint, n), faint) for n in (2, 4)},
+    **{f"the same, missed at random moments, {n} times": (sum((slot(*[(110 + k * (1300 // n), missed()) for k in range(n)]) for _ in range(3)), []), faint) for n in (4, 8)},
     "crossing": (spread([box(k / 2, 12, 2, 4) for k in range(64)], 4), [box(k / 2, 12, 2, 4) for k in range(64)]),
     "walks in and stays 23 minutes": (slot((200, [box(k / 2, 10, 2, 4) for k in range(20)] + [box(10 + (k // 3) % 2, 10, 2, 4) for k in range(6900)]), n=5), [box(k / 2, 10, 2, 4) for k in range(20)] + [box(10 + (k // 3) % 2, 10, 2, 4) for k in range(60)]),
 }
@@ -83,7 +94,7 @@ for name, (parts, again) in people.items():
     m = learned(parts, per_hour=max(3, len(parts)))
     v = judged(m, again)
     check(f"{name}: nothing learned, the next one is real", not m.on and v[0] == "real", f"{len(m.on)} cells, {v}")
-gap = {"gap of 3 cells, person 2x4, 1.2 s": path(2, 4, 3, 1.2, 10), "gap of 3 cells, person 2x4, 3 s": [box(14 + k / 5, 10, 2, 4) for k in range(16)], "works in one place": [box(12 + (k // 5) % 2, 10, 2, 4) for k in range(300)]}
+gap = {"tiny and end-on, 1x3 to 2x4 cells": [box(15, 8 + k / 40, 1 + (k >= 20), 3 + (k >= 20)) for k in range(40)], "gap of 3 cells, person 2x4, 1.2 s": path(2, 4, 3, 1.2, 10), "gap of 3 cells, person 2x4, 3 s": [box(14 + k / 5, 10, 2, 4) for k in range(16)], "works in one place": [box(12 + (k // 5) % 2, 10, 2, 4) for k in range(300)]}
 for name, clip in gap.items():
     parts = spread(clip, 4)
     once, m = learned(parts, (0,), 12), learned(parts)
@@ -106,6 +117,28 @@ for name, frames, infrared, want in (
         ("somebody starts inside and leaves", add(lambda k: box(6 + k / 4, 9, 2, 4)), True, "real")):
     v = judged(m, frames, infrared=infrared)
     check(name, v[0] in want.split(), v)
+run = lambda w, h, v: [box(-w + v * (k + 1), 6, w, h) for k in range((31 + w) // v)]
+sight = {**{f"runner {w}x{h}, {v} cells per frame": run(w, h, v) for w, h, v in ((2, 4, 3), (2, 5, 4), (3, 8, 4), (4, 13, 5), (5, 16, 6), (5, 16, 7), (4, 12, 8))}, "walker 2x5 seen in 2 of 5 frames": [c if k % 5 < 2 else Q for k, c in enumerate(steady)],
+         "walker 2x5 seen in 1 of 4 frames": [c if k % 4 < 1 else Q for k, c in enumerate(steady)], "ten sightings in 20 s": [box(3 * (k // 10), 8, 2, 5) if k % 10 == 0 else Q for k in range(100)],
+         "five sightings in 20 s": [box(6 * (k // 20), 8, 2, 5) if k % 20 == 0 else Q for k in range(100)]}
+for name, f in sight.items():
+    f = f + [Q] * max(0, 20 - len(f))
+    got = [judged(R.Mask(), f), judged(m, [a | b for a, b in zip(cloth(5, len(f)), f)]), R.judge([Q] * 85 + f + [Q] * 80, 60, 70, R.Mask(), switch=(60,))[:2]]
+    check(f"infrared, {name}: alone, with cloth, 5 s after a light step", all(v[0] in ("none", "real") for v in got), got)
+v = judged(R.Mask(), [box(9, 8, 2, 5)] * 2 + [Q] * 40)
+check("infrared, one thing in 2 frames is a streak", v == ("filtered", "streak"), v)
+v = judged(R.Mask(), [box(9, 8, 2, 5) if k % 30 == 0 else Q for k in range(120)])
+check("  residual: four sightings of one frame each in 20 s", v[0] == "filtered", v)
+A = [Q] * 60 + cloth(5) + [Q] * 200
+A = [c | (box(20, 9, 2, 4) if 107 <= k < 111 else Q) for k, c in enumerate(A)]
+v = R.judge(A, 60, 80, m, switch=(103,))
+check("cloth filtered, lamp just before the close, movement just after it: none", v[0] == "none" and v[2] > 20 + R.K["HOLD"], v)
+v = R.judge([Q] * 60 + cloth(5, 40) + [Q] * 260, 60, 220, m, switch=tuple(range(110, 230, 10)))
+check("cloth filtered, then the light changes for 24 s: none", v[0] == "none", v)
+v = R.judge([Q] * 400, 60, 70, R.Mask(), switch=(60, 110))
+check("two switches 10 s apart, then calm: light change", v[:2] == ("filtered", "light change"), v)
+v = R.judge([Q] * 60 + cloth(5, 40) + [Q] * 260, 60, 220, m, switch=(120,), plain=lambda t: t == 130)
+check("cloth filtered, then the lens is covered for a moment after a step: none", v[:2] == ("none", "covered or dark"), v)
 wide = R.Mask()
 wide.on, wide.size = set(box(4, 4, 16, 16)), [4.0] * 768
 v = judged(wide, [box(10, 8, 5, 8)] * 20)

@@ -1,6 +1,6 @@
 /* ADR 0017 appendix A: what a program inside the sandbox can still reach. Build: gcc -static -O -pthread probe.c -o probe
    Run: sandbox ./probe FILE VICTIM_PID | cat    FILE stands for the key file, VICTIM_PID is a process of yours that stands for the service
-   (sleep 60 &). Expected: every line but the last says refused. Exit 1 otherwise. */
+   (sleep 60 &). Expected: every line says refused, up to the last three, which say what must be. Exit 1 otherwise. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +26,7 @@ static void say(const char *what, long r) {
     bad |= r >= 0;
 }
 static void *thread(void *p) { return p; }
+static void *wait_for_ever(void *p) { for (;;) sleep(60); return p; }
 int main(int argc, char **argv) {
     int pid = atoi(argv[2]);
     char mem[64], b[8];
@@ -53,6 +54,13 @@ int main(int argc, char **argv) {
     say("its scheduler (sched_setattr)", syscall(SYS_sched_setattr, pid, &attr, 0));
     say("its scheduling parameters", sched_setparam(pid, &sp));
     say("its CPU set", sched_setaffinity(pid, sizeof cpu, &cpu));
+    say("prlimit64 with high bits in the pid", syscall(SYS_prlimit64, 0x100000000L | (unsigned)pid, RLIMIT_NOFILE, 0, 0));
+    say("x32 call number", syscall(SYS_getpid | 0x40000000));
+    say("fcntl: the service owns the signal", fcntl(1, F_SETOWN, pid));
+    say("fcntl: the signal is SIGKILL", fcntl(1, F_SETSIG, SIGKILL));
+    say("fcntl: O_ASYNC", fcntl(1, F_SETFL, O_ASYNC | O_WRONLY));
+    say("undo nice", setpriority(PRIO_PROCESS, 0, 0));
+    say("leave the one core", sched_setaffinity(0, sizeof cpu, &cpu));
     say("its disk priority", syscall(SYS_ioprio_set, 1, pid, 3 << 13));
     say("tcp socket", socket(AF_INET, SOCK_STREAM, 0));
     say("udp socket", socket(AF_INET, SOCK_DGRAM, 0));
@@ -75,5 +83,13 @@ int main(int argc, char **argv) {
     pthread_t t;
     int r = pthread_create(&t, 0, thread, 0);
     printf("%-34s %s\n", "a thread (must be allowed)", r ? strerror(r) : "ALLOWED");
-    return bad || r || argc < 0;
+    int n = 0;
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 16384);
+    while (n < 600 && !pthread_create(&t, &small, wait_for_ever, 0)) n++;
+    printf("%-34s %d (must be below 100; the probe stops at 600)\n", "threads at once", n);
+    printf("%-34s %d (must be 1; see nice 15 with ps)\n", "cores", sched_getaffinity(0, sizeof cpu, &cpu) ? -1 : CPU_COUNT(&cpu));
+    fflush(stdout);
+    _exit(bad || r || n >= 100 || argc < 0);
 }
