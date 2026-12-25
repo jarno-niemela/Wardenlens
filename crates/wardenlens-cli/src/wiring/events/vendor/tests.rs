@@ -28,6 +28,7 @@ use crate::test_support::{ThreadLog, guarded};
 
 mod adv_783;
 mod adv_784;
+mod adv_784_r2;
 mod both;
 mod dahua;
 mod denial;

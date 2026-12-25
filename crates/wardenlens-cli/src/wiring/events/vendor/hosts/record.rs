@@ -258,14 +258,14 @@ impl Record {
             .and(std::mem::take(&mut failed.unanswered))
             .and(this);
         self.latest.insert(camera.clone(), Latest::Failed(now));
-        let mut before = self
-            .refused
-            .iter()
-            .filter(|r| r.credential.same(&credential));
-        let siblings = match next {
-            Some(next) if before.all(|r| r.siblings == Siblings::Free) => Siblings::Recheck(next),
-            _ => Siblings::HeldBack,
-        };
+        let mut siblings = next.map_or(Siblings::HeldBack, Siblings::Recheck);
+        // Each entry of a credential that is refused again says so: any one of them may be dropped.
+        for r in &mut self.refused {
+            if r.siblings != Siblings::Free && r.credential.same(&credential) {
+                r.siblings = Siblings::HeldBack;
+                siblings = Siblings::HeldBack;
+            }
+        }
         // The new one stands for an earlier one of the same two, which would take up a place.
         self.refused
             .retain(|r| r.camera != *camera || !r.credential.same(&credential));
