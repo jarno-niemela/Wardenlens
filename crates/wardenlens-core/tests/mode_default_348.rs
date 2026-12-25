@@ -20,7 +20,14 @@ fn mode_has_no_default() {
 }
 
 /// What names the lowest mode, or picks a mode without naming it.
-const NEEDLES: [&str; 3] = ["Privacy", "\"privacy\"", "Mode::ALL"];
+const NEEDLES: [&str; 6] = [
+    "Privacy",
+    "\"privacy\"",
+    "Mode::ALL",
+    "Mode::Agents",
+    "Mode::Backup",
+    "Mode::Full",
+];
 
 /// The production lines that may hold a needle, by file (relative to `crates/`).
 const ALLOWED: &[(&str, &str)] = &[
@@ -37,6 +44,14 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "wardenlens-core/src/config/gate.rs",
         "(\"restream.direct\", Mode::Privacy),",
+    ),
+    (
+        "wardenlens-core/src/config/gate.rs",
+        "(\"api.allow_public_bind\", Mode::Full),",
+    ),
+    (
+        "wardenlens-core/src/config/gate.rs",
+        "(\"update.check\", Mode::Full),",
     ),
     // The default of the ceiling `mode.max` (ADR 0014 section 5), not of the mode.
     (
@@ -143,4 +158,17 @@ fn the_scan_finds_a_default_and_skips_comments_and_test_modules() {
         hits("#[cfg(test)]\nuse Mode::Privacy;\n"),
         ["use Mode::Privacy;"]
     );
+}
+
+/// A second default above `privacy` is the unsafe one: it opens connections nobody asked for.
+#[test]
+fn the_scan_finds_a_default_of_every_mode() {
+    for bad in [
+        "stored.unwrap_or(Mode::Privacy)",
+        "stored.unwrap_or(Mode::Agents)",
+        "stored.unwrap_or(Mode::Backup)",
+        "stored.unwrap_or(Mode::Full)",
+    ] {
+        assert_eq!(hits(&format!("fn f() {{\n    {bad}\n}}\n")), [bad]);
+    }
 }
