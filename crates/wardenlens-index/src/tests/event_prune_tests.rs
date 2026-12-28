@@ -604,6 +604,12 @@ fn every_events_statement_names_its_index_and_never_walks_the_primary_key_range(
             "INDEX segments_tier_end (tier=? AND ended_at_ms<?)",
         ),
         (
+            "EVENT_RECOVERY",
+            sql::EVENT_RECOVERY,
+            vec![],
+            "INTEGER PRIMARY KEY (rowid=?)",
+        ),
+        (
             "ANY_UNWATCHED (pending)",
             sql::ANY_UNWATCHED,
             vec![i, i],

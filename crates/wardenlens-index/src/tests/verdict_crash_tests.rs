@@ -2,6 +2,7 @@
 //! reset. The table is that of the ADR's adversary (round 4), first with rows as the store has them,
 //! then with the real engine up to the crash.
 
+use rusqlite::OptionalExtension as _;
 use wardenlens_core::events::{
     Arrival, EndReason, Engine, EngineInput, EnginePolicy, EventKind, EventSource, MAX_HOLD_MS,
     RawSignal, SignalState, Transition, Verdict,
@@ -13,6 +14,7 @@ use super::event_tests::*;
 use super::verdict_tests::*;
 use super::*;
 use crate::EVENT_BATCH_ROWS;
+use crate::crash::Recovery;
 
 /// The crash, far enough after [`T`].
 const CRASH: i64 = T + 10_000_000;
@@ -226,6 +228,219 @@ fn a_reset_step_is_one_transaction_of_250_rows_and_a_crash_between_steps_is_made
         }
     }
     assert_eq!(EVENT_BATCH_ROWS, 250);
+}
+
+// ---- the stored window ---------------------------------------------------------------------------
+
+/// The stored time and whether its recovery is unfinished.
+fn recovery(idx: &Index) -> Option<(Option<i64>, bool)> {
+    idx.conn
+        .query_row(
+            "SELECT newest_ms, unfinished FROM event_recovery",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// A run that records but dies before its recovery has finished, at any step: the next one goes on
+/// with the window of the first crash, not with what the second run recorded.
+#[test]
+fn a_run_that_records_but_never_finishes_its_recovery_does_not_move_the_window() {
+    for die_after in 0..=3u64 {
+        let (f, mut idx) = open_new();
+        video(&mut idx, "cam1", CRASH, Tier::Hot);
+        for id in 1..=500 {
+            filtered(&mut idx, id, CRASH - 60_000 + n(id));
+        }
+        filtered(&mut idx, 501, CRASH - 90_000);
+        let window = idx.crash_window(ms(STARTED)).unwrap();
+        assert_eq!(recovery(&idx), Some((Some(CRASH), true)));
+        for step in 1..=die_after {
+            idx.reset_unwatched_step(&window).unwrap();
+            // Two full steps; the third finds nothing left and marks the end.
+            assert_eq!(recovery(&idx), Some((Some(CRASH), step < 3)), "{step}");
+        }
+        video(&mut idx, "cam1", STARTED + 600_000, Tier::Hot);
+        drop(idx);
+        let mut idx = Index::open(&f.path).unwrap();
+        idx.recover_open_events(ms(STARTED + 700_000)).unwrap();
+        for id in 1..=500 {
+            assert_eq!(verdict_of(&idx, id), Verdict::None, "{die_after}: {id}");
+        }
+        assert_eq!(verdict_of(&idx, 501), FILTERED, "{die_after}");
+        assert_eq!(recovery(&idx).map(|r| r.1), Some(false));
+    }
+}
+
+/// A finished recovery opens no window: the next crash has its own.
+#[test]
+fn after_a_finished_recovery_the_next_crash_has_its_own_window() {
+    let (_f, mut idx) = open_new();
+    video(&mut idx, "cam1", CRASH, Tier::Hot);
+    filtered(&mut idx, 1, CRASH - 1);
+    idx.recover_open_events(ms(STARTED)).unwrap();
+    assert_eq!(recovery(&idx), Some((Some(CRASH), false)));
+    let next = CRASH + 1_000_000;
+    filtered(&mut idx, 2, CRASH + 20_000);
+    filtered(&mut idx, 3, next - 1);
+    video(&mut idx, "cam1", next, Tier::Hot);
+    idx.recover_open_events(ms(next + 5_000)).unwrap();
+    assert_eq!(verdict_of(&idx, 2), FILTERED);
+    assert_eq!(verdict_of(&idx, 3), Verdict::None);
+    assert_eq!(recovery(&idx), Some((Some(next), false)));
+}
+
+/// Without newer recordings each reset takes the newest filtered end away. The stored time stays, so
+/// neither another start nor another attempt eats its way back through properly judged events.
+#[test]
+fn repeated_starts_and_attempts_do_not_show_older_and_older_events() {
+    for finishes in [true, false] {
+        let (f, mut idx) = open_new();
+        for id in 1..=10u64 {
+            filtered(&mut idx, id, T + n(id) * 3_600_000);
+        }
+        for start in 1..=10 {
+            drop(idx);
+            idx = Index::open(&f.path).unwrap();
+            let now = ms(T + 1_000_000_000);
+            if finishes {
+                idx.recover_open_events(now).unwrap();
+            } else {
+                // The reset itself happens, its mark does not.
+                let _ = idx.crash_window(now).unwrap();
+                idx.conn
+                    .execute(
+                        "UPDATE events SET verdict = 0, filter_reason = NULL WHERE id = 10",
+                        [],
+                    )
+                    .unwrap();
+            }
+            for id in 1..=9 {
+                assert_eq!(verdict_of(&idx, id), FILTERED, "start {start}: {id}");
+            }
+        }
+        idx.recover_open_events(ms(T + 1_000_000_000)).unwrap();
+        assert_eq!(verdict_of(&idx, 9), FILTERED);
+        assert_eq!(verdict_of(&idx, 10), Verdict::None);
+    }
+}
+
+/// Any other value in any column, finished or not, shows every filtered event, and only once: the
+/// recovery stores a good row again, also when there was nothing to show.
+#[test]
+fn a_damaged_stored_window_shows_every_filtered_event_once() {
+    let damage = [
+        format!("newest_ms = {}", CRASH + 1),
+        format!("newest_ms = {}", CRASH - 1),
+        "newest_ms = NULL".to_owned(),
+        "newest_ms = 0".to_owned(),
+        format!("newest_ms = {}", i64::MAX),
+        format!("newest_ms = {}", i64::MIN),
+        "unfinished = 1 - unfinished".to_owned(),
+        "unfinished = 2".to_owned(),
+        "seal = 0".to_owned(),
+        "seal = seal + 1".to_owned(),
+        format!("newest_ms = {}, unfinished = 1 - unfinished", CRASH + 1),
+    ];
+    for change in &damage {
+        for (unfinished, any) in [(true, true), (false, true), (false, false)] {
+            let (f, mut idx) = open_new();
+            video(&mut idx, "cam1", CRASH, Tier::Hot);
+            filtered(&mut idx, 1, CRASH - 1);
+            let window = idx.crash_window(ms(STARTED)).unwrap();
+            if !unfinished {
+                idx.reset_unwatched_step(&window).unwrap();
+            }
+            let old = CRASH - 5_000_000;
+            if any {
+                filtered(&mut idx, 2, old);
+            }
+            idx.conn
+                .execute_batch(&format!(
+                    "PRAGMA ignore_check_constraints = ON; UPDATE event_recovery SET {change};"
+                ))
+                .unwrap();
+            drop(idx);
+            let mut idx = Index::open(&f.path).unwrap();
+            idx.recover_open_events(ms(STARTED)).unwrap();
+            if any {
+                assert_eq!(verdict_of(&idx, 2), Verdict::None, "{change} {unfinished}");
+            }
+            assert_eq!(verdict_of(&idx, 1), Verdict::None);
+            filtered(&mut idx, 3, old);
+            idx.recover_open_events(ms(STARTED)).unwrap();
+            assert_eq!(verdict_of(&idx, 3), FILTERED, "{change} {unfinished}");
+        }
+    }
+}
+
+/// A value of another type, which only damage outside SQL can leave in a STRICT table.
+#[test]
+fn a_stored_window_of_another_type_is_damaged() {
+    use rusqlite::types::Value;
+    let good = Recovery {
+        newest: Some(ms(CRASH)),
+        unfinished: true,
+    };
+    let int = Value::Integer;
+    let row = |a, b, c| Recovery::decode(&(a, b, c));
+    let seal = good.seal();
+    assert_eq!(row(int(CRASH), int(1), int(seal)), Some(good));
+    let text = || Value::Text(CRASH.to_string());
+    assert_eq!(row(text(), int(1), int(seal)), None);
+    assert_eq!(row(int(CRASH), text(), int(seal)), None);
+    assert_eq!(row(int(CRASH), int(1), text()), None);
+}
+
+/// The clock may be behind the stored time. An unfinished one then says nothing about when the crash
+/// was, so everything is shown; a finished one is left out like any later time.
+#[test]
+fn a_stored_time_after_this_start_shows_everything_only_if_unfinished() {
+    for (started, unfinished, shown) in [
+        (CRASH, true, false),
+        (CRASH - 1, true, true),
+        (CRASH - 1, false, false),
+    ] {
+        let (_f, mut idx) = open_new();
+        filtered(&mut idx, 1, CRASH);
+        let window = idx.crash_window(ms(STARTED)).unwrap();
+        if !unfinished {
+            idx.reset_unwatched_step(&window).unwrap();
+        }
+        filtered(&mut idx, 2, CRASH - 5_000_000);
+        // In the window of the recording, not in that of the stored time.
+        filtered(&mut idx, 3, CRASH - 90_500);
+        video(&mut idx, "cam1", CRASH - 1_000, Tier::Hot);
+        idx.recover_open_events(ms(started)).unwrap();
+        let got = verdict_of(&idx, 2) == Verdict::None;
+        assert_eq!(got, shown, "{started} {unfinished}");
+        let got = verdict_of(&idx, 3) == Verdict::None;
+        assert_eq!(got, started < CRASH, "{started} {unfinished}");
+    }
+}
+
+/// The window is stored in one transaction before the first reset, once, and only with something to
+/// reset.
+#[test]
+fn the_window_is_stored_once_and_only_when_there_is_something_to_reset() {
+    let (_f, mut idx) = open_new();
+    video(&mut idx, "cam1", CRASH, Tier::Hot);
+    filtered(&mut idx, 1, CRASH - 90_000);
+    let g = generation(&idx);
+    let window = idx.crash_window(ms(STARTED)).unwrap();
+    assert_eq!(idx.reset_unwatched_step(&window).unwrap(), 0);
+    assert_eq!((generation(&idx), recovery(&idx)), (g, None));
+    filtered(&mut idx, 2, CRASH - 89_999);
+    let g = generation(&idx);
+    for _ in 0..2 {
+        assert_eq!(idx.crash_window(ms(STARTED)).unwrap(), window);
+        assert_eq!(generation(&idx), g + 1);
+    }
+    assert_eq!(idx.reset_unwatched_step(&window).unwrap(), 1);
+    assert_eq!(generation(&idx), g + 2, "the reset and the mark together");
+    assert_eq!(recovery(&idx), Some((Some(CRASH), false)));
 }
 
 // ---- with the real engine -------------------------------------------------------------------------

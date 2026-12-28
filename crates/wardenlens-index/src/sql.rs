@@ -330,6 +330,15 @@ pub(crate) const NEWEST_STORED_TIME: ReadSql = ReadSql(
     WHERE verdict = 3 AND ended_at_ms <= ?1)",
 );
 
+/// The stored crash window; `crash::Recovery` decodes it and tells a damaged one.
+pub(crate) const EVENT_RECOVERY: ReadSql =
+    ReadSql("SELECT newest_ms, unfinished, seal FROM event_recovery WHERE id = 1");
+
+/// ?1 the newest stored time or NULL, ?2 whether the recovery is unfinished, ?3 the seal.
+pub(crate) const SET_EVENT_RECOVERY: &str = "INSERT INTO event_recovery \
+    (id, newest_ms, unfinished, seal) VALUES (1, ?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET \
+    newest_ms = excluded.newest_ms, unfinished = excluded.unfinished, seal = excluded.seal";
+
 /// 1 when [`RESET_UNWATCHED`] with the same ?1 and ?2 would change a row.
 pub(crate) const ANY_UNWATCHED: ReadSql = ReadSql(
     "SELECT EXISTS (SELECT 1 FROM events INDEXED BY events_pending WHERE verdict = 1) \

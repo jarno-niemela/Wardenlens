@@ -119,7 +119,7 @@ fn make_v1(f: &Fx) {
     drop(idx);
     let c = raw(&f.path);
     c.execute_batch(
-        "DROP TABLE api_tokens; DROP TABLE cameras; DROP TABLE event_counts; \
+        "DROP TABLE api_tokens; DROP TABLE cameras; DROP TABLE event_recovery; DROP TABLE event_counts; \
          DROP TABLE events; DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; \
          DROP TABLE auth_generation; PRAGMA user_version = 1;",
     )

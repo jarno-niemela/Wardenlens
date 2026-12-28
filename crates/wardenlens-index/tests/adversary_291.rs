@@ -400,7 +400,7 @@ fn a_failing_migration_6_leaves_version_5_and_no_role_column() {
              DROP TABLE auth_generation; \
              DROP TRIGGER tokens_auth_ins; DROP TRIGGER tokens_auth_del; \
              DROP TRIGGER tokens_auth_upd; ALTER TABLE api_tokens DROP COLUMN role; \
-             DROP INDEX events_filtered; DROP INDEX events_pending; \
+             DROP TABLE event_recovery; DROP INDEX events_filtered; DROP INDEX events_pending; \
              ALTER TABLE events DROP COLUMN filter_reason; ALTER TABLE events DROP COLUMN verdict; \
              PRAGMA user_version = 5; \
              INSERT INTO api_tokens (id, digest, name, created_at_ms) \

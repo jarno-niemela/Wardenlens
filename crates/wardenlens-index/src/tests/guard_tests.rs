@@ -80,6 +80,7 @@ fn tokens() -> Vec<ReadSql> {
         sql::LIST_FILTERED_CAMERA,
         sql::LIST_FILTERED_ALL,
         sql::NEWEST_STORED_TIME,
+        sql::EVENT_RECOVERY,
         sql::ANY_UNWATCHED,
         sql::EXCESS_FILTERED,
         sql::EVENT_COUNTS,

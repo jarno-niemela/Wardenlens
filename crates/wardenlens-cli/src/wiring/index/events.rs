@@ -118,7 +118,7 @@ impl EventStore for SharedIndex {
 
     async fn recover_open(&self, now: UnixMs) -> Result<u64, EventStoreError> {
         let full = u64::try_from(EVENT_BATCH_ROWS).unwrap_or(u64::MAX);
-        let window = self.event_read(move |i| i.crash_window(now)).await?;
+        let window = self.event_write(move |i| i.crash_window(now)).await?;
         let mut total = 0_u64;
         loop {
             let n = self.event_write(Index::recover_open_step).await?;

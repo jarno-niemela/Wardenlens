@@ -5,11 +5,11 @@
 //!
 //! **Errors.** A transient failure (busy, I/O, no permit by the deadline) retries the same batch
 //! with a backoff of 100 ms doubling to 30 s: forever for a closed event (its `Closed`, or a late
-//! verdict that may carry it), three times for an open one (then dropped and counted; the `Closed` upserts the row). A permanent failure (a
-//! constraint, a refused conversion) is isolated: the entries are applied one by one, the offender
-//! is dropped and counted, and the rest go on. A head that fails ten times or for 30 s is logged
-//! at `error` (`events_store_stuck`) on every further failure, so a `Closed` retried "forever" is
-//! never silent.
+//! verdict that may carry it), three times for an open one (then dropped and counted; the `Closed`
+//! upserts the row). A permanent failure (a constraint, a refused conversion) is isolated: the
+//! entries are applied one by one, the offender is dropped and counted, and the rest go on. A head
+//! that fails ten times or for 30 s is logged at `error` (`events_store_stuck`) on every further
+//! failure, so a `Closed` retried "forever" is never silent.
 //!
 //! **Stop.** When the stop token fires the writer drains: it keeps applying until the queue is
 //! empty or [`Settings::drain_grace`] has passed, then reports what it could not write.

@@ -359,6 +359,9 @@ async fn the_recovery_resets_unwatched_verdicts_and_the_prune_reports_filtered_e
     ] {
         assert_eq!(verdict(id).await, want, "{id}");
     }
+    // Nothing newer is stored, but the second start knows the time of the first.
+    fx.index.recover_open(now).await.unwrap();
+    assert_eq!(verdict(330).await, filtered);
     let report = fx.index.prune(&PrunePolicy::default(), now).await.unwrap();
     assert_eq!((report.filtered, report.camera_cap), (10, 0));
 }

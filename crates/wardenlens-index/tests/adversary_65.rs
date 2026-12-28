@@ -57,7 +57,7 @@ fn a_version_2_index_migrates_to_3_and_keeps_its_rows() {
         let c = Connection::open(&f.path).unwrap();
         c.execute_batch(
             "DROP TABLE api_tokens; ALTER TABLE cameras DROP COLUMN allow_basic_auth; \
-             DROP TABLE event_counts; DROP TABLE events; \
+             DROP TABLE event_recovery; DROP TABLE event_counts; DROP TABLE events; \
              DROP TABLE sessions; DROP TABLE users; DROP TABLE auth_keys; DROP TABLE auth_generation; \
              PRAGMA user_version = 2; \
              INSERT INTO cameras VALUES ('cam1', 'm', 554, '/a', NULL, 1, 1);",

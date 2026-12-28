@@ -4,8 +4,9 @@
 //!
 //! **Where every rule lives.** The monotonic upsert, the late verdict, the heartbeat and the two
 //! closes are single statements in `sql` (`UPSERT_EVENT`, `LATE_VERDICT`, `TOUCH_EVENT`,
-//! `CLOSE_OPEN_EVENTS`, `CLOSE_STALE_EVENT`). The `CHECK`s of migrations 5 and 7 refuse an unknown code or an end before the start whatever the
-//! caller does. Retention is in `prune`. Every value is a bound parameter.
+//! `CLOSE_OPEN_EVENTS`, `CLOSE_STALE_EVENT`). The `CHECK`s of migrations 5 and 7 refuse an unknown
+//! code or an end before the start whatever the caller does. Retention is in `prune`. Every value is
+//! a bound parameter.
 //!
 //! **No panics on a damaged file.** A stored row is decoded through [`Event::new`], so a row edited
 //! outside SQLite that breaks an invariant is [`IndexError::CorruptRow`] naming the column.

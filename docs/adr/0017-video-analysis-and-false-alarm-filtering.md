@@ -277,17 +277,25 @@ are released and count as active from that verdict on.
 upsert also writes the verdict while the row is open and never replaces a 2. For a closed row a second statement changes only the two new columns: **from 1 to any code, from 0 to
 2, and from 3 to 2 or 0**. The end time and end reason never change.
 
-**Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. The orphan sweep does the same with a row it closes (#819). `Shutdown` treats the events the engine
-holds, open or kept, like a lost lease. After a crash the kept ones are found by time: closed `filtered` rows whose `ended_at` (when the motion
-stopped; the close comes `hold` later) lies less than 30 s plus the longest `hold` allowed, so 90 s, before the **newest stored time** (the latest
-end of any segment or filtered event, read once before the first statement) become `none` too. (Corrected by #819: start-up knows only the present `hold`, not that of the run that crashed; and an event that waited for the open limit closes up to 40 s after its end with any `hold`.)
-The newest stored time leaves out what ended after the start of this run, because the recorders do not wait for the event store; if nothing is left, every `filtered` row becomes `none` (#819). Unless the clock was set back, that time is never later than the crash, so none is
-missed; some that closed up to a segment length earlier are shown again as well. All these events may have turned real in the part nobody saw.
+**Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. The orphan sweep does the same
+with a row it closes (#819). `Shutdown` treats the events the engine holds, open or kept, like a lost lease. After a crash the kept ones are found by time: closed `filtered`
+rows whose `ended_at` (when the motion stopped; the close comes `hold` later) lies less than 30 s plus the longest `hold` allowed, so 90 s, before the **newest stored time**
+(the latest end of any segment or filtered event) become `none` too. Start-up knows only the present `hold`, not that of the run that crashed, and an event that waited for the
+open limit closes up to 40 s after its end with any `hold` (corrected by #819). What ended after the start of this run is left out, because the recorders do not wait for the
+event store; if nothing is left, every `filtered` row becomes `none`. Unless the clock was set back or forward shortly before the crash, the newest stored time is never later
+than the crash, so none is missed; some that closed up to a segment length earlier are shown again as well. All these events may have turned real in the part nobody saw.
+
+**Dying between two of these steps is safe (#819).** The newest stored time is itself stored (table `event_recovery`, one row) before the first reset, as unfinished, and the
+last reset marks it finished in its own transaction. A start that finds an unfinished one uses it, so a run that records but dies before its recovery is done does not move the
+window past the first crash. A finished one opens no window. It only counts as one more stored time, so that repeated starts without newer recordings do not go back through
+older and older events. A damaged row, or an unfinished time later than the start, shows every filtered event. Not covered: a run that records but cannot write even this row.
 
 **Retention, rule 0 of ADR 0007 section 8.** Per camera, closed filtered events beyond the 20 newest by `(started_at_ms, id)` are deleted: same writer, same 300 s timer, at most
 250 rows per statement, before rules 1 to 3. **Overshoot between two runs:** 20 kept, plus what was filtered since: events opened in the last 330 s (a pending one can be 30 s old
 at the earlier run), at most 10 + 33 by the open limit, plus one that was open before. So at most **64** closed filtered rows per camera. Open events and segments are never
 touched. `event_counts` counts filtered rows like others.
+**After the clock was set back** (#819), new events start before the ones already kept. The order stays `(started_at_ms, id)`, as the UI sorts, so with 20 kept a newly filtered
+event is deleted at the next run until the clock has caught up. Only filtered events are affected.
 
 **R7.** The event is stored and broadcast in the step that opens it, as today. The engine never waits for the analysis.
 

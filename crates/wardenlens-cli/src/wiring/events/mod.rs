@@ -532,8 +532,8 @@ pub(crate) fn startup_blocked(failures: u32, waited: Duration) -> bool {
     failures >= BLOCKED_AFTER || waited >= BLOCKED_FOR
 }
 
-/// Closes the rows a crash left open, resets the verdicts it cut off and reads the id seed, retrying with backoff; `None` when the
-/// stop came first. Raises `events_startup_blocked` after 10 failures or 30 s.
+/// Closes the rows a crash left open, resets the verdicts it cut off and reads the id seed, retrying
+/// with backoff; `None` when the stop came first. Raises `events_startup_blocked` after 10 failures or 30 s.
 async fn startup<S, W>(
     store: &S,
     wall: &W,
