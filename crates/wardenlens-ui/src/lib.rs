@@ -23,6 +23,7 @@ pub mod stream;
 pub mod theme;
 pub mod tiles;
 pub mod timeline;
+pub mod verdict;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
