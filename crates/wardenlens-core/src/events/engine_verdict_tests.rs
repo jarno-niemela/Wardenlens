@@ -199,6 +199,33 @@ fn an_idle_lease_needs_no_timer() {
     r.off(3);
     r.tick(1003);
     assert_eq!(r.0.scheduled(), 0, "a kept event without a timer");
+    // a verdict takes the timer of a kept event away
+    r.frame(1003);
+    r.on(1003);
+    r.off(1003);
+    r.tick(2003);
+    assert_eq!(r.0.scheduled(), 1);
+    r.judge(2, REAL, 2003);
+    assert_eq!(r.0.scheduled(), 0);
+    // and so does the end of its 30 s, seen at the next frame
+    let mut r = filtered_and_closed_at_0(29_999);
+    assert_eq!(r.0.scheduled(), 1);
+    r.frame(30_000);
+    assert_eq!(r.0.scheduled(), 0);
+}
+
+/// Event 1, filtered, opened and closed at 0, with a frame every second and one at `newest`.
+fn filtered_and_closed_at_0(newest: u64) -> Run {
+    let mut r = Run::with(policy(0, 600_000, 10));
+    r.frame(0);
+    r.on(0);
+    r.judge(1, USUAL, 0);
+    assert_eq!(r.off(0), closed(1, USUAL));
+    for s in 1..newest.div_ceil(1000) {
+        r.frame(s * 1000);
+    }
+    assert_eq!(r.frame(newest), []);
+    r
 }
 
 // ------------------------------------------------------------------------------- the deadlines
@@ -285,6 +312,17 @@ fn the_deadline_of_a_delayed_open_counts_from_the_open() {
         T0 + 20_000,
         "the deadline's own time"
     );
+}
+
+#[test]
+fn the_lease_of_a_delayed_open_counts_at_the_open() {
+    // the analysis was alive when the activity began at 100, and lost at the open at 10,000
+    let mut r = Run::with(policy(0, 600_000, 1));
+    r.on(0);
+    r.off(50);
+    r.on(100);
+    r.frame(200);
+    assert_eq!(r.tick(10_000), opened(2, NONE));
 }
 
 #[test]
@@ -419,7 +457,9 @@ fn a_verdict_for_another_kind_changes_nothing_and_is_counted() {
         assert_eq!(r.ignored(), (0, 6, 0), "{kind:?}");
         assert_eq!(r.feed(sig('a', kind, A, Op::Inactive), 2), closed(1, NONE));
         r.judge(1, REAL, 3);
-        assert_eq!(r.ignored(), (1, 6, 0), "a closed one is not kept");
+        assert_eq!(r.ignored(), (1, 6, 0), "{kind:?}");
+        let keys = r.0.keys.values().flat_map(BTreeMap::values);
+        assert_eq!(keys.map(|k| k.kept.len()).sum::<usize>(), 0, "not kept");
     }
 }
 
@@ -500,17 +540,13 @@ fn a_closed_event_takes_a_verdict_for_30_s() {
 fn a_filtered_event_stays_filtered_once_its_30_s_are_over() {
     // closed at 0; the last frame decides whether the lease ends at 29,999 or at 30,000
     for (newest, want) in [(24_999, updated(1, NONE)), (25_000, vec![])] {
-        let mut r = Run::with(policy(0, 600_000, 10));
-        r.frame(0);
-        r.on(0);
-        r.judge(1, USUAL, 0);
-        assert_eq!(r.off(0), closed(1, USUAL));
-        for s in 1..25 {
-            r.frame(s * 1000);
-        }
-        r.frame(newest);
+        let mut r = filtered_and_closed_at_0(newest);
         assert_eq!(r.tick(40_000), want, "newest frame {newest}");
         assert_eq!(r.0.scheduled(), 0);
+    }
+    for (stop, want) in [(29_999, updated(1, NONE)), (30_000, vec![])] {
+        let mut r = filtered_and_closed_at_0(29_500);
+        assert_eq!(r.feed(In::Shutdown, stop), want, "stopped at {stop}");
     }
 }
 

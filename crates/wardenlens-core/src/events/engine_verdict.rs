@@ -42,8 +42,9 @@ impl OpenEv {
     /// Asks for verdict `to`. The only place that changes the verdict of an event after its open.
     fn turn(&mut self, to: Verdict) -> Turn {
         if self.verdict == to {
-            // `Pending` again is how the judge says that a second look is running.
-            self.second_look |= to == Verdict::Pending;
+            // `Pending` again is how the judge says that a second look is running; for any other
+            // verdict, which never becomes `Pending` again, the mark means nothing.
+            self.second_look = true;
             Turn::Unchanged
         } else if self.verdict.may_become(to) {
             self.verdict = to;
