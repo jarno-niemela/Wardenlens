@@ -275,7 +275,8 @@ impl Oracle {
         }
     }
 
-    fn expire(&mut self, m: u64, out: &mut Vec<Rec>) {
+    /// `wall` is the wall time of the input that runs this, at `m`.
+    fn expire(&mut self, m: u64, wall: i64, out: &mut Vec<Rec>) {
         let (max, hold) = (self.max, self.hold);
         // Keys are independent, so scanning them in key order (not global deadline order) gives the
         // same set of records; the comparison sorts.
@@ -326,7 +327,9 @@ impl Oracle {
                     if let Some(s) = k.shut.last_mut() {
                         s.silenced = k.latched & !latched;
                         if s.e.v.0 == 3 {
-                            let (b, sw, at) = (s.silenced, s.end, s.cm);
+                            // the close, on the clock that shows `wall` now
+                            let (b, at) = (s.silenced, s.cm);
+                            let sw = wall - i64::try_from(m - at).unwrap();
                             k.latched = latched;
                             Self::activity(k, *id, b, sw, (at, frame), hold, out);
                         }
@@ -354,7 +357,7 @@ impl Oracle {
     pub(super) fn step(&mut self, inp: In, wall: i64, mono: u64, out: &mut Vec<Rec>) {
         let m = mono.max(self.last);
         self.last = m;
-        self.expire(m, out);
+        self.expire(m, wall, out);
         let (hold, burst) = (self.hold, self.burst);
         match inp {
             In::Sig { cam, kind, src, op } => {
@@ -418,12 +421,12 @@ impl Oracle {
                 }
             }
         }
-        self.expire(m, out);
+        self.expire(m, wall, out);
     }
 
     /// The analysis of `cam` saw a frame that arrived at `mono`.
-    pub(super) fn frame(&mut self, cam: char, mono: u64, out: &mut Vec<Rec>) {
-        self.step(In::Tick, 0, mono, out);
+    pub(super) fn frame(&mut self, cam: char, (wall, mono): (i64, u64), out: &mut Vec<Rec>) {
+        self.step(In::Tick, wall, mono, out);
         let f = self.frames.entry(cam).or_insert(mono);
         *f = mono.max(*f);
     }
@@ -434,15 +437,15 @@ impl Oracle {
         id: (char, u8),
         back: usize,
         to: V,
-        mono: u64,
+        (wall, mono): (i64, u64),
         out: &mut Vec<Rec>,
     ) {
         let nth = self
             .keys
             .get(&id)
             .and_then(|k| k.opened.checked_sub(back + 1));
-        self.step(In::Tick, 0, mono, out);
-        let (m, wall) = (self.last, i64::try_from(mono).unwrap());
+        self.step(In::Tick, wall, mono, out);
+        let m = self.last;
         let Some((k, nth)) = self.keys.get_mut(&id).zip(nth) else {
             self.ignored[0] += 1;
             return;

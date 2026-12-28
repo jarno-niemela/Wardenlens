@@ -83,7 +83,8 @@ pub(super) fn arrival(wall_ms: i64, mono: u64) -> Arrival {
     }
 }
 
-/// Wall time of a tick at monotonic `n`: any valid value will do, it is never stored.
+/// Wall time of a tick at monotonic `n`. It is stored only as the start of an event that follows a
+/// filtered one, so any valid value will do for runs without verdict inputs.
 fn tick_wall(n: u64) -> i64 {
     T0 + i64::try_from(n.min(1_000_000_000_000)).unwrap()
 }
