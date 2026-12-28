@@ -21,6 +21,6 @@ proptest.workspace = true
 workspace = true
 
 [features]
-# In-memory fakes for the tests of consumer crates: `MemorySegmentFiles` (the API, #62) and
-# `MemoryRemoteStatus` (remote-access state, #376).
+# In-memory fakes for the tests of consumer crates: `MemorySegmentFiles` (the API, #62),
+# `MemoryRemoteStatus` (remote-access state, #376) and `MemoryModeStore` (operating mode, #348).
 test-support = []

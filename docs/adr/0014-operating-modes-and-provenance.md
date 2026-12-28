@@ -20,6 +20,7 @@
   (the restream row), ADR 0016 (TLS provider).
 - Defers to: **ADR 0015** (#372, epic #371) for everything about Tailscale. This ADR owns only the mode rows for it.
 - Amended by ADR 0015 (#372): sections 2.1, 2.2, 3, 4.6 and 6 (the classifier gains `TailnetV6` and `Public`, the tailnet and UPnP inventory rows, the inbound peer tables A, S and L, and the `api.allow_public_bind` config row; ADR 0015 sections 3, 6, 11 and 12).
+- Amended by ADR 0017 (#813): section 4.7 (one more pinned `Command::new`: the decoder child, which cannot open a socket; ADR 0017 section 2).
 
 Examples use only synthetic values: `192.0.2.x`, `*.invalid`, `nvr.example.ts.net`, `owner@example.invalid`, and placeholder model ids. No camera
 name, address, hostname, tailnet name or key of any real site appears here (ARCH-7, SEC-6).
@@ -270,6 +271,8 @@ say the same for a workspace crate was not measured here (UNMEASURED); the metad
 **4.7 The lint list.** `clippy.toml` gains a `disallowed-methods` (and `disallowed-types`) list. **Measured on 2026-12-12** in a throwaway crate (synthetic code, offline, `cargo 1.100.0`; the
 crate and its `target/` were deleted): the paths that the Unmeasured list at the end names as measured (`connect`, `send_to`, `lookup_host`, `to_socket_addrs`, `HttpConnector`, `url::Url::socket_addrs`) produced `clippy::disallowed_methods` at their call site; every other path below is the same mechanism and is **not** measured here (#354 measures each); and a call carrying `#[expect(clippy::disallowed_methods, reason = ...)]` was
 suppressed with no unfulfilled-expectation warning.
+
+> Amended by ADR 0017 (#813): the decoder child of `wardenlens-decode` is one more pinned `Command::new`, by file and count (ADR 0017 section 2).
 
 ```
 std::net::TcpStream::connect          std::net::TcpStream::connect_timeout
