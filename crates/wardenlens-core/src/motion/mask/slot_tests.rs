@@ -268,6 +268,33 @@ fn what_two_tracks_crossed_before_they_joined_is_crossed() {
 }
 
 #[test]
+fn two_tracks_that_join_bring_what_each_has_moved() {
+    let place = |column, width, frames| vec![block(column, 10, width, 2); frames];
+    let clips: Vec<_> = (0..4)
+        .flat_map(|n| {
+            [
+                (0, place(10, 2, 6)),
+                (1, place(13, 2, 5)),
+                (6, place(10, 3, 2)),
+            ]
+            .map(|(at, clip)| (n * 100 + at, clip))
+        })
+        .collect();
+    assert_eq!(slot(&clips), block(10, 10, 5, 2));
+}
+
+#[test]
+fn a_gust_is_not_lost_when_what_continues_it_passes() {
+    // The second one goes on for 5 s and grows to 3 times its size.
+    let mut growing = vec![block(13, 10, 2, 2); 13];
+    growing.extend(vec![block(13, 7, 2, 7); 12]);
+    let clips: Vec<_> = (0..4)
+        .flat_map(|n| [(n * 100, vec![HERE(); 5]), (n * 100 + 15, growing.clone())])
+        .collect();
+    assert_eq!(slot(&clips), HERE());
+}
+
+#[test]
 fn where_a_track_was_in_the_slot_before_is_not_crossed_any_more() {
     let mut person = clip(10, |k| area(k / 2.0, 10.0, 2, 4));
     person.extend(vec![area(5.0, 10.0, 2, 4); 1500]);
