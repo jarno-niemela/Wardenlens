@@ -41,6 +41,7 @@ fn ev(camera: &str, kind: EventKind, start: i64, end: Option<i64>) -> Event {
             reason: EndReason::Stopped,
         }),
         updated_at: t(end.unwrap_or(start)),
+        verdict: wardenlens_core::events::Verdict::None,
     })
     .unwrap()
 }

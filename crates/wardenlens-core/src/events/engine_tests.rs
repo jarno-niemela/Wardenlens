@@ -1195,7 +1195,10 @@ fn invalid_transition_is_counted_not_panicked_on() {
         seen: EventSources::EMPTY,
         started: UnixMs::new(T0).unwrap(),
         started_mono: 0,
+        opened_mono: 0,
         hold: None,
+        verdict: Verdict::None,
+        second_look: false,
     };
     let cam = camera('a');
     let mut out = Vec::new();

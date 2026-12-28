@@ -42,6 +42,7 @@ pub(crate) fn event(id: u64, camera: &str, kind: EventKind, start: i64, end: Opt
             },
         },
         updated_at: UnixMs::new(start).unwrap(),
+        verdict: wardenlens_core::events::Verdict::None,
     })
     .unwrap()
 }

@@ -1,10 +1,10 @@
 //! Per-`(camera, kind)` state of the event engine and its open-rate bucket (ADR 0007 section 4,
-//! rules 1 to 7). Pure bookkeeping: the engine owns the rules, this owns the data and the bucket.
+//! rules 1 to 7), with what the verdict needs (ADR 0017 section 6). Pure bookkeeping: the engine owns the rules, this owns the data and the bucket.
 
 use std::collections::VecDeque;
 
-use super::EventSources;
-use crate::events::EventId;
+use super::engine_verdict::Kept;
+use super::{EventId, EventSources, Verdict};
 use crate::time::UnixMs;
 
 /// Open-rate bucket burst (ADR 0007 section 4, rule 7).
@@ -29,7 +29,12 @@ pub(super) struct OpenEv {
     pub(super) seen: EventSources,
     pub(super) started: UnixMs,
     pub(super) started_mono: u64,
+    /// When the engine opened it: later than `started_mono` if it waited for a token.
+    pub(super) opened_mono: u64,
     pub(super) hold: Option<Hold>,
+    pub(super) verdict: Verdict,
+    /// The judge said that a second look is running: a pending verdict may take longer.
+    pub(super) second_look: bool,
 }
 
 /// How a pending open's activity ended before it could open (TYPE-1: a stop and a loss are one enum).
@@ -53,6 +58,10 @@ pub(super) struct Pending {
 /// What a key is waiting for next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum DueKind {
+    /// The end of the analysis lease, while the verdict of an event depends on it.
+    Lease,
+    /// The deadline of a pending verdict.
+    Verdict,
     /// The hold deadline.
     Hold,
     /// The `max_open` deadline.
@@ -70,6 +79,10 @@ pub(super) struct KeyState {
     pub(super) latched: u8,
     pub(super) ev: Option<OpenEv>,
     pub(super) pending: VecDeque<Pending>,
+    /// Closed events that a late verdict may still change, oldest first. Only on a `motion` key.
+    pub(super) kept: VecDeque<Kept>,
+    /// Arrival of the newest valid frame the analysis reported. Only on a `motion` key.
+    pub(super) frame: Option<u64>,
     tokens: u64,
     refill_at: u64,
     burst: u64,
@@ -84,6 +97,8 @@ impl KeyState {
             latched: 0,
             ev: None,
             pending: VecDeque::new(),
+            kept: VecDeque::new(),
+            frame: None,
             tokens: burst,
             refill_at: 0,
             burst,
@@ -124,10 +139,10 @@ impl KeyState {
     }
 
     /// The key's earliest deadline and what it is, with `max_open` in monotonic milliseconds.
-    /// Ties order `Hold` before `Max` before `Token`, so deadlines that coincide on one key are all
+    /// Ties follow the order of [`DueKind`] (the verdict first, so that a close carries it), and deadlines that coincide on one key are all
     /// reached (the first one popped changes the state and the next `due` is recomputed).
     pub(super) fn due(&self, max_open: u64) -> Option<(u64, DueKind)> {
-        if let Some(e) = &self.ev {
+        let rules = if let Some(e) = &self.ev {
             let max = (e.started_mono.saturating_add(max_open), DueKind::Max);
             Some(match e.hold {
                 Some(h) => max.min((h.deadline, DueKind::Hold)),
@@ -137,7 +152,8 @@ impl KeyState {
             None
         } else {
             Some((self.token_at(), DueKind::Token))
-        }
+        };
+        rules.into_iter().chain(self.verdict_due()).min()
     }
 
     pub(super) fn is_holding(&self) -> bool {

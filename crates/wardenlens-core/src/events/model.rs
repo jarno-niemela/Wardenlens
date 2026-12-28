@@ -1,5 +1,6 @@
 //! What an event is (ADR 0007 section 1): ids, the source set, the end reasons and the event itself.
 
+use super::Verdict;
 use crate::camera::CameraId;
 use crate::catalogue::{EventKind, EventSource};
 use crate::time::UnixMs;
@@ -273,12 +274,14 @@ pub struct EventParts {
     pub end: EventEnd,
     /// Last write or heartbeat; at or after `started_at`.
     pub updated_at: UnixMs,
+    /// The verdict; other than `None` only for a kind it [applies to](Verdict::applies_to).
+    pub verdict: Verdict,
 }
 
 /// One contiguous period during which one camera reported one kind of activity (ADR 0007 section 1).
 ///
 /// Fields are private so the invariants of [`Event::new`] always hold: a valid kind, a non-empty
-/// source set, `started_at <= updated_at`, and for a closed event `started_at <= ended_at <=
+/// source set, a verdict only on a judged kind, `started_at <= updated_at`, and for a closed event `started_at <= ended_at <=
 /// started_at + `[`MAX_EVENT_DURATION_MS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
@@ -289,6 +292,7 @@ pub struct Event {
     started_at: UnixMs,
     end: EventEnd,
     updated_at: UnixMs,
+    verdict: Verdict,
 }
 
 impl Event {
@@ -296,7 +300,7 @@ impl Event {
     ///
     /// # Errors
     /// [`EventError::NotAnEventKind`] for `client_disconnect`, [`EventError::NoSources`] for an empty
-    /// set, [`EventError::UpdatedBeforeStart`], [`EventError::EndedBeforeStart`] and
+    /// set, [`EventError::VerdictOnOtherKind`], [`EventError::UpdatedBeforeStart`], [`EventError::EndedBeforeStart`] and
     /// [`EventError::TooLong`] (over [`MAX_EVENT_DURATION_MS`]).
     pub fn new(parts: EventParts) -> Result<Self, EventError> {
         if !parts.kind.is_event_kind() {
@@ -304,6 +308,9 @@ impl Event {
         }
         if parts.sources.is_empty() {
             return Err(EventError::NoSources);
+        }
+        if parts.verdict != Verdict::None && !Verdict::applies_to(parts.kind) {
+            return Err(EventError::VerdictOnOtherKind);
         }
         if parts.updated_at < parts.started_at {
             return Err(EventError::UpdatedBeforeStart);
@@ -324,6 +331,7 @@ impl Event {
             started_at: parts.started_at,
             end: parts.end,
             updated_at: parts.updated_at,
+            verdict: parts.verdict,
         })
     }
 
@@ -373,6 +381,14 @@ impl Event {
     #[must_use]
     pub fn updated_at(&self) -> UnixMs {
         self.updated_at
+    }
+
+    /// The verdict, with the reason if the event was filtered.
+    ///
+    /// ADR 0017 section 6.
+    #[must_use]
+    pub fn verdict(&self) -> Verdict {
+        self.verdict
     }
 
     /// Open or closed.
@@ -436,6 +452,7 @@ impl Event {
             started_at: self.started_at,
             end: self.end,
             updated_at: self.updated_at,
+            verdict: self.verdict,
         }
     }
 }
@@ -455,6 +472,9 @@ pub enum EventError {
     /// The source set is empty.
     #[error("event has no sources")]
     NoSources,
+    /// The verdict is not `None` for a kind that is not judged.
+    #[error("kind cannot carry a verdict")]
+    VerdictOnOtherKind,
     /// `updated_at` is before `started_at`.
     #[error("event updated before it started")]
     UpdatedBeforeStart,
@@ -474,7 +494,8 @@ pub enum EventError {
 pub enum Change {
     /// The event was created (open).
     Opened,
-    /// An open event gained a source or was touched.
+    /// An open event gained a source or was touched, or the verdict of an open or a closed event
+    /// changed. [`Event::is_open`] tells which.
     Updated,
     /// The event was closed.
     Closed,
