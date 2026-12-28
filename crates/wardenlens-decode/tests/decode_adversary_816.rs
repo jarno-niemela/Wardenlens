@@ -329,7 +329,7 @@ async fn repeats_of_a_long_last_picture_are_marked_after_a_second() {
     assert!(calm <= 5, "{calm} of {} frames", frames.len());
 }
 
-/// The hub gives a joiner the seconds before now at once. Taking them takes a few milliseconds, which is still "stood still".
+/// The hub gives a joiner the seconds before now at once. Taking them takes a few milliseconds, so no two arrivals are equal.
 #[tokio::test]
 async fn a_join_burst_is_marked_with_a_clock_that_ticks() {
     let count = 40;

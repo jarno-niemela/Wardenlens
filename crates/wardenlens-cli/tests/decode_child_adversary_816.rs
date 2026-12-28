@@ -202,6 +202,19 @@ fn decoders_that_found_no_room_have_it_at_a_later_start() {
     panic!("{missing} decoders never got their threads");
 }
 
+/// The path is there but leads nowhere: that is neither a missing file nor a missing sandbox.
+#[test]
+fn a_program_that_cannot_be_opened_is_not_executed() {
+    if let Some(reason) = missing_here() {
+        skip(reason);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ffmpeg");
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    assert_eq!(start(&path).0.wait().unwrap().code(), Some(122));
+}
+
 /// The file is missing, whichever part of its path is.
 #[test]
 fn a_program_below_a_file_is_reported_as_missing() {

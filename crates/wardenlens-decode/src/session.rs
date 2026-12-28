@@ -269,8 +269,9 @@ async fn last_words(
 mod tests {
     use super::*;
 
-    /// Gives `left` bytes in pieces of `size`, then fails.
+    /// Gives `left` bytes, `first` at first and then in pieces of `size`, and then fails.
     struct Pieces {
+        first: usize,
         size: usize,
         left: usize,
     }
@@ -281,7 +282,11 @@ mod tests {
             _: &mut std::task::Context<'_>,
             buffer: &mut tokio::io::ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            let n = self.size.min(self.left).min(buffer.remaining());
+            let size = match std::mem::take(&mut self.first) {
+                0 => self.size,
+                first => first,
+            };
+            let n = size.min(self.left).min(buffer.remaining());
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
             }
@@ -297,40 +302,41 @@ mod tests {
         Shared(Mutex::new((line, Watchdog::new(Instant::now()))))
     }
 
-    /// How `frames` ends for one whole frame in pieces of `size`, and whether the frame came through.
-    async fn read_one(size: usize) -> (String, bool) {
+    /// How `frames` ends for two frames in pieces like these, and how many came through.
+    async fn read_two(first: usize, size: usize) -> (String, usize) {
         let (sender, mut events) = tokio::sync::mpsc::channel(2);
-        let left = FRAME_BYTES;
-        let stop = frames(&mut Pieces { size, left }, &sender, &fed()).await;
+        let left = 2 * FRAME_BYTES;
+        let stop = frames(&mut Pieces { first, size, left }, &sender, &fed()).await;
         let Stop::Because(cause) = stop else {
             panic!("it did not fail")
         };
-        (cause.to_string(), events.try_recv().is_ok())
+        let came = std::iter::from_fn(|| events.try_recv().ok()).count();
+        (cause.to_string(), came)
     }
 
     #[tokio::test]
     async fn a_frame_may_take_1024_reads_and_no_more() {
-        // 1024 reads of 113 bytes are 115,712; of 112 they are 114,688, which is not a whole frame.
-        let (cause, came) = read_one(113).await;
+        // The first frame is 624 bytes and 1023 pieces of 112. The second one needs 1029 of them.
+        let (cause, came) = read_two(624, 112).await;
+        assert!(came == 1 && cause.contains("too many pieces"), "{cause}");
+        // 512 bytes and 1024 pieces.
+        let (cause, came) = read_two(512, 112).await;
+        assert!(came == 0 && cause.contains("too many pieces"), "{cause}");
+        // 600 reads each: every frame counts from zero.
+        let (cause, came) = read_two(0, 192).await;
         assert!(
-            came && cause.contains("read the decoder's output"),
+            came == 2 && cause.contains("read the decoder's output"),
             "{cause}"
         );
-        let (cause, came) = read_one(112).await;
-        assert!(!came && cause.contains("too many pieces"), "{cause}");
-        // The next frame counts from zero.
-        let mut two = Pieces {
-            size: 200,
-            left: 2 * FRAME_BYTES,
-        };
-        let (sender, mut events) = tokio::sync::mpsc::channel(2);
-        frames(&mut two, &sender, &fed()).await;
-        assert!(events.try_recv().is_ok() && events.try_recv().is_ok());
     }
 
     #[tokio::test]
     async fn messages_that_cannot_be_read_end_the_session() {
-        let mut stderr = Stderr::new(Pieces { size: 5, left: 10 });
+        let mut stderr = Stderr::new(Pieces {
+            first: 0,
+            size: 5,
+            left: 10,
+        });
         let Stop::Because(DecodeEnd::Io { step, source }) = messages(&mut stderr).await else {
             panic!("it did not fail")
         };
