@@ -36,7 +36,9 @@ mod people_tests;
 #[cfg(test)]
 mod plant_tests;
 #[cfg(test)]
-mod scenes;
+pub(super) mod scenes;
+#[cfg(test)]
+mod slit_tests;
 #[cfg(test)]
 mod slot_tests;
 #[cfg(test)]
