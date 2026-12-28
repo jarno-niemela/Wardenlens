@@ -66,7 +66,7 @@ pub use engine::{
 };
 pub use filter::{
     DEFAULT_EVENT_LIMIT, EventCursor, EventFilter, EventFilterError, EventLimit, EventPage,
-    MAX_CURSOR_BYTES, MAX_EVENT_LIMIT, parse_event_kind,
+    EventShow, MAX_CURSOR_BYTES, MAX_EVENT_LIMIT, parse_event_kind,
 };
 pub use model::{
     Change, EndReason, Event, EventEnd, EventError, EventId, EventParts, EventSources,

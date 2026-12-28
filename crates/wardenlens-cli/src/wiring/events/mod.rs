@@ -532,7 +532,7 @@ pub(crate) fn startup_blocked(failures: u32, waited: Duration) -> bool {
     failures >= BLOCKED_AFTER || waited >= BLOCKED_FOR
 }
 
-/// Closes the rows a crash left open and reads the id seed, retrying with backoff; `None` when the
+/// Closes the rows a crash left open, resets the verdicts it cut off and reads the id seed, retrying with backoff; `None` when the
 /// stop came first. Raises `events_startup_blocked` after 10 failures or 30 s.
 async fn startup<S, W>(
     store: &S,
@@ -545,11 +545,13 @@ where
     W: Clock,
 {
     let started = tokio::time::Instant::now();
+    // Read once: by a retry the recorders may have stored video of this run (`EventStore::recover_open`).
+    let started_wall = wall_ms(wall);
     let mut failures = 0_u32;
     let mut delay = tuning.startup_first;
     loop {
         let attempt = async {
-            let closed = store.recover_open(wall_ms(wall)).await?;
+            let closed = store.recover_open(started_wall).await?;
             let id = store.next_id().await?;
             Ok::<_, S::Error>((closed, id))
         };

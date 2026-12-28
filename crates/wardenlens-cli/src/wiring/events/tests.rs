@@ -86,6 +86,13 @@ pub(super) fn closed(seq: u64, id: u64) -> Transition {
     )
 }
 
+/// A late verdict: an `Updated` of a closed event.
+pub(super) fn late(seq: u64, id: u64) -> Transition {
+    let mut parts = closed(seq, id).event.into_parts();
+    parts.verdict = wardenlens_core::events::Verdict::Real;
+    tr(seq, Change::Updated, Event::new(parts).unwrap())
+}
+
 pub(super) fn arrival(wall: i64, mono: u64) -> Arrival {
     Arrival {
         wall: ms(wall),
@@ -138,6 +145,8 @@ pub(super) struct State {
     pub(super) prunes: u32,
     pub(super) recover_failures: u32,
     pub(super) recover_calls: u32,
+    /// The `now` of each recovery.
+    pub(super) recover_nows: Vec<UnixMs>,
     pub(super) recovered: u64,
     pub(super) seed: u64,
     /// The order in which the store saw things, for ordering tests.
@@ -233,8 +242,9 @@ impl EventStore for FakeStore {
         std::future::ready(Ok(()))
     }
 
-    fn recover_open(&self, _now: UnixMs) -> impl Future<Output = Result<u64, FakeError>> + Send {
+    fn recover_open(&self, now: UnixMs) -> impl Future<Output = Result<u64, FakeError>> + Send {
         std::future::ready(self.state(|s| {
+            s.recover_nows.push(now);
             s.recover_calls += 1;
             if s.recover_failures > 0 {
                 s.recover_failures -= 1;

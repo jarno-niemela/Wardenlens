@@ -177,7 +177,7 @@ fn a_live_wal_version_3_index_is_needs_migration_read_only_then_migrates() {
     assert_eq!(user_version(&w), 3);
     let idx = Index::open(&f.path).unwrap();
     assert_eq!(flags(&idx), [("live1".to_owned(), false)]);
-    assert_eq!(user_version(&w), 6);
+    assert_eq!(user_version(&w), 7);
 }
 
 /// A reader holding a snapshot of the version-3 schema does not block migration 4, keeps reading
@@ -200,7 +200,7 @@ fn a_concurrent_reader_does_not_block_migration_and_sees_the_column_afterwards()
     // Still the old snapshot inside the open transaction.
     assert_eq!(user_version(&r), 3);
     r.execute_batch("COMMIT").unwrap();
-    assert_eq!(user_version(&r), 6);
+    assert_eq!(user_version(&r), 7);
     let v: i64 = r
         .query_row(
             "SELECT allow_basic_auth FROM cameras WHERE id = 'old1'",

@@ -116,15 +116,34 @@ impl EventStore for SharedIndex {
         self.event_write(move |i| i.touch_events(&ids, at)).await
     }
 
-    async fn recover_open(&self, _now: UnixMs) -> Result<u64, EventStoreError> {
+    async fn recover_open(&self, now: UnixMs) -> Result<u64, EventStoreError> {
+        let full = u64::try_from(EVENT_BATCH_ROWS).unwrap_or(u64::MAX);
+        let window = self.event_read(move |i| i.crash_window(now)).await?;
         let mut total = 0_u64;
         loop {
             let n = self.event_write(Index::recover_open_step).await?;
             total = total.saturating_add(n);
-            if n < u64::try_from(EVENT_BATCH_ROWS).unwrap_or(u64::MAX) {
-                return Ok(total);
+            if n < full {
+                break;
             }
         }
+        let mut reset = 0_u64;
+        loop {
+            let n = self
+                .event_write(move |i| i.reset_unwatched_step(&window))
+                .await?;
+            reset = reset.saturating_add(n);
+            if n < full {
+                break;
+            }
+        }
+        if reset > 0 {
+            tracing::info!(
+                reset,
+                "events whose verdict the last run did not watch to its end are shown again"
+            );
+        }
+        Ok(total)
     }
 
     async fn sweep_orphans(&self, keep: &[EventId], now: UnixMs) -> Result<u64, EventStoreError> {
@@ -167,6 +186,7 @@ impl EventStore for SharedIndex {
             plan = back;
             match step.map_err(|e| store_fault(&e))? {
                 Some(d) => {
+                    report.filtered = report.filtered.saturating_add(d.filtered);
                     report.recording_rule = report.recording_rule.saturating_add(d.recording_rule);
                     report.camera_cap = report.camera_cap.saturating_add(d.camera_cap);
                     report.backstop = report.backstop.saturating_add(d.backstop);

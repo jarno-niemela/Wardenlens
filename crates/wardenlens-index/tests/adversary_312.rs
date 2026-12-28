@@ -608,7 +608,7 @@ fn a_version_4_file_with_data_migrates_to_the_latest_and_a_newer_file_is_refused
     }
     {
         let c = raw(&f);
-        assert_eq!(user_version(&c), 6);
+        assert_eq!(user_version(&c), 7);
         assert_eq!(count(&c, "SELECT count(*) FROM segments"), 1);
         // The CHECKs are live after the migration.
         for bad in [
@@ -624,7 +624,7 @@ fn a_version_4_file_with_data_migrates_to_the_latest_and_a_newer_file_is_refused
             assert!(c.execute(bad, []).is_err(), "accepted: {bad}");
         }
         assert_eq!(count(&c, "SELECT count(*) FROM events"), 0);
-        c.execute_batch("PRAGMA user_version = 7;").unwrap();
+        c.execute_batch("PRAGMA user_version = 8;").unwrap();
     }
     let before = std::fs::read(&f.path).unwrap();
     assert!(

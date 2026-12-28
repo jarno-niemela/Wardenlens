@@ -26,6 +26,9 @@ mod registry_tests;
 mod rows_tests;
 mod schema_tests;
 mod token_tests;
+mod verdict_crash_tests;
+mod verdict_prune_tests;
+mod verdict_tests;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;

@@ -76,7 +76,7 @@ fn a_version_2_index_migrates_to_3_and_keeps_its_rows() {
     let v: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 6);
+    assert_eq!(v, 7);
     let cams: i64 = c
         .query_row("SELECT count(*) FROM cameras", [], |r| r.get(0))
         .unwrap();

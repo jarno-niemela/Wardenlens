@@ -4,8 +4,8 @@
 //! returns, so the orphan sweep never closes a row whose `Closed` is on its way.
 //!
 //! **Errors.** A transient failure (busy, I/O, no permit by the deadline) retries the same batch
-//! with a backoff of 100 ms doubling to 30 s: forever for a `Closed`, three times for an `Opened`
-//! or `Updated` (then dropped and counted; the `Closed` upserts the row). A permanent failure (a
+//! with a backoff of 100 ms doubling to 30 s: forever for a closed event (its `Closed`, or a late
+//! verdict that may carry it), three times for an open one (then dropped and counted; the `Closed` upserts the row). A permanent failure (a
 //! constraint, a refused conversion) is isolated: the entries are applied one by one, the offender
 //! is dropped and counted, and the rest go on. A head that fails ten times or for 30 s is logged
 //! at `error` (`events_store_stuck`) on every further failure, so a `Closed` retried "forever" is
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
-use wardenlens_core::events::{Change, EventId, EventStore, Transition};
+use wardenlens_core::events::{EventId, EventStore, Transition};
 use wardenlens_ingest::CancelToken;
 
 use super::after;
@@ -26,7 +26,7 @@ use super::hub::Hub;
 
 /// Most entries applied in one transaction.
 pub(crate) const BATCH_MAX: usize = 256;
-/// Attempts an `Opened` or `Updated` gets before it is dropped.
+/// Attempts the write of an open event gets before it is dropped.
 const OPEN_ATTEMPTS: u32 = 3;
 /// Failures of one head after which the stuck error is raised.
 const STUCK_AFTER: u32 = 10;
@@ -36,7 +36,7 @@ const STUCK_FOR: Duration = Duration::from_secs(30);
 /// What the writer drops, since it started. Every field only grows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct WriterCounters {
-    /// `Opened` or `Updated` dropped after [`OPEN_ATTEMPTS`] transient failures.
+    /// Writes of open events dropped after [`OPEN_ATTEMPTS`] transient failures.
     pub(crate) dropped_after_retries: u64,
     /// Entries the store refused for good (`events_store_permanent_errors`).
     pub(crate) permanent_errors: u64,
@@ -230,7 +230,7 @@ where
         } else {
             failures = failures.saturating_add(1);
             let before = batch.len();
-            batch.retain(|t| t.change == Change::Closed || failures < OPEN_ATTEMPTS);
+            batch.retain(|t| !t.event.is_open() || failures < OPEN_ATTEMPTS);
             let dropped = u64::try_from(before.saturating_sub(batch.len())).unwrap_or(u64::MAX);
             if dropped > 0 {
                 st.counters.dropped_after_retries =

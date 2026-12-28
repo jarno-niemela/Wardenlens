@@ -159,3 +159,24 @@ async fn a_publish_wakes_the_writer_and_an_empty_step_does_not() {
         .await
         .expect("the wake was stored before anyone waited");
 }
+
+/// A late verdict reaches the feed and the queue, and the event stays closed for a new subscriber,
+/// the heartbeat and the sweep.
+#[tokio::test(start_paused = true)]
+async fn a_late_verdict_is_published_and_never_reopens_the_event() {
+    let hub = Hub::new();
+    let mut sub = hub.subscribe();
+    hub.publish(vec![opened(1, 1), closed(2, 1)]);
+    let batch = hub.take_batch(10);
+    hub.finish(batch.iter().map(|t| t.event.id()));
+    hub.publish(vec![late(3, 1)]);
+    let after = hub.subscribe();
+    assert_eq!((after.seq, open_ids(&after)), (3, vec![]));
+    assert_eq!(hub.open_ids(), []);
+    for want in [Change::Opened, Change::Closed, Change::Updated] {
+        assert_eq!(sub.feed.recv().await.unwrap().change, want);
+    }
+    assert_eq!(hub.take_batch(10), [late(3, 1)]);
+    hub.finish([eid(1)]);
+    assert_eq!(hub.keep_ids(), []);
+}

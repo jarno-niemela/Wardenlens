@@ -239,7 +239,7 @@ R4 and R5 wait.
 
 ## 6. The verdict on an event
 
-> Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 125 s longer (ADR 0019 section 4).
+> Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 127 s longer (ADR 0019 section 4).
 
 | code | `verdict` | meaning | shown |
 |---|---|---|---|
@@ -277,10 +277,11 @@ are released and count as active from that verdict on.
 upsert also writes the verdict while the row is open and never replaces a 2. For a closed row a second statement changes only the two new columns: **from 1 to any code, from 0 to
 2, and from 3 to 2 or 0**. The end time and end reason never change.
 
-**Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. `Shutdown` treats the events the engine
+**Crash and stop.** At start-up `recover_open` also sets open `filtered` rows and all `pending` rows to `none`, at most 250 per statement. The orphan sweep does the same with a row it closes (#819). `Shutdown` treats the events the engine
 holds, open or kept, like a lost lease. After a crash the kept ones are found by time: closed `filtered` rows whose `ended_at` (when the motion
-stopped; the close comes `hold` later) lies less than 30 s plus `hold` before the **newest stored time** (the latest
-end of any segment or filtered event, read once before the first statement) become `none` too. Unless the clock was set back, that time is never later than the crash, so none is
+stopped; the close comes `hold` later) lies less than 30 s plus the longest `hold` allowed, so 90 s, before the **newest stored time** (the latest
+end of any segment or filtered event, read once before the first statement) become `none` too. (Corrected by #819: start-up knows only the present `hold`, not that of the run that crashed; and an event that waited for the open limit closes up to 40 s after its end with any `hold`.)
+The newest stored time leaves out what ended after the start of this run, because the recorders do not wait for the event store; if nothing is left, every `filtered` row becomes `none` (#819). Unless the clock was set back, that time is never later than the crash, so none is
 missed; some that closed up to a segment length earlier are shown again as well. All these events may have turned real in the part nobody saw.
 
 **Retention, rule 0 of ADR 0007 section 8.** Per camera, closed filtered events beyond the 20 newest by `(started_at_ms, id)` are deleted: same writer, same 300 s timer, at most
@@ -324,7 +325,7 @@ for a deleted event.
 
 | route | role | rule |
 |---|---|---|
-| `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (new cursor version); a cursor of another choice is 400 |
+| `GET /api/v1/events?show=` | viewer, admin | `shown` (default: all but filtered), `filtered`, `all`; anything else is 400. The cursor carries the choice (a new cursor version for `shown` and `filtered`; `all` keeps the old one, #819); a cursor of another choice is 400 |
 | `GET /api/v1/events/ws` | viewer, admin | `verdict` and `filter_reason` (or null) in every event. A change is `updated`, also for a closed event: `ended_at` tells. The snapshot holds the open events with their current verdict, filtered ones too, so a `resync` needs nothing new |
 | `POST /api/v1/events/{id}/verdict` | admin | body `{"verdict":"real"}` only; through the engine for an event it holds, else by the store statement (from any code to 2); 404 if unknown, 409 for a kind other than `motion` |
 | `GET /api/v1/cameras/{id}/motion-mask` | viewer, admin | grid size; learned, added, removed and locked cells of both modes; `new` per learned area (it has a cell that no admin has seen); mode in use; state (`learning`, `active`, `off`, or not analysed with cause); counts since start of real, none and filtered by reason; revision |
