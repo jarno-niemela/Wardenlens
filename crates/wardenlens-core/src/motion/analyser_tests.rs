@@ -344,6 +344,47 @@ fn reports_can_be_made_without_pictures() {
 }
 
 #[test]
+fn a_kept_report_says_all_that_the_report_said() {
+    let track = TrackId::for_test;
+    let cells = block(3, 4, 2, 2);
+    let blobs = [
+        Blob::for_test(cells, track(7)),
+        Blob::for_test(cells, track(8)),
+    ];
+    let joined = [JoinedTracks {
+        from: track(8),
+        into: track(7),
+    }];
+    let ended = [EndedTrack {
+        id: track(5),
+        first: 30,
+        last: 41,
+    }];
+    let step = |cause| LightStep {
+        cause,
+        changed: cells,
+    };
+    for activity in [
+        Activity::WarmingUp,
+        Activity::LightStep(step(StepCause::Brightness)),
+        Activity::LightStep(step(StepCause::ModeChange)),
+        Activity::Valid(ValidFrame::for_test(cells, true, &blobs, &joined)),
+        Activity::Valid(ValidFrame::for_test(CellSet::default(), false, &[], &[])),
+    ] {
+        for (mode, is_plain) in [(Mode::Day, true), (Mode::Infrared, false)] {
+            let report = Report {
+                frame: 44,
+                mode,
+                is_plain,
+                ended: &ended,
+                activity,
+            };
+            assert_eq!(KeptReport::from(report).report(), report);
+        }
+    }
+}
+
+#[test]
 fn a_first_picture_between_the_limits_counts_as_day() {
     let between = Picture::flat(100).with_chroma_distance(60_000);
     let mut camera = Camera::new();

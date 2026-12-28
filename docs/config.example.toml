@@ -75,6 +75,14 @@ environment = "production"
 # The (N+1)th media request on a connection is refused with 503 connection_busy.
 # max_media_streams_per_connection = 12
 
+[analysis]
+# The video analysis (ADR 0017): the small sub stream of each camera is decoded all the time, so that
+# false alarms can be told from real ones. It keeps one more connection open per camera, and needs the
+# decoder of the container image (/usr/local/libexec/wardenlens/ffmpeg) and Linux 6.12 or later. Without
+# them, or with false, nothing is filtered, and recording, live view and events work as before.
+# Set it to false in staging, where each analysed camera would hold one more live stream of production.
+# enabled = true
+
 [clip]
 # Clips and recaps (ADR 0008 section 10). Most streaming at once, 1-8, and most one principal may
 # hold, 1-4, at most the first (when only the first is set, the second is the smaller of 2 and it).
