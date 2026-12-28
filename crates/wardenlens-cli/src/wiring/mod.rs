@@ -34,6 +34,10 @@
 //! and the shutdown order. All of it runs in tasks of its own, so a source or the store failing never reaches a
 //! camera's recorder, live hub or sub session.
 //!
+//! **Video analysis** (ADR 0017, #822): one task per camera with a sub stream decodes that stream in a child process
+//! and keeps the cell activity of the last seconds; see [`analysis`]. It holds the sub session, asks for it only
+//! while the main stream runs, and `analysis.enabled = false` turns all of it off.
+//!
 //! Per camera: a recorder (on a blocking thread), an ingest supervisor (async), and two small
 //! watcher tasks (connection state for the API, a full-volume wake for the storage loop). A camera
 //! that cannot be set up is logged by id and skipped; the others run. Decrypted credentials exist
@@ -50,6 +54,7 @@
 //! moves, a recorder stuck in `fsync`). Abandoning a tier move or a `.part` file is crash-safe
 //! (ADR 0005 sections 7 and 9: the same state a power cut leaves, repaired at the next start).
 
+mod analysis;
 mod backoff_log;
 mod events;
 mod http;
@@ -77,7 +82,7 @@ use wardenlens_api::{
 };
 use wardenlens_core::camera::{Camera, CameraId};
 use wardenlens_core::config::Config;
-use wardenlens_core::connection::Backoff;
+use wardenlens_core::connection::{Backoff, ConnectionState};
 use wardenlens_core::recording::{RecordingError, SegmentConfig};
 use wardenlens_core::time::Timestamp;
 use wardenlens_fsutil::RootDir;
@@ -93,6 +98,7 @@ use wardenlens_storage::{
     VolumeUsage,
 };
 
+pub(crate) use self::analysis::Tuning as AnalysisTuning;
 #[cfg(test)]
 pub(crate) use self::events::NoSource;
 pub(crate) use self::events::{
@@ -131,6 +137,10 @@ pub(crate) struct CameraInput<S> {
 #[cfg(test)]
 pub(crate) type LiveProbe = Arc<std::sync::Mutex<Vec<wardenlens_live::HubHandle<InstantClock>>>>;
 
+/// What the analysis shows of the cameras that started (a test hook).
+#[cfg(test)]
+pub(crate) type AnalysisProbe = Arc<std::sync::Mutex<Vec<(CameraId, analysis::View)>>>;
+
 /// Knobs with production defaults; tests shrink them.
 #[derive(Clone)]
 pub(crate) struct Tuning {
@@ -146,6 +156,11 @@ pub(crate) struct Tuning {
     pub(crate) events: events::Tuning,
     /// Connections served now and at most; read at shutdown.
     pub(crate) stats: ConnectionStats,
+    /// The decoder of the video analysis, and its timing.
+    pub(crate) analysis: analysis::Tuning,
+    /// Test hook: what the analysis shows of each camera is pushed here when it starts.
+    #[cfg(test)]
+    pub(crate) analysis_probe: Option<AnalysisProbe>,
     /// Test hook run before each recorder is built (to hold a camera in start-up).
     #[cfg(test)]
     pub(crate) before_recorder: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -194,6 +209,9 @@ impl Default for Tuning {
             recorder: RecorderConfig::default(),
             events: events::Tuning::default(),
             stats: ConnectionStats::default(),
+            analysis: analysis::Tuning::default(),
+            #[cfg(test)]
+            analysis_probe: None,
             #[cfg(test)]
             before_recorder: None,
             #[cfg(test)]
@@ -267,6 +285,8 @@ impl wardenlens_core::time::Clock for SystemClock {
 struct Running {
     id: CameraId,
     supervisor: JoinHandle<()>,
+    /// The state of the main stream.
+    link: watch::Receiver<ConnectionState>,
     /// The on-demand sub-stream session's handle and actor; `None` for a camera without a sub stream, or with
     /// live off. The actor ends with the service's ingest token and is joined after every main stream.
     sub: Option<(live::SubCamera, JoinHandle<()>)>,
@@ -435,6 +455,7 @@ where
     let (snapshots_tx, snapshots_rx) = watch::channel(looper.snapshot());
     let storage = storage_task::spawn(looper, tuning.storage_interval, snapshots_tx, wall_now)
         .map_err(ServeError::Thread)?;
+    let mono = event_sources.mono;
     let (event_service, event_ports) =
         events::start(&index, event_sources, snapshots_rx.clone(), tuning.events);
     let links = Links::default();
@@ -461,6 +482,7 @@ where
     )
     .await;
     tracing::info!(cameras = %running.len(), "recording started");
+    let analysis = start_analysis(config, &running, &tuning, mono, &cancel);
 
     let parts = (session_settings, directory, snapshots_rx);
     let ui = (config.assets_dir(), &tuning);
@@ -485,6 +507,7 @@ where
     let parts = Parts {
         running,
         events: event_service,
+        analysis,
         storage,
         http,
         stop_http,
@@ -576,6 +599,31 @@ fn layer_routes(
     // always `not_configured`.
     let router = with_remote_status(router, status::NoRemote);
     live::with_route(router, config, hubs, live_limits, stop_http)
+}
+
+/// Starts the video analysis of the cameras that started.
+fn start_analysis(
+    config: &Config,
+    running: &[Running],
+    tuning: &Tuning,
+    clock: InstantClock,
+    cancel: &CancelToken,
+) -> analysis::Service {
+    let cameras = running.iter().map(|r| analysis::Input {
+        id: r.id.clone(),
+        sub: r.sub.as_ref().map(|(sub, _)| sub.clone()),
+        main: r.link.clone(),
+    });
+    let enabled = config.analysis_enabled();
+    let service = analysis::start(cameras, enabled, &tuning.analysis, &clock, cancel);
+    #[cfg(test)]
+    if let Some(probe) = &tuning.analysis_probe {
+        let mut probe = probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        probe.extend(service.views.iter().cloned());
+    }
+    service
 }
 
 /// The live source over the cameras that started: their main hubs, and the sub sessions of those with a sub
@@ -754,6 +802,7 @@ fn build_router(
 struct Parts {
     running: Vec<Running>,
     events: events::Service,
+    analysis: analysis::Service,
     storage: storage_task::StorageTask,
     http: JoinHandle<()>,
     stop_http: CancelToken,
@@ -774,8 +823,11 @@ async fn shut_down(
     // and persisted, so the index, which `run` drops after this returns, closes after the last event
     // row. A store that is down cannot cost a recorder its final flush: no recorder waits for it.
     let events = tokio::spawn(parts.events.stop(deadline));
+    // The analysis began to stop with the ingest token. Its children die with it.
+    let analysis = tokio::spawn(parts.analysis.stop(deadline));
     let mut on_time = stop_all(parts.running, parts.storage, parts.http, deadline).await;
     on_time &= within(deadline, events).await.unwrap_or(false);
+    on_time &= within(deadline, analysis).await.unwrap_or(false);
     tracing::info!(peak_connections = stats.peak(), "API connections at most");
     if on_time {
         Ok(Stopped::Clean)
@@ -997,7 +1049,7 @@ impl Setup<'_> {
         );
         tokio::spawn(track_link(
             id.clone(),
-            state,
+            state.clone(),
             shared.links.clone(),
             wall_now,
         ));
@@ -1019,6 +1071,7 @@ impl Setup<'_> {
         Ok(Running {
             id: id.clone(),
             supervisor,
+            link: state,
             sub,
             live: tasks,
             live_hub: hub,

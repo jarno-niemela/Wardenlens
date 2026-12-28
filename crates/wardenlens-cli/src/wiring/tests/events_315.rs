@@ -647,7 +647,12 @@ impl wardenlens_core::events::EventStore for Slow {
 /// success when it stops in time.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
-    for (stalls, clean) in [(true, false), (false, true)] {
+    for (stalls, hangs, clean) in [
+        (true, false, false),
+        // The same for the video analysis (#822).
+        (false, true, false),
+        (false, false, true),
+    ] {
         let site = Site::new();
         let (feed, source) = mpsc::unbounded_channel();
         let hub = Arc::new(events::Hub::new());
@@ -690,6 +695,7 @@ async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
         let parts = Parts {
             running: Vec::new(),
             events: service,
+            analysis: super::super::analysis::Service::fake(hangs),
             storage,
             http: tokio::spawn(async {}),
             stop_http: CancelToken::new(),
@@ -710,7 +716,11 @@ async fn shutdown_reports_an_event_service_that_overruns_the_deadline() {
             &ConnectionStats::default(),
         )
         .await;
-        assert_eq!(result.is_ok(), clean, "stalls={stalls}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            clean,
+            "stalls={stalls}, hangs={hangs}: {result:?}"
+        );
         assert!(started.elapsed() < GUARD, "{:?}", started.elapsed());
     }
 }

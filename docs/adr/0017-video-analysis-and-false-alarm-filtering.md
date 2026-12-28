@@ -53,6 +53,10 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
   subscriber takes no permit of ADR 0008 section 7.
 - **Connections per analysed camera: two RTSP sessions (main and sub), always, plus the event channel if the camera has one.** Before: one, and the second on demand. ADR 0002
   measured two clients per camera; a second session held for days is not measured (risk 1).
+- **The other users of the camera come first** (#822). The analysis asks for the sub stream only when the main stream has run for 10 s, and gives its lease back when the main
+  stream is lost: a camera with room for one session gives it to the recording. An attempt without video in 30 s, a refusal or a lost main stream ends the lease; the next attempt
+  is 1 minute later, doubling to 15, and 1 again after 5 minutes of video. A refused login, a wrong codec and a refused sandbox wait 15 minutes at once. When only the decoder
+  restarts, the lease is kept. A viewer never waits for any of this: he starts the sub session as before.
 - **No verdict, so every event is shown:** no sub stream configured, a codec other than H.264 (H.265 included), B-frames, or a camera whose sub session is down. The analysis
   state names the cause (section 9).
 - A camera without an event channel gets no events from this ADR. The analysis judges events, it does not raise them.
@@ -424,7 +428,7 @@ a site (ARCH-7). Staging sets `false`, because every analysed camera holds one m
 | analysis slower than the video | the subscription ends as `lagged`, then as for a crash |
 
 Causes in the state: `disabled`, `no_sub_stream`, `codec_unsupported`, `source_down`, `decoder_missing`, `sandbox_unavailable`, `decoder_failed`, `warming_up`. The log names
-camera id and cause once per change, never an address.
+camera id and cause once per change, never an address; the same cause at most every 15 minutes for one camera, and `warming_up` only when it lasts over a minute (#822).
 
 ## 10. Evaluation
 

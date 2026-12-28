@@ -31,6 +31,14 @@ pub(super) enum Script {
     Idle,
     /// `open` fails every time.
     Fails,
+    /// `open` fails every time with this error.
+    Refuses(IngestError),
+    /// Every stream has a picture each second, without an end.
+    Endless,
+    /// The first `open` fails, and then it is [`Script::Endless`].
+    RefusesFirst(IngestError),
+    /// Every stream has 3 pictures at once and then fails.
+    Flaps,
     /// `open` never completes.
     Hangs,
     /// Connects and delivers these frames, then blocks its worker thread in the stream until the test releases
@@ -90,6 +98,8 @@ pub(super) struct SrcStream {
 enum Kind {
     Live(FakeStream),
     Idle,
+    /// The number of the next picture.
+    Endless(u32),
     Err(VecDeque<Frame>),
     Stall(
         VecDeque<Frame>,
@@ -110,6 +120,11 @@ impl FrameSource for SrcStream {
         match &mut self.kind {
             Kind::Live(s) => s.next_frame().await,
             Kind::Idle => std::future::pending().await,
+            Kind::Endless(next) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                *next += 1;
+                Ok(frames(*next - 1, 1, base()).pop())
+            }
             Kind::Err(q) => q
                 .pop_front()
                 .map_or(Err(IngestError::OpenFailed), |f| Ok(Some(f))),
@@ -148,6 +163,14 @@ impl StreamSource for Src {
             ),
             Script::Idle => Some(Ok(stream(Kind::Idle))),
             Script::Fails => Some(Err(IngestError::OpenFailed)),
+            Script::Refuses(error) => Some(Err(*error)),
+            Script::Endless => Some(Ok(stream(Kind::Endless(0)))),
+            Script::RefusesFirst(error) => {
+                let error = *error;
+                self.script = Script::Endless;
+                Some(Err(error))
+            }
+            Script::Flaps => Some(Ok(stream(Kind::Err(frames(0, 3, base()).into())))),
             Script::Hangs => None,
             Script::StallAfter(q, release) => {
                 // The receiver moves into the one stream this source opens; a reopen fails.

@@ -25,7 +25,7 @@ use wardenlens_ingest::{CancelToken, InstantClock, StreamSource, SupervisorConfi
 use wardenlens_live::{HubHandle, LiveHub, LiveTee, ProducerTasks, Subscription};
 use wardenlens_recorder::FrameSource;
 
-pub(super) use self::sub::{SubCamera, SubSessions, SubSpec};
+pub(super) use self::sub::{Holder, SubCamera, SubFault, SubLease, SubSessions, SubSpec};
 use super::within;
 
 /// A recorder frame source that tees every frame to live before returning it.
@@ -91,7 +91,8 @@ pub(super) fn start(id: &CameraId, limits: Option<&LiveLimits>) -> Started {
 }
 
 /// The camera's on-demand sub-stream session actor, or `None` with the one log line that says why there is none.
-/// Nothing is connected here: the first live viewer of the sub stream starts the session ([`SubCamera`]).
+/// Nothing is connected here: the first live viewer of the sub stream, or the analysis, starts the session
+/// ([`SubCamera`]).
 pub(super) fn spawn_sub<S: StreamSource>(
     id: &CameraId,
     sub: Option<S>,
