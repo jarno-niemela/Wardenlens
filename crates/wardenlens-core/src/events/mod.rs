@@ -64,6 +64,7 @@ pub use engine::{
     Engine, EngineCounters, EngineInput, EnginePolicy, EnginePolicyError, MAX_ENGINE_KEYS,
     MAX_HOLD_MS, MAX_MAX_OPEN_MS, MIN_MAX_OPEN_MS, OpenEventView,
 };
+pub(crate) use engine_verdict::{FRESH_MS, PENDING_MS};
 pub use filter::{
     DEFAULT_EVENT_LIMIT, EventCursor, EventFilter, EventFilterError, EventLimit, EventPage,
     MAX_CURSOR_BYTES, MAX_EVENT_LIMIT, parse_event_kind,

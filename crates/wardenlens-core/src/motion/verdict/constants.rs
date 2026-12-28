@@ -1,0 +1,39 @@
+//! Every number of the judge, in one place. All come from ADR 0017 section 5,
+//! except where a comment says otherwise. They describe pictures, not a site, so
+//! none of them is configurable (ADR 0017 section 9, ARCH-7).
+
+/// Frames before an event that belong to it (3 s). "The judge sees".
+pub(super) const LOOK_BACK_FRAMES: u64 = 15;
+/// Frames of a track that must show the same for R1, R2 and R4.
+pub(super) const TRACK_FRAMES: usize = 3;
+/// Cells of a track outside the mask that count for R1.
+pub(super) const OUTSIDE_CELLS: u32 = 2;
+/// Cells of a track inside the mask that count for R4.
+pub(super) const INSIDE_CELLS: u32 = 2;
+/// A blob is much larger than usual (R2) above this many times the usual size,
+pub(super) const LARGER_TIMES: f64 = 2.0;
+/// and above the usual size and this many cells.
+pub(super) const LARGER_CELLS: f64 = 6.0;
+/// Cells of a track outside the mask, in one frame, that are doubt (R0).
+pub(super) const DOUBT_CELLS: u32 = 3;
+/// Frames with cells outside the mask that are doubt (R0)
+pub(super) const DOUBT_FRAMES: usize = 3;
+/// when they lie within this many (5 s).
+pub(super) const DOUBT_WINDOW: u64 = 25;
+/// Frames with cells outside the mask, anywhere in an event, that are doubt (R0).
+pub(super) const DOUBT_FRAMES_OF_EVENT: usize = 5;
+
+/// Cells of the area above which the judge filters nothing: a quarter of the
+/// picture. Section 5, "A mask that covers too much".
+pub(super) const LARGEST_AREA_CELLS: u32 = 192;
+
+/// An event is judged once a frame has arrived that is at most this much older
+/// than its open: 2 frames, the delay of the analysis (`LAG` of the prototype in
+/// `spikes/video-analysis/rules.py`).
+pub(super) const ANALYSIS_DELAY_MS: u64 = 400;
+/// Frames whose arrival is remembered, to find where an event began (5 s). Not
+/// from the ADR: an event is told at once, so nearly all of it is reserve.
+pub(super) const KEPT_ARRIVALS: usize = 25;
+/// Events judged at a time. Not from the ADR: one is open, and the engine keeps
+/// at most 14 closed ones for a late verdict.
+pub(super) const MOST_EVENTS: usize = 15;

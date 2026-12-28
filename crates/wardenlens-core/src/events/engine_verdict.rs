@@ -13,8 +13,8 @@ use crate::time::UnixMs;
 
 /// How long the newest valid frame keeps the analysis of its camera alive.
 const LEASE_MS: u64 = 5_000;
-/// A pending verdict becomes `None` this long after the open.
-const PENDING_MS: u64 = 10_000;
+/// A pending verdict becomes `None` this long after the open. The judge gives up then, too.
+pub(crate) const PENDING_MS: u64 = 10_000;
 /// The same with a second look running.
 const SECOND_LOOK_MS: u64 = 30_000;
 /// How long a closed event is kept for a late verdict.
@@ -22,8 +22,9 @@ const KEEP_MS: u64 = 30_000;
 /// Closed events kept per camera. The open limit allows 10 + 3 opens in [`KEEP_MS`] and one event
 /// was open before, so the engine's own policy never needs more.
 const MAX_KEPT: usize = 14;
-/// An event closes as filtered only if the newest valid frame is at most this old.
-const FRESH_MS: u64 = 2_000;
+/// An event closes as filtered only if the newest valid frame is at most this old. The judge asks for
+/// the same.
+pub(crate) const FRESH_MS: u64 = 2_000;
 
 /// A closed event that a late verdict may still change.
 #[derive(Debug, Clone)]
