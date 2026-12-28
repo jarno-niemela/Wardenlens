@@ -40,7 +40,7 @@ LGPL-2.1-or-later; the licence text, the source address, its sha256 and the buil
 
 | | |
 |---|---|
-| image size | 6.1 MiB more; the first build also downloads 11.2 MiB of source and compiles for about 3 minutes of CPU time |
+| image size | 4.6 MiB more; the first build also downloads 11.2 MiB of source and compiles for about 3 minutes of CPU time |
 | CPU | five sub streams: about 11 % of one core for decoding, about 17 % with the analysis. All decoders share one core at low priority |
 | memory | at most 35 MiB per camera, 156 MiB for five; the hard limit is 512 MiB per decoder |
 | GPU | not used |
