@@ -82,6 +82,8 @@ impl Ring {
 pub(crate) struct Cursor {
     /// The keyframe view (own deque and sequence space) instead of every access unit.
     keyframes: bool,
+    /// No viewer: it does not count for `live.max_streams`.
+    in_process: bool,
     next_ord: u64,
     joined_at: MonoMs,
     /// The window head (`next_ord`) at join: the join burst is over once the cursor has reached it.
@@ -137,6 +139,13 @@ pub(crate) struct State {
     next_id: u64,
     /// Wakes `LiveSource::subscribe` callers waiting for the first init segment (or a close).
     pub(crate) init_notify: Arc<Notify>,
+}
+
+/// Who joins, and what for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Joiner {
+    pub(crate) keyframes: bool,
+    pub(crate) in_process: bool,
 }
 
 /// Why the hub refuses everything, for good.
@@ -791,7 +800,10 @@ impl State {
         &mut self,
         now: MonoMs,
         caps: &Caps,
-        keyframes: bool,
+        Joiner {
+            keyframes,
+            in_process,
+        }: Joiner,
     ) -> Result<Joined, JoinError> {
         if self.closed.is_some() {
             return Err(JoinError::Closed);
@@ -799,7 +811,8 @@ impl State {
         if let Some(Sticky::BFrames) = self.sticky {
             return Err(JoinError::BFrames);
         }
-        if self.subs.len() >= caps.max_subscribers {
+        let viewers = self.subs.values().filter(|c| !c.in_process).count();
+        if !in_process && viewers >= caps.max_subscribers {
             return Err(JoinError::Full(caps.max_subscribers));
         }
         // A join is an event of the hub too: if the source has been silent past the stall bound, that epoch
@@ -830,6 +843,7 @@ impl State {
             id,
             Cursor {
                 keyframes,
+                in_process,
                 next_ord: start,
                 joined_at: now,
                 burst_end: next,
