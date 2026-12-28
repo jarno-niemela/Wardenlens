@@ -90,6 +90,8 @@ fn start(program: &Path) -> Guarded {
             .arg(program)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // As in the service. The launcher may not write files, so its message to a regular file would kill it.
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     )
