@@ -9,12 +9,15 @@
     reason = "test code: helpers outside #[test] fns; panics are failures"
 )]
 
+mod decode_child;
+
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_wardenlens");
+use decode_child::{cc, launcher};
+
 /// A hang guard only (TEST-5 (a)).
 const GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -56,12 +59,6 @@ fn compile(dir: &Path, source: &str) -> Option<PathBuf> {
         skip(reason);
         return None;
     }
-    let cc = |from: &Path, to: &Path| {
-        Command::new("cc")
-            .args(["-static", "-O1", "-pthread", "-o"])
-            .args([to, from])
-            .output()
-    };
     let empty = dir.join("empty.c");
     std::fs::write(&empty, "int main(void) { return 0; }\n").unwrap();
     if !cc(&empty, &dir.join("empty")).is_ok_and(|o| o.status.success()) {
@@ -86,7 +83,9 @@ fn start(program: &Path) -> Guarded {
     let close = r#"for f in /proc/$$/fd/*; do n=${f##*/}; [ $n -gt 2 ] && [ $n -ne 255 ] && eval "exec $n>&-"; done; exec "$@""#;
     Guarded(
         Command::new("/bin/bash")
-            .args(["-c", close, "bash", BINARY, "decode-child"])
+            .args(["-c", close, "bash"])
+            .arg(launcher())
+            .arg("decode-child")
             .arg(program)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

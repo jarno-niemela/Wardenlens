@@ -1,46 +1,25 @@
 //! The supervisor with a real ffmpeg and a synthetic clip (`fixtures/README.md`).
 //!
-//! The system's ffmpeg runs here without the sandbox: a distribution build needs more files and system calls than the product allows. The product's
-//! own static build is decoded inside the sandbox by `scripts/docker-selftest` (ADR 0017 section 2). Without ffmpeg these tests say so and pass;
-//! with `WARDENLENS_REQUIRE_DECODER=1` they fail.
+//! The system's ffmpeg runs here without the sandbox; `scripts/docker-selftest` runs the same tests with the product's own static build inside it
+//! (`ffmpeg/mod.rs`, ADR 0017 section 2). Without ffmpeg these tests say so and pass; with `WARDENLENS_REQUIRE_DECODER=1` they fail.
 
 #![expect(
     clippy::unwrap_used,
     clippy::indexing_slicing,
-    clippy::print_stderr,
     clippy::arithmetic_side_effects,
     reason = "test code: helpers outside #[test] fns on synthetic data; panics are failures"
 )]
 
 mod common;
-
-use std::process::Command;
+mod ffmpeg;
 
 use bytes::Bytes;
-use common::{Fake, Step, session};
+use common::{Step, session};
+use ffmpeg::ffmpeg;
 use wardenlens_core::live::LiveEndReason;
-use wardenlens_decode::{DECODER_ARGS, DecodeEnd, FRAME_BYTES, LUMA_BYTES};
+use wardenlens_decode::{DecodeEnd, FRAME_BYTES, LUMA_BYTES};
 
 const CLIP: &[u8] = include_bytes!("fixtures/moving.mp4");
-
-/// A launcher that becomes the system's ffmpeg with the product's arguments, or `None` when there is none.
-fn ffmpeg() -> Option<Fake> {
-    let found = Command::new("ffmpeg").arg("-version").output();
-    if !found.is_ok_and(|o| o.status.success()) {
-        assert!(
-            std::env::var_os("WARDENLENS_REQUIRE_DECODER").is_none_or(|v| v != "1"),
-            "WARDENLENS_REQUIRE_DECODER=1, but ffmpeg cannot be run"
-        );
-        eprintln!("SKIPPED: ffmpeg cannot be run");
-        return None;
-    }
-    let path = std::env::var("PATH").unwrap();
-    let args: Vec<_> = DECODER_ARGS.iter().map(|a| format!("'{a}'")).collect();
-    Some(Fake::new(&format!(
-        "PATH='{path}' exec ffmpeg {}",
-        args.join(" ")
-    )))
-}
 
 /// The clip as its init segment and one fragment per picture of 9000 ticks.
 fn clip() -> (Bytes, Vec<Bytes>) {
