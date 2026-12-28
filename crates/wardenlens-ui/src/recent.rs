@@ -28,7 +28,9 @@
 //! alarms are kept out of the list by [`Feed::merge`], the one way in, before the card cap is applied, so they never use up a
 //! card. Verdicts change, also after the close, and the copies of an event race: the socket tells before the store has written.
 //! The later verdict of two copies wins whichever came first (`crate::verdict`), and the verdicts of events without a card are
-//! remembered (at most [`MAX_HELD`]). An event that arrives live while it is being judged waits at most [`PENDING_WAIT_MS`]
+//! and of those the socket has told are remembered (at most [`MAX_JUDGED`]). A page can also leave out an event that was a false
+//! alarm when the page was read and is none now: such an event is added from that memory (`Feed::add_told`), and because the
+//! server may have deleted it, a requery some seconds later has to list it, or it goes again. An event that arrives live while it is being judged waits at most [`PENDING_WAIT_MS`]
 //! for its verdict ([`Feed::take_live`], [`Feed::reveal`]). The list itself leaves false alarms out of its pages, but a requery
 //! asks for all events: only so does the page learn what became a false alarm, and what the server has deleted since
 //! ([`Feed::drop_deleted`]). After a reconnect or a resync it is repeated once ([`Requeries`]), because the first answer can be
@@ -70,6 +72,8 @@ pub const MAX_EVENT_DURATION_MS: i64 = 3_600_000;
 pub const MAX_KIND_SPAN_MS: i64 = 7 * 24 * 3_600_000;
 /// Most live closes remembered for events not listed yet; the oldest remembered go first.
 pub const MAX_HELD: usize = 256;
+/// Most verdicts remembered. More than a snapshot holds (500 events) and all that one camera's analysis can change at once.
+pub const MAX_JUDGED: usize = 1024;
 /// Most ids the list remembers as open on the socket; past it the list stops checking (it cannot be sure).
 pub const MAX_KNOWN_OPEN: usize = 8192;
 /// Most events that wait for their verdict at a time; one more is shown at once.
@@ -505,6 +509,17 @@ impl Requeries {
         AfterRequery::Nothing
     }
 
+    /// Plans a repeat that no requery asked for: its number if it is to run [`REPEAT_REQUERY_MS`] from now. While a requery runs
+    /// there is none: [`Requeries::ended`] plans it then.
+    pub const fn plan_repeat(&mut self) -> Option<u64> {
+        if self.running.is_some() {
+            self.repeat = true;
+            return None;
+        }
+        self.number = self.number.wrapping_add(1);
+        Some(self.number)
+    }
+
     /// Whether the repeat of this number is the last that was planned; a later one covers it.
     pub const fn is_newest(&self, number: u64) -> bool {
         self.number == number
@@ -528,13 +543,29 @@ pub enum PageFailure {
     ReadAgain,
 }
 
-/// The decision after a failed page. The server refuses (`400`) a cursor from before its update, for good, so trying again is
-/// no use and the list is read again; but not twice in a row (`read_again`: this load is such a second reading and no further
-/// page of it has been read), or a server that refuses every cursor would be asked for ever.
-pub const fn page_failure(error: &ApiError, read_again: bool) -> PageFailure {
-    match error {
-        ApiError::Status(400) if !read_again => PageFailure::ReadAgain,
-        _ => PageFailure::Say,
+/// How often the list may be read again by itself: once after each thing the user does. A server that refuses a cursor again and
+/// again would otherwise be asked for ever, also one that answers some pages in between.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rereads {
+    used: bool,
+}
+
+impl Rereads {
+    /// The user changed a filter or asked for more: one more is allowed.
+    pub const fn user_acted(&mut self) {
+        self.used = false;
+    }
+
+    /// The decision after a failed page. The server refuses (`400`) a cursor from before its update, for good, so trying again is
+    /// no use and the list is read again.
+    pub const fn page_failed(&mut self, error: &ApiError) -> PageFailure {
+        match error {
+            ApiError::Status(400) if !self.used => {
+                self.used = true;
+                PageFailure::ReadAgain
+            }
+            _ => PageFailure::Say,
+        }
     }
 }
 
@@ -597,8 +628,9 @@ pub struct Feed {
     snapshot_seen: bool,
     /// Whether false alarms are cards.
     show: Show,
-    /// Events without a card whose verdict the socket or a page has told, the oldest first, one per id: a copy read before that
-    /// verdict must not bring them back as they were. Survives a clear, as `held` does.
+    /// Events whose verdict the socket has told, with or without a card, and false alarms from pages that are no cards; the one
+    /// told longest ago first, one per id. A copy read before that verdict must not bring them back as they were, and a page read
+    /// before it must not leave them out. Survives a clear, as `held` does.
     judged: Vec<EventDto>,
     /// Live events that wait for their verdict. Survives a clear: the page's timers still end the waits.
     waiting: Vec<EventDto>,
@@ -606,6 +638,17 @@ pub struct Feed {
     page_end: Option<(i64, u64)>,
     /// The base of the requery that will be repeated.
     repeat_base: PendingBase,
+    /// The query of this load, once it is known.
+    query: Option<Query>,
+    unlisted: Unlisted,
+}
+
+/// The cards that a page left out and the memory of verdicts added ([`Feed::add_told`]), until the server lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Unlisted {
+    ids: BTreeSet<u64>,
+    /// There are new ones: a later requery must look for them ([`Feed::take_look_again`]).
+    look_again: bool,
 }
 
 /// Where the first page of the current load is, for a snapshot that arrives around it.
@@ -762,6 +805,13 @@ impl Feed {
         self.show = show;
     }
 
+    /// Says which query the load asks. The live events and the snapshot bring it too, but the first page can be quicker.
+    pub fn asks(&mut self, query: &Query) {
+        if self.query.as_ref() != Some(query) {
+            self.query = Some(query.clone());
+        }
+    }
+
     /// Says a snapshot has been applied before (tests of a later snapshot's own rule, apart from the first one's).
     #[cfg(test)]
     pub(crate) const fn mark_synced(&mut self) {
@@ -786,19 +836,85 @@ impl Feed {
             FirstPage::Taken
         };
         self.pages = 1;
-        self.note_page_end(&list.events);
-        self.next = list.next_cursor;
-        self.merge(list.events);
-        self.enforce_caps();
+        self.take_page(list);
     }
 
     /// Adds the next page. A page that arrives with nothing loaded counts as the first.
     pub fn append(&mut self, list: EventList) {
         self.pages = self.pages.saturating_add(1);
+        self.take_page(list);
+    }
+
+    fn take_page(&mut self, list: EventList) {
         self.note_page_end(&list.events);
         self.next = list.next_cursor;
         self.merge(list.events);
         self.enforce_caps();
+        self.add_told();
+    }
+
+    /// Adds the events that the pages read so far should hold and do not, although the socket has told that they are no false
+    /// alarms: the server read the page before that verdict (or before the event) was in its store. The next page begins after
+    /// them, so no page would bring them.
+    fn add_told(&mut self) {
+        let left_out: Vec<EventDto> = self
+            .judged
+            .iter()
+            .filter(|e| !Verdict::of(e).is_filtered() && self.within_the_pages(e))
+            // One that is not over and not open on the socket either has closed since: how, only the server knows.
+            .filter(|e| e.ended_at.is_some() || self.may_be_open(e.id))
+            .filter(|e| self.query.as_ref().is_none_or(|q| q.matches_live(e)))
+            .filter(|e| !self.cards.iter().any(|c| c.id == e.id))
+            .cloned()
+            .collect();
+        let Some(oldest) = left_out.iter().map(|e| e.started_at).min() else {
+            return;
+        };
+        if self.query.is_none() {
+            // Whether they belong to the list is not known, so a requery and its repeat, which reaches the oldest, look for them.
+            self.keep_repeat_base(Some(oldest), false);
+            self.first = FirstPage::TakenRequeryDue;
+            self.unlisted.look_again = true;
+            return;
+        }
+        let ids: Vec<u64> = left_out.iter().map(|e| e.id).collect();
+        self.merge(left_out);
+        let added: Vec<(u64, i64)> = self
+            .cards
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| (c.id, c.started_at))
+            .collect();
+        if let Some(oldest) = added.iter().map(|(_, at)| *at).min() {
+            self.unlisted.ids.extend(added.iter().map(|(id, _)| *id));
+            self.keep_repeat_base(Some(oldest), false);
+            self.unlisted.look_again = true;
+        }
+    }
+
+    /// Whether the pages read so far reach back to `event`.
+    fn within_the_pages(&self, event: &EventDto) -> bool {
+        self.next.is_none()
+            || self
+                .page_end
+                .is_some_and(|end| (event.started_at, event.id) >= end)
+    }
+
+    /// Whether the socket has not said that the event `id` is over.
+    fn may_be_open(&self, id: u64) -> bool {
+        self.known_open
+            .as_ref()
+            .is_none_or(|known| known.contains(&id))
+    }
+
+    /// Whether a requery must look, [`REPEAT_REQUERY_MS`] from now, for the events added in place of a page. Used once.
+    pub const fn take_look_again(&mut self) -> bool {
+        std::mem::replace(&mut self.unlisted.look_again, false)
+    }
+
+    /// Whether cards wait for a requery that lists them.
+    pub fn has_unlisted(&self) -> bool {
+        !self.unlisted.ids.is_empty()
     }
 
     fn note_page_end(&mut self, events: &[EventDto]) {
@@ -813,7 +929,7 @@ impl Feed {
     pub fn merge(&mut self, events: Vec<EventDto>) -> bool {
         let before = self.cards.clone();
         for mut incoming in events {
-            if let Some(told) = self.judged.iter().find(|j| j.id == incoming.id) {
+            if let Some(told) = self.judged.iter().find(|j| same_event(j, &incoming)) {
                 take_later_verdict(&mut incoming, told);
             }
             if let Some(waiting) = self.waiting.iter_mut().find(|w| w.id == incoming.id) {
@@ -854,10 +970,10 @@ impl Feed {
         }
     }
 
-    /// Remembers the verdict of an event that has no card. One that is being judged has none to remember.
+    /// Remembers the verdict of an event. One that is being judged has none to remember.
     fn remember(&mut self, event: EventDto) {
         if Verdict::of(&event) != Verdict::Pending {
-            remember_one(&mut self.judged, event);
+            remember_one(&mut self.judged, event, MAX_JUDGED);
         }
     }
 
@@ -866,7 +982,7 @@ impl Feed {
     fn apply_held(&mut self) {
         let cards = &mut self.cards;
         self.held.retain(
-            |closed| match cards.iter_mut().find(|c| c.id == closed.id) {
+            |closed| match cards.iter_mut().find(|c| same_event(c, closed)) {
                 Some(card) => {
                     if card.ended_at.is_none() {
                         combine(card, closed.clone());
@@ -913,8 +1029,11 @@ impl Feed {
     /// come (those pages bring it). Returns whether the list changed.
     pub fn apply_live(&mut self, query: &Query, event: EventDto) -> bool {
         self.note_open(&event);
+        self.asks(query);
+        self.remember(event.clone());
+        // The server has just spoken of it, so it is not deleted.
+        self.unlisted.ids.remove(&event.id);
         if !query.matches_live(&event) {
-            self.remember(event);
             return false;
         }
         // An event already shown is never older than the oldest card, so this only ever keeps out one that is not shown. The
@@ -930,9 +1049,7 @@ impl Feed {
         if past_the_end {
             // Its page may have been read before it closed: remember the close for when that page is taken.
             if event.ended_at.is_some() {
-                remember_one(&mut self.held, event);
-            } else {
-                self.remember(event);
+                remember_one(&mut self.held, event, MAX_HELD);
             }
             return false;
         }
@@ -946,9 +1063,10 @@ impl Feed {
     /// Whether `event`, just told by the socket, waits for its verdict: it is being judged, the list neither shows it nor
     /// knows better, and there is room.
     fn must_wait(&self, event: &EventDto) -> bool {
-        let known = [&self.cards, &self.waiting, &self.judged]
+        let known = [&self.cards, &self.waiting]
             .into_iter()
-            .any(|list| list.iter().any(|e| e.id == event.id));
+            .any(|list| list.iter().any(|e| e.id == event.id))
+            || self.judged.iter().any(|j| same_event(j, event));
         Verdict::of(event) == Verdict::Pending && !known && self.waiting.len() < MAX_WAITING
     }
 
@@ -980,13 +1098,23 @@ impl Feed {
             .collect()
     }
 
+    /// [`Feed::deletable`] for a run of the requery. The repeat, which begins seconds after they were added, also decides about
+    /// the cards that a page left out: an earlier run can still be ahead of the store.
+    pub fn deletable_in(&self, pass: Pass) -> BTreeSet<u64> {
+        let mut ids = self.deletable();
+        if pass == Pass::Repeat {
+            ids.extend(&self.unlisted.ids);
+        }
+        ids
+    }
+
+    /// Whether the event is over, and is a false alarm or may have become one.
     fn may_be_deleted(&self, card: &EventDto) -> bool {
-        let over = card.ended_at.is_some()
-            || self
-                .known_open
-                .as_ref()
-                .is_some_and(|known| !known.contains(&card.id));
-        over && matches!(Verdict::of(card), Verdict::Pending | Verdict::Filtered(_))
+        self.is_over(card) && matches!(Verdict::of(card), Verdict::Pending | Verdict::Filtered(_))
+    }
+
+    fn is_over(&self, card: &EventDto) -> bool {
+        card.ended_at.is_some() || !self.may_be_open(card.id)
     }
 
     /// Takes the cards out that a complete requery shows to be deleted: they were `deletable` before it and still are, `query`
@@ -1001,10 +1129,20 @@ impl Feed {
             .cards
             .iter()
             .filter(|c| deletable.contains(&c.id) && !listed.contains(&c.id))
-            .filter(|c| self.may_be_deleted(c) && query.spans(c))
+            .filter(|c| {
+                self.may_be_deleted(c) || (self.unlisted.ids.contains(&c.id) && self.is_over(c))
+            })
+            .filter(|c| query.spans(c))
             .map(|c| c.id)
             .collect();
         self.cards.retain(|c| !gone.contains(&c.id));
+        // Nor may the memory bring one back at the next load.
+        for memory in [&mut self.judged, &mut self.held] {
+            memory.retain(|e| !(gone.contains(&e.id) && self.unlisted.ids.contains(&e.id)));
+        }
+        self.unlisted
+            .ids
+            .retain(|id| !listed.contains(id) && !gone.contains(id));
     }
 
     /// The events open at a snapshot: the ones that match `query` join the list. Returns `true` when the list holds an open
@@ -1025,6 +1163,10 @@ impl Feed {
     /// no base and returns `false`: the requery it needs (a reconnect's, or the first snapshot ever's, since the page may
     /// have been read before it) is deferred to [`Feed::take_deferred_requery`], after the page.
     pub fn apply_snapshot(&mut self, query: &Query, open: Vec<EventDto>, requery: bool) -> bool {
+        self.asks(query);
+        for event in &open {
+            self.remember(event.clone());
+        }
         // What waits is treated as the cards are, or one that the snapshot omits would appear as open later.
         for event in std::mem::take(&mut self.waiting) {
             if query.matches_live(&event) {
@@ -1081,13 +1223,21 @@ fn combine(held: &mut EventDto, mut incoming: EventDto) {
     }
 }
 
-/// Puts `event` into a memory of at most [`MAX_HELD`] events, one per id; the oldest remembered goes first.
-fn remember_one(memory: &mut Vec<EventDto>, event: EventDto) {
-    if let Some(held) = memory.iter_mut().find(|h| h.id == event.id) {
-        combine(held, event);
-        return;
-    }
-    if memory.len() >= MAX_HELD {
+/// Whether two copies are of one event. The id alone does not say so: a server that was set back to an older store gives ids out
+/// again.
+fn same_event(a: &EventDto, b: &EventDto) -> bool {
+    a.id == b.id && a.started_at == b.started_at && a.camera == b.camera
+}
+
+/// Puts `event` into a memory of at most `max` events, one per id; the one told longest ago goes first.
+fn remember_one(memory: &mut Vec<EventDto>, mut event: EventDto, max: usize) {
+    if let Some(at) = memory.iter().position(|h| h.id == event.id) {
+        let mut held = memory.remove(at);
+        if same_event(&held, &event) {
+            combine(&mut held, event);
+            event = held;
+        }
+    } else if memory.len() >= max {
         memory.remove(0);
     }
     memory.push(event);

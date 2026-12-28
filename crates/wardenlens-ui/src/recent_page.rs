@@ -44,8 +44,8 @@ use crate::event_stream::LinkState;
 use crate::event_stream::Step;
 use crate::recent::{
     AfterRequery, Feed, Filter, KINDS, MAX_PAGES, Notice, PENDING_WAIT_MS, PageFailure, Pass,
-    Query, REPEAT_REQUERY_MS, Range, Requeries, RequeryEnd, Show, card_href, duration_text,
-    kind_label, page_failure, recent_data_ready, requery_end, start_text, unsettled,
+    Query, REPEAT_REQUERY_MS, Range, Requeries, RequeryEnd, Rereads, Show, card_href,
+    duration_text, kind_label, recent_data_ready, requery_end, start_text, unsettled,
 };
 use crate::session::{
     SessionState, authed_client, end_session_from, recheck_session, session_token,
@@ -80,8 +80,8 @@ struct Ctx {
     more: RwSignal<More>,
     /// The number of the newest load; an answer to an older one is dropped.
     generation: RwSignal<u64>,
-    /// This load reads the list again because the server refused a cursor, and no further page has been read since.
-    read_again: RwSignal<bool>,
+    /// Whether the list may be read again by itself when the server refuses a cursor.
+    rereads: RwSignal<Rereads>,
     /// The state of the event socket: whether it has delivered its snapshot, is waiting to reconnect (busy or not), or ended the session.
     live: RwSignal<LinkState>,
 }
@@ -116,12 +116,12 @@ fn load_first(ctx: Ctx, link: &Rc<Link>) {
     let filter = ctx.filter.get_untracked();
     ctx.feed.update(|feed| feed.restart(filter.show()));
     ctx.more.set(More::Idle);
-    ctx.read_again.set(false);
     let Some(query) = Query::new(&filter, now_ms()) else {
         ctx.query.set(None);
         ctx.load.set(Load::Failed);
         return;
     };
+    ctx.feed.update(|feed| feed.asks(&query));
     ctx.query.set(Some(query.clone()));
     ctx.load.set(Load::Loading);
     let link = Rc::clone(link);
@@ -150,6 +150,7 @@ fn finish_first(link: &Rc<Link>, ctx: Ctx, id: u64, result: Result<EventList, Ap
             if unconfirmed && link.alive.get() {
                 run_requery(link, ctx);
             }
+            look_again_later(link, ctx);
         }
         Err(_) => {
             let _ = ctx.load.try_set(Load::Failed);
@@ -160,8 +161,8 @@ fn finish_first(link: &Rc<Link>, ctx: Ctx, id: u64, result: Result<EventList, Ap
 /// The page's link, while the page is alive.
 type HeldLink = StoredValue<Option<Rc<Link>>, LocalStorage>;
 
-/// The retry button of a failed first load: a new load, while the page (and so its link) is alive.
-fn retry_first(ctx: Ctx, held: HeldLink) {
+/// Reads the list again from its start, while the page (and so its link) is alive.
+fn read_again(ctx: Ctx, held: HeldLink) {
     if let Some(Some(link)) = held.try_with_value(Clone::clone) {
         load_first(ctx, &link);
     }
@@ -210,21 +211,17 @@ fn finish_more(
     match result {
         Ok(list) => {
             let _ = ctx.feed.try_update(|feed| feed.append(list));
-            let _ = ctx.read_again.try_set(false);
+            if let Some(Some(link)) = held.try_with_value(Clone::clone) {
+                look_again_later(&link, ctx);
+            }
             let _ = ctx.more.try_set(More::Idle);
         }
-        Err(error) => {
-            let read_again = ctx.read_again.try_get_untracked().unwrap_or(true);
-            match page_failure(&error, read_again) {
-                PageFailure::Say => {
-                    let _ = ctx.more.try_set(More::Failed);
-                }
-                PageFailure::ReadAgain => {
-                    retry_first(ctx, held);
-                    let _ = ctx.read_again.try_set(true);
-                }
+        Err(error) => match ctx.rereads.try_update(|r| r.page_failed(&error)) {
+            Some(PageFailure::ReadAgain) => read_again(ctx, held),
+            Some(PageFailure::Say) | None => {
+                let _ = ctx.more.try_set(More::Failed);
             }
-        }
+        },
     }
 }
 
@@ -292,7 +289,7 @@ fn end_wait(link: &Link, ctx: Ctx, id: u64) {
     }
 }
 
-/// Lists again from the base the feed gives (an hour before it after a reconnect, a minute before it otherwise) and merges what comes by event id. One at a time: a request made while
+/// Lists again from the base the feed gives (an hour before it after a reconnect, `REQUERY_SLACK_MS` before it otherwise) and merges what comes by event id. One at a time: a request made while
 /// one runs is run once more after it.
 fn run_requery(link: &Rc<Link>, ctx: Ctx) {
     run_pass(link, ctx, Pass::First);
@@ -315,7 +312,7 @@ fn run_pass(link: &Rc<Link>, ctx: Ctx, pass: Pass) {
         .feed
         .try_update(|feed| {
             let lookback = feed.requery_lookback();
-            (feed.take_requery_base(), lookback, feed.deletable())
+            (feed.take_requery_base(), lookback, feed.deletable_in(pass))
         })
         .unwrap_or((None, true, BTreeSet::new()));
     let id = ctx.generation.try_get_untracked();
@@ -361,6 +358,9 @@ fn run_pass(link: &Rc<Link>, ctx: Ctx, pass: Pass) {
                     });
                 }
             }
+            // The repeat looks only for what the list may have wrong. It is no news that there is more than it can read, and a cut
+            // would end the paging.
+            RequeryEnd::MarkCut if pass == Pass::Repeat => {}
             RequeryEnd::MarkCut => {
                 let _ = ctx.feed.try_update(Feed::mark_cut);
             }
@@ -409,20 +409,34 @@ fn merge_requery(
 }
 
 fn end_requery(link: &Rc<Link>, ctx: Ctx, unsettled: bool) {
-    let after = link.requeries.borrow_mut().ended(unsettled);
+    let unlisted = ctx.feed.try_with_untracked(Feed::has_unlisted) == Some(true);
+    let after = link.requeries.borrow_mut().ended(unsettled || unlisted);
     if !link.alive.get() {
         return;
     }
     match after {
         AfterRequery::Nothing => {}
         AfterRequery::RunAgain => run_requery(link, ctx),
-        AfterRequery::RepeatLater(number) => {
-            let link = Rc::clone(link);
-            spawn_local(async move {
-                sleep_ms(REPEAT_REQUERY_MS).await;
-                repeat_requery(&link, ctx, number);
-            });
-        }
+        AfterRequery::RepeatLater(number) => repeat_later(link, ctx, number),
+    }
+}
+
+fn repeat_later(link: &Rc<Link>, ctx: Ctx, number: u64) {
+    let link = Rc::clone(link);
+    spawn_local(async move {
+        sleep_ms(REPEAT_REQUERY_MS).await;
+        repeat_requery(&link, ctx, number);
+    });
+}
+
+/// Plans the requery that looks for the events a page left out, if the feed has just added any.
+fn look_again_later(link: &Rc<Link>, ctx: Ctx) {
+    if !link.alive.get() || ctx.feed.try_update(Feed::take_look_again) != Some(true) {
+        return;
+    }
+    let planned = link.requeries.borrow_mut().plan_repeat();
+    if let Some(number) = planned {
+        repeat_later(link, ctx, number);
     }
 }
 
@@ -469,7 +483,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
         load: RwSignal::new(Load::Loading),
         more: RwSignal::new(More::Idle),
         generation: RwSignal::new(0),
-        read_again: RwSignal::new(false),
+        rereads: RwSignal::new(Rereads::default()),
         live: RwSignal::new(LinkState::Connecting),
     };
     let cameras = RwSignal::new(Vec::<CameraDto>::new());
@@ -499,6 +513,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
     let loader = Rc::clone(&link);
     Effect::new(move |_| {
         ctx.filter.track();
+        ctx.rereads.update(Rereads::user_acted);
         load_first(ctx, &loader);
     });
 
@@ -724,7 +739,10 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
                 (notice.get() == Notice::Failed)
                     .then(|| {
                         view! {
-                            <button id="recent-retry" type="button" on:click=move |_| retry_first(ctx, held)>
+                            <button id="recent-retry" type="button" on:click=move |_| {
+                                ctx.rereads.update(Rereads::user_acted);
+                                read_again(ctx, held);
+                            }>
                                 "Try again"
                             </button>
                         }
@@ -733,8 +751,9 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
             <ul class="recent-list" id="recent-list" aria-label="Events, newest first">
                 <For
                     each=move || ctx.feed.with(|f| f.cards().to_vec())
-                    key=|event| (event.id, event.ended_at, event.started_at, Verdict::of(event))
-                    children=move |event| view! { <Card event cameras /> }
+                    // The event, not its state: a card that changes keeps its element, and so the keyboard focus.
+                    key=|event| (event.id, event.started_at, event.camera.clone())
+                    children=move |event| view! { <Card event feed=ctx.feed cameras /> }
                 />
             </ul>
             <div class="recent-sentinel" id="recent-sentinel" node_ref=sentinel></div>
@@ -744,6 +763,7 @@ fn RecentPage(session: RwSignal<SessionState>) -> impl IntoView {
                     type="button"
                     hidden=move || !can_more.get()
                     on:click=move |_| {
+                        ctx.rereads.update(Rereads::user_acted);
                         // The retry after a failed page; a click while a page is on its way does nothing.
                         if ctx.more.get_untracked() == More::Failed {
                             ctx.more.set(More::Idle);
@@ -779,24 +799,32 @@ fn camera_name(cameras: &[CameraDto], id: &str) -> String {
 
 /// One event: a link to its clip when its camera and time allow one, otherwise the same card without a link.
 #[component]
-fn Card(event: EventDto, cameras: RwSignal<Vec<CameraDto>>) -> impl IntoView {
+fn Card(event: EventDto, feed: RwSignal<Feed>, cameras: RwSignal<Vec<CameraDto>>) -> impl IntoView {
     let navigate = use_navigate();
     let href = card_href(&event);
-    let open = event.ended_at.is_none();
     let id = event.id;
     let started = event.started_at;
     let camera_id = event.camera.clone();
+    let (kind, kind_text) = (event.kind.clone(), kind_label(&event.kind));
+    // The event as it is now; as it was last while the card is being taken away.
+    let now = Memo::new(move |last: Option<&EventDto>| {
+        feed.with(|f| f.cards().iter().find(|c| c.id == id).cloned())
+            .or_else(|| last.cloned())
+            .unwrap_or_else(|| event.clone())
+    });
     let name = {
         let camera_id = camera_id.clone();
         move || cameras.with(|c| camera_name(c, &camera_id))
     };
     let body = {
-        let (kind, kind_text) = (event.kind.clone(), kind_label(&event.kind));
-        let (start, duration) = (start_text(started), duration_text(&event));
-        let filtered = Verdict::of(&event).is_filtered();
-        let mark = mark_text(&event).map(|text| {
-            view! { <span class="event-mark" class:filtered=filtered>{text}</span> }
-        });
+        let start = start_text(started);
+        let duration = move || now.with(duration_text);
+        let mark = move || {
+            let (text, filtered) = now.with(|e| (mark_text(e), Verdict::of(e).is_filtered()));
+            text.map(|text| {
+                view! { <span class="event-mark" class:filtered=filtered>{text}</span> }
+            })
+        };
         view! {
             <span class="event-thumb" aria-hidden="true" data-kind=kind></span>
             <span class="event-text">
@@ -845,7 +873,7 @@ fn Card(event: EventDto, cameras: RwSignal<Vec<CameraDto>>) -> impl IntoView {
             class="event-card"
             data-event-id=id
             data-camera=camera_id
-            data-state=if open { "open" } else { "closed" }
+            data-state=move || if now.with(|e| e.ended_at.is_none()) { "open" } else { "closed" }
             data-started-at=started
         >
             {inner}
