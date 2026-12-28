@@ -3,6 +3,9 @@
 //   motion gen SCENE            raw grey frames to stdout
 //   motion run SCENE [cells]    frames from stdin; one row per method, or every frame's active cells
 //   motion scenes               the names of the scenes
+#[path = "rules/src/lib.rs"]
+mod rules;
+use rules::{Rules, Seen, Signal};
 use std::io::{Read, Write};
 use std::time::Instant;
 #[cfg(not(wide))]
@@ -16,8 +19,9 @@ const WARM: usize = 25;
 type Cells = [bool; 768];
 
 // ---------- scenes ----------
-const SCENES: [&str; 15] = [
+const SCENES: [&str; 29] = [
     "still", "still-night", "sway", "walk", "slow", "fast", "small", "low-contrast", "step-even", "step-lamp", "step-spot", "drift-even", "drift-cloud", "walk-by-sway", "stop-and-stay",
+    "lens-part", "lens-all", "flash-1", "flash-2", "flash-3", "brief", "flat-12", "flat-20", "covered", "dark-walk", "dark-torch", "dark-30", "dark-20", "dark-lamp",
 ];
 struct Dice(u64);
 impl Dice {
@@ -57,6 +61,14 @@ fn object(scene: &str) -> Option<(f32, f32, f32, f32, usize)> {
         "slow" => (24.0, 60.0, -45.0, 0.5, 100),
         "fast" => (24.0, 60.0, -45.0, 40.0, 100),
         "small" => (6.0, 12.0, -45.0, 1.5, 100),
+        "flash-1" | "flash-2" | "flash-3" => (24.0, 60.0, -45.0, 4.0, 100),
+        "lens-part" => (220.0, 240.0, -40.0, 0.0, 100),
+        "lens-all" => (320.0, 240.0, -40.0, 0.0, 100),
+        "brief" => (100.0, 240.0, -40.0, 170.0, 100),
+        "flat-12" => (24.0, 60.0, -12.0, 8.0, 100),
+        "flat-20" => (24.0, 60.0, -20.0, 8.0, 100),
+        "dark-walk" | "dark-30" | "dark-20" | "dark-lamp" => (24.0, 60.0, -45.0, 8.0, 100),
+        "dark-torch" => (12.0, 12.0, 1500.0, 8.0, 100),
         "low-contrast" => (24.0, 60.0, -14.0, 8.0, 100),
         "walk-by-sway" => (24.0, 60.0, -45.0, 8.0, 700),
         "stop-and-stay" => (24.0, 60.0, -45.0, 8.0, 100),
@@ -69,8 +81,10 @@ fn place(scene: &str, n: usize) -> Option<(f32, f32, f32, f32)> {
     let mut t = n.checked_sub(from)? as f32;
     if scene == "stop-and-stay" { t = t.min(20.0); }
     let start = if scene == "slow" { 60.0 } else { -w + 1.0 };
-    let x = start + v * t;
-    (x < W as f32).then_some((x, 130.0, w, h))
+    let x = if scene == "brief" { -w + v * (t + 1.0) } else { start + v * t };
+    if scene.starts_with("lens") { return Some((0.0, 0.0, w, h)); }
+    let y = if scene == "brief" { 0.0 } else { 130.0 };
+    (x < W as f32).then_some((x, y, w, h))
 }
 fn draw(scene: &str, n: usize, base: &[f32], dice: &mut Dice, out: &mut [u8]) {
     let sigma = if scene == "still-night" { 8.0 } else { 3.0 };
@@ -79,17 +93,27 @@ fn draw(scene: &str, n: usize, base: &[f32], dice: &mut Dice, out: &mut [u8]) {
     for y in 0..H {
         for x in 0..W {
             let (fx, fy) = (x as f32, y as f32);
-            let mut v = base[y * W + x];
+            let mut v = if scene.starts_with("flat") { 110.0 } else { base[y * W + x] };
             if scene.contains("sway") && (200..270).contains(&x) && (60..130).contains(&y) {
                 let move_x = 5.0 * (t * 0.55 + fy * 0.05).sin() + 2.0 * (t * 0.23).sin();
                 v = 90.0 + 45.0 * texture(fx + move_x, fy, 9.0, 7);
             }
             if let (Some((ox, oy, ow, oh)), Some((_, _, contrast, ..))) = (at, object(scene)) {
                 if fx >= ox && fx < ox + ow && fy >= oy && fy < oy + oh {
-                    v = 110.0 + contrast + contrast.abs() * 0.5 * texture(fx - ox, fy - oy, 6.0, 9);
+                    v = if scene.starts_with("flat") || scene == "dark-torch" { 110.0 + contrast }
+                        else if scene.starts_with("lens") { let d = if scene == "lens-part" { 25.0 } else { 60.0 } * ((n as f32 - 100.0) * 1.7).sin(); 70.0 + 50.0 * texture(fx + d, fy + d, 25.0, 9) }
+                        else if scene == "brief" { 70.0 + 35.0 * texture(fx - ox, fy, 25.0, 9) }
+                        else { 110.0 + contrast + contrast.abs() * 0.5 * texture(fx - ox, fy - oy, 6.0, 9) };
                 }
             }
             v = match scene {
+                "flash-1" | "flash-2" | "flash-3" if n >= 100 && (n - 100) / (scene.as_bytes()[6] - b'0') as usize % 2 == 0 => v * (1.0 + 0.9 * (-(fx / 200.0).powi(2)).exp()),
+                "covered" if n >= 150 => 15.0,
+                "dark-walk" | "dark-torch" => v * 0.1,
+                "dark-30" => v * 0.3,
+                "dark-20" => v * 0.2,
+                // one street lamp at the upper middle; the person walks through the edge of its light
+                "dark-lamp" => v * (0.1 + 0.7 * (-((fx - 160.0).powi(2) + (fy - 90.0).powi(2)) / 3600.0).exp()),
                 "step-even" if n >= 150 => v + 40.0,
                 "step-lamp" if n >= 150 => v * (1.0 + 0.9 * (-(fx / 200.0).powi(2)).exp()),
                 "step-spot" if n >= 150 => v * (1.0 + 0.9 * (-((fx - 90.0).powi(2) + (fy - 150.0).powi(2)) / 1500.0).exp()),
@@ -299,19 +323,42 @@ impl Method for Flow {
 
 // ---------- one method over one scene ----------
 #[derive(Default)]
-struct Row { ms: Vec<f64>, cpu: f64, seen: usize, hit: usize, noisy: usize, away: usize, valid: usize, steps: usize, starts: Vec<usize>, good: Option<usize>, false_: usize }
+struct Row { ms: Vec<f64>, cpu: f64, seen: usize, hit: usize, noisy: usize, away: usize, valid: usize, steps: usize, sens: [(Option<usize>, usize, bool); 3] }
 fn near(scene: &str, n: usize, c: usize) -> bool {
     place(scene, n).is_some_and(|(x, y, w, h)| {
         let (cx, cy) = ((c % 32 * 10) as f32, (c / 32 * 10) as f32);
         cx + 20.0 > x && cx - 10.0 < x + w && cy + 20.0 > y && cy - 10.0 < y + h
     })
 }
-fn run(scene: &str, frames: &[u8], method: &mut dyn Method, least: usize, dump: bool, name: &str) -> Row {
+fn largest_blob(c: &Cells) -> usize {
+    let (mut left, mut most) = (*c, 0);
+    for first in 0..768 {
+        if !left[first] { continue; }
+        let (mut stack, mut size) = (vec![first], 0);
+        left[first] = false;
+        while let Some(i) = stack.pop() {
+            size += 1;
+            for y in (i / 32).saturating_sub(1)..=(i / 32 + 1).min(23) { for x in (i % 32).saturating_sub(1)..=(i % 32 + 1).min(31) {
+                let j = y * 32 + x;
+                if left[j] { left[j] = false; stack.push(j); }
+            } }
+        }
+        most = most.max(size);
+    }
+    most
+}
+/// Mean of the 768 cell means and their deviation. ADR 0019: below 1.5 the detector cannot see.
+fn plain(f: &[u8]) -> (f64, f64) {
+    let m: Vec<f64> = (0..768).map(|c| (0..100).map(|p| f64::from(f[(c / 32 * 10 + p / 10) * W + c % 32 * 10 + p % 10])).sum::<f64>() / 100.0).collect();
+    let mean = m.iter().sum::<f64>() / 768.0;
+    (mean, (m.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 768.0).sqrt())
+}
+fn run(scene: &str, frames: &[u8], method: &mut dyn Method, dump: bool, name: &str) -> Row {
     let cpu = || std::fs::read_to_string("/proc/thread-self/schedstat").unwrap().split(' ').next().unwrap().parse::<f64>().unwrap() / 1e6;
     let begin = cpu();
     let (mut row, mut b) = (Row::default(), vec![0.0; N]);
     let (mut warm, mut settle, mut order) = (WARM, 0usize, Order::Start);
-    let (mut ring, mut open, mut quiet) = (0u8, false, 0);
+    let mut reports = Vec::new();
     for (n, f) in frames.chunks_exact(N).enumerate() {
         let t = Instant::now();
         smooth(f, &mut b);
@@ -320,30 +367,44 @@ fn run(scene: &str, frames: &[u8], method: &mut dyn Method, least: usize, dump: 
         let k = c.iter().filter(|c| **c).count();
         let step = k > 384;
         order = if step { Order::Reseed } else if warm > 1 || settle > 1 { Order::Settle } else { Order::Steady };
-        if warm > 0 { warm -= 1; if step { warm = warm.max(15); } continue; }
+        let settling = settle > 0;
+        settle = if step { 15 } else { settle.saturating_sub(1) };
+        if warm > 0 { warm -= 1; if step { warm = warm.max(15); } reports.push((0, 0, None)); continue; }
         if dump { println!("{name} {n} {}", c.iter().map(|c| if *c { '1' } else { '0' }).collect::<String>()); }
-        if step { row.steps += 1; settle = 15; ring = 0; continue; }
-        settle = settle.saturating_sub(1);
+        if step { row.steps += 1; reports.push((k, 0, Some(settling))); continue; }
+        reports.push((k, 1, None));
         row.valid += 1;
         let at = c.iter().enumerate().filter(|(i, c)| **c && near(scene, n, *i)).count();
         if place(scene, n).is_some() { row.seen += 1; row.hit += usize::from(at > 0); }
         row.away += k - at;
         row.noisy += usize::from(k > at);
-        // section 3 of the ADR: 3 of the last 5 valid frames move; 10 quiet frames end it
-        ring = (ring << 1 | u8::from(k >= least)) & 31;
-        if ring.count_ones() >= 3 && !open {
-            open = true;
-            row.starts.push(n);
-            match place(scene, n) {
-                Some(_) if row.good.is_none() && at > 0 => row.good = Some(n - object(scene).unwrap().4),
-                Some(_) if at > 0 => {}
-                _ => row.false_ += 1,
-            }
-        }
-        if k >= least { quiet = 0 } else { quiet += 1 }
-        if open && quiet >= 10 { open = false; ring = 0; }
+        let blob = largest_blob(&c);
+        reports[n].1 = if k > MOST { 769 } else { blob + 1 };
     }
     row.cpu = (cpu() - begin) / row.ms.len() as f64;
+    for (i, least) in [4usize, 2, 1].iter().enumerate() {
+        let mut rules = Rules::new(5000);
+        let mut end = 0;
+        for (n, f) in frames.chunks_exact(N).enumerate() {
+            let seen = match reports[n] {
+                (_, 0, Some(settling)) => Seen::Step { settling },
+                (_, 0, None) => Seen::Nothing,
+                (_, blob, _) => Seen::Valid { moving: blob > *least, plain: plain(f).1 < 1.5 },
+            };
+            row.sens[i].2 = rules.is_plain();
+            match rules.frame(n as i64 * 200, n as u64 * 200, seen) {
+                // a start in the engine's 5 s hold is the same event
+                Some(Signal::Active(_)) if end == 0 || n > end + 25 => match place(scene, n) {
+                    Some(_) if row.sens[i].0.is_none() => row.sens[i].0 = Some(n - object(scene).unwrap().4),
+                    Some(_) => {}
+                    None if object(scene).is_some_and(|o| n >= o.4 && n < o.4 + 5) => row.sens[i].0 = Some(n - object(scene).unwrap().4),
+                    None => row.sens[i].1 += 1,
+                },
+                Some(Signal::Inactive(_) | Signal::Lost(_)) => end = n,
+                _ => {}
+            }
+        }
+    }
     row
 }
 fn main() {
@@ -364,6 +425,13 @@ fn main() {
             let mut all = Vec::new();
             std::io::stdin().read_to_end(&mut all).unwrap();
             let dump = args.get(2).is_some();
+            if !dump {
+                let f: Vec<&[u8]> = all.chunks_exact(N).collect();
+                let (mut same, mut most) = (0, 0);
+                for w in f.windows(2) { same = if w[0] == w[1] { same + 1 } else { 0 }; most = most.max(same); }
+                let (mean, deviation) = plain(f[f.len() - 1]);
+                println!("{scene:14} last picture: mean {mean:.1} deviation of cells {deviation:.1}; longest run of equal pictures {most}");
+            }
             let z = || vec![0.0 as F; N];
             let average = || Average { last: z(), g: z(), d: z(), s: z() };
             let flow = |full| Flow { hist: vec![], d: z(), s: z(), acc: [[0.0; 2]; 768], full, v: [[0; 2]; 768] };
@@ -376,14 +444,12 @@ fn main() {
                 ("flow-worst", &|| Box::new(flow(true))),
             ] {
                 if name == "flow-worst" && scene != "walk" { continue; }
-                let mut r = run(scene, &all, &mut *make(), 2, dump, name);
+                let mut r = run(scene, &all, &mut *make(), dump, name);
                 if dump { continue; }
-                let other: Vec<String> = [1, 4].iter().map(|&s| { if name == "flow-worst" { return "-".into(); } let q = run(scene, &all, &mut *make(), s, false, name);
-                    format!("{}/{}", q.good.map_or("-".into(), |g| format!("{:.1}s", g as f64 / 5.0)), q.false_) }).collect();
                 r.ms.sort_by(f64::total_cmp);
-                println!("{scene:14} {name:11} cpu ms {:5.2} median {:5.2} | object seen {:3}/{:3} | other cells {:6} in {:3} of {:3} frames | light steps {} | event {} false {} | high {} low {}",
-                    r.cpu, r.ms[r.ms.len() / 2], r.hit, r.seen, r.away, r.noisy, r.valid, r.steps,
-                    r.good.map_or("-".into(), |g| format!("{:.1}s", g as f64 / 5.0)), r.false_, other[0], other[1]);
+                let show = |(good, wrong, _): (Option<usize>, usize, bool)| format!("{}/{wrong}", good.map_or("-".into(), |g| format!("{:.1}s", g as f64 / 5.0)));
+                println!("{scene:14} {name:11} cpu ms {:5.2} median {:5.2} | object seen {:3}/{:3} | other cells {:6} in {:3} of {:3} frames | light steps {:3} | start/false: low {} medium {} high {}{}",
+                    r.cpu, r.ms[r.ms.len() / 2], r.hit, r.seen, r.away, r.noisy, r.valid, r.steps, show(r.sens[0]), show(r.sens[1]), show(r.sens[2]), if r.sens[1].2 { " | plain" } else { "" });
             }
         }
         _ => eprintln!("motion scenes | gen SCENE | run SCENE [cells]"),
