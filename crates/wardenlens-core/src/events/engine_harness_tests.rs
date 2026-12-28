@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use super::{Engine, EngineInput, EnginePolicy};
 use crate::camera::CameraId;
 use crate::events::{
-    Arrival, Change, EndReason, EventId, EventKind, EventSource, RawSignal, SignalState, Transition,
+    Arrival, Change, EndReason, EventId, EventKind, EventSource, FilterReason, RawSignal,
+    SignalState, Transition, Verdict,
 };
 use crate::time::{MonoMs, UnixMs};
 
@@ -122,6 +123,12 @@ pub(super) struct Rec {
     pub(super) srcs: u8,
     pub(super) end: Option<i64>,
     pub(super) reason: Option<u8>,
+    /// Verdict code and filter reason code.
+    pub(super) verdict: (u8, Option<u8>),
+}
+
+pub(super) fn codes(v: Verdict) -> (u8, Option<u8>) {
+    (v.code(), v.filter_reason().map(FilterReason::code))
 }
 
 pub(super) const OPENED: u8 = 0;
@@ -141,6 +148,7 @@ pub(super) fn rec(t: &Transition) -> Rec {
         srcs: t.event.sources().bits(),
         end: t.event.ended_at().map(|e| e.as_i64() - T0),
         reason: t.event.end_reason().map(EndReason::code),
+        verdict: codes(t.event.verdict()),
     }
 }
 
@@ -154,6 +162,7 @@ pub(super) fn opened(start: i64, srcs: u8) -> Rec {
         srcs,
         end: None,
         reason: None,
+        verdict: (0, None),
     }
 }
 pub(super) fn updated(start: i64, srcs: u8) -> Rec {

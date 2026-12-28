@@ -4,6 +4,7 @@
 - Date: 2026-11-29
 - Ticket: #273 (epic #17); amended by #390 (see "Review history", Amendment #390)
 - Amended by ADR 0017 (#813): sections 1, 4, 5, 8, 9 and 12 (a `motion` event carries a verdict; new engine inputs, columns, retention rule, socket and list fields; ADR 0017 sections 6 to 8).
+- Amended by ADR 0019 (#845): sections 1, 2 and 3 (source `analysis`, code 8; its `Lost` can wait up to 120 s while the hourly limit is used up; its signals carry the wall time of the frame; ADR 0019 section 3).
 
 Examples use camera ids such as `cam-a` and no addresses (ARCH-7). Vendor channel names (Baichuan, ONVIF PullPoint,
 Dahua CGI) are protocol facts from ADR 0002, not site facts. Every measurement below used synthetic data on a scratch
@@ -93,6 +94,7 @@ fine at 64 cameras and not at 1,024, the section says so.
 ### 1. What an event is
 
 > Amended by ADR 0017 (#813): an event also has `verdict` and `filter_reason` (ADR 0017 section 6).
+> Amended by ADR 0019 (#845): code 8 is the source `analysis` (ADR 0019 section 3).
 
 An **event** is one contiguous period during which one camera reported one **kind** of activity, from at least one
 **source** (channel).
@@ -157,6 +159,8 @@ stronger meaning does not close a weaker one either.
 
 All in `wardenlens-core`, module `events` (pure, no I/O, no tokio; ARCH-1). Names that collide with existing core names
 are module-qualified and not re-exported under their bare name at the crate root (`connection::Event` exists).
+
+> Amended by ADR 0019 (#845): the `Lost` of the source `analysis` can wait up to 120 s while its hourly limit is used up, with its true time (ADR 0019 section 3).
 
 **Naming deviation.** The ticket calls the source port `EventSource`, but `catalogue::EventSource` already exists in core
 as the channel enum (`Onvif`, `Baichuan`, `Cgi`) and is used by the catalogue TOML. This ADR keeps that enum as the
@@ -275,6 +279,8 @@ not depend on each other).
 
 ### 3. Time base
 
+> Amended by ADR 0019 (#845): signals of the source `analysis` carry the wall time of the frame they speak of, not of the decision (ADR 0019 section 3).
+
 - **Stored times are wall-clock arrival, UTC Unix milliseconds, as `UnixMs`** (2000-01-01 to 2099-12-31, the bounds of the
   `segments` CHECKs). Camera times (`timeStamp`, `UtcTime`; Dahua parts have none) are discarded. This matches ADR 0002
   section 1 and ADR 0005 section 2, so an event's interval can be joined to `segments` without translation.
@@ -366,7 +372,8 @@ clarity and compares **normalised, sorted** output, so the order is not part of 
 can emit an `Opened` and a `Closed`, and a step that expires a deadline for a key can also close its event (which then
 cannot have pending entries, so the two do not add). At `MAX_CAMERAS` that is 65,544 transitions in the worst, contrived
 step (every key with 4 pending opens and 4 tokens back at once, A4); a realistic step emits a handful. The sizes that depend
-on it are in section 6 and 9.
+on it are in section 6 and 9. With the verdict inputs of ADR 0017 a `motion` key can emit 22 more: one verdict change for each of
+its 14 kept events, the open one and the 4 pending opens, and 3 for the event that follows a filtered one at `max_open`.
 
 **Rules** (each is a scenario in the table below; the implementing ticket takes the table as its test list).
 
@@ -391,7 +398,8 @@ on it are in section 6 and 9.
    `Inactive` or is lost. A latch never affects another source: an edge from a different source of the same key opens
    or joins an event normally (S3). Latches are visible: each is logged once at `warn` and counted in the health gauge
    `events_latched` with `(camera, kind, source)` in the health report, so a silent source is not invisible. A genuinely
-   continuous activity longer than `max_open` is reported as its first `max_open` (open risk 4).
+   continuous activity longer than `max_open` is reported as its first `max_open` (open risk 4). A **filtered** event does
+   not latch: its active sources go on in a new event (ADR 0017 section 6).
 6. **`Lost` from source s on camera c.** For every key of c: clear s from `latched`. If an event of that key is **in its
    hold**, do nothing (the hold completes as `stopped` at the stop's wall time, S4c). Otherwise remove s from `active`, and
    if `active` is now empty and an event is open, close it **at once** as `source_lost` with `ended_at` = the wall time of

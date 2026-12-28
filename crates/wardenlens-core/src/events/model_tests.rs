@@ -239,6 +239,7 @@ fn parts(end: EventEnd) -> EventParts {
         started_at: t(1000),
         end,
         updated_at: t(1000),
+        verdict: crate::events::Verdict::None,
     }
 }
 
@@ -272,6 +273,25 @@ fn event_refuses_each_invalid_shape() {
     let mut p = parts(EventEnd::Open);
     p.sources = EventSources::EMPTY;
     assert_eq!(Event::new(p), Err(EventError::NoSources));
+    for kind in EventKind::ALL {
+        for verdict in [
+            Verdict::Pending,
+            Verdict::Real,
+            Verdict::Filtered(FilterReason::Streak),
+        ] {
+            let p = EventParts {
+                kind,
+                verdict,
+                ..parts(EventEnd::Open)
+            };
+            let got = Event::new(p).map(|e| e.verdict());
+            match kind {
+                EventKind::Motion => assert_eq!(got, Ok(verdict)),
+                EventKind::ClientDisconnect => assert_eq!(got, Err(EventError::NotAnEventKind)),
+                _ => assert_eq!(got, Err(EventError::VerdictOnOtherKind), "{kind:?}"),
+            }
+        }
+    }
 
     let mut p = parts(EventEnd::Open);
     p.updated_at = t(999);
@@ -313,6 +333,10 @@ fn event_error_messages_name_the_rule() {
         ),
         (EventError::NotAnEventKind, "kind is not an event kind"),
         (EventError::NoSources, "event has no sources"),
+        (
+            EventError::VerdictOnOtherKind,
+            "kind cannot carry a verdict",
+        ),
         (
             EventError::UpdatedBeforeStart,
             "event updated before it started",

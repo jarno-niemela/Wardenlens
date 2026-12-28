@@ -2047,6 +2047,7 @@ fn event_dtos() -> Vec<EventDto> {
                     started_at: UnixMs::new(1_700_000_000_000).unwrap(),
                     end,
                     updated_at: UnixMs::new(1_700_000_000_000).unwrap(),
+                    verdict: wardenlens_core::events::Verdict::None,
                 })
                 .unwrap();
                 out.push(EventDto::from_event(&e));

@@ -8,6 +8,7 @@
   ADR 0007 sections 1, 4, 5, 8, 9 and 12 (the verdict: sections 6 to 8 here), ADR 0014 section 4.7 (one more pinned child process: section 2 here),
   ADR 0008 sections 1 and 10 (the sub session is permanent for an analysed camera; no recap of a filtered event: sections 1 and 7 here)
 - Reserved for later: ADR 0018, recognition on the GPU (section 11 here is only the hook)
+- Amended by ADR 0019 (#845): sections 1 (the analysis can also raise events), 5 (R4 for events raised only by the analysis, two more cases of doubt), 6 (lost video and the crash window for these events) and 9 (settings per camera); ADR 0019 sections 3, 4 and 6
 
 Cameras are never named. Results on real video are counts only. Each number comes from a command in Appendix A or from the source named beside it.
 
@@ -37,6 +38,8 @@ This ADR adds one rule above all others: **fail open**. Any failure, gap or doub
 | Recent | holds a pending motion card back for at most 1.5 s | 7 |
 
 ## 1. Input and camera connections
+
+> Amended by ADR 0019 (#845): the analysis can also raise events (ADR 0019 section 3).
 
 | option | result | verdict |
 |---|---|---|
@@ -198,6 +201,8 @@ oversized or unknown bytes are logged once and learned again. Removing a camera 
 
 ## 5. The rules
 
+> Amended by ADR 0019 (#845): only while an event's sources are exactly `{analysis}`, R4 needs `min(2, s)` cells, `s` = the sensitivity; for every other event 2 cells, as below. For events with source `analysis`, R0 has two more cases: a blob outside `E` that only the raising method sees, and a series of light steps that raised or continued the event (ADR 0019 section 4).
+
 Only kind `motion` is judged. The judge sees the valid frames from 15 frames (3 s) before the event opened until the event closes and any second look is over. It runs at every
 frame, in this order. `E` is the effective mask; cells outside it are *outside*.
 
@@ -233,6 +238,8 @@ R4 and R5 wait.
 
 ## 6. The verdict on an event
 
+> Amended by ADR 0019 (#845): for events whose only source is the analysis, `filtered` with complete evidence survives lost video, and the crash window is 125 s longer (ADR 0019 section 4).
+
 | code | `verdict` | meaning | shown |
 |---|---|---|---|
 | 0 | `none` | no judgement: other kind, old row, no analysis, no evidence in time, doubt | yes |
@@ -255,8 +262,14 @@ Everything else is ignored and counted.
 
 **After the close.** A 2 s motion closes 5 s after it stops (`hold`), a light verdict takes 11 s. The engine therefore keeps **every** closed `motion` event for 30 s after its
 close, with its `pending` deadline; at most 14 per camera (the open limit gives 10 + 3 in 30 s, and one was open before). A verdict for a kept event emits `Updated` with the end
-unchanged. Any other id is counted and dropped. An event closes as `filtered` only if the newest valid frame is at most 2 s old at the close, else as `none`; what the judge finds
-in those last 2 s or in a second look still changes it.
+unchanged. Any other id is counted and dropped. An event closes as `filtered` only if the newest valid frame is at most 2 s old at the close, else as `none`. The same limit holds
+afterwards: if that frame was older, a late `filtered` is refused and counted, and `pending` runs out to `none`. Otherwise what the judge finds in those last 2 s or in a second
+look still changes it.
+
+**At `max_open`** a `filtered` event does not latch its sources (ADR 0007 section 4, rule 5), or a person who walks into wind that never stops would raise no event. The sources that
+are still active open a **new** event at once: it starts where the old one ends, costs a token as usual (without one it waits, it is not lost), and is judged afresh. What the old
+event becomes later does not matter to it. `none`, `pending` and `real` latch as before; if such a `pending` event becomes `filtered` in its 30 s, the sources that are still latched
+are released and count as active from that verdict on.
 
 **Store.** Next free migration: `verdict INTEGER NOT NULL DEFAULT 0` and `filter_reason INTEGER`, with CHECKs (a verdict other than 0 only for kind 1, a reason exactly for code
 3), and the partial indexes `events_filtered (camera_id, started_at_ms, id) WHERE verdict = 3` and `events_pending (id) WHERE verdict = 1`. Old rows get 0 and stay visible. The
@@ -323,6 +336,8 @@ for a deleted event.
   edit works by keyboard, and the switches have a name and a state for screen readers.
 
 ## 9. Configuration, state and failure
+
+> Amended by ADR 0019 (#845): settings per camera for raising events (ADR 0019 section 6).
 
 `[analysis] enabled` (default `true`). `false` means no sub session, no child, and `none` for every event. All other values are constants of this ADR: they describe pictures, not
 a site (ARCH-7). Staging sets `false`, because every analysed camera holds one more live connection to production (ADR 0013 section 3).

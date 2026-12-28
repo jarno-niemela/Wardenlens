@@ -18,6 +18,7 @@ use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     EndReason, Event, EventCursor, EventEnd, EventFilter, EventId, EventKind, EventLimit,
     EventPage, EventParts, EventSources, MAX_ENGINE_KEYS, MAX_EVENT_DURATION_MS, Transition,
+    Verdict,
 };
 use wardenlens_core::time::UnixMs;
 
@@ -158,6 +159,7 @@ fn decode_event(row: &rusqlite::Row<'_>) -> Result<Event, IndexError> {
         started_at,
         end,
         updated_at,
+        verdict: Verdict::None,
     })
     .map_err(|_| corrupt(raw, "event"))
 }
