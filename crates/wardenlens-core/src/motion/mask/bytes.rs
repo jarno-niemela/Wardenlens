@@ -18,7 +18,9 @@
 use thiserror::Error;
 
 use super::super::grid::{Cell, CellSet};
-use super::constants::{BLOCK_HOURS, FORGET_BLOCKS, HOUR_SLOTS, KEPT_BLOCKS, LARGEST_USUAL_BLOB};
+use super::constants::{
+    BLOCK_HOURS, FORGET_BLOCKS, HOUR_SLOTS, KEPT_BLOCKS, LARGEST_USUAL_BLOB, MOTION_SLOTS,
+};
 use super::history::{CellHistory, History, ModeHistory, SIZE_PARTS};
 
 /// The length of the stored form in bytes.
@@ -112,15 +114,19 @@ pub(super) fn from_bytes(bytes: &[u8]) -> Result<History, MaskBytesError> {
     let (cells, _) = cells.as_chunks();
     let (day, infrared) = cells.split_at(cells.len() / 2);
     Ok(History {
-        day: read_mode(day, slot)?,
-        infrared: read_mode(infrared, slot)?,
+        day: read_mode(day, hour, slot)?,
+        infrared: read_mode(infrared, hour, slot)?,
         block: u32::from_le_bytes([b0, b1, b2, b3]),
         hour,
         slot,
     })
 }
 
-fn read_mode(cells: &[[u8; CELL_BYTES]], slot: u8) -> Result<ModeHistory, MaskBytesError> {
+fn read_mode(
+    cells: &[[u8; CELL_BYTES]],
+    hour: u8,
+    slot: u8,
+) -> Result<ModeHistory, MaskBytesError> {
     let mut mode = ModeHistory::new();
     let mut learned = CellSet::EMPTY;
     for ((history, bytes), cell) in mode.cells.iter_mut().zip(cells).zip(Cell::all()) {
@@ -133,7 +139,7 @@ fn read_mode(cells: &[[u8; CELL_BYTES]], slot: u8) -> Result<ModeHistory, MaskBy
         history.idle = idle;
         history.slots = last & !LEARNED;
         let is_learned = last & LEARNED != 0;
-        if !is_possible(history, is_learned, slot) {
+        if !is_possible(history, is_learned, hour, slot) {
             return Err(MaskBytesError::ImpossibleValue);
         }
         if is_learned {
@@ -144,13 +150,18 @@ fn read_mode(cells: &[[u8; CELL_BYTES]], slot: u8) -> Result<ModeHistory, MaskBy
     Ok(mode)
 }
 
-fn is_possible(history: &CellHistory, is_learned: bool, slot: u8) -> bool {
+/// Whether a cell can have this history `hour` whole hours and `slot` slots
+/// into a block. Then it can also go on without leaving its limits.
+fn is_possible(history: &CellHistory, is_learned: bool, hour: u8, slot: u8) -> bool {
+    let [running, ..] = history.hours;
+    let whole_hours = running.saturating_sub(u8::from(history.slots >= MOTION_SLOTS));
     let newest = history.hours.iter().position(|&hours| hours > 0);
     let idle = usize::from(history.idle);
     history.hours.iter().all(|&hours| hours <= BLOCK_HOURS)
         && history.size <= u16::from(LARGEST_USUAL_BLOB).saturating_mul(SIZE_PARTS)
         && history.idle <= CellHistory::LONG_AGO
         && history.slots <= slot
+        && whole_hours <= hour
         && newest.map_or(idle >= KEPT_BLOCKS, |newest| newest == idle)
         && (!is_learned || history.idle <= FORGET_BLOCKS)
 }

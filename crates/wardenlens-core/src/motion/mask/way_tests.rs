@@ -35,17 +35,17 @@ fn passes(frames: &[CellSet]) -> bool {
 
 #[test]
 fn a_centre_that_moves_4_cells_passes() {
-    // 4 cells of width 1 and one of them longer: the centre moves by a quarter.
-    let start = block(5, 5, 1, 4);
-    let mut short = block(9, 5, 1, 4);
-    assert!(passes(&[start, short]));
-    short = CellSet::from_iter(block(9, 5, 1, 3).iter().chain(block(8, 8, 1, 1).iter()));
-    assert!(!passes(&[start, short]), "3.75 cells");
+    let start = block(5, 5, 1, 10);
+    let moved = block(9, 5, 1, 10);
+    assert!(passes(&[start, moved]));
+    // One of the ten cells stays a column behind.
+    let short = CellSet::from_iter(block(9, 5, 1, 9).iter().chain(block(8, 14, 1, 1).iter()));
+    assert!(!passes(&[start, short]), "3.9 cells");
     assert!(passes(&[block(5, 5, 4, 1), block(5, 9, 4, 1)]), "down");
     assert!(passes(&[block(5, 9, 4, 1), block(5, 5, 4, 1)]), "up");
     assert!(!passes(&[block(5, 5, 1, 1), block(8, 8, 1, 1)]), "3 and 3");
     // Coming back does not undo it.
-    assert!(passes(&[start, block(9, 5, 1, 4), start]));
+    assert!(passes(&[start, moved, start]));
 }
 
 #[test]

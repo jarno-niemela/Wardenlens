@@ -163,7 +163,19 @@ fn impossible_values_are_refused_at_their_limits() {
         bytes::to_bytes(&history)
     };
     assert!(read(&base).is_ok());
-    let cases: [(&str, Changes, bool); 17] = [
+    let cases: [(&str, Changes, bool); 21] = [
+        (
+            "8 hours in hour 7, its third slot hit",
+            &[(8, 7), (16, 8), (39, 0)],
+            true,
+        ),
+        ("9 of them", &[(8, 7), (16, 9), (39, 0)], false),
+        (
+            "8 hours in hour 7, 2 slots hit",
+            &[(8, 7), (16, 8), (39, 0), (40, 2)],
+            false,
+        ),
+        ("2 hours in hour 0", &[(16, 2), (39, 0)], false),
         ("hour 7", &[(8, 7)], true),
         ("hour 8", &[(8, 8)], false),
         ("slot 11", &[(9, 11)], true),

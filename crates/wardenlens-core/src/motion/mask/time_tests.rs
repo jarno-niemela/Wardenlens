@@ -375,3 +375,18 @@ fn a_new_analyser_or_a_missing_report_starts_the_slot_again() {
         assert_eq!(slots(&other.mask), [1, 0]);
     }
 }
+
+#[test]
+fn a_slot_has_1500_frames_and_windows_of_50() {
+    let mut player = Player::new(MotionMask::new());
+    assert_eq!(player.play(Mode::Day, &vec![QUIET; 1499]), []);
+    assert_eq!(player.play(Mode::Day, &[QUIET]).len(), 1);
+    // Two windows are sure. A third gust of 3 frames counts for one more, or
+    // for two when it lies over a border.
+    for (first, expected) in [(47, 0), (48, 1), (49, 1), (50, 0)] {
+        let mut player = Player::new(MotionMask::new());
+        let gusts = [first, 320, 420].map(|first| (first, vec![PLACE(); 3]));
+        player.play(Mode::Day, &play(1, &gusts));
+        assert_eq!(slots(&player.mask), [expected, 0], "from frame {first}");
+    }
+}

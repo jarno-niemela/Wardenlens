@@ -165,7 +165,8 @@ One mask per camera and mode (day, infrared). All times here count **analysed ti
 the data the two learned places moved in 3 of 41 and 8 of 34 sampled hours of the week before, about 1.8 and 5.6 hours a day: **about 3 to 4 days and about 1 to 2 days**. Each
 mode needs its own 6 hours, so what moves only at night needs two nights, not more. A place that moves less than 6 hours in 14 days is never learned. Who does not want to wait
 adds the area by hand: that works at once. **Not learned:** plants or hedges with several branches that move at the same time, or plants up to about 6 cells apart, since the
-wind seems to travel from one to the next. Their events stay visible; an area added by hand works there. The replay task measures how common this is.
+wind seems to travel from one to the next. A place that moves on and on without a pause of 3 s is not learned either after somebody has walked
+through it, until it rests once: his way belongs to its track. Their events stay visible; an area added by hand works there. The replay task measures how common this is.
 
 | traffic, repeated in 3 slots of 7 hours over 30 hours (`learn_check.py`) | learned |
 |---|---|
@@ -182,14 +183,14 @@ wind seems to travel from one to the next. Their events stay visible; an area ad
 | reach | walkers seen in 2 to 6 of 10 frames: hidden | equal walkers behind 9 kinds of posts, 5 per slot: hidden | plants that are learned |
 |---|---|---|---|
 | 3 cells | 14 of 40 | 3 | single; two or three 5 cells apart; hedges of 4 and 12 cells with a moving branch every 7 s |
-| 5 cells | 8 of 40 | 0 | single; only the hedge of 4 cells; no cloth among 1.5 insects a second, which the rows with 3 cells learn |
+| 5 cells | 8 of 40 | 0 | single; only the hedge of 4 cells; no cloth among 1.5 insects a second (learned with 3 cells) |
 | **3 cells, also from the expected place** | **0 of 40** | **1** (3 cells visible, 4 hidden) | single; the same hedges as with 3 cells; not the plants 5 cells apart |
 | 5 cells, also from the expected place | 0 of 40 | 0 | single; only the hedge of 4 cells |
 
 A walker has a direction and a hedge has none, so the expected place finds the walker without joining more branches. A person must not be hidden, while a plant that is not learned
 only stays visible: that is why the plants 5 cells apart are given up.
-The last row would also catch the posts with 4 hidden cells, but not wider ones, and it stops wide hedges; walkers who differ in speed, height and direction were not hidden there
-with 3 cells either. The rule was not measured on the labelled evening; there chains made no difference (section 10).
+The last row also catches the posts with 4 hidden cells, but it moves that limit instead of removing it, and it stops wide hedges. Walkers who differ in speed, height and
+direction were not hidden behind those posts with 3 cells either. The rule was not measured on the labelled evening; there chains made no difference (section 10).
 
 Tracks that touch the edge of the picture may train: leaving them out costs 28 of 47 filtered events, because the cloth hangs at the edge.
 

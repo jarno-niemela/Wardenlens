@@ -65,3 +65,20 @@ fn the_cloth_beside_a_path_is_learned_without_the_path() {
     let learned = traffic(&both(&windy(5.0), &crossing));
     assert_eq!(learned, super::super::scene::block(5, 10, 4, 1));
 }
+
+/// Accepted: his way belongs to the track of the cloth as long as it goes on.
+#[test]
+fn gap_a_cloth_that_never_rests_is_not_learned_after_somebody_walked_through_it() {
+    let walker = clip(64, |k| area(k / 2.0, 10.0, 2, 4));
+    let trained = |pause: usize| {
+        let wind = play(
+            2,
+            &[(0, cloth(5.0, 1000)), (1000 + pause, cloth(5.0, 1900))],
+        );
+        let slots = hits(&both(&wind, &play(2, &[(300, walker.clone())])));
+        !hit_cells(&slots[1]).is_empty()
+    };
+    assert!(!trained(0));
+    assert!(!trained(14), "a pause within a chain");
+    assert!(trained(15));
+}
