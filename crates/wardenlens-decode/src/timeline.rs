@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(late, (8..=20).collect::<Vec<_>>());
     }
 
-    /// Before the gap a frame comes with 0.2 s of video after it, afterwards with 1.6 s: the first frame after the gap is the new measure.
+    /// Before the gap a frame comes with 0.2 s of video after it, afterwards with 2 s: the first frame after the gap is the new measure.
     #[test]
     fn the_delay_is_measured_anew_after_a_gap() {
         // The video goes from 1.0 s to 3.0 s.
@@ -270,7 +270,7 @@ mod tests {
         let mut line = Timeline::default();
         let mut calm = Vec::new();
         for k in 0..40_u64 {
-            let ahead = if k < 5 { 200 } else { 1600 };
+            let ahead = if k < 5 { 200 } else { 2000 };
             while let Some(ms) = starts.next_if(|&ms| ms <= k * 200 + ahead) {
                 line.feed(ms * 90, 18_000, MonoMs::from_millis(ms));
             }
