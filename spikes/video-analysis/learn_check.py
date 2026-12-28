@@ -92,6 +92,7 @@ end_on = [box(15, 8 + k / 30, 2 + (k >= 38), 3 + k // 26) for k in range(75)]
 farther = [box(15, 8 + k / 25, 2 + (k >= 25), 4 + k // 17) for k in range(50)]
 steady = [box(k / 3, 8, 2, 5) for k in range(90)]
 faint = [c if k % 10 < 6 else Q for k, c in enumerate(steady)]
+quick = [box(0.8 * k, 8, 2, 5) for k in range(40)]
 rnd = random.Random(1)
 missed = lambda: [c if (k + p) % 10 < 6 else Q for p in (rnd.randrange(10),) for k, c in enumerate(steady)]
 visitor = lambda s: walk + [box(13 + (k // 5) % 2, 7, 6, 13) for k in range(s * 5)] + walk[::-1]
@@ -112,6 +113,7 @@ people = {
     "somebody far away comes nearer, 2 to 20 cells, 4 times": (spread(far, 4), far), "somebody close sways in one place, 78 cells": (slot((100, sway)), sway),
     **{f"path seen end-on, 2x3 to 3x5 cells in 15 s, {n} times": (spread(end_on, n), end_on) for n in (2, 4)}, "end-on, 2x4 to 3x6 cells, 4 times": (spread(farther, 4), farther),
     **{f"walkers across the picture seen in 6 of 10 frames, {n} times": (spread(faint, n), faint) for n in (2, 4)},
+    **{f"walkers seen in {seen} of 10 frames, 0.8 cells per frame, 8 times": (spread([c if k % 10 < seen else Q for k, c in enumerate(quick)], 8), quick) for seen in (3, 4, 5)},
     **{f"the same, missed at random moments, {n} times": (sum((slot(*[(110 + k * (1300 // n), missed()) for k in range(n)]) for _ in range(3)), []), faint) for n in (4, 8)},
     "crossing": (spread([box(k / 2, 12, 2, 4) for k in range(64)], 4), [box(k / 2, 12, 2, 4) for k in range(64)]),
     "walks in and stays 23 minutes": (slot((200, [box(k / 2, 10, 2, 4) for k in range(20)] + [box(10 + (k // 3) % 2, 10, 2, 4) for k in range(6900)]), n=5), [box(k / 2, 10, 2, 4) for k in range(20)] + [box(10 + (k // 3) % 2, 10, 2, 4) for k in range(60)]),
@@ -126,11 +128,11 @@ for name, clip in gap.items():
     once, m = learned(parts, (0,), 12), learned(parts)
     check(f"{name}, 4 times per slot for one hour: nothing learned, the next one is real", not once.on and judged(once, clip)[0] == "real", judged(once, clip))
     check(f"  residual: the same in 3 slots of 6 hours on two days is learned", bool(m.on), f"{len(m.on)} cells, {judged(m, clip)}")
-for hidden in (2, 3):
+for hidden in (2, 3, 4):
     posts = [frozenset(i for i in box(-2 + 0.3 * k, 10, 2, 4) if i % 32 % (3 + hidden) < 3) for k in range(113)]
     m = learned(spread(posts, 5))
     v = judged(m, posts, infrared=False)
-    check(f"{'  residual: ' if hidden == 3 else ''}a row of posts, 3 cells visible and {hidden} hidden, 5 equal passes per slot: {'learned' if hidden == 3 else 'not learned'}", bool(m.on) == (hidden == 3) == (v[0] == "filtered"), f"{len(m.on)} cells, {v}")
+    check(f"{'  residual: ' if hidden == 4 else ''}a row of posts, 3 cells visible and {hidden} hidden, 5 equal passes per slot: {'learned' if hidden == 4 else 'not learned'}", bool(m.on) == (hidden == 4) == (v[0] == "filtered"), f"{len(m.on)} cells, {v}")
 
 wall = [[110 + (x * 7 + y * 3) % 23 + 12 * ((x // 40 + y // 30) % 2) for x in range(320)] for y in range(240)]
 rnd = random.Random(7)

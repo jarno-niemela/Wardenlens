@@ -150,8 +150,9 @@ One mask per camera and mode (day, infrared). All times here count **analysed ti
 - **Passing track:** one of: its centre moved at least 4 cells; its largest blob has more than 24 cells; it has at least 9 frames and its median size in the first and the last
   third differs by a factor of 3 (or of 1.7 if the centre moved at least 2 cells), the larger being at least 6 cells. A track over a slot end is cut there, but what it did before
   still counts.
-- **Chain:** a track that begins at most 15 frames after another one ended, with its centre at most 3 cells from where that one ended, continues it. Only tracks of at least 2
-  frames form chains, so that insects and rain do not stop the learning of cloth. If the centres of a chain span at least 4 cells, all its tracks pass. This catches walkers who
+- **Chain:** a track that begins at most 15 frames after another one ended, with its centre at most 3 cells from where that one ended, **or from where that one
+  would be by then at its own average speed** (if it had at least 3 frames), continues it. Only tracks of at least 2 frames form chains, so that insects and rain do not stop the
+  learning of cloth. If the centres of a chain span at least 4 cells, all its tracks pass. This catches walkers who
   are not seen in every frame. A passing track never trains; its cells, grown by one, are *crossed* in this slot.
 - **Hit:** a cell that is not crossed and was active in at least 4 different 10 s windows of the slot, in tracks of at least 3 frames that do not pass. `z = max(peak, 0.9 z + 0.1
   peak)` is its usual size; `peak` is the largest blob that covered it in this slot, `z` starts at 0.
@@ -163,17 +164,32 @@ One mask per camera and mode (day, infrared). All times here count **analysed ti
 **How long it takes.** A place that moves 6 or more hours a day enters about 17 to 25 hours after it first moves; one that moves 3 hours every evening, on the second evening. In
 the data the two learned places moved in 3 of 41 and 8 of 34 sampled hours of the week before, about 1.8 and 5.6 hours a day: **about 3 to 4 days and about 1 to 2 days**. Each
 mode needs its own 6 hours, so what moves only at night needs two nights, not more. A place that moves less than 6 hours in 14 days is never learned. Who does not want to wait
-adds the area by hand: that works at once. **Not learned:** plants or hedges with several branches that move at the same time, or plants about 3 cells apart, since their blobs
-join to a track that seems to travel. Their events stay visible; an area added by hand works there. The replay task measures how common this is.
+adds the area by hand: that works at once. **Not learned:** plants or hedges with several branches that move at the same time, or plants up to about 6 cells apart, since the
+wind seems to travel from one to the next. Their events stay visible; an area added by hand works there. The replay task measures how common this is.
 
 | traffic, repeated in 3 slots of 7 hours over 30 hours (`learn_check.py`) | learned |
 |---|---|
-| crossing, also when the walker is seen in only 6 of 10 frames, up to 8 times per slot | no |
+| crossing, also when the walker is seen in only 3 to 6 of 10 frames, in a fixed rhythm or not, up to 8 times per slot; a row of posts with gaps of 3 cells and up to 3 hidden, 5 times | no |
 | approaches that were tested: from 1x2 to 4x11 cells in 15 s, 1 to 4 per slot, also back again; one of 45 s; the whole way from 18 to 4 m, 4 per slot | no |
 | end-on paths that were tested: persons growing from 2x3 to 3x5 or 2x4 to 3x6 cells, up to 4 per slot; a near person (5x14, 4x12 cells) on a visible path of 10 to 12 cells; a 5-cell doorway | no |
 | a visitor who stands at the door for 10 to 40 s; who walks in and stays 23 minutes, moving all the time | no |
 | cloth beside a path that is crossed in every slot | yes, without the crossed cells |
-| **a gap of 3 cells, 4 times per slot; a row of posts with gaps of 3 cells, 5 times; only the stretch from 9 to 5 m, straight to the camera, from 3 times; somebody working in one place; far away and end-on, 1x3 to 2x4 cells** | **yes**, residual risk 3. Not after one hour or one day of it |
+| **a gap of 3 cells, 4 times per slot; a row of posts with gaps of 3 cells and 4 hidden, 5 equal walkers; only the stretch from 9 to 5 m, straight to the camera, from 3 times; somebody working in one place; far away and end-on, 1x3 to 2x4 cells** | **yes**, residual risk 3. Not after one hour or one day of it |
+
+**How far a chain reaches** (#818, the tests of `core::motion::mask` and an experiment with them; walkers at 0.3 to 1.2 cells per frame, 4 or 8 per slot, all with the same rhythm;
+*hidden*: all of the next 6 persons stay inside the grown mask).
+
+| reach | walkers seen in 2 to 6 of 10 frames: hidden | equal walkers behind 9 kinds of posts, 5 per slot: hidden | plants that are learned |
+|---|---|---|---|
+| 3 cells | 14 of 40 | 3 | single; two or three 5 cells apart; hedges of 4 and 12 cells with a moving branch every 7 s |
+| 5 cells | 8 of 40 | 0 | single; only the hedge of 4 cells; no cloth among 1.5 insects a second, which the rows with 3 cells learn |
+| **3 cells, also from the expected place** | **0 of 40** | **1** (3 cells visible, 4 hidden) | single; the same hedges as with 3 cells; not the plants 5 cells apart |
+| 5 cells, also from the expected place | 0 of 40 | 0 | single; only the hedge of 4 cells |
+
+A walker has a direction and a hedge has none, so the expected place finds the walker without joining more branches. A person must not be hidden, while a plant that is not learned
+only stays visible: that is why the plants 5 cells apart are given up.
+The last row would also catch the posts with 4 hidden cells, but not wider ones, and it stops wide hedges; walkers who differ in speed, height and direction were not hidden there
+with 3 cells either. The rule was not measured on the labelled evening; there chains made no difference (section 10).
 
 Tracks that touch the edge of the picture may train: leaving them out costs 28 of 47 filtered events, because the cloth hangs at the edge.
 
@@ -186,7 +202,7 @@ Tracks that touch the edge of the picture may train: leaving them out costs 28 o
 | **added** | in `E` at once. Until its cells have been hit, their usual size `z` is half the cells of the connected added area, at least 3 |
 
 **Storage.** Per mode and cell: 42 block counts of 4 bits, `z` with 16 bits, the blocks since the last motion and the count of the running hour with 8 bits each: 25 bytes, so
-38,400 for both modes, plus a 16-byte header with format version, block, hour and slot. The limit is 48 KiB. User areas (two bitmaps, the block of removal per cell, the switch of
+38,400 for both modes, plus a 16-byte header with format version, block, hour, slot and a check sum. The limit is 48 KiB. User areas (two bitmaps, the block of removal per cell, the switch of
 section 8, a revision, and a bitmap per mode of the learned cells that are *new since an admin last looked*) have a limit of 4 KiB and their own column. Saved at most once per
 slot, when something changed or an hour ended, and at a clean stop. After a restart the mask works as soon as the 5 s warm-up is over; a crash loses at most one slot. Damaged,
 oversized or unknown bytes are logged once and learned again. Removing a camera deletes its mask, because a camera added later may look elsewhere.
@@ -408,7 +424,7 @@ instead of 4; the mode and the plain picture are unknown, so every clip counts a
 2. **Accepted by ruling 3:** a person who is inside a learned area, stays there and moves like the usual motion is filtered. So is one who is wholly inside the grown mask for the
    whole event and not larger than R2 allows. Locking the area prevents it.
 3. **A place where people move without passing can be learned**: somebody working on one spot, or **a stretch between two hidden places on which the centre moves less than 4
-   cells**. That can be a gap, a row of such gaps behind posts, or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with
+   cells**. That can be a gap, a row of such gaps if more is hidden between them than a chain reaches, or a way straight towards or away from the camera: far off (persons of 3 to 8 cells), but also at 5 to 10 m, with
    persons of up to about 20 cells. It takes 4 windows in each of 3 slots of 6 hours within 14 days, over at least 17 hours. For the way at 5 to 9 m that was at least 3 passes
    per slot, so 54 passes. Measured with 4 slots per hour, of 24 later persons 0 to 6 were filtered at 3 per slot, 14 to 22 at 4, none at 2. Then the same movement there is filtered until 30 days without it.
    Whoever is seen outside it is still real. **No cheap rule was found:** passing from 2.5 or 3 cells of movement (47 of 60, as now) filtered as many persons; from 2 cells, only 21 of

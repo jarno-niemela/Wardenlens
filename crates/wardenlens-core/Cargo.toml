@@ -23,4 +23,6 @@ workspace = true
 [features]
 # In-memory fakes for the tests of consumer crates: `MemorySegmentFiles` (the API, #62),
 # `MemoryRemoteStatus` (remote-access state, #376) and `MemoryModeStore` (operating mode, #348).
+# Also the `for_test` constructors of `motion` (`ValidFrame`, `Blob`, `TrackId`, #814), which make
+# reports without pictures.
 test-support = []

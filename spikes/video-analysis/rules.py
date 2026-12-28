@@ -17,7 +17,7 @@ import collections, datetime, glob, json, os, sys
 K = dict(CELL=20, STEP=384, WIDE=115, GAP=2, BACK=15, MIN=3, SEED=15, LOOK=40, GIVEUP=75, LAG=2, WARM=25,
          STREAK_MAX=2, STREAK_CELLS=3, STREAK_BACK=5, STREAK_WAIT=3, BIG_MUL=2, BIG_ADD=6, DOUBT_CELLS=3, DOUBT_WIN=25, DOUBT_ALL=5, STREAK_WIN=5, HOLD=25,
          SLOT=300, WINDOW=50, TIMES=4, TRAVEL=4.0, SWELL=3, SWELL_MIN=6, SWELL_WAY=2.0, SWELL_MOVE=1.7, CAP=24, EDGE=0, HOURSLOTS=3, HOURS=6,
-         BLOCK=8, APART=3, BLOCKS=42, IDLE=90, CHAIN=15, NEAR=3, CHAIN_LEN=2, GROW=1)
+         BLOCK=8, APART=3, BLOCKS=42, IDLE=90, CHAIN=15, NEAR=3, CHAIN_LEN=2, SPEED_LEN=3, GROW=1)
 NEAR = [frozenset(y * 32 + x for y in range(max(0, i // 32 - 1), min(24, i // 32 + 2))
                   for x in range(max(0, i % 32 - 1), min(32, i % 32 + 2))) for i in range(768)]
 
@@ -77,13 +77,18 @@ def passes(tr):
 
 def marked(trs):
     """[(track, never trains)]. A chain: tracks that begin near the end of another one, at most CHAIN frames later, both seen in at least
-    CHAIN_LEN frames (insects and rain are not). It is judged as one way."""
+    CHAIN_LEN frames (insects and rain are not), near its end or near where it would be by then at its own speed. It is judged as one way."""
     flags = [passes(tr) for tr in trs]
     centre = [{t: (sum(i % 32 for i in c) / len(c), sum(i // 32 for i in c) / len(c)) for t, c in tr.items()} for tr in trs]
     group = list(range(len(trs)))
     for x, a in enumerate(trs):
         for y, b in enumerate(trs):
-            if x != y and min(len(a), len(b)) >= K["CHAIN_LEN"] and 0 < min(b) - max(a) <= K["CHAIN"] and max(abs(p - q) for p, q in zip(centre[x][max(a)], centre[y][min(b)])) <= K["NEAR"]:
+            if x == y or min(len(a), len(b)) < K["CHAIN_LEN"] or not 0 < min(b) - max(a) <= K["CHAIN"]:
+                continue
+            start, end, to = centre[x][min(a)], centre[x][max(a)], centre[y][min(b)]
+            ahead = (min(b) - max(a)) / (max(a) - min(a))
+            places = [end] + ([[q + (q - p) * ahead for p, q in zip(start, end)]] if len(a) >= K["SPEED_LEN"] else [])
+            if any(max(abs(p - q) for p, q in zip(place, to)) <= K["NEAR"] for place in places):
                 old, new = group[y], group[x]
                 group = [new if g == old else g for g in group]
     for g in set(group):
