@@ -1,4 +1,4 @@
-//! The supervised Baichuan source against an in-memory camera, on tokio's paused clock: no test
+//! The supervised vendor sources (Baichuan here, Dahua in [`dahua`]) against an in-memory camera, on tokio's paused clock: no test
 //! waits for real time, and `advance` is the only thing that moves it.
 
 use std::future::Future;
@@ -11,17 +11,29 @@ use secrecy::SecretString;
 use tokio::io::{DuplexStream, duplex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use wardenlens_core::camera::{Credential, Host};
+use wardenlens_core::camera::{Credential, CredentialSource, Host};
 use wardenlens_core::config::bind::BindClass;
 use wardenlens_core::events::SignalState;
-use wardenlens_core::mode::{ApprovedAddr, EgressError, EgressRequest, Mode};
-use wardenlens_core::time::Timestamp;
+use wardenlens_core::mode::{ApprovedAddr, Connector, EgressError, EgressRequest, Mode};
+use wardenlens_core::time::{Clock, Timestamp};
 use wardenlens_ingest::InstantClock;
 
+use wardenlens_baichuan::Target;
+
+use self::both::VENDORS;
 use super::super::tests::settle;
 use super::*;
 use crate::test_support::baichuan_peer::{AES, Peer, XOR};
 use crate::test_support::{ThreadLog, guarded};
+
+mod adv_783;
+mod adv_784;
+mod adv_784_r2;
+mod both;
+mod dahua;
+mod denial;
+mod held;
+mod siblings;
 
 const HOST: &str = "192.0.2.77";
 const USER: &str = "user-7Qx";
@@ -31,9 +43,13 @@ const PASSWORD: &str = "pass-7Qx";
 struct Net {
     /// Connections opened.
     dials: Arc<AtomicUsize>,
-    denies: bool,
+    /// Connections asked for, the denied ones included.
+    requests: Arc<AtomicUsize>,
+    denies: Arc<AtomicBool>,
     /// While set, no connection can be made.
     down: Arc<AtomicBool>,
+    /// While set, asking for a connection panics.
+    panics: Arc<AtomicBool>,
     cameras: mpsc::UnboundedSender<DuplexStream>,
 }
 
@@ -44,7 +60,9 @@ impl Connector for Net {
         &self,
         request: EgressRequest,
     ) -> impl Future<Output = Result<DuplexStream, EgressError>> + Send {
-        if self.denies {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panics.load(Ordering::SeqCst), "synthetic panic");
+        if self.denies.load(Ordering::SeqCst) {
             return std::future::ready(Err(EgressError::DeniedAddress {
                 mode: Mode::Privacy,
                 purpose: request.purpose,
@@ -79,7 +97,13 @@ struct Stored {
     login: Arc<Mutex<Option<(String, String)>>>,
     /// How often it was asked: once per connection attempt.
     reads: Arc<AtomicUsize>,
+    /// How long it takes to answer.
+    takes: Arc<Mutex<Duration>>,
+    /// Called each time it is asked.
+    asked: Arc<Mutex<Option<Hook>>>,
 }
+
+type Hook = Box<dyn Fn() + Send>;
 
 impl CredentialSource for Stored {
     type Error = std::convert::Infallible;
@@ -89,10 +113,17 @@ impl CredentialSource for Stored {
         _: &CameraId,
     ) -> impl Future<Output = Result<Option<Credential>, Self::Error>> + Send {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(asked) = &*self.asked.lock().unwrap() {
+            asked();
+        }
         let login = self.login.lock().unwrap().clone();
-        std::future::ready(Ok(
-            login.map(|(u, p)| Credential::new(u, SecretString::from(p)))
-        ))
+        let takes = *self.takes.lock().unwrap();
+        async move {
+            if !takes.is_zero() {
+                tokio::time::sleep(takes).await;
+            }
+            Ok(login.map(|(u, p)| Credential::new(u, SecretString::from(p))))
+        }
     }
 }
 
@@ -110,7 +141,10 @@ type Yielded = Result<SourceItem, SourceError>;
 /// The source in a task of its own, as the pump runs it.
 struct Rig {
     dials: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    denies: Arc<AtomicBool>,
     down: Arc<AtomicBool>,
+    panics: Arc<AtomicBool>,
     stored: Stored,
     cameras: mpsc::UnboundedReceiver<DuplexStream>,
     items: mpsc::UnboundedReceiver<Yielded>,
@@ -118,18 +152,47 @@ struct Rig {
     task: JoinHandle<()>,
 }
 
-/// The source of `camera`, its connector and its login chosen by the test.
-fn source<K>(camera: &str, net: Net, credentials: K) -> BaichuanEvents<Net, K, Wall, InstantClock> {
-    BaichuanEvents::new(Parts {
-        target: Target {
-            camera: CameraId::new(camera).unwrap(),
-            host: Host::new(HOST).unwrap(),
-            port: NonZeroU16::new(9000).unwrap(),
-            channel: 0,
-        },
+fn baichuan(camera: &str) -> Target {
+    Target {
+        camera: CameraId::new(camera).unwrap(),
+        host: Host::new(HOST).unwrap(),
+        port: NonZeroU16::new(9000).unwrap(),
+        channel: 0,
+    }
+}
+
+type RigRecipe<T, K = Stored> = Recipe<T, Net, K, Wall, InstantClock>;
+
+/// The source of `camera`, its connector and its login chosen by the test, alone on its host.
+fn source<T, K>(camera: &str, target: T, net: Net, credentials: K) -> VendorEvents<RigRecipe<T, K>>
+where
+    RigRecipe<T, K>: Build,
+{
+    source_at(&own_guard(), camera, target, net, credentials)
+}
+
+/// The guard of a host with one source.
+fn own_guard() -> Arc<Guard> {
+    Hosts::new(FingerprintKey::random().unwrap()).guard(&Host::new(HOST).unwrap(), NonZeroU16::MIN)
+}
+
+/// As [`source`], sharing the host of `guard`.
+fn source_at<T, K>(
+    guard: &Arc<Guard>,
+    camera: &str,
+    target: T,
+    net: Net,
+    credentials: K,
+) -> VendorEvents<RigRecipe<T, K>>
+where
+    RigRecipe<T, K>: Build,
+{
+    VendorEvents::new(Parts {
+        camera: CameraId::new(camera).unwrap(),
+        target,
         connector: net,
         credentials,
-        key: FingerprintKey::random().unwrap(),
+        guard: Arc::clone(guard),
         wall: Wall,
         mono: InstantClock::new(),
         seed: 1,
@@ -141,21 +204,45 @@ fn net(denies: bool) -> (Net, mpsc::UnboundedReceiver<DuplexStream>) {
     let (cameras, theirs) = mpsc::unbounded_channel();
     let net = Net {
         dials: Arc::default(),
-        denies,
+        requests: Arc::default(),
+        denies: Arc::new(AtomicBool::new(denies)),
         down: Arc::default(),
+        panics: Arc::default(),
         cameras,
     };
     (net, theirs)
 }
 
 fn rig(denies: bool) -> Rig {
+    rig_of(denies, baichuan("cam-a"))
+}
+
+fn rig_of<T>(denies: bool, target: T) -> Rig
+where
+    T: Send + Sync + 'static,
+    RigRecipe<T>: Build,
+    <RigRecipe<T> as Build>::Driver: Sync + 'static,
+{
+    rig_at(&own_guard(), "cam-a", denies, target)
+}
+
+fn rig_at<T>(guard: &Arc<Guard>, camera: &str, denies: bool, target: T) -> Rig
+where
+    T: Send + Sync + 'static,
+    RigRecipe<T>: Build,
+    <RigRecipe<T> as Build>::Driver: Sync + 'static,
+{
     let (net, cameras) = net(denies);
-    let (dials, down) = (Arc::clone(&net.dials), Arc::clone(&net.down));
+    let (dials, requests) = (Arc::clone(&net.dials), Arc::clone(&net.requests));
+    let (denies, down) = (Arc::clone(&net.denies), Arc::clone(&net.down));
+    let panics = Arc::clone(&net.panics);
     let stored = Stored {
         login: Arc::new(Mutex::new(Some((USER.to_owned(), PASSWORD.to_owned())))),
         reads: Arc::default(),
+        takes: Arc::default(),
+        asked: Arc::default(),
     };
-    let mut source = source("cam-a", net, stored.clone());
+    let mut source = source_at(guard, camera, target, net, stored.clone());
     let (sent, items) = mpsc::unbounded_channel();
     let stop = wardenlens_ingest::CancelToken::new();
     let stopped = stop.clone();
@@ -176,7 +263,10 @@ fn rig(denies: bool) -> Rig {
     });
     Rig {
         dials,
+        requests,
+        denies,
         down,
+        panics,
         stored,
         cameras,
         items,
@@ -270,23 +360,23 @@ fn a_refused_credential_opens_no_connection_until_it_changes_and_then_one() {
 /// after one that was stored but never reached the camera, and not after one that was refused too.
 #[test]
 fn a_refused_credential_that_comes_back_opens_no_connection() {
-    for tried in [false, true] {
+    for (vendor, tried) in VENDORS.into_iter().flat_map(|v| [(v, false), (v, true)]) {
         guarded(true, move || async move {
-            let mut rig = rig(false);
-            refused(&mut rig, USER, PASSWORD).await;
+            let mut rig = vendor.rig(false);
+            vendor.login(&mut rig, PASSWORD).await.refuse().await;
             rig.down.store(!tried, Ordering::SeqCst);
             rig.store(USER, "pass-2");
             if tried {
-                refused(&mut rig, USER, "pass-2").await;
+                vendor.login(&mut rig, "pass-2").await.refuse().await;
             } else {
                 rig.ten_ticks().await;
             }
             rig.down.store(false, Ordering::SeqCst);
             let dials = 1 + usize::from(tried);
-            assert_eq!(rig.dials(), dials, "tried: {tried}");
+            assert_eq!(rig.dials(), dials, "{vendor:?}, tried: {tried}");
             rig.store(USER, PASSWORD);
             rig.ten_ticks().await;
-            assert_eq!(rig.dials(), dials, "tried: {tried}");
+            assert_eq!(rig.dials(), dials, "{vendor:?}, tried: {tried}");
         });
     }
 }
@@ -295,18 +385,19 @@ fn a_refused_credential_that_comes_back_opens_no_connection() {
 #[test]
 fn an_accepted_credential_ends_the_earlier_refusals() {
     guarded(true, || async {
-        let mut rig = rig(false);
-        refused(&mut rig, USER, PASSWORD).await;
-        rig.store(USER, "pass-2");
-        let mut camera = rig.camera(AES, "pass-2").await;
-        let login = camera.login_of(USER, "pass-2").await;
-        camera.accept(login).await;
-        rig.items.recv().await.unwrap().unwrap();
-        rig.store(USER, PASSWORD);
-        drop(camera);
-        refused(&mut rig, USER, PASSWORD).await;
-        rig.ten_ticks().await;
-        assert_eq!(rig.dials(), 3);
+        for vendor in VENDORS {
+            let mut rig = vendor.rig(false);
+            vendor.login(&mut rig, PASSWORD).await.refuse().await;
+            rig.store(USER, "pass-2");
+            let mut camera = vendor.login(&mut rig, "pass-2").await;
+            camera.accept().await;
+            rig.items.recv().await.unwrap().unwrap();
+            rig.store(USER, PASSWORD);
+            drop(camera);
+            vendor.login(&mut rig, PASSWORD).await.refuse().await;
+            rig.ten_ticks().await;
+            assert_eq!(rig.dials(), 3, "{vendor:?}");
+        }
     });
 }
 
@@ -452,18 +543,6 @@ fn a_downgraded_login_is_a_debug_line() {
     });
 }
 
-/// A denial of the connector ends the source: no retry, and no refusal of the credential.
-#[test]
-fn a_denied_connection_ends_the_source() {
-    guarded(true, || async {
-        let mut rig = rig(true);
-        assert_eq!(rig.items.recv().await, Some(Err(SourceError::EgressDenied)));
-        rig.task.await.unwrap();
-        assert_eq!(rig.stored.reads.load(Ordering::SeqCst), 1);
-        assert_eq!(rig.dials.load(Ordering::SeqCst), 0);
-    });
-}
-
 /// `close` sends message 2 (note 7.7) and hangs up, and a camera that never reads it holds the
 /// stop for the driver's bound of two seconds, not longer.
 #[test]
@@ -484,6 +563,3 @@ fn close_logs_out_within_its_bound() {
         assert!(camera.read().await.is_none(), "and a close");
     });
 }
-
-mod adv_783;
-mod held;
