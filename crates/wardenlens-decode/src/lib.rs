@@ -16,9 +16,11 @@
 //! What this crate must not do: open a network connection, read the configuration, or pass anything about a camera to the child.
 
 mod command;
+mod delay;
 mod end;
 mod frame;
 mod launcher;
+mod pace;
 mod refusal;
 mod restart;
 mod session;

@@ -110,7 +110,13 @@ impl Watchdog {
             let since = self.last_frame.map_or(at, |frame| frame.max(at));
             (since, NEXT_FRAME, DecodeEnd::InputEnded(reason))
         } else if self.first_frame.is_none() {
-            (self.started, FIRST_FRAME, DecodeEnd::NoFirstFrame)
+            let silent = !self.writing && self.is_silent(now);
+            let end = if silent {
+                DecodeEnd::SilentVideo
+            } else {
+                DecodeEnd::NoFirstFrame
+            };
+            (self.started, FIRST_FRAME, end)
         } else if let Some(waiting) = self.waiting
             && (self.writing || !self.is_silent(now))
         {
@@ -169,10 +175,26 @@ mod tests {
     }
 
     #[test]
-    fn the_first_frame_has_10_s_even_without_a_fragment() {
-        let run = Run::new();
+    fn the_first_frame_has_10_s() {
+        let mut run = Run::new();
+        run.fragment(7_500);
         assert_eq!(run.end(9_999), None);
         assert_eq!(run.end(10_000).unwrap(), "NoFirstFrame");
+        // A write that never ends is not a silent camera.
+        let mut run = Run::new();
+        run.dog.write_started(run.at(0));
+        assert_eq!(run.end(10_000).unwrap(), "NoFirstFrame");
+    }
+
+    #[test]
+    fn a_camera_that_goes_silent_before_the_first_frame_is_its_own_cause() {
+        let mut run = Run::new();
+        // The init segment, and nothing else.
+        run.fragment(0);
+        assert_eq!(run.end(9_999), None);
+        assert_eq!(run.end(10_000).unwrap(), "SilentVideo");
+        run.fragment(7_499);
+        assert_eq!(run.end(10_000).unwrap(), "SilentVideo");
     }
 
     #[test]

@@ -101,6 +101,8 @@ pub enum Step {
     },
     /// The camera is silent for this long.
     Silence(Duration),
+    /// Live pace: the next fragment comes when the consumer has seen this many frames, or none for this long, since ffmpeg may need more video first.
+    AfterFrames(usize, Duration, tokio::sync::watch::Receiver<usize>),
     End(LiveEndReason),
 }
 
@@ -150,6 +152,12 @@ impl LiveSubscription for FakeVideo {
                     return LiveItem::Fragment(LiveFragment::new(0, tfdt, duration, false, bytes));
                 }
                 Some(Step::Silence(time)) => tokio::time::sleep(time).await,
+                Some(Step::AfterFrames(count, idle, mut seen)) => {
+                    while *seen.borrow_and_update() < count
+                        && tokio::time::timeout(idle, seen.changed()).await.is_ok()
+                    {
+                    }
+                }
                 Some(Step::End(reason)) => return LiveItem::End(reason),
                 None => std::future::pending().await,
             }

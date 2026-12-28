@@ -121,7 +121,7 @@ int main(int argc, char **argv) {
     pthread_attr_init(&small);
     pthread_attr_setstacksize(&small, 16384);
     while (n < 400 && !pthread_create(&t, &small, wait_for_ever, 0)) n++;
-    printf("threads below 400 = %d\n", n < 400);
+    printf("threads = %d\n", n);
     printf("cores = %d\n", sched_getaffinity(0, sizeof cpu, &cpu) ? -1 : CPU_COUNT(&cpu));
     printf("done\n");
     fflush(stdout);

@@ -13,6 +13,8 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use rustix::process::Uid;
+
 use crate::refusal::Refusal;
 
 /// Why the launcher did not start the decoder.
@@ -48,6 +50,8 @@ pub(crate) enum LaunchError {
     },
     #[error("the decoder {} does not exist", .0.display())]
     ProgramMissing(PathBuf),
+    #[error("cannot open the decoder: {0}")]
+    ProgramUnreadable(io::Error),
     #[error("landlock abi 6 (linux 6.12) is required: {0}")]
     Landlock(String),
     #[error("cannot install the system call filter: {0}")]
@@ -61,7 +65,7 @@ impl LaunchError {
     fn refusal(&self) -> Refusal {
         match self {
             Self::ProgramMissing(_) => Refusal::ProgramMissing,
-            Self::Usage | Self::Exec(_) => Refusal::NotExecuted,
+            Self::Usage | Self::ProgramUnreadable(_) | Self::Exec(_) => Refusal::NotExecuted,
             _ => Refusal::SandboxUnavailable,
         }
     }
@@ -70,11 +74,17 @@ impl LaunchError {
 /// Runs the launcher with the arguments after `decode-child`: exactly one, the absolute path of the decoder. Returns only when the decoder was
 /// not started, after one line on stderr that names the cause. The exit code and the line's start tell the supervisor which kind it was.
 ///
+/// The process that becomes the decoder does not die with the service: Linux can only tie it to the parent **thread**, and a tokio thread may end while
+/// the service goes on. A service that is killed leaves its decoders at the end of their input, where ffmpeg exits. One that was taken over can stay,
+/// in its sandbox, until somebody or the end of the container kills it.
+///
 /// The process must have one thread, and only stdin, stdout and stderr open.
 pub fn decode_child(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter();
     let error = match (args.next().map(PathBuf::from), args.next()) {
-        (Some(program), None) if program.is_absolute() => launch(&program),
+        (Some(program), None) if program.is_absolute() => {
+            launch(&program, rustix::process::geteuid())
+        }
         _ => LaunchError::Usage,
     };
     let refusal = error.refusal();
@@ -85,10 +95,10 @@ pub fn decode_child(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 
 /// The steps in the order of ADR 0017 section 2. Returns the step that failed.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn launch(program: &Path) -> LaunchError {
+fn launch(program: &Path, user: Uid) -> LaunchError {
     use std::os::unix::process::CommandExt as _;
 
-    let limited = limits::refuse_root(rustix::process::geteuid())
+    let limited = limits::refuse_root(user)
         .and_then(|()| limits::no_other_descriptor())
         .and_then(|()| limits::lower_priority())
         .and_then(|()| limits::one_core())
@@ -108,6 +118,18 @@ fn launch(program: &Path) -> LaunchError {
 
 /// The call numbers of the filter are those of `x86_64` linux: any other target has no sandbox, so no decoder.
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn launch(_program: &Path) -> LaunchError {
+fn launch(_program: &Path, _user: Uid) -> LaunchError {
     LaunchError::UnsupportedTarget
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    /// Refused before anything else: this test process keeps its priority and its limits.
+    #[test]
+    fn root_is_the_first_thing_that_is_refused() {
+        let error = launch(Path::new("/nonexistent/decoder"), Uid::ROOT);
+        assert!(matches!(error, LaunchError::Root), "{error}");
+    }
 }

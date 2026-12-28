@@ -7,14 +7,10 @@ use wardenlens_core::time::MonoMs;
 
 use crate::end::Ended;
 
-/// Width of every frame.
-pub const FRAME_WIDTH: usize = 320;
-/// Height of every frame.
-pub const FRAME_HEIGHT: usize = 240;
+pub use wardenlens_core::motion::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
+
 /// The grey plane of a frame.
-pub const LUMA_BYTES: usize = 76_800;
-/// A whole frame, yuv420p: the grey plane, then the two colour planes of a quarter each.
-pub const FRAME_BYTES: usize = 115_200;
+pub const LUMA_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT;
 /// Frames per second of media time.
 pub(crate) const FRAMES_PER_SECOND: u64 = 5;
 
@@ -28,9 +24,18 @@ pub struct Frame {
     pub media: Duration,
     /// When the newest fragment at or before that media time was taken from the subscription.
     pub arrival: MonoMs,
-    /// The pictures up to this one do not follow each other in time: media or arrival time made a step of over 1 s or ran backwards, or frames
-    /// came out for over 1 s of media time while the arrival time stood still. The decoder repeats pictures across a gap, so such a frame must
-    /// not count as "nothing moved": the caller starts a new warm-up at **every** frame that says so.
+    /// This picture may be a repeat, or older than its arrival time says, so it must not count as "nothing moved": the caller starts a new
+    /// warm-up at **every** frame that says so. True for
+    ///
+    /// * the frames up to and including the first one after a step of over 1 s, or a step backwards, of media or arrival time;
+    /// * video that came in faster than it was filmed, once it gained over 1 s (a join burst, the backlog after a stall), until it is live again
+    ///   for a second;
+    /// * a frame that comes out over 1 s later than those before it did, and the following ones until the delay is nearly back. The decoder says
+    ///   nothing while it cannot decode the video, and then repeats a picture over the whole stretch. A host or a consumer that becomes slower looks
+    ///   the same, but its new delay is normal after 25 frames;
+    /// * every frame with a delay of over 3 s. With that no warm-up ends. ffmpeg's own delay is up to 1.0 s, at one picture per second 1.8 s.
+    ///
+    /// A stretch of up to about a second that cannot be decoded, and the last few repeats of a longer one, stay unmarked.
     pub after_gap: bool,
 }
 

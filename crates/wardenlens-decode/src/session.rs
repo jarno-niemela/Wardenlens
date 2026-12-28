@@ -20,6 +20,10 @@ use crate::stderr::{Drained, Stderr};
 use crate::timeline::Timeline;
 use crate::watchdog::{NEXT_FRAME, Verdict, Watchdog};
 
+/// Reads per frame. ffmpeg needs 2 to 3 (the pipe holds 64 KiB) and at most 29 if each brought one page. A child that writes single bytes costs the
+/// service a third of a core, at 5 frames per second and for as long as it likes.
+const MAX_READS: usize = 1024;
+
 /// How a session went.
 pub(crate) struct Report {
     /// `None` if the consumer is gone.
@@ -133,7 +137,7 @@ async fn abandoned(events: &Sender<DecoderEvent>) -> Stop {
 }
 
 /// Keeps stderr empty.
-async fn messages(stderr: &mut Stderr<ChildStderr>) -> Stop {
+async fn messages(stderr: &mut Stderr<impl AsyncRead + Unpin>) -> Stop {
     match stderr.drain().await {
         // A child may close it and go on.
         Drained::Closed => std::future::pending().await,
@@ -154,7 +158,12 @@ async fn frames(
     loop {
         let mut picture = vec![0_u8; FRAME_BYTES];
         let mut got = 0_usize;
+        let mut reads = 0_usize;
         while let Some(rest) = picture.get_mut(got..).filter(|rest| !rest.is_empty()) {
+            if reads == MAX_READS {
+                return Stop::Because(DecodeEnd::TinyWrites);
+            }
+            reads = reads.saturating_add(1);
             match stdout.read(rest).await {
                 Ok(0) => return Stop::OutputEnd(got),
                 Ok(n) => got = got.saturating_add(n),
@@ -259,6 +268,75 @@ async fn last_words(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gives `left` bytes in pieces of `size`, then fails.
+    struct Pieces {
+        size: usize,
+        left: usize,
+    }
+
+    impl AsyncRead for Pieces {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = self.size.min(self.left).min(buffer.remaining());
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            }
+            buffer.put_slice(&vec![0; n]);
+            self.left = self.left.saturating_sub(n);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn fed() -> Shared {
+        let mut line = Timeline::default();
+        line.feed(0, 9000, wardenlens_core::time::MonoMs::from_millis(0));
+        Shared(Mutex::new((line, Watchdog::new(Instant::now()))))
+    }
+
+    /// How `frames` ends for one whole frame in pieces of `size`, and whether the frame came through.
+    async fn read_one(size: usize) -> (String, bool) {
+        let (sender, mut events) = tokio::sync::mpsc::channel(2);
+        let left = FRAME_BYTES;
+        let stop = frames(&mut Pieces { size, left }, &sender, &fed()).await;
+        let Stop::Because(cause) = stop else {
+            panic!("it did not fail")
+        };
+        (cause.to_string(), events.try_recv().is_ok())
+    }
+
+    #[tokio::test]
+    async fn a_frame_may_take_1024_reads_and_no_more() {
+        // 1024 reads of 113 bytes are 115,712; of 112 they are 114,688, which is not a whole frame.
+        let (cause, came) = read_one(113).await;
+        assert!(
+            came && cause.contains("read the decoder's output"),
+            "{cause}"
+        );
+        let (cause, came) = read_one(112).await;
+        assert!(!came && cause.contains("too many pieces"), "{cause}");
+        // The next frame counts from zero.
+        let mut two = Pieces {
+            size: 200,
+            left: 2 * FRAME_BYTES,
+        };
+        let (sender, mut events) = tokio::sync::mpsc::channel(2);
+        frames(&mut two, &sender, &fed()).await;
+        assert!(events.try_recv().is_ok() && events.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn messages_that_cannot_be_read_end_the_session() {
+        let mut stderr = Stderr::new(Pieces { size: 5, left: 10 });
+        let Stop::Because(DecodeEnd::Io { step, source }) = messages(&mut stderr).await else {
+            panic!("it did not fail")
+        };
+        assert_eq!(step, "read the decoder's messages");
+        assert_eq!(source.kind(), io::ErrorKind::ConnectionReset);
+    }
 
     /// Paused time moves only when nothing else can happen, so the 5 s pass at once and the order is certain.
     #[tokio::test(start_paused = true)]

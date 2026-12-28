@@ -122,13 +122,19 @@ async fn frames_before_a_bad_end_are_still_delivered() {
 
 #[tokio::test(start_paused = true)]
 async fn a_child_without_a_first_frame_is_killed_after_10_s() {
-    let fake = Fake::new(HANG);
-    let begin = Instant::now();
-    let (mut decoder, _work) = start(&fake, video(3, 10));
-    let (frames, ended) = session(&mut decoder).await;
-    assert_eq!(frames.len(), 0);
-    assert!(matches!(ended.cause, DecodeEnd::NoFirstFrame), "{ended:?}");
-    assert_eq!(begin.elapsed(), Duration::from_secs(10));
+    // With video for as long as it takes, and with a camera that says nothing after three pictures.
+    for (steps, want) in [
+        (arriving(10), "NoFirstFrame"),
+        (video(3, 10), "SilentVideo"),
+    ] {
+        let fake = Fake::new(HANG);
+        let begin = Instant::now();
+        let (mut decoder, _work) = start(&fake, steps);
+        let (frames, ended) = session(&mut decoder).await;
+        assert_eq!(frames.len(), 0);
+        assert_eq!(format!("{:?}", ended.cause), want);
+        assert_eq!(begin.elapsed(), Duration::from_secs(10));
+    }
 }
 
 /// Fragments every 100 ms, for ever as far as the test is concerned.
@@ -306,9 +312,10 @@ async fn repeats_over_a_media_jump_are_marked() {
     let (mut decoder, _work) = start(&fake, steps);
     let (frames, _) = session(&mut decoder).await;
     let marked: Vec<bool> = frames.iter().map(|f| f.after_gap).collect();
-    // Frame 0 is before the jump. The repeats 1 to 25 and the first new picture are marked, and later ones since the arrival stands still.
+    // Frame 0 comes out late, since all the video was fed before it. The repeats 1 to 25 and the first new picture are marked, the next one is not.
     assert_eq!(marked.len(), 28);
-    assert!(!marked[0] && marked[1..].iter().all(|&m| m), "{marked:?}");
+    let want: Vec<bool> = (0..28).map(|k| k <= 26).collect();
+    assert_eq!(marked, want);
 }
 
 #[tokio::test]

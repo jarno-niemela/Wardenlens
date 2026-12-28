@@ -15,8 +15,10 @@ const NICE: i32 = 15;
 const MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 /// Open files of the decoder: it opens none itself; the three pipes and room for the C library.
 const OPEN_FILES: u64 = 16;
-/// Tasks the decoder may add to those of this uid. ffmpeg needs about 10.
-const EXTRA_TASKS: u64 = 64;
+/// Tasks that may be added to those of this uid. The kernel counts per user, so decoders that start together, and the service, share this number: each
+/// launcher counted before the others had their threads. ffmpeg needs about 10, so some 25 decoders can start at once; those that find no room fail,
+/// and their next start counts the others.
+const EXTRA_TASKS: u64 = 256;
 
 /// `RLIMIT_NPROC` does not bind root.
 pub(super) fn refuse_root(user: Uid) -> Result<(), LaunchError> {
@@ -91,17 +93,13 @@ pub(super) fn one_core() -> Result<(), LaunchError> {
 
 /// Memory, core dumps, file size, open files and tasks.
 pub(super) fn resources() -> Result<(), LaunchError> {
-    let tasks = tasks_of(Path::new("/proc"), geteuid().as_raw())?;
+    let tasks = task_limit(tasks_of(Path::new("/proc"), geteuid().as_raw())?);
     for (what, resource, value) in [
         ("the address space limit", Resource::As, MEMORY_BYTES),
         ("the core dump limit", Resource::Core, 0),
         ("the file size limit", Resource::Fsize, 0),
         ("the open file limit", Resource::Nofile, OPEN_FILES),
-        (
-            "the task limit",
-            Resource::Nproc,
-            tasks.saturating_add(EXTRA_TASKS),
-        ),
+        ("the task limit", Resource::Nproc, tasks),
     ] {
         let limit = Rlimit {
             current: Some(value),
@@ -113,6 +111,10 @@ pub(super) fn resources() -> Result<(), LaunchError> {
         })?;
     }
     Ok(())
+}
+
+fn task_limit(present: u64) -> u64 {
+    present.saturating_add(EXTRA_TASKS)
 }
 
 /// The threads of all processes of `uid` that `proc` shows: what `RLIMIT_NPROC` counts. The limit is compared with it only when this process
@@ -159,6 +161,16 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let text = format!("Name:\tx\nUid:\t{uid}\t0\t0\t0\nThreads:\t{threads}\n");
         fs::write(dir.join("status"), text).unwrap();
+    }
+
+    /// The kernel compares each decoder's limit with the tasks of all of them.
+    #[test]
+    fn twenty_four_decoders_that_counted_at_the_same_moment_have_room() {
+        let (present, each) = (500, 10);
+        let limit = task_limit(present);
+        assert!(present + 24 * each <= limit);
+        // A decoder that was taken over is still held.
+        assert!(limit <= present + 256);
     }
 
     #[test]

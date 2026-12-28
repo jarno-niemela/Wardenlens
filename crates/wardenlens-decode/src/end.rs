@@ -44,7 +44,10 @@ pub enum DecodeEnd {
     /// The child wrote over 1 MiB to stderr.
     #[error("the decoder wrote over {MAX_STDERR_BYTES} bytes of messages")]
     StderrFlood,
-    /// No first frame within 10 s of the start.
+    /// No first frame within 10 s of the start, and no video for the last 2.5 s: the camera went silent, and the decoder is not to blame.
+    #[error("the video went silent before the first frame")]
+    SilentVideo,
+    /// No first frame within 10 s of the start, though video came.
     #[error("the decoder gave no first frame in time")]
     NoFirstFrame,
     /// No frame for 5 s while fragments arrived.
@@ -59,6 +62,9 @@ pub enum DecodeEnd {
     /// The child gave frames for media time that no fragment has reached.
     #[error("the decoder gave more frames than the video has")]
     AheadOfInput,
+    /// The child gave a frame in over 1024 pieces: each one costs the service CPU time.
+    #[error("the decoder gave a frame in too many pieces")]
+    TinyWrites,
     /// The child closed its output and kept running.
     #[error("the decoder closed its output but did not exit")]
     OutputClosed,

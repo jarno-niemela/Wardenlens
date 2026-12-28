@@ -246,14 +246,20 @@ fn a_decoder_that_was_taken_over_reaches_nothing() {
         ("environment", "0"),
         ("arguments", args.as_str()),
         ("thread", "0"),
-        ("threads below 400", "1"),
         ("cores", "1"),
     ] {
         assert_eq!(facts.get(name), Some(&want), "{name}\n{text}");
     }
     let tasks = facts["RLIMIT_NPROC"].split_once(' ').unwrap();
     assert_eq!(tasks.0, tasks.1);
-    assert!((65..100_000).contains(&tasks.0.parse::<u64>().unwrap()));
+    // How many threads fit depends on what else this user runs; that there is a limit of its own does not.
+    let limit: u64 = tasks.0.parse().unwrap();
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+    let inherited = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max processes")?.split_whitespace().next());
+    let inherited = inherited.unwrap().parse().unwrap_or(u64::MAX);
+    assert!(limit > 256 && limit < inherited, "{limit} of {inherited}");
 }
 
 #[test]

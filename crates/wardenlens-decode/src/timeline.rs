@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use wardenlens_core::time::MonoMs;
 
+use crate::delay::Delay;
 use crate::frame::FRAMES_PER_SECOND;
+use crate::pace::Pace;
 
 /// The clock of live fragments (ADR 0008 section 1).
 const TICKS_PER_SECOND: u64 = 90_000;
@@ -47,8 +49,8 @@ pub(crate) struct Timeline {
     frames: u64,
     /// A gap lay before a fragment that is forgotten.
     gap: bool,
-    /// The arrival of the last frame, and the media time at which a frame had it first.
-    standing: Option<(MonoMs, u64)>,
+    pace: Pace,
+    delay: Delay,
 }
 
 impl Timeline {
@@ -87,17 +89,20 @@ impl Timeline {
         let current = *self.fed.front()?;
         // Between the two sides of a gap the decoder repeats the last picture before it.
         let inside = self.fed.get(1).is_some_and(|next| next.after_gap) && at > current.start;
-        let standing = match self.standing {
-            Some((arrival, since)) if arrival == current.arrival => since,
-            _ => at,
-        };
-        self.standing = Some((current.arrival, standing));
-        let stood_still = at.saturating_sub(standing) > GAP_TICKS;
+        let passed_gap = std::mem::take(&mut self.gap);
+        if passed_gap {
+            self.pace.restart();
+            self.delay.restart();
+        }
+        let media_ms = at / (TICKS_PER_SECOND / 1000);
+        let ahead = self.pace.is_ahead(media_ms, current.arrival);
+        let fed_ms = self.fed.back()?.start / (TICKS_PER_SECOND / 1000);
+        let late = self.delay.is_late(fed_ms.saturating_sub(media_ms));
         self.frames = self.frames.saturating_add(1);
         Some(Stamp {
-            media: Duration::from_millis(at / (TICKS_PER_SECOND / 1000)),
+            media: Duration::from_millis(media_ms),
             arrival: current.arrival,
-            after_gap: std::mem::take(&mut self.gap) || inside || stood_still,
+            after_gap: passed_gap || inside || ahead || late,
         })
     }
 
@@ -120,23 +125,30 @@ mod tests {
 
     use super::*;
 
-    /// Fragments as (start in ms, arrival in ms), each up to the next one, fed at once; then `frames` labels as (arrival, gap).
+    /// Fragments as (start in ms, arrival in ms), each up to the next one; then `frames` labels as (arrival, gap). Each frame comes out as soon
+    /// as a later fragment is fed.
     fn labels(fed: &[(u64, u64)], frames: usize) -> Vec<(u64, bool)> {
         let mut line = Timeline::default();
-        for (i, &(start, arrival)) in fed.iter().enumerate() {
-            let next = fed.get(i + 1).map_or(start + 40, |f| f.0);
-            let duration = u32::try_from(next.saturating_sub(start) * 90).unwrap();
-            // Media time zero is the first fragment, whatever its tfdt.
-            line.feed(
-                7_000_000 + start * 90,
-                duration,
-                MonoMs::from_millis(arrival),
-            );
-        }
+        let mut waiting = fed.iter().enumerate();
+        let mut newest = None;
         (0..frames)
             .map(|k| {
+                let at = 200 * k as u64;
+                while newest.is_none_or(|start: u64| start <= at)
+                    && let Some((i, &(start, arrival))) = waiting.next()
+                {
+                    let next = fed.get(i + 1).map_or(start + 40, |f| f.0);
+                    let duration = u32::try_from(next.saturating_sub(start) * 90).unwrap();
+                    // Media time zero is the first fragment, whatever its tfdt.
+                    line.feed(
+                        7_000_000 + start * 90,
+                        duration,
+                        MonoMs::from_millis(arrival),
+                    );
+                    newest = Some(start);
+                }
                 let stamp = line.next_frame().unwrap();
-                assert_eq!(stamp.media, Duration::from_millis(200 * k as u64));
+                assert_eq!(stamp.media, Duration::from_millis(at));
                 (stamp.arrival.as_millis(), stamp.after_gap)
             })
             .collect()
@@ -174,7 +186,8 @@ mod tests {
         let jump = (6000..8000).step_by(100).map(|t| (t, t - 4900));
         let fed: Vec<_> = steady(0, 1100, 0).chain(jump).collect();
         // The last fragment before the jump starts at 1.0 s, which frame 5 shows; frame 30 is the first picture after it.
-        assert_eq!(gaps(&fed, 36), (6..=30).collect::<Vec<_>>());
+        // Frame 5 itself comes out when the video after the jump was fed, which looks late.
+        assert_eq!(gaps(&fed, 36), (5..=30).collect::<Vec<_>>());
     }
 
     #[test]
@@ -217,11 +230,47 @@ mod tests {
     }
 
     #[test]
-    fn frames_that_come_while_the_arrival_stands_still_say_so_after_a_second() {
-        // Fragments that all arrived at once, then some on time.
-        let burst = (0..2000).step_by(100).map(|t| (t, 5000));
-        let fed: Vec<_> = burst.chain(steady(2000, 3000, 3100)).collect();
-        assert_eq!(gaps(&fed, 14), [6, 7, 8, 9]);
+    fn a_burst_is_marked_from_its_second_second_until_the_video_is_live_for_one() {
+        // Fragments that arrived within 20 ms, then some on time.
+        let burst = (0..2000).step_by(100).map(|t| (t, 5000 + t / 100));
+        let fed: Vec<_> = burst.chain(steady(2000, 4000, 3100)).collect();
+        assert_eq!(gaps(&fed, 20), (6..14).collect::<Vec<_>>());
+        // After a gap in the arrival time the same, but the gap itself is marked too.
+        let stalled = (1000..3000).step_by(100).map(|t| (t, 3000 + t / 100));
+        let fed: Vec<_> = steady(0, 1000, 0).chain(stalled).collect();
+        assert_eq!(gaps(&fed, 15), [5, 11, 12, 13, 14]);
+    }
+
+    /// 15 pictures per second on time. The decoder gives nothing from 2 s to 5 s, and then all that is due.
+    #[test]
+    fn frames_withheld_for_3_s_say_so_though_no_clock_makes_a_step() {
+        let mut line = Timeline::default();
+        let mut marked = Vec::new();
+        for i in 0..120 {
+            line.feed(i * 6000, 6000, MonoMs::from_millis(i * 1000 / 15));
+            if (30..75).contains(&i) {
+                continue;
+            }
+            // The normal delay is six pictures.
+            while marked.len() as u64 * 18_000 + 36_000 <= i * 6000 {
+                marked.push(line.next_frame().unwrap().after_gap);
+            }
+        }
+        // Frames up to 1.4 s were out before; up to 4.4 s the others come at once, and all but the last second or less say so.
+        let late: Vec<_> = (0..marked.len()).filter(|&k| marked[k]).collect();
+        assert_eq!(late, (8..=20).collect::<Vec<_>>());
+    }
+
+    /// The delay measured with ffmpeg 8 at one picture per second: with the picture of second `n` come the frames up to second `n - 1`.
+    #[test]
+    fn one_picture_per_second_is_live() {
+        let mut line = Timeline::default();
+        for second in 0..20_u64 {
+            line.feed(second * 90_000, 90_000, MonoMs::from_millis(second * 1000));
+            for _ in 0..if second < 2 { second } else { 5 } {
+                assert!(!line.next_frame().unwrap().after_gap, "second {second}");
+            }
+        }
     }
 
     #[test]
@@ -256,13 +305,15 @@ mod tests {
                 fed.push((last.0 + media, last.1 + arrival));
             }
             let frames = usize::try_from(fed[fed.len() - 1].0 / 200).unwrap() + 1;
+            // How late a frame's video came, at most so far.
+            let mut highest = 0;
             for (k, (arrival, gap)) in labels(&fed, frames).into_iter().enumerate() {
                 let at = 200 * k as u64;
                 let want = fed.iter().rfind(|f| f.0 <= at).unwrap().1;
                 prop_assert_eq!(arrival, want);
-                // No step is over a second, so only a still arrival can be a gap.
-                let since = fed.iter().find(|f| f.1 == want).unwrap().0;
-                prop_assert!(!gap || at - since > 1000);
+                // No step is over a second, so only video that gained a second can be marked.
+                highest = highest.max(want + 1_000_000 - at);
+                prop_assert!(!gap || highest - (want + 1_000_000 - at) > 1000);
             }
         }
     }

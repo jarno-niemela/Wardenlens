@@ -70,10 +70,14 @@ pub(super) fn only_file(program: &Path) -> Result<(), LaunchError> {
         .and_then(Ruleset::create)
         .map_err(failed)?;
     let file = PathFd::new(program).map_err(|e| match e {
-        PathFdError::OpenCall { source, .. } if source.kind() == io::ErrorKind::NotFound => {
-            LaunchError::ProgramMissing(program.to_path_buf())
-        }
-        other => LaunchError::Landlock(other.to_string()),
+        PathFdError::OpenCall { source, .. } => match source.kind() {
+            // A file where the path has a directory: the decoder is missing too.
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                LaunchError::ProgramMissing(program.to_path_buf())
+            }
+            _ => LaunchError::ProgramUnreadable(source),
+        },
+        other => LaunchError::ProgramUnreadable(io::Error::other(other)),
     })?;
     ruleset
         .add_rule(PathBeneath::new(
