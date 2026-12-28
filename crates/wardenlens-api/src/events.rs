@@ -4,8 +4,8 @@
 //! # Query
 //!
 //! `camera`, `kind` (one catalogue event kind), `from` and `to` (RFC 3339; `from > to` is `400`),
-//! `limit` (default 100; 0 or more than 1,000 is `400`, never clamped) and `cursor` (opaque, at most
-//! 256 bytes). Every field is text, so a bad value is a `400` of ours and not a framework
+//! `limit` (default 100; 0 or more than 1,000 is `400`, never clamped), `show` (which verdicts) and
+//! `cursor` (opaque, at most 256 bytes). Every field is text, so a bad value is a `400` of ours and not a framework
 //! rejection; an unknown parameter is ignored and a repeated one is a `400`. A `+` in an RFC 3339
 //! offset must be sent as `%2B`.
 //!
@@ -21,6 +21,10 @@
 //! millisecond (`.0005` is `.001`): `to` is exclusive for an event's start and `from` inclusive for
 //! its end, so rounding up never drops an event that starts inside the last millisecond before
 //! `to`, and never lists one that ended in the millisecond before `from`.
+//!
+//! **`show`** (ADR 0017 section 8) is `shown`, `filtered` or `all`, spelt exactly so. Without it the
+//! list is `shown`: every event but the false alarms, so an event nobody judged, or that is still
+//! being judged, is in it. The cursor carries the choice, so the next page must ask for the same one.
 //!
 //! # The port
 //!
@@ -46,7 +50,8 @@ use utoipa::openapi::{RefOr, Schema};
 use wardenlens_core::camera::CameraId;
 use wardenlens_core::events::{
     EndReason, Event, EventCursor, EventFeed, EventFilter, EventLimit, EventListError, EventLister,
-    EventPage, EventSource, EventSubscribe, FeedError, Transition, parse_event_kind,
+    EventPage, EventShow, EventSource, EventSubscribe, FeedError, FilterReason, Transition,
+    parse_event_kind,
 };
 use wardenlens_core::time::{Timestamp, UnixMs};
 
@@ -79,6 +84,10 @@ const END_REASON_NAMES: [&str; 5] = [
     "restart",
     "abandoned",
 ];
+/// The verdicts an event carries (ADR 0017 section 6).
+const VERDICT_NAMES: [&str; 4] = ["none", "pending", "real", "filtered"];
+/// The reasons a filtered event carries.
+const FILTER_REASON_NAMES: [&str; 3] = ["usual_motion", "streak", "light_change"];
 
 fn kind_schema() -> RefOr<Schema> {
     ObjectBuilder::new()
@@ -115,6 +124,28 @@ fn end_reason_schema() -> RefOr<Schema> {
         .into()
 }
 
+fn verdict_schema() -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .description(Some(
+            "What the video analysis, or a user, thinks of the event: `none` (not judged, or in doubt), `pending` (being judged), `real` or `filtered` (a false alarm). It can change, also after the event has closed.",
+        ))
+        .enum_values(Some(VERDICT_NAMES))
+        .into()
+}
+
+fn filter_reason_schema() -> RefOr<Schema> {
+    let mut values: Vec<Option<&str>> = vec![None];
+    values.extend(FILTER_REASON_NAMES.map(Some));
+    ObjectBuilder::new()
+        .schema_type(SchemaType::from_iter([Type::String, Type::Null]))
+        .description(Some(
+            "Why it is a false alarm; `null` unless `verdict` is `filtered`.",
+        ))
+        .enum_values(Some(values))
+        .into()
+}
+
 /// A boxed future, so the port is object safe.
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -142,6 +173,13 @@ pub(crate) struct EventDto {
     pub(crate) end_reason: Option<&'static str>,
     /// True when `ended_at` is not the end of the activity (any reason but `stopped`).
     pub(crate) truncated: bool,
+    /// What the video analysis, or a user, thinks of the event: `none` (not judged, or in doubt),
+    /// `pending`, `real` or `filtered`. A client that does not know the field shows the event.
+    #[schema(schema_with = verdict_schema)]
+    pub(crate) verdict: &'static str,
+    /// Why it is a false alarm; `null` unless `verdict` is `filtered`.
+    #[schema(schema_with = filter_reason_schema, required = true)]
+    pub(crate) filter_reason: Option<&'static str>,
 }
 
 impl EventDto {
@@ -155,6 +193,8 @@ impl EventDto {
             ended_at: e.ended_at().map(UnixMs::as_i64),
             end_reason: e.end_reason().map(EndReason::as_str),
             truncated: e.truncated(),
+            verdict: e.verdict().as_str(),
+            filter_reason: e.verdict().filter_reason().map(FilterReason::as_str),
         }
     }
 }
@@ -264,6 +304,7 @@ pub(crate) struct ListQuery {
     from: Option<String>,
     to: Option<String>,
     limit: Option<String>,
+    show: Option<String>,
     cursor: Option<String>,
 }
 
@@ -296,6 +337,16 @@ fn limit(text: Option<&str>) -> Result<EventLimit, ()> {
     EventLimit::new(n).map_err(|_| ())
 }
 
+/// `show` as text: one of its three names, and `shown` when it is absent.
+fn show(text: Option<&str>) -> Result<EventShow, ()> {
+    match text {
+        None | Some("shown") => Ok(EventShow::Shown),
+        Some("filtered") => Ok(EventShow::Filtered),
+        Some("all") => Ok(EventShow::All),
+        Some(_) => Err(()),
+    }
+}
+
 fn parse(q: ListQuery) -> Result<Parsed, ()> {
     let camera = match q.camera.as_deref() {
         Some(c) => Some(CameraId::new(c).map_err(|_| ())?),
@@ -317,7 +368,9 @@ fn parse(q: ListQuery) -> Result<Parsed, ()> {
             return Err(());
         }
     }
-    let filter = EventFilter::new(camera, &kinds, from, to).map_err(|_| ())?;
+    let filter = EventFilter::new(camera, &kinds, from, to)
+        .map_err(|_| ())?
+        .with_show(show(q.show.as_deref())?);
     let cursor = match q.cursor {
         Some(c) if c.is_empty() => return Err(()),
         Some(c) => Some(EventCursor::from_token(c).map_err(|_| ())?),
@@ -340,6 +393,7 @@ fn parse(q: ListQuery) -> Result<Parsed, ()> {
         ("from" = Option<String>, Query, description = "RFC 3339 start of the range; events that end at or after it, or are still open, are listed. A fraction finer than a millisecond rounds up to the next whole millisecond. Encode `+` as `%2B`."),
         ("to" = Option<String>, Query, description = "RFC 3339 end of the range (exclusive for an event's start); not before `from`. A fraction finer than a millisecond rounds up to the next whole millisecond."),
         ("limit" = Option<u32>, Query, description = "Page size, 1 to 1000, default 100; anything else is 400."),
+        ("show" = Option<String>, Query, description = "Which verdicts: `shown` (the default: every event but the filtered ones), `filtered` or `all`; anything else is 400."),
         ("cursor" = Option<String>, Query, description = "Opaque cursor from a previous page; bound to the other parameters that page was listed with.")
     ),
     responses(

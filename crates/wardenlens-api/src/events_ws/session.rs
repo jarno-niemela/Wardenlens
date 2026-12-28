@@ -211,14 +211,15 @@ pub(super) fn snapshot_parts(
         .collect()
 }
 
-/// The wire message of one transition.
+/// The wire message of one transition. A late verdict is `updated` for a closed event (ADR 0017
+/// section 8): the word says what happened, `ended_at` whether the event is open.
 pub(super) fn event_message(t: &wardenlens_core::events::Transition) -> Outbound {
     Outbound::Event {
         seq: t.seq,
         change: match t.change {
             Change::Opened => ChangeDto::Opened,
-            // `Change` is non-exhaustive: a change added later is the nearest honest word.
             Change::Closed => ChangeDto::Closed,
+            // `Change` is non-exhaustive: `updated` is the nearest honest word for a later one.
             _ => ChangeDto::Updated,
         },
         event: EventDto::from_event(&t.event),
